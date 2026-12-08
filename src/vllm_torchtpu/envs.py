@@ -114,6 +114,9 @@ if TYPE_CHECKING:
     TPU_RAIDEN_GLM_DCP_IDENTITY: bool = False
     TPU_RAIDEN_GLM_DCP_IDENTITY_DP: bool = False
     TPU_RAIDEN_GLM_PP_IDENTITY: bool = False
+    TPU_RAIDEN_GLM_PP_IDENTITY_STAGING_BLOCKS: int = 242
+    TPU_RAIDEN_GLM_PP_IDENTITY_CHUNK_PAGES: int = 8
+    TPU_RAIDEN_GLM_PP_IDENTITY_HOST_EXCHANGE: bool = False
     TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS: str = ""
     TPU_RAIDEN_DSV4_ADMISSION: bool = False
     TPU_KV_RESHARD_TRANSPORT: str = "zmq"
@@ -1486,6 +1489,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_GLM_DCP_IDENTITY_DP": env_bool("TPU_RAIDEN_GLM_DCP_IDENTITY_DP"),
     # Producer only: a PP x DCP producer emulates a TP = PP * DCP identity one.
     "TPU_RAIDEN_GLM_PP_IDENTITY": env_bool("TPU_RAIDEN_GLM_PP_IDENTITY"),
+    # Decode-rank staging blocks per unit (GLM-5.2: 12.39 MB each, 242 = 3 GB).
+    "TPU_RAIDEN_GLM_PP_IDENTITY_STAGING_BLOCKS": env_nonnegative_int(
+        "TPU_RAIDEN_GLM_PP_IDENTITY_STAGING_BLOCKS", 242
+    ),
+    # Decode-rank pages per cross-stage exchange launch (one compiled shape).
+    "TPU_RAIDEN_GLM_PP_IDENTITY_CHUNK_PAGES": env_nonnegative_int(
+        "TPU_RAIDEN_GLM_PP_IDENTITY_CHUNK_PAGES", 8
+    ),
+    # Exchange through host memory and gloo instead of the device all-to-all.
+    "TPU_RAIDEN_GLM_PP_IDENTITY_HOST_EXCHANGE": env_bool(
+        "TPU_RAIDEN_GLM_PP_IDENTITY_HOST_EXCHANGE"
+    ),
     # "torch_tpu=<v>;libtpu=<v>" hashed into the layout fingerprint if set.
     "TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS": env_str(
         "TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS", ""

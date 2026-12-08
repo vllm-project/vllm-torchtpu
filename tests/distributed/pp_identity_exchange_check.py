@@ -100,7 +100,7 @@ def stage_pool(geo, data, names, n, rank, extra, seed):
     return caches, blocks
 
 
-def run(geo_name, n, split, chunk_pages, mode):
+def run(geo_name, n, split, chunk_pages, mode, positions=None):
     geo = GEOMETRIES[geo_name]
     page = geo["page"]
     kinds = model_kinds(sum(split))
@@ -136,7 +136,11 @@ def run(geo_name, n, split, chunk_pages, mode):
 
         devices = np.asarray(jax.devices()[: STAGES * STAGE_DCP])
         mesh = Mesh(devices.reshape(STAGES, STAGE_DCP), ("pp", "dcp"))
-        fn = pex.make_exchange_fn(plan, mesh, PartitionSpec("pp", "dcp"), lead=2)
+        positions = tuple(range(STAGES)) if positions is None else tuple(positions)
+        by_pos = [positions.index(p) for p in range(STAGES)]
+        fn = pex.make_exchange_fn(
+            plan, mesh, PartitionSpec("pp", "dcp"), lead=2, positions=positions
+        )
     for chunk in range(pex.num_chunks(plan, n)):
         stacks, index = {}, {}
         for (s, d), caches in pools.items():
@@ -150,21 +154,19 @@ def run(geo_name, n, split, chunk_pages, mode):
                 return np.stack(
                     [
                         np.stack([stacks[s, d][i].numpy() for d in range(STAGE_DCP)])
-                        for s in range(STAGES)
+                        for s in by_pos
                     ]
                 )
 
             ids = np.stack(
-                [
-                    np.stack([index[s, d] for d in range(STAGE_DCP)])
-                    for s in range(STAGES)
-                ]
+                [np.stack([index[s, d] for d in range(STAGE_DCP)]) for s in by_pos]
             )
             outs = fn(glob(0), glob(1), glob(2), ids)
             outs = [np.asarray(o) for o in outs]
             for k in range(STAGES):
                 for d in range(STAGE_DCP):
-                    received[k, d] = tuple(torch.from_numpy(o[k, d]) for o in outs)
+                    row = positions[k]
+                    received[k, d] = tuple(torch.from_numpy(o[row, d]) for o in outs)
         else:
             sent = {
                 key: pex.host_repack(plan, stacks[key], index[key]) for key in stacks
@@ -210,10 +212,12 @@ def main(argv=None):
     parser.add_argument("--tokens", default="1,1000")
     parser.add_argument("--split", default="3,3,3,4")
     parser.add_argument("--chunk-pages", type=int, default=2)
+    parser.add_argument("--positions", default="0,1,2,3")
     args = parser.parse_args(argv)
     split = tuple(int(x) for x in args.split.split(","))
+    positions = tuple(int(x) for x in args.positions.split(","))
     results = [
-        run(args.geometry, int(n), split, args.chunk_pages, args.mode)
+        run(args.geometry, int(n), split, args.chunk_pages, args.mode, positions)
         for n in args.tokens.split(",")
     ]
     for r in results:

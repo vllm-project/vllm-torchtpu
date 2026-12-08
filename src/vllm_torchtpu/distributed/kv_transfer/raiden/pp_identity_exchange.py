@@ -190,7 +190,9 @@ def _repack(tokens, index, stages, chunk_pages, page_tokens, page_shape, lanes):
     return jnp.swapaxes(pages, 0, 1)
 
 
-def exchange_body(plan: ExchangePlan, lead: int, nope, rope, idx, index):
+def exchange_body(
+    plan: ExchangePlan, lead: int, positions: tuple[int, ...], nope, rope, idx, index
+):
     """Per-device body under shard_map over AXIS; operands carry ``lead`` unit axes."""
     import jax
 
@@ -204,19 +206,23 @@ def exchange_body(plan: ExchangePlan, lead: int, nope, rope, idx, index):
         page_shape = tuple(x.shape[2:])
         tokens = _lanes_to_tokens(x, page) if lanes else _rows_to_tokens(x, page)
         packed = _repack(tokens, index, s, c, page, page_shape, lanes)
-        moved = jax.lax.all_to_all(packed, AXIS, 0, 0, tiled=True)
+        # Mesh position p receives slot p; route by stage, then read back by stage.
+        by_pos = packed[np.argsort(np.asarray(positions))]
+        moved = jax.lax.all_to_all(by_pos, AXIS, 0, 0, tiled=True)
+        moved = moved[np.asarray(positions)]
         outs.append(moved.reshape((1,) * lead + moved.shape))
     return tuple(outs)
 
 
-def make_exchange_fn(plan: ExchangePlan, mesh, spec, lead: int = 1):
+def make_exchange_fn(plan: ExchangePlan, mesh, spec, lead: int = 1, positions=None):
     """The jitted exchange over ``mesh``; ``spec`` shards the ``lead`` unit axes."""
     import functools
 
     import jax
     from jax.experimental.shard_map import shard_map
 
-    body = functools.partial(exchange_body, plan, lead)
+    positions = tuple(range(plan.stages)) if positions is None else tuple(positions)
+    body = functools.partial(exchange_body, plan, lead, positions)
     mapped = shard_map(
         body,
         mesh=mesh,
@@ -225,6 +231,55 @@ def make_exchange_fn(plan: ExchangePlan, mesh, spec, lead: int = 1):
         check_rep=False,
     )
     return jax.jit(mapped)
+
+
+def make_torch_exchange_op(plan: ExchangePlan):
+    """Torch op running the exchange over this column's pipeline mesh (pp_shift's)."""
+    import functools
+    import inspect
+
+    import jax
+    from jax.experimental.shard_map import shard_map
+    from jax.sharding import PartitionSpec
+    from torch_tpu._internal.pallas import jax_op
+
+    from vllm_torchtpu.distributed.mesh_utils import _get_tpu_global_device_id
+    from vllm_torchtpu.distributed.pp_shift import get_or_create_pp_mesh, pp_positions
+
+    mesh = get_or_create_pp_mesh()
+    spec = PartitionSpec(AXIS)
+    body = functools.partial(exchange_body, plan, 1, tuple(pp_positions()))
+
+    def exchange(nope, rope, idx, index):
+        return shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(spec,) * 4,
+            out_specs=(spec,) * 3,
+            check_rep=False,
+        )(nope, rope, idx, index)
+
+    exchange.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        [
+            inspect.Parameter(
+                n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
+            )
+            for n in ("nope", "rope", "idx", "index")
+        ],
+        return_annotation=tuple[jax.Array, jax.Array, jax.Array],
+    )
+    # Per-column, per-device program name, as pp_shift does for the hand-off.
+    devices = "_".join(str(int(d.id)) for d in mesh.devices.flat)
+    shape = f"l{plan.max_mla}i{plan.max_idx}c{plan.chunk_pages}p{plan.page_tokens}"
+    tag = f"{shape}_dev{devices}_on{_get_tpu_global_device_id()}"
+    exchange.__name__ = f"pp_identity_exchange_{tag}"
+    return jax_op(
+        f"vllm_torchtpu::pp_identity_exchange_{tag}",
+        exchange,
+        mesh=mesh,
+        input_partition_specs=(spec,) * 4,
+        output_partition_specs=(spec,) * 3,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +403,7 @@ __all__ = [
     "host_repack",
     "layer_index",
     "make_exchange_fn",
+    "make_torch_exchange_op",
     "num_chunks",
     "scatter_to_staging",
     "source_stacks",

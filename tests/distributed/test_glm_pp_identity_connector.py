@@ -99,21 +99,6 @@ def test_pp_identity_pairs_by_class_tags(per_layer):
         worker._validate_stage3_transfer_parallelism(8)
 
 
-def test_pp_identity_admission_fails_closed_until_staging_is_wired():
-    worker = _pp_worker()
-    runner = SimpleNamespace(kv_cache_raw_tensors=())
-    with (
-        patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=True),
-        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY", True),
-        patch.object(worker, "_raiden_stage3_enabled", return_value=True),
-        patch.object(worker, "_maybe_host_reshard_store"),
-        patch(f"{_MOD}._resolved_reshard_controller_address", return_value="p:1"),
-        patch.object(worker, "_raiden_glm_admission_topology", return_value="t"),
-        pytest.raises(NotImplementedError, match="staging pool is not wired"),
-    ):
-        worker._admit_raiden_glm_kv_cache(runner)
-
-
 def _pp_producer():
     producer = _make_raiden_scheduler(
         is_producer=True, block_size=256, tp_size=2, pp_size=4

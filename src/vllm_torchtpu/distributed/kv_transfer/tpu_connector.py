@@ -1600,6 +1600,16 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         self._stage3_finished_sends: OrderedDict[
             str, tuple[int, tuple[int, ...], int, dict[str, Any]]
         ] = OrderedDict()
+        # Staging blocks every PP identity unit holds, released once all finished.
+        self._pp_identity_account: Any | None = None
+        if self.is_producer and _raiden_glm_pp_identity(vllm_config):
+            from vllm_torchtpu.distributed.kv_transfer.raiden.pp_identity_producer import (  # noqa: E501
+                StagingAccount,
+            )
+
+            self._pp_identity_account = StagingAccount(
+                int(tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY_STAGING_BLOCKS)
+            )
         self._stage3_fa_group_index = 0
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
         self._stage3_mamba_group_indices: list[int] = []
@@ -2647,6 +2657,21 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 request.request_id,
             )
             return False, {}
+        if self._pp_identity_account is not None:
+            dst_tokens = int(self.vllm_config.cache_config.block_size) * int(
+                _raiden_glm_identity_src_dcp_size(self.vllm_config)
+            )
+            pages = -(-num_tokens // dst_tokens)
+            if not self._pp_identity_account.admit(request.request_id, pages):
+                logger.warning(
+                    "PP identity staging full (%d of %d blocks free); skipping the "
+                    "transfer for req_id=%s (%d pages)",
+                    self._pp_identity_account.free_blocks,
+                    self._pp_identity_account.num_blocks,
+                    request.request_id,
+                    pages,
+                )
+                return False, {}
 
         mamba_state_block_ids: list[int] | None = None
         if self._stage3_mamba_group_indices:
@@ -2712,6 +2737,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
     def update_connector_output(self, connector_output: Any) -> None:
         for req_id in connector_output.finished_sending or ():
             self._stage3_finished_sends.pop(req_id, None)
+            if self._pp_identity_account is not None:
+                self._pp_identity_account.release(req_id)
 
     def get_finished_count(self) -> int:
         if not _use_raiden_stage3_transport():
@@ -2766,6 +2793,7 @@ class TPURaidenConnectorWorker:
         self._raiden_manifest: Any | None = None
         self._raiden_layout_fingerprint: str | None = None
         self._raiden_layout_fingerprint_payload: dict[str, Any] | None = None
+        self._pp_identity_unit: Any | None = None
         self._raiden_controller_facade: Any | None = None
         self._raiden_controller_address: str | None = None
         # In-engine store hosting: set only on the engine's rank-0 worker.
@@ -3196,12 +3224,7 @@ class TPURaidenConnectorWorker:
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
         topology = self._raiden_glm_admission_topology()
-        if self.is_producer and _raiden_glm_pp_identity(self.vllm_config):
-            # Stage pools are not decode-rank pools; the staging pool is not wired.
-            raise NotImplementedError(
-                "TPU_RAIDEN_GLM_PP_IDENTITY validated topology "
-                f"{topology}, but its decode-rank staging pool is not wired yet"
-            )
+        pp_identity = self.is_producer and _raiden_glm_pp_identity(self.vllm_config)
         role = "kv_producer" if self.is_producer else "kv_consumer"
         named_kv_caches = self.named_kv_caches
         if not named_kv_caches:
@@ -3220,19 +3243,26 @@ class TPURaidenConnectorWorker:
             if is_turboquant_kv_cache_dtype(self.vllm_config.cache_config.cache_dtype)
             else 1
         )
+        # A PP identity unit registers its decode-rank staging pool instead.
+        manifest_caches = (
+            self._build_pp_identity_unit(named_kv_caches)
+            if pp_identity
+            else named_kv_caches
+        )
         manifest = rpm.build_glm_mla_pool_manifest(
-            named_kv_caches=named_kv_caches,
-            raw_tensors=raw_tensors,
+            named_kv_caches=manifest_caches,
+            raw_tensors=() if pp_identity else raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
-            per_layer_tags=_use_per_layer_pool_tags(),
+            per_layer_tags=_use_per_layer_pool_tags() and not pp_identity,
             indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
             nope_tokens_per_row=nope_tokens_per_row,
         )
-        rpm.verify_storage_binding(
-            manifest=manifest,
-            named_kv_caches=named_kv_caches,
-            raw_tensors=raw_tensors,
-        )
+        if not pp_identity:
+            rpm.verify_storage_binding(
+                manifest=manifest,
+                named_kv_caches=named_kv_caches,
+                raw_tensors=raw_tensors,
+            )
         rpm.materialize_storages(manifest)
 
         storages = list(manifest.storages)
@@ -3287,6 +3317,127 @@ class TPURaidenConnectorWorker:
                 int(geo["num_blocks"]),
                 int(geo["block_stride_bytes"]),
                 int(geo["live_bytes_per_block"]),
+            )
+
+    def _build_pp_identity_unit(self, named_kv_caches: dict[str, Any]) -> dict:
+        """Allocates the unit's decode-rank staging pool; returns it as named caches."""
+        from vllm.distributed.parallel_state import get_pp_group
+        from vllm.distributed.utils import get_pp_indices
+
+        from vllm_torchtpu.distributed.kv_transfer.raiden import (
+            pp_identity_exchange as pex,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden import (
+            pp_identity_producer as ppp,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden import (
+            pp_identity_staging as pst,
+        )
+
+        hf_config = self.vllm_config.model_config.hf_text_config
+        parallel_config = self.vllm_config.parallel_config
+        kinds = pst.glm_decode_layer_kinds(hf_config)
+        pst.check_stage_layers(named_kv_caches, kinds)
+        shapes = pst.class_page_shapes(named_kv_caches)
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        if "idx" not in shapes:
+            # SEQ_ALONG_LANE indexer page: [head_dim // 4 + 1, 4, page] bytes.
+            head_dim = int(hf_config.index_head_dim)
+            shapes["idx"] = ((head_dim // 4 + 1, 4, page_tokens), torch.uint8)
+        blocks = int(tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY_STAGING_BLOCKS)
+        first = next(iter(named_kv_caches.values()))
+        device = (first[0] if isinstance(first, (list, tuple)) else first).device
+        staging = pst.allocate_staging(kinds, shapes, blocks, device)
+        stages = _pipeline_parallel_size(self.vllm_config)
+        num_layers = int(hf_config.num_hidden_layers)
+        ranges = [get_pp_indices(num_layers, s, stages) for s in range(stages)]
+        # The MTP drafter layers ride on the last stage.
+        ranges[-1] = (ranges[-1][0], len({pex.layer_index(n) for n in kinds}))
+        plan = pex.build_plan(
+            kinds,
+            ranges,
+            stage_dcp=_pipeline_stage_dcp_size(self.vllm_config),
+            page_tokens=page_tokens,
+            interleave=int(parallel_config.cp_kv_cache_interleave_size),
+            chunk_pages=int(tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY_CHUNK_PAGES),
+        )
+        stage = int(get_pp_group().rank_in_group)
+        tensors = [
+            t for c in staging.values() for t in (c if isinstance(c, tuple) else (c,))
+        ]
+        idx_template = torch.zeros(
+            (1, *shapes["idx"][0]), dtype=shapes["idx"][1], device=device
+        )
+        self._pp_identity_unit = ppp.PPIdentityUnit(
+            plan=plan,
+            stage=stage,
+            stage_rank=int(self.tp_rank),
+            stage_caches=named_kv_caches,
+            staging=staging,
+            leases=pst.StagingLeases(blocks),
+            exchange=self._pp_identity_exchange(plan),
+            sync=lambda: synchronize_tensors(tensors, wait=True),
+            idx_template=idx_template,
+        )
+        logger.info(
+            "PP identity unit %d (stage %d, DCP rank %d): staging %d blocks = %.2f "
+            "GB, %d caches, chunk %d pages, %s exchange",
+            self._pp_identity_unit.unit,
+            stage,
+            int(self.tp_rank),
+            blocks,
+            blocks * pst.staging_block_bytes(kinds, shapes) / 1e9,
+            len(kinds),
+            plan.chunk_pages,
+            "host" if tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY_HOST_EXCHANGE else "device",
+        )
+        return staging
+
+    def _pp_identity_exchange(self, plan: Any) -> Any:
+        """The device all-to-all over this column, or its host fallback."""
+        import numpy as np
+
+        from vllm_torchtpu.distributed.kv_transfer.raiden import (
+            pp_identity_exchange as pex,
+        )
+
+        if tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY_HOST_EXCHANGE:
+            from vllm.distributed.parallel_state import get_pp_group
+
+            group = get_pp_group().cpu_group
+
+            def host(stacks: Any, index: np.ndarray) -> Any:
+                cpu = tuple(x.to("cpu") for x in stacks)
+                return pex.host_all_to_all(pex.host_repack(plan, cpu, index), group)
+
+            return host
+        op = pex.make_torch_exchange_op(plan)
+
+        def device(stacks: Any, index: np.ndarray) -> Any:
+            ids = torch.from_numpy(index).to(stacks[0].device)
+            outs = op(*(x.unsqueeze(0) for x in stacks), ids.unsqueeze(0))
+            return tuple(o[0] for o in outs)
+
+        return device
+
+    def _pp_identity_after_step(self) -> None:
+        """Schedules deferred exchanges in lockstep and registers the landed ones."""
+        unit = self._pp_identity_unit
+        if unit is None:
+            return
+        wave = getattr(getattr(self, "runner", None), "_pp_wave", None)
+
+        def schedule(fn: Any) -> None:
+            if wave is None or not wave.burst_open:
+                fn()
+            else:
+                wave.schedule_after_forward(wave.forwards - 1, fn)
+
+        unit.after_step(schedule)
+        landed = unit.landed()
+        if landed:
+            self._register_stage3_request_row_spans(
+                TPUConnectorMetadata(reqs_to_send={r.req_id: r.meta for r in landed})
             )
 
     def _raiden_glm_admission_topology(self) -> str:
@@ -4878,6 +5029,9 @@ class TPURaidenConnectorWorker:
         # own pages whole to the destination's same TP rank, whose DCP shard
         # (tp_rank % dcp, checked at admission on both legs) is its own.
         dcp_identity = _raiden_glm_dcp_identity()
+        if self._pp_identity_unit is not None:
+            for req_id in metadata.reqs_to_release:
+                self._pp_identity_unit.release(req_id)
 
         now = time.time()
         expired_terminal_req_ids = [
@@ -4946,6 +5100,13 @@ class TPURaidenConnectorWorker:
             scheduler_ids = tuple(
                 int(block_id) for block_id in req_meta.local_block_ids
             )
+            unit = self._pp_identity_unit
+            if unit is not None:
+                staged = unit.staging_blocks(req_id)
+                if staged is None:
+                    unit.defer(req_id, uuid, num_tokens, scheduler_ids, req_meta)
+                    continue
+                scheduler_ids = staged
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
             if dcp_identity:
                 pool_spans = [
@@ -5111,6 +5272,8 @@ class TPURaidenConnectorWorker:
                 expiration_time=(float("inf") if registered_ahead else expiration_time),
                 finish_pending=registered_ahead,
             )
+            if unit is not None:
+                unit.mark_registered(req_id)
             if not has_work:
                 # No pages owned: terminal immediately, no transfer.
                 self._stage3_send_outcomes.setdefault(req_id, "done")
@@ -6900,11 +7063,16 @@ class TPURaidenConnectorWorker:
                         expiration_time=now
                         + float(dist_utils.get_p2p_wait_pull_timeout()),
                     )
+        if self.is_producer and self._raiden_stage3_enabled():
+            self._pp_identity_after_step()
         self._poll_finished(engine)
         done_sending = self._done_sending
         if self.is_producer and self._raiden_stage3_enabled():
             done_sending = done_sending - self._stage3_reported_sends
             self._stage3_reported_sends.update(done_sending)
+            if self._pp_identity_unit is not None:
+                for req_id in done_sending:
+                    self._pp_identity_unit.release(req_id)
         # Report failed recvs as finished too, so the scheduler stops waiting in
         # WAITING_FOR_REMOTE_KVS until the API timeout; the affected blocks are
         # surfaced via get_block_ids_with_load_errors() in the same pass so vLLM
@@ -7483,6 +7651,14 @@ class TPURaidenConnectorWorker:
             )
             max_model_len = int(self.vllm_config.model_config.max_model_len)
             glm_pages = max(1, (max_model_len + block_tokens - 1) // block_tokens)
+            if self._pp_identity_unit is not None:
+                # Decode-rank pages, never more than the staging pool holds.
+                dst_dcp = _raiden_glm_identity_src_dcp_size(self.vllm_config)
+                dst_tokens = int(self.vllm_config.cache_config.block_size) * dst_dcp
+                glm_pages = min(
+                    max(1, (max_model_len + dst_tokens - 1) // dst_tokens),
+                    self._pp_identity_unit.leases.num_blocks,
+                )
         glm_tags = (rpm.TAG_MLA_NOPE, rpm.TAG_MLA_ROPE, rpm.TAG_DSA_IDX)
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
