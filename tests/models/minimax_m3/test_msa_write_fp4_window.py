@@ -14,8 +14,8 @@
 """Prefill-sized 4-bit MSA writes quantized per run in the write kernel
 (`msa_write.write_fp4_window_runs`), interpret mode: the same cache bytes as
 the XLA quantization (`msa.write_fp4_xla`) for DCP-strided owner pages,
-requests starting mid-page, one to four KV heads, a shared scale page, and
-head-major keys read at lane offsets of one ``[G, T, 3D]`` gather."""
+requests starting mid-page, one to four KV heads, a shared scale page and a
+cap on the runs."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -92,22 +92,41 @@ def test_window_write_bitwise(heads, q_lens, starts, row0):
     assert not np.array_equal(np.asarray(ref[0]), np.asarray(caches[0]))
 
 
-def test_window_write_head_major_columns():
-    """K and V read at lanes 0 / 128 of one head-major [G, T, 3D] array."""
+def test_window_write_head_major_direct():
+    """`write_fp4_window_runs` called on head-major keys and owner pages
+    straight: the same bytes, and a cap on the runs leaves later runs out."""
     heads = 4
     rng = np.random.default_rng(7)
     caches, (k, v, ik), pages, pos = _case(rng, heads, [700, 324], [60, 2000])
-    iq = jnp.asarray(rng.standard_normal(k.shape), jnp.bfloat16)
-    kvq = jnp.concatenate([k, v, iq], axis=-1).transpose(1, 0, 2)  # [G, T, 3D]
-    ref = msa.write_fp4_xla(*caches, k, v, ik, pages, pos, max_num_seqs=3,
-                            interpret=True)  # fmt: skip
     scale_pages, row0 = msa_fp4.split_scales(caches[2])
-    got = msa_write.write_fp4_window_runs(
-        caches[0], caches[1], scale_pages, row0, kvq, kvq, ik, pages,
-        pos % PAGE, max_runs=msa_write.max_write_runs(k.shape[0], 3, PAGE),
-        k_col=0, v_col=D, interpret=True,
-    )  # fmt: skip
-    _assert_same(ref, got)
+    i_nib, i_scale = msa_fp4.quantize(msa_fp4.rotate_keys(ik))
+    for max_runs in (msa_write.max_write_runs(k.shape[0], 3, PAGE), 2):
+        ref = msa_write.write_runs(
+            [
+                msa_write.Rows(caches[0], _nibbles(k, v), 4),
+                msa_write.Rows(caches[1], i_nib, 4, i_scale),
+                msa_write.SlotValues(scale_pages, _kv_scales(k, v), row0),
+            ],
+            pages, pos % PAGE, max_runs=max_runs, interpret=True,
+        )  # fmt: skip
+        got = msa_write.write_fp4_window_runs(
+            caches[0], caches[1], scale_pages, row0, k.transpose(1, 0, 2),
+            v.transpose(1, 0, 2), ik, pages, pos % PAGE, max_runs=max_runs,
+            interpret=True,
+        )  # fmt: skip
+        _assert_same(ref, got)
+
+
+def _nibbles(k, v):
+    k_nib, _ = msa_fp4.quantize(msa_fp4.rotate_keys(k))
+    v_nib, _ = msa_fp4.quantize(msa_fp4.rotate_keys(v))
+    return jnp.concatenate([k_nib, v_nib], axis=-1).reshape(k.shape[0], -1)
+
+
+def _kv_scales(k, v):
+    _, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
+    _, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
+    return jnp.stack([k_scale, v_scale], axis=-1).reshape(k.shape[0], -1)
 
 
 def test_window_write_fault_caught():
