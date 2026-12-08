@@ -222,6 +222,12 @@ class TpuPipelineChunkScheduler(Scheduler):
         # pipeline runs MTP over the prompt only and never verifies
         # (TPUModelRunner._prefill_only_mtp), so the chunk ends at the last
         # prompt token and the base scheduler drops the padding.
+        # TODO(https://github.com/vllm-project/vllm/pull/72572):
+        # remove this cut once the vLLM pin exposes
+        # SchedulerConfig.spec_decode_padding: the platform's config check then
+        # turns it off for prefill-only MTP engines, whatever the scheduler
+        # class. Remove it as well once #3583 is in main, whose runner strip
+        # drops these padded rows whichever scheduler built the step.
         num_new_tokens = min(num_new_tokens, request.num_tokens - start)
         granularity = self._granularity
         if granularity is not None and num_new_tokens > 0:
