@@ -343,22 +343,14 @@ def test_census_runs_once_per_threshold(fresh, monkeypatch):
 
 
 def _request(n_tokens: int):
-    import numpy as np
     from vllm.sampling_params import SamplingParams
     from vllm.v1.engine import EngineCoreRequest
     from vllm.v1.request import Request
     from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
-    prompt_ann = EngineCoreRequest.__annotations__.get("prompt_token_ids")
-    use_ndarray = prompt_ann is not None and "ndarray" in str(prompt_ann)
-    prompt_ids = (
-        np.arange(1000, 1000 + n_tokens, dtype=np.int32)
-        if use_ndarray
-        else list(range(1000, 1000 + n_tokens))
-    )
     ecr = EngineCoreRequest(
         request_id="r",
-        prompt_token_ids=prompt_ids,
+        prompt_token_ids=list(range(1000, 1000 + n_tokens)),
         mm_features=None,
         sampling_params=SamplingParams(max_tokens=16),
         pooling_params=None,
@@ -393,7 +385,16 @@ def test_untrack_int_list():
     assert values[:2] == [10_000, 10_001]
 
 
-def test_request_token_lists_untracked(untrack_patch):
+def test_request_token_lists_untracked(monkeypatch):
+    from vllm.v1.request import Request
+
+    unpatched = _request(5000)
+    assert gc.is_tracked(unpatched.prompt_token_ids)
+    assert gc.is_tracked(unpatched._all_token_ids)
+
+    monkeypatch.setattr(Request, "__init__", Request.__init__)
+    gc_at_waits._patch_request_untrack()
+
     req = _request(5000)
     assert not gc.is_tracked(req.prompt_token_ids)
     assert not gc.is_tracked(req._all_token_ids)
@@ -420,10 +421,6 @@ def test_census_names_the_token_lists(fresh, untrack_patch, monkeypatch):
     req_tracked = None
     monkeypatch.setattr(Request, "__init__", Request.__init__.__wrapped__)
     req_tracked = _request(6000)
-    if type(req_tracked.prompt_token_ids) is not list:
-        req_tracked.prompt_token_ids = list(range(1000, 7000))
-    if type(req_tracked._all_token_ids) is not list:
-        req_tracked._all_token_ids = list(range(1000, 7000))
     lines = gc_at_waits.census("t", time_gen2=False)
     owners = [line for line in lines if " owner: " in line]
     assert any("Request.prompt_token_ids (list)" in line for line in owners)
@@ -465,3 +462,24 @@ def test_census_survives_odd_heap_objects(fresh):
     lines = gc_at_waits.census("odd", time_gen2=False)
     assert lines[0].startswith("odd held=0 ")
     del holder
+
+
+def test_gc_env_vars_ignored_by_compile_hash_and_period_validated(monkeypatch):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    gc_vars = {
+        "VLLM_TPU_GC_AT_WAITS",
+        "VLLM_TPU_GC_FREEZE",
+        "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS",
+        "VLLM_TPU_GC_GEN2_THRESHOLD",
+        "VLLM_TPU_GC_GEN2_PERIOD_S",
+        "VLLM_TPU_GC_CENSUS",
+    }
+    assert gc_vars <= tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert gc_vars.isdisjoint(tpu_compiler._tpu_compile_env_factors())
+
+    for bad in ("-1", "nan", "inf"):
+        monkeypatch.setenv("VLLM_TPU_GC_GEN2_PERIOD_S", bad)
+        with pytest.raises(ValueError):
+            _ = envs.VLLM_TPU_GC_GEN2_PERIOD_S
