@@ -279,6 +279,20 @@ def get_raiden_pool_staging_leases() -> int:
     return envs.TPU_RAIDEN_POOL_STAGING_LEASES
 
 
+def get_raiden_full_mirror_tags() -> frozenset[str]:
+    """Pool class tags whose storages keep the full host mirror under bounded
+    staging (TPU_RAIDEN_FULL_MIRROR_TAGS, comma-separated, e.g.
+    "mla.rope,dsa.idx").
+
+    A bounded-staging receive lands each destination page in a leased slot and
+    copies it to the device one page at a time. A full-mirror storage stages
+    a page at its own block id, so consecutive destination pages can move in
+    one copy. Mirroring only the small per-page pools costs little host memory.
+    """
+    raw = envs.TPU_RAIDEN_FULL_MIRROR_TAGS
+    return frozenset(t.strip() for t in raw.split(",") if t.strip())
+
+
 def get_raiden_inline_load() -> bool:
     """Load remote KV before the first forward instead of a no-forward step."""
     return envs.TPU_RAIDEN_INLINE_LOAD
