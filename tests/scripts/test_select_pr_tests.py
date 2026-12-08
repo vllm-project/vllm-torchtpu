@@ -50,8 +50,11 @@ _MANIFEST_RE = re.compile(r"--manifest\s+(\S+)")
 _UNIT_TEST_PATTERN = "tests/**/{test_*,*_test}.py"
 
 
-def _pipeline_steps(lane: str) -> list[dict[str, Any]]:
-    """Steps of `.buildkite/pipeline_<lane>.yml`, flattened out of groups."""
+def _pipeline_steps(lane: str, *, groups: bool = False) -> list[dict[str, Any]]:
+    """Steps of `.buildkite/pipeline_<lane>.yml`, flattened out of groups.
+
+    With `groups`, the group entries themselves are included too.
+    """
     doc = yaml.safe_load(
         (_REPO_ROOT / f".buildkite/pipeline_{lane}.yml").read_text(encoding="utf-8")
     )
@@ -62,6 +65,8 @@ def _pipeline_steps(lane: str) -> list[dict[str, Any]]:
             if not isinstance(step, dict):
                 continue
             if isinstance(step.get("steps"), list):
+                if groups:
+                    out.append(step)
                 walk(step["steps"])
             else:
                 out.append(step)
@@ -256,6 +261,14 @@ class SelectPrTestsTest(unittest.TestCase):
             self.assertTrue(sp.is_docs_file(path), path)
         for path in ("src/a.py", ".pyrefly-baseline-full.json", "docs.py"):
             self.assertFalse(sp.is_docs_file(path), path)
+        # bootstrap.py keeps its own copy until it reads this one; the two must
+        # not drift.
+        had = "bootstrap" in sys.modules
+        with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
+            bootstrap = importlib.import_module("bootstrap")
+        if not had:
+            self.addCleanup(sys.modules.pop, "bootstrap", None)
+        self.assertEqual(bootstrap._DOCS_ONLY_RE.pattern, sp.DOCS_RE.pattern)
 
     def test_tests_dir_is_scanned_once_per_selection(self) -> None:
         with mock.patch.object(
@@ -305,8 +318,10 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(sp.parse_mode(None), "shadow")
         self.assertEqual(sp.parse_mode(""), "shadow")
         self.assertEqual(sp.parse_mode(" On "), "on")
-        self.assertEqual(sp.parse_mode("phase1"), "shadow")
         self.assertEqual(sp.parse_mode("off"), "off")
+        # A value that is not a mode, such as a mistyped kill switch, is off.
+        for raw in ("phase1", "false", "of"):
+            self.assertEqual(sp.parse_mode(raw), "off", raw)
 
     def test_record_summary_and_reasons(self) -> None:
         self.assertLessEqual(len(sp.SKIP_REASON), 70)
@@ -430,8 +445,18 @@ class SelectPrTestsTest(unittest.TestCase):
             for gen in tpu_generations.TPU_GENERATIONS_BY_NAME.values()
             for key in selectable
         }
-        for lane in ("build", "cpu", "tests", "integration", "verify"):
-            for step in _pipeline_steps(lane):
+        for lane in (
+            "build",
+            "build_wheels",
+            "cpu",
+            "precommit",
+            "tests",
+            "integration",
+            "perf",
+            "verify",
+        ):
+            # Groups too: a group's own depends_on holds back all its steps.
+            for step in _pipeline_steps(lane, groups=True):
                 if step.get("key") not in selectable:
                     self.assertFalse(_dep_names(step) & banned, step.get("key"))
 

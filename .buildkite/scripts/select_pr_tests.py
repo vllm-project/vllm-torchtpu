@@ -16,13 +16,14 @@
 
 The rules live in .buildkite/ci_paths.yaml. A caller passes the files a change
 touches and gets back the selectable PR TPU steps the change needs (a
-`Selection`); CI bootstrap and bots that validate their own changes use the
-same rules.
+`Selection`). The rules read the checked-out tree, so run it from the
+checkout of the change.
 
-From the command line, give the changed files or a git range:
+From the command line, give the changed files, or the base the checked-out
+HEAD branched from:
 
     python3 .buildkite/scripts/select_pr_tests.py FILE...
-    python3 .buildkite/scripts/select_pr_tests.py --base origin/main [--head REF]
+    python3 .buildkite/scripts/select_pr_tests.py --base origin/main
 
 Add `--json` for one machine-readable JSON object instead of text.
 """
@@ -220,9 +221,13 @@ def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
 
 
 def parse_mode(raw: str | None) -> str:
-    """Normalize CI_DIFF_AWARE_MODE; anything unrecognized means shadow."""
+    """Normalize CI_DIFF_AWARE_MODE. Unset or empty means shadow; any other
+    value that is not a mode means off, so a mistyped kill switch still stops
+    selection instead of running it."""
     mode = (raw or "").strip().lower()
-    return mode if mode in MODES else DEFAULT_MODE
+    if not mode:
+        return DEFAULT_MODE
+    return mode if mode in MODES else "off"
 
 
 def matches(path: str, entry: str) -> bool:
@@ -432,16 +437,16 @@ def mark_skipped(steps: MutableSequence[Any], reasons: Mapping[str, str]) -> int
     return marked
 
 
-def changed_files_between(
-    base: str, head: str = "HEAD", repo_root: pathlib.Path = REPO_ROOT
-) -> list[str]:
-    """Files changed on `head` since it left `base` (`git diff base...head`).
+def changed_files_between(base: str, repo_root: pathlib.Path = REPO_ROOT) -> list[str]:
+    """Files the checked-out HEAD changed since it left `base`.
 
-    `--no-renames` lists a moved file's old path too, so moving a file out of
-    shared code still counts as touching shared code.
+    Always HEAD: the rules read the working tree (which test files exist, what
+    they import), so a diff of any other commit would be judged against the
+    wrong tree. `--no-renames` lists a moved file's old path too, so moving a
+    file out of shared code still counts as touching shared code.
     """
     diff = subprocess.run(
-        ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"],
+        ["git", "diff", "--name-only", "--no-renames", f"{base}...HEAD"],
         cwd=repo_root,
         stdout=subprocess.PIPE,
         text=True,
@@ -484,12 +489,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("files", nargs="*", help="changed files, repo-relative")
     parser.add_argument("--base", help="diff `BASE...HEAD` instead of FILEs")
-    parser.add_argument("--head", default="HEAD", help="with --base (default HEAD)")
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     args = parser.parse_args(argv)
     if bool(args.files) == bool(args.base):
         parser.error("give either changed FILEs or --base, not both")
-    files = args.files or changed_files_between(args.base, args.head)
+    files = args.files or changed_files_between(args.base)
     result = describe(files, load_config(), mode="on")
     if args.json:
         print(json.dumps(result, indent=2))
