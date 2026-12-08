@@ -1182,6 +1182,92 @@ def test_in_graph_enabled_rejects_non_bool(value: object) -> None:
         rope_in_graph_flag.in_graph_enabled(config)
 
 
+def test_is_dsv4_config() -> None:
+    from vllm_torchtpu.model_arch import is_dsv4_config
+
+    assert not is_dsv4_config(None)
+    assert not is_dsv4_config(SimpleNamespace(model_config=None))
+    assert not is_dsv4_config(
+        SimpleNamespace(model_config=SimpleNamespace(hf_config=None))
+    )
+    for architectures, expected in (
+        (None, False),
+        ([], False),
+        (["Qwen3ForCausalLM"], False),
+        (["NotDeepseekV4ForCausalLM"], False),
+        (["DeepseekV4ForCausalLM"], True),
+    ):
+        cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=architectures)
+            )
+        )
+        assert is_dsv4_config(cfg) is expected
+
+
+def test_effective_in_graph_enabled_gates_dsv4_on_registry_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.layers import rotary_embedding as upstream
+
+    def _cfg(architectures: list[str], additional_config: dict) -> SimpleNamespace:
+        return SimpleNamespace(
+            additional_config=additional_config,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=architectures)
+            ),
+        )
+
+    dsv4_on = _cfg(["DeepseekV4ForCausalLM"], {"tpu_rope_in_graph": True})
+    dsv4_off = _cfg(["DeepseekV4ForCausalLM"], {"tpu_rope_in_graph": False})
+    dsv4_default = _cfg(["DeepseekV4ForCausalLM"], {})
+    qwen_on = _cfg(["Qwen3ForCausalLM"], {"tpu_rope_in_graph": True})
+    qwen_off = _cfg(["Qwen3ForCausalLM"], {"tpu_rope_in_graph": False})
+    qwen_default = _cfg(["Qwen3ForCausalLM"], {})
+
+    # Real unpatched registry: DSv4 stays in table mode while its rotary class
+    # has no in-graph spec, and other models follow the flag.
+    assert not rope_in_graph.dsv4_in_graph_supported()
+    assert not rope_in_graph.effective_in_graph_enabled(None)
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_on)
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_off)
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_default)
+    assert rope_in_graph.effective_in_graph_enabled(qwen_on)
+    assert not rope_in_graph.effective_in_graph_enabled(qwen_off)
+    assert not rope_in_graph.effective_in_graph_enabled(qwen_default)
+
+    # Preserve all other registry entries so a helper checking any entry's
+    # build_spec still fails when DSv4 itself has no spec.
+    real_registry = rope_in_graph.rope_class_registry()
+    monkeypatch.setattr(
+        rope_in_graph,
+        "rope_class_registry",
+        lambda: {
+            **real_registry,
+            upstream.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(),
+        },
+    )
+    assert not rope_in_graph.dsv4_in_graph_supported()
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_on)
+    assert rope_in_graph.effective_in_graph_enabled(qwen_on)
+
+    monkeypatch.setattr(
+        rope_in_graph,
+        "rope_class_registry",
+        lambda: {
+            **real_registry,
+            upstream.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(
+                build_spec=lambda m: None, tier1="custom_op"
+            ),
+        },
+    )
+    assert rope_in_graph.dsv4_in_graph_supported()
+    assert rope_in_graph.effective_in_graph_enabled(dsv4_on)
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_off)
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_default)
+    assert not rope_in_graph.effective_in_graph_enabled(None)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_tier1_reads_the_flag_from_the_current_vllm_config(enabled: bool) -> None:
     """No monkeypatching: the flag reaches Tier 1 through `set_current_vllm_config`."""

@@ -3662,13 +3662,20 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             ).key_namespace
 
         table = namespace({})
+        real_registry = rope_in_graph.rope_class_registry()
+        self.assertIsNone(
+            real_registry[upstream.DeepseekV4ScalingRotaryEmbedding].build_spec
+        )
+        self.assertEqual(table, namespace({"tpu_rope_in_graph": True}))
+
         with patch.object(
             rope_in_graph,
             "rope_class_registry",
             return_value={
+                **real_registry,
                 upstream.DeepseekV4ScalingRotaryEmbedding: (
                     rope_in_graph.RopeClassEntry()
-                )
+                ),
             },
         ):
             self.assertEqual(table, namespace({"tpu_rope_in_graph": True}))
@@ -3677,12 +3684,13 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             rope_in_graph,
             "rope_class_registry",
             return_value={
+                **real_registry,
                 upstream.DeepseekV4ScalingRotaryEmbedding: (
                     rope_in_graph.RopeClassEntry(
                         build_spec=lambda m: None,
                         tier1="custom_op",
                     )
-                )
+                ),
             },
         ):
             self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
@@ -3989,9 +3997,9 @@ def _build_spec(
     vllm_config.model_config.model = "org/model"
     vllm_config.model_config.revision = None
     vllm_config.model_config.quantization = None
-    if architectures is not None:
-        vllm_config.model_config.architectures = architectures
-        vllm_config.model_config.hf_config.architectures = architectures
+    vllm_config.model_config.hf_config = SimpleNamespace(
+        architectures=list(architectures) if architectures is not None else []
+    )
     vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
     vllm_config.speculative_config = speculative_config
     vllm_config.additional_config = additional_config or {}

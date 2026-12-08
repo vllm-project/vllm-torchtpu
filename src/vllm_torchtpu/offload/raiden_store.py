@@ -118,7 +118,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu import envs, rope_in_graph_flag
+from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
@@ -1646,8 +1646,8 @@ def derive_offload_namespace(
       geometry (`multi_shapes_kv_leaf_counts`), when there are any.
     - Speculative decoding: the drafter model and revision, whose K/V layers
       are stored with the target's.
-    - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
-      cos/sin values that rotate K before it is stored.
+    - Rotary mode: effective in-graph RoPE state (`rope_in_graph`), which
+      changes the cos/sin values that rotate K before it is stored.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -2907,11 +2907,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
         speculative_config = vllm_config.speculative_config
-        rope_in_graph = rope_in_graph_flag.in_graph_enabled(vllm_config)
-        if rope_in_graph:
-            from vllm_torchtpu import rope_in_graph as rope_in_graph_mod
+        # Deferred: raiden_store is imported by engine_core patches and keeps
+        # torch and vLLM rotary layers off its module-import path.
+        from vllm_torchtpu import rope_in_graph
 
-            rope_in_graph = rope_in_graph_mod.effective_in_graph_enabled(vllm_config)
+        in_graph = rope_in_graph.effective_in_graph_enabled(vllm_config)
         self.key_namespace = derive_offload_namespace(
             vllm_config,
             kernel_block_size=kernel_block_size,
@@ -2934,7 +2934,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if speculative_config is None
                 else (speculative_config.model, speculative_config.revision)
             ),
-            rope_in_graph=rope_in_graph,
+            rope_in_graph=in_graph,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.

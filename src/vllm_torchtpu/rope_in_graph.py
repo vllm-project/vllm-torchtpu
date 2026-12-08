@@ -42,6 +42,7 @@ from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
 
 from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.model_arch import is_dsv4_config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -902,24 +903,6 @@ def dsv4_in_graph_supported() -> bool:
     """True once DeepSeek-V4's rotary class has an in-graph spec."""
     entry = rope_class_registry().get(upstream.DeepseekV4ScalingRotaryEmbedding)
     return entry is not None and entry.build_spec is not None
-
-
-def is_dsv4_config(vllm_config: VllmConfig | None) -> bool:
-    """True when `vllm_config` targets a DeepSeek-V4 model."""
-    if vllm_config is None:
-        return False
-    model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None:
-        return False
-    hf_config = getattr(model_config, "hf_config", None)
-    for holder in (model_config, hf_config):
-        archs = getattr(holder, "architectures", None)
-        if isinstance(archs, (list, tuple)) and any(
-            isinstance(a, str) and "DeepseekV4ForCausalLM" in a for a in archs
-        ):
-            return True
-    model_type = getattr(hf_config, "model_type", None)
-    return isinstance(model_type, str) and model_type == "deepseek_v4"
 
 
 def effective_in_graph_enabled(

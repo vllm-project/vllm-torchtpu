@@ -6847,9 +6847,17 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
     payload = {"rope_in_graph": in_graph}
 
     if family == "dsv4":
+        from vllm.model_executor.layers import rotary_embedding as upstream
+
         from vllm_torchtpu import rope_in_graph
 
-        expected_in_graph = in_graph and rope_in_graph.dsv4_in_graph_supported()
+        expected_in_graph = (
+            in_graph
+            and rope_in_graph.rope_class_registry()[
+                upstream.DeepseekV4ScalingRotaryEmbedding
+            ].build_spec
+            is not None
+        )
         with (
             patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True),
             patch(
@@ -6944,12 +6952,16 @@ def test_stage3_dsv4_layout_follows_in_graph_spec(has_spec):
     )
     payload = {"rope_in_graph": has_spec}
 
+    registry = {
+        **rope_in_graph.rope_class_registry(),
+        upstream.DeepseekV4ScalingRotaryEmbedding: entry,
+    }
     with (
         patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True),
         patch.object(
             rope_in_graph,
             "rope_class_registry",
-            return_value={upstream.DeepseekV4ScalingRotaryEmbedding: entry},
+            return_value=registry,
         ),
         patch(
             f"{_FINGERPRINT}.measured_dsv4_layout_fingerprint",
