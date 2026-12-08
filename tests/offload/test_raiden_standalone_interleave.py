@@ -116,3 +116,42 @@ def test_non_raiden_or_disabled_identity_delegates_to_upstream(monkeypatch):
     VllmConfig.adjust_dcp_kv_cache_interleave_size(offload_cfg, "kv_cfg_2")
     assert offload_cfg.parallel_config.cp_kv_cache_interleave_size == 256
     assert calls == ["kv_cfg", "kv_cfg_2"]
+
+
+def _raiden_pd(role: str):
+    return SimpleNamespace(
+        kv_connector="TPURaidenConnector",
+        kv_connector_extra_config={},
+        kv_role=role,
+        is_kv_consumer=role in ("kv_consumer", "kv_both"),
+        is_kv_producer=role in ("kv_producer", "kv_both"),
+    )
+
+
+def test_glm_consumer_without_identity_keeps_cp_interleave(monkeypatch):
+    """A PP x DCP producer feeds a non-identity DCP decode at interleave 4; the
+    decode's load gate needs that interleave, not the block size."""
+    monkeypatch.setattr(envs, "TPU_RAIDEN_DST_SHARDS", None)
+    calls = _install_fresh_patch(monkeypatch, identity=False)
+    cfg = _dummy_self(_raiden_pd("kv_consumer"), dcp=8, cp_interleave=4)
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(cfg, object())
+    assert cfg.parallel_config.cp_kv_cache_interleave_size == 4
+    assert calls == []
+
+
+def test_glm_producer_without_identity_or_shards_delegates(monkeypatch):
+    monkeypatch.setattr(envs, "TPU_RAIDEN_DST_SHARDS", None)
+    calls = _install_fresh_patch(monkeypatch, identity=False)
+    cfg = _dummy_self(_raiden_pd("kv_producer"), dcp=8, cp_interleave=4)
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(cfg, "kv_cfg")
+    assert cfg.parallel_config.cp_kv_cache_interleave_size == 256
+    assert calls == ["kv_cfg"]
+
+
+def test_glm_consumer_without_admission_delegates(monkeypatch):
+    monkeypatch.setattr(envs, "TPU_RAIDEN_DST_SHARDS", None)
+    calls = _install_fresh_patch(monkeypatch, glm_admission=False, identity=False)
+    cfg = _dummy_self(_raiden_pd("kv_consumer"), dcp=8, cp_interleave=4)
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(cfg, "kv_cfg")
+    assert cfg.parallel_config.cp_kv_cache_interleave_size == 256
+    assert calls == ["kv_cfg"]

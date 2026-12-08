@@ -1363,6 +1363,23 @@ def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
     )
 
 
+def _is_raiden_glm_consumer(kv_transfer_config) -> bool:
+    """A TPURaidenConnector consumer under Stage-3 Raiden GLM admission.
+
+    Its producer routes tokens by the destination interleave it was given and
+    the load gate refuses any other, so the consumer keeps the configured one
+    with or without the DCP identity transfer."""
+    if not envs.use_raiden_glm_admission():
+        return False
+    children = _raiden_children(kv_transfer_config)
+    if children is None:
+        return False
+    if not children:
+        return getattr(kv_transfer_config, "kv_role", None) == "kv_consumer"
+    (raiden,) = [c for c in children if c.get("kv_connector") == "TPURaidenConnector"]
+    return raiden.get("kv_role") == "kv_consumer"
+
+
 def _patch_raiden_identity_keeps_cp_interleave() -> None:
     """Keep the configured DCP interleave under Stage-3 Raiden GLM DCP transfer.
 
@@ -1372,7 +1389,7 @@ def _patch_raiden_identity_keeps_cp_interleave() -> None:
     identity transfers and Stage-3 DCP resharding need the configured
     interleave preserved across producer and consumer.
     """
-    if not _raiden_glm_dcp_interleave_enabled():
+    if not envs.use_raiden_glm_admission():
         return
     from functools import wraps
 
@@ -1392,6 +1409,7 @@ def _patch_raiden_identity_keeps_cp_interleave() -> None:
                 _raiden_children(transfer) is not None
                 and _raiden_glm_dcp_interleave_enabled()
             )
+            or _is_raiden_glm_consumer(transfer)
             or (
                 envs.use_raiden_glm_admission()
                 and envs.TPU_RAIDEN_GLM_DCP_IDENTITY
