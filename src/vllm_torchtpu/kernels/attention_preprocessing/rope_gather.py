@@ -113,7 +113,7 @@ def gather_paired_rows_device(pairs: jax.Array, positions: jax.Array) -> jax.Arr
     wait on until the rows are consumed. Falls back to ``gather_paired_rows``
     off TPU. The even/odd half select stays an XLA fusion. Bit-exact.
     """
-    if not _on_tpu():
+    if not _on_tpu() or not positions.shape[0]:
         return gather_paired_rows(pairs, positions)
     clamped = _clamp_paired(pairs, positions)
     if positions.shape[0] <= _DMA_ROWS_UP_TO:
@@ -140,6 +140,8 @@ def _dma_rows_kernel(rows_ref, table_ref, out_ref, sem):
         return carry
 
     def wait(t, carry):
+        # All row copies share `sem.at[0]`; waiting `out_ref.shape[0]` times
+        # with a 1-row descriptor drains the exact total byte count issued.
         pltpu.make_async_copy(
             table_ref.at[pl.ds(0, 1)], out_ref.at[pl.ds(0, 1)], sem.at[0]
         ).wait()

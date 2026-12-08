@@ -167,6 +167,27 @@ def test_project_out_dispatch(monkeypatch, tokens, generation, fused):
     assert "buffered_per_channel_matmul" not in graph
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "tokens,expected_rows",
+    [(1, 16), (72, 80), (288, 288), (300, 304), (352, 352)],
+)
+def test_project_out_output_shape_uses_padded_rows(monkeypatch, tokens, expected_rows):
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.csa2_adapter import _project_out
+
+    assert fo.padded_rows(tokens) == expected_rows
+    for module in (oa, ob, fo):
+        monkeypatch.setattr(module, "get_tpu_version", lambda: 7)
+    jax.clear_caches()
+    try:
+        out_avals = jax.make_jaxpr(_project_out)(*_abstract_inputs(tokens)).out_avals
+    finally:
+        jax.clear_caches()
+    assert len(out_avals) == 1
+    assert out_avals[0].shape == (expected_rows, 5120)
+
+
 def _reference_a(x: jax.Array, w: jax.Array, scale: jax.Array) -> jax.Array:
     # Reproduce the pre-specialization defaults, bypassing automatic dispatch.
     tile_t = next(n for n in range(min(x.shape[0], 1024), 0, -1) if x.shape[0] % n == 0)

@@ -20,7 +20,7 @@ def test_blocked_rope_gather_matches_one_gather(rows):
     np.testing.assert_array_equal(np.asarray(ref), np.asarray(got))
 
 
-@pytest.mark.parametrize("rows", [5, 60, 72, 512, 513, 2048])
+@pytest.mark.parametrize("rows", [0, 5, 60, 72, 512, 513, 2048])
 def test_paired_rows_device_matches_gather_rows(rows):
     table = jax.random.normal(jax.random.PRNGKey(0), (4097, 64), jnp.float32)
     pairs = jnp.concatenate((table, table[-1:])).reshape(-1, 128)

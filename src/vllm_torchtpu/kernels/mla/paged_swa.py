@@ -67,6 +67,20 @@ def write_swa_word_pool(
     return _publish_swa_sc(raw, records, values, page_size, shift, adjacent)
 
 
+# Masks for the two packed BF16 halves inside an INT32 SWA word.
+_LOW_HALF_MASK = 0xFFFF
+_HIGH_HALF_MASK = -0x10000
+
+
+def _padded_quarter_block(tokens: int, lanes: int, cores: int) -> int:
+    """Round token count to a quarter SparseCore block (4 segment rows/token)."""
+    block = lanes * cores
+    if block % 4:
+        raise ValueError(f"SparseCore block {block} must be divisible by 4")
+    quarter = block // 4
+    return -(-tokens // quarter) * quarter
+
+
 def _publish_swa_sc(raw, records, values, page_size, shift=0, adjacent=False):
     """Publish each token pair once, preserving any unmodified BF16 half."""
     if values.ndim != 2 or values.shape[1] != 512 or values.dtype != jnp.bfloat16:
@@ -75,10 +89,13 @@ def _publish_swa_sc(raw, records, values, page_size, shift=0, adjacent=False):
         raise ValueError("SWA records must be INT32 [N]")
     if not records.size:
         return raw
-    if shift % page_size:
-        raise ValueError("SWA record shift must be whole pages")
+    if shift < 0 or shift % page_size:
+        raise ValueError(
+            "SWA record shift must be a non-negative multiple of page_size"
+        )
     banks = raw if isinstance(raw, tuple) else (raw,)
     capacity = sum(bank.shape[0] for bank in banks) // 2
+    effective_capacity = max(0, capacity - shift)
     info = pltpu.get_tpu_info().sparse_core
     assert info is not None
     lanes, cores = info.num_lanes, info.num_cores * info.num_subcores
@@ -96,17 +113,17 @@ def _publish_swa_sc(raw, records, values, page_size, shift=0, adjacent=False):
         # a decode step's records (72 tokens) take one read-modify-write round
         # instead of four (v7: SparseCore publish 3.9 -> 1.9 us, with the
         # smaller pack 27.6 -> 23.2 us per layer).
-        quarter = lanes * cores // 4
-        padded = -(-records.size // quarter) * quarter
+        padded = _padded_quarter_block(records.size, lanes, cores)
         ids, words, masks = prep.swa_word_pool_pack(
-            records, values, capacity=capacity, padded=padded
+            records, values, capacity=effective_capacity, padded=padded
         )
     elif adjacent:
-        quarter = lanes * cores // 4
-        padded = -(-records.size // quarter) * quarter
-        ids, words, masks = _pack_adjacent(records, values, capacity, page_size, padded)
+        padded = _padded_quarter_block(records.size, lanes, cores)
+        ids, words, masks = _pack_adjacent(
+            records, values, effective_capacity, page_size, padded
+        )
     else:
-        ids, words, masks = _pack_native(records, values, capacity, page_size)
+        ids, words, masks = _pack_native(records, values, effective_capacity, page_size)
         padding = -ids.size % (lanes * cores)
         ids = jnp.pad(ids, (0, padding), constant_values=-1)
         words = jnp.pad(words, ((0, padding), (0, 0)))
@@ -142,8 +159,8 @@ def _pack_adjacent(records, values, capacity, page_size, padded):
     words = jax.lax.bitcast_convert_type(low | (high << 16), jnp.int32)
     words = jnp.pad(words, ((0, padded - n), (0, 0)))
     words = jnp.concatenate([words[:, 128 * j : 128 * (j + 1)] for j in range(4)])
-    masks = jnp.where(even, jnp.int32(65535), jnp.int32(0)) | jnp.where(
-        has_odd | ~even, jnp.int32(-65536), jnp.int32(0)
+    masks = jnp.where(even, jnp.int32(_LOW_HALF_MASK), jnp.int32(0)) | jnp.where(
+        has_odd | ~even, jnp.int32(_HIGH_HALF_MASK), jnp.int32(0)
     )
     masks = jnp.broadcast_to(jnp.pad(masks, (0, padded - n))[:, None], (padded, 128))
     pairs = jnp.pad(
@@ -174,8 +191,8 @@ def _pack_native(records, values, capacity, page_size):
     high = jnp.where(even[:, None], next_bits, bits)
     high = jnp.where(has_odd[:, None], high, jnp.uint32(0))
     words = jax.lax.bitcast_convert_type(low | (high << 16), jnp.int32).reshape(-1, 128)
-    masks = jnp.where(even, jnp.int32(65535), jnp.int32(0)) | jnp.where(
-        has_odd, jnp.int32(-65536), jnp.int32(0)
+    masks = jnp.where(even, jnp.int32(_LOW_HALF_MASK), jnp.int32(0)) | jnp.where(
+        has_odd, jnp.int32(_HIGH_HALF_MASK), jnp.int32(0)
     )
     masks = jnp.broadcast_to(masks[:, None, None], (records.size, 4, 128)).reshape(
         -1, 128

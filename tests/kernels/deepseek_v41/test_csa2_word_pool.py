@@ -6,7 +6,105 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.mla.paged_swa import swa_word_pages, write_swa_word_pool
+from vllm_torchtpu.kernels.mla.paged_swa import (
+    _pack_adjacent,
+    _pack_native,
+    _padded_quarter_block,
+    swa_word_pages,
+    write_swa_word_pool,
+)
+
+
+def _apply_packed(
+    pool: np.ndarray,
+    ids: np.ndarray,
+    words: np.ndarray,
+    masks: np.ndarray,
+    offset: int = 0,
+) -> np.ndarray:
+    """CPU reference for `_publish_packed`'s RMW with wrap-around masks."""
+    out = pool.copy()
+    mask_rows = masks.shape[0]
+    for i, row in enumerate(ids):
+        if row < 0:
+            continue
+        target = int(row) + offset
+        if 0 <= target < out.shape[0]:
+            mask = masks[i % mask_rows]
+            out[target] = (out[target] & ~mask) | words[i]
+    return out
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("shift", [0, 128])
+def test_pack_adjacent_matches_pack_native_cpu(shift):
+    page_size, rows = 64, 16384
+    capacity = rows // 2
+    effective_capacity = capacity - shift
+    rng = np.random.default_rng(29)
+    original = rng.integers(-(1 << 31), 1 << 31, (rows, 128), dtype=np.int32)
+    # Contiguous-request contract: paired (64,65) and (192,193), lonely even
+    # (70), lonely odd (67), invalid (<page_size, -1, out-of-range after shift).
+    records = np.array(
+        [
+            -1,
+            0,
+            63,
+            64,
+            65,
+            67,
+            70,
+            192,
+            193,
+            effective_capacity - 1,
+            effective_capacity,
+        ],
+        np.int32,
+    )
+    values = np.asarray(
+        jnp.asarray(rng.standard_normal((len(records), 512)), jnp.bfloat16)
+    )
+    padded = _padded_quarter_block(len(records), lanes=16, cores=32)
+    adj_ids, adj_words, adj_masks = _pack_adjacent(
+        jnp.asarray(records),
+        jnp.asarray(values),
+        effective_capacity,
+        page_size,
+        padded,
+    )
+    nat_ids, nat_words, nat_masks = _pack_native(
+        jnp.asarray(records),
+        jnp.asarray(values),
+        effective_capacity,
+        page_size,
+    )
+    assert adj_ids.shape == (4 * padded,)
+    assert adj_words.shape == (4 * padded, 128)
+    assert adj_masks.shape == (padded, 128)
+    got = _apply_packed(
+        original,
+        np.asarray(adj_ids),
+        np.asarray(adj_words),
+        np.asarray(adj_masks),
+        offset=2 * shift,
+    )
+    ref = _apply_packed(
+        original,
+        np.asarray(nat_ids),
+        np.asarray(nat_words),
+        np.asarray(nat_masks),
+        offset=2 * shift,
+    )
+    np.testing.assert_array_equal(got, ref)
+
+
+@pytest.mark.cpu_test
+def test_write_swa_word_pool_rejects_negative_shift():
+    raw = jnp.zeros((256, 128), jnp.int32)
+    records = jnp.array([64], jnp.int32)
+    values = jnp.zeros((1, 512), jnp.bfloat16)
+    with pytest.raises(ValueError, match="non-negative"):
+        write_swa_word_pool(raw, records, values, page_size=64, shift=-64)
 
 
 @pytest.mark.parametrize("adjacent", [False, True])

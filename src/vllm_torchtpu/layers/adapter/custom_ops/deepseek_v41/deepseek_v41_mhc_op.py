@@ -105,6 +105,8 @@ def _post_pre_rms_jax(
         )
 
     def pad(a: jax.Array) -> jax.Array:
+        if padded == tokens:
+            return a
         # Zero rows: the real rows come out bitwise the same as with repeated
         # rows, without edge padding's per-row gathers (~0.14 ms per step).
         widths = [(0, padded - tokens)] + [(0, 0)] * (a.ndim - 1)

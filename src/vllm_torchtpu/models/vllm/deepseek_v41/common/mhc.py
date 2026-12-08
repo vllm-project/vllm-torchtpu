@@ -698,6 +698,9 @@ def initialize_mhc_post():
 
 
 def post(x, residual, post_layer_mix, comb_res_mix):
+    # `project_out` may carry 16-row tile padding past `residual.shape[0]`.
+    if x.shape[0] > residual.shape[0]:
+        x = x[: residual.shape[0]]
     if residual.device.type == "tpu":
         assert _post_op is not None
         return _post_op(x, residual, post_layer_mix, comb_res_mix)

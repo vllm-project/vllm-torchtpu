@@ -34,6 +34,14 @@ def _truncate_bf16(values: jax.Array) -> jax.Array:
     return jax.lax.bitcast_convert_type(bits, jnp.float32)
 
 
+def _mask_live_rows(values: jax.Array, live: int, group: int) -> jax.Array:
+    """Zero out padding rows beyond ``live`` within a ragged token group."""
+    if live >= group:
+        return values
+    keep = jax.lax.broadcasted_iota(jnp.int32, values.shape, 0) < live
+    return jnp.where(keep, values, jnp.zeros_like(values))
+
+
 def is_supported_shape(t: int, m: int, d: int) -> bool:
     # Up to one tile, only the real rows move: DMAs take whole 8-row tiles.
     return t > 0 and t % (8 if t <= 128 else 16) == 0 and m == 4 and d == 5120
@@ -169,20 +177,19 @@ def shifted_post_pre_rms(
         # Gates arrive and leave as [.., T] HBM arrays moved inside the call:
         # memory-space inputs cost XLA a copy per gate before the call.
         por, cr, pr = gate_pads
-        copy_pairs = (
-            list(zip((poh, ch, ph), gate_scratch))
-            + list(zip((scale_h, base_h), gate_params))
-            + [(wh, wr)]
+        small_copy_pairs = list(zip((poh, ch, ph), gate_scratch)) + list(
+            zip((scale_h, base_h), gate_params)
         )
         norm_work_refs = norm_refs
         if norm_weight is not None:
-            copy_pairs.insert(-1, (norm_refs[0], norm_weight_scratch[0]))
+            small_copy_pairs.append((norm_refs[0], norm_weight_scratch[0]))
             norm_work_refs = norm_weight_scratch
-        copies = [
+        small_copies = [
             pltpu.make_async_copy(src, dst, sems.at[i])
-            for i, (src, dst) in enumerate(copy_pairs)
+            for i, (src, dst) in enumerate(small_copy_pairs)
         ]
-        for copy in copies[:-1]:
+        weight_copy = pltpu.make_async_copy(wh, wr, sems.at[len(small_copies)])
+        for copy in small_copies:
             copy.start()
 
         def pad_gates():
@@ -303,7 +310,7 @@ def shifted_post_pre_rms(
 
                 @pl.when(tile_index == 0)
                 def wait_gates():
-                    for copy in copies[:-1]:
+                    for copy in small_copies:
                         copy.wait()
                     pad_gates()
                     prepare(0, 0)
@@ -312,21 +319,12 @@ def shifted_post_pre_rms(
             slot = tile_index % 2
             for ri in range(tile // group):
                 r = pl.ds(ri * group, group)
+                # Rows past T hold stale VMEM on ragged single-tile calls.
                 live = t - ri * group if ragged else group
-                if live < group:  # rows past T hold stale VMEM
-
-                    def real(v, *, live=live):
-                        keep = jax.lax.broadcasted_iota(jnp.int32, v.shape, 0) < live
-                        return jnp.where(keep, v, jnp.zeros_like(v))
-                else:
-
-                    def real(v):
-                        return v
-
-                acts[:group, :] = real(xr[r, :])
+                acts[:group, :] = _mask_live_rows(xr[r, :], live, group)
                 for i in range(m):
-                    acts[pl.ds((i + 1) * group, group), :] = real(
-                        rr[r, pl.ds(i * d, d)]
+                    acts[pl.ds((i + 1) * group, group), :] = _mask_live_rows(
+                        rr[r, pl.ds(i * d, d)], live, group
                     )
                 # Accumulate squares from the rounded residual in column order.
                 residual_squares = jnp.zeros((group, 128), jnp.float32)
@@ -389,7 +387,7 @@ def shifted_post_pre_rms(
 
             @pl.when(tile_index == 0)
             def wait_weight():
-                copies[-1].wait()
+                weight_copy.wait()
 
             projection_buf[...] = jax.lax.dot(
                 yr[...], wr[...], preferred_element_type=jnp.float32
@@ -401,9 +399,9 @@ def shifted_post_pre_rms(
             for copy in input_copies(index):
                 copy.start()
             if index == 0:
-                copies[-1].start()
+                weight_copy.start()
         if early_prep:
-            for copy in copies[:-1]:
+            for copy in small_copies:
                 copy.wait()
             pad_gates()
             prepare(0, 0)
@@ -478,11 +476,17 @@ def shifted_post_pre_rms(
         hc_post_mult_value=hc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
     )
+    in_specs = (
+        [hbm] * 6
+        + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
+        + [hbm] * 2
+    )
+    # 3 gate inputs + scale + base + optional norm weight + packed mix weight.
+    num_setup_copies = len(gate_args) + 2 + len(norm_args) + 1
+    num_input_leaves = 8 + len(norm_args)
     residual, value, new_pre, new_post, new_comb = pl.pallas_call(
         kernel,
-        in_specs=[hbm] * 6
-        + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
-        + [hbm] * 2,
+        in_specs=in_specs,
         out_specs=[hbm] * 5,
         out_shape=[jax.ShapeDtypeStruct((t, k), flat.dtype) for k in (width, d)]
         + [jax.ShapeDtypeStruct(shape, jnp.float32) for shape in gate_out_shapes],
@@ -502,18 +506,18 @@ def shifted_post_pre_rms(
             pltpu.VMEM(((m + 1) * group, d), jnp.bfloat16),
             pltpu.VMEM((tile, 1), jnp.float32),
             (pltpu.VMEM((tile, 1), jnp.float32),) if norm_weight is not None else (),
-            pltpu.SemaphoreType.DMA((6 + int(norm_weight is not None),)),
+            pltpu.SemaphoreType.DMA((num_setup_copies,)),
             pltpu.VMEM((tile, 128), jnp.float32),
             gate_pad_shapes,
             (pltpu.VMEM((3,), jnp.float32), pltpu.VMEM((mixes,), jnp.float32)),
             pltpu.VMEM((mixes, gate_tokens), jnp.float32),
             pltpu.VMEM((1, gate_tokens), jnp.float32),
             tuple(pltpu.VMEM(shape, jnp.float32) for shape in gate_out_shapes),
-            pltpu.SemaphoreType.DMA((3,)),
+            pltpu.SemaphoreType.DMA((len(gate_out_shapes),)),
         ],
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=tuning.vmem_limit_bytes,
-            allow_input_fusion=(False,) * (8 + len(norm_args)),
+            allow_input_fusion=(False,) * num_input_leaves,
         ),
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
