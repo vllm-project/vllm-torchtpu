@@ -91,6 +91,38 @@ def test_marked_schema_prefix_is_rank_dependent(monkeypatch):
     assert _fp(Plain(), monkeypatch, 0) == _fp(Plain(), monkeypatch, 3)
 
 
+def test_unmarked_custom_op_is_not_rank_dependent(monkeypatch):
+    """Once a prefix is registered, _schema_is_rank_dependent must still
+    return False for a custom op not under that prefix."""
+
+    @torch.library.custom_op("fingerprint_test::rank_kernel_a", mutates_args=())
+    def rank_kernel_a(x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    @torch.library.custom_op("other_ns::unmarked_op", mutates_args=())
+    def unmarked_op(x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    class MarkedOp(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.fingerprint_test.rank_kernel_a(x) + 1
+
+    class UnmarkedOp(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.other_ns.unmarked_op(x) + 1
+
+    monkeypatch.setattr(gf, "_RANK_DEPENDENT_SCHEMA_PREFIXES", set())
+    gf.mark_rank_dependent("fingerprint_test::rank_kernel_")
+
+    # Marked op: rank-dependent
+    assert gf.graph_is_rank_dependent(fx.symbolic_trace(MarkedOp()))
+    assert _fp(MarkedOp(), monkeypatch, 0) != _fp(MarkedOp(), monkeypatch, 3)
+
+    # Unmarked op: not rank-dependent, even with a prefix registered
+    assert not gf.graph_is_rank_dependent(fx.symbolic_trace(UnmarkedOp()))
+    assert _fp(UnmarkedOp(), monkeypatch, 0) == _fp(UnmarkedOp(), monkeypatch, 3)
+
+
 @pytest.mark.parametrize(
     "schema_prefix",
     [
