@@ -150,6 +150,73 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(monkeypatch, blocks)
     )
 
 
+class _DtypeSampler(_Sampler):
+    """Also records, per call, whether it is the greedy-top-tokens path
+    (`target_argmax`) and the dtypes of the verify inputs."""
+
+    def __init__(self):
+        super().__init__()
+        self.inputs: list[tuple[bool, tuple[torch.dtype, ...]]] = []
+
+    def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
+        if not kwargs.get("do_sampling"):
+            self.inputs.append(
+                (
+                    kwargs.get("target_argmax") is not None,
+                    (
+                        draft_token_ids.dtype,
+                        num_draft_tokens.dtype,
+                        kwargs["segment_ids"].dtype,
+                        kwargs["group_indices"].dtype,
+                    ),
+                )
+            )
+        return super().__call__(
+            draft_token_ids=draft_token_ids, num_draft_tokens=num_draft_tokens, **kwargs
+        )
+
+
+def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
+    """The greedy-top-tokens verify sweep (run by `_precompile_verify` when a
+    greedy head owner is set) warms every (padded_logits_length,
+    padded_num_reqs) pair of the stock sweep, with the stock greedy path's
+    input dtypes and the dtypes `spec_bonus_and_target_tokens` gets at
+    serving, so no greedy-top-tokens step compiles while serving."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    runner.rejection_sampler = sampler = _DtypeSampler()
+    heads = []
+
+    def tokens(tokens, bonus_logits_indices, target_logits_indices):
+        heads.append(
+            (
+                tokens.shape,
+                tokens.dtype,
+                bonus_logits_indices.shape[0],
+                bonus_logits_indices.dtype,
+                target_logits_indices.dtype,
+            )
+        )
+        return bonus_logits_indices, target_logits_indices
+
+    runner.spec_bonus_and_target_tokens = tokens
+    runner._precompile_top_token_verify = functools.partial(
+        TPUModelRunner._precompile_top_token_verify, runner
+    )
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    stock_calls = len(sampler.calls)
+    TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
+    assert sampler.calls[stock_calls:] == PAIRS
+    stock_dtypes = {d for top, d in sampler.inputs if not top}
+    top_dtypes = [d for top, d in sampler.inputs if top]
+    assert len(stock_dtypes) == 1 and len(top_dtypes) == len(PAIRS)
+    assert set(top_dtypes) == stock_dtypes
+    assert heads == [
+        (torch.Size([n, 1]), torch.int64, r, torch.int32, torch.int32) for n, r in PAIRS
+    ]
+
+
 def _recording(fn, graphs, also=None):
     def record(gm, example_inputs):
         graphs.append(gm)

@@ -390,6 +390,13 @@ class _VerifyLogitsRecorder(ModelHooks):
         self.owned = owned
 
     def verify_logits(self, runner, scheduler_output, hidden_states, indices, **kw):
+        # The base hook takes every keyword `execute_model` passes.
+        assert (
+            super().verify_logits(
+                runner, scheduler_output, hidden_states, indices, **kw
+            )
+            is None
+        )
         self.calls.append((scheduler_output, hidden_states.shape[0], indices, kw))
         return self.owned if len(self.calls) == 2 else None
 

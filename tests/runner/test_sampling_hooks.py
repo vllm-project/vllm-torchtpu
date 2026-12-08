@@ -40,7 +40,13 @@ def test_defaults():
     assert hooks.skip_verify_precompile(object()) is False
     assert (
         hooks.verify_logits(
-            object(), None, torch.zeros(1), torch.zeros(1), md=None, cur_end_idx=1
+            object(),
+            None,
+            torch.zeros(1),
+            torch.zeros(1),
+            md=None,
+            cur_start_idx=0,
+            cur_end_idx=1,
         )
         is None
     )
