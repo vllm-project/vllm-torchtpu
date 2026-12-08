@@ -465,6 +465,7 @@ class Qwen4ExpPLELayer(nn.Module):
             request,
             chunk_pos,
         )
+        # conv_window is kept for test_ple_layer_matches_reference_for_any_chunking.
         return PLEOutput(gated_value + F.silu(conv_output), new_windows, conv_input)
 
 
