@@ -220,6 +220,7 @@ def _w0(mode="serve", schedule=None):
     w.refusals = {}
     w.strict_error = None
     w.not_loaded = None
+    w.entry_ns = []
     return w
 
 
@@ -1028,6 +1029,98 @@ def test_key_source_spans_from_both_table_sets():
     assert rp[rp >= 0].tolist() == want and not rr.any()
 
 
+def _pad_tables(layers, cap, member, reqs, rtab):
+    """One table set: ``reqs`` (context, new, R_CTAB) in slots 0.., ``cap``
+    slots, ``rtab`` [layers, cap]."""
+    R = w0_tables.REQ_WORDS
+    scal = np.zeros(8, np.int32)
+    scal[w0_tables.S_RANK], scal[w0_tables.S_NREQ] = member, len(reqs)
+    req = np.zeros(cap * R, np.int32)
+    for q, (ctx, new, base) in enumerate(reqs):
+        req[R * q + w0_tables.R_CTX] = ctx
+        req[R * q + w0_tables.R_NEW] = new
+        req[R * q + w0_tables.R_CTAB] = base
+    ctab = np.arange(2 * 4, dtype=np.int32) + 500
+    return scal, req, ctab, np.asarray(rtab, np.int32).reshape(-1)
+
+
+def _pad_source(layers, own, other):
+    host = {}
+    for p, t in (("", own), ("w", other)):
+        for n, a in zip(("scal", "req", "ctab", "rtab"), t):
+            host[f"qsai_{p}{n}"] = a
+    sets = tuple(
+        w0_tables.KeyTables(
+            f"qsai_{p}scal", f"qsai_{p}req", f"qsai_{p}ctab", f"qsai_{p}rtab"
+        )
+        for p in ("", "w")
+    )
+    return w0_tables.KeySource(sets, layers, 4), host
+
+
+def test_pad_slots_ring_spans_laid_once_after_the_live_rings():
+    """Flash Ruling 208 L961 (ii): Compare's other-shard set at a shard that
+    is not full lays its slots past the shard's requests with context 0, new
+    0 and ring page 0 (87d7d0dd at 33 live: 1 request and 31 pads on ranks
+    0-3), and the program writes their rings. Their spans are laid once each
+    (page 0, layer -1) after the live slots' rings, so the disjoint check
+    passes and the save and swap cover page 0; the check still names a pad
+    span on a live request's ring rows. Control: every pad slot's spans, as
+    KeySource laid them before, hold page 0's rows 3 pads x layers times."""
+    layers, cap = 12, 4
+    live_ring = [[300 + cap * o] + [0] * (cap - 1) for o in range(layers)]
+    own = _pad_tables(
+        layers,
+        cap,
+        1,
+        [(100, 4, 0), (200, 4, 0)],
+        [[200 + cap * o + q for q in range(cap)] for o in range(layers)],
+    )
+    other = _pad_tables(
+        layers, cap, 1, [(104, 4, 0)] + [(0, 0, 0)] * (cap - 1), live_ring
+    )
+    src, host = _pad_source(layers, own, other)
+    (kp_, kr, kl), (rp, rr, rl) = src.spans(host)
+    used = rp >= 0
+    live = [200 + cap * o + q for q in range(2) for o in range(layers)]
+    live += [300 + cap * o for o in range(layers)]
+    assert rp[used].tolist() == live + [0]
+    assert rl[used].tolist() == 3 * list(range(layers)) + [-1]
+    assert int((rl >= 0).sum()) == 3 * layers and not rr.any()
+    # Pads complete no key group: the key spans are the live requests'.
+    assert (kl[kp_ >= 0] >= 0).all()
+    more = [
+        ("keys", kp_, kr, w0_tables.KEY_BLOCK_ROWS),
+        ("rings", rp, rr, w0_tables.RING_ROWS),
+    ]
+    empty = np.zeros(0, np.int32)
+    assert w0_step.disjoint_spans(empty, empty, empty, more) == ""
+    # Control: each pad slot's spans, every layer.
+    before = np.concatenate([rp[rl >= 0], np.zeros(3 * layers, np.int32)])
+    assert (
+        w0_step.disjoint_spans(
+            empty,
+            empty,
+            empty,
+            [("rings", before, np.zeros_like(before), w0_tables.RING_ROWS)],
+        )
+        == f"{4 * layers + 2 * layers} rings spans hold duplicate rows"
+    )
+    # A pad slot whose ring names a live request's ring page is still named.
+    clash = [row[:] for row in live_ring]
+    clash[5][2] = 300 + cap * 5
+    other = _pad_tables(layers, cap, 1, [(104, 4, 0)] + [(0, 0, 0)] * 3, clash)
+    src, host = _pad_source(layers, own, other)
+    _, (rp, rr, rl) = src.spans(host)
+    assert rp[rp >= 0].tolist() == live + [0, 300 + cap * 5]
+    assert (
+        w0_step.disjoint_spans(
+            empty, empty, empty, [("rings", rp, rr, w0_tables.RING_ROWS)]
+        )
+        == f"{3 * layers + 2} rings spans hold duplicate rows"
+    )
+
+
 def test_plane_verdict_bounds_code_steps_and_nan():
     stats = np.zeros((8, 128), np.float32)
     stats[0, 0:3] = [1, 3, 0]  # even.K: one code step, within the bound
@@ -1692,24 +1785,39 @@ def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
     step goes to stock, and every later step too, in warm-up as in serving
     (Flash Ruling 193 L902); under ``strict`` the error reaches the caller."""
     w = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w.sink = "sink"
+    w.plant_off = "off"
 
     def fail(*a):
         raise RuntimeError("TPU halted")
 
-    w._program_step = fail
+    w._step = fail
     assert _route(w) == (False, None)
     assert w.watch.dead and "TPU halted" in w.watch.disarmed
     assert w.counts["serving"]["stock:device_error"] == 1
+    # The next step's entry agreement keeps every rank out for the process.
     assert _route(w) == (False, None)
     assert w.counts["serving"]["stock:disarmed"] == 1
+    assert w.entry_off == "refused before entry: rank 0 disarmed"
+    assert _route(w) == (False, None)
+    assert w.counts["serving"]["stock:disarmed"] == 2 and w.entry_agreements == 2
     assert w.refusals == {"step_error": 1}
     w2 = _w0("serve", Schedule(first=0, every=0, readback=0))
-    w2._program_step = fail
+    w2.sink = "sink"
+    w2.plant_off = "off"
+    w2._step = fail
+    w2._readback_before = lambda kw: ("p", "c")
+    # The warm-up's odd eligible steps are served program steps.
+    w2.eligible["warmup"] = 1
     assert _route(w2, phase="warmup") == (False, None)
     assert w2.watch.dead and w2.counts["warmup"]["stock:device_error"] == 1
     for phase in ("warmup", "serving"):
         w3 = _w0("serve", Schedule(first=0, every=0, readback=0, strict=1))
-        w3._program_step = fail
+        w3.sink = "sink"
+        w3.plant_off = "off"
+        w3._step = fail
+        w3._readback_before = lambda kw: ("p", "c")
+        w3.eligible["warmup"] = 1
         with pytest.raises(RuntimeError, match="TPU halted"):
             _route(w3, phase=phase)
         assert w3.strict_error.endswith(
@@ -2539,18 +2647,27 @@ def test_a_failure_before_arm_leaves_stock_serving(cls, monkeypatch):
     held = []
 
     def failing(runner, w):
-        w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
+        w.tp = SimpleNamespace(rank_in_group=3, world_size=8, cpu_group=None)
         w._load_phase = cls
         w.save_buf = torch.zeros(1024, dtype=torch.int32)
         w.kv = SimpleNamespace(buf=torch.zeros(256))
         held.extend([weakref.ref(w.save_buf), weakref.ref(w.kv.buf)])
         raise RuntimeError(f"planted {cls} failure")
 
+    # The ranks agree on the bind (Flash Ruling 208 L962): rank 3 failed.
+    gathered = []
+    monkeypatch.setattr(
+        w0_check,
+        "gather_strings",
+        lambda value, group, world: gathered.append(value)
+        or ["", "", "", value, "", "", "", ""],
+    )
     w = _w0("shadow")
     w.not_loaded = None
     w.kv = None
     monkeypatch.setattr(w, "_bind_and_warmup", lambda runner: failing(runner, w))
     w.bind_and_warmup(SimpleNamespace(device=torch.device("cpu")))
+    assert gathered == [cls]
     assert w.not_loaded == (cls, f"RuntimeError: planted {cls} failure")
     assert w.refusals == {f"load:{cls}": 1}
     assert all(ref() is None for ref in held)

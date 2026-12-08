@@ -11,6 +11,7 @@ wrong table entry, a wrong address, a stale page) must fail the compare, and
 the pool must hold the stock program's bytes afterwards."""
 
 import contextlib
+import dataclasses
 from types import SimpleNamespace
 
 import jax.numpy as jnp
@@ -241,6 +242,13 @@ def _w0(f: Fixture, schedule):
     w.refusals = {}
     w.strict_error = None
     w.not_loaded = None
+    w.counts = {"warmup": {}, "serving": {}}
+    # Page 0 before and after the dry run (the page-0 line), a page's words.
+    w.page0_bufs = tuple(
+        torch.zeros((1, ROWS, WIDTH), dtype=torch.int32) for _ in range(2)
+    )
+    w.page0_pages = torch.zeros(1, dtype=torch.int32)
+    w.page0_program = lambda pool, buf, pages: buf.copy_(pool[0:1])
     w._step = f.step
     w.stock_model = f.stock
     w._contexts = lambda runner, tag: contextlib.nullcontext()
@@ -405,6 +413,8 @@ def test_shadow_step_refuses_duplicate_pages(monkeypatch, cpu):
     w = _w0(f, Schedule())
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+    # Every rank agrees before entry (Flash Ruling 208 L962): stock serves.
+    assert w.counts["serving"] == {"stock:dup_pages": 1}
 
 
 def test_warmup_shadow_step_on_shared_pages_runs_to_compile(monkeypatch, cpu):
@@ -564,6 +574,8 @@ def test_kv_row_on_a_gdn_page_is_refused(monkeypatch, cpu):
     }
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+    # Every rank agrees before entry (Flash Ruling 208 L962): stock serves.
+    assert w.counts["serving"] == {"stock:dup_pages": 1}
 
 
 KEY_PAGE, RING_PAGES = 36, (37, 38)
@@ -771,6 +783,184 @@ def test_key_and_ring_bound_fails_a_wrong_owner_a_shifted_ring_a_tag_a_nan(
     assert seen["v"].passed and keys["bit_equal"] == 7 and 0 < keys["max"] < 0.01
 
 
+class PadFixture(KeyFixture):
+    """The key fixture with the program also writing the rings of the
+    other-shard set's pad slots onto page 0 (the null block): zero lanes in
+    rows 0-1, -1 tags in row 2, as 87d7d0dd does (qsa_index ``_ring_out``
+    for a slot with context 0 and new 0). Stock does not write page 0."""
+
+    def step(self, input_ids, positions, kw, plant, sink, host_pack=None):
+        out = super().step(input_ids, positions, kw, plant, sink, host_pack)
+        self.pool[0, :2, :] = 0
+        self.pool[0, 2, :] = -1
+        return out
+
+
+def _pad_host():
+    """The real KeySource over one QSA layer: the own set's two requests
+    (rings on ``RING_PAGES``; request 0 completes group 12, owned by member
+    0: its key block on ``KEY_PAGE`` rows 0-7; request 1's group 129 is
+    member 1's), the other-shard set three pad slots (context 0, new 0, ring
+    page 0)."""
+    R, cap = w0_tables.REQ_WORDS, 3
+
+    def tables(reqs, rtab, ctab):
+        scal = np.zeros(8, np.int32)
+        scal[w0_tables.S_NREQ] = len(reqs)
+        req = np.zeros(cap * R, np.int32)
+        for q, (ctx, new) in enumerate(reqs):
+            req[R * q + w0_tables.R_CTX], req[R * q + w0_tables.R_NEW] = ctx, new
+        return scal, req, np.asarray(ctab, np.int32), np.asarray(rtab, np.int32)
+
+    own = tables([(50, 4), (516, 4)], [*RING_PAGES, 0], [KEY_PAGE, 0, 0, 0])
+    other = tables([(0, 0)] * cap, [0] * cap, [0] * 4)
+    host = {}
+    for pre, t in (("", own), ("w", other)):
+        for n, a in zip(("scal", "req", "ctab", "rtab"), t):
+            host[f"qsai_{pre}{n}"] = a
+    sets = tuple(
+        w0_tables.KeyTables(
+            f"qsai_{pre}scal", f"qsai_{pre}req", f"qsai_{pre}ctab", f"qsai_{pre}rtab"
+        )
+        for pre in ("", "w")
+    )
+    return w0_tables.KeySource(sets, layers=1, world=4), host
+
+
+def _pad_w0(f, monkeypatch, spans=None):
+    """The shadow W0 over ``PadFixture`` with the real KeySource (``spans``
+    replaces its spans for a control), save buffers of its capacity and gate
+    4's sample holding page 0 as the engine's ``untouched_sample`` does."""
+    w = _keys(_w0(f, Schedule()), f)
+    src, host = _pad_host()
+    if spans is not None:
+        monkeypatch.setattr(w0_tables.KeySource, "spans", spans)
+    cap = src.capacity({n: a.shape for n, a in host.items()})
+    w.keys = w0_step.KeySave(
+        w.keys.cls,
+        src,
+        tuple(
+            dataclasses.replace(
+                part, buf=torch.zeros((cap, part.span_rows, WIDTH), dtype=torch.int32)
+            )
+            for part in w.keys.parts
+        ),
+    )
+    w._host_arrays = lambda d: host
+    w.sample_program = lambda table, ctx, valid: torch.tensor(
+        [0, UNTOUCHED[0], UNTOUCHED[1]], dtype=torch.int32
+    )
+    return w
+
+
+def test_pad_ring_span_saved_and_page0_restored_after_the_shadow_step(monkeypatch, cpu):
+    """Flash Ruling 208 L961 (ii): the program's pad-slot ring writes onto
+    page 0 are saved and restored like any written span, so page 0 holds its
+    bytes from before the step, gate 4 reads it unchanged, the pool is
+    stock's, and the verdict (the live spans) passes. Controls: with the pad
+    spans left out page 0 keeps the dry run's bytes and gate 4 fails on page
+    0; with every pad slot's spans (KeySource before) the disjoint check
+    refuses and stock serves without the program."""
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch)
+    seen = _verdict_spy(monkeypatch)
+    page0 = f.pool0[0].clone()
+    assert _run(f, w, monkeypatch, cpu) is not None
+    assert torch.equal(f.pool[0], page0)
+    assert torch.equal(f.pool, f.stock_only())
+    assert w.readbacks == {True: 1, False: 0}
+    assert seen["v"].passed, seen["v"].reasons
+    rings = seen["v"].metrics["written_qsa_keys.rings"]
+    assert sorted(rings) == ["0.bf16", "0.int"] and rings["0.int"]["rows"] == 2
+
+    real = w0_tables.KeySource.spans
+
+    def pads_left_out(self, host):
+        keys, (rp, rr, rl) = real(self, host)
+        return keys, (np.where(rl >= 0, rp, -1).astype(np.int32), rr, rl)
+
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch, pads_left_out)
+    assert _run(f, w, monkeypatch, cpu) is not None
+    assert f.pool[0, 2].eq(-1).all() and not torch.equal(f.pool[0], page0)
+    assert w.readbacks == {True: 0, False: 1}
+
+    def every_pad_slot(self, host):
+        keys, (rp, rr, rl) = real(self, host)
+        live = rp[rl >= 0]
+        pages = np.full(rp.shape, -1, np.int32)
+        pages[: live.size + 3] = np.concatenate([live, np.zeros(3, np.int32)])
+        return keys, (pages, rr, rl)
+
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch, every_pad_slot)
+    assert _run(f, w, monkeypatch, cpu) is None
+    assert torch.equal(f.pool, f.pool0)
+    assert w.counts["serving"] == {"stock:dup_pages": 1}
+
+
+def _page0_lines(monkeypatch):
+    got = []
+    info = w0_step.logger.info
+
+    def spy(fmt, *a):
+        if fmt.startswith("q38 W0 PAGE0"):
+            got.append(fmt % a)
+        return info(fmt, *a)
+
+    monkeypatch.setattr(w0_step.logger, "info", spy)
+    return got
+
+
+def test_page0_line_names_gate4_and_the_dry_runs_bytes_by_pool_role(monkeypatch, cpu):
+    """Flash Ruling 208 L963: every shadow step logs, on every rank, gate 4's
+    page-0 result and the bytes the dry run changed on page 0 by the pool
+    role whose write set names the rows. With the pad slots' rings saved
+    (L961 (ii)) page 0 passes and the changed bytes are the packed key
+    pool's, in its one pad span; with the pad spans left out (control) gate
+    4 fails on page 0 and the same bytes lie outside every span."""
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch)
+    lines = _page0_lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    p0 = f.pool0[0, :3].numpy()
+    wrote = np.concatenate([np.zeros((2, WIDTH), np.int32), np.full((1, WIDTH), -1)])
+    n = int((p0.view(np.uint8) != wrote.astype(np.int32).view(np.uint8)).sum())
+    assert n > 0
+    assert lines == [
+        "q38 W0 PAGE0 (serving, shadow 1, program step 1, rank 0, live 3): gate 4 "
+        f"page 0 PASS (unchanged); the dry run changed {n} bytes in 3 rows of page "
+        "0 (rows 0-2); by pool role, bytes changed in the rows its write set names "
+        "on page 0 (its spans there): gdn_pool 0 (0), qsa_pool 0 (0), qsai_cpool "
+        f"{n} (1, 1 of them the pad slots' rings); outside every span 0"
+    ]
+
+    real = w0_tables.KeySource.spans
+
+    def pads_left_out(self, host):
+        keys, (rp, rr, rl) = real(self, host)
+        return keys, (np.where(rl >= 0, rp, -1).astype(np.int32), rr, rl)
+
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch, pads_left_out)
+    lines = _page0_lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    (line,) = lines
+    assert "gate 4 page 0 FAIL (changed)" in line
+    assert line.endswith(
+        f"qsai_cpool 0 (0, 0 of them the pad slots' rings); outside every span {n}"
+    )
+    # A step whose sample leaves page 0 out says so.
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch)
+    w.sample_program = lambda table, ctx, valid: torch.tensor(
+        list(UNTOUCHED), dtype=torch.int32
+    )
+    lines = _page0_lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    assert "gate 4 page 0 not sampled" in lines[0]
+
+
 def test_a_key_span_on_a_gdn_page_is_refused(monkeypatch, cpu):
     f = KeyFixture(PAGES_OK)
     w = _keys(_w0(f, Schedule()), f)
@@ -783,6 +973,8 @@ def test_a_key_span_on_a_gdn_page_is_refused(monkeypatch, cpu):
     w.keys.source = OnGdn()
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+    # Every rank agrees before entry (Flash Ruling 208 L962): stock serves.
+    assert w.counts["serving"] == {"stock:dup_pages": 1}
 
 
 def _times_spy(w):

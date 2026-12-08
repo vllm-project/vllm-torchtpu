@@ -408,7 +408,16 @@ class KeySource:
     ``KEY_BLOCK_ROWS`` pair rows holding it: page ``ctab`` block grp
     [req[R_CTAB] + go // CK_UNIT], row ``CK_SLOT_ROWS`` s + (go % CK_UNIT) //
     16 * 8, with go the group's owned index and (grp, s) the layer's owner
-    group and slot (``CK_SLOTS`` slots a group, in model order)."""
+    group and slot (``CK_SLOTS`` slots a group, in model order).
+
+    A slot with no new rows is a pad: Compare lays the other row shards'
+    set at its full slot count, the slots past the shard's requests with
+    context 0, new 0 and ring page 0, and the program writes their rings
+    too (zero lanes, -1 tags; on 87d7d0dd onto page 0, the null block). The
+    pad slots' ring spans are laid once each, after the live slots' rings,
+    so the shadow step saves and restores them like any written span and
+    the disjoint check still names a pad span on a live request's rows
+    (Flash Ruling 208 L961 (ii))."""
 
     sets: tuple[KeyTables, ...]
     layers: int
@@ -424,9 +433,12 @@ class KeySource:
     def spans(self, host: dict[str, np.ndarray]):
         """((key pages, key first rows, key layers), (ring pages, ring first
         rows, ring layers)) of the step, each padded with page -1 (layer -1)
-        to ``capacity``; a span's layer is its QSA ordinal."""
+        to ``capacity``; a live slot's span has its QSA ordinal as its layer,
+        the pad slots' distinct ring spans follow the live slots' rings with
+        layer -1."""
         groups = -(-self.layers // CK_SLOTS)
         kp, kr, kl, rp, rl = [], [], [], [], []
+        pads: set[int] = set()
         cap = 0
         for t in self.sets:
             scal = np.asarray(host[t.scal]).reshape(-1)
@@ -439,6 +451,9 @@ class KeySource:
                 ctx, new, base = (
                     int(req[REQ_WORDS * q + f]) for f in (R_CTX, R_NEW, R_CTAB)
                 )
+                if new == 0:
+                    pads.update(int(rtab[o, q]) for o in range(self.layers))
+                    continue
                 rp.extend(int(rtab[o, q]) for o in range(self.layers))
                 rl.extend(range(self.layers))
                 e0 = ctx + (3 - ctx % 4)
@@ -460,6 +475,7 @@ class KeySource:
             p[: len(pages)], r[: len(rows)], lay[: len(layers)] = pages, rows, layers
             return p, r, lay
 
+        rp.extend(sorted(pads))
         return pad(kp, kr, kl), pad(rp, [0] * len(rp), rl)
 
 
