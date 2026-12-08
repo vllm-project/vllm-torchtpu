@@ -31,7 +31,12 @@ from typing import Any
 
 import pytest
 
+from tests.scripts.conftest import chat_completion
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_SWEEP_LIB = (
+    _REPO_ROOT / "scripts" / "vllm" / "benchmark" / "inferencex" / "sweep_lib.sh"
+)
 _AGENTX_EVAL_CLIENT = (
     _REPO_ROOT
     / "scripts"
@@ -105,149 +110,33 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-class _MockDisaggEndpoint:
-    """Local HTTP endpoint serving health, metrics, models, and chat completions."""
-
-    def __init__(
-        self,
-        prefix: str = "",
-        model_id: str = "moonshotai/Kimi-K3",
-        *,
-        model_ids: list[str] | None = None,
-        include_max_model_len: bool = True,
-        required_api_key: str | None = None,
-        models_raw_body: bytes | None = None,
-        serve_metrics: bool = True,
-        fail_models_if_exists: pathlib.Path | None = None,
-    ):
-        self.prefix = prefix
-        self.model_ids = model_ids if model_ids is not None else [model_id]
-        self.include_max_model_len = include_max_model_len
-        self.required_api_key = required_api_key
-        self.models_raw_body = models_raw_body
-        self.serve_metrics = serve_metrics
-        self.fail_models_if_exists = fail_models_if_exists
-        self.requests: list[tuple[str, str]] = []
-        self.seen_auth_headers: list[str | None] = []
-        endpoint = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-            def _send(self, code: int, body: bytes, content_type: str) -> None:
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _check_auth(self) -> bool:
-                endpoint.seen_auth_headers.append(self.headers.get("Authorization"))
-                key = endpoint.required_api_key
-                if key is None or self.headers.get("Authorization") == f"Bearer {key}":
-                    return True
-                self._send(401, b'{"error":"unauthorized"}', "application/json")
-                return False
-
-            def do_GET(self) -> None:
-                endpoint.requests.append(("GET", self.path))
-                if not self._check_auth():
-                    return
-                if self.path in (
-                    f"{endpoint.prefix}/health",
-                    "/health",
-                    "/healthcheck",
-                ):
-                    self._send(200, b'{"status":"ok"}', "application/json")
-                elif endpoint.serve_metrics and self.path in (
-                    f"{endpoint.prefix}/metrics",
-                    "/metrics",
-                ):
-                    self._send(
-                        200,
-                        b'vllm:cache_config_info{block_size="1296"} 1\n'
-                        b"vllm:num_requests_running 0\n"
-                        b"vllm:num_requests_waiting 0\n",
-                        "text/plain",
-                    )
-                elif self.path == f"{endpoint.prefix}/v1/models":
-                    if (
-                        endpoint.fail_models_if_exists is not None
-                        and endpoint.fail_models_if_exists.exists()
-                    ):
-                        self._send(503, b'{"error":"server down"}', "application/json")
-                        return
-                    if endpoint.models_raw_body is not None:
-                        self._send(200, endpoint.models_raw_body, "application/json")
-                        return
-                    entries = []
-                    for mid in endpoint.model_ids:
-                        entry: dict[str, Any] = {"id": mid}
-                        if endpoint.include_max_model_len:
-                            entry["max_model_len"] = 65536
-                        entries.append(entry)
-                    card = {"data": entries}
-                    self._send(
-                        200, json.dumps(card).encode("utf-8"), "application/json"
-                    )
-                else:
-                    self._send(404, b"{}", "application/json")
-
-            def do_POST(self) -> None:
-                endpoint.requests.append(("POST", self.path))
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length)
-                if not self._check_auth():
-                    return
-                payload = json.loads(raw.decode("utf-8") or "{}")
-                if self.path == f"{endpoint.prefix}/v1/chat/completions":
-                    if payload.get("stream"):
-                        self.close_connection = True
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream")
-                        self.end_headers()
-                        chunk = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
-                        return
-                    reply = {
-                        "choices": [
-                            {"message": {"content": "ok"}, "finish_reason": "stop"}
-                        ]
-                    }
-                    self._send(
-                        200, json.dumps(reply).encode("utf-8"), "application/json"
-                    )
-                else:
-                    self._send(404, b"{}", "application/json")
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = int(self._server.server_address[1])
-        self.url = f"http://127.0.0.1:{self.port}{prefix}"
-        threading.Thread(
-            target=self._server.serve_forever, args=(0.05,), daemon=True
-        ).start()
-
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-
-
-@pytest.fixture
-def make_endpoint():
-    endpoints: list[_MockDisaggEndpoint] = []
-
-    def _make(*args: Any, **kwargs: Any) -> _MockDisaggEndpoint:
-        ep = _MockDisaggEndpoint(*args, **kwargs)
-        endpoints.append(ep)
-        return ep
-
-    yield _make
-    for ep in endpoints:
-        ep.close()
+def _make_eval_gateway(
+    make_gateway: Any,
+    prefix: str = "",
+    *,
+    model_id: str = "moonshotai/Kimi-K3",
+    model_ids: list[str] | None = None,
+    max_model_len: int | None = 65536,
+    required_api_key: str | None = None,
+    models_reply: Any = None,
+    metrics_reply: Any = None,
+    omit_metrics: bool = False,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "required_api_key": required_api_key,
+        "models_reply": models_reply,
+        "chat_reply": lambda _payload: chat_completion("ok"),
+        "max_model_len": max_model_len,
+    }
+    if omit_metrics:
+        kwargs["metrics_reply"] = None
+    elif metrics_reply is not None:
+        kwargs["metrics_reply"] = metrics_reply
+    return make_gateway(
+        prefix,
+        [model_id] if model_ids is None else model_ids,
+        **kwargs,
+    )
 
 
 @pytest.fixture
@@ -347,8 +236,10 @@ def _write_run_eval_stub(ix: pathlib.Path, payload: Any, rc: int = 0) -> None:
     )
 
 
-def _client_env(tmp_path: pathlib.Path, **extra: str) -> tuple[pathlib.Path, dict]:
-    """Return a fake InferenceX checkout and the environment a full run needs."""
+def _client_env(
+    tmp_path: pathlib.Path, **extra: str
+) -> tuple[pathlib.Path, list[str], dict[str, str]]:
+    """Return a fake InferenceX checkout, scratch args, and the client env."""
     scratch = tmp_path / "scratch"
     ix = _make_fake_inferencex(scratch)
     fake_bin = tmp_path / "bin"
@@ -357,10 +248,9 @@ def _client_env(tmp_path: pathlib.Path, **extra: str) -> tuple[pathlib.Path, dic
     env = {
         **_TOPOLOGY_ENV,
         "PATH": f"{fake_bin}:/usr/bin:/bin",
-        "AGENTX_SCRATCH_DIR": str(scratch),
         **extra,
     }
-    return ix, env
+    return ix, ["--scratch-dir", str(scratch)], env
 
 
 def _run_client(
@@ -380,11 +270,11 @@ def _output(proc: subprocess.CompletedProcess) -> str:
     return f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_agentx_eval_client_remote_url_and_schema_normalization(
-    tmp_path, make_endpoint
-):
-    endpoint = make_endpoint(prefix="/gw", model_id="moonshotai/Kimi-K3")
-    _, env = _client_env(tmp_path)
+def test_agentx_eval_client_remote_url_and_schema_normalization(tmp_path, make_gateway):
+    endpoint = _make_eval_gateway(
+        make_gateway, prefix="/gw", model_id="moonshotai/Kimi-K3"
+    )
+    _, scratch_args, env = _client_env(tmp_path)
     results_dir = tmp_path / "eval_results"
 
     proc = _run_client(
@@ -394,6 +284,7 @@ def test_agentx_eval_client_remote_url_and_schema_normalization(
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -438,15 +329,15 @@ def test_agentx_eval_client_remote_url_and_schema_normalization(
     assert gate.failed_count == 0
 
 
-def test_agentx_eval_client_drains_between_suites_on_endpoint_without_metrics(
-    tmp_path, make_endpoint
+def test_agentx_eval_client_drains_between_suites_on_empty_body_404_metrics(
+    tmp_path, make_gateway
 ):
-    endpoint = make_endpoint(serve_metrics=False)
-    _, env = _client_env(tmp_path)
+    endpoint = _make_eval_gateway(make_gateway, omit_metrics=True)
+    _, scratch_args, env = _client_env(tmp_path)
     results_dir = tmp_path / "no_metrics_results"
 
-    # A /metrics 404 has to read as drained. Read as unreachable, the drain
-    # between the suites waits out its 1800 s timeout and this times out.
+    # An empty-body /metrics 404 has to read as drained. Read as unreachable,
+    # the drain between the suites waits out its 1800 s timeout and times out.
     proc = _run_client(
         [
             "--suites",
@@ -454,6 +345,7 @@ def test_agentx_eval_client_drains_between_suites_on_endpoint_without_metrics(
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -465,6 +357,85 @@ def test_agentx_eval_client_drains_between_suites_on_endpoint_without_metrics(
     assert "did not drain" not in proc.stdout
     assert (results_dir / "gate" / "results_gsm8k.json").exists()
     assert (results_dir / "gate" / "results_kimi_tool_call_schema.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("metrics_reply", "expected_rc", "expected_out"),
+    [
+        pytest.param((404, b""), 0, "0", id="empty_body_404"),
+        pytest.param((404, b'{"detail":"not found"}'), 0, "0", id="json_404"),
+        pytest.param((401, b'{"error":"unauthorized"}'), 1, "", id="non_empty_401"),
+        pytest.param((503, b"service unavailable"), 1, "", id="non_empty_503"),
+        pytest.param((500, b""), 1, "", id="empty_500"),
+        pytest.param(
+            (
+                200,
+                b"vllm:num_requests_running 2\n"
+                b'vllm:num_requests_waiting{model="m"} 3\n'
+                b'vllm:num_requests_waiting_by_reason{reason="preempt"} 99\n',
+            ),
+            0,
+            "5",
+            id="prometheus_200",
+        ),
+    ],
+)
+def test_sweep_lib_ix_engine_queue_depth_checks_http_status_code(
+    make_gateway, metrics_reply, expected_rc, expected_out
+):
+    gw = _make_eval_gateway(make_gateway, metrics_reply=metrics_reply)
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'IX_SERVER_URL="{gw.url}"; source "{_SWEEP_LIB}" && ix_engine_queue_depth',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == expected_rc, _output(proc)
+    assert proc.stdout.strip() == expected_out
+
+
+def test_sweep_lib_bearer_auth_for_server_alive_and_queue_depth(make_gateway):
+    secret = "sweep-lib-secret"
+    gw = _make_eval_gateway(
+        make_gateway,
+        required_api_key=secret,
+        metrics_reply=(200, b"vllm:num_requests_running 1\n"),
+    )
+    # Without token both fail.
+    no_auth = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'IX_SERVER_URL="{gw.url}"; source "{_SWEEP_LIB}" && '
+            "! server_alive && ! ix_engine_queue_depth",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert no_auth.returncode == 0, _output(no_auth)
+
+    # With IX_API_KEY set, both succeed; EMPTY is ignored and still fails.
+    with_auth = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'IX_SERVER_URL="{gw.url}"; source "{_SWEEP_LIB}" && '
+            '! IX_API_KEY="EMPTY" server_alive && '
+            f'IX_API_KEY="{secret}" server_alive && '
+            f'd1=$(IX_API_KEY="{secret}" ix_engine_queue_depth) && '
+            'echo "$d1"',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert with_auth.returncode == 0, _output(with_auth)
+    assert with_auth.stdout.strip() == "1"
 
 
 @pytest.mark.parametrize("suite", ["bogus", "mmlu_pro"])
@@ -526,14 +497,14 @@ def test_agentx_eval_client_invalid_server_url_uses_shared_rules(
     ("rc", "error"),
     [
         pytest.param(1, None, id="eval_fail"),
-        pytest.param(0, "No results*.json found for gsm8k", id="no_results_json"),
+        pytest.param(0, "No results_*.json found for gsm8k", id="no_results_json"),
     ],
 )
 def test_agentx_eval_client_fails_and_removes_stale_results_json(
-    tmp_path, make_endpoint, rc, error
+    tmp_path, make_gateway, rc, error
 ):
-    endpoint = make_endpoint()
-    ix, env = _client_env(tmp_path)
+    endpoint = _make_eval_gateway(make_gateway)
+    ix, scratch_args, env = _client_env(tmp_path)
     _write_run_eval_stub(ix, None, rc=rc)
     results_dir = tmp_path / "eval_results_stale"
     (results_dir / "gate").mkdir(parents=True)
@@ -552,6 +523,7 @@ def test_agentx_eval_client_fails_and_removes_stale_results_json(
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -579,7 +551,7 @@ def _seed_stale_suite(results_dir: pathlib.Path, suite: str) -> None:
 
 @pytest.mark.parametrize("failure_mode", ["checkout_fail", "server_unreachable"])
 def test_agentx_eval_client_clears_stale_results_before_early_exit(
-    tmp_path, make_endpoint, failure_mode
+    tmp_path, make_gateway, failure_mode
 ):
     results_dir = tmp_path / f"early_stale_{failure_mode}"
     _seed_stale_suite(results_dir, "gsm8k")
@@ -588,19 +560,23 @@ def test_agentx_eval_client_clears_stale_results_before_early_exit(
 
     extra_args: list[str] = []
     if failure_mode == "checkout_fail":
-        endpoint = make_endpoint()
+        endpoint = _make_eval_gateway(make_gateway)
         server_url = endpoint.url
         env = {
             **_TOPOLOGY_ENV,
             "PATH": "/usr/bin:/bin",
-            "AGENTX_SCRATCH_DIR": str(tmp_path / "empty_scratch"),
         }
         # Abbreviated commit ref fails inside ix_checkout before the suite loop.
-        extra_args = ["--ix-ref", "deadbeef"]
+        extra_args = [
+            "--scratch-dir",
+            str(tmp_path / "empty_scratch"),
+            "--ix-ref",
+            "deadbeef",
+        ]
         expected_rc = 2
     else:
         server_url = f"http://127.0.0.1:{_free_port()}"
-        _, env = _client_env(tmp_path)
+        _, extra_args, env = _client_env(tmp_path)
         expected_rc = 1
 
     proc = _run_client(
@@ -626,11 +602,16 @@ def test_agentx_eval_client_clears_stale_results_before_early_exit(
 
 
 def test_agentx_eval_client_clears_stale_later_suites_when_server_dies_mid_loop(
-    tmp_path, make_endpoint
+    tmp_path, make_gateway
 ):
     kill_marker = tmp_path / "kill_server"
-    endpoint = make_endpoint(fail_models_if_exists=kill_marker)
-    ix, env = _client_env(tmp_path)
+    endpoint = _make_eval_gateway(
+        make_gateway,
+        models_reply=lambda: (
+            (503, b'{"error":"server down"}') if kill_marker.exists() else None
+        ),
+    )
+    ix, scratch_args, env = _client_env(tmp_path)
     (ix / "benchmarks" / "benchmark_lib.sh").write_text(
         f"""#!/bin/bash
 run_eval() {{
@@ -660,6 +641,7 @@ JSON
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -677,10 +659,10 @@ JSON
 
 
 def test_agentx_eval_client_gsm8k_limit_skips_gate_file_and_clears_stale(
-    tmp_path, make_endpoint
+    tmp_path, make_gateway
 ):
-    endpoint = make_endpoint()
-    _, env = _client_env(tmp_path)
+    endpoint = _make_eval_gateway(make_gateway)
+    _, scratch_args, env = _client_env(tmp_path)
     results_dir = tmp_path / "gsm8k_smoke_results"
     _seed_stale_suite(results_dir, "gsm8k")
 
@@ -693,6 +675,7 @@ def test_agentx_eval_client_gsm8k_limit_skips_gate_file_and_clears_stale(
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -713,9 +696,9 @@ def test_agentx_eval_client_gsm8k_limit_skips_gate_file_and_clears_stale(
     assert loaded["kimi_tool_call_schema"] == {"acc,none": 0.965}
 
 
-def test_agentx_eval_client_fails_when_results_lack_the_suite(tmp_path, make_endpoint):
-    endpoint = make_endpoint()
-    ix, env = _client_env(tmp_path)
+def test_agentx_eval_client_fails_when_results_lack_the_suite(tmp_path, make_gateway):
+    endpoint = _make_eval_gateway(make_gateway)
+    ix, scratch_args, env = _client_env(tmp_path)
     # A flat vendor summary instead of results[suite].
     _write_run_eval_stub(ix, {"schema_accuracy": 0.9, "successful_ToolCalls": 19})
     results_dir = tmp_path / "vendor_norm"
@@ -727,6 +710,7 @@ def test_agentx_eval_client_fails_when_results_lack_the_suite(tmp_path, make_end
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -739,15 +723,17 @@ def test_agentx_eval_client_fails_when_results_lack_the_suite(tmp_path, make_end
 
 
 def test_agentx_eval_client_fails_fast_when_forwarder_exits_early(
-    tmp_path, make_endpoint
+    tmp_path, make_gateway
 ):
-    endpoint = make_endpoint(prefix="/gw")
+    endpoint = _make_eval_gateway(make_gateway, prefix="/gw")
     proc = _run_client(
         [
             "--suites",
             "kimi_tool_call_schema",
             "--server-url",
             endpoint.url,
+            "--forward-timeout",
+            "0",
             *_REQUIRED_ARGS,
             "--results-dir",
             str(tmp_path / "early_exit_results"),
@@ -755,7 +741,6 @@ def test_agentx_eval_client_fails_fast_when_forwarder_exits_early(
         {
             **_TOPOLOGY_ENV,
             "PATH": "/usr/bin:/bin",
-            "AGENTX_FORWARD_TIMEOUT_SEC": "0",
         },
         timeout=15,
     )
@@ -778,7 +763,7 @@ run_eval() {{
         esac
     done
     printf '%s\\t%s\\t%s\\n' \\
-        "$port" "${{OPENAI_API_KEY:-}}" "${{_UPSTREAM_API_KEY:-}}" >> "{port_record}"
+        "$port" "${{OPENAI_API_KEY:-}}" "${{IX_API_KEY:-}}" >> "{port_record}"
     (
         set -x
         printf '%s\\n' \\
@@ -823,18 +808,20 @@ JSON
 
 
 def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
-    tmp_path, make_endpoint
+    tmp_path, make_gateway
 ):
     secret = "gw-secret-key"
-    endpoint = make_endpoint(
+    endpoint = _make_eval_gateway(
+        make_gateway,
         prefix="/gw",
         model_id="moonshotai/Kimi-K3",
         required_api_key=secret,
     )
-    ix, env = _client_env(tmp_path, OPENAI_API_KEY=secret)
+    ix, scratch_args, env = _client_env(tmp_path, OPENAI_API_KEY=secret)
     # InferenceX's runtime_settings.sh resets OPENAI_API_KEY=EMPTY. Keep that
     # placeholder in run_eval so set -x never logs the gateway secret while
-    # _curl_api and loopback_forwarder.py still authenticate every request.
+    # sweep_lib.sh probes, endpoint_url.py, and loopback_forwarder.py still
+    # authenticate every request.
     (ix / "benchmarks" / "runtime_settings.sh").write_text(
         "#!/bin/bash\nexport OPENAI_API_KEY=EMPTY\n"
     )
@@ -850,6 +837,7 @@ def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -880,14 +868,15 @@ def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
 
 @pytest.mark.parametrize("target_mode", ["server_url", "port"])
 def test_agentx_eval_client_authenticated_loopback_uses_forwarder_without_leaking_key(
-    tmp_path, make_endpoint, target_mode
+    tmp_path, make_gateway, target_mode
 ):
     secret = "loopback-secret-key"
-    endpoint = make_endpoint(
+    endpoint = _make_eval_gateway(
+        make_gateway,
         model_id="moonshotai/Kimi-K3",
         required_api_key=secret,
     )
-    ix, env = _client_env(tmp_path, OPENAI_API_KEY=secret)
+    ix, scratch_args, env = _client_env(tmp_path, OPENAI_API_KEY=secret)
     (ix / "benchmarks" / "runtime_settings.sh").write_text(
         "#!/bin/bash\nexport OPENAI_API_KEY=EMPTY\n"
     )
@@ -907,6 +896,7 @@ def test_agentx_eval_client_authenticated_loopback_uses_forwarder_without_leakin
             "gsm8k,kimi_tool_call_schema",
             *target_args,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -935,9 +925,9 @@ def test_agentx_eval_client_authenticated_loopback_uses_forwarder_without_leakin
         assert upstream_key_seen == ""
 
 
-def test_agentx_eval_client_save_now_uploads_gate_directory(tmp_path, make_endpoint):
-    endpoint = make_endpoint()
-    _, env = _client_env(tmp_path)
+def test_agentx_eval_client_save_now_uploads_gate_directory(tmp_path, make_gateway):
+    endpoint = _make_eval_gateway(make_gateway)
+    _, scratch_args, env = _client_env(tmp_path)
     fake_bin = tmp_path / "bin"
     gsutil_log = tmp_path / "gsutil.log"
     gsutil_stub = fake_bin / "gsutil"
@@ -954,6 +944,7 @@ def test_agentx_eval_client_save_now_uploads_gate_directory(tmp_path, make_endpo
             "--gcs-root",
             "gs://example-bucket/prefix",
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -969,13 +960,14 @@ def test_agentx_eval_client_save_now_uploads_gate_directory(tmp_path, make_endpo
 
 
 def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
-    tmp_path, make_endpoint
+    tmp_path, make_gateway
 ):
-    endpoint = make_endpoint(
+    endpoint = _make_eval_gateway(
+        make_gateway,
         model_ids=["model-a", "model-b"],
-        include_max_model_len=False,
+        max_model_len=None,
     )
-    _, env = _client_env(tmp_path)
+    _, scratch_args, env = _client_env(tmp_path)
     results_dir = tmp_path / "gsm8k_results"
     args = [
         "--suites",
@@ -983,6 +975,7 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
         "--server-url",
         endpoint.url,
         *_REQUIRED_ARGS,
+        *scratch_args,
         "--results-dir",
         str(results_dir),
     ]
@@ -996,17 +989,49 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
     )
     assert ok_proc.returncode == 0, _output(ok_proc)
     assert "served model: model-b, context 32768" in ok_proc.stdout
+    assert "WARNING: --max-model-len" not in ok_proc.stdout
     assert (results_dir / "gate" / "results_gsm8k.json").exists()
 
 
-def test_agentx_eval_client_selects_and_validates_requested_model_from_v1_models(
-    tmp_path, make_endpoint
+def test_agentx_eval_client_keeps_server_max_model_len_and_warns_on_mismatch(
+    tmp_path, make_gateway
 ):
-    endpoint = make_endpoint(
-        model_ids=["model-a", "model-b"],
-        include_max_model_len=True,
+    endpoint = _make_eval_gateway(make_gateway, max_model_len=65536)
+    _, scratch_args, env = _client_env(tmp_path)
+    results_dir = tmp_path / "max_len_mismatch"
+
+    proc = _run_client(
+        [
+            "--suites",
+            "gsm8k",
+            "--server-url",
+            endpoint.url,
+            "--max-model-len",
+            "32768",
+            *_REQUIRED_ARGS,
+            *scratch_args,
+            "--results-dir",
+            str(results_dir),
+        ],
+        env,
     )
-    _, env = _client_env(tmp_path)
+    assert proc.returncode == 0, _output(proc)
+    assert (
+        "WARNING: --max-model-len 32768 but the server reports 65536; "
+        "using the server's" in proc.stdout
+    )
+    assert "served model: moonshotai/Kimi-K3, context 65536" in proc.stdout
+
+
+def test_agentx_eval_client_selects_and_validates_requested_model_from_v1_models(
+    tmp_path, make_gateway
+):
+    endpoint = _make_eval_gateway(
+        make_gateway,
+        model_ids=["model-a", "model-b"],
+        max_model_len=65536,
+    )
+    _, scratch_args, env = _client_env(tmp_path)
     results_dir = tmp_path / "model_lookup_results"
     args = [
         "--suites",
@@ -1014,6 +1039,7 @@ def test_agentx_eval_client_selects_and_validates_requested_model_from_v1_models
         "--server-url",
         endpoint.url,
         *_REQUIRED_ARGS,
+        *scratch_args,
         "--results-dir",
         str(results_dir),
     ]
@@ -1030,10 +1056,10 @@ def test_agentx_eval_client_selects_and_validates_requested_model_from_v1_models
 
 
 def test_agentx_eval_client_normalizes_single_task_gsm8k_variant_key(
-    tmp_path, make_endpoint
+    tmp_path, make_gateway
 ):
-    endpoint = make_endpoint(include_max_model_len=True)
-    ix, env = _client_env(tmp_path)
+    endpoint = _make_eval_gateway(make_gateway, max_model_len=65536)
+    ix, scratch_args, env = _client_env(tmp_path)
     _write_run_eval_stub(
         ix,
         {
@@ -1054,6 +1080,7 @@ def test_agentx_eval_client_normalizes_single_task_gsm8k_variant_key(
             "--server-url",
             endpoint.url,
             *_REQUIRED_ARGS,
+            *scratch_args,
             "--results-dir",
             str(results_dir),
         ],
@@ -1065,8 +1092,8 @@ def test_agentx_eval_client_normalizes_single_task_gsm8k_variant_key(
     assert loaded["gsm8k"] == {"acc,none": 0.91, "acc_stderr,none": 0.015}
 
 
-def test_agentx_eval_client_fails_on_malformed_models_json(tmp_path, make_endpoint):
-    endpoint = make_endpoint(models_raw_body=b"{not json")
+def test_agentx_eval_client_fails_on_malformed_models_json(tmp_path, make_gateway):
+    endpoint = _make_eval_gateway(make_gateway, models_reply=(200, b"{not json"))
 
     proc = _run_client(
         [
@@ -1136,53 +1163,75 @@ def test_forwarder_returns_502_on_truncated_content_length(make_forwarder):
     assert body == b"502 Bad Gateway"
 
 
-def test_forwarder_does_not_inject_502_after_streaming_headers_sent(make_forwarder):
-    """A mid-stream upstream reset closes the connection without a second HTTP reply."""
+@pytest.mark.parametrize(
+    "raw_upstream",
+    [
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"\r\n"
+            b"d\r\ndata: hello\n\n\r\n"
+            b"50\r\npartial",
+            id="broken_chunked_mid_chunk",
+        ),
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"\r\n"
+            b"d\r\ndata: hello\n\n\r\n",
+            id="chunked_missing_zero_chunk",
+        ),
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Content-Length: 100\r\n"
+            b"\r\n"
+            b"data: hello\n\n",
+            id="truncated_content_length_sse",
+        ),
+    ],
+)
+def test_forwarder_omits_terminating_chunk_on_upstream_stream_failure(
+    make_forwarder, raw_upstream
+):
+    """Mid-stream upstream failure omits 0\\r\\n\\r\\n so clients detect truncation."""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     up_port = listener.getsockname()[1]
 
-    def serve_broken_chunked() -> None:
+    def serve_broken() -> None:
         conn, _ = listener.accept()
         try:
             conn.recv(4096)
-            # Chunked SSE response that stops before the terminating 0\r\n\r\n chunk.
-            chunk = b"data: hello\n\n"
-            header = (
-                b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: text/event-stream\r\n"
-                b"Transfer-Encoding: chunked\r\n"
-                b"\r\n"
-                + f"{len(chunk):x}\r\n".encode("ascii")
-                + chunk
-                + b"\r\n"
-                + b"50\r\npartial"
-            )
-            conn.sendall(header)
+            conn.sendall(raw_upstream)
         finally:
             conn.close()
             listener.close()
 
-    t = threading.Thread(target=serve_broken_chunked, daemon=True)
+    t = threading.Thread(target=serve_broken, daemon=True)
     t.start()
     host, port = make_forwarder(f"http://127.0.0.1:{up_port}")
     conn = http.client.HTTPConnection(host, port, timeout=5)
     try:
         conn.request("POST", "/v1/chat/completions", body=b'{"stream":true}')
         resp = conn.getresponse()
-        body = resp.read()
+        assert resp.status == 200
+        assert resp.headers.get("Transfer-Encoding") == "chunked"
+        with pytest.raises(http.client.IncompleteRead) as excinfo:
+            resp.read()
     finally:
         conn.close()
         t.join(timeout=5)
-    assert resp.status == 200
-    assert b"data: hello\n\n" in body
-    assert b"HTTP/1.1 502" not in body
-    assert b"502 Bad Gateway" not in body
+    assert b"data: hello\n\n" in excinfo.value.partial
+    assert b"HTTP/1.1 502" not in excinfo.value.partial
+    assert b"502 Bad Gateway" not in excinfo.value.partial
 
 
 def test_forwarder_streams_sse_chunks_immediately(make_forwarder):
-    """read1() flushes the first SSE event before the upstream finishes the stream."""
+    """read1() flushes the first SSE event and terminates chunked encoding cleanly."""
     first_chunk_received = threading.Event()
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -1192,7 +1241,18 @@ def test_forwarder_streams_sse_chunks_immediately(make_forwarder):
     def serve_sse() -> None:
         conn, _ = listener.accept()
         try:
-            conn.recv(4096)
+            # Drain both the headers and the 15-byte POST body so close() sends
+            # a clean FIN instead of a TCP RST from unread socket data.
+            req_buf = b""
+            while b"\r\n\r\n" not in req_buf:
+                req_buf += conn.recv(4096)
+            head, _, tail = req_buf.partition(b"\r\n\r\n")
+            clen = 0
+            for line in head.split(b"\r\n")[1:]:
+                if line.lower().startswith(b"content-length:"):
+                    clen = int(line.split(b":", 1)[1].strip())
+            while len(tail) < clen:
+                tail += conn.recv(4096)
             conn.sendall(
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: text/event-stream\r\n"
@@ -1217,6 +1277,7 @@ def test_forwarder_streams_sse_chunks_immediately(make_forwarder):
         conn.request("POST", "/v1/chat/completions", body=b'{"stream":true}')
         resp = conn.getresponse()
         assert resp.status == 200
+        assert resp.headers.get("Transfer-Encoding") == "chunked"
         first = resp.read1(4096)
         assert first == b"data: first\n\n"
         first_chunk_received.set()
@@ -1225,6 +1286,29 @@ def test_forwarder_streams_sse_chunks_immediately(make_forwarder):
     finally:
         conn.close()
         t.join(timeout=5)
+
+
+def test_forwarder_writes_zero_chunk_on_clean_stream_wire_level(
+    make_forwarder, make_gateway
+):
+    gw = _make_eval_gateway(make_gateway)
+    host, port = make_forwarder(gw.url)
+    body = b'{"model":"m","messages":[],"stream":true}'
+    with socket.create_connection((host, port), timeout=5) as sock:
+        sock.sendall(
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"\r\n".encode("ascii")
+            + body
+        )
+        raw = b""
+        while chunk := sock.recv(4096):
+            raw += chunk
+    assert raw.startswith(b"HTTP/1.1 200 ")
+    assert b"Transfer-Encoding: chunked\r\n" in raw
+    assert raw.endswith(b"\r\n0\r\n\r\n")
 
 
 def test_forwarder_respects_configurable_timeout(make_forwarder):
@@ -1347,8 +1431,8 @@ def test_forwarder_forces_identity_encoding_and_strips_hop_by_hop_headers(
         assert forbidden not in hdrs
 
 
-def test_forwarder_rejects_chunked_post_with_411(make_forwarder, make_endpoint):
-    ep = make_endpoint()
+def test_forwarder_rejects_chunked_post_with_411(make_forwarder, make_gateway):
+    ep = _make_eval_gateway(make_gateway)
     host, port = make_forwarder(ep.url)
     with socket.create_connection((host, port), timeout=5) as sock:
         sock.sendall(
@@ -1366,9 +1450,9 @@ def test_forwarder_rejects_chunked_post_with_411(make_forwarder, make_endpoint):
 
 @pytest.mark.parametrize("bad_clen", ["abc", "-5", "1.5"])
 def test_forwarder_rejects_invalid_content_length_with_400(
-    make_forwarder, make_endpoint, bad_clen
+    make_forwarder, make_gateway, bad_clen
 ):
-    ep = make_endpoint()
+    ep = _make_eval_gateway(make_gateway)
     host, port = make_forwarder(ep.url)
     with socket.create_connection((host, port), timeout=5) as sock:
         sock.sendall(
@@ -1383,9 +1467,9 @@ def test_forwarder_rejects_invalid_content_length_with_400(
 
 
 def test_forwarder_rejects_duplicate_content_length_with_400(
-    make_forwarder, make_endpoint
+    make_forwarder, make_gateway
 ):
-    ep = make_endpoint()
+    ep = _make_eval_gateway(make_gateway)
     host, port = make_forwarder(ep.url)
     with socket.create_connection((host, port), timeout=5) as sock:
         sock.sendall(
@@ -1401,11 +1485,30 @@ def test_forwarder_rejects_duplicate_content_length_with_400(
     assert ep.requests == []
 
 
+def test_forwarder_rejects_short_request_body_with_400(make_forwarder, make_gateway):
+    """A client disconnecting mid-body gets 400 before anything reaches upstream."""
+    ep = _make_eval_gateway(make_gateway)
+    host, port = make_forwarder(ep.url)
+    with socket.create_connection((host, port), timeout=5) as sock:
+        sock.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 50\r\n"
+            b"\r\n"
+            b"short"
+        )
+        sock.shutdown(socket.SHUT_WR)
+        raw = sock.recv(4096)
+    assert raw.startswith(b"HTTP/1.1 400 ")
+    assert b"Connection: close" in raw
+    assert ep.requests == []
+
+
 @pytest.mark.parametrize("bad_path", ["//evil.example/v1/models", "http://evil/v1"])
 def test_forwarder_rejects_non_origin_path_with_400(
-    make_forwarder, make_endpoint, bad_path
+    make_forwarder, make_gateway, bad_path
 ):
-    ep = make_endpoint()
+    ep = _make_eval_gateway(make_gateway)
     host, port = make_forwarder(ep.url)
     with socket.create_connection((host, port), timeout=5) as sock:
         sock.sendall(
@@ -1414,6 +1517,68 @@ def test_forwarder_rejects_non_origin_path_with_400(
         raw = sock.recv(4096)
     assert raw.startswith(b"HTTP/1.1 400 ")
     assert ep.requests == []
+
+
+@pytest.mark.parametrize(
+    ("method", "status"),
+    [
+        ("POST", 301),
+        ("POST", 302),
+        ("POST", 303),
+        ("GET", 307),
+    ],
+)
+def test_forwarder_does_not_follow_redirects_or_leak_auth(
+    make_forwarder, make_gateway, method, status
+):
+    target = _make_eval_gateway(make_gateway)
+    location = f"{target.url}/v1/models"
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _redirect(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            body = b'{"redirected":true}'
+            self.send_response(status)
+            self.send_header("Location", location)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._redirect()
+
+        def do_POST(self) -> None:
+            self._redirect()
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=up.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        host, port = make_forwarder(
+            f"http://127.0.0.1:{up.server_address[1]}", api_key="secret-token"
+        )
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            body_arg = b'{"prompt":"hi"}' if method == "POST" else None
+            conn.request(method, "/v1/chat/completions", body=body_arg)
+            resp = conn.getresponse()
+            body = resp.read()
+        finally:
+            conn.close()
+    finally:
+        up.shutdown()
+        up.server_close()
+
+    assert resp.status == status
+    assert resp.headers.get("Location") == location
+    assert json.loads(body) == {"redirected": True}
+    assert target.requests == []
+    assert target.seen_auth_headers == []
 
 
 def test_forwarder_passes_through_http_error_status_and_body(make_forwarder):
@@ -1449,9 +1614,9 @@ def test_forwarder_passes_through_http_error_status_and_body(make_forwarder):
 
 
 def test_forwarder_substitutes_openai_api_key_when_missing_or_empty(
-    make_forwarder, make_endpoint
+    make_forwarder, make_gateway
 ):
-    ep = make_endpoint(prefix="/gw")
+    ep = _make_eval_gateway(make_gateway, prefix="/gw")
     host, port = make_forwarder(ep.url, api_key="real-gw-token")
     conn = http.client.HTTPConnection(host, port, timeout=5)
     try:
