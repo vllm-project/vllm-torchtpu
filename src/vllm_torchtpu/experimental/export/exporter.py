@@ -661,28 +661,40 @@ def _main_args_read(mlir_text: str) -> set[int]:
 def _params_read_by_forward(
     model: api.ExportableTextOnlyLLM, params_map: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Drops the forward weights that the forward graph never reads.
+    """Drops the forward weights that no forward bucket or case branch reads.
 
-    Candidates include buffers that only some configurations use (vocabulary
-    shard bounds are read only under tensor parallelism), so the smallest forward
-    bucket is lowered once with every candidate and unread ones are removed.
+    Candidates include buffers used only in some configurations, bucket ranges
+    (e.g. sequence-parallel prefill vs small-batch decode), or composed
+    `forward_case_variants` branches (e.g. megakernel vs layer fallback). Both
+    the smallest and largest forward buckets—and every case branch on those
+    buckets—are lowered once and only parameters unread across all of them are
+    removed.
     """
     cfg = model.export_config
     lm_head_name = _lm_head_name(params_map)
     names = [n for n in params_map if n != lm_head_name]
-    bucket = min(cfg.token_buckets)
-    mlir_text = tpu_lowering.lower_torch_forward_to_mlir(
-        model,
-        user_inputs=_user_inputs(
-            cfg, bucket, _req_dist_len(model), _block_tables_name(model)
-        ),
-        forward_names=names,
-        params_map=_norm_params(params_map),
-        state_specs=_state_specs(model),
-        bucket_size=bucket,
-        trailing_user_inputs=_extra_user_inputs(model),
-    )
-    read = _main_args_read(mlir_text)
+    norm_params = _norm_params(params_map)
+    req_dist_len = _req_dist_len(model)
+    block_tables_name = _block_tables_name(model)
+    state_specs = _state_specs(model)
+    trailing_user_inputs = _extra_user_inputs(model)
+    case_fn = getattr(model, "forward_case_variants", None)
+    read: set[int] = set()
+    for bucket in dict.fromkeys((min(cfg.token_buckets), max(cfg.token_buckets))):
+        user_inputs = _user_inputs(cfg, bucket, req_dist_len, block_tables_name)
+        case_spec = case_fn(bucket) if callable(case_fn) else None
+        targets = case_spec[1] if case_spec is not None else [model]
+        for target in targets:
+            mlir_text = tpu_lowering.lower_torch_forward_to_mlir(
+                target,
+                user_inputs=user_inputs,
+                forward_names=names,
+                params_map=norm_params,
+                state_specs=state_specs,
+                bucket_size=bucket,
+                trailing_user_inputs=trailing_user_inputs,
+            )
+            read |= _main_args_read(mlir_text)
     kept = {n for i, n in enumerate(names) if _NUM_USER_INPUTS + i in read}
     return {n: s for n, s in params_map.items() if n == lm_head_name or n in kept}
 
@@ -789,21 +801,26 @@ def _draft_params(
             "parameters"
         )
     cfg = model.export_config
-    bucket = min(cfg.token_buckets)
-    user_inputs = _draft_user_inputs(model, bucket)
     names = [n for n in params if n not in own] + list(own)
-    mlir_text = tpu_lowering.lower_torch_draft_to_mlir(
-        model,
-        draft_fn=drafter.draft_fn,
-        user_inputs=user_inputs,
-        weight_names=names,
-        params_map=_norm_params(params),
-        state_specs=list(getattr(model, drafter.states_fn)()),
-        intermediates=_draft_intermediates(model, drafter, bucket),
-        bucket_size=bucket,
-    )
-    read = _main_args_read(mlir_text)
-    names = [n for i, n in enumerate(names) if len(user_inputs) + i in read]
+    norm_params = _norm_params(params)
+    state_specs = list(getattr(model, drafter.states_fn)())
+    read: set[int] = set()
+    num_user = 0
+    for bucket in dict.fromkeys((min(cfg.token_buckets), max(cfg.token_buckets))):
+        user_inputs = _draft_user_inputs(model, bucket)
+        num_user = len(user_inputs)
+        mlir_text = tpu_lowering.lower_torch_draft_to_mlir(
+            model,
+            draft_fn=drafter.draft_fn,
+            user_inputs=user_inputs,
+            weight_names=names,
+            params_map=norm_params,
+            state_specs=state_specs,
+            intermediates=_draft_intermediates(model, drafter, bucket),
+            bucket_size=bucket,
+        )
+        read |= _main_args_read(mlir_text)
+    names = [n for i, n in enumerate(names) if num_user + i in read]
     return {n: own[n] for n in names if n in own}, names
 
 

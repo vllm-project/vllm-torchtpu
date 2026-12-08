@@ -30,12 +30,15 @@ and host-prepared metadata onto the TPU Serving Artifact Contract v1:
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
 import torch.nn as nn
+
+logger = logging.getLogger(__name__)
 
 from vllm_torchtpu.experimental.export import (
     api,
@@ -107,6 +110,16 @@ def apply_default_mk_env() -> None:
     """Populates baseline Qwen3.8-Flash megakernel env defaults if unset."""
     for k, v in _DEFAULT_MK_ENV.items():
         os.environ.setdefault(k, v)
+
+
+def _valid_tokens(
+    query_start_loc: torch.Tensor, req_dist: torch.Tensor
+) -> torch.Tensor:
+    """Reads ``query_start_loc[req_dist[2]]`` without triggering ``local_scalar_dense``."""
+    qsl = query_start_loc.to(torch.int32)
+    num_seqs = req_dist[2].to(torch.int32).clamp(0, qsl.shape[0] - 1)
+    qsl_idx = torch.arange(qsl.shape[0], device=qsl.device, dtype=torch.int32)
+    return (qsl * (qsl_idx == num_seqs).to(torch.int32)).sum()
 
 
 class _ForwardBranchProxy:
@@ -218,6 +231,10 @@ class Qwen4ExpExportableLLM:
                 Qwen38WholeStep,
             )
         except Exception:
+            logger.warning(
+                "Qwen4Exp megakernel attachment skipped due to import/init error",
+                exc_info=True,
+            )
             return
 
         tp = self._export_config.tensor_parallel_size
@@ -335,6 +352,8 @@ class Qwen4ExpExportableLLM:
         self._weight_aliases = {}
         out: dict[str, api.ShapeDtypeStruct] = {}
 
+        tp = self._export_config.tensor_parallel_size
+
         def _add(name: str, tensor: torch.Tensor) -> None:
             if tensor.is_meta:
                 return
@@ -346,9 +365,18 @@ class Qwen4ExpExportableLLM:
                 self._weight_aliases[name] = seen_ids[tid]
                 return
             seen_ids[tid] = name
+            shape = tuple(int(d) for d in tensor.shape)
+            # Shard every non-scalar tensor along axis 0 across the TP mesh so
+            # checkpoint saving/loading preserves each rank's exact local shard
+            # (megakernel packed weights, PLE tables, per-rank index buffers,
+            # TP-sharded parameters) without broadcasting rank 0 over ranks 1..tp-1.
+            sharding: list[str | None] | None = None
+            if tp > 1 and shape:
+                sharding = ["model", *([None] * (len(shape) - 1))]
             out[name] = api.ShapeDtypeStruct(
-                tuple(int(d) for d in tensor.shape),
+                shape,
                 tpu_lowering.dtype_name(tensor.dtype),
+                sharding=sharding,
             )
 
         for name, param in self._model.named_parameters():
@@ -579,7 +607,7 @@ class Qwen4ExpExportableLLM:
             mamba_ckpt_indices,
             mamba_slot_read_offsets,
         )
-        valid_tokens = query_start_loc[req_dist[2]]
+        valid_tokens = _valid_tokens(query_start_loc, req_dist)
         qsa_view = self._layout.kernel_view(qsa_pool)
         state_view = self._layout.kernel_view(state_pool)
         self._bind_pools_for_layers(qsa_view, state_view)
@@ -655,7 +683,7 @@ class Qwen4ExpExportableLLM:
             mamba_ckpt_indices,
             mamba_slot_read_offsets,
         )
-        valid_tokens = query_start_loc[req_dist[2]]
+        valid_tokens = _valid_tokens(query_start_loc, req_dist)
         qsa_view = self._layout.kernel_view(qsa_pool)
         state_view = self._layout.kernel_view(state_pool)
         self._bind_pools_for_layers(qsa_view, state_view)

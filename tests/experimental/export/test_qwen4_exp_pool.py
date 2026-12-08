@@ -215,3 +215,66 @@ def test_qwen4_exp_adapter_contract_and_dedup() -> None:
     ] == ("aux_hidden_states")
     assert adapter.compile_env()["xla_tpu_sink_dma_done"] is True
     assert "--xla_tpu_dvfs_p_state=7" in adapter.libtpu_init_args()
+
+
+def test_valid_tokens_matches_indexing():
+    from vllm_torchtpu.experimental.export import qwen4_exp_adapter
+
+    qsl = torch.tensor([0, 4, 8, 12, 12, 12], dtype=torch.int32)
+    req_dist = torch.tensor([0, 3, 3, 0, 3, 3], dtype=torch.int32)
+    assert int(qwen4_exp_adapter._valid_tokens(qsl, req_dist).item()) == 12
+
+
+def test_params_read_by_forward_unions_case_branches_and_min_max_buckets(monkeypatch):
+    from vllm_torchtpu.experimental.export import api, exporter, tpu_lowering
+
+    class _FakeModel:
+        def __init__(self):
+            self.export_config = api.TextOnlyLLMExportConfig(
+                model_name="fake",
+                hidden_size=8,
+                vocab_size=16,
+                num_layers=2,
+                block_size=128,
+                num_blocks=8,
+                max_num_seqs=4,
+                max_model_len=256,
+                token_buckets=(4, 128),
+                req_buckets=(4,),
+            )
+
+        def abstract_states(self):
+            return [api.ShapeDtypeStruct((8, 1), "bf16")]
+
+        def forward_case_variants(self, bucket_size: int):
+            if bucket_size <= 64:
+                return (lambda *a: None, ["layer_branch", "mk_branch"])
+            return None
+
+    calls = []
+
+    def _fake_lower(target, *, bucket_size, forward_names, **_kw):
+        calls.append((target, bucket_size))
+        # Simulate: layer_branch reads w0, mk_branch reads w1, max bucket reads w2.
+        used_name = {
+            ("layer_branch", 4): "w0",
+            ("mk_branch", 4): "w1",
+        }.get((target, bucket_size), "w2")
+        idx = exporter._NUM_USER_INPUTS + forward_names.index(used_name)
+        args = ", ".join(
+            f"%arg{i}: tensor<1xf32>"
+            for i in range(exporter._NUM_USER_INPUTS + len(forward_names))
+        )
+        return f"func.func public @main({args}) -> () {{\n  return %arg{idx}\n}}\n"
+
+    monkeypatch.setattr(tpu_lowering, "lower_torch_forward_to_mlir", _fake_lower)
+    params = {
+        "w0": api.ShapeDtypeStruct((2,), "bf16"),
+        "w1": api.ShapeDtypeStruct((2,), "bf16"),
+        "w2": api.ShapeDtypeStruct((2,), "bf16"),
+        "unused": api.ShapeDtypeStruct((2,), "bf16"),
+        "lm_head.weight": api.ShapeDtypeStruct((16, 8), "bf16"),
+    }
+    kept = exporter._params_read_by_forward(_FakeModel(), params)
+    assert set(kept) == {"w0", "w1", "w2", "lm_head.weight"}
+    assert len(calls) == 3
