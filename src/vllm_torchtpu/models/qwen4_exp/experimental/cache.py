@@ -291,17 +291,24 @@ class Qwen4ExpCache:
         runner.kv_caches = list(self.owners.values())
         # QSA layers of each role share the native group's request table;
         # main and compressed remain independently addressed inputs.
-        stage = getattr(self.model.model, "stage", None)
-        stage_indices = (
-            range(len(self.model.model.layers)) if stage is None else stage
-        )
+        # Iterate `self.model.model.stage` so PP>1 skips `PPMissingLayer` entries
+        # and stages with zero full-attention layers do not trip the assertion.
         for role in ("self_attn", "self_attn.compressed_k"):
+            stage_indices = (
+                self.model.model.stage
+                if getattr(self.model.model, "stage", None) is not None
+                else range(len(self.model.model.layers))
+            )
             groups = {
                 self.group_ids[f"model.layers.{i}.{role}"]
                 for i in stage_indices
-                if self.model.model.layers[i].layer_type == "full_attention"
+                if getattr(self.model.model.layers[i], "layer_type", None)
+                == "full_attention"
             }
-            assert len(groups) == 1, f"Qwen4Exp role {role} has inconsistent groups"
+            if groups:
+                assert len(groups) == 1, (
+                    f"Qwen4Exp role {role} has inconsistent groups"
+                )
         logger.info(
             "Qwen4Exp native cache verified: %d specs, %d groups, %d "
             "descriptors, %d blocks",

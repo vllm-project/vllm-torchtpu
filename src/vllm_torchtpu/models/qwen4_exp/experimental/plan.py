@@ -324,4 +324,23 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
 
     if envs.QWEN4_EXP_PACK_MAIN_KV is not None:
         factors["QWEN4_EXP_PACK_MAIN_KV"] = bool(envs.QWEN4_EXP_PACK_MAIN_KV)
+    for flag in (
+        "VLLM_TPU_QSA_LOAD_FP8",
+        "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8",
+        "VLLM_TPU_FP8_LINEAR_FAST_QUANT",
+        "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ",
+        "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE",
+        "TPU_STREAMIDX_SC2_OVERLAP",
+        "VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT",
+        "VLLM_TPU_QSA_UNION_LOCAL_TAKE",
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE",
+        "VLLM_TPU_QSA_PREFILL_UNION_DOT16",
+        "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE",
+    ):
+        val = getattr(envs, flag)
+        if val:
+            factors[flag] = val
     return factors

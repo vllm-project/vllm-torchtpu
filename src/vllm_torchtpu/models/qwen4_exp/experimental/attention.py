@@ -489,6 +489,25 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.indexer = _Indexer(config, prefix + ".indexer")
+            if envs.VLLM_TPU_QSA_LOAD_FP8:
+                from vllm.model_executor.layers.linear import (
+                    UnquantizedLinearMethod,
+                )
+
+                from .quant import enable_fp8_projection
+
+                for _proj in (
+                    self.q_proj,
+                    self.k_proj,
+                    self.v_proj,
+                    self.o_proj,
+                    self.indexer.index_qk_proj,
+                ):
+                    if _proj is not None and isinstance(
+                        getattr(_proj, "quant_method", None),
+                        UnquantizedLinearMethod,
+                    ):
+                        enable_fp8_projection(_proj)
         rope_params = getattr(config, "rope_parameters", None)
         partial_rotary_factor = (
             rope_params["partial_rotary_factor"]
@@ -795,6 +814,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         if main_slot >= 0:
             keywords["main_slot"] = main_slot
         self._qproj_fill = None
+        self._qproj_fill_fp8 = None
         if envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND:
             from .kernels.streamindex_topk import config as streamindex_config
             from .ops.qsa_op import build_pooled_qsa_nocond_op
@@ -815,6 +835,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     group_base=self._indexer_group_base,
                     chunk_override=envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK,
                     precision=qsa_qproj_fill_op.matmul_precision(),
+                )
+                self._qproj_fill_fp8 = partial(
+                    qsa_qproj_fill_op.qproj_fill_fp8,
+                    group_base=self._indexer_group_base,
+                    chunk_override=envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK,
                 )
         else:
             self._op = partial(build_pooled_qsa_op(), **keywords)
@@ -1511,12 +1536,30 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             and not use_shared
             and not self.single_graph
         ):
-            qgate = qproj_fill(
-                hidden,
-                self.q_proj.weight,
-                int(metadata.context_lens.shape[0]),
-                self.max_query_len,
-            )
+            q_weight_scale = getattr(self.q_proj, "weight_scale", None)
+            qproj_fill_fp8 = getattr(self, "_qproj_fill_fp8", None)
+            if (
+                qproj_fill_fp8 is not None
+                and q_weight_scale is not None
+                and self.q_proj.weight.dtype == torch.float8_e4m3fn
+            ):
+                qgate = qproj_fill_fp8(
+                    hidden,
+                    self.q_proj.weight,
+                    q_weight_scale,
+                    int(metadata.context_lens.shape[0]),
+                    self.max_query_len,
+                    w8a16_max_rows=getattr(
+                        self.q_proj.quant_method, "w8a16_max_rows", 64
+                    ),
+                )
+            else:
+                qgate = qproj_fill(
+                    hidden,
+                    self.q_proj.weight,
+                    int(metadata.context_lens.shape[0]),
+                    self.max_query_len,
+                )
         no_index = use_shared and getattr(self, "_shared_no_index_state", False)
         output, selected = op(
             self.q_proj(hidden) if qgate is None else qgate,

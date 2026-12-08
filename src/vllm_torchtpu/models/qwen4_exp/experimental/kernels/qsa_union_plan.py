@@ -62,6 +62,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import (
     block_sparse_gqa_prefill as bsp,
 )
@@ -404,12 +405,21 @@ def union_bits_plan(
     usize = inclusive[:, -1]
     before = inclusive - counts
     inside = jnp.clip(tail, 0, groups_cap - 1)
-    flat = (jnp.arange(tokens, dtype=jnp.int32) // group) * words + inside // 32
-    word = jnp.take(ubits.reshape(-1), flat, mode="clip")
-    base = jnp.take(before.reshape(-1), flat, mode="clip")
-    below = (jnp.uint32(1) << (inside % 32).astype(jnp.uint32)) - jnp.uint32(1)
-    tail_rank = base + lax.population_count(word & below).astype(jnp.int32)
-    tail_rank = jnp.where(tail >= groups_cap, jnp.repeat(usize, group), tail_rank)
+    if envs.VLLM_TPU_QSA_UNION_LOCAL_TAKE:
+        w = (inside // 32).reshape(ngroups, group)
+        word = jnp.take_along_axis(ubits, w, axis=1).reshape(tokens)
+        base = jnp.take_along_axis(before, w, axis=1).reshape(tokens)
+        below = (jnp.uint32(1) << (inside % 32).astype(jnp.uint32)) - jnp.uint32(1)
+        tail_rank = base + lax.population_count(word & below).astype(jnp.int32)
+        usize_tok = jnp.broadcast_to(usize[:, None], (ngroups, group)).reshape(tokens)
+        tail_rank = jnp.where(tail >= groups_cap, usize_tok, tail_rank)
+    else:
+        flat = (jnp.arange(tokens, dtype=jnp.int32) // group) * words + inside // 32
+        word = jnp.take(ubits.reshape(-1), flat, mode="clip")
+        base = jnp.take(before.reshape(-1), flat, mode="clip")
+        below = (jnp.uint32(1) << (inside % 32).astype(jnp.uint32)) - jnp.uint32(1)
+        tail_rank = base + lax.population_count(word & below).astype(jnp.int32)
+        tail_rank = jnp.where(tail >= groups_cap, jnp.repeat(usize, group), tail_rank)
     vlengths = jnp.where(
         live, jnp.minimum(tail_rank, union_cap) * ratio + lengths % ratio, 0
     )

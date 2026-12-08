@@ -64,6 +64,7 @@ from .qsa_state import (
 from .qsa_step_plan import _plan_site
 from .request_types import (
     decode_prefix,
+    short_request_prefix_count,
 )
 from .sparsecore_topk import (
     BITS_NEG_INF,
@@ -2387,6 +2388,38 @@ def _select_blocks(
         )
         if envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND:
             _log_prefill_no_cond(len(query), chunk_tokens, no_cond, indexer_group_base)
+        short_bq = envs.VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ
+        short_kw = {}
+        if short_bq > 0:
+            if short_bq % 4 != 0:
+                raise ValueError(
+                    "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ must be a positive "
+                    f"multiple of 4, got {short_bq}"
+                )
+            short_bkv = max(prefill_bkv, 2048)
+            short_end = jnp.minimum(
+                num_seqs,
+                jnp.maximum(
+                    num_decodes,
+                    short_request_prefix_count(starts, max_request_tokens=short_bq),
+                ),
+            )
+            short_kw = {
+                "short_seq_end": short_end,
+                "short_num_queries_per_block": short_bq,
+                "short_num_kv_pages_per_block": short_bkv // rows,
+                "short_components": qsa_indexing(
+                    ratio - 1,
+                    per_token_scores=True,
+                    table_expansion=expansion,
+                    coalesce_entries=envs.VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA,
+                    strided_keys=False,
+                    dense_step=envs.VLLM_TPU_QSA_INDEXER_DENSE_STEP,
+                    tail_skip=envs.VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
+                    key_lanes=eff_key_lanes,
+                    key_lane_offset=eff_lane_offset,
+                ),
+            }
         return topk(
             jnp.pad(query, ((0, 0), (0, 0), (0, prefill_width - query.shape[-1]))),
             jnp.full(query.shape[:2], query.shape[-1] ** -0.5, jnp.float32),
@@ -2408,13 +2441,31 @@ def _select_blocks(
             ),
             chunk_tokens=chunk_tokens,
             # Prefill keeps the BF16-view key read; strided keys are decode-only.
-            components=qsa_indexing(
-                ratio - 1,
-                table_expansion=expansion,
-                strided_keys=False,
-                key_lanes=eff_key_lanes,
-                key_lane_offset=eff_lane_offset,
+            components=(
+                qsa_indexing(
+                    ratio - 1,
+                    table_expansion=expansion,
+                    coalesce_entries=envs.VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA,
+                    strided_keys=False,
+                    tail_skip=envs.VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
+                    key_lanes=eff_key_lanes,
+                    key_lane_offset=eff_lane_offset,
+                )
+                if envs.VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS
+                else qsa_indexing(
+                    ratio - 1,
+                    table_expansion=expansion,
+                    strided_keys=False,
+                    key_lanes=eff_key_lanes,
+                    key_lane_offset=eff_lane_offset,
+                )
             ),
+            tile_aligned_scores=(
+                envs.VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES
+                if envs.VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS
+                else False
+            ),
+            **short_kw,
             # VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY: as the decode flag, for
             # the prefill chunks' rows (short contexts early in a prompt).
             **(
@@ -2970,6 +3021,20 @@ def _pooled_qsa(
         # ranks here, where XLA fuses the transpose into its consumers.
         qgate = jnp.moveaxis(qgate, 0, 1).reshape(qgate.shape[1], -1)
     if index_state:
+        iq_shard = None
+        if (
+            envs.VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE
+            and token_shard is not None
+            and not token_shard_decode
+            and not envs.VLLM_TPU_QSA_INDEXER_BALANCED_SHARD
+            and rows is None
+            and shared is None
+            and (len(index_qk) % token_shard[1] == 0)
+            and (len(index_qk) // token_shard[1]) > len(context)
+        ):
+            iq_width = len(index_qk) // token_shard[1]
+            iq_base = token_shard[0].reshape(()).astype(jnp.int32) * iq_width
+            iq_shard = (iq_base, iq_width)
         q, k, v, gate, iq, raw = produce(
             qgate,
             key,
@@ -2987,6 +3052,7 @@ def _pooled_qsa(
                 if glueb.prefill_step(len(qgate), len(context), max_query_len)
                 else {}
             ),
+            iq_shard=iq_shard,
         )
     else:
         assert shared is not None and shard is None and token_shard is None, (

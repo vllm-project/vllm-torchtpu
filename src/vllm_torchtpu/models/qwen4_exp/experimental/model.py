@@ -418,6 +418,33 @@ class Qwen4ExpDecoderLayer(nn.Module):
             out_proj = getattr(self.linear_attn, "out_proj", None)
             if out_proj is not None:
                 out_proj.reduce_results = False
+            if (
+                envs.VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8
+                and int(
+                    getattr(
+                        cfg.parallel_config, "prefill_context_parallel_size", 1
+                    )
+                    or 1
+                )
+                <= 1
+            ):
+                from vllm.model_executor.layers.linear import (
+                    UnquantizedLinearMethod,
+                )
+
+                from .quant import enable_fp8_projection
+
+                # Quantize in_proj_qkvz & out_proj; leave in_proj_ba BF16 for
+                # GDN decay-gate precision.
+                for _proj in (
+                    getattr(self.linear_attn, "in_proj_qkvz", None),
+                    out_proj,
+                ):
+                    if _proj is not None and isinstance(
+                        getattr(_proj, "quant_method", None),
+                        UnquantizedLinearMethod,
+                    ):
+                        enable_fp8_projection(_proj)
         else:
             scheduler_cfg = getattr(cfg, "scheduler_config", None)
             self.self_attn = Qwen4ExpQSA(
@@ -474,6 +501,28 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 disable_tp=True,
                 prefix=prefix + ".mlp.shared_expert",
             )
+        if envs.VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8:
+            from vllm.model_executor.layers.linear import (
+                UnquantizedLinearMethod,
+            )
+
+            from .quant import enable_fp8_projection
+
+            for _se in (
+                getattr(self.mlp, "shared_expert", None),
+                getattr(self.mlp, "shared_expert_local", None),
+            ):
+                if _se is None:
+                    continue
+                for _proj in (
+                    getattr(_se, "gate_up_proj", None),
+                    getattr(_se, "down_proj", None),
+                ):
+                    if _proj is not None and isinstance(
+                        getattr(_proj, "quant_method", None),
+                        UnquantizedLinearMethod,
+                    ):
+                        enable_fp8_projection(_proj)
         self.attn_out_full = None
         if index < t.num_hidden_layers and sp.exit_all_to_all_enabled(tp.world_size):
             # Replicated copy of the attention block's TP-sliced output projection

@@ -37,6 +37,27 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from .. import envs
+
+
+def _compact_indices(mask: jax.Array, size: int, fill_value: int) -> jax.Array:
+    """Sort-free equivalent of ``jnp.nonzero(..., size=size, fill_value=...)``."""
+    n = mask.shape[0]
+    lanes = jnp.arange(n, dtype=jnp.int32)
+    mask_b = mask.astype(jnp.bool_)
+    slots = jnp.cumsum(mask_b.astype(jnp.int32)) - 1
+    keep = mask_b & (slots < size)
+    dest = jnp.where(keep, slots, size + lanes)
+    out = jnp.full((size + n,), fill_value, dtype=jnp.int32)
+    return out.at[dest].set(lanes, unique_indices=True)[:size]
+
+
+def _nonzero_indices(mask: jax.Array, size: int, fill_value: int) -> jax.Array:
+    if envs.VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT:
+        return _compact_indices(mask, size, fill_value)
+    (idx,) = jnp.nonzero(mask, size=size, fill_value=fill_value)
+    return idx
+
 
 def main_runs(page, offsets, valid, tile, rows_per_page):
     """Run starts and lengths, each tile's first run and its unique flag.
@@ -60,8 +81,8 @@ def main_runs(page, offsets, valid, tile, rows_per_page):
     )
     begins = valid & ~follows
     ends = valid & ~jnp.concatenate([follows[1:], jnp.zeros((1,), bool)])
-    (start,) = jnp.nonzero(begins, size=tokens, fill_value=0)
-    (end,) = jnp.nonzero(ends, size=tokens, fill_value=-1)
+    start = _nonzero_indices(begins, tokens, 0)
+    end = _nonzero_indices(ends, tokens, -1)
     length = end - start + 1
     per_tile = jnp.sum(begins.reshape(-1, tile), axis=1, dtype=jnp.int32)
     tile_first = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(per_tile)])

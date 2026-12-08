@@ -24,6 +24,7 @@ Prefill reuses KV tiles through block-sparse attention; decode uses batched RPA.
 
 import dataclasses
 import functools
+import math
 from typing import Any
 
 import jax
@@ -1152,6 +1153,27 @@ def _prefill_attention(
             **(
                 {"walk_ring": int(envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_RING)}
                 if envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_RING
+                else {}
+            ),
+            **(
+                {"walk_pipe": int(envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE)}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE
+                and not envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_RING
+                else {}
+            ),
+            **(
+                {"dot16": True}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_DOT16
+                and envs.VLLM_TPU_QSA_PREFILL_UNION_GATHERED
+                and isinstance(k_scale, (int, float))
+                and k_scale > 0
+                and math.frexp(query.shape[-1] ** -0.5 * k_scale)[0] == 0.5
+                else {}
+            ),
+            **(
+                {"vguard_none": True}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE
+                and envs.VLLM_TPU_QSA_PREFILL_UNION_GATHERED
                 else {}
             ),
         )

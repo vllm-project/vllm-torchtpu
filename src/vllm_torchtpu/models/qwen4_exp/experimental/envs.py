@@ -407,6 +407,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_QWEN4_HC_PREFILL_ODD_TILES": env_bool("TPU_QWEN4_HC_PREFILL_ODD_TILES"),
     "TPU_QWEN4_HC_PREFILL_PARTIAL_TILE": env_bool("TPU_QWEN4_HC_PREFILL_PARTIAL_TILE"),
     "TPU_SC_COMBINE_DENSE": lambda: os.getenv("TPU_SC_COMBINE_DENSE", "").strip(),
+    "TPU_STREAMIDX_SC2_OVERLAP": env_bool("TPU_STREAMIDX_SC2_OVERLAP", default=False),
     "USE_MOE_SPARSE_CORE": lambda: bool(int(os.getenv("USE_MOE_SPARSE_CORE") or "1")),
     "VLLM_TPU_BLOCK_TABLE_PACK_DELTA": env_bool("VLLM_TPU_BLOCK_TABLE_PACK_DELTA"),
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE": env_bool(
@@ -438,6 +439,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DRAFT_TOP_TOKENS": env_bool("VLLM_TPU_DRAFT_TOP_TOKENS", default=False),
     "VLLM_TPU_EXTRACT_AFTER_FORWARD": env_bool("VLLM_TPU_EXTRACT_AFTER_FORWARD"),
     "VLLM_TPU_FAST_METADATA_BUILD": env_bool("VLLM_TPU_FAST_METADATA_BUILD"),
+    "VLLM_TPU_FP8_LINEAR_FAST_QUANT": env_bool(
+        "VLLM_TPU_FP8_LINEAR_FAST_QUANT", default=False
+    ),
     "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED": env_bool(
         "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", default=True
     ),
@@ -559,6 +563,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND"),
     "VLLM_TPU_PLE_WRDEFER": env_with_choices(
         "VLLM_TPU_PLE_WRDEFER", "0", ["0", "1", "2", "4", "8"]
+    ),
+    "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8": env_bool(
+        "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8", default=False
     ),
     "VLLM_TPU_PREFLAT_FWD_ARGS": env_bool("VLLM_TPU_PREFLAT_FWD_ARGS"),
     "VLLM_TPU_QSA_COMPRESSED_DCP": env_bool("VLLM_TPU_QSA_COMPRESSED_DCP"),
@@ -731,8 +738,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_INDEX_ROPE_DERIVED": env_strict_bool(
         "VLLM_TPU_QSA_INDEX_ROPE_DERIVED"
     ),
+    "VLLM_TPU_QSA_LOAD_FP8": env_bool("VLLM_TPU_QSA_LOAD_FP8", default=False),
     "VLLM_TPU_QSA_MAIN_KV_DMA_BATCH": env_nonnegative_int(
         "VLLM_TPU_QSA_MAIN_KV_DMA_BATCH", 0
+    ),
+    "VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT": env_bool(
+        "VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT", default=False
     ),
     "VLLM_TPU_QSA_MAIN_RUN_WRITE": env_bool(
         "VLLM_TPU_QSA_MAIN_RUN_WRITE", default=True
@@ -771,14 +782,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_INDEXER_BKV": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_INDEXER_BKV", 256
     ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_INDEXER_BQ": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_INDEXER_BQ", 128
     ),
     "VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK", 0
     ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND": env_bool(
         "VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ", 0
     ),
     "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK", 0
@@ -845,6 +865,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_UNION_COUNT": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_UNION_COUNT", 0
     ),
+    "VLLM_TPU_QSA_PREFILL_UNION_DOT16": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_DOT16", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_FOS": env_int("VLLM_TPU_QSA_PREFILL_UNION_FOS", 0),
     "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str(
         "VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""
@@ -901,8 +924,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN": env_bool(
         "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN"
     ),
+    "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_WALK": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_UNION_WALK", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE", 0
     ),
     "VLLM_TPU_QSA_PREFILL_UNION_WALK_RING": lambda: int(
         env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_WALK_RING", "0", ["0", "3", "4"])()
@@ -916,6 +945,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_QSA_RING_DMA_BATCH", 0
     ),
     "VLLM_TPU_QSA_RING_SELECT": env_bool("VLLM_TPU_QSA_RING_SELECT", default=False),
+    "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT": env_bool(
+        "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT", default=False
+    ),
     "VLLM_TPU_QSA_SCATTER_FREE_META": env_bool(
         "VLLM_TPU_QSA_SCATTER_FREE_META", default=False
     ),
@@ -926,9 +958,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_STATE_COALESCE": env_bool(
         "VLLM_TPU_QSA_STATE_COALESCE", default=False
     ),
+    "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE": env_bool(
+        "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE", default=False
+    ),
     "VLLM_TPU_QSA_TOPK_STATS": env_nonnegative_int("VLLM_TPU_QSA_TOPK_STATS", 0),
     "VLLM_TPU_QSA_UNION_CHAINED_CALLS": env_bool("VLLM_TPU_QSA_UNION_CHAINED_CALLS"),
     "VLLM_TPU_QSA_UNION_LEAN_GLUE": env_bool("VLLM_TPU_QSA_UNION_LEAN_GLUE"),
+    "VLLM_TPU_QSA_UNION_LOCAL_TAKE": env_bool(
+        "VLLM_TPU_QSA_UNION_LOCAL_TAKE", default=False
+    ),
     "VLLM_TPU_QSA_VISIBLE_BYPASS": env_bool("VLLM_TPU_QSA_VISIBLE_BYPASS"),
     "VLLM_TPU_QSA_ZERO_PREFIX_FAST": env_bool(
         "VLLM_TPU_QSA_ZERO_PREFIX_FAST", default=False
@@ -939,6 +977,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_RPA_SCHEDULE_HBM": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM"),
     "VLLM_TPU_RPA_SCHEDULE_HBM_O1S": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM_O1S"),
+    "VLLM_TPU_ROUTER_TOPK_FAST": env_bool("VLLM_TPU_ROUTER_TOPK_FAST", default=False),
     "VLLM_TPU_SAMPLER_CANDIDATES_ONLY": env_bool("VLLM_TPU_SAMPLER_CANDIDATES_ONLY"),
     "VLLM_TPU_SAMPLING_COPIES_WHOLE": env_bool("VLLM_TPU_SAMPLING_COPIES_WHOLE"),
     "VLLM_TPU_SAMPLING_PARAMS_MEMO": env_bool("VLLM_TPU_SAMPLING_PARAMS_MEMO"),

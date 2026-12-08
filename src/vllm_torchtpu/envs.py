@@ -417,6 +417,21 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_PACK_KB3_DMA: bool = False
     VLLM_TPU_GDN_SCATTER_FREE_META: bool = False
     VLLM_TPU_QSA_SCATTER_FREE_META: bool = False
+    VLLM_TPU_ROUTER_TOPK_FAST: bool = False
+    VLLM_TPU_QSA_LOAD_FP8: bool = False
+    VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8: bool = False
+    VLLM_TPU_FP8_LINEAR_FAST_QUANT: bool = False
+    VLLM_TPU_QSA_SC_GATHER_VMEM_FIT: bool = False
+    VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE: bool = False
+    VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS: bool = False
+    VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ: int = 0
+    VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE: bool = False
+    TPU_STREAMIDX_SC2_OVERLAP: bool = False
+    VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT: bool = False
+    VLLM_TPU_QSA_UNION_LOCAL_TAKE: bool = False
+    VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE: int = 0
+    VLLM_TPU_QSA_PREFILL_UNION_DOT16: bool = False
+    VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE: bool = False
 
 
 def env_with_choices(
@@ -581,6 +596,24 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
         return value.strip()
 
     return _get_str_env
+
+
+def env_strict_bool(env_name: str) -> Callable[[], bool]:
+    """Strict default-off boolean knob: unset, ``""``, or ``"0"`` is False;
+    ``"1"`` is True; anything else raises ``ValueError``."""
+
+    def _get_strict_bool_env() -> bool:
+        value = os.getenv(env_name)
+        if value is None:
+            return False
+        stripped = value.strip()
+        if stripped in ("", "0"):
+            return False
+        if stripped == "1":
+            return True
+        raise ValueError(f"{env_name} must be 0 or 1, got {value!r}")
+
+    return _get_strict_bool_env
 
 
 def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
@@ -2469,6 +2502,216 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QSA/StreamIndex metadata: replace scatter/nonzero with VPU prefix sum.
     "VLLM_TPU_QSA_SCATTER_FREE_META": env_bool(
         "VLLM_TPU_QSA_SCATTER_FREE_META", default=False
+    ),
+    # PP=8 FP8 / WT_E0 + WT_A5 + Shot #3 clean QSA/FP8 prefill flags (all default off).
+    "VLLM_TPU_ROUTER_TOPK_FAST": env_bool("VLLM_TPU_ROUTER_TOPK_FAST", default=False),
+    "VLLM_TPU_QSA_LOAD_FP8": env_bool("VLLM_TPU_QSA_LOAD_FP8", default=False),
+    "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8": env_bool(
+        "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8", default=False
+    ),
+    "VLLM_TPU_FP8_LINEAR_FAST_QUANT": env_bool(
+        "VLLM_TPU_FP8_LINEAR_FAST_QUANT", default=False
+    ),
+    "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT": env_bool(
+        "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ", 0
+    ),
+    "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE": env_bool(
+        "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE", default=False
+    ),
+    "TPU_STREAMIDX_SC2_OVERLAP": env_bool("TPU_STREAMIDX_SC2_OVERLAP", default=False),
+    "VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT": env_bool(
+        "VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT", default=False
+    ),
+    "VLLM_TPU_QSA_UNION_LOCAL_TAKE": env_bool(
+        "VLLM_TPU_QSA_UNION_LOCAL_TAKE", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_DOT16": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_DOT16", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE", default=False
+    ),
+    # Mirror experimental-only prefill flags so TpuPlatform.known_env_var_names()
+    # recognizes every served launch env var with zero unread warnings.
+    "QWEN4_EXP_MOE_FP4": env_bool("QWEN4_EXP_MOE_FP4"),
+    "QWEN4_EXP_POOL_SIZING": env_str("QWEN4_EXP_POOL_SIZING", "hbm"),
+    "QWEN4_EXP_STATIC_POOL_FILL": env_int("QWEN4_EXP_STATIC_POOL_FILL", 0),
+    "TPU_MOE_COMBINE_PRESORTED": env_bool("TPU_MOE_COMBINE_PRESORTED"),
+    "TPU_MOE_NONEP_COMBINE_PACKED": env_bool("TPU_MOE_NONEP_COMBINE_PACKED"),
+    "TPU_MOE_NONEP_DISPATCH_CHUNKS": env_with_choices(
+        "TPU_MOE_NONEP_DISPATCH_CHUNKS", "1", ["1", "2", "4"], case_sensitive=False
+    ),
+    "TPU_MOE_NONEP_FUSED_MLP": env_bool("TPU_MOE_NONEP_FUSED_MLP"),
+    "TPU_MOE_NONEP_GATHER": env_with_choices(
+        "TPU_MOE_NONEP_GATHER",
+        "xla",
+        ["xla", "sc_padded", "sc_fp8"],
+        case_sensitive=False,
+    ),
+    "TPU_MOE_NONEP_GMM_BUCKET": env_with_choices(
+        "TPU_MOE_NONEP_GMM_BUCKET", "0", ["0", "32", "64"]
+    ),
+    "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT": env_with_choices(
+        "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "1", ["1", "2"]
+    ),
+    "TPU_MOE_NONEP_PERMUTE": env_with_choices(
+        "TPU_MOE_NONEP_PERMUTE",
+        "sorts",
+        ["sorts", "packed_onehot"],
+        case_sensitive=False,
+    ),
+    "TPU_MOE_NONEP_RFORM_PORT": env_bool("TPU_MOE_NONEP_RFORM_PORT"),
+    "TPU_QWEN4_HC_PREFILL_DOWN_ASM": env_bool("TPU_QWEN4_HC_PREFILL_DOWN_ASM"),
+    "TPU_QWEN4_HC_PREFILL_FOLD": env_bool("TPU_QWEN4_HC_PREFILL_FOLD"),
+    "TPU_QWEN4_HC_PREFILL_FUSED_MIX": env_bool("TPU_QWEN4_HC_PREFILL_FUSED_MIX"),
+    "TPU_QWEN4_HC_PREFILL_NORM": env_with_choices(
+        "TPU_QWEN4_HC_PREFILL_NORM",
+        "vpu",
+        ["vpu", "rows64", "gram", "gram64", "bf16ep", "bf16ep64"],
+        case_sensitive=False,
+    ),
+    "TPU_QWEN4_HC_PREFILL_ODD_TILES": env_bool("TPU_QWEN4_HC_PREFILL_ODD_TILES"),
+    "TPU_QWEN4_HC_PREFILL_PARTIAL_TILE": env_bool("TPU_QWEN4_HC_PREFILL_PARTIAL_TILE"),
+    "TPU_SC_COMBINE_DENSE": env_str("TPU_SC_COMBINE_DENSE", ""),
+    "VLLM_TPU_GDN_PREFILL_BF16_QKV_2D": env_bool("VLLM_TPU_GDN_PREFILL_BF16_QKV_2D"),
+    "VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT": env_bool("VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT"),
+    "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool(
+        "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"
+    ),
+    "VLLM_TPU_PLE_FUSED": env_bool("VLLM_TPU_PLE_FUSED"),
+    "VLLM_TPU_PLE_FUSED_PRECISION": env_with_choices(
+        "VLLM_TPU_PLE_FUSED_PRECISION", "torch", ["torch", "xla"]
+    ),
+    "VLLM_TPU_PLE_FUSED_TAP_MODE": env_with_choices(
+        "VLLM_TPU_PLE_FUSED_TAP_MODE",
+        "slice",
+        ["slice", "roll", "mxu", "single", "single_mxu"],
+    ),
+    "VLLM_TPU_PLE_FUSED_TILE": env_int("VLLM_TPU_PLE_FUSED_TILE", 128),
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": env_bool(
+        "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE", default=True
+    ),
+    "VLLM_TPU_QSA_INDEX_ROPE_DERIVED": env_strict_bool(
+        "VLLM_TPU_QSA_INDEX_ROPE_DERIVED"
+    ),
+    "VLLM_TPU_QSA_MAIN_KV_DMA_BATCH": env_nonnegative_int(
+        "VLLM_TPU_QSA_MAIN_KV_DMA_BATCH", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_EPI_FOLD": env_bool(
+        "VLLM_TPU_QSA_PREFILL_EPI_FOLD", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BKV": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BKV", 256
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_LEAN": env_bool("VLLM_TPU_QSA_PREFILL_LEAN"),
+    "VLLM_TPU_QSA_PREFILL_Q128_FALLBACK": env_bool(
+        "VLLM_TPU_QSA_PREFILL_Q128_FALLBACK", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_QPREP_FUSED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_QPREP_FUSED", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_QPROJ_FILL": env_bool(
+        "VLLM_TPU_QSA_PREFILL_QPROJ_FILL", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_QUERY_TILE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_QUERY_TILE", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_RING_PRODUCER": env_bool(
+        "VLLM_TPU_QSA_PREFILL_RING_PRODUCER", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": env_bool(
+        "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALIGN_GATHER": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_ALIGN_GATHER"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_BF16_SOFTMAX": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_BF16_SOFTMAX", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_CAP": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_CAP", 12288
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_COUNT": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_COUNT", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_FOS": env_int("VLLM_TPU_QSA_PREFILL_UNION_FOS", 0),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS": env_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS", 4
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE", 1024
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_MASK_VIEW": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_MASK_VIEW"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT", 32768
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITS_PLAN": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SC_BITS_PLAN"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK_RING": lambda: int(
+        env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_WALK_RING", "0", ["0", "3", "4"])()
+        or "0"
+    ),
+    "VLLM_TPU_QSA_QCHAIN": env_bool("VLLM_TPU_QSA_QCHAIN", default=False),
+    "VLLM_TPU_QSA_QCHAIN_EDITS": env_str("VLLM_TPU_QSA_QCHAIN_EDITS", "1234"),
+    "VLLM_TPU_QSA_ZERO_PREFIX_FAST": env_bool(
+        "VLLM_TPU_QSA_ZERO_PREFIX_FAST", default=False
     ),
 }
 

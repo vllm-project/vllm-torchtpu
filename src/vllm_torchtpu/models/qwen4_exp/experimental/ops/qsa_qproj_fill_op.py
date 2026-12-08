@@ -174,3 +174,94 @@ def qproj_fill(
         chunk_override=chunk_override,
         precision=precision,
     )
+
+
+def qproj_fill_fp8_jax(
+    hidden: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    *,
+    group_base: int,
+    slots: int,
+    max_query_len: int,
+    chunk_override: int,
+    w8a16_max_rows: int = 0,
+) -> jax.Array:
+    """Scheduled FP8 ``q_proj`` fill when ``VLLM_TPU_QSA_LOAD_FP8=1``.
+
+    Runs ``fp8_linear_jax`` per row slice inside the SparseCore top-k windows
+    so ``VLLM_TPU_QSA_LOAD_FP8`` and ``VLLM_TPU_QSA_PREFILL_QPROJ_FILL``
+    compose bit-identically with full W8A8/W8A16 parity.
+    """
+    from .fp8_linear import fp8_linear_jax
+
+    rows = hidden.shape[0]
+    slices = fill_slices(rows, slots, max_query_len, chunk_override)
+    _TRACED[
+        (
+            int(rows),
+            int(slots),
+            int(max_query_len),
+            int(chunk_override),
+            int(group_base),
+            "fp8",
+        )
+    ] = slices
+    if slices < 1:
+        return fp8_linear_jax(hidden, w_q, w_scale, w8a16_max_rows)
+    # Match full-batch W8A8 vs W8A16 selection so sliced output is bit-identical.
+    slice_w8a16 = w8a16_max_rows if rows <= w8a16_max_rows else 0
+    bounds = [(rows * g // slices) // _ALIGN * _ALIGN for g in range(slices)] + [rows]
+    parts = []
+    for g in range(slices):
+        part = fp8_linear_jax(
+            hidden[bounds[g] : bounds[g + 1]], w_q, w_scale, slice_w8a16
+        )
+        parts.append(
+            xla_metadata.set_xla_metadata(part, _scheduling_group_id=group_base + g)
+        )
+    _log_engaged(rows, slices, group_base, "fp8")
+    return jnp.concatenate(parts, axis=0)
+
+
+QPROJ_FILL_FP8_OP = pallas.jax_op("qwen4_exp::qsa_qproj_fill_fp8", qproj_fill_fp8_jax)
+
+
+@QPROJ_FILL_FP8_OP.register_fake
+def _fake_qproj_fill_fp8(
+    hidden,
+    w_q,
+    w_scale,
+    *,
+    group_base,
+    slots,
+    max_query_len,
+    chunk_override,
+    w8a16_max_rows=0,
+):
+    del w_scale, group_base, slots, max_query_len, chunk_override, w8a16_max_rows
+    return hidden.new_empty((hidden.shape[0], w_q.shape[1]))
+
+
+def qproj_fill_fp8(
+    hidden: torch.Tensor,
+    w_q: torch.Tensor,
+    w_scale: torch.Tensor,
+    slots: int,
+    max_query_len: int,
+    *,
+    group_base: int,
+    chunk_override: int,
+    w8a16_max_rows: int = 0,
+) -> torch.Tensor:
+    """Run FP8 ``q_proj`` through the scheduled fill custom op."""
+    return QPROJ_FILL_FP8_OP(
+        hidden,
+        w_q,
+        w_scale,
+        group_base=group_base,
+        slots=slots,
+        max_query_len=max_query_len,
+        chunk_override=chunk_override,
+        w8a16_max_rows=w8a16_max_rows,
+    )
