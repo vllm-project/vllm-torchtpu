@@ -29,13 +29,15 @@ from starlette.background import BackgroundTask
 # Names: w3 (q38 w3 2bc75911f5), k (q38 K line 9f0c924d16), opener (q38
 # 139d15a14e, PROXY_AFFINITY_KEY=opener), exosimg (the toy_proxy_server.py
 # baked into Exos image f1161cd65, blob bc1e86d1b9, which Exos served pods
-# run instead of this file; J-PXIMG j-31c71ed7). Table:
+# run instead of this file; J-PXIMG j-31c71ed7), legacy (blob 304fc5bd16:
+# this file as it was before exosimg was added, the default proxy that the
+# curve points with no proxy leg ran). Table:
 # q38_bands/merge_1124/README.md.
 _q38_proxy_form = os.environ.get("Q38_PROXY_FORM", "").strip()
 if _q38_proxy_form:
-    if _q38_proxy_form not in ("w3", "k", "opener", "exosimg"):
+    if _q38_proxy_form not in ("w3", "k", "opener", "exosimg", "legacy"):
         raise RuntimeError(
-            "Q38_PROXY_FORM must be unset or one of w3, k, opener, exosimg "
+            "Q38_PROXY_FORM must be unset or one of w3, k, opener, exosimg, legacy "
             f"(got {_q38_proxy_form!r})"
         )
     if __name__ != "__main__":
@@ -57,6 +59,9 @@ if _q38_proxy_form:
         file=_q38_sys.stderr,
         flush=True,
     )
+    # Run the stored copy as it ran when served, with Q38_PROXY_FORM unset:
+    # legacy is a copy of this file and would otherwise refuse its own name.
+    os.environ.pop("Q38_PROXY_FORM", None)
     _q38_runpy.run_path(_q38_proxy_path, run_name="__main__")
     raise SystemExit(0)
 del _q38_proxy_form
