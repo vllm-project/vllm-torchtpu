@@ -286,8 +286,14 @@ def pipelined_fused_moe_gmm(
     )
 
     # There is no gather to make cheaper on a single rank, so quantizing there
-    # would only round the activations for nothing.
-    quantize_ag = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
+    # would only round the activations for nothing. Native fp4 weights run
+    # W4A16: gmm_wrapper keeps their activations in bf16, because FP8
+    # activations lose accuracy there, so their gather stays bf16 too.
+    quantize_ag = (
+        parallel_size > 1
+        and envs.TPU_MOE_FP8_ALL_GATHER
+        and w1.dtype != torch.float4_e2m1fn_x2
+    )
 
     if num_chunks == 1 or parallel_size == 1:
         if parallel_size > 1:
