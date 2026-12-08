@@ -323,3 +323,107 @@ def test_canonicalize_preserves_base_shape_when_physical_blocks_exceed_num_block
     )
     assert pools_fallback[0].export_tensor.shape == (4, 64)
     assert pools_fallback[0].page_size_bytes == 64
+
+
+def test_canonicalize_and_group_indices_glm52_mla_with_indexer():
+    from types import SimpleNamespace
+
+    num_blocks = 8
+    # GLM-5.2 MLA: (nope, rope) tuple per attention layer + standalone indexer k_cache,
+    # all in one UniformTypeKVCacheSpecs group with heterogeneous per-pool page sizes.
+    nope0 = torch.zeros((num_blocks, 4, 128), dtype=torch.int32)  # 2048 B/block
+    rope0 = torch.zeros((num_blocks, 1, 128), dtype=torch.int32)  # 512 B/block
+    idx0 = torch.zeros((num_blocks, 2, 4, 32), dtype=torch.uint8)  # 256 B/block
+    kv_caches = {
+        "model.layers.0.self_attn.attn": (nope0, rope0),
+        "model.layers.0.self_attn.indexer.k_cache": idx0,
+    }
+
+    pools = mc_utils.canonicalize_tpu_kv_pools(kv_caches, num_blocks=num_blocks)
+    assert len(pools) == 3
+    assert [p.page_size_bytes for p in pools] == [2048, 512, 256]
+    assert pools[0].export_tensor is nope0
+    assert pools[1].export_tensor is rope0
+    assert pools[2].export_tensor is idx0
+
+    kv_cfg = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=[
+                    "model.layers.0.self_attn.attn",
+                    "model.layers.0.self_attn.indexer.k_cache",
+                ]
+            )
+        ]
+    )
+    assert mc_utils.build_group_pool_indices(kv_caches, kv_cfg, pools) == {0: [0, 1, 2]}
+
+
+def test_canonicalize_and_group_indices_dsv4_six_group_overlaid():
+    from types import SimpleNamespace
+
+    num_blocks = 16
+    # Mirror DsV4KVCacheAllocator: 5 physical storages overlaid across 6 groups.
+    csa_nope = torch.zeros((num_blocks, 4, 128), dtype=torch.int32)  # pool 0 (2048 B)
+    csa_rope = torch.zeros((num_blocks, 1, 128), dtype=torch.int32)  # pool 1 (512 B)
+    idx_k = torch.zeros((num_blocks, 33, 4, 16), dtype=torch.uint8)  # pool 2 (2112 B)
+    hca_kv = torch.zeros((num_blocks, 4, 4, 128), dtype=torch.uint8)  # pool 3 (2048 B)
+    swa_overflow = torch.zeros((num_blocks, 4, 128), dtype=torch.int32)  # pool 4
+
+    kv_caches = {
+        # Group 0: full attention compressed KV (CSA pair + indexer + HCA).
+        "layers.0.attn": (csa_nope, csa_rope),
+        "layers.0.attn.indexer.k_cache": idx_k,
+        "layers.1.attn": hca_kv,
+        # Group 1: SWA overlaid on CSA NoPE + overflow array.
+        "layers.0.swa_cache": csa_nope,
+        "layers.1.swa_cache": swa_overflow,
+        # Group 2: second SWA group overlaid on CSA NoPE.
+        "layers.2.swa_cache": csa_nope,
+        # Group 3: CSA + indexer compressor states (CSA state aliases (nope, rope)
+        # tuple, but state rows live in nope [0] only).
+        "layers.0.attn.compressor.state_cache": (csa_nope, csa_rope),
+        "layers.0.attn.indexer.compressor.state_cache": idx_k,
+        # Group 4: HCA compressor state overlaid on CSA NoPE.
+        "layers.1.attn.compressor.state_cache": csa_nope,
+        # Group 5: additional indexer state overlaid on idx_k.
+        "layers.2.attn.indexer.compressor.state_cache": idx_k,
+    }
+
+    pools = mc_utils.canonicalize_tpu_kv_pools(kv_caches, num_blocks=num_blocks)
+    assert len(pools) == 5
+    assert [p.page_size_bytes for p in pools] == [2048, 512, 2112, 2048, 2048]
+
+    kv_cfg = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=[
+                    "layers.0.attn",
+                    "layers.0.attn.indexer.k_cache",
+                    "layers.1.attn",
+                ]
+            ),
+            SimpleNamespace(layer_names=["layers.0.swa_cache", "layers.1.swa_cache"]),
+            SimpleNamespace(layer_names=["layers.2.swa_cache"]),
+            SimpleNamespace(
+                layer_names=[
+                    "layers.0.attn.compressor.state_cache",
+                    "layers.0.attn.indexer.compressor.state_cache",
+                ]
+            ),
+            SimpleNamespace(layer_names=["layers.1.attn.compressor.state_cache"]),
+            SimpleNamespace(
+                layer_names=["layers.2.attn.indexer.compressor.state_cache"]
+            ),
+        ]
+    )
+    mapping = mc_utils.build_group_pool_indices(kv_caches, kv_cfg, pools)
+    assert mapping == {
+        0: [0, 1, 2, 3],
+        1: [0, 4],
+        2: [0],
+        # Group 3 excludes pool 1 (csa_rope) because compressor state writes NoPE only.
+        3: [0, 2],
+        4: [0],
+        5: [2],
+    }

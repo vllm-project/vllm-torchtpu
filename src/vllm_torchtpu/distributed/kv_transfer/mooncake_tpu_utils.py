@@ -111,6 +111,39 @@ def _resolve_full_storage_tensor(
     return None
 
 
+# DSv4 compressor state layers alias their compressed-KV layer entry; for CSA
+# layers that entry is a `(nope, rope)` tuple, but compressor state rows are
+# written through the primary NoPE array (`[0]`) only.
+_DSV4_STATE_CACHE_SUFFIX = ".compressor.state_cache"
+
+
+def _iter_layer_tensors(
+    layer_name: str,
+    layer_cache: torch.Tensor | Sequence[torch.Tensor | None] | None,
+    *,
+    state_primary_only: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """Flatten a single `kv_caches` entry (bare tensor or list/tuple view).
+
+    Handles `None` entries gracefully and, when `state_primary_only=True`,
+    skips companion RoPE arrays on DSv4 `.compressor.state_cache` tuples so
+    state-group transfers copy only the primary array holding state rows.
+    """
+    if layer_cache is None:
+        return ()
+    if isinstance(layer_cache, torch.Tensor):
+        return (layer_cache,)
+    tensors = tuple(t for t in layer_cache if t is not None)
+    if (
+        state_primary_only
+        and layer_name.endswith(_DSV4_STATE_CACHE_SUFFIX)
+        and isinstance(layer_cache, tuple)
+        and len(tensors) > 1
+    ):
+        return (tensors[0],)
+    return tensors
+
+
 def canonicalize_tpu_kv_pools(
     kv_caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor]],
     num_blocks: int,
@@ -121,8 +154,9 @@ def canonicalize_tpu_kv_pools(
     `int8` views while preserving each storage's layout-preserving base tensor
     for `mooncake_provider` export.
 
-    Supports both single-tensor attention layers and list/tuple state views
-    (hybrid Mamba / DSv4 layouts) sharing unified block pool storages.
+    Supports single-tensor attention layers, split MLA `(nope, rope)` pairs plus
+    indexer caches (e.g. GLM-5.2), and list/tuple/overlaid state views (hybrid
+    Mamba / DeepSeek-V4 layouts) sharing unified or overlaid block pool storages.
     """
     if num_blocks <= 0:
         raise ValueError(f"num_blocks must be positive, got {num_blocks}")
@@ -132,13 +166,8 @@ def canonicalize_tpu_kv_pools(
     pool_storages: dict[
         int, tuple[torch.UntypedStorage, torch.device, torch.Tensor | None]
     ] = {}
-    for layer_kv_cache in kv_caches.values():
-        state_tensors = (
-            [layer_kv_cache]
-            if isinstance(layer_kv_cache, torch.Tensor)
-            else layer_kv_cache
-        )
-        for tensor in state_tensors:
+    for layer_name, layer_kv_cache in kv_caches.items():
+        for tensor in _iter_layer_tensors(layer_name, layer_kv_cache):
             storage = tensor.untyped_storage()
             ptr = storage.data_ptr()
             candidate = _resolve_full_storage_tensor(tensor, storage.nbytes())
@@ -213,12 +242,9 @@ def build_group_pool_indices(
         matched: set[int] = set()
         for layer_name in getattr(group, "layer_names", ()):
             layer_cache = kv_caches.get(layer_name)
-            if layer_cache is None:
-                continue
-            tensors = (
-                [layer_cache] if isinstance(layer_cache, torch.Tensor) else layer_cache
-            )
-            for tensor in tensors:
+            for tensor in _iter_layer_tensors(
+                layer_name, layer_cache, state_primary_only=True
+            ):
                 idx = ptr_to_idx.get(tensor.untyped_storage().data_ptr())
                 if idx is not None:
                     matched.add(idx)

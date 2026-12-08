@@ -31,9 +31,16 @@ Architecture:
 - Subclasses vLLM's `OffloadingConnector` so `OffloadingConnectorScheduler`
   owns prefix-cache admission, block reuse fencing (`jobs_to_flush`), and
   metrics/event reporting.
-- Overrides `register_kv_caches` to deduplicate TPU unified block pool (UBP)
-  storages into zero-copy 32-byte-aligned `int8` byte views, avoiding
-  per-layer GPU assumptions and fragmenting small per-layer transfers.
+- Overrides `register_kv_caches` to deduplicate TPU unified block pool (UBP),
+  split MLA `(nope, rope)` + indexer (e.g. GLM-5.2), and DeepSeek-V4 overlaid
+  storages into zero-copy 32-byte-aligned `int8` byte views, scoping each
+  prefix-cacheable KV group's transfers to its exact backing arrays (vLLM's
+  `get_offloading_group_ids` automatically excludes non-prefix-cacheable
+  `RunLocalStateSpec` compressor-state groups on DSv4).
+- Supports `DP > 1, TP = 1` on a single host: all DP replicas share identical
+  `(pp, pcp, tp)` shard keys (`r0` under `TP=1`), bind distinct auto-assigned
+  Mooncake ports, and accept `host_segment_size` to split one per-host DRAM
+  budget evenly across all local workers.
 - Records non-blocking TPU stream events at the end of every step carrying new
   store jobs so `MooncakeStoreOffloadingWorker` waits for device writes to
   retire before reading HBM, without adding device idle bubbles.

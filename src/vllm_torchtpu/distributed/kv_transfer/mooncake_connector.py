@@ -83,7 +83,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import RequestStatus
 
@@ -106,6 +106,12 @@ _KV_PARAMS_PROCESSED = "_tpu_mooncake_kv_params_processed"
 _MIB = 1024 * 1024
 _STATS_LOG_INTERVAL_S = 10.0
 _STATS_LOG_EVERY_OPS = 16
+# vLLM reserves block 0 as the null block and points every freed sliding-window
+# page at it, so dead window prefixes must be trimmed and any block 0 remaining
+# in the live window means the producer already recycled that page.
+_NULL_BLOCK_ID = 0
+_IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+_DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
 
 def _new_uuid() -> int:
@@ -157,6 +163,196 @@ def _as_group_block_ids(value: Any) -> dict[int, list[int]] | None:
             return None
         out[gid] = bids
     return out
+
+
+@dataclass(frozen=True)
+class _AttentionGroup:
+    """One paged attention or state KV cache group transferred by P2P."""
+
+    group_id: int
+    block_size: int
+    window_tokens: int | None = None
+    prefix_cacheable: bool = True
+
+
+def _get_ephemeral_port_range(
+    path: str = _IP_LOCAL_PORT_RANGE_PATH,
+) -> tuple[int, int]:
+    """Read the host kernel's ephemeral port range (low, high) from procfs."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            low_str, high_str = f.read().split()[:2]
+        low, high = int(low_str), int(high_str)
+        if 0 < low <= high <= 65535:
+            return low, high
+    except (OSError, ValueError):
+        pass
+    return _DEFAULT_EPHEMERAL_PORT_RANGE
+
+
+def _resolve_dp_coords(vllm_config: VllmConfig) -> tuple[int, int, int]:
+    """Return `(dp_rank, dp_rank_local, dp_size)` for this engine replica.
+
+    Uses `data_parallel_rank_local` when set (falling back to
+    `data_parallel_rank % data_parallel_size_local` when `data_parallel_size_local`
+    is positive) so per-host ZMQ control port offsets stay bounded per host on
+    multi-host DP deployments and remain unique across all local DP ranks on a
+    single host (e.g. `DP=8, TP=1`).
+    """
+    pc = getattr(vllm_config, "parallel_config", None)
+    if pc is None:
+        return 0, 0, 1
+    dp_size = max(1, int(getattr(pc, "data_parallel_size", 1) or 1))
+    dp_rank = max(0, int(getattr(pc, "data_parallel_rank", 0) or 0))
+    raw_local_rank = getattr(pc, "data_parallel_rank_local", None)
+    if raw_local_rank is not None:
+        dp_rank_local = max(0, int(raw_local_rank))
+    else:
+        raw_local_size = int(getattr(pc, "data_parallel_size_local", 0) or 0)
+        dp_rank_local = dp_rank % raw_local_size if raw_local_size > 0 else dp_rank
+    return dp_rank, dp_rank_local, dp_size
+
+
+def _compute_ctrl_port(
+    ctrl_port_base: int,
+    dp_rank_local: int,
+    tp_size: int,
+    tp_rank: int,
+    *,
+    warn_ephemeral: bool = False,
+) -> int:
+    """Compute a rank's ZMQ control port (`0` requests OS ephemeral bind in tests)."""
+    if ctrl_port_base == 0:
+        return 0
+    port = ctrl_port_base + dp_rank_local * tp_size + tp_rank
+    if port < 1 or port > 65535:
+        raise ValueError(
+            f"Computed ctrl_port {port} (base={ctrl_port_base}, "
+            f"dp_rank_local={dp_rank_local}, tp_size={tp_size}, tp_rank={tp_rank}) "
+            "is outside [1, 65535]"
+        )
+    if warn_ephemeral:
+        ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
+        if ephemeral_low <= port <= ephemeral_high:
+            logger.warning(
+                "TPUMooncakeConnector: ctrl_port %d (base=%d + dp_rank_local=%d * "
+                "tp_size=%d + tp_rank=%d) falls inside the host ephemeral port "
+                "range %d..%d; choose ctrl_port outside ip_local_port_range to "
+                "avoid port collisions.",
+                port,
+                ctrl_port_base,
+                dp_rank_local,
+                tp_size,
+                tp_rank,
+                ephemeral_low,
+                ephemeral_high,
+            )
+    return port
+
+
+def _group_block_size(group_spec: Any, default_block_size: int) -> int:
+    block_size = getattr(group_spec, "block_size", None)
+    if block_size is not None:
+        return int(block_size)
+    specs = getattr(group_spec, "kv_cache_specs", None)
+    if specs:
+        first_spec = next(iter(specs.values()))
+        first_bs = getattr(first_spec, "block_size", None)
+        if first_bs is not None:
+            return int(first_bs)
+    return int(default_block_size)
+
+
+def _group_window_tokens(group_spec: Any) -> int | None:
+    """Return a KV cache group's sliding window in tokens, or None for full
+    attention. Unwraps `UniformTypeKVCacheSpecs` (used by DeepSeek-V4 and MLA)
+    whose inner layer specs carry `sliding_window`."""
+    specs = getattr(group_spec, "kv_cache_specs", None)
+    if specs:
+        group_spec = next(iter(specs.values()))
+    window = getattr(group_spec, "sliding_window", None)
+    return int(window) if window else None
+
+
+def _group_prefix_cacheable(group_spec: Any) -> bool:
+    """Whether a KV cache group participates in local prefix caching.
+
+    `RunLocalStateSpec` groups (e.g. DeepSeek-V4 compressor state caches) return
+    `False` so consumer prefix-hit slicing never skips freshly allocated live
+    state pages.
+    """
+    val = getattr(group_spec, "prefix_cacheable", None)
+    if val is not None:
+        return bool(val)
+    specs = getattr(group_spec, "kv_cache_specs", None)
+    if specs:
+        return all(bool(getattr(s, "prefix_cacheable", True)) for s in specs.values())
+    return True
+
+
+def _skipped_window_pages(
+    *, num_tokens: int, page_tokens: int, window_tokens: int | None
+) -> int:
+    """Leading pages of a sliding-window block table that hold no live KV.
+
+    Mirrors `SlidingWindowManager.get_num_skipped_tokens`.
+    """
+    if not window_tokens:
+        return 0
+    skipped_tokens = max(0, int(num_tokens) - int(window_tokens) + 1)
+    return skipped_tokens // int(page_tokens)
+
+
+def _trim_window_pages(
+    block_ids: Sequence[int],
+    *,
+    num_tokens: int,
+    page_tokens: int,
+    window_tokens: int | None,
+    group_label: str,
+) -> list[int]:
+    """Drop the dead null-block prefix left behind a sliding window."""
+    ids = [int(block_id) for block_id in block_ids]
+    skipped = min(
+        _skipped_window_pages(
+            num_tokens=num_tokens, page_tokens=page_tokens, window_tokens=window_tokens
+        ),
+        len(ids),
+    )
+    if not skipped:
+        return ids
+    dropped, kept = ids[:skipped], ids[skipped:]
+    if any(block_id != _NULL_BLOCK_ID for block_id in dropped):
+        raise ValueError(
+            "TPUMooncakeConnector sliding-window trim dropped non-null block(s): "
+            f"group={group_label}, dropped={dropped}, ids={ids}, skipped={skipped}, "
+            f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
+            f"window={window_tokens}"
+        )
+    if len(set(kept)) != len(kept):
+        raise ValueError(
+            "TPUMooncakeConnector sliding-window block table repeats a page after "
+            f"trimming: group={group_label}, kept={kept}, ids={ids}, "
+            f"skipped={skipped}, num_tokens={num_tokens}, "
+            f"page_tokens={page_tokens}, window={window_tokens}"
+        )
+    return kept
+
+
+def _recycled_transfer_pages(
+    block_ids: Sequence[int],
+    *,
+    num_tokens: int,
+    page_tokens: int,
+    window_tokens: int | None,
+) -> int:
+    """Count null-block entries remaining inside a windowed group's live range."""
+    skipped = _skipped_window_pages(
+        num_tokens=num_tokens, page_tokens=page_tokens, window_tokens=window_tokens
+    )
+    return sum(
+        1 for block_id in tuple(block_ids)[skipped:] if int(block_id) == _NULL_BLOCK_ID
+    )
 
 
 def _select_committed_mamba_block(
@@ -371,9 +567,8 @@ class TPUMooncakeConnectorScheduler:
         self.is_producer = bool(self.kv_transfer_config.is_kv_producer)
         self.block_size = int(vllm_config.cache_config.block_size)
 
-        self._attention_groups: list[tuple[int, int]] = []
+        self._attention_groups: list[_AttentionGroup] = []
         self._mamba_groups: list[tuple[int, int]] = []
-        self._has_sliding_window = False
         groups = (
             getattr(kv_cache_config, "kv_cache_groups", None)
             if kv_cache_config is not None
@@ -386,29 +581,41 @@ class TPUMooncakeConnectorScheduler:
                     spec_blocks = int(getattr(spec, "num_speculative_blocks", 0))
                     self._mamba_groups.append((gid, spec_blocks))
                 else:
-                    group_bs = int(getattr(spec, "block_size", self.block_size))
-                    self._attention_groups.append((gid, group_bs))
-                    if isinstance(spec, SlidingWindowSpec):
-                        self._has_sliding_window = True
+                    self._attention_groups.append(
+                        _AttentionGroup(
+                            group_id=gid,
+                            block_size=_group_block_size(spec, self.block_size),
+                            window_tokens=_group_window_tokens(spec),
+                            prefix_cacheable=_group_prefix_cacheable(spec),
+                        )
+                    )
         if not self._attention_groups and not self._mamba_groups:
-            self._attention_groups.append((0, self.block_size))
+            self._attention_groups.append(_AttentionGroup(0, self.block_size))
 
+        self._has_sliding_window = any(
+            g.window_tokens is not None for g in self._attention_groups
+        )
         self._is_hybrid = bool(self._mamba_groups) or len(self._attention_groups) > 1
+        self._uses_grouped_transfer = self._is_hybrid or self._has_sliding_window
         self._truncates_prompt = bool(self._mamba_groups) or self._has_sliding_window
         self._transfer_group_ids: tuple[int, ...] = tuple(
             sorted(
-                [gid for gid, _ in self._attention_groups]
+                [g.group_id for g in self._attention_groups]
                 + [gid for gid, _ in self._mamba_groups]
             )
         )
 
         pc = vllm_config.parallel_config
-        self.dp_rank = int(pc.data_parallel_rank) if pc is not None else 0
+        self.dp_rank, self.dp_rank_local, self.dp_size = _resolve_dp_coords(vllm_config)
         self.tp_size = int(pc.tensor_parallel_size) if pc is not None else 1
 
         self.ctrl_endpoints: list[str] = [
             f"tcp://{config.remote_hosts[r]}:"
-            f"{config.ctrl_port_base + self.dp_rank * self.tp_size + r}"
+            f"{
+                _compute_ctrl_port(
+                    config.ctrl_port_base, self.dp_rank_local, self.tp_size, r
+                )
+            }"
             for r in range(self.tp_size)
         ]
 
@@ -508,11 +715,17 @@ class TPUMooncakeConnectorScheduler:
                         f"block ID, got {len(group_blocks[mamba_gid])}"
                     )
             params["remote_group_block_ids"] = group_blocks
-        elif self._is_hybrid:
-            return "hybrid model requires remote_group_block_ids in kv_transfer_params"
+        elif self._uses_grouped_transfer:
+            return (
+                "hybrid or sliding-window model requires remote_group_block_ids "
+                "in kv_transfer_params"
+            )
 
-        if self._is_hybrid and "num_tokens" not in params:
-            return "hybrid model requires num_tokens in kv_transfer_params"
+        if self._uses_grouped_transfer and "num_tokens" not in params:
+            return (
+                "hybrid or sliding-window model requires num_tokens "
+                "in kv_transfer_params"
+            )
 
         params["uuid"] = uuid
         params["remote_block_ids"] = remote_block_ids
@@ -552,7 +765,12 @@ class TPUMooncakeConnectorScheduler:
         assert isinstance(params, dict)
         if params.get(_KV_PARAMS_PROCESSED):
             return 0, False
-        assert num_computed_tokens % self.block_size == 0
+        align_block_size = (
+            min(g.block_size for g in self._attention_groups)
+            if self._uses_grouped_transfer and self._attention_groups
+            else self.block_size
+        )
+        assert num_computed_tokens % align_block_size == 0
         assert request.prompt_token_ids is not None
 
         if "num_tokens" in params:
@@ -658,29 +876,56 @@ class TPUMooncakeConnectorScheduler:
         primary_local: list[int] = []
         primary_remote: list[int] = []
 
-        for gid, group_bs in self._attention_groups:
+        for group in self._attention_groups:
+            gid = group.group_id
+            group_bs = group.block_size
             if gid >= len(grouped_block_ids):
                 raise ValueError(
                     "Attention KV cache group missing from decode allocation: "
                     f"group={gid}, groups={len(grouped_block_ids)}"
                 )
-            if skip_tokens % group_bs != 0:
-                raise ValueError(
-                    "Local prefix hit must align to attention block size: "
-                    f"skip_tokens={skip_tokens}, block_size={group_bs}"
-                )
             expected_pages = (num_tokens + group_bs - 1) // group_bs
-            prefix_pages = skip_tokens // group_bs
+            skipped_pages = _skipped_window_pages(
+                num_tokens=num_tokens,
+                page_tokens=group_bs,
+                window_tokens=group.window_tokens,
+            )
+            expected_kept = expected_pages - skipped_pages
             local_all = list(grouped_block_ids[gid])
-            remote_all = list(remote_group_blocks[gid])
-            if len(remote_all) != expected_pages or len(local_all) < expected_pages:
+            remote_kept = list(remote_group_blocks[gid])
+            if len(remote_kept) != expected_kept or len(local_all) < expected_pages:
                 raise ValueError(
                     "Hybrid attention block count mismatch in TPUMooncakeConnector: "
-                    f"group={gid}, expected={expected_pages}, "
-                    f"local={len(local_all)}, remote={len(remote_all)}"
+                    f"group={gid}, expected_pages={expected_pages}, "
+                    f"expected_kept={expected_kept}, "
+                    f"local={len(local_all)}, remote={len(remote_kept)}"
                 )
-            local_slice = local_all[prefix_pages:expected_pages]
-            remote_slice = remote_all[prefix_pages:expected_pages]
+            if group.window_tokens and any(b == _NULL_BLOCK_ID for b in remote_kept):
+                raise ValueError(
+                    "Producer published null block(s) inside live sliding window: "
+                    f"group={gid}, remote={remote_kept}, num_tokens={num_tokens}, "
+                    f"window={group.window_tokens}"
+                )
+            local_kept = _trim_window_pages(
+                local_all[:expected_pages],
+                num_tokens=num_tokens,
+                page_tokens=group_bs,
+                window_tokens=group.window_tokens,
+                group_label=f"g{gid}",
+            )
+            if skip_tokens > 0 and group.prefix_cacheable:
+                if skip_tokens % group_bs != 0:
+                    raise ValueError(
+                        "Local prefix hit must align to attention block size: "
+                        f"skip_tokens={skip_tokens}, block_size={group_bs}"
+                    )
+                prefix_pages = skip_tokens // group_bs
+                kept_skip = max(0, prefix_pages - skipped_pages)
+                local_slice = local_kept[kept_skip:]
+                remote_slice = remote_kept[kept_skip:]
+            else:
+                local_slice = local_kept
+                remote_slice = remote_kept
             if local_slice:
                 group_transfers.append((gid, local_slice, remote_slice))
             if not primary_local:
@@ -757,7 +1002,7 @@ class TPUMooncakeConnectorScheduler:
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
-        if len(block_ids) == 1 and not self._is_hybrid:
+        if len(block_ids) == 1 and not self._uses_grouped_transfer:
             return self.request_finished(request, block_ids[0])
         if not self.is_producer:
             return False, None
@@ -783,25 +1028,59 @@ class TPUMooncakeConnectorScheduler:
         primary_attn_blocks: list[int] = []
         all_send_blocks: list[int] = []
 
-        for gid, group_bs in self._attention_groups:
+        for group in self._attention_groups:
+            gid = group.group_id
+            group_bs = group.block_size
             if gid >= len(block_ids):
                 raise ValueError(
                     "Attention KV cache group absent from producer block tables: "
                     f"group={gid}, groups={len(block_ids)}"
                 )
             expected_pages = (num_tokens + group_bs - 1) // group_bs
-            group_blocks = [int(b) for b in block_ids[gid][:expected_pages]]
-            if len(group_blocks) != expected_pages:
+            raw_blocks = [int(b) for b in block_ids[gid][:expected_pages]]
+            if len(raw_blocks) != expected_pages:
                 logger.warning(
                     "TPUMooncakeConnector: skipping hybrid transfer for req_id=%s "
                     "(group %d has %d blocks, expected %d for %d tokens)",
                     request.request_id,
                     gid,
-                    len(group_blocks),
+                    len(raw_blocks),
                     expected_pages,
                     num_tokens,
                 )
                 return False, {}
+            if group.window_tokens:
+                dead_pages = _recycled_transfer_pages(
+                    raw_blocks,
+                    num_tokens=num_tokens,
+                    page_tokens=group_bs,
+                    window_tokens=group.window_tokens,
+                )
+                if dead_pages:
+                    logger.error(
+                        "TPUMooncakeConnector: skipping transfer for req_id=%s: "
+                        "producer ran to %d computed tokens and recycled %d "
+                        "sliding-window page(s) still needed for the %d-token "
+                        "handoff prefix in group %d (window=%d, page=%d); "
+                        "decode will prefill locally.",
+                        request.request_id,
+                        computed_tokens,
+                        dead_pages,
+                        num_tokens,
+                        gid,
+                        group.window_tokens,
+                        group_bs,
+                    )
+                    return False, {}
+                group_blocks = _trim_window_pages(
+                    raw_blocks,
+                    num_tokens=num_tokens,
+                    page_tokens=group_bs,
+                    window_tokens=group.window_tokens,
+                    group_label=f"g{gid}",
+                )
+            else:
+                group_blocks = raw_blocks
             remote_group_block_ids[str(gid)] = group_blocks
             if not primary_attn_blocks:
                 primary_attn_blocks = group_blocks
@@ -819,7 +1098,7 @@ class TPUMooncakeConnectorScheduler:
             remote_group_block_ids[str(mamba_gid)] = [committed_block]
             all_send_blocks.append(committed_block)
 
-        if not remote_group_block_ids:
+        if not remote_group_block_ids or not all_send_blocks:
             return False, {}
 
         uuid = _new_uuid()
@@ -878,8 +1157,7 @@ class TPUMooncakeConnectorWorker:
         resolved_rank, resolved_size = _resolve_tp_rank_and_size(vllm_config)
         self.tp_rank = resolved_rank if tp_rank is None else tp_rank
         self.tp_size = resolved_size if tp_size is None else tp_size
-        pc = vllm_config.parallel_config
-        self.dp_rank = int(pc.data_parallel_rank) if pc is not None else 0
+        self.dp_rank, self.dp_rank_local, self.dp_size = _resolve_dp_coords(vllm_config)
 
         self._pool_tensors: list[torch.Tensor] = []
         self._page_sizes: list[int] = []
@@ -903,9 +1181,14 @@ class TPUMooncakeConnectorWorker:
         self._failed_recving: set[ReqId] = set()
 
         # Decode pull thread pool
+        pull_thread_prefix = (
+            f"mc-p2p-dp{self.dp_rank}-r{self.tp_rank}"
+            if self.dp_size > 1
+            else f"mc-p2p-r{self.tp_rank}"
+        )
         self._executor = ThreadPoolExecutor(
             max_workers=config.transfer_threads,
-            thread_name_prefix=f"mc-p2p-r{self.tp_rank}",
+            thread_name_prefix=pull_thread_prefix,
         )
 
         # Stats & log throttling
@@ -928,6 +1211,7 @@ class TPUMooncakeConnectorWorker:
         with self._lock:
             return {
                 "rank": self.tp_rank,
+                "dp_rank": self.dp_rank,
                 "is_producer": int(self.is_producer),
                 "pulls_attempted": self._pulls_attempted,
                 "pulls_succeeded": self._pulls_succeeded,
@@ -954,6 +1238,7 @@ class TPUMooncakeConnectorWorker:
             else 0.0
         )
         role = "producer" if stats["is_producer"] else "consumer"
+        dp_suffix = f" dp={stats['dp_rank']}" if self.dp_size > 1 else ""
         return (
             f"[TPUMooncakeConnector] rank={stats['rank']} role={role} stats: "
             f"pulls_attempted={stats['pulls_attempted']} "
@@ -967,7 +1252,7 @@ class TPUMooncakeConnectorWorker:
             f"pull_bw_gbs={bw_gbs:.2f} "
             f"sends_reg={stats['sends_registered']} "
             f"sends_done={stats['sends_completed']} "
-            f"sends_expired={stats['sends_expired']}"
+            f"sends_expired={stats['sends_expired']}{dp_suffix}"
         )
 
     def _maybe_log_stats(self, *, force: bool = False) -> None:
@@ -1059,10 +1344,12 @@ class TPUMooncakeConnectorWorker:
         )
 
     def _start_producer_control_server(self) -> None:
-        bind_port = (
-            0
-            if self.config.ctrl_port_base == 0
-            else self.config.ctrl_port_base + self.dp_rank * self.tp_size + self.tp_rank
+        bind_port = _compute_ctrl_port(
+            self.config.ctrl_port_base,
+            self.dp_rank_local,
+            self.tp_size,
+            self.tp_rank,
+            warn_ephemeral=True,
         )
         sock = self._zmq_ctx.socket(zmq.ROUTER)
         sock.setsockopt(zmq.LINGER, 0)
@@ -1074,10 +1361,15 @@ class TPUMooncakeConnectorWorker:
         else:
             self.ctrl_endpoint = bound_endpoint
 
+        ctrl_thread_name = (
+            f"mc-p2p-ctrl-dp{self.dp_rank}-r{self.tp_rank}"
+            if self.dp_size > 1
+            else f"mc-p2p-ctrl-r{self.tp_rank}"
+        )
         self._ctrl_thread = threading.Thread(
             target=self._control_loop,
             args=(sock,),
-            name=f"mc-p2p-ctrl-r{self.tp_rank}",
+            name=ctrl_thread_name,
             daemon=True,
         )
         self._ctrl_thread.start()

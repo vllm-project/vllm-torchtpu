@@ -1183,3 +1183,445 @@ def test_qwen35_four_group_ubp_base_shape_p2p_and_offload(monkeypatch):
         p_worker.shutdown()
         if offload_worker is not None:
             offload_worker.shutdown()
+
+
+def test_dp8_tp1_port_isolation_and_cross_dp_mla_p2p_transfer(monkeypatch):
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    def _make_dp_cfg(
+        *,
+        is_producer: bool,
+        dp_rank: int,
+        dp_size: int = 8,
+        dp_size_local: int = 8,
+        dp_rank_local: int | None = None,
+        block_size: int = 128,
+    ):
+        return SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                is_kv_producer=is_producer,
+                kv_connector_extra_config={},
+            ),
+            cache_config=SimpleNamespace(block_size=block_size),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                data_parallel_size=dp_size,
+                data_parallel_size_local=dp_size_local,
+                data_parallel_rank=dp_rank,
+                data_parallel_rank_local=dp_rank_local,
+            ),
+        )
+
+    # Single-host DP=8, TP=1: all 8 local DP ranks get distinct ZMQ ctrl ports.
+    single_host_ports = []
+    for dp_r in range(8):
+        vcfg = _make_dp_cfg(is_producer=True, dp_rank=dp_r, dp_rank_local=dp_r)
+        p2p_cfg = parse_mooncake_p2p_config(
+            vcfg, {"local_hostname": "10.0.0.1", "ctrl_port": 27600}
+        )
+        sched = TPUMooncakeConnectorScheduler(vcfg, p2p_cfg)
+        assert len(sched.ctrl_endpoints) == 1
+        single_host_ports.append(sched.ctrl_endpoints[0])
+    assert single_host_ports == [f"tcp://10.0.0.1:{27600 + r}" for r in range(8)]
+
+    # Multi-host DP=16, DP_local=8, TP=1: host 1 dp_rank=10 wraps to local offset 2.
+    multihost_cfg = _make_dp_cfg(
+        is_producer=True, dp_rank=10, dp_size=16, dp_size_local=8, dp_rank_local=None
+    )
+    mh_p2p_cfg = parse_mooncake_p2p_config(
+        multihost_cfg, {"local_hostname": "10.0.0.2", "ctrl_port": 27600}
+    )
+    mh_sched = TPUMooncakeConnectorScheduler(multihost_cfg, mh_p2p_cfg)
+    assert mh_sched.ctrl_endpoints == ["tcp://10.0.0.2:27602"]
+
+    # Cross-DP P2P: Prefill DP rank 2 -> Decode DP rank 5 with GLM-5.2 MLA
+    # (nope, rope) + DSA indexer caches wrapped in UniformTypeKVCacheSpecs.
+    num_blocks = 8
+    mla_group_spec = SimpleNamespace(
+        block_size=128,
+        kv_cache_specs={
+            "layers.0.attn": SimpleNamespace(block_size=128, sliding_window=None),
+            "layers.0.indexer.k_cache": SimpleNamespace(
+                block_size=128, sliding_window=None
+            ),
+        },
+    )
+    kv_cfg = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_spec=mla_group_spec,
+                layer_names=["layers.0.attn", "layers.0.indexer.k_cache"],
+            )
+        ],
+    )
+    p_vcfg = _make_dp_cfg(is_producer=True, dp_rank=2, dp_rank_local=2)
+    d_vcfg = _make_dp_cfg(is_producer=False, dp_rank=5, dp_rank_local=5)
+    p_sched = TPUMooncakeConnectorScheduler(
+        p_vcfg, _make_p2p_config(ctrl_port_base=0), kv_cache_config=kv_cfg
+    )
+    d_sched = TPUMooncakeConnectorScheduler(
+        d_vcfg, _make_p2p_config(ctrl_port_base=0), kv_cache_config=kv_cfg
+    )
+    assert p_sched._has_sliding_window is False
+    assert p_sched._truncates_prompt is False
+
+    p_engine = _FakeTransferEngine(rpc_port=15302)
+    d_engine = _FakeTransferEngine(rpc_port=15305)
+    p_worker = TPUMooncakeConnectorWorker(
+        p_vcfg,
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: p_engine,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(0x1000_0000),
+    )
+    d_worker = TPUMooncakeConnectorWorker(
+        d_vcfg,
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: d_engine,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(0x5000_0000),
+    )
+
+    try:
+        p_kv = {
+            "layers.0.attn": (
+                torch.zeros((num_blocks, 4, 32), dtype=torch.int32),  # 512 B/blk
+                torch.zeros((num_blocks, 1, 32), dtype=torch.int32),  # 128 B/blk
+            ),
+            "layers.0.indexer.k_cache": torch.zeros(
+                (num_blocks, 2, 4, 32), dtype=torch.uint8
+            ),  # 256 B/blk
+        }
+        d_kv = {
+            "layers.0.attn": (
+                torch.zeros((num_blocks, 4, 32), dtype=torch.int32),
+                torch.zeros((num_blocks, 1, 32), dtype=torch.int32),
+            ),
+            "layers.0.indexer.k_cache": torch.zeros(
+                (num_blocks, 2, 4, 32), dtype=torch.uint8
+            ),
+        }
+        p_worker.register_kv_caches(p_kv)
+        d_worker.register_kv_caches(d_kv)
+
+        req_p = SimpleNamespace(
+            request_id="req-glm-dp2-to-dp5",
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            num_computed_tokens=256,
+            num_prompt_tokens=256,
+            prompt_token_ids=list(range(256)),
+            kv_transfer_params=None,
+        )
+        delay_free, params = p_sched.request_finished_all_groups(req_p, ([2, 3],))
+        assert delay_free is True
+        assert params is not None
+        hs = p_worker.get_handshake_metadata()
+        assert hs is not None
+        params["remote_ctrl_endpoints"] = [hs.ctrl_endpoint]
+
+        p_worker.process_send_load(p_sched.build_connector_meta())
+
+        req_d = SimpleNamespace(
+            request_id="req-glm-dp2-to-dp5",
+            prompt_token_ids=list(range(256)),
+            num_prompt_tokens=256,
+            kv_transfer_params=dict(params),
+        )
+        assert d_sched.get_num_new_matched_tokens(req_d, 0) == (256, True)
+        d_sched.update_state_after_alloc(req_d, _fake_blocks([5, 6]), 256)
+        d_worker.process_send_load(
+            d_sched.build_connector_meta(), wait_for_completion=True
+        )
+
+        assert d_worker.get_transfer_results(set()).finished_recving == {
+            "req-glm-dp2-to-dp5"
+        }
+        assert p_worker.get_transfer_results(set()).finished_sending == {
+            "req-glm-dp2-to-dp5"
+        }
+        assert len(d_engine.read_calls) == 1
+        _, _, _, lengths = d_engine.read_calls[0]
+        # 2 coalesced blocks across nope (512B), rope (128B), indexer (256B).
+        assert lengths == [2 * 512, 2 * 128, 2 * 256]
+        stats_line = d_worker._format_stats_line(d_worker.get_transfer_stats())
+        assert "[TPUMooncakeConnector] rank=0 role=consumer stats:" in stats_line
+        assert stats_line.endswith(" dp=5")
+    finally:
+        d_worker.shutdown()
+        p_worker.shutdown()
+
+
+def test_dsv4_six_group_overlaid_p2p_window_trim_prefix_hit_and_recycled_guard(
+    monkeypatch,
+):
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    def _uniform_spec(
+        block_size: int,
+        window: int | None,
+        layer_names: list[str],
+        *,
+        prefix_cacheable: bool = True,
+    ):
+        inner = {
+            name: SimpleNamespace(
+                block_size=block_size,
+                sliding_window=window,
+                prefix_cacheable=prefix_cacheable,
+            )
+            for name in layer_names
+        }
+        # Mirrors UniformTypeKVCacheSpecs: wrapper has block_size & kv_cache_specs,
+        # NOT a top-level sliding_window attribute.
+        return SimpleNamespace(
+            block_size=block_size,
+            kv_cache_specs=inner,
+            prefix_cacheable=prefix_cacheable,
+        )
+
+    num_blocks = 200
+    groups_meta = [
+        # g0: full attn (CSA + idx + HCA), bs=1024, no window, prefix_cacheable=True
+        (
+            1024,
+            None,
+            ["layers.0.attn", "layers.0.attn.indexer.k_cache", "layers.1.attn"],
+            True,
+        ),
+        # g1: SWA, bs=128, window=128, prefix_cacheable=True
+        (128, 128, ["layers.0.swa_cache", "layers.1.swa_cache"], True),
+        # g2: SWA, bs=128, window=128, prefix_cacheable=True
+        (128, 128, ["layers.2.swa_cache"], True),
+        # g3: CSA+idx state, bs=32, window=8, RunLocalStateSpec (prefix_cacheable=False)
+        (
+            32,
+            8,
+            [
+                "layers.0.attn.compressor.state_cache",
+                "layers.0.attn.indexer.compressor.state_cache",
+            ],
+            False,
+        ),
+        # g4: HCA state, bs=16, window=8, RunLocalStateSpec (prefix_cacheable=False)
+        (16, 8, ["layers.1.attn.compressor.state_cache"], False),
+        # g5: idx state, bs=32, window=128, RunLocalStateSpec (prefix_cacheable=False)
+        (32, 128, ["layers.2.attn.indexer.compressor.state_cache"], False),
+    ]
+    kv_cfg = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_spec=_uniform_spec(bs, win, names, prefix_cacheable=cacheable),
+                layer_names=names,
+            )
+            for bs, win, names, cacheable in groups_meta
+        ],
+    )
+
+    p_vcfg = _make_vllm_config(is_producer=True, tp_size=1, block_size=1024)
+    d_vcfg = _make_vllm_config(is_producer=False, tp_size=1, block_size=1024)
+    p_sched = TPUMooncakeConnectorScheduler(
+        p_vcfg, _make_p2p_config(ctrl_port_base=0), kv_cache_config=kv_cfg
+    )
+    d_sched = TPUMooncakeConnectorScheduler(
+        d_vcfg, _make_p2p_config(ctrl_port_base=0), kv_cache_config=kv_cfg
+    )
+    # UniformTypeKVCacheSpecs must unwrap sliding_window and enable P truncation.
+    assert p_sched._has_sliding_window is True
+    assert p_sched._truncates_prompt is True
+
+    # Prompt of 1101 tokens -> P truncates to 1100 tokens.
+    p_req = SimpleNamespace(
+        request_id="req-dsv4-1",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=1100,
+        num_prompt_tokens=1101,
+        prompt_token_ids=list(range(1101)),
+        _all_token_ids=list(range(1101)),
+        kv_transfer_params=None,
+    )
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == 1100
+
+    # Expected pages & leading null blocks (0) at num_tokens = 1100:
+    # g0 (bs=1024, win=None): 2 pages -> [10, 11]
+    # g1 (bs=128, win=128): 9 pages, skipped=(1100-128+1)//128=7 -> [0]*7 + [20, 21]
+    # g2 (bs=128, win=128): 9 pages, skipped=7 -> [0]*7 + [30, 31]
+    # g3 (bs=32, win=8): 35 pages, skipped=(1100-8+1)//32=34 -> [0]*34 + [40]
+    # g4 (bs=16, win=8): 69 pages, skipped=(1100-8+1)//16=68 -> [0]*68 + [50]
+    # g5 (bs=32, win=128): 35 pages, skipped=(1100-128+1)//32=30 -> [0]*30 + [60..64]
+    p_block_tables = (
+        [10, 11],
+        [0] * 7 + [20, 21],
+        [0] * 7 + [30, 31],
+        [0] * 34 + [40],
+        [0] * 68 + [50],
+        [0] * 30 + [60, 61, 62, 63, 64],
+    )
+    delay_free, params = p_sched.request_finished_all_groups(p_req, p_block_tables)
+    assert delay_free is True
+    assert params is not None
+    assert params["num_tokens"] == 1100
+    # Null block 0 must be stripped from every windowed group's published table.
+    assert params["remote_group_block_ids"] == {
+        "0": [10, 11],
+        "1": [20, 21],
+        "2": [30, 31],
+        "3": [40],
+        "4": [50],
+        "5": [60, 61, 62, 63, 64],
+    }
+
+    # Decode has a 1024-token local prefix hit (skip_tokens=1024, external=76):
+    # - g0 (prefix_cacheable): skip page 0 -> pull only page 1 (local 111 <- remote 11)
+    # - g1 (prefix_cacheable, skipped=7, prefix=8): kept_skip=1 -> skip cached page 7,
+    #   pull only page 8 (local 121 <- remote 21)!
+    # - g2 (prefix_cacheable, skipped=7, prefix=8): pull only page 8 (local 131 <- 31)
+    # - g3 (RunLocalStateSpec, prefix_cacheable=False): pull live pages ([140] <- [40])
+    # - g4 (RunLocalStateSpec, prefix_cacheable=False): pull live pages ([150] <- [50])
+    # - g5 (RunLocalStateSpec, prefix_cacheable=False, skipped=30, prefix=32):
+    #   MUST pull ALL 5 live pages ([160..164] <- [60..64]), NOT skip 30..31!
+    d_req = SimpleNamespace(
+        request_id="req-dsv4-1",
+        prompt_token_ids=list(range(1101)),
+        num_prompt_tokens=1101,
+        kv_transfer_params=dict(params),
+    )
+    assert d_sched.get_num_new_matched_tokens(d_req, 1024) == (76, True)
+    d_block_tables = (
+        [110, 111],
+        [0] * 7 + [120, 121],
+        [0] * 7 + [130, 131],
+        [0] * 34 + [140],
+        [0] * 68 + [150],
+        [0] * 30 + [160, 161, 162, 163, 164],
+    )
+    d_sched.update_state_after_alloc(
+        d_req,
+        SimpleNamespace(get_block_ids=lambda: d_block_tables),
+        num_external_tokens=76,
+    )
+    d_meta = d_sched.build_connector_meta()
+    load_meta = d_meta.reqs_to_load["req-dsv4-1"]
+    assert load_meta.group_transfers == [
+        (0, [111], [11]),
+        (1, [121], [21]),
+        (2, [131], [31]),
+        (3, [140], [40]),
+        (4, [150], [50]),
+        (5, [160, 161, 162, 163, 164], [60, 61, 62, 63, 64]),
+    ]
+
+    # End-to-end worker pull over overlaid physical storages.
+    def _make_dsv4_kv():
+        csa_nope = torch.zeros((num_blocks, 4, 32), dtype=torch.int32)  # 512 B
+        csa_rope = torch.zeros((num_blocks, 1, 32), dtype=torch.int32)  # 128 B
+        idx_k = torch.zeros((num_blocks, 4, 4, 16), dtype=torch.uint8)  # 256 B
+        hca_kv = torch.zeros((num_blocks, 4, 4, 32), dtype=torch.uint8)  # 512 B
+        swa_ovf = torch.zeros((num_blocks, 4, 32), dtype=torch.int32)  # 512 B
+        return {
+            "layers.0.attn": (csa_nope, csa_rope),
+            "layers.0.attn.indexer.k_cache": idx_k,
+            "layers.1.attn": hca_kv,
+            "layers.0.swa_cache": csa_nope,
+            "layers.1.swa_cache": swa_ovf,
+            "layers.2.swa_cache": csa_nope,
+            "layers.0.attn.compressor.state_cache": (csa_nope, csa_rope),
+            "layers.0.attn.indexer.compressor.state_cache": idx_k,
+            "layers.1.attn.compressor.state_cache": csa_nope,
+            "layers.2.attn.indexer.compressor.state_cache": idx_k,
+        }
+
+    p_engine = _FakeTransferEngine(rpc_port=15401)
+    d_engine = _FakeTransferEngine(rpc_port=15402)
+    p_worker = TPUMooncakeConnectorWorker(
+        p_vcfg,
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: p_engine,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(0x1000_0000),
+    )
+    d_worker = TPUMooncakeConnectorWorker(
+        d_vcfg,
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: d_engine,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(0x5000_0000),
+    )
+    try:
+        p_worker.register_kv_caches(_make_dsv4_kv())
+        d_worker.register_kv_caches(_make_dsv4_kv())
+        hs = p_worker.get_handshake_metadata()
+        assert hs is not None
+        p_worker.process_send_load(p_sched.build_connector_meta())
+        load_meta.remote_ctrl_endpoints = [hs.ctrl_endpoint]
+        d_worker.process_send_load(d_meta, wait_for_completion=True)
+        assert d_worker.get_transfer_results(set()).finished_recving == {"req-dsv4-1"}
+        assert p_worker.get_transfer_results(set()).finished_sending == {"req-dsv4-1"}
+
+        assert len(d_engine.read_calls) == 1
+        _, local_ptrs, remote_ptrs, lengths = d_engine.read_calls[0]
+        # Verify exact span bytes per group (Group 3 skips RoPE; Group 5 coalesces):
+        # g0: 1 blk x (512, 128, 256, 512)
+        # g1: 1 blk x (512, 512)
+        # g2: 1 blk x (512,)
+        # g3: 1 blk x (512, 256)  <-- no 128B rope!
+        # g4: 1 blk x (512,)
+        # g5: 5 coalesced blks x (256,) -> 1280
+        assert lengths == [512, 128, 256, 512, 512, 512, 512, 512, 256, 512, 1280]
+        # No transfer may ever touch null block 0 (pool base address).
+        p_bases = set(p_worker._shard_addrs)
+        d_bases = set(d_worker._shard_addrs)
+        assert not (set(remote_ptrs) & p_bases)
+        assert not (set(local_ptrs) & d_bases)
+    finally:
+        d_worker.shutdown()
+        p_worker.shutdown()
+
+    # Recycled-page guard (DESIGN_DSV4_PD.md Section 4d):
+    # Direct non-truncated request of 2055 tokens runs to computed=2055 so g4
+    # (bs=16, window=8) already freed page 127 (skipped(2055)=128), while handoff
+    # num_tokens=2054 still expects page 127 live (skipped(2054)=127). Producer
+    # must detect the recycled null block and decline transfer cleanly.
+    untruncated_req = SimpleNamespace(
+        request_id="req-dsv4-recycled",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=2055,
+        num_prompt_tokens=2055,
+        prompt_token_ids=list(range(2055)),
+        kv_transfer_params=None,  # NOT truncated!
+    )
+    recycled_tables = (
+        [10, 11, 12],  # g0: 3 pages for 2054 tokens
+        [0] * 15 + [20, 21],  # g1: 17 pages, skipped(2054)=15
+        [0] * 15 + [30, 31],  # g2: 17 pages, skipped(2054)=15
+        [0] * 63 + [40, 41],  # g3: 65 pages, skipped(2054)=63
+        [0] * 128 + [50],  # g4: 129 pages, page 127 ALREADY recycled to 0!
+        [0] * 60 + [60, 61, 62, 63, 64],  # g5: 65 pages, skipped(2054)=60
+    )
+    delay_free_bad, params_bad = p_sched.request_finished_all_groups(
+        untruncated_req, recycled_tables
+    )
+    assert delay_free_bad is False
+    assert params_bad == {}

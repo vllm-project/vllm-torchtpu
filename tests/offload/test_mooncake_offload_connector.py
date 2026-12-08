@@ -23,6 +23,7 @@ import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
@@ -45,6 +46,7 @@ from vllm_torchtpu.offload.mooncake_store import (
     MooncakeOffloadConfig,
     MooncakeOffloadingManager,
     MooncakeStoreOffloadingWorker,
+    TPUMooncakeStoreOffloadingSpec,
     build_mooncake_key_prefix,
     format_mooncake_block_key,
     parse_mooncake_offload_config,
@@ -596,3 +598,309 @@ def test_hybrid_group_scoped_offload_and_wait_for_save_noop(monkeypatch):
     assert len(prepare_calls) == 1
 
     worker.shutdown()
+
+
+def test_dp8_tp1_cross_dp_cache_sharing_and_host_ram_sizing(monkeypatch, caplog):
+    from vllm_torchtpu.offload import mooncake_store as mc_store_mod
+
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+    # Mock 256 GiB host RAM to exercise the >85% aggregate DRAM warning cleanly.
+    monkeypatch.setattr(mc_store_mod, "_detect_host_ram_bytes", lambda: 256 * 1024**3)
+
+    def _make_dp_vllm_cfg(dp_rank: int):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(model="glm-5.2-nvfp4", dtype="bfloat16"),
+            cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                data_parallel_size=8,
+                data_parallel_size_local=8,
+                data_parallel_rank=dp_rank,
+                data_parallel_rank_local=dp_rank,
+                nnodes_within_dp=1,
+            ),
+        )
+
+    cfg_dp0 = _make_dp_vllm_cfg(0)
+    cfg_dp3 = _make_dp_vllm_cfg(3)
+
+    # All DP replicas share the exact same key prefix (independent of dp_rank).
+    prefix_dp0 = build_mooncake_key_prefix(cfg_dp0, namespace="shared")
+    prefix_dp3 = build_mooncake_key_prefix(cfg_dp3, namespace="shared")
+    assert prefix_dp0 == prefix_dp3
+
+    # host_segment_size divides cleanly across 8 local DP workers on 1 TPU host.
+    parsed_host = parse_mooncake_offload_config(
+        {
+            "master_server_address": "10.0.0.1:50051",
+            "metadata_server": "P2PHANDSHAKE",
+            "host_segment_size": "128GB",
+            "local_buffer_size": "512MB",
+        },
+        vllm_config=cfg_dp0,
+    )
+    assert parsed_host.global_segment_size == 16 * 1024**3
+
+    # Reject specifying both global_segment_size and host_segment_size together.
+    with pytest.raises(ValueError, match="Specify only one"):
+        parse_mooncake_offload_config(
+            {
+                "master_server_address": "10.0.0.1:50051",
+                "metadata_server": "P2PHANDSHAKE",
+                "global_segment_size": "8GB",
+                "host_segment_size": "64GB",
+            },
+            vllm_config=cfg_dp0,
+        )
+
+    # TPUMooncakeStoreOffloadingSpec must probe pp*pcp*tp=1 rank (r0) even if
+    # config.parallel.world_size accidentally carried dp_size=8, and warn when
+    # per-worker global_segment_size x 8 local DP ranks exceeds 85% of host RAM.
+    shared_store = _FakeMooncakeStore()
+    offload_cfg = SimpleNamespace(
+        extra_config={
+            "master_server_address": "10.0.0.1:50051",
+            "metadata_server": "P2PHANDSHAKE",
+            "global_segment_size": "32GB",
+            "local_buffer_size": "1GB",
+            "namespace": "shared",
+        },
+        cache=SimpleNamespace(blocks_per_chunk=1, tokens_per_hash=128),
+        groups=(SimpleNamespace(group_id=0, tokens_per_block=128),),
+        parallel=SimpleNamespace(
+            world_size=8,  # intentionally mismatched to test guard!
+            tp_size=1,
+            pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+        ),
+        enable_kv_cache_events=False,
+    )
+    kv_cfg = SimpleNamespace(num_blocks=4, kv_cache_groups=[object()])
+    with caplog.at_level("WARNING"):
+        spec_dp0 = TPUMooncakeStoreOffloadingSpec(
+            offload_cfg,  # type: ignore[arg-type]
+            cfg_dp0,  # type: ignore[arg-type]
+            kv_cfg,  # type: ignore[arg-type]
+            manager_store=shared_store,
+        )
+        spec_dp3 = TPUMooncakeStoreOffloadingSpec(
+            offload_cfg,  # type: ignore[arg-type]
+            cfg_dp3,  # type: ignore[arg-type]
+            kv_cfg,  # type: ignore[arg-type]
+            manager_store=shared_store,
+        )
+    assert spec_dp0.num_workers == 1
+    assert spec_dp3.num_workers == 1
+    assert "exceeds 85% of host RAM" in caplog.text
+
+    # DP rank 0 stores block k0 under r0; DP rank 3 scheduler probes ONLY r0
+    # and hits DP rank 0's cached block immediately.
+    pool_dp0 = torch.zeros(4, 64, dtype=torch.int8)
+    pool_dp3 = torch.zeros(4, 64, dtype=torch.int8)
+    canonical_dp0 = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=pool_dp0, page_size_bytes=64)],
+        group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=64)]],
+    )
+    canonical_dp3 = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=pool_dp3, page_size_bytes=64)],
+        group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=64)]],
+    )
+    worker_dp0 = MooncakeStoreOffloadingWorker(
+        canonical_dp0,
+        config=_sample_config(),
+        key_prefix=prefix_dp0,
+        rank=0,
+        dp_rank=0,
+        dp_size=8,
+        group_ids=(0,),
+        store=shared_store,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(),
+    )
+    worker_dp3 = MooncakeStoreOffloadingWorker(
+        canonical_dp3,
+        config=_sample_config(),
+        key_prefix=prefix_dp3,
+        rank=0,
+        dp_rank=3,
+        dp_size=8,
+        group_ids=(0,),
+        store=shared_store,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(),
+    )
+    mgr_dp3 = spec_dp3.get_manager()
+    try:
+        k0 = make_offload_key(b"shared_prefix_blk0", 0)
+        assert (
+            worker_dp0.submit_store(
+                1,
+                GPULoadStoreSpec([2], group_sizes=[1], block_indices=[0]),
+                MooncakeLoadStoreSpec([k0]),
+            )
+            is True
+        )
+        store_res = _wait_for_results(worker_dp0, expected=1)
+        assert store_res[0].success is True
+
+        shared_store.exist_calls.clear()
+        assert mgr_dp3.lookup(k0, ReqContext(req_id="dp3-req")) == LookupResult.HIT
+        # Only 1 key probed (r0), NOT 8 ranks!
+        assert shared_store.exist_calls == [
+            [format_mooncake_block_key(prefix_dp3, 0, k0)]
+        ]
+
+        assert (
+            worker_dp3.submit_load(
+                2,
+                MooncakeLoadStoreSpec([k0]),
+                GPULoadStoreSpec([1], group_sizes=[1], block_indices=[0]),
+            )
+            is True
+        )
+        load_res = _wait_for_results(worker_dp3, expected=1)
+        assert load_res[0].success is True
+        stats_line = worker_dp3._format_stats_line(worker_dp3.get_transfer_stats())
+        assert "[TPUMooncakeOffloadingConnector] rank=0 stats:" in stats_line
+        assert stats_line.endswith(" dp=3")
+    finally:
+        worker_dp0.shutdown()
+        worker_dp3.shutdown()
+
+
+def test_dsv4_overlaid_and_mla_offload_scopes_prefix_cacheable_groups(monkeypatch):
+    store = _FakeMooncakeStore()
+    fake_tpu = _FakeMooncakeTpu()
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    num_blocks = 8
+    # DSv4 6-group overlaid physical storages: groups 0, 1, 2 are prefix-cacheable;
+    # groups 3, 4, 5 are RunLocalStateSpec (excluded from get_offloading_group_ids).
+    csa_nope = torch.zeros((num_blocks, 4, 32), dtype=torch.int32)  # 512 B/blk
+    csa_rope = torch.zeros((num_blocks, 1, 32), dtype=torch.int32)  # 128 B/blk
+    idx_k = torch.zeros((num_blocks, 4, 4, 16), dtype=torch.uint8)  # 256 B/blk
+    hca_kv = torch.zeros((num_blocks, 4, 4, 32), dtype=torch.uint8)  # 512 B/blk
+    swa_overflow = torch.zeros((num_blocks, 4, 32), dtype=torch.int32)  # 512 B/blk
+
+    kv_caches = {
+        "layers.0.attn": (csa_nope, csa_rope),
+        "layers.0.attn.indexer.k_cache": idx_k,
+        "layers.1.attn": hca_kv,
+        "layers.0.swa_cache": csa_nope,
+        "layers.1.swa_cache": swa_overflow,
+        "layers.2.swa_cache": csa_nope,
+        "layers.0.attn.compressor.state_cache": (csa_nope, csa_rope),
+        "layers.1.attn.compressor.state_cache": csa_nope,
+        "layers.0.attn.indexer.compressor.state_cache": idx_k,
+    }
+    kv_cfg = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=[
+                    "layers.0.attn",
+                    "layers.0.attn.indexer.k_cache",
+                    "layers.1.attn",
+                ]
+            ),
+            SimpleNamespace(layer_names=["layers.0.swa_cache", "layers.1.swa_cache"]),
+            SimpleNamespace(layer_names=["layers.2.swa_cache"]),
+            SimpleNamespace(layer_names=["layers.0.attn.compressor.state_cache"]),
+            SimpleNamespace(layer_names=["layers.1.attn.compressor.state_cache"]),
+            SimpleNamespace(
+                layer_names=["layers.0.attn.indexer.compressor.state_cache"]
+            ),
+        ],
+        hisparse_host_num_blocks=None,
+        prefix_cacheable_group_ids=(0, 1, 2),
+    )
+
+    canonical_captured: list[CanonicalKVCaches] = []
+
+    def _init_worker(canonical: CanonicalKVCaches) -> None:
+        canonical_captured.append(canonical)
+        fake_conn_worker.worker = MooncakeStoreOffloadingWorker(
+            canonical,
+            config=_sample_config(),
+            key_prefix="mc_dsv4",
+            rank=0,
+            group_ids=(0, 1, 2),
+            store=store,
+            provider=object(),
+            mc_tpu_module=fake_tpu,
+        )
+
+    fake_conn_worker = SimpleNamespace(
+        kv_cache_config=kv_cfg,
+        worker=None,
+        _init_worker=_init_worker,
+    )
+    conn = object.__new__(TPUMooncakeOffloadingConnector)
+    conn.connector_worker = fake_conn_worker  # type: ignore[assignment]
+    conn.connector_scheduler = None
+    conn.register_kv_caches(kv_caches)
+
+    assert len(canonical_captured) == 1
+    assert len(canonical_captured[0].tensors) == 5
+    # Only prefix-cacheable groups (0, 1, 2) are registered for offloading.
+    assert [r.tensor_idx for r in canonical_captured[0].group_data_refs[0]] == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    assert [r.tensor_idx for r in canonical_captured[0].group_data_refs[1]] == [0, 4]
+    assert [r.tensor_idx for r in canonical_captured[0].group_data_refs[2]] == [0]
+
+    worker = fake_conn_worker.worker
+    assert worker is not None
+    try:
+        # Mixed-group store across overlaid groups 0 (blk 1), 1 (blk 3), 2 (blk 5).
+        k_g0 = make_offload_key(b"dsv4_g0", 0)
+        k_g1 = make_offload_key(b"dsv4_g1", 1)
+        k_g2 = make_offload_key(b"dsv4_g2", 2)
+        assert (
+            worker.submit_store(
+                101,
+                GPULoadStoreSpec(
+                    [1, 3, 5], group_sizes=[1, 1, 1], block_indices=[0, 0, 0]
+                ),
+                MooncakeLoadStoreSpec([k_g0, k_g1, k_g2]),
+            )
+            is True
+        )
+        res = _wait_for_results(worker, expected=1)
+        assert res[0].success is True
+        # Group 0: 512+128+256+512=1408 B; Group 1: 512+512=1024 B; Group 2: 512 B.
+        assert res[0].transfer_size == 1408 + 1024 + 512
+        _, ptrs_sent, sizes_sent = store.put_calls[0]
+        assert sizes_sent == [[512, 128, 256, 512], [512, 512], [512]]
+        # Group 0 (blk 1) and Group 1 (blk 3) alias pool 0 at disjoint block offsets.
+        assert ptrs_sent[1][0] - ptrs_sent[0][0] == (3 - 1) * 512
+
+        # Non-offloaded RunLocalStateSpec group (group 3) must fail loudly if offered.
+        k_bad = make_offload_key(b"dsv4_state_g3", 3)
+        assert (
+            worker.submit_store(
+                102,
+                GPULoadStoreSpec([2], group_sizes=[1], block_indices=[0]),
+                MooncakeLoadStoreSpec([k_bad]),
+            )
+            is True
+        )
+        bad_res = _wait_for_results(worker, expected=1)
+        assert bad_res[0].success is False
+    finally:
+        worker.shutdown()

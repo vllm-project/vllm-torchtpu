@@ -31,6 +31,7 @@ producing forward pass retires.
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -71,6 +72,9 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _MIB = 1024 * 1024
+_GIB = 1024 * 1024 * 1024
+_PAGE_ALIGN_BYTES = 4096
+_HOST_RAM_WARN_RATIO = 0.85
 _REMOTE_MEDIUM = "MOONCAKE"
 # Mooncake Store ErrorCode::OBJECT_ALREADY_EXISTS (mooncake-store/include/types.h).
 _MC_OBJECT_ALREADY_EXISTS = -705
@@ -113,6 +117,73 @@ def _parse_size_bytes(raw: Any, default_bytes: int) -> int:
 
 
 @dataclass(frozen=True)
+class _DpHostTopology:
+    """Resolved data-parallel and per-host worker counts for host RAM sizing."""
+
+    dp_rank: int = 0
+    dp_rank_local: int = 0
+    dp_size: int = 1
+    dp_size_local: int = 1
+    local_workers_per_host: int = 1
+
+
+def _resolve_dp_host_topology(vllm_config: VllmConfig | None) -> _DpHostTopology:
+    """Compute local DP coordinates and total Mooncake worker processes per host.
+
+    Under `DP=8, TP=1` on a single TPU host, 8 independent engine workers run on
+    that host and each allocates its own `global_segment_size` host segment.
+    """
+    if vllm_config is None:
+        return _DpHostTopology()
+    pc = getattr(vllm_config, "parallel_config", None)
+    if pc is None:
+        return _DpHostTopology()
+
+    dp_size = max(1, int(getattr(pc, "data_parallel_size", 1) or 1))
+    dp_rank = max(0, int(getattr(pc, "data_parallel_rank", 0) or 0))
+    raw_local_size = int(getattr(pc, "data_parallel_size_local", 0) or 0)
+    dp_size_local = min(dp_size, raw_local_size) if raw_local_size > 0 else dp_size
+    raw_local_rank = getattr(pc, "data_parallel_rank_local", None)
+    dp_rank_local = (
+        int(raw_local_rank) if raw_local_rank is not None else (dp_rank % dp_size_local)
+    )
+
+    tp_size = max(1, int(getattr(pc, "tensor_parallel_size", 1) or 1))
+    pp_size = max(1, int(getattr(pc, "pipeline_parallel_size", 1) or 1))
+    pcp_size = max(1, int(getattr(pc, "prefill_context_parallel_size", 1) or 1))
+    nnodes_within_dp = max(1, int(getattr(pc, "nnodes_within_dp", 1) or 1))
+    engine_workers = tp_size * pp_size * pcp_size
+    local_engine_workers = max(1, engine_workers // nnodes_within_dp)
+    local_workers_per_host = dp_size_local * local_engine_workers
+    return _DpHostTopology(
+        dp_rank=dp_rank,
+        dp_rank_local=dp_rank_local,
+        dp_size=dp_size,
+        dp_size_local=dp_size_local,
+        local_workers_per_host=local_workers_per_host,
+    )
+
+
+def _detect_host_ram_bytes() -> int:
+    """Return total physical host RAM in bytes, or 0 if unavailable."""
+    try:
+        pages = int(os.sysconf("SC_PHYS_PAGES"))
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        if pages > 0 and page_size > 0:
+            return pages * page_size
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 0
+
+
+def _align_down_segment_bytes(size_bytes: int) -> int:
+    if size_bytes <= 0:
+        return 0
+    align = _MIB if size_bytes >= _MIB else _PAGE_ALIGN_BYTES
+    return (size_bytes // align) * align
+
+
+@dataclass(frozen=True)
 class MooncakeOffloadConfig:
     """Resolved runtime configuration for `TPUMooncakeOffloadingConnector`."""
 
@@ -131,9 +202,18 @@ class MooncakeOffloadConfig:
 
 def parse_mooncake_offload_config(
     extra_config: Mapping[str, Any],
+    *,
+    vllm_config: VllmConfig | None = None,
 ) -> MooncakeOffloadConfig:
     """Resolve Mooncake offloading config from `kv_connector_extra_config` and
-    `vllm_torchtpu.envs` defaults."""
+    `vllm_torchtpu.envs` defaults.
+
+    `global_segment_size` sets the per-worker Mooncake host DRAM segment size
+    (preserving backwards compatibility for `TP=8, DP=1` callers). Operators
+    running multiple local DP or TP workers on one host (e.g. `DP=8, TP=1`) may
+    instead pass `host_segment_size` for the aggregate per-host DRAM budget,
+    which is divided evenly across all local workers on the host.
+    """
     master_addr = str(
         extra_config.get("master_server_address")
         or extra_config.get("mooncake_master_server_address")
@@ -164,11 +244,33 @@ def parse_mooncake_offload_config(
         extra_config.get("device_name") or tpu_envs.TPU_MOONCAKE_DEVICE_NAME
     ).strip()
 
+    topo = _resolve_dp_host_topology(vllm_config)
+    raw_global_seg = extra_config.get("global_segment_size")
+    raw_host_seg = extra_config.get("host_segment_size")
+    has_explicit_global = raw_global_seg is not None and raw_global_seg != ""
+    has_explicit_host = raw_host_seg is not None and raw_host_seg != ""
+    if has_explicit_global and has_explicit_host:
+        raise ValueError(
+            "Specify only one of 'global_segment_size' (per worker) or "
+            "'host_segment_size' (per host) in kv_connector_extra_config."
+        )
+
     default_global_bytes = tpu_envs.TPU_MOONCAKE_GLOBAL_SEGMENT_SIZE_MB * _MIB
     default_local_bytes = tpu_envs.TPU_MOONCAKE_LOCAL_BUFFER_SIZE_MB * _MIB
-    global_segment_size = _parse_size_bytes(
-        extra_config.get("global_segment_size"), default_global_bytes
-    )
+    if has_explicit_host:
+        total_host_bytes = _parse_size_bytes(raw_host_seg, 0)
+        per_worker_bytes = _align_down_segment_bytes(
+            total_host_bytes // topo.local_workers_per_host
+        )
+        if total_host_bytes > 0 and per_worker_bytes <= 0:
+            raise ValueError(
+                f"host_segment_size={raw_host_seg!r} ({total_host_bytes} B) is "
+                f"too small to split across {topo.local_workers_per_host} local "
+                "worker(s) on this host"
+            )
+        global_segment_size = per_worker_bytes
+    else:
+        global_segment_size = _parse_size_bytes(raw_global_seg, default_global_bytes)
     local_buffer_size = _parse_size_bytes(
         extra_config.get("local_buffer_size"), default_local_bytes
     )
@@ -186,6 +288,16 @@ def parse_mooncake_offload_config(
     host_ip = mc_utils.resolve_local_host_ip(
         str(extra_config.get("local_hostname") or "")
     )
+    if topo.local_workers_per_host > 1 and host_ip.count(":") == 1:
+        logger.warning(
+            "TPUMooncakeOffloadingConnector: local_hostname=%r specifies an "
+            "explicit port while %d local worker(s) share this host "
+            "(local_dp=%d); omit ':port' so Mooncake binds distinct ports per "
+            "worker.",
+            host_ip,
+            topo.local_workers_per_host,
+            topo.dp_size_local,
+        )
     tent_extra = extra_config.get("tent_config")
     if tent_extra is not None and not isinstance(tent_extra, Mapping):
         raise ValueError("kv_connector_extra_config['tent_config'] must be a mapping")
@@ -209,9 +321,14 @@ def build_mooncake_key_prefix(
     vllm_config: VllmConfig,
     *,
     namespace: str = "",
+    blocks_per_chunk: int = 1,
 ) -> str:
     """Build a deterministic compatibility prefix isolating incompatible KV
-    layouts across models, dtypes, block sizes, and parallelism topologies."""
+    layouts across models, dtypes, block sizes, and parallelism topologies.
+
+    Intentionally excludes `data_parallel_size` and `data_parallel_rank` so
+    all DP replicas share the same Mooncake Store prefix cache keys.
+    """
     pc = vllm_config.parallel_config
     mc = vllm_config.model_config
     cc = vllm_config.cache_config
@@ -234,6 +351,8 @@ def build_mooncake_key_prefix(
         f"tp={tp}|pp={pp}|pcp={pcp}|dcp={dcp}|bm={block_major}|"
         f"layout={kv_layout}|mamba={mamba_mode}|ubp={ubp_tag}|ns={namespace}"
     )
+    if blocks_per_chunk != 1:
+        fingerprint_src = f"{fingerprint_src}|bpc={blocks_per_chunk}"
     digest = hashlib.blake2b(fingerprint_src.encode("utf-8"), digest_size=8).hexdigest()
     return f"vllm_tpu_mc:{digest}"
 
@@ -247,7 +366,8 @@ def format_mooncake_block_key(prefix: str, rank: int, key: OffloadKey) -> str:
 
 def _resolve_worker_rank(vllm_config: VllmConfig) -> int:
     """Resolve this worker's deterministic ordinal within the engine's
-    `(pp, pcp, tp)` rank grid."""
+    `(pp, pcp, tp)` rank grid (independent of `dp_rank` so DP replicas share
+    cache keys under the same shard rank)."""
     pc = vllm_config.parallel_config
     tp_size = int(getattr(pc, "tensor_parallel_size", 1))
     pcp_size = int(getattr(pc, "prefill_context_parallel_size", 1))
@@ -270,7 +390,12 @@ def _resolve_worker_rank(vllm_config: VllmConfig) -> int:
 
             pcp_rank = int(get_pcp_group().rank_in_group)
         except Exception:
-            pcp_rank = 0
+            try:
+                from vllm_torchtpu.distributed.pcp import get_pcp_rank
+
+                pcp_rank = int(get_pcp_rank())
+            except Exception:
+                pcp_rank = 0
 
     return (pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
 
@@ -568,6 +693,8 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         config: MooncakeOffloadConfig,
         key_prefix: str,
         rank: int,
+        dp_rank: int = 0,
+        dp_size: int = 1,
         blocks_per_chunk: int = 1,
         group_ids: Sequence[int] | None = None,
         store: Any = None,
@@ -585,6 +712,8 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         self._config = config
         self._key_prefix = key_prefix
         self._rank = rank
+        self._dp_rank = int(dp_rank)
+        self._dp_size = max(1, int(dp_size))
         self._blocks_per_chunk = blocks_per_chunk
         self._mc_tpu_module = mc_tpu_module
         self._pool_tensors: list[torch.Tensor] = [
@@ -668,9 +797,14 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             self._cleanup_resources()
             raise
 
+        thread_prefix = (
+            f"mc-offload-dp{self._dp_rank}-r{rank}"
+            if self._dp_size > 1
+            else f"mc-offload-r{rank}"
+        )
         self._executor = ThreadPoolExecutor(
             max_workers=config.transfer_threads,
-            thread_name_prefix=f"mc-offload-r{rank}",
+            thread_name_prefix=thread_prefix,
         )
         self._lock = threading.Lock()
         self._pending_fences: dict[int, _PendingFenceStore] = {}
@@ -695,6 +829,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         with self._lock:
             return {
                 "rank": self._rank,
+                "dp_rank": self._dp_rank,
                 "stores_ok": self._stores_ok,
                 "stores_fail": self._stores_fail,
                 "store_blocks": self._store_blocks,
@@ -719,6 +854,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             if stats["store_time_s"] > 0
             else 0.0
         )
+        dp_suffix = f" dp={stats['dp_rank']}" if self._dp_size > 1 else ""
         return (
             f"[TPUMooncakeOffloadingConnector] rank={stats['rank']} stats: "
             f"loads_ok={stats['loads_ok']} loads_fail={stats['loads_fail']} "
@@ -729,7 +865,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             f"store_blocks={stats['store_blocks']} "
             f"store_mib={stats['store_bytes'] / _MIB:.2f} "
             f"store_bw_gbs={store_bw:.2f} "
-            f"already_exists={stats['store_already_exists_keys']}"
+            f"already_exists={stats['store_already_exists_keys']}{dp_suffix}"
         )
 
     def _record_store_stats(
@@ -834,10 +970,19 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
                 idx * self._blocks_per_chunk : (idx + 1) * self._blocks_per_chunk
             ]
             group_idx = get_offload_group_idx(key)
-            shard_addrs, page_sizes, bytes_per_block = self._group_buffers.get(
-                group_idx,
-                (self._shard_addrs, self._page_sizes, self._bytes_per_block),
-            )
+            if self._group_buffers:
+                group_buf = self._group_buffers.get(group_idx)
+                if group_buf is None:
+                    raise ValueError(
+                        f"OffloadKey references unregistered KV cache group "
+                        f"{group_idx} (registered groups: "
+                        f"{sorted(self._group_buffers)})"
+                    )
+                shard_addrs, page_sizes, bytes_per_block = group_buf
+            else:
+                shard_addrs = self._shard_addrs
+                page_sizes = self._page_sizes
+                bytes_per_block = self._bytes_per_block
             chunk_ptrs, chunk_sizes = mc_utils.build_store_block_buffers(
                 shard_addrs, page_sizes, chunk_blocks
             )
@@ -1141,15 +1286,80 @@ class TPUMooncakeStoreOffloadingSpec(OffloadingSpec):
         super().__init__(config)
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
-        self.mc_config = parse_mooncake_offload_config(self.extra_config)
-        self.key_prefix = build_mooncake_key_prefix(
-            vllm_config, namespace=self.mc_config.namespace
+        self._dp_topology = _resolve_dp_host_topology(vllm_config)
+        self.mc_config = parse_mooncake_offload_config(
+            self.extra_config, vllm_config=vllm_config
         )
-        self.num_workers = int(config.parallel.world_size)
+        self.key_prefix = build_mooncake_key_prefix(
+            vllm_config,
+            namespace=self.mc_config.namespace,
+            blocks_per_chunk=self.blocks_per_chunk,
+        )
+        # Key rank grid is (pp, pcp, tp) only (NEVER multiplied by dp_size) so
+        # DP replicas share identical shard keys (e.g. DP=8, TP=1 -> 1 rank: r0).
+        parallel = config.parallel
+        engine_workers = (
+            int(getattr(parallel, "pp_size", 1))
+            * int(getattr(parallel, "pcp_size", 1))
+            * int(getattr(parallel, "tp_size", 1))
+        )
+        if engine_workers > 0 and int(parallel.world_size) != engine_workers:
+            logger.warning(
+                "TPUMooncakeOffloadingConnector: config.parallel.world_size=%d "
+                "differs from pp(%d)*pcp(%d)*tp(%d)=%d; probing %d shard "
+                "rank(s) so DP replicas share identical cache keys.",
+                parallel.world_size,
+                getattr(parallel, "pp_size", 1),
+                getattr(parallel, "pcp_size", 1),
+                getattr(parallel, "tp_size", 1),
+                engine_workers,
+                engine_workers,
+            )
+        self.num_workers = (
+            engine_workers if engine_workers > 0 else int(parallel.world_size)
+        )
+        self._log_host_ram_budget()
         self._manager_store = manager_store
         self._store_factory = store_factory
         self._provider = provider
         self._mc_tpu_module = mc_tpu_module
+
+    def _log_host_ram_budget(self) -> None:
+        topo = self._dp_topology
+        per_worker_bytes = (
+            self.mc_config.global_segment_size + self.mc_config.local_buffer_size
+        )
+        aggregate_bytes = topo.local_workers_per_host * per_worker_bytes
+        if topo.dp_size_local > 1 or self.extra_config.get("host_segment_size"):
+            logger.info(
+                "TPUMooncakeOffloadingConnector host DRAM budget: "
+                "per_worker_segment=%.2f GiB, local_buffer=%.2f GiB, "
+                "local_workers_per_host=%d (local_dp=%d), aggregate=%.2f GiB",
+                self.mc_config.global_segment_size / _GIB,
+                self.mc_config.local_buffer_size / _GIB,
+                topo.local_workers_per_host,
+                topo.dp_size_local,
+                aggregate_bytes / _GIB,
+            )
+        host_ram_bytes = _detect_host_ram_bytes()
+        if host_ram_bytes > 0 and aggregate_bytes > int(
+            host_ram_bytes * _HOST_RAM_WARN_RATIO
+        ):
+            logger.warning(
+                "TPUMooncakeOffloadingConnector: aggregate host Mooncake DRAM "
+                "reservation (%.2f GiB = %d local worker(s) [local_dp=%d] x "
+                "(%.2f GiB segment + %.2f GiB buffer)) exceeds %.0f%% of host "
+                "RAM (%.2f GiB); set 'host_segment_size' or reduce "
+                "'global_segment_size' in kv_connector_extra_config to avoid "
+                "host OOM.",
+                aggregate_bytes / _GIB,
+                topo.local_workers_per_host,
+                topo.dp_size_local,
+                self.mc_config.global_segment_size / _GIB,
+                self.mc_config.local_buffer_size / _GIB,
+                _HOST_RAM_WARN_RATIO * 100,
+                host_ram_bytes / _GIB,
+            )
 
     def get_manager(self) -> OffloadingManager:
         return MooncakeOffloadingManager(
@@ -1168,6 +1378,8 @@ class TPUMooncakeStoreOffloadingSpec(OffloadingSpec):
             config=self.mc_config,
             key_prefix=self.key_prefix,
             rank=rank,
+            dp_rank=self._dp_topology.dp_rank,
+            dp_size=self._dp_topology.dp_size,
             blocks_per_chunk=self.blocks_per_chunk,
             group_ids=tuple(group.group_id for group in self.config.groups),
             store_factory=self._store_factory,
