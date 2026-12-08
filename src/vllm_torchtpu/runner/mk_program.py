@@ -2023,7 +2023,24 @@ class CutOp(ProgramOp):
             if sv.carried and r[0] == plant_in + sv.carried
         }
         self.carried_short = self._carried_short(sv)
-        self.info["carried"] = "short" if self.carried_short else "plain"
+        # (getattr: a serve record from a builder before carried_cols lays rows)
+        self.carried_cols = (
+            0 if self.carried_short else int(getattr(sv, "carried_cols", 0))
+        )
+        self.carried_width = int(sv.db.hidden)
+        if self.carried_cols and self.res_form != "whole":
+            raise ValueError(
+                f"cut step: the carried gather in column blocks with residual "
+                f"form {self.res_form!r}: the row-share residual's column "
+                f"shares are not laid"
+            )
+        self.info["carried"] = (
+            "short"
+            if self.carried_short
+            else f"cols {self.carried_cols}"
+            if self.carried_cols
+            else "plain"
+        )
         rot = backbone.layers[0].self_attn.rotary_emb
         self.cos_sin_host = rot.cos_sin_cache.detach().to("cpu")
         pack = bool(envs.TPU_MK_CUT_ROTARY_PACK)
@@ -3774,6 +3791,15 @@ class CutOp(ProgramOp):
         packed.to_halves), field-major (block k of a member's rows at segment
         rows k x n, padded to whole tiles)."""
         sh = self.carried_short
+        if sh is None and getattr(self, "carried_cols", 0):
+            # column blocks [hidden / 128 x T, 128], block b the rows'
+            # columns b x 128 .. at rows b x T (decode.col_block)
+            t = self.carried_cols
+            r = torch.zeros((t, rows.shape[1]), dtype=rows.dtype, device=rows.device)
+            k = min(t, rows.shape[0])
+            r[:k] = rows[:k]
+            w = rows.shape[1] // 128
+            return r.reshape(t, w, 128).transpose(0, 1).reshape(w * t, 128).to(tdt)
         if sh is None:
             return rows.to(tdt)
         n, nb, seg, m = sh["n"], sh["nb"], sh["seg"], sh["members"]
@@ -3789,6 +3815,14 @@ class CutOp(ProgramOp):
         """The first `rows` step rows (bf16) of the carried gather's buffer at
         parity 0, `buf` as _carried_lay lays it."""
         sh = self.carried_short
+        if sh is None and getattr(self, "carried_cols", 0):
+            t = self.carried_cols
+            w = self.carried_width // 128
+            got = buf[: w * t].reshape(w, t, 128).transpose(0, 1).reshape(t, w * 128)
+            out = torch.zeros((rows, w * 128), dtype=torch.bfloat16, device=buf.device)
+            k = min(t, rows)
+            out[:k] = got[:k].to(torch.bfloat16)
+            return out
         if sh is None:
             return torch.narrow(buf, 0, 0, rows).to(torch.bfloat16)
         n, nb, seg, m = sh["n"], sh["nb"], sh["seg"], sh["members"]

@@ -127,3 +127,19 @@ def test_the_whole_entry_lays_res_wc_and_leaves_res_wa_nought(monkeypatch):
     ent = MP.CutOp.entry_rows(op, None, h)
     assert not ent[0].any()
     assert torch.equal(ent[1][:12], h) and not ent[1][12:].any()
+
+
+def test_the_carried_column_blocks_lay_and_read_back():
+    # 12 live rows in column blocks of T = 16 rows: [256 / 128 x 16, 128]
+    op = rec(carried_short=None, carried_cols=16, carried_width=256)
+    rows = torch.randn((12, 256), generator=torch.Generator().manual_seed(3)).to(BF)
+    lay = MP.CutOp._carried_lay(op, rows, BF)
+    assert lay.shape == (32, 128)
+    assert torch.equal(lay[:12], rows[:, :128]) and torch.equal(
+        lay[16:28], rows[:, 128:]
+    )
+    assert not lay[12:16].any()
+    buf = torch.zeros((40, 128), dtype=BF)
+    buf[:32] = lay
+    got = MP.CutOp._carried_rows(op, buf, 16)
+    assert torch.equal(got[:12], rows) and not got[12:].any()
