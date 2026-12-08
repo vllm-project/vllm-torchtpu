@@ -7327,6 +7327,23 @@ class TPURaidenConnectorWorker:
             table = group_of_layer.get(layer_name, layer_name)
             tables = tables_by_storage.setdefault(storage, {})
             tables[table] = max(tables.get(table, 0), blocks)
+        if mirror_tags:
+            classes = {class_tag(str(pool.tag)) for pool in manifest.pools}
+            unknown = sorted(mirror_tags - classes)
+            if unknown:
+                logger.warning(
+                    "TPU_RAIDEN_FULL_MIRROR_TAGS names no pool class of this "
+                    "manifest: %s (classes: %s)",
+                    unknown,
+                    sorted(classes),
+                )
+            logger.info(
+                "TPU_RAIDEN_FULL_MIRROR_TAGS=%s keeps %d of %d storages on the "
+                "full host mirror",
+                sorted(mirror_tags),
+                len(full_mirror),
+                len({int(pool.storage_index) for pool in manifest.pools}),
+            )
         hints: list[int] = []
         for pool in manifest.pools:
             storage = int(pool.storage_index)

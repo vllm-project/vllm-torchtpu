@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    make_block_hash_with_group_id,
+)
 
 from vllm_torchtpu.core import ascending_block_alloc
 from vllm_torchtpu.core.ascending_block_alloc import ascending_runs
@@ -81,8 +85,37 @@ def test_run_window_allocates_within_the_window(monkeypatch):
     assert _ids(small) == sorted(_ids(small))
 
 
-def test_run_window_below_one_is_refused(monkeypatch):
+def test_run_window_evicts_cached_blocks_it_takes(monkeypatch):
     monkeypatch.setattr(BlockPool, "get_new_blocks", BlockPool.get_new_blocks)
-    monkeypatch.setenv("VLLM_TPU_KV_ALLOC_RUN_WINDOW", "0.5")
+    monkeypatch.setenv("VLLM_TPU_KV_ALLOC_RUN_WINDOW", "2")
+    ascending_block_alloc.patch_ascending_block_alloc()
+    p = BlockPool(num_gpu_blocks=129, enable_caching=True, hash_block_size=16)
+    n = ascending_block_alloc.RUN_MIN_BLOCKS
+    blocks = p.get_new_blocks(128)
+    hashes = [BlockHash(k.to_bytes(2, "big")) for k in range(128)]
+    for block, block_hash in zip(blocks, hashes):
+        block.set_block_hash(make_block_hash_with_group_id(block_hash, 0))
+        p.cached_block_hash_to_block.insert(block.block_hash, block)
+    # Interleaved frees fragment the oldest blocks into one-block runs; a
+    # 40-block run of cached blocks sits deeper in the queue, inside 2n.
+    p.free_blocks([b for b in blocks[:48] if b.block_id % 2])
+    p.free_blocks(blocks[48:88])
+    p.free_blocks([b for b in blocks[:48] if not b.block_id % 2])
+    p.free_blocks(blocks[88:])
+    window = list(p.free_block_queue.iter_blocks_after(None))[: 2 * n]
+    got = p.get_new_blocks(n)
+    assert {b.block_id for b in got} <= {b.block_id for b in window}
+    assert ascending_runs(_ids(got)) == 1  # all from the 40-block run
+    for block in got:
+        assert block.block_hash is None
+        assert p.get_cached_block(hashes[block.block_id - 1], [0]) is None
+    kept = blocks[0]  # an older one-block run the window passed over
+    assert p.get_cached_block(hashes[0], [0]) == [kept]
+
+
+@pytest.mark.parametrize("window", ["0.5", "nan", "inf"])
+def test_bad_run_window_is_refused(monkeypatch, window):
+    monkeypatch.setattr(BlockPool, "get_new_blocks", BlockPool.get_new_blocks)
+    monkeypatch.setenv("VLLM_TPU_KV_ALLOC_RUN_WINDOW", window)
     with pytest.raises(ValueError, match="RUN_WINDOW"):
         ascending_block_alloc.patch_ascending_block_alloc()

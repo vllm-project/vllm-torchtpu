@@ -68,7 +68,11 @@ def _longest_runs_first(candidates: list, num_blocks: int) -> list:
 
 
 def _take(pool, blocks: list) -> list:
-    """Take free ``blocks`` out of the queue as ``get_new_blocks`` would."""
+    """Take free ``blocks`` out of the queue as ``get_new_blocks`` would.
+
+    Mirrors the per-block bookkeeping of vLLM 0.29's ``BlockPool.get_new_blocks``;
+    re-check it when the vLLM pin moves.
+    """
     for block in blocks:
         pool.free_block_queue.remove(block)
         if pool.enable_caching:
@@ -84,7 +88,7 @@ def patch_ascending_block_alloc() -> None:
     window = envs.VLLM_TPU_KV_ALLOC_RUN_WINDOW
     if not (envs.VLLM_TPU_KV_ALLOC_ASCENDING or window):
         return
-    if window and window < 1:
+    if window and not (math.isfinite(window) and window >= 1):
         raise ValueError(
             f"VLLM_TPU_KV_ALLOC_RUN_WINDOW must be 0 (off) or >= 1, got {window}"
         )
