@@ -14,9 +14,9 @@
 """The staged PD repack moves staging bytes into the pool byte for byte, NaN encodings included.
 
 The carrier is FP8-typed but holds BF16 compressed keys and FP32 GDN state. On TPU an XLA gather of
-the FP8 carrier canonicalised 0xFF to 0x7F (served rowdump riders, lane_xfer section 11.29), which
-halves a BF16 value whose low byte is 0xFF. The repack now reads staging rows with a DMA row gather.
-These tests run it in Pallas TPU interpret mode on CPU and check every byte value survives.
+the FP8 carrier canonicalised 0xFF to 0x7F, which halves a BF16 value whose low byte is 0xFF. The
+repack now reads staging rows with a DMA row gather. These tests run it in Pallas TPU interpret
+mode on CPU and check every byte value survives.
 """
 
 import numpy as np
@@ -157,7 +157,7 @@ def test_default_gather_is_the_dma_kernel_on_tpu(monkeypatch):
 
 
 def test_tpu_default_path_never_bitcasts_fp8_to_an_integer_in_xla(monkeypatch):
-    """On TPU an XLA FP8 -> uint8 bitcast canonicalised NaNs (nanprobe <job> step g1). With the TPU default
+    """On TPU an XLA FP8 -> uint8 bitcast canonicalised NaNs. With the TPU default
     gather, no bitcast_convert_type issued by pd_staging may take an FP8 input (uint8 -> FP8, exact, is allowed)."""
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
     real_dma = st.dma_row_gather
@@ -196,3 +196,26 @@ def test_tpu_default_path_never_bitcasts_fp8_to_an_integer_in_xla(monkeypatch):
     )
     assert np.array_equal(np.asarray(copies), u8.reshape(-1, 4, 256)[:7])
     assert not [c for c in seen if "float8" in c[0]], seen
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("out_dtype", "bulk"),
+    [(None, False), (jnp.uint8, False), (jnp.uint8, True)],
+)
+def test_dma_row_gather_preserves_nan_bytes_on_tpu(out_dtype, bulk):
+    """Real TPU hardware check: Mosaic dma_row_gather preserves 0xFF/0x7F/0x80."""
+    u8, carrier = _carrier(2, 64, seed=7)
+    flat_host = np.arange(0, 64, dtype=np.int32)
+    got = st.dma_row_gather(
+        carrier.reshape(-1, 4, 256),
+        jnp.asarray(flat_host),
+        out_dtype=out_dtype,
+        bulk=bulk,
+    )
+    got_u8 = (
+        np.asarray(got)
+        if got.dtype == jnp.uint8
+        else np.asarray(jax.lax.bitcast_convert_type(got, jnp.uint8))
+    )
+    assert np.array_equal(got_u8, u8.reshape(-1, 4, 256)[flat_host])

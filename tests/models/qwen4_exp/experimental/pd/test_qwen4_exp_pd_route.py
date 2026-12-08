@@ -654,7 +654,7 @@ def test_a_consumer_built_without_init_takes_the_broadcast_path():
     s.reservations, s.skips = {}, {}
     assert s.reserve(7, 40)
     assert s.release(7) is not None
-    # Released pages return after the staging quarantine (M1, lane_xfer §11.21).
+    # Released pages return after the staging quarantine.
     for _ in range(pd_staging.quarantine_steps()):
         s.advance_quarantine()
     assert int(s.free.sum()) == 15

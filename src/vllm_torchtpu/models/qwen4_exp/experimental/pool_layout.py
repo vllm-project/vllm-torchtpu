@@ -307,14 +307,13 @@ def pooled_cache_specs(
             PAIRED_KV_TILES,
         )
 
-        # DCP prefill attends one table entry (dcp pages) per KV tile through
-        # the paired-page kernel; fail here, not in the first prefill.
-        if dcp * block_size not in PAIRED_KV_TILES or main.dtype != torch.float8_e4m3fn:
+        # DCP prefill attends one owned page (block_size rows) per KV tile
+        # through the paired-page kernel; fail here, not in the first prefill.
+        if block_size not in PAIRED_KV_TILES or main.dtype != torch.float8_e4m3fn:
             raise ValueError(
-                f"{MAIN_KV_DCP_ENV}={dcp} needs a prefill KV tile of {dcp} x "
-                f"{block_size}-row pages = {dcp * block_size} in the paired-page "
-                f"kernel's {PAIRED_KV_TILES} and an FP8 main KV cache; got "
-                f"{main.dtype}"
+                f"{MAIN_KV_DCP_ENV}={dcp} needs a page size of {block_size} rows "
+                f"in the paired-page kernel's {PAIRED_KV_TILES} and an FP8 main "
+                f"KV cache; got {main.dtype}"
             )
 
         # VLLM_TPU_QSA_MTP_KV_DCP: the draft's main KV splits like the target's.

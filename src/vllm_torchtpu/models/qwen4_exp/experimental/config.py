@@ -304,10 +304,12 @@ def ensure_kv_group_size_rule(cfg=None) -> None:
     global _DEFAULT_KV_GROUP_SIZE_RULE
     from vllm.v1.core import kv_cache_planning as kcp
 
-    _DEFAULT_KV_GROUP_SIZE_RULE = (
-        "gcd" if cfg is None else _auto_kv_group_size_rule(cfg)
-    )
-    if getattr(kcp, "_tpu_group_size_patch", False):
+    already_patched = getattr(kcp, "_tpu_group_size_patch", False)
+    if cfg is not None:
+        _DEFAULT_KV_GROUP_SIZE_RULE = _auto_kv_group_size_rule(cfg)
+    elif not already_patched:
+        _DEFAULT_KV_GROUP_SIZE_RULE = "gcd"
+    if already_patched:
         return
     orig = kcp._get_kv_cache_groups_uniform_page_size
 
@@ -928,6 +930,11 @@ def validate_config(cfg):
     )
     if any(getattr(t, field) <= 0 for field in positive):
         raise ValueError("Qwen4Exp model geometry dimensions must be positive")
+    if int(envs.QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR) > 1:
+        raise ValueError(
+            "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR > 1 is not yet supported "
+            "(runner stage-page translation is not wired)"
+        )
     if (
         len(t.layer_types) != t.num_hidden_layers
         or any(

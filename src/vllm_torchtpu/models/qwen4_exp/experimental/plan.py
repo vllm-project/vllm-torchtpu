@@ -373,4 +373,16 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
 
     if envs.QWEN4_EXP_PACK_MAIN_KV is not None:
         factors["QWEN4_EXP_PACK_MAIN_KV"] = bool(envs.QWEN4_EXP_PACK_MAIN_KV)
+    if envs.QWEN4_EXP_PACK_COMPRESSED_K is not None:
+        factors["QWEN4_EXP_PACK_COMPRESSED_K"] = bool(
+            envs.QWEN4_EXP_PACK_COMPRESSED_K
+        )
+    for pd_key in (
+        "VLLM_TPU_PD_GATHER_BULK",
+        "VLLM_TPU_PD_STAGING_FOLD",
+        "QWEN4_EXP_PD_REPACK_SHAPE",
+    ):
+        val = getattr(envs, pd_key, None)
+        if val:
+            factors[pd_key] = val
     return factors

@@ -233,12 +233,25 @@ def runs():
     q = ctx.Queue()
     with tempfile.TemporaryDirectory() as d:
         init = os.path.join(d, "init")
-        procs = [ctx.Process(target=_rank, args=(r, init, q)) for r in range(WORLD)]
-        for p in procs:
-            p.start()
-        res = [q.get(timeout=300) for _ in procs]
-        for p in procs:
-            p.join(timeout=60)
+        procs = [
+            ctx.Process(target=_rank, args=(r, init, q), daemon=True)
+            for r in range(WORLD)
+        ]
+        try:
+            for p in procs:
+                p.start()
+            res = [q.get(timeout=300) for _ in procs]
+            for p in procs:
+                p.join(timeout=60)
+        finally:
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+            for p in procs:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
     res = sorted(res, key=lambda r: r[0])
     for rank, out, info in res:
         assert out is not None, info
