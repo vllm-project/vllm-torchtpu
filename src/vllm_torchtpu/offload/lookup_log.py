@@ -206,25 +206,16 @@ def hbm_presence(
     return attn, ckpt
 
 
-def _draft_group_ids(kv_cache_config) -> set[int]:
-    try:
-        from vllm_torchtpu.core.producer_draft_cache import draft_group_ids
-    except ImportError:
-        return set()
-    return set(draft_group_ids(kv_cache_config))
-
-
 def _group_kinds(kv_cache_config, block_pool, managers):
     """Prefix-cacheable attention and state group ids, or None when a group's block is
     not one hash block (the line
     reads presence per hash block)."""
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    draft = _draft_group_ids(kv_cache_config)  # q38 DKV-E: target presence only
     attn, state = [], []
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
         spec = group.kv_cache_spec
-        if not spec.prefix_cacheable or gid in draft:
+        if not spec.prefix_cacheable:
             continue
         if managers[gid].block_size != block_pool.hash_block_size:
             return None
@@ -287,8 +278,18 @@ def is_key_host_resident(manager, key) -> bool:
     subs = list(sub_hashes_fn(key))
     if not subs:
         return False
-    host_statuses = (block_status.HOST, block_status.HOST_AND_HBM)
-    matched = probe_fn(subs)
+    host_statuses = [block_status.HOST, block_status.HOST_AND_HBM]
+    shared_status = getattr(block_status, "SHARED_STORAGE", None)
+    if shared_status is not None:
+        host_statuses.append(shared_status)
+    allow_remote = bool(getattr(manager, "_enable_global", False))
+    if allow_remote:
+        remote_status = getattr(block_status, "REMOTE", None)
+        if remote_status is not None:
+            host_statuses.append(remote_status)
+        matched = probe_fn(subs, enable_global=True)
+    else:
+        matched = probe_fn(subs)
     if len(matched) < len(subs):
         return False
     resident = {h for h, blk in matched if blk.status in host_statuses}
@@ -310,10 +311,7 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
         return
     cap = max(request.num_tokens - 1, 0) // block
     attn_keys, state_keys = [], []
-    draft = sched.__dict__.get("_q38_draft_tier_cfg", ())  # q38 DKV-E: target only
-    for index, (g, gs) in enumerate(zip(configs, req_status.group_states)):
-        if index in draft:
-            continue
+    for g, gs in zip(configs, req_status.group_states):
         keys = list(gs.offload_keys[:cap])
         (state_keys if isinstance(g.kv_cache_spec, MambaSpec) else attn_keys).append(
             keys
@@ -355,10 +353,6 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
             cap,
         )
     )
-    if draft:
-        # q38 DKV-E: the draft's HBM run Dl and its tier window (start, Dx).
-        line["draft_local"] = getattr(request, "_q38_draft_local", None)
-        line["draft_tier"] = getattr(request, "_q38_draft_tier", None)
     if (
         getattr(manager, "classes", None) is not None
         and getattr(manager, "managers", None) is not None
