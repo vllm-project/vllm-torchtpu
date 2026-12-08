@@ -88,9 +88,12 @@ release_revision() {
     echo "${checkout}"
 }
 
+# The label that records the commit an image was built from.
+IMAGE_REVISION_KEY="org.opencontainers.image.revision"
+
 # The `docker build --label` value that records <revision> on an image.
 image_revision_label() {
-    echo "org.opencontainers.image.revision=$1"
+    echo "${IMAGE_REVISION_KEY}=$1"
 }
 
 is_valid_release_version() {
@@ -232,7 +235,7 @@ image_label() {
     local ref="$1" key="$2" out err
     err="$(mktemp)"
     if ! out="$(docker buildx imagetools inspect "${ref}" --format '{{json .Image}}' 2>"${err}")"; then
-        if grep -qiE ": not found$|manifest unknown|name unknown" "${err}"; then
+        if grep -qiE ": not found$|manifest unknown|name unknown|NOT_FOUND|404 Not Found" "${err}"; then
             rm -f "${err}"
             return 0
         fi

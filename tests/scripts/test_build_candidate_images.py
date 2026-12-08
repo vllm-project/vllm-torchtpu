@@ -36,7 +36,14 @@ from command_stubs import (  # noqa: E402
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO_ROOT / ".buildkite" / "scripts" / "build_candidate_images.sh"
 _GAR = "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu"
-_COMMIT = "a" * 40
+# The checkout's own commit: the script resolves it from git, since
+# BUILDKITE_COMMIT reads "HEAD" on a scheduled or hand-started build.
+_COMMIT = subprocess.run(
+    ["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout.strip()
 
 # `docker inspect` of a pushed image prints its digest reference; `docker run`
 # (the prod smoke check) fails when TEST_SMOKE_FAIL is set.
@@ -80,8 +87,10 @@ class TestBuildCandidateImages(unittest.TestCase):
                     "PATH": f"{bin_dir}:{os.environ['PATH']}",
                     "HOME": str(tmp_path),
                     "TEST_CALL_LOG": str(log),
-                    "TEST_LOG_ENV": "CANDIDATE_DEV_IMAGE,NIGHTLY_OWNS_REPORT",
-                    "BUILDKITE_COMMIT": _COMMIT,
+                    "TEST_LOG_ENV": (
+                        "CANDIDATE_DEV_IMAGE,NIGHTLY_OWNS_REPORT,NIGHTLY_COMMIT"
+                    ),
+                    "BUILDKITE_COMMIT": "HEAD",
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_BUILD_NUMBER": "7",
                     **env,
@@ -108,6 +117,7 @@ class TestBuildCandidateImages(unittest.TestCase):
                 metas = dict(meta_sets(calls))
                 for target in ("ci", "dev", "prod"):
                     self.assertEqual(metas[f"nightly-candidate-{target}"], _ref(target))
+                self.assertEqual(metas["nightly-commit"], _COMMIT)
                 self.assertIn("nightly-date", metas)
                 self.assertIn("nightly-vllm-ref", metas)
                 [upload] = agent_calls(calls, "pipeline", "upload")
@@ -117,7 +127,11 @@ class TestBuildCandidateImages(unittest.TestCase):
                 # Only the scheduled nightly owns the nightly report.
                 self.assertEqual(
                     upload["env"],
-                    {"CANDIDATE_DEV_IMAGE": _ref("dev"), "NIGHTLY_OWNS_REPORT": owns},
+                    {
+                        "CANDIDATE_DEV_IMAGE": _ref("dev"),
+                        "NIGHTLY_OWNS_REPORT": owns,
+                        "NIGHTLY_COMMIT": _COMMIT,
+                    },
                 )
 
     def test_every_image_is_labeled_with_the_commit(self) -> None:

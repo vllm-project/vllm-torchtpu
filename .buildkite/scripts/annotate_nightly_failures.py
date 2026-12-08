@@ -42,6 +42,10 @@ CONTEXT = "nightly-failures"
 # Not "broken": Buildkite gives that to jobs that never ran because a
 # dependency failed, and listing them would bury the job that did fail.
 _FAILED_STATES = frozenset({"failed", "timed_out", "expired"})
+# The trigger steps whose child builds qualify the images
+# (pipeline_nightly_qualify.yml). The build's other triggers - Docker Hub and
+# the canaries, uploaded after a promotion - don't decide qualification.
+QUALIFY_STEP_KEYS = frozenset({"qualify_functional", "qualify_performance"})
 # A Buildkite annotation body is capped at 1 MiB; this keeps it well under.
 _MAX_JOBS_LISTED = 200
 
@@ -93,6 +97,8 @@ def collect(build: Mapping[str, Any], fetch: Fetch) -> list[ChildResult]:
         # A retried trigger step leaves its earlier attempt in the list, marked
         # `retried`; only the latest attempt's child build counts.
         if job.get("type") != "trigger" or job.get("retried"):
+            continue
+        if job.get("step_key") not in QUALIFY_STEP_KEYS:
             continue
         label = _job_name(job)
         triggered = job.get("triggered_build")

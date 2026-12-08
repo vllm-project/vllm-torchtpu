@@ -15,8 +15,9 @@
 # Step 5 of vllm-torchtpu-nightly: what builds on the images just promoted.
 # scripts/promote_nightly_images.sh uploads this file only when it promoted,
 # with PROMOTED_DEV_IMAGE (<registry>/vllm-torchtpu-dev@sha256:...),
-# NIGHTLY_DATE and NIGHTLY_VLLM_REF in its environment; the upload interpolates
-# them and the BUILDKITE_* variables below.
+# NIGHTLY_COMMIT (the promoted SHA), NIGHTLY_DATE and NIGHTLY_VLLM_REF in its
+# environment; the upload interpolates them and the BUILDKITE_* variables
+# below.
 
 steps:
   # Docker Hub nightly, from the release queue: only it can read the Docker Hub
@@ -27,11 +28,12 @@ steps:
     key: nightly_dockerhub
     if: build.env("PUBLISH_DOCKERHUB") != "0"
     build:
-      commit: "${BUILDKITE_COMMIT}"
+      commit: "${NIGHTLY_COMMIT}"
       branch: "${BUILDKITE_BRANCH}"
-      message: "Docker Hub nightly for qualified ${BUILDKITE_COMMIT}"
+      message: "Docker Hub nightly for qualified ${NIGHTLY_COMMIT}"
       env:
         NIGHTLY_DOCKERHUB_IMAGE: "${PROMOTED_DEV_IMAGE}"
+        NIGHTLY_COMMIT: "${NIGHTLY_COMMIT}"
         NIGHTLY_DATE: "${NIGHTLY_DATE}"
         NIGHTLY_VLLM_REF: "${NIGHTLY_VLLM_REF}"
         RELEASE_DOCKERHUB_REPO: "${DOCKERHUB_REPO:-vllm/vllm-torchtpu}"
@@ -57,9 +59,9 @@ steps:
     key: canary_torchtpu
     async: true
     build:
-      commit: "${BUILDKITE_COMMIT}"
+      commit: "${NIGHTLY_COMMIT}"
       branch: "${BUILDKITE_BRANCH}"
-      message: "torch-tpu canary over qualified ${BUILDKITE_COMMIT}"
+      message: "torch-tpu canary over qualified ${NIGHTLY_COMMIT}"
       env:
         NIGHTLY: "1"
         BASE_IMAGE_OVERRIDE: "${PROMOTED_DEV_IMAGE}"
@@ -69,9 +71,9 @@ steps:
     key: canary_tpu_sync
     async: true
     build:
-      commit: "${BUILDKITE_COMMIT}"
+      commit: "${NIGHTLY_COMMIT}"
       branch: "${BUILDKITE_BRANCH}"
-      message: "tpu-sync canary over qualified ${BUILDKITE_COMMIT}"
+      message: "tpu-sync canary over qualified ${NIGHTLY_COMMIT}"
       env:
         NIGHTLY: "1"
         BASE_IMAGE_OVERRIDE: "${PROMOTED_DEV_IMAGE}"

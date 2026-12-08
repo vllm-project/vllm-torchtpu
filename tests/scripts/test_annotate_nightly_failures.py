@@ -56,6 +56,15 @@ def job(name: str, state: str, **extra: Any) -> dict[str, Any]:
     }
 
 
+_STEP_KEYS = {
+    "vllm-torchtpu-functional": "qualify_functional",
+    "vllm-torchtpu-performance": "qualify_performance",
+    "vllm-torchtpu-canary-torchtpu": "canary_torchtpu",
+    "vllm-torchtpu-canary-tpu-sync": "canary_tpu_sync",
+    "vllm-torchtpu-release": "nightly_dockerhub",
+}
+
+
 def trigger(label: str, slug: str, number: int | None) -> dict[str, Any]:
     triggered = None
     if number is not None:
@@ -68,6 +77,7 @@ def trigger(label: str, slug: str, number: int | None) -> dict[str, Any]:
     return {
         "id": f"t-{slug}",
         "type": "trigger",
+        "step_key": _STEP_KEYS[slug],
         "name": label,
         "state": "passed" if number else "waiting",
         "triggered_build": triggered,
@@ -90,6 +100,11 @@ PARENT = {
         trigger("Functional", "vllm-torchtpu-functional", 3),
         trigger("Performance", "vllm-torchtpu-performance", 5),
         {"id": "w", "type": "waiter"},
+        # Uploaded after a promotion; they don't decide qualification, whatever
+        # their state.
+        trigger("torch-tpu canary", "vllm-torchtpu-canary-torchtpu", None),
+        trigger("tpu-sync canary", "vllm-torchtpu-canary-tpu-sync", None),
+        trigger("Docker Hub nightly", "vllm-torchtpu-release", None),
     ]
 }
 
@@ -170,8 +185,11 @@ class TestAnnotateNightlyFailures(unittest.TestCase):
             ),
         }
         [(style, body)] = self._run(responses)
+        # The waiting canary and Docker Hub triggers don't count.
         self.assertEqual(style, "success")
         self.assertIn("1 soft-failed job(s) (not blocking)", body)
+        self.assertNotIn("canary", body)
+        self.assertNotIn("Docker Hub", body)
 
     def test_retried_trigger_uses_latest_attempt(self) -> None:
         old = trigger("Functional", "vllm-torchtpu-functional", 2)
