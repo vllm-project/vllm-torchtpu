@@ -312,3 +312,53 @@ def test_dense_sp_platform_rejects_unsupported_configs(
 ) -> None:
     with pytest.raises(exc_type, match=match):
         validate_dense_sp(_gemma4_vllm_config(**overrides))
+
+
+@pytest.fixture(scope="module")
+def validate_moe_remote_scatter(configure_sp_moe):
+    """Yields `_validate_moe_remote_scatter` with platform stubs active."""
+    del configure_sp_moe
+    from vllm_torchtpu.platforms.tpu_platform import _validate_moe_remote_scatter
+
+    return _validate_moe_remote_scatter
+
+
+@pytest.mark.parametrize(
+    ("enabled", "model_type", "warns"),
+    [
+        (True, "qwen4_exp_text", False),
+        (True, "qwen4_moe_text", False),
+        (True, "qwen3_5_text", True),
+        (False, "qwen3_5_text", False),
+    ],
+)
+def test_moe_remote_scatter_warns_once_on_models_that_ignore_it(
+    monkeypatch: pytest.MonkeyPatch,
+    validate_moe_remote_scatter,
+    enabled: bool,
+    model_type: str,
+    warns: bool,
+) -> None:
+    from vllm_torchtpu.platforms import tpu_platform
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    validate_moe_remote_scatter(
+        SimpleNamespace(
+            additional_config={"tpu_moe_remote_scatter": True} if enabled else {},
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            ),
+        )
+    )
+    assert warn.called is warns
+
+
+def test_moe_remote_scatter_validation_skips_model_less_config(
+    validate_moe_remote_scatter,
+) -> None:
+    validate_moe_remote_scatter(
+        SimpleNamespace(
+            additional_config={"tpu_moe_remote_scatter": True}, model_config=None
+        )
+    )

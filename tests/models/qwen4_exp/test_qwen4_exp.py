@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +25,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
-from vllm.config import CompilationMode
+from vllm.config import CompilationMode, ModelConfig
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers import vocab_parallel_embedding as vpe
@@ -43,6 +45,9 @@ from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
 from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
+from vllm_torchtpu.models.qwen4_exp.distributed import (
+    sequence_parallel as qwen4_sp,
+)
 from vllm_torchtpu.models.qwen4_exp.layers.ple import (
     PLEInputs,
     Qwen4ExpNGramEmbedding,
@@ -96,7 +101,13 @@ def _text_config(**overrides: object) -> Qwen4ExpTextConfig:
 # Registration and config checks
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
+    "arch",
+    [
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+    ],
 )
 def test_qwen4_exp_is_registered(arch: str) -> None:
     previous_model = ModelRegistry.models.get(arch)
@@ -122,7 +133,10 @@ def _vllm_config_for_checks(
     *,
     max_model_len: int = 2048,
     speculative_config: object | None = None,
+    tensor_parallel_size: int = 1,
     pipeline_parallel_size: int = 1,
+    data_parallel_size: int = 1,
+    enable_hc_sp: bool = False,
     use_sequence_parallel_moe: bool = False,
     prefill_context_parallel_size: int = 1,
     decode_context_parallel_size: int = 1,
@@ -140,7 +154,10 @@ def _vllm_config_for_checks(
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             ubatch_size=1,
+            tensor_parallel_size=tensor_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
+            data_parallel_size=data_parallel_size,
+            enable_hc_sp=enable_hc_sp,
             use_sequence_parallel_moe=use_sequence_parallel_moe,
             prefill_context_parallel_size=prefill_context_parallel_size,
             decode_context_parallel_size=decode_context_parallel_size,
@@ -197,11 +214,12 @@ def test_config_rejects_unknown_layer_type() -> None:
             "speculative decoding",
         ),
         ({}, {"pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
+        ({}, {"data_parallel_size": 2}, "data parallelism"),
         ({}, {"use_sequence_parallel_moe": True}, "sequence-parallel MoE"),
         ({}, {"prefill_context_parallel_size": 2}, "context parallelism"),
         ({}, {"decode_context_parallel_size": 2}, "context parallelism"),
     ],
-    ids=["mtp", "pp", "sp_moe", "pcp", "dcp"],
+    ids=["mtp", "pp", "dp", "sp_moe", "pcp", "dcp"],
 )
 def test_config_rejects_unsupported_features(
     text_overrides: dict[str, object],
@@ -213,6 +231,73 @@ def test_config_rejects_unsupported_features(
     )
     with pytest.raises(NotImplementedError, match=match):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def _real_model_config(text_config: Qwen4ExpTextConfig) -> ModelConfig:
+    model_config = object.__new__(ModelConfig)
+    model_config.hf_config = text_config
+    model_config.hf_text_config = text_config
+    model_config.multimodal_config = None
+    model_config.max_model_len = 2048
+    model_config._architecture = "Qwen4ExpForCausalLM"
+    model_config._model_info = SimpleNamespace(is_hybrid=True)
+    model_config.model_arch_config = SimpleNamespace(
+        total_num_attention_heads=text_config.num_attention_heads
+    )
+    return model_config
+
+
+def test_config_disables_hc_sp_at_tp1() -> None:
+    text_config = _text_config(
+        num_attention_heads=4, architectures=["Qwen4ExpForCausalLM"]
+    )
+    model_config = _real_model_config(text_config)
+    vllm_config = _vllm_config_for_checks(
+        text_config, tensor_parallel_size=1, enable_hc_sp=True
+    )
+    vllm_config.model_config = model_config
+    vllm_config.parallel_config.enable_expert_parallel = False
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+    model_config.verify_with_parallel_config(vllm_config.parallel_config)
+    assert vllm_config.parallel_config.enable_hc_sp is False
+
+
+def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
+    text_config = _text_config(
+        num_attention_heads=4, architectures=["Qwen4ExpForCausalLM"]
+    )
+    model_config = _real_model_config(text_config)
+    parallel_config = SimpleNamespace(
+        enable_dbo=False,
+        ubatch_size=1,
+        tensor_parallel_size=2,
+        pipeline_parallel_size=1,
+        data_parallel_size=1,
+        enable_hc_sp=True,
+        enable_expert_parallel=False,
+        use_sequence_parallel_moe=False,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=model_config,
+        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        parallel_config=parallel_config,
+        speculative_config=None,
+    )
+    # Without the hook, upstream rejects --enable-hc-sp on non-CUDA platforms.
+    with pytest.raises(ValueError, match="CUDA or ROCm"):
+        ModelConfig.verify_with_parallel_config(model_config, parallel_config)
+
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+    model_config.verify_with_parallel_config(parallel_config)
+    assert parallel_config.enable_hc_sp is True
+
+    # Other upstream parallel checks still run through the hook.
+    bad_parallel = SimpleNamespace(**vars(parallel_config))
+    bad_parallel.tensor_parallel_size = 3
+    with pytest.raises(ValueError, match="divisible by tensor parallel size"):
+        model_config.verify_with_parallel_config(bad_parallel)
 
 
 def test_config_accepts_ple_on_a_gdn_layer() -> None:
@@ -295,7 +380,7 @@ def fake_sublayers(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
         "QwenGatedDeltaNetAttention",
         "Qwen4ExpAttention",
-        "Qwen3NextSparseMoeBlock",
+        "Qwen4ExpSparseMoeBlock",
     ):
         monkeypatch.setattr(qwen4_model, name, _FakeSublayer)
     monkeypatch.setattr(qwen4_model, "VocabParallelEmbedding", _FakeEmbedding)
@@ -303,10 +388,13 @@ def fake_sublayers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(qwen4_model, "LogitsProcessor", lambda _vocab_size: None)
 
 
-def _model_vllm_config(text_config: Qwen4ExpTextConfig) -> SimpleNamespace:
+def _model_vllm_config(
+    text_config: Qwen4ExpTextConfig, *, enable_hc_sp: bool = False
+) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text_config),
         cache_config=SimpleNamespace(block_size=16),
+        parallel_config=SimpleNamespace(enable_hc_sp=enable_hc_sp),
         quant_config=None,
         compilation_config=SimpleNamespace(
             mode=CompilationMode.NONE, static_forward_context={}
@@ -1120,3 +1208,206 @@ def test_ple_table_finalize_weights_chunks_large_table(
         assert table._weight_chunks is not None
         assert len(table._weight_chunks) > 1
         torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# Sequence parallelism helpers and decoder parity
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("tp_size", [2, 4], ids=["tp2", "tp4"])
+@pytest.mark.parametrize("num_tokens", [1, 3, 4, 5, 7, 8])
+def test_sequence_parallel_helpers_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    num_tokens: int,
+) -> None:
+    torch.manual_seed(0)
+    monkeypatch.setattr(
+        qwen4_sp, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+    x = torch.randn(num_tokens, HIDDEN)
+    padded = qwen4_sp._pad_to_shares(x)
+    expected_rows = math.ceil(num_tokens / tp_size) * tp_size
+    assert padded.shape == (expected_rows, HIDDEN)
+    torch.testing.assert_close(padded[:num_tokens], x, rtol=0, atol=0)
+    if expected_rows > num_tokens:
+        assert torch.all(padded[num_tokens:] == 0)
+
+    shards = [
+        qwen4_sp.sp_shard(x, tp_rank=torch.tensor([rank], dtype=torch.int32))
+        for rank in range(tp_size)
+    ]
+    assert all(s.shape == (expected_rows // tp_size, HIDDEN) for s in shards)
+    monkeypatch.setattr(
+        qwen4_sp,
+        "tensor_model_parallel_all_gather",
+        lambda _shard, dim: torch.cat(shards, dim=dim),
+    )
+    gathered = qwen4_sp.sp_all_gather(shards[0], num_tokens=num_tokens)
+    torch.testing.assert_close(gathered, x, rtol=0, atol=0)
+
+    partials = [torch.randn(num_tokens, HIDDEN) for _ in range(tp_size)]
+    padded_partials = [qwen4_sp._pad_to_shares(p) for p in partials]
+    reduced_full = torch.stack(padded_partials, dim=0).sum(dim=0)
+    rs_shards = []
+    for rank in range(tp_size):
+        monkeypatch.setattr(
+            qwen4_sp,
+            "tensor_model_parallel_reduce_scatter",
+            lambda _x, dim, r=rank: reduced_full.chunk(tp_size, dim=dim)[r],
+        )
+        rs_shards.append(qwen4_sp.sp_reduce_scatter(partials[rank]))
+    monkeypatch.setattr(
+        qwen4_sp,
+        "tensor_model_parallel_all_gather",
+        lambda _shard, dim: torch.cat(rs_shards, dim=dim),
+    )
+    recovered = qwen4_sp.sp_all_gather(rs_shards[0], num_tokens=num_tokens)
+    torch.testing.assert_close(
+        recovered, torch.stack(partials, dim=0).sum(dim=0), rtol=1e-5, atol=1e-5
+    )
+    if expected_rows > num_tokens:
+        full_rs = torch.cat(rs_shards, dim=0)
+        assert torch.all(full_rs[num_tokens:] == 0)
+
+
+class _FakeSPScalingSublayer(_FakeSublayer):
+    """Returns a 1/tp_size partial sum when reduce_results=False."""
+
+    def __init__(self, *args: object, tp_size: int, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self._scale = 1.0 / tp_size if kwargs.get("reduce_results") is False else 1.0
+
+    def forward(self, *args: torch.Tensor, **kwargs: torch.Tensor) -> torch.Tensor:
+        return super().forward(*args, **kwargs) * self._scale
+
+
+class _FakePLELayer(nn.Module):
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        super().__init__()
+        self.proj = nn.Linear(HC * HIDDEN, HC * HIDDEN, bias=False)
+        self.conv_state_len = 3
+        self.conv1d = SimpleNamespace(weight=torch.zeros(1))
+        self.ple_embedding = SimpleNamespace(ngram_size=3, eos_token_id=3)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        _ple_inputs: object,
+        _prev_windows: object,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(output=torch.tanh(self.proj(hidden_states)) * 0.1)
+
+
+class _FakePLECache(nn.Module):
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        super().__init__()
+
+    def read(
+        self, _hidden_states: torch.Tensor, _input_ids: torch.Tensor
+    ) -> tuple[None, None]:
+        return None, None
+
+    def write(self, *_args: object) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("layer_types", "ple_layer_ids"),
+    [
+        (["linear_attention", "full_attention"], []),
+        (["linear_attention", "full_attention"], [1]),
+        (["linear_attention", "linear_attention"], [2]),
+    ],
+    ids=["no_ple", "layer0_ple", "layer1_ple"],
+)
+def test_model_sequence_parallel_matches_replicated(
+    monkeypatch: pytest.MonkeyPatch,
+    layer_types: list[str],
+    ple_layer_ids: list[int],
+) -> None:
+    tp_size = 3
+    num_tokens = 5
+    torch.manual_seed(0)
+
+    def _make_sublayer(*args: object, **kwargs: object) -> _FakeSPScalingSublayer:
+        return _FakeSPScalingSublayer(*args, tp_size=tp_size, **kwargs)
+
+    for name in (
+        "QwenGatedDeltaNetAttention",
+        "Qwen4ExpAttention",
+        "Qwen4ExpSparseMoeBlock",
+    ):
+        monkeypatch.setattr(qwen4_model, name, _make_sublayer)
+    monkeypatch.setattr(qwen4_model, "VocabParallelEmbedding", _FakeEmbedding)
+    monkeypatch.setattr(qwen4_model, "Qwen4ExpPLELayer", _FakePLELayer)
+    monkeypatch.setattr(qwen4_model, "PLEStateCache", _FakePLECache)
+
+    text_config = _text_config(
+        layer_types=layer_types,
+        ple_layer_ids=ple_layer_ids,
+        eos_token_id=3,
+    )
+    ref_model = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(text_config, enable_hc_sp=False),
+        prefix="model",
+    )
+    _randomize_hc_norms(ref_model)
+
+    rank_state = threading.local()
+    monkeypatch.setattr(
+        qwen4_sp, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+    monkeypatch.setattr(
+        qwen4_sp, "get_tensor_model_parallel_rank", lambda: rank_state.rank
+    )
+
+    rank_models = []
+    for rank in range(tp_size):
+        rank_state.rank = rank
+        sp_model = qwen4_model.Qwen4ExpModel(
+            vllm_config=_model_vllm_config(text_config, enable_hc_sp=True),
+            prefix="model",
+        )
+        sp_model.load_state_dict(ref_model.state_dict())
+        rank_models.append(sp_model)
+
+    barrier = threading.Barrier(tp_size)
+    ag_slots: list[torch.Tensor | None] = [None] * tp_size
+    rs_slots: list[torch.Tensor | None] = [None] * tp_size
+
+    def _fake_all_gather(x: torch.Tensor, dim: int) -> torch.Tensor:
+        ag_slots[rank_state.rank] = x
+        barrier.wait(timeout=5.0)
+        gathered = torch.cat([s for s in ag_slots if s is not None], dim=dim)
+        barrier.wait(timeout=5.0)
+        return gathered
+
+    def _fake_reduce_scatter(x: torch.Tensor, dim: int) -> torch.Tensor:
+        rs_slots[rank_state.rank] = x
+        barrier.wait(timeout=5.0)
+        summed = torch.stack([s for s in rs_slots if s is not None], dim=0).sum(dim=0)
+        out = summed.chunk(tp_size, dim=dim)[rank_state.rank]
+        barrier.wait(timeout=5.0)
+        return out
+
+    monkeypatch.setattr(qwen4_sp, "tensor_model_parallel_all_gather", _fake_all_gather)
+    monkeypatch.setattr(
+        qwen4_sp, "tensor_model_parallel_reduce_scatter", _fake_reduce_scatter
+    )
+
+    input_ids = torch.tensor([1, 5, 7, 30, 2])
+    positions = torch.arange(num_tokens)
+
+    with torch.no_grad():
+        ref_out = ref_model(input_ids, positions)
+
+        def _run_rank(rank: int) -> torch.Tensor:
+            rank_state.rank = rank
+            return rank_models[rank](input_ids, positions)
+
+        with ThreadPoolExecutor(max_workers=tp_size) as pool:
+            sp_outputs = list(pool.map(_run_rank, range(tp_size)))
+
+    for rank_out in sp_outputs:
+        assert rank_out.shape == ref_out.shape
+        torch.testing.assert_close(rank_out, ref_out, rtol=1e-5, atol=1e-5)

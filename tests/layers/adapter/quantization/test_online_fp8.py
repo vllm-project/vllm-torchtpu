@@ -244,6 +244,15 @@ def test_online_ignores_checkpoint_requant_environment(monkeypatch):
     assert layer.weight_scale.shape == (16,)
 
 
+def test_quantized_weight_frees_the_bf16_buffer():
+    layer = linear(make_config())
+    layer.weight.data.fill_(1)
+    layer.quant_method.process_weights_after_loading(layer)
+    weight = layer.weight
+    assert weight.dtype == torch.float8_e4m3fn
+    assert weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()
+
+
 def test_fused_weight_loader_scale_order():
     config = make_config(targets=["merged"])
     layer = MergedColumnParallelLinear(
