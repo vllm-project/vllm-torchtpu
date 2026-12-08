@@ -19,12 +19,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import jax.experimental.pallas.tpu as pltpu
+import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
 from vllm.config import CacheConfig
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.core.pp_chunks import schedule_pairs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
@@ -484,6 +486,7 @@ def _attention_layers(monkeypatch, batched, capacity=None):
     for i, runs_batched in enumerate(batched):
         impl = MagicMock(spec=PallasAttentionBackendImpl)
         impl.runs_batched_rpa_schedule.return_value = runs_batched
+        impl.decode_query_size = 1
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -598,6 +601,53 @@ def test_a_batched_layer_refuses_only_a_step_past_its_hbm_schedule(monkeypatch):
     runner.seq_lens_np[-1] += 1
     with pytest.raises(RuntimeError, match=f"needs {pairs + 1} .* holds {pairs} "):
         TPUModelRunner._check_attention_schedule(runner, len(blocks), q_lens, 0)
+
+
+def test_the_decode_capacity_is_sized_for_the_verify_window(monkeypatch):
+    """With speculative decoding the DECODE kernel's query tile is the
+    verify window (decode_query_size 4 for 3 draft tokens), and the runner
+    asks for its capacity with it: at the DP4xTP2 decode shape (16 q / 1 KV
+    head of 256, 28 sequences, 262,144-token tables of 128-token fp8 HND
+    pages), a step of 28 four-token rows counts one q block per row, as the
+    kernel schedules them, not four."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+    impl._pcp_streaming, impl.dcp_world_size = False, 1
+    impl.rpa_kernel_bundled, impl.head_size = None, 256
+    impl.decode_query_size = 4
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: {"layer.0": SimpleNamespace(impl=impl)},
+    )
+    runner = _capacity_runner()
+    runner.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, get_num_attention_heads=lambda _config: 16
+    )
+    runner.num_kv_heads = 1
+    runner.num_reqs_max_model_len = 28
+    runner.input_batch = SimpleNamespace(
+        block_table=[SimpleNamespace(max_num_blocks_per_req=2048)]
+    )
+    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    _, bq, bkv = capacity["decode"]
+    assert capacity["decode"] == rpa_batched.schedule_capacity(
+        mode=rpa_batched.configs.RpaCase.DECODE,
+        num_q_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        num_seqs=28,
+        pages_per_seq=2048,
+        page_size=128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        kv_layout=rpa_batched.configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+    )
+    assert bq == 4
+    q_lens = np.full(28, 4, dtype=np.int32)
+    kv_lens = np.full(28, 262144, dtype=np.int32)
+    assert schedule_pairs(q_lens, kv_lens, bq, bkv) == 28 * -(-262144 // bkv)
 
 
 def test_check_passes_a_long_context_step_without_the_batched_kernel(monkeypatch):

@@ -1216,6 +1216,9 @@ class TPUModelRunner(GPUModelRunner):
         # Whether an attention layer runs the batched kernel; None until
         # asked.
         self._attention_runs_batched_kernel: bool | None = None
+        # The DECODE query tile of those layers (their speculative verify
+        # window), set with the flag above.
+        self._attention_decode_query_size = 1
         # The page size the attention kernel sees, set with the KV cache.
         self._attention_kernel_block_size: int | None = None
         # The KV cache group of the full-attention layers, set with the KV
@@ -7210,10 +7213,15 @@ class TPUModelRunner(GPUModelRunner):
         if self._attention_runs_batched_kernel is None:
             layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
             impls = [getattr(layer, "impl", None) for layer in layers.values()]
-            self._attention_runs_batched_kernel = any(
-                impl.runs_batched_rpa_schedule()
+            batched = [
+                impl
                 for impl in impls
                 if isinstance(impl, PallasAttentionBackendImpl)
+                and impl.runs_batched_rpa_schedule()
+            ]
+            self._attention_runs_batched_kernel = bool(batched)
+            self._attention_decode_query_size = max(
+                (impl.decode_query_size for impl in batched), default=1
             )
         if not self._attention_runs_batched_kernel:
             return None
@@ -7241,6 +7249,7 @@ class TPUModelRunner(GPUModelRunner):
                     str(self.kv_cache_dtype).removeprefix("torch.")
                 ),
                 kv_layout=layout,
+                decode_query_size=self._attention_decode_query_size,
             )
             capacity = {
                 "decode": rpa_batched.schedule_capacity(
@@ -7253,7 +7262,8 @@ class TPUModelRunner(GPUModelRunner):
             logger.info(
                 "Batched attention schedule capacity per step: decode %s, "
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
-                "pages of %d tokens, %d q heads, %d kv heads, head dim %d",
+                "pages of %d tokens, %d q heads, %d kv heads, head dim %d, "
+                "decode query size %d",
                 capacity["decode"],
                 capacity["mixed"],
                 num_seqs,
@@ -7262,6 +7272,7 @@ class TPUModelRunner(GPUModelRunner):
                 shared["num_q_heads"],
                 shared["num_kv_heads"],
                 shared["head_dim"],
+                self._attention_decode_query_size,
             )
             self._attention_capacity[(num_seqs, pages_per_seq)] = capacity
         return capacity

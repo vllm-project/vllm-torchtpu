@@ -969,13 +969,14 @@ def schedule_capacity(
     dtype_kv: jnp.dtype,
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     vmem_limit_bytes: int | None = None,
+    decode_query_size: int = 1,
 ) -> tuple[int, int, int]:
     """(pairs, bq, bkv): how many (query block, KV block) pairs one causal
     ``mode`` call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
     schedule without dropping a step, and the query and KV tiles it plans
-    with, as ragged_paged_attention picks them by default (no sliding window,
-    one-token decode queries). The runner refuses a step that needs more
-    pairs.
+    with, as ragged_paged_attention picks them by default (no sliding window)
+    for DECODE queries of up to ``decode_query_size`` tokens, a speculative
+    verify window. The runner refuses a step that needs more pairs.
 
     The schedule kernel packs one pair per lane of every step, so the HBM
     schedule holds max_schedule_size_multiplier * max_steps_ub * batch_size
@@ -1003,8 +1004,11 @@ def schedule_capacity(
         dtype_kv=jnp.dtype(dtype_kv),
         dtype_out=jnp.dtype(dtype_q),
         kv_layout=kv_layout,
+        decode_query_size=decode_query_size,
     )
-    decode, mixed = calculate_block_sizes(model_cfgs, serve_cfgs, vmem_limit_bytes)
+    decode, mixed = calculate_block_sizes(
+        model_cfgs, serve_cfgs, vmem_limit_bytes, decode_query_size=decode_query_size
+    )
     block = decode if mode == configs.RpaCase.DECODE else mixed
     cfgs = configs.RpaConfigs(
         block=block,
