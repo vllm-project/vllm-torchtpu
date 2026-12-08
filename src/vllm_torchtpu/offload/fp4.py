@@ -172,9 +172,20 @@ def configured_slot_layout() -> dict[str, tuple[int, int]]:
     from vllm_torchtpu import envs
 
     main = int(envs.VLLM_TPU_OFFLOAD_FP4_SLOTS)
+    if main < BUCKETS[-1]:
+        raise ValueError(
+            f"VLLM_TPU_OFFLOAD_FP4_SLOTS must be at least {BUCKETS[-1]} "
+            f"(largest warmup bucket), got {main}"
+        )
     gdn = 0
     if envs.VLLM_TPU_OFFLOAD_FP4_GDN:
-        gdn = int(envs.VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS) or main
+        gdn_raw = int(envs.VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS)
+        if 0 < gdn_raw < BUCKETS[-1]:
+            raise ValueError(
+                f"VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS must be 0 or at least {BUCKETS[-1]} "
+                f"(largest warmup bucket), got {gdn_raw}"
+            )
+        gdn = gdn_raw or main
     return slot_layout(main, gdn)
 
 
@@ -185,6 +196,10 @@ def estimate_staging_hbm_bytes(vllm_config: Any) -> int:
     hooks = get_offload_hooks(vllm_config)
     geometry_fn = getattr(hooks, "fp4_staging_geometry", None)
     if not callable(geometry_fn):
+        logger.warning_once(
+            "VLLM_TPU_OFFLOAD_FP4: model offload hooks do not define "
+            "fp4_staging_geometry; HBM reserve for FP4 staging is 0"
+        )
         return 0
     page_bytes, main_regions, gdn_regions = geometry_fn(vllm_config)
     layout = configured_slot_layout()
