@@ -3,17 +3,19 @@
 Register all TPU patches and workarounds in the ordered `PATCHES` tuple in
 `src/vllm_torchtpu/patch_registry.py`. This registry defines when each patch runs.
 Keep implementations in the relevant modules; the existing lifecycle entry points
-call `apply(stage, model_config=...)` to apply them.
+call `apply(stage, model_config=..., vllm_config=...)` to apply them.
 
 ## Lifecycle stages
 
 | Stage | Entry point | Use |
 | --- | --- | --- |
 | `import` | `env_override.py`, after early environment setup | Import-time prerequisites, currently the JAX Pallas lowering patch. |
-| `platform_activation` | `TpuPlatform.check_and_update_config` | Shared TPU patches and model-specific patches with `vllm_config.model_config`. |
+| `plugin_load` | `vllm_torchtpu.layers.register_layers` (vLLM general plugin), in every process before it builds a `VllmConfig` | vLLM config-validation patches that must be in place before the API server validates the parallel config, e.g. `_patch_vllm_gqa_dcp_limit`. |
+| `pre_register` | `TpuPlatform.pre_register_and_update`, before `EngineArgs` builds the first `VllmConfig` | `VllmConfig` patches whose effect must precede `TpuPlatform.check_and_update_config` in `VllmConfig.__post_init__`. |
+| `platform_activation` | `TpuPlatform.check_and_update_config` | Shared TPU patches and model-specific patches with `vllm_config.model_config` and `vllm_config`. |
 | `engine_core` | `_run_engine_core_with_tpu_patches` | Scheduler, KV-cache, offloading, and multimodal patches before the original engine-core entry point. |
 | `worker_init` | `TPUWorker.__init__`, before `WorkerBase.__init__` | Shared patches in each worker, including spawned workers. |
-| `model_load` | `TPUWorker.load_model`, before the model runner loads the model | Model-specific patches with `self.model_config`. |
+| `model_load` | `TPUWorker.load_model`, before the model runner loads the model | Model-specific patches with `self.model_config` and `self.vllm_config`. |
 
 Choose stages according to where the patched code runs and when its dependencies
 are available. `_ACTIVE` means `platform_activation` and `worker_init`; `_ENGINE`
@@ -51,6 +53,7 @@ Patch(
 | `target` | `module:callable` imports the module and invokes the named callable. A bare module path imports it for its side effects. The exact target string is the completion key. |
 | `stages` | Tuple of supported stage names at which the entry is eligible. |
 | `model_config` | Defaults to `False`. When `True`, the callback receives `model_config` as a keyword argument, possibly `None`. |
+| `vllm_config` | Defaults to `False`. When `True`, the callback receives `vllm_config` as a keyword argument, possibly `None`. |
 | `refresh` | Optional lazy target invoked on subsequent eligible calls after the primary target completes. It receives no arguments. |
 
 Prefer an explicit callback for additions. The existing bare-module entry for
@@ -61,11 +64,13 @@ registry does not reload modules.
 
 To add TPU patches or workarounds for a new model architecture or family:
 
-1. Implement the patch callback in `src/vllm_torchtpu/models/vllm/<model_name>_patch.py`
-   (e.g., `maybe_patch_<model>`). A model with its own directory,
-   `src/vllm_torchtpu/models/<model>/`, keeps the callback in that directory's
-   `hooks.py` instead (for example
-   `vllm_torchtpu.models.qwen3_5.hooks:maybe_install_fused_qk_norm_rope`).
+1. Implement the patch callback in the model directory, for example
+   `src/vllm_torchtpu/models/<model_name>/patch.py` (e.g., `maybe_patch`; the
+   directory already names the model). Existing patches of the legacy models stay in
+   `src/vllm_torchtpu/models/vllm/`; do not add new ones there. A patch changes
+   vLLM or library behaviour; registering the architecture or its config hook
+   goes in the directory's `register()` instead (see
+   [Model directories](model_directories.md)).
 2. Inside the callback:
     - Accept `model_config: Optional["ModelConfig"] = None`.
     - Inspect `model_config` to check if it matches the target model family.
@@ -78,7 +83,7 @@ To add TPU patches or workarounds for a new model architecture or family:
 
 ```python
 Patch(
-    "vllm_torchtpu.models.vllm.<model_name>_patch:maybe_patch_<model>",
+    "vllm_torchtpu.models.<model_name>.patch:maybe_patch",
     ("platform_activation", "model_load"),
     model_config=True,
 ),

@@ -223,6 +223,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         nan_kv_seq_idx: int | None = None,
         nan_new_seq_idx: int | None = None,
         mask_invalid_v: bool | None = None,
+        use_causal_mask: bool = True,
     ):
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -348,6 +349,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             "q_scale": q_scale,
             "k_scale": k_scale,
             "v_scale": v_scale,
+            "use_causal_mask": use_causal_mask,
         }
 
         expected, expected_kv_cache = ref_ragged_paged_attention(
@@ -698,6 +700,114 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             configs.KVLayout.HEAD_ALONG_SUBLANE,
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
+    )
+    def test_ragged_paged_attention_non_causal_spec_decode(self, dtype, kv_layout):
+        # DFlash draft blocks: K + 1 = 16 queries per sequence attend to every KV
+        # position, including the block's own later tokens. KV lengths cross
+        # page and KV-tile boundaries, so the last tile is often partial.
+        q_len = 16
+        seq_lens = [
+            (q_len, kv_len) for kv_len in (16, 17, 129, 256, 257, 597, 1107, 1328)
+        ]
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            dtype,
+            dtype,
+            1000,
+            bq_sz=q_len,
+            bq_csz=q_len,
+            kv_layout=kv_layout,
+            distribution=jnp.array([len(seq_lens)] * 3, dtype=jnp.int32),
+            decode_query_size=q_len,
+            use_causal_mask=False,
+        )
+
+    @parameterized.product(
+        dtype=[jnp.float32, jnp.bfloat16],
+        block_sizes=[
+            # (bq_sz, bkv_sz, bq_csz)
+            (64, 256, 32),
+            (60, 48, 30),
+        ],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+    )
+    def test_ragged_paged_attention_non_causal_mixed(
+        self, dtype, block_sizes, kv_layout
+    ):
+        # Ragged prefill and decode in the MIXED stage. Early Q tiles of a
+        # prefill must now visit KV tiles past their diagonal.
+        seq_lens = [(192, 328), (1, 129), (64, 64), (7, 300), (130, 515), (1, 18)]
+        bq_sz, bkv_sz, bq_csz = block_sizes
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            dtype,
+            dtype,
+            1000,
+            bq_sz=bq_sz,
+            bkv_sz=bkv_sz,
+            bq_csz=bq_csz,
+            kv_layout=kv_layout,
+            use_causal_mask=False,
+        )
+
+    @parameterized.product(
+        kv_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+        stage=["decode", "mixed"],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+    )
+    def test_ragged_paged_attention_non_causal_quantized_kv_cache(
+        self, kv_dtype, stage, kv_layout
+    ):
+        # Non-causal attention on an FP8 KV cache with KV scales, as a DFlash
+        # draft runs under --kv-cache-dtype fp8: the DECODE stage with 16-query
+        # draft blocks, and ragged prefill and decode in the MIXED stage.
+        if not jtu.is_device_tpu_at_least(version=5):
+            self.skipTest("Expect TPUv5+")
+        if stage == "decode":
+            q_len = 16
+            seq_lens = [(q_len, kv_len) for kv_len in (16, 17, 257, 597, 1328)]
+            stage_kwargs = dict(
+                bq_sz=q_len,
+                bq_csz=q_len,
+                distribution=jnp.array([len(seq_lens)] * 3, dtype=jnp.int32),
+                decode_query_size=q_len,
+            )
+        else:
+            seq_lens = [(192, 328), (1, 129), (7, 300), (130, 515)]
+            stage_kwargs = {}
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            kv_dtype,
+            1000,
+            k_scale=0.5,
+            v_scale=0.5,
+            kv_layout=kv_layout,
+            use_causal_mask=False,
+            **stage_kwargs,
+        )
+
+    @parameterized.product(
+        dtype=[jnp.float32, jnp.bfloat16],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
         q_len=[1, 4],
     )
     def test_ragged_paged_attention_nan_kv_stays_in_its_sequence(
@@ -735,9 +845,10 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
         q_len=[1, 4],
+        use_causal_mask=[True, False],
     )
     def test_nan_cached_kv_does_not_poison_partial_tiles(
-        self, kv_dtype, kv_layout, q_len
+        self, kv_dtype, kv_layout, q_len, use_causal_mask
     ):
         seq_lens = [(q_len, length) for length in (129, 2048, 8, 7, 257, 259, 8, 511)]
         self._test_ragged_paged_attention(
@@ -756,6 +867,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             decode_query_size=q_len,
             nan_kv_seq_idx=1,
             mask_invalid_v=True,
+            use_causal_mask=use_causal_mask,
         )
 
     @parameterized.product(
@@ -982,6 +1094,91 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
             distribution=jnp.array([num_seqs] * 3, dtype=jnp.int32),
         )
+
+    @parameterized.product(sliding_window=[None, 1024])
+    def test_page_size_larger_than_mxu_auto_block_sizes(self, sliding_window):
+        if not jtu.is_device_tpu_at_least(version=5):
+            self.skipTest("Expect TPUv5+")
+        rng = np.random.default_rng(5)
+        page_size, dtype = 512, jnp.bfloat16
+        num_kv_heads, num_q_heads, head_dim = 2, 4, 128
+        kv_lens = (1500, 700, 2100)
+        num_seqs = len(kv_lens)
+        pages_per_seq = cdiv(max(kv_lens), page_size) + 1
+        total_pages = num_seqs * pages_per_seq
+        page_table = jnp.asarray(rng.permutation(total_pages), dtype=jnp.int32)
+        cache_shape = wrapper.get_kv_cache_shape(
+            total_pages,
+            page_size,
+            num_kv_heads,
+            head_dim,
+            dtype,
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        )
+        ks = [
+            np.asarray(
+                jnp.asarray(
+                    rng.standard_normal((n, num_kv_heads, head_dim)) * 0.5, dtype
+                ).astype(jnp.float32)
+            )
+            for n in kv_lens
+        ]
+        vs = [
+            np.asarray(
+                jnp.asarray(
+                    rng.standard_normal((n, num_kv_heads, head_dim)) * 0.5, dtype
+                ).astype(jnp.float32)
+            )
+            for n in kv_lens
+        ]
+        q = np.asarray(
+            jnp.asarray(
+                rng.standard_normal((num_seqs, num_q_heads, head_dim)) * 0.5, dtype
+            ).astype(jnp.float32)
+        )
+        sm_scale = head_dim**-0.5
+        common: dict[str, Any] = dict(
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        )
+        kv_lens_arr = jnp.asarray(kv_lens, jnp.int32)
+        _, cache = wrapper.ragged_paged_attention(
+            jnp.zeros((sum(kv_lens), num_q_heads, head_dim), dtype),
+            jnp.asarray(np.concatenate(ks), dtype),
+            jnp.asarray(np.concatenate(vs), dtype),
+            jnp.zeros(cache_shape, dtype),
+            kv_lens_arr,
+            page_table,
+            jnp.asarray(np.cumsum((0, *kv_lens)), jnp.int32),
+            jnp.array([0, 0, num_seqs], jnp.int32),
+            **common,
+        )
+        out, _ = wrapper.ragged_paged_attention(
+            jnp.asarray(q, dtype),
+            jnp.asarray(np.stack([k[-1] for k in ks]), dtype),
+            jnp.asarray(np.stack([v[-1] for v in vs]), dtype),
+            cache,
+            kv_lens_arr,
+            page_table,
+            jnp.arange(num_seqs + 1, dtype=jnp.int32),
+            jnp.array([num_seqs, num_seqs, num_seqs], jnp.int32),
+            **common,
+        )
+        group = num_q_heads // num_kv_heads
+        ref = np.empty_like(q)
+        for s, kv_len in enumerate(kv_lens):
+            lo = 0 if sliding_window is None else max(0, kv_len - sliding_window)
+            k_rep = np.repeat(ks[s][lo:], group, axis=1)
+            v_rep = np.repeat(vs[s][lo:], group, axis=1)
+            scores = np.einsum("hd,thd->ht", q[s], k_rep) * sm_scale
+            scores -= scores.max(axis=-1, keepdims=True)
+            probs = np.exp(scores)
+            probs /= probs.sum(axis=-1, keepdims=True)
+            ref[s] = np.einsum("ht,thd->hd", probs, v_rep)
+        out_f32 = np.asarray(out, np.float32)
+        self.assertTrue(np.isfinite(out_f32).all())
+        np.testing.assert_allclose(out_f32, ref, atol=3e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":
