@@ -856,6 +856,9 @@ def test_main_kv_dcp_allocation_and_prefix_hits_align_to_scheduler_blocks(
 
     first = request("a")
     for offset in range(0, len(prompt), scheduler_block):
+        # One scheduler step per chunk, as `Scheduler.schedule` drives the manager
+        # (the TPU same-step prefix-hit patch counts this step's blocks as misses).
+        manager.new_step_starts()
         chunk = min(scheduler_block, len(prompt) - offset)
         assert manager.allocate_slots(first, chunk) is not None
         first.num_computed_tokens += chunk
@@ -868,6 +871,7 @@ def test_main_kv_dcp_allocation_and_prefix_hits_align_to_scheduler_blocks(
         blocks = len(m.req_to_blocks["a"])
         assert blocks == -(-len(prompt) // spec.block_size), g.layer_names
     manager.free(first)
+    manager.new_step_starts()  # the repeated prompt arrives in a later step
     second = request("b")
     _, hit, *_ = manager.get_computed_blocks(second)
     assert hit > 0 and hit % scheduler_block == 0, (hit, scheduler_block)
