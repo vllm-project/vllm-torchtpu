@@ -83,6 +83,12 @@ _ROW_SHIFT = _HEAD_ALIGN.bit_length() - 1
 _NONE = jnp.iinfo(jnp.int32).max
 _LOG2_E = math.log2(math.e)
 _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
+# Wide steps (TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK): the queries and outputs
+# stream through VMEM in tiles of this many tokens, so a step's VMEM is its
+# queries (bf16) and accumulators (f32) only, ~42 MiB at 2,048 tokens of 16
+# query heads.
+_STREAM_TILE = 128
+_WIDE_VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 
 
 def threshold() -> float:
@@ -101,6 +107,34 @@ def threshold() -> float:
         )
         return 0.0
     return value
+
+
+def _wide_chunk(num_heads: int, num_tokens: int, topk: int, num_pages: int) -> int:
+    """Tokens per wide grid step (TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK at 16
+    query heads, read when the calling program is traced), or 0 for the
+    default steps: a call no longer than one default step, or whose pairs or
+    pages do not fit a block word at the wider step, keeps them."""
+    from vllm_torchtpu import envs
+
+    tokens = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK
+    default = max(128, CHUNK_TOKENS * 16 // num_heads // 128 * 128)
+    if not tokens:
+        return 0
+    chunk = max(128, tokens * 16 // num_heads // _STREAM_TILE * _STREAM_TILE)
+    chunk = min(chunk, pl.cdiv(num_tokens, _STREAM_TILE) * _STREAM_TILE)
+    bits = _pair_bits(chunk * topk)
+    if chunk <= default or num_pages > 1 << (31 - bits) or chunk * topk % _COPY_WORDS:
+        return 0
+    msa_attention_lse._proof(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK",
+        f"page-major MSA prefill in {chunk}-token steps at {num_heads} query heads",
+    )
+    return chunk
+
+
+def _pair_bits(words: int) -> int:
+    """Bits of a block word's first pair: _PAIR_BITS, more for longer lists."""
+    return max(_PAIR_BITS, words.bit_length())
 
 
 def _tok_bits(chunk: int) -> int:
@@ -247,6 +281,7 @@ def _kernel(
     blocks_smem,  # a block's first pair | its physical page << _PAIR_BITS
     ring_sems,
     copy_sems,
+    tile_sems,  # [2, 2] DMA: streamed query tiles, output tiles (wide steps)
     *,
     sm_scale: float,
     head: int,
@@ -254,16 +289,31 @@ def _kernel(
     v_row: int,
     q_head_major: bool,
     interpret: bool,
+    pair_bits: int = _PAIR_BITS,
+    stream: bool = False,
 ):
     chunk_id = pl.program_id(0)
-    num_heads, chunk, head_dim = out_vmem.shape
+    num_heads, chunk = lse_ref.shape
+    head_dim = q_vmem.shape[-1]
     page_size = msa_fp4.data_rows(kv_ring.shape[2]) * msa_fp4.TOKENS_PER_WORD
     num_pairs = meta_ref[3 * chunk_id]
     num_pages = meta_ref[3 * chunk_id + 1]
     full_pages = num_pages - meta_ref[3 * chunk_id + 2]
 
     tokens_at = pl.ds(chunk_id * chunk, chunk)
-    if q_head_major:  # head by head; `transpose_queries` makes them token-major
+
+    def q_tile(i):
+        """Streamed query tile i (_STREAM_TILE tokens) into buffer i % 2."""
+        at = pl.ds(chunk_id * chunk + i * _STREAM_TILE, _STREAM_TILE)
+        return pltpu.make_async_copy(
+            q_hbm.at[:, at] if q_head_major else q_hbm.at[at],
+            q_heads.at[i % 2],
+            tile_sems.at[0, i % 2],
+        )
+
+    if stream:
+        q_copies = [q_tile(0)]
+    elif q_head_major:  # head by head; `transpose_queries` makes them token-major
         q_copies = [
             pltpu.make_async_copy(q_hbm.at[:, tokens_at], q_heads, copy_sems.at[0])
         ]
@@ -334,7 +384,7 @@ def _kernel(
                     table_ref, jnp.where(real, page_keys_smem[page], 0)
                 )
                 blocks = jax.lax.shift_right_logical(end - first + PAIR_BLOCK - 1, 4)
-                pages.append((first | phys << _PAIR_BITS, jnp.where(real, blocks, 0)))
+                pages.append((first | phys << pair_bits, jnp.where(real, blocks, 0)))
             for word, blocks in pages:
                 # Most pages have few blocks: write _LIST_UNROLL words
                 # unconditionally (the next page's, the local list's or the
@@ -361,7 +411,7 @@ def _kernel(
 
     def pad(lo, hi, pair):
         def one(j, carry):
-            blocks_smem[j] = pair | pad_phys << _PAIR_BITS
+            blocks_smem[j] = pair | pad_phys << pair_bits
             return carry
 
         jax.lax.fori_loop(lo, hi, one, 0)
@@ -375,11 +425,8 @@ def _kernel(
 
     def start_copy(j, slot):
         """Block j's page into ring slot `slot` (padding blocks: page 0)."""
-        for copy in page_copies(slot, blocks_smem[j] >> _PAIR_BITS):
+        for copy in page_copies(slot, blocks_smem[j] >> pair_bits):
             copy.start()
-
-    for copy in q_copies:
-        copy.wait()
 
     def transpose_queries(i, carry):
         tile = pl.ds(pl.multiple_of(i * 16, 16), 16)
@@ -391,7 +438,31 @@ def _kernel(
         q_vmem[rows] = q.reshape(16 * num_heads, head_dim)
         return carry
 
-    jax.lax.fori_loop(0, chunk // 16, transpose_queries, 0)
+    def stream_queries(i, carry):
+        """Query tile i (copied while tile i - 1 was transposed), token-major."""
+        buf = i % 2
+        q_tile(i).wait()
+
+        @pl.when(i + 1 < chunk // _STREAM_TILE)
+        def _():
+            q_tile(i + 1).start()
+
+        for g in range(_STREAM_TILE // 16):
+            t0 = pl.multiple_of(i * _STREAM_TILE + g * 16, 16)
+            rows = pl.ds(pl.multiple_of(t0 * num_heads, 16 * num_heads), 16 * num_heads)
+            if q_head_major:
+                q = pltpu.einshape("htd->thd", q_heads[buf, :, pl.ds(g * 16, 16)])
+            else:
+                q = q_heads[buf, pl.ds(g * 16, 16)]
+            q_vmem[rows] = q.reshape(16 * num_heads, head_dim)
+        return carry
+
+    if stream:
+        jax.lax.fori_loop(0, chunk // _STREAM_TILE, stream_queries, 0)
+    else:
+        for copy in q_copies:
+            copy.wait()
+        jax.lax.fori_loop(0, chunk // 16, transpose_queries, 0)
     dummy_rows = pl.ds(chunk * num_heads, num_heads)
     q_vmem[dummy_rows] = jnp.zeros((num_heads, head_dim), q_vmem.dtype)
     slot_lane = jax.lax.broadcasted_iota(jnp.int32, (num_heads, page_size), 1)
@@ -399,7 +470,7 @@ def _kernel(
 
     def block(j):
         """Block j's first pair and pair count: blocks cut the pairs in order."""
-        mask = (1 << _PAIR_BITS) - 1
+        mask = (1 << pair_bits) - 1
         base = blocks_smem[j] & mask
         return base, (blocks_smem[j + 1] & mask) - base
 
@@ -506,8 +577,22 @@ def _kernel(
     token_of_row = jax.lax.broadcasted_iota(jnp.int32, (16, num_heads, head_dim), 0)
     lane = jax.lax.broadcasted_iota(jnp.int32, (16, num_heads, head_dim), 2)
 
+    def out_tile(tile):
+        """Streamed output tile `tile` from buffer tile % 2 (wide steps)."""
+        return pltpu.make_async_copy(
+            out_vmem.at[tile % 2],
+            out_hbm.at[:, pl.ds(chunk_id * chunk + tile * _STREAM_TILE, _STREAM_TILE)],
+            tile_sems.at[1, tile % 2],
+        )
+
     def finish(tile, carry):
         """128 tokens, 16 at a time: a group's rows are contiguous (t * H + h)."""
+        if stream:  # the buffer's previous tile has gone out
+
+            @pl.when(tile >= 2)
+            def _():
+                out_tile(tile - 2).wait()
+
         lse = jnp.zeros((num_heads, head_dim), jnp.float32)
         for g in range(8):
             t0 = pl.multiple_of(tile * 128 + g * 16, 16)
@@ -517,9 +602,13 @@ def _kernel(
                 (16 * num_heads, head_dim),
             )
             out = acc_ref.at[0][rows, :] * (1.0 / jnp.maximum(total, tiny))
-            out_vmem[:, pl.ds(t0, 16), :] = pltpu.einshape(
+            out = pltpu.einshape(
                 "thd->htd", out.astype(out_vmem.dtype).reshape(16, num_heads, head_dim)
             )
+            if stream:
+                out_vmem[tile % 2, :, pl.ds(g * 16, 16), :] = out
+            else:
+                out_vmem[:, pl.ds(t0, 16), :] = out
             # Token g * 16 + t's sum goes to lane g * 16 + t of its head's row:
             # a sum over the tokens' row tiles, no relayout.
             lse = lse + jnp.sum(
@@ -531,7 +620,16 @@ def _kernel(
                 axis=0,
             )
         lse_ref[:, pl.ds(pl.multiple_of(tile * 128, 128), 128)] = jnp.log(lse)
+        if stream:
+            out_tile(tile).start()
         return carry
+
+    if stream:
+        tiles = chunk // _STREAM_TILE
+        jax.lax.fori_loop(0, tiles, finish, 0)
+        for tile in range(max(0, tiles - 2), tiles):
+            out_tile(tile).wait()
+        return
 
     out_copy = pltpu.make_async_copy(
         out_vmem, out_hbm.at[:, pl.ds(chunk_id * chunk, chunk), :], copy_sems.at[2]
@@ -610,9 +708,11 @@ def msa_sparse_attention_lse_pairs(
         )
         return out[:num_heads], lse[:num_heads]
     topk = selected.shape[1]
+    wide = _wide_chunk(num_heads, num_tokens, topk, kv_cache.shape[0])
     # CHUNK_TOKENS at 16 query heads; fewer tokens per step with more heads.
-    chunk = max(128, CHUNK_TOKENS * 16 // num_heads // 128 * 128)
+    chunk = wide or max(128, CHUNK_TOKENS * 16 // num_heads // 128 * 128)
     chunk = min(chunk, pl.cdiv(num_tokens, 128) * 128)
+    pair_bits = _pair_bits(chunk * topk) if wide else _PAIR_BITS
     num_chunks = pl.cdiv(num_tokens, chunk)
     pad = num_chunks * chunk - num_tokens
     q = jnp.pad(
@@ -638,11 +738,13 @@ def msa_sparse_attention_lse_pairs(
         )
     if kv_cache.shape[0] > page_table_lib.MAX_PAGES:
         raise ValueError(f"{kv_cache.shape[0]} cache pages: want at most 2^16")
-    if chunk * topk >= 1 << _PAIR_BITS or chunk * topk % _COPY_WORDS:
+    if chunk * topk >= 1 << pair_bits or chunk * topk % _COPY_WORDS:
         raise ValueError(
-            f"{chunk} tokens x top-{topk} pairs: want fewer than 2^{_PAIR_BITS}, "
+            f"{chunk} tokens x top-{topk} pairs: want fewer than 2^{pair_bits}, "
             f"in whole {_COPY_WORDS}-word copies"
         )
+    # Wide steps stream their queries and outputs in tiles (two buffers each).
+    q_tokens = _STREAM_TILE if wide else chunk
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
@@ -655,13 +757,18 @@ def msa_sparse_attention_lse_pairs(
         scratch_shapes=[
             pltpu.VMEM(((chunk + 1) * num_heads, head_dim), q.dtype),
             pltpu.VMEM(
-                (num_heads, chunk, head_dim)
-                if q_head_major
-                else (chunk, num_heads, head_dim),
+                ((2,) if wide else ())
+                + (
+                    (num_heads, q_tokens, head_dim)
+                    if q_head_major
+                    else (q_tokens, num_heads, head_dim)
+                ),
                 q.dtype,
             ),
             pltpu.VMEM((2, (chunk + 1) * num_heads, head_dim), jnp.float32),
-            pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
+            pltpu.VMEM(
+                ((2,) if wide else ()) + (num_heads, q_tokens, head_dim), q.dtype
+            ),
             pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
             pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
@@ -687,6 +794,7 @@ def msa_sparse_attention_lse_pairs(
             ),
             pltpu.SemaphoreType.DMA((2, _RING)),
             pltpu.SemaphoreType.DMA((3,)),
+            pltpu.SemaphoreType.DMA((2, 2)),
         ],
     )
     out, lse = pl.pallas_call(
@@ -698,6 +806,8 @@ def msa_sparse_attention_lse_pairs(
             v_row=v_scale_row + row0,
             q_head_major=q_head_major,
             interpret=interpret,
+            pair_bits=pair_bits,
+            stream=bool(wide),
         ),
         grid_spec=grid_spec,
         out_shape=[
@@ -706,7 +816,7 @@ def msa_sparse_attention_lse_pairs(
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=_WIDE_VMEM_LIMIT_BYTES if wide else _VMEM_LIMIT_BYTES,
             disable_bounds_checks=True,
         ),
         interpret=interpret,

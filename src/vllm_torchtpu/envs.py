@@ -408,6 +408,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: int = 0
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
@@ -2933,6 +2934,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Needs TPU_MINIMAX_M3_MSA_MAX_FREE. 0: off.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": env_nonnegative_float(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", 0.0
+    ),
+    # MiniMax M3 page-major MSA prefill (`msa_prefill_pairs`): tokens per
+    # grid step at 16 query heads (0: the kernel's CHUNK_TOKENS, 1024). More
+    # tokens per step put more of a page's tokens in one block (c32 8K
+    # chunks: 66% of a block's rows hold pairs at 1024, 79% at 2048), so
+    # fewer blocks run; the queries and outputs then stream through VMEM in
+    # 128-token tiles. Same values (a token's pages add in the same order).
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", 0
     ),
     # MiniMax M3 DCP candidate merge (`msa_dcp.merge_candidates`, the dense
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each

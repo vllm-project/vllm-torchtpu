@@ -325,3 +325,49 @@ def test_page_starts_one_word_or_two_operands(width, key_bound):
         np.testing.assert_array_equal(
             np.asarray(page_keys[row, : first.size]), key[row, first]
         )
+
+
+@pytest.mark.parametrize(
+    "num_heads,num_tokens,q_head_major", [(1, 600, True), (2, 520, False)]
+)
+def test_wide_steps_bit_for_bit(prefill_config, num_heads, num_tokens, q_head_major):
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: wider steps (queries and outputs
+    streamed in tiles, a 16-bit pair index) give the default steps' values bit
+    for bit; a step's pages are in more tokens' blocks, so fewer blocks run."""
+    x = _inputs(num_heads, num_tokens, seed=10 + num_heads)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
+    jax.clear_caches()
+    out, lse = _attend(x, q_head_major)
+    # 128-token default steps (the fixture); 512 tokens wide: several wide
+    # steps plus a short last one.
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", "512")
+    assert msa_prefill_pairs._wide_chunk(HG, num_tokens, TOPK, PAGES) == 512
+    jax.clear_caches()
+    wide_out, wide_lse = _attend(x, q_head_major)
+    np.testing.assert_array_equal(wide_out, out)
+    np.testing.assert_array_equal(wide_lse, lse)
+    ref_out, _ = _reference(x)
+    np.testing.assert_allclose(wide_out, ref_out, atol=1e-2 * np.abs(ref_out).max())
+
+
+def test_wide_steps_fallback():
+    """Wide steps only where they are wider than the default and their block
+    words fit: otherwise the default steps (0)."""
+    import os
+
+    old = os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK")
+    try:
+        os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK"] = "2048"
+        w = msa_prefill_pairs._wide_chunk
+        assert w(16, 8192, 16, 31318) == 2048
+        assert msa_prefill_pairs._pair_bits(2048 * 16) == 16
+        assert w(16, 8192, 16, 1 << 16) == 0  # pages past a 15-bit field
+        assert w(16, 900, 16, 1000) == 0  # one default step holds the call
+        assert w(32, 8192, 16, 1000) == 1024  # 2,048 at 16 heads: 1,024 at 32
+        os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK"] = "0"
+        assert w(16, 8192, 16, 1000) == 0
+    finally:
+        if old is None:
+            os.environ.pop("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", None)
+        else:
+            os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK"] = old
