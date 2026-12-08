@@ -8521,14 +8521,11 @@ class TPUModelRunner(GPUModelRunner):
         return pairs
 
     def _precompile_verify(self) -> None:
-        """The verify warm-up: the model's `ModelHooks.precompile_verify`
-        (under `_precompile_timed`, so no_grad like serving), then the stock
-        rejection-sampler sweep unless the hook warmed those programs itself.
-        The top-tokens verify sweep runs whenever `_greedy_head_owner` is
-        set, whatever the hook returns."""
-        with self._precompile_timed("model verify hooks"):
-            warmed = model_hooks(self).precompile_verify(self)
-        if not warmed:
+        """The verify warm-up: the stock rejection-sampler sweep unless the
+        model's `ModelHooks.skip_verify_precompile` skips it (the model then
+        warms its verify programs in `ModelHooks.precompile`), and the
+        top-tokens verify sweep whenever `_greedy_head_owner` is set."""
+        if not model_hooks(self).skip_verify_precompile(self):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()

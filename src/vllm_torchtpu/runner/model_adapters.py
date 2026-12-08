@@ -21,7 +21,7 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 and named for where it runs, never for a model: `on_load`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`precompile_verify` and `precompile`. A factory may
+`skip_verify_precompile` and `precompile`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -161,20 +161,13 @@ class ModelHooks:
         same TP collective."""
         return None
 
-    def precompile_verify(self, runner: Any) -> bool:
-        """`capture_model`, in place of the stock rejection-sampler
-        precompile sweep, inside `_precompile_timed` (no_grad): True when the
-        model warmed its verify programs itself (it may run the stock sweep,
-        `_precompile_rejection_sampler`, from here), so the runner skips that
-        sweep; False (the default) runs it. The runner's top-tokens verify
-        sweep runs whenever `_greedy_head_owner` is set, whatever this
-        returns.
-
-        Runs after the KV cache is sized (`determine_available_memory`):
-        every program warmed here keeps an HBM reservation that
-        `profile_run` and `post_profile_hbm_reserves` do not subtract, so a
-        model that adds verify programs here must measure HBM after
-        `capture_model`."""
+    def skip_verify_precompile(self, runner: Any) -> bool:
+        """`capture_model` with an async drafter, before the stock
+        rejection-sampler verify warm-up: True skips that warm-up, False (the
+        default) runs it. Only a predicate: a model that returns True warms
+        the verify programs its steps run in `precompile`. The top-tokens
+        verify warm-up runs whenever `_greedy_head_owner` is set, whatever
+        this returns."""
         return False
 
     def warmup_failure_is_fatal(

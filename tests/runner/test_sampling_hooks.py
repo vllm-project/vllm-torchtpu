@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Verify hook points (`ModelHooks.precompile_verify`, `verify_logits`): the
-defaults keep the stock rejection-sampler sweep; a model's hooks take it
-over."""
+"""Verify hook points (`ModelHooks.skip_verify_precompile`, `verify_logits`):
+the defaults keep the stock rejection-sampler sweep; a model's predicate only
+skips it."""
 
 from types import SimpleNamespace as NS
 
@@ -25,21 +25,19 @@ from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
-class _Sampler(ModelHooks):
-    def __init__(self, warmed=False):
+class _Skip(ModelHooks):
+    def __init__(self, skip=False):
         self.calls = []
-        self.warmed = warmed
-        self.grad_enabled = []
+        self.skip = skip
 
-    def precompile_verify(self, runner):
-        self.calls.append("precompile_verify")
-        self.grad_enabled.append(torch.is_grad_enabled())
-        return self.warmed
+    def skip_verify_precompile(self, runner):
+        self.calls.append("skip_verify_precompile")
+        return self.skip
 
 
 def test_defaults():
     hooks = ModelHooks()
-    assert hooks.precompile_verify(object()) is False
+    assert hooks.skip_verify_precompile(object()) is False
     assert (
         hooks.verify_logits(
             object(), None, torch.zeros(1), torch.zeros(1), md=None, cur_end_idx=1
@@ -56,40 +54,27 @@ def _runner(hooks, greedy_head_owner=None):
         _precompile_top_token_verify_sweep=lambda: stock.append("top_tokens"),
         _greedy_head_owner=greedy_head_owner,
     )
-    runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
-    runner._update_num_xla_graphs = lambda case: stock.append(case)
     return runner, stock
 
 
-def test_precompile_verify_skips_the_stock_sweep():
-    runner, stock = _runner(_Sampler(warmed=True))
+def test_skip_verify_precompile_only_skips_the_stock_sweep():
+    runner, stock = _runner(_Skip(skip=True))
     TPUModelRunner._precompile_verify(runner)
-    assert stock == ["model verify hooks"]
-    runner, stock = _runner(_Sampler(warmed=False))
+    assert stock == []
+    runner, stock = _runner(_Skip(skip=False))
     TPUModelRunner._precompile_verify(runner)
-    assert stock == ["model verify hooks", "sweep"]
-    assert runner.model_hooks.calls == ["precompile_verify"]
+    assert stock == ["sweep"]
+    assert runner.model_hooks.calls == ["skip_verify_precompile"]
 
 
-@pytest.mark.parametrize("warmed", [False, True])
-def test_precompile_verify_runs_the_top_token_sweep_with_a_greedy_head(warmed):
+@pytest.mark.parametrize("skip", [False, True])
+def test_precompile_verify_runs_the_top_token_sweep_with_a_greedy_head(skip):
     """The top-tokens verify sweep runs whenever `_greedy_head_owner` is set,
-    whatever the hook returns."""
-    runner, stock = _runner(_Sampler(warmed=warmed), greedy_head_owner=object())
+    whatever the predicate returns, so `spec_bonus_and_target_tokens` is
+    warmed before serving."""
+    runner, stock = _runner(_Skip(skip=skip), greedy_head_owner=object())
     TPUModelRunner._precompile_verify(runner)
-    assert stock[-1] == "top_tokens"
-    assert ("sweep" in stock) is not warmed
-
-
-def test_precompile_verify_hook_runs_without_grad():
-    """Serving runs under no_grad and Dynamo guards on grad mode, so a
-    program the hook warms with grad enabled is traced again at the first
-    request."""
-    hooks = _Sampler()
-    runner, _ = _runner(hooks)
-    assert torch.is_grad_enabled()
-    TPUModelRunner._precompile_verify(runner)
-    assert hooks.grad_enabled == [False]
+    assert stock == (["top_tokens"] if skip else ["sweep", "top_tokens"])
 
 
 def test_capture_model_warms_verify_through_the_hook(monkeypatch):
