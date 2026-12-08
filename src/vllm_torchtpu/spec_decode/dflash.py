@@ -919,7 +919,10 @@ class DFlashProposer:
                 _without_layerwise_kv_connector(),
             ):
                 draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
+                    input_ids,
+                    positions,
+                    block_size,
+                    **self._draft_sample_kwargs(chunk, padded_len // block_size),
                 )
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
@@ -1166,7 +1169,10 @@ class DFlashProposer:
             _without_layerwise_kv_connector(),
         ):
             draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                input_ids, positions, block_size
+                input_ids,
+                positions,
+                block_size,
+                **self._dummy_draft_sample_kwargs(num_tokens // block_size),
             )
             synchronize_tensors(draft_tokens_chunk, wait=sync)
 
@@ -1643,6 +1649,16 @@ class DFlashProposer:
         )
 
     # --- TPU_DSPARK_DRAFT_GLUE_FOLD ----------------------------------------
+
+    def _draft_sample_kwargs(
+        self, chunk: DraftChunkInputs, padded_num_reqs: int
+    ) -> dict[str, torch.Tensor]:
+        """Extra draft-step inputs for a sampling drafter; none for greedy."""
+        return {}
+
+    def _dummy_draft_sample_kwargs(self, padded_num_reqs: int) -> dict[str, torch.Tensor]:
+        """`_draft_sample_kwargs` for a warm-up forward (shapes only)."""
+        return {}
 
     def _fold_applies(self, chunk: DraftChunkInputs) -> bool:
         """Whether this chunk's draft inputs are built inside the draft

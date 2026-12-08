@@ -5894,6 +5894,9 @@ class TPUModelRunner(GPUModelRunner):
             segment_ids=md.segment_ids,
             group_indices=md.group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
+            draft_probs=self._verify_draft_probs(
+                md, target_logits, cur_start_idx, cur_end_idx
+            ),
             temperatures=req_temperatures[md.segment_ids],
             top_k=req_top_k[md.segment_ids],
             top_p=req_top_p[md.segment_ids],
@@ -5905,11 +5908,44 @@ class TPUModelRunner(GPUModelRunner):
             apply_top_k=self._sampler_applies_top_k(),
         )
 
+    def _verify_draft_probs(
+        self,
+        md: SpecDecodeMetadata,
+        target_logits: torch.Tensor,
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> torch.Tensor | None:
+        """q of a probabilistic drafter for this chunk's draft rows, shaped
+        like ``target_logits``; None for greedy drafting (one-hot q)."""
+        take = getattr(getattr(self, "drafter", None), "take_draft_probs", None)
+        if take is None or not getattr(self.drafter, "probabilistic", False):
+            return None
+        assert md.draft_token_ids is not None
+        num_reqs = cur_end_idx - cur_start_idx
+        q = take(
+            list(self.input_batch.req_ids[cur_start_idx:cur_end_idx]),
+            [int(n) for n in md.draft_lengths_cpu[:num_reqs]],
+            target_logits.shape[0],
+        )
+        if q is None:
+            return None
+        vocab = target_logits.shape[-1]
+        if q.shape[-1] < vocab:
+            q = torch.nn.functional.pad(q, (0, vocab - q.shape[-1]))
+        elif q.shape[-1] > vocab:
+            q = q[:, :vocab]
+        return q
+
     def _keyed_real_verify(self) -> bool:
         """TPU_SAMPLER_KEYED_RNG on a non-greedy real verify: no draft
         probabilities (greedy drafting) and nothing else needs the eager
         draws."""
-        return envs.TPU_SAMPLER_KEYED_RNG and self.rejection_sampler is not None
+        return (
+            envs.TPU_SAMPLER_KEYED_RNG
+            and self.rejection_sampler is not None
+            # Probabilistic drafts pass q, which the keyed program does not take.
+            and not getattr(getattr(self, "drafter", None), "probabilistic", False)
+        )
 
     def _sample_real_verify_keyed(
         self,

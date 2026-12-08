@@ -27,8 +27,11 @@ FIRST prediction position and every slot predicts the NEXT token — versus
 DFlash's 1 + K (anchor is bonus only). Speculators-format checkpoints set
 ``sample_from_anchor=False`` and keep the DFlash layout.
 
-PoC scope: greedy draft sampling only (argmax + d2t remap); probabilistic
-Gumbel-coupled sampling is not implemented.
+Drafting is greedy (argmax + d2t remap) by default. With
+``draft_sample_method="probabilistic"`` each Markov step samples from the
+temperature-scaled draft distribution q (Gumbel-max on in-graph counter
+uniforms) and keeps q's logits, so the verifier can run the probabilistic
+ratio test / block verification against it (`take_draft_probs`).
 """
 
 from __future__ import annotations
@@ -72,8 +75,14 @@ class DSparkProposer(DFlashProposer):
         # vLLM 0.29 drafting options this proposer does not implement yet. They
         # are ignored, not rejected: drafting stays greedy over a fixed block.
         spec = self.speculative_config
+        # Probabilistic drafting (as upstream DSparkSpeculator): sample each
+        # Markov step from q = softmax((logits + bias) / T) and keep q for the
+        # verifier. Needs the gathered full-vocab logits (no shard argmax).
+        self.probabilistic = spec.draft_sample_method == "probabilistic"
+        self._draft_q: list[tuple[torch.Tensor, int, list[str]]] = []
+        self._draft_rng_step = 0
         if (
-            spec.draft_sample_method != "greedy"
+            spec.draft_sample_method not in ("greedy", "probabilistic")
             or spec.enable_adaptive_verification
             or spec.dspark_draft_topk is not None
         ):
@@ -179,10 +188,104 @@ class DSparkProposer(DFlashProposer):
                 # drafts (two compiled variants; host syncs every step).
                 self._markov_check = [0, 0, 0]
                 self._dflash_forward_and_sample = self._checked_draft_step
+        if self.probabilistic:
+            if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+                raise NotImplementedError(
+                    "DSpark probabilistic drafting needs the draft vocab to be "
+                    "the target vocab (no d2t remap)."
+                )
+            self._vocab_parallel_markov = False
+            self._fused_markov = False
+            logger.info(
+                "DSpark: probabilistic drafting (Gumbel-max over the gathered "
+                "full-vocab draft logits; q kept for the verifier)."
+            )
+
+    def _fold_applies(self, chunk: DraftChunkInputs) -> bool:
+        # The folded program traces the greedy step body only.
+        return not self.probabilistic and super()._fold_applies(chunk)
+
+    def _draft_sample_kwargs(
+        self, chunk: DraftChunkInputs, padded_num_reqs: int
+    ) -> dict[str, torch.Tensor]:
+        """Probabilistic drafting: the rows' temperatures (verify semantics:
+        0 = greedy) and this proposal's RNG counter."""
+        if not self.probabilistic:
+            return {}
+        runner = self.runner
+        device = runner.device
+        temps, _, _ = runner._padded_sampling_params(
+            chunk.start_index,
+            chunk.start_index + chunk.num_reqs,
+            padded_num_reqs,
+            torch.float32,
+            device,
+        )
+        self._draft_rng_step = (self._draft_rng_step + 1) & 0x3FFFFFFF
+        counter = torch.tensor(self._draft_rng_step, dtype=torch.int32).to(device)
+        return {"temps": temps.reshape(-1), "rng_counter": counter}
+
+    def _dummy_draft_sample_kwargs(self, padded_num_reqs: int) -> dict[str, torch.Tensor]:
+        if not self.probabilistic:
+            return {}
+        device = self.runner.device
+        return {
+            "temps": torch.ones(padded_num_reqs, dtype=torch.float32).to(device),
+            "rng_counter": torch.tensor(1, dtype=torch.int32).to(device),
+        }
+
+    def take_draft_probs(
+        self, req_ids: list[str], draft_lengths: list[int], num_rows: int
+    ) -> torch.Tensor | None:
+        """q for the draft rows the verifier sees, request-major
+        (``draft_lengths`` per request in ``req_ids`` order, padded to
+        ``num_rows``), from the last proposal. None when not probabilistic or
+        a request's q is missing; the verifier then treats the drafts as
+        one-hot, which is still exact for the target distribution."""
+        if not self.probabilistic or not self._draft_q:
+            return None
+        K = self.speculative_config.num_speculative_tokens
+        where: dict[str, int] = {}
+        offset = 0
+        for q, _, chunk_req_ids in self._draft_q:
+            for r, rid in enumerate(chunk_req_ids):
+                where[rid] = offset + r
+            offset += q.shape[0]
+        idx = []
+        for rid, n in zip(req_ids, draft_lengths):
+            if n == 0:
+                continue
+            row = where.get(rid)
+            if row is None:
+                logger.warning_once(
+                    "DSpark probabilistic: no draft q for a verified request; "
+                    "verifying that step's drafts as one-hot."
+                )
+                return None
+            idx.extend(row * K + g for g in range(n))
+        if len(idx) > num_rows:
+            return None
+        idx.extend([0] * (num_rows - len(idx)))
+        qs = [q for q, _, _ in self._draft_q]
+        q_all = qs[0] if len(qs) == 1 else torch.cat(qs, dim=0)
+        q_all = q_all.reshape(-1, q_all.shape[-1])
+        index = torch.tensor(idx, dtype=torch.int32).to(q_all.device)
+        return _draft_probs_from_logits(q_all, index)
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
     ) -> None:
+        if self.probabilistic:
+            # aux is q's logits [rows, K, V] (bf16) for this chunk.
+            if chunk_index == 0:
+                self._draft_q = []
+            req_ids = list(
+                self.runner.input_batch.req_ids[
+                    chunk.start_index : chunk.start_index + chunk.num_reqs
+                ]
+            )
+            self._draft_q.append((aux, chunk.start_index, req_ids))
+            return
         if not self.use_confidence_head:
             return
         if chunk_index == 0:
@@ -253,6 +356,8 @@ class DSparkProposer(DFlashProposer):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         block_size: int,
+        temps: torch.Tensor | None = None,
+        rng_counter: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Backbone forward + sequential greedy Markov sampling, in-graph.
 
@@ -289,6 +394,18 @@ class DSparkProposer(DFlashProposer):
             padded_num_reqs, block_size
         )
         prev = ids_3d[:, 0]
+        if temps is not None:
+            assert rng_counter is not None and not vocab_parallel
+            return _probabilistic_markov(
+                self.draft_model,
+                valid_hidden,
+                prev,
+                padded_num_reqs,
+                block_size,
+                sample_start,
+                temps,
+                rng_counter,
+            )
         if (
             vocab_parallel
             and self._fused_markov
@@ -356,3 +473,58 @@ class DSparkProposer(DFlashProposer):
             torch.stack(markov_embeds, dim=1).flatten(0, 1),
         )
         return draft_tokens_chunk, confidence.view(padded_num_reqs, -1)
+
+
+def _probabilistic_markov(
+    draft_model,
+    valid_hidden: torch.Tensor,
+    prev: torch.Tensor,
+    padded_num_reqs: int,
+    block_size: int,
+    sample_start: int,
+    temps: torch.Tensor,
+    rng_counter: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sequential Markov sampling from q = softmax((logits + bias) / T).
+
+    Returns the drafts ``[rows, K]`` and q's logits ``[rows, K, V]`` in
+    bf16. The draw is a Gumbel-max over exactly those bf16 logits, so
+    softmax of the returned logits is the distribution each draft was drawn
+    from. Rows with T == 0 take the argmax (greedy rows are verified by
+    argmax match and never read q)."""
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        counter_uniform,
+    )
+
+    num_steps = block_size - sample_start
+    slot_hidden = (
+        valid_hidden.view(padded_num_reqs, block_size, -1)[:, sample_start:]
+        .transpose(0, 1)
+        .reshape(num_steps * padded_num_reqs, -1)
+    )
+    logits = draft_model.compute_draft_logits(slot_hidden)
+    vocab = logits.shape[-1]
+    slot_logits = logits.view(num_steps, padded_num_reqs, vocab)
+    greedy = (temps <= 0).unsqueeze(-1)
+    inv_t = (1.0 / torch.where(temps > 0, temps, 1.0)).to(torch.float32).unsqueeze(-1)
+    u = counter_uniform((num_steps, padded_num_reqs, vocab), rng_counter)
+    tiny = torch.finfo(torch.float32).tiny
+    drafts, q_logits = [], []
+    for i in range(num_steps):
+        bias = draft_model.markov_bias(draft_model.markov_embed(prev))
+        raw = slot_logits[i].to(torch.float32) + bias.to(torch.float32)
+        scaled = (raw * inv_t).to(torch.bfloat16)
+        gumbel = -torch.log(-torch.log(torch.clamp(u[i], min=tiny, max=1.0 - 1e-7)))
+        sampled = torch.argmax(scaled.to(torch.float32) + gumbel, dim=-1)
+        ids = torch.where(greedy.squeeze(-1), torch.argmax(raw, dim=-1), sampled)
+        step = draft_model.map_draft_to_target(ids)
+        drafts.append(step)
+        q_logits.append(scaled)
+        prev = step
+    return torch.stack(drafts, dim=1), torch.stack(q_logits, dim=1)
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _draft_probs_from_logits(q_logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """float32 q rows for the verifier: softmax of the stored bf16 logits."""
+    return torch.softmax(q_logits.index_select(0, index).to(torch.float32), dim=-1)
