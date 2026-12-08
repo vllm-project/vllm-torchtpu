@@ -145,6 +145,8 @@ if TYPE_CHECKING:
     FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY: bool = False
     SGLJAX_SKIP_PREQUANT: bool = False
     TPU_GLM_DCP_BLOCK_TOPK: bool = False
+    TPU_GLM_DENSE_INDEXER_V2: bool = True
+    TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int = 0
     TPU_DCP_INDEXER_LOCAL_WINDOW: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -1058,6 +1060,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLJAX_SKIP_PREQUANT": lambda: bool(os.getenv("SGLJAX_SKIP_PREQUANT")),
     # Use the block selector on the full-width GLM DCP2 verify branch.
     "TPU_GLM_DCP_BLOCK_TOPK": env_bool("TPU_GLM_DCP_BLOCK_TOPK", default=False),
+    # Use the DSV4.1 packed FP8 dense v2 scorer + SparseCore selector for GLM-5.2
+    # decode (DCP2) and prefill (DCP1) on TPU v7x SAL caches. Default enabled for GLM.
+    "TPU_GLM_DENSE_INDEXER_V2": env_bool("TPU_GLM_DENSE_INDEXER_V2", default=True),
+    # Override the dense FP8 MQA scorer's MXU issue depth (0 keeps the default).
+    "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_nonnegative_int(
+        "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH", default=0
+    ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
     "TPU_DCP_INDEXER_LOCAL_WINDOW": env_nonnegative_int(
