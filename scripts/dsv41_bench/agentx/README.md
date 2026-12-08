@@ -60,6 +60,8 @@ Compare against GPUs only at 3600 s.
 | the same recipe, this README's one command | 3600 | 1061.1 | 119.0 |
 | + `DSV41_EXTRA_COMPILE_SIZES=96,160` (the full recipe) | 900 | 854.1 | 119.5 |
 | the full recipe, this README's one command | 3600 | 1069.7 | 120.5 |
+| + DSpark drafter rows in draft order, noise drawn in-program; `TPU_DEEPSEEK_V41_FP8_LM_HEAD=1` | 900 | 878.4 | 123.8 |
+| the full recipe, this README's one command | 3600 | 1084.9 | 124.8 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.
