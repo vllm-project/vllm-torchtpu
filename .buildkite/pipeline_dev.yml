@@ -86,81 +86,48 @@ steps:
           limit: 2
 
   # -----------------------------------------------------------------
-  # Demo 1: offline_inference.py
-  # The simplest pattern — run a Python script inside the image.
-  # Starting point for any offline batch-inference experiment.
+  # libtpu flag experiment for #3905 (throwaway branch, never merged)
+  # On v6e, qwen3-coder-30b-fp8-tp8-ep is slower than bf16
+  # qwen3-coder-30b-tp8-ep (TPOT 15.5 vs 11.8 ms, TTFT 199 vs 73 ms) while it
+  # is faster on v7x. The FP8 config alone sets the libtpu 0.0.42.1 workaround
+  # --xla_tpu_alternate_memory_benefit_scaling_factor_for_large_buffers=0
+  # (#370), checked only on v7x and never re-verified since; CI runs 0.0.50.
+  #   amsa0          bf16 + the flag: slows down like FP8 -> the flag is the cost
+  #   noamsa         FP8 without the flag: ~bf16 numbers -> confirmed; a hang at
+  #                  startup or first request means the old bug is still there
+  #   noamsa-w8a16   FP8 without the flag, dense linears on bf16 activations:
+  #                  sizes what per-call FP8 activation quantization costs
+  # Each config runs in a v6e 2x4 pod of its own, with the perf lane's
+  # settings. --skip-perf-check: these configs have no baseline; compare with
+  # the v6e baselines of qwen3-coder-30b-tp8-ep and qwen3-coder-30b-fp8-tp8-ep.
+  # The step does not fail fast, so a hang in one config leaves the others.
   # -----------------------------------------------------------------
-  - label: "[demo] offline_inference.py (Qwen3-0.6B)"
-    key: demo_offline_inference
+  - label: ":tpu: v6e libtpu flag experiment: {{matrix.config}}"
+    key: v6e_libtpu_flag_experiment
     if: 'build.env("K3_PD_CONFIG") == null'
     depends_on: build_docker
+    matrix:
+      setup:
+        config:
+          - "qwen3-coder-30b-tp8-ep-amsa0"
+          - "qwen3-coder-30b-fp8-tp8-ep-noamsa"
+          - "qwen3-coder-30b-fp8-tp8-ep-noamsa-w8a16"
+    # Startup plus one warmup and one measured run took ~25 min per config in
+    # CI build 12835; 3 h leaves room for a slow compile and stops a hang.
+    timeout_in_minutes: 180
     agents:
       queue: "kube"
     plugins:
       - kubernetes:
           podTemplate: tpu-launcher
     env:
-      SHAPE: "tpu7x-standard-1t/1x1x1"
+      SHAPE: "ct6e-standard-8t/2x4"
+      TPU_ACCELERATOR_TYPE: "v6e"
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      BENCHMARK_WARMUP_RUNS: "1"
+      ARTIFACTS_DIR: "perf_eval_results"
     commands:
-      - |
-        # Customize --model / --max-model-len / --max-tokens as needed.
-        # Add --tensor_parallel_size=N for TP/EP runs, and set SHAPE to
-        # tpu7x-standard-4t/2x2x1 when it needs more than one chip.
-        .buildkite/kubernetes/run.sh bash -c '
-          python3 examples/offline_inference.py \
-            --model Qwen/Qwen3-0.6B \
-            --max-model-len 256 \
-            --max-num-batched-tokens 256 \
-            --max-tokens 32'
-
-  # -----------------------------------------------------------------
-  # Demo 2: run one specific unit test
-  # The fastest way to iterate on a single test instead of waiting for the
-  # full "Unit Tests - General (PR)" job in CI.
-  # -----------------------------------------------------------------
-  - label: "[demo] pytest one file"
-    key: demo_pytest
-    if: 'build.env("K3_PD_CONFIG") == null'
-    depends_on: build_docker
-    agents:
-      queue: "kube"
-    plugins:
-      - kubernetes:
-          podTemplate: tpu-launcher
-    env:
-      SHAPE: "tpu7x-standard-1t/1x1x1"
-    commands:
-      - |
-        # Swap in your own file / -k selector. `-m 'not nightly'` mirrors what
-        # CI runs on PRs; drop it to include nightly-marked tests.
-        .buildkite/kubernetes/run.sh bash -c '
-          pytest -sv --timeout=600 -m "not nightly" \
-            tests/runner/test_tpu_runner.py'
-
-  # -----------------------------------------------------------------
-  # Demo 3: repeat a test N times (flake hunting / A-B rate comparison)
-  # Use Buildkite's matrix instead of copy-pasting the step N times —
-  # {{matrix}} interpolates into the label so each parallel job is uniquely
-  # named. To prove "commit X caused a flake", run this at X and at X^ and
-  # compare the pass RATES, not a single run.
-  # -----------------------------------------------------------------
-  - label: "[demo] stress: pytest one file (run {{matrix}})"
-    key: demo_stress
-    if: 'build.env("K3_PD_CONFIG") == null'
-    depends_on: build_docker
-    agents:
-      queue: "kube"
-    plugins:
-      - kubernetes:
-          podTemplate: tpu-launcher
-    env:
-      SHAPE: "tpu7x-standard-1t/1x1x1"
-    matrix: ["1", "2", "3", "4", "5"]
-    commands:
-      - |
-        .buildkite/kubernetes/run.sh bash -c '
-          pytest -sv --timeout=600 -m "not nightly" \
-            tests/runner/test_tpu_runner.py'
+      - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config {{matrix.config}} --perf-suites bench_serve --eval-suites none --skip-perf-check --results-dir perf_eval_results/{{matrix.config}}
 
   # -----------------------------------------------------------------
   # Kimi-K3 megakernel AgentX, on a build that sets K3_PD_CONFIG
