@@ -42,8 +42,8 @@ from dataclasses import dataclass
 _TYPO_CUTOFF = 0.9
 
 # Names this package writes into os.environ for itself or for the libraries it
-# drives (torch_tpu, libtpu, vLLM, Ray). They are set on purpose, so they are
-# never reported.
+# drives (torch_tpu, libtpu, vLLM, Ray, OpenCV). They are set on purpose, so
+# they are never reported.
 PACKAGE_WRITTEN_ENV_VARS = frozenset(
     {
         "ALLOW_MULTIPLE_LIBTPU_LOAD",
@@ -53,6 +53,7 @@ PACKAGE_WRITTEN_ENV_VARS = frozenset(
         "MASTER_ADDR",
         "MASTER_PORT",
         "NODE_RANK",
+        "OPENCV_FFMPEG_THREADS",
         "RAIDEN_DISABLE_SINGLETON_WORKER",
         "RANK",
         "TORCH_TPU_DP_MASTER_ADDR",
