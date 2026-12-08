@@ -276,6 +276,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_admit_off",
         "patch_spin_until_readable",
         "patch_kv_cache_manager_for_twins",
+        "patch_kv_cache_manager_for_engine_alloc",
+        "patch_engine_core_for_engine_alloc",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_engine_core_cpu_pin",
     ]

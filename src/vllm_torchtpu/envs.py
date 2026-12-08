@@ -249,7 +249,33 @@ if TYPE_CHECKING:
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
     VLLM_TPU_KV_TWIN_GROUPS: bool = False
     VLLM_TPU_SAMPLING_COPY_FULL: bool = False
-    VLLM_TPU_L6_FENCE_SKIP: bool = False
+    VLLM_TPU_L6_FENCE_SKIP: str = ""
+    VLLM_TPU_L6_STEADY_STEP: str = ""
+    VLLM_TPU_L6_STEADY_STEP_CHECK: int = 0
+    VLLM_TPU_L6_DECODE_CARRY: str = ""
+    VLLM_TPU_L6_DECODE_CARRY_CHECK: int = 0
+    VLLM_TPU_L6_CARRY_LEAN: str = ""
+    VLLM_TPU_L6_CARRY_LEAN_CHECK: int = 0
+    VLLM_TPU_L6_PREP_SHORT: str = ""
+    VLLM_TPU_L6_PREP_SHORT_CHECK: int = 0
+    VLLM_TPU_L6_TOKEN_LISTS: str = ""
+    VLLM_TPU_L6_TOKEN_LISTS_CHECK: int = 0
+    VLLM_TPU_L6_ADAPT_CARRY: str = ""
+    VLLM_TPU_L6_ADAPT_CARRY_CHECK: int = 0
+    VLLM_TPU_L6_ENGINE_ALLOC_FAST: str = ""
+    VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK: int = 0
+    VLLM_TPU_L6_MK_CTX: str = ""
+    VLLM_TPU_L6_MK_CTX_CHECK: int = 0
+    VLLM_TPU_L6_MK_THIN_TT: str = ""
+    VLLM_TPU_L6_MK_THIN_TT_CHECK: int = 0
+    VLLM_TPU_L6_AOT_SKIP: str = ""
+    VLLM_TPU_L6_AOT_SKIP_CHECK: int = 0
+    VLLM_TPU_L6_AB_PERIOD_MS: int = 0
+    VLLM_TPU_L6_AB_CLASSES: int = 2
+    VLLM_TPU_L6_AB_STEPS: int = 0
+    VLLM_TPU_L6_AB_CONFIRM: int = 16
+    VLLM_TPU_L6_AB_DIR: str = ""
+    VLLM_TPU_L6_CHECK_STEPS: int = 0
 
 
 def env_with_choices(
@@ -1543,7 +1569,84 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Skip recording _record_input_staging_fence when no non-blocking H2D
     # upload occurred since the previous fence site (runner/l6_fskip.py).
-    "VLLM_TPU_L6_FENCE_SKIP": env_bool("VLLM_TPU_L6_FENCE_SKIP", default=False),
+    # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_FENCE_SKIP": env_str("VLLM_TPU_L6_FENCE_SKIP", ""),
+    # Steady-step fast path (runner/l6_steady.py): reuses attention metadata,
+    # reorder/chunk count, upstream reorder no-op, and adapter block tables on
+    # unchanged decode steps. An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_STEADY_STEP": env_str("VLLM_TPU_L6_STEADY_STEP", ""),
+    "VLLM_TPU_L6_STEADY_STEP_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_STEADY_STEP_CHECK", 0
+    ),
+    # Steady-state decode carry for async speculative decode (runner/decode_carry.py):
+    # skips input_ids/positions/seq_lens uploads and reuses steady index uploads.
+    # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_DECODE_CARRY": env_str("VLLM_TPU_L6_DECODE_CARRY", ""),
+    "VLLM_TPU_L6_DECODE_CARRY_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_DECODE_CARRY_CHECK", 0
+    ),
+    # Lean decode-carry host check and in-place record using STEADY's reorder
+    # verdict (runner/l6_carry_lean.py). An L6 lever: 0 / 1 / ab:<classes>.
+    "VLLM_TPU_L6_CARRY_LEAN": env_str("VLLM_TPU_L6_CARRY_LEAN", ""),
+    "VLLM_TPU_L6_CARRY_LEAN_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_CARRY_LEAN_CHECK", 0
+    ),
+    # Short _prepare_inputs path for carried steady steps (runner/l6_prep_short.py).
+    # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_PREP_SHORT": env_str("VLLM_TPU_L6_PREP_SHORT", ""),
+    "VLLM_TPU_L6_PREP_SHORT_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_PREP_SHORT_CHECK", 0
+    ),
+    # Convert async-copied token rows to Python lists once and share between
+    # get_output and _modify_prev_results (runner/tpu_runner_async_output.py).
+    # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_TOKEN_LISTS": env_str("VLLM_TPU_L6_TOKEN_LISTS", ""),
+    "VLLM_TPU_L6_TOKEN_LISTS_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_TOKEN_LISTS_CHECK", 0
+    ),
+    # Merged post-forward/carry + Qwen4 adapter step-inputs program
+    # (runner/adapt_carry.py): runs subtract/substitute/extract and
+    # fused_step_inputs as one compiled program and reuses steady-state
+    # row-map scalars and n-gram windows. An L6 lever: 0 / 1 / ab:<classes>.
+    "VLLM_TPU_L6_ADAPT_CARRY": env_str("VLLM_TPU_L6_ADAPT_CARRY", ""),
+    "VLLM_TPU_L6_ADAPT_CARRY_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_ADAPT_CARRY_CHECK", 0
+    ),
+    # Lever engalloc (core/l6_engine_alloc.py): quiet decode calls of
+    # KVCacheManager.allocate_slots / cache_blocks skip the per-group walk in
+    # the engine core (0 / 1 / ab:<classes>, read per schedule).
+    "VLLM_TPU_L6_ENGINE_ALLOC_FAST": env_str("VLLM_TPU_L6_ENGINE_ALLOC_FAST", ""),
+    "VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK", 0
+    ),
+    # Levers mkctx / mkthin (runner/l6_mk.py): host trims for MK whole-step
+    # driver contexts and single-partition torch_tpu split-executable dispatch
+    # (0 / 1 / ab:<classes>).
+    "VLLM_TPU_L6_MK_CTX": env_str("VLLM_TPU_L6_MK_CTX", ""),
+    "VLLM_TPU_L6_MK_CTX_CHECK": env_nonnegative_int("VLLM_TPU_L6_MK_CTX_CHECK", 0),
+    "VLLM_TPU_L6_MK_THIN_TT": env_str("VLLM_TPU_L6_MK_THIN_TT", ""),
+    "VLLM_TPU_L6_MK_THIN_TT_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_MK_THIN_TT_CHECK", 0
+    ),
+    # Lever aotskip (compilation/l6_aotskip.py): toggle AOT artifact per-call
+    # guard checks per l6_ab window (0 / 1 / ab:<classes>; host-only).
+    "VLLM_TPU_L6_AOT_SKIP": env_str("VLLM_TPU_L6_AOT_SKIP", ""),
+    "VLLM_TPU_L6_AOT_SKIP_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_AOT_SKIP_CHECK", 0
+    ),
+    # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
+    # process, read per step, never at trace time). A lever value is 0 / 1 /
+    # ab:<classes>: the A/B window clock (period in ms, or a step count; set
+    # one), the class count, the lockstep confirm distance D (steps) and the
+    # lockstep fingerprint directory.
+    "VLLM_TPU_L6_AB_PERIOD_MS": env_nonnegative_int("VLLM_TPU_L6_AB_PERIOD_MS", 0),
+    "VLLM_TPU_L6_AB_CLASSES": env_nonnegative_int("VLLM_TPU_L6_AB_CLASSES", 2),
+    "VLLM_TPU_L6_AB_STEPS": env_nonnegative_int("VLLM_TPU_L6_AB_STEPS", 0),
+    "VLLM_TPU_L6_AB_CONFIRM": env_nonnegative_int("VLLM_TPU_L6_AB_CONFIRM", 16),
+    "VLLM_TPU_L6_AB_DIR": env_str("VLLM_TPU_L6_AB_DIR", ""),
+    # Bound every L6 lever's CHECK mode to the first N worker steps (0 =
+    # unbounded).
+    "VLLM_TPU_L6_CHECK_STEPS": env_nonnegative_int("VLLM_TPU_L6_CHECK_STEPS", 0),
 }
 
 

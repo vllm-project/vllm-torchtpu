@@ -25,12 +25,85 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.core import l6_ab as _l6_ab
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import kvl_inwait
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
 
+_logger = init_logger(__name__)
+
 INVALID_TOKEN_ID = -1
+
+# q38 L6-H2 TOKEN-LISTS-ONCE: lists-path get_output calls on the worker's
+# output thread. Only that thread writes it; the main thread folds it into
+# L6AB counts (l6_ab is not thread-safe).
+_L6_OUT_LISTS = [0]
+
+
+def l6_valid_rows(raw_rows: list[list[int]], max_gen_len: int) -> list[list[int]]:
+    """Accepted token rows from cached Python rows: every row is a fresh list,
+    so a consumer may clear discarded rows while the cached rows stay shared."""
+    if max_gen_len == 1:
+        return [row[:] for row in raw_rows]
+    invalid = INVALID_TOKEN_ID
+    return [[tok for tok in row if tok != invalid] for row in raw_rows]
+
+
+# Main-thread state of the lever: CHECK cadence (None = read
+# VLLM_TPU_L6_TOKEN_LISTS_CHECK on first use), calls since the last check,
+# output-thread count already noted.
+_L6_TL: dict[str, Any] = {"check": None, "n": 0, "out_seen": 0}
+
+
+def l6_main_rows(
+    copy_state: "AsyncTPUCopyState",
+    n: int,
+    max_gen_len: int,
+    selected: torch.Tensor,
+) -> list[list[int]]:
+    """The main thread's accepted rows for the first `n` requests of
+    `copy_state` from its shared Python rows (`selected` is read only by CHECK).
+    Main thread only: L6AB counts are kept here."""
+    rows = l6_valid_rows(copy_state.sampled_token_ids_list[:n], max_gen_len)
+    _l6_ab.note("toklists", "main")
+    out = _L6_OUT_LISTS[0]
+    if out != _L6_TL["out_seen"]:
+        _l6_ab.note("toklists", "out", out - _L6_TL["out_seen"])
+        _L6_TL["out_seen"] = out
+    check = _L6_TL["check"]
+    if check is None:
+        check = _L6_TL["check"] = int(envs.VLLM_TPU_L6_TOKEN_LISTS_CHECK)
+    if check > 0 and _l6_ab.check_allowed():
+        _L6_TL["n"] += 1
+        if _L6_TL["n"] >= check:
+            _L6_TL["n"] = 0
+            stock, _ = tensor_valid_rows(selected)
+            _l6_ab.note("toklists", "checked")
+            if stock != rows:
+                _l6_ab.note("toklists", "mismatch")
+                _logger.error(
+                    "q38 L6 toklists CHECK mismatch: lists %s != tensor path %s "
+                    "(tensor path used)",
+                    rows[:4],
+                    stock[:4],
+                )
+                return stock
+    return rows
+
+
+def tensor_valid_rows(
+    selected: torch.Tensor,
+) -> tuple[list[list[int]], list[int] | None]:
+    """The stock tensor path over a 2-D [rows, cols] CPU tensor:
+    (rows, gen_lens or None)."""
+    if selected.shape[-1] == 1:
+        return selected.tolist(), None
+    valid_mask = selected != INVALID_TOKEN_ID
+    gen_lens = valid_mask.sum(dim=1).tolist()
+    return [seq.tolist() for seq in selected[valid_mask].split(gen_lens)], gen_lens
 
 
 @dataclass
@@ -120,6 +193,11 @@ class AsyncTPUCopyState:
     _wait_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
+    # q38 L6-H2 TOKEN-LISTS-ONCE (lever toklists): the issuing step's lever
+    # state, fixed on the main thread when the copy is issued, so both consumers
+    # of this copy take the same path.
+    l6_lists: bool = False
+    _sampled_token_ids_list: list[list[int]] | None = None
 
     @classmethod
     def from_device_chunks(
@@ -151,6 +229,7 @@ class AsyncTPUCopyState:
             chunks_tpu=chunks_tpu,
             logprobs=logprobs or None,
             _logprobs_tpu=logprobs_tpu,
+            l6_lists=_l6_ab.ACTIVE and _l6_ab.on("toklists"),
         )
 
     def fence_pending_device_work(self) -> None:
@@ -196,6 +275,19 @@ class AsyncTPUCopyState:
             else:
                 self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
         return self._sampled_token_ids_cpu
+
+    @property
+    def sampled_token_ids_list(self) -> list[list[int]]:
+        """The unpadded CPU token rows as nested Python lists, converted once
+        and shared by get_output (output thread) and the main thread's rollback.
+        Read-only: consumers take copies (l6_valid_rows) before editing rows."""
+        rows = self._sampled_token_ids_list
+        if rows is None:
+            t = self.sampled_token_ids_cpu
+            if t.dim() == 1:
+                t = t.unsqueeze(-1)
+            rows = self._sampled_token_ids_list = t.tolist()
+        return rows
 
 
 @dataclass
@@ -260,8 +352,17 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             selected_token_ids = selected_token_ids.unsqueeze(-1)
 
         max_gen_len = selected_token_ids.shape[-1]
-        gen_lens = None
-        if max_gen_len == 1:
+        gen_lens: list[int] | None = None
+        if getattr(self.copy_state, "l6_lists", False):
+            # q38 L6-H2 TOKEN-LISTS-ONCE: filter the shared Python rows, no
+            # tensor masks.
+            valid_sampled_token_ids = l6_valid_rows(
+                self.copy_state.sampled_token_ids_list, max_gen_len
+            )
+            if max_gen_len != 1 and self.copy_state.logprobs:
+                gen_lens = [len(row) for row in valid_sampled_token_ids]
+            _L6_OUT_LISTS[0] += 1
+        elif max_gen_len == 1:
             valid_sampled_token_ids = selected_token_ids.tolist()
         else:
             valid_mask = selected_token_ids != INVALID_TOKEN_ID
