@@ -71,8 +71,11 @@ dependencies = [
     # scripts/vllm/benchmarking/configs/ were tuned against an earlier libtpu;
     # re-verify those runs when bumping.
     "libtpu==0.0.47",
-    "ray[default]",
-    "ray[data]",
+    # Ray 2.61.0 enables token authentication by default, which fails the
+    # multihost tests that start Ray without a token. Pinned as on main (#4249)
+    # until that is fixed.
+    "ray[default]==2.60.1",
+    "ray[data]==2.60.1",
 ]
 
 [project.optional-dependencies]
