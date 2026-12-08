@@ -333,7 +333,6 @@ def indexer_k_append(
     *,
     writer: str,
     kv_layout: KVLayout,
-    num_seqs: jax.Array | None = None,
 ) -> jax.Array:
     """Append this step's packed K rows to an unsharded indexer cache.
 
@@ -358,9 +357,7 @@ def indexer_k_append(
 
     # Insert this step's K rows into the KV cache, placing each row by the
     # rule every KV writer shares.
-    _, seq_id, pos, valid = _row_positions(
-        k_packed.shape[0], seq_lens, cu_q_lens, num_seqs=num_seqs
-    )
+    _, seq_id, pos, valid = _row_positions(k_packed.shape[0], seq_lens, cu_q_lens)
     page_table = page_indices.reshape(seq_lens.shape[0], -1)
     # A padded row's `pos` is meaningless; clip so the gather stays in bounds,
     # and `valid` sends the row to the page the scatter drops.
@@ -521,7 +518,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 cu_q_lens,
                 writer=writer,
                 kv_layout=kv_layout,
-                num_seqs=distribution[2],
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)

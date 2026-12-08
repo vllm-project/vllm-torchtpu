@@ -433,7 +433,9 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
             block_tables_2d=block_tables,
         )
 
-    def _run_group(self, inputs, dcp_size, interleave_size, nope_spec, rope_spec):
+    def _run_group(
+        self, inputs, dcp_size, interleave_size, nope_spec, rope_spec, num_seqs=None
+    ):
         """Every rank's shards after the whole group has written."""
         return [
             update_sparse_mla_kv_cache_dcp_jax(
@@ -449,6 +451,7 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
                 rope_spec=rope_spec,
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
+                num_seqs=num_seqs,
             )
             for rank in range(dcp_size)
         ]
@@ -544,6 +547,64 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
             for rows in nope_rows
         )
         self.assertEqual(written, inputs["num_valid"])
+
+    def test_stale_trailing_query_start_loc_ignored_with_num_seqs(self):
+        """Trailing slots >= num_seqs must not corrupt active DCP writes."""
+        dcp_size, interleave_size = 4, 8
+        nope_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.NOPE,
+            KVCacheLayout.SPARSECORE,
+            TOTAL_PAGES,
+            PAGE_SIZE,
+            LKV_DIM,
+            KV_PACKING,
+        )
+        rope_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.ROPE,
+            KVCacheLayout.SPARSECORE,
+            TOTAL_PAGES,
+            PAGE_SIZE,
+            ROPE_DIM,
+            KV_PACKING,
+        )
+        base = self._inputs(dcp_size, interleave_size)
+        # Pad from 2 active sequences to 4 slots. Slots 2..3 hold stale
+        # intervals overlapping active tokens when not masked by num_seqs.
+        q0 = int(base["query_start_loc"][1])
+        q_end = int(base["query_start_loc"][2])
+        seq_lens = jnp.concatenate([base["seq_lens"], jnp.asarray([17, 13], jnp.int32)])
+        stale_bt = np.zeros((2, self.PAGES_PER_SEQ), np.int32)
+        stale_bt[0] = [10, 11, 12, 13]
+        stale_bt[1] = [14, 15, 6, 8]
+        block_tables = jnp.asarray(
+            np.concatenate([base["block_tables_2d"], stale_bt], axis=0).reshape(-1)
+        )
+        stale_inputs = dict(
+            base,
+            seq_lens=seq_lens,
+            block_tables=block_tables,
+            query_start_loc=jnp.asarray([0, q0, q_end, 0, q0], jnp.int32),
+        )
+        ref_inputs = dict(
+            base,
+            seq_lens=seq_lens,
+            block_tables=block_tables,
+            query_start_loc=jnp.asarray([0, q0, q_end, q_end, q_end], jnp.int32),
+        )
+        got = self._run_group(
+            stale_inputs,
+            dcp_size,
+            interleave_size,
+            nope_spec,
+            rope_spec,
+            num_seqs=jnp.int32(2),
+        )
+        ref = self._run_group(
+            ref_inputs, dcp_size, interleave_size, nope_spec, rope_spec
+        )
+        for (got_n, got_r), (ref_n, ref_r) in zip(got, ref, strict=True):
+            np.testing.assert_array_equal(np.asarray(got_n), np.asarray(ref_n))
+            np.testing.assert_array_equal(np.asarray(got_r), np.asarray(ref_r))
 
     @parameterized.named_parameters(
         dict(testcase_name="i4", interleave_size=4),
@@ -973,12 +1034,21 @@ class RaggedAddressingMembershipMaskTest(parameterized.TestCase):
         self.assertTrue(np.all(np.asarray(page)[10:] == OOB_PAGE))
 
     def test_overlapping_intervals_keep_seq_id_in_bounds(self):
-        # Malformed (overlapping) intervals must not sum seq_id past the last slot.
-        query_start_loc = jnp.asarray([0, 8, 8, 4, 8], jnp.int32)
+        # Slots 1 and 3 both cover [4, 8), so their raw id sum is 4 (> max slot 3)
+        # and would go out of bounds without the clamp in _sequence_membership.
+        query_start_loc = jnp.asarray([0, 4, 8, 4, 8], jnp.int32)
         _, seq_id, _, _ = _row_positions(
-            8, jnp.asarray([8, 0, 4, 4], jnp.int32), query_start_loc
+            8, jnp.asarray([4, 4, 4, 4], jnp.int32), query_start_loc
         )
         self.assertTrue(np.all((np.asarray(seq_id) >= 0) & (np.asarray(seq_id) < 4)))
+
+    def test_row_positions_rejects_mismatched_seq_lens_length(self):
+        with self.assertRaises(ValueError):
+            _row_positions(
+                8,
+                jnp.asarray([4], jnp.int32),
+                jnp.asarray([0, 4, 8, 8, 8], jnp.int32),
+            )
 
     def test_compiled_hlo_contains_no_while_loops(self):
         @jax.jit
