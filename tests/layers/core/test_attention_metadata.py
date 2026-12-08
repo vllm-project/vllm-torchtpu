@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -25,6 +26,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
+    HostScheduleSnapshot,
     _gather_prefill_ckpt_ids,
     stage_block_table_uploads,
     stage_h2d_upload,
@@ -185,6 +187,43 @@ class TestAttentionMetadataBuilderPlumbing:
         )
         other.use_pcp_streaming = not use_pcp_streaming
         assert jax.tree_util.tree_flatten(other)[1] != treedef
+
+    def test_build_carries_host_schedule_dropped_in_pytree_and_replace(self):
+        runner = self._make_runner_mock()
+        builder = self._make_builder(runner)
+
+        snapshot = HostScheduleSnapshot(
+            query_start_loc=(0, 2, 4, 4, 4),
+            seq_lens=(24, 16, 0, 0),
+            prompt_lens=(20, 16, 0, 0),
+            replay_starts=(8, 0, 0, 0),
+        )
+        runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+            num_reqs=2,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.tensor([24, 16, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2, 4, 4, 4], dtype=torch.int32),
+            request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+            host_schedule=snapshot,
+        )
+
+        meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+        assert meta.host_schedule == snapshot
+
+        # Dropped across JAX pytree flatten/unflatten so host tuples never enter traces.
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        restored = jax.tree_util.tree_unflatten(treedef, leaves)
+        assert restored.host_schedule is None
+
+        # init=False ensures dataclasses.replace() (e.g. Eagle3 draft loops) does not
+        # carry a stale target snapshot into replaced metadata.
+        replaced = dataclasses.replace(
+            meta,
+            seq_lens=torch.tensor([25, 17, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+        )
+        assert replaced.host_schedule is None
 
     def test_build_mamba_state_indices_from_current_block_table_entry(self):
         runner = self._make_runner_mock(max_num_blocks_per_req=4)

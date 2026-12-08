@@ -28,7 +28,7 @@ from jax import lax
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.megakernel.core import AllReduceRing, collectives
@@ -83,6 +83,8 @@ def _spawn_with_cpu_devices(R: int, tag: str) -> None:
 
 def _stage_round_count(cp: collectives.CommParams) -> int:
     """Count intermediate BF16 roundings inside one `AllReduceRing.allreduce`."""
+    if cp.HIER == 6:
+        return 2 if cp.R == 8 else 3
     if cp.HIER == 3:
         return cp.N_HIER3 - 1
     if cp.HIER == 2:
@@ -122,15 +124,20 @@ def _execute_2layer_2slot_ring(
     seed: int = 42,
     heavy_tail: bool = False,
     traced_slot: bool = False,
+    detect_races: bool = False,
+    interpret: bool = True,
     skip: frozenset[str] = frozenset(),
     ring_cls: type[AllReduceRing] = AllReduceRing,
 ):
     """Run a 2-layer, 2-slot alternating schedule and drain all sends."""
-    devs = jax.devices("cpu")
-    assert len(devs) >= R, f"Expected >= {R} CPU devices, found {len(devs)}"
+    backend = "cpu" if interpret else "tpu"
+    devs = jax.devices(backend)
+    assert len(devs) >= R, (
+        f"Expected >= {R} {backend.upper()} devices, found {len(devs)}"
+    )
 
     tiles = dataclasses.replace(_TINY_TILES, hier=hier, rsag=rsag, war=war, mb8=2)
-    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=True)
+    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=interpret)
     pc = H // 2 if war == 0 else None
     cp = collectives.comm_params(ex, tiles, H=H, PC=pc)
     scratch = {
@@ -190,10 +197,13 @@ def _execute_2layer_2slot_ring(
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=[scratch[k] for k in s_names],
         compiler_params=pltpu.CompilerParams(collective_id=0),
-        interpret=pltpu.InterpretParams(),
+        interpret=(
+            pltpu.InterpretParams(detect_races=detect_races) if interpret else False
+        ),
     )
 
-    mesh = Mesh(devs[:R], ("tp",))
+    mesh = Mesh(np.array(devs[:R]), ("tp",))
+    sharding = NamedSharding(mesh, P("tp"))
     step = jax.jit(
         jax.shard_map(
             lambda x0, x1: call(x0[0], x1[0])[None],
@@ -214,10 +224,13 @@ def _execute_2layer_2slot_ring(
         if ex.B < ex.MB:
             x0 = x0.at[:, ex.B :].set(F32(77.0))
             x1 = x1.at[:, ex.B :].set(F32(-55.0))
-    out = np.asarray(step(x0, x1), dtype=np.float64)
+    if not interpret:
+        x0 = jax.device_put(x0, sharding)
+        x1 = jax.device_put(x1, sharding)
+    out = np.asarray(jax.device_get(step(x0, x1)), dtype=np.float64)
     return (
-        np.asarray(x0[:, : ex.B], dtype=np.float64),
-        np.asarray(x1[:, : ex.B], dtype=np.float64),
+        np.asarray(jax.device_get(x0[:, : ex.B]), dtype=np.float64),
+        np.asarray(jax.device_get(x1[:, : ex.B]), dtype=np.float64),
         out[:, : ex.B],
         ex,
         cp,
@@ -233,6 +246,8 @@ def _check_r8_modes_in_process() -> None:
         (1, False, 1, 1024),
         (2, False, 1, 1024),
         (3, False, 1, 1024),
+        (6, False, 1, 1024),
+        (6, False, 0, 2048),
     ]
     for hier, rsag, war, H in modes:
         for seed in (0, 17, 42):
@@ -252,6 +267,7 @@ def _check_r8_modes_in_process() -> None:
             (0, True, 1, 1024),
             (0, True, 0, 2048),
             (3, False, 1, 1024),
+            (6, False, 1, 1024),
         ):
             x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
                 8, hier=hier, rsag=rsag, war=war, H=H, B=b_odd, seed=17, heavy_tail=True
@@ -260,6 +276,24 @@ def _check_r8_modes_in_process() -> None:
             bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
             for r in range(8):
                 assert float(np.max(np.abs(out_f64[r] - host_sum_f64))) <= bound
+    # Traced-slot parity and DMA race detection for hier=6 on R=8 (4-round torus).
+    _, _, out_py, _, _, _ = _execute_2layer_2slot_ring(
+        8, hier=6, rsag=False, war=1, H=1024, B=4, seed=7, traced_slot=False
+    )
+    _, _, out_tr, _, _, _ = _execute_2layer_2slot_ring(
+        8,
+        hier=6,
+        rsag=False,
+        war=1,
+        H=1024,
+        B=4,
+        seed=7,
+        traced_slot=True,
+        detect_races=True,
+    )
+    np.testing.assert_array_equal(out_tr, out_py)
+    assert ipc.races is not None and not ipc.races.races_found
+
     for hier, rsag, war, H in (
         (0, False, 1, 1024),
         (0, True, 1, 1024),
@@ -272,6 +306,30 @@ def _check_r8_modes_in_process() -> None:
         bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
         for r in range(4):
             assert float(np.max(np.abs(out_f64[r] - host_sum_f64))) <= bound
+
+
+def _check_r16_r32_hier6_in_process() -> None:
+    """Verify multi-host 3-level torus RS+AG (`hier=6`) at R=16 and R=32."""
+    for R, H in ((16, 1024), (32, 4096)):
+        x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
+            R,
+            hier=6,
+            rsag=False,
+            war=1,
+            H=H,
+            B=3,
+            seed=31,
+            heavy_tail=True,
+            detect_races=True,
+        )
+        assert ipc.races is not None and not ipc.races.races_found
+        host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
+        bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
+        for r in range(R):
+            max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
+            assert max_abs <= bound, (
+                f"R={R} hier=6 rank={r}: max_abs={max_abs:.4e} > bound={bound:.4e}"
+            )
 
 
 def _check_negative_control_in_process() -> None:
@@ -417,11 +475,48 @@ def test_allreduce_ring_r1_and_skip_comm():
 
 
 def test_allreduce_ring_modes_vs_float64_host_sum():
-    """Verify flat, RS+AG, and hier 1/2/3 at R=4 and R=8 against `numpy.float64`."""
+    """Verify flat, RS+AG, and hier 1/2/3/6 at R=4 and R=8 against `numpy.float64`."""
     if len(jax.devices("cpu")) < 8:
         _spawn_with_cpu_devices(8, "r8_modes")
         return
     _check_r8_modes_in_process()
+
+
+def test_allreduce_ring_hier6_multihost_vs_float64():
+    """Verify 3-level torus RS+AG (`hier=6`) at R=16 (5 rounds) and R=32 (6 rounds)."""
+    if len(jax.devices("cpu")) < 32:
+        _spawn_with_cpu_devices(32, "r32_hier6")
+        return
+    _check_r16_r32_hier6_in_process()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_allreduce_ring_hier6_r8_on_tpu():
+    """Compile and execute `hier=6` via Mosaic (`interpret=False`) on 8 TPU devices."""
+    devs = jax.devices("tpu")
+    if len(devs) < 8:
+        pytest.skip(f"Requires >= 8 TPU devices, found {len(devs)}")
+    for war, H, B in ((1, 1024, 4), (0, 2048, 5)):
+        x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
+            8,
+            hier=6,
+            rsag=False,
+            war=war,
+            H=H,
+            B=B,
+            seed=29,
+            heavy_tail=True,
+            interpret=False,
+        )
+        host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
+        bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
+        for r in range(8):
+            max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
+            assert max_abs <= bound, (
+                f"TPU R=8 hier=6 war={war} H={H} B={B} rank={r}: "
+                f"max_abs={max_abs:.4e} > bound={bound:.4e}"
+            )
 
 
 def test_allreduce_ring_wrong_peer_offset_negative_control():
@@ -466,10 +561,43 @@ def test_comm_module_import_preserves_host_xla_flags():
 
 
 @pytest.mark.parametrize(
+    "R,H,B,PC,want_war",
+    [
+        (32, 4096, 4, None, True),
+        (32, 4096, 4, 16, True),
+        (16, 4096, 4, None, False),
+        (8, 4096, 4, None, False),
+        (8, 4096, 4, 512, True),
+        (8, 4096, 20, None, True),
+        (8, 2048, 4, None, True),
+    ],
+)
+def test_comm_params_hier6_auto_war(
+    R: int, H: int, B: int, PC: int | None, want_war: bool
+) -> None:
+    """Verify automatic `WAR` selection (`war=-1`) for `hier=6` across R=8/16/32."""
+    tiles = dataclasses.replace(_TINY_TILES, hier=6, rsag=False, war=-1, mb8=2)
+    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=True)
+    cp = collectives.comm_params(ex, tiles, H=H, PC=PC)
+    assert cp.WAR is want_war
+
+
+@pytest.mark.parametrize(
     "R,hier,rsag,war,H,PR,PC,match",
     [
         (8, 0, True, 1, 512, 4, 512, "multiple of 128"),
         (8, 0, True, 0, 512, None, None, "multiple of 128"),
+        (8, 6, False, 1, 512, 4, 512, "positive multiple of 1024"),
+        (8, 6, False, 0, 512, None, None, "positive multiple of 1024"),
+        (8, 6, False, 1, 1028, None, 1028, "positive multiple of 1024"),
+        (32, 6, False, 1, 2048, None, None, "positive multiple of 4096"),
+        (32, 6, False, 1, 16, None, 16, "positive multiple of 4096"),
+        (32, 6, False, 1, 4100, None, 4100, "positive multiple of 4096"),
+        (4, 6, False, 1, 1024, None, None, "unsupported all-reduce"),
+        (6, 6, False, 1, 768, None, None, "unsupported all-reduce"),
+        (64, 6, False, 1, 8192, None, None, "unsupported all-reduce"),
+        (8, 4, False, 1, 1024, None, None, "unsupported all-reduce"),
+        (8, 5, False, 1, 1024, None, None, "unsupported all-reduce"),
         (3, 0, False, 1, 768, None, None, "unsupported all-reduce"),
         (3, 0, True, 1, 768, None, None, "unsupported all-reduce"),
         (6, 0, False, 1, 768, None, None, "unsupported all-reduce"),
@@ -507,3 +635,5 @@ if __name__ == "__main__":
             _check_negative_control_in_process()
         elif sys.argv[1] == "r2_checks":
             _check_r2_traced_slot_and_group_copies_in_process()
+        elif sys.argv[1] == "r32_hier6":
+            _check_r16_r32_hier6_in_process()

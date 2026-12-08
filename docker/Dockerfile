@@ -13,14 +13,23 @@ ARG BUILD_VLLM_RS=false
 ARG WITH_EXPERIMENTAL_RVLLM=false
 ARG EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
 
+# Build toolchain shared by deps-builder (for compiling Python dependencies into
+# base) and ci/dev (for test/benchmarking/omni extras and editable installs).
+# Declared once before the first FROM so both stages stay in sync.
+ARG BUILD_TOOLCHAIN_PKGS="build-essential cmake git ninja-build"
+
 # vllm-router (vllm-project/router), the prefill/decode router the
 # disaggregated benchmarks put in front of an engine pair. Built from source
 # in a stage of its own; the pin is a build arg so a run can try another
 # commit without touching this file.
-FROM python:3.12-slim-bookworm AS router-build
+FROM python:3.12-slim-trixie AS router-build
 
 # pkg-config and libssl-dev: hf-hub links the system OpenSSL.
-RUN apt-get update && apt-get install -y curl git build-essential pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      curl git build-essential pkg-config libssl-dev && \
+    rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.95
@@ -44,10 +53,14 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
 # and only runs that set VLLM_USE_RUST_FRONTEND=1 use the binary. vLLM's own
 # install builds it only when cargo is present, so it gets a stage of its own,
 # which keeps the toolchain out of the images.
-FROM python:3.12-slim-bookworm AS vllm-rs-true
+FROM python:3.12-slim-trixie AS vllm-rs-true
 
 # perl (slim has only perl-base) for the vendored OpenSSL build.
-RUN apt-get update && apt-get install -y curl git build-essential perl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      curl git build-essential perl && \
+    rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
@@ -75,7 +88,7 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     /out/vllm-rs --version
 
 # BUILD_VLLM_RS=false: no vllm-rs.
-FROM python:3.12-slim-bookworm AS vllm-rs-false
+FROM python:3.12-slim-trixie AS vllm-rs-false
 WORKDIR /out
 
 # The flag picks one of the two; BuildKit builds only the stage picked.
@@ -86,9 +99,12 @@ FROM vllm-rs-${BUILD_VLLM_RS} AS vllm-rs
 # and its `metadata.json`, the same as the launcher's --rvllm-binary location
 # (src/vllm_torchtpu/experimental/rust/README.md). The binary is checked against
 # the sha256 in metadata.json and run once.
-FROM python:3.12-slim-bookworm AS rvllm-true
+FROM python:3.12-slim-trixie AS rvllm-true
 
-RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl && \
+    rm -rf /var/lib/apt/lists/*
 
 ARG EXPERIMENTAL_RVLLM_DOWNLOAD_URL
 WORKDIR /out
@@ -111,38 +127,31 @@ RUN set -e; \
     /out/rvllm --version
 
 # WITH_EXPERIMENTAL_RVLLM=false: no rvllm binary.
-FROM python:3.12-slim-bookworm AS rvllm-false
+FROM python:3.12-slim-trixie AS rvllm-false
 WORKDIR /out
 
 # The flag picks one of the two; BuildKit builds only the stage picked.
 FROM rvllm-${WITH_EXPERIMENTAL_RVLLM} AS rvllm
 
-# Variant 1: The Runtime (Base Image with pre-installed dependencies)
-# This variant provides the core runtime environment with all external dependencies
-# (including torch-tpu) pre-installed.
+# Dependency builder stage: installs git and the C/C++ build toolchain to
+# resolve and compile Python dependencies from pyproject.toml. Keeping the
+# build toolchain in this stage avoids shipping compilers, headers, or git in
+# the runtime base and prod images.
 #
 # Python 3.12 is a hard constraint, not a preference: tpu-raiden-torch publishes
 # cp312 wheels only. Moving off it needs raiden to ship the newer ABI first.
-FROM python:3.12-slim-bookworm AS base
+FROM python:3.12-slim-trixie AS deps-builder
 
-# curl for health checks, git so uv can clone the vllm source dependency, the
-# toolchain for packages that build from source, libgoogle-perftools4 for the
-# tcmalloc allocator enabled below, numactl for vLLM's --numa-bind, which
-# launches each worker under it, and libibverbs1, which the tpu-sync-torch
-# extension links (for its Peregrine transport) and so needs at import even
-# when nothing uses RDMA. build-essential already pulls in gcc, g++, make and
-# libc6-dev.
-RUN apt-get update && apt-get install -y curl git build-essential cmake ninja-build libgoogle-perftools4 numactl libibverbs1 && rm -rf /var/lib/apt/lists/*
+ARG BUILD_TOOLCHAIN_PKGS
+# git so uv can clone the vllm source dependency, and the toolchain for
+# packages that build from source.
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ${BUILD_TOOLCHAIN_PKGS} && \
+    rm -rf /var/lib/apt/lists/*
 
-# tcmalloc for every derived image. Set after the install above, so that
-# intermediate steps do not fail preloading a library that is not there yet.
-ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
-
-# The interpreter lives in /usr/local, so Debian's usual /usr/bin/python3 does
-# not exist. Nothing in this repo needs it, but third-party tooling run inside
-# the image may assume the Debian path.
-RUN ln -sf "$(command -v python)" /usr/bin/python3 && \
-    pip install --no-cache-dir uv
+RUN pip install --no-cache-dir uv
 
 WORKDIR /workspace/vllm-torchtpu
 
@@ -170,6 +179,49 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       --group vllm \
       --extra multimodal
 
+# Variant 1: The Runtime (Base Image with pre-installed dependencies)
+# This variant provides the core runtime environment with all external dependencies
+# (including torch-tpu) pre-installed, without build-time toolchains.
+FROM python:3.12-slim-trixie AS base
+
+# curl for health checks, libgoogle-perftools4t64 for the tcmalloc allocator
+# enabled below, libgomp1 for OpenMP runtime support in compiled Python wheels,
+# numactl for vLLM's --numa-bind, which launches each worker under it,
+# procps (ps, free, top) for basic serving pod debugging, and
+# libibverbs1 + ibverbs-providers for the tpu-sync-torch extension's Peregrine
+# RDMA transport (libibverbs1 is linked at import even without RDMA;
+# ibverbs-providers supplies the user-space provider drivers loaded via dlopen
+# that --no-install-recommends otherwise omits).
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      curl \
+      ibverbs-providers \
+      libgoogle-perftools4t64 \
+      libgomp1 \
+      libibverbs1 \
+      numactl \
+      procps && \
+    rm -rf /var/lib/apt/lists/*
+
+# tcmalloc for every derived image. Set after the install above, so that
+# intermediate steps do not fail preloading a library that is not there yet.
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
+
+# The interpreter lives in /usr/local, so Debian's usual /usr/bin/python3 does
+# not exist. Nothing in this repo needs it, but third-party tooling run inside
+# the image may assume the Debian path.
+RUN ln -sf "$(command -v python)" /usr/bin/python3
+
+WORKDIR /workspace/vllm-torchtpu
+
+# Note: we **intentionally** set VLLM_TARGET_DEVICE="empty", see README.
+ENV VLLM_TARGET_DEVICE=empty
+ENV UV_TORCH_BACKEND=cpu
+
+COPY --from=deps-builder /usr/local /usr/local
+COPY --from=deps-builder /workspace/vllm-torchtpu/pyproject.toml .
+
 # The Rust frontend, with BUILD_VLLM_RS=true: on PATH, and inside the vllm
 # package, where vLLM's build would install it and where
 # VLLM_RUST_FRONTEND_PATH=auto (the default) looks, so VLLM_USE_RUST_FRONTEND=1
@@ -185,6 +237,14 @@ RUN if [ -e /usr/local/bin/vllm-rs ]; then \
 # The native Rust serving runtime (rvllm), with WITH_EXPERIMENTAL_RVLLM=true: on PATH.
 COPY --from=rvllm /out/ /usr/local/bin/
 
+# Verify that LD_PRELOAD resolves and core third-party runtime modules import
+# cleanly in the minimal base image (before ci/dev/omni install additional
+# system packages), so every build catches missing runtime libraries before
+# prod is published.
+RUN test -e "$LD_PRELOAD" && \
+    PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c \
+    "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, tpu_sync, transformers, vllm"
+
 
 # Variant 2: The CI Environment (CI/CD Variant)
 # This variant builds on top of the runtime base, installing additional packages
@@ -197,13 +257,30 @@ COPY --from=buildkite/test-engine-client /usr/local/bin/bktec /usr/local/bin/bkt
 # The agent CLI, so a pod can upload its own results before it is deleted.
 COPY --from=buildkite/agent:3 /usr/local/bin/buildkite-agent /usr/local/bin/buildkite-agent
 
-# Install tools needed for CI (gcloud, lsof, fuser, compilers)
-RUN apt-get update && apt-get install -y apt-transport-https ca-certificates gnupg lsof psmisc lsb-release && \
-    curl https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \
+ARG BUILD_TOOLCHAIN_PKGS
+# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, openssh-client, psmisc)
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ${BUILD_TOOLCHAIN_PKGS} \
+      apt-transport-https \
+      ca-certificates \
+      gnupg \
+      less \
+      lsof \
+      lsb-release \
+      openssh-client \
+      psmisc && \
+    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" | tee -a /etc/apt/sources.list.d/google-cloud-sdk.list && \
     echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-$(lsb_release -c -s) main" | tee -a /etc/apt/sources.list.d/gcsfuse.list && \
-    apt-get update && apt-get install -y google-cloud-cli gcsfuse && \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      gcsfuse \
+      google-cloud-cli && \
     rm -rf /var/lib/apt/lists/*
+
+ENV CXX=g++
+ENV CC=gcc
 
 # The P/D router the disaggregated benchmark clients start when the serve
 # config asks for it (AGENTX_PROXY=router). A client-side tool, so ci and
@@ -285,7 +362,10 @@ FROM dev AS omni
 
 # vllm-omni depends on opencv-python (not -headless), whose cv2 links libGL and
 # glib; without them multi-rank diffusion workers crash at startup.
-RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libgl1 libglib2.0-0t64 && \
+    rm -rf /var/lib/apt/lists/*
 
 # --group vllm keeps vLLM's source pin in this resolution, so vllm-omni cannot
 # replace it with a PyPI vllm. --group omni-git supplies the omni extra's

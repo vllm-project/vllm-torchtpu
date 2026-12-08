@@ -157,8 +157,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Target TPU generation label ('v6e', '7x'). Detected from "
-            "TPU_ACCELERATOR_TYPE or GCE metadata if omitted; the export fails "
-            "when it cannot be detected."
+            "TPU_ACCELERATOR_TYPE, then local VFIO sysfs, then GCE metadata if "
+            "omitted; the export fails when it cannot be detected."
         ),
     )
     export_group.add_argument(
