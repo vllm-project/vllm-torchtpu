@@ -312,6 +312,7 @@ ignore-missing-imports = [
     "tokamax", "tokamax.*",
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
+    "torchvision", "torchvision.*",
     "runai_model_streamer", "runai_model_streamer.*",
     "tpu_sync", "tpu_sync.*",
     "tqdm", "tqdm.*",
