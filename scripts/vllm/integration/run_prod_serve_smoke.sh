@@ -43,6 +43,10 @@ for tool in gcc g++ cmake git; do
     exit 1
   fi
 done
+if ! command -v dpkg-query >/dev/null 2>&1; then
+  echo "PROD_SERVE_SMOKE_FAIL: expected dpkg-query in prod image" >&2
+  exit 1
+fi
 if [[ "$(dpkg-query -W -f='${Status}' ninja-build 2>/dev/null || true)" == *"install ok installed"* ]]; then
   echo "PROD_SERVE_SMOKE_FAIL: unexpected Debian package 'ninja-build' in prod image" >&2
   exit 1

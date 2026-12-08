@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import shutil
@@ -79,6 +80,26 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 server.serve_forever()
 """
 
+_FAKE_DPKG_QUERY = """#!{python}
+import json
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+log_path = pathlib.Path(os.environ["TEST_DPKG_LOG"])
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+if args != ["-W", "-f=${{Status}}", "ninja-build"]:
+    sys.exit(2)
+
+status = {status!r}
+if status is None:
+    sys.exit(1)
+print(status, end="")
+"""
+
 
 def _find_preload_lib() -> str:
     """Return an existing shared library path safe to pass in LD_PRELOAD."""
@@ -111,12 +132,15 @@ class TestProdServeSmoke(unittest.TestCase):
         self,
         *,
         extra_tools: tuple[str, ...] = (),
-        dpkg_ninja_installed: bool = False,
+        dpkg_ninja_status: str | None = None,
+        include_dpkg_query: bool = True,
         ld_preload: str | None = "AUTO",
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         with tempfile.TemporaryDirectory() as tmpdir:
-            bin_dir = pathlib.Path(tmpdir) / "bin"
+            tmp = pathlib.Path(tmpdir)
+            bin_dir = tmp / "bin"
             bin_dir.mkdir()
+            dpkg_log = tmp / "dpkg_calls.jsonl"
 
             # Expose only the minimal runtime commands expected in prod.
             for cmd in ("bash", "curl", "ps", "sleep"):
@@ -129,11 +153,13 @@ class TestProdServeSmoke(unittest.TestCase):
                 bin_dir / "vllm",
                 _FAKE_VLLM.format(python=sys.executable),
             )
-            if dpkg_ninja_installed:
-                dpkg_body = "#!/usr/bin/env bash\necho 'install ok installed'\n"
-            else:
-                dpkg_body = "#!/usr/bin/env bash\nexit 1\n"
-            _write_exec(bin_dir / "dpkg-query", dpkg_body)
+            if include_dpkg_query:
+                _write_exec(
+                    bin_dir / "dpkg-query",
+                    _FAKE_DPKG_QUERY.format(
+                        python=sys.executable, status=dpkg_ninja_status
+                    ),
+                )
 
             for tool in extra_tools:
                 _write_exec(bin_dir / tool, "#!/usr/bin/env bash\nexit 0\n")
@@ -142,13 +168,14 @@ class TestProdServeSmoke(unittest.TestCase):
                 "PATH": str(bin_dir),
                 "PORT": str(_free_port()),
                 "STARTUP_TIMEOUT_S": "30",
+                "TEST_DPKG_LOG": str(dpkg_log),
             }
             if ld_preload == "AUTO":
                 env["LD_PRELOAD"] = _find_preload_lib()
             elif ld_preload is not None:
                 env["LD_PRELOAD"] = ld_preload
 
-            return subprocess.run(
+            proc = subprocess.run(
                 [str(bin_dir / "bash"), str(_SCRIPT)],
                 env=env,
                 capture_output=True,
@@ -156,25 +183,56 @@ class TestProdServeSmoke(unittest.TestCase):
                 timeout=60,
                 check=False,
             )
+            dpkg_calls = (
+                [
+                    json.loads(line)
+                    for line in dpkg_log.read_text(encoding="utf-8").splitlines()
+                ]
+                if dpkg_log.exists()
+                else []
+            )
+            return proc, dpkg_calls
 
     def test_allows_pypi_ninja_when_debian_ninja_build_is_absent(self) -> None:
-        proc = self._run_smoke(extra_tools=("ninja",), dpkg_ninja_installed=False)
+        proc, dpkg_calls = self._run_smoke(
+            extra_tools=("ninja",), dpkg_ninja_status=None
+        )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
         self.assertIn("PROD_SERVE_SMOKE_OK", proc.stdout)
+        self.assertEqual(dpkg_calls, [["-W", "-f=${Status}", "ninja-build"]])
+
+    def test_allows_removed_not_purged_debian_ninja_build(self) -> None:
+        proc, dpkg_calls = self._run_smoke(
+            extra_tools=("ninja",), dpkg_ninja_status="deinstall ok config-files"
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("PROD_SERVE_SMOKE_OK", proc.stdout)
+        self.assertEqual(dpkg_calls, [["-W", "-f=${Status}", "ninja-build"]])
 
     def test_rejects_debian_ninja_build_package(self) -> None:
-        proc = self._run_smoke(extra_tools=("ninja",), dpkg_ninja_installed=True)
+        proc, dpkg_calls = self._run_smoke(
+            extra_tools=("ninja",), dpkg_ninja_status="install ok installed"
+        )
         self.assertEqual(proc.returncode, 1)
         self.assertIn(
             "PROD_SERVE_SMOKE_FAIL: unexpected Debian package "
             "'ninja-build' in prod image",
             proc.stderr,
         )
+        self.assertEqual(dpkg_calls, [["-W", "-f=${Status}", "ninja-build"]])
+
+    def test_rejects_missing_dpkg_query(self) -> None:
+        proc, dpkg_calls = self._run_smoke(include_dpkg_query=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(
+            "PROD_SERVE_SMOKE_FAIL: expected dpkg-query in prod image", proc.stderr
+        )
+        self.assertEqual(dpkg_calls, [])
 
     def test_rejects_disallowed_os_build_tools(self) -> None:
         for tool in ("gcc", "g++", "cmake", "git"):
             with self.subTest(tool=tool):
-                proc = self._run_smoke(extra_tools=(tool,))
+                proc, _ = self._run_smoke(extra_tools=(tool,))
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn(
                     f"PROD_SERVE_SMOKE_FAIL: unexpected build tool "
@@ -183,11 +241,14 @@ class TestProdServeSmoke(unittest.TestCase):
                 )
 
     def test_rejects_missing_ld_preload(self) -> None:
-        proc = self._run_smoke(ld_preload=None)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn(
-            "PROD_SERVE_SMOKE_FAIL: LD_PRELOAD is unset or missing", proc.stderr
-        )
+        for ld_preload in (None, "/nonexistent/libtcmalloc.so.4"):
+            with self.subTest(ld_preload=ld_preload):
+                proc, _ = self._run_smoke(ld_preload=ld_preload)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(
+                    "PROD_SERVE_SMOKE_FAIL: LD_PRELOAD is unset or missing",
+                    proc.stderr,
+                )
 
 
 if __name__ == "__main__":
