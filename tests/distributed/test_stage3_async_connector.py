@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
@@ -177,3 +178,53 @@ def test_s3_submarks_flag_default_off_and_compile_ignored():
     assert envs.VLLM_TPU_S3_SUBMARKS is False
     assert "VLLM_TPU_S3_SUBMARKS" in envs.environment_variables
     assert "VLLM_TPU_S3_SUBMARKS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_destination_wait_park_redrive_and_expire(batched):
+    """Exercise destination-wait park, re-drive submit, and expiry failure."""
+    now = [1000.0]
+    rig = _Rig(no_room={"sWait", "sExpire"}, budget=10.0)
+    w = rig.worker
+
+    def reserve_reduced(meta, reduced_free):
+        return meta.source_req_id not in rig.no_room
+
+    with (
+        rig.env(),
+        patch(f"{_MOD}.time.time", side_effect=lambda: now[0]),
+        patch.object(w, "_stage3_batched_admission_enabled", return_value=batched),
+        patch.object(
+            w,
+            "_stage3_admission_free_map",
+            side_effect=lambda: torch.ones(4, dtype=torch.int32),
+        ),
+        patch.object(
+            w, "_stage3_reserve_destination_reduced", side_effect=reserve_reduced
+        ),
+    ):
+        # 1. Both loads have no room -> parked in _stage3_destination_waits.
+        rig.step(_md(dW=_meta(71, "sWait", [1]), dE=_meta(72, "sExpire", [2])))
+        _flush_stage3_submits(w)
+        assert set(w._stage3_destination_waits) == {"dW", "dE"}
+        assert rig.facade.start_transfer.call_count == 0
+        assert not w._failed_recving
+
+        # 2. Room opens for sWait; re-driven on next pass and submitted.
+        rig.no_room.discard("sWait")
+        now[0] += 5.0
+        rig.step(_md())
+        _flush_stage3_submits(w)
+        assert "dW" not in w._stage3_destination_waits
+        assert "dE" in w._stage3_destination_waits
+        assert rig.facade.start_transfer.call_count == 1
+        assert "dW" in w._stage3_submitted_loads
+        assert not w._failed_recving
+
+        # 3. Budget expires for sExpire -> fails and releases producer.
+        now[0] += 10.0
+        rig.step(_md())
+        _flush_stage3_submits(w)
+        assert "dE" not in w._stage3_destination_waits
+        assert "dE" in w._failed_recving
+        assert rig.facade.cancel_request_blocks_if_unclaimed.call_count == 1

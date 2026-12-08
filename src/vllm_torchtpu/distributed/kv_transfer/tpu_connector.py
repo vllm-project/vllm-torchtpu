@@ -3439,8 +3439,8 @@ class TPURaidenConnectorWorker:
 
     def _stage3_send_parking(self) -> stage3_send_park.Stage3SendParking | None:
         """Return this producer worker's send parking (decided once), or None."""
-        if self.__dict__.get("_stage3_send_park_decided"):
-            return self.__dict__.get("_stage3_send_park")
+        if self._stage3_send_park_decided:
+            return self._stage3_send_park
         park: stage3_send_park.Stage3SendParking | None = None
         if stage3_send_park.enabled():
             if not _engine_is_pipeline(self.vllm_config):
@@ -3469,7 +3469,7 @@ class TPURaidenConnectorWorker:
             self._stage3_arm_parked_finish,
         )
         if self.vllm_config.speculative_config is not None and any(
-            getattr(req_meta, "registered_ahead", False) is not True
+            not req_meta.registered_ahead
             for req_meta in metadata.reqs_to_send.values()
         ):
             # Enqueue the blocking path's materialization set without waiting;
@@ -6016,7 +6016,7 @@ class TPURaidenConnectorWorker:
                         expiration_time=now
                         + float(dist_utils.get_p2p_wait_pull_timeout()),
                     )
-            park = self.__dict__.get("_stage3_send_park")
+            park = self._stage3_send_park
             if park is not None and finished_req_ids:
                 # A finish of a still-parked send is applied right after its
                 # registration in Stage3SendParking.drain.
