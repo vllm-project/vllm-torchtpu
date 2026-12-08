@@ -442,6 +442,10 @@ _KV_CONNECTOR_OUTPUT_SUPPORTS_INVALID_BLOCK_GROUP = (
 )
 
 
+def _logits_owner(model: torch.nn.Module) -> torch.nn.Module:
+    return model.get_language_model() if supports_multimodal(model) else model
+
+
 def _build_kv_connector_output(
     *,
     finished_sending: set[str] | None,
@@ -7724,11 +7728,7 @@ class TPUModelRunner(GPUModelRunner):
         )
 
         # A multimodal wrapper computes logits with its language model's head.
-        model = (
-            self.model.get_language_model()
-            if supports_multimodal(self.model)
-            else self.model
-        )
+        model = _logits_owner(self.model)
         spec = self.speculative_config
         if (
             isinstance(model, DeepseekV41ForCausalLM)
@@ -7826,7 +7826,7 @@ class TPUModelRunner(GPUModelRunner):
                 hidden_states, (0, 0, 0, padded_rows - rows)
             )
         if greedy:
-            head = self.model.lm_head
+            head = _logits_owner(self.model).lm_head
             return head.vocab_greedy_op(hidden_states, head.weight)[:rows].to(
                 torch.int64
             )
@@ -7839,11 +7839,7 @@ class TPUModelRunner(GPUModelRunner):
             vocab_parallel_head,
         )
 
-        model = (
-            self.model.get_language_model()
-            if supports_multimodal(self.model)
-            else self.model
-        )
+        model = _logits_owner(self.model)
         return self._dp_lockstep_enabled() and vocab_parallel_head.is_vocab_parallel(
             getattr(model, "lm_head", None)
         )

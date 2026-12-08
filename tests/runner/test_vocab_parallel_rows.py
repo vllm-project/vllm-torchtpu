@@ -226,8 +226,13 @@ def test_whole_head_keeps_the_rows(monkeypatch):
     assert runner.calls.head[-1] == 7
 
 
-def test_shard_greedy_returns_only_real_rows(monkeypatch):
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_shard_greedy_returns_only_real_rows(monkeypatch, multimodal):
     runner = _runner(monkeypatch, *SETUPS[0])
+    if multimodal:
+        language_model = runner.model
+        runner.model = SimpleNamespace(get_language_model=lambda: language_model)
+    monkeypatch.setattr(tpu_runner, "supports_multimodal", lambda model: multimodal)
     runner._vp_step_greedy = True
     runner._dp_step_max_reqs = 3
     hidden = torch.randn(5, HIDDEN)
