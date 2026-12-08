@@ -27,7 +27,7 @@ What is here is model-owned, each behind its reference env flag:
   TP ranks, TPU_SPEC_SYNTHETIC_HEAD_FUSION runs it as one program;
   TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY /
   TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS choose what warm-up compiles
-  (`precompile_verify`, `precompile`);
+  (`skip_verify_precompile`, `precompile`);
 - the top-p-only sampler variant in the rejection sampler (no request sets
   top-k) and TPU_SAMPLER_TOP_P_KERNEL (experimental `sample/`);
 - canonical parameter buffers, the draft DCP pair merge (`on_load`).
@@ -665,8 +665,15 @@ class MiniMaxM3Hooks(ModelHooks):
     # --- synthetic verify warm-up -----------------------------------------------
 
     def precompile(self, runner: Any) -> None:
-        """compute_selected_logit_rows at every (token bucket, request count)
-        the synthetic verify's TP row split takes."""
+        """The model's verify warm-up (`_precompile_verify`) when the runner
+        warmed verify (an async drafter, not prefill-only MTP), then
+        compute_selected_logit_rows at every (token bucket, request count) the
+        synthetic verify's TP row split takes."""
+        if runner._is_async_drafter and not runner._mtp_prefill_only:
+            self._precompile_verify(runner)
+        self._precompile_selected_logit_rows(runner)
+
+    def _precompile_selected_logit_rows(self, runner: Any) -> None:
         if not (
             envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
             and self.synthetic_row_rank is not None
@@ -714,31 +721,37 @@ class MiniMaxM3Hooks(ModelHooks):
                     break
         return pairs
 
-    def precompile_verify(self, runner: Any) -> bool:
-        """The verify warm-up: the stock rejection-sampler sweep (with the
-        top-k graphs) and its top-p-only variant, unless
-        TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY leaves only the synthetic
-        verify; then the synthetic verify and its fused heads."""
-        if not runner._is_async_drafter:
-            return True
-        assert runner.rejection_sampler is not None
-        synthetic = bool(
+    @staticmethod
+    def _synthetic_verify(runner: Any) -> bool:
+        return bool(
             envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
+            and runner.rejection_sampler is not None
             and runner.rejection_sampler.synthetic_mode
         )
-        # Steps that can take the synthetic one-row verify never reach the
-        # full rejection sampler, so with TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY
-        # only the synthetic verify programs are warmed. A step that falls
-        # back to the full path (logprobs, grammar, min_tokens) compiles its
-        # verify graphs on first use instead.
-        synthetic_only = (
-            synthetic
+
+    def skip_verify_precompile(self, runner: Any) -> bool:
+        """Steps that can take the synthetic one-row verify never reach the
+        full rejection sampler, so with TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY
+        (and no greedy head) the runner's rejection-sampler sweep is skipped
+        and only the synthetic verify programs are warmed (`precompile`). A
+        step that falls back to the full path (logprobs, grammar, min_tokens)
+        compiles its verify graphs on first use instead."""
+        return bool(
+            self._synthetic_verify(runner)
             and envs.TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY
             and runner._greedy_head_owner is None
         )
+
+    def _precompile_verify(self, runner: Any) -> None:
+        """The verify programs next to the runner's rejection-sampler sweep:
+        its top-p-only variant when that sweep ran (`skip_verify_precompile`
+        False); with the synthetic one-row verify, that verify and its fused
+        heads. The runner's sweep warms the top-k graphs (the sampler's
+        ``apply_top_k`` is the default True until the first verify step)."""
+        assert runner.rejection_sampler is not None
+        synthetic = self._synthetic_verify(runner)
+        synthetic_only = self.skip_verify_precompile(runner)
         if not synthetic_only:
-            self.verify_applies_top_k = True
-            runner._precompile_rejection_sampler()
             self._precompile_rejection_sampler_top_p(runner)
         head_pairs = self.rejection_sampler_pairs(runner)
         if synthetic:
@@ -768,7 +781,6 @@ class MiniMaxM3Hooks(ModelHooks):
                         num_reqs,
                     )
         self._precompile_synthetic_verify_heads(runner, head_pairs)
-        return True
 
     def _precompile_rejection_sampler_top_p(self, runner: Any) -> None:
         """The non-greedy rejection sampler with top-p only (no request sets
