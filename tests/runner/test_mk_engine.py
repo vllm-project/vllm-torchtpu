@@ -723,7 +723,17 @@ def _front_op(spec, lens, names):
 
 
 def _front_run(
-    cap, rank, form, trace, seqs=None, width=None, order=None, spec_fn=None, **geo
+    cap,
+    rank,
+    form,
+    trace,
+    seqs=None,
+    width=None,
+    order=None,
+    spec_fn=None,
+    stamp=None,
+    entry_test=False,
+    **geo,
 ):
     """The step's front graph (mk_engine.run_step through the cut op's
     operands) on the captured step's first 9 requests: traced (`trace`) to
@@ -733,7 +743,9 @@ def _front_run(
     --max-num-seqs) and block table entries a request instead of the
     captured step's 48 and 1024; `order` is the step's order operand
     (mk_tables.order_operand), `spec_fn` the fill spec by rank and form
-    (_front_spec where None); `geo` replaces fields of the table
+    (_front_spec where None); `stamp` the call's stamp operand (the row
+    quarantine's sum_live word 1) and `entry_test` layer 0's entry test, whose
+    mask comes back as "entry"; `geo` replaces fields of the table
     geometry."""
     from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -752,6 +764,11 @@ def _front_run(
     tb = MT.fill_tables(*args, 64, g)
     if order is not None and len(order) > 32:
         tb["share_bounds"] = t(np.asarray(order[32:], np.int32))
+    if spec.get("sum_live"):
+        lens[spec["sum_live"]] = 8
+    st = None if stamp is None else torch.tensor([stamp], dtype=torch.int32)
+    if st is not None:
+        tb["stamp"] = st
     names = sorted(MP.fill(spec, tb, lens, cs))
     op = _front_op(spec, lens, names)
     # (the engine's columns of the rank, which no op reads)
@@ -761,9 +778,14 @@ def _front_run(
         op.rank_words, op.cos_sin = rank_words, cos_sin
         step = types.SimpleNamespace(rows=64, geometry=g, backbone=_FrontBackbone(),
                                      op=op, cols=cols, check_acc=check_acc,
-                                     member=member, entry_test=False)  # fmt: skip
+                                     member=member, entry_test=entry_test)  # fmt: skip
         md = types.SimpleNamespace(seq_lens=seq, query_start_loc=qsl, block_tables=bt)
-        out = mk_engine.run_step(step, md, ids, pos, [], *od)
+        o_in = od[0] if order is not None else None
+        s_in = od[-1] if stamp is not None else None
+        out = mk_engine.run_step(step, md, ids, pos, [], o_in, s_in)
+        if entry_test:
+            out, entry = out
+            return [out, check_acc] + op.seen + [entry]
         return [out, check_acc] + op.seen
 
     ins = (
@@ -777,17 +799,22 @@ def _front_run(
             cs,
         ]
         + ([] if order is None else [t(np.asarray(order, np.int32))])
+        + ([] if st is None else [st])
     )
     if not trace:
         got = front(*ins)
-        return dict(zip(["out", "check"] + [r[0] for r in op.roles], got))
+        keys = ["out", "check"] + [r[0] for r in op.roles]
+        return dict(zip(keys + (["entry"] if entry_test else []), got))
     gm = make_fx(front)(*ins)
     gm.graph.eliminate_dead_code()
     gm.recompile()
+    # (make_fx keeps a tensor constant as a buffer of the module, older
+    # releases as a plain attribute)
+    held = {**vars(gm), **dict(gm.named_buffers())}
     consts = [
         (k, v.dtype, tuple(v.shape), v.tolist())
-        for k, v in sorted(vars(gm).items())
-        if k.startswith("_tensor_constant")
+        for k, v in sorted(held.items())
+        if k.startswith("_tensor_constant") and isinstance(v, torch.Tensor)
     ]
     return gm.code, consts
 
@@ -842,6 +869,67 @@ def test_front_graph_is_one_graph_across_ranks(cap, form, monkeypatch):
             assert torch.equal(got[f"dsai_{c}_trc"], tr)
         assert torch.equal(got["res"][:4], h[4 * rank : 4 * rank + 4])
         assert torch.equal(got["xn"][:4], (h * 2.0)[4 * rank : 4 * rank + 4])
+
+
+def _quar_spec(rank, form):
+    """_front_spec with the row quarantine's step table (sum_live)."""
+    return {**_front_spec(rank, form), "sum_live": "quar_live"}
+
+
+@pytest.mark.parametrize("form", ["k5", "mg"])
+def test_quarantine_front_graph_is_one_graph_across_ranks_and_stamps(
+    cap, form, monkeypatch
+):
+    """Under the row quarantine (layer 0's entry test, and the sum_live step
+    table holding the step's live rows and the call's stamp) the step's front
+    graph traces to one graph, constants included, on ranks of every DCP
+    member and index share and at every stamp: stage 2's per-call stamp and
+    stage 1's constant one reach the cut op only through the stamp operand
+    the fill lays into sum_live, so no rank and no call compiles a front piece
+    of its own, and the op's operands carry no rank or stamp as a constant of
+    the graph. The control: the same front with the rank folded into sum_live
+    as a constant traces to a graph that differs by rank."""
+    import vllm.distributed
+
+    from vllm_torchtpu.runner import mk_program as MP
+
+    monkeypatch.setattr(MP, "check_bases", lambda names, xs: None)
+    monkeypatch.setattr(
+        vllm.distributed,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=0: torch.cat([x] * 16, dim),
+    )
+
+    def run(rank, stamp, trace=True):
+        return _front_run(
+            cap, rank, form, trace, spec_fn=_quar_spec, stamp=stamp, entry_test=True
+        )
+
+    ref = run(0, 1)
+    for rank, stamp in ((1, 1), (4, 2), (6, 1), (11, 0x7FFFFFFF), (15, 5)):
+        assert run(rank, stamp) == ref, (rank, stamp)
+    assert _front_run(cap, 0, form, trace=True) != ref
+    # 9 live requests of 4 rows each
+    for rank, stamp in ((0, 1), (9, 0x7FFFFFFF)):
+        got = run(rank, stamp, trace=False)
+        assert got["quar_live"].tolist() == [36, stamp, 0, 0, 0, 0, 0, 0]
+        assert got["quar_live"].dtype == torch.int32
+        assert got["entry"].tolist() == [0] * 64
+
+    fill = MP.fill
+    folded = {"rank": 0}
+
+    def fill_folding_the_rank(spec, tables, lens, *a, **k):
+        out = fill(spec, tables, lens, *a, **k)
+        out["quar_live"] = out["quar_live"] + torch.tensor(
+            [folded["rank"]] * 8, dtype=torch.int32
+        )
+        return out
+
+    monkeypatch.setattr(MP, "fill", fill_folding_the_rank)
+    planted = run(0, 1)
+    folded["rank"] = 4
+    assert run(4, 1) != planted
 
 
 def test_front_graph_settings_are_the_ones_it_traces(cap, monkeypatch):
