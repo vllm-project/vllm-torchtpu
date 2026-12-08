@@ -48,8 +48,8 @@ For checkpoints whose native block granularity or weight dtype is not optimal fo
 | `REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype when requantizing linear weights at load time. |
 | `REQUANTIZE_BLOCK_SIZE` | `None` | Target subchannel block size when requantizing linear weights at load time. |
 | `TPU_FP8_LINEAR_W8A16_MAX_ROWS` | `0` | Opt-in. FP8 linear steps whose padded token bucket (from `compile_sizes`) has at most this many rows skip activation quantization and run bf16 activations against the FP8 weights (W8A16). Speeds up small decode steps on v7x; applies to the per-channel path with FP8 weights only, so the blockwise kernel path and `REQUANTIZE_WEIGHT_DTYPE=int8` are unaffected. |
-| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for MoE expert weights (set to `fp4` with `MOE_FUSED_EP_ENABLE_W4A8=1` for W4A8 MoE execution). |
-| `MOE_REQUANTIZE_BLOCK_SIZE` | `None` | Target block size (e.g., `512`) for load-time MoE weight requantization. |
+| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for MoE expert weights (set to `fp4` with `MOE_FUSED_EP_ENABLE_W4A8=1` for W4A8 MoE execution). Compressed-tensors MXFP4 checkpoints are already FP4 and requantize to block-64 W4A8 when `USE_MOE_FUSED_EP_KERNEL=1` and `MOE_FUSED_EP_ENABLE_W4A8=1` are both set. |
+| `MOE_REQUANTIZE_BLOCK_SIZE` | `None` | Target block size (e.g., `512`) for load-time MoE weight requantization. When unset, admitted compressed-tensors MXFP4 expert-parallel layers (`USE_MOE_FUSED_EP_KERNEL=1` and `MOE_FUSED_EP_ENABLE_W4A8=1`) auto-requantize from block-32 W4A16 to block-64 W4A8; both `hidden` and `intermediate` sizes must be divisible by the block size (64 by default; padding is not supported). |
 
 ### Example: Requantizing MoE Experts to W4A8 at Load Time
 

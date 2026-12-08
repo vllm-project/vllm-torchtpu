@@ -629,9 +629,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Specify requantization block size for MoE weights. When unset, NVFP4 and
     # compressed-tensors MXFP4 expert-parallel layers admitted with
     # USE_MOE_FUSED_EP_KERNEL and MOE_FUSED_EP_ENABLE_W4A8 use the kernel's
-    # smallest supported block. Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive
-    # also does this automatically. Other MoE paths retain their default,
-    # including explicit requantization.
+    # smallest supported block. For NVFP4 layers only, selecting
+    # MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically. Other
+    # MoE paths retain their default, including explicit requantization.
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
@@ -917,7 +917,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt in to NVFP4 and compressed-tensors MXFP4 W4A8 in fused EP MoE v2.
     # Requires the fused EP switch above; defaults off so enabling fused EP
-    # alone preserves the default GMM weight recipes.
+    # alone preserves the default GMM weight recipes. Compressed-tensors MXFP4
+    # admission is disabled under TPU_K3_SP_PREFILL=1.
     "MOE_FUSED_EP_ENABLE_W4A8": env_bool("MOE_FUSED_EP_ENABLE_W4A8"),
     # Largest node-wide token count, out of the scheduler's cap, at or above
     # which the fused kernel is armed for the whole deployment. Decided once at

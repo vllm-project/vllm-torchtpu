@@ -628,7 +628,36 @@ def test_forward_masks_padded_router_logits_when_enabled(monkeypatch):
         bridge.fused_moe_ep(owner, hidden, weights, weights, scales, scales, logits)
         assert seen[-1][5] is logits
 
+        # Explicit skip_padded_tokens overrides the env var in both directions.
+        bridge.fused_moe_ep(
+            owner,
+            hidden,
+            weights,
+            weights,
+            scales,
+            scales,
+            logits,
+            skip_padded_tokens=True,
+        )
+        masked_override = seen[-1][5]
+        assert torch.equal(masked_override[0], logits[0])
+        assert torch.isnan(masked_override[1]).all()
+        assert torch.equal(masked_override[2], logits[2])
+        assert torch.isnan(masked_override[3]).all()
+
         monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+        bridge.fused_moe_ep(
+            owner,
+            hidden,
+            weights,
+            weights,
+            scales,
+            scales,
+            logits,
+            skip_padded_tokens=False,
+        )
+        assert seen[-1][5] is logits
+
         bridge.fused_moe_ep(owner, hidden, weights, weights, scales, scales, logits)
         masked = seen[-1][5]
         assert torch.equal(masked[0], logits[0])
@@ -1517,6 +1546,7 @@ def test_compressed_tensors_mxfp4_prebuild_w4a8_admission(
 
     monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", fused_enabled)
     monkeypatch.setattr(envs, "MOE_FUSED_EP_ENABLE_W4A8", w4a8_enabled)
+    monkeypatch.setattr(envs, "TPU_K3_SP_PREFILL", False)
     monkeypatch.setattr(bridge, "prebuild_fused_moe_ep", prebuild)
 
     op, block = mod._prebuild_w4a8(
@@ -1570,38 +1600,49 @@ def test_compressed_tensors_mxfp4_armed_dispatch_and_internal_mk(monkeypatch):
 
     x = torch.ones(4, 128, dtype=torch.bfloat16)
     logits = torch.zeros(4, 4, dtype=torch.float32)
-    out = method.apply_monolithic(layer, x, logits)
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", False)
+    pad_state = mod.token_padding.TokenPaddingState(
+        local_padding_mask=torch.tensor([False, True, False, True])
+    )
+    mod.token_padding.set_padding_state(pad_state)
+    try:
+        out = method.apply_monolithic(layer, x, logits)
+    finally:
+        mod.token_padding.set_padding_state(None)
     assert out is x
     assert len(seen) == 1
     assert seen[0][3].shape == (2, 2, 256)
     assert seen[0][4].shape == (2, 2, 128)
+    # Armed path must mask padded rows even when TPU_MOE_SKIP_PADDED_TOKENS=0,
+    # matching the method's GMM path.
+    assert torch.equal(seen[0][5][0], logits[0])
+    assert torch.isnan(seen[0][5][1]).all()
+    assert torch.equal(seen[0][5][2], logits[2])
+    assert torch.isnan(seen[0][5][3]).all()
     assert seen[0][7].shape == (4,)
 
-    # SP prefill routes through apply_with_routing even when fused EP is armed.
-    # It must unsqueeze the 3-D base buffers inside the forward rather than
-    # lifting the 4-D Parameter views as graph inputs.
-    method._tpu_activation_str = "situ:4.0:25.0"
-    method._tpu_topk_weights_float32 = False
-    layer._experts_start = torch.zeros((), dtype=torch.int32)
-    gmm_calls = []
-    monkeypatch.setattr(
-        mod.token_padding,
-        "zero_routing_weights_for_padding",
-        lambda ids, weights, **_kw: (ids, weights),
+
+def test_compressed_tensors_mxfp4_prebuild_w4a8_disabled_under_k3_sp_prefill(
+    monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_mxfp4 as mod,
     )
-    monkeypatch.setattr(mod, "fused_moe_gmm", lambda **kw: gmm_calls.append(kw) or x)
-    routed_out = method.apply_with_routing(
-        layer,
-        x,
-        torch.full((4, 2), 0.5, dtype=torch.bfloat16),
-        torch.zeros((4, 2), dtype=torch.int32),
+
+    layer = _compressed_tensors_mxfp4_layer(hidden=128, inter=128, use_ep=True)
+    prebuild = Mock()
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_ENABLE_W4A8", True)
+    monkeypatch.setattr(envs, "TPU_K3_SP_PREFILL", True)
+    monkeypatch.setattr(bridge, "prebuild_fused_moe_ep", prebuild)
+
+    op, block = mod._prebuild_w4a8(
+        layer, "situ:4.0:25.0", 64, device=torch.device("cpu")
     )
-    assert routed_out is x
-    assert len(gmm_calls) == 1
-    assert gmm_calls[0]["w1_scale"].shape == (2, 2, 1, 256)
-    assert gmm_calls[0]["w2_scale"].shape == (2, 2, 1, 128)
-    assert gmm_calls[0]["w1_scale"]._base is layer._tpu_fused_w13_scale
-    assert gmm_calls[0]["w2_scale"]._base is layer._tpu_fused_w2_scale
+    assert (op, block) == (None, 64)
+    prebuild.assert_not_called()
 
 
 class _CpuAsTpu:
