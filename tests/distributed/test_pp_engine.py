@@ -38,6 +38,12 @@ def fresh_steps_in_flight(monkeypatch):
     monkeypatch.delattr(VllmConfig, "_tpu_pp_steps_patch")
 
 
+@pytest.fixture(autouse=True)
+def default_extra_steps(monkeypatch):
+    # Every test counts the default extra steps unless it sets the knob.
+    monkeypatch.delenv("TPU_PP_BUFFERED_EXTRA_STEPS", raising=False)
+
+
 @pytest.fixture
 def queue(monkeypatch):
     """A stand-in for vLLM's MessageQueue, unpatched for each test."""
@@ -166,6 +172,50 @@ def test_the_steps_in_flight_are_raised_once(monkeypatch, queue):
     assert raised.fget(_engine_config(8, async_scheduling=False)) == 8 + 4
     assert raised.fget(_engine_config(4, async_scheduling=False)) == 4 + 2
     assert raised.fget(_engine_config(2, async_scheduling=False)) == 2 + 1
+
+
+def test_the_knob_sets_the_extra_steps_for_every_stage_count(monkeypatch):
+    monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "2")
+    assert [pp_engine.buffered_extra_steps(s) for s in (2, 4, 8)] == [2, 2, 2]
+    # an empty value reads as unset: half the stage count
+    monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "")
+    assert pp_engine.buffered_extra_steps(8) == 4
+
+
+def test_two_extra_steps_keep_fewer_steps_in_flight_and_narrower_rings(
+    monkeypatch, queue
+):
+    from vllm.config import VllmConfig
+
+    monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "2")
+    _bare_executor_cls(monkeypatch)
+    pp_engine.patch_executor_for_pp_buffered(_config(8))
+    steps = VllmConfig.max_concurrent_batches.fget
+    assert steps(_engine_config(8, async_scheduling=False)) == 8 + 2
+    assert queue(1, 1).kwargs["max_chunks"] == 4 * (8 + 2) + 8
+    # a worker counts the same steps for its reply ring
+    monkeypatch.setattr(pp_engine, "_ring_chunks_needed", 0)
+    pp_engine.widen_message_rings(_config(8))
+    assert queue(1, 1).kwargs["max_chunks"] == 4 * (8 + 2) + 8
+    # and the hand-off bounds a device's posted receives by the same steps
+    from vllm_torchtpu.distributed import pp_buffered
+
+    assert pp_buffered.buffered_receives_posted(8, depth=16) == 8 + 2
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_fewer_than_one_extra_step_is_refused(monkeypatch, queue, value):
+    monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", value)
+    _bare_executor_cls(monkeypatch)
+    with pytest.raises(ValueError, match="TPU_PP_BUFFERED_EXTRA_STEPS"):
+        pp_engine.patch_executor_for_pp_buffered(_config(8))
+
+
+def test_a_non_integer_knob_is_refused(monkeypatch, queue):
+    monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "two")
+    _bare_executor_cls(monkeypatch)
+    with pytest.raises(ValueError):
+        pp_engine.patch_executor_for_pp_buffered(_config(8))
 
 
 def _bare_executor_cls(monkeypatch):

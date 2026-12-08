@@ -38,6 +38,8 @@ from typing import Any, cast
 
 from vllm.logger import init_logger
 
+from vllm_torchtpu import envs
+
 logger = init_logger(__name__)
 
 
@@ -52,8 +54,21 @@ def buffered_extra_steps(stages: int) -> int:
     one more forward on stage 0's device, so that time overlaps a forward.
     Half the stage count reached the floor on an eight-stage prefill
     engine; one extra step recovered half of the gain.
+
+    ``TPU_PP_BUFFERED_EXTRA_STEPS`` sets the count instead, at least 1: a
+    step waits behind every other step in flight, so fewer extra steps
+    trade some of stage 0's idle time back for a shorter wait.
     """
-    return max(1, stages // 2)
+    configured = envs.TPU_PP_BUFFERED_EXTRA_STEPS
+    if configured is None:
+        return max(1, stages // 2)
+    if configured < 1:
+        raise ValueError(
+            f"TPU_PP_BUFFERED_EXTRA_STEPS={configured}: the engine keeps at "
+            "least one step in flight beyond the stages; set 1 or more, or "
+            "unset it for half the stage count."
+        )
+    return configured
 
 
 def rpc_ring_chunks(stages: int, extra: int = 0) -> int:
