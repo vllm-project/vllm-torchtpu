@@ -410,7 +410,7 @@ def test_refused_when_the_expert_blocks_are_not_equal():
     assert _prebuild(_layer(global_num_experts=4 * _STUB_EP)) == "op"
 
 
-@pytest.mark.parametrize("activation", ["gelu", "silu_bf16"])
+@pytest.mark.parametrize("activation", ["gelu", "silu_bf16", "swiglustep:4.0"])
 def test_refused_on_a_non_silu_activation(activation):
     # "silu_bf16" (additional_config tpu_moe_silu_bf16) needs bfloat16
     # roundings this kernel does not fuse, so such a layer must stay on gmm_v2.
