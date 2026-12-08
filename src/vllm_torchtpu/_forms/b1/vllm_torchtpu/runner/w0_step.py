@@ -1481,6 +1481,7 @@ class W0:
         self.watch.refusal = program.cap_refusal
         self.watch.fin_live = program.fin_live
         self.watch.timeout_lane = program.timeout_lane
+        self.watch.marker = program.marker
         from vllm_torchtpu.runner.w0_program import (
             check_live_tables,
             check_real_chip_arm,
@@ -1650,7 +1651,8 @@ class W0:
             "EP mesh %s; operands by role %s; pool operands %s bound to the "
             "engine's pool; outputs %s; limits %s; HBM %s; weights %s; host pack "
             "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
-            "pool %s; sink %s; GDN page rows: state %d, conv %d",
+            "pool %s; sink %s; GDN page rows: state %d, conv %d; counters' "
+            "liveness %s",
             self.mode,
             dataclasses.asdict(self.schedule),
             type(program).__name__,
@@ -1679,6 +1681,11 @@ class W0:
             tuple(self.sink.shape),
             ssm_rows,
             conv_rows,
+            "meta lanes 0-1 upper bounds, their lower bound at "
+            f">= {self.watch.meta_floor_rows} judged rows"
+            if program.marker is None
+            else f"marker: meta row 0 lane {program.marker[0]} = {program.marker[1]} "
+            "every step, and lanes 0-1 upper bounds",
         )
 
     def _publish_compile_failures(self) -> None:

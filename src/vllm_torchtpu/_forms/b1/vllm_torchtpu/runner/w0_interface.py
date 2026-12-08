@@ -349,6 +349,10 @@ class Program(Protocol):
     # The ex.meta lane counting timed-out hand-off polls (Flash Ruling 170
     # L814); None when its cut names none.
     timeout_lane: Any
+    # (ex.meta row 0 lane, value) its liveness marker, written every step
+    # whatever the live count (Flash Ruling 213 L985 (ii)); None when its cut
+    # declares none.
+    marker: tuple[int, int] | None
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -578,6 +582,7 @@ class TestDoubleProgram:
     fin_live = None
     reset_flags = ()
     timeout_lane = None
+    marker = None
     rank_order = None
 
     def __init__(

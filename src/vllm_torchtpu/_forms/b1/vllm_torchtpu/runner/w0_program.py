@@ -493,6 +493,7 @@ class StepServeProgram:
         self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
         self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
         self.timeout_lane = timeout_lane_of((self.side or {}).get(META_CAPS_KEY))
+        self.marker = marker_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
         self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
         if self.side is not None and "ex.fin" in want and self.fin_live is None:
@@ -1036,8 +1037,13 @@ DERIVED_WRITE_SET = "derived_write_set"
 # cut after d298d153), or {"form": "pre_clamp"} (lanes 0 and 1 as counts
 # before the clamp, against "slots_cap" and "sorted_cap").
 META_CAPS_KEY = "meta_caps"
-# Its forms: one cap form, and the timeout lane (a dict, or a list of them).
-META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane")
+# Its forms: one cap form, the timeout lane and the marker lane (a dict, or a
+# list of them). The marker lane, {"form": "marker_lane", "lane": n, "value":
+# v}: row 0 lane n holds v after every step the stored call ran to its end,
+# whatever the live count (Compare's serve_order_copy writes it; Flash Ruling
+# 213 L985 (ii)).
+META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane", "marker_lane")
+LANE_FORMS = ("timeout_lane", "marker_lane")
 # The sidecar's statement of the value ex.fin's write carries that the
 # engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
 # "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
@@ -1130,6 +1136,8 @@ def declared_lanes(program) -> list[tuple[str, int, str]]:
         out.append(("ex.meta", int(cap.dropped_lane), "the cap form's dropped lane"))
     if getattr(program, "timeout_lane", None) is not None:
         out.append(("ex.meta", int(program.timeout_lane), "the timeout lane"))
+    if getattr(program, "marker", None) is not None:
+        out.append(("ex.meta", int(program.marker[0]), "the marker lane"))
     fin = getattr(program, "fin_live", None)
     if fin is not None:
         out.append(("ex.fin", int(fin.lane), f"the fin_live {fin.form} lane"))
@@ -1260,6 +1268,22 @@ def timeout_lane_of(spec) -> int | None:
     return lanes[0] if lanes else None
 
 
+def marker_of(spec) -> tuple[int, int] | None:
+    """(lane, value) of the ex.meta liveness marker ({"form": "marker_lane",
+    "lane": n, "value": v} among the sidecar's ``META_CAPS_KEY`` forms),
+    None without one."""
+    got = [
+        (int(f["lane"]), int(f["value"]))
+        for f in _meta_forms(spec)
+        if f["form"] == "marker_lane"
+    ]
+    if len(got) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(got)} marker lanes"
+        )
+    return got[0] if got else None
+
+
 def cap_refusal_of(spec):
     """The engine's cap test from the sidecar's ``META_CAPS_KEY`` (its cap
     form among the forms it names), None without one (the lanes are then
@@ -1271,7 +1295,7 @@ def cap_refusal_of(spec):
         CapRefusal,
     )
 
-    caps = [f for f in _meta_forms(spec) if f["form"] != "timeout_lane"]
+    caps = [f for f in _meta_forms(spec) if f["form"] not in LANE_FORMS]
     if not caps:
         return None
     if len(caps) > 1:

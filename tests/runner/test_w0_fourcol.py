@@ -9,6 +9,8 @@ request, out of the pass and the fail counts, and refuses nothing: expected
 in warm-up, logged as a served fault on a serving step. The shadow step runs
 on CPU through test_w0_shadow.py's fixture."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from vllm_torchtpu.runner.w0_check import Schedule
@@ -325,3 +327,104 @@ def test_gate3_counts_units():
         "judged and equal 0, judged and different 0, inputs invalid 1, both "
         "non-finite 1"
     )
+
+
+# The liveness marker (Flash Ruling 213 L985 (ii)) -------------------------------------
+
+MARKER = {"form": "marker_lane", "lane": 5, "value": 1447833687}
+NOT_MARKER = "meta not live at serving step 1: lane 5 = 0, not the marker 1447833687"
+
+
+def test_marker_from_the_sidecar():
+    """Compare's form ({"form": "marker_lane", "lane": 5, "value":
+    0x564C3057}) beside the cap form and the timeout lane: read as (5,
+    1447833687), declared as an ex.meta lane that needs a writer, and not
+    taken for a cap form."""
+    from vllm_torchtpu.runner import w0_program as wp
+
+    forms = [
+        {"form": "dropped_lane", "lane": 3},
+        {"form": "timeout_lane", "lane": 4},
+        MARKER,
+    ]
+    assert wp.marker_of(None) is None
+    assert wp.marker_of(forms) == (5, 0x564C3057) == (5, 1447833687)
+    assert wp.timeout_lane_of(forms) == 4
+    assert wp.cap_refusal_of(forms) == w0_check.CapRefusal(dropped_lane=3)
+    assert wp.cap_refusal_of([MARKER]) is None
+    with pytest.raises(RuntimeError, match="2 marker lanes"):
+        wp.marker_of([MARKER, MARKER])
+    program = SimpleNamespace(
+        cap_refusal=None, timeout_lane=4, fin_live=None, marker=wp.marker_of(forms)
+    )
+    assert wp.declared_lanes(program) == [
+        ("ex.meta", 4, "the timeout lane"),
+        ("ex.meta", 5, "the marker lane"),
+    ]
+    assert wp.lanes_unwritten(SimpleNamespace(**vars(program), side={}), []) == [
+        "the timeout lane (ex.meta lane 4): no writer named",
+        "the marker lane (ex.meta lane 5): no writer named",
+    ]
+    # The bind hands the program's marker to the watch.
+    import inspect
+
+    src = inspect.getsource(w0_step.W0._bind_and_warmup)
+    assert "self.watch.marker = program.marker" in src
+
+
+def _drain(judged, lanes, marker_value=None, marker=(5, 1447833687)):
+    """One shadow step's meta words read by a watch with ``marker`` (None:
+    no marker declared): lanes 0-2 ``lanes``, lane 5 ``marker_value``."""
+    watch = w0_check.StepWatch(marker=marker)
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :3] = lanes
+    if marker_value is not None:
+        meta[0, 5] = marker_value
+    watch.push(1, "serving", tuple(range(64)), W, meta, None)
+    watch.judge(1, "serving", tuple(range(64)), W, judged)
+    lines = watch.drain(np.asarray)
+    return watch.seen, lines
+
+
+def test_marker_reads_liveness_instead_of_the_lower_bound():
+    """With the marker declared, liveness is the marker on every step: a step
+    of 200 judged rows whose lanes 0 and 1 read 0 is live when lane 5 holds
+    the marker (control, no marker: the lower bound refuses it); one of 64
+    judged rows with lane 5 at 0 is not live (control, no marker: fewer
+    than 129 judged rows, nothing read); an unjudged step reads the marker
+    alone (control, no marker: liveness not read); the upper bounds stay."""
+    seen, lines = _drain(np.arange(200), (0, 0, 0), 1447833687)
+    assert seen is None
+    assert lines == [
+        "META serving step 1: lanes 0-2 = 0, 0, 0 (most entries, most sorted rows, "
+        "list1 tile overflow OR; lane 2 refuses nothing); marker lane 5 = "
+        "1447833687 (live 1447833687)"
+    ]
+    seen, _ = _drain(np.arange(200), (0, 0, 0), 1447833687, marker=None)
+    assert seen == (
+        "meta not live at serving step 1: lane 0 = 0 outside 1-142; lane 1 = 0 "
+        "outside 1-3760"
+    )
+
+    seen, lines = _drain(np.arange(64), (10, 100, 0), 0)
+    assert seen == NOT_MARKER
+    assert lines[1] == (
+        "META NOT LIVE serving step 1: lane 5 = 0, not the marker 1447833687; the "
+        "program is disarmed for the rest of the run"
+    )
+    seen, _ = _drain(np.arange(64), (10, 100, 0), 0, marker=None)
+    assert seen is None
+
+    seen, lines = _drain(np.zeros(0, np.int64), (0, 0, 0), 0)
+    assert seen == NOT_MARKER
+    assert lines[0].endswith(
+        "marker lane 5 = 0 (live 1447833687); the step is not judged: liveness read "
+        "from the marker alone"
+    )
+    seen, _ = _drain(np.zeros(0, np.int64), (0, 0, 0), 1447833687)
+    assert seen is None
+    seen, _ = _drain(np.zeros(0, np.int64), (0, 0, 0), 0, marker=None)
+    assert seen is None
+
+    seen, _ = _drain(np.arange(200), (200, 10, 0), 1447833687)
+    assert seen == "meta not live at serving step 1: lane 0 = 200 outside 0-142"

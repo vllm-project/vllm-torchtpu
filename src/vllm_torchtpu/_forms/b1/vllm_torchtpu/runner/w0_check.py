@@ -774,21 +774,33 @@ META_SORTED_LIVE = (1, 3760)
 # on every judged step. The lower bound (each rank reached by some pick) is
 # the premise L711 set for a step of judged rows, every E step holding more
 # than half of the 256-row bucket; it is read when the judged rows alone are
-# as many, and not read on a step with fewer.
+# as many, and not read on a step with fewer. A program that declares its
+# liveness marker (``StepWatch.marker``, Flash Ruling 213 L985 (ii)) has the
+# marker read instead, on every step, judged or not, and this lower bound is
+# not read.
 META_FLOOR_ROWS = 129
 
 
-def meta_not_live(words, floor: bool = True) -> str | None:
-    """Why a step's meta words are not a live write, or None; ``floor``
-    False takes 0 as the lower bound of both lanes."""
+def meta_not_live(
+    words,
+    floor: bool = True,
+    marker: tuple[int, int] | None = None,
+    bounds: bool = True,
+) -> str | None:
+    """Why a step's meta words are not a live write, or None: lanes 0 and 1
+    within their bounds (``bounds``; ``floor`` False takes 0 as the lower
+    bound of both), and the ``marker`` (lane, value) lane holding its
+    value."""
     bad = []
-    for lane, (lo, hi) in (
-        (META_ENTRIES, META_ENTRIES_LIVE),
-        (META_SORTED, META_SORTED_LIVE),
-    ):
+    lanes = (META_ENTRIES, META_ENTRIES_LIVE), (META_SORTED, META_SORTED_LIVE)
+    for lane, (lo, hi) in lanes if bounds else ():
         v, lo = int(words[lane]), lo if floor else 0
         if not lo <= v <= hi:
             bad.append(f"lane {lane} = {v} outside {lo}-{hi}")
+    if marker is not None:
+        lane, value = marker
+        if int(words[lane]) != value:
+            bad.append(f"lane {lane} = {int(words[lane])}, not the marker {value}")
     return "; ".join(bad) or None
 
 
@@ -922,7 +934,8 @@ class StepWatch:
     not. On a judged step those three read the judged rows: the class needs
     every judged row flagged, the rowfinite rows are the judged ones, the
     meta words' lower bound is read when the judged rows number at least
-    ``meta_floor_rows`` (``META_FLOOR_ROWS``) and their upper bounds always;
+    ``meta_floor_rows`` (``META_FLOOR_ROWS``), or the program's liveness
+    marker (``marker``) instead on every step, and their upper bounds always;
     and the step's row refusals (``ROWS_PROGRAM_ONLY``, ``ROWS_STOCK_ONLY``)
     are read after the class. A step with no judgement (a served step) is
     read on every live row."""
@@ -936,6 +949,9 @@ class StepWatch:
     # count word, plus the step's own SparseCore ones.
     timeout_lane: int | None = None
     timeout_steps: int = 0
+    # (lane, value) of the program's liveness marker in its meta words; None
+    # reads the lower bound of lanes 0 and 1 instead.
+    marker: tuple[int, int] | None = None
     # The timeout lane at the last step read, None before one.
     last_timeout: int | None = None
     # A serving shadow step's dry run over its wall-time bound (Flash Ruling
@@ -1134,7 +1150,9 @@ class StepWatch:
             live = len(req_ids) * window
             judged, row_refusals = self.judgements.pop(step, (None, ()))
             unjudged = judged is not None and judged.size == 0
-            floor = judged is None or judged.size >= self.meta_floor_rows
+            floor = self.marker is None and (
+                judged is None or judged.size >= self.meta_floor_rows
+            )
             fin = None if rowfinite is None else np.asarray(to_host(rowfinite))
             off = (
                 self.fin_live.mismatch(fin, live)
@@ -1150,7 +1168,15 @@ class StepWatch:
                 overflow = int(words[META_OVERCAP])
                 self.meta_steps += 1
                 self.overflow_steps += bool(overflow)
-                if unjudged:
+                if self.marker is not None:
+                    lane, value = self.marker
+                    note = f"; marker lane {lane} = {int(words[lane])} (live {value})"
+                    if unjudged:
+                        note += (
+                            "; the step is not judged: liveness read from the "
+                            "marker alone"
+                        )
+                elif unjudged:
                     note = "; the step is not judged: liveness not read"
                 elif not floor:
                     note = (
@@ -1218,7 +1244,11 @@ class StepWatch:
                         f"OVERCAP {phase} step {step}: {why}; the program is disarmed "
                         "for the rest of the run"
                     )
-                dead = None if unjudged else meta_not_live(words, floor)
+                dead = (
+                    meta_not_live(words, floor, self.marker, bounds=not unjudged)
+                    if self.marker is not None or not unjudged
+                    else None
+                )
                 if dead:
                     self.meta_dead_steps += 1
                     self._saw(f"meta not live at {phase} step {step}: {dead}")
