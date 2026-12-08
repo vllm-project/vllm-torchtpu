@@ -1170,7 +1170,7 @@ class ShadowPrep:
     fill inputs, the saved GDN span pages (device; ``used`` the host's), gate
     4's sample and before-checksums, the host operands with their times and
     upload, and the KV and key spans (device; ``key_dev`` (part, pages, first
-    rows, spans, layers) a key part) whose bytes the buffers hold."""
+    rows, spans compared, layers) a key part) whose bytes the buffers hold."""
 
     indices: list
     read: Any
@@ -2608,7 +2608,10 @@ class W0:
             dev = self._runner.device
             pd, rd = torch.from_numpy(p).to(dev), torch.from_numpy(r).to(dev)
             part.save(self.pool, part.buf, pd, rd)
-            key_dev.append((part, pd, rd, int((p >= 0).sum()), lay))
+            # The compare reads the live slots' spans; the pad slots' ring
+            # spans (layer -1, after them) are saved and restored only, since
+            # no request's state is in them (Flash Ruling 208 L961 (ii)).
+            key_dev.append((part, pd, rd, int((lay >= 0).sum()), lay))
         t_pack = time.perf_counter_ns()
         host_pack = self._upload(arrays)
         pack_span = (t_pack, time.perf_counter_ns())

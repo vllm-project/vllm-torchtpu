@@ -1028,6 +1028,98 @@ def test_key_source_spans_from_both_table_sets():
     assert rp[rp >= 0].tolist() == want and not rr.any()
 
 
+def _pad_tables(layers, cap, member, reqs, rtab):
+    """One table set: ``reqs`` (context, new, R_CTAB) in slots 0.., ``cap``
+    slots, ``rtab`` [layers, cap]."""
+    R = w0_tables.REQ_WORDS
+    scal = np.zeros(8, np.int32)
+    scal[w0_tables.S_RANK], scal[w0_tables.S_NREQ] = member, len(reqs)
+    req = np.zeros(cap * R, np.int32)
+    for q, (ctx, new, base) in enumerate(reqs):
+        req[R * q + w0_tables.R_CTX] = ctx
+        req[R * q + w0_tables.R_NEW] = new
+        req[R * q + w0_tables.R_CTAB] = base
+    ctab = np.arange(2 * 4, dtype=np.int32) + 500
+    return scal, req, ctab, np.asarray(rtab, np.int32).reshape(-1)
+
+
+def _pad_source(layers, own, other):
+    host = {}
+    for p, t in (("", own), ("w", other)):
+        for n, a in zip(("scal", "req", "ctab", "rtab"), t):
+            host[f"qsai_{p}{n}"] = a
+    sets = tuple(
+        w0_tables.KeyTables(
+            f"qsai_{p}scal", f"qsai_{p}req", f"qsai_{p}ctab", f"qsai_{p}rtab"
+        )
+        for p in ("", "w")
+    )
+    return w0_tables.KeySource(sets, layers, 4), host
+
+
+def test_pad_slots_ring_spans_laid_once_after_the_live_rings():
+    """Flash Ruling 208 L961 (ii): Compare's other-shard set at a shard that
+    is not full lays its slots past the shard's requests with context 0, new
+    0 and ring page 0 (87d7d0dd at 33 live: 1 request and 31 pads on ranks
+    0-3), and the program writes their rings. Their spans are laid once each
+    (page 0, layer -1) after the live slots' rings, so the disjoint check
+    passes and the save and swap cover page 0; the check still names a pad
+    span on a live request's ring rows. Control: every pad slot's spans, as
+    KeySource laid them before, hold page 0's rows 3 pads x layers times."""
+    layers, cap = 12, 4
+    live_ring = [[300 + cap * o] + [0] * (cap - 1) for o in range(layers)]
+    own = _pad_tables(
+        layers,
+        cap,
+        1,
+        [(100, 4, 0), (200, 4, 0)],
+        [[200 + cap * o + q for q in range(cap)] for o in range(layers)],
+    )
+    other = _pad_tables(
+        layers, cap, 1, [(104, 4, 0)] + [(0, 0, 0)] * (cap - 1), live_ring
+    )
+    src, host = _pad_source(layers, own, other)
+    (kp_, kr, kl), (rp, rr, rl) = src.spans(host)
+    used = rp >= 0
+    live = [200 + cap * o + q for q in range(2) for o in range(layers)]
+    live += [300 + cap * o for o in range(layers)]
+    assert rp[used].tolist() == live + [0]
+    assert rl[used].tolist() == 3 * list(range(layers)) + [-1]
+    assert int((rl >= 0).sum()) == 3 * layers and not rr.any()
+    # Pads complete no key group: the key spans are the live requests'.
+    assert (kl[kp_ >= 0] >= 0).all()
+    more = [
+        ("keys", kp_, kr, w0_tables.KEY_BLOCK_ROWS),
+        ("rings", rp, rr, w0_tables.RING_ROWS),
+    ]
+    empty = np.zeros(0, np.int32)
+    assert w0_step.disjoint_spans(empty, empty, empty, more) == ""
+    # Control: each pad slot's spans, every layer.
+    before = np.concatenate([rp[rl >= 0], np.zeros(3 * layers, np.int32)])
+    assert (
+        w0_step.disjoint_spans(
+            empty,
+            empty,
+            empty,
+            [("rings", before, np.zeros_like(before), w0_tables.RING_ROWS)],
+        )
+        == f"{4 * layers + 2 * layers} rings spans hold duplicate rows"
+    )
+    # A pad slot whose ring names a live request's ring page is still named.
+    clash = [row[:] for row in live_ring]
+    clash[5][2] = 300 + cap * 5
+    other = _pad_tables(layers, cap, 1, [(104, 4, 0)] + [(0, 0, 0)] * 3, clash)
+    src, host = _pad_source(layers, own, other)
+    _, (rp, rr, rl) = src.spans(host)
+    assert rp[rp >= 0].tolist() == live + [0, 300 + cap * 5]
+    assert (
+        w0_step.disjoint_spans(
+            empty, empty, empty, [("rings", rp, rr, w0_tables.RING_ROWS)]
+        )
+        == f"{3 * layers + 2} rings spans hold duplicate rows"
+    )
+
+
 def test_plane_verdict_bounds_code_steps_and_nan():
     stats = np.zeros((8, 128), np.float32)
     stats[0, 0:3] = [1, 3, 0]  # even.K: one code step, within the bound
