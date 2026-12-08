@@ -235,10 +235,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
+        local_out: bool = False,
+    ) -> tuple:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
-        ``e4m3_out`` returns the gathered e4m3 rows and their scales."""
+        ``e4m3_out`` returns the gathered e4m3 rows and their scales;
+        ``local_out`` (with fp8 and e4m3_out) also this rank's own e4m3 rows
+        and scales, the block it sent, as a third item."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
@@ -250,7 +253,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if not fp8:
                 return shard, tensor_model_parallel_all_gather(normed, 0)
             q, scale = _quantize_rows(normed)
+        local = (q, scale)
         q, scale = _gather_rows_e4m3(q, scale)
+        if local_out:
+            assert e4m3_out
+            return shard, (q, scale), local
         if e4m3_out:
             return shard, (q, scale)
         return shard, (q.float() * scale).to(shard.dtype)
@@ -314,6 +321,20 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
             else 1
         )
+        parts = self._moe_local_entry_parts(n)
+        if parts:
+            # TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY: the MoE's local-row work
+            # (router, shared expert) runs off this rank's own e4m3 rows while
+            # the gather is in flight; the shared output skips the
+            # reduce-scatter.
+            shard, gathered, local = self._norm_gather(
+                self.post_attention_layernorm, shard, update, True, True, local_out=True
+            )
+            out, shared = ffn.forward_local_entry(gathered, local, parts)
+            update = _reduce_scatter_rows(out)
+            if shared is not None:
+                update = (update.float() + shared).to(update.dtype)
+            return shard, update
         gather = self._norm_gather_pieces if n > 1 else self._norm_gather
         shard, gathered = gather(
             self.post_attention_layernorm,
@@ -343,6 +364,18 @@ class MiniMaxM3DecoderLayer(nn.Module):
         with token_padding.padding_of_rows(rows):
             out = ffn(gathered)
         return shard, torch.cat([_reduce_scatter_rows(o) for o in out.chunk(n)])
+
+    def _moe_local_entry_parts(self, pieces: int) -> frozenset[str]:
+        """TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY's parts for this layer's FFN: a
+        MoE layer gathering its rows as e4m3 in one piece."""
+        if not (
+            self.is_moe_layer
+            and pieces == 1
+            and envs.TPU_MINIMAX_M3_SP_FP8_GATHER
+            and envs.TPU_MINIMAX_M3_SP_E4M3_QKV
+        ):
+            return frozenset()
+        return self.block_sparse_moe.local_entry_parts()
 
     def _norm_gather_pieces(
         self,

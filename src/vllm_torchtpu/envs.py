@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
+    TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
     TPU_MINIMAX_M3_SP_QRS: bool = False
@@ -1200,6 +1201,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-reduce (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0) for its rank index.
     "TPU_MINIMAX_M3_SP_A2A_OPROJ": env_with_choices(
         "TPU_MINIMAX_M3_SP_A2A_OPROJ", "off", ["off", "gather", "replicate"]
+    ),
+    # "full" SP, e4m3 gathers: the pre-MoE e4m3 all-gather's wait gets the
+    # work that only needs this rank's own rows (moe_local_entry.py).
+    # "router": the router + top-k run on the local rows and their top-k
+    # (ids + weights, a few KiB) is all-gathered instead of routing the
+    # gathered rows; "shared": the shared expert runs on the local rows with
+    # every rank's shard of its weights (gathered at load, +7/8 of the shared
+    # expert's bytes per rank, rank's own block first so every other path
+    # reads the same parameters) and its output is added after the
+    # reduce-scatter; "all" / "1": both. Not bitwise: the router dot over
+    # fewer rows, and the shared output skips the reduce-scatter.
+    "TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY": env_with_choices(
+        "TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY",
+        "off",
+        ["off", "0", "1", "all", "router", "shared"],
     ),
     # With TPU_MINIMAX_M3_SP_A2A_OPROJ: the attention heads cross the
     # all-to-all as e4m3 rows with power-of-two row scales, and o_proj

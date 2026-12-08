@@ -16,6 +16,7 @@
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
@@ -27,7 +28,8 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox import tc_combine
-from vllm_torchtpu.layers.adapter import moe_permute
+from vllm_torchtpu.layers.adapter import moe_permute, moe_routing
+from vllm_torchtpu.models.minimax_m3 import moe_local_entry
 
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
@@ -177,6 +179,9 @@ class MiniMaxM3MoE(nn.Module):
             gate_weight=self.gate.weight,
             e_score_correction_bias=self.e_score_correction_bias,
         )
+        # TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY=shared: replicate the shared
+        # expert's weights at load.
+        moe_local_entry.mark(self.shared_experts)
 
     def forward(self, hidden_states: Rows | list[Rows]) -> torch.Tensor:
         """``hidden_states`` may come as e4m3 rows with per-row f32 scales (an
@@ -285,3 +290,90 @@ class MiniMaxM3MoE(nn.Module):
             shared_w,
             shared_scale,
         )
+
+    # ------------------------------------------ TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY
+    def local_entry_parts(self) -> frozenset[str]:
+        """The parts of TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY this layer can run:
+        the routed experts take the plain GMM path (the one the shared
+        combine extends) on an SP step whose layer reduces the output itself,
+        with the routing weights carrying the routed scale; "shared" also
+        needs the replicated weights (moe_local_entry.prepare)."""
+        parts = moe_local_entry.parts()
+        if not parts:
+            return parts
+        runner = self.experts
+        qm = getattr(getattr(runner, "routed_experts", None), "quant_method", None)
+        if not (
+            getattr(qm, "apply_monolithic_topk", None) is not None
+            and qm.shared_in_combine_supported()
+            and runner.moe_config.skip_final_all_reduce
+            and runner.routed_scaling_factor == 1.0
+        ):
+            return frozenset()
+        if "shared" in parts and not moe_local_entry.prepared(self.shared_experts):
+            parts = parts - {"shared"}
+        return parts
+
+    def forward_local_entry(
+        self,
+        gathered: tuple[torch.Tensor, torch.Tensor],
+        local: tuple[torch.Tensor, torch.Tensor],
+        parts: frozenset[str],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """An SP step's MoE (``local_entry_parts`` non-empty) on the gathered
+        e4m3 rows, with the parts that need only this rank's own e4m3 rows
+        ``local`` (the block it sent) run on those: (the unreduced output to
+        reduce-scatter, the shared expert's output for the local rows to add
+        after it or None). Nothing of the local work reads the gathered rows,
+        so it can run while they are in flight."""
+        routed = self.experts.routed_experts
+        qm = routed.quant_method
+        hidden_states = _dequant(gathered)
+        num_tokens = hidden_states.shape[0]
+        # Program order = the runner's order of first use (router, shared
+        # expert, routing bias, routed experts): shape_variants hands buckets
+        # between traces only with the same subgraph inputs. XLA still
+        # schedules the local work by its data dependencies.
+        if "router" in parts:
+            local_rows = _dequant(local)
+            logits, _ = self.gate(local_rows)
+        else:
+            logits, _ = self.gate(hidden_states)
+        shared = act = shared_w = shared_scale = None
+        rows = gathered if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED else hidden_states
+        in_combine = False
+        if "shared" in parts:
+            shared = moe_local_entry.shared_local(self.shared_experts, *local)
+        elif self._shared_in_combine(num_tokens):
+            in_combine = True
+            down = self.shared_experts.down_proj
+            act = self.shared_experts.activation(rows)
+            shared_w = down.weight.view(down.weight.shape)
+            shared_scale = down.weight_scale.view(down.weight_scale.shape)
+        else:
+            # The runner's shared expert, unreduced.
+            shared_out = self.shared_experts(rows)
+        if "router" not in parts:
+            # "shared" only: the routed experts alone (the shared expert ran).
+            return qm.apply_monolithic(routed, hidden_states, logits), shared
+        topk_weights, topk_ids = moe_routing.route(routed, local_rows, logits)
+        topk_weights = tensor_model_parallel_all_gather(topk_weights, 0)
+        topk_ids = tensor_model_parallel_all_gather(topk_ids, 0)
+        if shared is not None:
+            out = qm.apply_monolithic_topk(
+                routed, hidden_states, topk_weights, topk_ids
+            )
+            return out, shared
+        if in_combine:
+            out = qm.apply_monolithic_shared_topk(
+                routed,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                act,
+                shared_w,
+                shared_scale,
+            )
+            return out, None
+        out = qm.apply_monolithic_topk(routed, hidden_states, topk_weights, topk_ids)
+        return shared_out + out, None

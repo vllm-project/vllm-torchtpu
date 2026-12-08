@@ -595,6 +595,18 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         topk_weights, topk_ids, logical_ids = self._gmm_route_ids(
             layer, x, router_logits
         )
+        return self._apply_gmm(layer, x, topk_weights, topk_ids, logical_ids)
+
+    def _apply_gmm(
+        self,
+        layer: TpuRoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        logical_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """apply_monolithic's GMM path from its routing (physical ids)."""
+        activation_str = self._tpu_activation_str
         kwargs = {
             "hidden_states": x,
             "w1": layer.w13_weight,
@@ -646,6 +658,16 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # passes `layer` uniformly, which fixes that -- flagging separately as
         # it's a behavior change, not just a refactor.
         topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        return self._gmm_physical_ids(layer, topk_weights, topk_ids)
+
+    def _gmm_physical_ids(
+        self,
+        layer: TpuRoutedExperts,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """_gmm_route_ids after the routing decision: padding, replicas and
+        the expert permutation applied to the top-k (weights, logical ids)."""
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
@@ -688,9 +710,61 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         projection, added inside the TensorCore combine where it runs
         (TPU_MINIMAX_M3_SHARED_IN_COMBINE)."""
         layer = cast("TpuRoutedExperts", layer)
+        topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        return self._apply_gmm_shared(
+            layer, x, topk_weights, topk_ids, shared_act, shared_w, shared_scale
+        )
+
+    def apply_monolithic_topk(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """apply_monolithic's GMM path (shared_in_combine_supported) from a
+        routing decided elsewhere: the top-k (weights, logical expert ids) of
+        x's rows, as moe_routing.route returns them
+        (TPU_MINIMAX_M3_SP_MOE_LOCAL_ENTRY routes each SP rank's own rows)."""
+        layer = cast("TpuRoutedExperts", layer)
+        assert self._tpu_activation_str is not None
+        topk_weights, topk_ids, logical_ids = self._gmm_physical_ids(
+            layer, topk_weights, topk_ids
+        )
+        return self._apply_gmm(layer, x, topk_weights, topk_ids, logical_ids)
+
+    def apply_monolithic_shared_topk(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_act: torch.Tensor,
+        shared_w: torch.Tensor,
+        shared_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        """apply_monolithic_shared from a routing decided elsewhere (see
+        apply_monolithic_topk)."""
+        layer = cast("TpuRoutedExperts", layer)
+        topk_weights, topk_ids, _ = self._gmm_physical_ids(
+            layer, topk_weights, topk_ids
+        )
+        return self._apply_gmm_shared(
+            layer, x, topk_weights, topk_ids, shared_act, shared_w, shared_scale
+        )
+
+    def _apply_gmm_shared(
+        self,
+        layer: TpuRoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_act: torch.Tensor,
+        shared_w: torch.Tensor,
+        shared_scale: torch.Tensor,
+    ) -> torch.Tensor:
         activation_str = self._tpu_activation_str
         assert activation_str is not None
-        topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
         return fused_moe_gmm_shared(
             hidden_states=x,
             w1=layer.w13_weight,
