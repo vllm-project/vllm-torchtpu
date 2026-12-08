@@ -16,7 +16,8 @@
 
 CLI entry points (compatible with Python 3.10+ stdlib on `queue=cpu`):
 - `bootstrap.py`: main CI pipeline bootstrap (invoked by `bootstrap.sh`).
-- `bootstrap.py upload-stages <stage> [<stage> ...]`: upload `<stage>` and chain rest.
+- `bootstrap.py upload-stages [--fail-fast] <stage> [<stage> ...]`: upload `<stage>`
+  and chain rest; `--fail-fast` makes their steps stop once the build fails.
 - `bootstrap.py dev`: experimental dev pipeline bootstrap (`bootstrap_dev.sh`).
 - `bootstrap.py vllm-pin`: print the pinned upstream vLLM ref from `pyproject.toml`.
 - `bootstrap.py verified-key-prefix`: print the key prefix of the TPU generation whose
@@ -1044,18 +1045,34 @@ def _merge_queue_pr_extras(
     return latest_extras, latest_actor, None
 
 
+# The `tests` plugin (`tests#v1.0.0` in a step file) as `pipeline upload
+# --dry-run --format json` names it: by its full source, before the `#`.
+_TESTS_PLUGIN_SOURCE = "github.com/buildkite-plugins/tests-buildkite-plugin"
+
+
 def _add_fail_fast(steps: Sequence[Any]) -> None:
-    """Add `pytest -x` and `cancel_on_build_failing` to each `tests` plugin step."""
-    for step in steps:
-        if not isinstance(step, dict):
+    """Make a parsed pipeline's steps stop once the build fails.
+
+    `steps` is the `steps` of `pipeline upload --dry-run --format json`, edited
+    in place. Every command step gets `cancel_on_build_failing`, and the pytest
+    command of each `tests` plugin gets `-x`, so a shard stops at its first
+    failing test.
+    """
+    for step in tpu_generations.own_steps(steps):
+        # The agent treats a step with any of these keys as a command step.
+        if not {"command", "commands", "plugins"} & step.keys():
             continue
-        _add_fail_fast(step.get("steps") or [])
+        # This step runs after a failure on purpose, so it is left to run.
+        if step.get("allow_dependency_failure"):
+            continue
+        step["cancel_on_build_failing"] = True
         for plugin in step.get("plugins") or []:
             for name, config in plugin.items() if isinstance(plugin, dict) else ():
+                if name.partition("#")[0] != _TESTS_PLUGIN_SOURCE:
+                    continue
                 cmd = config.get("test-cmd", "") if isinstance(config, dict) else ""
-                if name.startswith("tests#") and cmd.startswith("pytest "):
+                if cmd.startswith("pytest "):
                     config["test-cmd"] = "pytest -x " + cmd.removeprefix("pytest ")
-                    step["cancel_on_build_failing"] = True
 
 
 def upload_with_priority(
@@ -1077,6 +1094,8 @@ def upload_with_priority(
     prefixes are stamped on the steps (tpu_generations.stamp_tpu_generation).
     That upload fails with BootstrapError rather than go up unstamped: its
     steps would take the keys and labels of every other generation's.
+
+    `fail_fast` makes the steps stop once the build fails (_add_fail_fast).
     """
     upload = yaml_file
     if tpu_generation is not None:
@@ -1132,8 +1151,7 @@ def upload_with_priority(
         except ValueError as exc:
             raise BootstrapError(f"ERROR: {exc}") from exc
 
-    # A PR build's pytest steps stop at their first failure and cancel the
-    # build's other steps. Without the parsed file they go up running every test.
+    # Without the parsed file, the steps go up as they are and run every test.
     if fail_fast:
         if pipeline is None:
             print(
@@ -1212,6 +1230,7 @@ def upload_stages(
     *,
     repo_root: pathlib.Path = _REPO_ROOT,
     stage_index: int = 0,
+    fail_fast: bool = False,
 ) -> int:
     """Upload `stages[0]`'s lane files and, if more stages remain, `wait` + uploader.
 
@@ -1220,7 +1239,8 @@ def upload_stages(
     `pipeline_cpu.yml` checks and the test wheels of `pipeline_build_wheels.yml`);
     a retried uploader skips lanes it already uploaded.
     A file in TPU_GENERATION_FILES goes up once per generation the build's
-    CI_EXTRAS picks (see upload_generations).
+    CI_EXTRAS picks (see upload_generations). With `fail_fast` every stage's
+    steps stop once the build fails (_add_fail_fast).
     """
     for stage in stages:
         for lane in stage:
@@ -1236,7 +1256,6 @@ def upload_stages(
     job_priority = int(_env_or(child_env, "JOB_PRIORITY", str(PRIORITIES["other"][0])))
     nightly = _env_or(child_env, "NIGHTLY", "0") == "1"
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
-    fail_fast = child_env.get("PR_FAIL_FAST") == "1"
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before
     # anything goes up, for an uploader run by hand.
@@ -1272,12 +1291,13 @@ def upload_stages(
                 "CI_FLEET",
                 "JOB_PRIORITY",
                 "NIGHTLY",
-                "PR_FAIL_FAST",
                 "PR_TPU_CONCURRENCY_GROUP",
             )
             if child_env.get(k)
         }
         stage_args = " ".join(",".join(s) for s in rest)
+        if fail_fast:
+            stage_args = f"--fail-fast {stage_args}"
         uploader = {
             "priority": job_priority,
             "steps": [
@@ -1538,16 +1558,14 @@ def run_bootstrap(
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.
     child_env["CI_EXTRAS"] = ",".join(sorted(ctx.extras & _VALID_CI_EXTRAS))
-    # Only a PR build fails fast. Post-merge, canary and nightly-suite builds
-    # need every failure, as does a TPU generation extra (v6e steps may fail).
-    if (
-        ctx.is_pr
+    # Only a PR build (a push, `/ci run` or `/ci precheck`) fails fast.
+    # Merge-queue, post-merge, canary and nightly-suite builds need every
+    # failure, as does a TPU generation extra (v6e steps may fail).
+    fail_fast = (
+        (ctx.is_pr or ctx.is_ci_command)
         and not nightly
         and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
-    ):
-        child_env["PR_FAIL_FAST"] = "1"
-    else:
-        child_env.pop("PR_FAIL_FAST", None)
+    )
     # Key the concurrency group on the commit author's email: every webhook
     # build carries it, whereas BUILDKITE_BUILD_CREATOR_EMAIL is missing when
     # the GitHub account is not linked to a Buildkite user.
@@ -1564,7 +1582,7 @@ def run_bootstrap(
     stages = suite.stages
     if ctx.runs_precommit:
         stages = (("precommit", *stages[0]), *stages[1:])
-    upload_stages(stages, child_env, repo_root=repo_root)
+    upload_stages(stages, child_env, repo_root=repo_root, fail_fast=fail_fast)
     print("--- Buildkite Bootstrap Finished")
     return 0
 
@@ -1630,7 +1648,7 @@ def run_bootstrap_dev(
 
 _USAGE = (
     "Usage: bootstrap.py [dev | vllm-pin | verified-key-prefix | "
-    "tpu-shapes <generation> | upload-stages <stage> [<stage> ...]]"
+    "tpu-shapes <generation> | upload-stages [--fail-fast] <stage> [<stage> ...]]"
 )
 
 
@@ -1663,10 +1681,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(gen.shape_single, gen.shape_multi)
             rc = 0
         elif args[:1] == ["upload-stages"]:
-            stages = tuple(_split_labels(arg) for arg in args[1:])
-            if not stages or not all(stages):
+            stage_args = args[1:]
+            fail_fast = stage_args[:1] == ["--fail-fast"]
+            if fail_fast:
+                stage_args = stage_args[1:]
+            stages = tuple(_split_labels(arg) for arg in stage_args)
+            if (
+                not stages
+                or not all(stages)
+                or any(a.startswith("-") for a in stage_args)
+            ):
                 raise BootstrapError(_USAGE)
-            rc = upload_stages(stages, stage_index=1)
+            rc = upload_stages(stages, stage_index=1, fail_fast=fail_fast)
         else:
             raise BootstrapError(_USAGE)
     except BootstrapError as exc:

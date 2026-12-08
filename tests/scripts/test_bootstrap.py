@@ -19,6 +19,7 @@ import contextlib
 import http.client
 import http.server
 import importlib
+import inspect
 import io
 import json
 import os
@@ -41,7 +42,45 @@ import yaml  # pyrefly: ignore[missing-import]
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = _REPO_ROOT / ".buildkite" / "scripts"
 
-_FAKE_AGENT_BODY = """
+
+def _agent_dry_run(text: str) -> str:
+    """What `buildkite-agent pipeline upload --dry-run --format json` prints for
+    the pipeline YAML `text`: the file without its `x-` keys, with each plugin
+    named by its full source (`tests#v1.0.0` is
+    `github.com/buildkite-plugins/tests-buildkite-plugin#v1.0.0`).
+
+    The fake `buildkite-agent` script below starts with this function's
+    source, so both fakes print the same.
+    """
+
+    def full_source(name: str) -> str:
+        if "/" in name:
+            return name
+        plugin, sep, version = name.partition("#")
+        return f"github.com/buildkite-plugins/{plugin}-buildkite-plugin{sep}{version}"
+
+    def rename_plugins(steps: list[object]) -> None:
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            rename_plugins(step.get("steps") or [])
+            if isinstance(step.get("plugins"), list):
+                step["plugins"] = [
+                    {full_source(k): v for k, v in p.items()}
+                    if isinstance(p, dict)
+                    else p
+                    for p in step["plugins"]
+                ]
+
+    doc = yaml.safe_load(text) or {}
+    doc = {k: v for k, v in doc.items() if not k.startswith("x-")}
+    rename_plugins(doc.get("steps") or [])
+    return json.dumps(doc)
+
+
+_FAKE_AGENT_BODY = (
+    inspect.getsource(_agent_dry_run)
+    + """
 import json
 import os
 import pathlib
@@ -73,14 +112,13 @@ elif args[:2] == ["pipeline", "upload"]:
         if "TEST_DRY_RUN_RAW" in os.environ:
             sys.stdout.write(os.environ["TEST_DRY_RUN_RAW"])
             sys.exit(0)
-        doc = yaml.safe_load(content) or {}
-        clean = {k: v for k, v in doc.items() if not k.startswith("x-")}
-        json.dump(clean, sys.stdout)
+        sys.stdout.write(_agent_dry_run(content))
     else:
         print("agent: pipeline upload", flush=True)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"args": args[2:], "content": content}) + "\\n")
 """
+)
 
 
 def _install_upload_stubs(bin_dir: pathlib.Path) -> None:
@@ -182,10 +220,7 @@ class _RunRecorder:
             self.annotations.append((args[2], args[4], args[5]))
         elif args[:2] == ("pipeline", "upload") and input_text is not None:
             if "--dry-run" in args:
-                doc = yaml.safe_load(_expand_env(input_text, env_map)) or {}
-                out = json.dumps(
-                    {k: v for k, v in doc.items() if not k.startswith("x-")}
-                )
+                out = _agent_dry_run(_expand_env(input_text, env_map))
                 return subprocess.CompletedProcess(args, 0, stdout=out)
             rendered = (
                 input_text
@@ -331,6 +366,9 @@ class TestBootstrapUnits(unittest.TestCase):
         prefix = "python3 .buildkite/scripts/bootstrap.py upload-stages "
         self.assertTrue(step["command"].startswith(prefix))
         raw_args = step["command"].removeprefix(prefix).split()
+        fail_fast = raw_args[:1] == ["--fail-fast"]
+        if fail_fast:
+            raw_args = raw_args[1:]
         stages = tuple(bp._split_labels(arg) for arg in raw_args)
         rec = _RunRecorder(bp)
         with (
@@ -346,10 +384,43 @@ class TestBootstrapUnits(unittest.TestCase):
                     stages,
                     {**step["env"], "BUILDKITE_STEP_KEY": step["key"]},
                     repo_root=_REPO_ROOT,
+                    fail_fast=fail_fast,
                 ),
                 0,
             )
         return rec
+
+    def _assert_fails_fast(
+        self, uploads: list[tuple[str, str, dict[str, str]]]
+    ) -> None:
+        """Every command step of these lane uploads is cancelled once the build
+        fails, and every `tests` plugin step runs `pytest -x`."""
+        bp = self.bp
+        for tag, content, _ in uploads:
+            steps = bp.tpu_generations.own_steps(json.loads(content)["steps"])
+            commands = [
+                s
+                for s in steps
+                if {"command", "commands", "plugins"} & s.keys()
+                and not s.get("allow_dependency_failure")
+            ]
+            self.assertTrue(commands, tag)
+            for step in commands:
+                where = (tag, step.get("label"))
+                self.assertIs(step.get("cancel_on_build_failing"), True, where)
+                for plugin in step.get("plugins") or []:
+                    for name, config in plugin.items():
+                        if name.partition("#")[0] == bp._TESTS_PLUGIN_SOURCE:
+                            self.assertRegex(config["test-cmd"], r"^pytest -x ", where)
+
+    def _assert_no_fail_fast(
+        self, uploads: list[tuple[str, str, dict[str, str]]]
+    ) -> None:
+        """No step of these uploads stops early when the build fails."""
+        for tag, content, _ in uploads:
+            self.assertNotIn("--fail-fast", content, tag)
+            self.assertNotIn("pytest -x ", content, tag)
+            self.assertNotIn("cancel_on_build_failing", content, tag)
 
     def test_build_context_properties_and_priorities(self) -> None:
         bp = self.bp
@@ -844,32 +915,62 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(rendered, 'priority: 12\nif: \'"1" == "1"\'\n')
 
-        steps = [
+    def test_add_fail_fast(self) -> None:
+        bp = self.bp
+        tests_plugin = f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0"
+        kube_plugin = "github.com/buildkite-plugins/kubernetes-buildkite-plugin"
+        steps: list[Any] = [
             {
                 "group": "g",
                 "steps": [
-                    {"key": "lint", "plugins": [{"kubernetes": {}}]},
+                    {"key": "lint", "command": "lint"},
                     {
                         "key": "unit",
+                        "command": "bktec run",
                         "plugins": [
-                            {"kubernetes": {}},
-                            {"tests#v1.0.0": {"test-cmd": "pytest -sv -m x"}},
+                            {kube_plugin: {"podTemplate": "tpu-launcher"}},
+                            {tests_plugin: {"test-cmd": "pytest -sv -m x"}},
                         ],
                     },
                 ],
             },
             "wait",
+            {"block": "Release"},
+            {"key": "report", "command": "report", "allow_dependency_failure": True},
         ]
         bp._add_fail_fast(steps)
+        # Every command step is cancelled once the build fails, and a `tests`
+        # plugin's pytest stops at its first failure.
         self.assertEqual(
-            steps[0]["steps"][0], {"key": "lint", "plugins": [{"kubernetes": {}}]}
+            steps[0]["steps"],
+            [
+                {"key": "lint", "command": "lint", "cancel_on_build_failing": True},
+                {
+                    "key": "unit",
+                    "command": "bktec run",
+                    "plugins": [
+                        {kube_plugin: {"podTemplate": "tpu-launcher"}},
+                        {tests_plugin: {"test-cmd": "pytest -x -sv -m x"}},
+                    ],
+                    "cancel_on_build_failing": True,
+                },
+            ],
         )
-        unit = steps[0]["steps"][1]
-        self.assertTrue(unit["cancel_on_build_failing"])
-        self.assertEqual(
-            unit["plugins"][1]["tests#v1.0.0"]["test-cmd"], "pytest -x -sv -m x"
-        )
+        # A group, a wait, a block, and a step meant to run after a failure are
+        # left as they were.
         self.assertNotIn("cancel_on_build_failing", steps[0])
+        self.assertEqual(
+            steps[1:],
+            [
+                "wait",
+                {"block": "Release"},
+                {
+                    "key": "report",
+                    "command": "report",
+                    "allow_dependency_failure": True,
+                },
+            ],
+        )
 
     def test_pr_changed_files_deepens_until_merge_base(self) -> None:
         bp = self.bp
@@ -1567,9 +1668,34 @@ class TestBootstrapUnits(unittest.TestCase):
                 "with priority 6",
                 upload_cli.stdout,
             )
+            # `--fail-fast` makes the stage's steps stop once the build fails.
+            log_path.unlink()
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(_SCRIPTS_DIR / "bootstrap.py"),
+                    "upload-stages",
+                    "--fail-fast",
+                    "cpu",
+                ],
+                cwd=_REPO_ROOT,
+                env={**env, "JOB_PRIORITY": "6"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            events = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+            ]
+            (cpu_upload,) = [e for e in events if "args" in e]
+            self.assertIn("pytest -x -sv ", cpu_upload["content"])
+            self.assertIn('"cancel_on_build_failing": true', cpu_upload["content"])
             for bad_args, expected_err in (
                 (["upload-stages"], bp._USAGE),
                 (["upload-stages", ""], bp._USAGE),
+                (["upload-stages", "--fail-fast"], bp._USAGE),
+                (["upload-stages", "cpu", "--fail-fast"], bp._USAGE),
                 (
                     ["upload-stages", "bogus"],
                     "ERROR: lane file '.buildkite/pipeline_bogus.yml' not found",
@@ -1688,10 +1814,14 @@ class TestBootstrapUnits(unittest.TestCase):
         # Every TPU upload is in the author's group.
         for tag, content, _ in pr_stage1.uploads[1:]:
             self.assertIn("tpu-pr/alice@example.com", content, tag)
-        # A PR build's tests stop at the first failure, in both stages.
+        # A PR build's steps stop once the build fails, in both stages: the
+        # first stage's uploader passes it on to the second's.
+        self.assertIn(
+            "upload-stages --fail-fast tests,integration,verify", pr.uploads[0][1]
+        )
+        self._assert_fails_fast([*pr.uploads[1:], *pr_stage1.uploads])
         for tag, content, _ in (pr.uploads[2], pr_stage1.uploads[-1]):
             self.assertIn("pytest -x -sv ", content, tag)
-            self.assertIn('"cancel_on_build_failing": true', content, tag)
 
         # Automatic retry after agent loss skips what meta-data records as
         # uploaded: lanes, and each generation of a per-generation lane, so a
@@ -1798,6 +1928,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/oncall@example.com", oncall_stage1.uploads[-1][1])
         for _, content, _ in (*oncall_full.uploads[1:], *oncall_stage1.uploads):
             self.assertNotIn('build.env("NIGHTLY")', content)
+        # A nightly-suite PR build needs every failure.
+        self._assert_no_fail_fast([*oncall_full.uploads, *oncall_stage1.uploads])
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
@@ -1851,6 +1983,8 @@ class TestBootstrapUnits(unittest.TestCase):
             ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
         )
         self.assertNotIn("NIGHTLY", main_pm.uploads[0][2])
+        # Post-merge builds show what broke main, so they need every failure.
+        self._assert_no_fail_fast(main_pm.uploads)
 
         # After cutover (CI_PR_PUSH_CPU_ONLY=1) a post-merge build doesn't look up
         # the merged PR's labels, so skip-tpu-ci no longer skips TPU.
@@ -2060,6 +2194,7 @@ class TestBootstrapUnits(unittest.TestCase):
                         "build",
                     ],
                 )
+                self._assert_no_fail_fast(vllm_canary.uploads)
 
         # [skip ci] and docs-only PRs exit 0 before uploading any pipeline steps.
         self.assertEqual(
@@ -2115,6 +2250,9 @@ class TestBootstrapUnits(unittest.TestCase):
             ["verify", *_PERF, *_INTEGRATION, *_TESTS],
         )
         self.assertIn("tpu-pr/alice@example.com", ci_run_stage1.uploads[-1][1])
+        # A /ci run build is a PR build, so it fails fast in both stages.
+        self.assertIn("upload-stages --fail-fast ", ci_run.uploads[0][1])
+        self._assert_fails_fast([*ci_run.uploads[1:], *ci_run_stage1.uploads])
 
         # CI_PRECHECK=1 runs pr+cpu-only even on [skip ci] / docs-only.
         pre = self._run_bootstrap(
@@ -2128,6 +2266,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(("JOB_PRIORITY", "6"), pre.meta)
         self.assertTrue(pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
         self.assertEqual([u[0] for u in pre.uploads], ["build_wheels", "cpu", "build"])
+        self._assert_fails_fast(pre.uploads)
 
         # Merge queue on main: priority 11 (post-merge), ignores PR labels and
         # CI_PR_PUSH_CPU_ONLY, diffs against BUILDKITE_MERGE_QUEUE_BASE_COMMIT, and
@@ -2163,8 +2302,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         for _, content, _ in mq_main_stage1.uploads:
             self.assertNotIn("tpu-pr/", content)
-            self.assertNotIn("pytest -x ", content)
-            self.assertNotIn("cancel_on_build_failing", content)
+        self._assert_no_fail_fast([*mq_main.uploads, *mq_main_stage1.uploads])
 
         # Merge queue on releases/vX.Y.Z always runs pr+nightly-suite [NIGHTLY=1]
         # and does not query GitHub comments for /ci merge extras.
@@ -2361,12 +2499,12 @@ class TestBootstrapUnits(unittest.TestCase):
             ]
             normalized: list[tuple[str, Any]] = []
             for lane, content, _ in all_uploads:
-                raw_doc = yaml.safe_load(content.replace("pytest -x ", "pytest ")) or {}
-                doc = {
-                    k: v
-                    for k, v in raw_doc.items()
-                    if k != "priority" and not k.startswith("x-")
-                }
+                # A file goes up as it is or as the agent read it, which names
+                # plugins differently, so each is read as the agent reads it.
+                raw_doc = json.loads(
+                    _agent_dry_run(content.replace("pytest -x ", "pytest "))
+                )
+                doc = {k: v for k, v in raw_doc.items() if k != "priority"}
                 for step in doc.get("steps") or []:
                     if isinstance(step, dict):
                         for item in step.get("steps") or [step]:
@@ -2678,8 +2816,12 @@ class TestBootstrapUnits(unittest.TestCase):
                         "(extra `tpu-all`).",
                     ),
                 )
+                # The v6e steps are expected to fail, so a PR build too runs
+                # every test.
+                self._assert_no_fail_fast(rec.uploads)
                 if "BUILDKITE_PULL_REQUEST" in env:
                     rec = self._run_next_stage(rec)
+                    self._assert_no_fail_fast(rec.uploads)
                 self.assertEqual([u[0] for u in rec.uploads], uploads)
 
         # Once every generation is a default, the extra adds none and says nothing.
@@ -2838,12 +2980,15 @@ class TestBootstrapUnits(unittest.TestCase):
             dry_run_stdout: str | None,
             group: str | None = None,
             uploads: list[tuple[tuple[str, ...], str]] | None = None,
+            fail_fast: bool = False,
+            stderr: io.StringIO | None = None,
         ) -> list[tuple[tuple[str, ...], str]]:
             """upload_with_priority for `generation` (None: a file that goes up
             once) against an agent whose --dry-run prints `dry_run_stdout` (or
             fails, for None); returns the (flags, content) of what went up.
             Each upload is appended to `uploads` as it happens, so a caller
-            that passes its own list still sees one sent before a raise."""
+            that passes its own list still sees one sent before a raise.
+            Warnings go to `stderr`."""
             sent: list[tuple[tuple[str, ...], str]] = [] if uploads is None else uploads
 
             def agent(
@@ -2859,7 +3004,7 @@ class TestBootstrapUnits(unittest.TestCase):
             with (
                 mock.patch.object(bp, "_agent", side_effect=agent),
                 contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
+                contextlib.redirect_stderr(stderr or io.StringIO()),
             ):
                 bp.upload_with_priority(
                     lane_file,
@@ -2869,6 +3014,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     pr_tpu_concurrency_group=group,
                     env={},
                     tpu_generation=generation,
+                    fail_fast=fail_fast,
                 )
             return sent
 
@@ -2906,6 +3052,33 @@ class TestBootstrapUnits(unittest.TestCase):
         ((flags, content),) = run(None, None)
         self.assertEqual(flags, ())
         self.assertTrue(content.startswith("priority: 6\n"))
+        # Fail-fast alone reads such a file through --dry-run. If that fails,
+        # the file goes up as it is, with a warning, and runs every test.
+        tests_step = {
+            "label": "General",
+            "command": "bktec run",
+            "plugins": [
+                {f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0": {"test-cmd": "pytest -sv t"}}
+            ],
+        }
+        ((flags, content),) = run(
+            None, json.dumps({"steps": [tests_step]}), fail_fast=True
+        )
+        self.assertEqual(flags, ("--no-interpolation",))
+        (step,) = json.loads(content)["steps"]
+        self.assertIs(step["cancel_on_build_failing"], True)
+        self.assertEqual(
+            step["plugins"][0][f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0"]["test-cmd"],
+            "pytest -x -sv t",
+        )
+        stderr = io.StringIO()
+        ((flags, content),) = run(None, None, fail_fast=True, stderr=stderr)
+        self.assertEqual(flags, ())
+        self.assertTrue(content.startswith("priority: 6\n"))
+        self.assertEqual(
+            stderr.getvalue(),
+            f"WARNING: could not make {lane_file} fail fast: --dry-run exited 1\n",
+        )
         # A cap that fails after the stamp leaves the stamp: v6e's steps go up
         # uncapped under v6e's names.
         uncappable = json.dumps(
@@ -3009,10 +3182,10 @@ class TestBootstrapUnits(unittest.TestCase):
                     for plugin in step.get("plugins", [])
                     if isinstance(plugin, dict)
                     for name, config in plugin.items()
-                    if name.startswith("tests#")
+                    if name.partition("#")[0] == self.bp._TESTS_PLUGIN_SOURCE
                 }
                 if lane == "tests":
-                    self.assertTrue(prefixes, "the tests lane has no tests# plugin")
+                    self.assertTrue(prefixes, "the tests lane has no tests plugin")
                 if prefixes:
                     self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
 
