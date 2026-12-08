@@ -211,8 +211,7 @@ def _symint_sources(graph: fx.GraphModule) -> tuple:
         sources = env.var_to_sources.get(root)
         if not sources:
             return None
-        name = sources[0].name  # a property in recent torch, a method before
-        return (name() if callable(name) else name, str(expr.subs(root, root_name)))
+        return (sources[0].name, str(expr.subs(root, root_name)))
 
     return tuple(source(value) for value in _placeholder_values(graph))
 
@@ -284,14 +283,14 @@ def _symint_bucket_plan(
     old: tuple[tuple, tuple],
     new: tuple[tuple, tuple],
     size: int,
-    old_exprs: tuple | None = None,
+    old_exprs: tuple,
 ) -> list[tuple[bool, int]] | None:
-    """Map `new` args to `old` args when only SymInt placeholder counts differ.
+    """Map `new` args to `old` args when `new` has a subset of `old`'s SymInts.
 
     Returns a list of ``(is_arg_index, value)`` entries aligned with ``old``:
-    non-SymInt tensor inputs must match 1-to-1 in order; each old SymInt either
-    reads a matching new SymInt by source or evaluates its symbolic expression
-    at the fixed bucket ``size``.
+    non-SymInt tensor inputs must match 1-to-1 in order; every new SymInt must
+    match an old SymInt by source; each remaining old SymInt evaluates its live
+    symbolic expression at the fixed bucket ``size``.
     """
     (old_sig, old_srcs), (new_sig, new_srcs) = old, new
     old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
@@ -300,8 +299,10 @@ def _symint_bucket_plan(
         return None
     old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
     new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
-    new_by_key = {new_srcs[i]: i for i in new_ints if new_srcs[i] is not None}
-    root_name = sympy.Symbol("root", integer=True)
+    old_keys = {old_srcs[o] for o in old_ints if old_srcs[o] is not None}
+    if any(new_srcs[i] is None or new_srcs[i] not in old_keys for i in new_ints):
+        return None
+    new_by_key = {new_srcs[i]: i for i in new_ints}
     plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         plan[o] = (True, n)
@@ -310,16 +311,11 @@ def _symint_bucket_plan(
         if src is not None and src in new_by_key:
             plan[o] = (True, new_by_key[src])
             continue
+        if old_exprs[o] is None:
+            return None
         try:
-            if old_exprs is not None and old_exprs[o] is not None:
-                root, expr = old_exprs[o]
-                val = expr if root is None else expr.subs(root, int(size))
-            elif src is not None:
-                val = sympy.sympify(src[1], locals={"root": root_name}).subs(
-                    root_name, int(size)
-                )
-            else:
-                return None
+            root, expr = old_exprs[o]
+            val = expr if root is None else expr.subs(root, int(size))
             if not val.is_number:
                 return None
             plan[o] = (False, int(val))
@@ -372,9 +368,9 @@ class BucketExecutables:
             return None
         runnable, signature, sources, exprs = found
         new_signature = _signature(graph)
-        if signature == new_signature:
-            return runnable
         new_sources = _symint_sources(graph)
+        if signature == new_signature and sources == new_sources:
+            return runnable
         perm = symint_permutation((signature, sources), (new_signature, new_sources))
         if perm is not None:
             moved = [
