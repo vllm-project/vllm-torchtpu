@@ -46,13 +46,23 @@ def register_kv_group_size_hook(
 
 def _architecture_of(vllm_config: Any) -> str | None:
     model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return None
     arch = getattr(model_config, "architecture", None)
-    if isinstance(arch, str):
-        return arch
-    archs = getattr(model_config, "architectures", None)
-    if isinstance(archs, (list, tuple)) and archs and isinstance(archs[0], str):
-        return archs[0]
-    return None
+    return arch if isinstance(arch, str) else None
+
+
+def effective_kv_cache_group_size_rule(vllm_config: Any = None) -> str:
+    """Return the active KV cache group-size rule after running any model hook."""
+    import vllm.v1.core.kv_cache_planning as kcp
+
+    from vllm_torchtpu import envs
+
+    if vllm_config is not None:
+        apply_model_kv_group_size_rule(vllm_config)
+    return (
+        getattr(kcp, "_tpu_group_size_rule", None) or envs.TPU_KV_CACHE_GROUP_SIZE_RULE
+    )
 
 
 def apply_model_kv_group_size_rule(vllm_config: Any) -> None:
@@ -79,7 +89,11 @@ def apply_model_kv_group_size_rule(vllm_config: Any) -> None:
         fn = getattr(importlib.import_module(module), attr)
     else:
         fn = target
-    fn(vllm_config)
+    res = fn(vllm_config)
+    if isinstance(res, str):
+        import vllm.v1.core.kv_cache_planning as kcp
+
+        kcp.__dict__["_tpu_group_size_rule"] = res
 
 
 def kv_cache_group_size(bucket_sizes: list[int], rule: str = "gcd") -> int:
@@ -145,6 +159,13 @@ def kv_cache_layer_buckets(kv_cache_spec: dict) -> list[list[str]]:
     return layer_buckets
 
 
+# Provenance: adapted from upstream
+# ``vllm/v1/core/kv_cache_planning.py::_get_kv_cache_groups_uniform_page_size``
+# at pinned ``vllm@v0.34.0``. Wrapping the upstream function is not feasible
+# because bucket merging and ``group_size`` selection are fused in a single
+# monolithic body with no hook points for ``kv_cache_bucket`` separation or the
+# ``gcd`` sizing rule. Remove/replace if upstream exposes a pluggable group
+# sizing policy.
 def get_kv_cache_groups_uniform_page_size(kv_cache_spec: dict, rule: str):
     """Build uniform-page KV cache groups sized by ``kv_cache_group_size``."""
     import vllm.v1.core.kv_cache_planning as kcp
@@ -203,4 +224,5 @@ def patch_kv_cache_group_size() -> None:
 
     kcp._get_kv_cache_groups_uniform_page_size = _get_kv_cache_groups_uniform_page_size
     kcp.__dict__["_tpu_group_size_patch"] = True
+    kcp.__dict__["_tpu_group_size_rule"] = rule
     init_logger(__name__).info("Applied TPU patch: KV cache group size rule %s", rule)

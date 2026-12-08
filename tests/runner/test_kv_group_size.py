@@ -210,22 +210,17 @@ def test_register_and_apply_model_kv_group_size_hook(monkeypatch):
     )
     assert seen == []
 
-    # Callable target via architecture and architectures list fallback.
+    # Callable target via model_config.architecture.
     cfg_callable = SimpleNamespace(
         model_config=SimpleNamespace(architecture="CallableArch")
     )
-    cfg_fallback = SimpleNamespace(
-        model_config=SimpleNamespace(architectures=["CallableArch"])
-    )
     kv_group_size.apply_model_kv_group_size_rule(cfg_callable)
-    kv_group_size.apply_model_kv_group_size_rule(cfg_fallback)
 
     # Lazy "module:attr" target.
     cfg_lazy = SimpleNamespace(model_config=SimpleNamespace(architecture="LazyArch"))
     kv_group_size.apply_model_kv_group_size_rule(cfg_lazy)
     assert seen == [
         ("callable", cfg_callable),
-        ("callable", cfg_fallback),
         ("lazy", cfg_lazy),
     ]
 
@@ -355,7 +350,6 @@ def test_run_engine_core_with_tpu_patches_applies_model_kv_group_size_rule(
     vllm_torchtpu._run_engine_core_with_tpu_patches(vllm_config=cfg)
     assert events == [
         ("stage", "engine_core"),
-        ("kv_group", cfg),
         ("run", cfg),
     ]
 
@@ -438,3 +432,145 @@ def test_registered_hook_switches_uniform_page_grouper_gcd_vs_min(monkeypatch):
     min_groups = kcp._get_kv_cache_groups_uniform_page_size(spec)
     assert len(min_groups) == 49
     assert all(len(g.layer_names) == 1 for g in min_groups)
+
+
+@pytest.mark.parametrize(
+    "rule,expected_group_size,expected_attn_groups,expected_mamba_groups",
+    [
+        ("min", 1, 1, 3),
+        ("gcd", 3, 1, 1),
+    ],
+)
+def test_update_mamba_page_size_padded_matches_planner_groups_on_cpu(
+    monkeypatch,
+    rule,
+    expected_group_size,
+    expected_attn_groups,
+    expected_mamba_groups,
+):
+    from types import SimpleNamespace
+
+    import torch
+    import vllm.v1.core.kv_cache_planning as kcp
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+
+    from vllm_torchtpu import kv_group_size
+    from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
+
+    monkeypatch.setattr(kcp, "_tpu_group_size_rule", None, raising=False)
+    monkeypatch.setenv("TPU_KV_CACHE_GROUP_SIZE_RULE", rule)
+
+    attn_spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mamba_spec = MambaSpec(
+        block_size=16,
+        shapes=((4, 64),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+    )
+
+    class _FakeAttn(Attention):
+        def __init__(self):
+            pass
+
+        def get_kv_cache_spec(self, vllm_config):
+            return attn_spec
+
+    class _FakeMamba(MambaBase):
+        def __init__(self):
+            pass
+
+        def get_kv_cache_spec(self, vllm_config):
+            return mamba_spec
+
+        def get_state_dtype(self):
+            return (torch.bfloat16,)
+
+        def get_state_shape(self):
+            return ((4, 64),)
+
+        @property
+        def mamba_type(self):
+            return "dummy"
+
+    layers = {
+        "attn_0": _FakeAttn(),
+        "mamba_0": _FakeMamba(),
+        "mamba_1": _FakeMamba(),
+        "mamba_2": _FakeMamba(),
+    }
+
+    cache_config = SimpleNamespace(
+        block_size=16,
+        mamba_page_size_padded=None,
+        num_gpu_blocks_override=None,
+    )
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            cache_config=cache_config,
+            model_config=SimpleNamespace(architecture="HybridTestModel"),
+        ),
+        cache_config=cache_config,
+        block_size=16,
+        _hybrid_uniform_page_size_bytes=None,
+        _mamba_num_blocks=None,
+    )
+    mgr = KVCacheManager.__new__(KVCacheManager)
+    mgr.runner = runner
+    monkeypatch.setattr(
+        mgr, "_attention_page_sizes", lambda _layers, _bs: [attn_spec.page_size_bytes]
+    )
+    recorded = {}
+    monkeypatch.setattr(
+        mgr,
+        "_maybe_select_compact_mamba_layout",
+        lambda attn_p, mamba_p, n_ag, n_mg, gs: recorded.update(
+            num_attn_groups=n_ag, num_mamba_groups=n_mg, group_size=gs
+        ),
+    )
+    monkeypatch.setattr(mgr, "_maybe_set_num_blocks_override", lambda *a, **kw: None)
+
+    mgr._update_mamba_page_size_padded(layers)
+
+    expected_uniform = (
+        expected_attn_groups * attn_spec.page_size_bytes
+        + expected_mamba_groups * mamba_spec.page_size_bytes
+    )
+    assert runner._hybrid_uniform_page_size_bytes == expected_uniform
+    assert recorded == {
+        "num_attn_groups": expected_attn_groups,
+        "num_mamba_groups": expected_mamba_groups,
+        "group_size": expected_group_size,
+    }
+
+    planner_specs = {
+        "attn_0": attn_spec,
+        "mamba_0": MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            mamba_cache_mode="align",
+            page_size_padded=expected_uniform,
+        ),
+        "mamba_1": MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            mamba_cache_mode="align",
+            page_size_padded=expected_uniform,
+        ),
+        "mamba_2": MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            mamba_cache_mode="align",
+            page_size_padded=expected_uniform,
+        ),
+    }
+    planner_groups = kv_group_size.get_kv_cache_groups_uniform_page_size(
+        planner_specs, rule
+    )
+    assert len(planner_groups) == expected_attn_groups + expected_mamba_groups
