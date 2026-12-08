@@ -63,8 +63,6 @@ def test_patch_expert_mapping_cache_reuses_mapping_and_index(monkeypatch):
     monkeypatch.setattr(cls, "get_expert_mapping", fake_get)
     monkeypatch.setattr(routed_experts, "_index_expert_mapping", fake_index)
     monkeypatch.setattr(cls, "_tpu_expert_mapping_cache_patch", False, raising=False)
-    monkeypatch.setitem(mlp._expert_mapping_cache_stats, "built", 0)
-    monkeypatch.setitem(mlp._expert_mapping_cache_stats, "verified", 0)
 
     mlp.patch_expert_mapping_cache()
     assert getattr(cls, "_tpu_expert_mapping_cache_patch", False) is True
@@ -81,7 +79,6 @@ def test_patch_expert_mapping_cache_reuses_mapping_and_index(monkeypatch):
     m3 = cls.get_expert_mapping(layer)
     assert m1 is m2 is m3
     assert layer.build_calls == 2
-    assert mlp.expert_mapping_cache_stats() == {"built": 1, "verified": 1}
 
     idx1 = routed_experts._index_expert_mapping(m1)
     idx2 = routed_experts._index_expert_mapping(m3)
@@ -102,3 +99,53 @@ def test_patch_expert_mapping_cache_reuses_mapping_and_index(monkeypatch):
 
     # Restore class methods explicitly so monkeypatch cleanup is clean.
     assert orig_get is not None and orig_idx is not None
+
+
+def test_patch_expert_mapping_cache_real_upstream_and_fallback(monkeypatch):
+    """Exercises real RoutedExperts.get_expert_mapping and _index_expert_mapping,
+    including call arguments in the cache key and the plain-list fallback."""
+    cls = routed_experts.RoutedExperts
+    orig_get = cls.get_expert_mapping
+    orig_idx = routed_experts._index_expert_mapping
+    monkeypatch.setattr(cls, "get_expert_mapping", orig_get)
+    monkeypatch.setattr(routed_experts, "_index_expert_mapping", orig_idx)
+    monkeypatch.setattr(cls, "_tpu_expert_mapping_cache_patch", False, raising=False)
+
+    layer = object.__new__(cls)
+    layer.layer_name = "layers.0.mlp.experts"
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    layer.lora_base_layer_prefix = None
+    layer.moe_config = SimpleNamespace(
+        num_experts=4,
+        num_logical_experts=4,
+        is_act_and_mul=True,
+    )
+    layer.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0)
+
+    expected_default = orig_get(layer)
+    expected_fused = orig_get(layer, include_fused=True)
+    expected_index = orig_idx(expected_default)
+
+    mlp.patch_expert_mapping_cache()
+
+    m1 = layer.get_expert_mapping()
+    m2 = layer.get_expert_mapping()
+    m3 = layer.get_expert_mapping()
+    assert m1 is m2 is m3
+    assert list(m1) == expected_default
+    assert routed_experts._index_expert_mapping(m1) == expected_index
+    assert routed_experts._index_expert_mapping(m1) is (
+        routed_experts._index_expert_mapping(m3)
+    )
+
+    # Call arguments (kwargs) produce a separate cached entry.
+    m_fused = layer.get_expert_mapping(include_fused=True)
+    assert m_fused is not m1
+    assert list(m_fused) == expected_fused
+
+    # Plain list falls back to upstream _index_expert_mapping.
+    plain_index = routed_experts._index_expert_mapping(list(m1))
+    assert plain_index == expected_index
+    assert plain_index is not routed_experts._index_expert_mapping(m1)

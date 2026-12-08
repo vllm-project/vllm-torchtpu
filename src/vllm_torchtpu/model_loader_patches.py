@@ -1433,15 +1433,6 @@ class ExpertParamStager:
         return len(self._staged)
 
 
-# Layer mappings built by the expert mapping cache, and how many of them
-# were compared with a fresh build on their first cache hit.
-_expert_mapping_cache_stats = {"built": 0, "verified": 0}
-
-
-def expert_mapping_cache_stats() -> dict[str, int]:
-    return dict(_expert_mapping_cache_stats)
-
-
 class _IndexedExpertMapping(list):
     """Expert mapping list carrying its prebuilt ``_index_expert_mapping`` dict."""
 
@@ -1454,12 +1445,14 @@ def patch_expert_mapping_cache() -> None:
 
     ``RoutedExperts.load_weights`` rebuilds ``get_expert_mapping`` (three
     entries per expert plus the fused-checkpoint entries) and indexes it by
-    expert on every call. A model that hands it one checkpoint tensor per call
-    (qwen4_exp) pays that per expert tensor, for other ranks' experts too:
-    1.7 ms at 512 experts, ~150k expert tensors per EP rank. The mapping is a
-    function of the call's arguments and of the layer's checkpoint names and
-    expert counts, which make up the cache key. The first cache hit of each key
-    is compared with a fresh build.
+    expert on every call. Models that hand it one checkpoint tensor per call
+    pay that rebuild per expert tensor, including for other ranks' experts.
+    The mapping is a function of the call's arguments and of the layer's
+    checkpoint names and expert counts, which make up the cache key. The first
+    cache hit of each key is compared with a fresh build.
+
+    TODO: Remove once upstream ``vllm.model_executor.layers.fused_moe.routed_experts``
+    caches the per-layer expert mapping and index across ``load_weights`` calls.
     """
     from vllm.model_executor.layers.fused_moe import routed_experts
 
@@ -1492,7 +1485,6 @@ def patch_expert_mapping_cache() -> None:
             )
             indexed.expert_index = orig_index(indexed)
             cache[key] = [indexed, False]
-            _expert_mapping_cache_stats["built"] += 1
             return indexed
         mapping, checked = entry
         if not checked:
@@ -1502,7 +1494,6 @@ def patch_expert_mapping_cache() -> None:
                     "with the same layer configuration"
                 )
             entry[1] = True
-            _expert_mapping_cache_stats["verified"] += 1
         return mapping
 
     def _index_expert_mapping(mapping):
