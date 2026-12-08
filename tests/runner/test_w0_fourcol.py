@@ -13,8 +13,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from vllm_torchtpu.runner.w0_check import Schedule
 
+from tests.runner import test_w0_agree as agree
 from tests.runner.test_w0_inputs import _lines, _nan_rows, _words
 from tests.runner.test_w0_shadow import PAGES_OK, Fixture, W, _run, _verdict_spy, _w0
 from vllm_torchtpu.runner import w0_check, w0_step
@@ -34,6 +36,40 @@ def cpu(monkeypatch):
         w0_step.w0_check, "region_bounds", lambda regions: (1e-6,) * len(regions)
     )
     return fc
+
+
+@pytest.fixture
+def agree_lines(monkeypatch):
+    """test_w0_agree.py's ``lines``: every log line, (level, text) each."""
+    got = []
+    for name in ("warning", "error", "info", "exception"):
+        monkeypatch.setattr(
+            w0_step.logger,
+            name,
+            lambda fmt, *a, name=name: got.append((name, fmt % a)),
+            raising=False,
+        )
+    return got
+
+
+@pytest.fixture
+def agree_shadow_fakes(monkeypatch):
+    """test_w0_agree.py's ``shadow_fakes``: one GDN layer's metadata and no
+    device sync."""
+    import vllm.forward_context as fc
+
+    import vllm_torchtpu.utils as vu
+
+    md = {
+        "g": SimpleNamespace(
+            mamba_state_indices=torch.zeros(64, dtype=torch.int32),
+            mamba_slot_read_offsets=torch.zeros(64, dtype=torch.int32),
+        )
+    }
+    monkeypatch.setattr(
+        fc, "get_forward_context", lambda: SimpleNamespace(attn_metadata=md)
+    )
+    monkeypatch.setattr(vu, "synchronize_tensors", lambda *a, **k: None)
 
 
 @pytest.fixture
@@ -428,3 +464,223 @@ def test_marker_reads_liveness_instead_of_the_lower_bound():
 
     seen, _ = _drain(np.arange(200), (200, 10, 0), 1447833687)
     assert seen == "meta not live at serving step 1: lane 0 = 200 outside 0-142"
+
+
+# The capacity refusal (Flash Ruling 213 L986) -----------------------------------------
+
+# Qwen3.8-Flash's QSA kind on the serving key: T 4 rows a request, ratio 4,
+# gcap 65,536 groups. The stored snapshot the shadow leg binds (f81240da6)
+# has no qsa_fill.capacity, so the engine's own rule applies there.
+GCAP_RULE = {"qsa": (4, 4, 65536)}
+AT_LIMIT = 262_140  # max_model_len 262,144 less 4
+BATCH = [32_768] * 63 + [AT_LIMIT]
+
+
+def wp_gcap():
+    """The engine's gcap rule at the serving key's constants."""
+    from vllm_torchtpu.runner import w0_program as wp
+
+    return wp.gcap_check(GCAP_RULE)
+
+
+def test_gcap_rule_refuses_contexts_within_four_tokens_of_the_limit():
+    from vllm_torchtpu.runner import w0_program as wp
+
+    check = wp.gcap_check(GCAP_RULE)
+    assert check(BATCH) == "gcap: 65537 groups a request over 65536"
+    assert check([32_768] * 63 + [AT_LIMIT - 1]) == ""
+    assert check(list(reversed(BATCH))) == "gcap: 65537 groups a request over 65536"
+    assert check([]) == ""
+
+
+def test_capacity_of_takes_compares_function_where_the_snapshot_has_it(monkeypatch):
+    """Compare's ``qsa_fill.capacity`` over the fill spec's constants where
+    the snapshot has both; the engine's gcap rule where it has not (the
+    snapshot the shadow leg binds), or where the fill spec has no
+    constants."""
+    import sys
+    import types
+
+    from vllm_torchtpu.runner import w0_program as wp
+
+    serve = SimpleNamespace(
+        db=SimpleNamespace(qcfgs={"t3": SimpleNamespace(T=4, ratio=4, gcap=65536)})
+    )
+    old = types.ModuleType("bottomup.compose.qsa_fill")
+    monkeypatch.setitem(sys.modules, "bottomup.compose.qsa_fill", old)
+    form, check = wp.capacity_of(serve, {}, ["t3"])
+    assert form.startswith(
+        "the engine's gcap rule (t3: (ctx + 4) // 4 + 1 groups a request, at most "
+        "65536): the snapshot's qsa_fill has no capacity"
+    )
+    assert check(BATCH) == "gcap: 65537 groups a request over 65536"
+
+    seen = []
+    new = types.ModuleType("bottomup.compose.qsa_fill")
+    new.capacity = lambda consts, ctx: seen.append((consts, list(ctx))) or "gcap: x"
+    monkeypatch.setitem(sys.modules, "bottomup.compose.qsa_fill", new)
+    fill = {"qsa": {"t3": {"capacity": {"gcap": 65536}}}}
+    form, check = wp.capacity_of(serve, fill, ["t3"])
+    assert form == "Compare's qsa_fill.capacity over the fill spec's constants"
+    assert check([5, 6]) == "gcap: x" and seen == [({"gcap": 65536}, [5, 6])]
+    form, _ = wp.capacity_of(serve, {"qsa": {"t3": {}}}, ["t3"])
+    assert form.startswith("the engine's gcap rule")
+    assert wp.capacity_of(serve, {}, [])[0] == "none (no QSA kind)"
+
+
+def _route_ctx(w, ctx, phase="serving"):
+    """One eligible step of ``len(ctx)`` requests at contexts ``ctx``."""
+    w.pending = w0_step.Pending(
+        "E", None, len(ctx), phase, list(ctx), tuple(f"r{j}" for j in range(len(ctx)))
+    )
+    kw = {
+        "context_lens": torch.full((64,), 100),
+        "valid_tokens": torch.ones(256, dtype=torch.bool),
+    }
+    return w.try_forward(
+        SimpleNamespace(max_num_tokens=256),
+        torch.zeros(256, dtype=torch.int32),
+        torch.zeros(256),
+        None,
+        None,
+        kw,
+    )
+
+
+def _builder_raises_past_gcap(d):
+    """The stored snapshot's host builder: its index part raises on a request
+    past gcap (qsa_fill.index's owned_pages)."""
+    cover = max((c + 4) // 4 + 1 for c in d.ctx)
+    if cover > 65536:
+        raise ValueError(f"request 63: {cover} groups over the kind's 65536")
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_capacity_refusal_is_agreed_and_the_next_step_enters(check, agree_lines):
+    """Serve mode, eight ranks: a step of 64 requests, one at ctx 262,140
+    (65,537 groups, gcap 65,536). With the capacity check every rank refuses
+    it as ``capacity`` through the agreement and stock serves that step on
+    all eight; the next step without that request enters on every rank and
+    is served. Control, no capacity check (the path before L986): the host
+    builder raises on that request, the ranks agree on ``error`` and W0
+    stays out for the process, so the next step is stock's too."""
+
+    def body(r, cpu, program):
+        w = agree._w0(r, cpu)
+        entered = set()
+        w._step = agree._program(r, program, entered)
+        if check:
+            w.capacity_check = wp_gcap()
+        w._host = _builder_raises_past_gcap
+        first = _route_ctx(w, BATCH)
+        n1 = set(entered)
+        second = _route_ctx(w, BATCH[:63] + [32_768])
+        return first, second, n1, set(entered), w
+
+    out = agree._ranks(body)
+    assert all(kind == "ok" for kind, _ in out), out
+    refused = [m for n, m in agree_lines if m.startswith("q38 W0 ENTRY REFUSED")]
+    for r, (_, (first, second, n1, n2, w)) in enumerate(out):
+        assert first == (False, None) and not n1
+        if check:
+            assert second == (True, ("mixed", "streams"))
+            assert n2 == {r}
+            assert w.counts["serving"] == {"stock:capacity": 1, "served": 1}
+            assert w.entry_off is None and w.watch.disarmed is None
+            assert w.refusals == {}
+        else:
+            assert second == (False, None) and not n2
+            assert w.entry_off == (
+                "refused before entry: rank 0 error, rank 1 error, rank 2 error, "
+                "rank 3 error, rank 4 error, rank 5 error, rank 6 error, rank 7 error"
+            )
+    if check:
+        assert refused == [
+            "q38 W0 ENTRY REFUSED (serving, agreement 0): "
+            + ", ".join(f"rank {r} capacity" for r in range(agree.WORLD))
+            + "; no rank enters the program; stock serves the step"
+        ]
+        cap = [m for n, m in agree_lines if m.startswith("q38 W0 CAPACITY")]
+        assert len(cap) == agree.WORLD
+        assert cap[0].endswith(
+            "live 64): gcap: 65537 groups a request over 65536 (largest context "
+            "262140, request r63); this rank refuses the step before entry, stock "
+            "runs it"
+        )
+    else:
+        assert refused[0].endswith("stock serves every later step")
+
+
+class _Entered(BaseException):
+    """Raised past the program's collective: the shadow step reached the
+    program on this rank (what follows it is test_w0_shadow.py's)."""
+
+
+def test_shadow_step_past_gcap_is_stock_on_every_rank_and_the_next_is_w0(
+    agree_lines, agree_shadow_fakes
+):
+    """Shadow mode, eight ranks, the real ``_shadow_prepare``: the shadow step
+    with a request at ctx 262,140 in a batch of 64 is refused as
+    ``capacity`` on every rank before any pool work, stock serving it on all
+    eight; the next shadow step without that request reaches the program on
+    every rank."""
+    entered = set()
+
+    def body(r, cpu, program):
+        w = agree._shadow_rank(r, cpu, dup_rank=-1)
+        saves = []
+        save = w.save_program
+        w.save_program = lambda *a: saves.append(1) or save(*a)
+        w.capacity_check = wp_gcap()
+        step = agree._program(r, program, entered)
+
+        def reach(*a, **k):
+            step(*a, **k)
+            raise _Entered
+
+        w._step = reach
+        first = _route_ctx(w, BATCH)
+        refused_saves = len(saves)
+        try:
+            _route_ctx(w, BATCH[:63] + [32_768])
+        except _Entered:
+            return first, refused_saves, w
+        raise AssertionError("the second shadow step did not reach the program")
+
+    out = agree._ranks(body)
+    assert all(kind == "ok" for kind, _ in out), out
+    assert entered == set(range(agree.WORLD))
+    for _, (first, refused_saves, w) in out:
+        assert first == (False, None)
+        assert refused_saves == 0
+        assert w.counts["serving"] == {"stock:capacity": 1}
+        assert w.entry_off is None and w.watch.disarmed is None
+    refused = [m for n, m in agree_lines if m.startswith("q38 W0 ENTRY REFUSED")]
+    assert len(refused) == 1 and refused[0].endswith("stock serves the step")
+
+
+def test_shadow_step_past_gcap_then_a_judged_step(monkeypatch, cpu, named):
+    """One rank, the whole shadow step on CPU: a request past gcap leaves the
+    step to stock (no save, no verdict, the pool as it was); the next step
+    without it is a shadow step again, judged and passing."""
+    f = Fixture(PAGES_OK, live=LIVE)
+    w = _w0(f, Schedule())
+    w.capacity_check = wp_gcap()
+    import vllm.forward_context as fc
+
+    monkeypatch.setattr(
+        fc, "get_forward_context", lambda: SimpleNamespace(attn_metadata=f.md)
+    )
+    layer1 = SimpleNamespace(ple="ple")
+    runner = SimpleNamespace(
+        model=SimpleNamespace(model=SimpleNamespace(layers=[None, layer1]))
+    )
+    kw = {"context_lens": torch.full((4,), 50), "valid_tokens": f.valid}
+    w.counts = {"warmup": {}, "serving": {}}
+    w.entry_ns = []
+    d = w0_step.Pending("E", None, LIVE, "serving", [50, 50, AT_LIMIT])
+    assert w._shadow_step(runner, torch.zeros(16), torch.arange(16), kw, d) is None
+    assert w.verdicts == [] and torch.equal(f.pool, f.pool0)
+    assert w.counts["serving"] == {"stock:capacity": 1}
+    _run(f, w, monkeypatch, cpu)
+    assert w.verdicts == [(2, True, None)]

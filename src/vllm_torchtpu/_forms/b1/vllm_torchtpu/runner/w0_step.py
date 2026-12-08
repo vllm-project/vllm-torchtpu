@@ -122,10 +122,13 @@ IN_PLACE_PRIVATE = ("scratch", "table:step", "step")
 # a refusal: dropped rows, dead counters, non-finite rows, timed-out polls,
 # a changed page 0), ``disarmed`` (W0 already
 # disarmed on the rank), ``spans`` (a serving shadow step's spans cannot be
-# saved and restored). ``spans`` leaves the step to stock; every other class,
-# and ranks at different agreement counts (``desync``), keep every rank out
-# for the process.
-ENTRY_CLASSES = ("error", "watch", "disarmed", "spans")
+# saved and restored), ``capacity`` (the program's tables cannot hold the
+# step's live contexts: the program's capacity check, Flash Ruling 213 L986).
+# ``spans`` and ``capacity`` leave the step to stock (``STEP_CLASSES``, by the
+# count each takes); every other class, and ranks at different agreement
+# counts (``desync``), keep every rank out for the process.
+ENTRY_CLASSES = ("error", "watch", "disarmed", "spans", "capacity")
+STEP_CLASSES = {"spans": "stock:dup_pages", "capacity": "stock:capacity"}
 # The entry agreement's word (``W0._agree_entry``): bits of a rank's class
 # code, low bits of the agreement number (and of its complement) compared
 # across ranks, and bits of each int64 the word is split into.
@@ -1227,6 +1230,9 @@ class W0:
     # The scheduler runs ahead of the device (async scheduling): a step's host
     # contexts count every draft of the step before as accepted.
     async_spec: bool = False
+    # The program's capacity check of a step's live contexts (set at bind,
+    # ``Program.capacity``); None checks nothing.
+    capacity_check: Any = None
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1482,6 +1488,7 @@ class W0:
         self.watch.fin_live = program.fin_live
         self.watch.timeout_lane = program.timeout_lane
         self.watch.marker = program.marker
+        self.capacity_check = program.capacity
         from vllm_torchtpu.runner.w0_program import (
             check_live_tables,
             check_real_chip_arm,
@@ -1652,7 +1659,7 @@ class W0:
             "engine's pool; outputs %s; limits %s; HBM %s; weights %s; host pack "
             "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
             "pool %s; sink %s; GDN page rows: state %d, conv %d; counters' "
-            "liveness %s",
+            "liveness %s; capacity %s (a step it refuses is stock's on every rank)",
             self.mode,
             dataclasses.asdict(self.schedule),
             type(program).__name__,
@@ -1686,6 +1693,7 @@ class W0:
             if program.marker is None
             else f"marker: meta row 0 lane {program.marker[0]} = {program.marker[1]} "
             "every step, and lanes 0-1 upper bounds",
+            program.capacity_form,
         )
 
     def _publish_compile_failures(self) -> None:
@@ -2212,6 +2220,8 @@ class W0:
         readback = d.phase == "warmup" or self.schedule.readback_due(self.served + 1)
 
         def prepare():
+            if self._capacity(d):
+                return None, "capacity"
             pages, before = (
                 self._readback_before(model_kwargs) if readback else (None, None)
             )
@@ -2311,14 +2321,15 @@ class W0:
 
     def _stay_out(self, d: Pending, cls, err, votes: dict, desync) -> None:
         """This rank's side of an agreed refusal before entry: a step only
-        ``spans`` refused goes to stock (counted ``dup_pages``); any other
-        class or a desync keeps every rank out for the process
+        ``STEP_CLASSES`` refused goes to stock (counted ``dup_pages`` for
+        ``spans``, ``capacity`` for ``capacity``); any other class or a
+        desync keeps every rank out for the process
         (``entry_off``): the rank whose work raised takes it as a step error
         (``_step_failed``), a rank whose drain saw a cause or that sees
         another rank's refuses under the drain's class as ``_drain`` does, and
         every other rank not yet disarmed refuses as ``other_rank``. Rank 0
         logs the agreement."""
-        process = desync or any(c != "spans" for c in votes.values())
+        process = desync or any(c not in STEP_CLASSES for c in votes.values())
         refused = ", ".join(f"rank {r} {c}" for r, c in sorted(votes.items()))
         if desync:
             refused += f"{'; ' if refused else ''}ranks at different agreement counts"
@@ -2332,7 +2343,8 @@ class W0:
                 "every later step" if process else "the step",
             )
         if not process:
-            self._count(d.phase, "stock:dup_pages")
+            step_cls = next(c for c in STEP_CLASSES if c in votes.values())
+            self._count(d.phase, STEP_CLASSES[step_cls])
             return
         self.entry_off = f"refused before entry: {refused}"
         if cls == "error":
@@ -2797,17 +2809,21 @@ class W0:
         )
 
     def _shadow_prepare(self, d: Pending, positions, kw):
-        """A shadow step's rank-local work before entry: the GDN spans saved,
+        """A shadow step's rank-local work before entry: the device's
+        contexts, the program's capacity check on them, the GDN spans saved,
         gate 4's before-checksums, the host operands and the write set, the
         check that its spans can be saved and restored, the KV and key spans
         saved, the host pack uploaded, the device queue drained. Returns
-        (``ShadowPrep``, None), or (None, "spans") on a serving step whose
-        spans cannot be saved and restored; the pool is not written."""
+        (``ShadowPrep``, None), (None, "capacity") on a step the program's
+        tables cannot hold, or (None, "spans") on a serving step whose spans
+        cannot be saved and restored; the pool is not written."""
         from vllm.forward_context import get_forward_context
 
         from vllm_torchtpu.utils import synchronize_tensors
 
         reject_span = self._true_context(d)
+        if self._capacity(d):
+            return None, "capacity"
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
         read = md[self.gdn_prefixes[0]].mamba_slot_read_offsets
@@ -2920,6 +2936,31 @@ class W0:
             ),
             None,
         )
+
+    def _capacity(self, d: Pending) -> str:
+        """Why the program's tables cannot hold the step's live contexts (the
+        program's capacity check, Flash Ruling 213 L986: a request that needs
+        more than gcap groups, contexts within 4 tokens of the model's length
+        limit), or "". The check is the same on every rank; the ranks still
+        agree on it before entry (class ``capacity``), stock runs the step on
+        every rank, and a later step without the request enters again."""
+        if self.capacity_check is None or not d.ctx:
+            return ""
+        why = self.capacity_check(d.ctx)
+        if why:
+            top = int(np.argmax(d.ctx))
+            logger.warning(
+                "q38 W0 CAPACITY (%s, rank %d, live %d): %s (largest context %d, "
+                "request %s); this rank refuses the step before entry, stock runs "
+                "it",
+                d.phase,
+                0 if self.tp is None else int(self.tp.rank_in_group),
+                d.num_reqs,
+                why,
+                int(d.ctx[top]),
+                d.req_ids[top] if top < len(d.req_ids) else f"request {top}",
+            )
+        return why
 
     def _true_context(self, d: Pending) -> tuple[int, int] | None:
         """Sets the shadow step's contexts (``d.ctx``) to the device's (Flash

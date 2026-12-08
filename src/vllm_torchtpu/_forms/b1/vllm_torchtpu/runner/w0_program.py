@@ -64,11 +64,13 @@ this process.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
 import json
 import os
 import re
 import sys
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -918,6 +920,20 @@ class StepServeProgram:
             )
         return experts
 
+    @functools.cached_property
+    def capacity_rule(self) -> tuple[str, Callable[[Sequence[int]], str]]:
+        """``capacity_of`` this program, made on first use."""
+        return capacity_of(self.serve, self.fill, self.qsa_kinds)
+
+    @property
+    def capacity_form(self) -> str:
+        return self.capacity_rule[0]
+
+    def capacity(self, ctx: Sequence[int]) -> str:
+        """Why the program's tables cannot hold a step of the live contexts
+        ``ctx`` (any order), or "" (``capacity_of``)."""
+        return self.capacity_rule[1](ctx)
+
     def host_step(self, step: wi.HostStep) -> dict[str, np.ndarray]:
         """The host-filled operands of one step from Compare's builder over the
         engine's arrays (``StepServe.qsa_host_step``: the live contexts, the
@@ -1020,6 +1036,69 @@ MLIR_DTYPES = {
     "f32": "float32",
     "f8E4M3FN": "float8_e4m3fn",
 }
+
+
+def capacity_of(
+    serve: Any, fill: dict, kinds: Sequence[str]
+) -> tuple[str, Callable[[Sequence[int]], str]]:
+    """The program's capacity check of a step's live contexts, with what it
+    is (Flash Ruling 211 L975, Flash Ruling 213 L986): Compare's
+    ``qsa_fill.capacity`` over each QSA kind's constants in the fill spec
+    where the snapshot has the function and the spec the constants (stores
+    from serving-roofline c8c600d0e); else the rule the snapshot's builder
+    raises on in ``qsa_fill.index``, a request's groups over the kind's gcap
+    (``gcap_check``)."""
+    if not kinds:
+        return "none (no QSA kind)", lambda ctx: ""
+    qf = importlib.import_module("bottomup.compose.qsa_fill")
+    consts = {c: ((fill.get("qsa") or {}).get(c) or {}).get("capacity") for c in kinds}
+    if hasattr(qf, "capacity") and all(consts.values()):
+
+        def check(ctx: Sequence[int]) -> str:
+            for c in kinds:
+                why = qf.capacity(consts[c], ctx)
+                if why:
+                    return why
+            return ""
+
+        return "Compare's qsa_fill.capacity over the fill spec's constants", check
+    rules = {
+        c: (
+            int(serve.db.qcfgs[c].T),
+            int(serve.db.qcfgs[c].ratio),
+            int(serve.db.qcfgs[c].gcap),
+        )
+        for c in kinds
+    }
+    return (
+        "the engine's gcap rule ("
+        + "; ".join(
+            f"{c}: (ctx + {t}) // {r} + 1 groups a request, at most {g}"
+            for c, (t, r, g) in rules.items()
+        )
+        + "): the snapshot's qsa_fill has no capacity or its fill spec no "
+        "constants",
+        gcap_check(rules),
+    )
+
+
+def gcap_check(rules: dict) -> Callable[[Sequence[int]], str]:
+    """The rule Compare's builder raises on in ``qsa_fill.index``: a request
+    of context ``ctx`` covers (ctx + T) // ratio + 1 groups, at most its
+    kind's gcap; ``rules`` {kind: (T, ratio, gcap)}. Contexts within T of the
+    model's length limit need one group past gcap 65,536 at T 4, ratio 4."""
+
+    def check(ctx: Sequence[int]) -> str:
+        c = np.asarray(ctx, np.int64).reshape(-1)
+        if c.size == 0:
+            return ""
+        for t, ratio, gcap in rules.values():
+            cover = int(((c + t) // ratio + 1).max())
+            if cover > gcap:
+                return f"gcap: {cover} groups a request over {gcap}"
+        return ""
+
+    return check
 
 
 def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
