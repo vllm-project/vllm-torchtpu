@@ -62,6 +62,9 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PP_WARM_FIRST_AGING` | `10000.0` | Aging rate for `TPU_PP_WARM_FIRST` in prompt tokens per second waited (`0` disables aging). |
 | `TPU_PP_WARM_FIRST_TIER` | `False` | With `TPU_PP_WARM_FIRST`, also counts host-tier hits reported by an offload KV connector's `host_tier_hit_tokens` as cached. |
 | `TPU_PP_WARM_FIRST_WINDOW` | `128` | Maximum number of waiting requests reordered by `TPU_PP_WARM_FIRST` each step (`-1` scans the full waiting queue). |
+| `TPU_PP_HANDOFF` | `"buffered"` | Selects the pipeline activation hand-off transport: `"buffered"` (default, point-to-point with depth `TPU_PP_HANDOFF_DEPTH`), `"wave"` (lockstep collective permute with engine-side `pp_push`/`pp_settle`), or `"ring"` (point-to-point with depth `TPU_PP_RING_DEPTH`). |
+| `TPU_PP_RING_DEPTH` | `2` | With `TPU_PP_HANDOFF=ring`, caps the forwards a stage queues for sending to the next stage before `end_forward` waits for room. |
+| `TPU_PP_EXTRA_STEPS_IN_FLIGHT` | `-1` | With `TPU_PP_HANDOFF=wave` or `ring`, overrides the extra steps the engine keeps in flight beyond the stage count (`-1` keeps each transport's default: `0` for `wave`, `stages // 2` for `ring`). |
 | `VLLM_TPU_PP_LAST_ASYNC_OUTPUT` | `False` | With Pipeline Parallelism and sync scheduling, returns the last stage's `AsyncTPUModelRunnerOutput` unwaited and replies from the worker's output thread, overlapping host work with device execution. |
 | `VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER` | `False` | With `VLLM_TPU_PP_LAST_ASYNC_OUTPUT`, admits a prefill-only MTP pipeline producer, keeps its drafts on device as bucketed per-chunk tensors, and fences deferred drafter/KV writes behind the sampled-token copy gate before returning. |
 | `TPU_PCP_TOPOLOGY_AWARE_MESH` | `True` | Orders Prefill Context Parallel (`PCP`) ranks along adjacent ICI torus neighbors to minimize ring hop count. |
@@ -77,8 +80,6 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 
-- `TPU_PP_HANDOFF`: the buffered point-to-point hand-off is the only one; unset it.
-- `TPU_PP_RING_DEPTH`: renamed to `TPU_PP_HANDOFF_DEPTH`.
 - `TPU_PP_LAZY_PUSH`: timed the pushes of the removed lockstep hand-off; unset it.
 - `TPU_PP_DYNAMIC_CHUNKS`: split into `TPU_PP_LONE_PROMPT_CHUNKS` and `TPU_PP_EQUAL_COST_CHUNKS`.
 

@@ -89,8 +89,13 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.distributed.pp_buffered import (
+    HIDDEN_STATES,
+    RESIDUAL,
+    _fence,
+    _flush,
+)
 from vllm_torchtpu.distributed.pp_push import ring_extra_steps
-from vllm_torchtpu.distributed.pp_wave import HIDDEN_STATES, RESIDUAL, _fence, _flush
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
@@ -405,7 +410,7 @@ class PPRing:
         self._log_self_test_passed()
 
     def _log_self_test_passed(self) -> None:
-        """One line per worker that proves the ring runs there (q38): the
+        """One line per worker confirming that the ring runs there: the
         wave logs ``PP wave: rank`` instead."""
         logger.info(
             "PP ring rank %d: hand-off self-test passed (from %s, to %s)",

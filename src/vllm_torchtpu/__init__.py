@@ -785,8 +785,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
 
-    # TPU_PP_HANDOFF=buffered runs main's buffered hand-off; wave (default)
-    # and ring run the 1130 hand-off with its engine-side pushes.
+    # TPU_PP_HANDOFF=buffered (default) runs the buffered point-to-point
+    # hand-off; wave and ring run the wave/ring hand-offs with engine-side
+    # pushes.
     buffered_handoff = envs.TPU_PP_HANDOFF == "buffered"
     if buffered_handoff:
         from vllm_torchtpu.distributed.pp_engine import (

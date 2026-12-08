@@ -793,22 +793,22 @@ def test_the_hand_off_always_carries_hidden_states_and_residual(monkeypatch):
         pp_ring.PPRing(torch.device("cpu"), MAX_ROWS, _template(False), depth=0)
 
 
-# q38: the ring moves activations byte for byte, at qwen4_exp's hand-off shape.
+# The ring moves wide bfloat16 activations byte for byte across unaligned row counts.
 
-Q38_WIDTH = 10240  # qwen4_exp: 4 hyper-connection streams x hidden 2560
+WIDE_WIDTH = 10240
 
 
-def test_q38_the_ring_delivers_the_senders_bytes_unchanged(monkeypatch):
+def test_the_ring_delivers_wide_bfloat16_bytes_unchanged(monkeypatch):
     """What stage 1 receives is bit for bit the sum stage 0 handed on, for
-    bfloat16 activations of qwen4_exp's width at unaligned row counts: the
-    same tensor the wave delivers (its padded buffer's first ``rows`` rows),
-    so the next stage's forward sees identical inputs under either hand-off."""
+    wide bfloat16 activations at unaligned row counts: the same tensor the wave
+    delivers (its padded buffer's first ``rows`` rows), so the next stage's
+    forward sees identical inputs under either hand-off."""
     import sys
 
     module = sys.modules[__name__]
     template = {
-        "hidden_states": ((Q38_WIDTH,), torch.bfloat16),
-        "residual": ((Q38_WIDTH,), torch.bfloat16),
+        "hidden_states": ((WIDE_WIDTH,), torch.bfloat16),
+        "residual": ((WIDE_WIDTH,), torch.bfloat16),
     }
     monkeypatch.setattr(module, "_template", lambda side: dict(template))
     transport, rings = _build(monkeypatch, stages=2)
@@ -822,8 +822,7 @@ def test_q38_the_ring_delivers_the_senders_bytes_unchanged(monkeypatch):
         sender.warmup()
         for rows in rows_list:
             assert sender.start_forward(rows) is None
-            h = torch.randn((rows, Q38_WIDTH), generator=gen).to(torch.bfloat16)
-            # qwen4_exp hands on a zero residual: the sum is exact
+            h = torch.randn((rows, WIDE_WIDTH), generator=gen).to(torch.bfloat16)
             r = torch.zeros_like(h)
             sent.append(h + r)
             sender.end_forward({"hidden_states": h, "residual": r}, rows)
@@ -849,18 +848,18 @@ def test_q38_the_ring_delivers_the_senders_bytes_unchanged(monkeypatch):
     assert not any(t.is_alive() for t in threads)
     assert len(got) == len(sent) == len(rows_list)
     for a, b, rows in zip(sent, got, rows_list):
-        assert b.shape == (rows, Q38_WIDTH) and b.dtype == torch.bfloat16
+        assert b.shape == (rows, WIDE_WIDTH) and b.dtype == torch.bfloat16
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))
         # the wave's view of the same forward: its padded buffer's first rows
         padded = torch.cat(
-            [a, torch.zeros((MAX_ROWS - rows, Q38_WIDTH), dtype=a.dtype)]
+            [a, torch.zeros((MAX_ROWS - rows, WIDE_WIDTH), dtype=a.dtype)]
         )
         assert torch.equal(padded[:rows].view(torch.int16), b.view(torch.int16))
     # only the forward's own rows travel (the wave pads every launch)
     assert [rows for _, rows in transport.sends[1:]] == rows_list
 
 
-def test_q38_every_device_logs_that_its_self_test_passed(monkeypatch):
+def test_every_device_logs_that_its_self_test_passed(monkeypatch):
     lines = []
     real_info = pp_ring.logger.info
 
