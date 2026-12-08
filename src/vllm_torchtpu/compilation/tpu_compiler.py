@@ -274,6 +274,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LIBRARY_PATH",
     # Host-only spec-decode staging knob: never affects compiled model graphs.
     "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS",
+    # Draft ASM host-only check/window switches (VLLM_TPU_DRAFT_ASM_FOLD,
+    # _CARRY_LOOP, _ONE, and _CAP alter compiled programs and remain hashed).
+    "VLLM_TPU_DRAFT_ASM_CHECK_STEPS",
+    "VLLM_TPU_DRAFT_ASM_AB",
+    "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB",
+    "VLLM_TPU_DRAFT_ASM_ONE_AB",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
