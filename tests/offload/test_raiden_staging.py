@@ -127,7 +127,7 @@ class _StagedPath:
 
     def __init__(self, pools: list[np.ndarray], rows: int, layout=None):
         self.layout = layout or _layout(pools, rows)
-        self.pack = jax.jit(rs.make_pack_fn(self.layout))
+        self.pack = jax.jit(rs.make_pack_fn(self.layout, interpret=True))
         self.unpack = jax.jit(rs.make_unpack_fn(self.layout, interpret=True))
         self.staging = jnp.zeros(self.layout.staging_shape, jnp.int8)
         self.host: dict[int, bytes] = {}
@@ -295,12 +295,21 @@ class TestWideDtypeUnpack(unittest.TestCase):
         ((NUM_BLOCKS, 17, 4, 128), "uint8"),
     ]
 
-    def _pools(self, seed):
+    # Two adjacent split-2 pools in one run, and a rank-2 array (XLA ops).
+    SPLIT_GEOMETRIES = [
+        ((NUM_BLOCKS * 2, 16, 128), "bfloat16"),
+        ((NUM_BLOCKS * 2, 16, 128), "bfloat16"),
+        ((NUM_BLOCKS * 2, 4, 128), "float32"),
+        ((NUM_BLOCKS * 2, 4, 128), "float32"),
+        ((NUM_BLOCKS, 256), "uint8"),
+    ]
+
+    def _pools(self, seed, geometries=None):
         # Finite floats: every arm moves bits, but a NaN payload is not what is
         # under test here.
         rng = np.random.default_rng(seed)
         out = []
-        for shape, dtype in self.GEOMETRIES:
+        for shape, dtype in geometries or self.GEOMETRIES:
             if dtype == "uint8":
                 out.append(rng.integers(0, 256, size=shape, dtype=np.uint8))
             else:
@@ -312,8 +321,11 @@ class TestWideDtypeUnpack(unittest.TestCase):
         layout = _layout(self._pools(0), 8)
         self.assertEqual(rs._matmul_runs(layout), [(1, 4), (4, 5)])
 
-    def test_matches_legacy(self):
-        pools, dst = self._pools(0), self._pools(1)
+    def test_matches_legacy_split_runs(self):
+        self.test_matches_legacy(self.SPLIT_GEOMETRIES)
+
+    def test_matches_legacy(self, geometries=None):
+        pools, dst = self._pools(0, geometries), self._pools(1, geometries)
         src_blocks, dst_blocks = [3, 7, 1, 11], [5, 9, 2, 0]
         slots = [100 + i for i in range(len(src_blocks))]
         legacy = _LegacyPath(pools)
@@ -337,6 +349,50 @@ class TestWideDtypeUnpack(unittest.TestCase):
             want = raw.view(np.uint8).copy().view("<" + np.dtype(view).str[1:])
             self.assertEqual(got.shape, want.shape)
             self.assertEqual(got.view(view).tobytes(), want.tobytes())
+
+
+class TestPageKernels(unittest.TestCase):
+    """page_scatter's kernels, interpreted, with several pool groups."""
+
+    SHAPES = [
+        ((10, 2, 4, 128), np.uint8),
+        ((10, 8, 128), np.float32),
+        ((10, 3, 5), np.float32),
+        ((10, 16, 128), np.int8),
+    ]
+
+    def _pools(self, seed):
+        rng = np.random.default_rng(seed)
+        return [
+            jnp.asarray(rng.integers(-100, 100, size=s).astype(d))
+            for s, d in self.SHAPES
+        ]
+
+    def test_gather_matches_take(self):
+        from vllm_torchtpu.kernels.page_scatter import gather_pages
+
+        pools = self._pools(0)
+        idx = jnp.asarray([7, 2, 7, 0], jnp.int32)
+        got = gather_pages(pools, idx, group_bytes=1024, interpret=True)
+        for g, p in zip(got, pools):
+            np.testing.assert_array_equal(np.asarray(g), np.asarray(p)[np.asarray(idx)])
+
+    def test_scatter_matches_set(self):
+        from vllm_torchtpu.kernels.page_scatter import scatter_pages
+
+        pools, src = self._pools(0), self._pools(1)
+        # A repeated index carries the same page, as pad_pairs makes it.
+        idx = jnp.asarray([3, 9, 1, 3], jnp.int32)
+        pages = [p[jnp.asarray([4, 5, 6, 4])] for p in src]
+        got = scatter_pages(pools, pages, idx, group_bytes=1024, interpret=True)
+        for g, p, v in zip(got, pools, pages):
+            np.testing.assert_array_equal(np.asarray(g), np.asarray(p.at[idx].set(v)))
+
+    def test_rank_two_is_refused(self):
+        from vllm_torchtpu.kernels.page_scatter import gather_pages
+
+        with self.assertRaises(ValueError):
+            gather_pages([jnp.zeros((4, 128))], jnp.zeros((1,), jnp.int32))
 
 
 class TestStagingHelpers(unittest.TestCase):
@@ -410,7 +466,7 @@ def _torch_programs(layout):
         raw = np.array(arr).view(np.uint8).reshape(t.view(torch.uint8).shape)
         t.view(torch.uint8).copy_(torch.from_numpy(raw))
 
-    pack_fn = rs.make_pack_fn(layout)
+    pack_fn = rs.make_pack_fn(layout, interpret=True)
     unpack_fn = rs.make_unpack_fn(layout, interpret=True)
 
     def run_pack(staging, pools, blocks, rows):

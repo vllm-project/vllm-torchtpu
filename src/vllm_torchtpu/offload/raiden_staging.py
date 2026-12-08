@@ -81,6 +81,10 @@ STAGING_MAX_CHUNK_PAIRS = 128
 STAGING_MAX_INTERMEDIATE_BYTES = 1 << 30
 _INT32_MAX_BYTES = (1 << 31) - 1
 
+# Largest staging row the pack writes through `page_scatter`, which double-
+# buffers a row in and out of VMEM; longer rows take the XLA scatter.
+MAX_PAGED_ROW_BYTES = 8 << 20
+
 # Internal ids of the staged parts handed to the manager; above any base job
 # id (vLLM counts those from 0).
 _PART_ID_BASE = 1 << 48
@@ -385,22 +389,55 @@ def _from_bytes(b, n: int, pool: PoolGeometry, split: int):
     return jax.lax.bitcast_convert_type(b.reshape(shape), dtype)
 
 
-def make_pack_fn(layout: StagingLayout) -> Callable:
+def make_pack_fn(layout: StagingLayout, *, interpret: bool = False) -> Callable:
     """`(staging, pools, blocks, rows) -> staging'`: row `rows[i]` of the
-    staging buffer gets every page of block `blocks[i]`, in layout order."""
+    staging buffer gets every page of block `blocks[i]`, in layout order.
+    `interpret` runs the page kernels in the Pallas interpreter (off TPU)."""
     import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.page_scatter import gather_pages, scatter_pages
+
+    runs = _matmul_runs(layout)
 
     def pack(staging, pools, blocks, rows):
         n = blocks.shape[0]
-        parts = []
-        for pool, geom in zip(pools, layout.pools):
-            split = geom.split(layout.num_blocks)
-            parts.append(_to_bytes(pool[_expand(blocks, split)], n))
+        by_split: dict[int, list[int]] = {}
+        for k, geom in enumerate(layout.pools):
+            by_split.setdefault(geom.split(layout.num_blocks), []).append(k)
+        pages: dict[int, Any] = {}
+        for split, ks in by_split.items():
+            idx = _expand(blocks, split)
+            paged = [k for k in ks if pools[k].ndim >= 3]
+            if paged:
+                got = gather_pages([pools[k] for k in paged], idx, interpret=interpret)
+                pages.update(zip(paged, got))
+            # Rank-2 arrays: outside the page kernels' tiling (page_scatter).
+            pages.update((k, pools[k][idx]) for k in ks if pools[k].ndim < 3)
+        parts: dict[int, Any] = {}
+        for start, end in runs:
+            # (n, pool, split * page): each row holds its pools back to back.
+            words = jnp.stack(
+                [pages[k].reshape(n, -1) for k in range(start, end)], axis=1
+            )
+            parts[start] = _bytes_from_words(words.reshape(-1, STAGING_LANES)).reshape(
+                n, -1
+            )
+        row, k = [], 0
+        while k < len(layout.pools):
+            run = next((r for r in runs if r[0] == k), None)
+            if run is not None:
+                row.append(parts[k])
+                k = run[1]
+            else:
+                row.append(_to_bytes(pages[k], n))
+                k += 1
         pad = layout.row_bytes - layout.payload_bytes
         if pad:
-            parts.append(jnp.zeros((n, pad), jnp.int8))
-        data = jnp.concatenate(parts, axis=1).reshape((n,) + layout.staging_shape[1:])
-        return staging.at[rows].set(data)
+            row.append(jnp.zeros((n, pad), jnp.int8))
+        data = jnp.concatenate(row, axis=1).reshape((n,) + layout.staging_shape[1:])
+        if layout.row_bytes > MAX_PAGED_ROW_BYTES:
+            return staging.at[rows].set(data)
+        return scatter_pages([staging], [data], rows, interpret=interpret)[0]
 
     return pack
 
@@ -455,10 +492,34 @@ def _words_from_byte_rows(x, dtype):
     return jax.lax.bitcast_convert_type(out.astype(uint), dtype)
 
 
+def _bytes_from_words(w):
+    """`(m, 128)` of a 2- or 4-byte dtype -> `(m, 128 * itemsize)` int8
+    little-endian bytes, bit-exact: the inverse of `_words_from_byte_rows`,
+    a one-hot matmul placing byte `k` of word `j` at lane `itemsize * j + k`."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    size = w.dtype.itemsize
+    assert size in (2, 4) and w.shape[-1] == STAGING_LANES, (w.dtype, w.shape)
+    uint = jnp.uint16 if size == 2 else jnp.uint32
+    u = jax.lax.bitcast_convert_type(w, uint).astype(jnp.uint32)
+    planes = jnp.concatenate([(u >> (8 * k)) & 0xFF for k in range(size)], axis=1)
+    j = np.arange(STAGING_LANES * size)
+    onehot = np.zeros((j.size, j.size), np.float32)
+    onehot[j, size * (j % STAGING_LANES) + j // STAGING_LANES] = 1.0
+    out = jnp.dot(
+        planes.astype(jnp.bfloat16),
+        jnp.asarray(onehot, jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    )
+    return jax.lax.bitcast_convert_type(out.astype(jnp.uint8), jnp.int8)
+
+
 def _matmul_runs(layout: StagingLayout) -> list[tuple[int, int]]:
     """`[start, end)` runs of consecutive pools of one 2- or 4-byte geometry
-    whose pages are whole 128-byte staging lines: each run is decoded by one
-    `_words_from_byte_rows`."""
+    whose pages are whole 128-byte staging lines and whole 128-element rows:
+    each run is converted by one `_words_from_byte_rows` / `_bytes_from_words`."""
     runs: list[tuple[int, int]] = []
     pools = layout.pools
     i = 0
@@ -469,7 +530,7 @@ def _matmul_runs(layout: StagingLayout) -> list[tuple[int, int]]:
         if (
             pools[i].itemsize in (2, 4)
             and layout.offsets[i] % STAGING_LANES == 0
-            and layout.page_bytes[i] % STAGING_LANES == 0
+            and layout.page_bytes[i] % (STAGING_LANES * pools[i].itemsize) == 0
         ):
             runs.append((i, j))
         i = j
@@ -511,14 +572,21 @@ def make_unpack_fn(layout: StagingLayout, *, interpret: bool = False) -> Callabl
                 vals[k] = _from_bytes(data[:, off : off + page], n, geom, split)
         out = list(pools)
         for split, ks in by_split.items():
-            new = scatter_pages(
-                [pools[k] for k in ks],
-                [vals[k] for k in ks],
-                _expand(blocks, split),
-                interpret=interpret,
-            )
-            for k, pool in zip(ks, new):
-                out[k] = pool
+            idx = _expand(blocks, split)
+            paged = [k for k in ks if pools[k].ndim >= 3]
+            if paged:
+                new = scatter_pages(
+                    [pools[k] for k in paged],
+                    [vals[k] for k in paged],
+                    idx,
+                    interpret=interpret,
+                )
+                for k, pool in zip(paged, new):
+                    out[k] = pool
+            # Rank-2 arrays: outside the page kernels' tiling (page_scatter).
+            for k in ks:
+                if pools[k].ndim < 3:
+                    out[k] = pools[k].at[idx].set(vals[k])
         return out
 
     return unpack

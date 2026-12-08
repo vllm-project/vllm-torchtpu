@@ -11,13 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""In-place scatter of whole pages into many KV pools at once.
+"""Scatter and gather of whole pages across many KV pools at once.
 
-``pool.at[idx].set(pages)`` costs one XLA scatter per pool, and a scatter of
-a few rows into a large pool runs far below HBM bandwidth. Here one
-``pallas_call`` per group of pools walks the indices on its grid: each step
-pipelines one page of every pool in the group through VMEM into the
-aliased pool, so the cost is the bytes written plus one call per group.
+``pool.at[idx].set(pages)`` / ``pool[idx]`` cost one XLA op per pool, and a
+scatter of a few rows into a large pool runs far below HBM bandwidth. Here
+one ``pallas_call`` per group of pools walks the indices on its grid: each
+step pipelines one page of every pool in the group through VMEM, so the cost
+is the bytes moved plus one call per group. ``partial_kv_update`` holds the
+one-pool scatter of the same shape, with a rank-2 path; these take pools of
+rank >= 3 only.
 """
 
 from collections.abc import Sequence
@@ -55,13 +57,67 @@ def _groups(pools: Sequence[jax.Array], group_bytes: int) -> list[list[int]]:
     return groups
 
 
-def _copy_kernel(num_pools: int):
+def _copy_kernel(num_pools: int, outs_from: int):
     def kernel(_indices_ref, *refs):
-        pages, outs = refs[:num_pools], refs[2 * num_pools :]
+        pages, outs = refs[:num_pools], refs[outs_from:]
         for page, out in zip(pages, outs):
             out[...] = page[...]
 
     return kernel
+
+
+def _check_rank(pools) -> None:
+    for pool in pools:
+        if pool.ndim < 3:
+            raise ValueError(
+                f"pool {pool.shape}: a one-row block of a rank-2 array breaks the "
+                "TPU tiling rule; use partial_kv_update.pallas_scatter_slots"
+            )
+
+
+def _gather_group(pools, indices, interpret: bool):
+    k = len(pools)
+
+    def block(shape, index_map):
+        rest = (0,) * (len(shape) - 1)
+        return pl.BlockSpec(
+            (1,) + tuple(shape[1:]), lambda i, s: (index_map(i, s),) + rest
+        )
+
+    vmem = 4 * sum(_page_bytes(p) for p in pools) + _VMEM_HEADROOM_BYTES
+    n = indices.shape[0]
+    return pl.pallas_call(
+        _copy_kernel(k, outs_from=k),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(n,),
+            in_specs=[block(p.shape, lambda i, s: s[i]) for p in pools],
+            out_specs=[block(p.shape, lambda i, s: i) for p in pools],
+        ),
+        out_shape=[jax.ShapeDtypeStruct((n,) + p.shape[1:], p.dtype) for p in pools],
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem),
+        interpret=interpret,
+    )(indices, *pools)
+
+
+def gather_pages(
+    pools: Sequence[jax.Array],
+    indices: jax.Array,
+    *,
+    group_bytes: int = DEFAULT_GROUP_BYTES,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """``[pool[indices] for pool in pools]``.
+
+    pools:   arrays of shape ``(rows, *page)``, rank >= 3.
+    indices: ``(n,)`` int32 rows.
+    interpret: run the kernel in the Pallas interpreter (off TPU).
+    """
+    _check_rank(pools)
+    out: list[jax.Array] = []
+    for group in _groups(pools, group_bytes):
+        out += _gather_group([pools[i] for i in group], indices, interpret)
+    return out
 
 
 def _scatter_group(pools, pages, indices, interpret: bool):
@@ -75,7 +131,7 @@ def _scatter_group(pools, pages, indices, interpret: bool):
 
     vmem = 4 * sum(_page_bytes(p) for p in pools) + _VMEM_HEADROOM_BYTES
     return pl.pallas_call(
-        _copy_kernel(k),
+        _copy_kernel(k, outs_from=2 * k),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(indices.shape[0],),
@@ -101,11 +157,13 @@ def scatter_pages(
 ) -> list[jax.Array]:
     """``pools[p][indices[i]] = pages[p][i]`` for every pool, in place.
 
-    pools:   arrays of shape ``(rows, *page)``; aliased with the outputs.
+    pools:   arrays of shape ``(rows, *page)``, rank >= 3; aliased with the
+             outputs.
     pages:   ``pages[p]`` of shape ``(len(indices), *pools[p].shape[1:])``.
     indices: ``(n,)`` int32 rows; a repeated index must carry equal pages.
     interpret: run the kernel in the Pallas interpreter (off TPU).
     """
+    _check_rank(pools)
     if len(pools) != len(pages):
         raise ValueError(f"{len(pools)} pools but {len(pages)} page arrays")
     for pool, page in zip(pools, pages):
