@@ -703,6 +703,61 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
+    """Whether any layer has head_dim 64, whose RPA kernel takes only
+    HEAD_ALONG_SUBLANE pages.
+
+    `ModelConfig.get_head_size()` collapses differing layers with max(), so this
+    also checks each layer's typed ModelArchitectureConfig view.
+    """
+    arch_config = model_config.model_arch_config
+    return model_config.get_head_size() == 64 or any(
+        arch_config[i].head_size == 64
+        for i in range(arch_config.total_num_hidden_layers)
+    )
+
+
+# Chain drafters whose draft attention is causal and runs the target's kernel.
+_SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp", "eagle", "eagle3"})
+
+
+def _prefers_seq_along_lane_for_spec(vllm_config: VllmConfig) -> bool:
+    """Whether `--attention-backend CUSTOM` should prefer SEQ_ALONG_LANE (HND)
+    pages for this speculative config when VLLM_KV_CACHE_LAYOUT is unset.
+
+    The verify forward runs batched RPA's DECODE stage with K+1 query tokens
+    per request. On HEAD_ALONG_SUBLANE pages that call costs ~21x the 1-token
+    call for Qwen3.5-397B MTP K=3 at 128 requests (#2953). SEQ_ALONG_LANE has
+    the triple-buffered KV DMA pipeline.
+
+    Each check below keeps a config off a kernel that reads only
+    HEAD_ALONG_SUBLANE pages, or off a path with its own layout rules.
+    """
+    spec = vllm_config.speculative_config
+    model_config = vllm_config.model_config
+    if spec is None or model_config is None:
+        return False
+    if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS or model_config.use_mla:
+        return False
+    parallel = vllm_config.parallel_config
+    tp = parallel.tensor_parallel_size
+    # A tp=1 draft runs the local RPA kernel, which takes no kv_layout. The
+    # runner binds it to a tp=1 draft under a sharded target, and the export
+    # binds it to every tp=1 draft.
+    if tp == 1 or spec.draft_tensor_parallel_size != tp:
+        return False
+    # PCP streaming under HND needs an FP8 KV cache, and both legs of a KV
+    # connector must agree on the layout; leave those to the user.
+    if parallel.prefill_context_parallel_size > 1:
+        return False
+    if vllm_config.kv_transfer_config is not None:
+        return False
+    return not any(
+        config is not None and _has_head_size_64_layer(config)
+        for config in (model_config, spec.draft_model_config)
+    )
+
+
 class TpuPlatform(Platform):
     # Registered via the `vllm.platform_plugins` entry point in pyproject.toml.
     _enum = PlatformEnum.OOT
@@ -1202,22 +1257,23 @@ class TpuPlatform(Platform):
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
+        elif backend is PallasBatchedRPAAttentionBackend and (
+            _prefers_seq_along_lane_for_spec(vllm_config)
+        ):
+            # Most preferred first; VLLM_KV_CACHE_LAYOUT=NHD still wins.
+            supported = ["LBHNC", "LBNHC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
-        # ModelConfig.get_head_size() collapses differing layers with max(), so
-        # also check each layer's typed ModelArchitectureConfig view.
-        if layout is VllmKVCacheLayout.LBHNC and vllm_config.model_config is not None:
-            arch_config = vllm_config.model_config.model_arch_config
-            has_hd64_layer = vllm_config.model_config.get_head_size() == 64 or any(
-                arch_config[i].head_size == 64
-                for i in range(arch_config.total_num_hidden_layers)
+        if (
+            layout is VllmKVCacheLayout.LBHNC
+            and vllm_config.model_config is not None
+            and _has_head_size_64_layer(vllm_config.model_config)
+        ):
+            raise NotImplementedError(
+                "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
+                "layout, which the head_dim==64 RPA kernel does not "
+                "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
             )
-            if has_hd64_layer:
-                raise NotImplementedError(
-                    "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
-                    "layout, which the head_dim==64 RPA kernel does not "
-                    "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
-                )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(
             vllm_config,

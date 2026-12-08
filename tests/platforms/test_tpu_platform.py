@@ -610,6 +610,114 @@ class TestTpuPlatform:
             with pytest.raises(TypeError, match="not a PallasAttentionBackend"):
                 TpuPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize(
+        "prefers,env_layout,expected",
+        [
+            (True, None, "LBHNC"),
+            (True, "NHD", "LBNHC"),
+            (False, None, "LBNHC"),
+            (False, "HND", "LBHNC"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_custom_backend_kv_layout_follows_spec_preference(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        prefers,
+        env_layout,
+        expected,
+    ):
+        """#2953: CUSTOM puts SEQ_ALONG_LANE first when the speculative config
+        allows it, and an explicit VLLM_KV_CACHE_LAYOUT still wins."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if env_layout is None:
+            monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
+        monkeypatch.setattr(
+            tpu_platform, "_prefers_seq_along_lane_for_spec", lambda _: prefers
+        )
+        vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.model_config.get_head_size = lambda: 128
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.cache_config.kv_cache_layout == expected
+
+    @staticmethod
+    def _spec_layout_config(**overrides):
+        """The #2953 shape: Qwen3.5 MTP K=3 at TP8 on hd256 attention."""
+
+        def model(head_size, use_mla=False):
+            arch_config = MagicMock(total_num_hidden_layers=2)
+            arch_config.__getitem__.return_value.head_size = head_size
+            return SimpleNamespace(
+                use_mla=use_mla,
+                model_arch_config=arch_config,
+                get_head_size=lambda: head_size,
+            )
+
+        fields = dict(
+            method="mtp",
+            tp=8,
+            draft_tp=8,
+            pcp=1,
+            kv_transfer_config=None,
+            use_mla=False,
+            head_size=256,
+            draft_head_size=256,
+        )
+        fields.update(overrides)
+        return SimpleNamespace(
+            model_config=model(fields["head_size"], fields["use_mla"]),
+            speculative_config=SimpleNamespace(
+                method=fields["method"],
+                draft_tensor_parallel_size=fields["draft_tp"],
+                draft_model_config=model(fields["draft_head_size"]),
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=fields["tp"],
+                prefill_context_parallel_size=fields["pcp"],
+            ),
+            kv_transfer_config=fields["kv_transfer_config"],
+        )
+
+    @pytest.mark.parametrize(
+        "overrides,prefers",
+        [
+            ({}, True),
+            ({"method": "eagle3"}, True),
+            ({"method": "eagle"}, True),
+            # Block drafters attend non-causally inside the draft block.
+            ({"method": "dflash"}, False),
+            ({"method": "dspark"}, False),
+            ({"method": "ngram"}, False),
+            ({"use_mla": True}, False),
+            # A tp=1 draft runs the local kernel, which takes no kv_layout.
+            ({"tp": 8, "draft_tp": 1}, False),
+            ({"tp": 1, "draft_tp": 1}, False),
+            ({"pcp": 2}, False),
+            ({"kv_transfer_config": object()}, False),
+            ({"head_size": 64}, False),
+            ({"draft_head_size": 64}, False),
+        ],
+    )
+    def test_prefers_seq_along_lane_for_spec(self, overrides, prefers):
+        config = self._spec_layout_config(**overrides)
+        assert tpu_platform._prefers_seq_along_lane_for_spec(config) is prefers
+
+    def test_prefers_seq_along_lane_needs_speculation(self):
+        config = self._spec_layout_config()
+        config.speculative_config = None
+        assert tpu_platform._prefers_seq_along_lane_for_spec(config) is False
+
     @patch.dict("os.environ", {"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"})
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
