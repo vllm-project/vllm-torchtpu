@@ -132,6 +132,20 @@ def test_rollback_restores_removed_blocks_on_exception():
     assert sorted(b.block_id for b in fq.items) == [1, 2, 3]
 
 
+def _make_offload_connector(offload_sched):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    child = TPURaidenOffloadingConnector.__new__(TPURaidenOffloadingConnector)
+    child.connector_scheduler = offload_sched
+    multi = MultiConnector.__new__(MultiConnector)
+    multi._connectors = [SimpleNamespace(), child]
+    return multi
+
+
 def test_host_tier_touch_calls_manager_touch():
     touched: list[bytes] = []
     manager = SimpleNamespace(touch=lambda keys, ctx: touched.extend(keys))
@@ -154,11 +168,7 @@ def test_host_tier_touch_calls_manager_touch():
         config=SimpleNamespace(kv_group_configs=(attn_cfg, state_cfg)),
         host_resident_tokens=lambda req, local: 32 if local == 16 else 0,
     )
-    child = SimpleNamespace(
-        host_tier_hit_tokens=lambda r, local: 32,
-        connector_scheduler=offload_sched,
-    )
-    multi = SimpleNamespace(sub_connectors=[SimpleNamespace(), child])
+    multi = _make_offload_connector(offload_sched)
     req = SimpleNamespace(
         request_id="r1",
         num_tokens=50,
@@ -171,6 +181,88 @@ def test_host_tier_touch_calls_manager_touch():
         make_offload_key(b"b2", 4),
         make_offload_key(b"b2", 0),
     ]
+
+
+def test_host_tier_touch_divergent_hits_and_fallback(monkeypatch):
+    touched: list[bytes] = []
+    manager = SimpleNamespace(touch=lambda keys, ctx: touched.extend(keys))
+    attn_cfg = SimpleNamespace(
+        group_idx=4,
+        tokens_per_chunk=16,
+        hashes_per_chunk=1,
+        sliding_window_size_in_chunks=None,
+        is_eagle_group=False,
+    )
+    req = SimpleNamespace(
+        request_id="r1",
+        num_tokens=66,
+        block_hashes=[b"b0", b"b1", b"b2", b"b3"],
+    )
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_DIVERGENT_HITS", "1")
+
+    # Divergent hit: host_resident_tokens(req, attn_tokens=32) -> 32, starts at chunk 2.
+    offload_sched = SimpleNamespace(
+        _raiden_manager=manager,
+        config=SimpleNamespace(kv_group_configs=(attn_cfg,)),
+        host_resident_tokens=lambda r, local: 32 if local == 32 else 16,
+    )
+    multi = _make_offload_connector(offload_sched)
+    n = arrival_touch.touch_host_tier_prefix(
+        multi, req, convergent_tokens=16, attn_tokens=32
+    )
+    assert n == 2
+    assert touched == [
+        make_offload_key(b"b2", 4),
+        make_offload_key(b"b3", 4),
+    ]
+
+    # Fallback: host_resident_tokens(req, 32) == 0 -> uses convergent_tokens=16.
+    touched.clear()
+    offload_sched_fb = SimpleNamespace(
+        _raiden_manager=manager,
+        config=SimpleNamespace(kv_group_configs=(attn_cfg,)),
+        host_resident_tokens=lambda r, local: 0 if local == 32 else 16,
+    )
+    multi_fb = _make_offload_connector(offload_sched_fb)
+    n_fb = arrival_touch.touch_host_tier_prefix(
+        multi_fb, req, convergent_tokens=16, attn_tokens=32
+    )
+    assert n_fb == 1
+    assert touched == [make_offload_key(b"b1", 4)]
+
+
+def test_hbm_touch_sliding_window_group_probes_trailing_window():
+    """Sliding-window groups with block 0 absent must not zero out hits."""
+    a0, a1, a2 = _FakeFreeBlock(10), _FakeFreeBlock(11), _FakeFreeBlock(12)
+    sw2 = _FakeFreeBlock(32)
+    ckpt = _FakeFreeBlock(20)
+    other = _FakeFreeBlock(99)
+    fq = _FakeFreeQueue([a0, a1, a2, sw2, ckpt, other])
+    cached = {
+        (b"h0", (1,)): [a0],
+        (b"h1", (1,)): [a1],
+        (b"h2", (1,)): [a2],
+        # Sliding-window group 2 only caches trailing block h2 (h0/h1 dropped).
+        (b"h2", (2,)): [sw2],
+        (b"h2", (0,)): [ckpt],
+    }
+    pool = SimpleNamespace(
+        hash_block_size=16,
+        free_block_queue=fq,
+        get_cached_block=lambda h, gids: cached.get((h, tuple(gids))),
+    )
+    moved, conv_tok, attn_tok = arrival_touch._touch_hbm_blocks(
+        pool,
+        [b"h0", b"h1", b"h2"],
+        num_tokens=3 * 16 + 1,
+        attn_gids=[1],
+        state_gids=[0],
+        sw_groups=[(2, 1)],
+    )
+    assert attn_tok == 3 * 16
+    assert conv_tok == 3 * 16
+    assert moved == 5
+    assert [b.block_id for b in fq.items] == [99, 12, 32, 11, 10, 20]
 
 
 def test_patch_inert_when_default_off(monkeypatch):
