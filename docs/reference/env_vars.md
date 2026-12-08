@@ -232,7 +232,7 @@ See [RL Weight Sync](../user_guide/rl_weight_sync.md) for the full workflow, cal
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) forwarded to Ray workers via `TpuPlatform.additional_env_vars`. Read directly inside native `tpu_sync` during NUMA-local NIC discovery (no Python constructor parameter exists on `tpu_sync.WeightSynchronizer` to pass a NIC allowlist, so it must travel via the worker process environment). |
+| `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) forwarded to Ray workers via `TpuPlatform.additional_env_vars`. Read directly inside native `tpu_sync` during NUMA-local NIC discovery because `tpu_sync.WeightSynchronizer` has no Python constructor parameter for a NIC allowlist yet (tracked in [#4341](https://github.com/vllm-project/vllm-torchtpu/issues/4341)). |
 
 ### `--additional-config` & `WeightTransferEngine` options
 
