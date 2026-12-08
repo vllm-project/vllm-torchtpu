@@ -347,6 +347,18 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _update_num_xla_graphs=lambda *_args: None,
         _prepare_inputs=prepare_inputs,
         forward_model=forward_model,
+        # The adapter path forwards through _forward_model_with_kwargs; route it
+        # to the same stand-in so tests see the adapter's kwargs.
+        _forward_model_with_kwargs=lambda ids, pos, embeds, inter, kw: (
+            forward_model(
+                input_ids=ids,
+                positions=pos,
+                inputs_embeds=embeds,
+                intermediate_tensors=inter,
+                model_kwargs=kw,
+            )
+        ),
+        model_adapter=None,
     )
     attributes.update(overrides)
     runner = SimpleNamespace(**attributes)
