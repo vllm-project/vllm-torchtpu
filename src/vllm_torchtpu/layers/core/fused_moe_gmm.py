@@ -285,6 +285,8 @@ def gmm_wrapper(
 # Rows per block of the rank contraction: the triangular matmul is B x B, so this
 # trades that against the number of blocks.
 _COUNTING_SORT_BLOCK = 512
+# Rows the rank matmul is exact for on TPU (32768 rows came back wrong).
+_COUNTING_SORT_MAX_ROWS = 16384
 
 
 def _counting_sort_positions(
@@ -300,6 +302,8 @@ def _counting_sort_positions(
     fall out of the same histogram, which is exactly `group_sizes`.
     """
     m = sort_keys.shape[0]
+    if m > _COUNTING_SORT_MAX_ROWS:
+        return None, None
     block = min(_COUNTING_SORT_BLOCK, m)
     if num_buckets > block:
         # XLA miscompiles the rank matmul here on jaxlib 0.10.2 + libtpu
