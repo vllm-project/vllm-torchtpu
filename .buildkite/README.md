@@ -9,7 +9,7 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
 | `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
-| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `functional` (auto-selected by slug) | Unit, integration, verify, and light perf |
+| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `functional` (auto-selected by slug) | CPU checks, test wheels, unit, integration, verify, and light perf |
 | `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `performance` (auto-selected by slug) | Light and heavy perf/eval |
 | `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
 | `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC | `default` + `torch-tpu` leg (auto-selected by slug); schedule adds `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
