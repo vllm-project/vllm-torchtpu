@@ -769,6 +769,7 @@ def test_attention_backend_keeps_flat_2d_ql_nope_and_q_pe_for_sparse_dcp(monkeyp
     heads = local_heads * dcp_size
     impl = object.__new__(PallasMLAttentionBackendImpl)
     impl.dcp_size = dcp_size
+    impl.pcp_kv_gather = False
     impl._get_kv_scales = lambda layer: (None, None, None)
 
     recorded = []
