@@ -177,6 +177,9 @@ def test_the_steps_in_flight_are_raised_once(monkeypatch, queue):
 def test_the_knob_sets_the_extra_steps_for_every_stage_count(monkeypatch):
     monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "2")
     assert [pp_engine.buffered_extra_steps(s) for s in (2, 4, 8)] == [2, 2, 2]
+    # 1, the smallest value, is accepted
+    monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "1")
+    assert pp_engine.buffered_extra_steps(8) == 1
     # an empty value reads as unset: half the stage count
     monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "")
     assert pp_engine.buffered_extra_steps(8) == 4
@@ -214,7 +217,7 @@ def test_fewer_than_one_extra_step_is_refused(monkeypatch, queue, value):
 def test_a_non_integer_knob_is_refused(monkeypatch, queue):
     monkeypatch.setenv("TPU_PP_BUFFERED_EXTRA_STEPS", "two")
     _bare_executor_cls(monkeypatch)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="TPU_PP_BUFFERED_EXTRA_STEPS"):
         pp_engine.patch_executor_for_pp_buffered(_config(8))
 
 

@@ -59,7 +59,12 @@ def buffered_extra_steps(stages: int) -> int:
     step waits behind every other step in flight, so fewer extra steps
     trade some of stage 0's idle time back for a shorter wait.
     """
-    configured = envs.TPU_PP_BUFFERED_EXTRA_STEPS
+    try:
+        configured = envs.TPU_PP_BUFFERED_EXTRA_STEPS
+    except ValueError as e:
+        raise ValueError(
+            f"TPU_PP_BUFFERED_EXTRA_STEPS must be an integer of at least 1: {e}"
+        ) from e
     if configured is None:
         return max(1, stages // 2)
     if configured < 1:

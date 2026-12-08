@@ -118,3 +118,4 @@ def test_pipeline_knobs_do_not_change_the_compile_cache_key():
     assert "TPU_PP_EQUAL_COST_CHUNKS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_CHUNK_SLACK" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_HANDOFF_DEPTH" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert "TPU_PP_BUFFERED_EXTRA_STEPS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
