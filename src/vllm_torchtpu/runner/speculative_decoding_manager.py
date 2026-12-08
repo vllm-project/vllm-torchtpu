@@ -423,8 +423,8 @@ class SpeculativeDecodingManager:
         padded_group_indices[: group_indices.shape[0]] = group_indices
 
         # CPU -> TPU copy. Each source is a host array built for this call;
-        # staging keeps it alive until the runner's next
-        # `_wait_input_staging_fence()`.
+        # staging holds it until the wait on the first fence recorded after
+        # the upload.
         def upload(host: np.ndarray) -> torch.Tensor:
             return stage_h2d_upload(self.runner, torch.from_numpy(host))
 
