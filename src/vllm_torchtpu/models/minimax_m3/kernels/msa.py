@@ -596,8 +596,10 @@ def fold_index_heads(
 
 
 _index_fold_logged = False
-# K25 "fold": decode-sized folds only (the one-hot is rows x rows).
-_K25_FOLD_MAX_ROWS = 512
+# K25 "fold": decode-sized folds only (the one-hot is rows x rows). Up to
+# 2048 rows (4 index heads x 512 tokens) the one-hot matmul beats the row
+# gather at every decode bucket (T=192: 3.3 -> 2.0 us, T=512: 8.8 -> 5.0 us).
+_K25_FOLD_MAX_ROWS = 2048
 _k25_logged = ""
 
 
