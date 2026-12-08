@@ -271,7 +271,12 @@ def _candidates_kernel_t(
     num_visible = pos_ref[...] // block_size + 1  # [1, rows]
     # Each fold slot keeps the max of its columns and the first column
     # holding it; the slots of a chunk's sub-slices fold independently.
-    slots = _FOLD_SLOTS if chunk % _FOLD_SLOTS == 0 else chunk
+    # Row blocks wider than 256 rows fold fewer slots: one fold step stays
+    # _FOLD_VREGS vregs, and each pick's cross-sublane reductions cover more
+    # rows. Every slot keeps its first column holding the max, so the picks
+    # do not depend on the slot count.
+    slots = min(_FOLD_SLOTS, max(8, _FOLD_VREGS * 8 * 128 // rows))
+    slots = slots if chunk % slots == 0 else chunk
     iota = jax.lax.broadcasted_iota(jnp.int32, (slots, rows), 0)
     empty = (
         jnp.full((slots, rows), _NEG_INF, jnp.float32),
@@ -359,6 +364,7 @@ def _candidates_kernel_t(
 # slots per row.
 _PICK_CHUNK = 128
 _FOLD_SLOTS = 32
+_FOLD_VREGS = _FOLD_SLOTS * msa_select.DEFAULT_BLOCK_ROWS // (8 * 128)
 _NO_COLUMN = 2**30
 
 # Row blocks of a multiple of this many rows (a vreg's lanes) pick
@@ -1443,6 +1449,25 @@ def merge_head_keys(
     )(rank_array(rank), base.astype(jnp.int32)[None], candidates)
 
 
+# Row block of a prefill tile class's picks: the large tiles' rows (a whole
+# tile per block) up to this many. Per block the pick pays a fixed cost (its
+# 16 picks' cross-sublane reductions, the column copy-in) that wider blocks
+# spread over more rows: served large-class shape (1024 x 67584 f32 scores,
+# 33 live tiles, 8K-token chunk), 256 -> 1024 rows 219.5 -> 129.4 us at 167K
+# context and 120.6 -> 51.3 us at 19K (anvil tpu7x, identical picks).
+_MAX_PICK_ROWS = 1024
+
+
+def _pick_rows(block_q: int, transposed: bool) -> dict:
+    """`local_candidates`' `block_rows` for a tile class of `block_q`-row
+    tiles: a whole tile per row block for pretransposed classes whose tiles
+    hold whole multiples of the default block, else the default."""
+    default = msa_select.DEFAULT_BLOCK_ROWS
+    if transposed and block_q % default == 0 and default < block_q <= _MAX_PICK_ROWS:
+        return {"block_rows": block_q}
+    return {}
+
+
 def _class_candidates(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -1527,6 +1552,7 @@ def _class_candidates(
                 scores if transposed else scores[:, None, :],
                 col_pos,
                 live_rows=scored.num_tiles * block_q,
+                **_pick_rows(block_q, transposed),
             )
         # A token's G rows are consecutive in every tile (tiles start at
         # multiples of _ROW_ALIGN rows), so its picks move as one row of G

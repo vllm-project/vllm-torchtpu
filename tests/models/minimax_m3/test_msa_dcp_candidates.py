@@ -92,12 +92,14 @@ def test_local_candidates_matches_reference(num_tokens, num_cols, pretransposed,
         np.testing.assert_array_equal(np.asarray(g), w)
 
 
+@pytest.mark.parametrize("block_rows", [256, 512, 1024])
 @pytest.mark.parametrize("live", [700, 2048])
-def test_live_rows_pick_only_live_blocks(live):
+def test_live_rows_pick_only_live_blocks(live, block_rows):
     """With `live_rows` the picks of rows ``[0, live_rows)`` match; the
     grid stops at their last block. Each row block streams in only its
     width's columns (whole chunks and 32-column steps), alternating two
-    buffers, with garbage past the width left in HBM."""
+    buffers, with garbage past the width left in HBM. Wider row blocks
+    fold fewer slots per column step, with the same picks."""
     scores, pos = _inputs(2048, 384, dcp=2, seed=7)
     kw = dict(init_blocks=0, local_blocks=1, rank=0, dcp=2)
     got = msa_dcp.local_candidates(
@@ -105,6 +107,7 @@ def test_live_rows_pick_only_live_blocks(live):
         jnp.asarray(pos),
         block_size=BLOCK_SIZE,
         topk=TOPK,
+        block_rows=block_rows,
         live_rows=jnp.int32(live),
         interpret=True,
         **kw,
@@ -132,3 +135,12 @@ def test_reference_catches_a_wrong_tie_break():
     )[1]
     np.testing.assert_array_equal(np.asarray(got), blocks)
     assert not np.array_equal(blocks[:, ::-1], np.asarray(got))
+
+
+def test_pick_rows_take_whole_large_tiles():
+    assert msa_dcp._pick_rows(1024, True) == {"block_rows": 1024}
+    assert msa_dcp._pick_rows(512, True) == {"block_rows": 512}
+    assert msa_dcp._pick_rows(256, True) == {}  # the default already
+    assert msa_dcp._pick_rows(2048, True) == {}  # past _MAX_PICK_ROWS
+    assert msa_dcp._pick_rows(160, True) == {}  # not whole default blocks
+    assert msa_dcp._pick_rows(1024, False) == {}  # token-major scores
