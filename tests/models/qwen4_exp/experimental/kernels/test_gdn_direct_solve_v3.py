@@ -63,7 +63,7 @@ def _make_cfg(
 
 @pytest.mark.parametrize(
     "chunk,block_size",
-    [(8, 8), (16, 8), (32, 8), (32, 16), (64, 16), (23, 8), (23, 16)],
+    [(8, 8), (16, 8), (32, 8), (32, 16), (64, 8), (64, 16), (23, 8), (23, 16)],
 )
 def test_solve_triangular_rhs_matches_linalg_solve(chunk: int, block_size: int):
     rng = np.random.default_rng(100 + chunk * 7 + block_size)

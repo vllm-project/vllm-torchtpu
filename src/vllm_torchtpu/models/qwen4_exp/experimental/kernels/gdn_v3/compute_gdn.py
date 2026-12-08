@@ -123,7 +123,10 @@ def solve_triangular_rhs(
         rhs: Right-hand side [num_heads, chunk, n].
         block_size: Diagonal block size B. Blocks are solved in order; each
             block first removes the coupling to the already-solved rows with
-            one matmul and then runs a dense in-block forward substitution.
+            one matmul, then applies its diagonal block's inverse (all of
+            them precomputed together, `_invert_diag_blocks_packed`, when
+            `_packs_diag_blocks`) as one more, or else runs a dense in-block
+            forward substitution.
 
     Returns:
         x with the dtype of `strict_lower`.
@@ -146,6 +149,10 @@ def solve_triangular_rhs(
             x = x - l_block[:, :, j : j + 1] * x[:, j : j + 1, :]
         return x
 
+    packed_inv = None
+    if _packs_diag_blocks(chunk, block_size):
+        packed_inv = _invert_diag_blocks_packed(strict_lower, block_size)
+
     x_blocks = []
     for i in range(num_blocks):
         start = i * block_size
@@ -161,10 +168,83 @@ def solve_triangular_rhs(
             )
             target_b = target_b - prev_sum
 
-        l_block = strict_lower[:, start:end, start:end].astype(jnp.float32)
-        x_blocks.append(local_forward_sub(l_block, target_b).astype(out_dtype))
+        if packed_inv is not None:
+            x_block = jax.lax.dot(
+                packed_inv[..., start : start + block_size],
+                target_b,
+                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+        else:
+            l_block = strict_lower[:, start:end, start:end].astype(jnp.float32)
+            x_block = local_forward_sub(l_block, target_b)
+        x_blocks.append(x_block.astype(out_dtype))
 
     return jnp.concatenate(x_blocks, axis=1)
+
+
+# The packed inverse is laid out for 128-lane vregs (TPU v5e and later).
+_LANES = 128
+
+
+def _packs_diag_blocks(chunk: int, block_size: int) -> bool:
+    return chunk % block_size == 0 and chunk <= _LANES and _LANES % block_size == 0
+
+
+def _split_bf16x3(x: jax.Array) -> list[jax.Array]:
+    """f32 -> three bf16 parts whose f32 sum is exactly x (8 mantissa bits each)."""
+    parts = []
+    for _ in range(3):
+        part = x.astype(jnp.bfloat16)
+        parts.append(part)
+        x = x - part.astype(jnp.float32)
+    return parts
+
+
+def _invert_diag_blocks_packed(strict_lower: jax.Array, block_size: int) -> jax.Array:
+    """(I + L_ii)^-1 of every diagonal block, side by side in the lanes.
+
+    Returns [num_heads, B, lanes] with lanes [B * i, B * (i + 1)) holding block
+    i's inverse. One right-looking substitution runs over all blocks at once,
+    so each of its B - 1 steps costs one vreg per head instead of one per head
+    and block; `solve_triangular_rhs` then applies a block as one dot.
+    """
+    num_heads, chunk, _ = strict_lower.shape
+    lanes = _LANES
+    shape = (num_heads, block_size, chunk)
+    group = jax.lax.broadcasted_iota(jnp.int32, shape, 2) // block_size
+    lower = strict_lower.astype(jnp.float32)
+    packed = jnp.zeros(shape, jnp.float32)
+    for i in range(chunk // block_size):
+        rows = lower[:, i * block_size : (i + 1) * block_size, :]
+        packed = jnp.where(group == i, rows, packed)
+
+    # Column j of each block broadcast across that block's lanes, for every
+    # j, by one one-hot matmul (lane broadcasts cost an XLU op per vreg);
+    # exact, as the three bf16 parts of each value sum back to it.
+    num_cols = block_size - 1
+    sel_shape = (chunk, num_cols * lanes)
+    src = jax.lax.broadcasted_iota(jnp.int32, sel_shape, 0)
+    dst = jax.lax.broadcasted_iota(jnp.int32, sel_shape, 1)
+    one_hot = (src // block_size == dst % lanes // block_size) & (
+        src % block_size == dst // lanes
+    )
+    one_hot = jnp.where(one_hot, 1.0, 0.0).astype(jnp.bfloat16)
+    rows = num_heads * block_size
+    parts = _split_bf16x3(packed.reshape(rows, chunk))
+    cols = jax.lax.dot(
+        jnp.concatenate(parts, axis=0), one_hot, preferred_element_type=jnp.float32
+    )
+    cols = cols[:rows] + (cols[rows : 2 * rows] + cols[2 * rows :])
+
+    shape = (num_heads, block_size, lanes)
+    col = jax.lax.broadcasted_iota(jnp.int32, shape, 2) % block_size
+    row = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+    x = jnp.where(col == row, 1.0, 0.0).astype(jnp.float32)
+    for j in range(num_cols):
+        l_col = cols[:, j * lanes : (j + 1) * lanes].reshape(shape)
+        x = x - l_col * x[:, j : j + 1, :]
+    return x
 
 
 def _pack_v_head_pairs(x: jax.Array, v_per_kq_head: int) -> jax.Array:
