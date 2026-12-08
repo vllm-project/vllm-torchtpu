@@ -181,7 +181,7 @@ def _candidates_kernel_t(
     score_out_ref,
     block_out_ref,
     s_ref,
-    *,
+    *sem,
     block_size,
     topk,
     init_blocks,
@@ -190,6 +190,7 @@ def _candidates_kernel_t(
     chunk,
     pretransposed,
     step=None,
+    stream=False,
 ):
     """`_candidates_kernel` with the row block transposed in VMEM: columns
     on sublanes, rows on lanes (``pos_ref [1, rows]``, outputs ``[topk,
@@ -199,7 +200,7 @@ def _candidates_kernel_t(
     `pretransposed` scores already come as ``[columns, rows]``.
 
     Row block ``i`` scans only its first ``widths_ref[i]`` columns (a
-    multiple of `chunk` covering every block its rows see): the scores span
+    multiple of `step` covering every block its rows see): the scores span
     the whole max-model-len width, mostly past every row's context. One
     body loops over the width in `chunk`-column steps, so the code does not
     grow with the widths: with a body per static width (20 at 4,096
@@ -209,6 +210,12 @@ def _candidates_kernel_t(
     `step` (pretransposed only, a divisor of `chunk`): the widths are
     multiples of `step`, and the columns past the last whole chunk are
     scanned in `step`-column steps by a second body.
+
+    `stream` (pretransposed, sequential grid): `scores_ref` stays in HBM and
+    each row block copies in only its first ``widths_ref[i]`` columns, into
+    one of two `s_ref` slots (``[2, columns, rows]``, DMA semaphores `sem`),
+    while the previous block picks. The whole ``[columns, rows]`` block is
+    otherwise copied in for every row block, mostly columns past the width.
 
     The masked scores go to `s_ref` while the first pick folds them; every
     later pick reads them back, drops the previous pick and folds again:
@@ -220,6 +227,45 @@ def _candidates_kernel_t(
     num_steps = width % chunk // step
     tail = num_chunks * chunk
     rows = pos_ref.shape[1]
+    src, dst = scores_ref, s_ref
+    if stream:
+        i, slot = pl.program_id(0), pl.program_id(0) % 2
+
+        def copies(block, slot, op):
+            # The block's first widths[block] columns, chunks then steps.
+            n_chunks = widths_ref[block] // chunk
+            n_steps = widths_ref[block] % chunk // step
+
+            def copy(base, size):
+                op(
+                    pltpu.make_async_copy(
+                        scores_ref.at[pl.ds(base, size), pl.ds(block * rows, rows)],
+                        s_ref.at[slot, pl.ds(base, size)],
+                        sem[0].at[slot],
+                    )
+                )
+
+            def chunk_copy(j, carry):
+                copy(pl.multiple_of(j * chunk, chunk), chunk)
+                return carry
+
+            def step_copy(j, carry):
+                copy(pl.multiple_of(n_chunks * chunk + j * step, step), step)
+                return carry
+
+            jax.lax.fori_loop(0, n_chunks, chunk_copy, 0)
+            jax.lax.fori_loop(0, n_steps, step_copy, 0)
+
+        @pl.when(i == 0)
+        def _():
+            copies(i, slot, lambda c: c.start())
+
+        @pl.when(i + 1 < pl.num_programs(0))
+        def _():
+            copies(i + 1, 1 - slot, lambda c: c.start())
+
+        copies(i, slot, lambda c: c.wait())
+        src = dst = s_ref.at[slot]
     num_visible = pos_ref[...] // block_size + 1  # [1, rows]
     # Each fold slot keeps the max of its columns and the first column
     # holding it; the slots of a chunk's sub-slices fold independently.
@@ -268,7 +314,7 @@ def _candidates_kernel_t(
             block = scores_ref[:, pl.ds(base, size)].T
         for h in range(0, size, slots):
             if pretransposed:
-                s = scores_ref[pl.ds(base + h, slots), :]
+                s = src[pl.ds(base + h, slots), :]
             else:
                 s = block[h : h + slots]
             cols = iota + (base + h)
@@ -283,7 +329,7 @@ def _candidates_kernel_t(
             s = jnp.where(
                 visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
             )
-            s_ref[pl.ds(base + h, slots), :] = s
+            dst[pl.ds(base + h, slots), :] = s
             acc = fold(acc, s, cols)
         return acc
 
@@ -293,9 +339,9 @@ def _candidates_kernel_t(
         def drop_and_fold(base, size, acc):
             for h in range(0, size, slots):
                 cols = iota + (base + h)
-                s = s_ref[pl.ds(base + h, slots), :]
+                s = dst[pl.ds(base + h, slots), :]
                 s = jnp.where(cols == picked, _NEG_INF, s)
-                s_ref[pl.ds(base + h, slots), :] = s
+                dst[pl.ds(base + h, slots), :] = s
                 acc = fold(acc, s, cols)
             return acc
 
@@ -406,7 +452,7 @@ def local_candidates(
     )
     transposed = block_rows % _TRANSPOSED_ROWS == 0
     if transposed:
-        # Each row block scans the fewest whole chunks holding every block
+        # Each row block scans the fewest whole steps holding every block
         # its rows see (a rank's blocks below n are among its first
         # ceil(n / dcp) columns). A decode batch scans the full width: its
         # scan is a few us, and picking a width would cost more. K21 "cw":
@@ -435,11 +481,15 @@ def local_candidates(
             row_widths = jnp.minimum(-(-needed // step) * step, num_cols)
         else:
             row_widths = jnp.full((num_blocks,), num_cols, jnp.int32)
+        # Prefill row blocks stream their widths' columns in (sequential
+        # grid, no partial last block).
+        stream = step != chunk and live_rows is not None and pad == 0
         kernel = functools.partial(
             _candidates_kernel_t,
             chunk=chunk,
             pretransposed=pretransposed,
             step=step,
+            stream=stream,
             **params,
         )
         operands = (rank_array(rank), row_widths, s, p.T)
@@ -448,7 +498,13 @@ def local_candidates(
         out_spec = pl.BlockSpec((topk, block_rows), lambda i: (0, i))
         out_dims = (topk, num_tokens + pad)
         scratch = [pltpu.VMEM((num_cols, block_rows), jnp.float32)]
+        if stream:
+            scratch = [
+                pltpu.VMEM((2, num_cols, block_rows), jnp.float32),
+                pltpu.SemaphoreType.DMA((2,)),
+            ]
     else:
+        stream = False
         kernel = functools.partial(_candidates_kernel, **params)
         operands = (rank_array(rank), s, p)
         widths_spec = []
@@ -463,7 +519,9 @@ def local_candidates(
             pl.BlockSpec(memory_space=pltpu.SMEM),
             *widths_spec,
             (
-                pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
+                pl.BlockSpec(memory_space=pl.ANY)
+                if stream
+                else pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
                 if pretransposed
                 else pl.BlockSpec((block_rows, num_cols), lambda i: (i, 0))
             ),
