@@ -24,7 +24,8 @@ from vllm_torchtpu.tpu_info import (
     scan_chips,
 )
 
-# libtpu's chips 0..7 on the ct6e-standard-8t (2x4) pods of dev build 4124.
+# The PCI addresses of libtpu's chips 0..7 on a ct6e-standard-8t (2x4) host
+# whose first four chips are out of address order.
 _V6E_8T = [
     "0000:00:0e.0",
     "0000:00:0c.0",
@@ -199,7 +200,12 @@ def test_a_host_whose_chips_cannot_be_ordered_changes_nothing(monkeypatch):
 
 def test_this_hosts_chips_are_scanned_into_the_pci_order(monkeypatch, tmp_path):
     paths = _host(tmp_path, dict(enumerate(_V6E_8T)))
-    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+    real_glob = tpu_info.glob.glob
+    monkeypatch.setattr(
+        tpu_info.glob,
+        "glob",
+        lambda pattern: [] if pattern == "/dev/accel*" else real_glob(pattern),
+    )
     monkeypatch.setattr(tpu_info, "scan_chips", lambda: scan_chips(**paths))
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:

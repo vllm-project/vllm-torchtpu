@@ -234,19 +234,16 @@ def get_num_chips() -> int:
 # A worker of local rank r takes chip r, by libtpu's index. libtpu indexes the
 # chips in the sorted order of their /dev/vfio/<group> paths, and the guest
 # numbers those groups as it probes the PCI bus, so the index order need not be
-# the PCI address order: a ct6e-standard-8t (2x4) pod showed chips 0..3 at
+# the PCI address order: on a ct6e-standard-8t (2x4) host, chips 0..3 can be at
 # 0000:00:0e.0, 0c.0, 0b.0, 0d.0. A TP4 server there takes chips 0..3 and calls
 # them a "2,2,1" slice, which libtpu can abort on at startup ("Check failed:
 # client_devices.size() >= num_addressable_devices").
 #
 # So when a single engine uses fewer chips than the host has, its ranks take the
-# chips in PCI address order. VLLM_TPU_DEVICE_ORDER, when set, is used as given.
-# This applies on v6e only, the one generation the order has been run on; other
-# generations keep chip r until a run on them shows the PCI order starts.
-#
-# The scan follows tpu-inference's tpu_info.get_ordered_chip_ids()
-# (tpu-inference #4000), without its NUMA key: on the hosts seen, each tray's
-# chips share a PCI bus, so the address alone keeps a tray together.
+# chips in PCI address order: sorted by (domain, bus, slot, function) and by
+# nothing else. VLLM_TPU_DEVICE_ORDER, when set, is used as given. This applies
+# on v6e only, the generation the abort is known on; other generations keep
+# chip r.
 
 _GOOGLE_PCI_VENDOR_ID = 0x1AE0
 # The chip generations whose partial-host engines take the PCI address order.
