@@ -242,11 +242,11 @@ def ensure_kv_group_size_rule(cfg=None, layout=None) -> None:
     _patch_vllm_kv_cache_group_size()
 
 
-def native_cache_capacity(cfg, specs=None):
+def native_cache_capacity(cfg, specs=None, layout=None):
     """Size scheduler block IDs with the same upstream planner used at runtime."""
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
-    ensure_kv_group_size_rule(cfg)
+    ensure_kv_group_size_rule(cfg, layout)
     specs = native_cache_specs(cfg) if specs is None else specs
     groups = get_kv_cache_groups(cfg, specs)
     blocks_per_request = sum(
@@ -445,7 +445,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
                 # Workers report the pool budget after profiling
                 # (Qwen4ExpPooledCache.memory_budget); vLLM plans the blocks.
                 return
-            pages = native_cache_capacity(vllm_config, specs)
+            pages = native_cache_capacity(vllm_config, specs, layout=layout)
         else:
             pages = native_cache_capacity(vllm_config)
         if vllm_config.cache_config.num_gpu_blocks_override not in (None, pages):
@@ -657,9 +657,7 @@ def validate_config(cfg):
         if not pooled or tp != 1 or cfg.speculative_config is not None:
             raise ValueError(
                 "Qwen4Exp TPU pipeline parallelism requires TP1 stages, "
-                "the unified pool with QWEN4_EXP_PACK_COMPRESSED_K=0, and MTP "
-                "off (or prefill-only MTP K=1 on a PD producer with "
-                "QWEN4_EXP_PD_DRAFT_KV=1)"
+                "the unified pool, and MTP off"
             )
     from .pool_layout import main_kv_dcp
 

@@ -122,7 +122,7 @@ def test_topology_rejects_nonintegral_expert_or_head_shards(tp, dp, message):
 def test_unsupported_parallel_modes_are_rejected(field, value):
     cfg = config()
     setattr(cfg.parallel_config, field, value)
-    with pytest.raises(ValueError, match="requires PP/CP1"):
+    with pytest.raises(ValueError, match="requires (PP/)?CP1"):
         validate_config(cfg)
 
 

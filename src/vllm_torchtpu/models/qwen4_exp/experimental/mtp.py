@@ -36,7 +36,6 @@ forward-context metadata, which the runner's MTP proposer builds for step 0
 (the target's chunk) and for the one-token loop steps.
 """
 
-import contextlib
 import copy
 import importlib
 import itertools
@@ -130,12 +129,9 @@ def draft_needs_own_embedding(vllm_config) -> bool:
     on the last stage: there the draft loads the checkpoint embedding itself;
     everywhere else it borrows the target's.
     """
-    parallel = getattr(vllm_config, "parallel_config", None)
-    if int(getattr(parallel, "pipeline_parallel_size", 1) or 1) <= 1:
-        return False
-    from vllm.distributed import get_pp_group
+    from .pp import is_first_stage, pipeline_size
 
-    return not get_pp_group().is_first_rank
+    return pipeline_size(vllm_config) > 1 and not is_first_stage(vllm_config)
 
 
 def draft_kv_producer(vllm_config) -> bool:
@@ -151,20 +147,10 @@ def draft_kv_producer(vllm_config) -> bool:
 
 def _gather_tp_agreement(vec: list[int]) -> list[list[int]]:
     """Gather ``vec`` from every TP rank over the TP CPU group (fail-stop)."""
-    _l4_gather = None
-    with contextlib.suppress(ImportError):
-        _l4_gather = getattr(
-            importlib.import_module("vllm_torchtpu.runner.l4_agree"), "gather", None
-        )
-    if _l4_gather is not None:
-        return _l4_gather(vec)
-    try:
-        from vllm.distributed.parallel_state import get_tp_group
+    from vllm.distributed.parallel_state import get_tp_group
 
-        group = get_tp_group()
-        world = int(getattr(group, "world_size", 1))
-    except Exception:  # noqa: BLE001 - single-chip / unit-test process without TP group
-        return [list(vec)]
+    group = get_tp_group()
+    world = int(getattr(group, "world_size", 1))
     if world <= 1:
         return [list(vec)]
     tensor = torch.tensor([int(v) for v in vec], dtype=torch.int64)

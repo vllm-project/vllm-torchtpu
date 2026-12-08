@@ -2094,11 +2094,10 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
         loaded, source = set(), set()
         moe_mapper = moe_weights_mapper()
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.model.layers)
-        moe_loaders = {i: AutoWeightsLoader(layers[i].mlp) for i in self.model.stage}
+        stage = getattr(self.model, "stage", range(len(layers)))
+        moe_loaders = {i: AutoWeightsLoader(layers[i].mlp) for i in stage}
         local_ids = (
-            local_expert_ids(layers[self.model.stage.start].mlp)
-            if len(self.model.stage)
-            else None
+            local_expert_ids(layers[stage.start].mlp) if len(stage) else None
         )
         # Exactly the Qwen3.5 checkpoint projection mapping. HC remains
         # separate checkpoint-native parameters (no NVIDIA packed-HC mapper).
@@ -2180,7 +2179,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
                 loader = getattr(param, "weight_loader", default_weight_loader)
                 loader(param, weight)
                 loaded.add(name)
-        for i in self.model.stage:
+        for i in stage:
             layer = layers[i]
             verify_moe_checkpoint(
                 layer.mlp, f"model.layers.{i}.mlp.", source, moe_mapper, f"layer{i}"

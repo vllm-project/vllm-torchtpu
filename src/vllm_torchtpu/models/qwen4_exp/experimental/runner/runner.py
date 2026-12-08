@@ -124,11 +124,15 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.runner import (
     distributed_sampling,
-    gc_worker,
     greedy_top_tokens,
     prompt_logprobs,
     spec_boundary_state,
 )
+
+try:
+    from vllm_torchtpu.runner import gc_worker
+except ImportError:
+    gc_worker = None
 
 try:
     from vllm_torchtpu.runner import pp_last_async_drafter
@@ -3270,7 +3274,7 @@ class Qwen38Runner(TPUModelRunner):
         if pp_last_async_drafter.enabled():
             pp_last_async_drafter.take_roots(self)
         if self._mtp_prefill_only:
-            scheduler_output = self._strip_prefill_only_padding(scheduler_output)
+            self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
         # Zero-token steps do not count as progress: an engine that keeps
@@ -4138,7 +4142,7 @@ class Qwen38Runner(TPUModelRunner):
         # Wait even when there is nothing to roll back: every caller drops or
         # replaces these results afterwards, and on non-output TP ranks they can
         # be the only owner of the in-flight D2H copy.
-        if gc_worker.is_log_on():
+        if gc_worker is not None and gc_worker.is_log_on():
             gc_worker.step_wait()
         pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
         assert pre_next_tokens_cpu is not None
