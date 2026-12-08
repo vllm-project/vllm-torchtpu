@@ -14,10 +14,10 @@
 # limitations under the License.
 """Diff-aware PR test selection: which PR TPU steps a change needs.
 
-The rules live in .buildkite/ci_paths.yaml and the per-folder files it lists.
-A caller passes the files a change touches and gets back the selectable PR
-TPU steps the change needs (a `Selection`); CI bootstrap and bots that
-validate their own changes use the same rules.
+The rules live in .buildkite/ci_paths.yaml. A caller passes the files a change
+touches and gets back the selectable PR TPU steps the change needs (a
+`Selection`); CI bootstrap and bots that validate their own changes use the
+same rules.
 
 From the command line, give the changed files or a git range:
 
@@ -30,6 +30,7 @@ Add `--json` for one machine-readable JSON object instead of text.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import pathlib
 import re
@@ -41,36 +42,45 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CONFIG_PATH = ".buildkite/ci_paths.yaml"
-_CONFIG_KEYS = frozenset(
-    {"selectable_steps", "cpu_only", "integration_scripts", "component_configs"}
-)
+_CONFIG_KEYS = frozenset({"selectable_steps", "cpu_only", "integration_scripts"})
 
 # off: select nothing. shadow: record what would be skipped, skip nothing.
-# phase1: skip using the built-in rules and phase1 folders. phase2: all rules.
-MODES = ("off", "shadow", "phase1", "phase2")
+# on: skip the steps the change does not need.
+MODES = ("off", "shadow", "on")
 DEFAULT_MODE = "shadow"
-PHASES = ("phase1", "phase2")
 
 # Buildkite rejects a pipeline whose skip reason is over 70 characters.
 SKIP_REASON = "Diff-aware selection: this PR's changes do not need it"
-OMNI_IMAGE_SKIP = "Diff-aware selection: this PR's changes need no Omni tests"
-OMNI_TEST_STEP = "unit_tests_omni_pr"
 
-# How the built-in unit-test rule maps a changed test file to the steps that
-# run it; .buildkite/pipeline_tests.yml filters each step by these markers.
+# Docs and other non-code files. bootstrap.py skips CI for a change made only
+# of these (only_docs_changed), and in a code change they need no TPU step.
+# .pyrefly-baseline-full.json stays out: the typecheck step reads it.
+DOCS_RE = re.compile(
+    r"(\.md$|\.ico$|\.png$|^README$|^docs/|^\.github/CODEOWNERS$"
+    r"|^LICENSE$|^\.git-blame-ignore-revs$|^\.pyrefly-baseline\.json$)"
+)
+
+# The PR unit-test steps that collect every test file under tests/ (their
+# `test-file-pattern` in pipeline_tests.yml) before `-m` filters the tests.
+# Collection imports the file, so its module-level code runs in both.
 GENERAL_STEP = "unit_tests_general_pr"
 MULTICHIP_STEP = "unit_tests_multichip_pr"
+UNIT_TEST_STEPS = frozenset({GENERAL_STEP, MULTICHIP_STEP})
+# Those two leave this file out; it has steps of its own.
 SPEC_DECODE_E2E = "tests/entrypoints/llm/test_speculative_decoding.py"
 SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
 )
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
-_TPU_MARKER_RE = re.compile(r"\btpu_test\b")
-_MULTICHIP_MARKER_RE = re.compile(r"\bmultichip\b")
 
 
 class ConfigError(ValueError):
-    """A ci_paths file is malformed or names an unknown step."""
+    """ci_paths.yaml is malformed or names an unknown step."""
+
+
+def is_docs_file(path: str) -> bool:
+    """True if `path` is a docs or other non-code file (DOCS_RE)."""
+    return bool(DOCS_RE.search(path))
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +98,7 @@ def _scalar(raw: str, line_no: int) -> str:
 
 
 def parse_yaml_subset(text: str) -> dict[str, Any]:
-    """Parse the YAML subset ci_paths files use: nested mappings, string lists.
+    """Parse the YAML subset ci_paths.yaml uses: nested mappings, string lists.
 
     Raises `ConfigError` on anything else (flow style other than `[]`, list
     items that are mappings, tabs, odd indentation) rather than guess.
@@ -157,23 +167,11 @@ def _parse_block(
 
 
 @dataclass(frozen=True)
-class Component:
-    """A folder whose changes need only `run_steps` of the selectable steps."""
-
-    name: str
-    config_path: str
-    phase: str
-    paths: tuple[str, ...]
-    run_steps: frozenset[str]
-
-
-@dataclass(frozen=True)
 class Config:
     test_steps: tuple[str, ...]
     integration_steps: tuple[str, ...]
     cpu_only: tuple[str, ...]
     integration_scripts: Mapping[str, frozenset[str]]
-    components: tuple[Component, ...]
 
     @property
     def selectable(self) -> frozenset[str]:
@@ -187,35 +185,8 @@ def _str_list(data: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _load_component(
-    data: dict[str, Any], config_path: str, selectable: frozenset[str]
-) -> Component:
-    where = config_path
-    unknown = set(data) - {"name", "phase", "paths", "run_steps"}
-    if unknown:
-        raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
-    name, phase = data.get("name"), data.get("phase")
-    if not isinstance(name, str):
-        raise ConfigError(f"{where}: 'name' is required")
-    if phase not in PHASES:
-        raise ConfigError(f"{where}: 'phase' must be one of {PHASES}")
-    paths = _str_list(data, "paths", where)
-    if not paths:
-        raise ConfigError(f"{where}: 'paths' must not be empty")
-    run_steps = frozenset(_str_list(data, "run_steps", where))
-    if bad := sorted(run_steps - selectable):
-        raise ConfigError(f"{where}: run_steps not in selectable_steps: {bad}")
-    return Component(
-        name=name,
-        config_path=config_path,
-        phase=phase,
-        paths=paths,
-        run_steps=run_steps,
-    )
-
-
 def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
-    """Load .buildkite/ci_paths.yaml and the component files it lists."""
+    """Load .buildkite/ci_paths.yaml."""
     raw = parse_yaml_subset((repo_root / CONFIG_PATH).read_text(encoding="utf-8"))
     if unknown := sorted(set(raw) - _CONFIG_KEYS):
         raise ConfigError(f"{CONFIG_PATH}: unknown keys {unknown}")
@@ -224,7 +195,6 @@ def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
         raise ConfigError(f"{CONFIG_PATH}: 'selectable_steps' must be a mapping")
     test_steps = _str_list(steps, "tests", CONFIG_PATH)
     integration_steps = _str_list(steps, "integration", CONFIG_PATH)
-    selectable = frozenset(test_steps) | frozenset(integration_steps)
 
     scripts_raw = raw.get("integration_scripts", {})
     if not isinstance(scripts_raw, dict):
@@ -236,21 +206,11 @@ def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
     for script, script_steps in scripts.items():
         if bad := sorted(script_steps - frozenset(integration_steps)):
             raise ConfigError(f"{CONFIG_PATH}: {script} names unknown steps {bad}")
-
-    components = tuple(
-        _load_component(
-            parse_yaml_subset((repo_root / rel).read_text(encoding="utf-8")),
-            rel,
-            selectable,
-        )
-        for rel in _str_list(raw, "component_configs", CONFIG_PATH)
-    )
     return Config(
         test_steps=test_steps,
         integration_steps=integration_steps,
         cpu_only=_str_list(raw, "cpu_only", CONFIG_PATH),
         integration_scripts=scripts,
-        components=components,
     )
 
 
@@ -270,65 +230,101 @@ def matches(path: str, entry: str) -> bool:
     return path.startswith(entry) if entry.endswith("/") else path == entry
 
 
-def _unit_test_steps(path: str, repo_root: pathlib.Path) -> frozenset[str]:
-    if path == SPEC_DECODE_E2E:
-        return SPEC_DECODE_STEPS
-    test_file = repo_root / path
-    if not test_file.is_file():  # deleted: nothing left to run
-        return frozenset()
-    text = test_file.read_text(encoding="utf-8", errors="replace")
-    steps = set()
-    if _TPU_MARKER_RE.search(text):
-        steps.add(GENERAL_STEP)
-    if _MULTICHIP_MARKER_RE.search(text):
-        steps.add(MULTICHIP_STEP)
-    return frozenset(steps)  # neither marker: only the CPU unit tests run it
+def _imported_names(tree: ast.AST) -> set[str]:
+    """Every module or name an import statement in `tree` names, split on dots.
 
-
-def _imported_by_other_tests(path: str, repo_root: pathlib.Path) -> bool:
-    """True if another file under tests/ may import the test module at `path`.
-
-    Its markers then say nothing about the steps that run the importers, so
-    the change needs the full build. Any whole-word mention of the module name
-    counts, which also covers `from pkg import test_x` and imports split over
-    lines; a mention that is not an import only costs a full build.
+    Reads only import statements (and `importlib.import_module("...")`), so
+    a module named in a comment or docstring does not count.
     """
-    mention = re.compile(rf"\b{re.escape(pathlib.PurePath(path).stem)}\b")
-    tests_dir = repo_root / "tests"
-    if not tests_dir.is_dir():
-        return False
-    for other in tests_dir.rglob("*.py"):
-        if other.relative_to(repo_root).as_posix() == path:
-            continue
-        if mention.search(other.read_text(encoding="utf-8", errors="replace")):
-            return True
-    return False
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.update(alias.name.split("."))
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                names.update(node.module.split("."))
+            names.update(alias.name for alias in node.names)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, (ast.Attribute, ast.Name))
+            and getattr(node.func, "attr", getattr(node.func, "id", None))
+            == "import_module"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            names.update(node.args[0].value.split("."))
+    return names
+
+
+class ImportIndex:
+    """Which files under tests/ import a module name, read once when first asked.
+
+    One instance serves a whole selection, so tests/ is scanned at most once
+    however many test files a change touches.
+    """
+
+    def __init__(self, repo_root: pathlib.Path = REPO_ROOT) -> None:
+        self._repo_root = repo_root
+        self._importers: dict[str, set[str]] | None = None
+
+    def importers(self, name: str) -> frozenset[str]:
+        """The files under tests/ that import `name`, as repo-relative paths."""
+        if self._importers is None:
+            self._importers = self._scan()
+        return frozenset(self._importers.get(name, ()))
+
+    def _scan(self) -> dict[str, set[str]]:
+        importers: dict[str, set[str]] = {}
+        tests_dir = self._repo_root / "tests"
+        if not tests_dir.is_dir():
+            return importers
+        for file in tests_dir.rglob("*.py"):
+            rel = file.relative_to(self._repo_root).as_posix()
+            text = file.read_text(encoding="utf-8", errors="replace")
+            try:
+                names = _imported_names(ast.parse(text))
+            except SyntaxError:
+                # Unreadable: count every word in it, so it can only widen.
+                names = set(re.findall(r"\w+", text))
+            for name in names:
+                importers.setdefault(name, set()).add(rel)
+        return importers
 
 
 def classify(
-    path: str, config: Config, repo_root: pathlib.Path = REPO_ROOT
-) -> tuple[frozenset[str] | None, str, str]:
-    """Return `(steps, rule, phase)` for one changed file.
+    path: str,
+    config: Config,
+    repo_root: pathlib.Path = REPO_ROOT,
+    test_imports: ImportIndex | None = None,
+) -> tuple[frozenset[str] | None, str]:
+    """Return `(steps, rule)` for one changed file.
 
-    `steps` is None when the file needs the full build.
+    `steps` is None when the file needs the full build. Pass one
+    `test_imports` for every file of a change so tests/ is scanned once.
     """
     if path in config.integration_scripts:
-        return config.integration_scripts[path], "integration script", "phase1"
+        return config.integration_scripts[path], "integration script"
+    if is_docs_file(path):
+        return frozenset(), "docs file"
     if any(matches(path, entry) for entry in config.cpu_only):
-        return frozenset(), "CPU-only file", "phase1"
-    for component in config.components:
-        if any(matches(path, entry) for entry in component.paths):
-            return component.run_steps, f"{component.name} folder", component.phase
+        return frozenset(), "CPU-only file"
     if path.startswith("tests/") and _TEST_FILE_RE.match(pathlib.PurePath(path).name):
-        if _imported_by_other_tests(path, repo_root):
-            return None, "test module other tests import", "phase1"
-        return _unit_test_steps(path, repo_root), "unit test file", "phase1"
-    return None, "full build", "phase1"
+        imports = test_imports or ImportIndex(repo_root)
+        if imports.importers(pathlib.PurePath(path).stem) - {path}:
+            return None, "test module other tests import"
+        if not (repo_root / path).is_file():  # deleted: nothing collects it
+            return frozenset(), "unit test file"
+        if path == SPEC_DECODE_E2E:
+            return SPEC_DECODE_STEPS, "unit test file"
+        return UNIT_TEST_STEPS, "unit test file"
+    return None, "full build"
 
 
 @dataclass(frozen=True)
 class Selection:
-    """What a change needs, under every rule and under the active mode's."""
+    """What a change needs, and what this build skips in its mode."""
 
     mode: str
     selectable: frozenset[str]
@@ -336,14 +332,12 @@ class Selection:
     rules: tuple[str, ...]
     # The first changed file that needs the full build, or "".
     full_build_file: str
-    # Steps needed with every rule active (phase2); None means all of them.
+    # Selectable steps the change needs; None means all of them.
     needed: frozenset[str] | None
-    # Steps needed with only the rules `mode` turns on; None means all.
-    mode_needed: frozenset[str] | None
 
     @property
     def would_skip(self) -> tuple[str, ...]:
-        """Steps phase2 would skip: what shadow mode measures."""
+        """Steps the change does not need: what shadow mode measures."""
         return (
             () if self.needed is None else tuple(sorted(self.selectable - self.needed))
         )
@@ -351,17 +345,10 @@ class Selection:
     @property
     def skipped(self) -> tuple[str, ...]:
         """Steps this build actually skips."""
-        if self.mode not in PHASES or self.mode_needed is None:
-            return ()
-        return tuple(sorted(self.selectable - self.mode_needed))
+        return self.would_skip if self.mode == "on" else ()
 
     def skip_reasons(self) -> dict[str, str]:
         return {step: SKIP_REASON for step in self.skipped}
-
-    @property
-    def omni_image_skip(self) -> str:
-        """`OMNI_IMAGE_SKIP` reason: only the Omni test step uses that image."""
-        return OMNI_IMAGE_SKIP if OMNI_TEST_STEP in self.skipped else ""
 
     def record(self) -> dict[str, Any]:
         """The build meta-data entry shadow-mode audits read."""
@@ -390,16 +377,10 @@ class Selection:
                 f"change would skip {len(self.would_skip)} of {total} PR TPU "
                 f"steps: {names}."
             )
-        note = (
-            f"Diff-aware test selection ({self.mode}): skipped "
-            f"{len(self.skipped)} of {total} PR TPU steps: "
-            + (", ".join(f"`{s}`" for s in self.skipped) or "none")
-            + "."
+        return (
+            f"Diff-aware test selection: skipped {len(self.skipped)} of "
+            f"{total} PR TPU steps: {names}."
         )
-        if extra := sorted(set(self.would_skip) - set(self.skipped)):
-            note += " phase2 would also skip: " + ", ".join(f"`{s}`" for s in extra)
-            note += "."
-        return note
 
 
 def select(
@@ -408,26 +389,21 @@ def select(
     *,
     mode: str,
     repo_root: pathlib.Path = REPO_ROOT,
+    test_imports: ImportIndex | None = None,
 ) -> Selection:
     """Take the union, over `changed_files`, of the steps each one needs."""
-    active_phases = {"phase1"} if mode == "phase1" else set(PHASES)
+    test_imports = test_imports or ImportIndex(repo_root)
     needed: set[str] = set()
-    mode_needed: set[str] = set()
     full_build_file = ""
-    mode_full = False
     rules: set[str] = set()
     files = [f for f in (p.strip() for p in changed_files) if f]
     for path in files:
-        steps, rule, phase = classify(path, config, repo_root)
+        steps, rule = classify(path, config, repo_root, test_imports)
         rules.add(rule)
         if steps is None:
             full_build_file = full_build_file or path
-            continue
-        needed |= steps
-        if phase in active_phases:
-            mode_needed |= steps
         else:
-            mode_full = True
+            needed |= steps
     if not files:
         full_build_file = "(no changed files)"
     return Selection(
@@ -437,7 +413,6 @@ def select(
         rules=tuple(sorted(rules)),
         full_build_file=full_build_file,
         needed=None if full_build_file else frozenset(needed),
-        mode_needed=None if full_build_file or mode_full else frozenset(mode_needed),
     )
 
 
@@ -486,15 +461,17 @@ def describe(
     repo_root: pathlib.Path = REPO_ROOT,
 ) -> dict[str, Any]:
     """The selection for `files` as one JSON-ready object, per file too."""
-    selection = select(files, config, mode=mode, repo_root=repo_root)
+    test_imports = ImportIndex(repo_root)
+    selection = select(
+        files, config, mode=mode, repo_root=repo_root, test_imports=test_imports
+    )
     per_file = []
     for path in files:
-        steps, rule, phase = classify(path, config, repo_root)
+        steps, rule = classify(path, config, repo_root, test_imports)
         per_file.append(
             {
                 "path": path,
                 "rule": rule,
-                "phase": phase,
                 "steps": None if steps is None else sorted(steps),
             }
         )
@@ -511,13 +488,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("files", nargs="*", help="changed files, repo-relative")
     parser.add_argument("--base", help="diff `BASE...HEAD` instead of FILEs")
     parser.add_argument("--head", default="HEAD", help="with --base (default HEAD)")
-    parser.add_argument("--mode", default="phase2", choices=MODES[1:])
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     args = parser.parse_args(argv)
     if bool(args.files) == bool(args.base):
         parser.error("give either changed FILEs or --base, not both")
     files = args.files or changed_files_between(args.base, args.head)
-    result = describe(files, load_config(), mode=args.mode)
+    result = describe(files, load_config(), mode="on")
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
@@ -527,7 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for entry in result["per_file"]:
         steps = entry["steps"]
         needs = "the full build" if steps is None else (steps or "no TPU steps")
-        print(f"{entry['path']}: {entry['rule']} ({entry['phase']}): {needs}")
+        print(f"{entry['path']}: {entry['rule']}: {needs}")
     needed = result["needed"]
     print(
         "Needs every PR TPU step."

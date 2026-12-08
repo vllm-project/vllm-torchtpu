@@ -46,6 +46,8 @@ with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
 _INTEGRATION_SCRIPT_RE = re.compile(
     r"(?:scripts/vllm/integration|examples/disagg)/[\w.\-]+"
 )
+_MANIFEST_RE = re.compile(r"--manifest\s+(\S+)")
+_UNIT_TEST_PATTERN = "tests/**/{test_*,*_test}.py"
 
 
 def _pipeline_steps(lane: str) -> list[dict[str, Any]]:
@@ -84,6 +86,16 @@ def _dep_names(step: dict[str, Any]) -> set[str]:
     return {d if isinstance(d, str) else d.get("step") for d in deps}
 
 
+def _tests_plugin(step: dict[str, Any]) -> dict[str, Any]:
+    """The `tests#...` plugin settings of a pipeline_tests.yml step."""
+    for plugin in step.get("plugins") or []:
+        if isinstance(plugin, dict):
+            for name, settings in plugin.items():
+                if name.startswith("tests#"):
+                    return settings
+    return {}
+
+
 class _TempRepo:
     """A throwaway repo root holding a ci_paths config and some files."""
 
@@ -106,7 +118,6 @@ _TEMP_CONFIG = """\
         - unit_tests_multichip_pr
         - unit_tests_spec_decode_pr
         - unit_tests_spec_decode_multichip_pr
-        - unit_tests_omni_pr
       integration:
         - integration_a
         - integration_b
@@ -116,29 +127,6 @@ _TEMP_CONFIG = """\
     integration_scripts:
       scripts/vllm/integration/run_a.sh:
         - integration_a
-    component_configs:
-      - src/pkg/early/ci_paths.yaml
-      - src/pkg/late/ci_paths.yaml
-"""
-
-_EARLY_COMPONENT = """\
-    name: early
-    phase: phase1
-    paths:
-      - src/pkg/early/
-      - tests_early/
-    run_steps:
-      - unit_tests_omni_pr
-"""
-
-_LATE_COMPONENT = """\
-    name: late
-    phase: phase2
-    paths:
-      - src/pkg/late/
-    run_steps:
-      - unit_tests_general_pr
-      - integration_b
 """
 
 
@@ -147,41 +135,42 @@ class SelectPrTestsTest(unittest.TestCase):
         self.repo = _TempRepo(
             {
                 ".buildkite/ci_paths.yaml": _TEMP_CONFIG,
-                "src/pkg/early/ci_paths.yaml": _EARLY_COMPONENT,
-                "src/pkg/late/ci_paths.yaml": _LATE_COMPONENT,
                 "tests/foo/test_cpu.py": "def test_x():\n    pass\n",
                 "tests/foo/test_tpu.py": "@pytest.mark.tpu_test\ndef test_x(): ...\n",
-                "tests/foo/test_both.py": (
-                    "pytestmark = [pytest.mark.tpu_test, pytest.mark.multichip]\n"
-                ),
                 "tests/foo/helpers.py": "X = 1\n",
-                # A test module another test imports a helper from.
-                "tests/foo/test_base.py": "TOL = 1e-3\n\ndef test_x(): ...\n",
-                "tests/foo/test_user.py": (
-                    "from tests.foo.test_base import TOL\n"
-                    "@pytest.mark.multichip\ndef test_y(): ...\n"
-                ),
-                # Imported the other way, split over lines.
+                sp.SPEC_DECODE_E2E: "def test_spec(): ...\n",
+                # Test modules other tests import from, in each import form.
+                "tests/foo/test_base.py": "TOL = 1e-3\n",
+                "tests/foo/test_user.py": "from tests.foo.test_base import TOL\n",
                 "tests/foo/test_base2.py": "TOL = 1e-3\n",
                 "tests/foo/test_user2.py": (
                     "from tests.foo import (\n    test_base2,\n)\n"
-                    "@pytest.mark.tpu_test\ndef test_z(): ...\n"
+                ),
+                "tests/foo/test_base3.py": "TOL = 1e-3\n",
+                "tests/foo/test_user3.py": (
+                    "import importlib\n"
+                    "m = importlib.import_module('tests.foo.test_base3')\n"
+                ),
+                # Named only in prose: not an import.
+                "tests/foo/test_named.py": "def test_x(): ...\n",
+                "tests/foo/test_prose.py": (
+                    '"""Like test_named and test_speculative_decoding."""\n'
+                    "# see test_named\n"
+                    "def test_y(): ...\n"
                 ),
             }
         )
         self.addCleanup(self.repo.close)
         self.config = sp.load_config(self.repo.root)
 
-    def _select(self, files: list[str], mode: str = "phase2") -> Any:
+    def _select(self, files: list[str], mode: str = "on") -> Any:
         return sp.select(files, self.config, mode=mode, repo_root=self.repo.root)
 
     def test_parser_matches_pyyaml_and_rejects_the_unsupported(self) -> None:
-        for rel in [sp.CONFIG_PATH, *self._real_component_configs()]:
-            text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertEqual(sp.parse_yaml_subset(text), yaml.safe_load(text), rel)
-        for text in (_TEMP_CONFIG, _EARLY_COMPONENT, _LATE_COMPONENT):
-            text = textwrap.dedent(text)
-            self.assertEqual(sp.parse_yaml_subset(text), yaml.safe_load(text))
+        text = (_REPO_ROOT / sp.CONFIG_PATH).read_text(encoding="utf-8")
+        self.assertEqual(sp.parse_yaml_subset(text), yaml.safe_load(text))
+        text = textwrap.dedent(_TEMP_CONFIG)
+        self.assertEqual(sp.parse_yaml_subset(text), yaml.safe_load(text))
         for bad in (
             "a:\n  - b: c\n",  # list of mappings
             "a: [b, c]\n",  # flow list
@@ -199,59 +188,31 @@ class SelectPrTestsTest(unittest.TestCase):
                 sp.parse_yaml_subset(bad)
 
     def test_load_config_validates(self) -> None:
-        cfg = self.config
         self.assertEqual(
-            cfg.selectable,
+            self.config.selectable,
             {
                 "unit_tests_general_pr",
                 "unit_tests_multichip_pr",
                 "unit_tests_spec_decode_pr",
                 "unit_tests_spec_decode_multichip_pr",
-                "unit_tests_omni_pr",
                 "integration_a",
                 "integration_b",
             },
         )
-        self.assertEqual([c.name for c in cfg.components], ["early", "late"])
         bad_cases = {
-            "unknown step": (
-                _TEMP_CONFIG.replace(
-                    "- integration_a\n    component", "- nope\n    component"
-                )
+            "unknown step": _TEMP_CONFIG.replace(
+                "run_a.sh:\n        - integration_a",
+                "run_a.sh:\n        - nope",
             ),
             "script step outside integration": _TEMP_CONFIG.replace(
                 "run_a.sh:\n        - integration_a",
                 "run_a.sh:\n        - unit_tests_general_pr",
             ),
             "unknown top-level key": _TEMP_CONFIG + "    cpu_onl:\n      - x\n",
+            "removed folder rules": _TEMP_CONFIG + "    component_configs: []\n",
         }
         for name, text in bad_cases.items():
-            repo = _TempRepo(
-                {
-                    ".buildkite/ci_paths.yaml": text,
-                    "src/pkg/early/ci_paths.yaml": _EARLY_COMPONENT,
-                    "src/pkg/late/ci_paths.yaml": _LATE_COMPONENT,
-                }
-            )
-            self.addCleanup(repo.close)
-            with self.assertRaises(sp.ConfigError, msg=name):
-                sp.load_config(repo.root)
-        for name, component in {
-            "bad phase": _LATE_COMPONENT.replace("phase2", "phase3"),
-            "unknown run step": _LATE_COMPONENT.replace("integration_b", "nope"),
-            "unknown key": _LATE_COMPONENT + "    owners:\n      - x\n",
-            "unchecked import fields": _LATE_COMPONENT + "    modules:\n      - x\n",
-            "no paths": _LATE_COMPONENT.replace(
-                "paths:\n      - src/pkg/late/\n", "paths: []\n"
-            ),
-        }.items():
-            repo = _TempRepo(
-                {
-                    ".buildkite/ci_paths.yaml": _TEMP_CONFIG,
-                    "src/pkg/early/ci_paths.yaml": _EARLY_COMPONENT,
-                    "src/pkg/late/ci_paths.yaml": component,
-                }
-            )
+            repo = _TempRepo({".buildkite/ci_paths.yaml": text})
             self.addCleanup(repo.close)
             with self.assertRaises(sp.ConfigError, msg=name):
                 sp.load_config(repo.root)
@@ -260,17 +221,19 @@ class SelectPrTestsTest(unittest.TestCase):
         def steps(path: str) -> Any:
             return sp.classify(path, self.config, self.repo.root)[0]
 
-        general, multichip = sp.GENERAL_STEP, sp.MULTICHIP_STEP
         self.assertEqual(steps("scripts/vllm/integration/run_a.sh"), {"integration_a"})
         self.assertEqual(steps("mkdocs.yml"), frozenset())
         self.assertEqual(steps(".github/workflows/x.yml"), frozenset())
-        self.assertEqual(steps("src/pkg/early/x.py"), {"unit_tests_omni_pr"})
-        self.assertEqual(steps("tests_early/test_x.py"), {"unit_tests_omni_pr"})
-        self.assertEqual(steps("tests/foo/test_cpu.py"), frozenset())
-        self.assertEqual(steps("tests/foo/test_tpu.py"), {general})
-        self.assertEqual(steps("tests/foo/test_both.py"), {general, multichip})
+        # Docs: the same pattern bootstrap's docs-only check uses.
+        for path in ("docs/x.md", "README.md", "CONTRIBUTING.md", "docs/img.png"):
+            self.assertEqual(steps(path), frozenset(), path)
+        # Both PR unit-test steps collect every test file, markers or not.
+        for path in ("tests/foo/test_cpu.py", "tests/foo/test_tpu.py"):
+            self.assertEqual(steps(path), sp.UNIT_TEST_STEPS, path)
         self.assertEqual(steps("tests/foo/test_deleted.py"), frozenset())
         self.assertEqual(steps(sp.SPEC_DECODE_E2E), sp.SPEC_DECODE_STEPS)
+        # A module named only in a docstring or comment is not imported.
+        self.assertEqual(steps("tests/foo/test_named.py"), sp.UNIT_TEST_STEPS)
         # Anything else needs the full build: shared source, test helpers,
         # test modules other tests import from, unmapped integration helpers,
         # and the selector's own files.
@@ -279,6 +242,7 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/helpers.py",
             "tests/foo/test_base.py",
             "tests/foo/test_base2.py",
+            "tests/foo/test_base3.py",
             "tests/conftest.py",
             "examples/disagg/launch.sh",
             ".buildkite/ci_paths.yaml",
@@ -287,14 +251,25 @@ class SelectPrTestsTest(unittest.TestCase):
         ):
             self.assertIsNone(steps(path), path)
 
+    def test_docs_pattern_is_the_one_bootstrap_uses(self) -> None:
+        for path in ("docs/a.md", "x/y.md", "LICENSE", ".github/CODEOWNERS"):
+            self.assertTrue(sp.is_docs_file(path), path)
+        for path in ("src/a.py", ".pyrefly-baseline-full.json", "docs.py"):
+            self.assertFalse(sp.is_docs_file(path), path)
+
+    def test_tests_dir_is_scanned_once_per_selection(self) -> None:
+        with mock.patch.object(
+            sp.ImportIndex, "_scan", autospec=True, return_value={}
+        ) as scan:
+            self._select(["tests/foo/test_cpu.py", "tests/foo/test_tpu.py"])
+        self.assertEqual(scan.call_count, 1)
+
     def test_select_takes_the_union_and_any_full_build_file_wins(self) -> None:
-        sel = self._select(
-            ["scripts/vllm/integration/run_a.sh", "tests/foo/test_tpu.py"]
-        )
-        self.assertEqual(sel.needed, {"integration_a", sp.GENERAL_STEP})
+        sel = self._select(["scripts/vllm/integration/run_a.sh", sp.SPEC_DECODE_E2E])
+        self.assertEqual(sel.needed, {"integration_a", *sp.SPEC_DECODE_STEPS})
         self.assertEqual(
             set(sel.skipped),
-            self.config.selectable - {"integration_a", sp.GENERAL_STEP},
+            self.config.selectable - {"integration_a", *sp.SPEC_DECODE_STEPS},
         )
         self.assertEqual(sel.full_build_file, "")
 
@@ -304,8 +279,8 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(sel.would_skip, ())
         self.assertEqual(sel.full_build_file, "src/vllm_torchtpu/envs.py")
 
-        # CPU-only changes need no TPU step at all.
-        sel = self._select(["mkdocs.yml", ".github/CODEOWNERS"])
+        # CPU-only and docs changes need no TPU step at all.
+        sel = self._select(["mkdocs.yml", ".github/CODEOWNERS", "docs/x.md"])
         self.assertEqual(set(sel.skipped), self.config.selectable)
 
         # No changed files (or only blank lines) runs every step.
@@ -317,58 +292,42 @@ class SelectPrTestsTest(unittest.TestCase):
             self.assertEqual(sel.full_build_file, "(no changed files)", files)
 
     def test_modes(self) -> None:
-        files = ["src/pkg/late/x.py"]
-        # shadow: measures what phase2 would skip, skips nothing.
+        files = ["scripts/vllm/integration/run_a.sh"]
         shadow = self._select(files, "shadow")
         self.assertEqual(shadow.skipped, ())
         self.assertEqual(shadow.skip_reasons(), {})
-        self.assertEqual(shadow.omni_image_skip, "")
         self.assertEqual(
-            set(shadow.would_skip),
-            self.config.selectable - {"unit_tests_general_pr", "integration_b"},
+            set(shadow.would_skip), self.config.selectable - {"integration_a"}
         )
-        # phase1: a phase2 folder is not active yet, so it runs everything,
-        # while the record still says what phase2 would skip.
-        phase1 = self._select(files, "phase1")
-        self.assertEqual(phase1.skipped, ())
-        self.assertEqual(phase1.would_skip, shadow.would_skip)
-        self.assertEqual(
-            self._select(["src/pkg/early/x.py"], "phase1").needed,
-            {"unit_tests_omni_pr"},
-        )
-        self.assertNotEqual(self._select(["src/pkg/early/x.py"], "phase1").skipped, ())
-        # phase2: every rule is active.
-        phase2 = self._select(files, "phase2")
-        self.assertEqual(phase2.skipped, shadow.would_skip)
-        self.assertEqual(phase2.omni_image_skip, sp.OMNI_IMAGE_SKIP)
-        self.assertEqual(self._select(["src/pkg/early/x.py"]).omni_image_skip, "")
+        on = self._select(files, "on")
+        self.assertEqual(on.skipped, shadow.would_skip)
+        self.assertEqual(self._select(files, "off").skipped, ())
 
         self.assertEqual(sp.parse_mode(None), "shadow")
         self.assertEqual(sp.parse_mode(""), "shadow")
-        self.assertEqual(sp.parse_mode(" Phase1 "), "phase1")
-        self.assertEqual(sp.parse_mode("on"), "shadow")
+        self.assertEqual(sp.parse_mode(" On "), "on")
+        self.assertEqual(sp.parse_mode("phase1"), "shadow")
         self.assertEqual(sp.parse_mode("off"), "off")
 
     def test_record_summary_and_reasons(self) -> None:
         self.assertLessEqual(len(sp.SKIP_REASON), 70)
-        self.assertLessEqual(len(sp.OMNI_IMAGE_SKIP), 70)
-        sel = self._select(["src/pkg/late/x.py", "mkdocs.yml"], "shadow")
+        files = ["scripts/vllm/integration/run_a.sh", "mkdocs.yml"]
+        sel = self._select(files, "shadow")
         record = sel.record()
         self.assertEqual(record["mode"], "shadow")
         self.assertEqual(record["files"], 2)
-        self.assertEqual(record["rules"], ["CPU-only file", "late folder"])
+        self.assertEqual(record["rules"], ["CPU-only file", "integration script"])
         self.assertEqual(record["skipped"], [])
         self.assertEqual(record["would_skip"], list(sel.would_skip))
         self.assertIn("shadow mode, nothing skipped", sel.summary())
-        self.assertIn("would skip 5 of 7", sel.summary())
-        enforced = self._select(["src/pkg/late/x.py"], "phase2")
-        self.assertIn("skipped 5 of 7", enforced.summary())
-        self.assertTrue(all(len(r) <= 70 for r in enforced.skip_reasons().values()))
-        full = self._select(["src/x.py"], "phase2")
+        self.assertIn("would skip 5 of 6", sel.summary())
+        on = self._select(files, "on")
+        self.assertIn("skipped 5 of 6", on.summary())
+        self.assertTrue(all(len(r) <= 70 for r in on.skip_reasons().values()))
+        full = self._select(["src/x.py"], "on")
         self.assertIn("`src/x.py` needs the full build", full.summary())
-        off = self._select(["src/pkg/late/x.py"], "off")
+        off = self._select(files, "off")
         self.assertIn("is off", off.summary())
-        self.assertNotIn("would also skip", off.summary())
 
     def test_mark_skipped(self) -> None:
         steps: list[Any] = [
@@ -392,7 +351,7 @@ class SelectPrTestsTest(unittest.TestCase):
             return out.getvalue()
 
         text = run(["mkdocs.yml", "src/vllm_torchtpu/envs.py"])
-        self.assertIn("mkdocs.yml: CPU-only file (phase1): no TPU steps", text)
+        self.assertIn("mkdocs.yml: CPU-only file: no TPU steps", text)
         self.assertIn("src/vllm_torchtpu/envs.py: full build", text)
         self.assertIn("Needs every PR TPU step.", text)
 
@@ -439,17 +398,17 @@ class SelectPrTestsTest(unittest.TestCase):
 
     # -- Consistency with the real config and pipelines ----------------------
 
-    @staticmethod
-    def _real_component_configs() -> list[str]:
-        raw = yaml.safe_load((_REPO_ROOT / sp.CONFIG_PATH).read_text(encoding="utf-8"))
-        return list(raw.get("component_configs") or [])
-
     def test_real_config_loads(self) -> None:
         config = sp.load_config(_REPO_ROOT)
         self.assertEqual(
             len(config.selectable),
             len(config.test_steps) + len(config.integration_steps),
         )
+
+    def test_spec_decode_rule_applies_on_the_real_tree(self) -> None:
+        config = sp.load_config(_REPO_ROOT)
+        steps, rule = sp.classify(sp.SPEC_DECODE_E2E, config, _REPO_ROOT)
+        self.assertEqual((steps, rule), (sp.SPEC_DECODE_STEPS, "unit test file"))
 
     def test_selectable_steps_are_pr_steps_of_their_lane(self) -> None:
         config = sp.load_config(_REPO_ROOT)
@@ -461,9 +420,8 @@ class SelectPrTestsTest(unittest.TestCase):
             for key in keys:
                 self.assertIn(key, pr_keys, f"{key} is not a PR step of {lane}")
         # The built-in unit-test rule names steps that must be selectable.
-        for key in (sp.GENERAL_STEP, sp.MULTICHIP_STEP, *sp.SPEC_DECODE_STEPS):
+        for key in (*sp.UNIT_TEST_STEPS, *sp.SPEC_DECODE_STEPS):
             self.assertIn(key, config.test_steps)
-        self.assertIn(sp.OMNI_TEST_STEP, config.test_steps)
 
     def test_no_kept_step_depends_on_a_selectable_step(self) -> None:
         selectable = sp.load_config(_REPO_ROOT).selectable
@@ -479,19 +437,6 @@ class SelectPrTestsTest(unittest.TestCase):
                 if step.get("key") not in selectable:
                     self.assertFalse(_dep_names(step) & banned, step.get("key"))
 
-    def test_only_the_omni_test_step_uses_the_omni_image(self) -> None:
-        users = {
-            s.get("key")
-            for lane in ("tests", "integration", "verify")
-            for s in _pipeline_steps(lane)
-            if _runs_on_prs(s)
-            and (
-                "build_docker_omni" in _dep_names(s)
-                or "-omni" in str(s.get("env", {}).get("DOCKER_IMAGE_SUFFIX", ""))
-            )
-        }
-        self.assertEqual(users, {sp.OMNI_TEST_STEP})
-
     def test_integration_scripts_map_to_exactly_their_steps(self) -> None:
         config = sp.load_config(_REPO_ROOT)
         refs: dict[str, set[str]] = {}
@@ -499,7 +444,14 @@ class SelectPrTestsTest(unittest.TestCase):
             for step in _pipeline_steps(lane):
                 if not _runs_on_prs(step):
                     continue
-                for script in _INTEGRATION_SCRIPT_RE.findall(_commands(step)):
+                text = _commands(step)
+                # A step that submits a JobSet runs the scripts its manifest
+                # names (run_multihost.sh --manifest).
+                for name in _MANIFEST_RE.findall(text):
+                    found = list((_REPO_ROOT / ".buildkite").rglob(name))
+                    self.assertTrue(found, f"manifest {name} not found")
+                    text += " " + found[0].read_text(encoding="utf-8")
+                for script in _INTEGRATION_SCRIPT_RE.findall(text):
                     refs.setdefault(script, set()).add(step.get("key"))
         # A listed script that another script calls (exec, source, bash) also
         # runs in that script's steps; follow the calls until nothing changes.
@@ -543,35 +495,25 @@ class SelectPrTestsTest(unittest.TestCase):
                 self.assertTrue((_REPO_ROOT / entry).exists(), entry)
             self.assertNotIn(entry, lane_text, entry)
 
-    def test_unit_test_rule_matches_the_pipeline_markers(self) -> None:
-        cmds = {
-            s.get("key"): str(s.get("plugins"))
+    def test_unit_test_rule_matches_the_pipeline(self) -> None:
+        steps = {
+            s.get("key"): _tests_plugin(s)
             for s in _pipeline_steps("tests")
             if _runs_on_prs(s)
         }
-        self.assertIn(
-            "-m 'tpu_test and not nightly and not multichip'", cmds[sp.GENERAL_STEP]
-        )
-        self.assertIn("-m 'not nightly and multichip'", cmds[sp.MULTICHIP_STEP])
+        # Both collect every test file under tests/ but the spec-decode file.
+        for key in sp.UNIT_TEST_STEPS:
+            self.assertEqual(steps[key].get("test-file-pattern"), _UNIT_TEST_PATTERN)
+            self.assertEqual(
+                steps[key].get("test-file-exclude-pattern"), sp.SPEC_DECODE_E2E
+            )
         for key in sp.SPEC_DECODE_STEPS:
-            self.assertIn(f"'test-file-pattern': '{sp.SPEC_DECODE_E2E}'", cmds[key])
-        # A test file with neither marker runs only in the CPU step, which
-        # always runs, so the rule gives it no TPU step.
-        cpu_cmd = next(
-            str(s.get("plugins"))
-            for s in _pipeline_steps("cpu")
-            if s.get("key") == "unit_tests_cpu_pr"
-        )
-        self.assertIn("-m 'not tpu_test and not multichip and not nightly'", cpu_cmd)
-        # The rule reads markers from the changed file itself, so none may be
-        # applied from a conftest. Reading one (get_closest_marker) is fine.
-        applies = re.compile(
-            r"mark\.(tpu_test|multichip)\b"
-            r"|add_marker\(\s*[^)]*\b(tpu_test|multichip)\b"
-        )
-        for conftest in (_REPO_ROOT / "tests").rglob("conftest.py"):
-            text = conftest.read_text(encoding="utf-8")
-            self.assertIsNone(applies.search(text), str(conftest))
+            self.assertEqual(steps[key].get("test-file-pattern"), sp.SPEC_DECODE_E2E)
+        # Every other selectable tests-lane step collects files outside tests/.
+        config = sp.load_config(_REPO_ROOT)
+        for key in set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS:
+            pattern = steps[key].get("test-file-pattern", "")
+            self.assertFalse(pattern.startswith("tests/"), key)
 
 
 if __name__ == "__main__":
