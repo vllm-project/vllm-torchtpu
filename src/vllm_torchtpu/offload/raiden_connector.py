@@ -239,7 +239,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             getattr(
                 self.manager,
                 "bytes_of_keys",
-                getattr(spec, "bytes_per_block_all_ranks", 0),
+                spec.bytes_per_block_all_ranks,
             ),
         )
 
