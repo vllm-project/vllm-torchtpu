@@ -1639,3 +1639,371 @@ def test_init_staging_takes_stack_rows_and_checks_bases():
     big = torch.zeros((_STACK_LAYERS + 1, NUM_BLOCKS, 16, 4, 256), dtype=torch.uint8)
     with pytest.raises(AssertionError, match="own its storage"):
         conn._init_staging([rs.StackRow(big[1:], 0)], NUM_BLOCKS)
+
+
+# -- TPU_RAIDEN_STAGING_CONTIG_ROWS ---------------------------------------------
+
+
+def _contig_staged(rows=8, num_workers=2, f=1, contig=True):
+    store = FakeKVCacheStore()
+    manager = make_manager(store, device_block_size_factor=f, num_blocks=256)
+    staged = rs.StagedTransferScheduler(
+        manager, rows, num_workers, contig_rows=contig
+    )
+    return store, manager, staged
+
+
+class _ByteMover:
+    """Moves real bytes the way the staged path does, driven by the calls the
+    scheduler and the manager make: packs copy KV blocks into staging rows,
+    Raiden saves/loads copy sub-rows to/from host slots (keyed by sub-hash),
+    unpacks copy staging rows into KV blocks. Device ids Raiden sees are
+    sub-rows (`row * f + i`)."""
+
+    def __init__(self, store, staged, f, rows, width=16):
+        self.store, self.staged, self.f = store, staged, f
+        self.staging = np.zeros((rows * f, width), np.uint8)
+        self.host: dict[bytes, np.ndarray] = {}
+        self._seen = 0
+
+    def _sub(self, block):
+        return [block * self.f + i for i in range(self.f)]
+
+    def drive(self, pool, max_steps=50):
+        """Step until the scheduler is idle; KV blocks live in `pool`
+        (`[num_blocks * f, width]`)."""
+        workers = self.staged._num_workers
+        for _ in range(max_steps):
+            out = rs.StagedStepOutput()
+            self.staged.step(out)
+            self._raiden(pool)
+            for pid, (rows, blocks) in out.unpacks.items():
+                for row, block in zip(rows, blocks):
+                    pool[self._sub(block)] = self.staging[self._sub(row)]
+                self.staged.on_unpacked({pid: workers})
+            for pid, (blocks, rows) in {**out.urgent_packs, **out.packs}.items():
+                for block, row in zip(blocks, rows):
+                    self.staging[self._sub(row)] = pool[self._sub(block)]
+                self.staged.on_fenced({pid: workers})
+            self._raiden(pool)
+            if not self.staged.has_pending_work():
+                return
+        raise AssertionError("staged transfers never finished")
+
+    def _raiden(self, pool):
+        calls = self.store.calls[self._seen :]
+        self._seen = len(self.store.calls)
+        dev_of: dict[bytes, int] = {}
+        for c in calls:
+            if c.name == "insert":
+                for h, sl in zip(c.args[0], c.args[1]):
+                    dev_of[h] = sl.device_block_id
+            elif c.name == "save":
+                for h in c.args[0]:
+                    self.host[h] = self.staging[dev_of[h]].copy()
+                self.store.complete_save(c.args[0])
+            elif c.name == "load":
+                for h, dev in zip(c.args[0], c.args[1]):
+                    self.staging[dev] = self.host[h]
+                self.store.complete_load(c.args[0])
+
+
+def _host_ids_for(keys, host_of, f):
+    return [host_of[k] * f + i for k in keys for i in range(f)]
+
+
+class TestContiguousStagingRows(unittest.TestCase):
+    def test_best_fit_contiguous_ascending(self):
+        rows = rs.StagingRows(8, contiguous=True)
+        self.assertEqual(rows.take(3), [0, 1, 2])
+        self.assertEqual(rows.take(2), [3, 4])
+        rows.give([0, 1, 2])
+        # Free runs [0..2] and [5..7]: equal fit, lowest start wins.
+        self.assertEqual(rows.take(2), [0, 1])
+        # Runs [2] and [5..7]: the 1-row run is the best fit for one row.
+        self.assertEqual(rows.take(1), [2])
+        self.assertEqual(rows.take(3), [5, 6, 7])
+        self.assertEqual(rows.num_free, 0)
+
+    def test_fragmented_takes_longest_runs_ascending(self):
+        rows = rs.StagingRows(8, contiguous=True)
+        rows.take(8)
+        rows.give([0, 2, 3, 4, 7])
+        # No run of 4: longest run [2..4] first, then the lowest single row.
+        self.assertEqual(rows.take(4), [0, 2, 3, 4])
+        self.assertEqual(rows.take(1), [7])
+        self.assertIsNone(rows.take(1))
+        with self.assertRaises(AssertionError):
+            rows.give([5, 5])
+
+    def test_default_allocator_unchanged(self):
+        # LIFO free list, as before: rows given back are reused first, in
+        # whatever order they came back.
+        rows = rs.StagingRows(6)
+        a = rows.take(4)
+        self.assertEqual(a, [0, 1, 2, 3])
+        rows.give([3, 0])
+        self.assertEqual(rows.take(3), [0, 3, 4])
+
+    def test_flag_default_off(self):
+        import os
+
+        from vllm_torchtpu import envs
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TPU_RAIDEN_STAGING_CONTIG_ROWS", None)
+            self.assertFalse(envs.TPU_RAIDEN_STAGING_CONTIG_ROWS)
+            os.environ["TPU_RAIDEN_STAGING_CONTIG_ROWS"] = "1"
+            self.assertTrue(envs.TPU_RAIDEN_STAGING_CONTIG_ROWS)
+        _, _, staged = _staged()
+        self.assertFalse(staged.contig_rows)
+        self.assertFalse(staged.rows.contiguous)
+
+
+class TestContiguousStagedLoads(unittest.TestCase):
+    def _seed(self, store, manager, keys, f=1):
+        for k in keys:
+            seed_host_entries(store, k, f)
+        spec = manager.prepare_load(keys, SimpleNamespace(req_id="r"))
+        self.assertTrue(spec.pinned)
+
+    def _loads(self, store, host_of_hash):
+        out = []
+        for c in store.calls_named("load"):
+            out.append(([host_of_hash[h] for h in c.args[0]], list(c.args[1])))
+        return out
+
+    def test_loads_split_in_host_order(self):
+        from vllm_torchtpu.offload.raiden_store import load_copies
+
+        hosts = [7, 0, 5, 2, 6, 1, 4, 3]
+        keys = [_key(i) for i in range(8)]
+        host_of = dict(zip(keys, hosts))
+        host_of_hash = {sub_hashes(k, 1)[0]: host_of[k] for k in keys}
+        copies = {}
+        for contig in (False, True):
+            store, manager, staged = _contig_staged(rows=8, contig=contig)  # parts of 4
+            self._seed(store, manager, keys)
+            staged.add_load_job(
+                1, keys, list(range(20, 28)), "r",
+                host_block_ids=_host_ids_for(keys, host_of, 1),
+            )
+            _step(staged)
+            loads = self._loads(store, host_of_hash)
+            self.assertEqual([len(h) for h, _ in loads], [4, 4])
+            copies[contig] = sum(load_copies(h, d) for h, d in loads)
+            if contig:
+                self.assertEqual([sorted(h) for h, _ in loads], [[0, 1, 2, 3], [4, 5, 6, 7]])
+                # The manager is handed the part's host blocks for _dma_order.
+                self.assertEqual(sorted(staged.rows._taken), list(range(8)))
+        # One copy per part instead of a copy per block.
+        self.assertEqual(copies, {False: 8, True: 2})
+
+    def test_pack_host_runs_used_when_it_saves_copies(self):
+        from vllm_torchtpu.offload.raiden_store import load_copies
+
+        store, manager, staged = _contig_staged(rows=8)
+        manager.note_load_packing = MagicMock()
+        staged.rows.take(8)
+        staged.rows.give([0, 2, 3, 4])  # rows 1, 5, 6, 7 stay busy
+        keys = [_key(i) for i in range(4)]
+        host_of = dict(zip(keys, [30, 10, 12, 11]))
+        host_of_hash = {sub_hashes(k, 1)[0]: host_of[k] for k in keys}
+        self._seed(store, manager, keys)
+        staged.add_load_job(
+            1, keys, [40, 41, 42, 43], "r",
+            host_block_ids=_host_ids_for(keys, host_of, 1),
+        )
+        _step(staged)
+        ((hosts, devs),) = self._loads(store, host_of_hash)
+        # Ascending rows [0, 2, 3, 4] in host order would take 3 copies;
+        # the run 10..12 lands in rows 2..4 instead: 2 copies.
+        self.assertEqual(load_copies(hosts, devs), 2)
+        self.assertEqual(dict(zip(hosts, devs)), {10: 2, 11: 3, 12: 4, 30: 0})
+        manager.note_load_packing.assert_called_once_with(3, 2)
+
+    def test_peer_or_storage_part_keeps_ascending_rows(self):
+        store, manager, staged = _contig_staged(rows=8)
+        staged.rows.take(8)
+        staged.rows.give([0, 2, 3, 4])
+        keys = [_key(i) for i in range(4)]
+        self._seed(store, manager, keys)
+        with patch.object(rs, "_pack_helpers") as helpers:
+            staged.add_load_job(
+                1, keys, [40, 41, 42, 43], "r", host_block_ids=[30, -1, 12, 11]
+            )
+            _step(staged)
+        helpers.assert_not_called()
+        (load,) = store.calls_named("load")
+        self.assertEqual(sorted(load.args[1]), [0, 2, 3, 4])
+
+    def test_off_ignores_host_ids(self):
+        keys = [_key(i) for i in range(6)]
+        hosts = [5, 3, 1, 0, 2, 4]
+        calls = []
+        for host_ids in (None, hosts):
+            store, manager, staged = _contig_staged(rows=4, contig=False)
+            self._seed(store, manager, keys)
+            staged.add_load_job(
+                1, keys, list(range(10, 16)), "r", host_block_ids=host_ids
+            )
+            _step(staged)
+            calls.append([c.args for c in store.calls_named("load")])
+            self.assertTrue(
+                all(p.host_block_ids is None for p in staged._parts.values())
+            )
+        self.assertEqual(calls[0], calls[1])
+
+    def _load_round_trip(self, contig, f, keys, host_of, dst_blocks, busy):
+        rng = np.random.default_rng(7)
+        store, manager, staged = _contig_staged(rows=8, f=f, contig=contig)
+        mover = _ByteMover(store, staged, f, rows=8)
+        content = {}
+        for k in keys:
+            for h in sub_hashes(k, f):
+                content[h] = rng.integers(0, 256, 16, dtype=np.uint8)
+                mover.host[h] = content[h]
+        self._seed(store, manager, keys, f)
+        if busy:
+            staged.rows.take(8)
+            staged.rows.give([r for r in range(8) if r not in busy])
+        staged.add_load_job(
+            1, keys, dst_blocks, "r", host_block_ids=_host_ids_for(keys, host_of, f)
+        )
+        pool = np.zeros((64 * f, 16), np.uint8)
+        if busy:
+            # Busy rows come back after the first step.
+            out = rs.StagedStepOutput()
+            staged.step(out)
+            mover._raiden(pool)
+            staged.rows.give(busy)
+        mover.drive(pool)
+        for k, block in zip(keys, dst_blocks):
+            for i, h in enumerate(sub_hashes(k, f)):
+                np.testing.assert_array_equal(pool[block * f + i], content[h])
+        return pool
+
+    def test_loaded_kv_bitwise_identical(self):
+        import random
+
+        for seed in range(12):
+            rnd = random.Random(seed)
+            f = rnd.choice([1, 2])
+            n = rnd.randrange(1, 14)
+            keys = [_key(100 + i) for i in range(n)]
+            host_ids = rnd.sample(range(40), n)
+            if rnd.random() < 0.5:  # consecutive host runs, shuffled
+                base = rnd.randrange(10)
+                host_ids = [base + i for i in range(n)]
+                rnd.shuffle(host_ids)
+            host_of = dict(zip(keys, host_ids))
+            dst = rnd.sample(range(1, 64), n)
+            busy = rnd.sample(range(8), rnd.choice([0, 2, 3]))
+            with self.subTest(seed=seed, f=f, n=n):
+                off = self._load_round_trip(False, f, keys, host_of, dst, busy)
+                on = self._load_round_trip(True, f, keys, host_of, dst, busy)
+                np.testing.assert_array_equal(on, off)
+
+
+class TestContiguousStagedStores(unittest.TestCase):
+    def _store_round_trip(self, contig, f, n, src_blocks, busy):
+        rng = np.random.default_rng(11)
+        store, manager, staged = _contig_staged(rows=8, f=f, contig=contig)
+        mover = _ByteMover(store, staged, f, rows=8)
+        pool = rng.integers(0, 256, (64 * f, 16), dtype=np.uint8)
+        keys = [_key(200 + i) for i in range(n)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        if busy:
+            staged.rows.take(8)
+            staged.rows.give([r for r in range(8) if r not in busy])
+        staged.add_store_job(1, keys, src_blocks)
+        if busy:
+            out = rs.StagedStepOutput()
+            staged.step(out)
+            for pid, (blocks, rows) in out.packs.items():
+                for block, row in zip(blocks, rows):
+                    mover.staging[mover._sub(row)] = pool[mover._sub(block)]
+                staged.on_fenced({pid: 2})
+            mover._raiden(pool)
+            staged.rows.give(busy)
+        mover.drive(pool)
+        for k, block in zip(keys, src_blocks):
+            for i, h in enumerate(sub_hashes(k, f)):
+                np.testing.assert_array_equal(mover.host[h], pool[block * f + i])
+        # And back: load every key into fresh blocks.
+        dst = list(range(64 - n, 64))
+        for k in keys:
+            for h in sub_hashes(k, f):
+                store.entries[h].status = base.FakeBlockStatus.HOST
+        manager.prepare_load(keys, SimpleNamespace(req_id="r2"))
+        host_of = {k: 50 - i for i, k in enumerate(keys)}
+        staged.add_load_job(
+            2, keys, dst, "r2", host_block_ids=_host_ids_for(keys, host_of, f)
+        )
+        out_pool = np.zeros_like(pool)
+        mover.drive(out_pool)
+        for k, s_block, d_block in zip(keys, src_blocks, dst):
+            np.testing.assert_array_equal(
+                out_pool[d_block * f : (d_block + 1) * f],
+                pool[s_block * f : (s_block + 1) * f],
+            )
+        return {h: v.tobytes() for h, v in mover.host.items()}, out_pool
+
+    def test_stored_and_reloaded_kv_bitwise_identical(self):
+        import random
+
+        for seed in range(10):
+            rnd = random.Random(seed)
+            f = rnd.choice([1, 2])
+            n = rnd.randrange(1, 12)
+            src = rnd.sample(range(0, 64 - 12), n)
+            busy = rnd.sample(range(8), rnd.choice([0, 2, 3]))
+            with self.subTest(seed=seed, f=f, n=n):
+                host_off, pool_off = self._store_round_trip(False, f, n, src, busy)
+                host_on, pool_on = self._store_round_trip(True, f, n, src, busy)
+                self.assertEqual(host_on, host_off)
+                np.testing.assert_array_equal(pool_on, pool_off)
+
+    def test_store_rows_ascend_with_prompt_order(self):
+        store, manager, staged = _contig_staged(rows=8)
+        staged.rows.take(8)
+        staged.rows.give([6, 1, 7, 0, 5, 4])  # free runs [0..1], [4..7]
+        keys = [_key(i) for i in range(3)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.add_store_job(1, keys, [30, 31, 32])
+        out = _step(staged)
+        ((_, (blocks, rows)),) = out.packs.items()
+        self.assertEqual((blocks, rows), ([30, 31, 32], [4, 5, 6]))
+
+
+class TestContiguousRowsConnector(unittest.TestCase):
+    def test_hbm_block_alignment_skipped_with_contiguous_rows(self):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        for contig in (False, True):
+            s = object.__new__(TPURaidenOffloadingScheduler)
+            s._staged = SimpleNamespace(contig_rows=contig)
+            s._req_status = MagicMock()
+            s._req_status.get.return_value = None
+            s._align_load_blocks_to_host_order(SimpleNamespace(request_id="r"), None)
+            self.assertEqual(s._req_status.get.called, not contig)
+
+    def test_staged_meta_passes_host_block_ids(self):
+        from vllm.v1.kv_offload.base import GPULoadStoreSpec
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.offload.raiden_store import RaidenLoadStoreSpec
+
+        s = object.__new__(TPURaidenOffloadingScheduler)
+        staged = MagicMock()
+        src = RaidenLoadStoreSpec([_key(1), _key(2)], host_block_ids=[9, 3])
+        dst = GPULoadStoreSpec([5, 6], group_sizes=[2], block_indices=[0])
+        meta = SimpleNamespace(
+            store_jobs={},
+            load_jobs={4: SimpleNamespace(src_spec=src, dst_spec=dst, req_id="r")},
+            jobs_to_flush=set(),
+        )
+        s._build_staged_meta(meta, staged)
+        staged.add_load_job.assert_called_once_with(
+            4, src.keys, [5, 6], "r", pinned=True, host_block_ids=[9, 3]
+        )

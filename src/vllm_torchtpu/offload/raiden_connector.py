@@ -126,6 +126,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Entries of the peek_external_prefix_tokens key cache before it is cleared.
+_PEEK_KEYS_CACHE_MAX = 512
+
 
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     """Asynchronously dispatches graph execution for KV pool buffers without blocking.
@@ -413,6 +416,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._wb_owners: dict[int, set[str]] = {}
         # Held blocks behind the window whose chunks were found on the host.
         self._wb_ahead_resident: set[int] = set()
+        # Per holder, an index of its block table taken at registration:
+        # (block id -> [(group index, position)], each group's table length).
+        # `_wb_held_chunks` reads it instead of scanning every table.
+        self._wb_bid_to_chunks: dict[
+            str, tuple[dict[int, list[tuple[int, int]]], tuple[int, ...]]
+        ] = {}
+        # peek_external_prefix_tokens: a request's prompt OffloadKeys per
+        # (req_id, group index, number of block hashes); cleared at finish and
+        # bounded by `_PEEK_KEYS_CACHE_MAX`.
+        self._peek_keys_cache: dict[tuple[str, int, int], list[OffloadKey]] = {}
         self.wb_counters: Counter[str] = Counter()
         lru_refresh = tpu_envs.TPU_RAIDEN_LRU_REFRESH
         self._lru_refresh_on_finish = lru_refresh >= 2
@@ -466,18 +479,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 store_reserve=tpu_envs.TPU_RAIDEN_STAGING_STORE_RESERVE,
                 rescue_split=self._staged_rescue
                 and bool(tpu_envs.TPU_RAIDEN_STAGED_RESCUE_SPLIT),
+                contig_rows=bool(tpu_envs.TPU_RAIDEN_STAGING_CONTIG_ROWS),
             )
             logger.info(
                 "TPURaidenOffloadingConnector: staged offload on (scheduler): "
                 "%d staging rows of ~%d bytes per rank, parts of <= %d blocks; "
                 "transfer stats every 60 s; %d rows reserved for stores, "
-                "staged rescue %s (split %s)",
+                "staged rescue %s (split %s), contiguous rows %s",
                 staging_blocks,
                 row_bytes,
                 self._staged.max_part_rows,
                 self._staged.store_reserve,
                 self._staged_rescue,
                 self._staged.rescue_split,
+                self._staged.contig_rows,
             )
 
     def attach_block_pool(self, block_pool) -> None:
@@ -603,6 +618,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         fresh.clear()
 
     def _wb_unregister(self, req_id: str) -> None:
+        self._wb_index().pop(req_id, None)
         for bid in self._wb_blocks.pop(req_id, ()):
             self._wb_ahead_resident.discard(bid)
             owners = self._wb_owners.get(bid)
@@ -660,6 +676,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return False
         self._wb_window_stale = True
         self._wb_blocks[req_id] = blocks
+        positions: dict[int, list[tuple[int, int]]] = {}
+        for g_idx, group_state in enumerate(req_status.group_states):
+            for pos, b in enumerate(group_state.block_ids):
+                if b != 0:
+                    positions.setdefault(b, []).append((g_idx, pos))
+        self._wb_index()[req_id] = (
+            positions,
+            tuple(len(gs.block_ids) for gs in req_status.group_states),
+        )
         for bid in blocks:
             self._wb_owners.setdefault(bid, set()).add(req_id)
         return True
@@ -859,6 +884,50 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     emptied.add(req_id)
         return emptied
 
+    def _wb_index(
+        self,
+    ) -> dict[str, tuple[dict[int, list[tuple[int, int]]], tuple[int, ...]]]:
+        """`_wb_bid_to_chunks`, made on first use for instances built without
+        __init__."""
+        index = getattr(self, "_wb_bid_to_chunks", None)
+        if index is None:
+            index = self._wb_bid_to_chunks = {}
+        return index
+
+    def _wb_held_chunks(
+        self, req_id: str, req_status: Any, bids: set[int]
+    ) -> list[tuple[Any, list[int]]]:
+        """Per group of the holder, in group order: (group state, ascending
+        indices of the chunks with a block in `bids`).
+
+        The same answer as scanning every block table position, read from the
+        index `_wb_register` took: a held request has finished, so its tables
+        never gain blocks; they can only lose them (the base zeroes reused
+        sliding-window positions, or clears a table). Each indexed position is
+        checked against the live table, and a table longer than at
+        registration (or a holder without an index) is scanned."""
+        bpc = self.config.blocks_per_chunk
+        group_states = req_status.group_states
+        index = (
+            self._wb_index().get(req_id) if tpu_envs.TPU_RAIDEN_HOST_FASTPATH else None
+        )
+        if index is not None:
+            positions, lengths = index
+            if len(lengths) == len(group_states) and all(
+                len(gs.block_ids) <= n for gs, n in zip(group_states, lengths)
+            ):
+                chunks: list[set[int]] = [set() for _ in group_states]
+                for b in bids:
+                    for g_idx, pos in positions.get(b, ()):
+                        block_ids = group_states[g_idx].block_ids
+                        if pos < len(block_ids) and block_ids[pos] == b:
+                            chunks[g_idx].add(pos // bpc)
+                return [(gs, sorted(c)) for gs, c in zip(group_states, chunks)]
+        return [
+            (gs, sorted({i // bpc for i, b in enumerate(gs.block_ids) if b in bids}))
+            for gs in group_states
+        ]
+
     def _wb_window_blocks(self) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
         """Held blocks by holder: among the next ``window_blocks`` the free
         queue hands out, and among the ``store_ahead_factor - 1`` windows
@@ -897,12 +966,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             req_status = self._req_status.get(req_id)
             if req_status is None:
                 continue
-            for group_state in req_status.group_states:
+            for group_state, chunks in self._wb_held_chunks(req_id, req_status, bids):
                 block_ids = group_state.block_ids
                 chunk_of = {
-                    group_state.offload_keys[i // bpc]: i // bpc
-                    for i, b in enumerate(block_ids)
-                    if b in bids and i // bpc < len(group_state.offload_keys)
+                    group_state.offload_keys[ci]: ci
+                    for ci in chunks
+                    if ci < len(group_state.offload_keys)
                 }
                 to_store = self._raiden_manager.keys_to_store(list(chunk_of))
                 for key, ci in chunk_of.items():
@@ -964,9 +1033,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 continue
             keys: set = set()
             chunk_bids: set[int] = set()
-            for group_state in req_status.group_states:
+            for group_state, chunks in self._wb_held_chunks(req_id, req_status, bids):
                 block_ids = group_state.block_ids
-                chunks = {i // bpc for i, b in enumerate(block_ids) if b in bids}
                 for ci in chunks:
                     if ci < len(group_state.offload_keys):
                         keys.add(group_state.offload_keys[ci])
@@ -1184,7 +1252,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         place, so its block table and later prefix caching follow: `blocks`
         must wrap the KV cache manager's own lists, as the scheduler's
         `get_blocks()` does on the async-load path this connector takes.
+
+        Not with TPU_RAIDEN_STAGING_CONTIG_ROWS: Raiden then reads into staging
+        rows, which `StagedTransferScheduler` assigns in host-block order, and
+        the unpack scatters each row to its own block, so the order of the
+        final blocks does not reach the copy.
         """
+        if self._staged is not None and self._staged.contig_rows:
+            return
         req_status = self._req_status.get(request.request_id)
         if req_status is None or len(req_status.transfer_jobs) != 1:
             return
@@ -1358,6 +1433,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         traced = getattr(self, "_traced_req_ids", None)
         if traced:
             traced.discard(request.request_id)
+        peek_cache = getattr(self, "_peek_keys_cache", None)
+        if peek_cache:
+            rid = request.request_id
+            for k in [k for k in peek_cache if k[0] == rid]:
+                del peek_cache[k]
         if self._lru_refresh_on_finish:
             self._refresh_chain(request.request_id)
         elif tpu_envs.VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH and self._write_back is None:
@@ -1410,14 +1490,28 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tokens_per_chunk = group_config.tokens_per_chunk
             hashes_per_chunk = group_config.hashes_per_chunk
             start_chunk = num_local_tokens // tokens_per_chunk
-            keys = [
-                make_offload_key(block_hashes[idx], group_config.group_idx)
-                for idx in range(
-                    (start_chunk + 1) * hashes_per_chunk - 1,
-                    len(block_hashes),
-                    hashes_per_chunk,
-                )
-            ]
+            # A request's block hashes only grow, so its keys for a given
+            # number of hashes never change: build them once, not per probe.
+            # (TPU_RAIDEN_HOST_FASTPATH; else built per probe.)
+            peek_cache = getattr(self, "_peek_keys_cache", None)
+            if peek_cache is None:
+                peek_cache = self._peek_keys_cache = {}
+            cache_key = (request.request_id, group_config.group_idx, len(block_hashes))
+            all_keys = (
+                peek_cache.get(cache_key) if tpu_envs.TPU_RAIDEN_HOST_FASTPATH else None
+            )
+            if all_keys is None:
+                all_keys = [
+                    make_offload_key(block_hashes[idx], group_config.group_idx)
+                    for idx in range(
+                        hashes_per_chunk - 1, len(block_hashes), hashes_per_chunk
+                    )
+                ]
+                if tpu_envs.TPU_RAIDEN_HOST_FASTPATH:
+                    if len(peek_cache) >= _PEEK_KEYS_CACHE_MAX:
+                        peek_cache.clear()
+                    peek_cache[cache_key] = all_keys
+            keys = all_keys[start_chunk:]
             num_chunks = self._raiden_manager.count_resident_prefix(keys)
             group_end = (start_chunk + num_chunks) * tokens_per_chunk
             hit_end = group_end if hit_end is None else min(hit_end, group_end)
@@ -1472,6 +1566,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 dst_spec.block_ids.tolist(),
                 job.req_id,
                 pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
             )
         staged.flush(set(meta.jobs_to_flush or ()), out, reallocated=reallocated)
         staged.step(out)

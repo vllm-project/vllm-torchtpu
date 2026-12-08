@@ -957,13 +957,34 @@ class StagingBuffer:
 # -- scheduler side: rows, parts, acks -----------------------------------------
 
 
-class StagingRows:
-    """Free list of staging rows (any rows will do; contiguity buys nothing,
-    the host slots are scattered anyway)."""
+def _pack_helpers() -> tuple[Callable, Callable]:
+    """(pack_host_runs, load_copies), imported late: raiden_store imports this
+    module."""
+    from vllm_torchtpu.offload.raiden_store import load_copies, pack_host_runs
 
-    def __init__(self, num_rows: int):
+    return pack_host_runs, load_copies
+
+
+class StagingRows:
+    """Allocator of staging rows.
+
+    Default: a LIFO free list (any rows will do).
+
+    `contiguous` (TPU_RAIDEN_STAGING_CONTIG_ROWS): hand out ascending runs of
+    consecutive rows, best fit first. The rows are the device block ids Raiden
+    sees, and it moves a run consecutive on both host and device as one copy:
+    - stores: Raiden admits a batch in device-id order, so ascending rows keep
+      the prompt order and tend to get consecutive host blocks;
+    - loads: consecutive rows let a run of consecutive host blocks land as one
+      large H2D DMA instead of one copy per block.
+    Which rows a part gets never changes what lands where: every pack, save,
+    load and unpack pairs a block with its own row.
+    """
+
+    def __init__(self, num_rows: int, contiguous: bool = False):
         assert num_rows > 0
         self.num_rows = num_rows
+        self.contiguous = contiguous
         self._free: list[int] = list(range(num_rows - 1, -1, -1))
         self._taken: set[int] = set()
 
@@ -971,11 +992,46 @@ class StagingRows:
     def num_free(self) -> int:
         return len(self._free)
 
+    def _free_runs(self) -> list[tuple[int, int]]:
+        """Maximal runs of consecutive free rows as (start, length), ascending."""
+        runs: list[tuple[int, int]] = []
+        for row in sorted(self._free):
+            if runs and row == runs[-1][0] + runs[-1][1]:
+                runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+            else:
+                runs.append((row, 1))
+        return runs
+
+    def _take_contiguous(self, n: int) -> list[int]:
+        runs = self._free_runs()
+        # Best fit: the shortest run that holds all n (lowest start on ties),
+        # which leaves the longer runs whole for later parts.
+        best: tuple[int, int] | None = None
+        for start, length in runs:
+            if length >= n and (best is None or length < best[1]):
+                best = (start, length)
+        if best is not None:
+            return list(range(best[0], best[0] + n))
+        # Fragmented: longest runs first (fewest runs), returned ascending.
+        rows: list[int] = []
+        for start, length in sorted(runs, key=lambda r: (-r[1], r[0])):
+            k = min(n - len(rows), length)
+            rows.extend(range(start, start + k))
+            if len(rows) == n:
+                break
+        rows.sort()
+        return rows
+
     def take(self, n: int) -> list[int] | None:
         assert 0 < n <= self.num_rows, (n, self.num_rows)
         if n > len(self._free):
             return None
-        rows = [self._free.pop() for _ in range(n)]
+        if self.contiguous:
+            rows = self._take_contiguous(n)
+            taken = set(rows)
+            self._free = [row for row in self._free if row not in taken]
+        else:
+            rows = [self._free.pop() for _ in range(n)]
         self._taken.update(rows)
         return rows
 
@@ -993,6 +1049,9 @@ class _Part:
     is_store: bool
     keys: list[OffloadKey]
     device_block_ids: list[int]
+    # Loads (TPU_RAIDEN_STAGING_CONTIG_ROWS): the host block of every sub-hash
+    # of `keys`, index-aligned with their expansion; None when unknown.
+    host_block_ids: list[int] | None = None
     rows: list[int] | None = None
     # Loads: time.monotonic() at launch (for the load rate in the stats).
     launched_at: float = 0.0
@@ -1055,6 +1114,7 @@ class StagedTransferScheduler:
         clock: Callable[[], float] = time.monotonic,
         store_reserve: int = 0,
         rescue_split: bool = False,
+        contig_rows: bool = False,
     ):
         self._manager = manager
         # Bytes of one row on one rank (stats only; 0 leaves bytes out).
@@ -1064,7 +1124,11 @@ class StagedTransferScheduler:
         self._last_log = clock()
         # Per interval, reset by `maybe_log`.
         self.stats: Counter[str] = Counter()
-        self.rows = StagingRows(num_rows)
+        # TPU_RAIDEN_STAGING_CONTIG_ROWS: contiguous ascending rows, loads
+        # split in host-block order, and a load part's rows assigned by
+        # `pack_host_runs` when that takes fewer copies.
+        self.contig_rows = contig_rows
+        self.rows = StagingRows(num_rows, contiguous=contig_rows)
         self._num_workers = num_workers
         # Half the rows at most, so a load can always start while stores hold
         # the rest.
@@ -1099,16 +1163,22 @@ class StagedTransferScheduler:
         is_store: bool,
         keys: list[OffloadKey],
         device_block_ids: list[int],
+        host_block_ids: list[int] | None = None,
     ) -> list[_Part]:
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        step = len(host_block_ids) // len(keys) if host_block_ids and keys else 0
         parts = []
         for start in range(0, len(keys), self.max_part_rows):
+            end = start + self.max_part_rows
             part = _Part(
                 part_id=self._next_part_id,
                 base_job_id=job_id,
                 is_store=is_store,
-                keys=keys[start : start + self.max_part_rows],
-                device_block_ids=device_block_ids[start : start + self.max_part_rows],
+                keys=keys[start:end],
+                device_block_ids=device_block_ids[start:end],
+                host_block_ids=(
+                    host_block_ids[start * step : end * step] if step else None
+                ),
             )
             self._next_part_id += 1
             self._parts[part.part_id] = part
@@ -1162,7 +1232,12 @@ class StagedTransferScheduler:
         device_block_ids: list[int],
         req_id: str,
         pinned: bool = True,
+        host_block_ids: Sequence[int] | None = None,
     ) -> None:
+        """`host_block_ids` (TPU_RAIDEN_STAGING_CONTIG_ROWS; the spec's, one per
+        sub-hash) orders the split: the keys go to parts in host-block order,
+        so a run of consecutive host blocks stays in one part and can land as
+        one copy. Each key keeps its own destination block."""
         job = _BaseJob(job_id=job_id, is_store=False, req_id=req_id)
         self._jobs[job_id] = job
         if not pinned:
@@ -1183,7 +1258,26 @@ class StagedTransferScheduler:
                 part.part_id, keys, device_block_ids, req_id, pinned=False
             )
             return
-        for part in self._split(job_id, False, keys, device_block_ids):
+        part_host_ids: list[int] | None = None
+        n = len(keys)
+        if (
+            self.contig_rows
+            and host_block_ids is not None
+            and n > 0
+            and len(host_block_ids) >= n
+            and len(host_block_ids) % n == 0
+        ):
+            step = len(host_block_ids) // n
+            host_list = [int(h) for h in host_block_ids]
+            order = sorted(range(n), key=host_list[::step].__getitem__)
+            keys = [keys[i] for i in order]
+            device_block_ids = [device_block_ids[i] for i in order]
+            part_host_ids = [
+                h for i in order for h in host_list[i * step : (i + 1) * step]
+            ]
+        for part in self._split(
+            job_id, False, keys, device_block_ids, host_block_ids=part_host_ids
+        ):
             job.outstanding.add(part.part_id)
             self._load_queue.append(part.part_id)
 
@@ -1410,13 +1504,26 @@ class StagedTransferScheduler:
                 # Loads first: stores wait until the head load fits.
                 return
             self._load_queue.popleft()
+            if part.host_block_ids is not None:
+                rows = self._pack_load_rows(part, rows)
             part.rows = rows
             part.state = "launched"
             part.launched_at = self._clock()
             self.stats["load_parts"] += 1
             self.stats["load_blocks"] += len(part.keys)
             job = self._jobs[part.base_job_id]
-            self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
+            if part.host_block_ids is not None:
+                self._manager.submit_load_job(
+                    part.part_id,
+                    part.keys,
+                    rows,
+                    job.req_id,
+                    host_block_ids=part.host_block_ids,
+                )
+            else:
+                self._manager.submit_load_job(
+                    part.part_id, part.keys, rows, job.req_id
+                )
         while self._store_queue:
             part = self._parts[self._store_queue[0]]
             rows = self.rows.take(len(part.keys))
@@ -1426,6 +1533,28 @@ class StagedTransferScheduler:
             part.rows = rows
             part.state = "fencing"
             out.packs[part.part_id] = (list(part.device_block_ids), list(rows))
+
+    def _pack_load_rows(self, part: _Part, rows: list[int]) -> list[int]:
+        """The part's `rows` (one per key, ascending as taken, keys in
+        host-block order), reassigned by `pack_host_runs` when that takes
+        fewer Raiden copies. Any one-to-one assignment is correct: the unpack
+        moves row `rows[i]` to block `device_block_ids[i]`."""
+        assert part.host_block_ids is not None
+        n = len(part.keys)
+        if n < 2:
+            return rows
+        step = len(part.host_block_ids) // n
+        key_host_ids = [int(h) for h in part.host_block_ids[::step]]
+        if min(key_host_ids) < 0:
+            return rows  # some bytes come from a peer or the storage tier
+        pack_host_runs, load_copies = _pack_helpers()
+        packed = pack_host_runs(key_host_ids, rows, step)
+        sorted_copies = load_copies(key_host_ids, rows, step)
+        packed_copies = load_copies(key_host_ids, packed, step)
+        note = getattr(self._manager, "note_load_packing", None)
+        if note is not None:
+            note(sorted_copies, min(packed_copies, sorted_copies))
+        return packed if packed_copies < sorted_copies else rows
 
     def _on_part_finished(self, finished: Any, out: StagedStepOutput) -> None:
         part = self._parts.get(finished.job_id)

@@ -399,6 +399,8 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGED_RESCUE_SPLIT: bool = False
     TPU_RAIDEN_STAGING_DMA: bool = False
     TPU_RAIDEN_STAGING_BLOCKS: int = 0
+    TPU_RAIDEN_STAGING_CONTIG_ROWS: bool = False
+    TPU_RAIDEN_HOST_FASTPATH: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
@@ -3023,6 +3025,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # name them: recipes that predate KV_OFFLOAD_STAGING_BLOCKS drop it. Layer-major KV stacks
     # (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK) offload only through staging rows.
     "TPU_RAIDEN_STAGING_BLOCKS": env_int("TPU_RAIDEN_STAGING_BLOCKS", 0),
+    # Staged offload: hand out staging rows as ascending runs of consecutive
+    # rows (best fit), split a load job into parts in host-block order, and
+    # assign a load part's rows by `pack_host_runs` when that takes fewer
+    # copies, so runs of consecutive host blocks move as one large H2D DMA
+    # (and stores tend to get consecutive host blocks). Every block still
+    # lands in its own place; only which staging row carries it changes.
+    # Scheduler-side.
+    "TPU_RAIDEN_STAGING_CONTIG_ROWS": env_bool(
+        "TPU_RAIDEN_STAGING_CONTIG_ROWS", default=False
+    ),
+    # Raiden host bookkeeping (28ad058e49): touch / prepare_store probe the
+    # directory in adaptive key windows (64 doubling to 256, one after a
+    # miss), write-back holders read a block-id index of their tables, and
+    # peek_external_prefix_tokens caches a request's prompt keys. Same keys,
+    # pins and decisions. Default off (one lookup per key, table scans).
+    "TPU_RAIDEN_HOST_FASTPATH": env_bool("TPU_RAIDEN_HOST_FASTPATH", default=False),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(

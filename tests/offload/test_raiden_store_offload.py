@@ -56,6 +56,7 @@ physical TPU hardware or native C++ wheels:
      ends where it holds the recurrent state, and is 0 without it.
 """
 
+import collections
 import enum
 import os
 import sys
@@ -4237,6 +4238,258 @@ class TestDenseDpIndex(unittest.TestCase):
         job_name, _, _, data_replica_idx = kwargs["raiden_id"]
         self.assertEqual(data_replica_idx, 2)
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
+
+
+
+# -- batched directory probes in touch / prepare_store ---------------------
+
+
+def _copy_store(store: "FakeKVCacheStore") -> "FakeKVCacheStore":
+    """A second fake store with the same directory and storage tier."""
+    out = FakeKVCacheStore()
+    out.entries = {
+        h: _Entry(
+            status=e.status,
+            device_block_id=e.device_block_id,
+            pin_count=e.pin_count,
+            is_candidate=e.is_candidate,
+        )
+        for h, e in store.entries.items()
+    }
+    out.storage_entries = set(store.storage_entries)
+    return out
+
+
+def _random_directory(rng, store, keys, f):
+    """Give each key one of the chain shapes the directory can hold."""
+    S = FakeBlockStatus
+    for key in keys:
+        hashes = sub_hashes(key, f)
+        kind = rng.choice(
+            [
+                "missing", "host", "host", "host", "host_and_hbm", "hbm",
+                "remote", "mixed_remote", "partial", "candidate", "storage",
+                "host_then_storage", "host_then_hbm",
+            ]
+        )
+        if kind == "missing":
+            continue
+        if kind in ("host", "host_and_hbm", "hbm", "remote"):
+            status = {
+                "host": S.HOST,
+                "host_and_hbm": S.HOST_AND_HBM,
+                "hbm": S.HBM,
+                "remote": S.REMOTE,
+            }[kind]
+            for h in hashes:
+                store.entries[h] = _Entry(status=status)
+        elif kind == "mixed_remote":
+            for i, h in enumerate(hashes):
+                store.entries[h] = _Entry(status=S.HOST if i % 2 else S.REMOTE)
+        elif kind == "partial":
+            store.entries[hashes[0]] = _Entry(status=S.HOST)
+        elif kind == "candidate":
+            for h in hashes:
+                store.entries[h] = _Entry(status=S.HOST, is_candidate=True)
+        elif kind == "storage":
+            store.storage_entries.update(hashes)
+        elif kind == "host_then_storage":
+            store.entries[hashes[0]] = _Entry(status=S.HOST)
+            store.storage_entries.update(hashes[1:])
+            # The host pool also holds a later hash: past the first miss the
+            # storage tier still answers for it.
+            if f > 2:
+                store.entries[hashes[-1]] = _Entry(status=S.HOST, pin_count=1)
+        elif kind == "host_then_hbm":
+            for i, h in enumerate(hashes):
+                store.entries[h] = _Entry(status=S.HBM if i == f - 1 else S.HOST)
+
+
+def _per_key_classify(m, keys):
+    """`prepare_store`'s classification before the batched probes: one
+    `_resident_matches` probe per key."""
+    to_store, resident = [], []
+    for key in keys:
+        if key in m._inflight_store_keys:
+            continue
+        matches = m._resident_matches(key)
+        if matches is not None:
+            if all(b.status != FakeBlockStatus.REMOTE for _, b in matches):
+                resident.append(key)
+            continue
+        to_store.append(key)
+    return to_store, resident
+
+
+def _per_key_touch(m, keys):
+    """`touch` before the batched probes: one lookup + release per key."""
+    skip = (FakeBlockStatus.REMOTE, FakeBlockStatus.SHARED_STORAGE)
+    for key in keys:
+        held = [h for h, b in m._store.lookup(m._sub_hashes(key)) if b.status not in skip]
+        if held:
+            m._store.release(held)
+
+
+def _released(store):
+    return [h for c in store.calls_named("release") for h in c.args[0]]
+
+
+def _pins(store):
+    return {h: e.pin_count for h, e in store.entries.items()}
+
+
+class TestBatchedStoreProbes(unittest.TestCase):
+    """`touch` and `prepare_store` probe the directory in adaptive windows
+    (64 keys, doubling to 256 while every key is found, one key after a miss)
+    and decide exactly what one probe per key decided (TPU_RAIDEN_HOST_FASTPATH)."""
+
+    F = 4
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"TPU_RAIDEN_HOST_FASTPATH": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _resident_keys(self, store, n, start=0):
+        keys = [_key(start + i) for i in range(n)]
+        for k in keys:
+            seed_host_entries(store, k, self.F)
+        return keys
+
+    def test_prepare_store_resident_run_takes_log_rounds(self):
+        store = FakeKVCacheStore()
+        m = make_manager(store, device_block_size_factor=self.F, num_blocks=1024)
+        keys = self._resident_keys(store, 600)
+        store.calls.clear()
+        out = m.prepare_store(keys, _ctx())
+        self.assertEqual(out.keys_to_store, [])
+        # 64 + 128 + 256 + 152: four probes instead of 600.
+        sizes = [len(c.args[0]) // self.F for c in store.calls_named("lookup")]
+        self.assertEqual(sizes, [64, 128, 256, 152])
+        self.assertTrue(all(not c.args[2] for c in store.calls_named("lookup")))
+        self.assertEqual(store.pinned_hashes(), {})
+
+    def test_touch_resident_run_takes_log_rounds(self):
+        store = FakeKVCacheStore()
+        m = make_manager(store, device_block_size_factor=self.F, num_blocks=1024)
+        keys = self._resident_keys(store, 300)
+        store.calls.clear()
+        m.touch(keys, _ctx())
+        sizes = [len(c.args[0]) // self.F for c in store.calls_named("lookup")]
+        self.assertEqual(sizes, [64, 128, 108])
+        # Every pin the probes took is handed back, chain order kept.
+        self.assertEqual(
+            _released(store), [h for k in keys for h in sub_hashes(k, self.F)]
+        )
+        self.assertEqual(store.pinned_hashes(), {})
+
+    def test_miss_drops_window_to_one_key(self):
+        store = FakeKVCacheStore()
+        m = make_manager(store, device_block_size_factor=self.F, num_blocks=1024)
+        keys = [_key(i) for i in range(10)]  # nothing resident
+        out = m.prepare_store(keys, _ctx())
+        self.assertEqual(out.keys_to_store, keys)
+        sizes = [len(c.args[0]) // self.F for c in store.calls_named("lookup")]
+        self.assertEqual(sizes, [10] + [1] * 9)
+        # Found again: the window grows back.
+        store2 = FakeKVCacheStore()
+        m2 = make_manager(store2, device_block_size_factor=self.F, num_blocks=1024)
+        keys2 = [_key(1000)] + self._resident_keys(store2, 10, start=1)
+        m2.touch(keys2, _ctx())
+        sizes = [len(c.args[0]) // self.F for c in store2.calls_named("lookup")]
+        self.assertEqual(sizes, [11, 1, 2, 4, 3])
+
+    def test_storage_hit_reprobes_next_key(self):
+        store = FakeKVCacheStore()
+        m = make_manager(store, device_block_size_factor=self.F, num_blocks=64)
+        keys = self._resident_keys(store, 3)
+        storage_key = _key(50)
+        hashes = sub_hashes(storage_key, self.F)
+        store.entries[hashes[0]] = _Entry(status=FakeBlockStatus.HOST)
+        store.storage_entries.update(hashes[1:])
+        # The keys behind it are host-resident, and also in the storage tier:
+        # a window probe past the miss would see SHARED_STORAGE for them.
+        tail = self._resident_keys(store, 3, start=10)
+        for k in tail:
+            store.storage_entries.update(sub_hashes(k, self.F))
+        all_keys = keys + [storage_key] + tail
+        m._stats = collections.Counter()
+        out = m.prepare_store(all_keys, _ctx())
+        self.assertEqual(out.keys_to_store, [storage_key])
+        self.assertEqual(m._stats["store_keys_resident"], 6)
+        m.touch(all_keys, _ctx())
+        self.assertEqual(
+            _released(store),
+            [h for k in keys for h in sub_hashes(k, self.F)]
+            + hashes[:1]
+            + [h for k in tail for h in sub_hashes(k, self.F)],
+        )
+        self.assertEqual(store.pinned_hashes(), {})
+
+    def test_randomized_equivalence_with_per_key_probes(self):
+        import random
+
+        for seed in range(60):
+            rng = random.Random(seed)
+            f = rng.choice([1, 2, 4])
+            n = rng.choice([0, 1, 3, 70, 200, 400])
+            universe = [_key(i) for i in range(max(n, 1) + 5)]
+            ref_store = FakeKVCacheStore()
+            _random_directory(rng, ref_store, universe, f)
+            if rng.random() < 0.5:
+                # Long resident runs, so the window reaches its cap.
+                for k in universe[: rng.randrange(len(universe))]:
+                    for h in sub_hashes(k, f):
+                        ref_store.entries.setdefault(
+                            h, _Entry(status=FakeBlockStatus.HOST)
+                        )
+            keys = [rng.choice(universe) for _ in range(n)]
+            if n and rng.random() < 0.5:
+                keys = sorted(set(keys), key=keys.index)
+            inflight = set(rng.sample(universe, k=min(3, len(universe))))
+
+            old_store, new_store = _copy_store(ref_store), _copy_store(ref_store)
+            old_m = make_manager(old_store, device_block_size_factor=f, num_blocks=4096)
+            new_m = make_manager(new_store, device_block_size_factor=f, num_blocks=4096)
+            old_m._inflight_store_keys = set(inflight)
+            new_m._inflight_store_keys = set(inflight)
+            with self.subTest(seed=seed, f=f, n=n):
+                # prepare_store: same keys stored and counted resident, in
+                # order, and no pin taken.
+                expect_store, expect_res = _per_key_classify(old_m, keys)
+                new_m._stats = collections.Counter()
+                out = new_m.prepare_store(keys, _ctx())
+                self.assertEqual(out.keys_to_store, expect_store)
+                self.assertEqual(new_m._stats["store_keys_resident"], len(expect_res))
+                self.assertEqual(
+                    new_m._classify_store_keys(
+                        [k for k in keys if k not in inflight]
+                    ),
+                    (expect_store, expect_res),
+                )
+                self.assertEqual(_pins(new_store), _pins(ref_store))
+                # touch: the same hashes released in the same order, and the
+                # same pins left.
+                old_store.calls.clear()
+                new_store.calls.clear()
+                _per_key_touch(old_m, keys)
+                new_m.touch(keys, _ctx())
+                self.assertEqual(_released(new_store), _released(old_store))
+                self.assertEqual(_pins(new_store), _pins(old_store))
+                self.assertLessEqual(
+                    len(new_store.calls_named("lookup")), max(len(keys), 1)
+                )
+
+    def test_lru_refresh_on_store_sees_same_resident_keys(self):
+        store = FakeKVCacheStore()
+        m = make_manager(store, device_block_size_factor=self.F, num_blocks=1024)
+        m._lru_refresh_on_store = True
+        keys = self._resident_keys(store, 100)
+        keys.insert(40, _key(999))  # one miss in the middle
+        with patch.object(m, "refresh_resident") as refresh:
+            out = m.prepare_store(keys, _ctx())
+        self.assertEqual(out.keys_to_store, [_key(999)])
+        refresh.assert_called_once_with([k for k in keys if k != _key(999)])
 
 
 if __name__ == "__main__":

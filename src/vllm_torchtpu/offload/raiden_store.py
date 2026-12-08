@@ -144,6 +144,13 @@ _DRAIN_TIMEOUT_S = envs.VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S
 # be reused, so re-reading them would ship garbage.
 _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 
+# Adaptive probe window (in keys) for the batched directory lookups in
+# `touch` and `prepare_store`: start at the minimum, double while every key in
+# the window is found, cap at the maximum, and fall back to one key after a
+# miss.
+_PROBE_WINDOW_MIN = 64
+_PROBE_WINDOW_MAX = 256
+
 # Keep the default controller port below Linux's default ephemeral range
 # (net.ipv4.ip_local_port_range = 32768..60999) so kernel-assigned client
 # sockets cannot claim the port or trigger TCP loopback self-connects while
@@ -1123,6 +1130,78 @@ class RaidenOffloadingManager(OffloadingManager):
             return matches
         return None
 
+    def _classify_store_keys(
+        self, cand_keys: list[OffloadKey]
+    ) -> tuple[list[OffloadKey], list[OffloadKey]]:
+        """Split `cand_keys` into (to store, host-resident) in input order.
+
+        Gives the same answer as `_resident_matches` per key: a key is skipped
+        when its whole chain is HOST/HOST_AND_HBM/REMOTE, and counted as
+        host-resident (for the LRU refresh) when none of it is REMOTE.
+
+        The chains are probed in adaptive windows rather than one lookup per
+        key: a window of keys goes to the store in one unpinned probe,
+        doubling (64 up to 256 keys) while every key is fully found and
+        dropping to one key after a miss. A resident run costs O(log N) round
+        trips and an all-miss list stays at one call per key. A probe stops at
+        the first missing hash, so every key before the miss has exactly the
+        matches its own probe would return, and the miss key is one to store.
+        Past a host-pool miss the storage tier answers for the rest of the
+        window without the host pool being asked, so a key holding a
+        SHARED_STORAGE hit is stored (as its own probe would decide) and the
+        next key is probed again on its own.
+        """
+        keys_to_store: list[OffloadKey] = []
+        resident_keys: list[OffloadKey] = []
+        if not cand_keys:
+            return keys_to_store, resident_keys
+        resident_statuses = (
+            self._block_status.HOST,
+            self._block_status.HOST_AND_HBM,
+            self._block_status.REMOTE,
+        )
+        f = self._device_block_size_factor
+        all_sub_hashes = self._expand_keys(cand_keys)
+        n_cand = len(cand_keys)
+        idx = 0
+        window = min(_PROBE_WINDOW_MIN, n_cand)
+        while idx < n_cand:
+            batch_n = min(window, n_cand - idx)
+            matches = self._probe(all_sub_hashes[idx * f : (idx + batch_n) * f])
+            full_keys = len(matches) // f
+            stopped_on_storage = False
+            for k_off in range(full_keys):
+                key = cand_keys[idx + k_off]
+                key_matches = matches[k_off * f : (k_off + 1) * f]
+                if any(
+                    block.status == self._block_status.SHARED_STORAGE
+                    for _, block in key_matches
+                ):
+                    keys_to_store.append(key)
+                    idx += k_off + 1
+                    window = 1
+                    stopped_on_storage = True
+                    break
+                if all(block.status in resident_statuses for _, block in key_matches):
+                    if all(
+                        block.status != self._block_status.REMOTE
+                        for _, block in key_matches
+                    ):
+                        resident_keys.append(key)
+                else:
+                    keys_to_store.append(key)
+            if stopped_on_storage:
+                continue
+            idx += full_keys
+            if full_keys < batch_n:
+                # The key the probe stopped in is short of a full chain.
+                keys_to_store.append(cand_keys[idx])
+                idx += 1
+                window = 1
+            else:
+                window = min(window * 2, _PROBE_WINDOW_MAX)
+        return keys_to_store, resident_keys
+
     def keys_to_store(self, keys: Sequence[OffloadKey]) -> set[OffloadKey]:
         """The `keys` `prepare_store` would save now. Unpinned probes, so it
         refreshes nothing, unlike `prepare_store`'s refresh of resident keys."""
@@ -1146,16 +1225,66 @@ class RaidenOffloadingManager(OffloadingManager):
         # hashes past the first host-pool miss without the host pool having
         # been asked about them, so the pool may still hold the same hash,
         # pinned by an in-flight job, and a release would drop that job's pin.
+        #
+        # The chains are probed in adaptive windows rather than one lookup per
+        # key: a window of keys goes to the store in one call, doubling (64 up
+        # to 256 keys) while every key is fully found and dropping to one key
+        # after a miss, so a resident run costs O(log N) round trips and an
+        # all-miss list stays at one call per key. A lookup stops at the first
+        # missing hash, so the keys before a miss pin and release exactly what
+        # their own lookups would have; the miss key's found prefix is released
+        # too, and probing resumes at the next key. Past a host-pool miss the
+        # storage tier answers for the rest of the window without the host pool
+        # being asked, so the window stops at its first SHARED_STORAGE hit and
+        # the next key is probed again on its own.
         skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
-        for key in keys:
-            sub_hashes = self._sub_hashes(key)
-            held = [
-                sub_hash
-                for sub_hash, block in self._store.lookup(sub_hashes)
-                if block.status not in skip
-            ]
+        if not envs.TPU_RAIDEN_HOST_FASTPATH:
+            for key in keys:
+                sub_hashes = self._sub_hashes(key)
+                held = [
+                    sub_hash
+                    for sub_hash, block in self._store.lookup(sub_hashes)
+                    if block.status not in skip
+                ]
+                if held:
+                    self._store.release(held)
+            return
+        key_list = list(keys)
+        if not key_list:
+            return
+        f = self._device_block_size_factor
+        all_sub_hashes = self._expand_keys(key_list)
+        n_keys = len(key_list)
+        idx = 0
+        window = min(_PROBE_WINDOW_MIN, n_keys)
+        while idx < n_keys:
+            batch_n = min(window, n_keys - idx)
+            matches = self._store.lookup(
+                all_sub_hashes[idx * f : (idx + batch_n) * f]
+            )
+            held: list[bytes] = []
+            storage_at = -1
+            for m_i, (sub_hash, block) in enumerate(matches):
+                if block.status == self._block_status.SHARED_STORAGE:
+                    storage_at = m_i
+                    break
+                if block.status not in skip:
+                    held.append(sub_hash)
             if held:
                 self._store.release(held)
+            if storage_at >= 0:
+                # Everything past the first SHARED_STORAGE hit is the storage
+                # tier's answer too, and holds no pin.
+                idx += storage_at // f + 1
+                window = 1
+                continue
+            full_keys = len(matches) // f
+            idx += full_keys
+            if full_keys < batch_n:
+                idx += 1
+                window = 1
+            else:
+                window = min(window * 2, _PROBE_WINDOW_MAX)
 
     def refresh_resident(self, keys: Sequence[OffloadKey]) -> int:
         """Move the host-resident leading run of `keys` to the LRU's MRU end.
@@ -1344,19 +1473,23 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
-        keys_to_store: list[OffloadKey] = []
-        resident_keys: list[OffloadKey] = []
-        for key in keys:
-            if key in self._inflight_store_keys:
-                continue
-            matches = self._resident_matches(key)
-            if matches is not None:
-                if all(
-                    block.status != self._block_status.REMOTE for _, block in matches
-                ):
-                    resident_keys.append(key)
-                continue
-            keys_to_store.append(key)
+        if envs.TPU_RAIDEN_HOST_FASTPATH:
+            keys_to_store, resident_keys = self._classify_store_keys(
+                [key for key in keys if key not in self._inflight_store_keys]
+            )
+        else:
+            keys_to_store, resident_keys = [], []
+            for key in keys:
+                if key in self._inflight_store_keys:
+                    continue
+                matches = self._resident_matches(key)
+                if matches is not None:
+                    if all(
+                        block.status != self._block_status.REMOTE for _, block in matches
+                    ):
+                        resident_keys.append(key)
+                    continue
+                keys_to_store.append(key)
         stats = self._stats
         if stats is not None:
             stats["store_keys_offered"] += len(keys)

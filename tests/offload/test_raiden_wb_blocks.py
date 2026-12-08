@@ -15,6 +15,7 @@
 held blocks near the free-queue head."""
 
 import collections
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -694,3 +695,248 @@ def test_store_ahead_only_holder_is_not_touched():
     _step(s)
     assert s._wb_allowed == {"r": {keys[0], keys[1]}}
     s._touch_on_flush.assert_not_called()
+
+
+# -- held-block index and peek key cache ----------------------------------------
+
+
+class _CountingList(list):
+    """A block table that counts full scans (iterations)."""
+
+    scans = 0
+
+    def __iter__(self):
+        _CountingList.scans += 1
+        return super().__iter__()
+
+
+def test_window_reads_the_index_not_the_block_tables(monkeypatch):
+    monkeypatch.setenv("TPU_RAIDEN_HOST_FASTPATH", "1")  # the index / key cache
+    s, pool = _scheduler(window_blocks=2)
+    s._write_back = WriteBackPolicy(
+        window_blocks=2, granularity="block", store_ahead_factor=2
+    )
+    s._raiden_manager.keys_to_store = MagicMock(side_effect=lambda ks: set(ks))
+    s._touch_on_flush = MagicMock()
+    keys, _ = _held(s, "r", _CountingList(range(1, 41)))
+    _held(s, "q", _CountingList([1, 2, 50, 51]))  # shares blocks 1 and 2
+    after_register = _CountingList.scans
+    for _ in range(6):
+        _step(s)
+        pool.get_new_blocks(2)
+    assert s.wb_counters["stored_chunks"] > 0
+    # The per-step chunk lookups never scan a holder's whole block table.
+    assert _CountingList.scans == after_register
+
+
+def _twin_schedulers(num_groups, bpc, window, ahead):
+    """Two schedulers driven the same way: one reads the held-block index, the
+    other always scans the block tables (the lookup before the index)."""
+    from tests.offload.test_raiden_lru_refresh import _group as group
+
+    twins = []
+    for indexed in (True, False):
+        s, pool = _scheduler(window_blocks=window, num_blocks=80)
+        s.config.kv_group_configs = [group(g) for g in range(num_groups)]
+        s.config.blocks_per_chunk = bpc
+        s._write_back = WriteBackPolicy(
+            window_blocks=window,
+            granularity="block",
+            store_ahead_factor=ahead,
+            max_requests_per_step=64,
+        )
+        s._raiden_manager.keys_to_store = MagicMock(
+            side_effect=lambda ks: {k for k in ks if not k.endswith(("3", "7"))}
+        )
+        s._touch_on_flush = MagicMock()
+        if not indexed:
+            s._wb_index = lambda: {}
+        twins.append((s, pool))
+    return twins
+
+
+def _hold_twins(twins, req_id, tables):
+    states = []
+    for s, _ in twins:
+        gss = [
+            SimpleNamespace(
+                next_stored_chunk_idx=0,
+                offload_keys=[f"{req_id}-g{g}-k{i}" for i in range(len(t) // 2)],
+                block_ids=list(t),
+            )
+            for g, t in enumerate(tables)
+        ]
+        s._req_status[req_id] = SimpleNamespace(
+            req=SimpleNamespace(num_prompt_tokens=10**6),
+            req_context=object(),
+            group_states=gss,
+            transfer_jobs=set(),
+        )
+        states.append(gss)
+    return states
+
+
+def _wb_state(s):
+    return (
+        dict(s._wb_allowed),
+        set(s._wb_to_release),
+        set(s._wb_urgent),
+        {r: set(b) for r, b in s._wb_blocks.items()},
+        {b: set(o) for b, o in s._wb_owners.items()},
+        set(s._wb_ahead_resident),
+        dict(s.wb_counters),
+        [c.args for c in s._raiden_manager.keys_to_store.call_args_list],
+    )
+
+
+def test_index_matches_block_table_scan_randomized():
+    import random
+
+    for seed in range(40):
+        rng = random.Random(seed)
+        num_groups = rng.choice([1, 2])
+        bpc = rng.choice([1, 2])
+        twins = _twin_schedulers(
+            num_groups, bpc, window=rng.choice([2, 4, 8]), ahead=rng.choice([1, 2, 3])
+        )
+        free_ids = list(range(1, 80))
+        rng.shuffle(free_ids)
+        tables_of = {}
+        for step in range(12):
+            finished = set()
+            for _ in range(rng.choice([0, 1, 2])):
+                req_id = f"r{seed}-{step}-{len(tables_of)}"
+                tables = []
+                for _ in range(num_groups):
+                    n = rng.randrange(1, 10) * bpc + rng.choice([0, 1])
+                    # Prefix sharing: start from an earlier holder's blocks.
+                    shared = []
+                    if tables_of and rng.random() < 0.4:
+                        shared = list(rng.choice(list(tables_of.values()))[0])[:bpc]
+                    t = (shared + rng.sample(free_ids, n))[:n]
+                    t = [0 if rng.random() < 0.1 else b for b in t]  # null blocks
+                    tables.append(t)
+                tables_of[req_id] = tables
+                states = _hold_twins(twins, req_id, tables)
+                finished.add(req_id)
+            # A sliding-window style zeroing of a held table position, in place.
+            if tables_of and rng.random() < 0.3:
+                req_id = rng.choice(list(tables_of))
+                g = rng.randrange(num_groups)
+                for s, _ in twins:
+                    rs_ = s._req_status.get(req_id)
+                    if rs_ is not None and rs_.group_states[g].block_ids:
+                        pos = random.Random(step).randrange(
+                            len(rs_.group_states[g].block_ids)
+                        )
+                        rs_.group_states[g].block_ids[pos] = 0
+            n_alloc = rng.choice([0, 1, 3, 6])
+            allocated = set()
+            for s, pool in twins:
+                got = {b.block_id for b in pool.get_new_blocks(n_alloc)}
+                allocated = got
+            fresh = set(rng.sample(sorted(allocated), k=len(allocated) // 2))
+            results = []
+            for s, _ in twins:
+                s._fresh_block_ids = set(fresh)
+                s._write_back = dataclasses.replace(
+                    s._write_back, late_store=random.Random(step).random() < 0.5
+                )
+                _step(s, allocated=allocated, finished=finished)
+                results.append(_wb_state(s))
+            assert results[0] == results[1], (seed, step)
+
+
+def test_index_follows_zeroed_and_cleared_tables():
+    s, pool = _scheduler(window_blocks=4)
+    s._touch_on_flush = MagicMock()
+    keys, gs = _held(s, "r", [1, 2, 3, 4, 5])
+    gs.block_ids[1] = 0  # the base zeroes a reused sliding-window position
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[0], keys[2], keys[3]}}
+    keys2, gs2 = _held(s, "q", [9, 10])
+    gs2.block_ids.clear()
+    pool.get_new_blocks(8)  # 9 and 10 reach the window
+    _step(s)
+    assert "q" not in s._wb_allowed
+    # Unregistering drops the index entry.
+    s._wb_unregister("r")
+    assert "r" not in s._wb_bid_to_chunks
+
+
+def _peek_scheduler(tokens_per_chunk=256):
+    from tests.offload.test_raiden_lru_refresh import _bare_scheduler as bare
+    from tests.offload.test_raiden_lru_refresh import _group as group
+
+    s = bare([group(0, tokens_per_chunk=tokens_per_chunk)])
+    s._raiden_manager.count_resident_prefix = MagicMock(
+        side_effect=lambda keys: min(len(keys), 2)
+    )
+    return s
+
+
+def _peek_request(req_id, n_hashes):
+    return SimpleNamespace(
+        request_id=req_id,
+        skip_reading_prefix_cache=False,
+        block_hashes=[b"%s-h%d" % (req_id.encode(), i) for i in range(n_hashes)],
+        num_tokens=n_hashes * 128 + 5,
+    )
+
+
+def _old_peek_keys(req, num_local_tokens, hpc=2, tpc=256):
+    from vllm.v1.kv_offload.base import make_offload_key
+
+    start_chunk = num_local_tokens // tpc
+    return [
+        make_offload_key(req.block_hashes[idx], 0)
+        for idx in range((start_chunk + 1) * hpc - 1, len(req.block_hashes), hpc)
+    ]
+
+
+def test_peek_keys_built_once_per_request_and_length(monkeypatch):
+    monkeypatch.setenv("TPU_RAIDEN_HOST_FASTPATH", "1")  # the index / key cache
+    from vllm.v1.kv_offload.base import make_offload_key
+
+    s = _peek_scheduler()
+    req = _peek_request("r", 11)
+    with patch(
+        "vllm_torchtpu.offload.raiden_connector.make_offload_key",
+        side_effect=make_offload_key,
+    ) as mk:
+        for local in (0, 256, 512, 0, 1024, 2560):
+            got = s.peek_external_prefix_tokens(req, local)
+            (keys,), _ = s._raiden_manager.count_resident_prefix.call_args
+            assert keys == _old_peek_keys(req, local)
+            hit = min(len(keys), 2)
+            assert got == max(0, min((local // 256 + hit) * 256, req.num_tokens - 1) - local)
+        assert mk.call_count == 5  # 11 hashes, 2 per chunk: built once
+        req.block_hashes.append(b"r-h11")  # the request grew a block
+        s.peek_external_prefix_tokens(req, 0)
+        assert mk.call_count == 5 + 6
+        (keys,), _ = s._raiden_manager.count_resident_prefix.call_args
+        assert keys == _old_peek_keys(req, 0)
+
+
+def test_peek_key_cache_cleared_at_finish_and_bounded(monkeypatch):
+    monkeypatch.setenv("TPU_RAIDEN_HOST_FASTPATH", "1")  # the index / key cache
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    from vllm_torchtpu.offload import raiden_connector
+
+    s = _peek_scheduler()
+    s._lru_refresh_on_finish = False
+    s._write_back = None
+    s.peek_external_prefix_tokens(_peek_request("a", 6), 0)
+    s.peek_external_prefix_tokens(_peek_request("b", 6), 0)
+    assert {k[0] for k in s._peek_keys_cache} == {"a", "b"}
+    with patch.object(
+        OffloadingConnectorScheduler, "request_finished", return_value=(False, None)
+    ):
+        s.request_finished(SimpleNamespace(request_id="a"))
+    assert {k[0] for k in s._peek_keys_cache} == {"b"}
+    for i in range(raiden_connector._PEEK_KEYS_CACHE_MAX + 10):
+        s.peek_external_prefix_tokens(_peek_request(f"x{i}", 4), 0)
+    assert len(s._peek_keys_cache) <= raiden_connector._PEEK_KEYS_CACHE_MAX
