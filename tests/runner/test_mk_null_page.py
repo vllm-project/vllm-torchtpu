@@ -464,3 +464,10 @@ def test_the_warm_up_dummy_writes_no_page_zero_on_any_member(rows):
     assert why is not None and "layer 0's index pool holds 132 non-zero" in why
     MT.zero_null_page(lp)
     assert MT.null_page_refusal(lp) is None
+
+
+def test_the_device_program_builds():
+    """The device program (the donating ops and the compiled wrapper around
+    their body) builds on the host without running."""
+    forms = (MT.PageForm((256, 128), "uint32"), MT.PageForm((33, 4, 256), "uint8"))
+    assert callable(MT.null_page_program(forms))
