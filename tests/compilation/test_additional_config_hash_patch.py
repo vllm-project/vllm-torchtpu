@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
 from vllm_torchtpu.compilation import compile_options
+from vllm_torchtpu.core.scheduler_options import SECTION as SCHEDULER_OPTIONS_SECTION
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
     HELPER_COMPILE_CACHE_KEY,
@@ -216,6 +217,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         SAMPLING_KEY,
         STORE_KEY,
         cpu_pinning.KEY,
+        SCHEDULER_OPTIONS_SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
@@ -238,3 +240,14 @@ def test_cpu_pinning_setting_reuses_compile_cache(patched_compile_factors):
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     assert patched_compile_factors(_StubVllmConfig({SAMPLING_KEY: "all"})) == baseline
+
+
+def test_scheduler_section_does_not_change_the_hash(patched_compile_factors):
+    """The scheduler options only decide admission order, so changing them must
+    not force a recompile."""
+    baseline = patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
+    section = {SCHEDULER_OPTIONS_SECTION: {"promote_warmest": False}}
+    assert (
+        patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1, **section}))
+        == baseline
+    )
