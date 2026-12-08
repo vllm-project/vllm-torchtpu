@@ -166,7 +166,9 @@ def _shadow_rank(r, cpu, dup_rank):
     w = _w0(r, cpu, mode="shadow", schedule=Schedule(first=4, every=0, readback=0))
     w.gdn_prefixes = ["g"]
     w.pool = torch.zeros(1)
-    w.save_buf = torch.zeros(1)
+    # One GDN span of 4 words a row (the FINITE line reads span 0 by region).
+    w.save_buf = torch.zeros((1, 4, 4), dtype=torch.int32)
+    w.gdn_class = SimpleNamespace(regions=(("state", 0, 4),))
     w.kv = None
     w.keys = None
     w._runner = SimpleNamespace(device=torch.device("cpu"))
@@ -334,9 +336,7 @@ def test_agree_watch_on_one_rank_disarms_every_rank_under_its_class(lines):
         if r == 6:
             assert "timed-out" in w.watch.disarmed
         else:
-            assert w.watch.disarmed == (
-                "dropped rows or dead counters read on another rank"
-            )
+            assert w.watch.disarmed == ("a refusal read on another rank's drain")
 
 
 def test_agree_ranks_at_different_counts_refuse_as_desync(lines):
@@ -398,3 +398,139 @@ def test_agree_word_past_one_int64_at_16_ranks(lines):
     for _, (first, second) in out:
         assert first == ({13: "spans"}, False)
         assert second == ({}, True)
+
+
+def _readback_rank(w, r, changed_rank):
+    """Gate 4's read-back on every served step over page 0 and page 7; on
+    ``changed_rank`` the W0 step leaves page 0's checksum changed."""
+    w.schedule = Schedule(first=0, every=0, readback=1, strict=w.schedule.strict)
+    w.pool = None
+    pages = torch.tensor([0, 7], dtype=torch.int32)
+    w._readback_before = lambda kw: (pages, torch.zeros((2, 2), dtype=torch.long))
+
+    def checksum(pool, pages):
+        after = torch.zeros((2, 2), dtype=torch.long)
+        after[0, 0] = int(r == changed_rank)
+        return after
+
+    w.checksum_program = checksum
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_agree_page0_changed_on_one_rank_refuses_every_rank(strict, lines):
+    """Flash Ruling 210 L971 / 208 L961: rank 2's gate-4 read-back after a
+    served step reads page 0 changed. Its watch holds the refusal for the
+    next drain, so at the next step the entry agreement keeps every rank
+    out: rank 2 refuses under page0, the others under watch, and under
+    strict every rank raises in that same step."""
+    entered = set()
+
+    def body(r, cpu, program):
+        w = _w0(r, cpu, schedule=Schedule(first=0, every=0, readback=0, strict=strict))
+        _readback_rank(w, r, changed_rank=2)
+        w._step = _program(r, program, entered)
+        first = _route(w)
+        try:
+            return first, _route(w), w
+        except RuntimeError as e:
+            return first, e, w
+
+    out = _ranks(body)
+    assert all(kind == "ok" for kind, _ in out), out
+    assert entered == set(range(WORLD))
+    for r, (_, (first, second, w)) in enumerate(out):
+        assert first == (True, ("mixed", "streams"))
+        if strict:
+            assert isinstance(second, RuntimeError)
+            want = "page0" if r == 2 else "watch"
+            assert f"strict, refusal {want}: " in str(second)
+            continue
+        assert second == (False, None)
+        assert w.entry_off == "refused before entry: rank 2 watch"
+        if r == 2:
+            assert w.refusals == {"page0": 1}
+            assert w.watch.disarmed == "page 0 changed at serving served step 1"
+        else:
+            assert w.refusals == {"watch": 1}
+            assert w.watch.disarmed == "a refusal read on another rank's drain"
+    assert any(
+        m.startswith("q38 W0 PAGE0 CHANGED serving served step 1: gate 4 reads")
+        for _, m in lines
+    )
+
+
+@pytest.fixture
+def shadow_cpu(monkeypatch):
+    """test_w0_shadow.py's fixture setting: no device sync, tight region
+    bounds, its forward context."""
+    import vllm.forward_context as fc
+
+    import vllm_torchtpu.utils as vu
+    from tests.runner.test_w0_shadow import PAGES_OK, REQS, Fixture
+
+    md = Fixture(PAGES_OK).md
+    md["kv"] = SimpleNamespace(block_tables=torch.zeros((REQS, 2), dtype=torch.int32))
+    monkeypatch.setattr(vu, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(
+        w0_step.w0_check, "region_bounds", lambda regions: (1e-6,) * len(regions)
+    )
+    monkeypatch.setattr(
+        fc, "get_forward_context", lambda: SimpleNamespace(attn_metadata=md)
+    )
+
+
+@pytest.mark.parametrize("strict,agree", [(False, True), (True, True), (False, False)])
+def test_agree_shadow_step_page0_write_on_one_rank_refuses_every_rank(
+    strict, agree, shadow_cpu, lines, monkeypatch
+):
+    """Rank 5's program writes the pad slots' rings onto page 0 in a shadow
+    step (test_w0_shadow.py's PadFixture), the other ranks' programs write no
+    pad slot: rank 5's gate 4 reads page 0 changed and the shadow step's own
+    drain agrees it across the ranks, so every rank refuses in that step
+    (rank 5 under page0, the rest under watch), and under strict every rank
+    raises in it. Control: each rank deciding alone, rank 5 alone refuses and
+    the other seven stay armed."""
+    from tests.runner import test_w0_shadow as ts
+
+    def body(r, cpu, program):
+        f = ts.PadFixture(ts.PAGES_OK) if r == 5 else ts.KeyFixture(ts.PAGES_OK)
+        w = ts._pad_w0(f, monkeypatch)
+        w.schedule = Schedule(strict=strict)
+        w.tp = SimpleNamespace(rank_in_group=r, world_size=WORLD, cpu_group=cpu)
+        w.entry_ns = []
+        w.hash_state = "one"
+        if not agree:
+            w._any_rank = lambda seen: seen
+        kw = {"context_lens": torch.full((ts.REQS,), 50), "valid_tokens": f.valid}
+        d = w0_step.Pending("E", None, f.live, "serving", [50] * f.live)
+        runner = SimpleNamespace(
+            model=SimpleNamespace(
+                model=SimpleNamespace(layers=[None, SimpleNamespace(ple="p")])
+            )
+        )
+        ids, positions = torch.zeros(ts.T), torch.arange(ts.T)
+        try:
+            out = w._shadow_step(runner, ids, positions, kw, d)
+        except RuntimeError as e:
+            return e, w
+        return out, w
+
+    out = _ranks(body)
+    assert all(kind == "ok" for kind, _ in out), out
+    for r, (_, (got, w)) in enumerate(out):
+        want = "page0" if r == 5 else "watch"
+        if not agree:
+            assert got is not None
+            assert w.refusals == ({"page0": 1} if r == 5 else {})
+            continue
+        if strict:
+            assert isinstance(got, RuntimeError), (r, got)
+            assert f"strict, refusal {want}: " in str(got)
+            continue
+        assert got is not None
+        assert w.refusals == {want: 1}
+        assert w.watch.disarmed == (
+            "page 0 changed at serving shadow step 1"
+            if r == 5
+            else "a refusal read on another rank's drain"
+        )

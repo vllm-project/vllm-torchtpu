@@ -119,7 +119,8 @@ IN_PLACE_PRIVATE = ("scratch", "table:step", "step")
 # Why a rank stays out of the program on a step, the classes the ranks agree
 # on before any rank enters (Flash Ruling 208 L962), most severe first:
 # ``error`` (the rank's work before entry raised), ``watch`` (the drain read
-# dropped rows, dead counters or timed-out polls), ``disarmed`` (W0 already
+# a refusal: dropped rows, dead counters, non-finite rows, timed-out polls,
+# a changed page 0), ``disarmed`` (W0 already
 # disarmed on the rank), ``spans`` (a serving shadow step's spans cannot be
 # saved and restored). ``spans`` leaves the step to stock; every other class,
 # and ranks at different agreement counts (``desync``), keep every rank out
@@ -1165,21 +1166,25 @@ class Pending:
     phase: str
     ctx: list[int]
     req_ids: tuple = ()
+    # A shadow step's previous-step rejected drafts subtracted from each
+    # request's context (``W0._true_context``), empty where none was.
+    rejected: tuple = ()
 
 
 @dataclasses.dataclass
 class ShadowPrep:
     """A shadow step's work before entry (``W0._shadow_prepare``): the GDN
-    fill inputs, the saved GDN span pages (device; ``used`` the host's), gate
-    4's sample and before-checksums, the host operands with their times and
-    upload, and the KV and key spans (host, and device: ``key_dev`` (part,
-    pages, first rows, spans compared, layers) a key part) whose bytes the
-    buffers hold."""
+    fill inputs, the saved GDN span pages (device; ``gdn_pages`` the host's,
+    layer-major over every request slot, -1 where unused), gate 4's sample
+    and before-checksums, the host operands with their times and upload, and
+    the KV and key spans (host, and device: ``key_dev`` (part, pages, first
+    rows, the indices of the spans used, layers) a key part) whose bytes
+    the buffers hold."""
 
     indices: list
     read: Any
     pages: Any
-    used: np.ndarray
+    gdn_pages: np.ndarray
     rb_pages: Any
     rb_before: Any
     arrays: Any
@@ -1196,6 +1201,9 @@ class ShadowPrep:
     # Non-finite f32 words in each GDN region of span 0 (the program's first
     # GDN layer, request 0) as the step reads it, before the dry run.
     gdn0: tuple[int, ...] = ()
+    # The wait for the previous step's rejected-draft counts (``_true_context``),
+    # None where there was none.
+    reject_span: tuple[int, int] | None = None
 
 
 class W0:
@@ -1216,6 +1224,9 @@ class W0:
     # time (ns) where the TP group has more than one rank.
     entry_agreements: int = 0
     entry_ns: MutableSequence[int]
+    # The scheduler runs ahead of the device (async scheduling): a step's host
+    # contexts count every draft of the step before as accepted.
+    async_spec: bool = False
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1404,6 +1415,9 @@ class W0:
         self.layout = mesh_layout(mesh, self.mesh_order)
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
         self._runner = runner
+        self.async_spec = bool(
+            runner.scheduler_config.async_scheduling and runner.speculative_config
+        )
         self._load_phase = "spec"
         backbone = runner.model.model
         layers = backbone.layers
@@ -2226,7 +2240,7 @@ class W0:
         (False, None) is returned, stock serving the step on every rank."""
         cls = err = value = None
         try:
-            pending = bool(self.watch.pending)
+            pending = self.watch.waiting
             self._drain_read()
             if self.watch.disarmed is not None:
                 cls = "disarmed"
@@ -2363,7 +2377,7 @@ class W0:
         before this one, so the reads wait on nothing later) and logs what
         they hold; returns the lines. What this rank saw that disarms is in
         ``watch.seen``."""
-        if not self.watch.pending:
+        if not self.watch.waiting:
             return []
         lines = self.watch.drain(lambda t: t.cpu().numpy())
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
@@ -2374,10 +2388,9 @@ class W0:
         return lines
 
     def _drain(self) -> None:
-        """``_drain_read``, then disarms the program when any rank read rows
-        dropped at a cap or counters that are not live (agreed by
-        ``_any_rank``)."""
-        if not self.watch.pending:
+        """``_drain_read``, then disarms the program when any rank's drain
+        read a refusal (agreed by ``_any_rank``)."""
+        if not self.watch.waiting:
             return
         lines = self._drain_read()
         before = self.watch.disarmed
@@ -2443,13 +2456,15 @@ class W0:
         if not entered:
             return None
         pages, rb_pages, rb_before = sp.pages, sp.rb_pages, sp.rb_before
-        indices, read, used, host_pack = sp.indices, sp.read, sp.used, sp.host_pack
+        indices, read, host_pack = sp.indices, sp.read, sp.host_pack
         kv, keys, key_dev = self.kv, self.keys, sp.key_dev
         kv_pages, kv_pages_d, kv_rows_d = sp.kv_pages, sp.kv_pages_d, sp.kv_rows_d
         if planted == "stale":
             self.stale_program(self.pool, pages)
             synchronize_tensors([self.pool])
         times: dict[str, tuple[int, int]] = {}
+        if sp.reject_span is not None:
+            times["reject"] = sp.reject_span
         if sp.arrays is not None:
             times["host"], times["pack"] = sp.host_span, sp.pack_span
         t = time.perf_counter_ns()
@@ -2501,20 +2516,21 @@ class W0:
                 (
                     kv.cls.name,
                     kv_stats,
-                    int((kv_pages >= 0).sum()),
+                    np.nonzero(kv_pages >= 0)[0],
                     [name for name, _, _ in kv.cls.regions],
                     int(kv.buf.shape[1] * kv.buf.shape[2]),
                 )
             )
         key_rows = []
-        for part, pd, rd, used_k, lay in key_dev:
+        for (part, pd, rd, at, lay), (_, pages_h, _, _) in zip(key_dev, sp.key_spans):
             key_rows.append(
                 (
                     f"{keys.cls.name}.{part.name}",
                     part.compare(self.pool, part.buf, pd, rd),
                     lay,
-                    used_k,
+                    at,
                     tuple(k for k, _ in part.row_spec),
+                    pages_h,
                 )
             )
         t_w, t_s = self.top1_program(mixed_w, mixed_s)
@@ -2529,7 +2545,11 @@ class W0:
         streams = (_host(streams_w, live_rows), _host(streams_s, live_rows))
         # Before the drain, whose refusal raises under strict: the line is the
         # step's only reading of stock's side when the watch refuses it.
-        self._log_finite(d, sp, x, mixed, streams, outs, stats, live_rows)
+        finite, bad = self._log_finite(
+            d, sp, _host(x, live_rows), mixed, streams, outs, stats, live_rows
+        )
+        inputs = w0_check.step_inputs(bad["entry streams"], live_rows, self.k + 1)
+        self._judge(d, inputs, bad, finite)
         self._drain()
         # The program's sink row past the step's last (pad request 64's, row
         # 256) has no writer and varies between calls (Flash Ruling 167 L799):
@@ -2539,6 +2559,36 @@ class W0:
                 f"{ENV}: the sink compare would read {int(sink_w.shape[0])} rows, past "
                 f"the step's {int(self.binding.rows)}"
             )
+        if inputs.unjudged:
+            self._log_unjudged(d, planted)
+            return mixed_s, streams_s
+        # Each class's compare stats hold a row per span slot, zeros where the
+        # slot is unused: the GDN spans lie layer-major over every request
+        # slot and the KV spans pair-major over the table's width, so the
+        # used spans are picked by index, not as the first rows. The spans of
+        # the requests left out (their slots, their pages) are not compared.
+        slots = sp.gdn_pages.size // len(self.gdn_prefixes)
+        gdn_at = np.nonzero(
+            (sp.gdn_pages >= 0)
+            & ~np.isin(np.arange(sp.gdn_pages.size) % slots, inputs.excluded)
+        )[0]
+        left = (
+            self._left_out_pages(d, inputs)
+            if inputs.excluded.size and (kv is not None or keys is not None)
+            else np.zeros(0, np.int64)
+        )
+
+        def kept(pages, at):
+            return at[~np.isin(pages[at], left)]
+
+        plane_stats = []
+        for n, st, at, nm, b in planes:
+            at = kept(sp.kv_pages, at)
+            plane_stats.append((n, st.cpu().numpy()[at], int(at.size), nm, b))
+        norm_stats = []
+        for n, st, ly, at, k, pages_h in key_rows:
+            at = kept(pages_h, at)
+            norm_stats.append((n, st.cpu().numpy()[at], ly[at], int(at.size), k))
         verdict = w0_check.shadow_verdict(
             mixed=mixed,
             streams=streams,
@@ -2547,20 +2597,135 @@ class W0:
             written=[
                 (
                     "gdn",
-                    stats.cpu().numpy(),
-                    int(used.size),
+                    stats.cpu().numpy()[gdn_at],
+                    int(gdn_at.size),
                     w0_check.region_bounds(self.gdn_class.regions),
                 )
             ],
             live_rows=live_rows,
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],
-            planes=[(n, st.cpu().numpy(), u, nm, b) for n, st, u, nm, b in planes],
-            row_norms=[(n, st.cpu().numpy(), ly, u, k) for n, st, ly, u, k in key_rows],
+            planes=plane_stats,
+            row_norms=norm_stats,
             sink_lens=[c + self.k + 1 for c in d.ctx for _ in range(self.k + 1)],
             sink_ratio=self.binding.ratio,
+            judged=inputs.judged if inputs.excluded.size else None,
         )
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s
+
+    def _judge(self, d: Pending, inputs, bad: dict, finite: str) -> None:
+        """Flash Ruling 210 L968 on a shadow step, on every rank: logs a step
+        that is not judged (no live row with finite entry streams; "inputs
+        invalid", with the FINITE counts) or one judged with requests left
+        out (the rows and the requests by name), counts it, and hands the
+        watch the judged rows and the row refusals its drain reads: judged
+        rows non-finite on the program's side alone (``ROWS_PROGRAM_ONLY``)
+        or on stock's alone (``ROWS_STOCK_ONLY``)."""
+        window = self.k + 1
+        step = self.program_steps
+        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+
+        def names(reqs) -> list:
+            return [
+                d.req_ids[q] if q < len(d.req_ids) else f"request {q}"
+                for q in sorted({int(r) for r in reqs})
+            ]
+
+        left_out = names(inputs.excluded)
+        self.watch.count_inputs(d.phase, inputs, left_out)
+        log = logger.warning if d.phase == "serving" else logger.info
+        if inputs.unjudged:
+            log(
+                "q38 W0 INPUTS INVALID (%s, shadow %d, program step %d, rank %d, "
+                "live %d): every live request holds a row whose entry stream is "
+                "non-finite (%s); the step is not judged: no compare, no "
+                "counters' liveness, no all-rows-non-finite class; the read-back, "
+                "page 0 and the timeout lane are read",
+                d.phase,
+                self.shadows,
+                step,
+                rank,
+                d.num_reqs,
+                finite,
+            )
+        elif inputs.excluded.size:
+            log(
+                "q38 W0 ROWS EXCLUDED (%s, shadow %d, program step %d, rank %d, "
+                "live %d): %d live rows hold a non-finite entry stream (rows %s), "
+                "in %d requests %s; their %d rows and their written state are left "
+                "out of the compare on both sides; judged on %d rows of %d requests",
+                d.phase,
+                self.shadows,
+                step,
+                rank,
+                d.num_reqs,
+                int(inputs.invalid.size),
+                w0_check.rows_text(inputs.invalid),
+                int(inputs.excluded.size),
+                left_out,
+                int(inputs.excluded.size) * window,
+                int(inputs.judged.size),
+                d.num_reqs - int(inputs.excluded.size),
+            )
+        refusals = []
+        program_only, stock_only, _ = w0_check.judged_sides(bad, inputs.judged)
+        for cls, rows, label, side in (
+            (
+                w0_check.ROWS_PROGRAM_ONLY,
+                program_only,
+                "PROGRAM ONLY",
+                "the program's side alone (entry streams and stock finite)",
+            ),
+            (
+                w0_check.ROWS_STOCK_ONLY,
+                stock_only,
+                "STOCK ONLY",
+                "stock's side alone (entry streams and the program finite)",
+            ),
+        ):
+            if not rows.size:
+                continue
+            what = (
+                f"{rows.size} judged rows non-finite on {side} at {d.phase} step {step}"
+            )
+            refusals.append(
+                (
+                    cls,
+                    what,
+                    f"{label} {d.phase} step {step}: {rows.size} judged rows (rows "
+                    f"{w0_check.rows_text(rows)}, requests "
+                    f"{names(rows // window)}) non-finite on {side}; the program is "
+                    "disarmed for the rest of the run",
+                )
+            )
+        self.watch.judge(step, d.phase, d.req_ids, window, inputs.judged, refusals)
+
+    def _left_out_pages(self, d: Pending, inputs) -> np.ndarray:
+        """The pool pages a judged step's left-out requests write through: the
+        pages their QSA owner tables name, less every page a judged request's
+        tables name (a table row can hold stale entries past its blocks) and
+        page 0 (the pads)."""
+        from vllm.forward_context import get_forward_context
+
+        tables = self.owners.read(get_forward_context().attn_metadata)
+        judged = np.setdiff1d(np.arange(d.num_reqs), inputs.excluded)
+        out = [t[:, inputs.excluded].reshape(-1) for t in tables.values()]
+        keep = [t[:, judged].reshape(-1) for t in tables.values()]
+        return np.setdiff1d(np.concatenate(out), np.concatenate([*keep, [0]]))
+
+    def _log_unjudged(self, d: Pending, planted: str | None) -> None:
+        """A shadow step not judged (Flash Ruling 210 L968): no verdict, so it
+        counts neither as a pass nor as a failure, and a plant on it is
+        neither caught nor missed."""
+        if self.tp is not None and int(self.tp.rank_in_group) != 0:
+            return
+        logger.info(
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): inputs invalid, no compare",
+            f"PLANT UNJUDGED ({planted})" if planted else "UNJUDGED",
+            d.phase,
+            self.shadows,
+            d.num_reqs,
+        )
 
     def _shadow_prepare(self, d: Pending, positions, kw):
         """A shadow step's rank-local work before entry: the GDN spans saved,
@@ -2573,6 +2738,7 @@ class W0:
 
         from vllm_torchtpu.utils import synchronize_tensors
 
+        reject_span = self._true_context(d)
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
         read = md[self.gdn_prefixes[0]].mamba_slot_read_offsets
@@ -2638,10 +2804,7 @@ class W0:
             dev = self._runner.device
             pd, rd = torch.from_numpy(p).to(dev), torch.from_numpy(r).to(dev)
             part.save(self.pool, part.buf, pd, rd)
-            # The compare reads the live slots' spans; the pad slots' ring
-            # spans (layer -1, after them) are saved and restored only, since
-            # no request's state is in them (Flash Ruling 208 L961 (ii)).
-            key_dev.append((part, pd, rd, int((lay >= 0).sum()), lay))
+            key_dev.append((part, pd, rd, np.nonzero(p >= 0)[0], lay))
         t_pack = time.perf_counter_ns()
         host_pack = self._upload(arrays)
         pack_span = (t_pack, time.perf_counter_ns())
@@ -2670,7 +2833,7 @@ class W0:
                 indices=indices,
                 read=read,
                 pages=pages,
-                used=pages_h[pages_h >= 0],
+                gdn_pages=pages_h,
                 rb_pages=rb_pages,
                 rb_before=rb_before,
                 arrays=arrays,
@@ -2684,9 +2847,41 @@ class W0:
                 key_dev=key_dev,
                 key_spans=[(part, p, r, lay) for part, (p, r), lay in key_spans],
                 gdn0=gdn0,
+                reject_span=reject_span,
             ),
             None,
         )
+
+    def _true_context(self, d: Pending) -> tuple[int, int] | None:
+        """Sets the shadow step's contexts (``d.ctx``) to the device's (Flash
+        Ruling 211 L974 (A)). Under async scheduling with drafts the host's
+        computed tokens count every draft of the step before as accepted, and
+        the device subtracts each request's rejected drafts from its sequence
+        length and positions before the forward (tpu_runner.py,
+        ``subtract_num_rejected_tokens``, keyed by ``req_id_to_index_copy``);
+        the host builder reads the contexts, so this step waits for the
+        previous step's rejected-draft counts (a host copy of
+        ``spec_decode_num_rejected_tokens``) and subtracts them the same way,
+        under the same condition. Returns the wait's span, None where the
+        device corrects nothing."""
+        pre = self._runner._pre_async_results if self.async_spec else None
+        if (
+            pre is None
+            or pre.spec_decode_num_rejected_tokens is None
+            or not pre.req_id_to_index_copy
+        ):
+            return None
+        t = time.perf_counter_ns()
+        counts = pre.spec_decode_num_rejected_tokens.cpu().numpy()
+        span = (t, time.perf_counter_ns())
+        rejected = []
+        for req_id in d.req_ids[: len(d.ctx)]:
+            pos = pre.req_id_to_index_copy.get(req_id)
+            rejected.append(0 if pos is None else int(counts[pos]))
+        rejected += [0] * (len(d.ctx) - len(rejected))
+        d.ctx = [c - r for c, r in zip(d.ctx, rejected)]
+        d.rejected = tuple(rejected)
+        return span
 
     def _pieces(self, input_ids, positions, kw, tables, plant, host_pack, times):
         """The step model's work as programs of their own, each timed: the
@@ -2714,6 +2909,11 @@ class W0:
 
     # The pieces of a shadow step's line (Ruling 132 L620): key, label.
     TIME_PIECES = (
+        (
+            "reject",
+            "wait for the previous step's rejected-draft counts (the builder's "
+            "true context; Flash Ruling 211 L974)",
+        ),
         ("host", "W0 host step (owner tables read, Compare's builder; L599)"),
         ("pack", "W0 host pack and upload (L599)"),
         ("front", "stock front (embedding, layer 0, PLE; once, shared)"),
@@ -2785,13 +2985,19 @@ class W0:
             )
         ctx = float(np.mean(d.ctx)) if d.ctx else 0.0
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        rejected = np.asarray(d.rejected, np.int64)
         logger.info(
-            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f; %s",
+            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f "
+            "(%s); %s",
             d.phase,
             self.shadows,
             rank,
             d.num_reqs,
             ctx,
+            "no rejected-draft counts read"
+            if not rejected.size
+            else f"{int((rejected > 0).sum())} requests' contexts lowered by "
+            f"{int(rejected.sum())} rejected drafts of the step before",
             "; ".join(parts),
         )
 
@@ -2844,7 +3050,10 @@ class W0:
 
     def _readback_after(self, pages, before, d: Pending, where: str = ""):
         """Gate 4's verdict on the sampled pages; returns (passed, metrics,
-        the sampled pages)."""
+        the sampled pages). Page 0 (the null block) changed by the W0 step is
+        a refusal (Flash Ruling 208 L961): this rank's watch holds it for its
+        next drain, which the ranks agree on (a shadow step's own drain, or
+        the next entry's agreement), so every rank refuses together."""
         after = self.checksum_program(self.pool, pages)
         sampled = pages.cpu().numpy().tolist()
         ok, m = w0_check.readback_verdict(
@@ -2852,6 +3061,15 @@ class W0:
         )
         if d.phase == "serving":
             self.readbacks[ok] += 1
+        if 0 in m["changed_pages"]:
+            at = where or f"served step {self.served}"
+            self.watch.hold(
+                f"page 0 changed at {d.phase} {at}",
+                w0_check.PAGE0_CHANGED,
+                f"PAGE0 CHANGED {d.phase} {at}: gate 4 reads page 0, the null "
+                "block, changed by the W0 step (no step writes it, Flash Ruling "
+                "208 L961); the program is disarmed for the rest of the run",
+            )
         if self.tp is None or int(self.tp.rank_in_group) == 0:
             logger.info(
                 "q38 W0 READBACK %s (%s, %s): %s",
@@ -2868,8 +3086,9 @@ class W0:
         read (its checksum after the swap back against before the dry run),
         and the bytes the dry run changed on page 0, by the pool role whose
         write set names the rows: the GDN pool (a span is a whole page), the
-        QSA paired KV pool (one row a span), the packed key pool (key blocks,
-        rings, the pad slots' rings), and outside every span."""
+        QSA paired KV pool (one row a span), the packed key pool (key blocks
+        and rings), and outside every span. A changed page 0 refuses
+        (``_readback_after``)."""
         _, m, sampled = readback
         if 0 not in sampled:
             gate4 = "not sampled"
@@ -2885,19 +3104,17 @@ class W0:
             r: np.zeros(rows, bool) for r in ("gdn_pool", "qsa_pool", "qsai_cpool")
         }
         spans = dict.fromkeys(named, 0)
-        gdn = int((sp.used == 0).sum())
+        gdn = int((sp.gdn_pages == 0).sum())
         named["gdn_pool"][:] = gdn > 0
         spans["gdn_pool"] = gdn
         at = sp.kv_pages == 0
         named["qsa_pool"][sp.kv_rows[at]] = True
         spans["qsa_pool"] = int(at.sum())
-        pads = 0
-        for part, pages, first, lay in sp.key_spans:
+        for part, pages, first, _ in sp.key_spans:
             at = pages == 0
             for r in first[at].tolist():
                 named["qsai_cpool"][r : r + part.span_rows] = True
             spans["qsai_cpool"] += int(at.sum())
-            pads += int((at & (lay < 0)).sum())
         anywhere = np.any(np.stack(list(named.values())), axis=0)
         hit = np.nonzero(changed)[0].tolist()
         runs: list[list[int]] = []
@@ -2912,8 +3129,7 @@ class W0:
             "page 0 %s; the dry run changed %d bytes in %d rows of page 0 (rows "
             "%s); by pool role, bytes changed in the rows its write set names on "
             "page 0 (its spans there): gdn_pool %d (%d), qsa_pool %d (%d), "
-            "qsai_cpool %d (%d, %d of them the pad slots' rings); outside every "
-            "span %d",
+            "qsai_cpool %d (%d); outside every span %d",
             d.phase,
             self.shadows,
             self.program_steps,
@@ -2929,13 +3145,12 @@ class W0:
             spans["qsa_pool"],
             int(changed[named["qsai_cpool"]].sum()),
             spans["qsai_cpool"],
-            pads,
             int(changed[~anywhere].sum()),
         )
 
     def _log_finite(
         self, d: Pending, sp: ShadowPrep, x, mixed, streams, outs, stats, rows
-    ):
+    ) -> tuple[str, dict[str, np.ndarray]]:
         """One line a rank on every shadow step: the live rows holding a
         non-finite value in the entry streams both sides take (the stock
         front's), in stock's mixed rows and streams, in the program's, and the
@@ -2947,14 +3162,16 @@ class W0:
         inputs of the step as they stood before the dry run: page 0's e4m3fn
         NaN codes (the null block every masked lane reads) and the non-finite
         f32 words by region of the first GDN span (the program's first GDN
-        layer, request 0)."""
+        layer, request 0). ``x`` is the entry streams' live rows on the host.
+        Returns the line's counts with its reading, and the rows by side
+        (``w0_check.finite_rows``)."""
         fin = dict(zip(self.other_roles, outs[4:])).get("rowfinite")
         flagged = (
             None if fin is None else w0_check.flagged_rows(fin.cpu().numpy(), rows)
         )
-        text, reading = w0_check.finite_line(
+        bad = w0_check.finite_rows(
             [
-                ("entry streams", _host(x, rows)),
+                ("entry streams", x),
                 ("stock mixed", mixed[1]),
                 ("stock streams", streams[1]),
                 ("program mixed", mixed[0]),
@@ -2963,6 +3180,7 @@ class W0:
             flagged,
             rows,
         )
+        text, reading = w0_check.finite_text(bad, rows)
         n_layers = len(self.gdn_prefixes)
         program, stock = w0_check.gdn_layers_nonfinite(
             stats.cpu().numpy(),
@@ -3000,6 +3218,7 @@ class W0:
             int(page0.nbytes),
             gdn0 or "not read",
         )
+        return f"{text}; reading: {reading}", bad
 
     # Warm-up --------------------------------------------------------------------
 
@@ -3024,6 +3243,8 @@ class W0:
                 runner._warmup_spec_batch(r, small, short=True, **kw)
         counts = dict(sorted(self.counts["warmup"].items()))
         logger.info("q38 W0 warm-up steps %s", counts)
+        if _rank(self.tp) <= 0:
+            logger.info("q38 W0 INPUTS (after warm-up): %s", self.watch.inputs_line())
         if self.strict_error is not None:
             raise RuntimeError(self.strict_error)
         if self.not_loaded is not None:
@@ -3318,6 +3539,7 @@ class W0:
             len(self.entry_ns),
             self.entry_off,
         )
+        logger.info("q38 W0 INPUTS (%s): %s", when, self.watch.inputs_line())
 
 
 def _host(t: torch.Tensor, rows: int) -> np.ndarray:

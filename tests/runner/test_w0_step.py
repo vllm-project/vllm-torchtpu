@@ -1058,15 +1058,13 @@ def _pad_source(layers, own, other):
     return w0_tables.KeySource(sets, layers, 4), host
 
 
-def test_pad_slots_ring_spans_laid_once_after_the_live_rings():
-    """Flash Ruling 208 L961 (ii): Compare's other-shard set at a shard that
-    is not full lays its slots past the shard's requests with context 0, new
-    0 and ring page 0 (87d7d0dd at 33 live: 1 request and 31 pads on ranks
-    0-3), and the program writes their rings. Their spans are laid once each
-    (page 0, layer -1) after the live slots' rings, so the disjoint check
-    passes and the save and swap cover page 0; the check still names a pad
-    span on a live request's ring rows. Control: every pad slot's spans, as
-    KeySource laid them before, hold page 0's rows 3 pads x layers times."""
+def test_pad_slots_lay_no_span():
+    """Flash Ruling 210 L971: no key writes through a pad slot (a slot with no
+    new rows; 87d7d0dd wrote its rings onto page 0 and is retired), so a pad
+    lays no span: the other-shard set at a shard with one request and three
+    pads gives the live rings alone, nothing on page 0, and the disjoint check
+    passes. A key that writes a pad's ring writes outside the saved set, and
+    gate 4's page-0 read refuses the step (test_w0_shadow.py)."""
     layers, cap = 12, 4
     live_ring = [[300 + cap * o] + [0] * (cap - 1) for o in range(layers)]
     own = _pad_tables(
@@ -1084,10 +1082,8 @@ def test_pad_slots_ring_spans_laid_once_after_the_live_rings():
     used = rp >= 0
     live = [200 + cap * o + q for q in range(2) for o in range(layers)]
     live += [300 + cap * o for o in range(layers)]
-    assert rp[used].tolist() == live + [0]
-    assert rl[used].tolist() == 3 * list(range(layers)) + [-1]
-    assert int((rl >= 0).sum()) == 3 * layers and not rr.any()
-    # Pads complete no key group: the key spans are the live requests'.
+    assert rp[used].tolist() == live and 0 not in rp[used].tolist()
+    assert rl[used].tolist() == 3 * list(range(layers)) and not rr.any()
     assert (kl[kp_ >= 0] >= 0).all()
     more = [
         ("keys", kp_, kr, w0_tables.KEY_BLOCK_ROWS),
@@ -1095,30 +1091,6 @@ def test_pad_slots_ring_spans_laid_once_after_the_live_rings():
     ]
     empty = np.zeros(0, np.int32)
     assert w0_step.disjoint_spans(empty, empty, empty, more) == ""
-    # Control: each pad slot's spans, every layer.
-    before = np.concatenate([rp[rl >= 0], np.zeros(3 * layers, np.int32)])
-    assert (
-        w0_step.disjoint_spans(
-            empty,
-            empty,
-            empty,
-            [("rings", before, np.zeros_like(before), w0_tables.RING_ROWS)],
-        )
-        == f"{4 * layers + 2 * layers} rings spans hold duplicate rows"
-    )
-    # A pad slot whose ring names a live request's ring page is still named.
-    clash = [row[:] for row in live_ring]
-    clash[5][2] = 300 + cap * 5
-    other = _pad_tables(layers, cap, 1, [(104, 4, 0)] + [(0, 0, 0)] * 3, clash)
-    src, host = _pad_source(layers, own, other)
-    _, (rp, rr, rl) = src.spans(host)
-    assert rp[rp >= 0].tolist() == live + [0, 300 + cap * 5]
-    assert (
-        w0_step.disjoint_spans(
-            empty, empty, empty, [("rings", rp, rr, w0_tables.RING_ROWS)]
-        )
-        == f"{3 * layers + 2} rings spans hold duplicate rows"
-    )
 
 
 def test_plane_verdict_bounds_code_steps_and_nan():
@@ -1744,9 +1716,17 @@ def test_counts_line_keeps_warmup_shadow_steps_apart(monkeypatch):
         w0_step.logger, "info", lambda fmt, *a: lines.append(fmt % a), raising=False
     )
     w.log_counts("exit")
-    (line,) = lines
+    line, inputs = lines
     assert "shadow steps 2 (fail 1, plant missed 0; the serving ones" in line
     assert "warm-up shadow steps 16 apart, their compare not read" in line
+    # The standing readout of the shadow steps' inputs (Flash Ruling 210 L968).
+    assert inputs == (
+        "q38 W0 INPUTS (exit): warmup: 0 shadow steps not judged (no live row with "
+        "finite entry streams), 0 judged with requests left out, 0 live rows with "
+        "a non-finite entry stream; serving: 0 shadow steps not judged (no live "
+        "row with finite entry streams), 0 judged with requests left out, 0 live "
+        "rows with a non-finite entry stream; serving requests left out none"
+    )
 
 
 def test_reset_flags_from_the_sidecar_and_the_arm_check():
