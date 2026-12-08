@@ -101,11 +101,8 @@ steps:
         timeout_in_minutes: 120
         env:
           SHAPE: "tpu7x-standard-1t/1x1x1"
-          # The launcher stops the pod this long after it gets its chip.
           TPU_MAX_RUNTIME_SECONDS: "3600"
-          # The server reads the chip from it.
           TPU_ACCELERATOR_TYPE: "tpu7x"
-          # The pod uploads what the script writes under it.
           ARTIFACTS_DIR: "perf_eval_results"
         plugins:
           - kubernetes:

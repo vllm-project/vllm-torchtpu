@@ -450,8 +450,8 @@ class Suite:
 # Stage 0: the image builds, the CPU checks and the test wheels. cpu steps wait
 # on build_docker themselves, and so does build_wheels' last step, the smoke
 # test. That step holds a TPU chip, the only one of this stage that does, and
-# runs only on a build that runs TPU lanes (BUILD_RUNS_TPU). No step of another
-# lane depends on build_wheels.
+# runs only when the suite has a lane outside this stage (BUILD_RUNS_TPU). No
+# step of another lane depends on build_wheels.
 _CPU_STAGE = ("build", "cpu", "build_wheels")
 _DEFAULT_TPU = ("tests", "integration", "verify")
 _FULL_TPU = ("tests", "integration", "perf", "verify")
@@ -1509,8 +1509,12 @@ def run_bootstrap(
     if nightly:
         child_env["NIGHTLY"] = "1"
     # Read by the `if` of pipeline_build_wheels.yml's smoke test, the one step
-    # of stage 0 that holds a TPU chip.
-    child_env["BUILD_RUNS_TPU"] = "1" if ctx.runs_tpu else "0"
+    # of stage 0 that holds a TPU chip. From the suite that goes up, which a
+    # CI_SUITE override picks whatever ctx.runs_tpu says.
+    runs_tpu_lanes = any(
+        lane not in _CPU_STAGE for stage in suite.stages for lane in stage
+    )
+    child_env["BUILD_RUNS_TPU"] = "1" if runs_tpu_lanes else "0"
     # upload_stages, here and in a later stage's uploader, reads the generations
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.

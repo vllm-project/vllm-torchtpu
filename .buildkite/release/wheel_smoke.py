@@ -23,6 +23,7 @@ the wheels' packages and nothing else.
 
 import importlib.metadata
 import importlib.util
+import inspect
 import json
 import os
 import pathlib
@@ -76,9 +77,14 @@ def check_results(results_dir: str) -> None:
 
 def main() -> None:
     commands = {"check_venv": check_venv, "check_results": check_results}
-    if len(sys.argv) < 2 or sys.argv[1] not in commands:
-        sys.exit(f"Usage: wheel_smoke.py {{{'|'.join(commands)}}} [args...]")
-    commands[sys.argv[1]](*sys.argv[2:])
+    command = commands.get(sys.argv[1]) if len(sys.argv) > 1 else None
+    args = sys.argv[2:]
+    if command is None or len(args) != len(inspect.signature(command).parameters):
+        sys.exit(
+            "Usage: wheel_smoke.py check_venv <venv> <version>\n"
+            "       wheel_smoke.py check_results <results-dir>"
+        )
+    command(*args)
 
 
 if __name__ == "__main__":

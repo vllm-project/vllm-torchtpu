@@ -402,8 +402,9 @@ class TestWheelLaneScripts(unittest.TestCase):
         # torch and torchvision from the PyTorch CPU index.
         self.assertRegex(
             install,
-            r"^\[cpu\] pip install --no-config --python \S+/venv/bin/python "
-            r"--find-links \S+/dist vllm-torchtpu==1\.2\.3$",
+            r"^\[cpu\] pip install --no-config --index-url https://pypi\.org/simple "
+            r"--python \S+/venv/bin/python --find-links \S+/dist "
+            r"vllm-torchtpu==1\.2\.3$",
         )
         # The server runs outside the checkout, without the image's PYTHONPATH
         # and with the venv's vllm, and its results go where the pod uploads.
@@ -455,6 +456,24 @@ class TestWheelLaneScripts(unittest.TestCase):
                 self.assertIn(error, failed.stderr)
                 self.assertNotIn("runs from the venv's wheels", failed.stdout)
                 self.assertEqual(self._log("bench.log"), "")
+
+    def test_wheel_smoke_usage_for_a_wrong_command_or_argument_count(self) -> None:
+        for args in (
+            (),
+            ("nope",),
+            ("check_venv", "venv"),
+            ("check_results", "a", "b"),
+        ):
+            with self.subTest(args=args):
+                wrong = subprocess.run(
+                    [sys.executable, str(_BUILDKITE / "release/wheel_smoke.py"), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(wrong.returncode, 0)
+                self.assertTrue(wrong.stderr.startswith("Usage: wheel_smoke.py "))
+                self.assertNotIn("Traceback", wrong.stderr)
 
     def test_lane_smoke_tests_the_wheels_on_a_tpu_after_the_check(self) -> None:
         doc = yaml.safe_load(

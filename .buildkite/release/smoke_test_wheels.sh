@@ -58,6 +58,7 @@ VENV="${WORK}/venv"
 "${UV}" venv --python 3.12 "${VENV}"
 # torch and torchvision from the PyTorch CPU index, as the install guide says.
 UV_TORCH_BACKEND=cpu "${UV}" pip install --no-config \
+    --index-url https://pypi.org/simple \
     --python "${VENV}/bin/python" --find-links "${WORK}/dist" \
     "vllm-torchtpu==${VERSION}"
 export PATH="${VENV}/bin:${PATH}"

@@ -1771,11 +1771,11 @@ class TestBootstrapUnits(unittest.TestCase):
     def test_wheel_smoke_test_runs_only_on_a_build_that_runs_tpu(self) -> None:
         # The step is in stage 0, which every suite with the wheel lane uploads,
         # and holds a TPU chip: its `if` keeps it off the builds that run no TPU.
-        def smoke_if(rec: _RunRecorder) -> str:
+        def smoke_step(rec: _RunRecorder) -> dict[str, Any]:
             (content,) = [c for tag, c, _ in rec.uploads if tag == "build_wheels"]
             (group,) = yaml.safe_load(content)["steps"]
             (step,) = [s for s in group["steps"] if s["key"] == "smoke_test_wheels"]
-            return step["if"]
+            return step
 
         pr = {"BUILDKITE_PULL_REQUEST": "42"}
         post_merge = {
@@ -1799,10 +1799,33 @@ class TestBootstrapUnits(unittest.TestCase):
             ("skip-tpu-ci post-merge", post_merge, ("skip-tpu-ci",), False),
             ("/ci precheck", {"CI_PRECHECK": "1", "CI_RUN_TPU": "1"}, (), False),
             ("pr push after cutover", {**pr, "CI_PR_PUSH_CPU_ONLY": "1"}, (), False),
+            # CI_SUITE picks the suite whatever the build is: its TPU lanes go
+            # up, and the smoke test with them.
+            (
+                "skip-tpu-ci with CI_SUITE=default",
+                {
+                    **pr,
+                    "BUILDKITE_PULL_REQUEST_LABELS": "ready,skip-tpu-ci",
+                    "CI_SUITE": "default",
+                },
+                (),
+                True,
+            ),
+            (
+                "/ci precheck with CI_SUITE=full",
+                {"CI_PRECHECK": "1", "CI_RUN_TPU": "1", "CI_SUITE": "full"},
+                (),
+                True,
+            ),
         ):
             with self.subTest(build=name):
-                rec = self._run_bootstrap(env, labels=labels)
-                self.assertEqual(smoke_if(rec), f'"{int(runs_tpu)}" == "1"')
+                step = smoke_step(self._run_bootstrap(env, labels=labels))
+                self.assertEqual(step["if"], f'"{int(runs_tpu)}" == "1"')
+                # On a PR it is one of its author's TPU jobs, like a TPU lane's.
+                self.assertEqual(
+                    step.get("concurrency_group"),
+                    "tpu-pr/a@example.com" if name == "pr" else None,
+                )
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
