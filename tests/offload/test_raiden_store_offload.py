@@ -1118,6 +1118,24 @@ class TestTouchAndMisc(unittest.TestCase):
         self.assertEqual(self.manager.poll_finished_jobs(), [])
 
 
+class _StepClock:
+    """Stands in for the time module in the poll's wait: each sleep moves
+    perf_counter_ns on by the time slept, so a wait runs its whole length
+    at once and the same way on every host."""
+
+    def __init__(self):
+        self.ns = 0
+
+    def perf_counter_ns(self):
+        return self.ns
+
+    def monotonic(self):
+        return self.ns / 1e9
+
+    def sleep(self, seconds):
+        self.ns += round(seconds * 1e9)
+
+
 class TestSchedulerFenceFlow(unittest.TestCase):
     """TPURaidenOffloadingScheduler park/fence/cancel logic, with the stock
     base-class methods patched out."""
@@ -1345,6 +1363,76 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         self.assertEqual(meta.finished_load_jobs, {3: "r1"})
         self.assertEqual(meta.failed_load_req_ids, {"r1"})
         self.assertEqual(sched._pending_failed_jobs, [])
+
+    def _load_beside_a_pending_store(self):
+        """r1 waits for load 3 while store 7 keeps the manager busy."""
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        seed_host_entries(store, _key(0))
+        manager.prepare_load([_key(0)], _ctx("r1"))
+        manager.prepare_store([_key(1)], _ctx("r2"))
+        sched = self._make_scheduler(manager)
+        self._track_load(sched)
+        sched._jobs[7] = SimpleNamespace(is_store=True, req_id="r2")
+        self._build_meta(
+            sched, self._stock_meta(load_jobs={3: self._load_job([_key(0)], [10])})
+        )
+        manager.submit_store_job(7, [_key(1)], [5])
+        self.assertTrue(manager.is_job_launched(3))
+        self.assertTrue(manager.is_job_launched(7))
+        return sched, manager, store
+
+    def _schedule_start_poll(self, sched, manager):
+        """One schedule-start poll on a step clock: what it returns, how
+        often it asks the manager for finished jobs, and how long it
+        waits."""
+        from vllm_torchtpu.offload import raiden_connector
+
+        clock = _StepClock()
+        with (
+            patch.object(raiden_connector, "time", clock),
+            patch.object(
+                manager, "poll_finished_jobs", wraps=manager.poll_finished_jobs
+            ) as polls,
+        ):
+            output = sched.poll_and_complete_transfers(idle=False)
+        return output, polls.call_count, clock.ns
+
+    def test_a_failed_load_is_not_waited_for_until_its_echo_returns(self):
+        """A failed load goes through the worker echo and stays in _jobs,
+        its request in WAITING_FOR_REMOTE_KVS, until the echo returns. While
+        a store keeps the manager busy, neither the poll that finds the
+        failure nor a poll before the echo returns waits for that load:
+        each asks the manager once. While the load runs, the poll waits."""
+        from vllm_torchtpu.offload import raiden_connector
+
+        sched, manager, store = self._load_beside_a_pending_store()
+        output, polls, waited_ns = self._schedule_start_poll(sched, manager)
+        self.assertIsNone(output)
+        self.assertGreater(polls, 1)
+        self.assertGreaterEqual(waited_ns, raiden_connector._LOAD_WAIT_MS * 1e6)
+
+        store.complete_load(sub_hashes(_key(0)), success=False)
+        self.assertEqual(self._schedule_start_poll(sched, manager), (None, 1, 0))
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_load_jobs, {3: "r1"})
+        self.assertEqual(meta.failed_load_req_ids, {"r1"})
+        self.assertIn(3, sched._jobs)
+        self.assertEqual(self._schedule_start_poll(sched, manager), (None, 1, 0))
+        self.assertTrue(manager.has_pending_work())
+
+    def test_a_load_the_worker_echo_reports_is_not_waited_for(self):
+        """A load that finishes before the scheduler's first poll goes
+        through the worker echo and stays in _jobs until the echo returns.
+        While a store keeps the manager busy, the first poll does not wait
+        for it: it asks the manager once."""
+        sched, manager, store = self._load_beside_a_pending_store()
+        store.complete_load(sub_hashes(_key(0)))
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_load_jobs, {3: "r1"})
+        self.assertIn(3, sched._jobs)
+        self.assertEqual(self._schedule_start_poll(sched, manager), (None, 1, 0))
+        self.assertTrue(manager.has_pending_work())
 
     def test_a_failing_poll_hands_its_transfers_to_the_worker_echo(self):
         """A poll that fails after it took finished jobs (one from the last
@@ -1933,9 +2021,12 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         sched._unreported_jobs = []
         sched._unreported_store_ids = []
         sched._pending_failed_jobs = []
+        sched._poll_failures = 0
+        sched._poll_failure_logged_at = None
         manager = MagicMock()
         manager.poll_finished_jobs.return_value = []
         manager.has_pending_work.return_value = True
+        manager.is_job_launched.return_value = True
         sched._raiden_manager = manager
         return sched, manager
 
@@ -1950,6 +2041,33 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
             sched, manager = self._poll_sched(waiting=False)
             self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
             manager.poll_finished_jobs.assert_called_once_with()
+
+    def test_the_wait_ends_when_the_load_it_waits_for_fails(self):
+        """r1's load fails while the poll waits for it, and the manager
+        stays busy (with a store, say). The wait ends at the poll that
+        returns the failure, which goes to the worker echo: no request
+        waits for a load the manager still runs."""
+        from vllm_torchtpu.offload import raiden_connector
+        from vllm_torchtpu.offload.raiden_store import AdmissionOp, FinishedJob
+
+        sched, manager = self._poll_sched(waiting=True)
+        failed = FinishedJob(job_id=5, op=AdmissionOp.LOAD, success=False, req_id="r1")
+        launched = {5}
+        answers = [[], [failed]]
+
+        def poll_finished_jobs():
+            finished = answers.pop(0) if answers else []
+            launched.difference_update(job.job_id for job in finished)
+            return finished
+
+        manager.poll_finished_jobs.side_effect = poll_finished_jobs
+        manager.is_job_launched.side_effect = launched.__contains__
+        clock = _StepClock()
+        with patch.object(raiden_connector, "time", clock):
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        self.assertEqual(manager.poll_finished_jobs.call_count, 2)
+        self.assertEqual(clock.ns, round(raiden_connector._LOAD_POLL_INTERVAL_S * 1e9))
+        self.assertEqual(sched._pending_failed_jobs, [failed])
 
     def test_a_failing_wait_keeps_the_transfers_already_collected(self):
         """The first poll takes a finished store off the manager; the wait

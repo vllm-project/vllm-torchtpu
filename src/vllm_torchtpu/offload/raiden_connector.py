@@ -299,9 +299,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         return job is not None and not job.is_store and job_id not in completed_jobs
 
     def _load_awaited(self, completed_jobs: dict[int, int]) -> bool:
-        """Whether a request waits for a host-tier load still pending."""
+        """Whether a request waits for a host-tier load that the manager
+        still runs. A load the manager has finished can stay in ``_jobs``
+        for several steps, until the worker echo returns it: a failed load,
+        or one that finished while the connector used the echo. No poll
+        returns such a load, so none waits for it."""
+        manager = self._raiden_manager
         for job_id, job in self._jobs.items():
             if not self._load_pending(job_id, completed_jobs):
+                continue
+            if not manager.is_job_launched(job_id):
                 continue
             req_status = self._req_status.get(job.req_id)
             if (
@@ -325,9 +332,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         failed load still goes through the worker echo, which reports it in
         ``failed_recving``.
 
-        If no request's loads have finished and a request waits for one, the
-        poll waits up to ``_LOAD_WAIT_MS`` for it (``_IDLE_LOAD_WAIT_MS`` when
-        the scheduler is ``idle``, with no request running).
+        If no request's loads have finished and a request waits for one that
+        the manager still runs, the poll waits up to ``_LOAD_WAIT_MS`` for it
+        (``_IDLE_LOAD_WAIT_MS`` when the scheduler is ``idle``, with no
+        request running). The wait ends once no request waits for such a
+        load.
 
         A poll that fails is logged as an error and returns None. It hands
         every transfer it took back to the worker echo: the next
@@ -375,10 +384,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                         self._collect_finished(
                             polled, completed_jobs, finished_recving, failed_jobs
                         )
-                        if finished_recving or not any(
-                            self._load_pending(jid, completed_jobs)
-                            for jid in self._jobs
-                        ):
+                        if finished_recving or not self._load_awaited(completed_jobs):
                             break
                     elif not manager.has_pending_work():
                         break
