@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from types import SimpleNamespace
 from unittest import mock
 
@@ -146,16 +147,98 @@ def test_fit_rows_returns_slices_or_pads_the_leading_dim():
 
 
 @pytest.mark.cpu_test
-def test_compile_draft_model_call_skips_module_guards_only():
+def test_compile_draft_model_call_filters_its_guards():
     with mock.patch.object(utils.torch, "compile") as compile_:
         utils.compile_draft_model_call(lambda: None)
         utils.compile_draft_model_call(lambda: None)
     first, second = (c.kwargs for c in compile_.call_args_list)
     assert first["backend"] == "tpu" and first["dynamic"] is False
     assert first["fullgraph"] is True
-    assert (
-        first["options"]["guard_filter_fn"]
-        is torch.compiler.skip_guard_on_all_nn_modules_unsafe
-    )
+    assert first["options"]["guard_filter_fn"] is utils._draft_model_guard_filter
     # torch.compile pops the filter out of the dict it is given.
     assert first["options"] is not second["options"]
+
+
+def _scaled_sin(x, n):
+    return torch.sin(x) * math.pi * n
+
+
+@pytest.mark.cpu_test
+def test_draft_model_guard_filter_drops_definition_checks_only():
+    from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
+
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        _scaled_sin,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+        options={"guard_filter_fn": utils._draft_model_guard_filter},
+    )
+    try:
+        for shape, n in ((3, 2), (4, 2), (4, 3)):
+            x = torch.ones(shape)
+            assert torch.equal(compiled(x, n), torch.sin(x) * math.pi * n)
+        entries = _debug_get_cache_entry_list(_scaled_sin.__code__)
+        # Argument guards still select a specialization per shape and value.
+        assert len(entries) == 3
+        guards = str(entries[0].guard_manager)
+        assert "TENSOR_MATCH" in guards and "EQUALS_MATCH" in guards
+        # The modules (math, torch) and torch.sin are no longer checked.
+        assert "ID_MATCH" not in guards
+    finally:
+        torch._dynamo.reset()
+
+
+def _call_fn_of(x, cfg):
+    return cfg.fn(x)
+
+
+class _Drafter:
+    def __init__(self):
+        self.fn = torch.sin
+
+    def run(self, x):
+        return self.fn(x)
+
+
+@pytest.mark.cpu_test
+def test_draft_model_guard_filter_drops_definition_checks_through_self():
+    from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
+
+    torch._dynamo.reset()
+    drafter = _Drafter()
+    compiled = torch.compile(
+        drafter.run,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+        options={"guard_filter_fn": utils._draft_model_guard_filter},
+    )
+    try:
+        x = torch.ones(3)
+        assert torch.equal(compiled(x), torch.sin(x))
+        (entry,) = _debug_get_cache_entry_list(_Drafter.run.__code__)
+        # The drafter's function is not re-checked on each call.
+        assert "ID_MATCH" not in str(entry.guard_manager)
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.cpu_test
+def test_draft_model_guard_filter_keeps_checks_of_callables_passed_in():
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        _call_fn_of,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+        options={"guard_filter_fn": utils._draft_model_guard_filter},
+    )
+    try:
+        x = torch.ones(3)
+        for fn in (torch.sin, torch.cos, torch.sin):
+            # A function reached through an argument still selects its graph.
+            assert torch.equal(compiled(x, SimpleNamespace(fn=fn)), fn(x))
+    finally:
+        torch._dynamo.reset()

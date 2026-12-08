@@ -1,4 +1,5 @@
 import contextlib
+import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -35,22 +36,76 @@ _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
 )
 
 
+# Objects a draft-model trace reads by identity that a serving process never
+# rebinds once loaded: modules, functions and their code, classes, torch ops.
+_DEFINITION_TYPES = (
+    types.ModuleType,
+    types.CodeType,
+    types.FunctionType,
+    types.BuiltinFunctionType,
+    type,
+    torch._ops.OpOverload,
+    torch._ops.OpOverloadPacket,
+)
+
+
+# Dynamo's identity and type checks, by the guard type a filter sees.
+_IDENTITY_GUARDS = frozenset(
+    {
+        "ID_MATCH",
+        "TYPE_MATCH",
+        "MODULE_MATCH",
+        "CLOSURE_MATCH",
+        "FUNCTION_MATCH",
+        "BUILTIN_MATCH",
+        "CLASS_MATCH",
+    }
+)
+
+
+def _keep_draft_model_guard(entry) -> bool:
+    """Whether a draft-model trace keeps ``entry``: not a guard on an nn
+    module, nor an identity or type check of a definition (_DEFINITION_TYPES)
+    reached through the globals or the drafter (``self``). Such checks of
+    anything reached through the other arguments stay: a callable passed in
+    may differ between calls."""
+    if entry.orig_guard.source.is_unspecialized_nn_module():
+        return False
+    return not (
+        entry.guard_type in _IDENTITY_GUARDS
+        and entry.has_value
+        and isinstance(entry.value, _DEFINITION_TYPES)
+        # Filter entries name locals without Dynamo's L[...] scope.
+        and (
+            entry.is_global
+            or entry.name == "self"
+            or entry.name.startswith(("self.", "self["))
+        )
+    )
+
+
+def _draft_model_guard_filter(guard_entries) -> list[bool]:
+    return [_keep_draft_model_guard(entry) for entry in guard_entries]
+
+
 def compile_draft_model_call(fn):
     """torch.compile a drafter method that runs the draft model, and run its
     compiled entries without Dynamo's per-call wrapper (``GuardSelectedCompiled``).
 
-    Dynamo would re-check every draft-model attribute the method read on each
-    call; only the argument and global guards, which select a padding bucket,
-    are kept. Callers must keep the module tree fixed after `load_model()`
-    and KV binding: no Python-visible module state may change between calls,
-    and a rebound cache tensor must keep its shape, dtype and layout, or a
-    stale graph runs instead of a recompile.
+    Dynamo would re-check every draft-model attribute the method read, and the
+    identity of every module, function, class and op the trace reached, on
+    each call (~0.1 ms per call in DP serving); only the remaining argument and
+    global guards, which select a padding bucket, are kept. Callers must keep
+    the module tree fixed after `load_model()` and KV binding, and must not
+    rebind those definitions: no Python-visible module state may change
+    between calls, and a rebound cache tensor must keep its shape, dtype and
+    layout, or a stale graph runs instead of a recompile.
     """
     return GuardSelectedCompiled(
         fn,
         backend="tpu",
         # A fresh dict per call: torch.compile pops guard_filter_fn from it.
-        options={"guard_filter_fn": torch.compiler.skip_guard_on_all_nn_modules_unsafe},
+        options={"guard_filter_fn": _draft_model_guard_filter},
     )
 
 
