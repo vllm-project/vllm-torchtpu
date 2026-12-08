@@ -1076,6 +1076,28 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     assert result.encoder == 0.0
 
 
+def test_warmup_arms_py_sampler_with_profile_rank(monkeypatch):
+    worker = SimpleNamespace(
+        rank=0,
+        profile_rank=5,
+        model_runner=SimpleNamespace(capture_model=MagicMock()),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+    )
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch("vllm_torchtpu.runner.py_sampler.start") as mock_start,
+    ):
+        monkeypatch.setenv("VLLM_TPU_PY_SAMPLER_S", "0")
+        TPUWorker.compile_or_warm_up_model(worker)
+        mock_start.assert_not_called()
+
+        monkeypatch.setenv("VLLM_TPU_PY_SAMPLER_S", "10")
+        TPUWorker.compile_or_warm_up_model(worker)
+        mock_start.assert_called_once_with(5)
+
+
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     """A graph traced inside _precompile_timed is reused by an idle DP step.
 

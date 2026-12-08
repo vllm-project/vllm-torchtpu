@@ -975,7 +975,7 @@ class TPUWorker(WorkerBase):
             from vllm_torchtpu.runner import py_sampler
 
             # Called on the step thread, which the sampler then watches.
-            py_sampler.start(self.rank)
+            py_sampler.start(self.profile_rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

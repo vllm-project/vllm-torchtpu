@@ -382,6 +382,21 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
     return _get_nonnegative_float_env
 
 
+def env_positive_float(env_name: str, default: float) -> Callable[[], float]:
+    """Float knob that must be finite and strictly positive."""
+    parse = env_float(env_name, default)
+
+    def _get_positive_float_env() -> float:
+        value = parse()
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be finite and positive."
+            )
+        return value
+
+    return _get_positive_float_env
+
+
 def env_str(env_name: str, default: str) -> Callable[[], str]:
     """String knob with a default, surrounding whitespace stripped."""
 
@@ -1369,13 +1384,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
     # Sample the step thread's Python stack for N seconds (runner/py_sampler.py).
-    "VLLM_TPU_PY_SAMPLER_S": env_float("VLLM_TPU_PY_SAMPLER_S", 0.0),
+    "VLLM_TPU_PY_SAMPLER_S": env_nonnegative_float("VLLM_TPU_PY_SAMPLER_S", 0.0),
     # Sampling interval in milliseconds for runner/py_sampler.py.
-    "VLLM_TPU_PY_SAMPLER_INTERVAL_MS": env_float(
+    "VLLM_TPU_PY_SAMPLER_INTERVAL_MS": env_positive_float(
         "VLLM_TPU_PY_SAMPLER_INTERVAL_MS", 1.0
     ),
     # Delay in seconds after warmup before runner/py_sampler.py begins sampling.
-    "VLLM_TPU_PY_SAMPLER_DELAY_S": env_float("VLLM_TPU_PY_SAMPLER_DELAY_S", 600.0),
+    "VLLM_TPU_PY_SAMPLER_DELAY_S": env_nonnegative_float(
+        "VLLM_TPU_PY_SAMPLER_DELAY_S", 600.0
+    ),
 }
 
 
