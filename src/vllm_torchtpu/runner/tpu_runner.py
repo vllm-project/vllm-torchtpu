@@ -8373,7 +8373,12 @@ class TPUModelRunner(GPUModelRunner):
             )
             del bonus_logits
             return
-        bonus_token_ids = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
+        # Serving's dtypes (`_sample_split_verify`), else every warmed graph
+        # misses its first serving call and recompiles mid-serving: the bonus
+        # ids are the bonus sampler's argmax (int64), the temperatures take
+        # the head's logits dtype (`_build_padded_sampling_params`).
+        bonus_token_ids = torch.zeros(num_reqs, dtype=torch.int64).to(self.device)
+        warm_temps = warm_temps.to(bonus_logits.dtype)
         variants = [
             dict(),
             dict(apply_topk_topp=False),
