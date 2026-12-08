@@ -56,9 +56,16 @@ def _publish_main_banked(
 
 
 def _publish_swa(
-    raw: jax.Array, records: jax.Array, values: jax.Array, page_size: int
+    raw: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    page_size: int,
+    shift: int,
+    adjacent: bool,
 ) -> jax.Array:
-    return write_swa_word_pool(raw, records, values, page_size=page_size)
+    return write_swa_word_pool(
+        raw, records, values, page_size=page_size, shift=shift, adjacent=adjacent
+    )
 
 
 def _publish_swa_banked(
@@ -67,8 +74,17 @@ def _publish_swa_banked(
     records: jax.Array,
     values: jax.Array,
     page_size: int,
+    shift: int,
+    adjacent: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    return write_swa_word_pool((raw, high), records, values, page_size=page_size)
+    return write_swa_word_pool(
+        (raw, high),
+        records,
+        values,
+        page_size=page_size,
+        shift=shift,
+        adjacent=adjacent,
+    )
 
 
 def _inverse_rope(rope_rows: jax.Array) -> jax.Array:
@@ -254,19 +270,17 @@ def _metadata_tables(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``_metadata`` for G [R,W] block tables at row offset 0, in one program.
 
-    The tables stay separate inputs: stacking them would copy every full
-    table each stage. Only the page lookups depend on the table; XLA shares
-    the request, window and bound computation across the G calls.
+    Each page lookup runs once over the stacked tables: a small TensorCore
+    gather costs ~1-2 us of fixed overhead, so G per-table lookups in every
+    stage cost more than copying G small tables once. The request, window
+    and bound computation does not depend on the table.
     """
-    results = [
-        _metadata(
+    metadata, bounds, records = jax.vmap(
+        lambda table: _metadata(
             table, starts, positions, minimum, page_size, page_stride, 0, non_causal
         )
-        for table in tables
-    ]
-    metadata = jnp.stack([result[0] for result in results])
-    records = jnp.stack([result[2] for result in results])
-    return metadata, results[0][1], records
+    )(jnp.stack(tables))
+    return metadata, bounds[0], records
 
 
 def _fake_metadata_tables(tables, starts, positions, minimum, page_size, *_):
@@ -301,7 +315,7 @@ def _prepare_publish_swa(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool(raw, records, values, page_size=64)
+    owner = write_swa_word_pool(raw, records, values, page_size=64, adjacent=True)
     return owner, metadata, bounds, records
 
 
@@ -319,7 +333,9 @@ def _prepare_publish_swa_banked(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool((raw, high), records, values, page_size=64)
+    owner = write_swa_word_pool(
+        (raw, high), records, values, page_size=64, adjacent=True
+    )
     return *owner, metadata, bounds, records
 
 
@@ -427,13 +443,13 @@ def initialize_csa2_ops() -> None:
         (
             "publish_swa",
             _publish_swa,
-            (P(),) * 3 + (None,),
+            (P(),) * 3 + (None,) * 3,
             lambda r, *_: torch.empty_like(r),
         ),
         (
             "publish_swa_banked",
             _publish_swa_banked,
-            (P(),) * 4 + (None,),
+            (P(),) * 4 + (None,) * 3,
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
         (
@@ -531,15 +547,28 @@ def publish_main(
 
 
 def publish_swa(
-    cache: "PagedCacheRows", records: torch.Tensor, values: torch.Tensor
+    cache: "PagedCacheRows",
+    records: torch.Tensor,
+    values: torch.Tensor,
+    shift: int = 0,
+    adjacent: bool = False,
 ) -> None:
+    """Publish ``values`` at ``records + shift`` (see `write_swa_word_pool`)."""
     if cache.raw_hi is None:
         cache.raw.copy_(
-            _ops["publish_swa"](cache.raw, records.int(), values, cache.shape[1])
+            _ops["publish_swa"](
+                cache.raw, records.int(), values, cache.shape[1], shift, adjacent
+            )
         )
     else:
         low, high = _ops["publish_swa_banked"](
-            cache.raw, cache.raw_hi, records.int(), values, cache.shape[1]
+            cache.raw,
+            cache.raw_hi,
+            records.int(),
+            values,
+            cache.shape[1],
+            shift,
+            adjacent,
         )
         cache.raw.copy_(low)
         cache.raw_hi.copy_(high)
