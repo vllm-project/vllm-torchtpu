@@ -123,6 +123,44 @@ WINDOWED = False
 ACTIVE = False
 _cfg: dict[str, tuple[bool, frozenset[int] | None]] = {}
 _state: dict[str, Any] = {}
+_states: dict[str, dict[str, Any]] = {"worker": _state}
+_ENGINE_CORE_LEVERS = frozenset({"engalloc"})
+
+
+def _empty_state(role: str) -> dict[str, Any]:
+    return {
+        "win": None,
+        "cls": None,
+        "steps": 0,
+        "counts": {},
+        "on": {},
+        "role": role,
+        "j": 0,
+        "confirmed": None,
+        "sync_off": False,
+        "rank_world": None,
+        "store": None,
+        "check_closed": False,
+        "seq": 0,
+    }
+
+
+def _role_state(role: str) -> dict[str, Any]:
+    st = _states.get(role)
+    if st is None:
+        st = _empty_state(role)
+        _states[role] = st
+    return st
+
+
+def _state_for_lever(lever: str, role: str | None = None) -> dict[str, Any]:
+    if role is not None:
+        return _role_state(role)
+    if lever in _ENGINE_CORE_LEVERS:
+        ec = _states.get("engine_core")
+        if ec is not None and ec["win"] is not None:
+            return ec
+    return _state
 
 
 def _resolve() -> None:
@@ -153,39 +191,30 @@ def _resolve() -> None:
         )
     ACTIVE = any(u or c is not None for u, c in _cfg.values())
     _state.clear()
-    _state.update(
-        win=None,
-        cls=None,
-        steps=0,
-        counts={},
-        on={},
-        role="worker",
-        j=0,
-        confirmed=None,
-        sync_off=False,
-        rank_world=None,
-        store=None,
-        check_closed=False,
-        seq=0,
-    )
+    _state.update(_empty_state("worker"))
+    _states.clear()
+    _states["worker"] = _state
 
 
-def check_allowed() -> bool:
+def check_allowed(role: str = "worker") -> bool:
     """Whether an L6 lever's CHECK mode may run on this step.
 
     VLLM_TPU_L6_CHECK_STEPS=N (> 0) bounds every CHECK mode to the process's
-    first N worker steps, so a server can verify its levers during warm-up and
-    early serving and time them afterwards; 0 leaves each lever's CHECK setting
-    unbounded. One INFO line when the window closes.
+    first N steps for ``role``, so a server can verify its levers during warm-up
+    and early serving and time them afterwards; 0 leaves each lever's CHECK
+    setting unbounded. One INFO line when the window closes.
     """
-    if CHECK_STEPS <= 0 or _state["j"] <= CHECK_STEPS:
+    st = _role_state(role)
+    if role != "worker" and st["win"] is None:
+        st = _state
+    if CHECK_STEPS <= 0 or st["j"] <= CHECK_STEPS:
         return True
-    if not _state["check_closed"]:
-        _state["check_closed"] = True
+    if not st["check_closed"]:
+        st["check_closed"] = True
         logger.info(
-            "q38 L6 CHECK window closed after %d worker steps "
-            "(VLLM_TPU_L6_CHECK_STEPS)",
+            "q38 L6 CHECK window closed after %d %s steps (VLLM_TPU_L6_CHECK_STEPS)",
             CHECK_STEPS,
+            role,
         )
     return False
 
@@ -213,61 +242,64 @@ def sched_fingerprint(scheduler_output: Any) -> str:
     return hashlib.sha1(raw).hexdigest()[:16]
 
 
-def _store() -> str:
-    if _state["store"] is None:
-        _state["store"] = envs.VLLM_TPU_L6_AB_DIR or f"/dev/shm/q38_l6ab_{os.getppid()}"
-    return _state["store"]
+def _store(st: dict[str, Any]) -> str:
+    if st["store"] is None:
+        st["store"] = envs.VLLM_TPU_L6_AB_DIR or f"/dev/shm/q38_l6ab_{os.getppid()}"
+    return st["store"]
 
 
-def _sync_disable(why: str) -> None:
-    _state["sync_off"] = True
+def _sync_disable(st: dict[str, Any], why: str) -> None:
+    st["sync_off"] = True
     logger.error(
         "q38 L6AB rank %d DISABLED (every ab: L6 lever off for the rest of the "
         "run): %s",
-        _state["rank_world"][0],
+        st["rank_world"][0],
         why,
     )
 
 
-def _lockstep(j: int, fp_fn: Callable[[], str] | None) -> None:
+def _lockstep(
+    st: dict[str, Any], j: int, fp_fn: Callable[[], str] | None
+) -> None:
     """Write this rank's fingerprint for window k at step k*S - D; confirm
     window k at step k*S - 1."""
-    rank, world = _state["rank_world"]
+    rank, world = st["rank_world"]
     if (j + CONFIRM) % STEPS == 0:
         k = (j + CONFIRM) // STEPS
         fp = fp_fn() if fp_fn is not None else "no-fingerprint"
-        path = os.path.join(_store(), f"w{k}_r{rank}")
+        path = os.path.join(_store(st), f"w{k}_r{rank}")
         try:
-            os.makedirs(_store(), exist_ok=True)
+            os.makedirs(_store(st), exist_ok=True)
             with open(path + ".tmp", "w") as f:
                 f.write(fp)
             os.replace(path + ".tmp", path)
         except OSError as exc:
-            _sync_disable(f"cannot write {path}: {exc}")
-    if (j + 1) % STEPS == 0 and not _state["sync_off"]:
+            _sync_disable(st, f"cannot write {path}: {exc}")
+    if (j + 1) % STEPS == 0 and not st["sync_off"]:
         k = (j + 1) // STEPS
         seen: dict[int, str | None] = {}
         for r in range(world):
             try:
-                with open(os.path.join(_store(), f"w{k}_r{r}")) as f:
+                with open(os.path.join(_store(st), f"w{k}_r{r}")) as f:
                     seen[r] = f.read()
             except OSError:
                 seen[r] = None
         if any(v is None for v in seen.values()) or len(set(seen.values())) != 1:
             _sync_disable(
+                st,
                 f"window {k}: rank fingerprints {seen} (missing or unequal: ranks "
-                "out of step)"
+                "out of step)",
             )
         else:
-            _state["confirmed"] = k
+            st["confirmed"] = k
 
 
 _resolve()
 
 
-def _window(now_ns: int) -> tuple[int, str]:
+def _window(st: dict[str, Any], now_ns: int) -> tuple[int, str]:
     if STEPS > 0:
-        k = _state["j"] // STEPS
+        k = st["j"] // STEPS
         return k, str(k % CLASSES)
     if PERIOD_MS > 0:
         k = now_ns // (PERIOD_MS * 1_000_000)
@@ -275,7 +307,7 @@ def _window(now_ns: int) -> tuple[int, str]:
     return now_ns // (_UNIFORM_LOG_MS * 1_000_000), "uniform"
 
 
-def _lever_on(lever: str, cls: str, k: int) -> bool:
+def _lever_on(st: dict[str, Any], lever: str, cls: str, k: int) -> bool:
     uniform, classes = _cfg[lever]
     if uniform:
         return True
@@ -283,22 +315,22 @@ def _lever_on(lever: str, cls: str, k: int) -> bool:
         return False
     if (
         STEPS > 0
-        and _state["rank_world"][1] > 1
-        and (_state["sync_off"] or _state["confirmed"] != k)
+        and st["rank_world"][1] > 1
+        and (st["sync_off"] or st["confirmed"] != k)
     ):
         return False
     return int(cls) in classes
 
 
-def _log_window() -> None:
-    on = "+".join(sorted(k for k, v in _state["on"].items() if v)) or "-"
-    counts = ",".join(f"{k}={v}" for k, v in sorted(_state["counts"].items())) or "-"
+def _log_window(st: dict[str, Any]) -> None:
+    on = "+".join(sorted(k for k, v in st["on"].items() if v)) or "-"
+    counts = ",".join(f"{k}={v}" for k, v in sorted(st["counts"].items())) or "-"
     logger.info(
         "q38 L6AB role=%s window=%d class=%s steps=%d on=%s counts=%s",
-        _state["role"],
-        _state["win"],
-        _state["cls"],
-        _state["steps"],
+        st["role"],
+        st["win"],
+        st["cls"],
+        st["steps"],
         on,
         counts,
     )
@@ -313,26 +345,27 @@ def begin_step(role: str = "worker", fp_fn: Callable[[], str] | None = None) -> 
     """
     if not ACTIVE:
         return
-    if _state["rank_world"] is None:
-        _state["rank_world"] = _rank_world() if (STEPS > 0 and WINDOWED) else (0, 1)
-    _state["j"] += 1
+    st = _role_state(role)
+    if st["rank_world"] is None:
+        st["rank_world"] = _rank_world() if (STEPS > 0 and WINDOWED) else (0, 1)
+    st["j"] += 1
     if (
         STEPS > 0
         and WINDOWED
-        and _state["rank_world"][1] > 1
-        and not _state["sync_off"]
+        and st["rank_world"][1] > 1
+        and not st["sync_off"]
     ):
-        _lockstep(_state["j"], fp_fn)
-    k, cls = _window(time.time_ns())
-    if _state["win"] is None:
-        _state["win"], _state["cls"], _state["role"] = k, cls, role
-    elif k != _state["win"]:
-        _log_window()
-        _state["win"], _state["cls"], _state["steps"], _state["counts"] = k, cls, 0, {}
-    if _state["steps"] == 0 or not _state["on"] or _state["sync_off"]:
-        _state["on"] = {lever: _lever_on(lever, cls, k) for lever in _cfg}
-    _state["steps"] += 1
-    _state["seq"] += 1
+        _lockstep(st, st["j"], fp_fn)
+    k, cls = _window(st, time.time_ns())
+    if st["win"] is None:
+        st["win"], st["cls"], st["role"] = k, cls, role
+    elif k != st["win"]:
+        _log_window(st)
+        st["win"], st["cls"], st["steps"], st["counts"] = k, cls, 0, {}
+    if st["steps"] == 0 or not st["on"] or st["sync_off"]:
+        st["on"] = {lever: _lever_on(st, lever, cls, k) for lever in _cfg}
+    st["steps"] += 1
+    st["seq"] += 1
 
 
 def configured(lever: str) -> bool:
@@ -341,26 +374,27 @@ def configured(lever: str) -> bool:
     return uniform or classes is not None
 
 
-def on(lever: str) -> bool:
+def on(lever: str, role: str | None = None) -> bool:
     """Whether `lever` is on for the current step (False before the first
     begin_step)."""
-    return bool(_state["on"].get(lever, False))
+    return bool(_state_for_lever(lever, role)["on"].get(lever, False))
 
 
-def note(lever: str, key: str, n: int = 1) -> None:
+def note(lever: str, key: str, n: int = 1, role: str | None = None) -> None:
     """Count an engagement event for the current window's log line."""
     if not ACTIVE:
         return
+    st = _state_for_lever(lever, role)
     name = f"{lever}.{key}"
-    _state["counts"][name] = _state["counts"].get(name, 0) + n
+    st["counts"][name] = st["counts"].get(name, 0) + n
 
 
-def current_class() -> str | None:
-    return _state["cls"]
+def current_class(role: str = "worker") -> str | None:
+    return _role_state(role)["cls"]
 
 
-def step_seq() -> int:
+def step_seq(role: str = "worker") -> int:
     """Steps begun since the switches were resolved (never reset by a window
     change; 0 before the first begin_step or with no lever set). A lever that
     keeps state across steps uses it to tell the next step from a later one."""
-    return _state["seq"]
+    return _role_state(role)["seq"]

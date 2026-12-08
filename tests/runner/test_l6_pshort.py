@@ -24,7 +24,6 @@ import ast
 import copy
 import os
 import pathlib
-import re
 from types import SimpleNamespace as NS
 
 import l6_carry_harness as H
@@ -724,11 +723,11 @@ def test_short_carry_key_follows_its_arguments(env):
 
 
 def test_kstep_burst_head_and_shifted_rerecord(env):
-    """K-step compatibility (reports/kstep_design_v1.md §10 item 1). (a) A burst
-    head: every count advanced by an extra 1 + K at step 8: the stock check refuses
-    (seq) and so do the lean test and the short path. (b) A shifted re-record of the
-    stock fields (S and pos advanced by the same extra 1 + K, as rung 2's re-record):
-    the next step carries in both runs and the lean test / short path accept it."""
+    """K-step compatibility: (a) A burst head where every count advances by an
+    extra 1 + K at step 8: the stock check refuses (seq) and so do the lean test
+    and the short path. (b) A shifted re-record of the stock fields (S and pos
+    advanced by the same extra 1 + K): the next step carries in both runs and
+    the lean test / short path accept it."""
     extra = H.STRIDE
 
     def burst(sim):
@@ -783,72 +782,6 @@ def _src_root() -> pathlib.Path:
     import vllm_torchtpu
 
     return pathlib.Path(vllm_torchtpu.__file__).resolve().parents[1]
-
-
-MIRROR_RE = re.compile(
-    r"\b(input_ids_cpu|mamba_state_indices_cpu|_combined_request_distribution_cpu|deferred_draft_token_ids_cpu"
-    r"|upload_deferred_draft_token_ids|positions_np|positions_cpu|seq_lens_np|seq_lens_cpu|query_start_loc_np"
-    r"|query_start_loc_cpu)\b"
-)
-# Every occurrence of the mirrors the lean test reasons about (positions / sequence
-# lengths: their writers)
-# and the short path writes or skips (input_ids_cpu and the deferred host drafts: their
-# readers), per file.
-MIRROR_PIN = {
-    "kernels/experimental/pcp_streaming_rpa/pcp_layout.py:input_ids_cpu": 4,
-    "kernels/experimental/pcp_streaming_rpa/pcp_layout.py:positions_cpu": 4,
-    "layers/core/attention_metadata.py:query_start_loc_cpu": 2,
-    "layers/core/attention_metadata.py:seq_lens_cpu": 2,
-    "layers/core/pcp_sequence_layout.py:input_ids_cpu": 6,
-    "layers/core/pcp_sequence_layout.py:positions_cpu": 5,
-    "layers/core/pcp_sequence_layout.py:positions_np": 2,
-    "layers/core/pcp_sequence_layout.py:seq_lens_np": 1,
-    "megakernel_runtime/driver.py:_combined_request_distribution_cpu": 1,
-    "megakernel_runtime/driver.py:query_start_loc_cpu": 2,
-    "megakernel_runtime/driver.py:query_start_loc_np": 1,
-    "models/qwen4_exp/inputs.py:input_ids_cpu": 2,
-    "models/qwen4_exp/inputs.py:positions_cpu": 2,
-    "models/qwen4_exp/inputs.py:query_start_loc_cpu": 2,
-    "models/qwen4_exp/inputs.py:seq_lens_cpu": 2,
-    "models/qwen4_exp/pooled_cache.py:_combined_request_distribution_cpu": 1,
-    "models/qwen4_exp/pooled_cache.py:seq_lens_cpu": 2,
-    # q38 L6-V6 compose: ADC's precompile reads only these two mirrors' dtypes at
-    # warm-up (adapt_carry.precompile).
-    "runner/adapt_carry.py:mamba_state_indices_cpu": 1,
-    "runner/adapt_carry.py:query_start_loc_cpu": 1,
-    "runner/decode_carry.py:input_ids_cpu": 1,
-    "runner/decode_carry.py:positions_cpu": 1,
-    "runner/decode_carry.py:positions_np": 4,
-    "runner/decode_carry.py:query_start_loc_cpu": 1,
-    "runner/decode_carry.py:seq_lens_cpu": 1,
-    "runner/decode_carry.py:seq_lens_np": 4,
-    "runner/l6_carry_lean.py:positions_np": 2,
-    "runner/l6_carry_lean.py:seq_lens_np": 5,
-    "runner/l6_prep_short.py:_combined_request_distribution_cpu": 1,
-    "runner/l6_prep_short.py:deferred_draft_token_ids_cpu": 2,
-    "runner/l6_prep_short.py:input_ids_cpu": 3,
-    "runner/l6_prep_short.py:mamba_state_indices_cpu": 1,
-    "runner/l6_prep_short.py:positions_np": 7,
-    "runner/l6_prep_short.py:query_start_loc_np": 7,
-    "runner/l6_prep_short.py:seq_lens_np": 6,
-    "runner/l6_ptrims.py:input_ids_cpu": 4,
-    "runner/l6_ptrims.py:positions_np": 9,
-    "runner/speculative_decoding_manager.py:deferred_draft_token_ids_cpu": 7,
-    "runner/speculative_decoding_manager.py:input_ids_cpu": 3,
-    "runner/speculative_decoding_manager.py:upload_deferred_draft_token_ids": 1,
-    "runner/tpu_runner.py:_combined_request_distribution_cpu": 3,
-    "runner/tpu_runner.py:input_ids_cpu": 9,
-    "runner/tpu_runner.py:mamba_state_indices_cpu": 2,
-    "runner/tpu_runner.py:positions_cpu": 4,
-    "runner/tpu_runner.py:positions_np": 10,
-    "runner/tpu_runner.py:query_start_loc_cpu": 5,
-    "runner/tpu_runner.py:query_start_loc_np": 8,
-    "runner/tpu_runner.py:seq_lens_cpu": 12,
-    "runner/tpu_runner.py:seq_lens_np": 7,
-    "runner/tpu_runner.py:upload_deferred_draft_token_ids": 1,
-    "spec_decode/eagle3.py:query_start_loc_np": 8,
-    "spec_decode/utils.py:query_start_loc_np": 1,
-}
 
 
 def test_deferred_draft_upload_runs_only_without_substitution():

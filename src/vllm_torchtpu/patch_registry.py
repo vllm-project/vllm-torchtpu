@@ -96,6 +96,7 @@ PATCHES = (
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
     # Per-window AOT guard-check toggle (VLLM_TPU_L6_AOT_SKIP, off by default).
     Patch("vllm_torchtpu:_patch_vllm_l6_aotskip", _ACTIVE),
+    Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     # TODO(vllm-project/vllm#76918): Remove this patch once upstream vLLM
     # exposes a platform hook for ParallelConfig.use_sequence_parallel_moe.

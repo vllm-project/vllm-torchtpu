@@ -27,8 +27,6 @@ from vllm_torchtpu.core import l6_ab
 from vllm_torchtpu.runner import adapt_carry, decode_carry
 from vllm_torchtpu.runner.tpu_runner_async_output import subtract_substitute_extract
 
-qwen_inputs = pytest.importorskip("vllm_torchtpu.models.qwen4_exp.experimental.inputs")
-
 
 def _reset_l6(monkeypatch, val: str = "", check: int = 0) -> None:
     if val:
@@ -65,6 +63,9 @@ def test_env_default_off_compile_ignored_and_l6_registered(monkeypatch):
 @pytest.mark.parametrize("window", [True, False])
 @pytest.mark.parametrize("pooled", [True, False])
 def test_merged_functions_bit_exact_with_two_programs(kind, window, pooled):
+    qwen_inputs = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.inputs"
+    )
     rows, tokens, spec_window, ngram_size, eos = 4, 16, 4, 3, 999
     width = (spec_window - 1) + ngram_size - 1
     step_delta = spec_window
@@ -181,6 +182,7 @@ def test_rows_and_window_reusable_guards():
 
 
 def test_end_to_end_run_merged_and_adapter_prepare_cpu(monkeypatch):
+    pytest.importorskip("vllm_torchtpu.models.qwen4_exp.experimental.inputs")
     _reset_l6(monkeypatch, "1")
     from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen_plan
 
