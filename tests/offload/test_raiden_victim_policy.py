@@ -24,8 +24,28 @@ BS = 16  # tokens per block in the BlockPool tests
 
 
 @pytest.fixture(autouse=True)
-def _no_tap_leaks():
+def _no_tap_leaks(monkeypatch):
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue
+
     from vllm_torchtpu.offload import raiden_connector
+
+    for name in ("get_new_blocks", "_maybe_evict_cached_block", "get_num_free_blocks"):
+        monkeypatch.setattr(BlockPool, name, getattr(BlockPool, name))
+    for marker in ("_tpu_victim_patch", "_tpu_vasync_patch"):
+        monkeypatch.setattr(
+            BlockPool, marker, BlockPool.__dict__.get(marker, False), raising=False
+        )
+    for name in ("append", "append_n", "prepend_n"):
+        monkeypatch.setattr(
+            FreeKVCacheBlockQueue, name, getattr(FreeKVCacheBlockQueue, name)
+        )
+    monkeypatch.setattr(
+        FreeKVCacheBlockQueue,
+        "_tpu_victim_stamp",
+        FreeKVCacheBlockQueue.__dict__.get("_tpu_victim_stamp", False),
+        raising=False,
+    )
 
     victim.deactivate()
     if raiden_connector._VASYNC is not None:
@@ -188,7 +208,6 @@ def test_young_unstamped_foreign_group_and_duplicate_victims_are_not_stored():
 
 def test_policy_env(monkeypatch):
     monkeypatch.delenv(victim.POLICY_ENV, raising=False)
-    monkeypatch.delenv(victim.LEGACY_POLICY_ENV, raising=False)
     assert victim.host_tier_policy() == "write_through"
     monkeypatch.setenv(victim.POLICY_ENV, "victim")
     assert victim.host_tier_policy() == "victim"
@@ -196,30 +215,6 @@ def test_policy_env(monkeypatch):
     assert victim.host_tier_policy() == "victim"
     monkeypatch.setenv(victim.POLICY_ENV, "exclusive")
     with pytest.raises(ValueError, match="VLLM_TPU_OFFLOAD_TIER_POLICY"):
-        victim.host_tier_policy()
-
-
-def test_legacy_policy_env_alias_and_precedence(monkeypatch):
-    monkeypatch.delenv(victim.POLICY_ENV, raising=False)
-    monkeypatch.setenv(victim.LEGACY_POLICY_ENV, "victim")
-    assert victim.host_tier_policy() == "victim"
-
-    monkeypatch.setenv(victim.POLICY_ENV, "")
-    monkeypatch.setenv(victim.LEGACY_POLICY_ENV, "VICTIM")
-    assert victim.host_tier_policy() == "victim"
-
-    # Canonical VLLM_TPU_OFFLOAD_TIER_POLICY takes precedence over legacy alias.
-    monkeypatch.setenv(victim.POLICY_ENV, "write_through")
-    monkeypatch.setenv(victim.LEGACY_POLICY_ENV, "victim")
-    assert victim.host_tier_policy() == "write_through"
-
-    monkeypatch.setenv(victim.POLICY_ENV, "victim")
-    monkeypatch.setenv(victim.LEGACY_POLICY_ENV, "write_through")
-    assert victim.host_tier_policy() == "victim"
-
-    monkeypatch.delenv(victim.POLICY_ENV, raising=False)
-    monkeypatch.setenv(victim.LEGACY_POLICY_ENV, "bogus")
-    with pytest.raises(ValueError, match="QWEN4_EXP_HOST_TIER_POLICY"):
         victim.host_tier_policy()
 
 
@@ -240,11 +235,12 @@ def test_victim_mode_stores_nothing_on_compute():
 
     manager, _ = _manager()
     k = OffloadKey(b"k" * 36)
-    out = manager.prepare_store([k], None)
+    ctx = NS(req_id="req-0")
+    out = manager.prepare_store([k], ctx)
     assert out.keys_to_store == [k]
     manager.on_store_job_cancelled([k])
     manager.set_victim_mode(True)
-    out = manager.prepare_store([k], None)
+    out = manager.prepare_store([k], ctx)
     assert out.keys_to_store == [] and k not in manager._inflight_store_keys
 
 
@@ -601,3 +597,93 @@ def test_victim_async_before_alloc_fallback_drain_and_timeout():
     with pytest.raises(RuntimeError, match="VLLM_TPU_OFFLOAD_VICTIM_ASYNC"):
         pool3.get_new_blocks(4)
     assert sched3._vasync.parked_blocks(pool3) == 3
+
+
+def test_scheduler_init_rejects_incompatible_victim_combinations_and_wires_flags(
+    monkeypatch,
+):
+    from tests.offload.test_raiden_store_offload import (
+        FakeKVCacheStore,
+        _make_scheduler_args,
+        make_manager,
+    )
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_POLICY", "victim")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_VICTIM_ASYNC", "0")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", "0")
+
+    # 1. victim + write_back rejected
+    spec, vllm_config, kv_cache_config = _make_scheduler_args(
+        make_manager(FakeKVCacheStore()), block_size=BS
+    )
+    spec.extra_config = {"store_policy": "write_back"}
+    with pytest.raises(ValueError, match="write_back"):
+        TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+
+    # 2. victim + staged offload (staging_blocks > 0) rejected
+    spec, vllm_config, kv_cache_config = _make_scheduler_args(
+        make_manager(FakeKVCacheStore()), block_size=BS
+    )
+    spec.staging_blocks = 8
+    with pytest.raises(ValueError, match="staging_blocks"):
+        TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+
+    # 3. victim + contiguous_alloc_scan_factor > 1 rejected
+    spec, vllm_config, kv_cache_config = _make_scheduler_args(
+        make_manager(FakeKVCacheStore()), block_size=BS
+    )
+    spec.extra_config = {"contiguous_alloc_scan_factor": 3}
+    with pytest.raises(ValueError, match="contiguous_alloc_scan_factor"):
+        TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+
+    # 4. Real __init__ wires victim, victim_async, and skip_superseded flags
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_VICTIM_ASYNC", "4")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", "1")
+    spec, vllm_config, kv_cache_config = _make_scheduler_args(
+        make_manager(FakeKVCacheStore()), block_size=BS
+    )
+    sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+    assert sched._victim is True
+    assert sched._vasync is not None and sched._vasync.reserve == 4
+    assert sched._superseded_tracker is not None
+
+
+def test_host_resident_tokens_handles_windowed_mamba_and_eagle():
+    from tests.offload.test_raiden_store_offload import (
+        FakeKVCacheStore,
+        _make_hashed_request,
+        _make_real_scheduler,
+        make_manager,
+        make_offload_key,
+        seed_host_entries,
+    )
+
+    store = FakeKVCacheStore()
+    manager = make_manager(store)
+    sched = _make_real_scheduler(manager, block_size=BS, hybrid=True)
+    req = _make_hashed_request("hrt", 5 * BS + 1, block_size=BS)
+
+    # Attention (group 0) has blocks 1..4; Mamba state (group 1, window=1) has
+    # checkpoints at blocks 1 and 4 -> full 4*BS host hit past local (1*BS).
+    for b in (1, 2, 3, 4):
+        seed_host_entries(store, make_offload_key(req.block_hashes[b], 0))
+    for b in (1, 4):
+        seed_host_entries(store, make_offload_key(req.block_hashes[b], 1))
+
+    assert sched.host_resident_tokens(req, num_local_tokens=BS) == 4 * BS
+
+    # EAGLE group drops its trailing chunk: 4 resident chunks past local
+    # (blocks 1..4) become 3 chunks -> end=4*BS; Mamba has no checkpoint at
+    # block 3 or 2, so the boundary drops to block 1 -> 2*BS total (1*BS past
+    # local).
+    g0, g1 = sched.config.kv_group_configs
+    eagle_g0 = NS(
+        group_idx=g0.group_idx,
+        tokens_per_chunk=g0.tokens_per_chunk,
+        hashes_per_chunk=g0.hashes_per_chunk,
+        sliding_window_size_in_chunks=g0.sliding_window_size_in_chunks,
+        is_eagle_group=True,
+    )
+    sched.config = NS(kv_group_configs=(eagle_g0, g1))
+    assert sched.host_resident_tokens(req, num_local_tokens=BS) == 1 * BS

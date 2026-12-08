@@ -443,27 +443,6 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
     return _get_positive_int_or_none_env
 
 
-def _get_offload_tier_policy() -> str:
-    """Resolve ``VLLM_TPU_OFFLOAD_TIER_POLICY`` with fallback to the deprecated
-    ``QWEN4_EXP_HOST_TIER_POLICY`` alias."""
-    value = os.environ.get("VLLM_TPU_OFFLOAD_TIER_POLICY")
-    source = "VLLM_TPU_OFFLOAD_TIER_POLICY"
-    if value is None or value.strip() == "":
-        legacy = os.environ.get("QWEN4_EXP_HOST_TIER_POLICY", "")
-        if legacy.strip() != "":
-            value = legacy
-            source = "QWEN4_EXP_HOST_TIER_POLICY"
-        else:
-            return "write_through"
-    normalized = value.strip().lower()
-    choices = ("write_through", "victim")
-    if normalized not in choices:
-        raise ValueError(
-            f"Invalid value '{value}' for {source}. Valid options: {list(choices)}."
-        )
-    return normalized
-
-
 environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.5 MoE at TP > 1: reduce-scatter the attention output, run the
     # post-attention norm and router gate on the token shard, and fold the
@@ -1257,9 +1236,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
     # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":
     # scan-resistant Segmented LRU on attention (token-block) classes / flat
-    # store. "slru_all": SLRU on all classes (state checkpoints require 2 reuse
-    # hits to promote so single-line turn-t checkpoints stay in probation).
-    # 100% lossless; requires no custom tpu_sync wheel. Host-only.
+    # store. "slru_all": SLRU on all classes (with per-class host tiers, state
+    # checkpoints require 2 reuse hits to promote; on a flat store, both enable
+    # the single SLRU tracker). 100% lossless; requires no custom tpu_sync wheel.
+    # Host-only.
     "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": env_with_choices(
         "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
         "",
@@ -1292,9 +1272,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_OFFLOAD_DIVERGENT_HITS", default=False
     ),
     # Host-tier store policy for the Raiden offloading connector ("write_through"
-    # or "victim"). Checks VLLM_TPU_OFFLOAD_TIER_POLICY first and falls back to
-    # the deprecated QWEN4_EXP_HOST_TIER_POLICY alias. Host-only.
-    "VLLM_TPU_OFFLOAD_TIER_POLICY": _get_offload_tier_policy,
+    # or "victim"). Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_POLICY": env_with_choices(
+        "VLLM_TPU_OFFLOAD_TIER_POLICY",
+        "write_through",
+        ["write_through", "victim"],
+        case_sensitive=False,
+    ),
     # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: N > 0 evicts ahead up to N
     # blocks per pool from the head of the free queue, stores them without
     # waiting, and holds them out of the free queue and prefix cache until each
