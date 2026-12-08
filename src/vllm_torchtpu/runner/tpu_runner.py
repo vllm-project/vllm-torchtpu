@@ -1192,6 +1192,7 @@ class TPUModelRunner(GPUModelRunner):
         # ragged paged attention (in-window query rows never attend).
         self._combined_request_distribution_cpu = torch.zeros(6, dtype=torch.int32)
         self._decode_device_cache_key: tuple | None = None
+        self.warmup_done: bool = False
         # Snapshot of the in-flight uploads from the host staging tensors
         # (input_ids_cpu, positions_cpu, seq_lens_cpu, ...); the next chunk
         # waits on it before rewriting them.
@@ -3003,9 +3004,8 @@ class TPUModelRunner(GPUModelRunner):
         pre = np.pad(
             pre_np, (0, input_len - len(pre_np)), mode="constant", constant_values=-1
         )
-        _l6_fskip.S.n += 1
-        cur_dev = torch.from_numpy(cur).to(self.device, non_blocking=True)
-        pre_dev = torch.from_numpy(pre).to(self.device, non_blocking=True)
+        cur_dev = stage_h2d_upload(self, torch.from_numpy(cur))
+        pre_dev = stage_h2d_upload(self, torch.from_numpy(pre))
         self._postfwd_subst_cache = (key, cur_dev, pre_dev)
         return cur_dev, pre_dev
 
@@ -3053,7 +3053,7 @@ class TPUModelRunner(GPUModelRunner):
             )
             key = tuple((tuple(a.shape), a.dtype) for a in args)
             warm = self.__dict__.setdefault("_postfwd_warm_keys", set())
-            if key not in warm and getattr(self, "warmup_done", False):
+            if key not in warm and self.warmup_done:
                 args = None
         stats = self.__dict__.setdefault("_postfwd_stats", [0, 0])
         if args is None:
@@ -8623,6 +8623,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
+        self.warmup_done = True
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.

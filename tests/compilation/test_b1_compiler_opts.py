@@ -128,6 +128,36 @@ class TestPeerReplayClaimsAndGroups:
         peers = tpu_compiler.replay_peer_group(gm, rank_dir="rank_2_0")
         assert peers == [(0, 0, "rank_0_0"), (2, 2, "rank_2_0")]
 
+    def test_replay_peer_group_joins_gather_when_fingerprint_is_none(self, monkeypatch):
+        """A rank whose fingerprint fails must still join all_gather_object."""
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        host = os.uname().nodename
+
+        import torch.distributed as dist
+
+        monkeypatch.setenv("LOCAL_RANK", "1")
+        monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", lambda _g: None)
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda: 1)
+        monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2)
+
+        gathered_objs = []
+
+        def _fake_gather(out, obj, group=None):
+            gathered_objs.append(obj)
+            out[:] = [(0, 0, host, "fp-0", "rank_0_0"), obj]
+
+        monkeypatch.setattr(dist, "all_gather_object", _fake_gather)
+        monkeypatch.setattr(
+            "vllm.distributed.parallel_state.get_world_group",
+            lambda: SimpleNamespace(cpu_group="cpu-grp"),
+        )
+
+        assert tpu_compiler.replay_peer_group(gm, rank_dir="rank_1_0") is None
+        assert len(gathered_objs) == 1
+        assert gathered_objs[0][3] is None
+
     def test_compile_all_ranges_uses_peer_replay_group_and_allowed_dirs(
         self, monkeypatch: pytest.MonkeyPatch
     ):

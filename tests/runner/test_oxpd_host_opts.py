@@ -129,23 +129,12 @@ def test_block_table_stage_inc_full_incremental_reuse_and_check(monkeypatch):
         am._pack_and_upload_inc(runner, ctx, entries, num_reqs_padded=4)
 
 
-def test_block_table_stage_inc_qwen4_exp_metadata_and_fenced_h2d(monkeypatch):
-    qm = pytest.importorskip(
-        "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata"
-    )
-
+def test_block_table_stage_inc_stage_uploads_and_fenced_h2d(monkeypatch):
+    """stage_block_table_uploads routes to _pack_and_upload_inc under _STAGE_INC
+    and keeps per-walk H2D host sources distinct from the persistent CPU mirror."""
     monkeypatch.setattr(am, "_STAGE_INC", True)
     monkeypatch.setattr(am, "_STAGE_INC_CHECK", [5])
     monkeypatch.setattr(am, "PIN_MEMORY", False)
-    monkeypatch.setattr(
-        qm.envs, "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", True, raising=False
-    )
-    monkeypatch.setattr(
-        qm.envs, "VLLM_TPU_BLOCK_TABLE_PACK_DELTA", False, raising=False
-    )
-    monkeypatch.setattr(qm.envs, "VLLM_TPU_STAGE_ENTRIES_CACHE", False, raising=False)
-    monkeypatch.setattr(qm.envs, "VLLM_TPU_STEADY_METADATA_REUSE", False, raising=False)
-    qm._install_block_table_version()
 
     bt = BlockTable(
         block_size=16,
@@ -175,61 +164,44 @@ def test_block_table_stage_inc_qwen4_exp_metadata_and_fenced_h2d(monkeypatch):
         _free_h2d_sources={},
     )
 
-    walk_calls: list[tuple[torch.Tensor, object]] = []
-
-    def fake_walk(
-        _runner,
-        _ctx,
-        _entries,
-        _entry_builders,
-        _num_reqs_padded,
-        _table_geom,
-        staged_dev,
-        reused_key=None,
-        _stage_key=None,
-    ):
-        walk_calls.append((staged_dev, reused_key))
-
-    monkeypatch.setattr(qm, "_issue_walk_products", fake_walk)
-
     stats_before = dict(am._STAGE_INC_STATS)
-    ctx = SimpleNamespace(
-        position_ids_override=None,
-        start_index=0,
-        num_reqs=2,
-        use_max_model_len=False,
-        mamba_ckpt_window=1,
-    )
+
+    def _make_ctx():
+        return SimpleNamespace(
+            position_ids_override=None,
+            start_index=0,
+            num_reqs=2,
+            use_max_model_len=False,
+            mamba_state_indices=None,
+            staged_block_tables={},
+            staged_mamba_indices={},
+        )
 
     # 1. Initial call: full pack via per-walk H2D source (distinct from CPU mirror).
-    qm.stage_block_table_uploads(runner, cast(Any, ctx), num_reqs_padded=4)
+    ctx1 = _make_ctx()
+    am.stage_block_table_uploads(runner, cast(Any, ctx1), num_reqs_padded=4)
     assert len(runner._unfenced_h2d_sources) == 1
     host_buf_1 = runner._unfenced_h2d_sources[0][0]
     assert host_buf_1.data_ptr() != runner._block_table_stage_cpu.data_ptr()
-    assert walk_calls[-1][0][:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
-    assert walk_calls[-1][1] is None
+    assert ctx1.staged_block_tables[0][:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
     assert am._STAGE_INC_STATS["full"] == stats_before["full"] + 1
 
-    # 2. Unchanged step: hits UPLOAD_REUSE fast path (no new H2D, reused_key set).
-    qm.stage_block_table_uploads(runner, cast(Any, ctx), num_reqs_padded=4)
+    # 2. Unchanged step: reuses previous staged device tensor with no new H2D.
+    ctx2 = _make_ctx()
+    am.stage_block_table_uploads(runner, cast(Any, ctx2), num_reqs_padded=4)
     assert len(runner._unfenced_h2d_sources) == 1
-    assert walk_calls[-1][0] is walk_calls[-2][0]
-    assert walk_calls[-1][1] is not None
-
-    # 3. Mutate row 1: hits incremental pack without touching host_buf_1.
-    bt.append_row([21, 22], 1)
-    qm.stage_block_table_uploads(runner, cast(Any, ctx), num_reqs_padded=4)
-    assert len(runner._unfenced_h2d_sources) == 2
-    assert host_buf_1[:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
-    assert walk_calls[-1][0][:8].tolist() == [10, 11, 0, 0, 20, 21, 22, 0]
-    assert walk_calls[-1][1] is None
+    assert ctx2.staged_block_tables[0][:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
     assert am._STAGE_INC_STATS["inc"] == stats_before["inc"] + 1
 
-    # 4. Next unchanged step: UPLOAD_REUSE stays active after incremental pack.
-    qm.stage_block_table_uploads(runner, cast(Any, ctx), num_reqs_padded=4)
+    # 3. Mutate row 1: incremental pack allocates a new H2D source without
+    #    mutating host_buf_1.
+    bt.append_row([21, 22], 1)
+    ctx3 = _make_ctx()
+    am.stage_block_table_uploads(runner, cast(Any, ctx3), num_reqs_padded=4)
     assert len(runner._unfenced_h2d_sources) == 2
-    assert walk_calls[-1][0] is walk_calls[-2][0]
-    assert walk_calls[-1][1] is not None
+    assert host_buf_1[:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
+    assert ctx3.staged_block_tables[0][:8].tolist() == [10, 11, 0, 0, 20, 21, 22, 0]
+    assert am._STAGE_INC_STATS["inc"] == stats_before["inc"] + 2
 
 
 def test_kv_twin_groups_off_and_on(monkeypatch):
