@@ -132,7 +132,15 @@ FROM python:3.12-slim-bookworm AS base
 # extension links (for its Peregrine transport) and so needs at import even
 # when nothing uses RDMA. build-essential already pulls in gcc, g++, make and
 # libc6-dev.
-RUN apt-get update && apt-get install -y curl git build-essential cmake ninja-build libgoogle-perftools4 numactl libibverbs1 && rm -rf /var/lib/apt/lists/*
+#
+# libc-dev-bin, from build-essential, recommends libc-devtools (glibc's
+# memusage, mtrace and sprof), which brings in libgd3 and, through it,
+# libheif1. Nothing here uses them, and bookworm's libheif 1.15.1 has a
+# critical RCE (GHSA-2jg2-4ch7-h545) with no fixed package yet, so all three
+# are purged.
+RUN apt-get update && apt-get install -y curl git build-essential cmake ninja-build libgoogle-perftools4 numactl libibverbs1 && \
+    apt-get purge -y libc-devtools libgd3 libheif1 && \
+    rm -rf /var/lib/apt/lists/*
 
 # tcmalloc for every derived image. Set after the install above, so that
 # intermediate steps do not fail preloading a library that is not there yet.
