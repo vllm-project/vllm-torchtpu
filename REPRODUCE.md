@@ -9,12 +9,19 @@ The server ran commit `3a4de1fe824a52d412c9f0ac1be8bfc2c573272c`, which is not p
 This branch's code (its tree just before this file was added) differs from that commit only in comments, one
 docstring line and one printed report label, in these test files:
 
-  - `tests/distributed/test_glm_pp_dcp_sal.py` (1 line)
-  - `tests/distributed/test_pp_shift.py` (1 line)
-  - `tests/kernels/test_fused_moe_prefill_nvfp4_one_core.py` (3 lines)
-  - `tests/offload/test_raiden_lazy_incremental_scan.py` (1 line)
+- `tests/distributed/test_glm_pp_dcp_sal.py` (1 line)
+- `tests/distributed/test_pp_shift.py` (1 line)
+- `tests/kernels/test_fused_moe_prefill_nvfp4_one_core.py` (3 lines)
+- `tests/offload/test_raiden_lazy_incremental_scan.py` (1 line)
 
 Run ids and internal labels were removed from those lines. No other file differs.
+
+The stack's current server runs commit `9f3bbcd56870fec58114cf2788af8f03e999a3f0`, also not published. It is the
+commit above plus the two commits that follow this file on this branch: host-order DMA and contiguous allocation. This
+branch's code at its tip (apart from this file) differs from it only in the same test lines. That server adds two settings to the
+configuration below (see "Host-order DMA" after the stack's environment): host-order DMA on, and contiguous allocation
+present but off. The prefill server of a prefill/decode disaggregated deployment of this stack uses the same code and
+settings, plus KV-transfer settings that this file does not cover.
 
 ## What the stack is
 
@@ -33,8 +40,11 @@ Run ids and internal labels were removed from those lines. No other file differs
 - **A bigger HBM KV pool**: `--kv-cache-memory-bytes 36000000000`.
 - **Prefix-aware scheduling**: `--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler`, which
   also ranks waiting requests by their host-tier hits (`TPU_PREFIX_AWARE_RANK_WITH_TIER=1`).
-- **The crash fix**: the last code commit, "Lazy offload: keep the incremental-scan period finite after an allocation
-  lull". Without it, a long run of steps that allocate no KV blocks can end the engine with a `ValueError`.
+- **The crash fix**: the commit "Lazy offload: keep the incremental-scan period finite after an allocation lull".
+  Without it, a long run of steps that allocate no KV blocks can end the engine with a `ValueError`.
+- **Host-order DMA** (current server, `TPU_OFFLOAD_HOST_ORDER_DMA=1`): local host-tier loads run in host-block order
+  and stores in device-block order, so a run of blocks that is consecutive on both host and device moves as one copy.
+  Contiguous allocation (`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR`) is on this branch but off (1, the default).
 
 ## Where the commits come from
 
@@ -53,6 +63,8 @@ Every commit keeps its author. Pull requests the stack's commits come from or po
 | Raiden addresses and the tier tail flag out of the compile key | Extends merged PR [#3052](https://github.com/vllm-project/vllm-torchtpu/pull/3052) and carries its test |
 | PP chunk scheduler: count skipped requests | Follows merged PR [#2341](https://github.com/vllm-project/vllm-torchtpu/pull/2341) |
 | Finished Raiden offload loads completed on the scheduler | Carries the completion poll of open PR [#3083](https://github.com/vllm-project/vllm-torchtpu/pull/3083) |
+| Host-order DMA: local loads in host-block order, stores in device-block order (`TPU_OFFLOAD_HOST_ORDER_DMA`, default off) | Port of open PR [#4226](https://github.com/vllm-project/vllm-torchtpu/pull/4226) (DRZDONG), also in dongruizi's commit [40797badfb](https://github.com/vllm-project/vllm-torchtpu/commit/40797badfb9d45c9ec71723a5993928f31fb640c) on the public branch `dongruizi/mm31-20261201-structure-new`. Here it is an env flag instead of a host-store tuning key, and it has no staged-load ordering (this branch has no staged loads). The commit carries a `Co-authored-by: dongruizi` trailer |
+| Contiguous allocation: fresh blocks handed out as runs of consecutive ids (`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR`, default 1 = off), and load copy-run counters | The allocator is a port of open PR [#4227](https://github.com/vllm-project/vllm-torchtpu/pull/4227) (DRZDONG), also in dongruizi's commits [06cdb5969e](https://github.com/vllm-project/vllm-torchtpu/commit/06cdb5969e3421e093aa5002dc7c2fa5cbaebf0b) (public branch `hhb/offload-host-tier`) and [40797badfb](https://github.com/vllm-project/vllm-torchtpu/commit/40797badfb9d45c9ec71723a5993928f31fb640c). The env flag, the lazy-window scan cap and the copy-run counters are first published here. #4227's later commit [5b8bc0095b](https://github.com/vllm-project/vllm-torchtpu/commit/5b8bc0095bfa08c6ff6d878874b4f79aa9f35a5d) ("oldest_runs skips a cached block over the budget") is not in this copy. The commit carries a `Co-authored-by: dongruizi` trailer |
 | All other commits | First published on this branch |
 
 ## Hardware
@@ -364,6 +376,19 @@ vllm serve "$MODEL_DIR" \
   --profiler-config.ignore_frontend=true \
   --profiler-config.max_iterations=30
 ```
+
+### Host-order DMA (the current server)
+
+The current server runs commit `9f3bbcd56870fec58114cf2788af8f03e999a3f0` (this branch's tip differs from it only in
+the test lines listed at the top) with these two lines added to the environment above. Nothing else changes.
+
+```bash
+export TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR=1
+export TPU_OFFLOAD_HOST_ORDER_DMA=1
+```
+
+`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR=1` is the default and keeps contiguous allocation off; the line records the
+value the server ran with. The baseline below uses neither line.
 
 ## The baseline's server (TP8 x DCP8, no pipeline stages)
 
