@@ -512,8 +512,10 @@ class Qwen4ExpExportableLLM:
             # (megakernel packed weights, PLE tables, per-rank index buffers,
             # TP-sharded parameters) without broadcasting rank 0 over ranks 1..tp-1.
             sharding: list[str | None] | None = None
-            if tp > 1 and shape:
-                sharding = ["model", *([None] * (len(shape) - 1))]
+            if tp > 1:
+                sharding = (
+                    ["model", *([None] * (len(shape) - 1))] if shape else ["model"]
+                )
             out[name] = api.ShapeDtypeStruct(
                 shape,
                 tpu_lowering.dtype_name(tensor.dtype),

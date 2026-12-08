@@ -326,6 +326,14 @@ def _tensor_layouts(
                     lowered_shape=local,
                 )
             continue
+        if not local and getattr(spec, "sharding", None) in ("model", ["model"]):
+            layouts[name] = _TensorLayout(
+                shape=[tp_size],
+                sharding=["model"],
+                lowered_shape=(1,),
+                reshape=(),
+            )
+            continue
         sharding = _mesh_sharding(
             weight_mapper.infer_weight_sharding(
                 name,
