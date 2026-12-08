@@ -1320,8 +1320,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED", default=False
     ),
-    # Compact prompt-end tail records in the host tier (128 or 640 token unit;
-    # empty disables L3-b). Host-only.
+    # Stop a prefill chunk at the prompt's last u-token boundary (128 or 640)
+    # and store the recurrent state there in the Raiden host tier as a compact
+    # prompt-tail record, so a later prompt with the same prefix resumes past
+    # the last full block. Empty disables prompt-tail records. Host-only.
     "VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT": lambda: os.getenv(
         "VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT", ""
     ).strip(),
