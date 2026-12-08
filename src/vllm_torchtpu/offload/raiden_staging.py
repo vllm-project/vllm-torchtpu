@@ -405,20 +405,107 @@ def make_pack_fn(layout: StagingLayout) -> Callable:
     return pack
 
 
+def _gather_rows(staging, rows):
+    """`staging[rows]`, one dynamic slice per row.
+
+    A gather on the int8 staging buffer compiles to a re-tiling copy of the
+    whole buffer ahead of the row selection, whatever the row count; a
+    dynamic slice of the major dim reads only its own row.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    parts = [
+        jax.lax.dynamic_index_in_dim(staging, rows[i], 0, keepdims=True)
+        for i in range(rows.shape[0])
+    ]
+    return jnp.concatenate(parts, axis=0)
+
+
+def _words_from_byte_rows(x, dtype):
+    """`(m, 128)` int8 little-endian bytes -> `(m, 128 // itemsize)` of the
+    2- or 4-byte `dtype`, bit-exact.
+
+    A bitcast through a trailing dim of the element's bytes lowers to one
+    lane-strided slice per byte, which is slow; here a matmul does the
+    deinterleave. A byte is exact in bf16 and every 16-bit half (< 2**16) is
+    exact in the f32 accumulator, so the halves come out of one matmul and
+    are shifted together.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    dtype = jnp.dtype(dtype)
+    size = dtype.itemsize
+    assert size in (2, 4) and x.shape[-1] == STAGING_LANES, (dtype, x.shape)
+    words = STAGING_LANES // size
+    j = np.arange(STAGING_LANES)
+    weights = np.zeros((STAGING_LANES, (size // 2) * words), np.float32)
+    weights[j, ((j % size) // 2) * words + j // size] = 256.0 ** (j % 2)
+    halves = jnp.dot(
+        jax.lax.bitcast_convert_type(x, jnp.uint8).astype(jnp.bfloat16),
+        jnp.asarray(weights, jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    ).astype(jnp.uint32)
+    out = halves[:, :words]
+    for h in range(1, size // 2):
+        out = out | (halves[:, h * words : (h + 1) * words] << (16 * h))
+    uint = jnp.uint16 if size == 2 else jnp.uint32
+    return jax.lax.bitcast_convert_type(out.astype(uint), dtype)
+
+
+def _matmul_runs(layout: StagingLayout) -> list[tuple[int, int]]:
+    """`[start, end)` runs of consecutive pools of one 2- or 4-byte geometry
+    whose pages are whole 128-byte staging lines: each run is decoded by one
+    `_words_from_byte_rows`."""
+    runs: list[tuple[int, int]] = []
+    pools = layout.pools
+    i = 0
+    while i < len(pools):
+        j = i + 1
+        while j < len(pools) and pools[j] == pools[i]:
+            j += 1
+        if (
+            pools[i].itemsize in (2, 4)
+            and layout.offsets[i] % STAGING_LANES == 0
+            and layout.page_bytes[i] % STAGING_LANES == 0
+        ):
+            runs.append((i, j))
+        i = j
+    return runs
+
+
 def make_unpack_fn(layout: StagingLayout) -> Callable:
     """`(pools, staging, rows, blocks) -> pools'`: block `blocks[i]` of every
     array gets its page back from staging row `rows[i]`."""
+    runs = _matmul_runs(layout)
 
     def unpack(pools, staging, rows, blocks):
         n = rows.shape[0]
-        data = staging[rows].reshape(n, layout.row_bytes)
+        lines = _gather_rows(staging, rows)
+        data = lines.reshape(n, layout.row_bytes)
+        vals: dict[int, Any] = {}
+        for start, end in runs:
+            geom = layout.pools[start]
+            split = geom.split(layout.num_blocks)
+            line0 = layout.offsets[start] // STAGING_LANES
+            line1 = line0 + (end - start) * layout.page_bytes[start] // STAGING_LANES
+            words = _words_from_byte_rows(
+                lines[:, line0:line1].reshape(-1, STAGING_LANES), geom.dtype
+            ).reshape((n, end - start, split) + tuple(geom.shape[1:]))
+            for k in range(start, end):
+                vals[k] = words[:, k - start].reshape(
+                    (n * split,) + tuple(geom.shape[1:])
+                )
         out = []
-        for pool, geom, off, page in zip(
-            pools, layout.pools, layout.offsets, layout.page_bytes
+        for k, (pool, geom, off, page) in enumerate(
+            zip(pools, layout.pools, layout.offsets, layout.page_bytes)
         ):
             split = geom.split(layout.num_blocks)
-            vals = _from_bytes(data[:, off : off + page], n, geom, split)
-            out.append(pool.at[_expand(blocks, split)].set(vals))
+            if k not in vals:
+                vals[k] = _from_bytes(data[:, off : off + page], n, geom, split)
+            out.append(pool.at[_expand(blocks, split)].set(vals[k]))
         return out
 
     return unpack

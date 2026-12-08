@@ -280,6 +280,65 @@ class TestStagingExactness(unittest.TestCase):
         self.assertNotEqual(_block_bytes(got[1], 5), _block_bytes(pools[0], 3))
 
 
+class TestWideDtypeUnpack(unittest.TestCase):
+    """Runs of 2- and 4-byte pools decoded by matmul, next to pools the bitcast
+    path decodes (an unaligned offset), byte-exact against the legacy path."""
+
+    GEOMETRIES = [
+        ((NUM_BLOCKS, 3, 4, 1024), "uint8"),
+        ((NUM_BLOCKS, 8, 128), "float32"),
+        ((NUM_BLOCKS, 8, 128), "float32"),
+        ((NUM_BLOCKS, 8, 128), "float32"),
+        ((NUM_BLOCKS * 2, 16, 128), "bfloat16"),
+        ((NUM_BLOCKS, 3, 5), "float32"),  # 60 B: what follows is unaligned
+        ((NUM_BLOCKS, 8, 128), "float32"),
+        ((NUM_BLOCKS, 17, 4, 128), "uint8"),
+    ]
+
+    def _pools(self, seed):
+        # Finite floats: every arm moves bits, but a NaN payload is not what is
+        # under test here.
+        rng = np.random.default_rng(seed)
+        out = []
+        for shape, dtype in self.GEOMETRIES:
+            if dtype == "uint8":
+                out.append(rng.integers(0, 256, size=shape, dtype=np.uint8))
+            else:
+                vals = rng.standard_normal(shape).astype(np.float32) * 1e3
+                out.append(vals.astype(getattr(ml_dtypes, dtype, np.dtype(dtype))))
+        return out
+
+    def test_runs_cover_aligned_wide_pools_only(self):
+        layout = _layout(self._pools(0), 8)
+        self.assertEqual(rs._matmul_runs(layout), [(1, 4), (4, 5)])
+
+    def test_matches_legacy(self):
+        pools, dst = self._pools(0), self._pools(1)
+        src_blocks, dst_blocks = [3, 7, 1, 11], [5, 9, 2, 0]
+        slots = [100 + i for i in range(len(src_blocks))]
+        legacy = _LegacyPath(pools)
+        legacy.save(src_blocks, slots)
+        want = legacy.load(dst, slots, dst_blocks)
+        staged = _StagedPath(pools, 8)
+        staged.save(pools, src_blocks, slots, [7, 0, 3, 5])
+        got = staged.load(dst, slots, dst_blocks, [1, 6, 2, 4])
+        for g, w in zip(got, want):
+            self.assertEqual(g.tobytes(), w.tobytes())
+
+    def test_words_from_byte_rows_is_bit_exact(self):
+        rng = np.random.default_rng(2)
+        raw = rng.integers(-128, 128, size=(16, 128), dtype=np.int8)
+        for dtype, view in (
+            ("float32", np.uint32),
+            ("bfloat16", np.uint16),
+            ("int32", np.uint32),
+        ):
+            got = np.asarray(rs._words_from_byte_rows(jnp.asarray(raw), dtype))
+            want = raw.view(np.uint8).copy().view("<" + np.dtype(view).str[1:])
+            self.assertEqual(got.shape, want.shape)
+            self.assertEqual(got.view(view).tobytes(), want.tobytes())
+
+
 class TestStagingHelpers(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(rs.parse_staging_blocks({}), 0)
