@@ -62,6 +62,7 @@ CHUNK_TOKENS = 1024
 # Blocks per turn (`_kernel.turn`). Each block copies its own page; a turn
 # waits for its blocks' copies and starts those _AHEAD turns on at its start,
 # so no copy or wait splits its steps (a wait between steps serializes them).
+# TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN picks another count (`_turn_variant`).
 _TURN = 12
 # Turns ahead that a block's page copy starts: one turn left the copies'
 # latency exposed (two turns ahead: -12% a call; three: no better).
@@ -89,6 +90,8 @@ _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
 # query heads.
 _STREAM_TILE = 128
 _WIDE_VMEM_LIMIT_BYTES = 60 * 1024 * 1024
+# TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN parts besides a turn's block count.
+_TURN_PARTS = ("xlukt", "sumacc")
 
 
 def threshold() -> float:
@@ -130,6 +133,37 @@ def _wide_chunk(num_heads: int, num_tokens: int, topk: int, num_pages: int) -> i
         f"page-major MSA prefill in {chunk}-token steps at {num_heads} query heads",
     )
     return chunk
+
+
+def _turn_variant() -> tuple[int, bool, bool]:
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN (read when the calling program is
+    traced) -> ``(blocks per turn, xlu_kt, sum_acc)``; "" is ``(_TURN, False,
+    False)``, the default kernel. The value joins parts with ``+``: a block
+    count (default _TURN), ``xlukt`` (a block's K^T transposed on the XLU into
+    VMEM, so QK^T pushes plain MXU weights) and ``sumacc`` (the softmax sum's
+    per-slot parts in their own accumulator, added before p @ v is popped)."""
+    from vllm_torchtpu import envs
+
+    value = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN
+    turn, parts = _TURN, set()
+    for part in filter(None, (p.strip() for p in value.split("+"))):
+        if part.isdigit() and int(part) > 0:
+            turn = int(part)
+        elif part in _TURN_PARTS:
+            parts.add(part)
+        else:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN={value!r}: want a block "
+                f"count and/or {'/'.join(_TURN_PARTS)} joined by '+'"
+            )
+    variant = (turn, "xlukt" in parts, "sumacc" in parts)
+    if variant != (_TURN, False, False):
+        msa_attention_lse._proof(
+            "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN",
+            f"page-major MSA prefill: {turn}-block turns, "
+            f"xlukt={variant[1]}, sumacc={variant[2]}",
+        )
+    return variant
 
 
 def _pair_bits(words: int) -> int:
@@ -282,7 +316,10 @@ def _kernel(
     ring_sems,
     copy_sems,
     tile_sems,  # [2, 2] DMA: streamed query tiles, output tiles (wide steps)
-    *,
+    # With sum_acc: sum_ref [(C + 1) * H, D], the p summed by slot (acc_ref is
+    # then [(C + 1) * H, D], p @ v only). With xlu_kt: kt_vmem [turn, D, S], a
+    # turn's K^T (S == D).
+    *extra,
     sm_scale: float,
     head: int,
     k_row: int,
@@ -291,7 +328,13 @@ def _kernel(
     interpret: bool,
     pair_bits: int = _PAIR_BITS,
     stream: bool = False,
+    turn_blocks: int = _TURN,
+    xlu_kt: bool = False,
+    sum_acc: bool = False,
 ):
+    extra = list(extra)
+    sum_ref = extra.pop(0) if sum_acc else None
+    kt_vmem = extra.pop(0) if xlu_kt else None
     chunk_id = pl.program_id(0)
     num_heads, chunk = lse_ref.shape
     head_dim = q_vmem.shape[-1]
@@ -348,6 +391,8 @@ def _kernel(
         copies.append(count)
 
     acc_ref[...] = jnp.zeros_like(acc_ref)
+    if sum_acc:
+        sum_ref[...] = jnp.zeros_like(sum_ref)
 
     def wait_list(i, carry):
         list_copy(info_hbm, info_smem, 0).wait()  # the source only sizes it
@@ -417,11 +462,11 @@ def _kernel(
         jax.lax.fori_loop(lo, hi, one, 0)
 
     full_count = list_pages(0, full_pages, 0)
-    full_turns = (full_count + _TURN - 1) // _TURN
-    pad(full_count, full_turns * _TURN, starts_smem[full_pages])
-    local_count = list_pages(full_pages, num_pages, full_turns * _TURN)
-    turns = (local_count + _TURN - 1) // _TURN
-    pad(local_count, (turns + _AHEAD) * _TURN + 1, num_pairs)
+    full_turns = (full_count + turn_blocks - 1) // turn_blocks
+    pad(full_count, full_turns * turn_blocks, starts_smem[full_pages])
+    local_count = list_pages(full_pages, num_pages, full_turns * turn_blocks)
+    turns = (local_count + turn_blocks - 1) // turn_blocks
+    pad(local_count, (turns + _AHEAD) * turn_blocks + 1, num_pairs)
 
     def start_copy(j, slot):
         """Block j's page into ring slot `slot` (padding blocks: page 0)."""
@@ -492,9 +537,9 @@ def _kernel(
         for copy in page_copies(slot, 0):  # the source only sizes the wait
             copy.wait()
 
-    def scores(j, slot):
+    def scores(j, slot, r):
         """Block j's tokens' first rows (past its pairs: the dummy token's) and
-        raw scores."""
+        raw scores (block r of its turn)."""
         base, size = block(j)
         tokens = [
             pl.multiple_of(
@@ -507,6 +552,11 @@ def _kernel(
             axis=0,
         )
         # Row b * H + h: token b, head h.
+        if xlu_kt:
+            # K^T through VMEM, transposed on the XLU: the dot then pushes
+            # plain MXU weights instead of reading K as transposed weights.
+            kt_vmem[r] = jnp.transpose(half(slot, 0))
+            return _dot(q, kt_vmem[r], 0, interpret), tokens
         return _dot(q, half(slot, 0), 1, interpret), tokens
 
     def values(raw, tokens, slot, masked):
@@ -530,13 +580,29 @@ def _kernel(
                 axis=0,
             )
         p = jnp.exp2(s)
+        if sum_acc:
+            # p's per-slot parts of the softmax sum (summed over slots once, in
+            # `finish`) go to their own accumulator before p @ v is popped, so
+            # the block keeps fewer rows live.
+            add_rows(sum_ref, p, tokens)
+            return _dot((p * sv).astype(jnp.bfloat16), half(slot, 1), 0, interpret)
         # Lanes 0 .. D - 1: the V-scaled p @ v; the rest: p itself, the softmax
         # sum's per-slot parts (summed over slots once, in `finish`).
         o = _dot((p * sv).astype(jnp.bfloat16), half(slot, 1), 0, interpret)
         return jnp.concatenate([o, p], axis=1)
 
+    def add_rows(ref, out, tokens):
+        """A block's rows into its tokens' accumulator rows of `ref` (sum_acc)."""
+        rows_at = [pl.ds(t, num_heads) for t in tokens]
+        old = [ref[r, :] for r in rows_at]  # every load before any store (`add`)
+        for b, (r, acc) in enumerate(zip(rows_at, old)):
+            ref[r, :] = acc + out[b * num_heads : (b + 1) * num_heads]
+
     def add(out, tokens):
         """A block's rows into its tokens' accumulators."""
+        if sum_acc:
+            add_rows(acc_ref, out, tokens)
+            return
         rows_at = [pl.ds(t, num_heads) for t in tokens]
         # Every load before any store: a page's tokens are distinct, and only
         # padding pairs share a row (the dummy token's: it gathers junk, p = 1
@@ -553,25 +619,25 @@ def _kernel(
     # copied _AHEAD turns before; a turn waits for its pages and starts the
     # copies _AHEAD turns on, so no copy or wait splits its steps.
     def turn(k, carry, masked):
-        first = k * _TURN
-        base = k % (_AHEAD + 1) * _TURN
-        ahead = (k + _AHEAD) % (_AHEAD + 1) * _TURN
-        for r in range(_TURN):
+        first = k * turn_blocks
+        base = k % (_AHEAD + 1) * turn_blocks
+        ahead = (k + _AHEAD) % (_AHEAD + 1) * turn_blocks
+        for r in range(turn_blocks):
             wait_copy(base + r)
-        for r in range(_TURN):
-            start_copy(first + _AHEAD * _TURN + r, ahead + r)
-        for r in range(_TURN):
-            raw, tokens = scores(first + r, base + r)
+        for r in range(turn_blocks):
+            start_copy(first + _AHEAD * turn_blocks + r, ahead + r)
+        for r in range(turn_blocks):
+            raw, tokens = scores(first + r, base + r, r)
             add(values(raw, tokens, base + r, masked), tokens)
         return carry
 
-    for j in range(_AHEAD * _TURN):
+    for j in range(_AHEAD * turn_blocks):
         start_copy(j, j)
     jax.lax.fori_loop(0, full_turns, functools.partial(turn, masked=False), 0)
     jax.lax.fori_loop(full_turns, turns, functools.partial(turn, masked=True), 0)
     for t in range(_AHEAD):  # the copies started for the turns after the last
-        for r in range(_TURN):
-            wait_copy((turns + t) % (_AHEAD + 1) * _TURN + r)
+        for r in range(turn_blocks):
+            wait_copy((turns + t) % (_AHEAD + 1) * turn_blocks + r)
 
     tiny = float(jnp.finfo(jnp.float32).tiny)
     token_of_row = jax.lax.broadcasted_iota(jnp.int32, (16, num_heads, head_dim), 0)
@@ -598,10 +664,16 @@ def _kernel(
             t0 = pl.multiple_of(tile * 128 + g * 16, 16)
             rows = pl.ds(pl.multiple_of(t0 * num_heads, 16 * num_heads), 16 * num_heads)
             total = jnp.broadcast_to(
-                jnp.sum(acc_ref.at[1][rows, :], axis=1, keepdims=True),
+                jnp.sum(
+                    sum_ref[rows, :] if sum_acc else acc_ref.at[1][rows, :],
+                    axis=1,
+                    keepdims=True,
+                ),
                 (16 * num_heads, head_dim),
             )
-            out = acc_ref.at[0][rows, :] * (1.0 / jnp.maximum(total, tiny))
+            out = (acc_ref[rows, :] if sum_acc else acc_ref.at[0][rows, :]) * (
+                1.0 / jnp.maximum(total, tiny)
+            )
             out = pltpu.einshape(
                 "thd->htd", out.astype(out_vmem.dtype).reshape(16, num_heads, head_dim)
             )
@@ -708,6 +780,8 @@ def msa_sparse_attention_lse_pairs(
         )
         return out[:num_heads], lse[:num_heads]
     topk = selected.shape[1]
+    turn_blocks, xlu_kt, sum_acc = _turn_variant()
+    ring = (_AHEAD + 1) * turn_blocks
     wide = _wide_chunk(num_heads, num_tokens, topk, kv_cache.shape[0])
     # CHUNK_TOKENS at 16 query heads; fewer tokens per step with more heads.
     chunk = wide or max(128, CHUNK_TOKENS * 16 // num_heads // 128 * 128)
@@ -765,12 +839,15 @@ def msa_sparse_attention_lse_pairs(
                 ),
                 q.dtype,
             ),
-            pltpu.VMEM((2, (chunk + 1) * num_heads, head_dim), jnp.float32),
+            pltpu.VMEM(
+                (() if sum_acc else (2,)) + ((chunk + 1) * num_heads, head_dim),
+                jnp.float32,
+            ),
             pltpu.VMEM(
                 ((2,) if wide else ()) + (num_heads, q_tokens, head_dim), q.dtype
             ),
-            pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
-            pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
+            pltpu.VMEM((ring, 1, rows_per_page, packing, row_width), kv_cache.dtype),
+            pltpu.VMEM((ring, 1) + scale_cache.shape[1:], jnp.float32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
@@ -787,15 +864,25 @@ def msa_sparse_attention_lse_pairs(
                 (
                     chunk * topk
                     + chunk * topk // PAIR_BLOCK
-                    + (_AHEAD + 2) * _TURN
+                    + (_AHEAD + 2) * turn_blocks
                     + _LIST_UNROLL,
                 ),
                 jnp.int32,
             ),
-            pltpu.SemaphoreType.DMA((2, _RING)),
+            pltpu.SemaphoreType.DMA((2, ring)),
             pltpu.SemaphoreType.DMA((3,)),
             pltpu.SemaphoreType.DMA((2, 2)),
-        ],
+        ]
+        + (
+            [pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32)]
+            if sum_acc
+            else []
+        )
+        + (
+            [pltpu.VMEM((turn_blocks, head_dim, head_dim), jnp.bfloat16)]
+            if xlu_kt
+            else []
+        ),
     )
     out, lse = pl.pallas_call(
         functools.partial(
@@ -808,6 +895,9 @@ def msa_sparse_attention_lse_pairs(
             interpret=interpret,
             pair_bits=pair_bits,
             stream=bool(wide),
+            turn_blocks=turn_blocks,
+            xlu_kt=xlu_kt,
+            sum_acc=sum_acc,
         ),
         grid_spec=grid_spec,
         out_shape=[

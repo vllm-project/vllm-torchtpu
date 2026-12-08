@@ -371,3 +371,50 @@ def test_wide_steps_fallback():
             os.environ.pop("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", None)
         else:
             os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK"] = old
+
+
+@pytest.mark.parametrize(
+    "variant,chunk",
+    [
+        ("24", "0"),
+        ("32", "512"),
+        ("xlukt", "0"),
+        ("12+sumacc", "512"),
+        ("32+xlukt", "0"),
+        ("32+sumacc", "0"),
+        ("32+xlukt+sumacc", "512"),
+    ],
+)
+def test_turn_variants_bit_for_bit(prefill_config, variant, chunk):
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN: other turn lengths, K^T through
+    the XLU and the separate sum accumulator give the default kernel's values
+    bit for bit, at default and wide steps."""
+    x = _inputs(1, 600, seed=21)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", chunk)
+    prefill_config.delenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN", raising=False)
+    jax.clear_caches()
+    out, lse = _attend(x, q_head_major=True)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN", variant)
+    jax.clear_caches()
+    var_out, var_lse = _attend(x, q_head_major=True)
+    np.testing.assert_array_equal(var_out, out)
+    np.testing.assert_array_equal(var_lse, lse)
+
+
+def test_turn_variant_parse(monkeypatch):
+    """The turn variant's spelling: parts joined by '+', "" the default."""
+    env = "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN"
+    for value, want in [
+        ("", (msa_prefill_pairs._TURN, False, False)),
+        ("32", (32, False, False)),
+        ("32+xlukt+sumacc", (32, True, True)),
+        ("sumacc+12", (12, False, True)),
+        ("xlukt", (msa_prefill_pairs._TURN, True, False)),
+    ]:
+        monkeypatch.setenv(env, value)
+        assert msa_prefill_pairs._turn_variant() == want
+    for bad in ("0", "32+fast", "x"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError):
+            msa_prefill_pairs._turn_variant()

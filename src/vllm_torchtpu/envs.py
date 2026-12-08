@@ -411,6 +411,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: int = 0
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN: str = ""
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
@@ -2964,6 +2965,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 128-token tiles. Same values (a token's pages add in the same order).
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", 0
+    ),
+    # MiniMax M3 page-major MSA prefill (`msa_prefill_pairs`) turn variant:
+    # parts joined by "+", "" the default kernel. A number: blocks per turn
+    # (default 12; one MXU fill/drain per turn, the page ring holds 3 turns);
+    # "xlukt": a block's K^T transposed on the XLU into VMEM, so QK^T pushes
+    # plain MXU weights; "sumacc": the softmax sum's per-slot parts in their
+    # own accumulator, added before p @ v is popped. E.g. "32",
+    # "32+xlukt+sumacc", "12+sumacc". Same values.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN": env_str(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN", ""
     ),
     # MiniMax M3 DCP candidate merge (`msa_dcp.merge_candidates`, the dense
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each
