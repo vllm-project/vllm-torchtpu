@@ -1447,19 +1447,31 @@ def _get_msa_dcp_fp4_op(
     # TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: head-parallel steps write
     # (write_op) and run the indexer inside the attention op, under the page
     # exchange.
-    indexed_op = None
-    if kv_heads > 1 and msa_dcp_heads.exchange_overlap_indexer():
-        indexed_op = _get_msa_dcp_heads_indexed_op(
-            sm_scale,
-            topk,
-            init_blocks,
-            local_blocks,
-            dcp,
-            kv_head_replicas,
-            decode_rows,
-            suffix,
-            scale_row0=scale_row0,
+    def indexed_ops(group=None):
+        """The indexer-running head-parallel op, token-major and (K29
+        "kvhm") head-major, with XLA scheduling group `group`."""
+        return tuple(
+            _get_msa_dcp_heads_indexed_op(
+                sm_scale,
+                topk,
+                init_blocks,
+                local_blocks,
+                dcp,
+                kv_head_replicas,
+                decode_rows,
+                suffix,
+                scale_row0=scale_row0,
+                head_major=head_major,
+                scheduling_group=group,
+            )
+            if not head_major or msa_fp4.k29_glue("kvhm")
+            else None
+            for head_major in (False, True)
         )
+
+    indexed_op = indexed_hm_op = None
+    if kv_heads > 1 and msa_dcp_heads.exchange_overlap_indexer():
+        indexed_op, indexed_hm_op = indexed_ops()
         logger.info_once(
             "MiniMax M3 DCP: head-parallel steps run the indexer under the "
             "page exchange (%s)",
@@ -1473,23 +1485,18 @@ def _get_msa_dcp_fp4_op(
     # queries cross one lane-dense head-major all-gather
     # (`gather_group_kv_head_major`) instead of three token-major copies of a
     # padded [T, 3, 128] gather; the same values.
-    write_hm_op = indexed_hm_op = None
-    if indexed_op is not None and msa_fp4.k29_glue("kvhm"):
+    write_hm_op = None
+    if indexed_hm_op is not None:
         write_hm_op = _get_msa_dcp_write_op(
             dcp, suffix, True, scale_row0=scale_row0, head_major=True
         )
-        indexed_hm_op = _get_msa_dcp_heads_indexed_op(
-            sm_scale,
-            topk,
-            init_blocks,
-            local_blocks,
-            dcp,
-            kv_head_replicas,
-            decode_rows,
-            suffix,
-            scale_row0=scale_row0,
-            head_major=True,
-        )
+    # Each layer's own indexer ops (`prepare_layer`), whose scheduling group
+    # ids differ between the layers of a program.
+    layer_indexed_ops: dict[int, tuple] = {}
+
+    def prepare_layer(layer_id: int) -> None:
+        if indexed_op is not None:
+            layer_indexed_ops[layer_id] = indexed_ops(group=layer_id + 1)
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
     if split_max:
@@ -1552,9 +1559,15 @@ def _get_msa_dcp_fp4_op(
         index_reuse: dict | None = None,
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
+        layer_id: int | None = None,
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
+        indexed, indexed_hm = (
+            layer_indexed_ops[layer_id]
+            if layer_id is not None and indexed_op is not None
+            else (indexed_op, indexed_hm_op)
+        )
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
             # SPLIT_MIN..SPLIT_MAX rows take it. The warmup's shape-variant
@@ -1758,7 +1771,7 @@ def _get_msa_dcp_fp4_op(
                 kv_cache.copy_(new_kv_cache)
                 index_cache.copy_(new_index_cache)
                 scale_cache.copy_(new_scale_cache)
-                return indexed_hm_op(
+                return indexed_hm(
                     dcp_rank,
                     q,
                     kv_cache,
@@ -1789,7 +1802,7 @@ def _get_msa_dcp_fp4_op(
             kv_cache.copy_(new_kv_cache)
             index_cache.copy_(new_index_cache)
             scale_cache.copy_(new_scale_cache)
-            return indexed_op(
+            return indexed(
                 dcp_rank,
                 q,
                 kv_cache,
@@ -1939,6 +1952,7 @@ def _get_msa_dcp_fp4_op(
         return merge_head_partials(out, lse, group, hadamard)
 
     op.index_reuse = reuse
+    op.prepare_layer = prepare_layer
     return op
 
 
@@ -2483,6 +2497,7 @@ def _get_msa_dcp_heads_indexed_op(
     suffix: str,
     scale_row0: int = 0,
     head_major: bool = False,
+    scheduling_group: int | None = None,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
@@ -2490,7 +2505,10 @@ def _get_msa_dcp_heads_indexed_op(
     queries and the index cache in place of the candidates, after the
     write-only scoring op. `head_major` (TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     the index queries come as `gather_group_kv_head_major`'s ``[G, T, 3 *
-    D]`` (split here, where XLA fuses the split into its consumers)."""
+    D]`` (split here, where XLA fuses the split into its consumers).
+    `scheduling_group`: the op's XLA scheduling group id for the SparseCore
+    page exchange and the indexer work it overlaps; ids must differ between
+    the op's calls in one program, so each layer takes its own op."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2518,6 +2536,7 @@ def _get_msa_dcp_heads_indexed_op(
             local_blocks=local_blocks,
             decode_rows=decode_rows,
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
+            scheduling_group_id=scheduling_group,
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2557,7 +2576,8 @@ def _get_msa_dcp_heads_indexed_op(
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}"
-        + ("_hm" if head_major else ""),
+        + ("_hm" if head_major else "")
+        + (f"_sg{scheduling_group}" if scheduling_group is not None else ""),
         _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,

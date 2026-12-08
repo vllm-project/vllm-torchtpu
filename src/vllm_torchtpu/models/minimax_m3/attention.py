@@ -454,6 +454,9 @@ class MiniMaxM3SparseAttention(nn.Module):
             )
             if plan is not None and not self.msa_op.index_reuse:
                 plan = None  # refused by the op's paths (logged there)
+            prepare_layer = getattr(self.msa_op, "prepare_layer", None)
+            if prepare_layer is not None:
+                prepare_layer(layer_id)
             # A buffer, not a Python int, so the rank is a graph input and
             # every DCP rank compiles the same program (see get_msa_dcp_op).
             self.register_buffer(
@@ -604,6 +607,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 extra["scale_cache"] = self.scale_cache.kv_cache
                 if self.dcp_size > 1:
                     extra["hadamard"] = self.hadamard
+                    extra["layer_id"] = self.layer_id
                     if self.dcp_lane is not None:
                         extra["dcp_lane"] = self.dcp_lane
             if (
