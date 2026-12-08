@@ -36,6 +36,7 @@ from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import token_id_logprobs
 from vllm_torchtpu.runner.greedy_top_tokens import find_passthrough_head_owner
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
@@ -200,7 +201,11 @@ def step_eligible(
     input_batch: InputBatch, requests: Mapping[str, CachedRequestState]
 ) -> bool:
     """Whether a step may use distributed non-greedy sampling."""
-    if input_batch.all_greedy or input_batch.max_num_logprobs is not None:
+    if (
+        input_batch.all_greedy
+        or input_batch.max_num_logprobs is not None
+        or token_id_logprobs.has_active(input_batch.logprob_token_ids)
+    ):
         return False
     if _has_structured_output(input_batch, requests):
         logger.info_once(

@@ -187,7 +187,12 @@ def _run_across_ranks(fn_per_rank, tp_size: int, monkeypatch):
     return [out for out in outputs if out is not None]
 
 
-def _make_batch(*params: SamplingParams, max_num_logprobs=None, vocab_size=100000):
+def _make_batch(
+    *params: SamplingParams,
+    max_num_logprobs=None,
+    logprob_token_ids=None,
+    vocab_size=100000,
+):
     requests = {
         f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)
     }
@@ -196,6 +201,7 @@ def _make_batch(*params: SamplingParams, max_num_logprobs=None, vocab_size=10000
         num_reqs=len(params),
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
+        logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
         temperature_cpu_tensor=torch.tensor(
@@ -784,6 +790,12 @@ def test_step_eligible_and_mixed_chunk_routing():
     assert not distributed_sampling.step_eligible(*_make_batch(grammar))
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
+    )
+    assert not distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": [1, 2]})
+    )
+    assert distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": []})
     )
 
     ib_k, reqs_k = _make_batch(
