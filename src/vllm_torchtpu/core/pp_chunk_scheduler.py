@@ -110,6 +110,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._lone_prompt = envs.TPU_PP_LONE_PROMPT_CHUNKS
         self._equal_cost = envs.TPU_PP_EQUAL_COST_CHUNKS
+        self._spread_max_prefix = int(envs.TPU_PP_SPREAD_MAX_PREFIX)
         self._init_warm_first(
             envs.TPU_PP_WARM_FIRST,
             float(envs.TPU_PP_WARM_FIRST_AGING),
@@ -353,16 +354,26 @@ class TpuPipelineChunkScheduler(Scheduler):
         granularity = self._granularity
         if not self._lone_prompt or granularity is None:
             return None
+        # TPU_PP_SPREAD_MAX_PREFIX: when any pending prefill is this deep into
+        # its prompt, skip lone-prompt spreading so steps are cut by the time
+        # budget alone rather than halved. The cost model is fit at short
+        # prefixes and prices each spread with no prefix at all, so under
+        # sparse attention at long context (~100K tokens) it splits a chunk
+        # into halves that cost nearly as much as the whole.
+        max_prefix = self._spread_max_prefix
         pending = 0
-        for request in self.running:
-            pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
         # Requests holding KV blocks (including async KV loads) wait in a
-        # separate queue. Count both queues before the base scheduler scans
-        # them. deferred_waiting tracks a subset of these requests, so adding
-        # it separately would double-count their remaining prompt work.
-        for queue in (self.waiting, self.kv_holding_waiting):
+        # separate queue. Count all three queues before the base scheduler
+        # scans them. deferred_waiting tracks a subset of these requests, so
+        # adding it separately would double-count their remaining prompt work.
+        for queue in (self.running, self.waiting, self.kv_holding_waiting):
             for request in queue:
-                pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
+                rem = max(_prefill_end(request) - request.num_computed_tokens, 0)
+                if rem == 0:
+                    continue
+                if max_prefix > 0 and request.num_computed_tokens >= max_prefix:
+                    return None
+                pending += rem
         if self._cost is None:
             return step_limit(
                 pending,
