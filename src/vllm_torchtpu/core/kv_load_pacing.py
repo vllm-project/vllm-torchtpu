@@ -17,9 +17,9 @@ A request that starts an async KV load leaves vLLM's waiting scan in
 WAITING_FOR_REMOTE_KVS without taking a running slot, so the scan moves on
 to the next waiting request. Once a slot is free, one pass starts a load for
 every waiting request the KV pool can hold. On the P/D decode engine each
-start costs the engine core about 3 ms (``allocate_slots``, the local
-prefix lookup, the connector's ``update_state_after_alloc``) and every
-worker its submit, all inside one step.
+start incurs engine-core setup work (``allocate_slots``, the local prefix
+lookup, the connector's ``update_state_after_alloc``) and every worker its
+submit, all inside one step.
 
 With ``VLLM_TPU_KV_LOAD_STARTS_PER_STEP=N`` on a KV-consumer engine, a pass
 lets at most N requests that would start a remote load through

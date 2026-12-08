@@ -296,8 +296,16 @@ class Qwen4ExpAdapter(ModelAdapter):
         ):
             stage = stage_layers(vllm_config)
             first_qsa = next(
-                i for i in stage if self.config.layer_types[i] in QSA_LAYER_TYPES
+                (i for i in stage if self.config.layer_types[i] in QSA_LAYER_TYPES),
+                None,
             )
+            if first_qsa is None:
+                raise ValueError(
+                    f"Pipeline stage with layers {stage.start}..{stage.stop - 1} "
+                    "owns no full-attention (QSA) layer; adjust "
+                    "VLLM_PP_LAYER_PARTITION so every stage includes at least one "
+                    "full-attention layer."
+                )
             self.attention_prefix = f"model.layers.{first_qsa}"
         else:
             self.attention_prefix = (

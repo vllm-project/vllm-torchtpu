@@ -24,7 +24,7 @@ from ..errors import MegakernelConfigError
 from ..exec_spec import ExecSpec, Tiles
 from ..ops import BF16, col_chunk, round_up
 
-# Collective mode numbers for E7 modes (matching 1130 numbering).
+# Collective mode numbers for 2D-torus and exact-width all-reduce.
 HIER_AR2D: int = 4
 HIER_EXACT_WIDTH: int = 5
 AR2D_TILE_ROWS: int = 16  # bf16 packed tile height required by Mosaic TPU v7x DMA

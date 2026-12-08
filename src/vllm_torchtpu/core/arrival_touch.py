@@ -63,12 +63,21 @@ def enabled() -> bool:
 
 def _group_kinds(
     kv_cache_config: Any, block_pool: Any, managers: Any
-) -> tuple[list[int], list[int]] | None:
-    """Return ``(attn_gids, state_gids)`` for prefix-cacheable groups matching
-    ``hash_block_size``."""
-    from vllm.v1.kv_cache_interface import MambaSpec
+) -> tuple[list[int], list[tuple[int, int]], list[int]] | None:
+    """Return ``(attn_gids, sw_groups, state_gids)`` for prefix-cacheable groups
+    matching ``hash_block_size``.
+
+    ``sw_groups`` holds ``(gid, window_blocks)`` for sliding-window attention
+    groups, whose blocks before the trailing window may be null-replaced.
+    """
+    from vllm.v1.kv_cache_interface import (
+        MambaSpec,
+        SlidingWindowMLASpec,
+        SlidingWindowSpec,
+    )
 
     attn_gids: list[int] = []
+    sw_groups: list[tuple[int, int]] = []
     state_gids: list[int] = []
     hash_bs = block_pool.hash_block_size
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
@@ -76,12 +85,22 @@ def _group_kinds(
         if not getattr(spec, "prefix_cacheable", False):
             continue
         if managers[gid].block_size != hash_bs:
+            logger.warning_once(
+                "arrival-touch: skipping HBM touch because group %d block_size "
+                "(%d) != hash_block_size (%d).",
+                gid,
+                managers[gid].block_size,
+                hash_bs,
+            )
             return None
         if isinstance(spec, MambaSpec):
             state_gids.append(gid)
+        elif isinstance(spec, (SlidingWindowSpec, SlidingWindowMLASpec)):
+            win_blocks = max(1, (spec.sliding_window + hash_bs - 1) // hash_bs)
+            sw_groups.append((gid, win_blocks))
         else:
             attn_gids.append(gid)
-    return attn_gids, state_gids
+    return attn_gids, sw_groups, state_gids
 
 
 def _is_linked_free_block(block: Any) -> bool:
@@ -139,6 +158,7 @@ def _touch_hbm_blocks(
     num_tokens: int,
     attn_gids: list[int],
     state_gids: list[int],
+    sw_groups: list[tuple[int, int]] = (),
 ) -> tuple[int, int, int]:
     """Rotate unreferenced cached HBM prefix blocks to the MRU end of
     ``free_block_queue``.
@@ -146,30 +166,50 @@ def _touch_hbm_blocks(
     Returns ``(moved_count, convergent_hit_tokens, attn_hit_tokens)``.
     """
     hash_bs = block_pool.hash_block_size
-    if hash_bs <= 0 or not attn_gids or not block_hashes:
+    if hash_bs <= 0 or (not attn_gids and not sw_groups) or not block_hashes:
         return 0, 0, 0
     cap = min(max(num_tokens - 1, 0) // hash_bs, len(block_hashes))
     if cap <= 0:
         return 0, 0, 0
 
     attn_by_pos: dict[int, list[Any]] = {}
-    min_attn_hit = cap
-    max_attn_hit = 0
-    for gid in attn_gids:
-        run = 0
-        for k in range(cap):
+    if attn_gids:
+        min_attn_hit = cap
+        max_attn_hit = 0
+        for gid in attn_gids:
+            run = 0
+            for k in range(cap):
+                found = block_pool.get_cached_block(block_hashes[k], [gid])
+                if not found:
+                    break
+                attn_by_pos.setdefault(k, []).append(found[0])
+                run += 1
+            if run < min_attn_hit:
+                min_attn_hit = run
+            if run > max_attn_hit:
+                max_attn_hit = run
+    else:
+        min_attn_hit = cap
+        max_attn_hit = 0
+
+    # Sliding-window groups only retain a trailing window of blocks; probe
+    # their trailing window up to min_attn_hit without requiring block 0.
+    for gid, win_blocks in sw_groups:
+        end = min_attn_hit
+        if end <= 0:
+            continue
+        start = max(0, end - win_blocks)
+        for k in range(start, end):
             found = block_pool.get_cached_block(block_hashes[k], [gid])
-            if not found:
-                break
-            attn_by_pos.setdefault(k, []).append(found[0])
-            run += 1
-        if run < min_attn_hit:
-            min_attn_hit = run
-        if run > max_attn_hit:
-            max_attn_hit = run
+            if found:
+                attn_by_pos.setdefault(k, []).append(found[0])
+                if k + 1 > max_attn_hit:
+                    max_attn_hit = k + 1
 
     if max_attn_hit == 0:
         return 0, 0, 0
+    if not attn_gids:
+        min_attn_hit = max_attn_hit
 
     ckpt_blocks: list[Any] = []
     convergent_blocks = min_attn_hit
@@ -222,13 +262,14 @@ def touch_hbm_prefix(kv_cache_manager: Any, request: Any) -> tuple[int, int, int
     kinds = _group_kinds(kv_cache_config, block_pool, coordinator.single_type_managers)
     if kinds is None:
         return 0, 0, 0
-    attn_gids, state_gids = kinds
+    attn_gids, sw_groups, state_gids = kinds
     return _touch_hbm_blocks(
         block_pool,
         getattr(request, "block_hashes", None),
         int(getattr(request, "num_tokens", 0) or 0),
         attn_gids,
         state_gids,
+        sw_groups=sw_groups,
     )
 
 
@@ -236,16 +277,19 @@ def _find_offload_scheduler(connector: Any) -> Any | None:
     """Return the host-tier ``TPURaidenOffloadingScheduler`` inside ``connector``."""
     if connector is None:
         return None
-    members = getattr(connector, "_connectors", None)
-    if members is None:
-        members = getattr(connector, "sub_connectors", None)
-    candidates = [connector] if members is None else list(members)
-    for member in candidates:
-        if not callable(getattr(member, "host_tier_hit_tokens", None)):
-            continue
-        sched = getattr(member, "connector_scheduler", None)
-        if sched is not None and callable(getattr(sched, "host_resident_tokens", None)):
-            return sched
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    stack = [connector]
+    while stack:
+        member = stack.pop()
+        if isinstance(member, MultiConnector):
+            stack.extend(reversed(member._connectors))
+        elif isinstance(member, TPURaidenOffloadingConnector):
+            return member.connector_scheduler
     return None
 
 
@@ -291,8 +335,8 @@ def touch_host_tier_prefix(
     offload_sched = _find_offload_scheduler(connector)
     if offload_sched is None:
         return 0
-    manager = getattr(offload_sched, "_raiden_manager", None)
-    if manager is None or not callable(getattr(manager, "touch", None)):
+    manager = offload_sched._raiden_manager
+    if manager is None:
         return 0
 
     start = convergent_tokens

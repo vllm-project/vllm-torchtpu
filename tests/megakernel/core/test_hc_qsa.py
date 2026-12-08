@@ -180,7 +180,7 @@ def test_hc_fold_comm_params_and_vmem_skips_core_ring():
 
 
 def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
-    """Verify HC E7 comm (`hier=5/6`, `ar2d_any16`), paired FP8 up, xlayer_prefetch."""
+    """Verify HC comm (`hier=4/5`, `ar2d_any16`), paired FP8 up, xlayer_prefetch."""
     # HIER_EXACT_WIDTH=5: uneven tile ownership [384x4, 256x4] for h=2560, R=8.
     ex_h5 = ExecSpec(
         B=16, T=1, R=8, tiles=dataclasses.replace(TINY_TILES, hier=HIER_EXACT_WIDTH)
@@ -190,7 +190,7 @@ def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
     req_h5 = {r.name for r in hc_comm_scratch(ex_h5, 2560)}
     assert {"hc_send", "hc_recv", "hc_ag_send", "hc_ag_recv"} <= req_h5
 
-    # HIER_AR2D=6: B=48 falls back to hier=5 unless ar2d_any16=True.
+    # HIER_AR2D=4: B=48 falls back to hier=5 unless ar2d_any16=True.
     ex_48_off = ExecSpec(
         B=48,
         T=1,
@@ -227,6 +227,30 @@ def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
         B=8, T=1, R=1, tiles=dataclasses.replace(TINY_TILES, bank=2 << 20, vmem_mib=62)
     )
     assert hc_fused.paired_fp8_up_for(ex_big_bank)
+    # Pairing must be rejected when nhc // 2 exceeds dense ring depth (nbd).
+    hc_6 = HCSublayer(
+        FakeFFNModule(),
+        inner_geometry=gi,
+        nhc=6,
+        lowrank=64,
+        fp8_weights=True,
+        fused_up=True,
+        ar_slot=1,
+    )
+    ex_small_nbd = ExecSpec(
+        B=8,
+        T=1,
+        R=1,
+        tiles=dataclasses.replace(TINY_TILES, bank=2 << 20, nbd=2, vmem_mib=62),
+    )
+    assert not hc_6.paired_fp8_up_for(ex_small_nbd)
+    ex_nbd3 = ExecSpec(
+        B=8,
+        T=1,
+        R=1,
+        tiles=dataclasses.replace(TINY_TILES, bank=2 << 20, nbd=3, vmem_mib=62),
+    )
+    assert hc_6.paired_fp8_up_for(ex_nbd3)
     w_names = [w.name for w in hc_fused.weights(g_outer, ex_big_bank)]
     assert "fake_moe_hup_p0" in w_names and "fake_moe_hup_p1" in w_names
     assert "fake_moe_hup0" not in w_names

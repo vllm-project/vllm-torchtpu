@@ -164,7 +164,7 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu.offload.lookup_log:patch_prefix_lookup_log", _ENGINE),
     Patch("vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits", _ENGINE),
-    Patch("vllm_torchtpu.runner.gc_at_waits:patch_engine_core_gc", ("engine_core",)),
+    Patch("vllm_torchtpu.runner.gc_at_waits:patch_engine_core_gc", _ENGINE),
     Patch("vllm_torchtpu.core.kv_load_pacing:patch_kv_load_pacing", _ENGINE),
     Patch(
         "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",

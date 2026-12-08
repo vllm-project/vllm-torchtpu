@@ -321,9 +321,10 @@ def test_served_stage_pool_is_two_regions_and_offload_geometry_accepts_it(monkey
     assert offload_pool_geometry(None, scheduler)[0] == BLOCK
     # Host capacity: one key holds the block's row of every region on every
     # stage, so bytes per key = sum(regions) pages.
+    monkeypatch.setattr(raiden_store, "_all_ranks_kv_bytes_per_block", None)
+    monkeypatch.setattr(raiden_store, "_worker_kv_cache_configs", None)
     total = raiden_store.record_all_ranks_kv_bytes_per_block(stages)
     assert total == sum(regions) * PAGE
-    monkeypatch.setattr(raiden_store, "_all_ranks_kv_bytes_per_block", None)
 
 
 def _stage_caches(native, regions):
@@ -538,6 +539,7 @@ def _pp8_scheduler(monkeypatch, scheduler_kvc, stages, cpu_bytes=64 * GiB, store
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
     monkeypatch.setattr(raiden_store, "_all_ranks_kv_bytes_per_block", None)
+    monkeypatch.setattr(raiden_store, "_worker_kv_cache_configs", None)
     monkeypatch.setattr(raiden_store, "_all_ranks_leaf_kv_cache_specs", None)
     per_key = raiden_store.record_all_ranks_kv_bytes_per_block(stages)
     raiden_store.record_all_ranks_leaf_kv_cache_specs(stages)

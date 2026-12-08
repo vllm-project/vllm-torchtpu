@@ -310,8 +310,8 @@ def estimate_kv_connector_hbm_reserve(vllm_config: Any) -> int:
                 )
     else:
         total += _class_hbm_reserve_bytes(
-            getattr(kv_tc, "kv_connector_module_path", None),
-            getattr(kv_tc, "kv_connector", None),
+            kv_tc.kv_connector_module_path,
+            kv_tc.kv_connector,
             vllm_config,
         )
     return total

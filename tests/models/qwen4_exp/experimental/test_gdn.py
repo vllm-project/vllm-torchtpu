@@ -19,6 +19,7 @@ import pytest
 from vllm_torchtpu.models.qwen4_exp.experimental import gdn
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3.input_layout import (
     Conv1DInput,
+    QKVColumns,
 )
 
 
@@ -46,6 +47,29 @@ def test_shape_policy_prepares_chunked_buckets_only(monkeypatch, tokens, capacit
         assert prepared.output_dtype == qkv.dtype
         assert prepared.values.shape == (tokens, 1, 384)
         np.testing.assert_array_equal(prepared.values, 1)
+
+
+def test_prepare_gdn_input_bf16_qkv_2d_and_qkv_cols(monkeypatch):
+    """Verify QKVColumns vs slicing branches in `prepare_gdn_input`."""
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
+    monkeypatch.setenv("VLLM_TPU_GDN_PREFILL_BF16_QKV_2D", "1")
+    # Prefill-sized, 16-aligned BF16 projection -> returns QKVColumns without copy.
+    proj_prefill = jnp.ones((32, 512), jnp.bfloat16)
+    out_prefill = gdn.prepare_gdn_input(proj_prefill, 8, mesh, qkv_cols=384)
+    assert isinstance(out_prefill, QKVColumns)
+    assert out_prefill.values is proj_prefill and out_prefill.cols == 384
+
+    # Decode-sized bucket (tokens <= request_capacity) -> sliced to qkv_cols.
+    proj_decode = jnp.ones((16, 512), jnp.bfloat16)
+    out_decode = gdn.prepare_gdn_input(proj_decode, 16, mesh, qkv_cols=384)
+    assert not isinstance(out_decode, QKVColumns)
+    assert out_decode.shape == (16, 384)
+
+    # Unaligned token count -> sliced to qkv_cols.
+    proj_unaligned = jnp.ones((18, 512), jnp.bfloat16)
+    out_unaligned = gdn.prepare_gdn_input(proj_unaligned, 4, mesh, qkv_cols=384)
+    assert not isinstance(out_unaligned, QKVColumns)
+    assert out_unaligned.shape == (18, 384)
 
 
 @pytest.mark.tpu_test

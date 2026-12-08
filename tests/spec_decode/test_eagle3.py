@@ -3422,3 +3422,20 @@ def test_draft_seed_fused_flag_alone_triggers_compiled_seed(monkeypatch):
     assert torch.equal(eager_gather, fused_gather)
     assert torch.equal(eager_rej, fused_rej)
 
+
+def test_draft_gather_rows_clamps_negative_indices_to_row_zero():
+    import inspect
+
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    raw_gather = inspect.unwrap(Eagle3Proposer._draft_gather_rows)
+    x = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    pos = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
+    y = x + 100.0
+    indices = torch.tensor([-1, 2, -1], dtype=torch.int64)
+
+    gx, gpos, gy = raw_gather(None, x, pos, y, indices)
+    assert torch.equal(gx, x[[0, 2, 0]])
+    assert torch.equal(gpos, pos[[0, 2, 0]])
+    assert torch.equal(gy, y[[0, 2, 0]])
+

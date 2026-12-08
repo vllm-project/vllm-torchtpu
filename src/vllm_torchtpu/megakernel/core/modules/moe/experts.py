@@ -347,7 +347,7 @@ def ar0s_supported(mp: Any) -> bool:
         return False
     if mp.T2 == 1:
         return (mp.H // 2) % mp.CH == 0
-    return True
+    return mp.T2 <= mp.NBE
 
 
 def experts_ar0s(m: MoEEmit, l_idx: Any, n_hit: Any, hook: Any) -> None:

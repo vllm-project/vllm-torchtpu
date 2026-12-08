@@ -206,6 +206,34 @@ class TestPaddedSlots:
         s_idx = np.asarray(meta.p_id_to_s_idx.data)[:num_tiles]
         assert set(s_idx.tolist()) == {0, 1, 2}  # rolled: slots 5, 6, 7
 
+    def test_non_multiple_slot_count_pads_batched_metadata(self):
+        """`max_seqs % seq_tile_size != 0` pads per-slot metadata to full tiles."""
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import metadata
+
+        num_slots, tile = 5, 2
+        qlens = np.array([2, 1, 3, 2, 1], np.int32)
+        qsl = jnp.asarray(np.concatenate([[0], np.cumsum(qlens)]), jnp.int32)
+        seq_lens = jnp.asarray(qlens + 10, jnp.int32)
+        state_indices = jnp.asarray(np.arange(num_slots) * W, jnp.int32)
+        offsets = jnp.asarray(np.arange(num_slots) % W, jnp.int32)
+        ckpt = jnp.asarray(np.arange(num_slots * W).reshape(num_slots, W), jnp.int32)
+        cfg = dataclasses.replace(_probe_cfg(LOG_PLAN), tile_size=tile, batch_size=16)
+        meta = metadata.compute_batched_seq_metadata(
+            cfg, seq_lens, qsl, state_indices, offsets, jnp.int32(num_slots), ckpt
+        )
+        padded_len = ((num_slots + tile - 1) // tile) * tile
+        assert padded_len == 6
+        assert int(meta.num_tiles) == 3
+        first = np.asarray(meta.p_id_is_first_tile.data)
+        last = np.asarray(meta.p_id_is_last_tile.data)
+        r_size = np.asarray(meta.p_id_to_r_size.data)
+        assert len(first) == padded_len
+        assert len(last) == padded_len
+        assert len(r_size) == padded_len
+        assert not first[num_slots:].any()
+        assert not last[num_slots:].any()
+        assert (r_size[num_slots:] == 0).all()
+
 
 class TestFoldMatchesWindow:
     """The fold of the logged operands reproduces SELECT's checkpoints, on the

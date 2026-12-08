@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Live-row mask of a padded bucket (X-K-LIVE, `ExecSpec.live_rows`).
+"""Live-row mask of a padded bucket (`ExecSpec.live_rows`).
 
 A served bucket pads its rows (e.g. 2 live requests of 4 at 16 rows). With
 `ExecSpec.live_rows` the planner adds one kernel input, `live_rows` (SMEM int32
@@ -84,8 +84,8 @@ def log_moe_live(ex: Any) -> None:
         return
     _MOE_LOGGED.add(key)
     logger.info(
-        "q38 X-K-LIVE MoE traced: bucket B=%d R=%d, pad rows add no routed "
-        "experts (dedup_local live_rows)",
+        "megakernel live-row mask MoE traced: bucket B=%d R=%d, pad rows add no "
+        "routed experts (dedup_local live_rows)",
         ex.B,
         ex.R,
     )

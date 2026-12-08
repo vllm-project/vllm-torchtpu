@@ -102,7 +102,11 @@ class Qwen4ExpPooledCache:
         self.hbm_sizing = hbm_pool_sizing(cfg)
         # Pages of the current pool; for static sizing, the fixed capacity
         # the config hook planned from the whole model.
-        self.pages = 0 if self.hbm_sizing else native_cache_capacity(cfg, model_specs)
+        self.pages = (
+            0
+            if self.hbm_sizing
+            else native_cache_capacity(cfg, model_specs, layout=self.layout)
+        )
         self.scheduler_pages = self.pages
         self.final = False
         self.materialized = None

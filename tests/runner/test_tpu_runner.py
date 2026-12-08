@@ -5333,8 +5333,7 @@ def test_submit_deferred_kv_loads_calls_connector_hook_and_ordering(monkeypatch)
     )
 def test_mtp_prefill_warmup_block_ids_uses_per_group_spec_units():
     """Each KV-cache group sizes its synthetic warmup block list using its own
-    `max_num_blocks_per_req` (e.g. CircularBufferSpec=1, DCP-sharded share),
-    falling back to `cdiv(max_pos, block_size)` when no vllm_config is given."""
+    `max_num_blocks_per_req` (e.g. CircularBufferSpec=1, DCP-sharded share)."""
     ring_spec = SimpleNamespace(
         block_size=16, max_num_blocks_per_req=lambda _cfg, _n: 1
     )
@@ -5351,11 +5350,84 @@ def test_mtp_prefill_warmup_block_ids_uses_per_group_spec_units():
     assert ids == [[99], [97, 98, 99]]
     assert most == 3
 
-    fallback_ids, fallback_most = tpu_runner.mtp_prefill_warmup_block_ids(
-        groups, vllm_config=None, max_pos=33, max_model_len=64, top=50
+
+@pytest.mark.parametrize("apply_topk_topp", [False, True])
+@pytest.mark.parametrize("synthetic_mode", [False, True])
+def test_verify_fused_impl_matches_separate_path(apply_topk_topp, synthetic_mode):
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _random_rejection_sample_impl,
     )
-    assert fallback_ids == [[47, 48, 49], [47, 48, 49]]
-    assert fallback_most == 3
+
+    gen = torch.Generator().manual_seed(42)
+    num_reqs, k, vocab = 2, 3, 64
+    rows = num_reqs * (k + 1)
+    logits = torch.randn((rows, vocab), dtype=torch.bfloat16, generator=gen)
+    bonus_idx = torch.tensor([k, 2 * k + 1], dtype=torch.int64)
+    target_idx = torch.tensor([0, 1, 2, 4, 5, 6], dtype=torch.int64)
+    temps = torch.tensor([[0.8], [0.0]], dtype=torch.bfloat16)
+    top_k = torch.tensor([[16], [0]], dtype=torch.int32)
+    top_p = torch.tensor([[0.9], [1.0]], dtype=torch.float32)
+    draft_ids = torch.randint(
+        0, vocab, (num_reqs * k,), dtype=torch.int32, generator=gen
+    )
+    draft_lens = torch.tensor([k, k], dtype=torch.int32)
+    seg_ids = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64)
+    grp_idx = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int32)
+    bonus_u = torch.rand((num_reqs, vocab), dtype=torch.float32, generator=gen)
+    accept_u = torch.rand((num_reqs * k,), dtype=torch.float32, generator=gen)
+    recover_u = torch.rand((num_reqs * k, vocab), dtype=torch.float32, generator=gen)
+    rates = (
+        torch.tensor([0.7, 0.5, 0.3], dtype=torch.float32) if synthetic_mode else None
+    )
+
+    fused = tpu_runner._verify_fused_impl(
+        logits,
+        bonus_idx,
+        target_idx,
+        temps,
+        top_k,
+        top_p,
+        bonus_u,
+        accept_u,
+        recover_u,
+        draft_ids,
+        draft_lens,
+        seg_ids,
+        grp_idx,
+        rates,
+        k,
+        synthetic_mode,
+        0,
+        apply_topk_topp=apply_topk_topp,
+    )
+    bonus_tokens = tpu_runner._sample_from_logits_impl(
+        torch.index_select(logits, 0, bonus_idx),
+        temps,
+        bonus_u,
+        top_k,
+        top_p,
+        0,
+        apply_topk_topp=apply_topk_topp,
+    ).view(-1)
+    separate = _random_rejection_sample_impl(
+        draft_ids,
+        torch.index_select(logits, 0, target_idx),
+        draft_lens,
+        bonus_tokens,
+        seg_ids,
+        grp_idx,
+        k,
+        temps[seg_ids],
+        top_k[seg_ids],
+        top_p[seg_ids],
+        accept_u,
+        recover_u,
+        rates,
+        synthetic_mode,
+        0,
+        apply_topk_topp=apply_topk_topp,
+    )
+    assert torch.equal(fused, separate)
 
 
 def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():

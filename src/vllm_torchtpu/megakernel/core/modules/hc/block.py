@@ -107,6 +107,7 @@ class HCSublayer(Block):
             self.fused_up
             and self.fp8
             and self.nhc % 2 == 0
+            and self.nhc // 2 <= ex.resolved_tiles.nbd
             and self.k_up * (2 * self.h) <= ex.resolved_tiles.bank
         )
 
@@ -250,7 +251,7 @@ class HCSublayer(Block):
             )
             if (
                 self.fused_up
-                and (paired or len(up_kinds) <= s.sp.NBD)
+                and len(up_kinds) <= s.sp.NBD
                 and all(s.sp.nt[k] == 1 for k in up_kinds)
             ):
                 if paired:

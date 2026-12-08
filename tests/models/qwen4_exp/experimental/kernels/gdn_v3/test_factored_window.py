@@ -729,3 +729,5 @@ def test_factored_numerics_tpu(monkeypatch):
     print(f"FACT_NUM_RATIO out={out_ratio:.3g} base={base_ratio:.3g}")
     assert np.all(np.isfinite(np.asarray(worst["out_fac"])))
     assert np.all(np.isfinite(np.asarray(worst["base_fac"])))
+    assert out_ratio < 5.0, f"factored output error ratio too large: {out_ratio}"
+    assert base_ratio < 5.0, f"factored base-state error ratio too large: {base_ratio}"

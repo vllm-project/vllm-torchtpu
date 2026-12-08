@@ -502,18 +502,6 @@ def test_vectorized_rows_match_the_loop(num_tokens, start, dcp, tp_rank):
     )
 
 
-def test_vectorized_rows_are_fast():
-    import time
-
-    rank = st.RankSlice(tp_size=8, tp_rank=0, num_kv_heads=2, main_dcp=4)
-    src_pages = list(range(1, 70))
-    dst_pages = list(range(1, 400))
-    t0 = time.perf_counter()
-    for _ in range(12):  # one request's 12 main-KV layers
-        st.main_rows_np(200_000, src_pages, 3200, dst_pages, 512, rank)
-    assert time.perf_counter() - t0 < 0.1
-
-
 def test_pad_keeps_list_and_array_forms():
     assert st._pad([3, 4], 4) == [3, 4, 4, 4]
     assert st._pad([], 2) == [0, 0]

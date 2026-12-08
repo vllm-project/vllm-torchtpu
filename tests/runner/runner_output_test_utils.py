@@ -290,6 +290,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         phase_based_profiler=None,
         _is_async_drafter=False,
         _greedy_top_tokens_this_step=lambda: False,
+        _shard_head_owner=None,
+        _shard_candidates_this_step=lambda: False,
         _distributed_sampling_step_eligible=lambda: False,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),

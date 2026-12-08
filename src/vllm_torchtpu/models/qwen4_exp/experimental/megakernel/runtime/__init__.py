@@ -27,31 +27,19 @@ _DRIVER_EXPORTS = frozenset(
 )
 
 
-def _is_megakernel_requested(runner: Any = None) -> bool:
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-
-    raw_env = str(envs.VLLM_TPU_MEGAKERNEL or "").strip().lower()
-    if raw_env and raw_env not in ("0", "false", "no", "off", "none"):
+def is_megakernel_requested(
+    raw_env: Any = None, additional_config: Any = None
+) -> bool:
+    """Return True when megakernel is enabled via env var or additional_config."""
+    norm_env = str(raw_env or "").strip().lower()
+    if norm_env and norm_env not in ("0", "false", "no", "off", "none"):
         return True
-    if runner is not None:
-        vllm_cfg = getattr(runner, "vllm_config", None)
-        add_cfg = getattr(vllm_cfg, "additional_config", None)
-        if isinstance(add_cfg, dict):
-            mk_cfg = add_cfg.get("megakernel")
-            if isinstance(mk_cfg, dict):
-                en = mk_cfg.get("enabled", True)
-                if isinstance(en, str):
-                    return en.strip().lower() not in (
-                        "",
-                        "0",
-                        "false",
-                        "no",
-                        "off",
-                        "none",
-                    )
-                return bool(en)
-            if isinstance(mk_cfg, str):
-                return mk_cfg.strip().lower() not in (
+    if isinstance(additional_config, dict):
+        mk_cfg = additional_config.get("megakernel")
+        if isinstance(mk_cfg, dict):
+            en = mk_cfg.get("enabled", True)
+            if isinstance(en, str):
+                return en.strip().lower() not in (
                     "",
                     "0",
                     "false",
@@ -59,9 +47,29 @@ def _is_megakernel_requested(runner: Any = None) -> bool:
                     "off",
                     "none",
                 )
-            if mk_cfg:
-                return True
+            return bool(en)
+        if isinstance(mk_cfg, str):
+            return mk_cfg.strip().lower() not in (
+                "",
+                "0",
+                "false",
+                "no",
+                "off",
+                "none",
+            )
+        if mk_cfg:
+            return True
     return False
+
+
+def _is_megakernel_requested(runner: Any = None) -> bool:
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+
+    add_cfg = None
+    if runner is not None:
+        vllm_cfg = getattr(runner, "vllm_config", None)
+        add_cfg = getattr(vllm_cfg, "additional_config", None)
+    return is_megakernel_requested(envs.VLLM_TPU_MEGAKERNEL, add_cfg)
 
 
 def maybe_create(runner: Any) -> Any:

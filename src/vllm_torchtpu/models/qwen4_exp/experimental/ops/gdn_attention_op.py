@@ -589,6 +589,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self._bm_kernel = vllm_config is not None and unified_block_major_enabled(
             vllm_config
         )
+        self._pooled_pass_qkvz = bool(
+            envs.VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ
+            and type(self).pooled_qkvz_input
+            and self.tp_size == 1
+            and hasattr(self, "in_proj_qkvz")
+        )
         self.gdn_op = self._build_gdn_op()
         self.gdn_pooled_op = self._build_pooled_gdn_op(block_major=self._bm_kernel)
         _POOLED_GDN_PREFIXES.add(self.prefix)
@@ -596,12 +602,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             self._build_pooled_gdn_op(stacked=True)
             if _lean_glue_enabled() and not self._bm_kernel
             else None
-        )
-        self._pooled_pass_qkvz = bool(
-            envs.VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ
-            and type(self).pooled_qkvz_input
-            and self.tp_size == 1
-            and hasattr(self, "in_proj_qkvz")
         )
         # VLLM_TPU_MAMBA_TAIL_FOLD: used on steps whose metadata carries
         # internal prefill checkpoints (mamba_tail_fold.py).
@@ -1507,6 +1507,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 bool(
                     envs.VLLM_TPU_GDN_WINDOW_TILE or envs.VLLM_TPU_GDN_V3_WINDOW_VERIFY
                 ),
+                bool(envs.VLLM_TPU_GDN_PREFILL_BF16_QKV_2D),
+                bool(getattr(self, "_pooled_pass_qkvz", False)),
             ),
             build_step_kmeta_op if kernel_metadata == "step" else build_op,
         )

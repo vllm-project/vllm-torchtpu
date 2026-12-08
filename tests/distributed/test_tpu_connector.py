@@ -8150,7 +8150,14 @@ class TestStage3HandoffAlign:
 
     @pytest.mark.parametrize(
         ("prompt_tokens", "align", "expected_keep"),
-        [(33, 16, 32), (40, 16, 32), (10, 16, 9)],
+        [
+            (33, 16, 32),
+            (40, 16, 32),
+            (10, 16, 9),
+            (64, 16, 48),
+            (48, 32, 32),
+            (32, 0, 31),
+        ],
     )
     def test_mamba_truncation_aligns_and_refreshes_block_hashes(
         self, monkeypatch, prompt_tokens, align, expected_keep
@@ -8171,6 +8178,13 @@ class TestStage3HandoffAlign:
             pooling_params=None,
             block_hasher=block_hasher,
         )
+        expected_req = Request(
+            request_id="req-align-expected",
+            prompt_token_ids=list(range(expected_keep)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=block_hasher,
+        )
         producer = _make_raiden_scheduler(is_producer=True, block_size=16)
         producer._stage3_mamba_group_indices = [1]
         monkeypatch.setenv("TPU_RAIDEN_HANDOFF_ALIGN_TOKENS", str(align))
@@ -8182,6 +8196,7 @@ class TestStage3HandoffAlign:
         assert req._all_token_ids == list(range(expected_keep))
         assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == expected_keep
         assert len(req.block_hashes) == expected_keep // 16
+        assert req.block_hashes == expected_req.block_hashes
 
     def test_windowed_only_producer_ignores_handoff_align(self, monkeypatch):
         producer = _make_raiden_scheduler(is_producer=True, block_size=16)

@@ -1139,7 +1139,6 @@ def _evict_checkpoint_page_cache(files: list[str]) -> None:
 @dataclasses.dataclass(frozen=True)
 class _DraftShardFilterContext:
     shared_keys: tuple[str, ...] = ()
-    speculative_method: str | None = None
 
 
 _draft_load_tls = threading.local()
@@ -1153,19 +1152,13 @@ def _current_draft_load_context() -> _DraftShardFilterContext | None:
 @contextlib.contextmanager
 def draft_weight_load_context(
     shared_keys: tuple[str, ...] = (),
-    speculative_method: str | None = None,
 ):
     """Propagates draft weight-sharing context to model loader shard filters."""
     stack = getattr(_draft_load_tls, "stack", None)
     if stack is None:
         stack = []
         _draft_load_tls.stack = stack
-    stack.append(
-        _DraftShardFilterContext(
-            shared_keys=tuple(shared_keys),
-            speculative_method=speculative_method,
-        )
-    )
+    stack.append(_DraftShardFilterContext(shared_keys=tuple(shared_keys)))
     try:
         yield
     finally:
@@ -1307,8 +1300,11 @@ def _filter_draft_safetensors_files(
 def patch_draft_indexed_shard_loading() -> None:
     """Filter draft model loads to only shards referenced in safetensors index.
 
-    Guarded dynamically by ``envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS``.
+    Enabled by ``envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS`` (default off).
     """
+    if not envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS:
+        return
+
     from vllm.config import ModelConfig
     from vllm.model_executor.model_loader import default_loader as dl
     from vllm.model_executor.model_loader import runai_streamer_loader as rsl
@@ -1333,15 +1329,13 @@ def patch_draft_indexed_shard_loading() -> None:
             res = dl_orig_prepare(self, *args, **kwargs)
             if not envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS:
                 return res
-            if not (isinstance(res, tuple) and len(res) == 4):
-                return res
             hf_folder, hf_weights_files, use_safetensors, index_file = res
             if not use_safetensors or len(hf_weights_files) <= 1:
                 return res
             state = getattr(self, "_draft_shard_filter_state", None)
             model, model_config = state if state is not None else (None, None)
             is_draft = (
-                getattr(model_config, "runner_type", None) == "draft"
+                model_config.runner_type == "draft"
                 if model_config is not None
                 else _current_draft_load_context() is not None
             )
@@ -1391,14 +1385,14 @@ def patch_draft_indexed_shard_loading() -> None:
             state = getattr(self, "_draft_shard_filter_state", None)
             model, model_config = state if state is not None else (None, None)
             is_draft = (
-                getattr(model_config, "runner_type", None) == "draft"
+                model_config.runner_type == "draft"
                 if model_config is not None
                 else _current_draft_load_context() is not None
             )
             if not is_draft:
                 return hf_weights_files
             model_or_path = args[0] if args else kwargs.get("model_or_path", "")
-            local_model = getattr(model_config, "model", None)
+            local_model = model_config.model if model_config is not None else None
             hf_folder = (
                 local_model
                 if isinstance(local_model, str) and os.path.isdir(local_model)
@@ -1716,15 +1710,6 @@ class ExpertParamStager:
         return len(self._staged)
 
 
-# Layer mappings built by the expert mapping cache, and how many of them
-# were compared with a fresh build on their first cache hit.
-_expert_mapping_cache_stats = {"built": 0, "verified": 0}
-
-
-def expert_mapping_cache_stats() -> dict[str, int]:
-    return dict(_expert_mapping_cache_stats)
-
-
 class _IndexedExpertMapping(list):
     """Expert mapping list carrying its prebuilt ``_index_expert_mapping`` dict."""
 
@@ -1737,12 +1722,14 @@ def patch_expert_mapping_cache() -> None:
 
     ``RoutedExperts.load_weights`` rebuilds ``get_expert_mapping`` (three
     entries per expert plus the fused-checkpoint entries) and indexes it by
-    expert on every call. A model that hands it one checkpoint tensor per call
-    (qwen4_exp) pays that per expert tensor, for other ranks' experts too:
-    1.7 ms at 512 experts, ~150k expert tensors per EP rank. The mapping is a
-    function of the call's arguments and of the layer's checkpoint names and
-    expert counts, which make up the cache key. The first cache hit of each key
-    is compared with a fresh build.
+    expert on every call. Models that hand it one checkpoint tensor per call
+    pay that rebuild per expert tensor, including for other ranks' experts.
+    The mapping is a function of the call's arguments and of the layer's
+    checkpoint names and expert counts, which make up the cache key. The first
+    cache hit of each key is compared with a fresh build.
+
+    TODO: Remove once upstream ``vllm.model_executor.layers.fused_moe.routed_experts``
+    caches the per-layer expert mapping and index across ``load_weights`` calls.
     """
     from vllm.model_executor.layers.fused_moe import routed_experts
 
@@ -1775,7 +1762,6 @@ def patch_expert_mapping_cache() -> None:
             )
             indexed.expert_index = orig_index(indexed)
             cache[key] = [indexed, False]
-            _expert_mapping_cache_stats["built"] += 1
             return indexed
         mapping, checked = entry
         if not checked:
@@ -1785,7 +1771,6 @@ def patch_expert_mapping_cache() -> None:
                     "with the same layer configuration"
                 )
             entry[1] = True
-            _expert_mapping_cache_stats["verified"] += 1
         return mapping
 
     def _index_expert_mapping(mapping):

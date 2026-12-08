@@ -62,7 +62,7 @@ except ImportError:  # loaded by path (tests, the landing microbench): no packag
     pd_route = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(pd_route)
 
-try:  # q38 SVGAP-3 VERIFY-ASYNC (VLLM_TPU_VERIFY_ASYNC, default off)
+try:  # Async landing verification (VLLM_TPU_VERIFY_ASYNC, default off)
     from . import verify_async
 except ImportError:  # loaded by path: no package
     import importlib.util as _ilu
@@ -293,11 +293,11 @@ DRAFT_CACHE_ENV = "QWEN4_EXP_PD_DRAFT_CACHE"
 
 
 def draft_cache_enabled() -> bool:
-    """QWEN4_EXP_PD_DRAFT_CACHE (q38 DKV-E, fix E; default off): the F2
-    producer prefix-caches its MTP draft KV (HBM and host tier) and publishes
-    how far its draft rows are valid (PRODUCER_DRAFT_HIT_PARAM); the decode
-    zero-fills only the draft rows the producer itself lacks. Unset or "0" is
-    off, "1" is on; any other value is refused. On needs QWEN4_EXP_PD_DRAFT_KV."""
+    """QWEN4_EXP_PD_DRAFT_CACHE (default off): the producer prefix-caches its
+    MTP draft KV (HBM and host tier) and publishes how far its draft rows are
+    valid (PRODUCER_DRAFT_HIT_PARAM); the decode zero-fills only the draft rows
+    the producer itself lacks. Unset or "0" is off, "1" is on; any other value
+    is refused. On needs QWEN4_EXP_PD_DRAFT_KV."""
     from vllm_torchtpu.models.qwen4_exp.experimental import envs
 
     value = str(envs.QWEN4_EXP_PD_DRAFT_CACHE).strip()
@@ -313,14 +313,14 @@ def draft_cache_enabled() -> bool:
     return True
 
 
-# The producer's prefix hit in its kv_transfer_params (q38 F2 option (a)):
-# draft rows below it were never computed there (its draft KV is not
-# prefix-cacheable), so a decode with a shorter local hit zero-fills them.
+# The producer's prefix hit in its kv_transfer_params: draft rows below it were
+# never computed there (its draft KV is not prefix-cacheable), so a decode with
+# a shorter local hit zero-fills them.
 PRODUCER_HIT_PARAM = "qwen_producer_hit_tokens"
-# q38 DKV-E (QWEN4_EXP_PD_DRAFT_CACHE): the end of the producer's valid draft
-# rows, Dp <= Hp. Below it the producer's draft pages hold its own computed
-# draft KV (cached or loaded from its host tier), so the decode lands them;
-# it zero-fills only [max(Hd, Dp), Hp). Published only with the flag on.
+# QWEN4_EXP_PD_DRAFT_CACHE: the end of the producer's valid draft rows, Dp <= Hp.
+# Below it the producer's draft pages hold its own computed draft KV (cached or
+# loaded from its host tier), so the decode lands them; it zero-fills only
+# [max(Hd, Dp), Hp). Published only with the flag on.
 PRODUCER_DRAFT_HIT_PARAM = "qwen_producer_draft_hit_tokens"
 
 
@@ -336,8 +336,8 @@ def published_hit_tokens(params) -> int:
 
 
 def published_draft_tokens(params) -> int:
-    """q38 DKV-E (P-E1b, decode): the producer's published draft end Dp,
-    clipped to its hit Hp; 0 with the flag off, when absent or invalid."""
+    """Decode-side producer published draft end Dp, clipped to its hit Hp;
+    0 with QWEN4_EXP_PD_DRAFT_CACHE off, when absent, or invalid."""
     if not draft_cache_enabled():
         return 0
     return min(
@@ -416,7 +416,7 @@ def check_draft_kv(missing, dst_owners, main_dcp: int, main_dcp_owners) -> None:
         # The staged landing splits compressed keys for a decode-only draft
         # (whose owners have no producer pages); F2's landed draft keys and
         # their draft-gap zero-fill are not validated split.
-        # QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS=1 (q38 BLSTACK-R) admits them: every
+        # QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS=1 admits them: every
         # landing planner splits each compressed owner by _split_rank, the
         # draft's included, and routes the draft gap through the same split
         # pair tokens (indices, _routed_indices, _routed_indices_shared_rows).
@@ -443,7 +443,7 @@ def check_draft_kv(missing, dst_owners, main_dcp: int, main_dcp_owners) -> None:
 
 
 def draft_group_problems(groups, cached: bool | None = None) -> list[str]:
-    """q38 F2 option (a) / DKV-E: the KV-cache groups of the producer's plan
+    """Return the KV-cache groups of the producer's plan that hold MTP draft KV.
     that break draft-group isolation."""
     problems = []
     cached = draft_cache_enabled() if cached is None else bool(cached)
@@ -655,12 +655,10 @@ def _spread(values, size: int, rows: int):
     Flat rows below ``rows`` are page 0 on either side: the staging carrier's
     page 0 is never reserved and stays zero, and nothing reads the pool's
     page 0, so the padding copies zeros onto rows no one reads. DMAs that all
-    hit one row run one after another while distinct rows overlap (a
-    padding-only program at 16384,16384,4: 3.4 ms with one row, 1.5 ms with
-    distinct rows, W1b probe <job>); padded destinations also form
-    whole contiguous tiles (segments start on a tile and ``rows`` is a
-    multiple of it), which the writer stores in one DMA each. Paired main-KV
-    sources (``[n, 2]``, ``main_sources``) pad every column with the same
+    hit one row run one after another while distinct rows overlap; padded
+    destinations also form whole contiguous tiles (segments start on a tile and
+    ``rows`` is a multiple of it), which the writer stores in one DMA each. Paired
+    main-KV sources (``[n, 2]``, ``main_sources``) pad every column with the same
     rows: each column's gather then reads distinct rows too.
     """
     values = np.asarray(values, dtype=np.int64)
@@ -2471,7 +2469,7 @@ class RepackPlan:
     l2: bool = False
 
 
-# q38 KVL-INWAIT: ``last_draft_rows`` was not set by the planning call.
+# In-wait KV load planning: ``last_draft_rows`` was not set by the planning call.
 _ROWS_UNSET = object()
 
 
@@ -2522,7 +2520,7 @@ def gdn_geometry(cfg, tp: int, layout_token_bytes: int) -> GdnGeometry:
 
 
 class _DraftGap:
-    """One load's MTP draft rows of tokens below ``end`` (q38 F2 option (a)):
+    """One load's MTP draft rows of tokens below ``end``:
     the producer never computed them. ``split`` keeps them out of a draft
     owner's landing rows and collects their destinations, ``emit`` appends
     those as zero-fill rows (from staging row 0, the never-reserved null
@@ -2585,7 +2583,7 @@ class StagedConsumer:
     # a consumer assembled without it.
     _repack_shape = (REPACK_CHUNK_ROWS, REPACK_CHUNK_ROWS, REPACK_GDN_PAGES)
     _split_gdn = False
-    # q38 SVGAP-3 VERIFY-ASYNC (VLLM_TPU_VERIFY_ASYNC), set by __init__; off
+    # Async landing verify (VLLM_TPU_VERIFY_ASYNC), set by __init__; off
     # for a consumer assembled without it.
     _verify_async = False
     # (staging, pool) rows per page, whose page-0 rows pad repack chunks
@@ -2836,7 +2834,7 @@ class StagedConsumer:
         gather_bulk_bind_line(rank, self._gather_bulk)
         self._staging_fold = staging_fold_enabled()
         staging_fold_bind_line(rank, self._staging_fold)
-        # q38 SVGAP-3 VERIFY-ASYNC: the landing verify's read-back and comparison
+        # Async landing verify: the landing verify's read-back and comparison
         # leave the host chain (verify_async); one line per rank when key is set.
         self._verify_async = verify_async.enabled() and verify_split_keys_enabled()
         if verify_async.key_set():
@@ -3179,7 +3177,7 @@ class StagedConsumer:
     def quarantined_pages(self) -> int:
         return sum(len(entry[1]) for entry in self.__dict__.get("quarantine", ()))
 
-    # --- q38 F2 option (a): draft rows the producer never computed ---
+    # --- Draft rows the producer never computed (zero-filled on decode) ---
 
     def draft_zero_end(self, uuid: int, num_tokens: int) -> int:
         """End of the MTP draft rows a load zero-fills, or 0 (flag off).
@@ -3195,7 +3193,7 @@ class StagedConsumer:
         return min(hit, int(num_tokens))
 
     def draft_cached_start(self, uuid: int) -> int:
-        """q38 DKV-E (P-E1b): start of the zero-filled draft rows, the
+        """Start of the zero-filled draft rows when draft caching is enabled, the
         producer's published draft end Dp (``reserve(draft_cached_until=Dp)``).
         Only [max(skip, Dp), draft_zero_end) is zero-filled."""
         if not getattr(self, "draft_kv", False):
@@ -3251,7 +3249,7 @@ class StagedConsumer:
         self._count_draft_cache(uuid, skip, zero_end)
 
     def draft_cache_stats(self) -> dict[str, int]:
-        """q38 DKV-E cumulative counters of this rank."""
+        """Cumulative draft-cache counters of this rank."""
         return dict(self.__dict__.get("draft_cache_counters", {}))
 
     def _count_draft_cache(self, uuid: int, skip: int, zero_end: int) -> None:
@@ -3848,7 +3846,7 @@ class StagedConsumer:
         zero_end = self.draft_zero_end(uuid, num_tokens)
         if self.draft_cached_start(uuid) > skip:
             # L2 descriptor runs use one-bound zero-fill; fall back to two-bound
-            # index repack when Fix E cached draft rows sit below zero_end.
+            # index repack when producer-cached draft rows sit below zero_end.
             stats["fallbacks"] += 1
             return None
         pairs = self._main_pairs
@@ -4017,7 +4015,7 @@ class StagedConsumer:
                     check.__name__,
                 )
 
-    # --- q38 SVGAP-3 VERIFY-ASYNC (VLLM_TPU_VERIFY_ASYNC) ---
+    # --- Async landing verification (VLLM_TPU_VERIFY_ASYNC) ---
 
     def _verify_runner(self):
         runner = self.__dict__.get("_verify_runner_obj")
@@ -4208,7 +4206,7 @@ class StagedConsumer:
         self, uuid: int, num_tokens: int, skip: int, rows, stage, pool
     ) -> dict:
         """``verify_split_keys``' comparison, digests, totals and line, from the
-        check ``rows`` and their read-back ``stage`` / ``pool`` (q38 SVGAP-3:
+        check ``rows`` and their read-back ``stage`` / ``pool`` (async verify:
         shared by the inline check and VERIFY-ASYNC's verify thread)."""
         import hashlib
 
@@ -4271,7 +4269,7 @@ class StagedConsumer:
         and ``2s + 1`` of that row (``pooled_qsa._write_main_cache_paired``);
         the staging row is the producer's whole row, whose head ``h`` pair is
         at slots ``2h`` and ``2h + 1``. A PCP producer's split main KV is not
-        covered (no rows). ``done`` (q38 SVGAP-3 VERIFY-ASYNC): the checks the
+        covered (no rows). ``done`` (async verify): the checks the
         rotation counts, launched rather than completed (None: completed)."""
         owners = [
             o
@@ -4331,7 +4329,7 @@ class StagedConsumer:
         self, uuid: int, num_tokens: int, skip: int, rows, stage, pool
     ) -> dict:
         """``verify_main_pairs``' comparison, digests, totals and line (q38
-        SVGAP-3: shared by the inline check and VERIFY-ASYNC's verify thread)."""
+        shared by the inline check and the async verify thread)."""
         import hashlib
 
         h = self.rank.kv_head

@@ -910,10 +910,8 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu import patch_registry
-    from vllm_torchtpu.kv_group_size import apply_model_kv_group_size_rule
 
     patch_registry.apply("engine_core")
-    apply_model_kv_group_size_rule(kwargs.get("vllm_config"))
     from vllm_torchtpu.core.pd_prompt_tail import (
         patch_new_request_data_for_prompt_tail,
     )

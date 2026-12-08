@@ -577,6 +577,21 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
     return _get_nonnegative_float_env
 
 
+def env_unit_float(env_name: str, default: float) -> Callable[[], float]:
+    """Fraction knob in ``[0, 1]``."""
+    parse = env_nonnegative_float(env_name, default)
+
+    def _get_unit_float_env() -> float:
+        value = parse()
+        if value > 1.0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be in [0, 1]."
+            )
+        return value
+
+    return _get_unit_float_env
+
+
 def env_str(env_name: str, default: str) -> Callable[[], str]:
     """String knob with a default, surrounding whitespace stripped."""
 
@@ -1724,11 +1739,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PIN_WAITING_PREFIX": env_bool(
         "VLLM_TPU_PIN_WAITING_PREFIX", default=False
     ),
-    "VLLM_TPU_PIN_WAITING_MAX_FRAC": lambda: float(
-        os.getenv("VLLM_TPU_PIN_WAITING_MAX_FRAC", "0.35") or "0.35"
+    # Max fraction of the KV block pool that waiting-prefix pins may hold;
+    # must be in [0, 1]. Default 0.35.
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_MAX_FRAC", 0.35
     ),
-    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": lambda: float(
-        os.getenv("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "0.25") or "0.25"
+    # Minimum fraction of the KV block pool kept free for active scheduling
+    # (pins are released latest-queued first to maintain it); must be in [0, 1].
+    # Default 0.25.
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_RESERVE_FRAC", 0.25
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
@@ -1949,7 +1969,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_MTP_DRAFT_PADDING_MASK", default=False
     ),
     # Spec verify on vocabulary-shard candidates (runner/vocab_shard_verify.py).
-    # 0 = off.
+    # Unit: candidates per TP shard per row. 0 = off; valid active values are
+    # >= 2 (up to the per-rank vocab shard size), and steps qualify when every
+    # request samples greedily or with 1 <= top_k < width.
     "VLLM_TPU_VERIFY_SHARD_TOPK": env_nonnegative_int("VLLM_TPU_VERIFY_SHARD_TOPK", 0),
     # Engine core and workers: run due garbage collections while the main
     # thread waits on a message queue or a token copy (runner/gc_at_waits.py).
@@ -1968,7 +1990,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GC_GEN2_THRESHOLD": env_nonnegative_int("VLLM_TPU_GC_GEN2_THRESHOLD", 0),
     # Engine core: seconds between generation-2 collections run at a
     # message-queue wait; 0 leaves generation 2 to CPython. Host-only.
-    "VLLM_TPU_GC_GEN2_PERIOD_S": env_float("VLLM_TPU_GC_GEN2_PERIOD_S", 0.0),
+    "VLLM_TPU_GC_GEN2_PERIOD_S": env_nonnegative_float(
+        "VLLM_TPU_GC_GEN2_PERIOD_S", 0.0
+    ),
     # Engine core: held-request counts separated by colons or commas
     # ("0:60:90:120"); the first wait at or above each logs a census of the
     # tracked heap and the length of one generation-2 pass. "" is off.

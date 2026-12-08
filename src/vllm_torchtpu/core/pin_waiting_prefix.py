@@ -28,18 +28,17 @@ step later. Engine-core only; inert unless the flag is set.
 
 from __future__ import annotations
 
-import os
 import time
+from typing import Any
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENV = "VLLM_TPU_PIN_WAITING_PREFIX"
-
 
 def enabled() -> bool:
-    return os.environ.get(ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+    return bool(envs.VLLM_TPU_PIN_WAITING_PREFIX)
 
 
 class _Pins:
@@ -79,7 +78,6 @@ def _waiting(status) -> bool:
     return status in (
         RequestStatus.WAITING,
         RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
-        RequestStatus.WAITING_FOR_REMOTE_KVS,
         RequestStatus.WAITING_FOR_STREAMING_REQ,
     )
 
@@ -124,37 +122,86 @@ def keep_reserve(pins: _Pins, waiting, block_pool, reserve_frac: float) -> None:
         pins.counts["reserve_released"] = pins.counts.get("reserve_released", 0) + 1
 
 
+def _find_longest_cache_hit_bypassing_unwritten(manager, hashes, max_hit: int):
+    pool_state = manager.block_pool.__dict__
+    unwritten = pool_state.pop("_tpu_unwritten_block_ids", None)
+    try:
+        return manager.coordinator.find_longest_cache_hit(hashes, max_hit)
+    finally:
+        if unwritten is not None:
+            pool_state["_tpu_unwritten_block_ids"] = unwritten
+
+
 def pin_new(pins: _Pins, waiting, manager, reserve_frac: float = 0.0) -> None:
     """Pin the cached prefix of waiting requests not tried yet, in queue order,
     within budget."""
     pool = manager.block_pool
     budget = int(pins.max_frac * pool.num_gpu_blocks)
+    need = int(reserve_frac * pool.num_gpu_blocks)
     for request in waiting:
         rid = request.request_id
         if rid in pins.tried:
             continue
-        if pins.blocks >= budget or pool.get_num_free_blocks() < int(
-            reserve_frac * pool.num_gpu_blocks
-        ):
+        if pins.blocks >= budget or pool.get_num_free_blocks() < need:
             pins.counts["over_budget"] += 1
             return
-        pins.tried.add(rid)
-        hashes = getattr(request, "block_hashes", None)
-        if not hashes or not manager.enable_caching:
+        if getattr(request, "num_computed_tokens", 0) > 0 or getattr(
+            request, "skip_reading_prefix_cache", False
+        ):
+            pins.tried.add(rid)
             pins.counts["zero_hit"] += 1
             continue
-        groups, num_tokens, _ = manager.coordinator.find_longest_cache_hit(
-            hashes, request.num_tokens - 1
+        get_max_hit = getattr(request, "get_max_cache_hit_length", None)
+        max_hit = get_max_hit() if callable(get_max_hit) else request.num_tokens - 1
+        hashes = getattr(request, "block_hashes", None)
+        if not hashes or not manager.enable_caching or max_hit <= 0:
+            pins.tried.add(rid)
+            pins.counts["zero_hit"] += 1
+            continue
+        groups, num_tokens, _ = _find_longest_cache_hit_bypassing_unwritten(
+            manager, hashes, max_hit
         )
         blocks = [b for g in groups for b in g if not b.is_null]
         if not num_tokens or not blocks:
+            pins.tried.add(rid)
             pins.counts["zero_hit"] += 1
             continue
+        free_hits = sum(1 for b in blocks if b.ref_cnt == 0)
+        if (
+            pins.blocks + len(blocks) > budget
+            or pool.get_num_free_blocks() - free_hits < need
+        ):
+            pins.counts["over_budget"] += 1
+            continue
+        pins.tried.add(rid)
         pool.touch(blocks)
         pins.by_req[rid] = blocks
         pins.blocks += len(blocks)
         pins.counts["pinned_reqs"] += 1
         pins.counts["pinned_blocks"] += len(blocks)
+
+
+def _run_pin_step(scheduler: Any, max_frac: float, reserve_frac: float) -> None:
+    pins = scheduler.__dict__.get("_tpu_pin_waiting")
+    if pins is None:
+        pins = scheduler.__dict__["_tpu_pin_waiting"] = _Pins(max_frac)
+    manager = scheduler.kv_cache_manager
+    release_done(pins, scheduler.requests, manager.block_pool)
+    keep_reserve(pins, scheduler.waiting, manager.block_pool, reserve_frac)
+    pin_new(pins, scheduler.waiting, manager, reserve_frac)
+    pins.maybe_log()
+
+
+def maybe_run_before_schedule(scheduler: Any) -> None:
+    """Run the pin step early (e.g. before SRPT hold selection) when patched."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    params = Scheduler.__dict__.get("_tpu_pin_waiting_params")
+    if params is None:
+        return
+    max_frac, reserve_frac = params
+    _run_pin_step(scheduler, max_frac, reserve_frac)
+    scheduler.__dict__["_tpu_pin_waiting_ran"] = True
 
 
 def patch_pin_waiting_prefix() -> None:
@@ -166,28 +213,20 @@ def patch_pin_waiting_prefix() -> None:
 
     if Scheduler.__dict__.get("_tpu_pin_waiting_patch", False):
         return
-    max_frac = float(os.environ.get("VLLM_TPU_PIN_WAITING_MAX_FRAC", "0.35"))
+    max_frac = envs.VLLM_TPU_PIN_WAITING_MAX_FRAC
     # Free blocks (incl. evictable cached ones) kept for requests being scheduled.
-    reserve_frac = float(os.environ.get("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "0.25"))
+    reserve_frac = envs.VLLM_TPU_PIN_WAITING_RESERVE_FRAC
     orig_schedule = Scheduler.schedule
 
     def schedule(self, *args, **kwargs):
-        pins = self.__dict__.get("_tpu_pin_waiting")
-        if pins is None:
-            pins = self.__dict__["_tpu_pin_waiting"] = _Pins(max_frac)
-        manager = self.kv_cache_manager
-        release_done(pins, self.requests, manager.block_pool)
-        keep_reserve(pins, self.waiting, manager.block_pool, reserve_frac)
-        pin_new(pins, self.waiting, manager, reserve_frac)
-        pins.maybe_log()
+        if not self.__dict__.pop("_tpu_pin_waiting_ran", False):
+            _run_pin_step(self, max_frac, reserve_frac)
         return orig_schedule(self, *args, **kwargs)
 
     schedule.__wrapped__ = orig_schedule
-    # Keep the flag the same-step-hit patch checks on Scheduler.schedule.
-    if getattr(orig_schedule, "_tpu_same_step_prefix_hit_patch", False):
-        schedule._tpu_same_step_prefix_hit_patch = True
     Scheduler.schedule = schedule
     Scheduler._tpu_pin_waiting_patch = True
+    Scheduler._tpu_pin_waiting_params = (max_frac, reserve_frac)
     logger.info(
         "pin-waiting: on (max %.0f%% of the pool, keep %.0f%% free)",
         100 * max_frac,

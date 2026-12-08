@@ -1082,3 +1082,85 @@ def test_ensure_kv_group_size_rule_defaults_pp_to_gcd_and_respects_override(
     assert os.environ["TPU_KV_CACHE_GROUP_SIZE_RULE"] == "gcd"
     assert kcp._get_kv_cache_groups_uniform_page_size is not orig_fn
     assert getattr(kcp, "_tpu_group_size_patch", False) is True
+
+
+def test_stage_bytes_per_block_uses_largest_pp_stage_not_whole_model(monkeypatch):
+    """_stage_bytes_per_block returns the max per-stage bytes for PP > 1."""
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import config as qconfig
+    from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import (
+        pooled_cache_specs,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.pooled_cache import (
+        Qwen4ExpPooledCache,
+    )
+
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+    monkeypatch.setenv("QWEN4_EXP_PACK_MAIN_KV", "0")
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,12")
+
+    cfg = pool_config(tp=1, kv="fp8_e4m3", ssm="float32")
+    cfg.model_config.hf_text_config.num_hidden_layers = 16
+    cfg.model_config.hf_text_config.layer_types = [
+        "full_attention" if i % 4 == 3 else "linear_attention" for i in range(16)
+    ]
+    cfg.parallel_config.pipeline_parallel_size = 2
+
+    layout, specs = pooled_cache_specs(cfg)
+    qconfig.ensure_kv_group_size_rule(cfg, layout)
+    groups = get_kv_cache_groups(cfg, specs)
+
+    whole_bytes = qconfig.get_qsa_kv_cache_bytes_per_block(groups, cfg)
+    stage_bytes = qconfig._stage_bytes_per_block(cfg, groups, specs)
+    per_stage = []
+    for rank in range(2):
+        _patch_pp_group(monkeypatch, rank, 2)
+        runner = NS(vllm_config=cfg, max_model_len=cfg.model_config.max_model_len)
+        per_stage.append(Qwen4ExpPooledCache(runner, model=NS()).block_bytes)
+
+    assert stage_bytes == max(per_stage)
+    assert per_stage[1] > per_stage[0]
+    assert stage_bytes < whole_bytes
+
+
+def test_pooled_cache_pp_disables_cross_stage_compressed_k_and_rejects_pack_main_kv(
+    monkeypatch,
+):
+    """PP > 1 keeps compressed_k unpacked per stage (no KeyError on stage 1)
+    and rejects QWEN4_EXP_PACK_MAIN_KV=1."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import (
+        pooled_cache_specs,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.pooled_cache import (
+        Qwen4ExpPooledCache,
+    )
+
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+    monkeypatch.setenv("QWEN4_EXP_PACK_MAIN_KV", "0")
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+
+    cfg = pool_config(tp=1, kv="fp8_e4m3", ssm="float32")
+    cfg.parallel_config.pipeline_parallel_size = 4
+
+    layout, _ = pooled_cache_specs(cfg)
+    assert layout.compressed_slots == 1
+    assert layout.compressed_owners == ()
+
+    # Non-first stage owns every QSA layer's compressed_k on that stage.
+    _patch_pp_group(monkeypatch, 1, 4)
+    runner = NS(vllm_config=cfg, max_model_len=cfg.model_config.max_model_len)
+    cache = Qwen4ExpPooledCache(runner, model=NS())
+    stage1_qsa = [
+        name.removesuffix(".self_attn")
+        for name in cache.specs
+        if name.endswith(".self_attn")
+    ]
+    assert stage1_qsa
+    for prefix in stage1_qsa:
+        assert f"{prefix}.self_attn.compressed_k" in cache.specs
+
+    # QWEN4_EXP_PACK_MAIN_KV=1 is rejected under PP > 1.
+    monkeypatch.setenv("QWEN4_EXP_PACK_MAIN_KV", "1")
+    with pytest.raises(ValueError, match="QWEN4_EXP_PACK_MAIN_KV=1"):
+        pooled_cache_specs(cfg)

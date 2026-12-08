@@ -37,8 +37,6 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
-
 # Row granule of a 2D bf16 qkv tile (see `GDNConfig.qkv_2d`): one packed bf16
 # sublane tile, so every DMA offset and size is aligned to it.
 QKV_2D_ROW_ALIGN = 16
@@ -309,9 +307,12 @@ class GDNConfig:
     # aligned_gate_dim] array (b first). Left out of the kernel metadata while
     # False.
     ba_packed: bool = False
+    # VLLM_TPU_GDN_DIRECT_SOLVE: solve triangular RHS directly instead of
+    # inverting L. Left out of the kernel metadata while False.
+    direct_solve: bool = False
 
     # Output rows zeroed per DMA by the in-kernel zero-fill.
-    ZERO_OUT_ROWS: ClassVar[int] = 32
+    ZERO_OUT_ROWS: ClassVar[int] = ZERO_FILL_ROWS
 
     @property
     def raw_qkv(self) -> bool:
@@ -418,7 +419,7 @@ class GDNConfig:
                 if head_groups * b * b <= 256:
                     return b
             return 2
-        if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+        if self.direct_solve:
             # Direct RHS solve (`solve_triangular_rhs`) updates the whole [B, n]
             # block per step; below 8 sublanes it burns the same VALU work while
             # issuing more matmuls and padding to 8 sublanes in VMEM.
@@ -497,11 +498,7 @@ class GDNConfig:
             suffix += "_fact"
         if self.g1_body:
             suffix += "_g1"
-        if (
-            envs.VLLM_TPU_GDN_DIRECT_SOLVE
-            and not self.is_kda
-            and not self.use_recurrent
-        ):
+        if self.direct_solve and not self.is_kda and not self.use_recurrent:
             suffix += "_ds"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
@@ -526,6 +523,8 @@ class GDNConfig:
             cfgs_dict.pop("zero_fill_rows", None)
         if not self.ba_packed:
             cfgs_dict.pop("ba_packed", None)
+        if not self.direct_solve:
+            cfgs_dict.pop("direct_solve", None)
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")

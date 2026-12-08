@@ -134,7 +134,6 @@ from vllm_torchtpu.runner import (
 )
 from vllm_torchtpu.runner import (
     distributed_sampling,
-    gc_worker,
     greedy_top_tokens,
     hostdiet,
     pp_last_async_drafter,
@@ -142,6 +141,11 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
     step_buckets,
 )
+
+try:
+    from vllm_torchtpu.runner import gc_worker
+except ImportError:
+    gc_worker = None
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner import l6_prep_short as _l6_pshort
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
@@ -4322,7 +4326,7 @@ class Qwen38Runner(TPUModelRunner):
         # Wait even when there is nothing to roll back: every caller drops or
         # replaces these results afterwards, and on non-output TP ranks they can
         # be the only owner of the in-flight D2H copy.
-        if gc_worker.is_log_on():
+        if gc_worker is not None and gc_worker.is_log_on():
             gc_worker.step_wait()
         pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
         assert pre_next_tokens_cpu is not None

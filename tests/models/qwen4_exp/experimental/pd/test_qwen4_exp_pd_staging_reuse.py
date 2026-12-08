@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """A staged decode must never repack one load from staging pages another load
-has already landed in (lane_xfer §11.21, M1).
+has already landed in.
 
 On TPU the repack (and S4's landing gather) is only *enqueued* when
 ``repack_landed`` returns, and ``release`` used to free its staging pages at
@@ -20,8 +20,7 @@ once. The step's admission then handed the lowest free pages, the ones just
 freed, to the next load, whose bytes land through tpu_sync's raw
 host-to-device copies without waiting for queued device reads. If they landed
 before the queued repack ran, that repack copied the NEW load's KV into the
-OLD load's blocks: one request answered another's question (INT, int-2 G1 B
-arm, <job>).
+OLD load's blocks, causing cross-request KV corruption.
 
 CPU torch runs everything synchronously, so these tests model the device
 queue: a repack captures its indices when enqueued and reads staging memory

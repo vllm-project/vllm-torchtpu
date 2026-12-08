@@ -34,13 +34,21 @@ def test_ar0st_ring_and_moe_gates():
 
     # Unrolled T13 > 1, no PIPE/PIPE_EP, T2 == 1 with (H // 2) % CH == 0.
     mp_ok = SimpleNamespace(
-        unroll=True, T13=2, T2=1, PIPE=False, PIPE_EP=False, H=2560, CH=640
+        unroll=True, T13=2, T2=1, NBE=2, PIPE=False, PIPE_EP=False, H=2560, CH=640
     )
     assert ar0s_supported(mp_ok) is True
+    # T2 > 1 requires T2 <= NBE so twin-half etakes do not deadlock on refill.
     assert (
         ar0s_supported(
             SimpleNamespace(
-                unroll=True, T13=2, T2=2, PIPE=False, PIPE_EP=False, H=2560, CH=512
+                unroll=True,
+                T13=2,
+                T2=2,
+                NBE=2,
+                PIPE=False,
+                PIPE_EP=False,
+                H=2560,
+                CH=512,
             )
         )
         is True
@@ -48,7 +56,14 @@ def test_ar0st_ring_and_moe_gates():
     assert (
         ar0s_supported(
             SimpleNamespace(
-                unroll=True, T13=2, T2=1, PIPE=False, PIPE_EP=False, H=2560, CH=384
+                unroll=True,
+                T13=2,
+                T2=3,
+                NBE=2,
+                PIPE=False,
+                PIPE_EP=False,
+                H=2560,
+                CH=512,
             )
         )
         is False
@@ -56,7 +71,29 @@ def test_ar0st_ring_and_moe_gates():
     assert (
         ar0s_supported(
             SimpleNamespace(
-                unroll=True, T13=2, T2=1, PIPE=True, PIPE_EP=False, H=2560, CH=640
+                unroll=True,
+                T13=2,
+                T2=3,
+                NBE=4,
+                PIPE=False,
+                PIPE_EP=False,
+                H=2560,
+                CH=512,
+            )
+        )
+        is True
+    )
+    assert (
+        ar0s_supported(
+            SimpleNamespace(
+                unroll=True,
+                T13=2,
+                T2=1,
+                NBE=2,
+                PIPE=False,
+                PIPE_EP=False,
+                H=2560,
+                CH=384,
             )
         )
         is False
@@ -64,7 +101,29 @@ def test_ar0st_ring_and_moe_gates():
     assert (
         ar0s_supported(
             SimpleNamespace(
-                unroll=False, T13=2, T2=1, PIPE=False, PIPE_EP=False, H=2560, CH=640
+                unroll=True,
+                T13=2,
+                T2=1,
+                NBE=2,
+                PIPE=True,
+                PIPE_EP=False,
+                H=2560,
+                CH=640,
+            )
+        )
+        is False
+    )
+    assert (
+        ar0s_supported(
+            SimpleNamespace(
+                unroll=False,
+                T13=2,
+                T2=1,
+                NBE=2,
+                PIPE=False,
+                PIPE_EP=False,
+                H=2560,
+                CH=640,
             )
         )
         is False

@@ -162,17 +162,6 @@ def _narrow_target_md(
     return result
 
 
-def _step0_gather_indices(
-    last_token_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(owner_mask, safe_gather_indices)` of step 0's per-request rows.
-
-    Clamped, not raw: a PCP-localized index is -1 for a row this rank does not
-    own, and -1 would wrap to the last row; the mask drops those rows later.
-    """
-    return last_token_indices.ge(0), last_token_indices.clamp_min(0)
-
-
 class _ChunkLoopInputs(NamedTuple):
     """A chunk's one-query-per-request attention inputs, shared by every loop
     step."""
@@ -1311,7 +1300,6 @@ class Eagle3Proposer:
             "eagle_head"
         )
         self.draft_vllm_config.compilation_config = draft_compilation_config
-        from vllm_torchtpu.model_loader_patches import draft_weight_load_context
 
         with (
             set_model_tag("eagle_head"),
@@ -1320,9 +1308,6 @@ class Eagle3Proposer:
             ),
             set_current_vllm_config(self.draft_vllm_config),
             draft_tp1_ctx,
-            draft_weight_load_context(
-                speculative_method=self.speculative_config.method,
-            ),
         ):
             if (
                 target_model is not None
@@ -1404,10 +1389,7 @@ class Eagle3Proposer:
                 model_is_unused is not None and model_is_unused(name)
             ) or any(key in name for key in shared_keys)
             try:
-                with draft_weight_load_context(
-                    shared_keys=shared_keys,
-                    speculative_method=self.speculative_config.method,
-                ):
+                with draft_weight_load_context(shared_keys=shared_keys):
                     model_loader.load_weights(model, draft_model_config)
             finally:
                 del cast(Any, model).load_weights

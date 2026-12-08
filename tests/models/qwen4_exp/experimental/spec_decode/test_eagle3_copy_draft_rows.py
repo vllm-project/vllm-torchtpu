@@ -187,20 +187,24 @@ def test_decode_rows_step0_routes_small_decode_chunks_to_decode_program():
     )
     decode_model = object()
     proposer._decode_rows_model = decode_model
-    proposer._draft_step0_warm = True
-    proposer._decode_rows_warm = True
+    proposer._draft_step0_warm = False
+    proposer._decode_rows_warm = False
 
     seen = []
+    marked = []
 
     def fake_forward_draft(*, draft_rows=None, step0_model=None, serves=None, **_):
         seen.append((len(draft_rows), step0_model, serves is not None))
         return torch.zeros(1, 4), torch.zeros(1, 4)
 
     proposer._forward_draft = fake_forward_draft
-    proposer._mark_draft_padding = lambda *_a: None
+    proposer._mark_draft_padding = lambda n_reqs, evaluated: marked.append(
+        (n_reqs, evaluated)
+    )
 
-    # T=64, K=3 -> decode_rows_count(64, 4) = 16 < 64: small decode chunk uses
-    # decode_model.
+    # T=64, K=3 -> decode_rows_count(64, 4) = 16 < 64: cold start warms up
+    # capacity-row (64, None), then decode-rows (64, decode_model), then runs
+    # decode-rows with evaluated=16.
     chunk_small = SimpleNamespace(
         num_reqs=8, attn_ctx=SimpleNamespace(use_max_model_len=True)
     )
@@ -212,7 +216,27 @@ def test_decode_rows_step0_routes_small_decode_chunks_to_decode_program():
         num_rejected_np=None,
         last_token_indices=torch.arange(8, dtype=torch.int32),
     )
+    assert seen == [
+        (64, None, False),
+        (64, decode_model, True),
+        (64, decode_model, True),
+    ]
+    assert marked == [(8, 64), (8, 16), (8, 16)]
+
+    # Boundary num_reqs == 16 still routes to decode_model (uses > not >=).
+    chunk_boundary = SimpleNamespace(
+        num_reqs=16, attn_ctx=SimpleNamespace(use_max_model_len=True)
+    )
+    proposer._forward_draft_step0(
+        chunk=chunk_boundary,
+        input_ids=torch.zeros(64, dtype=torch.int32),
+        positions=torch.zeros(64, dtype=torch.int32),
+        target_hidden_states=torch.zeros(64, 4),
+        num_rejected_np=None,
+        last_token_indices=torch.arange(16, dtype=torch.int32),
+    )
     assert seen[-1] == (64, decode_model, True)
+    assert marked[-1] == (16, 16)
 
     # num_reqs=20 > 16 falls back to the capacity-row draft model
     chunk_many = SimpleNamespace(
@@ -227,6 +251,7 @@ def test_decode_rows_step0_routes_small_decode_chunks_to_decode_program():
         last_token_indices=torch.arange(20, dtype=torch.int32),
     )
     assert seen[-1] == (64, None, False)
+    assert marked[-1] == (20, 64)
 
 
 def test_carry_rows_fresh_trims_untrimmed_outputs_and_clones_carry(monkeypatch):

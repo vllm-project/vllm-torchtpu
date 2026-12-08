@@ -317,9 +317,11 @@ def ensure_kv_group_size_rule(cfg=None, layout=None) -> None:
     if pp > 1 and not multi_packed:
         envs.ensure_default_kv_group_size_rule("gcd")
 
-    _DEFAULT_KV_GROUP_SIZE_RULE = (
-        "gcd" if cfg is None else _auto_kv_group_size_rule(cfg)
-    )
+    already_patched = getattr(kcp, "_tpu_group_size_patch", False)
+    if cfg is not None:
+        _DEFAULT_KV_GROUP_SIZE_RULE = _auto_kv_group_size_rule(cfg)
+    elif not already_patched:
+        _DEFAULT_KV_GROUP_SIZE_RULE = "gcd"
     active_rule = (
         envs.TPU_KV_CACHE_GROUP_SIZE_RULE
         if envs.TPU_KV_CACHE_GROUP_SIZE_RULE is not None
@@ -327,7 +329,7 @@ def ensure_kv_group_size_rule(cfg=None, layout=None) -> None:
     )
     if active_rule != "gcd":
         return
-    if getattr(kcp, "_tpu_group_size_patch", False):
+    if already_patched:
         return
     orig = kcp._get_kv_cache_groups_uniform_page_size
 
@@ -622,11 +624,11 @@ def pool_headroom_bytes() -> int:
     return max(0, POOL_HEADROOM_BYTES if override is None else int(override))
 
 
-def native_cache_capacity(cfg, specs=None):
+def native_cache_capacity(cfg, specs=None, layout=None):
     """Size scheduler block IDs with the same upstream planner used at runtime."""
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
-    ensure_kv_group_size_rule(cfg)
+    ensure_kv_group_size_rule(cfg, layout)
     specs = native_cache_specs(cfg) if specs is None else specs
     groups = get_kv_cache_groups(cfg, specs)
     blocks_per_request = sum(
@@ -851,7 +853,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
                 # Workers report the pool budget after profiling
                 # (Qwen4ExpPooledCache.memory_budget); vLLM plans the blocks.
                 return
-            pages = native_cache_capacity(vllm_config, specs)
+            pages = native_cache_capacity(vllm_config, specs, layout=layout)
         else:
             pages = native_cache_capacity(vllm_config)
         if vllm_config.cache_config.num_gpu_blocks_override not in (None, pages):
@@ -1344,6 +1346,9 @@ def validate_gdn_window_log(cfg) -> None:
     from vllm_torchtpu import (  # experimental-env-read: deployment config
         envs as shared_envs,  # experimental-env-read: shared Raiden pool tags
     )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+        is_megakernel_requested,
+    )
 
     transfer = pd_transfer_config(cfg)
     reasons = []
@@ -1361,7 +1366,9 @@ def validate_gdn_window_log(cfg) -> None:
             "of a PD pair it runs only on the staged decode (a TP>1 kv_consumer "
             "with TPU_RAIDEN_POOL_TAGS_PER_LAYER=1)"
         )
-    if shared_envs.VLLM_TPU_MEGAKERNEL:
+    if is_megakernel_requested(
+        shared_envs.VLLM_TPU_MEGAKERNEL, getattr(cfg, "additional_config", None)
+    ):
         reasons.append(
             "the megakernel reads read offsets as checkpoint indices and writes "
             "full checkpoints"

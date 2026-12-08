@@ -429,3 +429,53 @@ def test_vmem_switchslot_scratch_alias_reduces_vmem(fake_ex: ExecSpec):
         ms, dataclasses.replace(ex_on, interpret=True)
     )
     assert not cp_interp.scratch_aliases and "gq_pool" not in scr_interp
+
+
+def test_vmem_fp4_expert_ring_omits_epool_and_checks_packing_alignment(
+    fake_ex: ExecSpec,
+):
+    """FP4-only dynamic weights allocate packed u32 rings, omit epool, check align."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
+    from vllm_torchtpu.megakernel.core.spec import WeightDecl
+
+    class _Fp4DynMod(Module):
+        name = "fp4_dyn"
+
+        def __init__(self, k: int, n: int) -> None:
+            self._k, self._n = k, n
+
+        def weights(self, g: FakeGeometry, ex: ExecSpec) -> list[WeightDecl]:
+            del g, ex
+            return [
+                WeightDecl(
+                    "e_fp4",
+                    self._k,
+                    self._n,
+                    jnp.float4_e2m1fn,
+                    stream_ring="dynamic",
+                    lead_dims=(4,),
+                )
+            ]
+
+    ex = dataclasses.replace(
+        fake_ex,
+        interpret=False,
+        tiles=dataclasses.replace(TINY_TILES, ebank=256 << 10, nbe=2),
+    )
+    ms_ok = ModelSpec(
+        "fp4_ok",
+        config=FakeGeometry(L=1, att_every=1, H=256),
+        layer_type=LayerType("lt", slots=(_Fp4DynMod(128, 128),)),
+    )
+    _, scr_ok = vmem.build_scratch(ms_ok, ex)
+    assert "ering_e_fp4" in scr_ok
+    assert scr_ok["ering_e_fp4"].dtype == jnp.uint32
+    assert scr_ok["ering_e_fp4"].shape == (2, 128 // 8, 128)
+    assert "epool" not in scr_ok
+
+    p_ok = vmem.plan(ms_ok, ex)
+    p_bad = dataclasses.replace(p_ok, tk={**p_ok.tk, "e_fp4": 32})
+    with pytest.raises(MegakernelConfigError, match="K % 64 == 0 and N % 128 == 0"):
+        vmem.build_scratch(ms_ok, ex, p_bad)

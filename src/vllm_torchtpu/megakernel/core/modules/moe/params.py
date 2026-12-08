@@ -327,6 +327,7 @@ def derive_moe_params(
         tt.row_bucket
         and pipe_ep
         and ex.MB > RB_SMALL  # one RB_SMALL-row block is the dense path
+        and ex.MB % 16 == 0  # chunks (16 or 32 rows) must tile MB without OOB
         and ex.MR <= 128  # per-expert row codes fit one lane row
         and g.E % 128 == 0  # 128-lane rows of the per-expert row counts
     )
