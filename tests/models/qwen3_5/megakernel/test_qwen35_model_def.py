@@ -600,7 +600,17 @@ def test_qwen35_model_def_composed_reference_matches_module_loop(
     t_val: int, moe_tp: bool, pool_io: bool
 ):
     """Composed `Qwen35.reference_step` is bitwise identical to explicit module loop."""
-    g = dataclasses.replace(qwen35.TINY, moe_tp=moe_tp)
+    g = dataclasses.replace(
+        qwen35.TINY,
+        H=256,
+        NH=4,
+        NKV=2,
+        KH=2,
+        VH=4,
+        I=256,
+        IS=256,
+        moe_tp=moe_tp,
+    )
     ex = ExecSpec(R=2, B=2 * t_val, T=t_val, ctx=128)
     pos, hid, w_l, st_l = mk.random_logical_inputs(
         jax.random.PRNGKey(17 + t_val), g, ex
@@ -720,7 +730,7 @@ def test_synthetic_model_def_every2_cpu_kernel_vs_reference(
         "model_type": "synth_hybrid",
         "architectures": ["SynthHybridForCausalLM"],
         "vocab_size": 64000,
-        "hidden_size": 2048,
+        "hidden_size": 256,
         "num_hidden_layers": 12,
         "rms_norm_eps": 1e-5,
         "rope_theta": 500_000.0,
@@ -735,8 +745,8 @@ def test_synthetic_model_def_every2_cpu_kernel_vs_reference(
         "linear_conv_kernel_dim": 4,
         "num_experts": 256,
         "num_experts_per_tok": 2,
-        "moe_intermediate_size": 512,
-        "shared_expert_intermediate_size": 512,
+        "moe_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
     }
 
     @register_model(
@@ -831,6 +841,7 @@ def test_synthetic_model_def_every2_cpu_kernel_vs_reference(
                     np.asarray(w_mk_packed[k][r]).view(np.uint8),
                     err_msg=f"SynthHybrid rank {r} mismatch on {k}",
                 )
+    del hf_synth, w_mk_packed
 
     pos, hid_l, _, st_l = mk.random_logical_inputs(jax.random.PRNGKey(42), g_tiny, ex)
     ref_out, ref_st = SynthHybrid.reference_step(
@@ -938,7 +949,18 @@ def test_verify_qwen35_model_hf():
     except ImportError:
         has_tf = False
 
-    rep = mk.verify_model("qwen3_5", hf=True, approx_profiles=False, T_values=(1,))
+    g_shrunk = Qwen35.shrink(periods=1, R=2)
+    g_shrunk.check(ExecSpec(R=2, B=2, T=1, ctx=256))
+    g_compact = dataclasses.replace(
+        g_shrunk, H=256, NH=4, NKV=2, KH=2, VH=4, I=256, IS=256
+    )
+    rep = mk.verify_model(
+        "qwen3_5",
+        hf=True,
+        approx_profiles=False,
+        T_values=(1,),
+        geometry=g_compact,
+    )
     by_name = {c.name: c for c in rep.checks}
     hf_c = by_name["reference_vs_hf"]
     if has_tf:

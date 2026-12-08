@@ -32,6 +32,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.megakernel.conftest import reclaim_cpu_memory
 from tests.megakernel.core.megakernel_synth import TINY_TILES, synth_hybrid_spec
 from vllm_torchtpu.megakernel import core as mk
 from vllm_torchtpu.megakernel.core import pool
@@ -289,7 +290,7 @@ def test_conv_fused_matches_split(T: int, wide_qkv: bool, conv_dtype: Any):
         tiles=tiles,
         cache=mk.CacheExec(
             paged_kv=True,
-            num_pages=512,
+            num_pages=192,
             fused_pool_io=False,
             pool_gather=False,
         ),
@@ -331,6 +332,8 @@ def test_conv_fused_matches_split(T: int, wide_qkv: bool, conv_dtype: Any):
         pos, hid_mk, w_mk, tuple(raw_init), pt, ckpt, roff
     )
     st_split = pool.pool_to_states(lay, ex_split, raw_split, pt, ckpt)
+    del step_split, info_split
+    reclaim_cpu_memory(clear_caches=True)
 
     raw_fused_in = tuple(jax.device_put(np.asarray(r).copy(), tp) for r in raw_init)
     step_fused, info_fused = mk.PallasWriter().make_step(
@@ -339,6 +342,8 @@ def test_conv_fused_matches_split(T: int, wide_qkv: bool, conv_dtype: Any):
     assert info_fused["use_fused"]
     hid_fused, raw_fused = step_fused(pos, hid_mk, w_mk, raw_fused_in, pt, ckpt, roff)
     st_fused = pool.pool_to_states(lay, ex_split, raw_fused, pt, ckpt)
+    del step_fused, info_fused, raw_fused_in
+    reclaim_cpu_memory(clear_caches=True)
 
     raw_cs_in = tuple(jax.device_put(np.asarray(r).copy(), tp) for r in raw_init)
     step_cs, info_cs = mk.PallasWriter().make_step(
@@ -346,6 +351,7 @@ def test_conv_fused_matches_split(T: int, wide_qkv: bool, conv_dtype: Any):
     )
     assert info_cs["use_fused"]
     hid_cs, raw_cs = step_cs(pos, hid_mk, w_mk, raw_cs_in, pt, ckpt, roff)
+    del step_cs, info_cs, raw_cs_in
 
     np.testing.assert_array_equal(
         np.asarray(hid_cs).view(np.uint8), np.asarray(hid_fused).view(np.uint8)
@@ -580,6 +586,8 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
         )
     )
     assert ipc.races is not None and not ipc.races.races_found
+    del step_sp, info_sp
+    reclaim_cpu_memory(clear_caches=True)
 
     ex_fu = mk.with_cache(ex_s, fused_pool_io=True, pool_gather=False)
     raw_fu_in = tuple(jax.device_put(np.asarray(r).copy(), tp) for r in raw_init)
@@ -591,6 +599,7 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
         step_fu(pos_cross, hid_mk, w_mk, raw_fu_in, pt, ckpt_nc, roff_cs, act_mask)
     )
     assert ipc.races is not None and not ipc.races.races_found
+    del step_fu, info_fu, raw_fu_in
 
     # Active rows 0..7 match; KV, conv, and inactive seq 2's pool pages match
     # bit-for-bit, and active `rec` matches within 1 bf16 ULP on XLA:CPU.
@@ -624,6 +633,9 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
             st_init_p["rec"][:, :, s2_r0 : s2_r0 + lay_s.vh_per_rank(ex_s.R)]
         ).view(np.uint8),
     )
+    del hid_l, w_l, st_l, st_init, hid_mk, w_mk, raw_init
+    del hid_sp, raw_sp, hid_fu, raw_fu, st_fu, st_sp, st_init_p
+    reclaim_cpu_memory(clear_caches=True)
 
     # Part 2: T=1, NS=10 > NGI=8 (input refill `s + NGI < NS` + `NS > NGO=2`),
     # with 2D `ckpt` (`(NS, 1)`) and 1D `roff` (`(NS,)`) on 1-slot-per-pool layout.
@@ -664,6 +676,8 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
         step_r_sp(pos_r, hid_r_mk, w_r_mk, tuple(raw_r_init), pt_r, ckpt_2d, roff_1d)
     )
     assert ipc.races is not None and not ipc.races.races_found
+    del step_r_sp
+    reclaim_cpu_memory(clear_caches=True)
 
     ex_r_fu = mk.with_cache(ex_r, fused_pool_io=True, pool_gather=False)
     raw_r_fu_in = tuple(jax.device_put(np.asarray(r).copy(), tp) for r in raw_r_init)
@@ -836,7 +850,7 @@ def test_f32_conv_ignores_poisoned_stale_rows_36_to_127(T: int):
         tiles=tiles,
         cache=mk.CacheExec(
             paged_kv=True,
-            num_pages=512,
+            num_pages=192,
             fused_pool_io=False,
             pool_gather=False,
         ),
@@ -909,6 +923,8 @@ def test_f32_conv_ignores_poisoned_stale_rows_36_to_127(T: int):
                 np.asarray(st_c[k]).view(np.uint8),
                 err_msg=f"{label}:{k} mismatch with poisoned stale conv rows",
             )
+        del step, info_m, c_in, p_in, hid_c, out_c, hid_p, out_p, st_c, st_p
+        reclaim_cpu_memory(clear_caches=True)
 
 
 @pytest.mark.parametrize("conv_dtype", [BF16, F32], ids=["bf16", "f32"])

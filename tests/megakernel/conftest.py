@@ -30,6 +30,9 @@ session:
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
 import io
 import json
 import os
@@ -92,6 +95,46 @@ def _is_mk_path(path: Path) -> bool:
             for t in resolved.rglob("test_*.py")
         )
     return False
+
+
+def _current_rss_bytes() -> int:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def reclaim_cpu_memory(*, clear_caches: bool = False) -> None:
+    """Reclaim CPU test memory without importing or initializing JAX."""
+    if not _xla_cpu_initialized():
+        return
+    gc.collect()
+    rss = _current_rss_bytes()
+    if clear_caches or rss >= 2000 * 1024 * 1024:
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None:
+            jax_mod.clear_caches()
+        gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _teardown_reclaim_cpu(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    if item.get_closest_marker("tpu_test") is not None:
+        return
+    mod_path = Path(item.path).resolve()
+    if not _is_mk_path(mod_path):
+        return
+    rss = _current_rss_bytes()
+    if rss < 1500 * 1024 * 1024:
+        return
+    next_mod = Path(nextitem.path).resolve() if nextitem is not None else None
+    switching_module = next_mod != mod_path
+    reclaim_cpu_memory(clear_caches=switching_module)
 
 
 def _xla_cpu_initialized() -> bool:
@@ -195,6 +238,11 @@ class _ChildStreamPlugin:
         }
         self._stream.write(json.dumps(payload) + "\n")
         self._stream.flush()
+
+    def pytest_runtest_teardown(
+        self, item: pytest.Item, nextitem: pytest.Item | None
+    ) -> None:
+        _teardown_reclaim_cpu(item, nextitem)
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         self._stream.close()
@@ -380,6 +428,12 @@ class _ParentIsolationPlugin:
                 )
         ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
         return True
+
+    def pytest_runtest_teardown(
+        self, item: pytest.Item, nextitem: pytest.Item | None
+    ) -> None:
+        if not self._runners:
+            _teardown_reclaim_cpu(item, nextitem)
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         for mod_path in list(self._runners):

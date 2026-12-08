@@ -32,6 +32,7 @@ import vllm_torchtpu.megakernel.adapter.driver as driver_mod
 import vllm_torchtpu.megakernel.adapter.guards as guards_mod
 import vllm_torchtpu.megakernel.adapter.stepping as stepping_mod
 import vllm_torchtpu.megakernel.core as mk
+from tests.megakernel.conftest import reclaim_cpu_memory
 from tests.models.qwen3_5.megakernel.test_weight_collector import (
     _jax_to_torch,
     make_synthetic_qwen35_backbone,
@@ -2068,6 +2069,8 @@ def test_megakernel_driver_e2e_decode_verify_and_spec_accept(
         p_t.view(torch.uint8).copy_(
             torch.from_numpy(np.asarray(p_j).view(np.uint8).copy())
         )
+    del hf, b_bf16, a_bf16, pos_init, hid_l_init, init_pools_j
+    reclaim_cpu_memory()
 
     # Set up serving forward context with 1-D flattened block_tables and padded mamba
     # indices (matching TPUModelRunner's exact tensor shapes) with disjoint slots
@@ -2136,6 +2139,8 @@ def test_megakernel_driver_e2e_decode_verify_and_spec_accept(
         atol=8e-2,
         rtol=8e-2,
     )
+    del w_logical, st_l, ref_out_t1
+    reclaim_cpu_memory(clear_caches=True)
 
     # Independent split 3-stage `qwen35.make_pooled_step` oracle
     ex_t1 = with_cache(
@@ -2170,6 +2175,8 @@ def test_megakernel_driver_e2e_decode_verify_and_spec_accept(
             p_t.view(torch.uint8).numpy(),
             np.asarray(p_ref).view(np.uint8),
         )
+    del step_ref_t1, hid_ref_t1
+    reclaim_cpu_memory(clear_caches=True)
 
     # -------------------------------------------------------------------------
     # Step B: T=4 MTP verify (B=4, NS=1, T=4) writing contiguous slots per sub
@@ -2260,6 +2267,9 @@ def test_megakernel_driver_e2e_decode_verify_and_spec_accept(
         assert torch.equal(p[15:19].view(torch.uint8), slot3_before[idx])
 
     # Independent `make_pooled_step` oracle (read=3/11/19, write=1/9/17 for seq 0)
+    step_ref_t1, _ = qwen35.make_pooled_step(
+        mesh, g, ex_t1, donate_pools=False, fused_pool_io=False
+    )
     hid_c_bf16 = driver.program.embed_tokens(input_ids_t1_after_t4).to(torch.bfloat16)
     hid_in_c_pad = torch.nn.functional.pad(hid_c_bf16, (0, 0, 0, ex_t1.M - 2))
     pos_j_c = jnp.asarray([8, 0], dtype=jnp.int32)
@@ -2277,6 +2287,7 @@ def test_megakernel_driver_e2e_decode_verify_and_spec_accept(
         ckpt_ref_c,
         roff_ref_c,
     )
+    del step_ref_t1
     np.testing.assert_array_equal(
         out_t1_after_t4[:1].view(torch.uint8).numpy(),
         np.asarray(hid_ref_c[:1]).view(np.uint8),

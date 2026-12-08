@@ -25,6 +25,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 import vllm_torchtpu.megakernel.core as mk
+from tests.megakernel.conftest import reclaim_cpu_memory
 
 
 @pytest.fixture(autouse=True)
@@ -215,6 +216,8 @@ def test_gdn_sigmoid_kernel_matches_reference_all_paths() -> None:
         approx_profiles=False,
     )
     report.assert_passed()
+    del report
+    reclaim_cpu_memory(clear_caches=True)
 
     # Unchunked GCH=False (B=4, split PallasWriter) and fused pool I/O path
     R, ctx = 2, 256
@@ -531,6 +534,8 @@ def test_per_weight_dtype_policy() -> None:
         assert jnp.dtype(loaded_from_fp8[k_bf16].dtype) == jnp.dtype(jnp.bfloat16)
         max_abs = float(jnp.max(jnp.abs(loaded_from_fp8[k_bf16].astype(jnp.float32))))
         assert max_abs > 0.0
+    del w_hf_fp8, src_fp8_vllm, loaded_from_fp8
+    reclaim_cpu_memory(clear_caches=True)
 
     for model_cls, t_vals in (
         (_Bf16DenseModel, (1, 4)),
@@ -552,6 +557,8 @@ def test_per_weight_dtype_policy() -> None:
         by_name = {c.name: c for c in report.checks}
         assert by_name["loader_parity"].status == "passed"
         assert by_name["kernel_vs_reference"].status == "passed"
+        del report
+        reclaim_cpu_memory(clear_caches=True)
 
 
 def test_merged_tile_operand_layout() -> None:
@@ -976,6 +983,8 @@ def test_b7_deferred_minors(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     rep.assert_passed()
     assert "gqa" in called_unpack
+    del rep
+    reclaim_cpu_memory(clear_caches=True)
 
     # Missing state key from unpack_kernel_states fails closed with "missing state key"
     monkeypatch.setattr(

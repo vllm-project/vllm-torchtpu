@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.megakernel.conftest import reclaim_cpu_memory
 from vllm_torchtpu.megakernel import core as mk
 from vllm_torchtpu.megakernel.core import model_def, profile
 
@@ -258,10 +259,27 @@ def _use_cpu_and_register_synth_model(monkeypatch: pytest.MonkeyPatch):
         yield
 
 
+def _compact_synth_full_geom(R: int = 2) -> mk.ModelGeometry:
+    """Compact valid geometry derived from `_SynthFullModel.shrink` for CPU tests."""
+    return dataclasses.replace(
+        _SynthFullModel.shrink(periods=1, R=R),
+        H=256,
+        I=256,
+        IS=256,
+        NH=4,
+        NKV=2,
+        KH=2,
+        VH=4,
+    )
+
+
 @pytest.mark.slow
 def test_verify_model_all_registered():
     """`mk.verify_model("synth_full", hf=False)` passes all checks across default T."""
-    rep = mk.verify_model("synth_full", hf=False)
+    _SynthFullModel.shrink(periods=1, R=2).check(mk.ExecSpec(R=2, B=2, T=1, ctx=256))
+    rep = mk.verify_model(
+        "synth_full", hf=False, geometry=_compact_synth_full_geom(R=2)
+    )
     rep.assert_passed(allow_skipped=False)
     by_name = {c.name: c for c in rep.checks}
     assert set(by_name) == {
@@ -297,13 +315,20 @@ def test_verify_model_hf(monkeypatch: pytest.MonkeyPatch):
             del weights, inputs
             raise ImportError("transformers model class unavailable")
 
+    g_compact = _compact_synth_full_geom(R=2)
     rep_skip = mk.verify_model(
-        _SkipHFModel, hf=True, approx_profiles=False, T_values=(1,)
+        _SkipHFModel,
+        hf=True,
+        approx_profiles=False,
+        T_values=(1,),
+        geometry=g_compact,
     )
     assert rep_skip.passed
     hf_skip = {c.name: c for c in rep_skip.checks}["reference_vs_hf"]
     assert hf_skip.status == "skipped"
     assert "unavailable" in hf_skip.reason
+    del rep_skip
+    reclaim_cpu_memory(clear_caches=True)
 
     class _PassHFModel(_SynthFullModel):
         @staticmethod
@@ -320,7 +345,11 @@ def test_verify_model_hf(monkeypatch: pytest.MonkeyPatch):
             )
 
     rep_pass = mk.verify_model(
-        _PassHFModel, hf=True, approx_profiles=False, T_values=(1,)
+        _PassHFModel,
+        hf=True,
+        approx_profiles=False,
+        T_values=(1,),
+        geometry=g_compact,
     )
     rep_pass.assert_passed(allow_skipped=False)
     hf_pass = {c.name: c for c in rep_pass.checks}["reference_vs_hf"]
@@ -418,6 +447,8 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
     by_zero = {c.name: c for c in rep_zero.checks}
     assert by_zero["kernel_vs_reference"].status == "failed"
     assert "DirectHBM_T1 hidden abs=" in by_zero["kernel_vs_reference"].reason
+    del rep_zero
+    reclaim_cpu_memory(clear_caches=True)
 
     # 2. Corrupted loader buffer -> loader_parity fails
     orig_load_weights = mk.weights.load_weights
@@ -439,6 +470,8 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
         assert by_lp["loader_parity"].status == "failed"
         assert "loader mismatch (ulp=" in by_lp["loader_parity"].reason
         assert by_lp["loader_parity"].max_ulp_diff > 0
+        del rep_lp
+    reclaim_cpu_memory(clear_caches=True)
 
     # 3. Corrupted DirectHBM `rec` state -> kernel_vs_reference fails naming `rec`
     orig_make_step = mk.kernel.make_step
@@ -464,6 +497,8 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
         by_rec = {c.name: c for c in rep_rec.checks}
         assert by_rec["kernel_vs_reference"].status == "failed"
         assert "DirectHBM_T1 rec" in by_rec["kernel_vs_reference"].reason
+        del rep_rec
+    reclaim_cpu_memory(clear_caches=True)
 
     # 4. Corrupted PallasWriter pool output -> kernel_vs_reference fails
     orig_pooled_step = mk.cache.make_pooled_step
@@ -488,6 +523,8 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
         by_pw = {c.name: c for c in rep_pw.checks}
         assert by_pw["kernel_vs_reference"].status == "failed"
         assert "PallasWriter_T1" in by_pw["kernel_vs_reference"].reason
+        del rep_pw
+    reclaim_cpu_memory(clear_caches=True)
 
     # 5. Missing hf_oracle (hf=True on model without hf_oracle) & corrupted oracle
     rep_no_ora = mk.verify_model(
@@ -497,6 +534,8 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
     no_ora_c = {c.name: c for c in rep_no_ora.checks}["reference_vs_hf"]
     assert no_ora_c.status == "failed"
     assert "defines no callable hf_oracle" in no_ora_c.reason
+    del rep_no_ora
+    reclaim_cpu_memory(clear_caches=True)
 
     def _bad_oracle_state(_w: Any, inputs: Any) -> tuple[Any, dict[str, Any]]:
         out_h, out_st = _SynthHybridModel.reference_step(
@@ -520,6 +559,8 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
     bad_ora_c = {c.name: c for c in rep_bad_ora.checks}["reference_vs_hf"]
     assert bad_ora_c.status == "failed"
     assert "reference_vs_hf max_abs=" in bad_ora_c.reason
+    del rep_bad_ora
+    reclaim_cpu_memory(clear_caches=True)
 
     def _non_mapping_oracle(_w: Any, inputs: Any) -> tuple[Any, Any]:
         out_h, _ = _SynthHybridModel.reference_step(
@@ -543,6 +584,8 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
     non_map_c = {c.name: c for c in rep_non_map.checks}["reference_vs_hf"]
     assert non_map_c.status == "failed"
     assert "must be a Mapping" in non_map_c.reason
+    del rep_non_map
+    reclaim_cpu_memory(clear_caches=True)
 
     def _bad_step_shape_oracle(_w: Any, inputs: Any) -> tuple[Any, dict[str, Any]]:
         out_h, out_st = _SynthHybridModel.reference_step(
