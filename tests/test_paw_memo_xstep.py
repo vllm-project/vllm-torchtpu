@@ -20,11 +20,16 @@ random admissions, chunked prefills, decodes, frees, evictions, unwritten-block
 clears and prefix-cache resets, and compares every memoized lookup with a fresh
 one."""
 
+import inspect
 import random
+from types import SimpleNamespace
 
 import pytest
 import torch
 from vllm import SamplingParams
+from vllm.distributed.aux_output_connector.connector import (
+    AuxOutputSchedulerConnector,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -41,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 import vllm_torchtpu
+from tests.platforms.same_step_prefix_hits_test_utils import apply_patch
 from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     PrefixAwareScheduler,
@@ -51,28 +57,53 @@ HASH_BS = 2
 BS = 4
 
 
-@pytest.fixture
-def patched_pool():
-    names = (
-        "_insert_block_hash",
-        "_remove_cached_block_hashes",
-        "reset_prefix_cache",
-        "get_cached_block",
-    )
-    saved_pool = {k: BlockPool.__dict__[k] for k in names}
-    saved_new_step = KVCacheManager.__dict__["new_step_starts"]
-    # The registry's order: the same-step patch, the epoch, the change log.
-    vllm_torchtpu._patch_vllm_same_step_prefix_hits()
+# Every method the pool patches below replace, the routed-experts connector's
+# included (the same-step patch wraps its _gpu_cached).
+_PATCHED_METHODS = (
+    (BlockPool, "_insert_block_hash"),
+    (BlockPool, "_remove_cached_block_hashes"),
+    (BlockPool, "reset_prefix_cache"),
+    (BlockPool, "get_cached_block"),
+    (KVCacheManager, "new_step_starts"),
+    (AuxOutputSchedulerConnector, "_gpu_cached"),
+)
+
+
+def _patch_pool(monkeypatch):
+    """Applies the registry's patches in its order (the same-step patch, the
+    epoch, the change log) on upstream's methods. Every method they replace
+    goes through `monkeypatch`, which puts back the process's own after the
+    test."""
+    for name in ("_remove_cached_block_hashes", "reset_prefix_cache"):
+        monkeypatch.setattr(BlockPool, name, inspect.unwrap(getattr(BlockPool, name)))
+    apply_patch(monkeypatch)
     prefix_change_log.install_epoch()
     assert prefix_change_log.install() is None
     assert prefix_change_log.installed()
+
+
+@pytest.fixture
+def patched_pool(monkeypatch):
+    _patch_pool(monkeypatch)
     init_none_hash(sha256)
-    try:
-        yield
-    finally:
-        for k, v in saved_pool.items():
-            setattr(BlockPool, k, v)
-        KVCacheManager.new_step_starts = saved_new_step
+
+
+def test_the_pool_patches_are_undone_after_the_test():
+    """The pool patches leave every method they replaced as the process had
+    it, so no test stacks a wrapper on vLLM's methods for the tests after it
+    (the routed-experts connector's _gpu_cached included)."""
+
+    def methods():
+        return {(owner, name): owner.__dict__[name] for owner, name in _PATCHED_METHODS}
+
+    before = methods()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _patch_pool(monkeypatch)
+        assert all(
+            getattr(owner, name) is not before[owner, name]
+            for owner, name in _PATCHED_METHODS
+        )
+    assert methods() == before
 
 
 def _manager(num_blocks):
@@ -308,6 +339,34 @@ def test_memo_mismatch_turns_the_change_log_off(patched_pool):
     assert mgr.allocate_slots(late, late.num_tokens) is not None
     mgr.new_step_starts()
     assert prefix_change_log.LOG not in d
+
+
+def test_a_trimmed_change_log_keeps_memos_exact(monkeypatch):
+    """Past _MEMO_LOG_CAP entries the scheduler drops the older half of the
+    change log and raises its base to the last dropped epoch. A memo from
+    below the base may have lost the entries that changed its probes, so it
+    is refused; one at the base still has every later entry."""
+    monkeypatch.setattr(PrefixAwareScheduler, "_MEMO_LOG_CAP", 4)
+    pool = SimpleNamespace()
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = SimpleNamespace(block_pool=pool)
+    log = [(epoch, f"h{epoch}") for epoch in range(1, 5)]
+    pool.__dict__[prefix_change_log.LOG] = log
+    s._memo_trim_log()
+    assert len(log) == 4 and prefix_change_log.BASE not in pool.__dict__
+    log.append((5, "h5"))
+    s._memo_trim_log()
+    assert log == [(3, "h3"), (4, "h4"), (5, "h5")]
+    assert pool.__dict__[prefix_change_log.BASE] == 2
+
+    def memo(epoch, probes):
+        return (epoch, 0, None, 0, frozenset(probes), 0)
+
+    # Below the base: refused, though no kept entry names its probe.
+    assert not s._memo_still_exact(memo(1, {"x"}), 5)
+    # At the base: checked against every kept entry.
+    assert s._memo_still_exact(memo(2, {"x"}), 5)
+    assert not s._memo_still_exact(memo(2, {"h3"}), 5)
 
 
 def test_change_log_install_is_idempotent_over_the_same_step_patch(patched_pool):

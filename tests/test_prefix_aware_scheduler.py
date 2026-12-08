@@ -23,6 +23,7 @@ from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
+from vllm_torchtpu.core.packed_ids import PackedPromptIds
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
 
@@ -388,6 +389,37 @@ def test_no_step_token_cap_with_many_decoders(monkeypatch):
     s.schedule()
     assert seen["budget"] == 8192
     assert s.max_num_scheduled_tokens == 8192
+
+
+def test_a_decode_leg_step_ships_long_new_prompts_packed(monkeypatch):
+    """On a kv_consumer, schedule() packs the prompt ids of the step's new
+    requests from 1024 tokens on (and their prefill ids, the same list in
+    vLLM 0.34), and leaves shorter prompts as lists."""
+
+    def text_request(num_tokens):
+        prompt = list(range(num_tokens))
+        return SimpleNamespace(
+            prompt_token_ids=prompt,
+            prefill_token_ids=prompt,
+            mm_features=None,
+            prompt_embeds=None,
+            prompt_is_token_ids=None,
+            sampling_params=SimpleNamespace(
+                thinking_token_budget=None, prompt_logprobs=None, extra_args=None
+            ),
+        )
+
+    s, _ = _make_step_scheduler([], monkeypatch)
+    long_req, short_req = text_request(4096), text_request(100)
+    out = SimpleNamespace(scheduled_new_reqs=[long_req, short_req])
+    monkeypatch.setattr(
+        AsyncScheduler, "schedule", lambda self, *a, **k: out, raising=False
+    )
+    assert s.schedule() is out
+    assert isinstance(long_req.prompt_token_ids, PackedPromptIds)
+    assert long_req.prefill_token_ids is long_req.prompt_token_ids
+    assert long_req.prompt_token_ids.tolist() == list(range(4096))
+    assert type(short_req.prompt_token_ids) is list
 
 
 def test_waiting_loop_stop_reason_and_admission_telemetry():
