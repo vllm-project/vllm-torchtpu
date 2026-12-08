@@ -325,10 +325,11 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Maximum prefill plus decode instances per disagg pair; needs "
-            "--pairs (allowed without --max-chips only in --mode disagg). "
-            "Unset caps pair search at the default instance count and warns "
-            "when --max-chips would allow more."
+            "Maximum mixed slice instances (1..N when --max-chips is set) or "
+            "prefill plus decode instances per disagg pair (2 <= P+D <= N with "
+            "--pairs; allowed without --max-chips only in --mode disagg). "
+            "Unset caps pair search at the default instance count and emits "
+            "PAIR_INSTANCES_CAPPED when --max-chips would allow more."
         ),
     )
     parser.add_argument(
@@ -733,7 +734,7 @@ def _format_pool_label(point: ParetoPoint) -> str:
 
     Returns:
         ``<n>x<topology>(<axes>)P+<n>x<topology>(<axes>)D`` for a pair, else
-        ``1x<topology>(<axes>)``.
+        ``<n>x<topology>(<axes>)``.
     """
     if point.prefill_pool is not None:
         return (
@@ -742,7 +743,10 @@ def _format_pool_label(point: ParetoPoint) -> str:
             f"{point.decode_pool.instances}x{point.decode_pool.topology}"
             f"({_format_pool_axes(point.decode_pool)})D"
         )
-    return f"1x{point.decode_pool.topology}({_format_pool_axes(point.decode_pool)})"
+    return (
+        f"{point.decode_pool.instances}x{point.decode_pool.topology}"
+        f"({_format_pool_axes(point.decode_pool)})"
+    )
 
 
 def _format_solve_settings(serving_plan: ServingPlan) -> str:
@@ -972,9 +976,21 @@ def _dispatch_solve(
     include_pairs = bool(args.pairs) or (
         args.cmd == "ceiling" and args.mode in ("auto", "disagg")
     )
-    if args.max_instances is not None and not include_pairs:
-        parser.error("--max-instances only bounds pair search; pass --pairs.")
-    if args.max_instances is not None and args.max_instances < MIN_DISAGG_INSTANCES:
+    if (
+        args.max_instances is not None
+        and args.cmd == "solve"
+        and args.mode == "disagg"
+        and not include_pairs
+    ):
+        parser.error(
+            "--max-instances without --pairs does not apply to disagg pools; "
+            "pass --pairs or use --mode mixed."
+        )
+    if (
+        include_pairs
+        and args.max_instances is not None
+        and args.max_instances < MIN_DISAGG_INSTANCES
+    ):
         parser.error(
             f"--max-instances must be >= {MIN_DISAGG_INSTANCES} with pairs "
             "(one prefill and one decode instance)."
@@ -1018,7 +1034,11 @@ def _dispatch_solve(
         return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
     model_source = args.model if args.model is not None else (model_ref or args.config)
     ref_report = _build_reference_report_for_cli(
-        args.reference_layout, geometry, serving_plan, chip, solve_opts
+        args.reference_layout,
+        geometry,
+        serving_plan,
+        (chip, solve_opts),
+        top_k=args.top_k,
     )
     payload = (
         build_solve_payload(
@@ -1051,12 +1071,14 @@ def _build_reference_report_for_cli(
     ref_layout: str | None,
     geometry: ModelGeometry,
     serving_plan: ServingPlan,
-    chip: ChipSpec,
-    solve_opts: SolveOptions,
+    chip_and_opts: tuple[ChipSpec, SolveOptions],
+    *,
+    top_k: int | None = None,
 ) -> ReferenceLayoutReport | None:
     """Build optional reference-layout diagnostic report for solve CLI."""
     if ref_layout is None:
         return None
+    chip, solve_opts = chip_and_opts
     resolved_ref = parse_layout(ref_layout)
     ref_opts = (
         replace(solve_opts, max_chips=serving_plan.budget)
@@ -1064,11 +1086,18 @@ def _build_reference_report_for_cli(
         else solve_opts
     )
     topos = resolve_solve_topologies(ref_opts, chip=chip)
-    rejected_by = explain_layout_rejection(geometry, resolved_ref, topos, solve_opts)
+    rejected_by = explain_layout_rejection(
+        geometry,
+        resolved_ref,
+        topos,
+        ref_opts,
+        concurrencies=serving_plan.scenario.concurrencies,
+    )
     return reference_layout_report(
         serving_plan,
         ref_layout,
         rejected_by,
+        top_k=top_k,
     )
 
 

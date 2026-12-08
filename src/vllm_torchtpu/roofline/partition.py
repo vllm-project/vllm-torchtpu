@@ -22,7 +22,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Final, Literal, TypedDict, Unpack
 
 from .collectives import CollectiveConfig, LinkCutLoad, make
-from .constants import ACTIVATION_BYTES_BF16
+from .constants import ACTIVATION_BYTES_BF16, CAUSAL_MIDPOINT_HALF
 from .geometry import layer_ffn_kinds
 from .memory import (
     HbmBreakdown,
@@ -44,13 +44,15 @@ from .step import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .chips import ChipSpec
     from .geometry import ModelGeometry
     from .modules import Dtypes, Parallel
 
 _UNIFORM_TIE_TOL: Final[float] = 1e-6
 _PP_PREFIX_CACHE_MAXSIZE: Final[int] = 4096
-_PP_STAGE_FLOOR_CACHE_MAXSIZE: Final[int] = 8192
+_PP_STAGE_FLOOR_CACHE_MAXSIZE: Final[int] = 32768
 
 
 def _pp_handoff_mods(
@@ -92,6 +94,132 @@ def _pp_handoff_mods(
             unique_collectives=((p2p, 1),),
         )
     ]
+
+
+def binding_of_largest(*terms: tuple[float, str]) -> str:
+    """Return the binding label of the largest timed term (first on ties).
+
+    Args:
+        *terms: ``(seconds, binding)`` pairs that are summed or compared.
+
+    Returns:
+        The binding of the term with the largest time.
+    """
+    return max(terms, key=lambda term: term[0])[1]
+
+
+def split_rows_evenly(rows: int, bins: int) -> tuple[tuple[int, int], ...]:
+    """Split rows across bins as evenly as possible.
+
+    Args:
+        rows: Number of rows to place (non-negative).
+        bins: Number of bins (at least 1).
+
+    Returns:
+        ``(rows_per_bin, bin_count)`` buckets with non-zero counts, ascending rows.
+    """
+    base_rows, extra_bins = divmod(max(0, rows), max(1, bins))
+    buckets = ((base_rows, max(1, bins) - extra_bins), (base_rows + 1, extra_bins))
+    return tuple(bucket for bucket in buckets if bucket[1] > 0)
+
+
+def pp_microbatch_plan(
+    batch: int,
+    pp: int,
+    *,
+    fill_all_stages: bool = False,
+) -> tuple[tuple[int, int], ...]:
+    """Split one step's decode rows into pipeline-parallel microbatches.
+
+    A decode-only step uses ``min(pp, batch)`` microbatches. A step that also
+    carries prefill tokens uses ``pp`` microbatches (``fill_all_stages``): the
+    prefill chunk is cut into ``pp`` sequential sub-chunks that pipeline through
+    the stages regardless of how many decode rows ride along, so some
+    microbatches may carry zero decode rows.
+
+    Args:
+        batch: Decode rows in the step.
+        pp: Pipeline stages.
+        fill_all_stages: Whether to use ``pp`` microbatches even when
+            ``batch < pp``.
+
+    Returns:
+        ``(rows_per_microbatch, microbatch_count)`` buckets, ascending rows.
+    """
+    stages = max(1, pp)
+    microbatches = stages if fill_all_stages else min(stages, max(1, batch))
+    return split_rows_evenly(batch, microbatches)
+
+
+def pp_microbatch_shape(
+    base_shape: StepShape,
+    rows: int,
+    microbatches: int,
+) -> StepShape:
+    """Build one PP microbatch shape carrying ``rows`` decode rows.
+
+    Prefill tokens are split evenly across ``microbatches`` sequential
+    sub-chunks; each sub-chunk attends to the cached prefix plus, on average,
+    half of the earlier sub-chunks.
+
+    Args:
+        base_shape: Whole-step shape.
+        rows: Decode rows in this microbatch.
+        microbatches: Number of microbatches in the step.
+
+    Returns:
+        The microbatch step shape.
+    """
+    if base_shape.prefill_tokens <= 0 or microbatches <= 1:
+        return replace(base_shape, batch=rows)
+    cached_prior = float(base_shape.prefill_tokens) * base_shape.prefix_hit_rate
+    total_new = float(base_shape.prefill_tokens) * max(
+        0.0, 1.0 - base_shape.prefix_hit_rate
+    )
+    mb_new = total_new / float(microbatches)
+    avg_prior_mb = cached_prior + CAUSAL_MIDPOINT_HALF * (total_new - mb_new)
+    mb_span = avg_prior_mb + mb_new
+    return replace(
+        base_shape,
+        batch=rows,
+        prefill_tokens=max(1, round(mb_span)),
+        prefix_hit_rate=(avg_prior_mb / mb_span if mb_span > 0.0 else 0.0),
+    )
+
+
+def pp_cycle_serial(
+    plan: tuple[tuple[int, int], ...],
+    pp: int,
+    stage_floor: Callable[[int], StepFloor],
+    full_floor: Callable[[int], StepFloor],
+) -> tuple[float, str]:
+    """Price one PP cycle from a microbatch plan.
+
+    Every stage processes every microbatch once per cycle. With fewer
+    microbatches than stages, one microbatch's traversal of the whole model
+    bounds the cycle.
+
+    Args:
+        plan: ``(rows, count)`` buckets from ``pp_microbatch_plan``.
+        pp: Pipeline stages.
+        stage_floor: Floor of one stage for a microbatch with the given rows.
+        full_floor: Floor of the whole model (PP 1) for one such microbatch.
+
+    Returns:
+        ``(serial_cycle_s, binding)`` where the binding belongs to the term
+        that sets the returned time.
+    """
+    bucket_floors = tuple((count, stage_floor(rows)) for rows, count in plan)
+    terms = tuple(
+        (float(count) * floor.serial_estimate_s, floor.binding)
+        for count, floor in bucket_floors
+    )
+    cycle_s = sum(term_s for term_s, _ in terms)
+    if sum(count for _, count in plan) < pp:
+        traversal = full_floor(max(rows for rows, _ in plan))
+        if traversal.serial_estimate_s > cycle_s:
+            return traversal.serial_estimate_s, traversal.binding
+    return cycle_s, binding_of_largest(*terms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,18 +714,25 @@ def pp_stage_kv_parts(
     return best_pair
 
 
+@lru_cache(maxsize=256)
+def _geom_layer_attr_keys(geometry: ModelGeometry) -> tuple[_LayerAttrKey, ...]:
+    """Precompute structural per-layer 5-tuple keys once per ModelGeometry."""
+    ffn_all = layer_ffn_kinds(geometry)
+    ple_set = frozenset(geometry.ple_layer_ids)
+    return tuple(
+        _layer_attr_key(geometry, ffn_all, ple_set, idx)
+        for idx in range(geometry.num_layers)
+    )
+
+
 def _stage_layer_signature(
     geometry: ModelGeometry,
-    ffn_all: tuple[str, ...],
-    ple_set: frozenset[int],
     pos: int,
     end_idx: int,
 ) -> tuple[object, ...]:
     """Build order-independent per-layer 5-tuple multiset key for stage caching."""
     layer_count = end_idx - pos
-    per_layer = [
-        _layer_attr_key(geometry, ffn_all, ple_set, idx) for idx in range(pos, end_idx)
-    ]
+    per_layer = _geom_layer_attr_keys(geometry)[pos:end_idx]
     return (layer_count, tuple(sorted(Counter(per_layer).items())))
 
 
@@ -807,8 +942,6 @@ def _scale_pp_stage_floor_cached(
     fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
     par_stage = replace(parallel, pp=1)
     n_stages = len(pp_part)
-    ffn_all = layer_ffn_kinds(geometry)
-    ple_set = frozenset(geometry.ple_layer_ids)
     draft_mods: tuple[ModuleCost, ...] = (
         build_spec_draft_modules(
             geometry,
@@ -835,7 +968,7 @@ def _scale_pp_stage_floor_cached(
         end_idx = pos + layer_count
         is_first = stage_idx == 0
         is_last = stage_idx == n_stages - 1
-        layer_sig = _stage_layer_signature(geometry, ffn_all, ple_set, pos, end_idx)
+        layer_sig = _stage_layer_signature(geometry, pos, end_idx)
         stage_sig = (is_first, is_last, layer_sig)
         stage_sf = seen_stages.get(stage_sig)
         if stage_sf is None:

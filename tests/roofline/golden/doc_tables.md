@@ -18,14 +18,14 @@ TPU serving cache policy: `--kv-dtype fp8` for all checkpoints and `--state-dtyp
 | Model | Chip Budget | Legal Candidates | Top Layout | TPOT Floor (ms) | Est. Output (tok/s/chip) | Output Ceiling (tok/s/chip) |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
 | `glm_5_2_fp8` | 4 (`2x2x1`) | 153 | `1x2x2x1 (TP8 x EP8 x DCP8)` | 2.43 | 371.3 | 2,729.5 |
-| `glm_5_2_fp8` | 8 (`2x2x2`) | 612 | `1x2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.0 | 2,179.1 |
-| `glm_5_2_fp8` | 16 (`2x2x4`) | 1575 | `1x2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.0 | 2,179.1 |
+| `glm_5_2_fp8` | 8 (`2x2x2`) | 714 | `1x2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.0 | 2,179.1 |
+| `glm_5_2_fp8` | 16 (`2x2x4`) | 2187 | `1x2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.0 | 2,179.1 |
 | `glm_5_2_nvfp4` | 4 (`2x2x1`) | 169 | `1x2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 562.6 | 2,434.5 |
-| `glm_5_2_nvfp4` | 8 (`2x2x2`) | 648 | `1x2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 562.6 | 2,434.5 |
-| `glm_5_2_nvfp4` | 16 (`2x2x4`) | 1629 | `1x2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 562.6 | 2,434.5 |
+| `glm_5_2_nvfp4` | 8 (`2x2x2`) | 762 | `1x2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 562.6 | 2,434.5 |
+| `glm_5_2_nvfp4` | 16 (`2x2x4`) | 2285 | `1x2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 562.6 | 2,434.5 |
 | `qwen3_5_397b_fp8` | 4 (`2x2x1`) | 148 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |
-| `qwen3_5_397b_fp8` | 8 (`2x2x2`) | 523 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |
-| `qwen3_5_397b_fp8` | 16 (`2x2x4`) | 1288 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |
+| `qwen3_5_397b_fp8` | 8 (`2x2x2`) | 621 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |
+| `qwen3_5_397b_fp8` | 16 (`2x2x4`) | 1832 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |
 | `qwen3_5_397b_nvfp4` | 4 (`2x2x1`) | 169 | `1x2x2x1 (TP2 x DP4 x EP8)` | 2.89 | 1,255.3 | 5,391.4 |
-| `qwen3_5_397b_nvfp4` | 8 (`2x2x2`) | 568 | `1x2x2x1 (TP2 x DP4 x EP8)` | 2.89 | 1,255.3 | 5,391.4 |
-| `qwen3_5_397b_nvfp4` | 16 (`2x2x4`) | 1355 | `1x2x2x1 (TP2 x DP4 x EP8)` | 2.89 | 1,255.3 | 5,391.4 |
+| `qwen3_5_397b_nvfp4` | 8 (`2x2x2`) | 682 | `1x2x2x1 (TP2 x DP4 x EP8)` | 2.89 | 1,255.3 | 5,391.4 |
+| `qwen3_5_397b_nvfp4` | 16 (`2x2x4`) | 1958 | `1x2x2x1 (TP2 x DP4 x EP8)` | 2.89 | 1,255.3 | 5,391.4 |
