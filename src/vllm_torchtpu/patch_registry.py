@@ -72,6 +72,13 @@ PATCHES = (
         "vllm_torchtpu.distributed.pallas_shapes:install_pallas_shape_conversion",
         _ACTIVE,
     ),
+    # TODO: Remove once JAX includes `needs_layout_passes` in
+    # `jax._src.pallas.mosaic.lowering.PallasLoweringCacheKey`.
+    Patch(
+        "vllm_torchtpu.kernels.sparse_core.core_map_helper:"
+        "patch_jax_pallas_lowering_cache_key",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu.layers.adapter.custom_ops:_register_custom_ops", _ACTIVE),
     # Compilation and cache keys.
     # TODO(google-pytorch/torch_tpu#4892): Remove this patch once the pinned
