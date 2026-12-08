@@ -7990,6 +7990,9 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 out = self.gather_logprobs(dummy_logits, dummy_tokens)
                 synchronize_tensors(out.logprobs)
+                if self.model_config.max_logprobs > 0:
+                    out = self.gather_sampled_logprobs(dummy_logits, dummy_tokens)
+                    synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
                     dummy_logits,
@@ -8168,7 +8171,8 @@ class TPUModelRunner(GPUModelRunner):
 
         A verify step with logprobs runs `spec_logprob_row_tokens` at every
         (padded_logits_length, padded_num_reqs) bucket the rejection sampler
-        sees, then `gather_logprobs` (and the `logprob_token_ids` variants) over
+        sees, then `gather_logprobs`, `gather_sampled_logprobs` (when
+        `max_logprobs > 0`), and the `logprob_token_ids` variants over
         padded_logits_length rows, which `_precompile_gather_logprobs`
         (num_reqs buckets) does not cover.
         """
@@ -8204,6 +8208,9 @@ class TPUModelRunner(GPUModelRunner):
                 dummy_logits = self._dummy_logits(num_tokens)
                 out = self.gather_logprobs(dummy_logits, row_tokens)
                 synchronize_tensors(out.logprobs)
+                if self.model_config.max_logprobs > 0:
+                    out = self.gather_sampled_logprobs(dummy_logits, row_tokens)
+                    synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
                     dummy_logits,
@@ -10561,6 +10568,17 @@ class TPUModelRunner(GPUModelRunner):
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
             include_topk=True,
+        )
+
+    @helper_compile("gather_sampled_logprobs")
+    def gather_sampled_logprobs(
+        self, logits: torch.Tensor, sampled_tokens: torch.Tensor
+    ) -> LogprobsTensors:
+        """Gather only the sampled token's logprob and rank (width 1, no top-k)."""
+        return token_id_logprobs.gather_logprobs(
+            logits,
+            sampled_tokens,
+            include_topk=False,
         )
 
     @helper_compile("gather_logprobs_for_token_ids")

@@ -225,14 +225,23 @@ def gather_chunk_logprobs(
     row_starts: np.ndarray | None = None,
     row_counts: np.ndarray | None = None,
 ) -> LogprobsTensors:
-    """Dispatch a chunk's logprobs to the top-k, token-id, or mixed graph.
+    """Dispatch a chunk's logprobs to the matching compiled graph.
 
-    Chooses `runner.gather_logprobs` (width `1 + max_logprobs`) when `plan.width == 0`,
-    `runner.gather_logprobs_for_token_ids` (width `1 + plan.width`, no top-k)
-    when `not plan.include_topk`, and `runner.gather_logprobs_with_token_ids`
-    (width `1 + plan.width`) for mixed batches.
+    - `plan.width == 0`, `max_num_logprobs == 0`, `max_logprobs > 0`:
+      `runner.gather_sampled_logprobs` (width 1, no top-k).
+    - Other `plan.width == 0` steps: `runner.gather_logprobs` (width `1 + max_logprobs`,
+      or width 1 when `max_logprobs <= 0`).
+    - `plan.width > 0`, `not plan.include_topk`:
+      `runner.gather_logprobs_for_token_ids` (width `1 + plan.width`, no top-k).
+    - `plan.width > 0`, `plan.include_topk`:
+      `runner.gather_logprobs_with_token_ids` (width `1 + plan.width`).
     """
     if plan.width == 0:
+        if (
+            runner.input_batch.max_num_logprobs == 0
+            and runner.model_config.max_logprobs > 0
+        ):
+            return runner.gather_sampled_logprobs(logits, sampled_tokens)
         return runner.gather_logprobs(logits, sampled_tokens)
     chunk_req_ids = runner.input_batch.req_ids[cur_start_idx : cur_start_idx + num_reqs]
     target_ids_tpu, valid_mask_tpu, use_custom_tpu = stage_chunk_inputs(
@@ -319,7 +328,8 @@ def gather_logprobs(
     """Gather exact FP32 logprobs for sampled tokens plus top-k and/or custom IDs.
 
     Shared implementation behind `TPUModelRunner.gather_logprobs`,
-    `gather_logprobs_for_token_ids`, and `gather_logprobs_with_token_ids`.
+    `gather_sampled_logprobs`, `gather_logprobs_for_token_ids`, and
+    `gather_logprobs_with_token_ids`.
     `include_topk`, `max_logprobs`, and the presence of `target_token_ids` are
     static compile-time switches inside each `@torch.compile(fullgraph=True)`
     wrapper. Accepts flat 1D (`stage_chunk_inputs`) or 2D custom-ID inputs and

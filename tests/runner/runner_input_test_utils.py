@@ -478,6 +478,7 @@ def _make_sample_runner(
         TPUModelRunner.spec_gather_bonus_and_target_logits,
         TPUModelRunner.spec_logprob_row_tokens,
         TPUModelRunner.gather_logprobs,
+        TPUModelRunner.gather_sampled_logprobs,
         TPUModelRunner.gather_logprobs_for_token_ids,
         TPUModelRunner.gather_logprobs_with_token_ids,
         TPUModelRunner.maybe_wait_for_kv_save,
