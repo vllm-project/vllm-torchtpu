@@ -271,32 +271,36 @@ def _input_permutation(
     two traces' inputs differ beyond that.
 
     Only named graph inputs -- placeholders Dynamo read from a source and named
-    after it (``l_self_..._weight_``) -- are matched by name: two traces of one
-    model may lift the same buffers in a different order. A split subgraph's
-    intermediates are named after the parent graph's node in creation order
-    (``getitem_7``), so in another trace the same name can stand for a
-    different value; they keep their positions. When the named inputs differ,
-    or the intermediates are not at the same positions, every input is matched
-    by position, dtype and shape, as on main.
+    after it (``l_self_..._weight_``) -- are matched by name, dtype and shape,
+    wherever they sit: two traces of one model may lift the same buffers in a
+    different order, and ``split_module`` orders a subgraph's placeholders by
+    first use, so a lifted input can also move past an intermediate. A split
+    subgraph's intermediates are named after the parent graph's node in
+    creation order (``getitem_7``), so in another trace the same name can
+    stand for a different value; they are paired in their relative order and
+    must keep their dtype and shape. When that leaves an input unmatched,
+    every input is matched by position, dtype and shape, as on main.
     """
     if len(stored) != len(current):
         return None
     identity = list(range(len(stored)))
-    named = [i for i, graph_input in enumerate(stored) if graph_input.graph_input]
-    if named == [i for i, graph_input in enumerate(current) if graph_input.graph_input]:
-        stored_keys = _handover_inputs(stored)
-        current_keys = _handover_inputs(current)
-        position = {current_keys[i]: i for i in named}
-        perm = list(identity)
-        for i in named:
+    stored_keys = _handover_inputs(stored)
+    current_keys = _handover_inputs(current)
+    stored_named = [i for i in identity if stored[i].graph_input]
+    current_named = [j for j in identity if current[j].graph_input]
+    if len(stored_named) == len(current_named):
+        position = {current_keys[j]: j for j in current_named}
+        perm = [-1] * len(stored)
+        for i in stored_named:
             perm[i] = position.get(stored_keys[i], -1)
-        named_set = set(named)
-        unnamed_match = all(
-            stored_keys[i][1] == current_keys[i][1]
-            for i in identity
-            if i not in named_set
-        )
-        if unnamed_match and sorted(perm) == identity:
+        stored_unnamed = [i for i in identity if not stored[i].graph_input]
+        current_unnamed = [j for j in identity if not current[j].graph_input]
+        for i, j in zip(stored_unnamed, current_unnamed):
+            if stored_keys[i][1] == current_keys[j][1]:
+                perm[i] = j
+        # Names are unique within a graph and the two groups take disjoint
+        # positions, so perm is a permutation once every input is matched.
+        if -1 not in perm:
             return perm
     return identity if _signature(stored) == _signature(current) else None
 
@@ -441,7 +445,8 @@ def _handover_error(key: str, delta: str) -> ShapeSpecializationError:
     return ShapeSpecializationError(
         f"{key} was compiled by another trace of this model whose inputs "
         f"cannot be matched to this trace's ({delta}): named graph inputs are "
-        "matched by name, the rest by position, dtype and shape. Either the "
+        "matched by name and the rest in their order, all by dtype and shape, "
+        "or failing that every input by position. Either the "
         "graph is split, so its subgraph boundaries move with the "
         "specialization, or the two "
         "sides of a token-count branch lift different buffers; a bucket cannot "

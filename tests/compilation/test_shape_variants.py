@@ -130,6 +130,25 @@ class LiftOrderModel(nn.Module):
 
 
 @support_torch_compile(dynamic_arg_dims={"x": 0})
+class MovePastModel(nn.Module):
+    """A weight read after a split op, before the split op's output in the
+    trace of a two-wave bucket and after it in the trace of a one-wave bucket.
+    The subgraph after the split takes its inputs in order of first use, so
+    the weight, a graph input, moves past the split op's output, an
+    intermediate. Their shapes differ, so a positional match refuses."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.full((HIDDEN,), 2.0), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = SPLIT(x + 1.0)
+        waves = (x.shape[0] + 2047) // 2048
+        x = (self.scale + 1.0) * x if waves > 1 else x * self.scale
+        return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
 class TieredModel(nn.Module):
     """Three structures, so a graph that over-claims its buckets is caught."""
 
@@ -614,6 +633,59 @@ def test_real_split_graph_inputs_reorder_by_name_without_aot_compile(tmp_path):
     in_child(partial(_real_split_inputs_reorder_by_name, str(tmp_path), aot=False))
 
 
+def _real_split_input_moves_past_an_intermediate(cache_root):
+    config, backend = prepare(
+        cache_root, splitting_ops=["tpu_shape_variants_test::split"]
+    )
+    remembered = []
+    remember = shape_variants.remember
+
+    def recording(cache_dir, key, graph, runnable):
+        remembered.append(shape_variants._inputs(graph))
+        remember(cache_dir, key, graph, runnable)
+
+    shape_variants.remember = recording
+    model = build(MovePastModel, config)
+    assert warm(model, config) == 1
+
+    weight = ("torch.float32", (HIDDEN,))
+    tokens = ("torch.float32", ("?", HIDDEN))
+    # Whether the weight comes before the split op's output, per subgraph
+    # after the split; the two traces put it on opposite sides.
+    weight_first = set()
+    for inputs in remembered:
+        entries = [shape_variants._meta_entry(i.value) for i in inputs]
+        if weight in entries:
+            assert inputs[entries.index(weight)].graph_input
+            assert not inputs[entries.index(tokens)].graph_input
+            weight_first.add(entries.index(weight) < entries.index(tokens))
+    assert weight_first == {True, False}, weight_first
+    # The one-wave buckets were compiled by the first trace only and handed
+    # to the second, and each executable receives its inputs in its order.
+    assert sorted(backend.compiled) == [
+        (16, 0),
+        (16, 1),
+        (2048, 0),
+        (2048, 1),
+        (4096, 0),
+        (4096, 2),
+    ]
+    for num_tokens in BUCKETS:
+        ARG_ORDER.clear()
+        run(model, config, num_tokens)
+        assert ARG_ORDER and all(in_order for _, _, in_order in ARG_ORDER), (
+            num_tokens,
+            ARG_ORDER,
+        )
+
+
+def test_real_split_graph_input_moves_past_an_intermediate(tmp_path):
+    """Through vLLM's piecewise split: a lifted weight that moves past the
+    split op's output between two traces is matched by name, and the
+    handed-over bucket's call is reordered rather than refused."""
+    in_child(partial(_real_split_input_moves_past_an_intermediate, str(tmp_path)))
+
+
 def _warm_start_reuses_the_cache(cache_root):
     config, backend = prepare(cache_root)
     starts = count_starts()
@@ -1087,6 +1159,56 @@ def test_handover_refuses_named_inputs_moved_beside_a_changed_intermediate():
     current = _stub_graph(current_order, current_metas, named)
     with pytest.raises(shape_variants.ShapeSpecializationError, match="getitem_3"):
         session.get("dir", "key", current)
+
+
+@pytest.mark.parametrize(
+    "weight_shape", [(HIDDEN, 2), (4, HIDDEN)], ids=["own_shape", "its_shape"]
+)
+def test_handover_reorders_a_named_input_moved_past_an_intermediate(weight_shape):
+    """split_module orders a subgraph's placeholders by first use, so in
+    another trace a lifted weight can sit on the other side of an
+    intermediate. The weight is matched by name wherever it sits, whether
+    its dtype and shape differ from the intermediate's (by position, a
+    refusal) or equal them (by position, the two swapped)."""
+    metas = {
+        "getitem_3": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(*weight_shape, dtype=torch.bfloat16),
+        "l_self_bias_": torch.empty(2, dtype=torch.bfloat16),
+    }
+    named = dict.fromkeys(["l_self_weight_", "l_self_bias_"], GRAPHARG)
+    session = shape_variants.BucketExecutables()
+    received = []
+    stored = _stub_graph(["getitem_3", "l_self_weight_", "l_self_bias_"], metas, named)
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    current = _stub_graph(["l_self_weight_", "getitem_3", "l_self_bias_"], metas, named)
+    session.get("dir", "key", current)("weight", "x", "bias")
+    assert received == [("x", "weight", "bias")]
+
+
+def test_handover_pairs_intermediates_in_their_order_around_a_moved_input():
+    """Intermediates are paired in their relative order, by dtype and shape,
+    not by name: the second trace renumbered them, so getitem_7 and getitem_8
+    swapped names, and the weight moved in front of both."""
+    stored_metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(3, dtype=torch.int32),
+    }
+    current_metas = {
+        **stored_metas,
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_7": torch.empty(3, dtype=torch.int32),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    session = shape_variants.BucketExecutables()
+    received = []
+    stored_order = ["getitem_7", "l_self_weight_", "getitem_8"]
+    stored = _stub_graph(stored_order, stored_metas, named)
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    current_order = ["l_self_weight_", "getitem_8", "getitem_7"]
+    current = _stub_graph(current_order, current_metas, named)
+    session.get("dir", "key", current)("weight", "x", "meta")
+    assert received == [("x", "weight", "meta")]
 
 
 def test_handover_reorders_graph_inputs_that_carry_no_grapharg():
