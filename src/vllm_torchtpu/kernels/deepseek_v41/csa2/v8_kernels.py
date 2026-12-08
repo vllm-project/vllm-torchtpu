@@ -209,7 +209,7 @@ def _sc_worker_mp_off(
     rows_per_worker = (t_pad * 512) // workers
     tok_first = (jnp.arange(workers, dtype=jnp.int32) * jnp.int32(rows_per_worker)) >> 9
     r_lo = rb_pad[tok_first]
-    off = jnp.minimum((r_lo // 16) * 16, jnp.int32(mp_len - mp_win_len))
+    off = jnp.clip((r_lo // 16) * 16, jnp.int32(0), jnp.int32(mp_len - mp_win_len))
     return _pad_1d_16(off.astype(jnp.int32))
 
 
@@ -278,6 +278,7 @@ def _stage1_sc_gather_generic(
     mp_vmem_len = mp_win_len if sliced else mp_len
     assert mp_vmem_len is not None and mp_vmem_len <= mp_len
     lim_len = tok_lim_pad.shape[0]
+    total_recs = words_lo.shape[0] + (0 if words_hi is None else words_hi.shape[0])
 
     inputs = [words_lo, scales_lo]
     if two_bank:
@@ -313,6 +314,8 @@ def _stage1_sc_gather_generic(
         neg1_i32 = jnp.int32(-1)
         nine_i32 = jnp.int32(9)
         max_pg_i32 = jnp.int32(max_pg)
+        total_recs_i32 = jnp.int32(total_recs)
+        mp_vmem_max_i32 = jnp.int32(mp_vmem_len - 1)
         split_i32 = jnp.int32(words_lo.shape[0]) if two_bank else None
         shift_v = jnp.full((lanes,), r_shift, dtype=jnp.int32)
         mask_v = jnp.full((lanes,), r_mask, dtype=jnp.int32)
@@ -362,10 +365,20 @@ def _stage1_sc_gather_generic(
                     lax.shift_right_logical(sel_safe, shift_v), max_pg_i32
                 )
                 rem = lax.bitwise_and(sel_safe, mask_v)
-                fpg = rb_16 + pg_idx if multi else pg_idx
+                fpg_raw = rb_16 + pg_idx if multi else pg_idx
+                # Clamp so the VMEM gather is in bounds even on partial batches.
+                fpg = jnp.clip(fpg_raw, zero_i32, mp_vmem_max_i32)
                 pg_id = plsc.load_gather(mp_vmem, [fpg])
                 rec_raw = lax.shift_left(pg_id, shift_v) + rem
-                valid = ok_k & (pg_id >= zero_i32)
+                valid = (
+                    ok_k
+                    & (pg_id >= zero_i32)
+                    & (rec_raw >= zero_i32)
+                    & (rec_raw < total_recs_i32)
+                )
+                if sliced:
+                    in_win = (fpg_raw >= zero_i32) & (fpg_raw <= mp_vmem_max_i32)
+                    valid = valid & in_win
                 if two_bank:
                     assert rec_hi_vmem is not None
                     rec_vmem[slot, s] = jnp.where(
@@ -571,11 +584,19 @@ def _stage1_prep(
         # Physical records: any non-negative id of a live token is valid
         # (prepare_main_records contract).
         tok_lim = jnp.where(t_idx < qsl[-1], jnp.int32(0x7FFFFFFF), jnp.int32(0))
-    req = (
-        None
-        if B == 1
-        else jnp.sum(t_idx[:, None] >= qsl[None, 1:B], axis=1, dtype=jnp.int32)
-    )
+    req = None
+    if B > 1:
+        req = jnp.sum(t_idx[:, None] >= qsl[None, 1:B], axis=1, dtype=jnp.int32)
+        # Inactive pad tokens (t >= qsl[-1]) keep the last live request's row base
+        # instead of jumping to B - 1, so a worker's table slice never has to span the
+        # gap on partial / drain batches.
+        live = qsl[-1]
+        last_req = jnp.where(
+            live > jnp.int32(0),
+            req[jnp.clip(live - jnp.int32(1), 0, T - 1)],
+            jnp.int32(0),
+        )
+        req = jnp.where(t_idx < live, req, last_req)
     sel = (
         selected
         if pad == 0
@@ -2722,7 +2743,9 @@ def gather_csa2_kv_v8(
     row = jnp.maximum(selected, 0)
     base = jnp.zeros((T,), jnp.int32) if req is None else req * jnp.int32(C_m)
     page = mp_flat_pad[base[:, None] + jnp.minimum(row // main_page_records, C_m - 1)]
-    valid = ok & (page >= 0)
+    total_recs = words_lo.shape[0] + (0 if words_hi is None else words_hi.shape[0])
+    rec_full = page * main_page_records + row % main_page_records
+    valid = ok & (page >= 0) & (rec_full >= 0) & (rec_full < total_recs)
     rec = jnp.where(valid, page * main_page_records + row % main_page_records, 0)
     if two_bank:
         assert words_hi is not None and scales_hi is not None

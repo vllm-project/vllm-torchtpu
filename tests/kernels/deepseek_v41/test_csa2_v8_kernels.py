@@ -380,13 +380,15 @@ def test_gather_for_csa2_physical_records_match_prepare_main_records(sparsecore_
     _check_physical_records_gather()
 
 
-def _make_1m_context_gather(page_records=256, pool_pages=512):
+def _make_1m_context_gather(page_records=256, pool_pages=512, lengths=None):
     """1M-context Decode inputs: a (48, 2048) page table (98,304 entries, 384 KiB) over
-    a small physical pool.
+    a small physical pool. ``lengths`` (default 6 tokens per request) may contain zeros
+    to model partial / drain batches; tokens past ``sum(lengths)`` are inactive padding.
     """
     tokens, requests, columns = 288, 48, 2048
     rng = np.random.default_rng(23)
-    lengths = [6] * requests
+    lengths = [6] * requests if lengths is None else list(lengths)
+    assert len(lengths) == requests and sum(lengths) <= tokens
     starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
     positions = np.zeros((tokens,), np.int32)
     for r in range(requests):
@@ -395,7 +397,7 @@ def _make_1m_context_gather(page_records=256, pool_pages=512):
     limit = (positions + 1) // RATIO
     main_pages = rng.integers(1, pool_pages, size=(requests, columns)).astype(np.int32)
     selected = np.full((tokens, 512), -1, np.int32)
-    for t in range(tokens):
+    for t in range(int(starts[-1])):
         count = int(rng.integers(1, 513))
         selected[t, :count] = rng.choice(int(limit[t]), count, replace=False)
     latent = jnp.asarray(
@@ -714,6 +716,45 @@ def test_gather_for_csa2_1m_context_two_bank(sparsecore_device):
     )
 
 
+@pytest.mark.parametrize(
+    "lengths_case",
+    [
+        [6] * 47 + [0],
+        [6] * 26 + [0] * 22,
+        [6] + [0] * 47,
+        [0] * 48,
+        [6] * 30 + [3, 1, 2, 1] + [0] * 14,
+    ],
+    ids=["47-active", "26-active", "1-active", "0-active", "mixed-drain"],
+)
+def test_gather_for_csa2_1m_context_two_bank_partial_drain(
+    sparsecore_device, lengths_case
+):
+    """Partial / drain batches (inactive pad tokens) with a mpslice'd page table must
+    not gather out of the worker's VMEM window.
+    """
+    page_records = 256
+    words, scales, selected, main_pages, starts, positions = _make_1m_context_gather(
+        page_records, lengths=lengths_case
+    )
+    main = _split_main_banks(words, scales, main_pages, page_records)
+    assert v8_kernels.can_use_sc_gather_v8(selected, main["main_pages"], page_records)
+    sliced, _ = v8_kernels._sc_mp_window(288, 48, main["main_pages"].shape[1])
+    assert sliced
+    _assert_two_bank_gather(
+        main["words_banks"],
+        main["scales_banks"],
+        main["words"],
+        main["scales"],
+        selected,
+        main["main_pages"],
+        page_records,
+        starts,
+        positions,
+        None,
+    )
+
+
 @pytest.mark.parametrize("name", ["verify-288", "prefill-2048", "packed-2048"])
 def test_gather_then_csa2_two_bank_matches_pipeline(sparsecore_device, name):
     tokens, lengths, context = CASES[name]
@@ -860,6 +901,105 @@ def test_swa_v8_two_bank_matches_csa2(tpu, tokens, lengths, context, words_pool)
         case["sink"],
         case["cos_sin"],
         SCALE,
+    )
+    _close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "name,lengths",
+    [
+        ("fast-partial", [6] * 40 + [0] * 8),
+        ("general-mixed-drain", [6] * 30 + [3, 1, 2, 1] + [0] * 14),
+        ("general-single-req", [5] + [0] * 47),
+        ("general-empty", [0] * 48),
+    ],
+    ids=["fast-partial", "general-mixed-drain", "general-single-req", "general-empty"],
+)
+def test_swa_v8_verify6_two_bank_drain_and_general_path(tpu, name, lengths):
+    context = [300 + 37 * r % 97 for r in range(48)]
+    case = _make_case(288, lengths, context, seed=19)
+    single = _pack_swa_words(case["swa"])
+    banks = _split_swa(single)
+    assert banks[0].shape[0] != banks[1].shape[0]
+    assert v8_kernels.can_use_swa_v8(case["q"], banks, case["metadata"])
+    expected = csa2(
+        case["q"],
+        None,
+        None,
+        single,
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        _inverse_rope(case["cos_sin"], case["positions"]),
+        swa_metadata=case["metadata"],
+        scale=SCALE,
+        bq=6,
+    )
+    actual = v8_kernels.attend_swa_v8(
+        case["q"],
+        banks,
+        case["metadata"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        case["cos_sin"],
+        SCALE,
+    )
+    _close(actual, expected)
+
+
+@pytest.mark.parametrize("active_reqs", [47, 26, 1, 0])
+def test_decode1_two_bank_partial_drain(tpu, active_reqs):
+    lengths = [1] * active_reqs + [0] * (48 - active_reqs)
+    case = _two_bank_case(
+        _make_case(48, lengths, [200 + 61 * r % 311 for r in range(48)], seed=29)
+    )
+    swa_banks = case["swa_word_banks"]
+    assert v8_kernels.can_use_decode1_v8(case["q"], swa_banks, case["metadata"])
+    words, scales_rows128 = v8_kernels.gather_csa2_kv_v8(
+        case["words_banks"],
+        case["scales_banks"],
+        case["selected"],
+        case["main_pages"],
+        PAGE,
+        case["starts"],
+        case["positions"],
+        RATIO,
+    )
+    actual = v8_kernels.attend_decode1_v8(
+        case["q"],
+        words,
+        scales_rows128,
+        swa_banks,
+        case["metadata"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        case["cos_sin"],
+        SCALE,
+        main_lengths=None,
+    )
+    if active_reqs == 0:
+        out = np.asarray(actual, np.float32)
+        assert np.isfinite(out).all()
+        np.testing.assert_array_equal(out, np.zeros_like(out))
+        return
+    scales_2d = scales_rows128.reshape(48, 512)
+    counts = jnp.sum(scales_2d >= 0.0, axis=1, dtype=jnp.int32)
+    expected = csa2(
+        case["q"],
+        words,
+        jnp.maximum(scales_2d, 0.0),
+        _pack_swa_words(case["swa"]),
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        _inverse_rope(case["cos_sin"], case["positions"]),
+        swa_metadata=case["metadata"],
+        main_lengths=counts,
+        compress_ratio=RATIO,
+        scale=SCALE,
+        bq=6,
     )
     _close(actual, expected)
 
