@@ -71,8 +71,9 @@ Every commit keeps its author. Pull requests the stack's commits come from or po
 ## Hardware
 
 - One TPU v7x host with a 2x2x1 topology: 4 chips, 8 TPU devices (`TORCH_TPU_TOPOLOGY=2,2,1,2`).
-- Host memory: the host KV tier reserves `cpu_bytes_to_use` = 633507676160 bytes, so the host needs more RAM than
-  that. The serving container had 900Gi of memory and 180 CPUs.
+- Host memory: the host KV tier of the current host-order DMA server reserves `cpu_bytes_to_use` = 728533827584 bytes
+  (678.5 GiB; 633507676160 bytes in the stack's server below), so the host needs more RAM than that. The serving
+  container had 900Gi of memory and 180 CPUs.
 
 ## Software
 
