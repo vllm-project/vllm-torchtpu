@@ -2066,7 +2066,10 @@ def test_top_k_one_preserves_reference_and_interactivity_roles(
     assert len(payload["bound_families_by_concurrency"]["1"]) == len(full_families["1"])
     concurrency_top_k = payload["concurrency_top_k"]["1"]
     assert len(concurrency_top_k) == 1
-    assert concurrency_top_k[0]["frontier_role"] == "max_interactivity"
+    assert concurrency_top_k[0]["frontier_role"] in (
+        "max_interactivity",
+        "max_interactivity+max_throughput",
+    )
     assert concurrency_top_k[0]["margin_vs_rank1_pct"] == 0.0
 
     text_exit_code = cli.main(

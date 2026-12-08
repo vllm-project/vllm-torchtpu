@@ -1846,7 +1846,8 @@ def test_cli_pairs_max_instances_and_kv_offload_gb(
                 assert point["decode_pool"]["instances"] <= _EXPECTED_TWO_INSTANCES
                 assert point["decode_effective_prefix_hit_rate"] is not None
         else:
-            assert "P+" in captured.out
+            assert "P " in captured.out
+            assert " + D " in captured.out
             assert "# Dtypes:" in captured.out
 
     bundle = load_locked_bundle("glm_5_2_fp8.json")

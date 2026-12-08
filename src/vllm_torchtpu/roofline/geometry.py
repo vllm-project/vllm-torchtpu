@@ -1194,6 +1194,37 @@ def _extract_extended_fields(
     )
 
 
+def _require_strict_positive_int(mapping: Mapping[str, object], key: str) -> int:
+    """Validate and return a strict positive integer field from HF config mapping."""
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        msg = f"{key} must be a positive integer, got {val!r}"
+        raise ValueError(msg)
+    return val
+
+
+def _validate_present_geometry_fields(
+    text_config: Mapping[str, object],
+    config: Mapping[str, object],
+) -> tuple[int, int, int]:
+    """Validate required and present-optional core structural fields after identity."""
+    hidden = _require_strict_positive_int(text_config, "hidden_size")
+    num_layers = _require_strict_positive_int(text_config, "num_hidden_layers")
+    num_heads = _require_strict_positive_int(text_config, "num_attention_heads")
+    if "vocab_size" in text_config:
+        _require_strict_positive_int(text_config, "vocab_size")
+    elif "vocab_size" in config:
+        _require_strict_positive_int(config, "vocab_size")
+    raw_layer_types = text_config.get("layer_types")
+    if raw_layer_types is not None and (
+        isinstance(raw_layer_types, (str, bytes))
+        or not isinstance(raw_layer_types, Sequence)
+    ):
+        msg = f"layer_types must be a sequence of strings, got {raw_layer_types!r}"
+        raise ValueError(msg)
+    return hidden, num_layers, num_heads
+
+
 def _extract_geometry_for_identity(
     config: Mapping[str, object],
     identity: ModelIdentity,
@@ -1201,10 +1232,10 @@ def _extract_geometry_for_identity(
     """Extract ModelGeometry from cfg after identity and structural checks."""
     subconfig = _as_mapping(config.get("text_config"))
     text_config: Mapping[str, object] = subconfig if subconfig else config
+    hidden, num_layers, num_heads = _validate_present_geometry_fields(
+        text_config, config
+    )
     _validate_modeled_attention_variants(text_config)
-    hidden = _as_int(text_config["hidden_size"])
-    num_layers = _as_int(text_config["num_hidden_layers"])
-    num_heads = _as_int(text_config["num_attention_heads"])
     raw_kv_heads = text_config.get("num_key_value_heads")
     num_kv_heads = num_heads if raw_kv_heads is None else _as_int(raw_kv_heads)
     raw_head_dim = _as_int(text_config.get("head_dim"))
@@ -1302,7 +1333,7 @@ def _extract_geometry_for_identity(
 
 
 def _from_hf_config_dry_run(config: Mapping[str, object]) -> ModelGeometry:
-    """Extract ModelGeometry from an unlisted config without allowlist checks."""
+    """Private dry-run extractor for audit_hf_config on blocked unlisted configs."""
     _validate_structural_support(config)
     text_cfg = _validate_text_config(config)
     scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)

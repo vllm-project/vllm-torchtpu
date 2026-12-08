@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CLI entrypoint for physics lower bounds, ceiling export, and explain."""
+"""CLI entrypoint for physics hardware floors, ordering, inspect, and explain."""
 
 from __future__ import annotations
 
@@ -19,16 +19,21 @@ import argparse
 import json
 import math
 import sys
-from dataclasses import asdict, replace
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from .chips import (
     CHIPS,
+    JAX_VERSION,
     ChipSpec,
     SliceTopology,
+    chip_catalog,
+    get_solver_assumptions,
     load_chip_spec,
     override_chip_ici_bw,
+    topologies_for_chip,
 )
 from .constants import (
     BITS_PER_BYTE,
@@ -37,9 +42,11 @@ from .constants import (
     EXAMPLE_CONCURRENCIES,
     EXAMPLE_SLO_TIERS,
     EXPERT_DTYPE_BYTES,
+    INSPECT_SCHEMA,
     KV_DTYPE_BYTES,
     MIN_DISAGG_INSTANCES,
     NO_FEASIBLE_LAYOUT_WARNING,
+    SLO_VERDICT_RULED_OUT,
     STATE_DTYPE_BYTES,
     UNIT_GIGA,
     UNIT_KILO,
@@ -52,38 +59,48 @@ from .emit import (
     emit_ceiling_rows,
     format_solve_json,
     slice_per_concurrency,
+    top_layout_roles,
+    top_layouts,
 )
 from .families import (
+    _parse_layout_specs,
     attach_reference_report,
+    candidate_matches_layout,
+    candidate_sort_key,
+    ordered_candidates_by_concurrency,
     parse_layout,
     reference_layout_report,
 )
 from .geometry import (
-    ModelGeometry,
     UnsupportedArchitectureError,
     config_has_routed_experts,
     from_hf_config,
+    resolve_model_identity,
 )
-from .hf_loader import dtypes_from_hf_config, load_hf_config_with_identity
+from .hf_loader import (
+    apply_hf_overrides,
+    audit_hf_config,
+    dtypes_from_hf_config,
+    load_hf_config,
+    load_hf_config_with_identity,
+)
 from .modules import (
     Dtypes,
     HfConfigDiff,
-    LayoutAxes,
     Parallel,
     StepShape,
-    format_layout_label,
     raise_activation_mode,
     required_activation_mode,
 )
 from .occupancy import ExpertActivationModel, parse_activation_spec
 from .report import write_html
+from .schema import effective_slo_verdict, format_parallelism
 from .serving import ServingRequest, plan
 from .solver import (
     DISAGG_PAIRS_NOT_EVALUATED_CODE,
     EXAMPLE_SCENARIOS,
     NO_DISAGG_PAIR_FITS_BUDGET_CODE,
     ParetoPoint,
-    PoolMeshPlan,
     ScenarioOverrides,
     ServingPlan,
     SolveOptions,
@@ -98,194 +115,332 @@ from .step import FloorOptions, SpecShape, spec_cycle_floor, step_floor
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from .schema import ReferenceLayoutReport
+    from .emit import SolvePayload
+    from .geometry import ModelGeometry
+    from .schema import PoolMeshPlan, ReferenceLayoutReport
 
-_DTYPE_BYTES_TOL: float = 1e-12
+_DTYPE_BYTES_TOL: Final[float] = 1e-12
+_EXIT_EMPTY_FRONTIER: Final[int] = 1
+EXIT_ERROR: Final[int] = 2
+_ASSUMPTIONS_MIN_DESC_WIDTH: Final[int] = 36
+
+
+@dataclass(frozen=True, slots=True)
+class _CliModelContext:
+    """Resolved model source, config, geometry, chip, and topologies."""
+
+    source: str
+    config: dict[str, object]
+    geometry: ModelGeometry
+    chip: ChipSpec
+    topologies: dict[str, SliceTopology]
+
+
+@dataclass(frozen=True, slots=True)
+class _SolveRenderContext:
+    """Chip, dtypes, model label, and topologies for solve output rendering."""
+
+    chip: ChipSpec
+    dtypes: Dtypes
+    source: str
+    topologies: Mapping[str, SliceTopology] | None
+    html_ref_report: Mapping[str, object] | None = None
+
+
+def _parse_hf_overrides(raw: str | None) -> dict[str, object] | None:
+    """Parse optional ``--hf-overrides`` JSON object string into a dict."""
+    if raw is None:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        msg = f"--hf-overrides must be a JSON object, got {type(parsed).__name__}"
+        raise TypeError(msg)
+    return parsed
 
 
 def _add_model_source(parser: argparse.ArgumentParser) -> None:
-    """Add mutually exclusive --config or --model flags plus --hf-overrides."""
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--config", help="Path to HF config.json")
-    group.add_argument("--model", help="HF model ID, directory, or config.json")
+    """Attach optional ``--config`` / ``--model`` and ``--hf-overrides`` inputs."""
+    source_group = parser.add_mutually_exclusive_group(required=False)
+    source_group.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to local Hugging Face config.json file (unit: path, scope: model).",
+    )
+    source_group.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help=(
+            "Hugging Face model ID, local directory, or config.json path "
+            "(unit: id_or_path, scope: model)."
+        ),
+    )
     parser.add_argument(
         "--hf-overrides",
+        type=str,
         default=None,
-        help="JSON dict merged into the loaded HF config before validation.",
+        help=(
+            "JSON object merged into loaded HF config before validation "
+            "(unit: json_obj, scope: model)."
+        ),
+    )
+
+
+def _add_shared_chip_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    is_root: bool,
+) -> None:
+    """Attach chip selection, interconnect overrides, assumptions, and JSON flags."""
+    sup = argparse.SUPPRESS
+    parser.add_argument(
+        "--chip",
+        default="tpu7x" if is_root else sup,
+        choices=sorted(CHIPS),
+        help="Target TPU chip specification key (unit: enum, scope: chip).",
     )
     parser.add_argument(
         "--chip-spec",
-        default=None,
-        help="Path to declarative JSON chip specification overriding --chip.",
-    )
-
-
-def _add_dtype_override_args(parser: argparse.ArgumentParser) -> None:
-    """Add optional dtype overrides (default None = derived from HF config)."""
-    parser.add_argument(
-        "--weight-dtype",
-        default=None,
-        choices=tuple(sorted(WEIGHT_DTYPE_BYTES)),
+        type=Path,
+        default=None if is_root else sup,
         help=(
-            "Override dense projection weight dtype (default: from HF config; "
-            "narrowing keeps the config activation mode unless --act is passed)."
+            "Path to a JSON ChipSpec specification overriding --chip "
+            "(unit: path, scope: chip)."
         ),
     )
-    parser.add_argument(
-        "--expert-weight-dtype",
-        default=None,
-        choices=tuple(sorted(EXPERT_DTYPE_BYTES)),
-        help=(
-            "Override routed MoE expert weight dtype (default: from HF config; "
-            "narrowing keeps the config activation mode unless --act is passed)."
-        ),
-    )
-    parser.add_argument(
-        "--aux-dtype",
-        default=None,
-        choices=tuple(sorted(WEIGHT_DTYPE_BYTES)),
-        help=(
-            "Override router, MTP, and indexer auxiliary weight dtype "
-            "(default: from HF config)."
-        ),
-    )
-    parser.add_argument(
-        "--kv-dtype",
-        default=None,
-        choices=tuple(sorted(KV_DTYPE_BYTES)),
-        help=(
-            "Override KV cache dtype. Under the TPU serving bound default, "
-            "FP8-capable chips default unset or wider KV schemes to fp8; pass "
-            "bf16 to restore raw HF defaults."
-        ),
-    )
-    parser.add_argument(
-        "--state-dtype",
-        default=None,
-        choices=tuple(sorted(STATE_DTYPE_BYTES)),
-        help=(
-            "Override recurrent state dtype. Under the TPU serving bound default, "
-            "GDN states default to bf16 and KDA states stay fp32; pass fp32 to "
-            "restore raw HF defaults."
-        ),
-    )
-    parser.add_argument(
-        "--act",
-        "--act-dtype",
-        dest="act",
-        default=None,
-        choices=("a4", "a8", "a16", "fp4", "nvfp4", "fp8", "bf16", "bfloat16"),
-        help="Override matrix-unit activation precision peak (a4, a8, or a16).",
-    )
-
-
-def _add_common_args(parser: argparse.ArgumentParser) -> None:
-    """Add common serving and parallel execution flags to parser."""
-    _add_model_source(parser)
-    parser.add_argument(
-        "--chip",
-        default="tpu7x",
-        choices=sorted(CHIPS),
-        help="Built-in TPU chip hardware preset (default: tpu7x).",
-    )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        required=True,
-        default=None,
-        help="Tensor parallelism degree across model heads and MLP slices.",
-    )
-    parser.add_argument(
-        "--context",
-        type=int,
-        default=0,
-        help="Sequence context length in tokens (default: 0).",
-    )
-    parser.add_argument(
-        "--kv-split",
-        type=int,
-        default=1,
-        help="Intra-KV-head context split (DCP) degree (default: 1).",
-    )
-    parser.add_argument(
-        "--kv-merge",
-        default="ag_rs",
-        choices=("ag_rs", "exchange"),
-        help="Collective pattern for merging split KV partitions (default: ag_rs).",
-    )
-    parser.add_argument(
-        "--moe",
-        default="tp_slice",
-        choices=("tp_slice", "ep"),
-        help="MoE sharding strategy: tp_slice or ep (default: tp_slice).",
-    )
-    parser.add_argument(
-        "--moe-dispatch",
-        default="allreduce",
-        choices=("allreduce", "a2a_push", "ag_ep", "fused_rs"),
-        help="MoE collective dispatch implementation (default: allreduce).",
-    )
-    parser.add_argument(
-        "--residual",
-        default="replicated",
-        choices=("replicated", "sp"),
-        help=(
-            "Residual stream layout: replicated or sequence-parallel sp "
-            "(default: replicated)."
-        ),
-    )
-    parser.add_argument(
-        "--ar-algo",
-        default="one_shot",
-        choices=("one_shot", "two_shot", "ring"),
-        help="All-reduce collective lowering algorithm (default: one_shot).",
-    )
-    _add_dtype_override_args(parser)
     parser.add_argument(
         "--ici-bw-gbytes-per-s",
         "--ici-bw-gbps",
         dest="ici_bw_gbps",
         type=float,
-        default=None,
-        help="Override per-TensorCore ICI bandwidth in GB/s.",
+        default=None if is_root else sup,
+        help=(
+            "Override per-core ICI egress bandwidth in gigabytes per second "
+            "(unit: GB/s, scope: core)."
+        ),
     )
     parser.add_argument(
-        "--collective-latency-us",
+        "--dcn-gbit-per-s",
+        "--dcn-gbps",
+        dest="dcn_gbps",
         type=float,
-        default=None,
-        help="Optional per-collective dispatch latency override in microseconds.",
+        default=None if is_root else sup,
+        help=(
+            "Override per-chip DCN bandwidth in gigabits per second "
+            "(unit: Gbit/s, scope: chip)."
+        ),
+    )
+    parser.add_argument(
+        "--assumptions",
+        action="store_true",
+        default=False if is_root else sup,
+        help=(
+            "Print the hardware and solver constants catalog and exit "
+            "(unit: flag, scope: chip)."
+        ),
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output to stdout.",
+        default=False if is_root else sup,
+        help=(
+            "Emit machine-readable JSON output to stdout (unit: flag, scope: command)."
+        ),
     )
+    if is_root:
+        parser.add_argument(
+            "--max-num-batched-tokens",
+            type=int,
+            default=None,
+            help=(
+                "Mixed-mode prefill chunk token budget "
+                "(TrafficScenario.prefill_chunk; default: "
+                f"{DEFAULT_PREFILL_CHUNK}). Disagg prefill sizes its pipeline "
+                "chunks itself, so --mode disagg rejects this flag "
+                "(unit: tokens, scope: step)."
+            ),
+        )
+        _add_hbm_and_activation_args(parser, default=None)
+        parser.add_argument(
+            "--collective-latency-us",
+            type=float,
+            default=None,
+            help=(
+                "Optional per-hop ICI calibration latency added only to estimates "
+                "(unit: us, scope: hop)."
+            ),
+        )
 
 
-def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
-    """Add traffic scenario, SLO, and instance constraint flags."""
-    _add_model_source(parser)
+def _add_dtype_override_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_collective_latency: bool = True,
+) -> None:
+    """Attach optional weight, KV, state, activation, and latency override flags."""
     parser.add_argument(
-        "--chip",
-        default="tpu7x",
-        choices=sorted(CHIPS),
-        help="Built-in TPU chip hardware preset (default: tpu7x).",
+        "--weight-dtype",
+        choices=sorted(WEIGHT_DTYPE_BYTES),
+        default=None,
+        help=(
+            "Dense linear projection weight storage dtype (default: from HF "
+            "config; narrowing keeps the config activation mode unless --act "
+            "is passed; unit: dtype, scope: core)."
+        ),
     )
+    parser.add_argument(
+        "--expert-weight-dtype",
+        choices=sorted(EXPERT_DTYPE_BYTES),
+        default=None,
+        help=(
+            "Routed MoE expert weight storage dtype (default: from HF config; "
+            "narrowing keeps the config activation mode unless --act is "
+            "passed; unit: dtype, scope: core)."
+        ),
+    )
+    parser.add_argument(
+        "--aux-dtype",
+        choices=sorted(WEIGHT_DTYPE_BYTES),
+        default=None,
+        help=(
+            "Override auxiliary projection weight dtype (w_aux, e.g., MTP "
+            "projection and linear/MLA auxiliary projections, not router, "
+            "embedding, or LM-head; unit: dtype, scope: core)."
+        ),
+    )
+    parser.add_argument(
+        "--kv-dtype",
+        choices=sorted(KV_DTYPE_BYTES),
+        default=None,
+        help=(
+            "Override KV cache dtype. Under the TPU serving bound default, "
+            "FP8-capable chips default unset or wider KV schemes to fp8; pass "
+            "bf16 to restore raw HF defaults (unit: dtype, scope: core)."
+        ),
+    )
+    parser.add_argument(
+        "--state-dtype",
+        choices=sorted(STATE_DTYPE_BYTES),
+        default=None,
+        help=(
+            "Override recurrent state dtype. Under the TPU serving bound default, "
+            "GDN states default to bf16 and KDA states stay fp32; pass fp32 to "
+            "restore raw HF defaults (unit: dtype, scope: core)."
+        ),
+    )
+    parser.add_argument(
+        "--act-dtype",
+        "--act",
+        dest="act_dtype",
+        choices=("a4", "a8", "a16", "fp4", "nvfp4", "fp8", "bf16", "bfloat16"),
+        default=None,
+        help=(
+            "Matmul activation precision mode a4/fp4/nvfp4, a8/fp8, or a16/bf16 "
+            "(unit: enum, scope: core)."
+        ),
+    )
+    if include_collective_latency:
+        parser.add_argument(
+            "--collective-latency-us",
+            type=float,
+            default=argparse.SUPPRESS,
+            help=(
+                "Optional per-hop ICI calibration latency added only to estimates "
+                "(unit: us, scope: hop)."
+            ),
+        )
+
+
+def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    """Attach flags shared across the ``plan`` and ``explain`` subcommands."""
+    _add_model_source(parser)
+    _add_shared_chip_flags(parser, is_root=False)
+    parser.add_argument(
+        "--tp",
+        type=int,
+        default=None,
+        help=(
+            "Tensor parallel rank count across TensorCores (unit: ranks, scope: pool)."
+        ),
+    )
+    parser.add_argument(
+        "--context",
+        type=int,
+        default=0,
+        help=(
+            "Active KV context length per sequence in tokens "
+            "(unit: tokens, scope: request)."
+        ),
+    )
+    parser.add_argument(
+        "--kv-split",
+        type=int,
+        default=1,
+        help=(
+            "Decode context parallel KV split factor across ranks "
+            "(unit: ranks, scope: pool)."
+        ),
+    )
+    parser.add_argument(
+        "--kv-merge",
+        choices=("ag_rs", "exchange"),
+        default="ag_rs",
+        help=(
+            "Context parallel attention merge collective schedule "
+            "(unit: enum, scope: pool)."
+        ),
+    )
+    parser.add_argument(
+        "--moe",
+        choices=("tp_slice", "ep"),
+        default="tp_slice",
+        help="Routed MoE weight sharding mode across ranks (unit: enum, scope: pool).",
+    )
+    parser.add_argument(
+        "--moe-dispatch",
+        choices=("allreduce", "ag_ep", "a2a_push", "fused_rs"),
+        default="allreduce",
+        help=(
+            "MoE token dispatch and combine collective schedule "
+            "(unit: enum, scope: pool)."
+        ),
+    )
+    parser.add_argument(
+        "--residual",
+        choices=("replicated", "sp"),
+        default="replicated",
+        help=(
+            "Residual stream layout across tensor parallel ranks "
+            "(unit: enum, scope: pool)."
+        ),
+    )
+    parser.add_argument(
+        "--ar-algo",
+        choices=("one_shot", "two_shot", "ring"),
+        default="one_shot",
+        help="All-reduce collective algorithm on ICI links (unit: enum, scope: link).",
+    )
+    _add_dtype_override_args(parser)
+
+
+def _add_scenario_budget_args(parser: argparse.ArgumentParser) -> None:
+    """Attach cluster mode, chip/instance budget, SLO, and pin flags."""
     parser.add_argument(
         "--example-scenario",
-        default=None,
         choices=sorted(EXAMPLE_SCENARIOS),
-        help="Named traffic preset providing default ISL, OSL, hit rate, and SLOs.",
+        default=None,
+        help="Predefined traffic scenario preset name (unit: enum, scope: workload).",
     )
     parser.add_argument(
         "--mode",
+        choices=("mixed", "disagg", "auto"),
         default="auto",
-        choices=("auto", "mixed", "disagg"),
         help=(
             "Serving evaluation mode: auto evaluates mixed candidates and disagg "
             "pool tables; solve requires --pairs for paired disaggregated rows, "
-            "whereas ceiling enables pairs automatically in auto/disagg when "
-            "--max-chips is set."
+            "whereas ceiling enables pairs automatically in auto/disagg "
+            "(unit: enum, scope: cluster)."
         ),
     )
     parser.add_argument(
@@ -295,29 +450,8 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Total chip budget across all evaluated pool slices or disagg pairs "
-            "(--num-chips is an alias)."
-        ),
-    )
-    parser.add_argument(
-        "--prefill-topology",
-        type=str,
-        default=None,
-        help="Pin prefill pool slice topology name (e.g., 2x2x1).",
-    )
-    parser.add_argument(
-        "--decode-topology",
-        type=str,
-        default=None,
-        help="Pin decode pool slice topology name (e.g., 2x2x2).",
-    )
-    parser.add_argument(
-        "--pd",
-        type=str,
-        default=None,
-        help=(
-            "Pin disaggregated prefill:decode instance ratio as PREFILL:DECODE "
-            "(e.g., 1:1)."
+            "Maximum physical TPU chips available across all pools "
+            "(unit: chips, scope: cluster)."
         ),
     )
     parser.add_argument(
@@ -329,167 +463,221 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
             "prefill plus decode instances per disagg pair (2 <= P+D <= N with "
             "--pairs; allowed without --max-chips only in --mode disagg). "
             "Unset caps pair search at the default instance count and emits "
-            "PAIR_INSTANCES_CAPPED when --max-chips would allow more."
+            "PAIR_INSTANCES_CAPPED when --max-chips would allow more "
+            "(unit: instances, scope: cluster)."
         ),
     )
     parser.add_argument(
         "--example-slo-tier",
-        default="none",
         choices=sorted(EXAMPLE_SLO_TIERS),
-        help="SLO tier preset applied on top of --example-scenario (default: none).",
+        default="none",
+        help="Named TTFT/TPOT latency SLO preset tier (unit: enum, scope: workload).",
     )
     parser.add_argument(
         "--ttft-slo-ms",
         type=float,
         default=None,
-        help="Optional time-to-first-token SLO upper bound in milliseconds.",
+        help=(
+            "Target maximum Time To First Token SLO in milliseconds "
+            "(unit: ms, scope: request)."
+        ),
     )
     parser.add_argument(
         "--tpot-slo-ms",
         type=float,
         default=None,
-        help="Optional time-per-output-token SLO upper bound in milliseconds.",
+        help=(
+            "Target maximum Time Per Output Token SLO in milliseconds "
+            "(unit: ms, scope: request)."
+        ),
     )
+    parser.add_argument(
+        "--prefill-topology",
+        type=str,
+        default=None,
+        help="Target prefill pool slice mesh topology (unit: mesh_str, scope: pool).",
+    )
+    parser.add_argument(
+        "--decode-topology",
+        type=str,
+        default=None,
+        help="Target decode pool slice mesh topology (unit: mesh_str, scope: pool).",
+    )
+    parser.add_argument(
+        "--pd",
+        type=str,
+        default=None,
+        help=(
+            "Prefill:decode instance ratio (e.g. 1:1, 1:2) "
+            "(unit: ratio_str, scope: cluster)."
+        ),
+    )
+
+
+def _add_scenario_workload_args(parser: argparse.ArgumentParser) -> None:
+    """Attach sequence length, prefix caching, offload, and acceptance flags."""
     parser.add_argument(
         "--isl",
         type=int,
         default=None,
-        help="Input sequence length in tokens for custom or preset scenarios.",
+        help=(
+            "Input sequence length per request in tokens "
+            "(unit: tokens, scope: request)."
+        ),
     )
     parser.add_argument(
         "--osl",
         type=int,
         default=None,
-        help="Output sequence length in tokens for custom or preset scenarios.",
+        help=(
+            "Output sequence length per request in tokens "
+            "(unit: tokens, scope: request)."
+        ),
     )
     parser.add_argument(
         "--concurrency",
+        type=str,
         default=None,
-        help="Comma-separated active concurrency values (default: preset sweep).",
+        help=(
+            "Comma-separated list of concurrent request counts to evaluate "
+            "(unit: requests, scope: workload)."
+        ),
     )
     parser.add_argument(
         "--prefix-hit-rate",
         type=float,
         default=None,
-        help="Target prefix cache hit fraction in [0.0, 1.0].",
+        help=(
+            "Cached prefix token hit ratio in [0.0, 1.0] (unit: ratio, scope: request)."
+        ),
+    )
+    parser.add_argument(
+        "--kv-offload-gb",
+        type=float,
+        default=None,
+        help=(
+            "Host DRAM KV cache offloading capacity per instance in GiB "
+            "(unit: GiB, scope: host)."
+        ),
     )
     parser.add_argument(
         "--accept-len",
         type=float,
         default=None,
-        help="Mean accepted tokens per decode step (>= 1.0).",
+        help=(
+            "Mean accepted tokens per speculative verification step >= 1.0 "
+            "(unit: tokens/step, scope: request)."
+        ),
     )
     parser.add_argument(
         "--think-time-s",
         type=float,
         default=None,
         help=(
-            "Optional closed-loop client think pause between turns in seconds (>= 0.0)."
+            "Optional client think time between turns in seconds; omit for "
+            "open-loop mode (unit: s, scope: request)."
         ),
     )
     parser.add_argument(
         "--max-num-batched-tokens",
         type=int,
-        default=None,
+        default=argparse.SUPPRESS,
         help=(
             "Mixed-mode prefill chunk token budget (TrafficScenario.prefill_chunk; "
             f"default: {DEFAULT_PREFILL_CHUNK}). Disagg prefill sizes its "
-            "pipeline chunks itself, so --mode disagg rejects this flag."
+            "pipeline chunks itself, so --mode disagg rejects this flag "
+            "(unit: tokens, scope: step)."
         ),
     )
-    _add_dtype_override_args(parser)
-    parser.add_argument(
-        "--ici-bw-gbytes-per-s",
-        "--ici-bw-gbps",
-        dest="ici_bw_gbps",
-        type=float,
-        default=None,
-        help="Override per-TensorCore ICI bandwidth in GB/s.",
-    )
-    parser.add_argument(
-        "--dcn-gbit-per-s",
-        "--dcn-gbps",
-        dest="dcn_gbps",
-        type=float,
-        default=None,
-        help="Override per-chip DCN bandwidth in Gbit/s.",
-    )
-    parser.add_argument(
-        "--kv-offload-gb",
-        type=float,
-        default=None,
-        help="Host DRAM KV cache offloading capacity per instance in GiB.",
-    )
+
+
+def _add_hbm_and_activation_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default: object,
+) -> None:
+    """Attach shared HBM reserve/utilization and MoE activation CLI flags."""
     parser.add_argument(
         "--hbm-reserve-gb",
         type=float,
-        default=DEFAULT_HBM_RESERVE_GB,
+        default=default,
         help=(
             "GB of HBM reserved off-chip/runtime (theoretical bound default: "
-            "0.0 GB, using full per-core HBM capacity)."
+            "0.0 GB, using full per-core HBM capacity; unit: GB, scope: core)."
         ),
     )
     parser.add_argument(
         "--hbm-utilization",
         type=float,
-        default=1.0,
+        default=default,
         help=(
             "Fraction of per-core HBM capacity available to the solver in "
             "(0.0, 1.0] (default: 1.0, full per-core HBM; mutually exclusive "
-            "with --hbm-reserve-gb > 0)."
+            "with --hbm-reserve-gb > 0; unit: ratio, scope: core)."
         ),
     )
     parser.add_argument(
-        "--collective-latency-us",
-        type=float,
-        default=0.0,
-        help="Optional per-collective dispatch latency calibration in microseconds.",
-    )
-    parser.add_argument(
         "--moe-activation",
-        default="bernoulli",
-        help="MoE expert activation regime: bernoulli, pigeonhole, or hull:<path>.",
+        type=str,
+        default=default,
+        help=(
+            "Routed MoE expert activation envelope mode: pigeonhole, bernoulli, "
+            "or hull:<path> (unit: spec, scope: workload)."
+        ),
     )
-    parser.add_argument(
-        "--sort-by",
-        default="throughput",
-        choices=("throughput", "interactivity"),
-        help="Primary candidate ranking objective (default: throughput).",
-    )
-    parser.add_argument(
-        "--pairs",
-        action="store_true",
-        help="Evaluate disaggregated prefill+decode instance pairs in auto/disagg.",
-    )
-    parser.add_argument(
+
+
+def _add_scenario_override_args(parser: argparse.ArgumentParser) -> None:
+    """Attach optional memory reserve, dtype, latency, and MoE activation overrides."""
+    _add_hbm_and_activation_args(parser, default=argparse.SUPPRESS)
+    _add_dtype_override_args(parser)
+
+
+def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
+    """Attach scenario, budget, offload, and override flags."""
+    _add_model_source(parser)
+    _add_shared_chip_flags(parser, is_root=False)
+    _add_scenario_budget_args(parser)
+    _add_scenario_workload_args(parser)
+    _add_scenario_override_args(parser)
+
+
+def _add_solve_ordering_args(target: argparse.ArgumentParser) -> None:
+    """Register ordering and disagg-pairing flags shared by solve and ceiling."""
+    target.add_argument(
         "--top-k",
         type=int,
         default=None,
         help=(
-            "Keep at most top-K ranked rows per concurrency (tables, ceiling, "
-            "concurrency_top_k) and at most top-K global top_layouts in top_k "
-            "(frontier preserves the full Pareto set)."
+            "Optional cap on ordered layouts returned per concurrency; "
+            "omit to return all (unit: count, scope: command)."
         ),
     )
-    parser.add_argument(
-        "--json",
+    target.add_argument(
+        "--sort-by",
+        choices=("throughput", "interactivity"),
+        default="throughput",
+        help=(
+            "Primary ordering metric within each SLO group: throughput or "
+            "interactivity (unit: enum, scope: command)."
+        ),
+    )
+    target.add_argument(
+        "--pairs",
         action="store_true",
-        help="Emit machine-readable JSON output to stdout.",
-    )
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build argument parser for physics bounds, ceiling export, and explain."""
-    parser = argparse.ArgumentParser(
-        prog="python -m vllm_torchtpu.roofline",
-        description=(
-            "Compute physical lower bounds and uncalibrated serial-phase "
-            "layout rankings across TPU parallel configurations."
+        default=False,
+        help=(
+            "Evaluate full disaggregated prefill-decode instance pairs in "
+            "addition to per-pool tables (unit: flag, scope: command)."
         ),
     )
-    sub = parser.add_subparsers(dest="cmd", required=True)
 
-    solve_parser = sub.add_parser(
+
+def _add_solve_subparsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    """Register solve and ceiling subcommands."""
+    solve_parser = subparsers.add_parser(
         "solve",
         help=(
             "Prune with physical HBM bounds and order all physically legal "
@@ -507,22 +695,27 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_scenario_args(solve_parser)
+    _add_solve_ordering_args(solve_parser)
     solve_parser.add_argument(
         "--html",
         type=Path,
         default=None,
-        help="Write an offline HTML report to PATH.",
+        help=(
+            "Write a self-contained offline HTML report to file path "
+            "(unit: path, scope: command)."
+        ),
     )
     solve_parser.add_argument(
         "--reference-layout",
+        type=str,
         default=None,
         help=(
-            "Compare a reference layout (e.g. 'TP8 x EP8' or "
-            "'P: PP4 / D: TP8') against solver candidates."
+            "Reference layout to rank against search space "
+            "(unit: layout specification, scope: command)."
         ),
     )
 
-    ceiling_parser = sub.add_parser(
+    ceil_parser = subparsers.add_parser(
         "ceiling",
         help="Export uncalibrated physics candidate ceiling rows from solve.",
         description=(
@@ -533,9 +726,15 @@ def build_parser() -> argparse.ArgumentParser:
             "diffs print to stderr)."
         ),
     )
-    _add_scenario_args(ceiling_parser)
+    _add_scenario_args(ceil_parser)
+    _add_solve_ordering_args(ceil_parser)
 
-    plan_parser = sub.add_parser(
+
+def _add_plan_explain_inspect_subparsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    """Register plan, explain, and inspect subcommands."""
+    plan_parser = subparsers.add_parser(
         "plan",
         help=(
             "Compute hard physical step floors and uncalibrated serial "
@@ -552,23 +751,33 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(plan_parser)
     plan_parser.add_argument(
         "--concurrency",
-        default="1,4,16,64",
-        help="Comma-separated concurrency sweep values (default: 1,4,16,64).",
+        type=str,
+        default="1,4,8,16,32,64",
+        help=(
+            "Comma-separated decode batch concurrencies to evaluate "
+            "(unit: requests, scope: pool)."
+        ),
     )
     plan_parser.add_argument(
         "--spec-window",
         type=int,
         default=0,
-        help="Speculative draft token window size per cycle (default: 0).",
+        help=(
+            "Speculative draft token window k per verification step "
+            "(unit: tokens, scope: step)."
+        ),
     )
     plan_parser.add_argument(
         "--accept-len",
         type=float,
         default=None,
-        help="Mean accepted tokens per cycle (required when --spec-window > 0).",
+        help=(
+            "Mean accepted tokens per verification step when spec-window > 0 "
+            "(unit: tokens/step, scope: step)."
+        ),
     )
 
-    explain_parser = sub.add_parser(
+    explain_parser = subparsers.add_parser(
         "explain",
         help=(
             "Break down per-module physical HBM, FLOP, and ICI volumes for one step."
@@ -586,20 +795,49 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch",
         type=int,
         default=1,
-        help="Active step batch size in sequences (default: 1).",
+        help="Active sequence batch size per step (unit: requests, scope: step).",
     )
     explain_parser.add_argument(
         "--rows-per-seq",
         type=int,
         default=1,
-        help="Token rows processed per sequence in one step (default: 1).",
+        help=(
+            "Token rows processed per sequence in the step "
+            "(unit: tokens/seq, scope: step)."
+        ),
     )
     explain_parser.add_argument(
         "--spec-window",
         type=int,
         default=0,
-        help="Speculative draft window size for spec_cycle_floor (default: 0).",
+        help=(
+            "Speculative draft token window k per verification step "
+            "(unit: tokens, scope: step)."
+        ),
     )
+
+    inspect_parser = subparsers.add_parser(
+        "inspect",
+        help="Audit HF config onboarding readiness and parameter counts.",
+    )
+    _add_model_source(inspect_parser)
+    _add_shared_chip_flags(inspect_parser, is_root=False)
+    _add_dtype_override_args(inspect_parser, include_collective_latency=False)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build argument parser for physics floors, ordering, inspect, and explain."""
+    parser = argparse.ArgumentParser(
+        prog="python -m vllm_torchtpu.roofline",
+        description=(
+            "Compute physical lower bounds and uncalibrated serial-phase "
+            "layout rankings across TPU parallel configurations."
+        ),
+    )
+    _add_shared_chip_flags(parser, is_root=True)
+    subparsers = parser.add_subparsers(dest="cmd", required=False)
+    _add_solve_subparsers(subparsers)
+    _add_plan_explain_inspect_subparsers(subparsers)
     return parser
 
 
@@ -624,19 +862,226 @@ def _require_positive_int(name: str, value: int | None) -> None:
         raise ValueError(msg)
 
 
-def _parse_concurrencies(raw: str) -> tuple[int, ...]:
+def _validate_moe_activation_spec(spec: str) -> None:
+    """Validate --moe-activation syntax without requiring a loaded geometry."""
+    cleaned = spec.strip()
+    if cleaned in ("pigeonhole", "bernoulli"):
+        return
+    if cleaned.startswith("hull:"):
+        hull_path_str = cleaned[len("hull:") :].strip()
+        if not hull_path_str:
+            msg = "--moe-activation hull:<path> requires a non-empty file path"
+            raise ValueError(msg)
+        return
+    msg = (
+        f"Unsupported --moe-activation spec {spec!r}; "
+        "expected 'pigeonhole', 'bernoulli', or 'hull:<path>'"
+    )
+    raise ValueError(msg)
+
+
+def _validate_solver_override_flags(args: argparse.Namespace) -> None:
+    """Validate finite, range, and exclusivity bounds on root solver overrides."""
+    _require_positive_int(
+        "--max-num-batched-tokens", getattr(args, "max_num_batched_tokens", None)
+    )
+    hbm_reserve = getattr(args, "hbm_reserve_gb", None)
+    _require_non_negative_finite("--hbm-reserve-gb", hbm_reserve)
+    hbm_util = getattr(args, "hbm_utilization", None)
+    if hbm_util is not None:
+        if not math.isfinite(hbm_util) or hbm_util <= 0.0 or hbm_util > 1.0:
+            msg = f"--hbm-utilization must be finite and in (0.0, 1.0], got {hbm_util}"
+            raise ValueError(msg)
+        if hbm_reserve is not None and hbm_reserve > 0.0 and hbm_util < 1.0:
+            msg = (
+                "--hbm-reserve-gb and --hbm-utilization are mutually exclusive "
+                f"(got hbm_reserve_gb={hbm_reserve}, hbm_utilization={hbm_util})"
+            )
+            raise ValueError(msg)
+    _require_non_negative_finite(
+        "--collective-latency-us", getattr(args, "collective_latency_us", None)
+    )
+    moe_act = getattr(args, "moe_activation", None)
+    if moe_act is not None:
+        _validate_moe_activation_spec(str(moe_act))
+
+
+def _apply_chip_overrides(chip: ChipSpec, args: argparse.Namespace) -> ChipSpec:
+    """Apply CLI ICI and DCN interconnect overrides cleanly onto ``chip``."""
+    out = chip
+    if args.ici_bw_gbps is not None:
+        out = override_chip_ici_bw(out, args.ici_bw_gbps * UNIT_GIGA)
+    if args.dcn_gbps is not None:
+        _require_positive_finite("--dcn-gbit-per-s", args.dcn_gbps)
+        out = replace(
+            out,
+            dcn_bw=(args.dcn_gbps * UNIT_GIGA) / BITS_PER_BYTE,
+            dcn_host_gbit_per_s=args.dcn_gbps * float(max(1, out.chips_per_host)),
+            dcn_bw_overridden=True,
+        )
+    return out
+
+
+def _apply_assumptions_cli_overrides(
+    solver_assumptions: list[dict[str, object]],
+    args: argparse.Namespace,
+) -> list[dict[str, object]]:
+    """Reflect active CLI constraint and calibration overrides in solver assumptions."""
+    hbm_reserve = args.hbm_reserve_gb
+    hbm_util = args.hbm_utilization
+    chunk_tok = args.max_num_batched_tokens
+    coll_lat = args.collective_latency_us
+    moe_act = args.moe_activation
+    override_map: dict[str, object] = {}
+    if hbm_reserve is not None:
+        override_map["hbm_reserve_gb"] = hbm_reserve
+    if chunk_tok is not None:
+        override_map["prefill_chunk_tokens"] = chunk_tok
+    if coll_lat is not None:
+        override_map["collective_latency_us"] = coll_lat
+    if moe_act is not None:
+        override_map["ep_uniform_routing"] = moe_act
+    rows: list[dict[str, object]] = []
+    seen_util = False
+    for row in solver_assumptions:
+        updated = dict(row)
+        name = str(updated.get("name", ""))
+        if name in override_map:
+            updated["value"] = override_map[name]
+        if name == "hbm_utilization" and hbm_util is not None:
+            updated["value"] = hbm_util
+            seen_util = True
+        rows.append(updated)
+    if hbm_util is not None and not seen_util:
+        rows.append(
+            {
+                "name": "hbm_utilization",
+                "flag": "--hbm-utilization",
+                "kind": "constraint",
+                "value": hbm_util,
+                "unit": "ratio",
+                "description": (
+                    "Fraction of per-core HBM capacity available to the solver "
+                    "in (0.0, 1.0]."
+                ),
+                "source": "cli",
+            }
+        )
+    return rows
+
+
+def _render_assumptions_view(
+    chip: ChipSpec,
+    *,
+    as_json: bool,
+    args: argparse.Namespace | None = None,
+) -> int:
+    """Render the live hardware and solver constants catalog."""
+    catalog = chip_catalog(chip)
+    solver_assumptions = get_solver_assumptions(chip)
+    if args is not None:
+        solver_assumptions = _apply_assumptions_cli_overrides(solver_assumptions, args)
+    if as_json:
+        payload = {
+            "chip": chip.name,
+            "jax_version": JAX_VERSION,
+            "catalog": catalog,
+            "solver_assumptions": solver_assumptions,
+        }
+        sys.stdout.write(json.dumps(payload, allow_nan=False) + "\n")
+        return 0
+    cat_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+    for name, entry in catalog.items():
+        val = entry["value"]
+        val_str = f"{val:.4g}" if isinstance(val, float) else str(val)
+        display_str = str(entry.get("display") or f"{val_str} {entry['unit']}")
+        cat_rows.append(
+            (
+                name,
+                display_str,
+                val_str,
+                str(entry["unit"]),
+                str(entry["scope"]),
+                str(entry["kind"]),
+                str(entry.get("description") or ""),
+                str(entry["source"]),
+            )
+        )
+    cat_w = [
+        max(len(hdr), *(len(row[idx]) for row in cat_rows))
+        for idx, hdr in enumerate(
+            ("name", "display", "raw_value", "unit", "scope", "kind", "description")
+        )
+    ]
+    cat_w[6] = max(_ASSUMPTIONS_MIN_DESC_WIDTH, cat_w[6])
+    sys.stdout.write(
+        f"Constants catalog for chip={chip.name} (jax_version={JAX_VERSION}):\n"
+    )
+    sys.stdout.write(
+        f"{'name':<{cat_w[0]}}  {'display':<{cat_w[1]}}  "
+        f"{'raw_value':>{cat_w[2]}}  {'unit':<{cat_w[3]}}  "
+        f"{'scope':<{cat_w[4]}}  {'kind':<{cat_w[5]}}  "
+        f"{'description':<{cat_w[6]}}  source\n"
+    )
+    for row in cat_rows:
+        sys.stdout.write(
+            f"{row[0]:<{cat_w[0]}}  {row[1]:<{cat_w[1]}}  "
+            f"{row[2]:>{cat_w[2]}}  {row[3]:<{cat_w[3]}}  "
+            f"{row[4]:<{cat_w[4]}}  {row[5]:<{cat_w[5]}}  "
+            f"{row[6]:<{cat_w[6]}}  {row[7]}\n"
+        )
+    assump_rows: list[tuple[str, str, str, str, str, str, str]] = []
+    for item in solver_assumptions:
+        raw_val = item.get("value")
+        val_txt = f"{raw_val:.4g}" if isinstance(raw_val, float) else str(raw_val)
+        assump_rows.append(
+            (
+                str(item.get("name", "")),
+                str(item.get("flag", "")),
+                str(item.get("kind", "")),
+                val_txt,
+                str(item.get("unit", "")),
+                str(item.get("source", "")),
+                str(item.get("description", "")),
+            )
+        )
+    assump_w = [
+        max(len(hdr), *(len(row[idx]) for row in assump_rows))
+        for idx, hdr in enumerate(("name", "flag", "kind", "value", "unit", "source"))
+    ]
+    sys.stdout.write("\nSolver assumptions:\n")
+    sys.stdout.write(
+        f"{'name':<{assump_w[0]}}  {'flag':<{assump_w[1]}}  "
+        f"{'kind':<{assump_w[2]}}  {'value':<{assump_w[3]}}  "
+        f"{'unit':<{assump_w[4]}}  {'source':<{assump_w[5]}}  description\n"
+    )
+    for row in assump_rows:
+        sys.stdout.write(
+            f"{row[0]:<{assump_w[0]}}  {row[1]:<{assump_w[1]}}  "
+            f"{row[2]:<{assump_w[2]}}  {row[3]:<{assump_w[3]}}  "
+            f"{row[4]:<{assump_w[4]}}  {row[5]:<{assump_w[5]}}  {row[6]}\n"
+        )
+    return 0
+
+
+def _parse_concurrencies(raw_conc: str | None) -> tuple[int, ...] | None:
     """Parse a non-empty comma-separated list of positive unique concurrency ints."""
-    values = tuple(dict.fromkeys(int(item) for item in raw.split(",") if item.strip()))
-    if not values or any(val < 1 for val in values):
-        msg = f"--concurrency must contain positive integers (>= 1), got {raw!r}"
+    if raw_conc is None:
+        return None
+    concs = tuple(
+        dict.fromkeys(int(item) for item in raw_conc.split(",") if item.strip())
+    )
+    if not concs or any(val < 1 for val in concs):
+        msg = f"--concurrency must contain positive integers (>= 1), got {raw_conc!r}"
         raise ValueError(msg)
-    return values
+    return concs
 
 
-def _resolve_scenario(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
+def _build_cli_scenario(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
 ) -> TrafficScenario:
-    """Validate CLI flags and build the target TrafficScenario."""
+    """Build TrafficScenario directly from CLI flags or named scenario preset."""
     _require_positive_finite("--ttft-slo-ms", args.ttft_slo_ms)
     _require_positive_finite("--tpot-slo-ms", args.tpot_slo_ms)
     _require_non_negative_finite("--think-time-s", args.think_time_s)
@@ -644,9 +1089,7 @@ def _resolve_scenario(
     if args.example_scenario is None and args.example_slo_tier != "none":
         msg = "--example-slo-tier requires --example-scenario"
         raise ValueError(msg)
-    concurrencies = (
-        _parse_concurrencies(args.concurrency) if args.concurrency is not None else None
-    )
+    concs = _parse_concurrencies(args.concurrency)
     if args.example_scenario is not None:
         return build_example_scenario(
             args.example_scenario,
@@ -654,14 +1097,14 @@ def _resolve_scenario(
             overrides=ScenarioOverrides(
                 isl=args.isl,
                 osl=args.osl,
-                concurrencies=concurrencies,
+                concurrencies=concs,
                 prefix_hit_rate=args.prefix_hit_rate,
                 accept_len=args.accept_len,
                 think_time_s=args.think_time_s,
                 prefill_chunk=args.max_num_batched_tokens,
                 ttft_slo_ms=args.ttft_slo_ms,
                 tpot_slo_ms=args.tpot_slo_ms,
-                kv_offload_gb=vars(args).get("kv_offload_gb"),
+                kv_offload_gb=args.kv_offload_gb,
             ),
         )
     if (
@@ -681,9 +1124,7 @@ def _resolve_scenario(
         prefix_hit_rate=args.prefix_hit_rate,
         accept_len=args.accept_len,
         think_time_s=args.think_time_s,
-        concurrencies=(
-            concurrencies if concurrencies is not None else EXAMPLE_CONCURRENCIES
-        ),
+        concurrencies=concs if concs is not None else EXAMPLE_CONCURRENCIES,
         kv_working_set_turns=1.0,
         prefill_chunk=(
             args.max_num_batched_tokens
@@ -692,21 +1133,7 @@ def _resolve_scenario(
         ),
         ttft_slo_ms=args.ttft_slo_ms,
         tpot_slo_ms=args.tpot_slo_ms,
-        kv_offload_gb=vars(args).get("kv_offload_gb") or 0.0,
-    )
-
-
-def _format_pool_axes(pool: PoolMeshPlan) -> str:
-    """Format non-trivial parallelism axes for a pool summary label."""
-    return format_layout_label(
-        LayoutAxes(
-            tp=pool.tp,
-            dp=pool.dp,
-            ep=pool.ep,
-            pp=pool.pp,
-            pcp=pool.pcp,
-            kv_split=pool.kv_split,
-        )
+        kv_offload_gb=args.kv_offload_gb if args.kv_offload_gb is not None else 0.0,
     )
 
 
@@ -726,38 +1153,49 @@ def _format_hf_config_diffs(dtypes: Dtypes) -> str:
     return f"# HF config diffs: {diff_parts}\n"
 
 
-def _format_pool_label(point: ParetoPoint) -> str:
-    """Format one candidate's pools as instances x topology(axes).
+def _render_ceiling_cmd(
+    args: argparse.Namespace,
+    serving_plan: ServingPlan,
+    *,
+    dtypes: Dtypes,
+) -> int:
+    """Write uncalibrated candidate ceiling rows as JSON array or JSON lines."""
+    ceiling_rows = emit_ceiling_rows(serving_plan, top_k=args.top_k)
+    if dtypes.hf_config_diffs:
+        sys.stderr.write(_format_hf_config_diffs(dtypes))
+    _write_warnings(serving_plan.warnings)
+    if not ceiling_rows:
+        if not serving_plan.warnings:
+            _write_warnings((NO_FEASIBLE_LAYOUT_WARNING,))
+        if args.json:
+            sys.stdout.write("[]\n")
+        return _EXIT_EMPTY_FRONTIER
+    if args.json:
+        sys.stdout.write(json.dumps(ceiling_rows, allow_nan=False) + "\n")
+        return 0
+    for row in ceiling_rows:
+        sys.stdout.write(json.dumps(row, allow_nan=False) + "\n")
+    return 0
 
-    Args:
-        point: Mixed or disagg candidate.
 
-    Returns:
-        ``<n>x<topology>(<axes>)P+<n>x<topology>(<axes>)D`` for a pair, else
-        ``<n>x<topology>(<axes>)``.
-    """
+def _format_pool_label(pool: PoolMeshPlan) -> str:
+    """Format one pool's instance count, topology, and parallelism axes."""
+    prefix = f"{pool.instances}x " if pool.instances > 1 else ""
+    return f"{prefix}{pool.topology} {format_parallelism(asdict(pool))}"
+
+
+def _format_point_pools_label(point: ParetoPoint) -> str:
+    """Format prefill/decode pool label pair for one ParetoPoint."""
     if point.prefill_pool is not None:
         return (
-            f"{point.prefill_pool.instances}x{point.prefill_pool.topology}"
-            f"({_format_pool_axes(point.prefill_pool)})P+"
-            f"{point.decode_pool.instances}x{point.decode_pool.topology}"
-            f"({_format_pool_axes(point.decode_pool)})D"
+            f"P {_format_pool_label(point.prefill_pool)} + "
+            f"D {_format_pool_label(point.decode_pool)}"
         )
-    return (
-        f"{point.decode_pool.instances}x{point.decode_pool.topology}"
-        f"({_format_pool_axes(point.decode_pool)})"
-    )
+    return _format_pool_label(point.decode_pool)
 
 
 def _format_solve_settings(serving_plan: ServingPlan) -> str:
-    """Format the HBM setting, active spec_k, and recommended layout lines.
-
-    Args:
-        serving_plan: Solved serving plan.
-
-    Returns:
-        Two ``#``-prefixed text lines, each ending in a newline.
-    """
+    """Format HBM settings, active spec_k, and recommended layout lines."""
     spec_text = f", spec_k={serving_plan.spec_k}" if serving_plan.spec_k > 0 else ""
     lines = [
         f"# Settings: hbm_utilization={serving_plan.hbm_utilization:g}, "
@@ -783,7 +1221,8 @@ def _format_solve_settings(serving_plan: ServingPlan) -> str:
     else:
         lines.append(
             f"# Recommended: {recommended.mode} c={recommended.concurrency} "
-            f"chips={recommended.total_chips} {_format_pool_label(recommended)} "
+            f"chips={recommended.total_chips} "
+            f"{_format_point_pools_label(recommended)} "
             f"qps={recommended.request_rate_qps:.3f} "
             f"ttft_ms={recommended.est_ttft_ms:.1f} "
             f"tpot_ms={recommended.est_tpot_ms:.2f}\n"
@@ -791,82 +1230,264 @@ def _format_solve_settings(serving_plan: ServingPlan) -> str:
     return "".join(lines)
 
 
-def _dispatch_ceiling(
+def _find_reference_candidate(
+    serving_plan: ServingPlan,
+    ref_report: Mapping[str, object] | None,
+    selected_points: Sequence[ParetoPoint],
+    parsed_ref: Mapping[str, Mapping[str, int]] | None,
+) -> tuple[ParetoPoint | None, str]:
+    """Return reference candidate outside top-k and its pool label when found."""
+    if (
+        ref_report is None
+        or not bool(ref_report.get("found"))
+        or bool(ref_report.get("ruled_out"))
+    ):
+        return (None, "")
+    ref_concurrency = ref_report.get("concurrency")
+    raw_layout = str(ref_report.get("layout", "")).strip()
+    if raw_layout:
+        layout_map, layout_topos = _parse_layout_specs(raw_layout)
+    elif parsed_ref is not None:
+        layout_map, layout_topos = parsed_ref, None
+    else:
+        return (None, "")
+    matching = [
+        cand
+        for cand in serving_plan.candidates
+        if cand.concurrency == ref_concurrency
+        and candidate_matches_layout(cand, layout_map, layout_topos)
+    ]
+    if not matching:
+        return (None, "")
+    candidate = min(
+        matching,
+        key=lambda cand: candidate_sort_key(cand, serving_plan.sort_by),
+    )
+    selected_ids = {id(point) for point in selected_points}
+    if id(candidate) in selected_ids:
+        return (None, "")
+    return (candidate, _format_point_pools_label(candidate))
+
+
+def _render_solve_ascii_table(
+    serving_plan: ServingPlan,
+    top_k: int | None,
+    ref_report: Mapping[str, object] | None,
+    parsed_ref: Mapping[str, Mapping[str, int]] | None,
+) -> None:
+    """Write ordered candidate layouts as an aligned terminal table."""
+    selected_points = top_layouts(serving_plan, top_k=top_k)
+    annotated = top_layout_roles(
+        selected_points, serving_plan.frontier, sort_by=serving_plan.sort_by
+    )
+    pool_labels = [_format_point_pools_label(point) for point, _, _ in annotated]
+    reference_candidate, reference_pools_label = _find_reference_candidate(
+        serving_plan,
+        ref_report,
+        selected_points,
+        parsed_ref,
+    )
+    all_labels = pool_labels + (
+        [reference_pools_label] if reference_pools_label else []
+    )
+    if not annotated and reference_candidate is None:
+        return
+    role_labels = [role for _point, role, _margin in annotated] + (
+        ["reference"] if reference_candidate is not None else []
+    )
+    role_col_width = max(len("role"), *(len(lbl) for lbl in role_labels))
+    pool_col_width = max([len("pools"), *(len(label) for label in all_labels)])
+    sys.stdout.write(
+        f"{'rank':>4}  {'role':<{role_col_width}}  {'mode':<7}  "
+        f"{'concurrency':>11}  {'chips':>5}  {'pools':<{pool_col_width}}  "
+        f"{'est_int_tok_s':>13}  {'out_tok_chip':>12}  "
+        f"{'out_tok_slice':>13}  {'est_qps':>9}  "
+        f"{'bound_tpot_ms':>13}  {'est_ttft_ms':>11}  {'est_tpot_ms':>11}\n",
+    )
+    for rank, ((point, role, _margin), pools) in enumerate(
+        zip(annotated, pool_labels, strict=True), 1
+    ):
+        sys.stdout.write(
+            f"{rank:>4}  {role:<{role_col_width}}  {point.mode:<7}  "
+            f"{point.concurrency:>11}  {point.total_chips:>5}  "
+            f"{pools:<{pool_col_width}}  "
+            f"{point.est_interactivity_tok_s:>13.2f}  "
+            f"{point.output_throughput_per_chip:>12.1f}  "
+            f"{point.output_throughput_per_slice:>13.1f}  "
+            f"{point.request_rate_qps:>9.3f}  "
+            f"{point.bound_tpot_ms:>13.2f}  "
+            f"{point.est_ttft_ms:>11.1f}  {point.est_tpot_ms:>11.2f}\n",
+        )
+    if reference_candidate is not None:
+        sys.stdout.write(
+            f"{'-':>4}  {'reference':<{role_col_width}}  "
+            f"{reference_candidate.mode:<7}  "
+            f"{reference_candidate.concurrency:>11}  "
+            f"{reference_candidate.total_chips:>5}  "
+            f"{reference_pools_label:<{pool_col_width}}  "
+            f"{reference_candidate.est_interactivity_tok_s:>13.2f}  "
+            f"{reference_candidate.output_throughput_per_chip:>12.1f}  "
+            f"{reference_candidate.output_throughput_per_slice:>13.1f}  "
+            f"{reference_candidate.request_rate_qps:>9.3f}  "
+            f"{reference_candidate.bound_tpot_ms:>13.2f}  "
+            f"{reference_candidate.est_ttft_ms:>11.1f}  "
+            f"{reference_candidate.est_tpot_ms:>11.2f}\n",
+        )
+
+
+def _write_reference_summary(ref_report: Mapping[str, object] | None) -> None:
+    """Write reference-layout diagnostic summary line in text mode."""
+    if ref_report is None:
+        return
+    if bool(ref_report.get("ruled_out")):
+        sys.stdout.write(
+            f"reference {ref_report['layout']}: "
+            f"enumerated, ruled out by SLO ({ref_report['rejected_by']})\n"
+        )
+    elif bool(ref_report.get("found")):
+        concurrency = ref_report.get("concurrency")
+        concurrency_part = f"c={concurrency}, " if concurrency is not None else ""
+        sys.stdout.write(
+            f"reference {ref_report['layout']}: "
+            f"{concurrency_part}"
+            f"tpot_bound_rank={ref_report['rank_by_tpot_bound']}/"
+            f"{ref_report['candidates']}, "
+            f"tput_rank={ref_report['rank_by_estimated_throughput']}/"
+            f"{ref_report['candidates']}\n"
+        )
+    else:
+        sys.stdout.write(
+            f"reference {ref_report['layout']}: "
+            f"not found ({ref_report['rejected_by']})\n"
+        )
+
+
+def _render_pool_records_table(
+    serving_plan: ServingPlan,
+    top_k: int | None,
+) -> None:
+    """Write per-pool prefill and decode floor records when pairs are omitted."""
+    visible_prefill = slice_per_concurrency(serving_plan.prefill_pools, top_k)
+    visible_decode = slice_per_concurrency(serving_plan.decode_pools, top_k)
+    rows: list[tuple[str, str, str, str, str, str, str, str, str, str]] = []
+    for record in (*visible_prefill, *visible_decode):
+        mark = "*" if record.is_pareto else ""
+        pool_lbl = _format_pool_label(record.pool)
+        ttft_s = f"{record.ttft_ms:.1f}" if record.ttft_ms is not None else "-"
+        tpot_s = f"{record.tpot_ms:.2f}" if record.tpot_ms is not None else "-"
+        rows.append(
+            (
+                record.role,
+                str(record.concurrency),
+                str(record.pool.chips_per_instance),
+                mark,
+                pool_lbl,
+                f"{record.output_throughput_per_chip:.1f}",
+                f"{record.output_throughput_per_slice:.1f}",
+                f"{record.request_rate_per_instance:.3f}",
+                ttft_s,
+                tpot_s,
+            )
+        )
+    headers = (
+        "role",
+        "concurrency",
+        "chips",
+        "pareto",
+        "pool",
+        "out_tok_chip",
+        "out_tok_slice",
+        "qps_inst",
+        "ttft_ms",
+        "tpot_ms",
+    )
+    widths = [
+        max(len(hdr), *(len(row[idx]) for row in rows)) if rows else len(hdr)
+        for idx, hdr in enumerate(headers)
+    ]
+    sys.stdout.write(
+        f"{'role':<{widths[0]}}  {'concurrency':>{widths[1]}}  "
+        f"{'chips':>{widths[2]}}  {'pareto':>{widths[3]}}  "
+        f"{'pool':<{widths[4]}}  {'out_tok_chip':>{widths[5]}}  "
+        f"{'out_tok_slice':>{widths[6]}}  {'qps_inst':>{widths[7]}}  "
+        f"{'ttft_ms':>{widths[8]}}  {'tpot_ms':>{widths[9]}}\n"
+    )
+    for row in rows:
+        sys.stdout.write(
+            f"{row[0]:<{widths[0]}}  {row[1]:>{widths[1]}}  "
+            f"{row[2]:>{widths[2]}}  {row[3]:>{widths[3]}}  "
+            f"{row[4]:<{widths[4]}}  {row[5]:>{widths[5]}}  "
+            f"{row[6]:>{widths[6]}}  {row[7]:>{widths[7]}}  "
+            f"{row[8]:>{widths[8]}}  {row[9]:>{widths[9]}}\n"
+        )
+
+
+def _render_concurrency_ordered_lines(
+    serving_plan: ServingPlan,
+    top_k: int | None,
+) -> None:
+    """Write one-rank-per-line ordered candidate summaries per concurrency."""
+    ordered = ordered_candidates_by_concurrency(serving_plan, top_k=top_k)
+    if not ordered:
+        return
+    sys.stdout.write("# Ordered Candidates by Concurrency\n")
+    for concurrency, points in ordered.items():
+        sys.stdout.write(f"# c={concurrency}:\n")
+        for rank, point in enumerate(points, 1):
+            label = _format_point_pools_label(point)
+            ruled_tag = (
+                " | [ruled_out]"
+                if effective_slo_verdict(point) == SLO_VERDICT_RULED_OUT
+                else ""
+            )
+            sys.stdout.write(
+                f"#   #{rank} {label} | bound_tpot_ms={point.bound_tpot_ms:.2f} "
+                f"| interactivity={point.est_interactivity_tok_s:.1f} tok/s "
+                f"| out_tok_chip={point.output_throughput_per_chip:.1f} tok/s/chip "
+                f"| min_decode_seqs={point.min_decode_seqs:.1f}{ruled_tag}\n"
+            )
+
+
+def _build_solve_payload_for_cli(
     args: argparse.Namespace,
     serving_plan: ServingPlan,
+    render_ctx: _SolveRenderContext,
+    ref_report: Mapping[str, object] | None,
     *,
-    dtypes: Dtypes | None = None,
-) -> int:
-    """Write uncalibrated candidate ceiling rows as JSON array or JSON lines."""
-    ceiling_rows = emit_ceiling_rows(serving_plan, top_k=args.top_k)
-    if dtypes is not None and dtypes.hf_config_diffs:
-        sys.stderr.write(_format_hf_config_diffs(dtypes))
-    if serving_plan.warnings:
-        _write_warnings(serving_plan.warnings)
-    if not ceiling_rows:
-        if not serving_plan.warnings:
-            _write_warnings((NO_FEASIBLE_LAYOUT_WARNING,))
-        if args.json:
-            sys.stdout.write("[]\n")
-        return 1
-    if args.json:
-        sys.stdout.write(json.dumps(ceiling_rows, allow_nan=False) + "\n")
-        return 0
-    for ceiling_row in ceiling_rows:
-        sys.stdout.write(json.dumps(ceiling_row, allow_nan=False) + "\n")
-    return 0
-
-
-def _parse_pd_ratio(
-    raw_pd: str | None,
-    parser: argparse.ArgumentParser,
-) -> tuple[int, int] | None:
-    """Parse optional --pd PREFILL:DECODE string into positive integer pair."""
-    if raw_pd is None:
+    untruncated: bool = False,
+) -> SolvePayload | None:
+    """Build solve payload for HTML or JSON emission when requested."""
+    if args.html is None and not args.json:
         return None
-    parts = raw_pd.split(":")
-    expected_parts = 2
-    if len(parts) != expected_parts:
-        parser.error(f"--pd must be PREFILL:DECODE, got {raw_pd!r}")
-    try:
-        prefill_instances, decode_instances = int(parts[0]), int(parts[1])
-    except ValueError:
-        parser.error(f"--pd must contain integer counts, got {raw_pd!r}")
-    if prefill_instances < 1 or decode_instances < 1:
-        parser.error(f"--pd counts must be >= 1, got {raw_pd!r}")
-    return (prefill_instances, decode_instances)
+    eff_top_k = None if untruncated else args.top_k
+    payload = build_solve_payload(
+        serving_plan,
+        chip=render_ctx.chip,
+        dtypes=render_ctx.dtypes,
+        model=render_ctx.source,
+        top_k=eff_top_k,
+        topologies=render_ctx.topologies,
+    )
+    if ref_report is not None:
+        return attach_reference_report(payload, ref_report)
+    return payload
 
 
-def _parse_cli_activation(
-    spec: str,
-    parser: argparse.ArgumentParser,
-    geometry: ModelGeometry,
-) -> ExpertActivationModel:
-    """Parse --moe-activation CLI spec, reporting usage errors via parser."""
-    try:
-        return parse_activation_spec(spec, geometry)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-
-def _write_solve_text_output(
+def _write_solve_text_preamble(
     serving_plan: ServingPlan,
-    dtypes: Dtypes | None = None,
-    ref_report: ReferenceLayoutReport | None = None,
-    *,
-    top_k: int | None = None,
-) -> int:
-    """Write solve warnings to stderr and formatted table rows to stdout."""
-    _write_warnings(serving_plan.warnings)
-    if dtypes is not None:
-        sys.stdout.write(
-            f"# Dtypes: w_dense={dtypes.w_dense_dtype} ({dtypes.w_dense_source}), "
-            f"w_expert={dtypes.w_expert_dtype} ({dtypes.w_expert_source}), "
-            f"kv={dtypes.kv_dtype} ({dtypes.kv_source}), "
-            f"state={dtypes.state_dtype} ({dtypes.state_source}), act={dtypes.act}\n"
-        )
-        if dtypes.hf_config_diffs:
-            sys.stdout.write(_format_hf_config_diffs(dtypes))
+    dtypes: Dtypes,
+) -> None:
+    """Write active dtypes, HF config diffs, and ruled-out SLO summary lines."""
+    sys.stdout.write(
+        f"# Dtypes: dense={dtypes.w_dense_dtype} ({dtypes.w_dense:.6g}B, "
+        f"{dtypes.w_dense_source}), expert={dtypes.w_expert_dtype} "
+        f"({dtypes.w_expert:.6g}B, {dtypes.w_expert_source}), "
+        f"kv={dtypes.kv_dtype} ({dtypes.kv:.6g}B, {dtypes.kv_source}), "
+        f"state={dtypes.state_dtype} ({dtypes.state:.6g}B, {dtypes.state_source}), "
+        f"act={dtypes.act}\n"
+    )
+    if dtypes.hf_config_diffs:
+        sys.stdout.write(_format_hf_config_diffs(dtypes))
     sys.stdout.write(_format_solve_settings(serving_plan))
     if serving_plan.ruled_out_candidates:
         ruled_concs = ",".join(
@@ -879,295 +1500,74 @@ def _write_solve_text_output(
             f"# Ruled out by SLO: {len(serving_plan.ruled_out_candidates)} "
             f"candidate(s) (concurrencies: {ruled_concs})\n"
         )
-    visible_candidates = slice_per_concurrency(serving_plan.candidates, top_k)
-    if visible_candidates:
-        sys.stdout.write(
-            f"{'mode':<7}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pools':<32}  "
-            f"{'est_int_tok_s':>13}  {'out_tok_chip':>12}  {'out_tok_slice':>13}  "
-            f"{'est_qps':>9}  {'est_ttft_ms':>11}  {'est_tpot_ms':>11}\n"
-        )
-        for point in visible_candidates:
-            pools = _format_pool_label(point)
-            mark = "*" if point.is_pareto else ""
-            sys.stdout.write(
-                f"{point.mode:<7}  {point.concurrency:>5}  {point.total_chips:>5}  "
-                f"{mark:>6}  {pools:<32}  {point.est_interactivity_tok_s:>13.2f}  "
-                f"{point.output_throughput_per_chip:>12.1f}  "
-                f"{point.output_throughput_per_slice:>13.1f}  "
-                f"{point.request_rate_qps:>9.3f}  "
-                f"{point.est_ttft_ms:>11.1f}  {point.est_tpot_ms:>11.2f}\n"
-            )
-    has_paired = any(point.prefill_pool is not None for point in visible_candidates)
-    pool_rows = len(serving_plan.prefill_pools) + len(serving_plan.decode_pools)
-    if pool_rows and has_paired:
-        sys.stdout.write(
-            f"# {pool_rows} prefill/decode pool rows omitted because pairs are "
-            "shown; pass --json for the pool tables.\n"
-        )
-    if pool_rows and not has_paired:
-        if visible_candidates:
-            sys.stdout.write("\n")
-        sys.stdout.write(
-            f"{'role':<8}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pool':<28}  "
-            f"{'out_tok_chip':>12}  {'out_tok_slice':>13}  {'qps_inst':>9}  "
-            f"{'ttft_ms':>10}  {'tpot_ms':>10}\n"
-        )
-        visible_prefill = slice_per_concurrency(serving_plan.prefill_pools, top_k)
-        visible_decode = slice_per_concurrency(serving_plan.decode_pools, top_k)
-        for record in (*visible_prefill, *visible_decode):
-            mark = "*" if record.is_pareto else ""
-            pool_lbl = f"{record.pool.topology}({_format_pool_axes(record.pool)})"
-            ttft_text = (
-                f"{record.ttft_ms:>10.1f}"
-                if record.ttft_ms is not None
-                else f"{'-':>10}"
-            )
-            tpot_text = (
-                f"{record.tpot_ms:>10.2f}"
-                if record.tpot_ms is not None
-                else f"{'-':>10}"
-            )
-            sys.stdout.write(
-                f"{record.role:<8}  {record.concurrency:>5}  "
-                f"{record.pool.chips_per_instance:>5}  {mark:>6}  {pool_lbl:<28}  "
-                f"{record.output_throughput_per_chip:>12.1f}  "
-                f"{record.output_throughput_per_slice:>13.1f}  "
-                f"{record.request_rate_per_instance:>9.3f}  "
-                f"{ttft_text}  {tpot_text}\n"
-            )
-    _write_reference_summary(ref_report)
-    return 0
 
 
-def _dispatch_solve(
+def _render_solve_output(
     args: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    config: dict[str, object],
-    *,
-    model_ref: str | None = None,
+    serving_plan: ServingPlan,
+    render_ctx: _SolveRenderContext,
+    ref_report: Mapping[str, object] | None,
+    parsed_ref: Mapping[str, Mapping[str, int]] | None,
 ) -> int:
-    """Execute the solve or ceiling subcommand and write JSON or table output."""
-    if args.max_num_batched_tokens is not None and args.mode == "disagg":
-        parser.error(
-            "--max-num-batched-tokens only bounds mixed-mode chunked prefill; "
-            "disagg prefill sizes pipeline chunks automatically."
-        )
-    scenario = _resolve_scenario(args, parser)
-    pd_ratio = _parse_pd_ratio(args.pd, parser)
-    has_pins = bool(args.prefill_topology and args.decode_topology and pd_ratio)
-    if not (
-        args.max_chips is not None
-        or has_pins
-        or (
-            args.mode == "disagg"
-            and (args.pairs or args.cmd == "ceiling")
-            and args.max_instances is not None
-        )
-    ):
-        parser.error(
-            "--max-chips or complete pins (--prefill-topology, "
-            "--decode-topology, --pd) is required unless running "
-            "--mode disagg --pairs with --max-instances."
-        )
-    _require_positive_int("--max-chips", args.max_chips)
-    _require_positive_int("--max-instances", args.max_instances)
-    if args.pairs and args.mode == "mixed":
-        parser.error("--pairs needs --mode auto or --mode disagg.")
-    include_pairs = bool(args.pairs) or (
-        args.cmd == "ceiling" and args.mode in ("auto", "disagg")
-    )
-    if (
-        args.max_instances is not None
-        and args.cmd == "solve"
-        and args.mode == "disagg"
-        and not include_pairs
-    ):
-        parser.error(
-            "--max-instances without --pairs does not apply to disagg pools; "
-            "pass --pairs or use --mode mixed."
-        )
-    if (
-        include_pairs
-        and args.max_instances is not None
-        and args.max_instances < MIN_DISAGG_INSTANCES
-    ):
-        parser.error(
-            f"--max-instances must be >= {MIN_DISAGG_INSTANCES} with pairs "
-            "(one prefill and one decode instance)."
-        )
-    _require_positive_int("--top-k", args.top_k)
-    _require_non_negative_finite("--hbm-reserve-gb", args.hbm_reserve_gb)
-    chip, custom_topos = _resolve_chip_and_topos(args)
-    chip = _apply_chip_overrides(chip, args)
-    resolved_dtypes = resolve_dtypes_from_args(args, config, chip=chip)
-    if args.cmd == "solve" and args.reference_layout is not None:
-        try:
-            parse_layout(args.reference_layout)
-        except ValueError as err:
-            parser.error(f"invalid --reference-layout: {err}")
-    geometry = from_hf_config(config, model_ref=model_ref)
-    _require_non_negative_finite("--collective-latency-us", args.collective_latency_us)
-    activation_model = _parse_cli_activation(args.moe_activation, parser, geometry)
-    solve_opts = SolveOptions(
-        mode=args.mode,
-        max_chips=args.max_chips,
-        max_instances=args.max_instances,
-        hbm_reserve_gb=args.hbm_reserve_gb,
-        collective_latency_s=args.collective_latency_us * UNIT_MICRO,
-        activation_model=activation_model,
-        topologies=tuple(custom_topos.values()) if custom_topos else None,
-        sort_by=args.sort_by,
-        include_pairs=include_pairs,
-        prefill_topology=args.prefill_topology,
-        decode_topology=args.decode_topology,
-        pd_ratio=pd_ratio,
-        hbm_utilization=args.hbm_utilization,
-    )
-    serving_plan = solve_serving_plan(
-        geometry,
-        resolved_dtypes,
-        chip,
-        scenario,
-        solve_opts,
-    )
-    if args.cmd == "ceiling":
-        return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
-    model_source = args.model if args.model is not None else (model_ref or args.config)
-    ref_report = _build_reference_report_for_cli(
-        args.reference_layout,
-        geometry,
-        serving_plan,
-        (chip, solve_opts),
-        top_k=args.top_k,
-    )
+    """Render solve subcommand HTML, JSON, or text table and return exit code."""
     payload = (
-        build_solve_payload(
-            serving_plan,
-            chip=chip,
-            dtypes=resolved_dtypes,
-            model=model_source,
-            top_k=args.top_k,
-            topologies=custom_topos,
-        )
-        if (args.html is not None or args.json)
+        _build_solve_payload_for_cli(args, serving_plan, render_ctx, ref_report)
+        if args.json
         else None
     )
-    if payload is not None and ref_report is not None:
-        payload = attach_reference_report(payload, ref_report)
-    if args.html is not None and payload is not None:
-        write_html(payload, args.html)
+    if args.html is not None:
+        html_ref = (
+            render_ctx.html_ref_report
+            if render_ctx.html_ref_report is not None
+            else ref_report
+        )
+        html_payload = (
+            payload
+            if args.top_k is None and payload is not None
+            else _build_solve_payload_for_cli(
+                args,
+                serving_plan,
+                render_ctx,
+                html_ref,
+                untruncated=True,
+            )
+        )
+        if html_payload is not None:
+            write_html(html_payload, args.html)
+    _write_warnings(serving_plan.warnings)
     if args.json and payload is not None:
         sys.stdout.write(format_solve_json(payload) + "\n")
         return 0
-    return _write_solve_text_output(
-        serving_plan,
-        dtypes=resolved_dtypes,
-        ref_report=ref_report,
-        top_k=args.top_k,
-    )
-
-
-def _build_reference_report_for_cli(
-    ref_layout: str | None,
-    geometry: ModelGeometry,
-    serving_plan: ServingPlan,
-    chip_and_opts: tuple[ChipSpec, SolveOptions],
-    *,
-    top_k: int | None = None,
-) -> ReferenceLayoutReport | None:
-    """Build optional reference-layout diagnostic report for solve CLI."""
-    if ref_layout is None:
-        return None
-    chip, solve_opts = chip_and_opts
-    resolved_ref = parse_layout(ref_layout)
-    ref_opts = (
-        replace(solve_opts, max_chips=serving_plan.budget)
-        if solve_opts.max_chips is None and serving_plan.budget > 0
-        else solve_opts
-    )
-    topos = resolve_solve_topologies(ref_opts, chip=chip)
-    rejected_by = explain_layout_rejection(
-        geometry,
-        resolved_ref,
-        topos,
-        ref_opts,
-        concurrencies=serving_plan.scenario.concurrencies,
-    )
-    return reference_layout_report(
-        serving_plan,
-        ref_layout,
-        rejected_by,
-        top_k=top_k,
-    )
-
-
-def _write_reference_summary(ref_report: ReferenceLayoutReport | None) -> None:
-    """Write reference-layout summary line to stdout in text mode."""
-    if ref_report is None:
-        return
-    if bool(ref_report.get("ruled_out")):
-        sys.stdout.write(
-            f"reference {ref_report['layout']}: enumerated, ruled out by SLO\n"
+    _write_solve_text_preamble(serving_plan, render_ctx.dtypes)
+    if serving_plan.candidates:
+        _render_solve_ascii_table(
+            serving_plan,
+            args.top_k,
+            ref_report,
+            parsed_ref,
         )
-        return
-    if ref_report["found"]:
-        concurrency = ref_report["concurrency"]
-        concurrency_part = f"c={concurrency}, " if concurrency is not None else ""
-        sys.stdout.write(
-            f"reference {ref_report['layout']}: "
-            f"{concurrency_part}"
-            f"tpot_bound_rank={ref_report['rank_by_tpot_bound']}/"
-            f"{ref_report['candidates']}, "
-            f"tput_rank={ref_report['rank_by_estimated_throughput']}/"
-            f"{ref_report['candidates']}\n"
+        _write_reference_summary(ref_report)
+        _render_concurrency_ordered_lines(serving_plan, args.top_k)
+        has_paired = any(
+            point.prefill_pool is not None for point in serving_plan.candidates
         )
-        return
+        pool_rows = len(serving_plan.prefill_pools) + len(serving_plan.decode_pools)
+        if pool_rows and has_paired:
+            sys.stdout.write(
+                f"# {pool_rows} prefill/decode pool rows omitted because pairs are "
+                "shown; pass --json for the pool tables.\n"
+            )
+        elif pool_rows:
+            _render_pool_records_table(serving_plan, args.top_k)
+    else:
+        if serving_plan.prefill_pools or serving_plan.decode_pools:
+            _render_pool_records_table(serving_plan, args.top_k)
+        _write_reference_summary(ref_report)
     sys.stdout.write(
-        f"reference {ref_report['layout']}: not found ({ref_report['rejected_by']})\n"
+        "# Note: bound_* columns are hard physical lower bounds; "
+        "est_* columns are model estimates.\n",
     )
-
-
-def _apply_chip_overrides(chip: ChipSpec, args: argparse.Namespace) -> ChipSpec:
-    """Apply explicit CLI bandwidth overrides to a ChipSpec."""
-    if args.ici_bw_gbps is not None:
-        chip = override_chip_ici_bw(chip, args.ici_bw_gbps * UNIT_GIGA)
-    dcn_gbps = vars(args).get("dcn_gbps")
-    if dcn_gbps is not None:
-        _require_positive_finite("--dcn-gbit-per-s", dcn_gbps)
-        chip = replace(
-            chip,
-            dcn_bw=(dcn_gbps * UNIT_GIGA) / BITS_PER_BYTE,
-            dcn_host_gbit_per_s=dcn_gbps * float(max(1, chip.chips_per_host)),
-            dcn_bw_overridden=True,
-        )
-    return chip
-
-
-def _resolve_chip_and_topos(
-    args: argparse.Namespace,
-) -> tuple[ChipSpec, dict[str, SliceTopology] | None]:
-    """Resolve (ChipSpec, optional topologies) from --chip-spec or --chip."""
-    if args.chip_spec is not None:
-        chip, topos = load_chip_spec(args.chip_spec)
-        return chip, topos
-    return CHIPS[args.chip], None
-
-
-def _resolve_chip_spec(args: argparse.Namespace) -> ChipSpec:
-    """Resolve ChipSpec from --chip-spec JSON path or built-in --chip name."""
-    chip, _ = _resolve_chip_and_topos(args)
-    return chip
-
-
-def _parse_hf_overrides(raw: str | None) -> dict[str, object] | None:
-    """Parse optional --hf-overrides JSON string into a dict."""
-    if raw is None:
-        return None
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        msg = f"--hf-overrides must be a JSON object, got {type(parsed).__name__}"
-        raise TypeError(msg)
-    return parsed
+    return 0
 
 
 _DTYPE_LABEL_ALIASES: dict[str, str] = {
@@ -1319,7 +1719,7 @@ def _apply_act_override_or_infer(
     weights_changed: bool,
     has_routed_experts: bool = True,
 ) -> Dtypes:
-    """Apply an explicit --act, or raise the activation mode after weight overrides.
+    """Apply explicit --act-dtype/--act or raise activation mode after weight changes.
 
     Args:
         dtypes: Dtypes after weight, expert, and aux overrides.
@@ -1333,10 +1733,13 @@ def _apply_act_override_or_infer(
         the changed weights require. The config mode is never lowered, and is
         left as is when no dense or expert format changed.
     """
-    if args.act is not None:
-        if args.act in ("a4", "fp4", "nvfp4"):
+    act_override = getattr(args, "act_dtype", None)
+    if act_override is None:
+        act_override = getattr(args, "act", None)
+    if act_override is not None:
+        if act_override in ("a4", "fp4", "nvfp4"):
             return replace(dtypes, act="a4")
-        if args.act in ("a8", "fp8"):
+        if act_override in ("a8", "fp8"):
             return replace(dtypes, act="a8")
         return replace(dtypes, act="a16")
     if not weights_changed:
@@ -1398,12 +1801,13 @@ def resolve_dtypes_from_args(
         dtypes.w_dense,
     ):
         weights_changed = True
-        w_bytes = WEIGHT_DTYPE_BYTES[args.weight_dtype]
+        weight_dtype = str(args.weight_dtype)
+        w_bytes = WEIGHT_DTYPE_BYTES[weight_dtype]
         dtypes = replace(
             dtypes,
             w_dense=w_bytes,
+            w_dense_dtype=weight_dtype,
             w_dense_source="flag",
-            w_dense_dtype=args.weight_dtype,
             lm_head=w_bytes if "lm_head" in dtypes.tied_to_dense else dtypes.lm_head,
             router=w_bytes if "router" in dtypes.tied_to_dense else dtypes.router,
             conv=w_bytes if "conv" in dtypes.tied_to_dense else dtypes.conv,
@@ -1413,7 +1817,7 @@ def resolve_dtypes_from_args(
             "w_dense_dtype",
             "--weight-dtype",
             (raw_dtypes.w_dense, raw_dtypes.w_dense_dtype),
-            (w_bytes, args.weight_dtype),
+            (w_bytes, weight_dtype),
         ):
             dtypes = _clear_mtp_role(dtypes, "dense", w_bytes)
     if args.expert_weight_dtype is not None and not _flag_matches_role_dtype(
@@ -1423,19 +1827,20 @@ def resolve_dtypes_from_args(
         dtypes.w_expert,
     ):
         weights_changed = True
-        exp_bytes = EXPERT_DTYPE_BYTES[args.expert_weight_dtype]
+        expert_dtype = str(args.expert_weight_dtype)
+        exp_bytes = EXPERT_DTYPE_BYTES[expert_dtype]
         dtypes = replace(
             dtypes,
             w_expert=exp_bytes,
+            w_expert_dtype=expert_dtype,
             w_expert_source="flag",
-            w_expert_dtype=args.expert_weight_dtype,
         )
         if _update_cli_diff_for_role(
             diffs,
             "w_expert_dtype",
             "--expert-weight-dtype",
             (raw_dtypes.w_expert, raw_dtypes.w_expert_dtype),
-            (exp_bytes, args.expert_weight_dtype),
+            (exp_bytes, expert_dtype),
         ):
             dtypes = _clear_mtp_role(dtypes, "expert", exp_bytes)
     if args.aux_dtype is not None and not _flag_matches_role_dtype(
@@ -1444,44 +1849,47 @@ def resolve_dtypes_from_args(
         dtypes.w_aux_dtype,
         dtypes.w_aux,
     ):
-        aux_bytes = WEIGHT_DTYPE_BYTES[args.aux_dtype]
+        aux_dtype = str(args.aux_dtype)
+        aux_bytes = WEIGHT_DTYPE_BYTES[aux_dtype]
         dtypes = replace(
             dtypes,
             w_aux=aux_bytes,
             w_aux_source="flag",
-            w_aux_dtype=args.aux_dtype,
+            w_aux_dtype=aux_dtype,
         )
         if _update_cli_diff_for_role(
             diffs,
             "w_aux_dtype",
             "--aux-dtype",
             (raw_dtypes.w_aux, raw_dtypes.w_aux_dtype),
-            (aux_bytes, args.aux_dtype),
+            (aux_bytes, aux_dtype),
         ):
             dtypes = _clear_mtp_role(dtypes, "aux", aux_bytes)
     if args.kv_dtype is not None:
-        kv_bytes = KV_DTYPE_BYTES[args.kv_dtype]
+        kv_dtype = str(args.kv_dtype)
+        kv_bytes = KV_DTYPE_BYTES[kv_dtype]
         dtypes = replace(
             dtypes,
             kv=kv_bytes,
+            kv_dtype=kv_dtype,
             kv_source="flag",
-            kv_dtype=args.kv_dtype,
         )
         _update_cli_diff_for_role(
             diffs,
             "kv_dtype",
             "--kv-dtype",
             (raw_dtypes.kv, raw_dtypes.kv_dtype),
-            (kv_bytes, args.kv_dtype),
+            (kv_bytes, kv_dtype),
         )
     if args.state_dtype is not None:
-        st_bytes = STATE_DTYPE_BYTES[args.state_dtype]
-        st_label = "float32" if args.state_dtype == "fp32" else args.state_dtype
+        state_dtype = str(args.state_dtype)
+        st_bytes = STATE_DTYPE_BYTES[state_dtype]
+        st_label = "float32" if state_dtype == "fp32" else state_dtype
         dtypes = replace(
             dtypes,
             state=st_bytes,
-            state_source="flag",
             state_dtype=st_label,
+            state_source="flag",
         )
         _update_cli_diff_for_role(
             diffs,
@@ -1499,13 +1907,254 @@ def resolve_dtypes_from_args(
     return replace(dtypes, hf_config_diffs=tuple(diffs))
 
 
-def _build_common_plan_inputs(
+def _parse_pd_ratio(
+    raw_pd: str,
+    parser: argparse.ArgumentParser,
+) -> tuple[int, int]:
+    """Parse --pd PREFILL:DECODE ratio as two positive integers or exit with usage."""
+    usage_msg = (
+        "--pd must be PREFILL:DECODE with two positive integers "
+        f"(for example, 1:2), got {raw_pd!r}"
+    )
+    prefill_instances = 0
+    decode_instances = 0
+    prefill_part, separator, decode_part = raw_pd.partition(":")
+    if separator and ":" not in decode_part:
+        try:
+            prefill_instances = int(prefill_part)
+            decode_instances = int(decode_part)
+        except ValueError:
+            prefill_instances = 0
+    if prefill_instances < 1 or decode_instances < 1:
+        parser.error(usage_msg)
+    return (prefill_instances, decode_instances)
+
+
+def _parse_cli_reference_layout(
+    reference_layout: str | None,
+    parser: argparse.ArgumentParser,
+) -> dict[str, dict[str, int]] | None:
+    """Parse --reference-layout CLI argument or raise parser error."""
+    if reference_layout is None:
+        return None
+    try:
+        return parse_layout(reference_layout)
+    except ValueError as err:
+        parser.error(f"Invalid --reference-layout: {err}")
+
+
+def _build_cli_reference_report(
+    serving_plan: ServingPlan,
+    model_ctx: _CliModelContext,
+    parsed_ref: dict[str, dict[str, int]] | None,
     args: argparse.Namespace,
-    config: dict[str, object] | None = None,
+    solve_opts: SolveOptions,
     *,
-    chip: ChipSpec | None = None,
+    untruncated: bool = False,
+) -> ReferenceLayoutReport | None:
+    """Build reference layout comparison report when requested."""
+    if parsed_ref is None or args.reference_layout is None:
+        return None
+    effective_solve_opts = (
+        replace(solve_opts, max_chips=serving_plan.budget)
+        if solve_opts.max_chips is None
+        and serving_plan.budget > 0
+        and serving_plan.budget_source != "max_instances"
+        else solve_opts
+    )
+    solve_topologies = resolve_solve_topologies(
+        effective_solve_opts, chip=model_ctx.chip
+    )
+    parsed_axes, parsed_topos = _parse_layout_specs(args.reference_layout)
+    is_found = any(
+        candidate_matches_layout(candidate, parsed_axes, parsed_topos)
+        for candidate in (
+            *serving_plan.candidates,
+            *serving_plan.ruled_out_candidates,
+        )
+    )
+    rejected_by = (
+        ""
+        if is_found
+        else explain_layout_rejection(
+            model_ctx.geometry,
+            parsed_ref,
+            solve_topologies,
+            effective_solve_opts,
+            concurrencies=serving_plan.scenario.concurrencies,
+        )
+    )
+    return reference_layout_report(
+        serving_plan,
+        args.reference_layout,
+        rejected_by,
+        top_k=None if untruncated else args.top_k,
+    )
+
+
+def _parse_cli_activation_model(
+    spec: str,
+    geometry: ModelGeometry,
+    parser: argparse.ArgumentParser,
+) -> ExpertActivationModel:
+    """Parse CLI --moe-activation spec or exit via parser.error on failure."""
+    try:
+        return parse_activation_spec(spec, geometry)
+    except (OSError, TypeError, ValueError) as exc:
+        parser.error(f"invalid --moe-activation {spec!r}: {exc}")
+
+
+def _include_pairs_for_cli(args: argparse.Namespace) -> bool:
+    """Return whether paired P/D evaluation is enabled for this solve/ceiling CLI."""
+    return bool(args.pairs) or (
+        args.cmd == "ceiling" and args.mode in ("auto", "disagg")
+    )
+
+
+def _resolve_eff_max_chips(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> int | None:
+    """Resolve chip budget and validate mode/flag compatibility."""
+    if args.max_num_batched_tokens is not None and args.mode == "disagg":
+        parser.error(
+            "--max-num-batched-tokens only bounds mixed-mode chunked prefill; "
+            "disagg prefill sizes pipeline chunks automatically."
+        )
+    has_pins = bool(args.prefill_topology and args.decode_topology and args.pd)
+    if not (
+        args.max_chips is not None
+        or has_pins
+        or (
+            args.mode == "disagg"
+            and (args.pairs or args.cmd == "ceiling")
+            and args.max_instances is not None
+        )
+    ):
+        parser.error(
+            "--max-chips or complete pins (--prefill-topology, "
+            "--decode-topology, --pd) is required unless running "
+            "--mode disagg --pairs with --max-instances."
+        )
+    if args.pairs and args.mode == "mixed":
+        parser.error("--pairs needs --mode auto or --mode disagg.")
+    include_pairs = _include_pairs_for_cli(args)
+    if (
+        args.max_instances is not None
+        and args.cmd == "solve"
+        and args.mode == "disagg"
+        and not include_pairs
+    ):
+        parser.error(
+            "--max-instances without --pairs does not apply to disagg pools; "
+            "pass --pairs or use --mode mixed."
+        )
+    if (
+        include_pairs
+        and args.max_instances is not None
+        and args.max_instances < MIN_DISAGG_INSTANCES
+    ):
+        parser.error(
+            f"--max-instances must be >= {MIN_DISAGG_INSTANCES} with pairs "
+            "(one prefill and one decode instance)."
+        )
+    return args.max_chips
+
+
+def _dispatch_solve_family(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    model_ctx: _CliModelContext,
+) -> int:
+    """Execute solve or ceiling subcommands."""
+    parsed_ref = (
+        _parse_cli_reference_layout(args.reference_layout, parser)
+        if args.cmd == "solve"
+        else None
+    )
+    pd_ratio = _parse_pd_ratio(args.pd, parser) if args.pd else None
+    eff_max_chips = _resolve_eff_max_chips(args, parser)
+    moe_act_spec = (
+        ExpertActivationModel().regime
+        if args.moe_activation is None
+        else args.moe_activation
+    )
+    activation_model = _parse_cli_activation_model(
+        moe_act_spec, model_ctx.geometry, parser
+    )
+    try:
+        _validate_solver_override_flags(args)
+        _require_positive_int("--max-chips", eff_max_chips)
+        _require_positive_int("--max-instances", args.max_instances)
+        _require_positive_int("--top-k", args.top_k)
+        scenario = _build_cli_scenario(args, parser)
+        dtypes = resolve_dtypes_from_args(args, model_ctx.config, chip=model_ctx.chip)
+        include_pairs = _include_pairs_for_cli(args)
+        hbm_reserve_gb = (
+            DEFAULT_HBM_RESERVE_GB
+            if args.hbm_reserve_gb is None
+            else args.hbm_reserve_gb
+        )
+        hbm_utilization = 1.0 if args.hbm_utilization is None else args.hbm_utilization
+        solve_opts = SolveOptions(
+            mode=args.mode,
+            max_chips=eff_max_chips,
+            max_instances=args.max_instances,
+            collective_latency_s=(args.collective_latency_us or 0.0) * UNIT_MICRO,
+            topologies=tuple(model_ctx.topologies.values()),
+            hbm_reserve_gb=hbm_reserve_gb,
+            hbm_utilization=hbm_utilization,
+            sort_by=args.sort_by,
+            include_pairs=include_pairs,
+            prefill_topology=args.prefill_topology,
+            decode_topology=args.decode_topology,
+            pd_ratio=pd_ratio,
+            activation_model=activation_model,
+        )
+        serving_plan = solve_serving_plan(
+            model_ctx.geometry,
+            dtypes,
+            model_ctx.chip,
+            scenario,
+            solve_opts,
+        )
+    except (ValueError, TypeError) as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return EXIT_ERROR
+    if args.cmd == "ceiling":
+        return _render_ceiling_cmd(args, serving_plan, dtypes=dtypes)
+    ref_report = _build_cli_reference_report(
+        serving_plan, model_ctx, parsed_ref, args, solve_opts
+    )
+    html_ref_report = (
+        _build_cli_reference_report(
+            serving_plan,
+            model_ctx,
+            parsed_ref,
+            args,
+            solve_opts,
+            untruncated=True,
+        )
+        if args.html is not None and args.top_k is not None and ref_report is not None
+        else None
+    )
+    render_ctx = _SolveRenderContext(
+        chip=model_ctx.chip,
+        dtypes=dtypes,
+        source=model_ctx.source,
+        topologies=model_ctx.topologies,
+        html_ref_report=html_ref_report,
+    )
+    return _render_solve_output(args, serving_plan, render_ctx, ref_report, parsed_ref)
+
+
+def _build_plan_parallel_dtypes(
+    args: argparse.Namespace,
+    config: dict[str, object] | None,
+    *,
+    chip: ChipSpec | None,
 ) -> tuple[Parallel, Dtypes, float]:
-    """Build Parallel, Dtypes, and latency override from common CLI flags."""
+    """Build Parallel, Dtypes, and latency override from plan/explain flags."""
     _require_non_negative_finite("--collective-latency-us", args.collective_latency_us)
     if args.context < 0:
         msg = f"--context must be >= 0, got {args.context}"
@@ -1524,44 +2173,44 @@ def _build_common_plan_inputs(
     )
     dtypes = resolve_dtypes_from_args(args, config, chip=chip)
     latency_s = (args.collective_latency_us or 0.0) * UNIT_MICRO
-    return parallel, dtypes, latency_s
+    return (parallel, dtypes, latency_s)
 
 
-def _dispatch_plan(
+def _dispatch_plan_cmd(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
-    config: dict[str, object],
-    *,
-    model_ref: str | None = None,
+    model_ctx: _CliModelContext,
 ) -> int:
-    """Execute the plan subcommand across target concurrencies."""
+    """Execute plan for hard physics floors and uncalibrated serial decode estimates."""
     if args.spec_window > 0 and args.accept_len is None:
         parser.error("--accept-len is required when --spec-window > 0")
-    chip, topologies = _resolve_chip_and_topos(args)
-    chip = _apply_chip_overrides(chip, args)
-    parallel, dtypes, _ = _build_common_plan_inputs(args, config, chip=chip)
-    concurrencies_list = list(_parse_concurrencies(args.concurrency))
+    parallel, dtypes, _ = _build_plan_parallel_dtypes(
+        args, model_ctx.config, chip=model_ctx.chip
+    )
+    concs_list = list(_parse_concurrencies(args.concurrency) or ())
     rows = plan(
-        geometry=from_hf_config(config, model_ref=model_ref),
-        chip=chip,
+        geometry=model_ctx.geometry,
+        chip=model_ctx.chip,
         parallel=parallel,
         dtypes=dtypes,
         request=ServingRequest(
             context=args.context,
-            concurrencies=concurrencies_list,
+            concurrencies=concs_list,
             spec_window=args.spec_window,
             acceptance_length=args.accept_len,
             collective_latency_us=args.collective_latency_us,
         ),
-        topologies=topologies,
+        topologies=model_ctx.topologies,
     )
     if dtypes.hf_config_diffs:
         sys.stderr.write(_format_hf_config_diffs(dtypes))
     if args.json:
-        sys.stdout.write(json.dumps([asdict(row_item) for row_item in rows]) + "\n")
+        sys.stdout.write(
+            json.dumps([asdict(row) for row in rows], allow_nan=False) + "\n"
+        )
         return 0
     header = (
-        f"{'c':>4}  {'rows':>6}  {'binding':<7}  "
+        f"{'concurrency':>11}  {'rows':>6}  {'binding':<7}  "
         f"{'hard_floor_ms':>13}  {'serial_estimate_ms':>18}  "
         f"{'tpot_floor_ms':>13}  {'interactivity_ceil_tok_s':>24}  "
         f"{'output_tput_ceil_per_chip':>25}  {'flag':<7}\n"
@@ -1569,7 +2218,7 @@ def _dispatch_plan(
     sys.stdout.write(header)
     for row in rows:
         sys.stdout.write(
-            f"{row.concurrency:>4}  {row.rows:>6}  {row.binding:<7}  "
+            f"{row.concurrency:>11}  {row.rows:>6}  {row.binding:<7}  "
             f"{row.hard_floor_ms:>13.3f}  {row.serial_estimate_ms:>18.3f}  "
             f"{row.tpot_floor_ms:>13.3f}  {row.interactivity_ceil_tok_s:>24.1f}  "
             f"{row.output_tput_ceil_per_chip:>25.1f}  {row.flag:<7}\n"
@@ -1577,32 +2226,35 @@ def _dispatch_plan(
     return 0
 
 
-def _dispatch_explain(
+def _dispatch_explain_cmd(
     args: argparse.Namespace,
-    config: dict[str, object],
-    *,
-    model_ref: str | None = None,
+    model_ctx: _CliModelContext,
 ) -> int:
-    """Execute the explain subcommand for per-module step breakdowns."""
+    """Execute explain for per-module physical step breakdowns."""
     _require_positive_int("--batch", args.batch)
     _require_positive_int("--rows-per-seq", args.rows_per_seq)
-    geometry = from_hf_config(config, model_ref=model_ref)
-    chip = _resolve_chip_spec(args)
-    chip = _apply_chip_overrides(chip, args)
-    parallel, dtypes, latency_s = _build_common_plan_inputs(args, config, chip=chip)
+    parallel, dtypes, latency_s = _build_plan_parallel_dtypes(
+        args, model_ctx.config, chip=model_ctx.chip
+    )
+    if args.spec_window > 0 and args.rows_per_seq != 1:
+        msg = (
+            "--rows-per-seq must be 1 when --spec-window > 0 "
+            f"(got rows_per_seq={args.rows_per_seq}, spec_window={args.spec_window})"
+        )
+        raise ValueError(msg)
     opts = FloorOptions(dtypes=dtypes, collective_latency_s=latency_s)
     floor_result = (
         spec_cycle_floor(
-            geometry,
-            chip,
+            model_ctx.geometry,
+            model_ctx.chip,
             parallel,
             SpecShape(batch=args.batch, context=args.context, spec_k=args.spec_window),
             opts,
         )
         if args.spec_window > 0
         else step_floor(
-            geometry=geometry,
-            chip=chip,
+            geometry=model_ctx.geometry,
+            chip=model_ctx.chip,
             parallel=parallel,
             shape=StepShape(
                 batch=args.batch,
@@ -1617,25 +2269,23 @@ def _dispatch_explain(
     if args.json:
         payload = [
             {
-                **asdict(module_item),
-                "ici_bytes": module_item.ici_bytes,
-                "n_collectives": module_item.n_collectives,
-                "chain_hops": module_item.chain_hops,
+                **asdict(module),
+                "ici_bytes": module.ici_bytes,
+                "n_collectives": module.n_collectives,
+                "chain_hops": module.chain_hops,
             }
-            for module_item in floor_result.modules
+            for module in floor_result.modules
         ]
-        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.write(json.dumps(payload, allow_nan=False) + "\n")
         return 0
     sys.stdout.write(
         f"{'module':<10}  {'hbm_mb':>10}  {'fp8_gflops':>10}  "
         f"{'bf16_gflops':>11}  {'int8_gflops':>11}  {'fp4_gflops':>10}  "
-        f"{'int4_gflops':>11}  {'vector_gflops':>13}  "
-        f"{'collectives':>11}  {'wire_kb':>10}  {'hops':>6}\n"
+        f"{'int4_gflops':>11}  {'vector_gflops':>13}  {'collectives':>11}  "
+        f"{'wire_kb':>10}  {'hops':>6}\n"
     )
     for module in floor_result.modules:
-        wire_kb = (
-            sum(collective.wire_bytes for collective in module.collectives) / UNIT_KILO
-        )
+        wire_kb = sum(coll.wire_bytes for coll in module.collectives) / UNIT_KILO
         sys.stdout.write(
             f"{module.name:<10}  {module.hbm_bytes / UNIT_MEGA:>10.2f}  "
             f"{module.fp8_flops / UNIT_GIGA:>10.2f}  "
@@ -1649,32 +2299,250 @@ def _dispatch_explain(
     return 0
 
 
+def _resolve_model_source(args: argparse.Namespace) -> str:
+    """Resolve model directory, HF repo ID, or local config path string."""
+    if args.model is not None:
+        return str(args.model)
+    if args.config is not None:
+        return str(args.config)
+    return ""
+
+
+def _write_inspect_text(
+    payload: Mapping[str, object],
+    *,
+    geometry: ModelGeometry | None = None,
+    dtypes: Dtypes | None = None,
+) -> None:
+    """Write human-readable config inspection summary to stdout."""
+    lines = [
+        f"schema_version: {payload['schema_version']}",
+        f"chip: {payload['chip']}",
+        f"onboarding_tier: {payload['onboarding_tier']}",
+        f"canonical_id: {payload['canonical_id'] or '<unlisted>'}",
+        f"hf_repo: {payload['hf_repo'] or '<local>'}",
+        f"model_type: {payload['model_type'] or '<omitted>'}",
+        f"model_type_status: {payload['model_type_status']}",
+    ]
+    if geometry is not None:
+        lines.append(
+            f"geometry: layers={geometry.num_layers}, "
+            f"hidden={geometry.hidden}, vocab={geometry.vocab}"
+        )
+    params = payload.get("param_counts")
+    if isinstance(params, Mapping):
+        lines.append(
+            "param_counts: "
+            f"total={params['total_params']:.0f}, "
+            f"active={params['active_params_per_token']:.0f}"
+        )
+    lines.append(f"unmapped_structural_keys: {payload.get('unmapped_structural_keys')}")
+    lines.append(f"ignored_non_text_keys: {payload.get('ignored_non_text_keys')}")
+    reasons = payload.get("blocking_reasons")
+    if reasons:
+        lines.append(f"blocking_reasons: {reasons}")
+    sys.stdout.write("\n".join(lines) + "\n")
+    if dtypes is not None:
+        sys.stdout.write(
+            f"# Dtypes: dense={dtypes.w_dense_dtype} ({dtypes.w_dense:.6g}B, "
+            f"{dtypes.w_dense_source}), expert={dtypes.w_expert_dtype} "
+            f"({dtypes.w_expert:.6g}B, {dtypes.w_expert_source}), "
+            f"kv={dtypes.kv_dtype} ({dtypes.kv:.6g}B, {dtypes.kv_source}), "
+            f"state={dtypes.state_dtype} ({dtypes.state:.6g}B, "
+            f"{dtypes.state_source}), act={dtypes.act}\n"
+        )
+        if dtypes.hf_config_diffs:
+            sys.stdout.write(_format_hf_config_diffs(dtypes))
+
+
+def _dispatch_inspect_cmd(
+    args: argparse.Namespace,
+    source: str,
+    chip: ChipSpec,
+) -> int:
+    """Audit HF config onboarding readiness before geometry loading fails."""
+    try:
+        overrides = _parse_hf_overrides(args.hf_overrides)
+        config = load_hf_config(source)
+        if overrides:
+            config = apply_hf_overrides(config, overrides)
+    except (FileNotFoundError, ValueError, TypeError, RuntimeError, OSError) as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return EXIT_ERROR
+    model_ref = None if Path(source).exists() else source
+    audit = audit_hf_config(config, model_ref=model_ref, chip=chip)
+    resolved_dtypes: Dtypes | None = audit.dtypes
+    if audit.dtypes is not None:
+        try:
+            resolved_dtypes = resolve_dtypes_from_args(args, config, chip=chip)
+        except (ValueError, TypeError) as exc:
+            sys.stderr.write(f"ERROR: {exc}\n")
+            return EXIT_ERROR
+    canonical_id: str | None = None
+    hf_repo: str | None = None
+    try:
+        identity = resolve_model_identity(config, model_ref=model_ref)
+        canonical_id = identity.canonical_id
+        hf_repo = identity.hf_repo
+    except UnsupportedArchitectureError:
+        canonical_id = None
+        hf_repo = None
+    payload: dict[str, object] = {
+        "schema_version": INSPECT_SCHEMA,
+        "chip": chip.name,
+        "onboarding_tier": audit.onboarding_tier,
+        "canonical_id": canonical_id,
+        "hf_repo": hf_repo,
+        "model_type": audit.model_type,
+        "model_type_status": audit.model_type_status,
+        "geometry": asdict(audit.geometry) if audit.geometry is not None else None,
+        "layer_counts": (
+            asdict(audit.layer_counts) if audit.layer_counts is not None else None
+        ),
+        "param_counts": (
+            asdict(audit.param_counts) if audit.param_counts is not None else None
+        ),
+        "dtypes": asdict(resolved_dtypes) if resolved_dtypes is not None else None,
+        "unmapped_structural_keys": list(audit.unmapped_structural_keys),
+        "ignored_non_text_keys": list(audit.ignored_non_text_keys),
+        "blocking_reasons": list(audit.blocking_reasons),
+    }
+    if args.json:
+        sys.stdout.write(json.dumps(payload, allow_nan=False) + "\n")
+    else:
+        _write_inspect_text(payload, geometry=audit.geometry, dtypes=resolved_dtypes)
+    return 0 if audit.onboarding_tier == "tier0_ready" else EXIT_ERROR
+
+
+def _load_cli_geometry(
+    source: str,
+    *,
+    hf_overrides: dict[str, object] | None,
+) -> tuple[dict[str, object], ModelGeometry, str | None]:
+    """Load HF config and parse ModelGeometry with canonical identity validation."""
+    resolved_src = str(Path(source).resolve()) if Path(source).exists() else source
+    config, identity = load_hf_config_with_identity(
+        resolved_src,
+        hf_overrides=hf_overrides,
+    )
+    geometry = from_hf_config(config, model_ref=identity.hf_repo)
+    return (config, geometry, identity.hf_repo)
+
+
+def _resolve_cli_chip(
+    args: argparse.Namespace,
+) -> tuple[ChipSpec, dict[str, SliceTopology]] | None:
+    """Load --chip-spec or catalog chip and apply command-line overrides."""
+    chip_spec_path = args.chip_spec
+    if chip_spec_path is not None:
+        try:
+            chip, topo_map = load_chip_spec(chip_spec_path)
+        except (OSError, ValueError, TypeError) as exc:
+            sys.stderr.write(f"ERROR: failed to load --chip-spec: {exc}\n")
+            return None
+    else:
+        chip = CHIPS[args.chip]
+        topo_map = topologies_for_chip(chip)
+    try:
+        return _apply_chip_overrides(chip, args), topo_map
+    except (ValueError, TypeError) as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return None
+
+
+def _validate_subcommand_args(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> None:
+    """Validate required subcommand arguments and reject solve-only root flags."""
+    if not args.cmd:
+        parser.error("the following arguments are required: cmd")
+    if not args.assumptions and args.cmd in {"plan", "explain", "inspect"}:
+        unsupported: list[str] = []
+        for attr, flag in (
+            ("max_num_batched_tokens", "--max-num-batched-tokens"),
+            ("hbm_reserve_gb", "--hbm-reserve-gb"),
+            ("hbm_utilization", "--hbm-utilization"),
+            ("moe_activation", "--moe-activation"),
+        ):
+            if getattr(args, attr, None) is not None:
+                unsupported.append(flag)
+        if (
+            args.cmd == "inspect"
+            and getattr(args, "collective_latency_us", None) is not None
+        ):
+            unsupported.append("--collective-latency-us")
+        if unsupported:
+            joined = ", ".join(unsupported)
+            parser.error(
+                f"{joined} cannot be used with {args.cmd}; "
+                "only solve, ceiling, and --assumptions accept solver overrides"
+            )
+    if args.cmd in {"plan", "explain"}:
+        if args.tp is None:
+            parser.error("the following arguments are required: --tp")
+        if args.tp <= 0:
+            parser.error(f"--tp must be a positive integer (>= 1), got {args.tp}")
+
+
+def _dispatch_loaded_subcommand(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    model_ctx: _CliModelContext,
+) -> int:
+    """Dispatch solve, ceiling, plan, or explain on a loaded model context."""
+    if args.cmd in {"solve", "ceiling"}:
+        return _dispatch_solve_family(args, parser, model_ctx)
+    if args.cmd == "plan":
+        return _dispatch_plan_cmd(args, parser, model_ctx)
+    return _dispatch_explain_cmd(args, model_ctx)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the roofline CLI subcommand."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-    if args.cmd in ("plan", "explain") and (args.tp is None or args.tp <= 0):
-        parser.error(f"--tp must be a positive integer (>= 1), got {args.tp}")
-    src = args.model if args.model is not None else args.config
+    resolved_chip = _resolve_cli_chip(args)
+    if resolved_chip is None:
+        return EXIT_ERROR
+    chip, chip_topologies = resolved_chip
+    if args.assumptions:
+        try:
+            _validate_solver_override_flags(args)
+        except (ValueError, TypeError) as exc:
+            sys.stderr.write(f"ERROR: {exc}\n")
+            return EXIT_ERROR
+        return _render_assumptions_view(chip, as_json=args.json, args=args)
+    _validate_subcommand_args(args, parser)
+    source = _resolve_model_source(args)
+    if not source:
+        parser.error("One of --config or --model is required.")
+    if args.cmd == "inspect":
+        return _dispatch_inspect_cmd(args, source, chip)
     try:
         overrides = _parse_hf_overrides(args.hf_overrides)
-        config, identity = load_hf_config_with_identity(src, hf_overrides=overrides)
-        model_ref = identity.hf_repo
-        if args.cmd in ("solve", "ceiling"):
-            return _dispatch_solve(args, parser, config, model_ref=model_ref)
-        if args.cmd == "plan":
-            return _dispatch_plan(args, parser, config, model_ref=model_ref)
-        return _dispatch_explain(args, config, model_ref=model_ref)
+        config, geometry, _ = _load_cli_geometry(
+            source,
+            hf_overrides=overrides,
+        )
+        model_ctx = _CliModelContext(
+            source=source,
+            config=config,
+            geometry=geometry,
+            chip=chip,
+            topologies=chip_topologies,
+        )
+        return _dispatch_loaded_subcommand(args, parser, model_ctx)
     except (
         UnsupportedArchitectureError,
-        FileNotFoundError,
-        RuntimeError,
-        TypeError,
+        OSError,
         ValueError,
+        TypeError,
+        RuntimeError,
     ) as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
-        return 2
+        return EXIT_ERROR
 
 
 if __name__ == "__main__":
