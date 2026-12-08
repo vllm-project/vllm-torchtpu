@@ -983,6 +983,36 @@ class TestAttentionMetadataBuilderPlumbing:
         assert stats["bad_uploads"] == 1 and stats["bad_entries"] == 2
         assert stats["unfenced_packs"] == 1
 
+        # Unchanged walk (fast-path stage_key reuse) checks the last actual
+        # upload once and clears _block_table_stage_check_last.
+        runner._input_staging_fence = None
+        stage_block_table_uploads(runner, self._staging_ctx(runner, num_reqs=2), 4)
+        assert stats["checks"] == 3
+        assert runner._block_table_stage_check_last is None
+
+        # A second fast-path reuse does not re-check.
+        stage_block_table_uploads(runner, self._staging_ctx(runner, num_reqs=2), 4)
+        assert stats["checks"] == 3
+
+        # Bumping _BLOCK_TABLE_VERSION with unchanged rows hits content-equality
+        # reuse and does not record a new readback.
+        from vllm_torchtpu.layers.core.attention_metadata import _BLOCK_TABLE_VERSION
+
+        _BLOCK_TABLE_VERSION[0] += 1
+        stage_block_table_uploads(runner, self._staging_ctx(runner, num_reqs=2), 4)
+        assert stats["checks"] == 3
+        assert runner._block_table_stage_check_last is None
+
+        # Dummy walks (position_ids_override set) do not arm a readback check.
+        dummy_ctx = self._staging_ctx(runner, num_reqs=2)
+        dummy_ctx.position_ids_override = torch.zeros((4,), dtype=torch.int32)
+        stage_block_table_uploads(runner, dummy_ctx, 4)
+        assert stats["checks"] == 3
+        assert runner._block_table_stage_check_last is None
+
+        stage_block_table_uploads(runner, self._staging_ctx(runner, num_reqs=2), 4)
+        assert stats["checks"] == 3
+
 
 class TestPrefillCheckpointIds:
     """Tests for per-group internal prefill checkpoint block ID gathering."""

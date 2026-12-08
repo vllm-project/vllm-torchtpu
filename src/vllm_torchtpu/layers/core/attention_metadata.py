@@ -938,8 +938,8 @@ def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_ke
             runner._free_h2d_sources[key] = free
     else:
         staged_dev = stage_h2d_upload(runner, flat)
-    if envs.VLLM_TPU_BLOCK_TABLE_STAGE_CHECK and ctx.position_ids_override is None:
-        runner._block_table_stage_check_last = (flat.clone(), staged_dev)
+        if envs.VLLM_TPU_BLOCK_TABLE_STAGE_CHECK and ctx.position_ids_override is None:
+            runner._block_table_stage_check_last = (flat.clone(), staged_dev)
     # Dummy runs (zero-filled) never key a reuse.
     key = stage_key if ctx.position_ids_override is None else None
     runner._block_table_stage_prev = (table_geom, flat.clone(), staged_dev, key)
