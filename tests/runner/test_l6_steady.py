@@ -588,6 +588,20 @@ def test_lever_off_step_drops_the_caches(lever, monkeypatch):
     assert p.step() == "fast"
 
 
+def test_pcp_manager_disables_am_cache(lever, monkeypatch):
+    """Head-tail PCP constructs fresh PcpMetadata each step, so am_try must
+    return None and am_record must drop _l6_steady_am when pcp_manager is set."""
+    p = _steady_pair(monkeypatch, lever)
+    assert p.a.__dict__.get("_l6_steady_am") is not None
+    p.a.pcp_manager = SimpleNamespace(
+        uses_pcp_metadata=False,
+        build_metadata=lambda *a, **k: None,
+    )
+    p.both("advance", [0, 0, 0])
+    assert p.step() == "full"
+    assert p.a.__dict__.get("_l6_steady_am") is None
+
+
 def test_execute_model_drops_the_caches_on_a_lever_off_step():
     src = pathlib.Path(tpu_runner.__file__).read_text()
     fn = next(
