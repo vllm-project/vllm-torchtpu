@@ -259,6 +259,20 @@ def test_hold_is_bounded(model_config, monkeypatch, clock):
     assert s._sib_expired == 1
 
 
+def test_connector_load_not_held(model_config, monkeypatch, clock):
+    """A block the host tier can load costs a DMA, not a prefill: no hold."""
+    s, h = _build(model_config, monkeypatch, hold=True)
+
+    class Probe:
+        def peek_external_prefix_tokens(self, request, local):
+            return request.num_tokens - local
+
+    s._paw_probe = Probe()
+    out, _ = _run(s, h, 2, {0: [_req("lead", h, 1)], 1: [_req("sib", h, 2)]})
+    assert "sib" in out[1]
+    assert s._sib_holds == 0
+
+
 def test_held_sibling_reserves_no_budget(model_config, monkeypatch, clock):
     """PSS reserve: off, the shorter waiting sibling (aged SRPT key) cuts the
     leader's chunk; on, the held sibling is out of the window's admissible
