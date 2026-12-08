@@ -558,6 +558,9 @@ _MK_COMPILE_ENV_IGNORED = {
     # Whether a test leg's buckets may deal by different share rules: a bind
     # check, host code.
     "TPU_MK_CUT_SHARE_RULES_MIXED",
+    # The page 0 probe (runner/page0_probe.py): host reads of the pools'
+    # block 0 around dummy runs and served steps.
+    "TPU_MK_PAGE0_PROBE",
     # Per-step records (runner/step_record.py) and per-step host phase
     # logging (runner/host_phases.py), from host code.
     "VLLM_TPU_STEP_RECORD",

@@ -229,6 +229,10 @@ if TYPE_CHECKING:
     # different rules (the keys' share_rule): bound only with this set. A leg
     # of record has one deal law, and its bind refuses buckets that differ.
     TPU_MK_CUT_SHARE_RULES_MIXED: bool = False
+    # Served steps between the page 0 probe's readings (runner/page0_probe.py:
+    # page 0's non-zero words of the megakernel pools at load, warm-up and
+    # served steps, logged by each rank); 0 or unset: off.
+    TPU_MK_PAGE0_PROBE: int = 0
     # Folder rank 0 dumps its XLA modules into ("": none), the modules whose
     # names TPU_MK_CUT_XLA_DUMP_RE matches; read before the first compile.
     TPU_MK_CUT_XLA_DUMP: str = ""
@@ -404,6 +408,7 @@ environment_variables: dict[str, Any] = {
     "TPU_MK_CUT_SHARE_RULES_MIXED": env_bool(
         "TPU_MK_CUT_SHARE_RULES_MIXED", default=False
     ),
+    "TPU_MK_PAGE0_PROBE": env_int("TPU_MK_PAGE0_PROBE", 0),
     "TPU_MK_CUT_XLA_DUMP": env_str("TPU_MK_CUT_XLA_DUMP", ""),
     "TPU_MK_CUT_DIGESTS": env_bool("TPU_MK_CUT_DIGESTS", default=True),
     "TPU_MK_CUT_DIGESTS_REF": env_str("TPU_MK_CUT_DIGESTS_REF", ""),
