@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MiniMaxM3Hooks on the stock runner: the top-k choice reaches the sampler
-and the rejection sampler, a synthetic verify chunk is sampled by the hooks,
+"""MiniMaxM3Hooks on the stock runner: the top-k choice reaches the rejection
+sampler, a synthetic verify chunk is sampled by the hooks,
 and the verify warm-up replaces the stock sweep."""
 
 from types import SimpleNamespace
@@ -56,31 +56,6 @@ def test_sampler_applies_top_k_only_when_a_request_sets_it():
     assert MiniMaxM3Hooks.sampler_applies_top_k(_runner(True, spec=False))
 
 
-def test_sample_from_logits_passes_the_step_choice(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        mm_runner,
-        "sample_from_logits_top_k",
-        lambda *a, **k: calls.append(k["apply_top_k"]) or torch.zeros(2, 1),
-    )
-    monkeypatch.setattr(mm_runner, "synchronize_tensors", lambda out: None)
-    hooks = MiniMaxM3Hooks()
-    args = (torch.zeros(2, 8), torch.ones(2, 1), torch.zeros(2, 8))
-    args += (torch.zeros(2, 1, dtype=torch.int32), torch.ones(2, 1))
-    hooks.sample_from_logits(_runner(no_top_k=True), *args)
-    hooks.sample_from_logits(_runner(no_top_k=False), *args)
-    assert calls == [False, True]
-    # The stock sweep warms the full graph and, once per shape, top-p only.
-    calls.clear()
-    hooks.sample_from_logits(_runner(no_top_k=True), *args, precompile=True)
-    assert calls == [True, False]
-    calls.clear()
-    hooks.sample_from_logits(
-        _runner(no_top_k=True), *args, precompile=True, all_greedy=True
-    )
-    assert calls == [True]
-
-
 def test_sample_verify_chunk_returns_planned_outputs_else_stock():
     hooks = MiniMaxM3Hooks()
     out = torch.ones(2, 4, dtype=torch.int32)
@@ -113,7 +88,7 @@ def test_precompile_verify_runs_the_stock_sweep_with_top_k(monkeypatch):
         _is_async_drafter=True,
         rejection_sampler=SimpleNamespace(synthetic_mode=False),
         _precompile_rejection_sampler=lambda: seen.append(
-            ("stock", hooks.warming_stock_sampler, hooks.verify_applies_top_k)
+            ("stock", hooks.verify_applies_top_k)
         ),
     )
     monkeypatch.setattr(
@@ -122,8 +97,7 @@ def test_precompile_verify_runs_the_stock_sweep_with_top_k(monkeypatch):
     monkeypatch.setattr(hooks, "rejection_sampler_pairs", lambda r: [])
     hooks.verify_applies_top_k = False
     assert hooks.precompile_verify(runner) is True
-    assert seen == [("stock", True, True), "top_p"]
-    assert hooks.warming_stock_sampler is False
+    assert seen == [("stock", True), "top_p"]
 
 
 def test_on_load_installs_the_reference_rejection_sampler(monkeypatch):
