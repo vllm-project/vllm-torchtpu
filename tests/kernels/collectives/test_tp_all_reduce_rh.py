@@ -109,10 +109,11 @@ def _ranks():
     return np.arange(N, dtype=np.int32).reshape(N, 1)
 
 
-def _run_rh(parts, order, mode, nparts=1, balanced=True):
+def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None):
     tab = rh.layout_table(_devices(order), balanced)
     rows = parts.shape[1]
-    f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts), 2)
+    f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts,
+                                          q_group_min_rows=q_group_min_rows), 2)
     out = f(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
     return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
 
@@ -404,7 +405,8 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     monkeypatch.setattr(par.hier_ar, "all_reduce",
                         lambda x, r, t, d=0, m="ag": calls.append("hier") or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False: calls.append("rh") or x)
+                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
     devs = _devices(range(N))
@@ -431,7 +433,9 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
         (448, "i8rs", 512, "rh"),
         (512, "i8", 512, "rh"),
         (576, "i8", 512, "qar"),  # above RH_MAX_ROWS
-        (336, "i8", 512, "qar"),  # not a multiple of 64 above the byte cap
+        (336, "i8", 512, "qar"),  # not a multiple of 32 above the byte cap
+        (352, "i8", 512, "rh"),  # 32-row scale groups, ahead of qar
+        (480, "i8", 512, "rh"),
         (312, "i8", 512, "rh"),  # under the byte cap: as before
         (256, "i8", 512, "rh"),
     ],
@@ -440,7 +444,8 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False: calls.append("rh") or x)
+                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
     devs = _devices(range(N))
@@ -454,6 +459,7 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
 def test_rh_extended_vmem_fallback():
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     assert par.rh_extended(512, H, N, 64, 512, "i8")
+    assert par.rh_extended(480, H, N, 64, 512, "i8")
     # VMEM above the scoped budget: falls back (qar / psum route).
     assert not par.rh_extended(1024, H, N, 64, 1024, "i8")
     assert par.rh_extended(384, H, N, 64, 512, "bf16")
@@ -479,6 +485,32 @@ def test_rh_int8_large_rows_bits(interpret, rows):
     want = _q_tree_ref(parts, ORDERS[1], "i8")
     for i in range(N):
         np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("rows", [96, 288])
+def test_rh_int8_group_rows_bits(interpret, rows):
+    """Multiples of 32 rows that are not of 64 (one scale row per 32 rows):
+    host-model bits on every core."""
+    parts = np.array(_random_parts(rows, H, seed=rows + 3))
+    parts[:, :32, :128] *= 32.0  # a scale group of very different scale
+    got = _run_rh(parts, ORDERS[1], "i8", 2, q_group_min_rows=rows)
+    want = _q_tree_ref(parts, ORDERS[1], "i8")
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+    rel = np.linalg.norm(got[0] - parts.sum(0)) / np.linalg.norm(parts.sum(0))
+    assert rel < 0.012, rel
+
+
+@pytest.mark.parametrize("rows,want", [(96, False), (128, True), (288, True),
+                                       (352, True), (480, True), (336, False),
+                                       (320, True)])
+def test_rh_int8_group_rows_gate(rows, want):
+    """The dispatcher's int8 range: multiples of 64, and of 32 from
+    RH_Q_GROUP_MIN_ROWS (96 keeps mode bf16)."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    assert rh.q_supported(rows, par.RH_Q_GROUP_MIN_ROWS) == want
+    assert rh.q_supported(rows) == (rows % 64 == 0)
+    assert rh.qscale_rows(rows) == (rh.QSCALE_ROWS if rows % 64 == 0 else rows // 32)
 
 
 def test_rh_kernel_cap():

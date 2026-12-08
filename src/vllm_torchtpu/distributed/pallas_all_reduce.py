@@ -151,7 +151,8 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate)
+            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate,
+                                   RH_Q_GROUP_MIN_ROWS)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
@@ -184,17 +185,21 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
 RH_EXT_VMEM_BYTES = 48 << 20
 # Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
 RH_EXT_BF16_MAX_ROWS = 384
+# The int8 modes also take the decode buckets that are multiples of 32 but not
+# 64 rows from this many rows (288, 352, 480: 32-row scale groups), which ran
+# mode bf16 or qar_all_reduce; smaller ones (96) keep mode bf16.
+RH_Q_GROUP_MIN_ROWS = 128
 
 
 def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
                 rh_mode: str) -> bool:
     """Whether [rows, hidden] is within TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS:
-    modes i8 / i8rs (rows a multiple of 64) and bf16 (at most
-    RH_EXT_BF16_MAX_ROWS rows), VMEM within RH_EXT_VMEM_BYTES; it may be
-    above the byte cap. Such buckets take the RH kernel before qar
+    modes i8 / i8rs (rows a multiple of 64, or of 32 from RH_Q_GROUP_MIN_ROWS)
+    and bf16 (at most RH_EXT_BF16_MAX_ROWS rows), VMEM within RH_EXT_VMEM_BYTES;
+    it may be above the byte cap. Such buckets take the RH kernel before qar
     (TPU_TP_QAR_MIN_TOKENS)."""
     if rh_mode in rh_ar.Q_MODES:
-        ok = rh_ar.q_supported(rows)
+        ok = rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)
         vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8")
     elif rh_mode == "bf16":
         rh_max_rows = min(rh_max_rows, RH_EXT_BF16_MAX_ROWS)
@@ -791,6 +796,15 @@ def arm(hidden: int, device: torch.device) -> bool:
             bound = 0.03 if quantized else 0.01
             if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= bound:
                 raise RuntimeError(f"tp_all_reduce_rh: self-test failed: {seen}")
+            # The smallest 32-row-group row count the int8 gate admits (160 rows,
+            # not a served bucket): its own scale layout (rh_ar.qscale_rows).
+            q32 = (max(RH_Q_GROUP_MIN_ROWS, rh_rows) + 31) // 64 * 64 + 32
+            if quantized and rh_applies(q32, hidden, n, rh_rows):
+                seen = _gather(_qar_selftest(op, rank, n, hidden, device, q32))
+                if (len({r["digest"] for r in seen}) != 1
+                        or max(r["rel"] for r in seen) >= bound):
+                    raise RuntimeError(
+                        f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
             logger.info(
                 "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
                 " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to"
@@ -808,8 +822,10 @@ def arm(hidden: int, device: torch.device) -> bool:
                                            envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
-                    " mode i8/i8rs on multiples of 64 or bf16 up to 384 rows, VMEM <= %d B)",
-                    envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_EXT_VMEM_BYTES)
+                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to 384"
+                    " rows, VMEM <= %d B)",
+                    envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_Q_GROUP_MIN_ROWS,
+                    RH_EXT_VMEM_BYTES)
             elif ext > 0:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
                 ext_bound = 0.03 if quantized else 0.01
@@ -821,6 +837,17 @@ def arm(hidden: int, device: torch.device) -> bool:
                     "RH_MAX_ROWS, above the byte cap too), ahead of qar; self-test"
                     " at %d rows passed: rel %s", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, ext,
                     ext, [round(r["rel"], 5) for r in seen])
+                # The top 32-row-group bucket the dispatcher admits (e.g. 480).
+                q32 = (envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS - 32) // 64 * 64 + 32
+                if quantized and q32 >= RH_Q_GROUP_MIN_ROWS and rh_extended(
+                        q32, hidden, n, rh_rows,
+                        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS,
+                        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
+                    seen = _gather(_qar_selftest(op, rank, n, hidden, device, q32))
+                    if (len({r["digest"] for r in seen}) != 1
+                            or max(r["rel"] for r in seen) >= ext_bound):
+                        raise RuntimeError(
+                            f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
