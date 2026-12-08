@@ -220,6 +220,7 @@ def _w0(mode="serve", schedule=None):
     w.refusals = {}
     w.strict_error = None
     w.not_loaded = None
+    w.entry_ns = []
     return w
 
 

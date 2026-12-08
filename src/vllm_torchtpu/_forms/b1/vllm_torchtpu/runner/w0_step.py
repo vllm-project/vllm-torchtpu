@@ -65,6 +65,7 @@ passed; ranks that differ decline the program for the process.
 from __future__ import annotations
 
 import atexit
+import collections
 import contextlib
 import copy
 import dataclasses
@@ -72,7 +73,7 @@ import functools
 import gc
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import MutableSequence, Sequence
 from typing import Any
 
 import numpy as np
@@ -130,6 +131,8 @@ ENTRY_CLASSES = ("error", "watch", "disarmed", "spans")
 ENTRY_CODE_BITS = 3
 ENTRY_SEQ_BITS = 16
 ENTRY_WORD_BITS = 62
+# Entry agreements whose host time the counters line reads (the last ones).
+ENTRY_TIMES_KEPT = 4096
 
 
 def unsaved_in_place(spec) -> list[str]:
@@ -1206,10 +1209,10 @@ class W0:
     # program for the process (Flash Ruling 208 L962); later steps go to stock
     # without agreeing again.
     entry_off: str | None = None
-    # Entry agreements taken, and each one's host time (ns) where the TP group
-    # has more than one rank (a list from ``__init__``).
+    # Entry agreements taken, and the last ``ENTRY_TIMES_KEPT`` ones' host
+    # time (ns) where the TP group has more than one rank.
     entry_agreements: int = 0
-    entry_ns: Sequence[int] = ()
+    entry_ns: MutableSequence[int]
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1242,7 +1245,7 @@ class W0:
         # (phase, reason) once W0 failed before arm (Flash Ruling 194 L904):
         # every hook is then inert and stock serves every step.
         self.not_loaded: tuple[str, str] | None = None
-        self.entry_ns = []
+        self.entry_ns = collections.deque(maxlen=ENTRY_TIMES_KEPT)
         atexit.register(self.log_counts, "exit")
         spec = runner.speculative_config
         why = []
@@ -2209,7 +2212,7 @@ class W0:
         self._count(d.phase, "served")
         return True, (outs[0], outs[1])
 
-    def _entered(self, d: Pending, prepare):
+    def _entered(self, d: Pending, prepare) -> tuple[bool, Any]:
         """Whether every rank enters the program on this step, decided the same
         on every rank before any rank enters (Flash Ruling 208 L962): this
         rank reads the last program steps' words (``_drain_read``), then runs
@@ -2248,10 +2251,11 @@ class W0:
         transfers than a vector a rank."""
         seq = self.entry_agreements
         self.entry_agreements += 1
-        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
-        world = 1 if self.tp is None else int(self.tp.world_size)
-        if world == 1:
+        tp = self.tp
+        if tp is None or int(tp.world_size) == 1:
+            rank = 0 if tp is None else int(tp.rank_in_group)
             return ({} if cls is None else {rank: cls}), False
+        rank, world = int(tp.rank_in_group), int(tp.world_size)
         import torch.distributed as dist
 
         t0 = time.perf_counter_ns()
@@ -2269,7 +2273,7 @@ class W0:
             [(bits >> (ENTRY_WORD_BITS * i)) & word for i in range(n)],
             dtype=torch.int64,
         )
-        dist.all_reduce(v, op=dist.ReduceOp.BOR, group=self.tp.cpu_group)
+        dist.all_reduce(v, op=dist.ReduceOp.BOR, group=tp.cpu_group)
         got = sum(int(x) << (ENTRY_WORD_BITS * i) for i, x in enumerate(v.tolist()))
         self.entry_ns.append(time.perf_counter_ns() - t0)
         mask = (1 << ENTRY_CODE_BITS) - 1
@@ -3189,7 +3193,8 @@ class W0:
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
             "largest expert-list entries %d, sorted rows %d (rank 0); refusals by "
             "class %s (strict %d); not loaded %s; disarmed %s; entry agreements "
-            "%d (host us p50 / p99 / max %s over %d), refused for the process %s",
+            "%d (host us p50 / p99 / max %s over the last %d), refused for the "
+            "process %s",
             when,
             self.mode,
             dict(sorted(self.counts["serving"].items())),
