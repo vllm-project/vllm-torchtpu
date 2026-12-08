@@ -373,6 +373,11 @@ def patch_pam_incr() -> bool:
     """Install from TPUModelRunner.__init__; a no-op unless VLLM_TPU_PAM_INCR=1."""
     if not enabled():
         return False
+    if envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC:
+        raise ValueError(
+            "VLLM_TPU_PAM_INCR and VLLM_TPU_BLOCK_TABLE_STAGE_INC cannot both "
+            "be enabled; choose one incremental block-table packing path."
+        )
     from vllm_torchtpu.layers.core import attention_metadata as am
     from vllm_torchtpu.runner.vllm_v1.worker.block_table import BlockTable
 
