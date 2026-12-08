@@ -112,8 +112,12 @@ def shared_features(vllm_config) -> dict:
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None or model_config.architecture not in ARCHITECTURES:
         return {}
-    from vllm_torchtpu.models.minimax_m3.experimental import envs
+    from vllm_torchtpu.models.minimax_m3.experimental import envs, plan, settings
 
+    # Called while the worker starts, before the runner setup selects the
+    # profile's settings: select them here, or a profile's changes (agentx-c4)
+    # would be missed.
+    settings.configure(plan.profile_name(vllm_config))
     subst = bool(envs.TPU_SPEC_SUBST_EXTRACT_FUSION)
     return {
         "sampling_copies_whole": bool(envs.TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES),
