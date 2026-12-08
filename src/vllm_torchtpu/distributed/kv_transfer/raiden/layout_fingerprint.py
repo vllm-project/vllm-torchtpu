@@ -208,9 +208,9 @@ __all__ = [
 
 
 def pinned_fingerprint_versions(spec: str) -> Callable[[str], str] | None:
-    """Package-version lookup with ``pkg=version;...`` pins, or None when empty."""
+    """Package-version lookup with ``pkg=version,...`` pins (or ;), None if empty."""
     pins: dict[str, str] = {}
-    for item in str(spec or "").split(";"):
+    for item in str(spec or "").replace(",", ";").split(";"):
         if not item.strip():
             continue
         name, sep, value = item.partition("=")

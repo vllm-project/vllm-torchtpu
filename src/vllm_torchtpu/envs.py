@@ -1501,7 +1501,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_GLM_PP_IDENTITY_HOST_EXCHANGE": env_bool(
         "TPU_RAIDEN_GLM_PP_IDENTITY_HOST_EXCHANGE"
     ),
-    # "torch_tpu=<v>;libtpu=<v>" hashed into the layout fingerprint if set.
+    # "torch_tpu=<v>,libtpu=<v>" hashed into the layout fingerprint if set.
     "TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS": env_str(
         "TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS", ""
     ),

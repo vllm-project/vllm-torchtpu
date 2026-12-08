@@ -228,6 +228,9 @@ def test_pinned_versions_reproduce_the_j83_decode_fingerprint():
 def test_version_pins_fail_closed():
     assert rlf.pinned_fingerprint_versions("") is None
     assert rlf.pinned_fingerprint_versions(" ; ") is None
+    # Comma-separated so the pin fits a ;-separated EXTRA_ENV list.
+    comma = rlf.pinned_fingerprint_versions(_J83_VERSIONS.replace(";", ","))
+    assert comma("libtpu") == "0.0.47" and comma("torch_tpu").startswith("0.1.1")
     with pytest.raises(ValueError, match="not pkg=version"):
         rlf.pinned_fingerprint_versions("torch_tpu")
     with pytest.raises(ValueError, match="name no hashed package"):
