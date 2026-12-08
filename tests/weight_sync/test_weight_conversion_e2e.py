@@ -33,6 +33,7 @@ import gc
 import glob
 import importlib.util
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +158,33 @@ def _shutdown_llm(llm: Any) -> None:
     llm.llm_engine.engine_core.shutdown()
 
 
+def _save_converted_weights(weights: dict[str, torch.Tensor], path: Path) -> None:
+    """Persist converted CPU tensors to safetensors, cloning shared storage."""
+    from safetensors.torch import save_file
+
+    seen_storages: set[int] = set()
+    serializable: dict[str, torch.Tensor] = {}
+    for key, tensor in weights.items():
+        cpu_tensor = tensor.detach().cpu().contiguous()
+        storage_ptr = cpu_tensor.untyped_storage().data_ptr()
+        if cpu_tensor.nbytes > 0 and storage_ptr in seen_storages:
+            cpu_tensor = cpu_tensor.clone()
+        seen_storages.add(cpu_tensor.untyped_storage().data_ptr())
+        serializable[key] = cpu_tensor
+    save_file(serializable, str(path))
+
+
+def _apply_converted_weights_from_file(
+    worker: Any,
+    weights_path: str,
+    manifest_json: str,
+) -> None:
+    from safetensors.torch import load_file
+
+    converted_weights = load_file(weights_path, device="cpu")
+    worker.apply_converted_weights(converted_weights, manifest_json)
+
+
 def run_e2e_parity(
     *,
     model: str = DEFAULT_MODEL,
@@ -209,34 +237,42 @@ def run_e2e_parity(
     #    from_hf -> apply_converted_weights
     hf_weights = load_hf_state_dict(model)
 
-    rl_llm = LLM(**common_kwargs, load_format="dummy")
-    try:
-        manifests = rl_llm.collective_rpc("get_weight_mapping_manifest")
-        assert len(manifests) == tensor_parallel_size
-        dst_rule = manifests[0]
-        assert isinstance(dst_rule, str)
-        validate_manifest(dst_rule)
-        for rank_idx, rank_manifest in enumerate(manifests[1:], start=1):
-            assert rank_manifest == dst_rule, (
-                f"Worker rank {rank_idx} returned a different manifest than rank 0"
+    # vLLM v1's untyped collective_rpc msgpack args do not reconstruct
+    # torch.Tensor values across IPC, so stage converted weights in a temp
+    # safetensors file and load them inside each worker via a callable RPC.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        rl_llm = LLM(**common_kwargs, load_format="dummy")
+        try:
+            manifests = rl_llm.collective_rpc("get_weight_mapping_manifest")
+            assert len(manifests) == tensor_parallel_size
+            dst_rule = manifests[0]
+            assert isinstance(dst_rule, str)
+            validate_manifest(dst_rule)
+            for rank_idx, rank_manifest in enumerate(manifests[1:], start=1):
+                assert rank_manifest == dst_rule, (
+                    f"Worker rank {rank_idx} returned a different manifest than rank 0"
+                )
+
+            converted_weights = from_hf(dst_rule, hf_weights)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                weights_path = Path(tmp_dir) / "converted.safetensors"
+                _save_converted_weights(converted_weights, weights_path)
+                rl_llm.collective_rpc(
+                    _apply_converted_weights_from_file,
+                    args=(str(weights_path), dst_rule),
+                )
+
+            converted_outputs = rl_llm.generate(
+                test_prompts, sampling_params=sampling_params
             )
-
-        converted_weights = from_hf(dst_rule, hf_weights)
-        rl_llm.collective_rpc(
-            "apply_converted_weights",
-            args=(converted_weights, dst_rule),
-        )
-
-        converted_outputs = rl_llm.generate(
-            test_prompts, sampling_params=sampling_params
-        )
-        converted_results = _extract_tokens_and_logprobs(converted_outputs)
-    finally:
-        _shutdown_llm(rl_llm)
-        del rl_llm
-        gc.collect()
-        cleanup_dist_env_and_memory()
-        wait_for_tpu_release()
+            converted_results = _extract_tokens_and_logprobs(converted_outputs)
+        finally:
+            _shutdown_llm(rl_llm)
+            del rl_llm
+            gc.collect()
+            cleanup_dist_env_and_memory()
+            wait_for_tpu_release()
 
     compare_generation_outputs(
         baseline_results,
