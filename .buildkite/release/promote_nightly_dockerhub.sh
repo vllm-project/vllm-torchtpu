@@ -30,8 +30,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/lib.sh"
 
+# Docker Hub nightly is main's, and only ever the dev image
+# vllm-torchtpu-nightly qualified: our GAR's, by digest.
+[[ "${BUILDKITE_BRANCH:-}" == main ]] \
+    || die "Docker Hub nightly is published from main only, not '${BUILDKITE_BRANCH:-}'."
 SRC="${NIGHTLY_DOCKERHUB_IMAGE:?NIGHTLY_DOCKERHUB_IMAGE must be set}"
-[[ "${SRC}" == *@sha256:* ]] || die "NIGHTLY_DOCKERHUB_IMAGE '${SRC}' is not a digest reference."
+[[ "${SRC}" == "${RELEASE_GAR}/vllm-torchtpu-dev@sha256:"* ]] \
+    || die "NIGHTLY_DOCKERHUB_IMAGE '${SRC}' is not a ${RELEASE_GAR}/vllm-torchtpu-dev digest reference."
 DATE="${NIGHTLY_DATE:?NIGHTLY_DATE must be set}"
 VLLM_REF="${NIGHTLY_VLLM_REF:?NIGHTLY_VLLM_REF must be set}"
 COMMIT="${NIGHTLY_COMMIT:?NIGHTLY_COMMIT must be set}"
@@ -53,9 +58,17 @@ trap 'exit 143' TERM
 [[ -f "${AGENT_DOCKER_CONFIG}/config.json" ]] && cp "${AGENT_DOCKER_CONFIG}/config.json" "${DOCKER_CONFIG}/"
 dockerhub_login "${DOCKER_CONFIG}" "${RELEASE_DOCKERHUB_USERNAME}"
 
+echo "--- :mag: Checking ${SRC} was built from ${COMMIT:0:12}"
+SRC_COMMIT="$(image_label "${SRC}" "${IMAGE_REVISION_KEY}")"
+[[ "${SRC_COMMIT}" == "${COMMIT}" ]] \
+    || die "${SRC} was built from '${SRC_COMMIT}', not NIGHTLY_COMMIT ${COMMIT}."
+
 echo "--- :mag: Checking ${COMMIT:0:12} against ${DEST}:nightly"
 CURRENT="$(image_label "${DEST}:nightly" "${IMAGE_REVISION_KEY}")"
-if [[ "$(commit_order "${COMMIT}" "${CURRENT}")" == older ]]; then
+# Assigned first, so a commit_order failure (diverged histories, a failed
+# fetch) stops the script instead of reading as "not older".
+ORDER="$(commit_order "${COMMIT}" "${CURRENT}")"
+if [[ "${ORDER}" == older ]]; then
     msg="Not moving \`${DEST}:nightly\`: it is already the newer \`${CURRENT:0:12}\`."
     echo "${msg}"
     buildkite-agent annotate --style warning --context nightly-dockerhub "${msg}"

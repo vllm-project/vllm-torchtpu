@@ -47,7 +47,8 @@ if args[:2] == ["meta-data", "get"]:
 """
 
 # imagetools inspect: TEST_LABEL_ERROR fails it; an unset TEST_LABEL_COMMIT
-# means the image doesn't exist; otherwise it's the image's revision label.
+# means the image doesn't exist; otherwise it's the image's revision label. A
+# digest reference (the image being copied) has TEST_SRC_COMMIT's label.
 _DOCKER = """
 if args[:3] == ["buildx", "imagetools", "inspect"]:
     fmt = args[args.index("--format") + 1]
@@ -55,7 +56,10 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
         if os.environ.get("TEST_LABEL_ERROR"):
             print(os.environ["TEST_LABEL_ERROR"], file=sys.stderr)
             sys.exit(1)
-        commit = os.environ.get("TEST_LABEL_COMMIT")
+        if "@sha256:" in args[3]:
+            commit = os.environ.get("TEST_SRC_COMMIT")
+        else:
+            commit = os.environ.get("TEST_LABEL_COMMIT")
         if commit is None:
             print("ERROR: docker.io/x:lkg: not found", file=sys.stderr)
             sys.exit(1)
@@ -285,6 +289,8 @@ class TestPromoteNightlyDockerHub(_ScriptTest):
             **{
                 "NIGHTLY_DOCKERHUB_IMAGE": _DEV_REF,
                 "NIGHTLY_COMMIT": commit,
+                "TEST_SRC_COMMIT": commit,
+                "BUILDKITE_BRANCH": "main",
                 "NIGHTLY_DATE": "20261203",
                 "NIGHTLY_VLLM_REF": "f" * 40,
                 "DOCKERHUB_TOKEN_VLLM_TORCHTPU": "secret",
@@ -328,15 +334,106 @@ class TestPromoteNightlyDockerHub(_ScriptTest):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("not the qualified", proc.stderr)
 
-    def test_needs_a_digest_reference(self) -> None:
-        proc, calls = self.push(
-            self.commits[2],
-            None,
-            NIGHTLY_DOCKERHUB_IMAGE=f"{_GAR}/vllm-torchtpu-dev:lkg",
-        )
+    def test_copies_only_our_dev_digest(self) -> None:
+        for src in (
+            f"{_GAR}/vllm-torchtpu-dev:lkg",
+            f"{_GAR}/vllm-torchtpu-prod@{_DIGEST['prod']}",
+            f"docker.io/someone/else@{_DIGEST['dev']}",
+        ):
+            with self.subTest(src=src):
+                proc, calls = self.push(
+                    self.commits[2], None, NIGHTLY_DOCKERHUB_IMAGE=src
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("vllm-torchtpu-dev digest reference", proc.stderr)
+                self.assertEqual(_creates(calls), [])
+
+    def test_source_must_be_built_from_the_commit(self) -> None:
+        proc, calls = self.push(self.commits[2], None, TEST_SRC_COMMIT=self.commits[1])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("not a digest reference", proc.stderr)
+        self.assertIn("not NIGHTLY_COMMIT", proc.stderr)
         self.assertEqual(_creates(calls), [])
+
+    def test_main_only(self) -> None:
+        for branch in ("releases/v0.32.0", ""):
+            with self.subTest(branch=branch):
+                proc, calls = self.push(self.commits[2], None, BUILDKITE_BRANCH=branch)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("from main only", proc.stderr)
+                self.assertEqual(_creates(calls), [])
+
+    def test_diverged_history_fails_closed(self) -> None:
+        _git(self.repo, "checkout", "-q", "--orphan", "other")
+        _git(self.repo, "commit", "-q", "--allow-empty", "-m", "orphan")
+        orphan = _git(self.repo, "rev-parse", "HEAD")
+        proc, calls = self.push(self.commits[2], orphan)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("diverged histories", proc.stderr)
+        self.assertEqual(_creates(calls), [])
+
+
+class TestReleaseLibBuildAndPush(unittest.TestCase):
+    """build_and_push runs inside $(...), where set -e is off: a failed build
+    or push must still stop the caller."""
+
+    def run_lib(self, build_rc: int, push_rc: int):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            write_stub(
+                bin_dir,
+                "docker",
+                f"""
+if args[:1] == ["push"]:
+    sys.exit({push_rc})
+if args[:1] == ["inspect"]:
+    print("example.com/x@sha256:" + "4" * 64)
+""",
+            )
+            build = tmp_path / "docker" / "build_image.sh"
+            build.parent.mkdir()
+            build.write_text(f"#!/bin/bash\nexit {build_rc}\n")
+            build.chmod(0o755)
+            log = tmp_path / "calls.jsonl"
+            script = (
+                "set -euo pipefail\n"
+                f'source "{_REPO_ROOT}/.buildkite/release/lib.sh"\n'
+                'ref="$(build_and_push ci example.com/x:1)"\n'
+                'echo "ref=${ref}"\n'
+            )
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                cwd=tmp_path,
+                env={
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "HOME": str(tmp_path),
+                    "TEST_CALL_LOG": str(log),
+                },
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc, read_calls(log)
+
+    def test_success_prints_the_digest_reference(self) -> None:
+        proc, _ = self.run_lib(0, 0)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("ref=example.com/x@sha256:", proc.stdout)
+
+    def test_failed_build_stops_before_the_push(self) -> None:
+        proc, calls = self.run_lib(1, 0)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("building example.com/x:1 failed", proc.stderr)
+        self.assertEqual(docker_calls(calls, "push"), [])
+        self.assertNotIn("ref=", proc.stdout)
+
+    def test_failed_push_stops(self) -> None:
+        proc, _ = self.run_lib(0, 1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("pushing example.com/x:1 failed", proc.stderr)
+        self.assertNotIn("ref=", proc.stdout)
 
 
 if __name__ == "__main__":
