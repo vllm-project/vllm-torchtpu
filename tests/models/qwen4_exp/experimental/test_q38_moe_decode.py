@@ -64,7 +64,12 @@ def test_op_attr_differs_from_the_shared_adapter():
     from vllm_torchtpu.layers.adapter import fused_moe_decode as shared
 
     assert bridge._OP_ATTR != shared.FUSED_MOE_DECODE_OP_ATTR
-    assert not set(bridge._SHARED_BUFFERS) & set(shared._SHARED_BUFFERS)
+    # The shared adapter no longer registers copied shared-expert buffers
+    # (#4251); the copy's buffer names must still not collide with any
+    # attribute name the shared adapter sets.
+    shared_names = {v for v in vars(shared).values() if isinstance(v, str)}
+    assert not set(bridge._SHARED_BUFFERS) & shared_names
+    assert all(name.startswith("_q38_") for name in bridge._SHARED_BUFFERS)
 
 
 @pytest.mark.parametrize("expert_parallel", [False, True])
