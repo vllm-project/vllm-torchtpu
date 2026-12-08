@@ -23,6 +23,8 @@ lockstep, async) is inherited from ``DFlashProposer``.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 from vllm.config import VllmConfig
 
@@ -70,10 +72,67 @@ def selector_walk(
     return torch.cat(tokens, dim=1)
 
 
+def selector_bellman_walk(
+    edges: torch.Tensor,
+    candidate_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Exact Bellman DP walk maximizing expected accepted draft length E[tau].
+
+    Unlike ``selector_walk`` (greedy left-to-right) or Viterbi (which maximizes
+    full-block joint probability and can sacrifice early-slot accuracy), this
+    backward recursion directly maximizes expected prefix acceptance length:
+    ``V[s, k] = 1 + max_{k'} P(x_{s+1} = k' | x_s = k) * V[s+1, k']``,
+    where transition probabilities ``P`` are row-wise softmax over ``edges``.
+
+    Reduces identically to ``selector_walk`` when ``num_steps == 1`` or when
+    transitions are independent of the predecessor candidate. Fully static-shape
+    and ``torch.compile(fullgraph=True)``-safe with zero host synchronization.
+
+    Args:
+        edges: FP32 ``[R, N, top_k, top_k]`` transition scores.
+        candidate_ids: ``[R, N, top_k]`` candidate token IDs.
+
+    Returns:
+        Draft token IDs ``[R, N]`` in ``candidate_ids.dtype``.
+    """
+    num_reqs, num_steps, top_k = candidate_ids.shape
+    assert edges.shape == (num_reqs, num_steps, top_k, top_k), edges.shape
+    probs = torch.softmax(edges.float(), dim=-1)
+    value = torch.ones((num_reqs, top_k), dtype=torch.float32, device=edges.device)
+    next_indices: list[torch.Tensor] = []
+    for step in range(num_steps - 1, 0, -1):
+        expected_future, best_next = (probs[:, step] * value.unsqueeze(1)).max(dim=-1)
+        value = 1.0 + expected_future
+        next_indices.append(best_next)
+    next_indices.reverse()
+    # Step 0 reads predecessor row 0 (every row holds the anchor score).
+    index = (probs[:, 0, 0] * value).argmax(dim=-1, keepdim=True)
+    tokens = [candidate_ids[:, 0].gather(1, index)]
+    for step in range(num_steps - 1):
+        index = next_indices[step].gather(1, index)
+        tokens.append(candidate_ids[:, step + 1].gather(1, index))
+    return torch.cat(tokens, dim=1)
+
+
+_VALID_WALK_MODES = frozenset({"greedy", "bellman"})
+
+
 class DFlash2Proposer(DFlashProposer):
     """``DFlashProposer`` whose draft step ends in the candidate selector."""
 
-    def __init__(self, runner, vllm_config: VllmConfig) -> None:
+    def __init__(
+        self,
+        runner,
+        vllm_config: VllmConfig,
+        *,
+        walk_mode: Literal["greedy", "bellman"] = "greedy",
+    ) -> None:
+        if walk_mode not in _VALID_WALK_MODES:
+            raise ValueError(
+                f"Unsupported walk_mode {walk_mode!r}; expected one of "
+                f"{sorted(_VALID_WALK_MODES)}."
+            )
+        self._walk_mode: Literal["greedy", "bellman"] = walk_mode
         super().__init__(runner, vllm_config)
         spec = self.speculative_config
         if spec.draft_sample_method != "greedy":
@@ -171,5 +230,8 @@ class DFlash2Proposer(DFlashProposer):
         edges = self.draft_model.model.candidate_selector(
             candidate_ids, unary_logits, mask_hidden, anchor_ids
         )
-        draft_ids = selector_walk(edges, candidate_ids)
+        walk_fn = (
+            selector_bellman_walk if self._walk_mode == "bellman" else selector_walk
+        )
+        draft_ids = walk_fn(edges, candidate_ids)
         return draft_ids, hidden

@@ -28,6 +28,7 @@ from vllm_torchtpu.spec_decode.dflash2 import (
     DFLASH2_DRAFT_ARCHITECTURES,
     UNSUPPORTED_DFLASH2_ARCHITECTURES,
     DFlash2Proposer,
+    selector_bellman_walk,
     selector_walk,
 )
 from vllm_torchtpu.spec_decode.dflash2_layers import CandidateSelector, score_edges
@@ -413,3 +414,100 @@ def test_draft_step_on_tpu_matches_cpu(compiled, device, tensor_parallel_group):
     )
     tpu_ids, _ = fn(input_ids.to(device), positions.to(device), block_size)
     assert torch.equal(tpu_ids.cpu(), cpu_ids)
+
+
+def test_selector_bellman_walk_matches_brute_force_expected_tau():
+    gen = torch.Generator().manual_seed(7)
+    num_reqs, num_steps, top_k = 4, 4, 4
+    edges = torch.randn(num_reqs, num_steps, top_k, top_k, generator=gen)
+    # Step 0 rows all hold the anchor score, matching score_edges().
+    edges[:, 0] = edges[:, 0, :1].expand(-1, top_k, -1)
+    candidate_ids = torch.arange(num_reqs * num_steps * top_k, dtype=torch.int64).view(
+        num_reqs, num_steps, top_k
+    )
+
+    got = selector_bellman_walk(edges, candidate_ids)
+    probs = torch.softmax(edges.float(), dim=-1)
+
+    for r in range(num_reqs):
+        best_val = -1.0
+        best_path: tuple[int, ...] = ()
+        for i0 in range(top_k):
+            p0 = float(probs[r, 0, 0, i0])
+            for i1 in range(top_k):
+                p1 = p0 * float(probs[r, 1, i0, i1])
+                for i2 in range(top_k):
+                    p2 = p1 * float(probs[r, 2, i1, i2])
+                    for i3 in range(top_k):
+                        p3 = p2 * float(probs[r, 3, i2, i3])
+                        exp_tau = p0 + p1 + p2 + p3
+                        if exp_tau > best_val:
+                            best_val = exp_tau
+                            best_path = (i0, i1, i2, i3)
+        expected = torch.tensor(
+            [candidate_ids[r, s, best_path[s]] for s in range(num_steps)],
+            dtype=torch.int64,
+        )
+        assert torch.equal(got[r], expected)
+
+
+def test_selector_bellman_walk_beats_greedy_on_lookahead_chain():
+    # Step 0: candidate 0 has p=0.52 (greedy picks it), candidate 1 has p=0.48.
+    # Step 1: candidate 0 leads to uniform continuations (max p=0.50, E[tau]=0.78);
+    #         candidate 1 leads to a near-certain token (p=0.99, E[tau]=0.955).
+    p0 = torch.tensor([0.52, 0.48])
+    p1 = torch.tensor([[0.50, 0.50], [0.01, 0.99]])
+    edges = torch.zeros(1, 2, 2, 2, dtype=torch.float32)
+    edges[0, 0] = p0.log().unsqueeze(0).expand(2, 2)
+    edges[0, 1] = p1.log()
+    candidate_ids = torch.tensor([[[10, 20], [30, 40]]], dtype=torch.int64)
+
+    greedy = selector_walk(edges, candidate_ids)
+    bellman = selector_bellman_walk(edges, candidate_ids)
+    assert greedy[0, 0].item() == 10
+    assert bellman[0].tolist() == [20, 40]
+
+
+def test_selector_bellman_walk_reduces_to_greedy_when_independent_or_single_step():
+    gen = torch.Generator().manual_seed(11)
+    # Single step
+    edges_1 = torch.randn(3, 1, 5, 5, generator=gen)
+    edges_1[:, 0] = edges_1[:, 0, :1].expand(-1, 5, -1)
+    cand_1 = torch.arange(15, dtype=torch.int64).view(3, 1, 5)
+    assert torch.equal(
+        selector_bellman_walk(edges_1, cand_1), selector_walk(edges_1, cand_1)
+    )
+
+    # Predecessor-independent multi-step edges
+    unary = torch.randn(3, 4, 5, generator=gen)
+    edges_indep = unary.unsqueeze(2).expand(-1, -1, 5, -1).contiguous()
+    cand_indep = torch.arange(60, dtype=torch.int64).view(3, 4, 5)
+    assert torch.equal(
+        selector_bellman_walk(edges_indep, cand_indep),
+        selector_walk(edges_indep, cand_indep),
+    )
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_bellman_proposer_compiles_with_fullgraph_and_rejects_invalid_mode():
+    with pytest.raises(ValueError, match="Unsupported walk_mode"):
+        DFlash2Proposer(
+            runner=mock.MagicMock(),
+            vllm_config=mock.MagicMock(),
+            walk_mode="viterbi",  # type: ignore[arg-type]
+        )
+
+    proposer, input_ids, positions, block_size = _toy_setup()
+    proposer._walk_mode = "bellman"
+
+    compiled = torch.compile(
+        DFlash2Proposer._dflash_forward_and_sample.__wrapped__,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    eager_ids, _ = DFlash2Proposer._dflash_forward_and_sample.__wrapped__(
+        proposer, input_ids, positions, block_size
+    )
+    comp_ids, _ = compiled(proposer, input_ids, positions, block_size)
+    assert torch.equal(comp_ids, eager_ids)
