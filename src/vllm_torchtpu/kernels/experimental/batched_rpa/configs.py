@@ -232,6 +232,10 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     (NEW_TOKENS_ONLY), which visits only the blocks of the sequence's new
     tokens; under context parallelism those are global positions, so they
     can span more blocks than the rank-local block table holds."""
+    # A sequence without new tokens has no q block (schedule.py's seq_loop),
+    # so a call of total_q_tokens tokens has at most that many sequences
+    # with one, whatever num_seqs its bucket pads to.
+    active_seqs = min(cfgs.serve.num_seqs, cfgs.serve.total_q_tokens)
     # DECODE: one q block per sequence. Its range holds only 1-token decodes
     # and speculative verify windows of at most decode_query_size tokens,
     # which is the DECODE bq.
@@ -247,11 +251,11 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
         def visits(j: int) -> int:
             return pl.cdiv((j + 1) * cfgs.bq_sz - 1, cfgs.bkv_sz) + 1
 
-        pairs = cfgs.serve.num_seqs * visits(0)
+        pairs = active_seqs * visits(0)
         pairs += sum(visits(j) for j in range(1, extra_q_blocks + 1))
     else:
         kv_tokens = cfgs.serve.pages_per_seq * cfgs.serve.page_size
-        q_blocks = cfgs.serve.num_seqs + extra_q_blocks
+        q_blocks = active_seqs + extra_q_blocks
         pairs = q_blocks * pl.cdiv(kv_tokens, cfgs.bkv_sz)
     steps = pl.cdiv(pairs, cfgs.batch_size)
     return pl.cdiv(steps, cfgs.max_steps_ub)

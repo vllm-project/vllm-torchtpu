@@ -32,7 +32,7 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 _MULT = configs.RpaConfigs.max_schedule_size_multiplier
 
 
-def _mult(
+def _stand_in(
     mode,
     num_seqs,
     tokens,
@@ -51,7 +51,7 @@ def _mult(
         max_schedule_size_multiplier=16,
         attention_scope=scope,
     )
-    cfgs = SimpleNamespace(
+    return SimpleNamespace(
         serve=serve,
         model=SimpleNamespace(causal=True),
         mode=mode,
@@ -60,7 +60,10 @@ def _mult(
         batch_size=batch,
         max_steps_ub=ub,
     )
-    return _MULT.fget(cfgs)
+
+
+def _mult(*args, **kwargs):
+    return _MULT.fget(_stand_in(*args, **kwargs))
 
 
 def test_multiplier_covers_the_worst_case_pairs():
@@ -72,6 +75,24 @@ def test_multiplier_covers_the_worst_case_pairs():
     assert _mult(configs.RpaCase.DECODE, 32, 8192, 4, 4096, 8) == 16
     # Capped; past the cap the kernel drops steps instead of writing OOB.
     assert _mult(configs.RpaCase.MIXED, 1024, 1 << 20, 16, 16, 1) == 128
+
+
+@pytest.mark.parametrize(
+    ("scope", "batch", "chunks"),
+    [
+        # 64 sequences x 65 KV blocks of a 262,400-token block table over 8
+        # lanes: 520 steps, 5 chunks. All 256 sequences would give 17.
+        (configs.AttentionScope.FULL, 8, 5),
+        # 64 sequences x the 2 KV blocks their new tokens can span, 1 lane:
+        # 128 steps, 1 chunk. All 256 sequences would give 4.
+        (configs.AttentionScope.NEW_TOKENS_ONLY, 1, 1),
+    ],
+)
+def test_the_worst_case_counts_no_more_sequences_than_tokens(scope, batch, chunks):
+    """A 64-token DECODE call padded to 256 sequences has at most 64
+    sequences with a token; the others schedule no step."""
+    cfgs = _stand_in(configs.RpaCase.DECODE, 256, 64, 4, 4096, batch, scope=scope)
+    assert configs.worst_case_schedule_chunks(cfgs) == chunks
 
 
 @pytest.mark.parametrize(
