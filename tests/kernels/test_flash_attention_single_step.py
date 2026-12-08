@@ -29,7 +29,8 @@ pytestmark = pytest.mark.tpu_test
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 # bf16 rounding of the output alone gives ~0.17%; P @ V in bf16 adds ~0.06%.
 _MAX_REL_RMS = 3e-3
-# With P rounded before normalization this case measured 0.229%; after, 0.178%.
+# Normalizing before rounding measured 0.229%; rounding before normalization
+# measures 0.178%.
 _MAX_REL_RMS_PEAKED = 2e-3
 
 

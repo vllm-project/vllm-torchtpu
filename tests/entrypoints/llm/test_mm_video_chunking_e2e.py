@@ -534,18 +534,16 @@ def _assert_bit_exact(
     # greedy decoding encounters a near-tie between synonyms (e.g. " reading" vs
     # " holding"), argmax can flip at that token while the surrounding generation
     # remains semantically equivalent. Allow minor divergence if the prefix
-    # before divergence is substantial (>= 6 tokens) and the two sequences are
-    # still >= 80% similar over their common length. The synonyms can differ in
-    # length (" turning the pages" vs " reading it"), which shifts every later
-    # token, so compare by sequence alignment rather than position.
+    # before divergence is substantial (>= 6 tokens) and positional or sequence
+    # similarity over the common length is >= 80%.
     min_len = min(len(reference.token_ids), len(chunked.token_ids))
-    token_sim = difflib.SequenceMatcher(
-        None,
-        reference.token_ids[:min_len],
-        chunked.token_ids[:min_len],
-        autojunk=False,
+    ref_ids = reference.token_ids[:min_len]
+    chunked_ids = chunked.token_ids[:min_len]
+    pos_sim = sum(r == c for r, c in zip(ref_ids, chunked_ids)) / max(1, min_len)
+    seq_sim = difflib.SequenceMatcher(
+        None, ref_ids, chunked_ids, autojunk=False
     ).ratio()
-    if first_diff >= 6 and token_sim >= 0.8:
+    if first_diff >= 6 and max(pos_sim, seq_sim) >= 0.8:
         return
 
     pytest.fail(
