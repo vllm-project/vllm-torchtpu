@@ -251,6 +251,9 @@ if TYPE_CHECKING:
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
+    TPU_HOST_ASYNC_PARSE_ONCE: bool = False
+    TPU_HOST_PIECEWISE_SHAPE_CACHE: bool = False
+    TPU_HOST_DFLASH_CACHES: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
     VLLM_TPU_CPU_PIN: str = "off"
@@ -2100,6 +2103,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_SAMPLING_PARAMS_REUSE": env_bool(
         "TPU_HOST_SAMPLING_PARAMS_REUSE", default=False
     ),
+    # Parse a step's sampled token ids ([<= max_num_reqs, 1 + drafts] int32 on
+    # the host) once, with one .tolist() and Python filtering, and share the
+    # parse between get_output() and _modify_prev_results(). Replaces a
+    # ne/sum/index/split/tolist chain of small torch CPU ops run twice per
+    # step with the GIL held. Same token lists.
+    "TPU_HOST_ASYNC_PARSE_ONCE": env_bool(
+        "TPU_HOST_ASYNC_PARSE_ONCE", default=False
+    ),
+    # Piecewise backend dispatch: cache the compiled range entry per runtime
+    # token count (and the index of the first tensor argument), so a call
+    # skips _find_range_for_shape's scan over the ranges. Entries still
+    # deferred (TPU_PRECOMPILE_TRACE_FIRST placeholders) are never cached;
+    # compile_deferred clears the caches, and a placeholder runnable called
+    # outside a trace raises instead of returning placeholder output.
+    "TPU_HOST_PIECEWISE_SHAPE_CACHE": env_bool(
+        "TPU_HOST_PIECEWISE_SHAPE_CACHE", default=False
+    ),
+    # DFlash/DSpark drafter host caches: the draft token buckets (cached per
+    # runner buckets / chunk / block size / bucket step, bisect lookup) and
+    # the per-step function-local imports.
+    "TPU_HOST_DFLASH_CACHES": env_bool("TPU_HOST_DFLASH_CACHES", default=False),
     # After this many consecutive execute_model steps with no new Dynamo
     # graph, set torch.compiler stance skip_guard_eval_unsafe: Dynamo then
     # runs only the guards that ever told its cache entries apart. A later
