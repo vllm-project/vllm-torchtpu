@@ -638,12 +638,12 @@ def test_install_converted_weights_from_safetensors_and_per_param_sync(
     assert torch.equal(model.w1.data, w1) and torch.equal(model.w2.data, w2)
 
     # TPU destination parameters synchronize once per parameter inside the loop.
+    import vllm_torchtpu
+
     fake_sync = MagicMock()
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_torchtpu.utils",
-        SimpleNamespace(synchronize_tensors=fake_sync),
-    )
+    fake_utils = SimpleNamespace(synchronize_tensors=fake_sync)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", fake_utils)
+    monkeypatch.setattr(vllm_torchtpu, "utils", fake_utils, raising=False)
     p1_data = MagicMock(spec=torch.Tensor)
     p1_data.device = SimpleNamespace(type="tpu")
     p2_data = MagicMock(spec=torch.Tensor)

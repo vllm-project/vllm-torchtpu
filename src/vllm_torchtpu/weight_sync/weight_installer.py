@@ -308,7 +308,7 @@ def install_converted_weights(
             param.data.copy_(shard.contiguous())
             if param.data.device.type == "tpu":
                 if sync_fn is None:
-                    from vllm_torchtpu import utils
+                    from vllm_torchtpu.utils import synchronize_tensors
 
-                    sync_fn = utils.synchronize_tensors
+                    sync_fn = synchronize_tensors
                 sync_fn([param.data], wait=True)
