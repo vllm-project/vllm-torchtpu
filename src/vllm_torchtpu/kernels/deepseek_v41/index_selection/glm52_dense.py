@@ -98,9 +98,26 @@ def _choose_selector(
     k: int,
     *,
     return_scores: bool,
+    pipelined: bool = False,
     block_size: int = _DEFAULT_BLOCK_SIZE,
 ) -> str | None:
-    """Pick the supported SparseCore selector for `(tile_rows, score_width, k)`."""
+    """Pick the supported SparseCore selector for `(tile_rows, score_width, k)`.
+
+    Under TC/SC pipelined prefill (`pipelined=True`, `return_scores=False`),
+    prefer native 2D-f32 `streaming_topk`: it avoids `block_maxima` overhead on
+    TensorCore while hiding all non-final SC tiles behind TC scoring. For
+    unchunked decode or DCP2 (`return_scores=True`), prefer `block_topk`.
+    """
+    if (
+        pipelined
+        and not return_scores
+        and streaming_topk.is_supported(
+            score_width,
+            k,
+            reconstruct_threshold=topk_reconstruction_threshold(k),
+        )
+    ):
+        return "streaming_topk"
     if block_topk.is_supported(
         tile_rows,
         score_width,
@@ -199,6 +216,7 @@ def supports_glm52_dense_indexer(
             score_width,
             k,
             return_scores=dcp_size > 1,
+            pipelined=tile_rows < int(q.shape[0]),
             block_size=block_size,
         )
         is not None
@@ -265,6 +283,7 @@ def glm52_dense_indexer_local(
             score_width,
             k,
             return_scores=return_scores,
+            pipelined=num_tiles > 1,
             block_size=block_size,
         )
         if resolved_selector is None:
