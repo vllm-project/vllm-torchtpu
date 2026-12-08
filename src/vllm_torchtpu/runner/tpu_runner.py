@@ -3257,7 +3257,7 @@ class TPUModelRunner(GPUModelRunner):
 
         raw_rej = (dl.to(torch.int32) - num_valid.to(torch.int32) + 1).clamp(min=0)
         rej_m = torch.where(req_active, raw_rej, 0)
-        if M < max_num_reqs:
+        if max_num_reqs > M:
             rej_padded = torch.nn.functional.pad(rej_m, (0, max_num_reqs - M))
         else:
             rej_padded = rej_m[:max_num_reqs]
@@ -3272,9 +3272,11 @@ class TPUModelRunner(GPUModelRunner):
         bound: int,
         max_num_reqs: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        with self._without_dynamo_marks(
-            nt_chunk, padded_drafts, draft_lengths
-        ) as (u_nt, u_dr, u_dl):
+        with self._without_dynamo_marks(nt_chunk, padded_drafts, draft_lengths) as (
+            u_nt,
+            u_dr,
+            u_dl,
+        ):
             return self._tpu_assemble_spec_tokens(
                 u_nt,
                 u_dr,
@@ -3360,9 +3362,7 @@ class TPUModelRunner(GPUModelRunner):
             extract_draft_token_ids,
         )
 
-        return extract_draft_token_ids(
-            input_ids, logits_indices, target_logits_indices
-        )
+        return extract_draft_token_ids(input_ids, logits_indices, target_logits_indices)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _tpu_subst_and_extract_drafts(
@@ -3388,9 +3388,7 @@ class TPUModelRunner(GPUModelRunner):
         with self._without_dynamo_marks(
             next_tokens_tpu, logits_indices, target_logits_indices
         ) as (u_nt, u_li, u_tli):
-            return self._tpu_subst_and_extract_drafts(
-                u_nt, u_li, u_tli, num_tokens
-            )
+            return self._tpu_subst_and_extract_drafts(u_nt, u_li, u_tli, num_tokens)
 
     def _try_fused_1to1_subst_and_extract(
         self,
@@ -3415,9 +3413,7 @@ class TPUModelRunner(GPUModelRunner):
         if n_subst == 0 or n_subst != len(input_ids):
             return None
         next_tpu = self._pre_async_results.next_tokens_tpu
-        bound = self.max_num_reqs * (
-            1 + self.speculative_config.num_speculative_tokens
-        )
+        bound = self.max_num_reqs * (1 + self.speculative_config.num_speculative_tokens)
         if next_tpu.ndim != 1 or next_tpu.shape[0] != bound or bound < n_subst:
             return None
         arange_cache = self.__dict__.setdefault("_arange_i32_cache", {})
@@ -7298,7 +7294,10 @@ class TPUModelRunner(GPUModelRunner):
                     li = torch.zeros(logits_len, dtype=torch.int32).to(self.device)
                     tli = torch.zeros(logits_len, dtype=torch.int32).to(self.device)
                     for num_tokens in self.num_tokens_paddings:
-                        if num_tokens < logits_len or (num_tokens, logits_len) in seen_extract:
+                        if (
+                            num_tokens < logits_len
+                            or (num_tokens, logits_len) in seen_extract
+                        ):
                             continue
                         seen_extract.add((num_tokens, logits_len))
                         ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
@@ -9471,9 +9470,9 @@ class TPUModelRunner(GPUModelRunner):
                 accept_u = torch.rand(
                     draft_token_ids.shape, dtype=torch.float32, device=device
                 )
-                rng_key = torch.rand(
-                    (4,), dtype=torch.float32, device=device
-                ).view(torch.int32)
+                rng_key = torch.rand((4,), dtype=torch.float32, device=device).view(
+                    torch.int32
+                )
             else:
                 bonus_u = torch.rand(
                     (bonus_logits_indices.shape[0], vocab_size),
@@ -9557,9 +9556,9 @@ class TPUModelRunner(GPUModelRunner):
                 accept_u = torch.rand(
                     draft_token_ids.shape, dtype=torch.float32, device=device
                 )
-                rng_key = torch.rand(
-                    (4,), dtype=torch.float32, device=device
-                ).view(torch.int32)
+                rng_key = torch.rand((4,), dtype=torch.float32, device=device).view(
+                    torch.int32
+                )
             else:
                 bonus_u = torch.rand(
                     (bonus_logits_indices.shape[0], vocab_size),

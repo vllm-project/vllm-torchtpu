@@ -105,7 +105,9 @@ def _make_request(
         generator=None,
         block_ids=block_ids,
         num_computed_tokens=num_computed_tokens,
-        output_token_ids=list(output_token_ids) if output_token_ids is not None else [42],
+        output_token_ids=list(output_token_ids)
+        if output_token_ids is not None
+        else [42],
         prompt_is_token_ids=prompt_is_token_ids,
     )
 
@@ -196,7 +198,9 @@ def test_skip_prompt_copy_matches_reference_tail_and_metadata(
     opt_batch.refresh_metadata()
 
     active_end = prompt_len + len(out_tokens) + 3
-    assert opt_batch.num_prompt_tokens[0] == ref_batch.num_prompt_tokens[0] == prompt_len
+    assert (
+        opt_batch.num_prompt_tokens[0] == ref_batch.num_prompt_tokens[0] == prompt_len
+    )
     assert (
         opt_batch.num_tokens_no_spec[0]
         == ref_batch.num_tokens_no_spec[0]

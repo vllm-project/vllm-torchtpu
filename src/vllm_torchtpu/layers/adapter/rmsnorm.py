@@ -902,7 +902,9 @@ class TpuRMSNorm(RMSNorm):
             if self._norm_qkva_applies(x, residual):
                 assert residual is not None
                 # q_c's fp8 quant only where q_b_proj runs its XLA matmul.
-                emit_q8 = (True, False) in self._nq_ops and x.shape[0] > fp8_skinny.MAX_M
+                emit_q8 = (True, False) in self._nq_ops and x.shape[
+                    0
+                ] > fp8_skinny.MAX_M
                 decode_qb_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
                 skip_qc = (
                     emit_q8
@@ -922,9 +924,7 @@ class TpuRMSNorm(RMSNorm):
                     self._nq_qa,
                     self._nq_kva,
                 )
-                self._nq_slot.value = (
-                    (None, *outs[2:]) if skip_qc else tuple(outs[2:])
-                )
+                self._nq_slot.value = (None, *outs[2:]) if skip_qc else tuple(outs[2:])
                 # The unfused side reads the norm's own weight; lift it here too.
                 assert _retain_buffers is not None
                 if getattr(self, "_nq_emit_y", True):

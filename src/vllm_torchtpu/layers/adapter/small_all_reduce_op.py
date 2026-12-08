@@ -336,9 +336,9 @@ def _build_bf16_cols_all_gather(mesh, pair_rows: int = 0):
                 hbm_operand=hbm_operand,
                 mode="pairs" if use_pairs else "oneshot",
             )
-            gathered = jax.lax.bitcast_convert_type(
-                out_u32, jnp.bfloat16
-            ).reshape(n, rows, cols)
+            gathered = jax.lax.bitcast_convert_type(out_u32, jnp.bfloat16).reshape(
+                n, rows, cols
+            )
         else:
             gathered = jax.lax.all_gather(block, EP_AXIS_NAME, axis=0, tiled=False)
         return jnp.transpose(gathered, (1, 0, 2)).reshape(rows, n * cols)
@@ -918,7 +918,7 @@ def small_all_gather_f32_or(x: torch.Tensor, tp_size: int, fallback) -> torch.Te
     if (
         _AG_F32_OP is None
         or not _TP_ALL_REDUCE
-        or _CORES != tp_size
+        or tp_size != _CORES
         or not torch.compiler.is_compiling()
         or x.dtype != torch.float32
         or x.device.type == "cpu"
@@ -940,7 +940,7 @@ def small_all_gather_f32_or(x: torch.Tensor, tp_size: int, fallback) -> torch.Te
 
 def small_all_gather_pair_f32_armed(tp_size: int) -> bool:
     """Whether symbolic-row-safe f32 pair VMEM all-gather is armed for `tp_size`."""
-    return _AG_PAIR_F32_OP is not None and _TP_ALL_REDUCE and _CORES == tp_size
+    return _AG_PAIR_F32_OP is not None and _TP_ALL_REDUCE and tp_size == _CORES
 
 
 def small_all_gather_pair_f32_or(
@@ -969,7 +969,7 @@ def small_all_gather_bf16_cols_or(
     if (
         _AG_BF16_COLS_OP is None
         or not _TP_ALL_REDUCE
-        or _CORES != tp_size
+        or tp_size != _CORES
         or not torch.compiler.is_compiling()
         or local.dim() != 2
         or local.dtype != torch.bfloat16

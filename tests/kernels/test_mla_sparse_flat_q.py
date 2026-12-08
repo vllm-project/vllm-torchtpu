@@ -395,8 +395,8 @@ def test_sparse_attention_chunk_flat_ql_nope_and_q_pe128_cpu_interpret(
             small_decode=True,
         )
         # Poison non-RoPE prefix lanes [0:64] of the 128-lane tail: must be ignored!
-        q_tail_poison = q_tail_3d.at[:, :, :64].set(jnp.nan).reshape(
-            tokens, heads * 128
+        q_tail_poison = (
+            q_tail_3d.at[:, :, :64].set(jnp.nan).reshape(tokens, heads * 128)
         )
         o2d_poison, l2d_poison = run(
             q_in=q_nope_3d.reshape(tokens, heads * 512),
@@ -461,6 +461,7 @@ def test_chained_fused_qb_absorb_flat_to_sparse_mla_tpu7x_aot_zero_relayout(
     flat_out=True) -> sparse_ragged_paged_attention(...)` produces zero bf16 HLO
     `copy(` relayout ops, whereas reshaping to 3D between them forces >= 2."""
     import re
+
     from jax.experimental import topologies
 
     from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
@@ -480,9 +481,7 @@ def test_chained_fused_qb_absorb_flat_to_sparse_mla_tpu7x_aot_zero_relayout(
         def step(
             q_q, q_s, w_qb, s_qb, w_uk, nope_cache, rope_cache, topk, ptab, cu, dist, rt
         ):
-            ql_nope, q_pe = fused_qb_absorb(
-                q_q, q_s, w_qb, s_qb, w_uk, flat_out=True
-            )
+            ql_nope, q_pe = fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk, flat_out=True)
             if reshape_between:
                 ql_nope = ql_nope.reshape(tokens, 64, 512)
                 q_pe = q_pe.reshape(tokens, 64, 128)

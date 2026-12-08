@@ -29,11 +29,9 @@ import functools
 import jax
 import jax.numpy as jnp
 import torch
-from torch_tpu._internal import pallas
-
-
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from torch_tpu._internal import pallas
 
 from vllm_torchtpu import envs
 
@@ -94,9 +92,7 @@ def fused_vspace_weighted_hm(
     tokens, heads, latent_dim = o.shape
     v_head_dim = w_uv.shape[-1]
     block_t = _choose_vspace_token_block(tokens)
-    if not can_use_fused_vspace_weighted_hm(
-        tokens, heads, latent_dim, v_head_dim
-    ):
+    if not can_use_fused_vspace_weighted_hm(tokens, heads, latent_dim, v_head_dim):
         raise ValueError(
             f"Unsupported fused_vspace_weighted_hm shape: o={o.shape}, "
             f"w_uv={w_uv.shape}"
@@ -114,9 +110,7 @@ def fused_vspace_weighted_hm(
     w_hm = jnp.swapaxes(w.astype(jnp.float32), 0, 1)
     try:
         vmem_limit = (
-            None
-            if interpret
-            else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+            None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
         )
     except ValueError:
         vmem_limit = None
@@ -157,31 +151,21 @@ def fused_vspace_weighted_hm(
                     * sc_hv[sub : sub + 1]
                 )
                 outs.append(
-                    jnp.where(ws > 0, acc * ws, jnp.zeros_like(acc)).astype(
-                        out_dtype
-                    )
+                    jnp.where(ws > 0, acc * ws, jnp.zeros_like(acc)).astype(out_dtype)
                 )
             out_ref[...] = jnp.stack(outs, axis=0)
 
         return pl.pallas_call(
             _scaled_kernel,
-            out_shape=jax.ShapeDtypeStruct(
-                (heads, tokens, v_head_dim), out_dtype
-            ),
+            out_shape=jax.ShapeDtypeStruct((heads, tokens, v_head_dim), out_dtype),
             grid=grid,
             in_specs=[
-                pl.BlockSpec(
-                    (block_t, hb, latent_dim), lambda h, t: (t, h, 0)
-                ),
+                pl.BlockSpec((block_t, hb, latent_dim), lambda h, t: (t, h, 0)),
                 pl.BlockSpec((hb, block_t), lambda h, t: (h, t)),
-                pl.BlockSpec(
-                    (hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
-                ),
+                pl.BlockSpec((hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)),
                 pl.BlockSpec((hb, v_head_dim), lambda h, t: (h, 0)),
             ],
-            out_specs=pl.BlockSpec(
-                (hb, block_t, v_head_dim), lambda h, t: (h, t, 0)
-            ),
+            out_specs=pl.BlockSpec((hb, block_t, v_head_dim), lambda h, t: (h, t, 0)),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel", "parallel"),
                 vmem_limit_bytes=vmem_limit,
@@ -215,9 +199,7 @@ def fused_vspace_weighted_hm(
                 preferred_element_type=jnp.float32,
             )
             outs.append(
-                jnp.where(ws > 0, acc * ws, jnp.zeros_like(acc)).astype(
-                    out_dtype
-                )
+                jnp.where(ws > 0, acc * ws, jnp.zeros_like(acc)).astype(out_dtype)
             )
         out_ref[...] = jnp.stack(outs, axis=0)
 
@@ -226,17 +208,11 @@ def fused_vspace_weighted_hm(
         out_shape=jax.ShapeDtypeStruct((heads, tokens, v_head_dim), out_dtype),
         grid=grid,
         in_specs=[
-            pl.BlockSpec(
-                (block_t, hb, latent_dim), lambda h, t: (t, h, 0)
-            ),
+            pl.BlockSpec((block_t, hb, latent_dim), lambda h, t: (t, h, 0)),
             pl.BlockSpec((hb, block_t), lambda h, t: (h, t)),
-            pl.BlockSpec(
-                (hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
-            ),
+            pl.BlockSpec((hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)),
         ],
-        out_specs=pl.BlockSpec(
-            (hb, block_t, v_head_dim), lambda h, t: (h, t, 0)
-        ),
+        out_specs=pl.BlockSpec((hb, block_t, v_head_dim), lambda h, t: (h, t, 0)),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
             vmem_limit_bytes=vmem_limit,

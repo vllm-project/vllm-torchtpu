@@ -106,9 +106,7 @@ def test_fused_vspace_weighted_hm_race_checked_and_nan_safe(
 
 @pytest.mark.parametrize("tokens", [128, 256, 512, 2048])
 @pytest.mark.parametrize("scaled", [False, True])
-def test_vspace_weighted_heads_major_jax_lowers_on_tpu7x(
-    tokens, scaled, monkeypatch
-):
+def test_vspace_weighted_heads_major_jax_lowers_on_tpu7x(tokens, scaled, monkeypatch):
     from jax._src import tpu_custom_call
 
     monkeypatch.setattr(tpu_custom_call, "ir_version_override", lambda: 16)

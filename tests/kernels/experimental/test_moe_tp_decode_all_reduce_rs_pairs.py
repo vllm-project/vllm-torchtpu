@@ -70,9 +70,7 @@ def test_make_spec_rs_pairs_and_ag_pairs_threshold(monkeypatch):
     )
     assert s_trim.rs_pair_rows == 16
     assert s_trim.rs_pairs(16) and s_trim.rs_pairs(96) and not s_trim.rs_pairs(8)
-    assert all_reduce.kernel_name(s_trim).endswith(
-        "-rspairs_16_fp-pairs_16-pieces_16"
-    )
+    assert all_reduce.kernel_name(s_trim).endswith("-rspairs_16_fp-pairs_16-pieces_16")
 
     s_full = all_reduce.make_spec(8, 96, 6144, rs_pair_rows=48, fast_pairs=True)
     assert s_full.rs_pair_rows == 96
@@ -191,8 +189,10 @@ def test_fast_pairs_spec_and_tpu7x_lowering(monkeypatch):
                 check_vma=False,
             )
         )
-        hlo = fn.trace(x, sc, b, sc_i32, sc_i32, sc_i32, *w).lower(
-            lowering_platforms=("tpu",)
-        ).as_text()
+        hlo = (
+            fn.trace(x, sc, b, sc_i32, sc_i32, sc_i32, *w)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
         assert "tpu_custom_call" in hlo
         assert "_fp-" in hlo

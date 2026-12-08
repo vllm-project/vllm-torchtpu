@@ -124,8 +124,7 @@ def _single_pass_vmem_bytes(
         # mate_send + mate_recv + chip_recv (own chip writes directly into
         # chip_recv[chip], eliminating the local VMEM copy).
         own_bytes = (
-            chips * HEADER_ROWS * hdr_cols * 2
-            + (chips - 1) * block_rows * vdim * 2
+            chips * HEADER_ROWS * hdr_cols * 2 + (chips - 1) * block_rows * vdim * 2
         )
         scratch_bytes = own_bytes + 3 * chips * block_rows * vdim * 2
     else:
@@ -541,9 +540,7 @@ def _unpack_weight_headers(
     return out
 
 
-def _tile_steps(
-    c_rows: int, local: int, align: int
-) -> list[tuple[int, int, int]]:
+def _tile_steps(c_rows: int, local: int, align: int) -> list[tuple[int, int, int]]:
     """Partition ``c_rows`` (a multiple of ``align`` and ``local``) into
     ``(off, r_outer, r_inner)`` steps so ``r_outer // local`` prefers 8-token
     sublane units for ``einshape`` and ``r_inner`` caps f32 accumulators at 32
@@ -560,7 +557,7 @@ def _tile_steps(
         else:
             r_outer = rem
         r_inner = (
-            32 if (r_outer >= 32 and r_outer % 32 == 0 and 32 >= align) else r_outer
+            32 if (r_outer >= 32 and r_outer % 32 == 0 and align <= 32) else r_outer
         )
         steps.append((off, r_outer, r_inner))
         off += r_outer
@@ -606,12 +603,8 @@ def _merge_two_blocks(
     running LSE arithmetic directly in ``[8, hdr_cols]`` header space.
 
     Returns ``(int16 LSE header, int16 bf16 block)``."""
-    l_out, wa_hdr, wb_hdr = _two_block_lse_weights(
-        own_hdr, mate_hdr, live_hdr_mask
-    )
-    wa_col, wb_col = _unpack_weight_headers(
-        [wa_hdr, wb_hdr], part_rows, used_blocks
-    )
+    l_out, wa_hdr, wb_hdr = _two_block_lse_weights(own_hdr, mate_hdr, live_hdr_mask)
+    wa_col, wb_col = _unpack_weight_headers([wa_hdr, wb_hdr], part_rows, used_blocks)
     pa = own_prt_bf16.astype(jnp.float32)
     pb = pltpu.bitcast(mate_prt_i16, jnp.bfloat16).astype(jnp.float32)
     o_f32 = jnp.where(wa_col > 0.0, pa * wa_col, 0.0) + jnp.where(
@@ -935,9 +928,7 @@ def _dcp_online_lse_combine_single(
                     used_blocks=used_blocks,
                     live_hdr_mask=live_hdr_mask,
                 )
-                out_dst[...] = pltpu.einshape(
-                    "(tl)d->tld", merged, t=tokens, l=local
-                )
+                out_dst[...] = pltpu.einshape("(tl)d->tld", merged, t=tokens, l=local)
             if out_vmem:
                 wait_flat(send_sem, num_cores - 1)
             else:
@@ -1171,9 +1162,9 @@ def _dcp_online_lse_combine_single(
                         live_hdr_mask,
                     )
                     trs2 = _transpose_weight_headers([wa_hdr, wb_hdr], used_blocks)
-                    own_dst_buf[own_dst_idx, pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)] = (
-                        pltpu.bitcast(l_out, jnp.int16)
-                    )
+                    own_dst_buf[
+                        own_dst_idx, pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)
+                    ] = pltpu.bitcast(l_out, jnp.int16)
                     for c_idx in range(n_chunks):
                         wa_c = _chunk_weight_col(trs2, 0, c_idx)
                         wb_c = _chunk_weight_col(trs2, 1, c_idx)
@@ -1275,9 +1266,7 @@ def _dcp_online_lse_combine_single(
                     used_blocks=used_blocks,
                     live_hdr_mask=live_hdr_mask,
                 )
-                out_dst[...] = pltpu.einshape(
-                    "(tl)d->tld", merged, t=tokens, l=local
-                )
+                out_dst[...] = pltpu.einshape("(tl)d->tld", merged, t=tokens, l=local)
 
             def drain_sends():
                 if sizes is None:

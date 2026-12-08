@@ -381,7 +381,9 @@ def quantized_gather_absorb_fn(
             rest_out = gather_rows(rest, axis)
         else:
             if table is not None:
-                block = _rotated_gather(padded([q, rest], rows), rank, table, axis, ranks)
+                block = _rotated_gather(
+                    padded([q, rest], rows), rank, table, axis, ranks
+                )
                 q_full = block[:, :width]
                 rest_out = block[:, width : width + rest_width]
             else:
@@ -753,8 +755,8 @@ class TokenSplit:
         self.fused_projection = self.rotated and envs.TPU_PREFILL_FUSED_OPROJ_RS
         self.quantized_gather = self.rotated and envs.TPU_PREFILL_LATENT_GATHER_FP8
         self.fused_qb_absorb = bool(envs.TPU_PREFILL_FUSED_QB_ABSORB)
-        self.fused_qb_absorb_flat = (
-            self.fused_qb_absorb and bool(envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q)
+        self.fused_qb_absorb_flat = self.fused_qb_absorb and bool(
+            envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q
         )
         if self.quantized_gather:
             self._quantized_gather = {

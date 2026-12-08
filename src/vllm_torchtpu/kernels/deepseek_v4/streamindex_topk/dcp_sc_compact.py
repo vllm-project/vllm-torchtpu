@@ -311,13 +311,11 @@ def _pack_bitmask_body(
         else:
             block_id = jnp.int32(0)
             for r in range(1, dcp_size):
-                block_id = block_id + (
-                    row >= jnp.int32(r * tokens_per_core)
-                ).astype(jnp.int32)
+                block_id = block_id + (row >= jnp.int32(r * tokens_per_core)).astype(
+                    jnp.int32
+                )
             local_t = row - block_id * jnp.int32(tokens_per_core)
-        return pl.multiple_of(
-            block_id * slot_words + local_t * mask_words, lanes
-        )
+        return pl.multiple_of(block_id * slot_words + local_t * mask_words, lanes)
 
     def fetch_copies(row, slot):
         idx_off = pl.multiple_of(row * width, lanes)
@@ -329,9 +327,7 @@ def _pack_bitmask_body(
         )
         c_mask = pltpu.make_async_copy(
             masks_hbm.at[pl.ds(m_off, mask_words)],
-            mask_buf.at[
-                pl.ds(pl.multiple_of(slot * mask_words, lanes), mask_words)
-            ],
+            mask_buf.at[pl.ds(pl.multiple_of(slot * mask_words, lanes), mask_words)],
             sems.at[slot],
         )
         return c_idx, c_mask
@@ -472,9 +468,7 @@ def _pack_bitmask_body(
             c_mask.wait()
 
             def fill(i):
-                rowbuf_vmem[pl.ds(i * lanes, lanes)] = jnp.full(
-                    (lanes,), -1, jnp.int32
-                )
+                rowbuf_vmem[pl.ds(i * lanes, lanes)] = jnp.full((lanes,), -1, jnp.int32)
 
             plsc.parallel_loop(0, chunks, unroll=4)(fill)
 
@@ -537,9 +531,7 @@ def pack_owned_winners_bitmask(
             f"masks_1d and idxs must be int32, got {masks_1d.dtype} and {idxs.dtype}"
         )
     if b != dcp_size * tokens_per_core:
-        raise ValueError(
-            f"Expected idxs rows {dcp_size * tokens_per_core}, got {b}"
-        )
+        raise ValueError(f"Expected idxs rows {dcp_size * tokens_per_core}, got {b}")
     sc = pltpu.get_tpu_info().sparse_core
     if sc is None:
         raise NotImplementedError("SparseCore is not available")

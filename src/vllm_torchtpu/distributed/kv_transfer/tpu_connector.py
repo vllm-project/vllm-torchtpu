@@ -150,6 +150,8 @@ def _xclimb_stage3_reattempt_min_interval_s() -> float:
         return val if val >= 0.0 else _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
     except ValueError:
         return _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
+
+
 # Pool selection is vLLM policy expressed as request data: the connector names
 # the manifest tags to move and raiden resolves them against both peers'
 # registered manifests. Each GDN state class rides a sibling transfer with a

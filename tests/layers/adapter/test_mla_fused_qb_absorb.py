@@ -341,9 +341,7 @@ def test_standalone_fused_qb_absorb_jax_matches_reference(monkeypatch):
     if jax.device_count() == 1:
         assert not interpret_pallas_call.races.races_found
 
-    want_nope, want_pe = aq.absorb_q_head(
-        xla_quantized_matmul(q_c, w_qb, s_qb), w_uk
-    )
+    want_nope, want_pe = aq.absorb_q_head(xla_quantized_matmul(q_c, w_qb, s_qb), w_uk)
     np.testing.assert_array_equal(
         np.asarray(got_nope).view(np.uint16), np.asarray(want_nope).view(np.uint16)
     )
@@ -881,6 +879,3 @@ def test_wrapper_forward_standalone_flat_q_and_token_split_flat_out(monkeypatch)
     assert q_nope_rep.shape == (tokens, total_heads * 128)
     assert q_pe_rep.shape == (tokens, total_heads * 128)
     assert tab_rep.shape == (tokens, 2, 128)
-
-
-

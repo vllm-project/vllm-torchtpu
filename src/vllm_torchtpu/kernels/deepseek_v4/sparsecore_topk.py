@@ -1459,7 +1459,9 @@ def _topk_body(
             )
             row = wave * groups_per_chip + core * groups_per_core + group_id
             will_write = busy | (jnp.bool_(write_empty) & (row < b))
-            pend_r = jnp.where(oslot == 0, pend_r0, pend_r1) if num_waves > 1 else pend_r0
+            pend_r = (
+                jnp.where(oslot == 0, pend_r0, pend_r1) if num_waves > 1 else pend_r0
+            )
 
             if num_waves > 1:
 
@@ -1491,8 +1493,12 @@ def _topk_body(
                     cp.start()
 
             new_pend = jnp.where(will_write, row, pend_r)
-            pend_r0 = jnp.where(oslot == 0, new_pend, pend_r0) if num_waves > 1 else new_pend
-            pend_r1 = jnp.where(oslot == 1, new_pend, pend_r1) if num_waves > 1 else pend_r1
+            pend_r0 = (
+                jnp.where(oslot == 0, new_pend, pend_r0) if num_waves > 1 else new_pend
+            )
+            pend_r1 = (
+                jnp.where(oslot == 1, new_pend, pend_r1) if num_waves > 1 else pend_r1
+            )
             pl.when(has_next & ~early)(
                 functools.partial(start_fetch, wave + 1, next_off)
             )
@@ -2182,6 +2188,7 @@ def sparsecore_topk_dcp_merge_coop(
         )
     return cast(jax.Array, out).reshape(b, k)
 
+
 def bitmask_a2a_fits(b: int, dcp_size: int, k: int) -> bool:
     """Whether `sparsecore_topk_dcp_bitmask` supports `(b, dcp_size, k)`."""
     return (
@@ -2347,9 +2354,7 @@ def _bitmask_body(
                     wvec = plsc.parallel_loop(
                         0, 32, unroll=8, carry=jnp.zeros((LANES,), jnp.int32)
                     )(pack_w)
-                    maskbuf_vmem[
-                        pl.ds(seg_idx * mask_words + v * LANES, LANES)
-                    ] = wvec
+                    maskbuf_vmem[pl.ds(seg_idx * mask_words + v * LANES, LANES)] = wvec
 
         @pl.when(~whole_bucket)
         def _():
@@ -2383,9 +2388,7 @@ def _bitmask_body(
                         unroll=4,
                         carry=(jnp.zeros((LANES,), jnp.int32), tie_rank),
                     )(pack_r)
-                    maskbuf_vmem[
-                        pl.ds(seg_idx * mask_words + v * LANES, LANES)
-                    ] = wvec
+                    maskbuf_vmem[pl.ds(seg_idx * mask_words + v * LANES, LANES)] = wvec
 
         cps = []
         for seg_idx in range(segs):
@@ -2460,7 +2463,9 @@ def _bitmask_body(
             def ref_body(ci):
                 key = slices_vmem[pl.ds(ci * LANES, LANES)]
                 match = (key > lo_excl) & (key <= hi_incl)
-                bucket = jnp.bitwise_and(jnp.right_shift(key, lvl_shift), jnp.int32(0xFF))
+                bucket = jnp.bitwise_and(
+                    jnp.right_shift(key, lvl_shift), jnp.int32(0xFF)
+                )
                 hist_add(bucket, match)
 
             plsc.parallel_loop(0, active_walk, unroll=SCAN_UNROLL)(ref_body)
@@ -2507,9 +2512,7 @@ def _bitmask_body(
             my_take = jnp.where(
                 global_take_all,
                 cnt_s,
-                jnp.where(
-                    global_drop_all, 0, jnp.clip(quota - ties_before, 0, cnt_s)
-                ),
+                jnp.where(global_drop_all, 0, jnp.clip(quota - ties_before, 0, cnt_s)),
             )
             take_all_ties = global_take_all | ((my_take >= cnt_s) & (cnt_s > 0))
             gate = jnp.where(take_all_ties, lo_excl, hi_incl)
@@ -2628,9 +2631,7 @@ def _bitmask_body(
             take_all_ties = keep_all | (my_take >= cnt)
             gate = jnp.where(take_all_ties, lo_excl, hi_incl)
             whole_bucket = take_all_ties | (my_take <= 0)
-            pack_and_write(
-                buf_ref, row, whole_bucket, gate, lo_excl, hi_incl, my_take
-            )
+            pack_and_write(buf_ref, row, whole_bucket, gate, lo_excl, hi_incl, my_take)
 
         return None
 
@@ -2688,9 +2689,7 @@ def sparsecore_topk_dcp_bitmask(
     segs = dcp_size // p
     slice_len = segs * k
     num_waves = 1 if p > 1 else _cdiv(b, sc.num_cores * sc.num_subcores)
-    buf_count = (
-        1 if (p > 1 or num_waves == 1 or slice_len > MAX_SLICE_WORDS) else 2
-    )
+    buf_count = 1 if (p > 1 or num_waves == 1 or slice_len > MAX_SLICE_WORDS) else 2
     glob_buckets = NUM_BUCKETS
 
     words = (

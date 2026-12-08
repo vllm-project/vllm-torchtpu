@@ -362,7 +362,9 @@ def vocab_parallel_topp_threshold(
     else:
         reduce_fn = tensor_model_parallel_all_reduce
 
-    zero_val = None if cand_mass_op is not None and radix_bits > 1 else torch.zeros_like(probs)
+    zero_val = (
+        None if cand_mass_op is not None and radix_bits > 1 else torch.zeros_like(probs)
+    )
 
     def predicate(threshold: torch.Tensor) -> torch.Tensor:
         if cand_mass_op is not None and threshold.ndim == 2:

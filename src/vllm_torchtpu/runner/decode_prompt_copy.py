@@ -330,7 +330,9 @@ def install_decode_skip_prompt_copy(
                 state.clear_row(src)
             return
 
-        saved: list[tuple[int, int, int, int, np.ndarray, np.ndarray, list[int] | None]] = []
+        saved: list[
+            tuple[int, int, int, int, np.ndarray, np.ndarray, list[int] | None]
+        ] = []
         for src, dst in moves:
             u_src = int(state.unmaterialized_prefix_len[src])
             a_src = orig_get_active_token_count(src)

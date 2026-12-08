@@ -583,12 +583,8 @@ def _store_local_wtab(wtab_full, e0, local, wtab_main_ref):
         def _unaligned():
             src = lax.broadcasted_iota(jnp.int32, (e_pad, w), 0)
             dst = lax.broadcasted_iota(jnp.int32, (e_pad, w), 1)
-            window = jnp.where(
-                jnp.logical_and(src == dst + e0, dst < local), 1.0, 0.0
-            )
-            wtab_main_ref[...] = jnp.dot(
-                wtab_full, window, preferred_element_type=f32
-            )
+            window = jnp.where(jnp.logical_and(src == dst + e0, dst < local), 1.0, 0.0)
+            wtab_main_ref[...] = jnp.dot(wtab_full, window, preferred_element_type=f32)
     else:
         src = lax.broadcasted_iota(jnp.int32, (e_pad, w), 0)
         dst = lax.broadcasted_iota(jnp.int32, (e_pad, w), 1)
@@ -844,9 +840,7 @@ def _store_slot_table(
             if cols % w == 0 and cols // w <= 8:
                 w_loc = jnp.zeros((m, w), f32)
                 for b in range(cols // w):
-                    w_loc = jnp.where(
-                        e0 == b * w, wtab[:, b * w : (b + 1) * w], w_loc
-                    )
+                    w_loc = jnp.where(e0 == b * w, wtab[:, b * w : (b + 1) * w], w_loc)
                 if local < w:
                     dst1 = lax.broadcasted_iota(jnp.int32, (1, w), 1)
                     w_loc = jnp.where(dst1 < local, w_loc, 0.0)
@@ -963,9 +957,9 @@ def _stage_partial_chunk(
             shared_ref[r_sh, cols],
             routed_scale,
         )
-        out_ref[r_out, cols] = jnp.where(row < nv, part.astype(jnp.float32), 0.0).astype(
-            out_ref.dtype
-        )
+        out_ref[r_out, cols] = jnp.where(
+            row < nv, part.astype(jnp.float32), 0.0
+        ).astype(out_ref.dtype)
 
 
 def _stage_partial_piece(
@@ -1029,9 +1023,9 @@ def _stage_partial_piece(
             shared_ref[r_sh, cols],
             routed_scale,
         )
-        out_ref[r_out, cols] = jnp.where(row < nv, part.astype(jnp.float32), 0.0).astype(
-            out_ref.dtype
-        )
+        out_ref[r_out, cols] = jnp.where(
+            row < nv, part.astype(jnp.float32), 0.0
+        ).astype(out_ref.dtype)
 
 
 def _compact_experts(
@@ -1264,11 +1258,7 @@ def _compact_experts(
             slot,
             r_slab,
             (
-                (
-                    lambda b: _unpack_xq_block_u32(
-                        sx_ref[:, pl.ds(b * half_q, half_q)]
-                    )
-                )
+                (lambda b: _unpack_xq_block_u32(sx_ref[:, pl.ds(b * half_q, half_q)]))
                 if compact_xq_u32
                 else (lambda b: sx_ref[:, pl.ds(b * _Q_BLOCK, _Q_BLOCK)].astype(FP8))
             ),
@@ -1337,9 +1327,9 @@ def _compact_experts(
                 )
                 if compact_xq_u32
                 else (
-                    lambda b: xq_ref[
-                        pl.ds(0, m), pl.ds(b * _Q_BLOCK, _Q_BLOCK)
-                    ].astype(FP8)
+                    lambda b: xq_ref[pl.ds(0, m), pl.ds(b * _Q_BLOCK, _Q_BLOCK)].astype(
+                        FP8
+                    )
                 )
             ),
             lambda b: xs_ref[pl.ds(0, m), b : b + 1],
@@ -1745,9 +1735,7 @@ def _kernel(
                 quant_compact_routed()
             for copy in shared_copies:
                 copy.wait()
-        _shared_expert(
-            sxq_ref, sxs, sw13_ref, ss13_ref, sw2_ref, ss2_ref, shared_ref
-        )
+        _shared_expert(sxq_ref, sxs, sw13_ref, ss13_ref, sw2_ref, ss2_ref, shared_ref)
     if compact:
         if not use_early_prime and not use_fused_x_quant:
             quant_compact_routed()

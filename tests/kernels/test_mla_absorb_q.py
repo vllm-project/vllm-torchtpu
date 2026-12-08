@@ -494,9 +494,11 @@ def test_fused_qb_absorb_flat_out_tpu7x_export_layouts(monkeypatch, tokens):
 
     f8 = jnp.float8_e4m3fn
     exp = jax.export.export(
-        jax.jit(lambda q_q, q_s, w_qb, s_qb, w_uk: fused_qb_absorb(
-            q_q, q_s, w_qb, s_qb, w_uk, flat_out=True
-        )),
+        jax.jit(
+            lambda q_q, q_s, w_qb, s_qb, w_uk: fused_qb_absorb(
+                q_q, q_s, w_qb, s_qb, w_uk, flat_out=True
+            )
+        ),
         platforms=("tpu",),
     )(
         jax.ShapeDtypeStruct((tokens, 1536), f8),
@@ -507,12 +509,9 @@ def test_fused_qb_absorb_flat_out_tpu7x_export_layouts(monkeypatch, tokens):
     )
     mlir_txt = exp.mlir_module()
     assert f"fused_qb_absorb_t{tokens}_h64_flat" in mlir_txt
-    calls = [
-        ln for ln in mlir_txt.splitlines() if "custom_call @tpu_custom_call" in ln
-    ]
+    calls = [ln for ln in mlir_txt.splitlines() if "custom_call @tpu_custom_call" in ln]
     assert len(calls) == 1
     assert (
         "result_layouts = [dense<[1, 0]> : tensor<2xindex>, "
         "dense<[1, 0]> : tensor<2xindex>]"
     ) in calls[0]
-

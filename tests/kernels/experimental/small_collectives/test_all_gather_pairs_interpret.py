@@ -155,9 +155,7 @@ def _worker():
     )
     pltpu.reset_tpu_interpret_mode_state()
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
-        got_btb = np.asarray(jax.block_until_ready(fn_btb(x_btb, r_btb))).reshape(
-            N, -1
-        )
+        got_btb = np.asarray(jax.block_until_ready(fn_btb(x_btb, r_btb))).reshape(N, -1)
     races_btb = bool(interpret_pallas_call.races.races_found)
     want_btb = np.concatenate([blocks_btb.reshape(-1), (blocks_btb + 3).reshape(-1)])
     result["pairs_btb"] = dict(

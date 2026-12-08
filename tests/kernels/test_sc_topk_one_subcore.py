@@ -88,7 +88,11 @@ def test_coop_v2_tested_shapes_cover_intermediate_decode_buckets(tokens, expecte
     assert p == expected_p
     assert sc_topk._cdiv(b_a2a, 32 // p) == 1
     assert (b_a2a, n_a2a, p) in sc_topk.COOP_V2_TESTED_SHAPES
-    assert (b_a2a, N, sc_topk._pick_partition(b_a2a, N, K)) in sc_topk.COOP_V2_TESTED_SHAPES
+    assert (
+        b_a2a,
+        N,
+        sc_topk._pick_partition(b_a2a, N, K),
+    ) in sc_topk.COOP_V2_TESTED_SHAPES
 
 
 def _require_sparsecore():

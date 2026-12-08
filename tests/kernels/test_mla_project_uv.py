@@ -39,9 +39,9 @@ def _reference_project_uv_f64(
     w_f64 = np.asarray(w_uv.astype(jnp.float32), dtype=np.float64)
     out = np.einsum("thc,hcv->thv", p_f64, w_f64)
     if w_uv_scale is not None:
-        s_f64 = np.asarray(
-            w_uv_scale.astype(jnp.float32), dtype=np.float64
-        ).reshape(1, partial.shape[1], -1)
+        s_f64 = np.asarray(w_uv_scale.astype(jnp.float32), dtype=np.float64).reshape(
+            1, partial.shape[1], -1
+        )
         out = out * s_f64
     return out
 
@@ -50,13 +50,11 @@ def _assert_close_to_f64_bf16(actual_bf16: jax.Array, ref_f64: np.ndarray):
     """Every ``bfloat16`` element matches ``bfloat16(ref_f64)`` within 1 bf16 ULP
     plus the ``f32`` K=512 cancellation floor (``5e-4``)."""
     ref_f32 = ref_f64.astype(np.float32)
-    ref_bf16_f32 = np.asarray(
-        jnp.array(ref_f32, dtype=jnp.bfloat16), dtype=np.float32
-    )
+    ref_bf16_f32 = np.asarray(jnp.array(ref_f32, dtype=jnp.bfloat16), dtype=np.float32)
     got_f32 = np.asarray(actual_bf16, dtype=np.float32)
-    exp = np.floor(
-        np.log2(np.maximum(np.abs(ref_bf16_f32), 2.0**-126))
-    ).astype(np.int32)
+    exp = np.floor(np.log2(np.maximum(np.abs(ref_bf16_f32), 2.0**-126))).astype(
+        np.int32
+    )
     one_bf16_ulp = np.ldexp(np.ones_like(ref_bf16_f32), exp - 7)
     diff = np.abs(got_f32 - ref_bf16_f32)
     assert bool(np.all(diff <= one_bf16_ulp + 5e-4)), (
@@ -79,13 +77,9 @@ def _reference_project_uv_tiled(
         p_tile = partial[t0 : t0 + step].astype(jnp.bfloat16)
         cols = []
         for h in range(heads):
-            acc = jnp.dot(
-                p_tile[:, h, :], w_uv[h], preferred_element_type=jnp.float32
-            )
+            acc = jnp.dot(p_tile[:, h, :], w_uv[h], preferred_element_type=jnp.float32)
             if w_uv_scale is not None:
-                sc = w_uv_scale.astype(jnp.float32).reshape(heads, -1)[
-                    h : h + 1
-                ]
+                sc = w_uv_scale.astype(jnp.float32).reshape(heads, -1)[h : h + 1]
                 acc = acc * sc
             cols.append(acc.astype(out_dtype)[:, None, :])
         row_blocks.append(jnp.concatenate(cols, axis=1))
@@ -124,9 +118,7 @@ def test_fused_project_uv_fp8_scaled_race_checked(tokens, out_dtype):
     partial = jnp.array(
         rng.standard_normal((tokens, heads, latent_dim)), dtype=jnp.bfloat16
     )
-    w_bits = rng.integers(
-        0, 120, size=(heads, latent_dim, v_head_dim), dtype=np.uint8
-    )
+    w_bits = rng.integers(0, 120, size=(heads, latent_dim, v_head_dim), dtype=np.uint8)
     w_uv = jnp.array(w_bits).view(jnp.float8_e4m3fn)
     w_scale = jnp.array(
         np.abs(rng.standard_normal((heads, 1, v_head_dim))) * 0.03 + 1e-3,
@@ -167,9 +159,7 @@ def test_fused_project_uv_bf16_unscaled_race_checked(tokens):
     )
 
     ref_f64 = _reference_project_uv_f64(partial, w_uv, None)
-    ref_tiled = _reference_project_uv_tiled(
-        partial, w_uv, None, jnp.bfloat16
-    )
+    ref_tiled = _reference_project_uv_tiled(partial, w_uv, None, jnp.bfloat16)
     actual = fused_project_uv(
         partial,
         w_uv,

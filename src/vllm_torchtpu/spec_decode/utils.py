@@ -417,7 +417,9 @@ def install_vocab_parallel_draft_argmax(
     num_org_local = int(shard.org_vocab_end_index - shard.org_vocab_start_index)
     head_weight = getattr(heads[0], "weight", None)
     head_device = (
-        head_weight.device if isinstance(head_weight, torch.Tensor) else torch.device("cpu")
+        head_weight.device
+        if isinstance(head_weight, torch.Tensor)
+        else torch.device("cpu")
     )
     slot = None
     if envs.TPU_MTP_ONEHOT_AR:
@@ -450,18 +452,16 @@ def with_device_vocab_start(info: VocabParallelArgmax, device) -> VocabParallelA
         if info.local_argmax_meta is not None:
             return info
         start_val = int(info.org_vocab_start.item())
-        meta = torch.tensor(
-            [info.num_org_local, start_val], dtype=torch.int32
-        ).to(device)
+        meta = torch.tensor([info.num_org_local, start_val], dtype=torch.int32).to(
+            device
+        )
         return replace(info, local_argmax_meta=meta)
     start_val = int(info.org_vocab_start)
     start = torch.tensor(start_val, dtype=torch.int32).to(device)
     meta = (
         info.local_argmax_meta
         if info.local_argmax_meta is not None
-        else torch.tensor([info.num_org_local, start_val], dtype=torch.int32).to(
-            device
-        )
+        else torch.tensor([info.num_org_local, start_val], dtype=torch.int32).to(device)
     )
     return replace(info, org_vocab_start=start, local_argmax_meta=meta)
 

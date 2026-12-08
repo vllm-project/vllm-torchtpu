@@ -97,7 +97,9 @@ def small_all_gather(
         )
     n = num_cores
     if mode in ("pairs", "pairs_vmem") and (n < 4 or n % 2 != 0):
-        raise ValueError(f"small_all_gather mode={mode!r} needs even num_cores >= 4, got {n}")
+        raise ValueError(
+            f"small_all_gather mode={mode!r} needs even num_cores >= 4, got {n}"
+        )
     size = x.shape[0]
     if size % (8 * LANES):
         raise ValueError(f"small_all_gather needs a multiple of {8 * LANES} words")
@@ -193,7 +195,9 @@ def small_all_gather(
                     device_id=peer(mate),
                     device_id_type=MESH,
                 ).start()
-                pltpu.make_async_copy(recv_buf.at[step - 1], slot_view, local_sem).start()
+                pltpu.make_async_copy(
+                    recv_buf.at[step - 1], slot_view, local_sem
+                ).start()
 
             opp_blocks = o_ref.at[pl.ds(0, chips * rows)]
             wait_bytes_of(opp_blocks, opp_sem)

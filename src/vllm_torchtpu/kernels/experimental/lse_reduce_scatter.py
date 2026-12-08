@@ -50,7 +50,6 @@ from vllm_torchtpu.kernels.experimental.rotated_collectives import (
     CORES,
     LANES,
     MESH,
-    ROTATIONS,
     SUPPORTED_CORES,
     TABLE_WIDTH,
     _wait,
@@ -121,7 +120,11 @@ def _merge_rows(dst, ldst, src, lsrc, rows, H):
     """(dst, ldst) = the merge of (dst, ldst) and (src, lsrc) over `rows` rows;
     a partial of weight 0 is dropped whatever its value (it may be NaN)."""
     n_tiles = rows // ROW_TILE
-    vec_rows = 8 if (H == 256 and n_tiles % 8 == 0) else (4 if (H == 256 and n_tiles % 4 == 0) else 0)
+    vec_rows = (
+        8
+        if (H == 256 and n_tiles % 8 == 0)
+        else (4 if (H == 256 and n_tiles % 4 == 0) else 0)
+    )
     if vec_rows:
         for g in range(0, n_tiles, vec_rows):
             l1 = ldst[pl.ds(g, vec_rows), :]
@@ -523,7 +526,10 @@ def lse_matmul_reduce_scatter_chunks(
                 def _(*, i=i, block=block):
                     rv = rsem(b, j, i)
                     for src, dst_ in (
-                        (pair.at[j * chips + i, SENT, pl.ds(0, sizes[j])], slot(b, j, i)),
+                        (
+                            pair.at[j * chips + i, SENT, pl.ds(0, sizes[j])],
+                            slot(b, j, i),
+                        ),
                         (l_ref.at[(c * cores + block) * nsub + j], lslot(b, j, i)),
                     ):
                         pltpu.make_async_remote_copy(

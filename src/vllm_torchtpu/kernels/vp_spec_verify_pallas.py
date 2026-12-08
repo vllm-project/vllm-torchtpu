@@ -78,9 +78,7 @@ def _build_topp_cand_mass(m_pad: int, n_pad: int, num_cand: int):
     num_col_blocks = n_pad // block_n
     cand_rows = num_cand * SUBLANE_F32
     total_cand_rows = num_row_blocks * cand_rows
-    kern = functools.partial(
-        _kernel_topp_cand_mass, num_cand=num_cand, block_n=block_n
-    )
+    kern = functools.partial(_kernel_topp_cand_mass, num_cand=num_cand, block_n=block_n)
     return pl.pallas_call(
         kern,
         out_shape=jax.ShapeDtypeStruct((total_cand_rows, LANE), jnp.float32),
@@ -223,16 +221,16 @@ def _kernel_post_topp_race_and_mass(
     lane_iota = jax.lax.broadcasted_iota(jnp.int32, (SUBLANE_F32, LANE), 1)
     row_ids_i32 = row_base_vec + row_iota
 
-    tiny_vec = jnp.full((SUBLANE_F32, LANE), jnp.finfo(jnp.float32).tiny, dtype=jnp.float32)
+    tiny_vec = jnp.full(
+        (SUBLANE_F32, LANE), jnp.finfo(jnp.float32).tiny, dtype=jnp.float32
+    )
     u_max_vec = jnp.full(
         (SUBLANE_F32, LANE), 1.0 - jnp.finfo(jnp.float32).eps, dtype=jnp.float32
     )
 
     for c in range(0, block_n, 256):
         col_ctr = ctr_base_vec + jnp.int32((c // 256) * LANE) + lane_iota
-        u0, u1 = _threefry2x32_20_pair_i32(
-            row_ids_i32, col_ctr, k0_vec, k1_vec, k2_vec
-        )
+        u0, u1 = _threefry2x32_20_pair_i32(row_ids_i32, col_ctr, k0_vec, k1_vec, k2_vec)
         p0 = p_ref[:, c : c + LANE]
         p1 = p_ref[:, c + LANE : c + 256]
         col0 = col_base_vec + jnp.int32(c) + lane_iota
@@ -313,9 +311,10 @@ def vp_post_topp_race_and_mass(
 
     if m == 0 or n_pad == 0 or n_pad % 256 != 0 or n_pad > MAX_N_PAD:
         row_ids_i32 = jnp.arange(m, dtype=jnp.int32)[:, None]
-        col_ctr_i32 = counter_start + jnp.arange(
-            max(1, (n_pad + 1) // 2), dtype=jnp.int32
-        )[None, :]
+        col_ctr_i32 = (
+            counter_start
+            + jnp.arange(max(1, (n_pad + 1) // 2), dtype=jnp.int32)[None, :]
+        )
         u0, u1 = _threefry2x32_20_pair_i32(row_ids_i32, col_ctr_i32, k0, k1, k2)
         if n_pad > 0 and n_pad % 256 == 0:
             u = jnp.concatenate(

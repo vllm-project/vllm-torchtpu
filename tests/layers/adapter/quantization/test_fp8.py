@@ -2066,6 +2066,7 @@ class TestMoERequantizationChunks:
         chunked = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
         self._same(whole, chunked)
 
+
 def test_fp4_moe_tp_subblock_w2_clamps_block_size(monkeypatch):
     from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
 

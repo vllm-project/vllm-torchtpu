@@ -411,11 +411,7 @@ def scratch_shapes(spec: AllReduceSpec) -> list:
         if _needs_pieced_ag_recv(spec)
         else (spec.fp_pieces * n if spec.fp_pieces > 1 else n)
     )
-    rs_recv = (
-        max(n, spec.fp_pieces * max(1, n // 2 - 1))
-        if spec.fp_pieces > 1
-        else n
-    )
+    rs_recv = max(n, spec.fp_pieces * max(1, n // 2 - 1)) if spec.fp_pieces > 1 else n
     recv = [pltpu.VMEM(_flat_recv_shape(spec), BF16)] if _needs_flat_recv(spec) else []
     fold = (
         [pltpu.VMEM((spec.tile_rows, spec.h // spec.lane_groups), BF16)]
@@ -654,9 +650,9 @@ def _exchange(spec, me, buf, rows, cols, s):
     rs = _send_all(spec, me, chunk, slot, s["rs_send"], s["rs_recv"])
     own.wait()
     _recv_all(spec, me, slot, s["rs_recv"])
-    red[...] = _sum_slots(
-        lambda q: s["recv"][q, r_recv, pl.ds(0, cw)], n
-    ).astype(red.dtype)
+    red[...] = _sum_slots(lambda q: s["recv"][q, r_recv, pl.ds(0, cw)], n).astype(
+        red.dtype
+    )
     own_ag = pltpu.make_async_copy(red, chunk(me), s["loc"].at[1])
     own_ag.start()
     ag = _send_all(spec, me, lambda t: red, chunk, s["ag_send"], s["ag_recv"])
@@ -704,9 +700,9 @@ def _exchange_pairs(spec, me, buf, rows, cols, s):
     rs = _send_all(spec, me, chunk, slot, s["rs_send"], s["rs_recv"])
     own.wait()
     _recv_all(spec, me, slot, s["rs_recv"])
-    red[...] = _sum_slots(
-        lambda q: s["recv"][q, r_recv, pl.ds(0, cw)], n
-    ).astype(red.dtype)
+    red[...] = _sum_slots(lambda q: s["recv"][q, r_recv, pl.ds(0, cw)], n).astype(
+        red.dtype
+    )
     own_ag = pltpu.make_async_copy(red, chunk(me), s["loc"].at[1])
     own_ag.start()
     ag = [put(red, lax.rem(me + 2 * k, n), me, k) for k in range(1, half)]
@@ -924,9 +920,7 @@ def _sum_chip_slices(spec, chips, rows, col_start, col_width, slices_ref):
     del spec
     r_sl = _rslice(rows, slices_ref.shape[1])
     return _sum_slots(
-        lambda c_idx: slices_ref[
-            c_idx, r_sl, pl.ds(col_start, col_width)
-        ],
+        lambda c_idx: slices_ref[c_idx, r_sl, pl.ds(col_start, col_width)],
         chips,
     )
 
@@ -1012,8 +1006,12 @@ def _exchange_fast_pairs(
         # remote peer chips in send order (2-hop diagonal first)
         remote_send_chips = [lax.bitwise_xor(chip, d) for d in send_ds]
         # remote peer ranks in AG wait/forward order (1-hop first)
-        remote_recv_same = [2 * lax.bitwise_xor(chip, d) + parity for d in (*one_hops, d_diag)]
-        remote_recv_opp = [2 * lax.bitwise_xor(chip, d) + (1 - parity) for d in (*one_hops, d_diag)]
+        remote_recv_same = [
+            2 * lax.bitwise_xor(chip, d) + parity for d in (*one_hops, d_diag)
+        ]
+        remote_recv_opp = [
+            2 * lax.bitwise_xor(chip, d) + (1 - parity) for d in (*one_hops, d_diag)
+        ]
     else:
         remote_send_chips = [lax.rem(chip + step, chips) for step in range(1, chips)]
         remote_recv_same = [lax.rem(me + (n - 2 * k), n) for k in range(1, chips)]
@@ -1050,9 +1048,7 @@ def _exchange_fast_pairs(
 
         def land_ag_p(q, pi):
             v = chunk_p(q, pi)
-            pltpu.make_async_copy(
-                v, v, s["ag_recv"].at[q * n_pieces + pi]
-            ).wait_recv()
+            pltpu.make_async_copy(v, v, s["ag_recv"].at[q * n_pieces + pi]).wait_recv()
 
         # 1a. Stage & launch Piece-0 [0, pw) Stage-1 mate copies for remote chips
         #     first (2-hop diagonal first) so Stage-2 inter-chip RS hits ICI ASAP.
@@ -1172,9 +1168,7 @@ def _exchange_fast_pairs(
             if chips > 1:
                 if use_hop:
                     for slot_idx in (1, 2, 0):
-                        sv = s["slices"].at[
-                            slot_idx, r_cs, pl.ds(c0, pw)
-                        ]
+                        sv = s["slices"].at[slot_idx, r_cs, pl.ds(c0, pw)]
                         pltpu.make_async_copy(
                             sv, sv, s["rs_recv"].at[pi * rem_chips + slot_idx]
                         ).wait_recv()
@@ -1183,13 +1177,9 @@ def _exchange_fast_pairs(
                         )
                 else:
                     for slot_idx in range(chips - 1):
-                        sv = s["slices"].at[
-                            slot_idx, r_cs, pl.ds(c0, pw)
-                        ]
+                        sv = s["slices"].at[slot_idx, r_cs, pl.ds(c0, pw)]
                         pltpu.make_async_copy(sv, sv, s["rs_recv"].at[pi]).wait_recv()
-                    a = a + _sum_chip_slices(
-                        spec, chips - 1, rows, c0, pw, s["slices"]
-                    )
+                    a = a + _sum_chip_slices(spec, chips - 1, rows, c0, pw, s["slices"])
             me_p = chunk_p(me, pi)
             me_p[...] = a.astype(BF16)
             for to in remote_send_chips:
@@ -1260,9 +1250,7 @@ def _exchange_fast_pairs(
 
         def land_ag_p(q, pi):
             v = chunk_p(q, pi)
-            pltpu.make_async_copy(
-                v, v, s["ag_recv"].at[q * n_pieces + pi]
-            ).wait_recv()
+            pltpu.make_async_copy(v, v, s["ag_recv"].at[q * n_pieces + pi]).wait_recv()
 
         # 2. Encode Piece-0 and launch Piece-0 RS immediately for all remote
         #    chips, then encode+launch Pieces 1..P-1 so Piece-0 hits ICI 3x sooner.
@@ -1324,9 +1312,7 @@ def _exchange_fast_pairs(
             if chips > 1:
                 if use_hop:
                     for slot_idx in (1, 2, 0):
-                        sv = s["slices"].at[
-                            slot_idx, r_cs, pl.ds(c0, pw)
-                        ]
+                        sv = s["slices"].at[slot_idx, r_cs, pl.ds(c0, pw)]
                         pltpu.make_async_copy(
                             sv, sv, s["rs_recv"].at[pi * rem_chips + slot_idx]
                         ).wait_recv()
@@ -1335,13 +1321,9 @@ def _exchange_fast_pairs(
                         )
                 else:
                     for slot_idx in range(chips - 1):
-                        sv = s["slices"].at[
-                            slot_idx, r_cs, pl.ds(c0, pw)
-                        ]
+                        sv = s["slices"].at[slot_idx, r_cs, pl.ds(c0, pw)]
                         pltpu.make_async_copy(sv, sv, s["rs_recv"].at[pi]).wait_recv()
-                    a = a + _sum_chip_slices(
-                        spec, chips - 1, rows, c0, pw, s["slices"]
-                    )
+                    a = a + _sum_chip_slices(spec, chips - 1, rows, c0, pw, s["slices"])
             me_p = chunk_p(me, pi)
             me_p[...] = a.astype(BF16)
             for to in remote_send_chips:
@@ -1416,10 +1398,14 @@ def _exchange_fast_pairs(
             for slot_idx in (1, 2, 0):
                 sv = s["slices"].at[slot_idx, r_cs, pl.ds(0, cw)]
                 pltpu.make_async_copy(sv, sv, s["rs_recv"].at[slot_idx]).wait_recv()
-                acc = acc + _dequant_chip_slice(spec, slot_idx, rows, 0, cw, s["slices"])
+                acc = acc + _dequant_chip_slice(
+                    spec, slot_idx, rows, 0, cw, s["slices"]
+                )
         elif cols == spec.h:
             all_slices = s["slices"].at[:, r_cs, pl.ds(0, cw)]
-            pltpu.make_async_copy(all_slices, all_slices, s["rs_recv"].at[0]).wait_recv()
+            pltpu.make_async_copy(
+                all_slices, all_slices, s["rs_recv"].at[0]
+            ).wait_recv()
             acc = acc + _sum_chip_slices(spec, chips - 1, rows, 0, cw, s["slices"])
         else:
             for slot_idx in range(chips - 1):
@@ -1449,7 +1435,6 @@ def _exchange_fast_pairs(
     drain = (*mate_sends, *rs_sends, *ag) if use_opt else (*rs_sends, *ag)
     for copy in drain:
         copy.wait_send()
-
 
 
 def _run_path(

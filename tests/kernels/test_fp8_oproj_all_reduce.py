@@ -323,7 +323,6 @@ def _worker():
         )
         result[f"uv_{m}"] = dict(equal=same(fused, plain), races=races)
 
-
     # TP8 (8 ranks): o_proj (2048, 6144) with waves=True, and dense down_proj
     # (1536, 6144).
     n8 = 8

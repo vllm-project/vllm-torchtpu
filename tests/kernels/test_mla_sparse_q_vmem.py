@@ -20,8 +20,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax._src.pallas.mosaic import tpu_info
-from jax.experimental.pallas import tpu as pltpu
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla
@@ -151,9 +151,7 @@ def test_sparse_attention_chunk_q_vmem_tpu7x_export_unpins_q():
         with mock.patch.object(
             tpu_info,
             "get_tpu_info",
-            return_value=tpu_info.get_tpu_info_for_chip(
-                tpu_info.ChipVersion.TPU_7X, 1
-            ),
+            return_value=tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1),
         ):
             exported = jax.export.export(jax.jit(fn), platforms=["tpu"])(
                 S((tokens, heads, 512), jnp.bfloat16),
@@ -183,7 +181,7 @@ def test_sparse_attention_chunk_q_vmem_tpu7x_export_unpins_q():
             if entry.get("color") == 0
         }
 
-    assert "-ov\"" in mlir_off or "-ov-" in mlir_off or "-ov" in mlir_off
+    assert '-ov"' in mlir_off or "-ov-" in mlir_off or "-ov" in mlir_off
     assert "-ov-qv" not in mlir_off
     assert "-ov-qv" in mlir_on
 

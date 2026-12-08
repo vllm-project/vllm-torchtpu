@@ -301,9 +301,7 @@ def all_gather_with_meta(
 
         for j in range(parts):
             remote(blk(o_buf, me, j), blk(o_buf, me, j), msend, mrecv.at[j], mate)
-            remote(
-                blk(mo_buf, me, j), blk(mo_buf, me, j), meta_msend, meta_mrecv, mate
-            )
+            remote(blk(mo_buf, me, j), blk(mo_buf, me, j), meta_msend, meta_mrecv, mate)
         pltpu.make_async_copy(
             o_buf.at[pl.ds(me * r, r)], o_ref.at[pl.ds(me * r, r)], lsem.at[1]
         ).start()

@@ -360,9 +360,7 @@ def _call_local_argmax_hbm_pinned(call, x, w, num_org_local):
     return call(x, pltpu.with_memory_space_constraint(w, pltpu.HBM), num_org_local)
 
 
-def lm_head_local_argmax_pair(
-    x: jax.Array, w: jax.Array, meta: jax.Array
-) -> jax.Array:
+def lm_head_local_argmax_pair(x: jax.Array, w: jax.Array, meta: jax.Array) -> jax.Array:
     """Fused HBM-streaming LM head + per-shard lowest-index argmax.
 
     Args:

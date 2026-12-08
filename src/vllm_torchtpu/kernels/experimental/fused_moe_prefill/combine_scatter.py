@@ -183,8 +183,10 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
         step_r = 32 if r >= 32 and r % 32 == 0 else RC
-        step_c = W if W <= 2048 else next(
-            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        step_c = (
+            W
+            if W <= 2048
+            else next(s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0)
         )
         if (r // step_r) * (W // step_c) <= 32:
             for a in range(0, r, step_r):

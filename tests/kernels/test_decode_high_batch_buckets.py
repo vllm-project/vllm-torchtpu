@@ -258,7 +258,13 @@ def test_fused_oproj_above_96_gate(monkeypatch):
     # Opt-in TPU_FUSED_OPROJ_AR_ABOVE_96=True unlocks 112 and 128 rows.
     monkeypatch.setattr(envs, "TPU_FUSED_OPROJ_AR_ABOVE_96", True)
     assert small_all_reduce_op.fused_max_rows() == 128
-    for rows, expected in [(80, True), (96, True), (112, True), (128, True), (129, False)]:
+    for rows, expected in [
+        (80, True),
+        (96, True),
+        (112, True),
+        (128, True),
+        (129, False),
+    ]:
         mm_ar.reset_mock()
         small_all_reduce_op.row_parallel_or(
             torch.zeros(rows, 1024, dtype=torch.bfloat16), layer

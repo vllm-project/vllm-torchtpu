@@ -644,12 +644,15 @@ def test_8core_rotated_scatter_gather_and_fused_oproj_match_xla(
     rotated_scatter_rows, rotated_gather_rows, rotated_gather_words, and
     fused_projection_fn (GLM-5.2 TP8 o_proj shape alignment)."""
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+
     from vllm_torchtpu.kernels.quantized_matmul.util import (
         quantize_tensor,
         xla_quantized_matmul,
     )
 
-    pallas_call = pl.pallas_call.func if hasattr(pl.pallas_call, "func") else pl.pallas_call
+    pallas_call = (
+        pl.pallas_call.func if hasattr(pl.pallas_call, "func") else pl.pallas_call
+    )
     monkeypatch.setattr(
         pl,
         "pallas_call",
@@ -699,7 +702,9 @@ def test_8core_rotated_scatter_gather_and_fused_oproj_match_xla(
     want_gathered = _per_core(mesh8, lambda y: v2.gather_rows(y, "d"), scattered)
     np.testing.assert_array_equal(_bits(gathered), _bits(want_gathered))
 
-    words = jnp.asarray(rng.integers(0, 1000, (ranks * (tokens // ranks), 8)), jnp.int32)
+    words = jnp.asarray(
+        rng.integers(0, 1000, (ranks * (tokens // ranks), 8)), jnp.int32
+    )
     pltpu.reset_tpu_interpret_mode_state()
     got_words = jax.block_until_ready(
         _per_core(
@@ -721,7 +726,10 @@ def test_8core_rotated_scatter_gather_and_fused_oproj_match_xla(
             jax.random.normal(ks[1], (ranks * k_dim, n_dim)) * 0.05, F8, dim=0
         )
         w_q = w_q.reshape(ranks, k_dim, n_dim)
-        w_s = jnp.abs(jax.random.normal(ks[2], (ranks, n_dim), dtype=jnp.float32)) * 0.02 + 0.01
+        w_s = (
+            jnp.abs(jax.random.normal(ks[2], (ranks, n_dim), dtype=jnp.float32)) * 0.02
+            + 0.01
+        )
         fused_fn, _, _ = prefill_token_split.fused_projection_fn(mesh8, places)
         pltpu.reset_tpu_interpret_mode_state()
         got_proj = jax.block_until_ready(
@@ -742,7 +750,9 @@ def test_8core_rotated_scatter_gather_and_fused_oproj_match_xla(
         )
         got_f = np.asarray(got_proj, dtype=np.float32)
         ref_f = np.asarray(ref_proj, dtype=np.float32)
-        cos = float(np.sum(got_f * ref_f) / (np.linalg.norm(got_f) * np.linalg.norm(ref_f)))
+        cos = float(
+            np.sum(got_f * ref_f) / (np.linalg.norm(got_f) * np.linalg.norm(ref_f))
+        )
         assert cos > 0.9999
 
 
@@ -762,6 +772,7 @@ def test_8core_quantized_gather_absorb_fn_modes(
     quantized_gather_absorb_fn across rotated FP8 gather, decoupled rotated
     bf16 gather (TPU_PREFILL_LATENT_GATHER_FP8=0), and XLA gather (places=None)."""
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+
     from vllm_torchtpu.kernels.mla import absorb_q as aq
     from vllm_torchtpu.kernels.quantized_matmul.util import (
         quantize_tensor,
@@ -827,7 +838,9 @@ def test_8core_quantized_gather_absorb_fn_modes(
     pltpu.reset_tpu_interpret_mode_state()
     got_outs = [
         np.asarray(o)
-        for o in jax.block_until_ready(jax.jit(got_fn)(q, rest, *weight_args, *tail_args))
+        for o in jax.block_until_ready(
+            jax.jit(got_fn)(q, rest, *weight_args, *tail_args)
+        )
     ]
     if detect_races:
         assert not interpret_pallas_call.races.races_found
@@ -895,4 +908,3 @@ def test_8core_quantized_gather_absorb_fn_lowers_without_partition_id(
     text = jitted.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
     _assert_no_partition_id(text)
     assert "fused_qb_absorb_t2048_h64" in text
-

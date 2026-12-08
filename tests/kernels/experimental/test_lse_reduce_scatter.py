@@ -344,7 +344,9 @@ def test_lse_rs_applies_at_t4096_with_env_knobs(monkeypatch):
     from vllm_torchtpu.layers.adapter import cp_mla_attention
 
     monkeypatch.setattr(cp_mla_attention, "_LSE_RS_WORLD", 8)
-    monkeypatch.setattr(cp_mla_attention, "_LSE_RS_OPS", {False: object(), True: object()})
+    monkeypatch.setattr(
+        cp_mla_attention, "_LSE_RS_OPS", {False: object(), True: object()}
+    )
     monkeypatch.setenv("TPU_DCP_MERGE_RS_BF16", "1")
     monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED", "8")
     monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_MIN_TOKENS", "512")
@@ -411,9 +413,8 @@ def test_native_fp8_w_tpu7x_export_and_env_wiring(monkeypatch):
     assert envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT is False
     monkeypatch.setenv("TPU_LSE_RS_NATIVE_FP8_WEIGHT", "1")
     assert envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT is True
-    assert (
-        "native_fp8_w=envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT"
-        in inspect.getsource(cp_mla_attention._build_lse_reduce_scatter)
+    assert "native_fp8_w=envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT" in inspect.getsource(
+        cp_mla_attention._build_lse_reduce_scatter
     )
 
     if jax.device_count() != RANKS:
@@ -514,4 +515,3 @@ def test_native_fp8_w_tpu7x_export_and_env_wiring(monkeypatch):
     assert "-wfp8" in mlir_wfp8 and "@tpu_custom_call" in mlir_wfp8
     mlir_bf16 = export_mlir(False)
     assert "-wfp8" not in mlir_bf16 and "@tpu_custom_call" in mlir_bf16
-

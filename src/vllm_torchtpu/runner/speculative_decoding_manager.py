@@ -307,7 +307,9 @@ class SpeculativeDecodingManager:
 
         # Compute the target logits indices and within-request group indices
         # without per-request Python list comprehensions.
-        cu_draft = np.cumsum(num_draft_tokens) if num_reqs else np.empty(0, dtype=np.int64)
+        cu_draft = (
+            np.cumsum(num_draft_tokens) if num_reqs else np.empty(0, dtype=np.int64)
+        )
         total_draft = int(cu_draft[-1]) if num_reqs else 0
         if total_draft > 0:
             draft_starts = cu_draft - num_draft_tokens
@@ -360,7 +362,7 @@ class SpeculativeDecodingManager:
         )
 
         padded_num_draft_tokens = np.zeros(padded_num_reqs, dtype=np.int32)
-        padded_num_draft_tokens[: num_reqs] = num_draft_tokens
+        padded_num_draft_tokens[:num_reqs] = num_draft_tokens
 
         padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
         padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
@@ -370,13 +372,9 @@ class SpeculativeDecodingManager:
             target_logits_indices
         )
 
-        segment_ids = np.repeat(
-            np.arange(num_reqs, dtype=np.int64), num_draft_tokens
-        )
+        segment_ids = np.repeat(np.arange(num_reqs, dtype=np.int64), num_draft_tokens)
 
-        padded_segment_ids = np.full(
-            padded_logits_length, num_reqs, dtype=np.int64
-        )
+        padded_segment_ids = np.full(padded_logits_length, num_reqs, dtype=np.int64)
         padded_segment_ids[: segment_ids.shape[0]] = segment_ids
 
         padded_group_indices = np.zeros(padded_logits_length, dtype=np.int32)

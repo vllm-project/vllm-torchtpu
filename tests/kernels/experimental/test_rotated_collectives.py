@@ -94,7 +94,11 @@ def test_layout_rejects_cores_that_are_not_a_2x2x2_slice(places):
 def test_peers_pair_up_across_one_axis():
     """A peer on the wrong axis or core, or a one-way pairing, would deadlock or
     misroute a phase."""
-    for places in (SHUFFLED, SHUFFLED_8, [((x + 1, 0, z), c) for x in (0, 1) for z in (0, 1) for c in (0, 1)]):
+    for places in (
+        SHUFFLED,
+        SHUFFLED_8,
+        [((x + 1, 0, z), c) for x in (0, 1) for z in (0, 1) for c in (0, 1)],
+    ):
         layout = rc.Layout(places)
         for m, (coords, core) in enumerate(layout.places):
             for axis in (*layout.axes, "c"):
@@ -144,10 +148,13 @@ def test_reduce_scatter_slots_name_the_same_block_on_both_ends(places):
     for m in range(spec.cores):
         mate = t[m, spec.mate]
         for j in range(spec.nsub):
-            own = t[m, spec.rs_own + spec.chips * j : spec.rs_own + spec.chips * (j + 1)]
+            own = t[
+                m, spec.rs_own + spec.chips * j : spec.rs_own + spec.chips * (j + 1)
+            ]
             to_me = t[
                 mate,
-                spec.rs_to_mate + spec.chips * j : spec.rs_to_mate + spec.chips * (j + 1),
+                spec.rs_to_mate + spec.chips * j : spec.rs_to_mate
+                + spec.chips * (j + 1),
             ]
             assert list(to_me) == list(own) and own[0] == m
             assert len(set(own)) == spec.chips
@@ -417,9 +424,7 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
         w_s.astype(np.float32),
     )
     result[f"{prefix}matmul_reduce_scatter"] = _checked(fused, races, separate)
-    result[f"{prefix}matmul_reduce_scatter_fast"] = _checked(
-        fused_fast, races, fused
-    )
+    result[f"{prefix}matmul_reduce_scatter_fast"] = _checked(fused_fast, races, fused)
     return result
 
 

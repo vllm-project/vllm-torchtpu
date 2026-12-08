@@ -103,16 +103,10 @@ def fused_project_uv(
             f"w_uv={w_uv.shape}"
         )
 
-    p_in = (
-        partial
-        if partial.dtype == jnp.bfloat16
-        else partial.astype(jnp.bfloat16)
-    )
+    p_in = partial if partial.dtype == jnp.bfloat16 else partial.astype(jnp.bfloat16)
     try:
         vmem_limit = (
-            None
-            if interpret
-            else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+            None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
         )
     except ValueError:
         vmem_limit = None
@@ -140,14 +134,10 @@ def fused_project_uv(
 
         return pl.pallas_call(
             _scaled_kernel,
-            out_shape=jax.ShapeDtypeStruct(
-                (tokens, heads, v_head_dim), out_dtype
-            ),
+            out_shape=jax.ShapeDtypeStruct((tokens, heads, v_head_dim), out_dtype),
             grid=grid,
             in_specs=[
-                pl.BlockSpec(
-                    (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
-                ),
+                pl.BlockSpec((block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)),
                 pl.BlockSpec(
                     (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
                 ),
@@ -181,12 +171,8 @@ def fused_project_uv(
         out_shape=jax.ShapeDtypeStruct((tokens, heads, v_head_dim), out_dtype),
         grid=grid,
         in_specs=[
-            pl.BlockSpec(
-                (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
-            ),
-            pl.BlockSpec(
-                (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
-            ),
+            pl.BlockSpec((block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)),
+            pl.BlockSpec((HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)),
         ],
         out_specs=pl.BlockSpec(
             (block_t, HEAD_BLOCK, v_head_dim), lambda h, t: (t, h, 0)

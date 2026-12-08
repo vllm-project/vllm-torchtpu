@@ -2761,9 +2761,7 @@ def _attention_kernel(
         if two_row_lse:
             if fault == "send_lse_lo_skip":
                 bits = bits & jnp.int32(-0x10000)
-            tok = lax.shift_right_logical(
-                big_j, jnp.int32(send_per.bit_length() - 1)
-            )
+            tok = lax.shift_right_logical(big_j, jnp.int32(send_per.bit_length() - 1))
             lane = lax.broadcasted_iota(jnp.int32, x.shape, 1)
             src = jnp.where(lane < num_q_heads, bits, jnp.int32(0))
             parts = ((src, jnp.where(big_j < send_rows, tok, -1)),)
@@ -2781,9 +2779,7 @@ def _attention_kernel(
             # (W-1-d)*L + l) at J = t*L + l and its lo half at rows + t*L + l,
             # so each lane takes the token whose words cover its J.
             local_j = jnp.where(big_j < send_rows, big_j, big_j - send_rows)
-            tok = lax.shift_right_logical(
-                local_j, jnp.int32(send_per.bit_length() - 1)
-            )
+            tok = lax.shift_right_logical(local_j, jnp.int32(send_per.bit_length() - 1))
             if send_rows < num_q_heads:
                 # num_tokens < send_world: the hi lanes [0, heads) and the lo
                 # lanes [rows, rows + heads) of one source row overlap, so the
@@ -3091,9 +3087,7 @@ def _attention_kernel(
                 continue
             j = lax.rem(me + k, n)
             if fault == "send_xchg_rm_round":
-                pltpu.make_async_copy(
-                    bo_x2_ref.at[0, j], rows_of(j), recv_sem
-                ).start()
+                pltpu.make_async_copy(bo_x2_ref.at[0, j], rows_of(j), recv_sem).start()
             else:
                 pltpu.make_async_remote_copy(
                     src_ref=bo_x2_ref.at[0, j],
@@ -3503,9 +3497,7 @@ def _attention_kernel(
         # Wait for cur blocks if not ready yet
         wait_fetch_bq_batch(batch_start_seq_idx, bi_sem_idx)
         if bq_stage_ref is not None:
-            q_head_step = min(
-                num_q_heads, 8 * get_dtype_packing(bq_stage_ref.dtype)
-            )
+            q_head_step = min(num_q_heads, 8 * get_dtype_packing(bq_stage_ref.dtype))
             for h0 in range(0, num_q_heads, q_head_step):
                 for c0 in range(0, o_dim, 128):
                     q_htd = jnp.stack(
@@ -4460,10 +4452,7 @@ def sparse_ragged_paged_attention(
     if q_pe is not None:
         if (
             not q_pe_flat_ok
-            and (
-                q_pe.ndim != 3
-                or q_pe.shape[:2] != (q.shape[0], actual_num_q_heads)
-            )
+            and (q_pe.ndim != 3 or q_pe.shape[:2] != (q.shape[0], actual_num_q_heads))
         ) or q_pe.dtype != q.dtype:
             raise ValueError(
                 f"q_pe {q_pe.shape}/{q_pe.dtype} must match q_nope "
@@ -4513,9 +4502,7 @@ def sparse_ragged_paged_attention(
     if decode_row_widths and (
         topk_cap is None
         or list(decode_row_widths) != sorted(set(decode_row_widths))
-        or any(
-            w % GATHER_ATOM_ROWS or not 0 < w < topk_cap for w in decode_row_widths
-        )
+        or any(w % GATHER_ATOM_ROWS or not 0 < w < topk_cap for w in decode_row_widths)
     ):
         raise ValueError(
             f"decode_row_widths {decode_row_widths} must be ascending multiples of "
@@ -4947,12 +4934,8 @@ def sparse_ragged_paged_attention(
             carried = None
             if start_pos == offset:
                 # The piece's first chunk: fresh output, fresh sentinel lse rows.
-                lse_init = (
-                    -jnp.inf if lse_mask_empty else jnp.finfo(jnp.float32).min
-                )
-                piece_lse = jnp.full(
-                    (piece_rows, num_q_heads), lse_init, jnp.float32
-                )
+                lse_init = -jnp.inf if lse_mask_empty else jnp.finfo(jnp.float32).min
+                piece_lse = jnp.full((piece_rows, num_q_heads), lse_init, jnp.float32)
             else:
                 piece_lse = piece_lses.pop()
                 carried = piece_outs.pop()
@@ -5329,9 +5312,7 @@ def sparse_attention_chunk(
                 and batch_size % q_sublane_tile == 0
                 and start_pos % q_sublane_tile == 0
                 and num_q_heads % 8 == 0
-                and (
-                    num_q_heads <= q_sublane_tile or num_q_heads % q_sublane_tile == 0
-                )
+                and (num_q_heads <= q_sublane_tile or num_q_heads % q_sublane_tile == 0)
             ):
                 q_flat = True
             else:
@@ -5434,9 +5415,7 @@ def sparse_attention_chunk(
                 # Fused exchange: (send, recv, local) DMA semaphores instead.
                 pltpu.SemaphoreType.DMA((3,))
                 if send_exchange is not None and not xchg_steps
-                else pltpu.VMEM(
-                    (send_world, SEND_PAD_ROWS, out_head_dim), jnp.int16
-                ),
+                else pltpu.VMEM((send_world, SEND_PAD_ROWS, out_head_dim), jnp.int16),
                 # Multi-step exchange: the head rows and the DMA semaphores.
                 *([pltpu.SemaphoreType.DMA((2,))] if xchg_steps else []),
                 pltpu.SemaphoreType.DMA(()),
@@ -5502,9 +5481,7 @@ def sparse_attention_chunk(
             # Body lever "pair": unpacked KV of a token pair, two pair slots
             # ("quad": one slot of the whole step's tokens).
             pair_head_dim = (
-                align_to(
-                    out_head_dim + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128
-                )
+                align_to(out_head_dim + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128)
                 if split_q
                 else out_head_dim
             )

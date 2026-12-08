@@ -242,6 +242,7 @@ def reusing_block_hasher(
     """Upstream's request block hasher, with a new prompt's shared blocks taken from a
     recent prompt."""
     from vllm.v1.core import kv_cache_utils
+
     from vllm_torchtpu import envs
 
     recent = RecentHashedPrompts(capacity)

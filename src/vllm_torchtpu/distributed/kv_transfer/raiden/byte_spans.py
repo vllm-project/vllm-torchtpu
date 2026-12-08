@@ -115,7 +115,8 @@ def _cached_glm_dcp_identity_spans(
         prefix = (prefix + extra) if prefix is not None else extra
         if (
             prefix_key not in _GLM_DCP_IDENTITY_PREFIX_CACHE
-            and len(_GLM_DCP_IDENTITY_PREFIX_CACHE) >= _GLM_DCP_IDENTITY_PREFIX_CACHE_MAX
+            and len(_GLM_DCP_IDENTITY_PREFIX_CACHE)
+            >= _GLM_DCP_IDENTITY_PREFIX_CACHE_MAX
         ):
             _GLM_DCP_IDENTITY_PREFIX_CACHE.pop(
                 next(iter(_GLM_DCP_IDENTITY_PREFIX_CACHE))

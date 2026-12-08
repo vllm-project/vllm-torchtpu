@@ -429,9 +429,7 @@ def fused_qb_absorb(
             q_s_2d = q_scale.reshape(tokens, 1).astype(f32)
             s_qb_f32 = s_qb_2d.astype(f32)
 
-            def _kern_flat_v2(
-                qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref
-            ):
+            def _kern_flat_v2(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref):
                 for t0 in range(0, v2_bt, v2_st):
                     ts = pl.ds(t0, v2_st)
                     qq_t = qq_ref[ts, :]
@@ -552,9 +550,7 @@ def fused_qb_absorb(
             vmem_limit_bytes=None if interpret else vmem_limit,
         ),
         **(
-            {"interpret": pltpu.InterpretParams(detect_races=True)}
-            if interpret
-            else {}
+            {"interpret": pltpu.InterpretParams(detect_races=True)} if interpret else {}
         ),
         name=f"fused_qb_absorb_t{tokens}_h{heads}{suffix}",
     )(q_q, q_s_b, w_qb, s_qb_2d, w_uk_t)
@@ -580,12 +576,7 @@ def can_use_fused_qb_absorb_chip_pairs(
     these shapes and dtypes."""
     if num_cores < 2 or num_cores % 2 != 0:
         return False
-    if (
-        q_in.ndim != 2
-        or w_qb.ndim != 2
-        or s_qb.ndim not in (1, 2)
-        or w_uk_t.ndim != 3
-    ):
+    if q_in.ndim != 2 or w_qb.ndim != 2 or s_qb.ndim not in (1, 2) or w_uk_t.ndim != 3:
         return False
     tokens, k_dim = q_in.shape
     heads, nope, rank = w_uk_t.shape
@@ -597,8 +588,7 @@ def can_use_fused_qb_absorb_chip_pairs(
         if (
             q_scale is None
             or q_scale.dtype != jnp.float32
-            or q_scale.shape
-            not in ((tokens,), (tokens, 1), (tokens, _FUSED_QB_LANES))
+            or q_scale.shape not in ((tokens,), (tokens, 1), (tokens, _FUSED_QB_LANES))
         ):
             return False
     else:
@@ -863,9 +853,7 @@ def _qb_pairs_kernel(
             pe_ref[:, pl.ds(half_heads + c * grp, grp), :] = pe_c
 
     for c in range(n_chunks):
-        pltpu.make_async_copy(
-            recv_buf.at[c], recv_buf.at[c], recv_sem.at[c]
-        ).wait()
+        pltpu.make_async_copy(recv_buf.at[c], recv_buf.at[c], recv_sem.at[c]).wait()
         r_o = recv_buf[c, :, :, pl.ds(0, rank)]
         r_pe = recv_buf[c, :, :, pl.ds(rank, pe_lanes)]
 
@@ -907,7 +895,9 @@ def _build_qb_pairs(
     out_bytes = tokens * heads * (rank + pe_lanes) * 2
     comm_bytes = 2 * n_chunks * tokens * grp * (rank + pe_lanes) * 2
     misc_bytes = tokens * (k_dim * 4 + 2048) + heads * head_dim * 32
-    est_vmem = w_bytes + wk_bytes + out_bytes + comm_bytes + misc_bytes + 6 * 1024 * 1024
+    est_vmem = (
+        w_bytes + wk_bytes + out_bytes + comm_bytes + misc_bytes + 6 * 1024 * 1024
+    )
     align = 2 * 1024 * 1024
     max_vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
     vmem_limit = min(

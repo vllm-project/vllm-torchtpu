@@ -1798,9 +1798,7 @@ def sparse_mla_attention_dcp(
             from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp
 
             ql_heads = (
-                ql_nope.shape[1] // lkv_dim
-                if ql_nope.ndim == 2
-                else ql_nope.shape[1]
+                ql_nope.shape[1] // lkv_dim if ql_nope.ndim == 2 else ql_nope.shape[1]
             )
             per = ql_heads // dcp_size
             tl_rows = num_tokens * per

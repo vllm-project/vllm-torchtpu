@@ -100,7 +100,9 @@ def _make_spec(cores: int) -> _Spec:
         phases, nsub = 2, 2
         priority = {1: (1, 0), 0: (0,)}
     else:
-        raise ValueError(f"rotated_collectives supports {SUPPORTED_CORES} cores, got {cores}")
+        raise ValueError(
+            f"rotated_collectives supports {SUPPORTED_CORES} cores, got {cores}"
+        )
     chips = cores // 2
     slots = 2 * chips - 1
     base = {k: 2 * chips - 2 ** (k + 1) for k in range(phases)}
@@ -377,9 +379,7 @@ def reduce_scatter(
     )
     T, H = x.shape
     if not reduce_scatter_supports(T, H, cores=cores):
-        raise ValueError(
-            f"reduce_scatter ({cores} cores) does not take [{T}, {H}]"
-        )
+        raise ValueError(f"reduce_scatter ({cores} cores) does not take [{T}, {H}]")
     r = T // cores
     W = H // nsub
     RC = 16
@@ -396,8 +396,10 @@ def reduce_scatter(
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
         step_r = 32 if r >= 32 and r % 32 == 0 else RC
-        step_c = W if W <= 2048 else next(
-            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        step_c = (
+            W
+            if W <= 2048
+            else next(s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0)
         )
         if (r // step_r) * (W // step_c) * slots * nsub <= 360:
             for a in range(0, r, step_r):
@@ -425,6 +427,7 @@ def reduce_scatter(
         lax.fori_loop(0, r // RC, rows, 0)
 
     if use_fast:
+
         def fast_kernel(
             rank_ref,
             t_ref,
@@ -446,7 +449,12 @@ def reduce_scatter(
 
             def remote(src, dst, s, rv, p):
                 pltpu.make_async_remote_copy(
-                    src, dst, s, rv, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+                    src,
+                    dst,
+                    s,
+                    rv,
+                    device_id=_peer(p, axis, dict_ids),
+                    device_id_type=MESH,
                 ).start()
 
             def rows_of(ref, block, j):
@@ -568,9 +576,7 @@ def reduce_scatter(
             return t_ref[base + column]
 
         mate = at(spec.mate)
-        _barrier(
-            [mate] + [at(spec.partner + k) for k in range(phases)], axis, dict_ids
-        )
+        _barrier([mate] + [at(spec.partner + k) for k in range(phases)], axis, dict_ids)
 
         def remote(src, dst, s, rv, p):
             pltpu.make_async_remote_copy(
@@ -692,9 +698,7 @@ def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None
     return out
 
 
-def all_gather_many(
-    xs, rank, table, *, axis, dict_ids=True, interpret=None, name=None
-):
+def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
     """`all_gather` of several arrays of the same row count, each in its own
     type, in one kernel: xs [r, hidden_i] -> [cores * r, hidden_i], every array
     sent part by part along the same rotations as one block would be."""
@@ -766,9 +770,7 @@ def all_gather_many(
                         n = j * ag_blocks + 2 ** (k - 1) - 1 + i
                         block = at(spec.ag_recv + n)
                         for a in range(count):
-                            _wait(
-                                blk(a, block, j), recv.at[a * ag_blocks * nsub + n]
-                            )
+                            _wait(blk(a, block, j), recv.at[a * ag_blocks * nsub + n])
                         for a in range(count):
                             remote(
                                 blk(a, block, j), blk(a, block, j), msend, mrecv, mate
@@ -802,9 +804,7 @@ def all_gather_many(
         for copy in local_out:
             copy.wait()
 
-    need = sum(
-        (T + 2 * r) * x.shape[1] * jnp.dtype(x.dtype).itemsize for x in xs
-    )
+    need = sum((T + 2 * r) * x.shape[1] * jnp.dtype(x.dtype).itemsize for x in xs)
     kw = {"interpret": interpret} if interpret is not None else {}
     hidden = "_".join(str(x.shape[1]) for x in xs)
     return pl.pallas_call(
@@ -839,9 +839,7 @@ def _chunked(x, rows, call):
     return outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0)
 
 
-def reduce_scatter_chunks(
-    x, rank, table, *, axis, chunk, dict_ids=True, fast=False
-):
+def reduce_scatter_chunks(x, rank, table, *, axis, chunk, dict_ids=True, fast=False):
     """One reduce_scatter per `chunk`-row chunk of x, the outputs in chunk
     order: `lax.psum_scatter(tiled=True)` of each chunk, concatenated."""
     return _chunked(
@@ -1145,8 +1143,10 @@ def matmul_reduce_scatter(
 
     def add_into(dst, src):
         step_r = 32 if r >= 32 and r % 32 == 0 else RC
-        step_c = W if W <= 2048 else next(
-            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        step_c = (
+            W
+            if W <= 2048
+            else next(s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0)
         )
         if (r // step_r) * (W // step_c) * slots * nsub <= 360:
             for a in range(0, r, step_r):
@@ -1383,8 +1383,8 @@ def _matmul_reduce_scatter_bf16_vmem(
     nsub = spec.nsub
     W = hidden // nsub
     buf_bytes = (
-        nsub * spec.slots + spec.chips * nsub + (0 if fuse_own_add else 2)
-    ) * r * W * 2
+        (nsub * spec.slots + spec.chips * nsub + (0 if fuse_own_add else 2)) * r * W * 2
+    )
     padded_r = -(-r // 32) * 32
     return (
         buf_bytes
@@ -1396,18 +1396,17 @@ def _matmul_reduce_scatter_bf16_vmem(
     )
 
 
-def matmul_reduce_scatter_bf16_supports(
-    chunk, k, hidden, w_dtype, cores=CORES
-):
+def matmul_reduce_scatter_bf16_supports(chunk, k, hidden, w_dtype, cores=CORES):
     """Whether `matmul_reduce_scatter_bf16_chunks` supports `chunk`-row blocks."""
-    if not matmul_reduce_scatter_supports(
-        chunk, k, hidden, w_dtype, cores=cores
-    ):
+    if not matmul_reduce_scatter_supports(chunk, k, hidden, w_dtype, cores=cores):
         return False
     r = chunk // cores
     if r != 16 and r % 32 != 0:
         return False
-    return _matmul_reduce_scatter_bf16_vmem(chunk, k, hidden, cores=cores) <= _FUSED_VMEM_MAX
+    return (
+        _matmul_reduce_scatter_bf16_vmem(chunk, k, hidden, cores=cores)
+        <= _FUSED_VMEM_MAX
+    )
 
 
 def matmul_reduce_scatter_bf16_chunks(
@@ -1458,9 +1457,7 @@ def matmul_reduce_scatter_bf16_chunks(
     else:
         CC = 512 if W % 512 == 0 else LANES
     qs_rows = (
-        64
-        if (r >= 64 and r % 64 == 0)
-        else (32 if (r >= 32 and r % 32 == 0) else r)
+        64 if (r >= 64 and r % 64 == 0) else (32 if (r >= 32 and r % 32 == 0) else r)
     )
     fast_order = (7, 6, 3, 5, 2, 4, 1, 0) if cores == 16 else (3, 2, 1, 0)
     q_max = float(jnp.finfo(w_q.dtype).max)
@@ -1479,8 +1476,10 @@ def matmul_reduce_scatter_bf16_chunks(
 
     def add_into(dst, src):
         step_r = 32 if r >= 32 and r % 32 == 0 else RC
-        step_c = W if W <= 2048 else next(
-            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        step_c = (
+            W
+            if W <= 2048
+            else next(s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0)
         )
         if (r // step_r) * (W // step_c) * slots * nsub <= 360:
             for a in range(0, r, step_r):
@@ -1689,13 +1688,9 @@ def matmul_reduce_scatter_bf16_chunks(
                 for j in range(nsub):
                     if fuse_own_add:
                         _wait(slot(buf, j, i), recv.at[j * slots + i])
-                        project_add(
-                            slot(buf, j, i), at(spec.rs_own + j * chips + i), j
-                        )
+                        project_add(slot(buf, j, i), at(spec.rs_own + j * chips + i), j)
                     else:
-                        project(
-                            tmp.at[done_k % 2], at(spec.rs_own + j * chips + i), j
-                        )
+                        project(tmp.at[done_k % 2], at(spec.rs_own + j * chips + i), j)
                         _wait(slot(buf, j, i), recv.at[j * slots + i])
                         add_into(slot(buf, j, i), tmp.at[done_k % 2])
                     done_k += 1
@@ -1764,7 +1759,8 @@ def matmul_reduce_scatter_bf16_chunks(
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=min(max(32 << 20, need + (6 << 20)), 64 << 20),
         ),
-        name=name or f"rotated_matmul_reduce_scatter_bf16_c{cores}_t{T_total}_nc{nchunks}_{tag}",
+        name=name
+        or f"rotated_matmul_reduce_scatter_bf16_c{cores}_t{T_total}_nc{nchunks}_{tag}",
         **kw,
     )(
         rank.reshape(1).astype(jnp.int32),

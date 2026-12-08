@@ -243,9 +243,9 @@ def _kernel(
                 copy(j + nbuf).start()
             m_s = mates.at[step]
             pltpu.make_async_copy(m_s, m_s, recv0.at[step]).wait()
-            cs = (
-                own_val.astype(jnp.float32) + mates[step].astype(jnp.float32)
-            ).astype(chip_sums.dtype)
+            cs = (own_val.astype(jnp.float32) + mates[step].astype(jnp.float32)).astype(
+                chip_sums.dtype
+            )
             chip_sums[step] = cs
             for c_k in range(chips):
 
@@ -329,9 +329,9 @@ def _kernel(
             into receiver k's slot `(k - chip) % chips - 1` (k != chip)."""
             m_k = mates.at[k]
             pltpu.make_async_copy(m_k, m_k, recv0.at[k]).wait()
-            pair_f32 = o_ref[
-                :, pl.ds((p * chips + k) * own, own)
-            ].astype(jnp.float32) + mates[k].astype(jnp.float32)
+            pair_f32 = o_ref[:, pl.ds((p * chips + k) * own, own)].astype(
+                jnp.float32
+            ) + mates[k].astype(jnp.float32)
             chip_sums[k] = pair_f32.astype(chip_sums.dtype)
             s_idx = jax.lax.rem(jnp.int32(k) - chip + chips, chips) - 1
             pltpu.make_async_remote_copy(
@@ -346,7 +346,9 @@ def _kernel(
         wave_of = owner_waves(n, o_ref.shape[1], t) if waves else None
         # Schedule remote Stage-2 RS for chunk k one o_proj tile after its
         # owner completes so mate's on-chip DMA overlaps the next matmul tile.
-        early_rs: list[list[list[int]]] = [[[] for _ in range(n_tiles)] for _ in range(2)]
+        early_rs: list[list[list[int]]] = [
+            [[] for _ in range(n_tiles)] for _ in range(2)
+        ]
         late_rs: list[list[int]] = [[], []]
         if wave_of is not None:
             tile_of = [0] * n
@@ -382,12 +384,15 @@ def _kernel(
                     push_mate_chunk_fp(o)
                 for p in range(2):
                     if early_rs[p][j]:
+
                         @pl.when(parity == p)
                         def _(p=p, ks=early_rs[p][j]):
                             for k in ks:
+
                                 @pl.when(jnp.int32(k) != chip)
                                 def _(p=p, k=k):
                                     pack_and_send_rs(p, k)
+
         if wave_of is None:
             pl.semaphore_wait(bsem, n)
             for o in range(n):
@@ -395,9 +400,11 @@ def _kernel(
 
         for p in range(2):
             if late_rs[p]:
+
                 @pl.when(parity == p)
                 def _(p=p, ks=late_rs[p]):
                     for k in ks:
+
                         @pl.when(jnp.int32(k) != chip)
                         def _(p=p, k=k):
                             pack_and_send_rs(p, k)
