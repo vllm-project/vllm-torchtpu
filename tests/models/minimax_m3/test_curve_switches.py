@@ -140,6 +140,9 @@ def test_prefill_pairs_legacy_modes(pairs_config, monkeypatch, num_heads, num_to
     the two-operand page-start sort (c4) and the earlier plan and kernel
     (c16); all three against the float64 reference."""
     t = pairs_config
+    # The modes are forms of the two-step plan; the one-step form (default on)
+    # is checked against the reference in test_minimax_m3_msa_prefill_pairs_onestep.
+    _set(monkeypatch, "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", False)
     x = t._inputs(num_heads, num_tokens, seed=num_heads)
     ref_out, ref_lse = t._reference(x)
     seen = np.isfinite(ref_lse)
