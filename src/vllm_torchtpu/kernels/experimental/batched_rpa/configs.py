@@ -221,7 +221,14 @@ class ServingConfigs:
         return 0
 
 
-# Most chunks of max_steps_ub steps the HBM schedule holds.
+# Most chunks of max_steps_ub steps the HBM schedule holds. A call gets more
+# than the serving value only when its worst case needs them. A chunk is as
+# large as the SMEM schedule, 0.22 to 0.44 MiB at the Qwen3.5-397B-A17B
+# serving shapes on TPU7x, so the cap keeps one call's schedule under 57 MiB
+# there. Their largest worst case is 29 chunks (the PP8 prefill call: 32
+# sequences, 262,144-token block tables, 8,192 tokens), and 128 still covers
+# that call at 524,288 tokens (61). Past the cap the schedule kernel drops
+# steps, and the runner refuses a step that would need them.
 MAX_SCHEDULE_CHUNKS = 128
 
 
