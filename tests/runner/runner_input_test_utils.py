@@ -289,6 +289,20 @@ def _scheduler_output(scheduled_tokens):
     )
 
 
+def _substitution_runner(fast, next_tokens=(101, 102, 103, 104)):
+    """Stand-in runner for `TPUModelRunner._apply_async_token_substitution`:
+    the previous step's `next_tokens` on CPU and empty input-staging lists."""
+    return SimpleNamespace(
+        _fast_token_substitution=fast,
+        device=torch.device("cpu"),
+        _pre_async_results=SimpleNamespace(
+            next_tokens_tpu=torch.tensor(next_tokens, dtype=torch.int64)
+        ),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+
+
 def _make_sample_runner(
     reasoning_cfg: ReasoningConfig,
     req_ids: list[str],

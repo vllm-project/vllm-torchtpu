@@ -19,13 +19,16 @@ staged upload hands its consumer exactly a tensor held in
 `_unfenced_h2d_sources`.
 """
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
-from runner_input_test_utils import _make_runner, _scheduler_output
+from runner_input_test_utils import (
+    _make_runner,
+    _scheduler_output,
+    _substitution_runner,
+)
 
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -41,18 +44,6 @@ def _ids(tensors):
 
 def _staged(runner):
     return [host for host, _ in runner._unfenced_h2d_sources]
-
-
-def _substitution_runner(fast):
-    return SimpleNamespace(
-        _fast_token_substitution=fast,
-        device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(
-            next_tokens_tpu=torch.tensor([101, 102, 103, 104], dtype=torch.int64)
-        ),
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
-    )
 
 
 @pytest.mark.parametrize("fast", [False, True], ids=["plain", "cached"])
