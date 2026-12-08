@@ -552,3 +552,179 @@ def fused_add_rmsnorm_fp8_quant(
     res_out = outs[2][:m_orig] if has_res else None
     normed_out = outs[2 + int(has_res)][:m_orig] if return_normed else None
     return outs[0][:m_orig], outs[1][:m_orig, 0:1], res_out, normed_out
+
+
+# ---------------------------------------------------------------------------
+# Fused GDN RMSNormGated + SiLU/Sigmoid gate + dynamic per-row FP8 quant
+# ---------------------------------------------------------------------------
+
+_DEFAULT_GATED_BM = 32
+
+
+def _xla_rmsnorm_gated_fp8_quant(
+    x: jax.Array,
+    z: jax.Array,
+    weight: jax.Array,
+    *,
+    eps: float,
+    norm_before_gate: bool,
+    activation: str,
+    quant_dtype: jnp.dtype,
+) -> tuple[jax.Array, jax.Array]:
+    """Pure-XLA reference / fallback for `fused_rmsnorm_gated_fp8_quant`."""
+    m, h, d = x.shape
+    x_f32 = x.astype(jnp.float32)
+    z_f32 = z.astype(jnp.float32)
+    w_f32 = weight.astype(jnp.float32).reshape(1, 1, d)
+
+    act_z = (
+        jax.nn.sigmoid(z_f32)
+        if activation == "sigmoid"
+        else z_f32 * jax.nn.sigmoid(z_f32)
+    )
+    if not norm_before_gate:
+        x_f32 = x_f32 * act_z
+
+    mean_sq = jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True)
+    out = x_f32 * jax.lax.rsqrt(mean_sq + eps) * w_f32
+
+    if norm_before_gate:
+        out = out * act_z
+
+    return quantize_block(out.reshape(m, h * d), axis=1, target_dtype=quant_dtype)
+
+
+def fused_rmsnorm_gated_fp8_quant(
+    x: jax.Array,
+    z: jax.Array,
+    weight: jax.Array,
+    *,
+    eps: float = 1e-6,
+    norm_before_gate: bool = True,
+    activation: str = "swish",
+    quant_dtype: jnp.dtype = jnp.float8_e4m3fn,
+    bm: int | None = None,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuses GDN `RMSNormGated(x, z, weight)` + dynamic per-row FP8 quant.
+
+    Args:
+      x: ``[M, H, D]`` in ``bfloat16`` (GDN attention output).
+      z: ``[M, H, D]`` in ``bfloat16`` (gate tensor).
+      weight: ``[D]`` per-head RMSNorm weight.
+      eps: RMSNorm epsilon.
+      norm_before_gate: Apply RMSNorm before multiplying by ``act(z)``.
+      activation: ``"swish"`` (SiLU) or ``"sigmoid"``.
+      quant_dtype: Target 1-byte FP8 dtype (default ``float8_e4m3fn``).
+      bm: Optional row tile override (multiple of 32).
+      vmem_capacity_bytes: Optional VMEM capacity override.
+
+    Returns:
+      ``(x_q, x_scale)`` where ``x_q`` is ``[M, H*D]`` in ``quant_dtype`` and
+      ``x_scale`` is ``[M, 1]`` in ``float32``.
+    """
+    if x.ndim != 3 or z.shape != x.shape:
+        raise ValueError(
+            f"Expected 3D x, z of identical shape [M, H, D], "
+            f"got x={x.shape}, z={z.shape}"
+        )
+    m_orig, h, d = x.shape
+    k = h * d
+    if weight.shape != (d,):
+        raise ValueError(f"Expected 1D weight of shape ({d},), got {weight.shape}")
+    _validate_fp8_dtype(quant_dtype, caller="fused_rmsnorm_gated_fp8_quant")
+    if vmem_capacity_bytes < 0:
+        raise ValueError(
+            f"vmem_capacity_bytes must be >= 0, got {vmem_capacity_bytes}"
+        )
+
+    if (
+        jax.default_backend() != "tpu"
+        or k < _LANE_ALIGN
+        or k % _LANE_ALIGN != 0
+        or d < _LANE_ALIGN
+    ):
+        return _xla_rmsnorm_gated_fp8_quant(
+            x,
+            z,
+            weight,
+            eps=eps,
+            norm_before_gate=norm_before_gate,
+            activation=activation,
+            quant_dtype=quant_dtype,
+        )
+
+    if vmem_capacity_bytes == 0:
+        vmem_capacity_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes)
+
+    if bm is not None and bm > 0:
+        if bm % _FP8_M_ALIGN != 0:
+            raise ValueError(
+                f"bm must be a multiple of {_FP8_M_ALIGN}, got bm={bm}"
+            )
+        tile_bm = bm
+    else:
+        tile_bm = _DEFAULT_GATED_BM
+    x_2d = _pad_rows(x.reshape(m_orig, k), tile_bm)
+    z_2d = _pad_rows(z.reshape(m_orig, k), tile_bm)
+    m_pad = x_2d.shape[0]
+    w_2d = jnp.broadcast_to(weight.astype(jnp.float32)[None, :], (16, d))
+
+    inv_d = 1.0 / float(d)
+    fp8_max = float(jnp.finfo(quant_dtype).max)
+    inv_fp8_max = 1.0 / fp8_max
+
+    def _kernel(x_ref, z_ref, w_ref, xq_ref, xs_ref):
+        x_f32 = x_ref[...].reshape(tile_bm, h, d).astype(jnp.float32)
+        z_f32 = z_ref[...].reshape(tile_bm, h, d).astype(jnp.float32)
+        w_f32 = w_ref[0:1, :].reshape(1, 1, d)
+
+        if activation == "sigmoid":
+            act_z = jax.nn.sigmoid(z_f32)
+        else:
+            act_z = z_f32 * jax.nn.sigmoid(z_f32)
+
+        if not norm_before_gate:
+            x_f32 = x_f32 * act_z
+
+        mean_sq = jnp.sum(x_f32 * x_f32, axis=-1, keepdims=True) * inv_d
+        out = x_f32 * jax.lax.rsqrt(mean_sq + eps) * w_f32
+
+        if norm_before_gate:
+            out = out * act_z
+
+        out_2d = out.reshape(tile_bm, k)
+        max_abs = jnp.max(jnp.abs(out_2d), axis=-1, keepdims=True)
+        safe_max = jnp.maximum(max_abs, _MIN_SCALE)
+        scale = safe_max * inv_fp8_max
+        inv_scale = fp8_max / safe_max
+        xq_ref[...] = jnp.clip(out_2d * inv_scale, -fp8_max, fp8_max).astype(
+            quant_dtype
+        )
+        xs_ref[...] = jnp.broadcast_to(scale, (tile_bm, _SCALE_LANES))
+
+    x_q_pad, x_s_pad = pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((m_pad, k), quant_dtype),
+            jax.ShapeDtypeStruct((m_pad, _SCALE_LANES), jnp.float32),
+        ),
+        grid=(m_pad // tile_bm,),
+        in_specs=(
+            pl.BlockSpec((tile_bm, k), lambda i: (i, 0)),
+            pl.BlockSpec((tile_bm, k), lambda i: (i, 0)),
+            pl.BlockSpec((16, d), lambda i: (0, 0)),
+        ),
+        out_specs=(
+            pl.BlockSpec((tile_bm, k), lambda i: (i, 0)),
+            pl.BlockSpec((tile_bm, _SCALE_LANES), lambda i: (i, 0)),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
+        ),
+        name="fused_rmsnorm_gated_fp8_quant",
+    )(x_2d, z_2d, w_2d)
+
+    return x_q_pad[:m_orig], x_s_pad[:m_orig, 0:1]

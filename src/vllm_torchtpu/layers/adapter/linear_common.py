@@ -221,7 +221,7 @@ def quantized_matmul(
         is_fuse_norm_quant_enabled()
         and x.ndim == 2
         and w_s.ndim == 1
-        and not (0 < x.shape[0] <= w8a16_max_rows)
+        and (x.dtype == w_q.dtype or not (0 < x.shape[0] <= w8a16_max_rows))
     ):
         prequant = lookup_prequantized(x, w_q.dtype)
         if prequant is not None:

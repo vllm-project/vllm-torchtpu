@@ -49,6 +49,11 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.fused_norm_quant_op import (
+    fused_rms_norm_gated_rowquant_fp8_tpu,
+    is_fuse_norm_quant_enabled,
+    register_prequantized,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -1053,6 +1058,30 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         core_attn_out = core_attn_out.view(
             num_tokens, local_num_v_heads, self.head_v_dim
         )
+        if (
+            is_fuse_norm_quant_enabled()
+            and core_attn_out.dtype == torch.bfloat16
+            and getattr(self.norm, "group_size", None) is None
+            and hasattr(self.out_proj, "weight")
+            and self.out_proj.weight.dtype == torch.float8_e4m3fn
+            and getattr(self.out_proj, "weight_scale", None) is not None
+            and self.out_proj.weight_scale.ndim == 1
+        ):
+            orig_dtype = core_attn_out.dtype
+            x_q, x_scale = fused_rms_norm_gated_rowquant_fp8_tpu(
+                core_attn_out,
+                z,
+                self.norm.weight,
+                eps=float(self.norm.eps),
+                norm_before_gate=bool(
+                    getattr(self.norm, "norm_before_gate", True)
+                ),
+                activation=str(getattr(self.norm, "activation", "swish")),
+            )
+            register_prequantized(x_q, x_q, x_scale, orig_dtype)
+            output, _ = self.out_proj(x_q)
+            return output
+
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         output, _ = self.out_proj(core_attn_out)

@@ -444,3 +444,147 @@ def test_fused_add_rmsnorm_fp8_zero_row_tpu():
     assert normed is not None and bool(
         jnp.all(normed[5].astype(jnp.float32) == 0.0)
     )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("activation", ["swish", "sigmoid"])
+@pytest.mark.parametrize("norm_before_gate", [True, False])
+@pytest.mark.parametrize("m", [17, 32, 256])
+def test_fused_rmsnorm_gated_fp8_quant_parity(
+    activation: str, norm_before_gate: bool, m: int
+):
+    """TPU parity for Pallas `fused_rmsnorm_gated_fp8_quant` vs NumPy ref."""
+    _tpu_vmem()
+    h, d = 8, 128
+    k1, k2, k3 = jax.random.split(jax.random.key(100 + m), 3)
+    x = jax.random.normal(k1, (m, h, d), dtype=jnp.bfloat16)
+    z = jax.random.normal(k2, (m, h, d), dtype=jnp.bfloat16)
+    w = 1.0 + 0.1 * jax.random.normal(k3, (d,), dtype=jnp.bfloat16)
+
+    with mock.patch.object(
+        kernel.pl, "pallas_call", wraps=kernel.pl.pallas_call
+    ) as spy_pallas:
+        x_q, x_s = jax.jit(
+            lambda xi, zi, wi: kernel.fused_rmsnorm_gated_fp8_quant(
+                xi,
+                zi,
+                wi,
+                eps=_EPS,
+                norm_before_gate=norm_before_gate,
+                activation=activation,
+            )
+        )(x, z, w)
+        assert spy_pallas.call_count == 1
+
+    # Independent NumPy reference.
+    xf = np.asarray(x.astype(jnp.float32))
+    zf = np.asarray(z.astype(jnp.float32))
+    wf = np.asarray(w.astype(jnp.float32)).reshape(1, 1, d)
+    sig = 1.0 / (1.0 + np.exp(-zf))
+    act_z = sig if activation == "sigmoid" else zf * sig
+    if not norm_before_gate:
+        xf = xf * act_z
+    rms = np.sqrt(np.mean(xf * xf, axis=-1, keepdims=True) + _EPS)
+    ref_out = (xf / rms) * wf
+    if norm_before_gate:
+        ref_out = ref_out * act_z
+    ref_flat = ref_out.reshape(m, h * d)
+
+    assert x_q.shape == (m, h * d) and x_q.dtype == _FP8
+    assert x_s.shape == (m, 1) and x_s.dtype == jnp.float32
+    deq = np.asarray(x_q.astype(jnp.float32) * x_s)
+    cos = float(
+        np.sum(deq * ref_flat)
+        / (np.linalg.norm(deq) * np.linalg.norm(ref_flat) + 1e-12)
+    )
+    assert cos > 0.999, f"dequantized cosine too low: {cos:.6f}"
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("activation", ["swish", "sigmoid"])
+@pytest.mark.parametrize("norm_before_gate", [True, False])
+def test_fused_rmsnorm_gated_fp8_matmul_parity_tpu(
+    activation: str, norm_before_gate: bool
+):
+    """End-to-end parity: fused RMSNormGated+FP8 -> prequant matmul vs unfused bf16."""
+    _tpu_vmem()
+    m, h, d, n = 256, 8, 128, 512
+    k = h * d
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(201), 4)
+    x = jax.random.normal(k1, (m, h, d), dtype=jnp.bfloat16)
+    z = jax.random.normal(k2, (m, h, d), dtype=jnp.bfloat16)
+    w_norm = 1.0 + 0.1 * jax.random.normal(k3, (d,), dtype=jnp.bfloat16)
+    w_bf16 = jax.random.normal(k4, (k, n), dtype=jnp.bfloat16) * (k**-0.5)
+    w_q, w_s = quantize_tensor(w_bf16, _FP8, dim=0)
+    w_s = w_s.reshape((n,))
+
+    def _fused(xi, zi, wn, wq, ws):
+        x_q, x_s = kernel.fused_rmsnorm_gated_fp8_quant(
+            xi,
+            zi,
+            wn,
+            eps=_EPS,
+            norm_before_gate=norm_before_gate,
+            activation=activation,
+        )
+        return xla_prequantized_matmul(
+            x_q, x_s, wq, ws, out_dtype=jnp.bfloat16
+        )
+
+    def _unfused(xi, zi, wn, wq, ws):
+        xf = xi.astype(jnp.float32)
+        zf = zi.astype(jnp.float32)
+        wf = wn.astype(jnp.float32).reshape(1, 1, d)
+        act_z = (
+            jax.nn.sigmoid(zf)
+            if activation == "sigmoid"
+            else zf * jax.nn.sigmoid(zf)
+        )
+        if not norm_before_gate:
+            xf = xf * act_z
+        out = xf * jax.lax.rsqrt(
+            jnp.mean(jnp.square(xf), axis=-1, keepdims=True) + _EPS
+        ) * wf
+        if norm_before_gate:
+            out = out * act_z
+        return xla_quantized_matmul(
+            out.reshape(m, k).astype(jnp.bfloat16),
+            wq,
+            ws,
+            quantize_activation=True,
+        )
+
+    fused = jax.jit(_fused)(x, z, w_norm, w_q, w_s)
+    ref = jax.jit(_unfused)(x, z, w_norm, w_q, w_s)
+
+    f = np.asarray(fused.astype(jnp.float32))
+    r = np.asarray(ref.astype(jnp.float32))
+    cos = float(np.sum(f * r) / (np.linalg.norm(f) * np.linalg.norm(r) + 1e-12))
+    rms_rel = float(np.linalg.norm(f - r) / (np.linalg.norm(r) + 1e-12))
+    assert cos > 0.9999, f"fused vs unfused matmul cosine too low: {cos:.6f}"
+    assert rms_rel < 0.005, (
+        f"fused vs unfused matmul RMS rel diff too high: {rms_rel:.6f}"
+    )
+
+
+@pytest.mark.tpu_test
+def test_fused_rmsnorm_gated_fp8_zero_row_tpu():
+    """All-zero x or z rows quantize to finite zeros with no NaN/Inf."""
+    _tpu_vmem()
+    m, h, d = 64, 8, 128
+    k1, k2 = jax.random.split(jax.random.key(303), 2)
+    x = jax.random.normal(k1, (m, h, d), dtype=jnp.bfloat16).at[3].set(0)
+    z = jax.random.normal(k2, (m, h, d), dtype=jnp.bfloat16).at[7].set(0)
+    w = jnp.ones((d,), dtype=jnp.bfloat16)
+
+    x_q, x_s = jax.jit(
+        lambda xi, zi, wi: kernel.fused_rmsnorm_gated_fp8_quant(
+            xi, zi, wi, eps=_EPS, norm_before_gate=True, activation="swish"
+        )
+    )(x, z, w)
+    xq_f32 = x_q.astype(jnp.float32)
+    assert bool(jnp.all(jnp.isfinite(xq_f32)))
+    assert bool(jnp.all(jnp.isfinite(x_s)))
+    assert bool(jnp.all(xq_f32[3] == 0.0))
+    assert bool(jnp.all(xq_f32[7] == 0.0))
+    assert float(x_s[0, 0]) > 0.0

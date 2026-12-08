@@ -23,6 +23,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.rmsnorm_fp8 import (
     _LANE_ALIGN,
     fused_add_rmsnorm_fp8_quant,
+    fused_rmsnorm_gated_fp8_quant,
 )
 from vllm_torchtpu.layers.adapter.prequant_registry import (
     clear_prequantized as clear_prequantized,
@@ -124,6 +125,58 @@ def fused_add_rms_norm_rowquant_fp8_tpu(
         x, weight, eps, gamma_offset
     )
     return x_q, x_scale, None, normed_bf16
+
+
+def _fused_rms_norm_gated_jax(
+    x: jax.Array,
+    z: jax.Array,
+    weight: jax.Array,
+    eps: float = 1e-6,
+    norm_before_gate: bool = True,
+    activation: str = "swish",
+) -> tuple[jax.Array, jax.Array]:
+    bm = envs.VLLM_TPU_FUSE_NORM_QUANT_BLOCK_M or None
+    return fused_rmsnorm_gated_fp8_quant(
+        x,
+        z,
+        weight,
+        eps=eps,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+        quant_dtype=jnp.float8_e4m3fn,
+        bm=bm,
+    )
+
+
+_fused_rms_norm_gated_op = pallas.jax_op(
+    "pallas::fused_rms_norm_gated_rowquant_fp8",
+    _fused_rms_norm_gated_jax,
+)
+_fused_rms_norm_gated_op.register_fake(
+    lambda x, z, weight, eps=1e-6, norm_before_gate=True, activation="swish": (
+        torch.empty(
+            (x.shape[0], x.shape[1] * x.shape[2]),
+            dtype=torch.float8_e4m3fn,
+            device=x.device,
+        ),
+        torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device),
+    )
+)
+
+
+def fused_rms_norm_gated_rowquant_fp8_tpu(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    norm_before_gate: bool = True,
+    activation: str = "swish",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TorchTPU entry point for fused GDN RMSNormGated + FP8 row-quant."""
+    return _fused_rms_norm_gated_op(
+        x, z, weight, eps, norm_before_gate, activation
+    )
 
 
 # Heuristic floor to skip small per-head norms (e.g. 2D-flattened q_norm /

@@ -106,8 +106,6 @@ def test_oot_norm_dispatches_to_fused_op_when_enabled(gamma_offset, cls):
         hit = op.lookup_prequantized(out, torch.float8_e4m3fn)
         assert hit is not None
         assert hit[0] is fake_q and hit[1] is fake_s
-
-
 def test_quantized_matmul_prequant_dispatch_and_gating():
     """Covers hit, flag-off, w8a16 exclusion, dtype miss, and non-bf16."""
     m, k, n = 16, 1024, 64
@@ -215,3 +213,80 @@ def test_prequant_ring_traces_fullgraph_under_torch_compile():
     compiled = torch.compile(_fn, backend="eager", fullgraph=True)
     out = compiled(x, w)
     torch.testing.assert_close(out, (x * 0.5) @ w)
+
+
+def test_gdn_output_projection_dispatch_and_fallback():
+    """GDN `_apply_output_projection` fuses only for per-channel FP8 weights."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
+        VllmGatedDeltaNetAttention,
+    )
+
+    m, h, d = 16, 4, 128
+    core_out = torch.randn((m, h * d), dtype=torch.bfloat16)
+    z = torch.randn((m, h, d), dtype=torch.bfloat16)
+    fake_q = torch.zeros((m, h * d), dtype=torch.float8_e4m3fn)
+    fake_s = torch.ones((m, 1), dtype=torch.float32)
+    proj_out = torch.randn((m, h * d), dtype=torch.bfloat16)
+
+    def _make_dummy_gdn(scale_ndim: int):
+        out_proj = mock.MagicMock(return_value=(proj_out, None))
+        out_proj.weight = torch.zeros((h * d, h * d), dtype=torch.float8_e4m3fn)
+        out_proj.weight_scale = (
+            torch.ones((h * d,), dtype=torch.float32)
+            if scale_ndim == 1
+            else torch.ones((1, 1, 1, h * d), dtype=torch.float32)
+        )
+        norm = mock.MagicMock(
+            side_effect=lambda x_in, _z: x_in,
+            weight=torch.ones((d,), dtype=torch.bfloat16),
+            eps=1e-6,
+            group_size=None,
+            norm_before_gate=True,
+            activation="swish",
+        )
+        return SimpleNamespace(
+            num_v_heads=h,
+            tp_size=1,
+            head_v_dim=d,
+            norm=norm,
+            out_proj=out_proj,
+        )
+
+    # 1. Per-channel FP8 + flag ON -> fused RMSNormGated+FP8 fires.
+    gdn_pc = _make_dummy_gdn(scale_ndim=1)
+    with (
+        mock.patch.object(
+            prequant_registry.envs, "VLLM_TPU_FUSE_NORM_QUANT", True
+        ),
+        mock.patch.object(
+            op,
+            "fused_rms_norm_gated_rowquant_fp8_tpu",
+            return_value=(fake_q, fake_s),
+        ) as mock_gated,
+    ):
+        res = VllmGatedDeltaNetAttention._apply_output_projection(
+            gdn_pc, core_out, z, m
+        )
+        assert res is proj_out
+        mock_gated.assert_called_once()
+        gdn_pc.norm.assert_not_called()
+        assert gdn_pc.out_proj.call_args.args[0] is fake_q
+
+    # 2. Blockwise FP8 (scale_ndim == 4) + flag ON -> safe fallback to self.norm.
+    gdn_bw = _make_dummy_gdn(scale_ndim=4)
+    with (
+        mock.patch.object(
+            prequant_registry.envs, "VLLM_TPU_FUSE_NORM_QUANT", True
+        ),
+        mock.patch.object(
+            op, "fused_rms_norm_gated_rowquant_fp8_tpu"
+        ) as mock_gated,
+    ):
+        res = VllmGatedDeltaNetAttention._apply_output_projection(
+            gdn_bw, core_out, z, m
+        )
+        assert res is proj_out
+        mock_gated.assert_not_called()
+        gdn_bw.norm.assert_called_once()
