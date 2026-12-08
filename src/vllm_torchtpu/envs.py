@@ -222,6 +222,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
     VLLM_TPU_MODULE_DIRECT_CALL: bool = False
+    VLLM_TPU_STAGE_FAST_CALL: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
@@ -1460,6 +1461,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The DeepSeek-V4.1 stages call their compiled code without vLLM's and
     # Dynamo's per-call wrappers (compilation/module_direct_call.py).
     "VLLM_TPU_MODULE_DIRECT_CALL": env_bool("VLLM_TPU_MODULE_DIRECT_CALL"),
+    # Workers: call a compiled stage's program with its parameters and buffers read
+    # once instead of re-gathering every graph input through Dynamo's bytecode on
+    # each call (compilation/stage_fast_call.py), on vLLM's path and on
+    # VLLM_TPU_MODULE_DIRECT_CALL's. Same program, same inputs. Needs vLLM's
+    # VLLM_USE_BYTECODE_HOOK (on by default), and parameters and buffers that
+    # are never rebound after a stage's first call (checked every 4096 calls).
+    "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
