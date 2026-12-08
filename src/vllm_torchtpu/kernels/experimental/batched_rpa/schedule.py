@@ -359,12 +359,17 @@ def _write_schedule_to_hbm(
     dma_sem: jax.Ref,
     *,
     cfgs: configs.RpaConfigs,
+    scalars_only: bool = False,
 ):
-    """Writes `num_steps` of metadata from `schedule_smem` to
-    `schedule_hbm` at `hbm_offset`."""
-    hbm_offset_aligned = pl.multiple_of(
-        cast(jax.Array, hbm_offset), 128
-    )  # pytype: disable=bad-argument-type
+    """Writes `num_steps` of metadata from `schedule_smem` to `schedule_hbm`
+    at `hbm_offset`, or only the scalar leaves when `scalars_only` is True."""
+    hbm_offset_aligned = (
+        0
+        if scalars_only
+        else pl.multiple_of(
+            cast(jax.Array, hbm_offset), 128
+        )  # pytype: disable=bad-argument-type
+    )
     flat_hbm = jax.tree_util.tree_leaves(schedule_hbm)
     flat_smem = jax.tree_util.tree_leaves(schedule_smem)
     dma_list = []
@@ -373,6 +378,8 @@ def _write_schedule_to_hbm(
             continue
         element_size = s.shape[0] // cfgs.max_steps_ub
         if h.shape[0] > 1:
+            if scalars_only:
+                continue
             write_size = num_steps * element_size
             write_size = utils.align_to(write_size, 128)
             write_size = jnp.minimum(write_size, s.shape[0])
@@ -510,21 +517,14 @@ def flush_to_hbm(
         _mask_out_steps(step, b_idx=b_idx, schedule_smem=schedule)
 
     _compute_waits(schedule, 0, num_active_steps, cfgs=cfgs)
-
-    # Never write past the HBM schedule (bounds checks are off downstream).
-    @pl.when(
-        cast("jax.Array | int", hbm_offset)
-        < cfgs.max_schedule_size_multiplier * cfgs.max_steps_ub
+    _write_schedule_to_hbm(
+        schedule,
+        schedule_hbm_ref,
+        hbm_offset,
+        num_active_steps,
+        dma_sem,
+        cfgs=cfgs,
     )
-    def _write():
-        _write_schedule_to_hbm(
-            schedule,
-            schedule_hbm_ref,
-            hbm_offset,
-            num_active_steps,
-            dma_sem,
-            cfgs=cfgs,
-        )
 
     return hbm_offset + cfgs.max_steps_ub, 0
 
@@ -752,7 +752,11 @@ class BaseMetadataComputer:
         return self.advance_carry(carry)
 
     def advance_carry(self, carry: LoopCarry) -> LoopCarry:
-        new_count = carry.count + 1
+        # Once the HBM schedule is full, drop the steps past it (bounds checks
+        # are off downstream): count stays 0, so no chunk is flushed past the
+        # schedule, and the last flush writes only the scalars.
+        capacity = self.cfgs.max_schedule_size_multiplier * self.cfgs.max_steps_ub
+        new_count = jnp.where(carry.hbm_offset < capacity, carry.count + 1, 0)
         return jax.lax.cond(
             new_count < self.cfgs.max_steps_ub * self.cfgs.batch_size,
             lambda c: c,
@@ -972,16 +976,13 @@ def rpa_metadata_schedule_kernel(
     )
     count = loop_carry.count
     hbm_offset = loop_carry.hbm_offset
-    # Steps past the HBM schedule were dropped (flush_to_hbm); every chunk
-    # below it is full, so rpa_kernel reads exactly what was written.
-    capacity = cfgs.max_schedule_size_multiplier * cfgs.max_steps_ub
-    steps = jnp.minimum(pl.cdiv(count, cfgs.batch_size) + hbm_offset, capacity)
+    # Steps past the HBM schedule were dropped (advance_carry): count is 0
+    # once it is full, so steps stops at its capacity, and every chunk below
+    # it is full, so rpa_kernel reads exactly what was written.
+    steps = pl.cdiv(count, cfgs.batch_size) + hbm_offset
     schedule_ref.actual_steps[0] = steps
-    overflow = hbm_offset >= capacity
 
-    # Step 3: Mask out unvisited steps and flush remaining schedule to HBM.
-    @pl.when((count > 0) & jnp.logical_not(overflow))
-    def _flush_rem():
+    def _flush_steps():
         flush_to_hbm(
             count,
             schedule_ref,
@@ -991,15 +992,22 @@ def rpa_metadata_schedule_kernel(
             cfgs=cfgs,
         )
 
-    @pl.when((count == 0) | overflow)
-    def _flush_empty():
-        copy = pltpu.make_async_copy(
-            schedule_ref.actual_steps.at[pl.ds(0, 1)],
-            schedule_hbm_ref.actual_steps.at[pl.ds(0, 1)],
-            dma_sem.at[0],
+    def _flush_scalars_only():
+        _write_schedule_to_hbm(
+            schedule_ref,
+            schedule_hbm_ref,
+            0,
+            0,
+            dma_sem,
+            cfgs=cfgs,
+            scalars_only=True,
         )
-        copy.start()
-        copy.wait()
+
+    # Step 3: Mask out unvisited steps and flush to HBM. When no new entries
+    # remain in SMEM (`count == 0`, e.g. empty RPAm on pure-decode steps or an
+    # exact chunk boundary), only DMA the scalar leaves (e.g. `actual_steps`)
+    # so we avoid flushing an unused `max_steps_ub` schedule chunk.
+    jax.lax.cond(count > 0, _flush_steps, _flush_scalars_only)
 
 
 def generate_rpa_metadata(

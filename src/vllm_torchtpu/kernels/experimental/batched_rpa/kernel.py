@@ -1043,31 +1043,34 @@ def rpa_kernel(
             ),
         )
         def _run(final_allocs, schedule_ref, dma_sem, scratches):
-            # Initialize Q to zeros to prevent NaN pollution.
-            #
-            # When a query block is partially filled, tail slots in uninitialized VMEM
-            # may contain residual NaNs. In our implementation, invalid Q rows bypass
-            # invalid row masking and produce NaNs in p_rowsum and later pollute
-            # l_scratch and acc_scratch. Once l_scratch / acc_scratch becomes NaN,
-            # subsequent iterations cannot recover (0 * NaN = NaN).
-
-            # Initialize KV cache to zeros unless every step masks V.
-            # When performing p * v, we perform causal masking on lhs (p) by zeroing
-            # out columns that should not be processed for a given row. Even if we
-            # don't perform masking on rows of rhs (v), the output is still correct
-            # since the result of the multiplication will be zero thanks to zeros
-            # on lhs. However, this assumption does not hold if a row of rhs has
-            # NaNs. Without `mask_invalid_v` we therefore zero the KV buffers once
-            # per call: a row a step does not fetch then holds zeros or an earlier
-            # step's KV, which is not NaN. With `mask_invalid_v` every step zeroes
-            # the V rows past each lane's KV end as it loads them, and NaNs in
-            # unattended K only reach masked scores, which `jnp.where` replaces,
-            # so the KV buffers (~27 MB of VMEM for decode) are not zeroed.
-
             q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
 
+            # Skip dead VMEM initialization when the kernel has no scheduled steps
+            # (e.g. RPAm on pure-decode steps).
             @pl.when(actual_steps > 0)
-            def _active():
+            def _init_vmem():
+                # Initialize Q to zeros to prevent NaN pollution.
+                #
+                # When a query block is partially filled, tail slots in
+                # uninitialized VMEM may contain residual NaNs. In our
+                # implementation, invalid Q rows bypass invalid row masking and
+                # produce NaNs in p_rowsum and later pollute l_scratch and
+                # acc_scratch. Once l_scratch / acc_scratch becomes NaN,
+                # subsequent iterations cannot recover (0 * NaN = NaN).
+
+                # Initialize KV cache to zeros unless every step masks V.
+                # When performing p * v, we perform causal masking on lhs (p) by
+                # zeroing out columns that should not be processed for a given
+                # row. Even if we don't perform masking on rows of rhs (v), the
+                # output is still correct since the result of the multiplication
+                # will be zero thanks to zeros on lhs. However, this assumption
+                # does not hold if a row of rhs has NaNs. Without `mask_invalid_v`
+                # we therefore zero the KV buffers once per call: a row a step
+                # does not fetch then holds zeros or an earlier step's KV, which
+                # is not NaN. With `mask_invalid_v` every step zeroes the V rows
+                # past each lane's KV end as it loads them, and NaNs in unattended
+                # K only reach masked scores, which `jnp.where` replaces, so the
+                # KV buffers (~27 MB of VMEM for decode) are not zeroed.
                 scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
 
                 num_lanes = pltpu.get_tpu_info().num_lanes
@@ -1086,94 +1089,94 @@ def rpa_kernel(
                 for ref in zeroed:
                     ref[...] = jnp.zeros_like(ref)
 
-                def execute_schedule_chunk(start_step, num_steps):
-                    # All reads are aligned to 128 and some extra steps are copied
-                    # in the process.
-                    aligned_start_step = (start_step // 128) * 128
-                    prefix_steps = start_step - aligned_start_step
+            def execute_schedule_chunk(start_step, num_steps):
+                # All reads are aligned to 128 and some extra steps are copied in the
+                # process.
+                aligned_start_step = (start_step // 128) * 128
+                prefix_steps = start_step - aligned_start_step
 
-                    flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
-                    flat_smem = jax.tree_util.tree_leaves(schedule_ref)
-                    dma_list = []
-                    for h, s in zip(flat_hbm, flat_smem):
-                        if jax.typeof(h).memory_space == pltpu.HBM:
-                            element_size = s.shape[0] // cfgs.max_steps_ub
-                            read_size = element_size * (num_steps + prefix_steps)
-                            read_size = utils.align_to(read_size, 1024)
-                            read_size = jnp.minimum(read_size, s.shape[0])
+                flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
+                flat_smem = jax.tree_util.tree_leaves(schedule_ref)
+                dma_list = []
+                for h, s in zip(flat_hbm, flat_smem):
+                    if jax.typeof(h).memory_space == pltpu.HBM:
+                        element_size = s.shape[0] // cfgs.max_steps_ub
+                        read_size = element_size * (num_steps + prefix_steps)
+                        read_size = utils.align_to(read_size, 1024)
+                        read_size = jnp.minimum(read_size, s.shape[0])
 
-                            src_off = element_size * aligned_start_step
-                            src_off = pl.multiple_of(src_off, 128)
+                        src_off = element_size * aligned_start_step
+                        src_off = pl.multiple_of(src_off, 128)
 
-                            copy = pltpu.make_async_copy(
-                                h.at[pl.ds(src_off, read_size)],
-                                s.at[pl.ds(0, read_size)],
-                                dma_sem.at[0],
-                            )
-                            copy.start()
-                            dma_list.append(copy)
-                    jax.tree.map(lambda x: x.wait(), dma_list)
+                        copy = pltpu.make_async_copy(
+                            h.at[pl.ds(src_off, read_size)],
+                            s.at[pl.ds(0, read_size)],
+                            dma_sem.at[0],
+                        )
+                        copy.start()
+                        dma_list.append(copy)
+                jax.tree.map(lambda x: x.wait(), dma_list)
 
-                    total_steps = num_steps + prefix_steps
-                    kv_bound = kv_cache_alloc.bind(
-                        src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
-                        dst_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
-                    )
-                    q_bound = q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
-                    o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
-                    lse_bound = (
-                        lse_alloc.bind(dst_ref=(lse_hbm_ref, schedule_ref))
-                        if return_lse
-                        else None
-                    )
+                total_steps = num_steps + prefix_steps
+                kv_bound = kv_cache_alloc.bind(
+                    src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
+                    dst_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
+                )
+                q_bound = q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
+                o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
+                lse_bound = (
+                    lse_alloc.bind(dst_ref=(lse_hbm_ref, schedule_ref))
+                    if return_lse
+                    else None
+                )
 
-                    def compute_fn(
+                def compute_fn(
+                    step,
+                    slot,
+                    total_steps,
+                    out_slot,
+                    start_next_fetch,
+                    start_kv_writeback,
+                ):
+                    del total_steps
+                    rpa_body(
                         step,
                         slot,
-                        total_steps,
-                        out_slot,
-                        start_next_fetch,
-                        start_kv_writeback,
-                    ):
-                        del total_steps
-                        rpa_body(
-                            step,
-                            slot,
-                            q_alloc.window_ref.at[slot],
-                            kv_cache_alloc.window_ref.at[slot],
-                            o_alloc.window_ref.at[out_slot],
-                            lse_alloc.window_ref.at[out_slot] if return_lse else None,
-                            schedule_ref,
-                            scratches[0],
-                            scratches[1],
-                            scratches[2],
-                            cu_q_lens_ref=cu_q_lens_ref,
-                            q_offsets_ref=q_offsets_ref,
-                            kv_cache_lens_ref=kv_cache_lens_ref,
-                            kv_new_lens_ref=kv_new_lens_ref,
-                            cfgs=cfgs,
-                            start_next_fetch=start_next_fetch,
-                            start_kv_writeback=start_kv_writeback,
-                        )
-
-                    pipeline.run_manual_triple_buffer(
-                        total_steps,
-                        compute_fn,
-                        q_bound,
-                        o_bound,
-                        kv_bound,
-                        lse_bref=lse_bound,
+                        q_alloc.window_ref.at[slot],
+                        kv_cache_alloc.window_ref.at[slot],
+                        o_alloc.window_ref.at[out_slot],
+                        lse_alloc.window_ref.at[out_slot] if return_lse else None,
+                        schedule_ref,
+                        scratches[0],
+                        scratches[1],
+                        scratches[2],
+                        cu_q_lens_ref=cu_q_lens_ref,
+                        q_offsets_ref=q_offsets_ref,
+                        kv_cache_lens_ref=kv_cache_lens_ref,
+                        kv_new_lens_ref=kv_new_lens_ref,
+                        cfgs=cfgs,
+                        start_next_fetch=start_next_fetch,
+                        start_kv_writeback=start_kv_writeback,
                     )
 
-                @pl.loop(0, num_safe_step_iterations)
-                def loop_body(step_idx):
-                    start = step_idx * cfgs.max_steps_ub
-                    rem = actual_steps % cfgs.max_steps_ub
-                    last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
-                    is_last_step = step_idx == num_safe_step_iterations - 1
-                    size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
+                pipeline.run_manual_triple_buffer(
+                    total_steps,
+                    compute_fn,
+                    q_bound,
+                    o_bound,
+                    kv_bound,
+                    lse_bref=lse_bound,
+                )
 
-                    execute_schedule_chunk(start, size)
+            @pl.loop(0, num_safe_step_iterations)
+            def loop_body(step_idx):
+                start = step_idx * cfgs.max_steps_ub
+                rem = actual_steps % cfgs.max_steps_ub
+                last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
+                is_last_step = step_idx == num_safe_step_iterations - 1
+                size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
+
+                execute_schedule_chunk(start, size)
 
         _run()
 
