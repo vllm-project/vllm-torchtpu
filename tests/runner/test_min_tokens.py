@@ -828,6 +828,7 @@ def _spec_step_runner(num_output, logits_list, md_list, req_ids):
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     for name in (
         "_sample_spec_verify_chunk",
+        "_gather_spec_draft_probs",
         "spec_bonus_and_target_logits",
         "spec_gather_bonus_and_target_logits",
     ):

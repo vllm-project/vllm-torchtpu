@@ -261,9 +261,10 @@ def test_run_draft_forward_stays_greedy_for_greedy_batches():
     ids = torch.zeros(2 * p.block_size, dtype=torch.int32)
     p._prepare_draft_sampling(chunk, ids, p.block_size)
     assert p._pending_sampling_inputs is None  # nothing to build for greedy
-    out = p._run_draft_forward(ids, ids, p.block_size, chunk)
+    out, aux = p._run_draft_forward(ids, ids, p.block_size, chunk)
     out = p._finish_draft_forward(out, chunk)
     assert out is greedy_tokens
+    assert aux is None
     assert p._draft_probs is None
     assert p.gather_draft_probs(["r0"], np.array([1]), 4) is None
 
@@ -445,12 +446,16 @@ def test_adaptive_verification_disabled_under_probabilistic_drafting(monkeypatch
     # Confidence-head scoring runs inside the greedy draft graph only; the
     # probabilistic graph never computes it, so adaptive verification is
     # disabled rather than silently scored from the wrong tensor.
-    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+    with (
+        mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log,
+        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_device"),
+    ):
         p = _make_proposer(
             {"dspark_noise_token_id": 7, **_LAYER_IDS},
             enable_adaptive_verification=True,
             draft_sample_method="probabilistic",
         )
+        p.vllm_config.model_config.get_vocab_size = lambda: 16
         draft = _FakeDraft(confidence_head=True)
         monkeypatch.setattr(
             DFlashProposer,

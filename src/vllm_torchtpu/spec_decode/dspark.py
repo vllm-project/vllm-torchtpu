@@ -199,8 +199,8 @@ class DSparkProposer(DFlashProposer):
                         "verifying every draft.",
                         type(self.draft_model).__name__,
                     )
-        vocab_size = int(self.vllm_config.model_config.get_vocab_size())
         if self.probabilistic:
+            vocab_size = int(self.vllm_config.model_config.get_vocab_size())
             hf_config = self.speculative_config.draft_model_config.hf_config
             hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
             draft_vocab = hf_dict.get("draft_vocab_size")
