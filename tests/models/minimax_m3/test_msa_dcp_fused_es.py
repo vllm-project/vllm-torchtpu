@@ -115,9 +115,8 @@ def test_es_mutation_detected():
 
 def test_es_parse_and_pair_guard(monkeypatch):
     assert msa_dcp_fused.fused_opt("rows+mt+es") == {"rows", "mt", "es"}
-    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, "pair+rows+es")
-    with pytest.raises(ValueError):
-        _compile(8, 16)
+    # Pair mode drops es (`effective_opt`) instead of refusing it.
+    assert msa_dcp_fused.effective_opt(8, "pair+rows+es") == {"pair", "rows"}
 
 
 def _compile(tokens, seqs, pps=4096, pages=8192):
