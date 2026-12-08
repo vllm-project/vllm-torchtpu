@@ -289,12 +289,12 @@ def make_config(splitting_ops=None) -> VllmConfig:
     return config
 
 
-def prepare(cache_root: str, splitting_ops=None):
+def prepare(cache_root: str, splitting_ops=None, aot=True):
     """What the pipeline needs, set up inside the child process."""
     os.environ.update(
         VLLM_CACHE_ROOT=cache_root,
         VLLM_DISABLE_COMPILE_CACHE="0",
-        VLLM_USE_AOT_COMPILE="1",
+        VLLM_USE_AOT_COMPILE="1" if aot else "0",
         VLLM_USE_MEGA_AOT_ARTIFACT="0",
     )
     # The cache keys hash a ModelConfig these tests do not build.
@@ -487,9 +487,9 @@ def test_split_graph_cannot_hand_buckets_between_traces(tmp_path):
     in_child(partial(_split_graph_is_refused, str(tmp_path)))
 
 
-def _real_split_inputs_reorder_by_name(cache_root):
+def _real_split_inputs_reorder_by_name(cache_root, aot=True):
     config, backend = prepare(
-        cache_root, splitting_ops=["tpu_shape_variants_test::split"]
+        cache_root, splitting_ops=["tpu_shape_variants_test::split"], aot=aot
     )
     remembered = []
     remember = shape_variants.remember
@@ -527,6 +527,10 @@ def _real_split_inputs_reorder_by_name(cache_root):
         assert not by_meta[tokens].graph_input, (key, described(inputs))
         assert by_meta[weight].graph_input and "scale" in by_meta[weight].name, key
         assert by_meta[buffer].graph_input and "shift" in by_meta[buffer].name, key
+        # Without AOT compile the lifted inputs keep their GraphArgs; AOT
+        # compile calls the backend after Dynamo has deleted them.
+        lifted = (by_meta[weight], by_meta[buffer])
+        assert all((i.source is None) == aot for i in lifted), (key, aot)
         size_inputs = [i for i in inputs if isinstance(i.value, torch.SymInt)]
         assert size_inputs and all(i.graph_input for i in size_inputs), key
         orders.add(
@@ -571,12 +575,18 @@ def _real_split_inputs_reorder_by_name(cache_root):
 
 
 def test_real_split_graph_inputs_reorder_by_name(tmp_path):
-    """Through vLLM's piecewise split, where Dynamo has already deleted every
-    placeholder's GraphArg: the lifted weight and buffer are recognised as
-    graph inputs on the real subgraph and the split op's output is not, so
-    two traces that lift the weight and the buffer in opposite orders hand a
-    bucket over with the call reordered."""
+    """Through vLLM's piecewise split under AOT compile, where Dynamo has
+    already deleted every placeholder's GraphArg: the lifted weight and buffer
+    are recognised as graph inputs on the real subgraph and the split op's
+    output is not, so two traces that lift the weight and the buffer in
+    opposite orders hand a bucket over with the call reordered."""
     in_child(partial(_real_split_inputs_reorder_by_name, str(tmp_path)))
+
+
+def test_real_split_graph_inputs_reorder_by_name_without_aot_compile(tmp_path):
+    """The same without AOT compile, where each lifted input still carries its
+    GraphArg when vLLM splits the graph, and the GraphArg marks it."""
+    in_child(partial(_real_split_inputs_reorder_by_name, str(tmp_path), aot=False))
 
 
 def _warm_start_reuses_the_cache(cache_root):

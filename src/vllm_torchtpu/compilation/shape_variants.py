@@ -198,9 +198,14 @@ class _Input:
 
 
 def _graph_input_source(node: fx.Node) -> Any:
-    """The Dynamo source recorded on a graph input, or None. Dynamo deletes
-    each placeholder's GraphArg before it calls the backend, so the graphs
-    vLLM compiles carry none; only graphs built without that step do."""
+    """The Dynamo source recorded on a graph input, or None.
+
+    Only a graph vLLM compiles without AOT compile (``VLLM_USE_AOT_COMPILE=0``)
+    records it: Dynamo reads each placeholder's GraphArg right before it calls
+    the backend and deletes it afterwards, and ``split_module`` copies it into
+    every subgraph that takes the input. AOT compile calls the backend after
+    the deletion, so its graphs carry none.
+    """
     grapharg = node.meta.get("grapharg")
     return grapharg.source if grapharg is not None else None
 
@@ -211,9 +216,12 @@ def _is_graph_input(node: fx.Node) -> bool:
     ``s77``), rather than a split subgraph's intermediate, which is named
     after the parent graph's node that computed it.
 
-    torch's ``split_module`` copies a parent placeholder's meta into every
-    subgraph that takes it, and an intermediate gets the meta of the node
-    that computed it. Dynamo records a tensor input's attributes under
+    A placeholder that still has its GraphArg is one (see
+    _graph_input_source). Under AOT compile no placeholder has one, so a
+    graph input is recognised by what else Dynamo leaves on it. torch's
+    ``split_module`` copies a parent placeholder's meta into every subgraph
+    that takes it, and an intermediate gets the meta of the node that
+    computed it. Dynamo records a tensor input's attributes under
     ``meta["tensor_dict"]`` and nothing computed in the graph has them; an
     int input is the bare size symbol it is named after.
     """
@@ -299,10 +307,10 @@ def _is_int_input(value: Any) -> bool:
 
 def _input_source(graph_input: _Input) -> str | None:
     """Where Dynamo read a graph input from (``L['positions'].size()[0]``),
-    when the graph records it, else None: always for a split subgraph's
-    intermediate, and for every input of the graphs vLLM compiles, whose
-    GraphArgs Dynamo has deleted (an int input's symbol still names its
-    sources, see _symbol_source_names)."""
+    when the graph records it (see _graph_input_source), else None: always
+    for a split subgraph's intermediate, and for every input of a graph vLLM
+    compiles ahead of time, whose GraphArgs Dynamo has deleted (an int
+    input's symbol still names its sources, see _symbol_source_names)."""
     source = graph_input.source
     return None if source is None else source.name
 
