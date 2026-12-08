@@ -267,6 +267,31 @@ class Qwen4ExpExportableLLM:
         self._mk_draft: Any = None
         self._mesh: Any = None
         self._weight_aliases: dict[str, str] = {}
+        # Exported artifacts use rvllm's standard 128-token main-KV block table
+        # (1 entry = 128 tokens, non-DCP), so disable main-KV DCP consistently on
+        # both the plan and all QSA layers (prefill, whole-step megakernel, MTP).
+        if layers:
+            try:
+                from vllm_torchtpu.models.qwen4_exp.experimental import (
+                    plan as qwen4_plan,
+                )
+
+                qwen4_plan._features["VLLM_TPU_QSA_MAIN_KV_DCP"] = 0
+                qwen4_plan._features["VLLM_TPU_QSA_COMPRESSED_DCP"] = False
+                qwen4_plan._features["VLLM_TPU_QSA_MTP_KV_DCP"] = False
+                qwen4_plan.configure_kernels(import_all=False)
+            except Exception:
+                pass
+            for idx in self._qsa_layer_ids:
+                attn = getattr(layers[idx], "self_attn", None)
+                if attn is not None:
+                    attn.main_kv_dcp = 1
+            if self._mtp_draft is not None:
+                mtp_backbone = getattr(self._mtp_draft, "model", None)
+                for ly in getattr(mtp_backbone, "layers", ()):
+                    attn = getattr(ly, "self_attn", None)
+                    if attn is not None:
+                        attn.main_kv_dcp = 1
         if enable_megakernel and len(layers) == 48:
             self._maybe_attach_megakernel()
 
