@@ -332,19 +332,15 @@ def test_tpot_hold_still_defers_all_prefill(model_config, monkeypatch, clock, sr
     assert set(s.schedule().num_scheduled_tokens) == {"dec"}
 
 
-@pytest.mark.parametrize(
-    ("srpt", "expected"), [(False, {"dec", "short"}), (True, {"dec"})]
-)
-def test_priced_hold_runs_fits_in_srpt_order(
-    model_config, monkeypatch, clock, srpt, expected
-):
-    """Priced TPOT hold runs whole prefills that fit the bin, in scheduler
-    order. With SRPT the aged long prompt (48 > 32-token bin) is first and the
-    base waiting loop stops at it, so the short one waits too: aging keeps a
-    starved prompt ahead of fits until a full prefill step runs."""
+@pytest.mark.parametrize("srpt", [False, True])
+def test_priced_hold_runs_fits_in_srpt_order(model_config, monkeypatch, clock, srpt):
+    """Priced TPOT hold runs whole prefills that fit the bin. The long prompt
+    (48 > 32-token bin) gets no tokens; with SRPT it is aged first, and vLLM's
+    waiting loop requeues it and goes on, so the short one that fits still
+    runs either way and the long one waits for a full prefill step."""
     s = _decoding(model_config, monkeypatch, clock, srpt=srpt)
     s.tpot_target_s = 0.02
     s.priced = True
     monkeypatch.setattr(s, "_hold_for_tpot", lambda decoders, queue: True)
     monkeypatch.setattr(s, "_fit_tokens", lambda: 32)
-    assert set(s.schedule().num_scheduled_tokens) == expected
+    assert set(s.schedule().num_scheduled_tokens) == {"dec", "short"}
