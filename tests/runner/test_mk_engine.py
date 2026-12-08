@@ -4306,15 +4306,15 @@ def test_share_positions_are_the_deals_shares():
     from vllm_torchtpu.runner import mk_program as MP
 
     sv = types.SimpleNamespace(fill_spec=lambda r: _p1_spec(r))
-    got = MP.share_positions(sv, _p1_spec(0))
+    got = MP.share_positions(sv, _p1_spec(0), 16)
     assert got == {c: [r // 4 for r in range(16)] for c in FRONT_DSA}
     sv = types.SimpleNamespace(fill_spec=lambda r: _p1_spec(r % 8))
     with pytest.raises(ValueError, match="not the deal's 4 shares"):
-        MP.share_positions(sv, _p1_spec(0))
+        MP.share_positions(sv, _p1_spec(0), 16)
     spec = _front_spec(0, "prefix_2")
     for d in spec["dsa"].values():
         d["ireq"] = 16
-    assert MP.share_positions(sv, spec) == {}
+    assert MP.share_positions(sv, spec, 16) == {}
 
 
 def _p1_words_op(rank, pack=True):

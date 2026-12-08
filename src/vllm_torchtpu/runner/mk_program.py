@@ -141,10 +141,11 @@ def check_share_rule(rule: dict | None, spec: dict | None, rows: int) -> None:
             )
 
 
-def share_positions(sv, spec: dict, ranks: int = 16) -> dict[str, list[int]]:
-    """Each split index kind's share on every rank (the fill spec's
-    share_pos), {} where no kind splits its requests over share ranks. Under
-    "group_extent" every rank's share is one of the deal's shares."""
+def share_positions(sv, spec: dict, ranks: int) -> dict[str, list[int]]:
+    """Each split index kind's share on every one of the step's `ranks` (the
+    fill spec's share_pos), {} where no kind splits its requests over share
+    ranks. Under "group_extent" every rank's share is one of the deal's
+    shares."""
     sc = MT.share_scan(spec)
     if sc is None:
         return {}
@@ -1759,7 +1760,7 @@ class CutOp(ProgramOp):
         if why:
             raise ValueError(f"{self.config_path}: the build: {why}")
         self.spec = spec
-        self.share_positions = share_positions(sv, spec)
+        self.share_positions = share_positions(sv, spec, tp_ranks())
         self._union_bind(sv, backbone)
         self._flag_readbacks(sv)
         tabs = dict(sv.static_tables(rank))
