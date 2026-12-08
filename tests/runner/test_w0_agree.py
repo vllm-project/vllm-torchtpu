@@ -166,7 +166,9 @@ def _shadow_rank(r, cpu, dup_rank):
     w = _w0(r, cpu, mode="shadow", schedule=Schedule(first=4, every=0, readback=0))
     w.gdn_prefixes = ["g"]
     w.pool = torch.zeros(1)
-    w.save_buf = torch.zeros(1)
+    # One GDN span of 4 words a row (the FINITE line reads span 0 by region).
+    w.save_buf = torch.zeros((1, 4, 4), dtype=torch.int32)
+    w.gdn_class = SimpleNamespace(regions=(("state", 0, 4),))
     w.kv = None
     w.keys = None
     w._runner = SimpleNamespace(device=torch.device("cpu"))
