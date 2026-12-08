@@ -60,7 +60,7 @@ def _make_cpu_jax_programs(layout):
     from vllm_torchtpu.offload.raiden_staging import make_pack_fn, make_unpack_fn
 
     pack_fn = make_pack_fn(layout)
-    unpack_fn = make_unpack_fn(layout)
+    unpack_fn = make_unpack_fn(layout, interpret=True)
 
     def _to_jnp(t: torch.Tensor):
         if t.dtype == torch.float8_e4m3fn:
@@ -523,9 +523,9 @@ class TestPackedStage3WorkerLifecycle:
         monkeypatch.setattr(
             ps,
             "synchronize_tensors",
-            lambda pools, wait=True: enqueued_writes.append(len(pools))
-            if not wait
-            else None,
+            lambda pools, wait=True: (
+                enqueued_writes.append(len(pools)) if not wait else None
+            ),
         )
         retired_flag = {"done": False}
         monkeypatch.setattr(ps, "record_fence_event", lambda: "evt-1")

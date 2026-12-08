@@ -128,7 +128,7 @@ class _StagedPath:
     def __init__(self, pools: list[np.ndarray], rows: int, layout=None):
         self.layout = layout or _layout(pools, rows)
         self.pack = jax.jit(rs.make_pack_fn(self.layout))
-        self.unpack = jax.jit(rs.make_unpack_fn(self.layout))
+        self.unpack = jax.jit(rs.make_unpack_fn(self.layout, interpret=True))
         self.staging = jnp.zeros(self.layout.staging_shape, jnp.int8)
         self.host: dict[int, bytes] = {}
 
@@ -263,7 +263,7 @@ class TestStagingExactness(unittest.TestCase):
         object.__setattr__(
             layout, "offsets", tuple(o + 1 if o else o for o in layout.offsets)
         )
-        bad.unpack = jax.jit(rs.make_unpack_fn(layout))
+        bad.unpack = jax.jit(rs.make_unpack_fn(layout, interpret=True))
         got = bad.load(dst, [0], [5], [1])
         self.assertNotEqual([g.tobytes() for g in got], [w.tobytes() for w in want])
 
@@ -411,7 +411,7 @@ def _torch_programs(layout):
         t.view(torch.uint8).copy_(torch.from_numpy(raw))
 
     pack_fn = rs.make_pack_fn(layout)
-    unpack_fn = rs.make_unpack_fn(layout)
+    unpack_fn = rs.make_unpack_fn(layout, interpret=True)
 
     def run_pack(staging, pools, blocks, rows):
         new = pack_fn(

@@ -476,9 +476,12 @@ def _matmul_runs(layout: StagingLayout) -> list[tuple[int, int]]:
     return runs
 
 
-def make_unpack_fn(layout: StagingLayout) -> Callable:
+def make_unpack_fn(layout: StagingLayout, *, interpret: bool = False) -> Callable:
     """`(pools, staging, rows, blocks) -> pools'`: block `blocks[i]` of every
-    array gets its page back from staging row `rows[i]`."""
+    array gets its page back from staging row `rows[i]`. `interpret` runs the
+    page scatter kernel in the Pallas interpreter (off TPU)."""
+    from vllm_torchtpu.kernels.page_scatter import scatter_pages
+
     runs = _matmul_runs(layout)
 
     def unpack(pools, staging, rows, blocks):
@@ -498,14 +501,24 @@ def make_unpack_fn(layout: StagingLayout) -> Callable:
                 vals[k] = words[:, k - start].reshape(
                     (n * split,) + tuple(geom.shape[1:])
                 )
-        out = []
-        for k, (pool, geom, off, page) in enumerate(
-            zip(pools, layout.pools, layout.offsets, layout.page_bytes)
+        by_split: dict[int, list[int]] = {}
+        for k, (geom, off, page) in enumerate(
+            zip(layout.pools, layout.offsets, layout.page_bytes)
         ):
             split = geom.split(layout.num_blocks)
+            by_split.setdefault(split, []).append(k)
             if k not in vals:
                 vals[k] = _from_bytes(data[:, off : off + page], n, geom, split)
-            out.append(pool.at[_expand(blocks, split)].set(vals[k]))
+        out = list(pools)
+        for split, ks in by_split.items():
+            new = scatter_pages(
+                [pools[k] for k in ks],
+                [vals[k] for k in ks],
+                _expand(blocks, split),
+                interpret=interpret,
+            )
+            for k, pool in zip(ks, new):
+                out[k] = pool
         return out
 
     return unpack
