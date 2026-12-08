@@ -113,6 +113,8 @@ if TYPE_CHECKING:
     TPU_RAIDEN_GLM_ADMISSION: bool = False
     TPU_RAIDEN_GLM_DCP_IDENTITY: bool = False
     TPU_RAIDEN_GLM_DCP_IDENTITY_DP: bool = False
+    TPU_RAIDEN_GLM_PP_IDENTITY: bool = False
+    TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS: str = ""
     TPU_RAIDEN_DSV4_ADMISSION: bool = False
     TPU_KV_RESHARD_TRANSPORT: str = "zmq"
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
@@ -1482,6 +1484,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (its own TP = DCP group, Raiden store and work units, distinguished by
     # data_replica_idx = dp_rank). The producer stays DP1.
     "TPU_RAIDEN_GLM_DCP_IDENTITY_DP": env_bool("TPU_RAIDEN_GLM_DCP_IDENTITY_DP"),
+    # Producer only: a PP x DCP producer emulates a TP = PP * DCP identity one.
+    "TPU_RAIDEN_GLM_PP_IDENTITY": env_bool("TPU_RAIDEN_GLM_PP_IDENTITY"),
+    # "torch_tpu=<v>;libtpu=<v>" hashed into the layout fingerprint if set.
+    "TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS": env_str(
+        "TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS", ""
+    ),
     # DeepSeek-V4 admits several attention KV cache groups at once: CSA,
     # indexer, HCA, SWA and the compressor states. Every other model here has
     # exactly one.

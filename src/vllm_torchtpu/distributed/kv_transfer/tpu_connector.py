@@ -722,6 +722,25 @@ def _raiden_glm_dcp_identity() -> bool:
     return _use_raiden_glm_admission() and bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY)
 
 
+def _raiden_glm_pp_identity(vllm_config: VllmConfig) -> bool:
+    """A PP x DCP producer standing in for a TP = DCP identity producer."""
+    return (
+        _raiden_glm_dcp_identity()
+        and bool(tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY)
+        and _engine_is_pipeline(vllm_config)
+    )
+
+
+def _raiden_glm_identity_src_dcp_size(vllm_config: VllmConfig) -> int:
+    """The DCP size an identity producer advertises: emulated under PP."""
+    parallel_config = vllm_config.parallel_config
+    if _raiden_glm_pp_identity(vllm_config):
+        return _pipeline_parallel_size(vllm_config) * _pipeline_stage_dcp_size(
+            vllm_config
+        )
+    return int(parallel_config.decode_context_parallel_size)
+
+
 def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
     """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE, which
     only the DCP identity transfer admits."""
@@ -2669,7 +2688,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             )
         if _raiden_glm_dcp_identity():
             # The decode checks it holds the same token shards per rank.
-            params["src_dcp_size"] = int(parallel_config.decode_context_parallel_size)
+            params["src_dcp_size"] = _raiden_glm_identity_src_dcp_size(self.vllm_config)
             params["src_interleave_size"] = int(
                 parallel_config.cp_kv_cache_interleave_size
             )
@@ -3177,6 +3196,12 @@ class TPURaidenConnectorWorker:
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
         topology = self._raiden_glm_admission_topology()
+        if self.is_producer and _raiden_glm_pp_identity(self.vllm_config):
+            # Stage pools are not decode-rank pools; the staging pool is not wired.
+            raise NotImplementedError(
+                "TPU_RAIDEN_GLM_PP_IDENTITY validated topology "
+                f"{topology}, but its decode-rank staging pool is not wired yet"
+            )
         role = "kv_producer" if self.is_producer else "kv_consumer"
         named_kv_caches = self.named_kv_caches
         if not named_kv_caches:
@@ -3353,6 +3378,8 @@ class TPURaidenConnectorWorker:
         rank k. Equal page sizes are checked by the layout fingerprint, which
         carries page_tokens.
         """
+        if _raiden_glm_pp_identity(self.vllm_config):
+            return self._glm_pp_identity_producer_topology()
         parallel_config = self.vllm_config.parallel_config
         tp_size = int(self.tp_size)
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
@@ -3385,6 +3412,42 @@ class TPURaidenConnectorWorker:
             )
         self._check_identity_dcp_rank(dcp_size)
         return f"tp{tp_size}dcp{dcp_size}_prefill"
+
+    def _glm_pp_identity_producer_topology(self) -> str:
+        """Validates a PP x DCP producer emulating a TP = DCP identity producer."""
+        parallel_config = self.vllm_config.parallel_config
+        tp_size = int(self.tp_size)
+        pp_size = _pipeline_parallel_size(self.vllm_config)
+        stage_dcp = _pipeline_stage_dcp_size(self.vllm_config)
+        interleave = int(parallel_config.cp_kv_cache_interleave_size or 0)
+        emulated = pp_size * stage_dcp
+        dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+        dst_interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        # Unit stage * D + d plays decode rank stage * D + d of a TP = DCP decode.
+        if stage_dcp <= 1 or tp_size != stage_dcp:
+            raise ValueError(
+                "TPU_RAIDEN_GLM_PP_IDENTITY needs stages whose TP ranks are "
+                "their DCP ranks: tensor_parallel_size == "
+                "decode_context_parallel_size > 1, got "
+                f"tensor_parallel_size={tp_size}, "
+                f"decode_context_parallel_size={stage_dcp}"
+            )
+        if (
+            dst_dcp_size != emulated
+            or _raiden_dst_shards() != emulated
+            or dst_interleave != interleave
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_GLM_PP_IDENTITY needs a decode with TP = DCP = "
+                "pipeline_parallel_size * decode_context_parallel_size and the "
+                "producer's interleave: "
+                f"destination_decode_context_parallel_size={dst_dcp_size}, "
+                f"TPU_RAIDEN_DST_SHARDS={_raiden_dst_shards()}, "
+                f"destination_cp_kv_cache_interleave_size={dst_interleave}; "
+                f"producer pp={pp_size}, dcp={stage_dcp}, interleave={interleave}"
+            )
+        self._check_identity_dcp_rank(stage_dcp)
+        return f"pp{pp_size}tp{tp_size}dcp{stage_dcp}_as_tp{emulated}_prefill"
 
     def _check_identity_dcp_rank(self, dcp_size: int) -> None:
         """Rank k ships to (or loads from) the peer's rank k, so rank k must
@@ -3671,6 +3734,7 @@ class TPURaidenConnectorWorker:
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
+            pinned_fingerprint_versions,
         )
 
         # Pipeline stage may hold no indexer layer, so the indexer class stays out of
@@ -3682,6 +3746,9 @@ class TPURaidenConnectorWorker:
             hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
             indexer_seq_along_lane=indexer_seq_along_lane,
             nope_tokens_per_row=nope_tokens_per_row,
+            package_version=pinned_fingerprint_versions(
+                tpu_envs.TPU_RAIDEN_LAYOUT_FINGERPRINT_VERSIONS
+            ),
         )
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
@@ -3792,7 +3859,9 @@ class TPURaidenConnectorWorker:
                     f"pp_size={pp_size}, pcp_size={stage_pcp}, "
                     f"dcp_size={stage_dcp}"
                 )
-            if not _use_per_layer_pool_tags():
+            if not _use_per_layer_pool_tags() and not _raiden_glm_pp_identity(
+                self.vllm_config
+            ):
                 raise ValueError(
                     "A pipeline-parallel producer pairs pools by layer; set "
                     "TPU_RAIDEN_POOL_TAGS_PER_LAYER=1 on both peers"

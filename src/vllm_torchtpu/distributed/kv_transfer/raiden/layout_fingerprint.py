@@ -203,7 +203,30 @@ __all__ = [
     "measured_fa_layout_fingerprint",
     "measured_glm_layout_fingerprint",
     "measured_kimi_k3_layout_fingerprint",
+    "pinned_fingerprint_versions",
 ]
+
+
+def pinned_fingerprint_versions(spec: str) -> Callable[[str], str] | None:
+    """Package-version lookup with ``pkg=version;...`` pins, or None when empty."""
+    pins: dict[str, str] = {}
+    for item in str(spec or "").split(";"):
+        if not item.strip():
+            continue
+        name, sep, value = item.partition("=")
+        if not sep or not name.strip() or not value.strip():
+            raise ValueError(f"fingerprint version pin {item!r} is not pkg=version")
+        pins[name.strip()] = value.strip()
+    if not pins:
+        return None
+    unknown = set(pins) - {"torch_tpu", "libtpu"}
+    if unknown:
+        raise ValueError(f"fingerprint version pins name no hashed package: {unknown}")
+
+    def version(package: str) -> str:
+        return pins.get(package) or importlib.metadata.version(package)
+
+    return version
 
 
 def measured_kimi_k3_layout_fingerprint(
