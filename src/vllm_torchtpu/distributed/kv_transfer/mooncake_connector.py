@@ -760,6 +760,17 @@ class TPUMooncakeConnectorScheduler:
                 "hybrid or sliding-window model requires remote_group_block_ids "
                 "in kv_transfer_params"
             )
+        elif "num_tokens" in params:
+            expected_pages = (
+                params["num_tokens"] + self.logical_block_size - 1
+            ) // self.logical_block_size
+            if len(remote_block_ids) != expected_pages:
+                return (
+                    "remote_block_ids length mismatch for num_tokens: "
+                    f"got {len(remote_block_ids)}, expected {expected_pages} "
+                    f"(num_tokens={params['num_tokens']}, "
+                    f"logical_block_size={self.logical_block_size})"
+                )
 
         if self._uses_grouped_transfer and "num_tokens" not in params:
             return (
@@ -855,6 +866,10 @@ class TPUMooncakeConnectorScheduler:
                 self._schedule_grouped_load(
                     request, blocks, params, num_external_tokens, remote_endpoints
                 )
+            elif "num_tokens" in params:
+                self._schedule_single_group_load(
+                    request, blocks, params, num_external_tokens, remote_endpoints
+                )
             else:
                 assert num_external_tokens % self.logical_block_size == 0
                 local_all = list(blocks.get_block_ids()[0])
@@ -893,6 +908,53 @@ class TPUMooncakeConnectorScheduler:
                 report_completion=False,
             )
         params[_KV_PARAMS_PROCESSED] = True
+
+    def _schedule_single_group_load(
+        self,
+        request: Request,
+        blocks: KVCacheBlocks,
+        params: dict[str, Any],
+        num_external_tokens: int,
+        remote_endpoints: list[str],
+    ) -> None:
+        num_tokens = int(params["num_tokens"])
+        if num_external_tokens > num_tokens:
+            raise ValueError(
+                "External token count exceeds published transfer extent: "
+                f"external={num_external_tokens}, num_tokens={num_tokens}"
+            )
+        skip_tokens = num_tokens - num_external_tokens
+        bs = self.logical_block_size
+        expected_pages = (num_tokens + bs - 1) // bs
+        prefix_pages = skip_tokens // bs
+        suffix_pages = (num_external_tokens + bs - 1) // bs
+        if skip_tokens % bs != 0 or prefix_pages + suffix_pages != expected_pages:
+            raise ValueError(
+                "Local prefix hit must align to logical block size: "
+                f"skip_tokens={skip_tokens}, logical_block_size={bs}, "
+                f"prefix_pages={prefix_pages}, suffix_pages={suffix_pages}, "
+                f"expected_pages={expected_pages}"
+            )
+        local_all = list(blocks.get_block_ids()[0])
+        remote_all: list[int] = list(params["remote_block_ids"])
+        if len(remote_all) != expected_pages or len(local_all) < expected_pages:
+            raise ValueError(
+                "Block count mismatch in TPUMooncakeConnector: "
+                f"expected_pages={expected_pages}, "
+                f"local={len(local_all)}, remote={len(remote_all)}"
+            )
+        # Pull only the trailing (newly allocated) blocks; leading adopted
+        # local prefix-cache blocks are shared and must never be overwritten.
+        local_slice = local_all[prefix_pages:expected_pages]
+        remote_slice = remote_all[prefix_pages:expected_pages]
+        self.reqs_to_load[request.request_id] = MooncakeP2PLoadMeta(
+            uuid=params["uuid"],
+            local_block_ids=local_slice,
+            remote_block_ids=remote_slice,
+            remote_ctrl_endpoints=remote_endpoints,
+            release_only=False,
+            report_completion=True,
+        )
 
     def _schedule_grouped_load(
         self,
@@ -1018,10 +1080,41 @@ class TPUMooncakeConnectorScheduler:
         ):
             return False, None
 
-        # check if the last block is only partially filled
-        all_full = request.num_computed_tokens % self.logical_block_size == 0
-        computed_block_ids = list(block_ids) if all_full else list(block_ids[:-1])
-        if not computed_block_ids:
+        # Decode computes the final prompt token locally to produce its first
+        # logits. Publish the full prefix up to `prompt_tokens - 1` (including
+        # any partially filled tail block) so large DCP logical blocks (e.g.
+        # 256 * 8 = 2048 tokens) never force Decode to re-prefill the tail.
+        computed_tokens = int(request.num_computed_tokens)
+        raw_prompt_tokens = getattr(request, "num_prompt_tokens", None)
+        if raw_prompt_tokens is not None:
+            prompt_tokens = int(raw_prompt_tokens)
+        elif request.prompt_token_ids is not None:
+            prompt_tokens = len(request.prompt_token_ids)
+        else:
+            prompt_tokens = computed_tokens
+        finish_params = request.kv_transfer_params
+        if isinstance(finish_params, dict) and bool(
+            finish_params.get("_p_side_truncated")
+        ):
+            num_tokens = min(computed_tokens, prompt_tokens)
+        else:
+            num_tokens = min(computed_tokens, prompt_tokens - 1)
+        if num_tokens <= 0:
+            return False, {}
+
+        expected_pages = (
+            num_tokens + self.logical_block_size - 1
+        ) // self.logical_block_size
+        computed_block_ids = [int(b) for b in block_ids[:expected_pages]]
+        if len(computed_block_ids) != expected_pages:
+            logger.warning(
+                "TPUMooncakeConnector: skipping transfer for req_id=%s "
+                "(has %d blocks, expected %d for %d tokens)",
+                request.request_id,
+                len(computed_block_ids),
+                expected_pages,
+                num_tokens,
+            )
             return False, {}
 
         uuid = _new_uuid()
@@ -1033,6 +1126,7 @@ class TPUMooncakeConnectorScheduler:
         )
         kv_transfer_params: dict[str, Any] = {
             "uuid": uuid,
+            "num_tokens": num_tokens,
             "remote_block_ids": computed_block_ids,
             "remote_ctrl_endpoints": list(self.ctrl_endpoints),
             "remote_tp_size": self.tp_size,

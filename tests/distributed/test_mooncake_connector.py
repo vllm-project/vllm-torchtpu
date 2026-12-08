@@ -172,7 +172,7 @@ def test_scheduler_p2p_handshake_and_partial_prefix_hit():
     )
     p_sched = TPUMooncakeConnectorScheduler(p_vllm_cfg, p_cfg)
 
-    # 260 tokens -> 4 full blocks (256 tokens), trailing partial block dropped.
+    # 260 tokens -> num_tokens=259 across all 5 blocks (incl. partial tail).
     req_p = SimpleNamespace(
         request_id="req-1",
         status=RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -183,7 +183,8 @@ def test_scheduler_p2p_handshake_and_partial_prefix_hit():
     delay_free, params = p_sched.request_finished(req_p, [10, 11, 12, 13, 14])
     assert delay_free is True
     assert params is not None
-    assert params["remote_block_ids"] == [10, 11, 12, 13]
+    assert params["num_tokens"] == 259
+    assert params["remote_block_ids"] == [10, 11, 12, 13, 14]
     assert params["remote_tp_size"] == 2
     assert params["remote_ctrl_endpoints"] == [
         "tcp://10.0.0.1:27600",
@@ -191,9 +192,10 @@ def test_scheduler_p2p_handshake_and_partial_prefix_hit():
     ]
     p_meta = p_sched.build_connector_meta()
     assert "req-1" in p_meta.reqs_to_send
-    assert p_meta.reqs_to_send["req-1"].local_block_ids == [10, 11, 12, 13]
+    assert p_meta.reqs_to_send["req-1"].local_block_ids == [10, 11, 12, 13, 14]
 
-    # Decode side with 128 locally cached tokens (2 blocks hit -> load 2 suffix blocks).
+    # Decode side with 128 locally cached tokens (2 blocks hit -> load 3 suffix blocks
+    # covering 259 - 128 = 131 tokens, never overwriting cached blocks [1, 2]).
     d_vllm_cfg = _make_vllm_config(is_producer=False, tp_size=2, block_size=64)
     d_cfg = parse_mooncake_p2p_config(d_vllm_cfg, {"local_hostname": "10.0.0.2"})
     d_sched = TPUMooncakeConnectorScheduler(d_vllm_cfg, d_cfg)
@@ -204,16 +206,40 @@ def test_scheduler_p2p_handshake_and_partial_prefix_hit():
     )
     d_sched.on_new_request(req_d)
     matched, is_async = d_sched.get_num_new_matched_tokens(req_d, 128)
-    assert (matched, is_async) == (128, True)
+    assert (matched, is_async) == (131, True)
 
     d_sched.update_state_after_alloc(
-        req_d, _fake_blocks([1, 2, 20, 21]), num_external_tokens=128
+        req_d, _fake_blocks([1, 2, 20, 21, 22]), num_external_tokens=131
     )
     d_meta = d_sched.build_connector_meta()
     load = d_meta.reqs_to_load["req-1"]
     assert load.release_only is False
-    assert load.local_block_ids == [20, 21]
-    assert load.remote_block_ids == [12, 13]
+    assert load.local_block_ids == [20, 21, 22]
+    assert load.remote_block_ids == [12, 13, 14]
+
+    # Backwards compatibility: legacy params omitting num_tokens still slice
+    # full-block suffixes cleanly.
+    legacy_params = {
+        "uuid": 777,
+        "remote_block_ids": [10, 11, 12, 13],
+        "remote_ctrl_endpoints": [
+            "tcp://10.0.0.1:27600",
+            "tcp://10.0.0.1:27601",
+        ],
+        "remote_tp_size": 2,
+    }
+    req_legacy = SimpleNamespace(
+        request_id="req-legacy",
+        prompt_token_ids=list(range(260)),
+        kv_transfer_params=legacy_params,
+    )
+    assert d_sched.get_num_new_matched_tokens(req_legacy, 128) == (128, True)
+    d_sched.update_state_after_alloc(
+        req_legacy, _fake_blocks([1, 2, 20, 21]), num_external_tokens=128
+    )
+    legacy_load = d_sched.build_connector_meta().reqs_to_load["req-legacy"]
+    assert legacy_load.local_block_ids == [20, 21]
+    assert legacy_load.remote_block_ids == [12, 13]
 
 
 def test_scheduler_rejects_mismatched_tp_size_and_handles_full_local_hit():
@@ -1338,8 +1364,8 @@ def test_dp8_tp1_port_isolation_and_cross_dp_mla_p2p_transfer(monkeypatch):
             num_prompt_tokens=256,
             kv_transfer_params=dict(params),
         )
-        assert d_sched.get_num_new_matched_tokens(req_d, 0) == (256, True)
-        d_sched.update_state_after_alloc(req_d, _fake_blocks([5, 6]), 256)
+        assert d_sched.get_num_new_matched_tokens(req_d, 0) == (255, True)
+        d_sched.update_state_after_alloc(req_d, _fake_blocks([5, 6]), 255)
         d_worker.process_send_load(
             d_sched.build_connector_meta(), wait_for_completion=True
         )
@@ -1660,8 +1686,9 @@ def test_scheduler_dcp8_tp8_logical_block_sizing_and_mismatch_rejection():
     assert p_sched.logical_block_size == 2048
     assert d_sched.logical_block_size == 2048
 
-    # 4352 tokens = 2 full logical blocks (4096) + 1 partial tail (256 = 1 rank-local
-    # block, NOT a full logical block!). Must publish only the 2 full blocks.
+    # 4352 tokens = 2 full logical blocks (4096) + 1 partial tail (255 tokens
+    # after reserving the final prompt token for decode logits). Must publish
+    # all 3 blocks (num_tokens=4351) so Decode never re-prefills the partial tail.
     req_p = SimpleNamespace(
         request_id="req-glm-dcp-1",
         status=RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -1672,39 +1699,40 @@ def test_scheduler_dcp8_tp8_logical_block_sizing_and_mismatch_rejection():
     delay_free, params = p_sched.request_finished(req_p, [10, 11, 12])
     assert delay_free is True
     assert params is not None
-    assert params["remote_block_ids"] == [10, 11]
+    assert params["num_tokens"] == 4351
+    assert params["remote_block_ids"] == [10, 11, 12]
     assert params["remote_tp_size"] == 8
     assert params["remote_dcp_size"] == 8
     assert params["remote_pcp_size"] == 1
     assert params["remote_cp_interleave_size"] == 4
     assert len(params["remote_ctrl_endpoints"]) == 8
 
-    # Consumer with 0 local prefix hit matches all 4096 tokens (2 logical blocks).
+    # Consumer with 0 local prefix hit matches all 4351 tokens (3 logical blocks).
     req_d = SimpleNamespace(
         request_id="req-glm-dcp-1",
         prompt_token_ids=list(range(4352)),
         kv_transfer_params=dict(params),
     )
     matched, is_async = d_sched.get_num_new_matched_tokens(req_d, 0)
-    assert (matched, is_async) == (4096, True)
-    d_sched.update_state_after_alloc(req_d, _fake_blocks([20, 21, 22]), 4096)
+    assert (matched, is_async) == (4351, True)
+    d_sched.update_state_after_alloc(req_d, _fake_blocks([20, 21, 22]), 4351)
     load_meta = d_sched.build_connector_meta().reqs_to_load["req-glm-dcp-1"]
-    assert load_meta.local_block_ids == [20, 21]
-    assert load_meta.remote_block_ids == [10, 11]
+    assert load_meta.local_block_ids == [20, 21, 22]
+    assert load_meta.remote_block_ids == [10, 11, 12]
 
     # Consumer with 1 logical block (2048 tokens) already in local HBM skips block 0
-    # and pulls only block 1 ([11] -> [31]).
+    # and pulls blocks [1, 2] ([11, 12] -> [31, 32]) without touching cached block 30.
     req_d_hit = SimpleNamespace(
         request_id="req-glm-dcp-hit",
         prompt_token_ids=list(range(4352)),
         kv_transfer_params=dict(params),
     )
     matched_hit, is_async_hit = d_sched.get_num_new_matched_tokens(req_d_hit, 2048)
-    assert (matched_hit, is_async_hit) == (2048, True)
-    d_sched.update_state_after_alloc(req_d_hit, _fake_blocks([30, 31, 32]), 2048)
+    assert (matched_hit, is_async_hit) == (2303, True)
+    d_sched.update_state_after_alloc(req_d_hit, _fake_blocks([30, 31, 32]), 2303)
     hit_meta = d_sched.build_connector_meta().reqs_to_load["req-glm-dcp-hit"]
-    assert hit_meta.local_block_ids == [31]
-    assert hit_meta.remote_block_ids == [11]
+    assert hit_meta.local_block_ids == [31, 32]
+    assert hit_meta.remote_block_ids == [11, 12]
 
     # Mismatched interleave or DCP degree must fail closed (matched=0).
     d_bad_il = TPUMooncakeConnectorScheduler(
@@ -1726,3 +1754,186 @@ def test_scheduler_dcp8_tp8_logical_block_sizing_and_mismatch_rejection():
         kv_transfer_params=dict(params),
     )
     assert d_bad_dcp.get_num_new_matched_tokens(req_bad_dcp, 0) == (0, False)
+
+
+def test_scheduler_dcp8_tp8_partial_tail_glm52_and_boundaries():
+    """Regression test for GLM-5.2 TP=8/DCP=8/IL=8/BS=256 (logical_block_size=2048):
+    single-group P2P must transfer partial tail blocks up to `prompt_tokens - 1`,
+    preserve local HBM prefix hits, handle short/boundary prompts, and reject
+    block-size or alignment mismatches cleanly.
+    """
+
+    def _glm_vcfg(*, is_producer: bool, block_size: int = 256):
+        return SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(is_kv_producer=is_producer),
+            cache_config=SimpleNamespace(block_size=block_size),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=8,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=8,
+                cp_kv_cache_interleave_size=8,
+                data_parallel_size=1,
+                data_parallel_rank=0,
+                data_parallel_rank_local=0,
+            ),
+        )
+
+    p_vcfg = _glm_vcfg(is_producer=True, block_size=256)
+    d_vcfg = _glm_vcfg(is_producer=False, block_size=256)
+    p_cfg = parse_mooncake_p2p_config(
+        p_vcfg, {"local_hostname": "10.0.0.1", "ctrl_port": 27600}
+    )
+    d_cfg = parse_mooncake_p2p_config(
+        d_vcfg, {"local_hostname": "10.0.0.2", "ctrl_port": 27600}
+    )
+    p_sched = TPUMooncakeConnectorScheduler(p_vcfg, p_cfg)
+    d_sched = TPUMooncakeConnectorScheduler(d_vcfg, d_cfg)
+    assert p_sched.logical_block_size == 2048
+
+    # 1. Exact Wave 2 GLM-5.2 prompt length (~3825 tokens): transfers 3824 tokens
+    # across 2 logical blocks (not 1 block / 2048 tokens).
+    req_3825 = SimpleNamespace(
+        request_id="req-glm-3825",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=3825,
+        num_prompt_tokens=3825,
+        prompt_token_ids=list(range(3825)),
+        kv_transfer_params=None,
+    )
+    delay_free, params_3825 = p_sched.request_finished(req_3825, [10, 11])
+    assert delay_free is True
+    assert params_3825 is not None
+    assert params_3825["num_tokens"] == 3824
+    assert params_3825["remote_block_ids"] == [10, 11]
+
+    # Cold decode pulls both blocks (3824 / 3825 = 99.97% P2P).
+    d_cold = SimpleNamespace(
+        request_id="req-glm-3825-cold",
+        num_prompt_tokens=3825,
+        prompt_token_ids=list(range(3825)),
+        kv_transfer_params=dict(params_3825),
+    )
+    assert d_sched.get_num_new_matched_tokens(d_cold, 0) == (3824, True)
+    d_sched.update_state_after_alloc(d_cold, _fake_blocks([20, 21]), 3824)
+    cold_load = d_sched.build_connector_meta().reqs_to_load["req-glm-3825-cold"]
+    assert cold_load.local_block_ids == [20, 21]
+    assert cold_load.remote_block_ids == [10, 11]
+
+    # Warm decode with 2048-token local HBM hit pulls ONLY the partial tail block
+    # (1776 tokens, [11] -> [31]) and leaves shared cached block 30 untouched.
+    d_warm = SimpleNamespace(
+        request_id="req-glm-3825-warm",
+        num_prompt_tokens=3825,
+        prompt_token_ids=list(range(3825)),
+        kv_transfer_params=dict(params_3825),
+    )
+    assert d_sched.get_num_new_matched_tokens(d_warm, 2048) == (1776, True)
+    d_sched.update_state_after_alloc(d_warm, _fake_blocks([30, 31]), 1776)
+    warm_load = d_sched.build_connector_meta().reqs_to_load["req-glm-3825-warm"]
+    assert warm_load.local_block_ids == [31]
+    assert warm_load.remote_block_ids == [11]
+
+    # 2. Short prompt (20 tokens < logical_block_size): still transfers 19 tokens
+    # via 1 partial block instead of skipping transfer.
+    req_short = SimpleNamespace(
+        request_id="req-short-20",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=20,
+        num_prompt_tokens=20,
+        prompt_token_ids=list(range(20)),
+        kv_transfer_params=None,
+    )
+    delay_short, params_short = p_sched.request_finished(req_short, [40])
+    assert delay_short is True
+    assert params_short is not None
+    assert params_short["num_tokens"] == 19
+    assert params_short["remote_block_ids"] == [40]
+    d_short = SimpleNamespace(
+        request_id="req-short-20",
+        num_prompt_tokens=20,
+        prompt_token_ids=list(range(20)),
+        kv_transfer_params=dict(params_short),
+    )
+    assert d_sched.get_num_new_matched_tokens(d_short, 0) == (19, True)
+    d_sched.update_state_after_alloc(d_short, _fake_blocks([50]), 19)
+    short_load = d_sched.build_connector_meta().reqs_to_load["req-short-20"]
+    assert short_load.local_block_ids == [50]
+    assert short_load.remote_block_ids == [40]
+
+    # 3. 1-token prompt has num_tokens=0 -> skip transfer cleanly.
+    req_one = SimpleNamespace(
+        request_id="req-one",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=1,
+        num_prompt_tokens=1,
+        prompt_token_ids=[42],
+        kv_transfer_params=None,
+    )
+    assert p_sched.request_finished(req_one, [41]) == (False, {})
+
+    # 4. Exact block boundary: 2048 -> 2047 (1 block); 2049 -> 2048 (1 block,
+    # trimming the unused 2nd producer block holding only the final token).
+    req_2048 = SimpleNamespace(
+        request_id="req-2048",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=2048,
+        num_prompt_tokens=2048,
+        prompt_token_ids=list(range(2048)),
+        kv_transfer_params=None,
+    )
+    delay_2048, params_2048 = p_sched.request_finished(req_2048, [60])
+    assert delay_2048 is True
+    assert params_2048 is not None
+    assert params_2048["num_tokens"] == 2047
+    assert params_2048["remote_block_ids"] == [60]
+
+    req_2049 = SimpleNamespace(
+        request_id="req-2049",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=2049,
+        num_prompt_tokens=2049,
+        prompt_token_ids=list(range(2049)),
+        kv_transfer_params=None,
+    )
+    delay_2049, params_2049 = p_sched.request_finished(req_2049, [61, 62])
+    assert delay_2049 is True
+    assert params_2049 is not None
+    assert params_2049["num_tokens"] == 2048
+    assert params_2049["remote_block_ids"] == [61]
+
+    # Full local HBM hit (2048) on 2049-token prompt releases producer block.
+    d_2049_hit = SimpleNamespace(
+        request_id="req-2049-hit",
+        num_prompt_tokens=2049,
+        prompt_token_ids=list(range(2049)),
+        kv_transfer_params=dict(params_2049),
+    )
+    assert d_sched.get_num_new_matched_tokens(d_2049_hit, 2048) == (0, False)
+    d_sched.update_state_after_alloc(d_2049_hit, _fake_blocks([71]), 0)
+    hit_2049 = d_sched.build_connector_meta().reqs_to_load["req-2049-hit"]
+    assert hit_2049.release_only is True
+    assert hit_2049.report_completion is False
+
+    # 5. Mismatched logical block size between P (2048) and D (1024) fails closed.
+    d_bad_bs = TPUMooncakeConnectorScheduler(
+        _glm_vcfg(is_producer=False, block_size=128), d_cfg
+    )
+    req_bad_bs = SimpleNamespace(
+        request_id="req-bad-bs",
+        num_prompt_tokens=3825,
+        prompt_token_ids=list(range(3825)),
+        kv_transfer_params=dict(params_3825),
+    )
+    assert d_bad_bs.get_num_new_matched_tokens(req_bad_bs, 0) == (0, False)
+
+    # 6. Safety guard: unaligned skip_tokens in update_state_after_alloc raises
+    # instead of overwriting a shared HBM prefix block.
+    d_unaligned = SimpleNamespace(
+        request_id="req-unaligned",
+        num_prompt_tokens=3825,
+        prompt_token_ids=list(range(3825)),
+        kv_transfer_params=dict(params_3825),
+    )
+    with pytest.raises(ValueError, match="align to logical block size"):
+        d_sched.update_state_after_alloc(d_unaligned, _fake_blocks([80, 81]), 3000)
