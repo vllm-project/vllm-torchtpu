@@ -256,11 +256,14 @@ class DSparkProposer(DFlashProposer):
         one-hot, which is still exact for the target distribution."""
         if not self.probabilistic or not self._draft_q:
             return None
-        K = self.speculative_config.num_speculative_tokens
+        # q chunks are [rows, steps, V]; a request maps to its chunk row only
+        # when that row exists (a draft bucket can hold fewer rows than the
+        # chunk's requests) and it verifies at most `steps` drafts.
         where: dict[str, int] = {}
         offset = 0
+        steps = int(self._draft_q[0][0].shape[1])
         for q, _, chunk_req_ids in self._draft_q:
-            for r, rid in enumerate(chunk_req_ids):
+            for r, rid in enumerate(chunk_req_ids[: q.shape[0]]):
                 where[rid] = offset + r
             offset += q.shape[0]
         idx = []
@@ -268,19 +271,26 @@ class DSparkProposer(DFlashProposer):
             if n == 0:
                 continue
             row = where.get(rid)
-            if row is None:
+            if row is None or n > steps:
                 logger.warning_once(
                     "DSpark probabilistic: no draft q for a verified request; "
                     "verifying that step's drafts as one-hot."
                 )
                 return None
-            idx.extend(row * K + g for g in range(n))
+            idx.extend(row * steps + g for g in range(n))
         if len(idx) > num_rows:
             return None
         idx.extend([0] * (num_rows - len(idx)))
         qs = [q for q, _, _ in self._draft_q]
         q_all = qs[0] if len(qs) == 1 else torch.cat(qs, dim=0)
         q_all = q_all.reshape(-1, q_all.shape[-1])
+        # Host-side bound (an out-of-range eager index_select halts the
+        # SparseCore): never expected after the mapping above.
+        if idx and max(idx) >= q_all.shape[0]:
+            logger.warning_once(
+                "DSpark probabilistic: q row out of range; verifying as one-hot."
+            )
+            return None
         index = torch.tensor(idx, dtype=torch.int32).to(q_all.device)
         return draft_probs_softmax(q_all.index_select(0, index))
 
