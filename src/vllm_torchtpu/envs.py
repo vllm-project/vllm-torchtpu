@@ -382,6 +382,21 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
     return _get_nonnegative_float_env
 
 
+def env_unit_float(env_name: str, default: float) -> Callable[[], float]:
+    """Float knob in the closed unit interval [0.0, 1.0]."""
+    parse = env_nonnegative_float(env_name, default)
+
+    def _get_unit_float_env() -> float:
+        value = parse()
+        if value > 1.0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be between 0 and 1."
+            )
+        return value
+
+    return _get_unit_float_env
+
+
 def env_str(env_name: str, default: str) -> Callable[[], str]:
     """String knob with a default, surrounding whitespace stripped."""
 
@@ -1274,12 +1289,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Maximum fraction of the block pool pinned by VLLM_TPU_PIN_WAITING_PREFIX.
     # Host-only.
-    "VLLM_TPU_PIN_WAITING_MAX_FRAC": env_nonnegative_float(
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC": env_unit_float(
         "VLLM_TPU_PIN_WAITING_MAX_FRAC", 0.35
     ),
     # Minimum fraction of the block pool kept free (unpinned) when
     # VLLM_TPU_PIN_WAITING_PREFIX is enabled. Host-only.
-    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": env_nonnegative_float(
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": env_unit_float(
         "VLLM_TPU_PIN_WAITING_RESERVE_FRAC", 0.25
     ),
     # Sync the device every N tensors during sharded EP weight loading so

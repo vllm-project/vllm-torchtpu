@@ -15,6 +15,9 @@
 
 from types import SimpleNamespace as NS
 
+import pytest
+
+from vllm_torchtpu import envs
 from vllm_torchtpu.core import pin_waiting_prefix as pw
 
 BS = 16
@@ -201,10 +204,7 @@ def test_preempted_request_keeps_pin_and_reserve_blocks_oversized_pin():
 def test_patched_schedule_pins_and_releases_with_same_step_patch(monkeypatch):
     """End-to-end check of the Scheduler.schedule wrapper on a real KVCacheManager
     with _patch_vllm_same_step_prefix_hits active."""
-    import inspect
-
     import torch
-    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.kv_cache_interface import (
@@ -214,21 +214,9 @@ def test_patched_schedule_pins_and_releases_with_same_step_patch(monkeypatch):
     )
     from vllm.v1.request import RequestStatus
 
-    import vllm_torchtpu
+    from tests.platforms.same_step_prefix_hits_test_utils import apply_patch
 
-    # Install fresh same-step prefix-hit patch and pin-waiting patch, restoring both.
-    monkeypatch.setattr(
-        BlockPool, "_insert_block_hash", inspect.unwrap(BlockPool._insert_block_hash)
-    )
-    monkeypatch.setattr(
-        BlockPool, "get_cached_block", inspect.unwrap(BlockPool.get_cached_block)
-    )
-    monkeypatch.setattr(
-        KVCacheManager,
-        "new_step_starts",
-        inspect.unwrap(KVCacheManager.new_step_starts),
-    )
-    vllm_torchtpu._patch_vllm_same_step_prefix_hits()
+    apply_patch(monkeypatch)
 
     spec = FullAttentionSpec(
         block_size=BS, num_kv_heads=1, head_size=64, dtype=torch.float32
@@ -270,6 +258,7 @@ def test_patched_schedule_pins_and_releases_with_same_step_patch(monkeypatch):
 
     monkeypatch.setattr(Scheduler, "schedule", fake_orig_schedule)
     monkeypatch.setattr(Scheduler, "_tpu_pin_waiting_patch", False, raising=False)
+    monkeypatch.setattr(Scheduler, "_tpu_pin_waiting_params", None, raising=False)
     monkeypatch.setenv("VLLM_TPU_PIN_WAITING_PREFIX", "1")
     monkeypatch.setenv("VLLM_TPU_PIN_WAITING_MAX_FRAC", "0.5")
     monkeypatch.setenv("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "0.2")
@@ -296,3 +285,110 @@ def test_patched_schedule_pins_and_releases_with_same_step_patch(monkeypatch):
     assert sched.schedule() == "step-2"
     assert pins.blocks == 0 and not pins.by_req
     assert pins.counts["released_reqs"] == 1
+
+
+def test_single_prefix_exceeding_budget_is_not_pinned():
+    from vllm.v1.request import RequestStatus
+
+    pool, manager = _setup(n_blocks=10)  # budget 0.3 -> 3 blocks
+    big = _request("big", 4 * BS + 1, seed=10)
+    _cache_and_free(pool, big, 4)
+    big.status = RequestStatus.WAITING
+    pins = pw._Pins(0.3)
+    pw.pin_new(pins, [big], manager)
+    assert pins.blocks == 0
+    assert "big" not in pins.by_req
+    assert pins.counts["over_budget"] == 1
+
+
+def test_prefix_cache_hit_limit_zero_skips_pinning():
+    from vllm.v1.request import RequestStatus
+
+    pool, manager = _setup(n_blocks=10)
+    req = _request("no_hit", 3 * BS + 1, seed=11)
+    _cache_and_free(pool, req, 3)
+    req.status = RequestStatus.WAITING
+    req.prefix_cache_hit_limit = 0
+    pins = pw._Pins(0.5)
+    pw.pin_new(pins, [req], manager)
+    assert pins.blocks == 0
+    assert "no_hit" not in pins.by_req
+    assert pins.counts["zero_hit"] == 1
+
+
+@pytest.mark.parametrize(
+    "var_name,bad_value",
+    [
+        ("VLLM_TPU_PIN_WAITING_MAX_FRAC", "-0.1"),
+        ("VLLM_TPU_PIN_WAITING_MAX_FRAC", "1.5"),
+        ("VLLM_TPU_PIN_WAITING_MAX_FRAC", "inf"),
+        ("VLLM_TPU_PIN_WAITING_MAX_FRAC", "nan"),
+        ("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "-0.1"),
+        ("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "1.5"),
+        ("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "inf"),
+        ("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "nan"),
+    ],
+)
+def test_pin_waiting_frac_knobs_reject_out_of_range(monkeypatch, var_name, bad_value):
+    monkeypatch.setenv(var_name, bad_value)
+    with pytest.raises(ValueError, match=var_name):
+        getattr(envs, var_name)
+
+
+def test_srpt_runs_pin_step_before_hold_selection(monkeypatch):
+    """SrptPrefillScheduler runs the pin step before _select_chunks_to_hold so
+    hold-admission sees the post-pin free block count and does not double-pin."""
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import RequestStatus
+
+    from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import (
+        SrptPrefillScheduler,
+    )
+
+    pool, manager = _setup(n_blocks=10)  # 9 usable
+    manager.new_step_starts = lambda: None
+    req = _request("w1", 3 * BS + 1, seed=12)
+    _cache_and_free(pool, req, 3)
+    req.status = RequestStatus.WAITING
+
+    observed_free_at_hold = []
+
+    def fake_orig_schedule(self, *args, **kwargs):
+        return NS(num_scheduled_tokens={})
+
+    monkeypatch.setattr(Scheduler, "schedule", fake_orig_schedule)
+    monkeypatch.setattr(Scheduler, "_tpu_pin_waiting_patch", False, raising=False)
+    monkeypatch.setattr(Scheduler, "_tpu_pin_waiting_params", None, raising=False)
+    monkeypatch.setenv("VLLM_TPU_PIN_WAITING_PREFIX", "1")
+    monkeypatch.setenv("VLLM_TPU_PIN_WAITING_MAX_FRAC", "0.5")
+    monkeypatch.setenv("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "0.2")
+    pw.patch_pin_waiting_prefix()
+
+    sched = SrptPrefillScheduler.__new__(SrptPrefillScheduler)
+    sched.kv_cache_manager = manager
+    sched.requests = {"w1": req}
+    sched.waiting = [req]
+    sched.running = []
+    sched.policy = SchedulingPolicy.FCFS
+    sched.attn_work_cap = 0
+    sched._other_rank_decoding = False
+    sched.max_num_running_reqs = 4
+    sched.max_num_active_reqs = 4
+    sched._attn_capped = set()
+    sched.cache_config = NS(block_size=BS)
+    sched._prune_hold_state = lambda: None
+    sched._order_running = lambda: None
+
+    def spy_select_holds():
+        observed_free_at_hold.append(pool.get_num_free_blocks())
+        return [], None
+
+    sched._select_chunks_to_hold = spy_select_holds
+
+    assert pool.get_num_free_blocks() == 9
+    sched.schedule()
+    # Pinning took 3 blocks BEFORE _select_chunks_to_hold ran, leaving 6 free.
+    assert observed_free_at_hold == [6]
+    assert sched.__dict__["_tpu_pin_waiting"].blocks == 3
+    assert "_tpu_pin_waiting_ran" not in sched.__dict__

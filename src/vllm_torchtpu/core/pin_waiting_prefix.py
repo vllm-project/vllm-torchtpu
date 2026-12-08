@@ -149,13 +149,21 @@ def pin_new(pins: _Pins, waiting, manager, reserve_frac: float = 0.0) -> None:
             pins.tried.add(rid)
             pins.counts["zero_hit"] += 1
             continue
+        max_hit_len = request.get_max_cache_hit_length()
+        if max_hit_len <= 0:
+            pins.tried.add(rid)
+            pins.counts["zero_hit"] += 1
+            continue
         groups, num_tokens, _ = manager.coordinator.find_longest_cache_hit(
-            hashes, request.num_tokens - 1
+            hashes, max_hit_len
         )
         blocks = [b for g in groups for b in g if not b.is_null]
         if not num_tokens or not blocks:
             pins.tried.add(rid)
             pins.counts["zero_hit"] += 1
+            continue
+        if pins.blocks + len(blocks) > budget:
+            pins.counts["over_budget"] += 1
             continue
         free_needed = sum(1 for b in blocks if b.ref_cnt == 0)
         if pool.get_num_free_blocks() - free_needed < need:
@@ -167,6 +175,32 @@ def pin_new(pins: _Pins, waiting, manager, reserve_frac: float = 0.0) -> None:
         pins.blocks += len(blocks)
         pins.counts["pinned_reqs"] += 1
         pins.counts["pinned_blocks"] += len(blocks)
+
+
+def _run_pin_step(scheduler: Any, max_frac: float, reserve_frac: float) -> None:
+    pins = scheduler.__dict__.get("_tpu_pin_waiting")
+    if pins is None:
+        pins = scheduler.__dict__["_tpu_pin_waiting"] = _Pins(max_frac)
+    manager = scheduler.kv_cache_manager
+    # Clear same-step unwritten block tracking from the previous step
+    # before probing the cache (idempotent with orig_schedule's call).
+    manager.new_step_starts()
+    release_done(pins, scheduler.requests, manager.block_pool)
+    keep_reserve(pins, scheduler.waiting, manager.block_pool, reserve_frac)
+    pin_new(pins, scheduler.waiting, manager, reserve_frac)
+    pins.maybe_log()
+
+
+def maybe_run_before_schedule(scheduler: Any) -> None:
+    """Run the pin step early (e.g. before SRPT hold selection) when patched."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    params = Scheduler.__dict__.get("_tpu_pin_waiting_params")
+    if params is None:
+        return
+    max_frac, reserve_frac = params
+    _run_pin_step(scheduler, max_frac, reserve_frac)
+    scheduler.__dict__["_tpu_pin_waiting_ran"] = True
 
 
 def patch_pin_waiting_prefix() -> None:
@@ -183,17 +217,8 @@ def patch_pin_waiting_prefix() -> None:
     orig_schedule = Scheduler.schedule
 
     def schedule(self, *args, **kwargs):
-        pins = self.__dict__.get("_tpu_pin_waiting")
-        if pins is None:
-            pins = self.__dict__["_tpu_pin_waiting"] = _Pins(max_frac)
-        manager = self.kv_cache_manager
-        # Clear same-step unwritten block tracking from the previous step
-        # before probing the cache (idempotent with orig_schedule's call).
-        manager.new_step_starts()
-        release_done(pins, self.requests, manager.block_pool)
-        keep_reserve(pins, self.waiting, manager.block_pool, reserve_frac)
-        pin_new(pins, self.waiting, manager, reserve_frac)
-        pins.maybe_log()
+        if not self.__dict__.pop("_tpu_pin_waiting_ran", False):
+            _run_pin_step(self, max_frac, reserve_frac)
         return orig_schedule(self, *args, **kwargs)
 
     schedule_fn: Any = cast(Any, schedule)
@@ -201,6 +226,7 @@ def patch_pin_waiting_prefix() -> None:
     scheduler_cls: Any = cast(Any, Scheduler)
     scheduler_cls.schedule = schedule
     scheduler_cls._tpu_pin_waiting_patch = True
+    scheduler_cls._tpu_pin_waiting_params = (max_frac, reserve_frac)
     logger.info(
         "pin-waiting: on (max %.0f%% of the pool, keep %.0f%% free)",
         100 * max_frac,
