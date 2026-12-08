@@ -709,8 +709,8 @@ def _streamidx_block_sizes(
     (q_len = gamma + 1) in a 128-row block scores ~124 padding rows. Buckets up
     to `small_bucket_tokens` take the small-bucket sizes instead; larger
     buckets take `mixed_bkvp` (TPU_STREAMIDX_MIXED_KV_PAGES) kv pages per MIXED
-    block when it is set. Every pass auto-widens `bkv_p` when 1M-context page
-    counts would otherwise exceed the 1 MiB SMEM metadata step budget.
+    block when it is set, or auto-widen `bkv_p` when 1M-context page counts
+    would otherwise exceed the 1 MiB SMEM metadata step budget.
     """
     is_large_bucket = small_bucket_bq is None or num_tokens > small_bucket_tokens
     if is_large_bucket:
@@ -719,6 +719,7 @@ def _streamidx_block_sizes(
         else:
             kv_pages = STREAMIDX_KV_PAGES_PER_BLOCK
         q_per_block = STREAMIDX_QUERIES_PER_BLOCK
+        explicit_mix = mixed_bkvp is not None
     else:
         assert small_bucket_bq is not None
         if small_bucket_bkvp:
@@ -729,6 +730,7 @@ def _streamidx_block_sizes(
             bkvp = STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP
         kv_pages = STREAMIDX_KV_PAGES_PER_BLOCK[:2] + (bkvp,)
         q_per_block = STREAMIDX_QUERIES_PER_BLOCK[:2] + (small_bucket_bq,)
+        explicit_mix = bool(small_bucket_bkvp)
 
     if pages_per_seq > 0 and num_seqs > 0 and page_size > 0:
         if smem_cap is None:
@@ -756,17 +758,20 @@ def _streamidx_block_sizes(
                 static_q_len=1,
                 smem_cap=smem_cap,
             )
-            # An explicit MIXED kv-pages value is a floor: widened only past the SMEM step budget.
-            mix_bkvp = _min_bkv_pages_for_smem(
-                kv_pages[2],
-                num_tokens=num_tokens,
-                num_seqs=num_seqs,
-                pages_per_seq=pages_per_seq,
-                page_size=page_size,
-                chunk_tokens=chunk_tokens,
-                bq_sz=q_per_block[2],
-                static_q_len=None,
-                smem_cap=smem_cap,
+            mix_bkvp = (
+                kv_pages[2]
+                if explicit_mix
+                else _min_bkv_pages_for_smem(
+                    kv_pages[2],
+                    num_tokens=num_tokens,
+                    num_seqs=num_seqs,
+                    pages_per_seq=pages_per_seq,
+                    page_size=page_size,
+                    chunk_tokens=chunk_tokens,
+                    bq_sz=q_per_block[2],
+                    static_q_len=None,
+                    smem_cap=smem_cap,
+                )
             )
             return (dec_bkvp, kv_pages[1], mix_bkvp), q_per_block
     return kv_pages, q_per_block
