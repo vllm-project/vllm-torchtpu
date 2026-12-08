@@ -66,7 +66,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
-from vllm_torchtpu import rope_in_graph, rope_in_graph_flag
+from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -2823,19 +2823,16 @@ class TPURaidenConnectorWorker:
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
         """Layout identity and page geometry of the admitted model."""
+        in_graph = rope_in_graph.effective_in_graph_enabled(self.vllm_config)
         if _use_raiden_dsv4_admission():
             fingerprint, payload = self._measure_raiden_dsv4_layout(
-                manifest,
-                rope_in_graph=rope_in_graph.effective_in_graph_enabled(
-                    self.vllm_config, is_dsv4=True
-                ),
+                manifest, rope_in_graph=in_graph
             )
             # DSv4's roles page at different sizes, so the page_tokens the
             # controller registers is nominal. The real per-tag geometry
             # travels in the fingerprint and in each span registration.
             page_tokens = int(self.vllm_config.cache_config.block_size)
             return fingerprint, payload, page_tokens
-        in_graph = rope_in_graph_flag.in_graph_enabled(self.vllm_config)
         if self._stage3_kimi:
             from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (  # noqa: E501
                 measured_kimi_k3_layout_fingerprint,

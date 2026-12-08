@@ -250,6 +250,7 @@ def _make_vllm_config(
     cfg.model_config.max_model_len = 64
     cfg.model_config.architecture = architecture
     cfg.model_config.hf_config = SimpleNamespace(
+        architectures=[architecture] if architecture else [],
         num_key_value_heads=2,
         linear_num_key_heads=16,
         linear_num_value_heads=32,
@@ -6851,6 +6852,9 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
 
         from vllm_torchtpu import rope_in_graph
 
+        worker.vllm_config.model_config.hf_config.architectures = [
+            "DeepseekV4ForCausalLM"
+        ]
         expected_in_graph = (
             in_graph
             and rope_in_graph.rope_class_registry()[
@@ -6944,6 +6948,7 @@ def test_stage3_dsv4_layout_follows_in_graph_spec(has_spec):
     worker, runner = _block_major_admission_worker()
     worker.runner = runner
     worker.vllm_config.additional_config = {"tpu_rope_in_graph": True}
+    worker.vllm_config.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
     manifest = object()
     entry = (
         rope_in_graph.RopeClassEntry(build_spec=lambda m: None, tier1="custom_op")

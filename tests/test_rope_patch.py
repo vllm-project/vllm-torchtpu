@@ -27,6 +27,7 @@ import vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op  # noqa: F401
 import vllm_torchtpu.layers.adapter.rotary_embedding as tpu_rope_mod
 from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu import rope_in_graph, rope_in_graph_flag, rope_patch
+from vllm_torchtpu.model_arch import is_dsv4_config
 
 _HEAD_SIZE = 64
 _NUM_HEADS = 4
@@ -1183,8 +1184,6 @@ def test_in_graph_enabled_rejects_non_bool(value: object) -> None:
 
 
 def test_is_dsv4_config() -> None:
-    from vllm_torchtpu.model_arch import is_dsv4_config
-
     assert not is_dsv4_config(None)
     assert not is_dsv4_config(SimpleNamespace(model_config=None))
     assert not is_dsv4_config(

@@ -2813,7 +2813,7 @@ class TestNamespace(unittest.TestCase):
         self.assertNotEqual(
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
-        # In-graph RoPE salts the namespace; the table mode keeps its keys.
+        # In-graph RoPE salts the namespace.
         self.assertNotEqual(
             ns, derive_offload_namespace(cfg(), **{**kwargs, "rope_in_graph": True})
         )

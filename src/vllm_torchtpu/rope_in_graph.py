@@ -899,17 +899,16 @@ def apply_in_graph_cache_transform(module: nn.Module, fn: Any) -> None:
         module.__dict__["_in_graph_rope_device"] = new_cache.device
 
 
+# TODO(#2747): remove `dsv4_in_graph_supported` and
+# `effective_in_graph_enabled` and call `rope_in_graph_flag.in_graph_enabled`
+# directly once `DeepseekV4ScalingRotaryEmbedding` has an in-graph spec.
 def dsv4_in_graph_supported() -> bool:
     """True once DeepSeek-V4's rotary class has an in-graph spec."""
     entry = rope_class_registry().get(upstream.DeepseekV4ScalingRotaryEmbedding)
     return entry is not None and entry.build_spec is not None
 
 
-def effective_in_graph_enabled(
-    vllm_config: VllmConfig | None,
-    *,
-    is_dsv4: bool | None = None,
-) -> bool:
+def effective_in_graph_enabled(vllm_config: VllmConfig | None) -> bool:
     """Whether `vllm_config` actually computes RoPE in-graph for KV storage.
 
     While DeepSeek-V4's rotary class has no in-graph spec in
@@ -919,6 +918,4 @@ def effective_in_graph_enabled(
     """
     if not rope_in_graph_flag.in_graph_enabled(vllm_config):
         return False
-    if is_dsv4 is None:
-        is_dsv4 = is_dsv4_config(vllm_config)
-    return not is_dsv4 or dsv4_in_graph_supported()
+    return not is_dsv4_config(vllm_config) or dsv4_in_graph_supported()
