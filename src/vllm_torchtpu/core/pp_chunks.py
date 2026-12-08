@@ -49,7 +49,7 @@ blocks when a mamba state cache needs block-aligned chunk ends. Buckets at
 every granule multiple are compiled so a shortened step pads to its own size.
 
 The batched attention kernel schedules one (query block, KV block) pair per
-entry of an SMEM table of fixed capacity, so a step also holds at most that
+entry of a schedule table of fixed capacity, so a step also holds at most that
 many pairs: a chunk of ``c`` tokens behind ``p`` tokens of context needs
 about ``c/bq * (p + c/2)/bkv`` of them, which is what bounds a chunk deep in
 a very long prompt.
