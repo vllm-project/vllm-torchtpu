@@ -820,3 +820,37 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "round_robin")
     with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
         generate_manifest(Qwen2ForCausalLM())
+
+
+def test_equal_width_gdn_in_proj_qkvz_tp2_round_trip() -> None:
+    """Equal-width GDN in_proj_qkvz at TP=2 stays invertible (no mixed tmp/real)."""
+    from tests.weight_sync._fakes import GdnColumnParallelLinear
+
+    class _EqualWidthGdnModel(torch.nn.Module):
+        packed_modules_mapping = {"in_proj_qkvz": ["in_proj_qkv", "in_proj_z"]}
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_proj_qkvz = GdnColumnParallelLinear(
+                input_size=16,
+                num_k_heads=2,
+                num_v_heads=2,
+                d_k=4,
+                d_v=4,
+                include_z=True,
+                tp_size=2,
+                flipped=True,
+            )
+
+    model = _EqualWidthGdnModel()
+    manifest_json = generate_manifest(model, tp_size=2)
+    hf = {
+        "in_proj_qkv.weight": torch.arange(24 * 16, dtype=torch.bfloat16).reshape(
+            24, 16
+        ),
+        "in_proj_z.weight": torch.arange(
+            24 * 16, 32 * 16, dtype=torch.bfloat16
+        ).reshape(8, 16),
+    }
+    converted = _assert_round_trip(manifest_json, hf)
+    assert converted["in_proj_qkvz.weight"].shape == (16, 32)
