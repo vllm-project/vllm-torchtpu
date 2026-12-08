@@ -62,6 +62,13 @@ warmest-first admission, each step this scheduler:
   arrived ``R / rate`` seconds or more after it. It changes which prefill a
   step runs, never whether a step runs prefill (spacing and TPOT holds are
   unchanged).
+* with ``VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT`` = W > 0 (longest output
+  first), the same aged key also subtracts W times the request's
+  ``max_tokens``, so requests asking for more output prefill first (waiting
+  window, running chunks, the reserve and the priced hold's order). The aging
+  term still bounds how long a short-output request is passed over (W x the
+  max_tokens gap / the aging rate seconds). It turns the aged key on without
+  ``VLLM_TPU_PREFILL_SRPT`` and, like SRPT, changes only which prefill runs.
 * with ``VLLM_TPU_PREFILL_DECODE_CADENCE`` = N, runs prefill and decode in
   separate steps the way a fixed prefill-decode interval does: after a step
   that runs prefill, N decode-only steps per full step of prefill tokens
@@ -265,8 +272,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.priced = envs.VLLM_TPU_PREFILL_TPOT_PRICED
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
-        self.srpt = envs.VLLM_TPU_PREFILL_SRPT
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
+        self.lof = envs.VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT
+        # Longest-output-first rides the aged key, so it turns that key on.
+        self.srpt = envs.VLLM_TPU_PREFILL_SRPT or self.lof > 0
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
@@ -329,13 +338,14 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         logger.info(
             "PrefillSpacingScheduler active (spacing_frac=%.2f, "
             "long_prompt_tokens=%d, max_starved_steps=%d, tpot_target_ms=%.1f, "
-            "srpt=%s, srpt_aging_tokens_per_s=%.0f)",
+            "srpt=%s, srpt_aging_tokens_per_s=%.0f, lof_tokens_per_output=%.2f)",
             self.spacing_frac,
             self.long_prompt_tokens,
             self.max_starved_steps,
             self.tpot_target_s * 1e3,
             self.srpt,
             self.srpt_aging,
+            self.lof,
         )
         if self.cadence or self.coalesce_tokens:
             logger.info(
@@ -348,8 +358,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             )
 
     def _age_tokens(self, request: Request) -> float:
-        """SRPT credit of ``request``: aging rate times seconds since arrival."""
-        return self.srpt_aging * max(self._srpt_now - request.arrival_time, 0.0)
+        """SRPT credit of ``request``: aging rate times seconds since arrival,
+        plus, with longest-output-first, its weighted ``max_tokens``."""
+        credit = self.srpt_aging * max(self._srpt_now - request.arrival_time, 0.0)
+        if self.lof:
+            credit += self.lof * max(request.max_tokens, 0)
+        return credit
 
     def _srpt_key(self, request: Request) -> float:
         """Aged shortest-remaining key of a running prefill chunk."""

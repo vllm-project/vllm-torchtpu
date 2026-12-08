@@ -391,6 +391,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
     VLLM_TPU_PREFILL_SRPT: bool = False
     VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S: float = 256.0
+    VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT: float = 0.0
     VLLM_TPU_PREFILL_DECODE_CADENCE: int = 0
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
@@ -2806,6 +2807,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (0: pure shortest-remaining first, no starvation bound).
     "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S", 256.0
+    ),
+    # PrefillSpacingScheduler longest-output-first: prompt tokens one token of
+    # a request's max_tokens is worth in the aged prefill key, so requests
+    # asking for more output prefill first. The key of the waiting window and
+    # of the running prefill chunks (and so the reserve and the priced TPOT
+    # hold's order) becomes uncached tokens left minus this times max_tokens
+    # minus VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S per second waited, which
+    # bounds how long a short-output request can be passed over. Turns on the
+    # aged key even without VLLM_TPU_PREFILL_SRPT. 0 (default): off.
+    "VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT", 0.0
     ),
     # PrefillSpacingScheduler decode-priority cadence: after a step that runs
     # prefill while requests decode, run this many decode-only steps per full
