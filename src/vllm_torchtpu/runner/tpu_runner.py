@@ -1101,8 +1101,10 @@ class TPUModelRunner(GPUModelRunner):
         # Pallas SMEM-aware num_reqs caps.
         # Capacity state exists before the first refresh; subsequent refreshes
         # run after the input batch is rebuilt during KV cache initialization.
+        # Per bucket shape: the capacity per kernel mode, and whether every
+        # step of the bucket fits it (_attention_schedule_capacity).
         self._attention_capacity: dict[
-            tuple[int, int], dict[str, tuple[int, int, int]]
+            tuple[int, int], tuple[dict[str, tuple[int, int, int]], bool]
         ] = {}
         self._refresh_smem_request_caps()
 
@@ -7204,12 +7206,14 @@ class TPUModelRunner(GPUModelRunner):
         return cached
 
     def _attention_schedule_capacity(
-        self, use_max_model_len: bool = True
+        self, use_max_model_len: bool = True, binding_only: bool = False
     ) -> dict[str, tuple[int, int, int]] | None:
         """(pairs, bq, bkv) the batched attention kernel can schedule in
         one step, per kernel mode ("decode", "mixed"), for the sequence and
         page counts the kernel is called with in the context bucket; None
-        when no attention layer runs that kernel."""
+        when no attention layer runs that kernel. With ``binding_only``,
+        also None when no step of the bucket can need more pairs than that,
+        so there is nothing to check."""
         if self._attention_runs_batched_kernel is None:
             layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
             impls = [getattr(layer, "impl", None) for layer in layers.values()]
@@ -7228,8 +7232,8 @@ class TPUModelRunner(GPUModelRunner):
         num_seqs, pages_per_seq, page_size = self._attention_kernel_shapes(
             use_max_model_len
         )
-        capacity = self._attention_capacity.get((num_seqs, pages_per_seq))
-        if capacity is None:
+        entry = self._attention_capacity.get((num_seqs, pages_per_seq))
+        if entry is None:
             layout = KV_LAYOUT_BY_VLLM_LAYOUT[
                 self.cache_config.get_resolved_kv_cache_layout()
             ]
@@ -7259,11 +7263,27 @@ class TPUModelRunner(GPUModelRunner):
                     mode=rpa_configs.RpaCase.MIXED, **shared
                 ),
             }
+            # The most pairs _check_attention_schedule can count for a step of
+            # this bucket: at most min(num_seqs, max_num_tokens) rows, each q
+            # block attending to at most the whole block table. A DECODE row
+            # holds at most its verify window; MIXED rows hold at most one q
+            # block each plus one per bq tokens. When both modes fit, no step
+            # can overflow, and the check skips the count.
+            rows = min(num_seqs, self.max_num_tokens)
+            table = pages_per_seq * page_size
+            q_blocks = {
+                "decode": rows
+                * cdiv(self._attention_decode_query_size, capacity["decode"][1]),
+                "mixed": rows + self.max_num_tokens // capacity["mixed"][1],
+            }
+            most = {m: q_blocks[m] * cdiv(table, capacity[m][2]) for m in capacity}
+            fits = all(most[m] <= capacity[m][0] for m in capacity)
             logger.info(
                 "Batched attention schedule capacity per step: decode %s, "
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
                 "pages of %d tokens, %d q heads, %d kv heads, head dim %d, "
-                "decode query size %d",
+                "decode query size %d; a step needs at most decode %d, mixed "
+                "%d pairs, so the per-step count %s",
                 capacity["decode"],
                 capacity["mixed"],
                 num_seqs,
@@ -7273,8 +7293,15 @@ class TPUModelRunner(GPUModelRunner):
                 shared["num_kv_heads"],
                 shared["head_dim"],
                 self._attention_decode_query_size,
+                most["decode"],
+                most["mixed"],
+                "is skipped" if fits else "runs",
             )
-            self._attention_capacity[(num_seqs, pages_per_seq)] = capacity
+            entry = (capacity, fits)
+            self._attention_capacity[(num_seqs, pages_per_seq)] = entry
+        capacity, fits = entry
+        if binding_only and fits:
+            return None
         return capacity
 
     def _attention_kernel_shapes(self, use_max_model_len: bool) -> tuple[int, int, int]:
@@ -7317,8 +7344,11 @@ class TPUModelRunner(GPUModelRunner):
         """Refuse a step whose attention schedule would overrun the
         batched kernel's schedule, past which the kernel drops steps. The
         first ``num_decode`` requests run in the decode kernel, the rest in
-        the mixed kernel; each has its own capacity."""
-        capacity = self._attention_schedule_capacity(use_max_model_len)
+        the mixed kernel; each has its own capacity. Counts nothing when no
+        step of the bucket can overrun it."""
+        capacity = self._attention_schedule_capacity(
+            use_max_model_len, binding_only=True
+        )
         if capacity is None or num_reqs <= 0:
             return
         from vllm_torchtpu.core.pp_chunks import schedule_pairs
