@@ -568,6 +568,30 @@ class TieredOffloadingManager(OffloadingManager):
     def excl_stats(self) -> list[dict[str, int]]:
         return [manager.excl_stats() for manager in self._managers]
 
+    def set_demote(self, on: bool) -> None:
+        """VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED: every class keeps its own
+        queue of demoted keys (``RaidenOffloadingManager.set_demote``)."""
+        for manager in self._managers:
+            manager.set_demote(on)
+
+    def demote(self, keys: Iterable[OffloadKey]) -> int:
+        """Each key to its class's demotion queue; returns the keys queued."""
+        return sum(
+            self._managers[c].demote(ks) for c, (ks, _) in self._split(keys).items()
+        )
+
+    def holds(self, key: OffloadKey) -> bool:
+        """Whether the tier holds the key (every class holding its group does)."""
+        return all(self._managers[c].holds(key) for c in self.classes_of(key))
+
+    def demote_stats(self) -> dict[str, int]:
+        """Demotion counters summed over the classes."""
+        total: dict[str, int] = {}
+        for manager in self._managers:
+            for name, value in manager.demote_stats().items():
+                total[name] = total.get(name, 0) + value
+        return total
+
     def prepare_victim_store(self, keys) -> list[OffloadKey]:
         keys = list(keys)
         picked: set[OffloadKey] = set()

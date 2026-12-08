@@ -108,6 +108,10 @@ PATCHES = (
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
+    # Prompt-tail chunk stop (inert unless VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT).
+    Patch("vllm_torchtpu.offload.prompt_tail:patch_prompt_tail_split", _ENGINE),
+    # Host-tier sidecar launcher (inert unless Q38X2_REGISTRY_PORT / Q38X2_NODES).
+    Patch("vllm_torchtpu.offload.tier_x2_sidecar:start_sidecar", ("engine_core",)),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_fine_prefix_alignment", _ENGINE),

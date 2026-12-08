@@ -106,7 +106,7 @@ from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.kernels.raiden_staging import padded_row_bytes
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.offload import contiguous_alloc, victim
+from vllm_torchtpu.offload import contiguous_alloc, prompt_tail, victim
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
     TPURaidenOffloadingPromMetrics,
@@ -134,6 +134,9 @@ from vllm_torchtpu.offload.raiden_write_back import (
     WriteBackPolicy,
     WriteBackScheduler,
 )
+from vllm_torchtpu.offload.supersede import COUNTERS as SUPERSEDE_COUNTERS
+from vllm_torchtpu.offload.supersede import MAP_CAP as SUPERSEDE_MAP_CAP
+from vllm_torchtpu.offload.supersede import SupersedeTracker
 from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
 
 if TYPE_CHECKING:
@@ -708,6 +711,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 self._staged_rescue,
                 self._staged.rescue_split,
             )
+        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED:
+            self._enable_supersede()
+        tail_unit = prompt_tail.unit()
+        if tail_unit is not None:
+            self._enable_prompt_tail(tail_unit)
 
     @property
     def restores_state_with_every_load(self) -> bool:
@@ -798,6 +806,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         vasync = self.__dict__.get("_vasync")
         if vasync is not None:
             line += " " + vasync.telemetry()
+        sup = self.__dict__.get("_supersede")
+        if sup is not None and manager is not None:
+            stats = manager.demote_stats()
+            line += f" {sup.telemetry()} tier_demote=" + ",".join(
+                f"{k}:{v}" for k, v in stats.items()
+            )
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            line += " " + tail.telemetry()
         return line
 
     # -- victim policy (VLLM_TPU_OFFLOAD_TIER_POLICY=victim; offload/victim.py) --
@@ -847,6 +864,212 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             else "single store",
         )
 
+    def _enable_supersede(self) -> None:
+        """``VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED`` (offload/supersede.py):
+        victim stores skip a checkpoint whose chain has a later boundary
+        resident, and a finished request demotes its chain's older boundaries
+        in the state classes. Only with the synchronous victim policy over the
+        tier classes, and without the other eviction-order levers."""
+        manager = self._raiden_manager
+        name = "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED"
+        if not self.__dict__.get("_victim", False) or not isinstance(
+            manager, TieredOffloadingManager
+        ):
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: {name} needs "
+                f"{victim.POLICY_ENV}=victim and VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
+            )
+        clashes = [
+            other
+            for other, on in (
+                (
+                    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED",
+                    self.__dict__.get("_superseded_tracker") is not None,
+                ),
+                (
+                    "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
+                    self.__dict__.get("_vasync") is not None,
+                ),
+                (
+                    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+                    any(m.__dict__.get("_slru") is not None for m in manager.managers),
+                ),
+            )
+            if on
+        ]
+        if clashes:
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: {name} reorders host-tier "
+                f"eviction on its own; unset {', '.join(clashes)}"
+            )
+        state = {g for c in manager.classes if c.per_checkpoint for g in c.groups}
+        configs = [g for g in self.config.kv_group_configs if g.group_idx in state]
+        steps = {g.hashes_per_chunk for g in configs}
+        probe = b"\x01" * 8
+        if (
+            not configs
+            or len(steps) != 1
+            or bytes(make_offload_key(probe, 3))[:-4] != probe
+            or get_offload_group_idx(make_offload_key(probe, 3)) != 3
+        ):
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: {name} needs offloaded state "
+                f"groups of one chunk geometry (got {sorted(state)}, hashes per "
+                f"chunk {sorted(steps)}) and keys of block hash + group"
+            )
+        manager.set_demote(True)
+        groups = sorted(g.group_idx for g in configs)
+        tracker = SupersedeTracker(
+            groups, steps.pop(), make_offload_key, manager.holds, manager.demote
+        )
+        # The engine's block pool (HBM residency) arrives with the first
+        # eviction the victim tap sees; nothing is skipped or recorded before.
+        tap = self._victim_tap
+        base_on_evict = tap.on_evict
+
+        def on_evict(pool, block, _base=base_on_evict, _tracker=tracker):
+            _tracker.pool = pool
+            _base(pool, block)
+
+        tap.on_evict = on_evict
+        self._supersede = tracker
+        tel = self.telemetry
+        for counter in SUPERSEDE_COUNTERS:
+            tel.setdefault(counter, 0)
+        logger.info(
+            "TPURaidenOffloadingConnector: superseded state demotion on (victim "
+            "stores skip a checkpoint whose chain holds a later boundary; a "
+            "finished request demotes its older boundaries in the state "
+            "classes, evicted first); state groups %s, classes %s, map cap %d",
+            groups,
+            ",".join(c.name for c in manager.classes if c.per_checkpoint),
+            SUPERSEDE_MAP_CAP,
+        )
+
+    def _enable_prompt_tail(self, u: int) -> None:
+        """Compact prompt-end tail records in the host tier."""
+        manager = self._raiden_manager
+        configs = self.config.kv_group_configs
+        probe = b"\x02" * 32
+        problems = []
+        if not self.__dict__.get("_victim", False):
+            problems.append(f"{victim.POLICY_ENV}=victim is not set")
+        if self._mamba_align_size is None:
+            problems.append("no offloaded Mamba group in align cache mode")
+        if not self.__dict__.get("_restores_state", False):
+            problems.append("the tier does not hold every recurrent-state group")
+        if (
+            self.config.blocks_per_chunk != 1
+            or len({g.tokens_per_chunk for g in configs}) != 1
+        ):
+            problems.append("the groups do not share one chunk of one block")
+        if any(g.is_eagle_group for g in configs) or any(
+            g.sliding_window_size_in_chunks is not None
+            and not isinstance(g.kv_cache_spec, MambaSpec)
+            for g in configs
+        ):
+            problems.append("an EAGLE or windowed attention group is offloaded")
+        if self.config.supports_partial_tail:
+            problems.append("vLLM's native partial tail (--prefix-match-unit) is on")
+        if isinstance(manager, TieredOffloadingManager) and any(
+            getattr(c, "shard_of", None) is not None for c in manager.classes
+        ):
+            problems.append("remote host-tier store shards hold the classes")
+        if (
+            bytes(make_offload_key(probe, 3))[:-4] != probe
+            or get_offload_group_idx(make_offload_key(probe, 3)) != 3
+        ):
+            problems.append("offload keys are not block hash + group")
+        if problems:
+            raise ValueError(f"{prompt_tail.ENV}={u} refused: " + "; ".join(problems))
+        block = configs[0].tokens_per_chunk
+        state = [
+            i for i, g in enumerate(configs) if isinstance(g.kv_cache_spec, MambaSpec)
+        ]
+        salt = prompt_tail.layout_salt(
+            u,
+            block,
+            [(g.group_idx, type(g.kv_cache_spec).__name__) for g in configs],
+        )
+        tail = prompt_tail.PromptTail(
+            u,
+            block,
+            configs,
+            state,
+            (),
+            make_offload_key,
+            salt,
+            self._victim_min_age,
+            step=configs[0].hashes_per_chunk,
+        )
+        self._tail = tail
+        inner_lookup = self._lookup
+        inner_key = self._make_boundary_key
+
+        def _lookup(req_status, max_num_new_tokens=None):
+            out = inner_lookup(req_status, max_num_new_tokens)
+            ext = tail.extend(self, req_status, out, max_num_new_tokens)
+            if ext != out and tail.draft_idx:
+                try:
+                    from vllm_torchtpu.core import producer_draft_cache as pdc
+                except ImportError:
+                    pdc = None
+                if pdc is not None:
+                    window = getattr(req_status.req, pdc.TIER_ATTR, None)
+                    if window is not None:
+                        start, dx = int(window[0]), int(window[1])
+                        setattr(
+                            req_status.req,
+                            pdc.TIER_ATTR,
+                            (start, tail.draft_end(self, req_status, start, dx)),
+                        )
+            return ext
+
+        def _make_boundary_key(request, group_idx, boundary_tokens, req_context):
+            key = tail.boundary_key(request.request_id, group_idx, boundary_tokens)
+            if key is None:
+                return inner_key(request, group_idx, boundary_tokens, req_context)
+            req_context.set_offload_key_position(key, boundary_tokens)
+            return key
+
+        self.__dict__["_lookup"] = _lookup
+        self.__dict__["_make_boundary_key"] = _make_boundary_key
+        logger.info(
+            "TPURaidenOffloadingConnector: prompt-tail records on "
+            "(unit %d, block %d, state groups %s, groups %s)",
+            u,
+            block,
+            [configs[i].group_idx for i in state],
+            [g.group_idx for g in configs],
+        )
+
+    def _tail_store(self, keys: list, device_block_ids: list[int]) -> bool:
+        """Store one tail record synchronously and drain before returning."""
+        manager = self._raiden_manager
+        source = dict(zip(keys, device_block_ids))
+        todo = manager.prepare_victim_store(list(keys))
+        missing = [k for k in keys if k not in todo and not manager.holds(k)]
+        if missing:
+            if todo:
+                manager.on_store_job_cancelled(todo)
+            return False
+        if not todo:
+            return True
+        job_id = self._generate_job_id()
+        manager.submit_store_job(job_id, todo, [source[k] for k in todo])
+        done = manager.drain_jobs({job_id})
+        if self.__dict__.get("_fatal_drain", False) and not any(
+            f.job_id == job_id for f in done
+        ):
+            raise RuntimeError(
+                f"TPURaidenOffloadingConnector: prompt-tail store job {job_id} "
+                f"({len(todo)} keys) did not finish within the drain timeout; "
+                "its source blocks are about to be reused under a live "
+                "transfer, so the engine stops before this step's metadata "
+                "ships (VLLM_TPU_OFFLOAD_TIER_CLASSES). Rerun."
+            )
+        return any(f.job_id == job_id and f.success for f in done)
+
     def _enable_victim_async(self, reserve: int) -> None:
         """``VLLM_TPU_OFFLOAD_VICTIM_ASYNC=N``: evict ahead up to ``N`` blocks
         per pool and store them asynchronously (see ``_VictimAsync``)."""
@@ -891,6 +1114,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     tel["ck_skip_superseded"] = (
                         tel.get("ck_skip_superseded", 0) + ck_skipped
                     )
+            sup = self.__dict__.get("_supersede")
+            if sup is not None:
+                keep, ck_skipped = sup.filter_victims(keep, get_offload_group_idx)
+                tel["ck_skip_superseded"] = (
+                    tel.get("ck_skip_superseded", 0) + ck_skipped
+                )
         if keep:
             manager = self._raiden_manager
             source = dict(keep)
@@ -1005,6 +1234,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
         if self._write_back is not None:
             self._write_back.bind_block_pool(gpu_block_pool)
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            tail.pool = gpu_block_pool
         late_store = policy is not None and policy.late_store
         if not (late_store or self._host_store.flush_real_reuse or self._staged_rescue):
             return
@@ -1103,6 +1335,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             meta = write_back.build(scheduler_output, super().build_connector_meta)
             urgent_reqs = write_back.take_urgent()
         assert isinstance(meta, OffloadingConnectorMetadata)
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            # Before the victim store: a fresh block it takes may evict a cached one.
+            tail.plan_capture(self, scheduler_output)
         if self.__dict__.get("_victim", False):
             # Before anything else ships: this step's allocations may reuse
             # the victims' blocks.
@@ -1274,7 +1510,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # a held chain is device-resident, and refreshing it now would put
             # host duplicates of live chains ahead of idle conversations'.
             self._refresh_chain(request.request_id)
-        return super().request_finished(request, *args, **kwargs)
+        out = super().request_finished(request, *args, **kwargs)
+        sup = self.__dict__.get("_supersede")
+        if sup is not None:
+            # Before the scheduler frees the request's blocks, so HBM still
+            # holds the chain's checkpoints.
+            _, demoted = sup.on_finished(request.block_hashes)
+            tel = self.telemetry
+            tel["ck_sup_finished"] = tel.get("ck_sup_finished", 0) + 1
+            tel["ck_demote_superseded"] = tel.get("ck_demote_superseded", 0) + demoted
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            tail.on_finished(self, request)
+        return out
 
     def _touch_on_flush(self, req_id: str) -> None:
         """`touch_on_finish` in write-back mode: refresh a held request's
