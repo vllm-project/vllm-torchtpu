@@ -191,6 +191,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_CLASSES: bool = False
     VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO: float = 4.7
     VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
+    VLLM_TPU_OFFLOAD_TIER_CHECK: bool = False
     VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
     VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
@@ -1276,6 +1277,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # finer rows. Needs a Raiden build that accepts that view. Host-only.
     "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS", default=False
+    ),
+    # With the tier classes, smokes only: every worker hashes the device rows
+    # its class owns of each entry a store saved, and compares after a load
+    # of that key; counts go on the offload-tier telemetry line. Reads rows
+    # back to the host on every store and load. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CHECK": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_CHECK", default=False
     ),
     # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
     # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":

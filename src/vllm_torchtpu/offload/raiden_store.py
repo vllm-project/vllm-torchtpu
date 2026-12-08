@@ -624,6 +624,9 @@ class FinishedJob:
     success: bool
     req_id: str | None = None
     failed_device_block_ids: list[int] = field(default_factory=list)
+    # Stores only: the keys this job saved to the host (keys that were
+    # already resident are pinned in place, not saved).
+    stored_keys: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass
@@ -2290,9 +2293,21 @@ class RaidenOffloadingManager(OffloadingManager):
                             self._held_stored += 1
                         if slru is not None:
                             slru.record_insert(key)
+            saved = set(admission.saved_sub_hashes)
             self._finished.append(
                 FinishedJob(
-                    job_id=admission.job_id, op=AdmissionOp.STORE, success=success
+                    job_id=admission.job_id,
+                    op=AdmissionOp.STORE,
+                    success=success,
+                    stored_keys=(
+                        [
+                            key
+                            for key in admission.keys
+                            if all(h in saved for h in self._sub_hashes(key))
+                        ]
+                        if success
+                        else []
+                    ),
                 )
             )
         else:
@@ -4172,11 +4187,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.tier_plan = self._build_tier_plan(
                 config, vllm_config, int(cpu_bytes_to_use)
             )
-        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
+        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS or envs.VLLM_TPU_OFFLOAD_TIER_CHECK:
             raise ValueError(
-                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS is a "
-                "mode of the host tier classes and needs "
-                "VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS and "
+                "VLLM_TPU_OFFLOAD_TIER_CHECK are modes of the host tier classes and "
+                "need VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
             )
 
         self._manager: OffloadingManager | None = None
@@ -4227,7 +4242,15 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             )
         key_row_bytes = None
         merged_key_row_bytes = self._merged_key_row_bytes(vllm_config)
-        if merged_key_row_bytes is None and envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
+        if merged_key_row_bytes is not None:
+            # Merged compressed keys: no compressed-key group; a mirror of the
+            # main class carries each block's keys from the carriers' key region.
+            if envs.VLLM_TPU_OFFLOAD_TIER_CHECK:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: merged compressed keys are not "
+                    "combined with VLLM_TPU_OFFLOAD_TIER_CHECK"
+                )
+        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
             key_row_bytes = self._compressed_key_live_bytes(vllm_config)
         assert hooks is not None
         plan = build_tier_plan(
@@ -4291,6 +4314,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         self,
         stores: Sequence[Any] | None = None,
         store_types: Any = None,
+        check: bool | None = None,
     ) -> TieredOffloadingManager:
         """One manager per class (stores injected by tests), under one composite."""
         from vllm_torchtpu.offload.slru import (
@@ -4335,7 +4359,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     store_types=store_types,
                 )
             )
-        return TieredOffloadingManager(plan, managers)
+        if check is None:
+            check = envs.VLLM_TPU_OFFLOAD_TIER_CHECK
+        return TieredOffloadingManager(plan, managers, check=check)
 
     def _tier_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
         """A class worker for every class this worker has regions for."""
