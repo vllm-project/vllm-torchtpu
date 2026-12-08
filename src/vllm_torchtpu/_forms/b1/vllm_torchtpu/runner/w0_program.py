@@ -64,11 +64,13 @@ this process.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
 import json
 import os
 import re
 import sys
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -493,6 +495,7 @@ class StepServeProgram:
         self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
         self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
         self.timeout_lane = timeout_lane_of((self.side or {}).get(META_CAPS_KEY))
+        self.marker = marker_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
         self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
         if self.side is not None and "ex.fin" in want and self.fin_live is None:
@@ -917,6 +920,20 @@ class StepServeProgram:
             )
         return experts
 
+    @functools.cached_property
+    def capacity_rule(self) -> tuple[str, Callable[[Sequence[int]], str]]:
+        """``capacity_of`` this program, made on first use."""
+        return capacity_of(self.serve, self.fill, self.qsa_kinds)
+
+    @property
+    def capacity_form(self) -> str:
+        return self.capacity_rule[0]
+
+    def capacity(self, ctx: Sequence[int]) -> str:
+        """Why the program's tables cannot hold a step of the live contexts
+        ``ctx`` (any order), or "" (``capacity_of``)."""
+        return self.capacity_rule[1](ctx)
+
     def host_step(self, step: wi.HostStep) -> dict[str, np.ndarray]:
         """The host-filled operands of one step from Compare's builder over the
         engine's arrays (``StepServe.qsa_host_step``: the live contexts, the
@@ -1021,6 +1038,69 @@ MLIR_DTYPES = {
 }
 
 
+def capacity_of(
+    serve: Any, fill: dict, kinds: Sequence[str]
+) -> tuple[str, Callable[[Sequence[int]], str]]:
+    """The program's capacity check of a step's live contexts, with what it
+    is (Flash Ruling 211 L975, Flash Ruling 213 L986): Compare's
+    ``qsa_fill.capacity`` over each QSA kind's constants in the fill spec
+    where the snapshot has the function and the spec the constants (stores
+    from serving-roofline c8c600d0e); else the rule the snapshot's builder
+    raises on in ``qsa_fill.index``, a request's groups over the kind's gcap
+    (``gcap_check``)."""
+    if not kinds:
+        return "none (no QSA kind)", lambda ctx: ""
+    qf = importlib.import_module("bottomup.compose.qsa_fill")
+    consts = {c: ((fill.get("qsa") or {}).get(c) or {}).get("capacity") for c in kinds}
+    if hasattr(qf, "capacity") and all(consts.values()):
+
+        def check(ctx: Sequence[int]) -> str:
+            for c in kinds:
+                why = qf.capacity(consts[c], ctx)
+                if why:
+                    return why
+            return ""
+
+        return "Compare's qsa_fill.capacity over the fill spec's constants", check
+    rules = {
+        c: (
+            int(serve.db.qcfgs[c].T),
+            int(serve.db.qcfgs[c].ratio),
+            int(serve.db.qcfgs[c].gcap),
+        )
+        for c in kinds
+    }
+    return (
+        "the engine's gcap rule ("
+        + "; ".join(
+            f"{c}: (ctx + {t}) // {r} + 1 groups a request, at most {g}"
+            for c, (t, r, g) in rules.items()
+        )
+        + "): the snapshot's qsa_fill has no capacity or its fill spec no "
+        "constants",
+        gcap_check(rules),
+    )
+
+
+def gcap_check(rules: dict) -> Callable[[Sequence[int]], str]:
+    """The rule Compare's builder raises on in ``qsa_fill.index``: a request
+    of context ``ctx`` covers (ctx + T) // ratio + 1 groups, at most its
+    kind's gcap; ``rules`` {kind: (T, ratio, gcap)}. Contexts within T of the
+    model's length limit need one group past gcap 65,536 at T 4, ratio 4."""
+
+    def check(ctx: Sequence[int]) -> str:
+        c = np.asarray(ctx, np.int64).reshape(-1)
+        if c.size == 0:
+            return ""
+        for t, ratio, gcap in rules.values():
+            cover = int(((c + t) // ratio + 1).max())
+            if cover > gcap:
+                return f"gcap: {cover} groups a request over {gcap}"
+        return ""
+
+    return check
+
+
 def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
     out = []
     for t in re.findall(r"tensor<([^>]*)>", text):
@@ -1036,8 +1116,13 @@ DERIVED_WRITE_SET = "derived_write_set"
 # cut after d298d153), or {"form": "pre_clamp"} (lanes 0 and 1 as counts
 # before the clamp, against "slots_cap" and "sorted_cap").
 META_CAPS_KEY = "meta_caps"
-# Its forms: one cap form, and the timeout lane (a dict, or a list of them).
-META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane")
+# Its forms: one cap form, the timeout lane and the marker lane (a dict, or a
+# list of them). The marker lane, {"form": "marker_lane", "lane": n, "value":
+# v}: row 0 lane n holds v after every step the stored call ran to its end,
+# whatever the live count (Compare's serve_order_copy writes it; Flash Ruling
+# 213 L985 (ii)).
+META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane", "marker_lane")
+LANE_FORMS = ("timeout_lane", "marker_lane")
 # The sidecar's statement of the value ex.fin's write carries that the
 # engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
 # "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
@@ -1130,6 +1215,8 @@ def declared_lanes(program) -> list[tuple[str, int, str]]:
         out.append(("ex.meta", int(cap.dropped_lane), "the cap form's dropped lane"))
     if getattr(program, "timeout_lane", None) is not None:
         out.append(("ex.meta", int(program.timeout_lane), "the timeout lane"))
+    if getattr(program, "marker", None) is not None:
+        out.append(("ex.meta", int(program.marker[0]), "the marker lane"))
     fin = getattr(program, "fin_live", None)
     if fin is not None:
         out.append(("ex.fin", int(fin.lane), f"the fin_live {fin.form} lane"))
@@ -1260,6 +1347,22 @@ def timeout_lane_of(spec) -> int | None:
     return lanes[0] if lanes else None
 
 
+def marker_of(spec) -> tuple[int, int] | None:
+    """(lane, value) of the ex.meta liveness marker ({"form": "marker_lane",
+    "lane": n, "value": v} among the sidecar's ``META_CAPS_KEY`` forms),
+    None without one."""
+    got = [
+        (int(f["lane"]), int(f["value"]))
+        for f in _meta_forms(spec)
+        if f["form"] == "marker_lane"
+    ]
+    if len(got) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(got)} marker lanes"
+        )
+    return got[0] if got else None
+
+
 def cap_refusal_of(spec):
     """The engine's cap test from the sidecar's ``META_CAPS_KEY`` (its cap
     form among the forms it names), None without one (the lanes are then
@@ -1271,7 +1374,7 @@ def cap_refusal_of(spec):
         CapRefusal,
     )
 
-    caps = [f for f in _meta_forms(spec) if f["form"] != "timeout_lane"]
+    caps = [f for f in _meta_forms(spec) if f["form"] not in LANE_FORMS]
     if not caps:
         return None
     if len(caps) > 1:

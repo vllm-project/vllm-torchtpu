@@ -287,16 +287,20 @@ def finite_text(named: dict[str, np.ndarray], rows: int) -> tuple[str, str]:
     return f"{', '.join(parts)} of {rows} live rows non-finite", reading
 
 
-# Which live rows a shadow step is judged on (Flash Ruling 210 L968). A live
-# row whose entry stream (the stock front's, which both sides take) holds a
-# non-finite value has invalid inputs. Its request is left out of the
-# compare on both sides, its rows and its written state: the request's later
-# rows read its earlier rows' keys and values, and the state it writes (GDN,
-# KV rows, keys, rings) is computed from every row of its window. A step with
-# no judged row is not judged. On a judged step a judged row non-finite on
-# the program's side alone, or on stock's alone, refuses (``ROWS_PROGRAM_ONLY``,
-# ``ROWS_STOCK_ONLY``); a judged row non-finite on both sides refuses nothing
-# and fails the compare.
+# Which live rows a shadow step is judged on (Flash Ruling 210 L968, Flash
+# Ruling 213 L985). A live row whose entry stream (the stock front's, which
+# both sides take) holds a non-finite value has invalid inputs. Its request is
+# left out of the compare on both sides, its rows and its written state: the
+# request's later rows read its earlier rows' keys and values, and the state
+# it writes (GDN, KV rows, keys, rings) is computed from every row of its
+# window. A request with finite entry streams that holds a row non-finite on
+# both sides has no finite stock result to compare with: it is left out the
+# same way under its own class, "both non-finite", counted and named apart
+# from the pass and fail counts, and refuses nothing (expected in warm-up,
+# whose pool is uninitialised past what the warm-up wrote; a served fault on
+# a serving step). A step with no judged row is not judged. A row with finite
+# entry streams non-finite on the program's side alone, or on stock's alone,
+# refuses (``ROWS_PROGRAM_ONLY``, ``ROWS_STOCK_ONLY``).
 ROWS_PROGRAM_ONLY = "rows_program_only"
 ROWS_STOCK_ONLY = "rows_stock_only"
 # The refusal class of a W0 step after which gate 4 reads page 0, the null
@@ -304,24 +308,43 @@ ROWS_STOCK_ONLY = "rows_stock_only"
 PAGE0_CHANGED = "page0"
 # Serving requests left out that the standing readout names.
 INPUT_NAMES_KEPT = 256
+# Gate 3's columns, a shadow step's requests by class (Flash Ruling 213 L985).
+# Only "judged and different" can refuse.
+GATE3_EQUAL = "judged and equal"
+GATE3_DIFFERENT = "judged and different"
+GATE3_INVALID = "inputs invalid"
+GATE3_BOTH = "both non-finite"
+GATE3_COLUMNS = (GATE3_EQUAL, GATE3_DIFFERENT, GATE3_INVALID, GATE3_BOTH)
 
 
 @dataclasses.dataclass(frozen=True)
 class StepInputs:
-    """A shadow step's live rows by the validity of their inputs: ``invalid``
-    the live rows whose entry stream holds a non-finite value, ``excluded``
-    the requests (batch indices) holding one, ``judged`` the live rows of
-    every other request, ``window`` rows a request."""
+    """A shadow step's live rows by the validity of their inputs and results:
+    ``invalid`` the live rows whose entry stream holds a non-finite value,
+    ``excluded`` the requests (batch indices) holding one, ``both`` the
+    requests left out as both non-finite, ``judged`` the live rows of every
+    other request, ``window`` rows a request."""
 
     live_rows: int
     window: int
     invalid: np.ndarray
     excluded: np.ndarray
     judged: np.ndarray
+    both: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(0, np.int64))
 
     @property
     def unjudged(self) -> bool:
         return self.judged.size == 0
+
+    @property
+    def all_invalid(self) -> bool:
+        """Every live request holds a row with a non-finite entry stream."""
+        return self.excluded.size * self.window >= self.live_rows
+
+    @property
+    def left_out(self) -> np.ndarray:
+        """The requests left out of the compare, of either class."""
+        return np.union1d(self.excluded, self.both).astype(np.int64)
 
 
 def step_inputs(invalid: np.ndarray, live_rows: int, window: int) -> StepInputs:
@@ -331,6 +354,35 @@ def step_inputs(invalid: np.ndarray, live_rows: int, window: int) -> StepInputs:
     rows = np.arange(live_rows)
     judged = rows[~np.isin(rows // window, excluded)]
     return StepInputs(live_rows, window, invalid, excluded, judged)
+
+
+def both_nonfinite(inputs: StepInputs, rows: np.ndarray) -> StepInputs:
+    """``inputs`` with the requests of ``rows`` (rows with finite entry
+    streams non-finite on both sides, ``judged_sides``'s third) left out as
+    both non-finite."""
+    both = np.setdiff1d(
+        np.unique(np.asarray(rows, np.int64) // inputs.window), inputs.excluded
+    ).astype(np.int64)
+    judged = inputs.judged[~np.isin(inputs.judged // inputs.window, both)]
+    return dataclasses.replace(inputs, both=both, judged=judged)
+
+
+def gate3_counts(inputs: StepInputs, passed: bool | None) -> dict[str, int]:
+    """A shadow step's requests in gate 3's columns. The judged requests are
+    compared together, so the step's verdict (``passed``; None on a step with
+    no verdict) places them all as equal or all as different."""
+    judged = inputs.live_rows // inputs.window - int(inputs.left_out.size)
+    return {
+        GATE3_EQUAL: judged if passed is True else 0,
+        GATE3_DIFFERENT: judged if passed is False else 0,
+        GATE3_INVALID: int(inputs.excluded.size),
+        GATE3_BOTH: int(inputs.both.size),
+    }
+
+
+def gate3_text(counts: dict[str, int]) -> str:
+    """Gate 3's four columns as one field of a line."""
+    return ", ".join(f"{c} {int(counts.get(c, 0))}" for c in GATE3_COLUMNS)
 
 
 def judged_sides(
@@ -722,21 +774,33 @@ META_SORTED_LIVE = (1, 3760)
 # on every judged step. The lower bound (each rank reached by some pick) is
 # the premise L711 set for a step of judged rows, every E step holding more
 # than half of the 256-row bucket; it is read when the judged rows alone are
-# as many, and not read on a step with fewer.
+# as many, and not read on a step with fewer. A program that declares its
+# liveness marker (``StepWatch.marker``, Flash Ruling 213 L985 (ii)) has the
+# marker read instead, on every step, judged or not, and this lower bound is
+# not read.
 META_FLOOR_ROWS = 129
 
 
-def meta_not_live(words, floor: bool = True) -> str | None:
-    """Why a step's meta words are not a live write, or None; ``floor``
-    False takes 0 as the lower bound of both lanes."""
+def meta_not_live(
+    words,
+    floor: bool = True,
+    marker: tuple[int, int] | None = None,
+    bounds: bool = True,
+) -> str | None:
+    """Why a step's meta words are not a live write, or None: lanes 0 and 1
+    within their bounds (``bounds``; ``floor`` False takes 0 as the lower
+    bound of both), and the ``marker`` (lane, value) lane holding its
+    value."""
     bad = []
-    for lane, (lo, hi) in (
-        (META_ENTRIES, META_ENTRIES_LIVE),
-        (META_SORTED, META_SORTED_LIVE),
-    ):
+    lanes = (META_ENTRIES, META_ENTRIES_LIVE), (META_SORTED, META_SORTED_LIVE)
+    for lane, (lo, hi) in lanes if bounds else ():
         v, lo = int(words[lane]), lo if floor else 0
         if not lo <= v <= hi:
             bad.append(f"lane {lane} = {v} outside {lo}-{hi}")
+    if marker is not None:
+        lane, value = marker
+        if int(words[lane]) != value:
+            bad.append(f"lane {lane} = {int(words[lane])}, not the marker {value}")
     return "; ".join(bad) or None
 
 
@@ -862,13 +926,16 @@ class StepWatch:
     diagnostic until Compare's two-sided control reads (L706).
 
     A shadow step's judgement (``judge``, Flash Ruling 210 L968) is read
-    with its words. On a step with no judged row the timeout lane, the caps
+    with its words; its judged rows leave out the requests of both classes
+    (inputs invalid, both non-finite). On a step with no judged row the
+    timeout lane, the caps
     and the meta lanes are read, and the counters' liveness (meta and
     ex.fin, L711), the all-rows-non-finite class and the rowfinite rows are
     not. On a judged step those three read the judged rows: the class needs
     every judged row flagged, the rowfinite rows are the judged ones, the
     meta words' lower bound is read when the judged rows number at least
-    ``meta_floor_rows`` (``META_FLOOR_ROWS``) and their upper bounds always;
+    ``meta_floor_rows`` (``META_FLOOR_ROWS``), or the program's liveness
+    marker (``marker``) instead on every step, and their upper bounds always;
     and the step's row refusals (``ROWS_PROGRAM_ONLY``, ``ROWS_STOCK_ONLY``)
     are read after the class. A step with no judgement (a served step) is
     read on every live row."""
@@ -882,6 +949,9 @@ class StepWatch:
     # count word, plus the step's own SparseCore ones.
     timeout_lane: int | None = None
     timeout_steps: int = 0
+    # (lane, value) of the program's liveness marker in its meta words; None
+    # reads the lower bound of lanes 0 and 1 instead.
+    marker: tuple[int, int] | None = None
     # The timeout lane at the last step read, None before one.
     last_timeout: int | None = None
     # A serving shadow step's dry run over its wall-time bound (Flash Ruling
@@ -940,6 +1010,21 @@ class StepWatch:
         default_factory=lambda: {"warmup": 0, "serving": 0}
     )
     excluded_names: dict = dataclasses.field(default_factory=dict)
+    # Requests left out as both non-finite (Flash Ruling 213 L985), by phase,
+    # and the serving ones by name with how many steps left each out (the
+    # first ``INPUT_NAMES_KEPT`` names).
+    both_requests: dict = dataclasses.field(
+        default_factory=lambda: {"warmup": 0, "serving": 0}
+    )
+    both_names: dict = dataclasses.field(default_factory=dict)
+    # Gate 3's columns summed over the shadow steps without a plant, by phase
+    # (``gate3_counts``).
+    gate3: dict = dataclasses.field(
+        default_factory=lambda: {
+            "warmup": dict.fromkeys(GATE3_COLUMNS, 0),
+            "serving": dict.fromkeys(GATE3_COLUMNS, 0),
+        }
+    )
 
     def disarm(self, any_rank: bool) -> None:
         """Disarms the program when any rank read rows dropped at a cap or
@@ -991,42 +1076,59 @@ class StepWatch:
         if meta is not None or rowfinite is not None:
             self.pending.append((step, phase, tuple(req_ids), window, meta, rowfinite))
 
-    def count_inputs(self, phase: str, inputs: StepInputs, names) -> None:
+    def count_inputs(
+        self, phase: str, inputs: StepInputs, names, both_names=()
+    ) -> None:
         """Counts a shadow step by its inputs; ``names`` the requests left
-        out, kept for a serving step."""
+        out for their inputs and ``both_names`` those left out as both
+        non-finite, kept for a serving step."""
         if inputs.unjudged:
             self.unjudged_steps[phase] += 1
         elif inputs.excluded.size:
             self.excluded_steps[phase] += 1
         self.invalid_rows[phase] += int(inputs.invalid.size)
+        self.both_requests[phase] += int(inputs.both.size)
         if phase != "serving":
             return
-        for name in names:
-            if name in self.excluded_names or len(self.excluded_names) < (
-                INPUT_NAMES_KEPT
-            ):
-                self.excluded_names[name] = self.excluded_names.get(name, 0) + 1
+        for kept, got in ((self.excluded_names, names), (self.both_names, both_names)):
+            for name in got:
+                if name in kept or len(kept) < INPUT_NAMES_KEPT:
+                    kept[name] = kept.get(name, 0) + 1
+
+    def count_gate3(self, phase: str, counts: dict[str, int]) -> None:
+        """Adds a shadow step's gate 3 columns (``gate3_counts``)."""
+        for c in GATE3_COLUMNS:
+            self.gate3[phase][c] += int(counts[c])
 
     def inputs_line(self) -> str:
-        """The standing readout of the shadow steps' inputs, warm-up and
-        serving apart, the serving requests left out by name."""
-        parts = []
+        """The standing readout of the shadow steps' requests in gate 3's
+        columns and of their inputs, warm-up and serving apart, the serving
+        requests left out by name."""
+        parts = [
+            f"gate 3 requests {phase} (planted steps not counted): "
+            f"{gate3_text(self.gate3[phase])}"
+            for phase in ("warmup", "serving")
+        ]
         for phase in ("warmup", "serving"):
             parts.append(
                 f"{phase}: {self.unjudged_steps[phase]} shadow steps not judged "
-                f"(no live row with finite entry streams), "
+                f"(no request left to compare), "
                 f"{self.excluded_steps[phase]} judged with requests left out, "
-                f"{self.invalid_rows[phase]} live rows with a non-finite entry stream"
+                f"{self.invalid_rows[phase]} live rows with a non-finite entry "
+                "stream"
             )
-        names = self.excluded_names
-        parts.append(
-            f"serving requests left out {dict(names) if names else 'none'}"
-            + (
-                f" (the first {INPUT_NAMES_KEPT} names)"
-                if len(names) >= INPUT_NAMES_KEPT
-                else ""
+        for what, names in (
+            ("left out", self.excluded_names),
+            ("both non-finite", self.both_names),
+        ):
+            parts.append(
+                f"serving requests {what} {dict(names) if names else 'none'}"
+                + (
+                    f" (the first {INPUT_NAMES_KEPT} names)"
+                    if len(names) >= INPUT_NAMES_KEPT
+                    else ""
+                )
             )
-        )
         return "; ".join(parts)
 
     def judge(
@@ -1048,7 +1150,9 @@ class StepWatch:
             live = len(req_ids) * window
             judged, row_refusals = self.judgements.pop(step, (None, ()))
             unjudged = judged is not None and judged.size == 0
-            floor = judged is None or judged.size >= self.meta_floor_rows
+            floor = self.marker is None and (
+                judged is None or judged.size >= self.meta_floor_rows
+            )
             fin = None if rowfinite is None else np.asarray(to_host(rowfinite))
             off = (
                 self.fin_live.mismatch(fin, live)
@@ -1064,7 +1168,15 @@ class StepWatch:
                 overflow = int(words[META_OVERCAP])
                 self.meta_steps += 1
                 self.overflow_steps += bool(overflow)
-                if unjudged:
+                if self.marker is not None:
+                    lane, value = self.marker
+                    note = f"; marker lane {lane} = {int(words[lane])} (live {value})"
+                    if unjudged:
+                        note += (
+                            "; the step is not judged: liveness read from the "
+                            "marker alone"
+                        )
+                elif unjudged:
                     note = "; the step is not judged: liveness not read"
                 elif not floor:
                     note = (
@@ -1132,7 +1244,11 @@ class StepWatch:
                         f"OVERCAP {phase} step {step}: {why}; the program is disarmed "
                         "for the rest of the run"
                     )
-                dead = None if unjudged else meta_not_live(words, floor)
+                dead = (
+                    meta_not_live(words, floor, self.marker, bounds=not unjudged)
+                    if self.marker is not None or not unjudged
+                    else None
+                )
                 if dead:
                     self.meta_dead_steps += 1
                     self._saw(f"meta not live at {phase} step {step}: {dead}")

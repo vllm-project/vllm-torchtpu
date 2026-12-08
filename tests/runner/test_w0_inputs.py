@@ -114,6 +114,13 @@ def _every_row_judged(invalid, live_rows, window):
     )
 
 
+def _judge_every_row(monkeypatch):
+    """The reading before L968 and L985: every live row judged, a row
+    non-finite on both sides among them."""
+    monkeypatch.setattr(w0_step.w0_check, "step_inputs", _every_row_judged)
+    monkeypatch.setattr(w0_step.w0_check, "both_nonfinite", lambda inputs, rows: inputs)
+
+
 # Units --------------------------------------------------------------------------
 
 
@@ -226,9 +233,10 @@ def test_step_with_every_input_invalid_is_unjudged_and_does_not_refuse(
     )
     assert any(m.startswith("q38 W0 PAGE0 (serving, shadow 1") for m in text)
     assert (
-        "q38 W0 SHADOW UNJUDGED (serving, shadow 1, 3 requests): inputs "
-        in "\n".join(text)
-    )
+        "q38 W0 SHADOW UNJUDGED (serving, shadow 1, 3 requests): gate 3 judged and "
+        "equal 0, judged and different 0, inputs invalid 3, both non-finite 0; "
+        "inputs invalid, no compare"
+    ) in text
     assert not any("ALL ROWS NON-FINITE" in m or "META NOT LIVE" in m for m in text)
     assert w.watch.unjudged_steps == {"warmup": 0, "serving": 1}
     assert w.watch.invalid_rows["serving"] == LIVE * W
@@ -239,7 +247,7 @@ def test_step_with_every_input_invalid_is_unjudged_and_does_not_refuse(
     f.x = _nan_rows(f.x, range(LIVE * W))
     w = _w0(f, Schedule(strict=1))
     _words(f, w, fin_rows=range(LIVE * W))
-    monkeypatch.setattr(w0_step.w0_check, "step_inputs", _every_row_judged)
+    _judge_every_row(monkeypatch)
     with pytest.raises(RuntimeError, match="strict, refusal all_rows_nonfinite"):
         _run(f, w, monkeypatch, cpu)
 
@@ -281,7 +289,7 @@ def test_step_with_some_inputs_invalid_is_judged_on_the_rest(monkeypatch, cpu, n
     f = Fixture(PAGES_OK, live=LIVE)
     f.x = _nan_rows(f.x, [W])
     w = _w0(f, Schedule())
-    monkeypatch.setattr(w0_step.w0_check, "step_inputs", _every_row_judged)
+    _judge_every_row(monkeypatch)
     seen = _verdict_spy(monkeypatch)
     _run(f, w, monkeypatch, cpu)
     v = seen["v"]

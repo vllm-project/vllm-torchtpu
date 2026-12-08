@@ -122,10 +122,13 @@ IN_PLACE_PRIVATE = ("scratch", "table:step", "step")
 # a refusal: dropped rows, dead counters, non-finite rows, timed-out polls,
 # a changed page 0), ``disarmed`` (W0 already
 # disarmed on the rank), ``spans`` (a serving shadow step's spans cannot be
-# saved and restored). ``spans`` leaves the step to stock; every other class,
-# and ranks at different agreement counts (``desync``), keep every rank out
-# for the process.
-ENTRY_CLASSES = ("error", "watch", "disarmed", "spans")
+# saved and restored), ``capacity`` (the program's tables cannot hold the
+# step's live contexts: the program's capacity check, Flash Ruling 213 L986).
+# ``spans`` and ``capacity`` leave the step to stock (``STEP_CLASSES``, by the
+# count each takes); every other class, and ranks at different agreement
+# counts (``desync``), keep every rank out for the process.
+ENTRY_CLASSES = ("error", "watch", "disarmed", "spans", "capacity")
+STEP_CLASSES = {"spans": "stock:dup_pages", "capacity": "stock:capacity"}
 # The entry agreement's word (``W0._agree_entry``): bits of a rank's class
 # code, low bits of the agreement number (and of its complement) compared
 # across ranks, and bits of each int64 the word is split into.
@@ -1227,6 +1230,9 @@ class W0:
     # The scheduler runs ahead of the device (async scheduling): a step's host
     # contexts count every draft of the step before as accepted.
     async_spec: bool = False
+    # The program's capacity check of a step's live contexts (set at bind,
+    # ``Program.capacity``); None checks nothing.
+    capacity_check: Any = None
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1481,6 +1487,8 @@ class W0:
         self.watch.refusal = program.cap_refusal
         self.watch.fin_live = program.fin_live
         self.watch.timeout_lane = program.timeout_lane
+        self.watch.marker = program.marker
+        self.capacity_check = program.capacity
         from vllm_torchtpu.runner.w0_program import (
             check_live_tables,
             check_real_chip_arm,
@@ -1650,7 +1658,8 @@ class W0:
             "EP mesh %s; operands by role %s; pool operands %s bound to the "
             "engine's pool; outputs %s; limits %s; HBM %s; weights %s; host pack "
             "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
-            "pool %s; sink %s; GDN page rows: state %d, conv %d",
+            "pool %s; sink %s; GDN page rows: state %d, conv %d; counters' "
+            "liveness %s; capacity %s (a step it refuses is stock's on every rank)",
             self.mode,
             dataclasses.asdict(self.schedule),
             type(program).__name__,
@@ -1679,6 +1688,12 @@ class W0:
             tuple(self.sink.shape),
             ssm_rows,
             conv_rows,
+            "meta lanes 0-1 upper bounds, their lower bound at "
+            f">= {self.watch.meta_floor_rows} judged rows"
+            if program.marker is None
+            else f"marker: meta row 0 lane {program.marker[0]} = {program.marker[1]} "
+            "every step, and lanes 0-1 upper bounds",
+            program.capacity_form,
         )
 
     def _publish_compile_failures(self) -> None:
@@ -2205,6 +2220,8 @@ class W0:
         readback = d.phase == "warmup" or self.schedule.readback_due(self.served + 1)
 
         def prepare():
+            if self._capacity(d):
+                return None, "capacity"
             pages, before = (
                 self._readback_before(model_kwargs) if readback else (None, None)
             )
@@ -2304,14 +2321,15 @@ class W0:
 
     def _stay_out(self, d: Pending, cls, err, votes: dict, desync) -> None:
         """This rank's side of an agreed refusal before entry: a step only
-        ``spans`` refused goes to stock (counted ``dup_pages``); any other
-        class or a desync keeps every rank out for the process
+        ``STEP_CLASSES`` refused goes to stock (counted ``dup_pages`` for
+        ``spans``, ``capacity`` for ``capacity``); any other class or a
+        desync keeps every rank out for the process
         (``entry_off``): the rank whose work raised takes it as a step error
         (``_step_failed``), a rank whose drain saw a cause or that sees
         another rank's refuses under the drain's class as ``_drain`` does, and
         every other rank not yet disarmed refuses as ``other_rank``. Rank 0
         logs the agreement."""
-        process = desync or any(c != "spans" for c in votes.values())
+        process = desync or any(c not in STEP_CLASSES for c in votes.values())
         refused = ", ".join(f"rank {r} {c}" for r, c in sorted(votes.items()))
         if desync:
             refused += f"{'; ' if refused else ''}ranks at different agreement counts"
@@ -2325,7 +2343,8 @@ class W0:
                 "every later step" if process else "the step",
             )
         if not process:
-            self._count(d.phase, "stock:dup_pages")
+            step_cls = next(c for c in STEP_CLASSES if c in votes.values())
+            self._count(d.phase, STEP_CLASSES[step_cls])
             return
         self.entry_off = f"refused before entry: {refused}"
         if cls == "error":
@@ -2549,7 +2568,7 @@ class W0:
             d, sp, _host(x, live_rows), mixed, streams, outs, stats, live_rows
         )
         inputs = w0_check.step_inputs(bad["entry streams"], live_rows, self.k + 1)
-        self._judge(d, inputs, bad, finite)
+        inputs = self._judge(d, inputs, bad, finite)
         self._drain()
         # The program's sink row past the step's last (pad request 64's, row
         # 256) has no writer and varies between calls (Flash Ruling 167 L799):
@@ -2560,7 +2579,7 @@ class W0:
                 f"the step's {int(self.binding.rows)}"
             )
         if inputs.unjudged:
-            self._log_unjudged(d, planted)
+            self._log_unjudged(d, inputs, planted)
             return mixed_s, streams_s
         # Each class's compare stats hold a row per span slot, zeros where the
         # slot is unused: the GDN spans lie layer-major over every request
@@ -2570,11 +2589,11 @@ class W0:
         slots = sp.gdn_pages.size // len(self.gdn_prefixes)
         gdn_at = np.nonzero(
             (sp.gdn_pages >= 0)
-            & ~np.isin(np.arange(sp.gdn_pages.size) % slots, inputs.excluded)
+            & ~np.isin(np.arange(sp.gdn_pages.size) % slots, inputs.left_out)
         )[0]
         left = (
             self._left_out_pages(d, inputs)
-            if inputs.excluded.size and (kv is not None or keys is not None)
+            if inputs.left_out.size and (kv is not None or keys is not None)
             else np.zeros(0, np.int64)
         )
 
@@ -2608,19 +2627,24 @@ class W0:
             row_norms=norm_stats,
             sink_lens=[c + self.k + 1 for c in d.ctx for _ in range(self.k + 1)],
             sink_ratio=self.binding.ratio,
-            judged=inputs.judged if inputs.excluded.size else None,
+            judged=inputs.judged if inputs.left_out.size else None,
         )
-        self._log_shadow(d, verdict, planted)
+        self._log_shadow(d, verdict, planted, inputs)
         return mixed_s, streams_s
 
-    def _judge(self, d: Pending, inputs, bad: dict, finite: str) -> None:
-        """Flash Ruling 210 L968 on a shadow step, on every rank: logs a step
-        that is not judged (no live row with finite entry streams; "inputs
-        invalid", with the FINITE counts) or one judged with requests left
-        out (the rows and the requests by name), counts it, and hands the
-        watch the judged rows and the row refusals its drain reads: judged
-        rows non-finite on the program's side alone (``ROWS_PROGRAM_ONLY``)
-        or on stock's alone (``ROWS_STOCK_ONLY``)."""
+    def _judge(self, d: Pending, inputs, bad: dict, finite: str):
+        """Flash Ruling 210 L968 and Flash Ruling 213 L985 on a shadow step, on
+        every rank: leaves out the requests with finite entry streams that
+        hold a row non-finite on both sides (both non-finite), logs a step
+        whose every request has invalid inputs ("inputs invalid", with the
+        FINITE counts), one judged with requests left out for their inputs
+        (the rows and the requests by name) and the both non-finite requests
+        by name (``_log_both``), counts them, and hands the watch the judged
+        rows and the row refusals its drain reads: rows with finite entry
+        streams non-finite on the program's side alone
+        (``ROWS_PROGRAM_ONLY``) or on stock's alone (``ROWS_STOCK_ONLY``).
+        Returns the step's inputs with the both non-finite requests left
+        out."""
         window = self.k + 1
         step = self.program_steps
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
@@ -2631,10 +2655,13 @@ class W0:
                 for q in sorted({int(r) for r in reqs})
             ]
 
+        program_only, stock_only, both_rows = w0_check.judged_sides(bad, inputs.judged)
+        inputs = w0_check.both_nonfinite(inputs, both_rows)
         left_out = names(inputs.excluded)
-        self.watch.count_inputs(d.phase, inputs, left_out)
+        both = names(inputs.both)
+        self.watch.count_inputs(d.phase, inputs, left_out, both)
         log = logger.warning if d.phase == "serving" else logger.info
-        if inputs.unjudged:
+        if inputs.all_invalid:
             log(
                 "q38 W0 INPUTS INVALID (%s, shadow %d, program step %d, rank %d, "
                 "live %d): every live request holds a row whose entry stream is "
@@ -2665,8 +2692,10 @@ class W0:
                 left_out,
                 int(inputs.excluded.size) * window,
                 int(inputs.judged.size),
-                d.num_reqs - int(inputs.excluded.size),
+                d.num_reqs - int(inputs.left_out.size),
             )
+        if inputs.both.size:
+            self._log_both(d, inputs, both_rows, both, step, rank)
         refusals = []
         program_only, stock_only, _ = w0_check.judged_sides(bad, inputs.judged)
         for cls, rows, label, side in (
@@ -2699,46 +2728,102 @@ class W0:
                 )
             )
         self.watch.judge(step, d.phase, d.req_ids, window, inputs.judged, refusals)
+        return inputs
+
+    def _log_both(self, d: Pending, inputs, rows, names, step: int, rank: int):
+        """The requests left out as both non-finite (Flash Ruling 213 L985):
+        expected in warm-up, whose pool is uninitialised past what the warm-up
+        wrote; on a serving step a served fault (stock's result non-finite
+        from a finite entry stream), logged at warning with the requests by
+        name. Neither refuses."""
+        rows = np.asarray(rows, np.int64)
+        if d.phase == "serving":
+            logger.warning(
+                "q38 W0 SERVED FAULT both non-finite (serving, shadow %d, program "
+                "step %d, rank %d, live %d): %d requests %s hold a row with finite "
+                "entry streams whose stock result is non-finite, the program's too "
+                "(rows %s); left out of the compare on both sides and of the pass "
+                "and fail counts; no refusal",
+                self.shadows,
+                step,
+                rank,
+                d.num_reqs,
+                int(inputs.both.size),
+                names,
+                w0_check.rows_text(rows),
+            )
+            return
+        logger.info(
+            "q38 W0 BOTH NON-FINITE (%s, shadow %d, program step %d, rank %d, live "
+            "%d): %d requests %s hold a row with finite entry streams non-finite on "
+            "both stock's and the program's side (rows %s); left out of the compare "
+            "on both sides and of the pass and fail counts; expected in warm-up "
+            "(the pool is uninitialised past what the warm-up wrote)",
+            d.phase,
+            self.shadows,
+            step,
+            rank,
+            d.num_reqs,
+            int(inputs.both.size),
+            names,
+            w0_check.rows_text(rows),
+        )
 
     def _left_out_pages(self, d: Pending, inputs) -> np.ndarray:
-        """The pool pages a judged step's left-out requests write through: the
-        pages their QSA owner tables name, less every page a judged request's
-        tables name (a table row can hold stale entries past its blocks) and
-        page 0 (the pads)."""
+        """The pool pages a judged step's left-out requests (of either class)
+        write through: the pages their QSA owner tables name, less every page
+        a judged request's tables name (a table row can hold stale entries
+        past its blocks) and page 0 (the pads)."""
         from vllm.forward_context import get_forward_context
 
         tables = self.owners.read(get_forward_context().attn_metadata)
-        judged = np.setdiff1d(np.arange(d.num_reqs), inputs.excluded)
-        out = [t[:, inputs.excluded].reshape(-1) for t in tables.values()]
+        left = inputs.left_out
+        judged = np.setdiff1d(np.arange(d.num_reqs), left)
+        out = [t[:, left].reshape(-1) for t in tables.values()]
         keep = [t[:, judged].reshape(-1) for t in tables.values()]
         return np.setdiff1d(np.concatenate(out), np.concatenate([*keep, [0]]))
 
-    def _log_unjudged(self, d: Pending, planted: str | None) -> None:
+    def _log_unjudged(self, d: Pending, inputs, planted: str | None) -> None:
         """A shadow step not judged (Flash Ruling 210 L968): no verdict, so it
         counts neither as a pass nor as a failure, and a plant on it is
         neither caught nor missed."""
+        counts = w0_check.gate3_counts(inputs, None)
+        if not planted:
+            self.watch.count_gate3(d.phase, counts)
         if self.tp is not None and int(self.tp.rank_in_group) != 0:
             return
+        why = (
+            "inputs invalid"
+            if inputs.all_invalid
+            else f"no request left to compare ({int(inputs.excluded.size)} inputs "
+            f"invalid, {int(inputs.both.size)} both non-finite)"
+        )
         logger.info(
-            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): inputs invalid, no compare",
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s; %s, no compare",
             f"PLANT UNJUDGED ({planted})" if planted else "UNJUDGED",
             d.phase,
             self.shadows,
             d.num_reqs,
+            w0_check.gate3_text(counts),
+            why,
         )
 
     def _shadow_prepare(self, d: Pending, positions, kw):
-        """A shadow step's rank-local work before entry: the GDN spans saved,
+        """A shadow step's rank-local work before entry: the device's
+        contexts, the program's capacity check on them, the GDN spans saved,
         gate 4's before-checksums, the host operands and the write set, the
         check that its spans can be saved and restored, the KV and key spans
         saved, the host pack uploaded, the device queue drained. Returns
-        (``ShadowPrep``, None), or (None, "spans") on a serving step whose
-        spans cannot be saved and restored; the pool is not written."""
+        (``ShadowPrep``, None), (None, "capacity") on a step the program's
+        tables cannot hold, or (None, "spans") on a serving step whose spans
+        cannot be saved and restored; the pool is not written."""
         from vllm.forward_context import get_forward_context
 
         from vllm_torchtpu.utils import synchronize_tensors
 
         reject_span = self._true_context(d)
+        if self._capacity(d):
+            return None, "capacity"
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
         read = md[self.gdn_prefixes[0]].mamba_slot_read_offsets
@@ -2851,6 +2936,31 @@ class W0:
             ),
             None,
         )
+
+    def _capacity(self, d: Pending) -> str:
+        """Why the program's tables cannot hold the step's live contexts (the
+        program's capacity check, Flash Ruling 213 L986: a request that needs
+        more than gcap groups, contexts within 4 tokens of the model's length
+        limit), or "". The check is the same on every rank; the ranks still
+        agree on it before entry (class ``capacity``), stock runs the step on
+        every rank, and a later step without the request enters again."""
+        if self.capacity_check is None or not d.ctx:
+            return ""
+        why = self.capacity_check(d.ctx)
+        if why:
+            top = int(np.argmax(d.ctx))
+            logger.warning(
+                "q38 W0 CAPACITY (%s, rank %d, live %d): %s (largest context %d, "
+                "request %s); this rank refuses the step before entry, stock runs "
+                "it",
+                d.phase,
+                0 if self.tp is None else int(self.tp.rank_in_group),
+                d.num_reqs,
+                why,
+                int(d.ctx[top]),
+                d.req_ids[top] if top < len(d.req_ids) else f"request {top}",
+            )
+        return why
 
     def _true_context(self, d: Pending) -> tuple[int, int] | None:
         """Sets the shadow step's contexts (``d.ctx``) to the device's (Flash
@@ -3001,9 +3111,16 @@ class W0:
             "; ".join(parts),
         )
 
-    def _log_shadow(self, d: Pending, verdict, planted: str | None) -> None:
+    def _log_shadow(self, d: Pending, verdict, planted: str | None, inputs) -> None:
+        """A judged shadow step's verdict with gate 3's columns (Flash Ruling
+        213 L985): its requests judged and equal or judged and different (the
+        verdict places them all), left out for invalid inputs, left out as
+        both non-finite."""
         if d.phase == "serving":
             self.verdicts.append((self.shadows, verdict.passed, planted))
+        counts = w0_check.gate3_counts(inputs, verdict.passed)
+        if not planted:
+            self.watch.count_gate3(d.phase, counts)
         if self.tp is not None and int(self.tp.rank_in_group) != 0:
             return
         if planted:
@@ -3012,11 +3129,12 @@ class W0:
         else:
             state = "PASS" if verdict.passed else "FAIL"
         logger.info(
-            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): %s; metrics %s",
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s; %s; metrics %s",
             state,
             d.phase,
             self.shadows,
             d.num_reqs,
+            w0_check.gate3_text(counts),
             "; ".join(verdict.reasons) or "all within bounds",
             verdict.metrics,
         )

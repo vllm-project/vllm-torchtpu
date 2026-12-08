@@ -349,6 +349,10 @@ class Program(Protocol):
     # The ex.meta lane counting timed-out hand-off polls (Flash Ruling 170
     # L814); None when its cut names none.
     timeout_lane: Any
+    # (ex.meta row 0 lane, value) its liveness marker, written every step
+    # whatever the live count (Flash Ruling 213 L985 (ii)); None when its cut
+    # declares none.
+    marker: tuple[int, int] | None
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -360,6 +364,13 @@ class Program(Protocol):
     def static_tables(self, device: Any, rank: int) -> dict[str, torch.Tensor]: ...
 
     def host_step(self, step: HostStep) -> dict[str, np.ndarray]: ...
+
+    # Why its tables cannot hold a step of the live contexts ``ctx`` (any
+    # order), or "" (Flash Ruling 211 L975, Flash Ruling 213 L986), and how
+    # it checks that (``capacity_form``, logged at arm).
+    def capacity(self, ctx: Sequence[int]) -> str: ...
+
+    capacity_form: str
 
     def jax_fn(self, mesh: Any, axis: str) -> Any: ...
 
@@ -578,7 +589,9 @@ class TestDoubleProgram:
     fin_live = None
     reset_flags = ()
     timeout_lane = None
+    marker = None
     rank_order = None
+    capacity_form = "none (the test double's tables hold any context)"
 
     def __init__(
         self, binding: Binding, *, page_rows: int, ssm_rows: int, conv_rows: int
@@ -665,6 +678,9 @@ class TestDoubleProgram:
         if layout != self.layout:
             raise ValueError(f"rank {rank}'s static layout differs from rank 0's")
         return {"serve:static": torch.from_numpy(flat).to(device)}
+
+    def capacity(self, ctx: Sequence[int]) -> str:
+        return ""
 
     def host_step(self, step: HostStep) -> dict[str, np.ndarray]:
         """The host-filled operands: each live request's context length, and
