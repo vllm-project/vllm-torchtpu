@@ -1658,7 +1658,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
         )
 
     def runs_batched_rpa_schedule(self) -> bool:
-        return False
+        """Whether forward runs the batched RPA kernel in one pass, whose
+        schedule capacity the runner sizes with the kernel's
+        `schedule_capacity` to refuse a step that would overflow it. The PCP
+        streaming kernel, the two DCP passes, the bundled block-major kernel,
+        the head-dim-64 kernel and a local draft kernel schedule otherwise."""
+        other_kernel = (
+            self._pcp_streaming
+            or self.dcp_world_size > 1
+            or self.rpa_kernel_bundled is not None
+            or self.head_size == 64
+        )
+        return self._kernel_entry is _pallas_rpa_kernel_batched and not other_kernel
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         """Process sinks after model loading - convert to float32 as required
