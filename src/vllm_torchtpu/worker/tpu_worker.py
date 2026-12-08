@@ -1008,12 +1008,15 @@ class TPUWorker(WorkerBase):
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
         _release_free_host_heap()
-        if getattr(self.vllm_config, "weight_transfer_config", None) is not None:
+        weight_transfer_config = getattr(
+            self.vllm_config, "weight_transfer_config", None
+        )
+        if weight_transfer_config is not None:
             from vllm.distributed.weight_transfer import WeightTransferEngineFactory
 
             wt_device = self.devices[0] if self.devices else torch.device("tpu")
             self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
-                self.vllm_config.weight_transfer_config,
+                weight_transfer_config,
                 self.vllm_config,
                 wt_device,
                 self.model_runner.get_model(),
