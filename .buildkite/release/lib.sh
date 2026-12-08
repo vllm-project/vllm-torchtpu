@@ -192,9 +192,10 @@ digest_of() {
 
 # Push <image:tag> and print the digest reference the registry gave it. Push
 # output goes to stderr, so `ref="$(push_and_digest ...)"` gets only the ref.
+# It runs inside $(...), where set -e is off, so every step dies on failure.
 push_and_digest() {
     local image_tag="$1" ref
-    docker push "${image_tag}" >&2
+    docker push "${image_tag}" >&2 || die "pushing ${image_tag} failed."
     ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${image_tag}" \
         | grep -m 1 "^${image_tag%:*}@sha256:")" \
         || die "no ${image_tag%:*} digest after the push."
@@ -206,7 +207,8 @@ push_and_digest() {
 build_and_push() {
     local target="$1" image_tag="$2"
     shift 2
-    ./docker/build_image.sh --target "${target}" -t "${image_tag}" "$@" >&2
+    ./docker/build_image.sh --target "${target}" -t "${image_tag}" "$@" >&2 \
+        || die "building ${image_tag} failed."
     push_and_digest "${image_tag}"
 }
 

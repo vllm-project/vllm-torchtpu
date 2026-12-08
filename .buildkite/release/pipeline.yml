@@ -54,7 +54,7 @@ steps:
   # promoted in GAR; only this queue can read the Docker Hub token.
   - label: ":docker: Docker Hub nightly (qualified by vllm-torchtpu-nightly)"
     key: nightly_dockerhub
-    if: build.env("NIGHTLY_DOCKERHUB_IMAGE") != null
+    if: build.branch == "main" && build.env("NIGHTLY_DOCKERHUB_IMAGE") != null
     concurrency: 1
     concurrency_group: vllm-torchtpu-dockerhub-nightly
     agents:
