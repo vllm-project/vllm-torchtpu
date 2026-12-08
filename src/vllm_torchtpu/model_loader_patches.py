@@ -1139,7 +1139,6 @@ def _evict_checkpoint_page_cache(files: list[str]) -> None:
 @dataclasses.dataclass(frozen=True)
 class _DraftShardFilterContext:
     shared_keys: tuple[str, ...] = ()
-    speculative_method: str | None = None
 
 
 _draft_load_tls = threading.local()
@@ -1153,19 +1152,13 @@ def _current_draft_load_context() -> _DraftShardFilterContext | None:
 @contextlib.contextmanager
 def draft_weight_load_context(
     shared_keys: tuple[str, ...] = (),
-    speculative_method: str | None = None,
 ):
     """Propagates draft weight-sharing context to model loader shard filters."""
     stack = getattr(_draft_load_tls, "stack", None)
     if stack is None:
         stack = []
         _draft_load_tls.stack = stack
-    stack.append(
-        _DraftShardFilterContext(
-            shared_keys=tuple(shared_keys),
-            speculative_method=speculative_method,
-        )
-    )
+    stack.append(_DraftShardFilterContext(shared_keys=tuple(shared_keys)))
     try:
         yield
     finally:
@@ -1307,8 +1300,11 @@ def _filter_draft_safetensors_files(
 def patch_draft_indexed_shard_loading() -> None:
     """Filter draft model loads to only shards referenced in safetensors index.
 
-    Guarded dynamically by ``envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS``.
+    Enabled by ``envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS`` (default off).
     """
+    if not envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS:
+        return
+
     from vllm.config import ModelConfig
     from vllm.model_executor.model_loader import default_loader as dl
     from vllm.model_executor.model_loader import runai_streamer_loader as rsl
@@ -1333,15 +1329,13 @@ def patch_draft_indexed_shard_loading() -> None:
             res = dl_orig_prepare(self, *args, **kwargs)
             if not envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS:
                 return res
-            if not (isinstance(res, tuple) and len(res) == 4):
-                return res
             hf_folder, hf_weights_files, use_safetensors, index_file = res
             if not use_safetensors or len(hf_weights_files) <= 1:
                 return res
             state = getattr(self, "_draft_shard_filter_state", None)
             model, model_config = state if state is not None else (None, None)
             is_draft = (
-                getattr(model_config, "runner_type", None) == "draft"
+                model_config.runner_type == "draft"
                 if model_config is not None
                 else _current_draft_load_context() is not None
             )
@@ -1391,14 +1385,14 @@ def patch_draft_indexed_shard_loading() -> None:
             state = getattr(self, "_draft_shard_filter_state", None)
             model, model_config = state if state is not None else (None, None)
             is_draft = (
-                getattr(model_config, "runner_type", None) == "draft"
+                model_config.runner_type == "draft"
                 if model_config is not None
                 else _current_draft_load_context() is not None
             )
             if not is_draft:
                 return hf_weights_files
             model_or_path = args[0] if args else kwargs.get("model_or_path", "")
-            local_model = getattr(model_config, "model", None)
+            local_model = model_config.model if model_config is not None else None
             hf_folder = (
                 local_model
                 if isinstance(local_model, str) and os.path.isdir(local_model)
