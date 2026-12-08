@@ -119,3 +119,147 @@ def test_unparseable_proc_falls_back_to_the_root(tmp_path, text):
     root = tmp_path / "cg"
     _write(root, {"memory.current": 9, "memory.peak": 10, "memory.max": 11})
     assert _cgroup_memory(str(root), _proc(tmp_path, text))["source"] == "v2:root"
+
+
+def test_scheduler_telemetry_counters_and_period_gating(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from vllm_torchtpu.offload import raiden_connector as rc
+    from vllm_torchtpu.offload.raiden_connector import (
+        GPULoadStoreSpec,
+        RaidenOffloadingWorkerMetadata,
+        TPURaidenOffloadingScheduler,
+    )
+    from vllm_torchtpu.offload.raiden_store import (
+        AdmissionOp,
+        FinishedJob,
+        RaidenLoadStoreSpec,
+    )
+
+    sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    sched.config = SimpleNamespace(num_workers=2)
+    sched._fence_pending = {}
+    manager = MagicMock()
+    manager.is_job_launched.return_value = False
+    manager.poll_finished_jobs.return_value = []
+    sched._raiden_manager = manager
+
+    clock = [100.0]
+    monkeypatch.setattr(rc.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        rc,
+        "_cgroup_memory",
+        lambda: {"current": 2 << 30, "peak": 3 << 30, "max": 8 << 30, "source": "v2"},
+    )
+    logged: list[str] = []
+    monkeypatch.setattr(rc.logger, "info", lambda fmt, msg: logged.append(fmt % msg))
+
+    # Disabled when period <= 0.
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TELEMETRY_S", "0")
+    sched._maybe_log_telemetry()
+    clock[0] = 500.0
+    sched._maybe_log_telemetry()
+    assert logged == []
+
+    # Enabled with 60s period: first line waits a full period, then logs once
+    # per period.
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TELEMETRY_S", "60")
+    clock[0] = 100.0
+    def _gpu_spec(ids):
+        return GPULoadStoreSpec(
+            np.array(ids, dtype=np.int64),
+            group_sizes=[len(ids)],
+            block_indices=[0],
+        )
+
+    load_job = SimpleNamespace(
+        req_id="req-1",
+        src_spec=RaidenLoadStoreSpec(keys=[b"k1", b"k2"], pinned=True),
+        dst_spec=_gpu_spec([10, 11]),
+    )
+    store_ok = SimpleNamespace(
+        src_spec=_gpu_spec([20, 21, 22]),
+        dst_spec=RaidenLoadStoreSpec(keys=[b"s1", b"s2", b"s3"]),
+    )
+    store_cancel = SimpleNamespace(
+        src_spec=_gpu_spec([30]),
+        dst_spec=RaidenLoadStoreSpec(keys=[b"c1"]),
+    )
+    parent_meta = rc.OffloadingConnectorMetadata(
+        load_jobs={1: load_job},
+        store_jobs={2: store_ok, 3: store_cancel},
+        jobs_to_flush=set(),
+    )
+    monkeypatch.setattr(
+        rc.OffloadingConnectorScheduler,
+        "build_connector_meta",
+        lambda self, scheduler_output: parent_meta,
+    )
+    monkeypatch.setattr(
+        rc.OffloadingConnectorScheduler,
+        "update_connector_output",
+        lambda self, connector_output: None,
+    )
+
+    sched.build_connector_meta(SimpleNamespace())
+    assert logged == []  # First call only arms _telemetry_next = 100 + 60.
+
+    # Fence acks complete store job 2 -> submits store.
+    sched.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(fenced_jobs={2: 2})
+        )
+    )
+
+    # Next step: cancel parked store 3, complete store 2 and failed load 1.
+    parent_meta = rc.OffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={},
+        jobs_to_flush={3},
+    )
+    manager.poll_finished_jobs.return_value = [
+        FinishedJob(job_id=2, op=AdmissionOp.STORE, success=True),
+        FinishedJob(
+            job_id=1,
+            op=AdmissionOp.LOAD,
+            req_id="req-1",
+            success=False,
+            failed_device_block_ids=[11],
+        ),
+    ]
+    clock[0] = 159.0
+    sched.build_connector_meta(SimpleNamespace())
+    assert logged == []  # Still before 160.0.
+
+    manager.poll_finished_jobs.return_value = []
+    parent_meta = rc.OffloadingConnectorMetadata(
+        load_jobs={}, store_jobs={}, jobs_to_flush=set()
+    )
+    clock[0] = 160.0
+    sched.build_connector_meta(SimpleNamespace())
+    assert len(logged) == 1
+    assert sched.telemetry == {
+        "loads": 1,
+        "load_keys": 2,
+        "loads_done": 1,
+        "failed_load_blocks": 1,
+        "stores": 1,
+        "store_keys": 3,
+        "stores_done": 1,
+        "stores_cancelled": 1,
+    }
+    assert "loads=1" in logged[0]
+    assert "failed_load_blocks=1" in logged[0]
+    assert "stores_cancelled=1" in logged[0]
+    assert "mem_current=2.0GiB" in logged[0]
+
+    # Does not log again until another full period elapses.
+    clock[0] = 219.0
+    sched._maybe_log_telemetry()
+    assert len(logged) == 1
+    clock[0] = 220.0
+    sched._maybe_log_telemetry()
+    assert len(logged) == 2
