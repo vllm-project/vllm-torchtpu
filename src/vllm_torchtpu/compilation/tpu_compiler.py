@@ -223,6 +223,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
+    # The steps the pipeline engine keeps in flight beyond the stages: it
+    # bounds host-side queues and the HBM reserve estimate, and reaches
+    # compiled programs only via the KV block count, already hashed through
+    # cache_config.num_gpu_blocks below. Ignoring it keeps a retune from
+    # recompiling unless the KV block count changes.
+    "TPU_PP_BUFFERED_EXTRA_STEPS",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
