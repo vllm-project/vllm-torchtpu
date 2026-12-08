@@ -1632,13 +1632,15 @@ def export(
     compile_env_fn = getattr(model, "compile_env", None)
     if callable(compile_env_fn):
         xla_options = {**xla_options, **dict(compile_env_fn())}
-    if xla_options:
-        metadata_doc["compile_options"]["env_option_overrides"] = xla_options
     libtpu_args_fn = getattr(model, "libtpu_init_args", None)
     if callable(libtpu_args_fn):
-        extra_init_args = list(libtpu_args_fn())
-        if extra_init_args:
-            metadata_doc["compile_options"]["libtpu_init_args"] = extra_init_args
+        for token in libtpu_args_fn():
+            if not token.startswith("--xla_"):
+                continue
+            name, sep, value = token.removeprefix("--").partition("=")
+            xla_options[name] = _option_value(value) if sep else True
+    if xla_options:
+        metadata_doc["compile_options"]["env_option_overrides"] = xla_options
     device_assignment_fn = getattr(model, "device_assignment", None)
     if callable(device_assignment_fn):
         assignment = device_assignment_fn()
