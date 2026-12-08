@@ -35,7 +35,9 @@ What stays here is model-owned, each behind its reference env flag:
   TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS choose what warm-up compiles
   (`skip_verify_precompile`, `precompile`);
 - the top-p-only sampler variant in the rejection sampler (no request sets
-  top-k) and TPU_SAMPLER_TOP_P_KERNEL (experimental `sample/`);
+  top-k; the stock sampler's is the shared `sampler_top_p_only` feature that
+  `minimax_m3.shared_features` turns on) and TPU_SAMPLER_TOP_P_KERNEL
+  (experimental `sample/`);
 - the fused non-greedy verify the plan's ``spec_verify`` slot picks
   (`spec_verify.FusedSpecVerify`; `sample_verify_chunk`, `precompile`), on
   the runner's sampling parameters and draws (`runner/spec_verify_inputs.py`);

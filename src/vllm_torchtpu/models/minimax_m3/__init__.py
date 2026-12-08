@@ -134,4 +134,7 @@ def shared_features(vllm_config) -> dict:
         "detok_prime_suffix": bool(envs.VLLM_TPU_DETOK_PRIME_SUFFIX),
         "segment_tokenize": bool(envs.VLLM_TPU_SEGMENT_TOKENIZE),
         "token_padding_reuse": bool(envs.TPU_HOST_TOKEN_PADDING_REUSE),
+        # The served reference sampled top-p only (no top-k bisection) when no
+        # request sets top-k; it had no flag for it.
+        "sampler_top_p_only": True,
     }
