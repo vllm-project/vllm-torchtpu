@@ -137,7 +137,6 @@ def _iter_layer_tensors(
     if (
         state_primary_only
         and layer_name.endswith(_DSV4_STATE_CACHE_SUFFIX)
-        and isinstance(layer_cache, tuple)
         and len(tensors) > 1
     ):
         return (tensors[0],)

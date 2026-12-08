@@ -609,15 +609,12 @@ class TPUMooncakeConnectorScheduler:
         self.dp_rank, self.dp_rank_local, self.dp_size = _resolve_dp_coords(vllm_config)
         self.tp_size = int(pc.tensor_parallel_size) if pc is not None else 1
 
-        self.ctrl_endpoints: list[str] = [
-            f"tcp://{config.remote_hosts[r]}:"
-            f"{
-                _compute_ctrl_port(
-                    config.ctrl_port_base, self.dp_rank_local, self.tp_size, r
-                )
-            }"
-            for r in range(self.tp_size)
-        ]
+        self.ctrl_endpoints: list[str] = []
+        for r in range(self.tp_size):
+            port = _compute_ctrl_port(
+                config.ctrl_port_base, self.dp_rank_local, self.tp_size, r
+            )
+            self.ctrl_endpoints.append(f"tcp://{config.remote_hosts[r]}:{port}")
 
         self.reqs_to_send: dict[ReqId, MooncakeP2PSendMeta] = {}
         self.reqs_to_load: dict[ReqId, MooncakeP2PLoadMeta] = {}
