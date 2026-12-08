@@ -746,8 +746,9 @@ def test_owner_tables_in_the_programs_block_order():
     assert own.pairs == tuple(f"pair{m}" for m in range(6))
     assert own.groups == ("group0", "group1")
     assert own.rings[11] == "model.layers.47.self_attn.raw_ring"
+    # The metadata builder's form: [rows x width] flat, rows its seq_lens'.
     md = {
-        n: SimpleNamespace(block_tables=torch.full((4, 3 + i % 2), i))
+        n: _flat_md(torch.full((4, 3 + i % 2), i))
         for i, n in enumerate(own.pairs + own.groups + own.rings)
     }
     got = own.read(md)
@@ -758,13 +759,22 @@ def test_owner_tables_in_the_programs_block_order():
     assert got["pair_tables"][0, 0].tolist() == [0, 0, 0, 0]
     assert got["key_tables"].shape == (2, 4, 4) and got["ring_tables"].shape[0] == 12
     assert got["ring_tables"][11, 2].tolist()[:3] == [19, 19, 19]
-    # The engine's raw rings hold one state slot a request (resource gate B
-    # j-75e22df2: Compare's engine_state reads ring_tables[:, :live, 0]).
-    for o, n in enumerate(own.rings):
-        md[n] = SimpleNamespace(block_tables=torch.arange(4) + 10 * o)
-    rings = own.read(md)["ring_tables"]
-    assert rings.shape == (12, 4, 1) and rings.dtype == np.int32
-    assert rings[:, :3, 0].tolist()[11] == [110, 111, 112]
+    # A raw ring's state slot is its row's entry 0 (Compare's engine_state
+    # reads ring_tables[:, :live, 0]), at a row width of one or more.
+    for width in (1, 32):
+        for o, n in enumerate(own.rings):
+            t = torch.zeros((4, width), dtype=torch.int32)
+            t[:, 0] = torch.arange(4) + 10 * o
+            md[n] = _flat_md(t)
+        rings = own.read(md)["ring_tables"]
+        assert rings.shape == (12, 4, width) and rings.dtype == np.int32
+        assert rings[:, :3, 0].tolist()[11] == [110, 111, 112]
+    md[own.rings[0]] = SimpleNamespace(
+        block_tables=torch.zeros(10, dtype=torch.int32),
+        seq_lens=torch.zeros(4, dtype=torch.int32),
+    )
+    with pytest.raises(ValueError, match="is not 4 request rows"):
+        own.read(md)
     bad = list(attns)
     bad[3] = attn(3, main="pair9")
     with pytest.raises(ValueError, match="pair 1: main owners"):
@@ -773,6 +783,97 @@ def test_owner_tables_in_the_programs_block_order():
     bad[9] = attn(9, comp="group0")
     with pytest.raises(ValueError, match="owner group 1"):
         w0_tables.owner_tables(bad)
+
+
+def _flat_md(table: torch.Tensor) -> SimpleNamespace:
+    """A group's forward-context metadata as the attention metadata builder
+    lays it: the [rows, width] table flattened, ``seq_lens`` one a row."""
+    rows = int(table.shape[0])
+    return SimpleNamespace(
+        block_tables=table.to(torch.int32).reshape(-1),
+        seq_lens=torch.full((rows,), 16, dtype=torch.int32),
+    )
+
+
+def _warmup_step_spans(tables, live, ctx=16):
+    """W0's KV and ring spans of a warm-up decode step from the owner tables:
+    on DCP member 0 every request's window rows [ctx, ctx + W) of its pair
+    pages (Compare's qsa_kvrow at 512-token pages), and every request's ring
+    rows of every QSA layer (its ring table's entry 0)."""
+    pt, rt = tables["pair_tables"], tables["ring_tables"]
+    kvrow = np.stack(
+        [
+            [int(pt[m, j, 0]) * 512 + ctx + r for j in range(live) for r in range(W)]
+            for m in range(pt.shape[0])
+        ]
+    )
+    kv_pages, kv_rows = w0_tables.kv_spans(kvrow, np.full(pt.shape[0], live * W), 512)
+    ring_pages = rt[:, :live, 0].reshape(-1).astype(np.int32)
+    rings = ("rings", ring_pages, np.zeros_like(ring_pages), w0_tables.RING_ROWS)
+    return kv_pages, kv_rows, rings
+
+
+def test_owner_tables_read_the_warmup_step_flat_tables_by_request_row():
+    """The 33-request warm-up decode step: every (owner, request) on a block of
+    its own (_warmup_block_ids), each group's table flat at the builder's row
+    widths (main KV 128, compressed keys 512, rings 32 at 128-token alignment)
+    over 64 request rows. The read gives request j its own row, so W0's KV and
+    ring spans share no row. Control: the flat tables read [entries, 1], as on
+    j-a8bfef26, hand request 0's row to the first 33 requests; requests 1-32
+    land on page 0 and the same spans hold duplicate rows (ranks 0 and 4 name
+    the KV spans first, the other ranks, with no KV rows, the rings)."""
+    names = [f"model.layers.{3 + 4 * o}.self_attn" for o in range(12)]
+    attns = [
+        SimpleNamespace(
+            prefix=n,
+            main_cache_name=names[o // 2 * 2],
+            compressed_cache_name=names[o // 8 * 8] + ".compressed_k",
+        )
+        for o, n in enumerate(names)
+    ]
+    own = w0_tables.owner_tables(attns)
+    owners = own.pairs + own.groups + own.rings
+    widths = [128] * len(own.pairs) + [512] * len(own.groups) + [32] * len(own.rings)
+    live, rows = 33, 64
+    md = {}
+    for k, (n, width) in enumerate(zip(owners, widths)):
+        t = torch.zeros((rows, width), dtype=torch.int32)
+        t[:live, 0] = 1 + torch.arange(live) * len(owners) + k
+        md[n] = _flat_md(t)
+    got = own.read(md)
+    for kind, names_k in (
+        ("pair_tables", own.pairs),
+        ("key_tables", own.groups),
+        ("ring_tables", own.rings),
+    ):
+        for o, n in enumerate(names_k):
+            k = owners.index(n)
+            assert got[kind][o, :live, 0].tolist() == [
+                1 + j * len(owners) + k for j in range(live)
+            ]
+    kv_pages, kv_rows, rings = _warmup_step_spans(got, live)
+    none = np.zeros(0, np.int32)
+    assert w0_step.disjoint_spans(none, kv_pages, kv_rows, [rings]) == ""
+    assert w0_step.disjoint_spans(none, none, none, [rings]) == ""
+
+    def entries_read(names_k):
+        tabs = [
+            md[n].block_tables.reshape(md[n].block_tables.shape[0], -1) for n in names_k
+        ]
+        return torch.stack(tabs).numpy()
+
+    old = {
+        "pair_tables": entries_read(own.pairs),
+        "ring_tables": entries_read(own.rings),
+    }
+    assert old["pair_tables"][0, :live, 0].tolist() == [1] + [0] * (live - 1)
+    kv_pages, kv_rows, rings = _warmup_step_spans(old, live)
+    assert w0_step.disjoint_spans(none, kv_pages, kv_rows, [rings]) == (
+        "792 KV spans hold duplicate rows"
+    )
+    assert w0_step.disjoint_spans(none, none, none, [rings]) == (
+        "396 rings spans hold duplicate rows"
+    )
 
 
 def test_disjoint_spans():
