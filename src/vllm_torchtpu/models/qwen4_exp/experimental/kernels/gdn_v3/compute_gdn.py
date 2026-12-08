@@ -303,12 +303,14 @@ def _chunk_intra_direct(
     g_cum_sum_log_t: jax.Array,  # [heads_v, 1, chunk]
     beta_t: jax.Array,  # [heads_v, 1, chunk]
     cfg: config.GDNConfig,
+    gating_cols: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, ...]:
     """State-independent intra-chunk prep for the direct-solve GDN path.
 
     Factorizes K @ K^T once per KQ head group (`ed54e5b64e`) and omits the
     triangular inverse buffer `t_inv` (`fab1042538`). The gating columns keep
-    the width `g_cum_sum_log` comes in (see `_lane_broadcast_cols`).
+    the width `g_cum_sum_log` comes in (see `_lane_broadcast_cols`), or are
+    `gating_cols` (forward, backward) when the caller laid them out.
     """
     chunk = g_cum_sum_log_t.shape[-1]
     # [heads_v, chunk, chunk]
@@ -317,8 +319,11 @@ def _chunk_intra_direct(
     # [heads_v, 1, 1]
     g_cum_sum_last = g_cum_sum_log_t[..., -1:]
     # [heads_v, chunk, 1 or n]
-    gating_backward = jnp.exp(g_cum_sum_last - g_cum_sum_log)
-    gating_forward = jnp.exp(g_cum_sum_log)
+    if gating_cols is None:
+        gating_backward = jnp.exp(g_cum_sum_last - g_cum_sum_log)
+        gating_forward = jnp.exp(g_cum_sum_log)
+    else:
+        gating_forward, gating_backward = gating_cols
     # [heads_v, 1, 1]
     gating_last = jnp.exp(g_cum_sum_last)
 
@@ -523,12 +528,20 @@ def _chunked_gdn_direct_wide(
     """The direct-solve chunk with its per-head gates laid out by one 2D
     transpose (rows) and lane broadcasts (v_head_dim-wide columns)."""
     num_v = cfg.num_v_heads
-    g_cum_sum_log = _lane_broadcast_cols(g_cum_sum_rows, num_v, cfg.v_head_dim)
+    g_cum_sum_log = _lane_broadcast_cols(g_cum_sum_rows, num_v, cfg.chunk_size)
+    # Exponentiate the [chunk, heads] rows before the lane broadcast, not the
+    # [heads, chunk, v_head_dim] columns after it.
+    gating_cols = (
+        _lane_broadcast_cols(jnp.exp(g_cum_sum_rows), num_v, cfg.v_head_dim),
+        _lane_broadcast_cols(
+            jnp.exp(g_cum_sum_rows[-1:] - g_cum_sum_rows), num_v, cfg.v_head_dim
+        ),
+    )
     beta_large = _lane_broadcast_cols(beta_rows, num_v, cfg.v_head_dim)
     g_cum_sum_log_t = jnp.transpose(g_cum_sum_rows)[:num_v, None, :]
     beta_t = jnp.transpose(beta_rows)[:num_v, None, :]
     parts = _chunk_intra_direct(
-        q_large, k_large, g_cum_sum_log, g_cum_sum_log_t, beta_t, cfg
+        q_large, k_large, g_cum_sum_log, g_cum_sum_log_t, beta_t, cfg, gating_cols
     )
     return _chunk_inter_direct(
         q_large, k_large, v_large, beta_large, *parts, state_prev, cfg
