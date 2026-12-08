@@ -677,6 +677,30 @@ def _spec_warmup_all_token_ids(
     }
 
 
+def _warmup_block_ids(
+    first: int, group_nblks: list[int], count: int
+) -> list[tuple[list[int], ...]]:
+    """Gives ``count`` synthetic warmup requests block ids from ``first`` on,
+    each KV cache group of each request a run no other group or request holds.
+
+    vLLM's hybrid allocator draws every group's blocks from one pool, and the
+    unified pool lays block b of every group on the same pages of each cache
+    tensor: one id in two groups puts a GDN layer's state on another layer's
+    state or on attention KV, so the step reads states it never wrote. Returns
+    one tuple a request, its group runs in ``group_nblks`` order; the next
+    free id is ``first + count * sum(group_nblks)``."""
+    stride = sum(group_nblks)
+    out = []
+    for j in range(count):
+        lo = first + j * stride
+        runs = []
+        for g_nblk in group_nblks:
+            runs.append(list(range(lo, lo + g_nblk)))
+            lo += g_nblk
+        out.append(tuple(runs))
+    return out
+
+
 @contextmanager
 def _suspend_kv_transfer_group() -> Iterator[None]:
     """Hide the process-global connector during worker-local warmup."""
@@ -8988,15 +9012,15 @@ class TPUModelRunner(GPUModelRunner):
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
         max_pos = min(self.max_model_len, P + n_decode * (1 + K))
         # Per-group block counts in the group's own block-table units (see
-        # _warmup_one_spec_request); the per-request stride uses the widest
-        # group so every group's ranges stay disjoint across requests.
+        # _warmup_one_spec_request); each group of each request takes a run of
+        # its own (_warmup_block_ids).
         group_nblks = [
             group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
-        nblk = max(group_nblks)
+        stride = sum(group_nblks)
         top = int(self.kv_cache_config.num_blocks)
-        if top <= R * nblk + 1:
+        if top <= R * stride + 1:
             logger.warning("skip spec-decode warmup R=%d: not enough kv blocks", R)
             return
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
@@ -9016,9 +9040,9 @@ class TPUModelRunner(GPUModelRunner):
             # indexed-KV halt even though they are inside the allocated pool.
             # Warmup runs before serving, with no live scheduler requests;
             # reserve block 0 and keep each synthetic request's range disjoint.
+            blocks = _warmup_block_ids(1, group_nblks, R)
             new_reqs = []
             for j, rid in enumerate(rids):
-                lo = 1 + j * nblk
                 new_reqs.append(
                     NewRequestData(
                         req_id=rid,
@@ -9028,9 +9052,7 @@ class TPUModelRunner(GPUModelRunner):
                         mm_features=[],
                         sampling_params=sp,
                         pooling_params=None,
-                        block_ids=tuple(
-                            list(range(lo, lo + g_nblk)) for g_nblk in group_nblks
-                        ),
+                        block_ids=blocks[j],
                         num_computed_tokens=0,
                         lora_request=None,
                     )
@@ -9090,18 +9112,18 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
-                mix_nblk = max(mix_nblks)
+                mix_stride = sum(mix_nblks)
                 variants = [[P_mix]]
                 if self.max_num_reqs >= R + 2 and P_mix >= 2 * P:
                     variants.append([P_mix // 2, P_mix - P_mix // 2])
                 prev_ids: list[str] = []
-                base_lo = 1 + R * nblk
+                base_lo = 1 + R * stride
                 for vi, plist in enumerate(variants):
-                    if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
+                    if top <= base_lo + (vi + 1) * len(plist) * mix_stride + 1:
                         break
                     extras = []
                     for k_, Pk in enumerate(plist):
-                        lo = base_lo + (vi * 2 + k_) * mix_nblk
+                        lo = base_lo + (vi * 2 + k_) * mix_stride
                         extras.append(
                             NewRequestData(
                                 req_id=f"{mix_rid}{vi}_{k_}",
@@ -9109,9 +9131,7 @@ class TPUModelRunner(GPUModelRunner):
                                 mm_features=[],
                                 sampling_params=sp,
                                 pooling_params=None,
-                                block_ids=tuple(
-                                    list(range(lo, lo + g_nblk)) for g_nblk in mix_nblks
-                                ),
+                                block_ids=_warmup_block_ids(lo, mix_nblks, 1)[0],
                                 num_computed_tokens=0,
                                 lora_request=None,
                             )
