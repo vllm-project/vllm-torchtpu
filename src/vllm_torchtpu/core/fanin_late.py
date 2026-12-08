@@ -340,15 +340,15 @@ def _patch_engine_core_proc() -> None:
     EngineCoreProc.__init__ = __init__  # type: ignore[method-assign]
 
 
-def patch_fanin_late() -> bool:
+def patch_fanin_late() -> None:
     """Install the engine_core patch; a no-op unless VLLM_TPU_FANIN_LATE=1."""
     if not enabled():
-        return False
+        return
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
     orig = MultiprocExecutor.collective_rpc
     if getattr(orig, _PATCH_FLAG, False):
-        return True
+        return
     if getattr(
         orig, "__module__", ""
     ) != "vllm.v1.executor.multiproc_executor" or hasattr(orig, "__wrapped__"):
@@ -356,7 +356,7 @@ def patch_fanin_late() -> bool:
             "VLLM_TPU_FANIN_LATE refused: MultiprocExecutor.collective_rpc is "
             "already wrapped; replies are read as before"
         )
-        return False
+        return
     sha = source_sha256(orig)
     if sha != SOURCE_SHA256:
         logger.warning(
@@ -365,7 +365,7 @@ def patch_fanin_late() -> bool:
             sha[:12],
             SOURCE_SHA256[:12],
         )
-        return False
+        return
     fn = make_collective_rpc()
     fn.__wrapped__ = orig
     MultiprocExecutor.collective_rpc = fn  # type: ignore[method-assign]
@@ -373,4 +373,3 @@ def patch_fanin_late() -> bool:
     logger.info(
         "VLLM_TPU_FANIN_LATE=1: step replies of non-output ranks are read one call late"
     )
-    return True
