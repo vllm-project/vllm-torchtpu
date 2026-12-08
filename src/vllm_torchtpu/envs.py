@@ -2914,7 +2914,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "<rows>/<rows>/..." the step uses the smallest such row count that
     # holds its decode rows (a lax.switch in the same program, so no extra
     # compiled programs). Rows are independent: same outputs bit for bit.
-    # Multiples of 8 below the static count; empty (default) = off.
+    # Multiples of 8 below the static count; empty (default) = off. A 0
+    # bucket skips the decode rows' attention on steps that have none (P/D
+    # prefill steps).
     "TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS": env_str(
         "TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS", ""
     ),

@@ -16,9 +16,11 @@ decode rows in the smallest configured row count that holds them.
 
 - (host devices, interpret) `attend_and_merge` and `attend_and_merge_indexed`
   at DCP 4 give the same output bits with the flag off and with a bucket that
-  holds the step's decode rows (decode rows not first: the scatter merge), and
-  with a bucket too small for them (the full-size branch).
-- The spec is parsed at trace time: multiples of 8 below the static rows.
+  holds the step's decode rows (decode rows not first: the scatter merge),
+  with a bucket too small for them (the full-size branch), and with the 0
+  bucket ("0/8") on a step with and without decode rows (the skipped branch).
+- The spec is parsed at trace time: multiples of 8 (0 included) below the
+  static rows.
 - The 4-bit DCP4 op keeps its compiled region's placeholder lists with the
   flag off and on, and traces under ``torch.compile(fullgraph=True)`` with it
   on (the flag and its log live in the JAX body, which Dynamo never runs).
@@ -62,8 +64,11 @@ _SCRIPT = textwrap.dedent(
     cat = lambda i, src: jnp.concatenate([c[i] for c in src])
 
     # (q_lens, overlap settings): 1 + 3 + 1 = 5 decode rows fit the 8-row
-    # bucket; 4 + 3 + 4 = 11 do not (the full-size branch).
-    for q_lens, overlaps in (([1, 130, 3, 1], ("0", "1")), ([4, 130, 3, 4], ("0",))):
+    # bucket; 4 + 3 + 4 = 11 do not (the full-size branch); no request of
+    # <= DECODE_ROWS tokens: no decode rows (the 0 bucket).
+    cases = (([1, 130, 3, 1], ("0", "1")), ([4, 130, 3, 4], ("0",)),
+             ([9, 130, 12, 9], ("0", "1")))
+    for q_lens, overlaps in cases:
         t.Q_LENS = q_lens
         rng, num_tokens, meta = t._setup(7, dcp)
         layer = t._layer(rng, num_tokens, dcp, g, "fp4")
@@ -96,15 +101,17 @@ _SCRIPT = textwrap.dedent(
             os.environ["TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES"] = overlap
             run = indexed if overlap == "1" else base
             res = {}
-            for spec in ("", "8"):
+            for spec in ("", "8", "0/8"):
                 os.environ["TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS"] = spec
                 jax.clear_caches()  # the flag is read when the program is traced
                 res[spec] = np.asarray(jax.jit(run)().astype(jnp.float32))
                 print(q_lens, overlap, repr(spec), seen[-1], flush=True)
-            assert seen[-2] == (16, []) and seen[-1] == (16, [8]), seen[-2:]
+            assert [b for _, b in seen[-3:]] == [[], [8], [0, 8]], seen[-3:]
             a = res[""]
             assert np.all(np.isfinite(a[: sum(t.Q_LENS)])) and np.abs(a).sum() > 0
-            assert np.array_equal(a, res["8"]), (q_lens, overlap, float(np.abs(a - res["8"]).max()))
+            for spec in ("8", "0/8"):
+                assert np.array_equal(a, res[spec]), (
+                    q_lens, overlap, spec, float(np.abs(a - res[spec]).max()))
     print("OK")
     """
 )
@@ -129,9 +136,11 @@ def test_decode_buckets_parse(monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS", "256")
     assert H.hp_decode_buckets(512) == [256]
     assert H.hp_decode_buckets(256) == []
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS", "256/128,100,0,512,128")
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS", "256/128,100,512,128")
     assert H.hp_decode_buckets(512) == [128, 256]
     assert H.hp_decode_buckets(384) == [128, 256]
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS", "0/8")
+    assert H.hp_decode_buckets(256) == [0, 8]
 
 
 # --- compiled-region checks of the DCP4 op (torch_tpu) ---
@@ -209,7 +218,7 @@ def test_decode_buckets_keep_placeholders(dcp_op, monkeypatch):
         flag="TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS",
         monkeypatch=monkeypatch,
         num_tokens=NUM_TOKENS,
-        values=("", "256", "128/256"),
+        values=("", "256", "128/256", "0/256"),
     )
 
 

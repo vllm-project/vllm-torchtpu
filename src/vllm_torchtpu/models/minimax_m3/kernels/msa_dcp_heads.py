@@ -1468,9 +1468,10 @@ _decode_buckets_logged = False
 
 def hp_decode_buckets(rows: int) -> list[int]:
     """Smaller row counts for a head-parallel step's decode-row DCP attention
-    (multiples of 8 below the static ``rows = max_num_seqs * decode_rows``),
-    from TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS ("<rows>/<rows>/...", read at
-    trace time through `envs`). Empty -> none."""
+    (multiples of 8 below the static ``rows = max_num_seqs * decode_rows``;
+    0: a step without decode rows skips it), from
+    TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS ("<rows>/<rows>/...", read at trace
+    time through `envs`). Empty -> none."""
     global _decode_buckets_logged
     from vllm_torchtpu import envs
 
@@ -1479,7 +1480,7 @@ def hp_decode_buckets(rows: int) -> list[int]:
         {
             n
             for n in (int(x) for x in spec.split("/") if x.strip())
-            if 0 < n < rows and n % 8 == 0
+            if 0 <= n < rows and n % 8 == 0
         }
     )
     if buckets and not _decode_buckets_logged:
@@ -2068,12 +2069,17 @@ def attend_and_merge(
 
         if not buckets:
             return attend(rows)(q, candidates, q_dec)
+        if buckets[0] == 0:
+            # No decode rows: the merge reads none of the output, so zeros.
+            shape = jax.eval_shape(attend(rows), q, candidates, q_dec)
+            fns = [lambda *_: jnp.zeros(shape.shape, shape.dtype)]
+            fns += [attend(n) for n in (*buckets[1:], rows)]
+        else:
+            fns = [attend(n) for n in (*buckets, rows)]
         # TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: the smallest bucket that
         # holds the step's decode rows (a lax.switch in the same program).
         index = sum((cu_d[-1] > b).astype(jnp.int32) for b in buckets)
-        return jax.lax.switch(
-            index, [attend(n) for n in (*buckets, rows)], q, candidates, q_dec
-        )
+        return jax.lax.switch(index, fns, q, candidates, q_dec)
 
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     hp_args = (q, kv_cache, scale_cache, candidates, seq_lens, block_tables)
