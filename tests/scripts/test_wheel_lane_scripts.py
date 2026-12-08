@@ -15,7 +15,8 @@
 
 The lane runs the release's wheel steps on every CI build. What tells it from a
 release is tested here: the test version, the two script arguments, the shared
-vllm-torchtpu step, and verify_built_wheel on a local version.
+vllm-torchtpu step, verify_built_wheel on a local version, and the smoke test
+of the wheels on a TPU (smoke_test_wheels.sh and wheel_smoke.py).
 """
 
 from __future__ import annotations
