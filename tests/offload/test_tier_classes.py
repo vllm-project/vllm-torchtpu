@@ -483,6 +483,146 @@ def test_prepare_load_merges_key_sources_and_forwards_request_lifecycle():
     assert all("req-life" not in m._live_req_ids for m in tier.managers)
 
 
+def test_tiered_fp4_slots_and_run_fp4_sync(monkeypatch):
+    from vllm_torchtpu.offload import fp4, raiden_connector
+    from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
+    from vllm_torchtpu.offload.tier_classes import (
+        TierClass,
+        TieredOffloadingManager,
+        TierPlan,
+    )
+
+    one = ((0,),)
+    classes = (
+        TierClass("main", 0, "main", (MAIN,), one, 100),
+        TierClass("gdn", 1, "gdn", (GDN_A,), one, 100),
+        TierClass("ple", 2, "ple", (PLE,), one, 100),
+    )
+    plan = TierPlan(classes, budget=0, ratio=2.0, token_blocks=8, checkpoints=4)
+    stores = {c.name: FakeKVCacheStore() for c in classes}
+    managers = [
+        RaidenOffloadingManager(
+            kernel_physical_blocks_capacity=plan.capacity(c),
+            offload_logical_blocks_capacity=plan.capacity(c),
+            device_block_size_factor=1,
+            world_size=1,
+            raiden_controller_port=0,
+            raiden_job_name=f"test-{c.name}",
+            track_held=True,
+            store=stores[c.name],
+            store_types=FAKE_STORE_TYPES,
+        )
+        for c in classes
+    ]
+    # Non-zero offset for gdn verifies global->local slot translation.
+    tier = TieredOffloadingManager(
+        plan, managers, fp4_slots={"main": (0, 2), "gdn": (2, 2)}
+    )
+    assert tier.fp4_total_by_kind() == {"main": 2, "gdn": 2}
+    m1, m2, g1, p1 = _key(1, MAIN), _key(2, MAIN), _key(1, GDN_A), _key(1, PLE)
+
+    # Store binding uses local staging slots (not pool blocks) and refuses when full.
+    slots = tier.fp4_bind_store(10, [m1, m2])
+    assert slots is not None and len(slots) == 2
+    assert tier.fp4_bind_store(11, [_key(3, MAIN)]) is None
+    tier.submit_store_job(10, [m1, m2], [20, 21])
+    insert_call = stores["main"].calls_named("insert")[-1]
+    assert [b.device_block_id for b in insert_call.args[1]] == slots
+    stores["main"].complete_save([_sub(m1), _sub(m2)])
+    (done,) = tier.poll_finished_jobs()
+    assert done.success and tier.fp4_free_by_kind() == {"main": 2, "gdn": 2}
+
+    # GDN store with non-zero global offset passes local slots [0] to stores["gdn"].
+    g_slots = tier.fp4_bind_store(15, [g1])
+    assert g_slots is not None and g_slots[0] in (2, 3)
+    tier.submit_store_job(15, [g1], [40])
+    g_insert = stores["gdn"].calls_named("insert")[-1]
+    assert [b.device_block_id for b in g_insert.args[1]] == [g_slots[0] - 2]
+    stores["gdn"].complete_save([_sub(g1)])
+    (done,) = tier.poll_finished_jobs()
+    assert done.success and tier.fp4_free_by_kind() == {"main": 2, "gdn": 2}
+
+    # Load into FP4 classes lands in local staging slots and emits dequant pairs.
+    _resident(stores["ple"], p1)
+    spec = tier.prepare_load([m1, g1, p1], _ctx("r1"))
+    assert spec.pinned
+    tier.submit_load_job(12, spec.keys, [30, 31, 32], "r1")
+    m_load = stores["main"].calls_named("load")[-1]
+    g_load = stores["gdn"].calls_named("load")[-1]
+    assert m_load.args[1] in ([0], [1])
+    assert g_load.args[1] in ([0], [1])
+    stores["main"].complete_load([_sub(m1)])
+    stores["gdn"].complete_load([_sub(g1)])
+    stores["ple"].complete_load([_sub(p1)])
+    (done,) = tier.poll_finished_jobs()
+    assert done.success
+    dequant, release = tier.take_fp4_dequant()
+    assert len(dequant) == 2 and {b for _, b in dequant} == {30, 31}
+    assert sorted(release) == sorted(s for s, _ in dequant)
+    tier.fp4_give(release)
+    assert tier.fp4_free_by_kind() == {"main": 2, "gdn": 2}
+
+    # Multi-kind load where gdn has no free slot unwinds gdn and releases main's slot.
+    held_g = tier.fp4_bind_store(16, [_key(9, GDN_A), _key(10, GDN_A)])
+    assert held_g is not None and tier.fp4_free_by_kind()["gdn"] == 0
+    spec_ns = tier.prepare_load([m1, g1], _ctx("r-ns"))
+    assert spec_ns.pinned
+    tier.submit_load_job(17, spec_ns.keys, [50, 51], "r-ns")
+    assert tier.fp4_counts["load_no_slot_gdn"] == 1
+    stores["main"].complete_load([_sub(m1)])
+    (done_ns,) = tier.poll_finished_jobs()
+    assert not done_ns.success
+    assert tier.fp4_free_by_kind()["main"] == 2
+    tier.fp4_unbind(16)
+    assert tier.fp4_free_by_kind() == {"main": 2, "gdn": 2}
+
+    # Failed child in an FP4 load releases its staging slots.
+    spec_fail = tier.prepare_load([m1], _ctx("r-fail"))
+    assert spec_fail.pinned
+    tier.submit_load_job(18, spec_fail.keys, [60], "r-fail")
+    stores["main"].complete_load([_sub(m1)], success=False)
+    (done_f,) = tier.poll_finished_jobs()
+    assert not done_f.success
+    assert tier.fp4_free_by_kind() == {"main": 2, "gdn": 2}
+
+    # _run_fp4 must dispatch deferred writes before recording the fence event.
+    events = []
+    pool_t = torch.zeros(1)
+    stage_t = torch.zeros(1)
+    fake_t = NS(
+        owns=lambda s: 0 <= s < 2,
+        staging={0: stage_t},
+        pools={0: pool_t},
+        quantize=lambda pairs: events.append(("quant", list(pairs))),
+        dequantize=lambda pairs: events.append(("dequant", list(pairs))),
+    )
+    monkeypatch.setattr(fp4, "transcoders", lambda: [fake_t])
+    monkeypatch.setattr(
+        raiden_connector,
+        "_enqueue_pool_writes",
+        lambda ts: events.append(("sync", list(ts))),
+    )
+    monkeypatch.setattr(
+        raiden_connector,
+        "_record_fence_event",
+        lambda: events.append(("event",)) or "evt",
+    )
+    conn = object.__new__(raiden_connector.TPURaidenOffloadingConnector)
+    conn._get_connector_metadata = lambda: (
+        raiden_connector.RaidenOffloadingConnectorMetadata(
+            load_jobs={},
+            store_jobs={},
+            fp4_quant=[(5, 0)],
+            fp4_dequant=[(1, 6)],
+            fp4_token=42,
+        )
+    )
+    conn._run_fp4()
+    assert [e[0] for e in events] == ["quant", "dequant", "sync", "event"]
+    assert events[2][1] == [stage_t, pool_t]
+    assert conn._fp4_pending == [(42, "evt")]
+
+
 def test_tier_worker_indexes_group_data_refs_by_offloading_group_id(monkeypatch):
     """A non-prefix-cacheable group at index 0 shifts group_data_refs indices relative
     to kv_cache_groups; _tier_worker must map refs by get_offloading_group_ids."""
@@ -564,6 +704,8 @@ def test_tier_worker_indexes_group_data_refs_by_offloading_group_id(monkeypatch)
 
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: NS(rank_in_group=0))
     monkeypatch.setattr(raiden_store, "RaidenStoreOffloadingWorker", _FakeWorker)
+    monkeypatch.setattr(raiden_store.envs, "VLLM_TPU_OFFLOAD_FP4", False)
+    monkeypatch.setattr(raiden_store.envs, "VLLM_TPU_OFFLOAD_FP4_GDN", False)
 
     spec._tier_worker(kv_caches)
     assert list(created) == ["main"]
@@ -750,3 +892,182 @@ def test_exclusive_restore_tiered_defers_until_parent_verdict():
     assert _sub(a2) in stores["main"].entries
     assert tier.managers[0].excl_stats()["abandoned"] == 1
     assert tier.managers[0].excl_stats()["evicted"] == 1
+
+
+def test_scheduler_fp4_flow_multi_worker_acks_and_deferral():
+    """Scheduler FP4 flow: victim splitting & slot exhaustion, load deferral on
+    quantizing blocks, multi-worker ack gating, has_pending_push_work, and
+    RaidenOffloadingWorkerMetadata.aggregate."""
+    from collections import Counter
+    from types import SimpleNamespace as NS
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.kv_offload.base import GPULoadStoreSpec
+
+    from vllm_torchtpu.offload.raiden_connector import (
+        RaidenOffloadingWorkerMetadata,
+        TPURaidenOffloadingScheduler,
+    )
+    from vllm_torchtpu.offload.raiden_store import (
+        RaidenLoadStoreSpec,
+        RaidenOffloadingManager,
+    )
+    from vllm_torchtpu.offload.tier_classes import (
+        TierClass,
+        TieredOffloadingManager,
+        TierPlan,
+    )
+
+    one = ((0,),)
+    classes = (
+        TierClass("main", 0, "main", (MAIN,), one, 100),
+        TierClass("gdn", 1, "gdn", (GDN_A,), one, 100),
+    )
+    plan = TierPlan(classes, budget=0, ratio=2.0, token_blocks=8, checkpoints=4)
+    stores = {c.name: FakeKVCacheStore() for c in classes}
+    managers = [
+        RaidenOffloadingManager(
+            kernel_physical_blocks_capacity=plan.capacity(c),
+            offload_logical_blocks_capacity=plan.capacity(c),
+            device_block_size_factor=1,
+            world_size=2,
+            raiden_controller_port=0,
+            raiden_job_name=f"test-sched-{c.name}",
+            track_held=True,
+            store=stores[c.name],
+            store_types=FAKE_STORE_TYPES,
+        )
+        for c in classes
+    ]
+    tier = TieredOffloadingManager(
+        plan, managers, fp4_slots={"main": (0, 2), "gdn": (2, 1)}
+    )
+
+    sched = object.__new__(TPURaidenOffloadingScheduler)
+    sched.config = NS(num_workers=2)
+    sched._raiden_manager = tier
+    sched._staged = None
+    sched._write_back = None
+    sched._staged_rescue = False
+    sched._fresh_block_ids = None
+    sched._fence_pending = {}
+    sched._victim = True
+    sched._victim_min_age = 0
+    sched._victim_groups = {MAIN, GDN_A}
+    sched._fp4 = True
+    sched._fp4_token = 0
+    sched._fp4_pending = {}
+    sched._fp4_busy = Counter()
+    sched._fp4_victim_jobs = set()
+    sched._fp4_deferred_loads = []
+    sched._fp4_step_quant = []
+    sched._fp4_step_victims = []
+    next_id = iter(range(100, 200))
+    sched._generate_job_id = lambda: next(next_id)
+
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    from vllm_torchtpu.offload.victim import Victim
+
+    m1, m2 = _key(1, MAIN), _key(2, MAIN)
+    # Victim tap yields 1 main key (fits) and 2 gdn keys (exceeds 1 gdn slot -> cancel).
+    victims_step1 = [
+        Victim(10, make_block_hash_with_group_id(b"hash_0001", MAIN), 0),
+        Victim(20, make_block_hash_with_group_id(b"hash_0001", GDN_A), 0),
+        Victim(21, make_block_hash_with_group_id(b"hash_0002", GDN_A), 0),
+    ]
+    sched._victim_tap = NS(
+        step=1,
+        take=lambda: list(victims_step1),
+        advance=lambda: None,
+    )
+    # Also prepare a load into block 10 (currently quantizing!) for m2.
+    _resident(stores["main"], m2)
+    load_spec = tier.prepare_load([m2], _ctx("r-load"))
+    assert load_spec.pinned
+
+    import numpy as np
+
+    load_job = NS(
+        src_spec=RaidenLoadStoreSpec(keys=load_spec.keys, pinned=True),
+        dst_spec=GPULoadStoreSpec(
+            block_ids=np.array([10], dtype=np.int64),
+            group_sizes=[1],
+            block_indices=[0],
+        ),
+        req_id="r-load",
+    )
+
+    orig_build = OffloadingConnectorScheduler.build_connector_meta
+    orig_has_pending = OffloadingConnectorScheduler.has_pending_push_work
+    orig_update = OffloadingConnectorScheduler.update_connector_output
+    try:
+        OffloadingConnectorScheduler.build_connector_meta = (
+            lambda _self, _so: OffloadingConnectorMetadata(
+                load_jobs={50: load_job}, store_jobs={}
+            )
+        )
+        OffloadingConnectorScheduler.has_pending_push_work = lambda _self: False
+        OffloadingConnectorScheduler.update_connector_output = lambda _self, _out: None
+
+        meta1 = sched.build_connector_meta(NS())
+        assert meta1.fp4_token == 0
+        assert len(meta1.fp4_quant) == 1 and meta1.fp4_quant[0][0] == 10
+        assert sched.telemetry.get("fp4_victim_no_slot_gdn") == 2
+        assert sched.telemetry.get("fp4_loads_deferred") == 1
+        # Store has NOT been submitted yet (waiting for 2 worker acks).
+        assert len(stores["main"].calls_named("insert")) == 0
+        assert len(stores["main"].calls_named("load")) == 0
+        assert sched.has_pending_push_work()
+
+        # Worker metadata aggregation merges fp4_done across workers.
+        w0 = RaidenOffloadingWorkerMetadata(fp4_done={0: 1})
+        w1 = RaidenOffloadingWorkerMetadata(fp4_done={0: 1})
+        agg = w0.aggregate(w1)
+        assert agg.fp4_done == {0: 2}
+
+        # First ack alone does NOT submit the victim store or unblock the load.
+        sched.update_connector_output(NS(kv_connector_worker_meta=w0))
+        assert len(stores["main"].calls_named("insert")) == 0
+        assert len(stores["main"].calls_named("load")) == 0
+        assert 0 in sched._fp4_pending
+
+        # Second ack submits the victim store and unblocks the deferred load.
+        sched.update_connector_output(NS(kv_connector_worker_meta=w1))
+        assert 0 not in sched._fp4_pending
+        assert len(stores["main"].calls_named("insert")) == 1
+        assert len(stores["main"].calls_named("load")) == 1
+        assert not sched._fp4_deferred_loads
+        assert sched.has_pending_push_work()  # _fp4_victim_jobs still active
+
+        # Complete victim store & load; next step drains them.
+        stores["main"].complete_save([_sub(m1)])
+        stores["main"].complete_load([_sub(m2)])
+        victims_step1.clear()
+        OffloadingConnectorScheduler.build_connector_meta = (
+            lambda _self, _so: OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+        )
+        meta2 = sched.build_connector_meta(NS())
+        assert sched.telemetry.get("fp4_victim_saved") == 1
+        assert meta2.fp4_token == 1 and len(meta2.fp4_dequant) == 1
+        assert meta2.fp4_dequant[0][1] == 10
+        # Dequant slot is still held until both workers ack token 1.
+        assert tier.fp4_free_by_kind()["main"] == 1
+        sched.update_connector_output(
+            NS(kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(fp4_done={1: 1}))
+        )
+        assert tier.fp4_free_by_kind()["main"] == 1
+        sched.update_connector_output(
+            NS(kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(fp4_done={1: 1}))
+        )
+        assert tier.fp4_free_by_kind()["main"] == 2
+        assert not sched.has_pending_push_work()
+    finally:
+        OffloadingConnectorScheduler.build_connector_meta = orig_build
+        OffloadingConnectorScheduler.has_pending_push_work = orig_has_pending
+        OffloadingConnectorScheduler.update_connector_output = orig_update

@@ -6691,7 +6691,8 @@ class TPUModelRunner(GPUModelRunner):
         """
         return utils.HbmReserves(
             kv_connector=utils.estimate_kv_connector_hbm_reserve(self.vllm_config)
-            + self._raiden_staging_hbm_reserve_bytes(),
+            + self._raiden_staging_hbm_reserve_bytes()
+            + self._raiden_fp4_hbm_reserve_bytes(),
             lora_slot_write=self.lora_slot_write_hbm_bytes(),
             pp_handoff=self.pp_handoff_hbm_reserve_bytes(),
             routed_experts=routed_experts.hbm_reserve_bytes(
@@ -6726,6 +6727,16 @@ class TPUModelRunner(GPUModelRunner):
                 "does not support this layout"
             )
         return runner_staging_hbm_reserve_bytes(self.vllm_config, self._kv_cache_spec)
+
+    def _raiden_fp4_hbm_reserve_bytes(self) -> int:
+        """The FP4 staging buffers (`offload.fp4`), allocated in register_kv_caches."""
+        from vllm_torchtpu import envs
+
+        if not envs.VLLM_TPU_OFFLOAD_FP4:
+            return 0
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+        return TPURaidenOffloadingConnector.estimate_hbm_reserve_bytes(self.vllm_config)
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()

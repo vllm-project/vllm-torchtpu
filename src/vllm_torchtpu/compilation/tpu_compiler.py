@@ -241,6 +241,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
     "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC",
     "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED",
+    "VLLM_TPU_OFFLOAD_FP4",
+    "VLLM_TPU_OFFLOAD_FP4_SLOTS",
+    "VLLM_TPU_OFFLOAD_FP4_GDN",
+    "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS",
     "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
     "VLLM_TPU_OFFLOAD_TIER_POLICY",
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
@@ -311,6 +315,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
+    # Host offload FP4 transcode custom-op bridges (`jax_op`), compiled with
+    # backend="tpu".
+    "vllm_torchtpu/offload/fp4.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
