@@ -16,7 +16,7 @@
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.utils import largest_divisor
+from vllm_torchtpu.math_utils import largest_divisor
 
 # Rows per sublane group: a row block other than the full dimension must be a
 # multiple of it.

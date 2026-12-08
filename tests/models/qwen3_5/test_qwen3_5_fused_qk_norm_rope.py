@@ -348,8 +348,8 @@ def test_the_patch_runs_the_kernel_for_an_armed_layer(patched, rows, enabled):
 
 
 @pytest.mark.parametrize("rows", [8192, 16384, 16385, 32768])
-def test_every_bucket_runs_the_kernel(rows):
-    """Buckets above the validation entries' largest (8192) run the kernel
+def test_every_bucket_traces_the_kernel(rows):
+    """Buckets above the validation entries' largest (8192) trace the kernel
     too; the op has no row bound. The op is traced for its shapes only."""
     layer = _layer()
     fn = fused._ops[fused._op_key(layer)].fn
@@ -366,15 +366,7 @@ def test_every_bucket_runs_the_kernel(rows):
 
 @pytest.fixture
 def restore_attention(monkeypatch):
-    """Undo whatever a test installs on Qwen3NextAttention, and the GDN
-    routing the Qwen3.5 rule wraps around vLLM's loader post-processing."""
-    from vllm.model_executor.model_loader import base_loader
-
-    monkeypatch.setattr(
-        base_loader,
-        "process_weights_after_loading",
-        base_loader.process_weights_after_loading,
-    )
+    """Undo whatever a test installs on Qwen3NextAttention."""
     monkeypatch.setattr(Qwen3NextAttention, "__init__", Qwen3NextAttention.__init__)
     monkeypatch.setattr(
         Qwen3NextAttention,
@@ -699,8 +691,8 @@ def test_prebuild_arms_a_head_dim_of_128():
 
 
 def test_prebuild_arms_both_backbone_and_eagle_head_graphs():
-    """Because the row-count fork lives inside the lowered JAX op rather than
-    in Python during Dynamo tracing, both 'backbone' and 'eagle_head' arm."""
+    """The op has no row-count fork in Python (the kernel tiles the rows
+    inside qk_norm_rope_gate), so both 'backbone' and 'eagle_head' arm."""
     from vllm.compilation import backends
 
     layer = _layer(fused_qk_norm_rope=False)
