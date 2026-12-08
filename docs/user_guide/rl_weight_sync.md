@@ -5,10 +5,12 @@
 ## Workflow
 
 1. **Query the manifest** from the rollout engine once after initialization:
+
    ```python
    manifests = llm.collective_rpc("get_weight_mapping_manifest")
    manifest_json = manifests[0]
    ```
+
 2. **Convert weights** on the trainer or orchestrator side from Hugging Face format to the worker's post-PWAL layout using `vllm_torchtpu.weight_sync.from_hf(manifest_json, hf_weights)` (or a trainer-side manifest executor).
 3. **Pause generation and clear the prefix cache** (see [Caller Duties](#caller-duties)).
 4. **Install weights** into the live worker parameters:

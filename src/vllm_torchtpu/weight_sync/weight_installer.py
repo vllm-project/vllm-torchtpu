@@ -290,7 +290,7 @@ def install_converted_weights(
     second full copy of the model weights.
     """
     if isinstance(converted_weights, (str, os.PathLike)):
-        from safetensors.torch import load_file
+        from safetensors.torch import load_file  # pyrefly: ignore[missing-import]
 
         weights: Mapping[str, torch.Tensor] = load_file(
             os.fspath(converted_weights), device="cpu"
