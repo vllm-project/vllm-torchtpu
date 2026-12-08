@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """MiniMaxM3Hooks on the stock runner: the top-k choice reaches the rejection
-sampler, a synthetic verify chunk is sampled by the hooks,
-and the verify warm-up replaces the stock sweep."""
+sampler, a synthetic verify chunk is sampled by the hooks, and the verify
+warm-up runs in `precompile`."""
 
 from types import SimpleNamespace
 
@@ -80,24 +80,52 @@ def test_verify_logits_declines_without_synthetic_verify(monkeypatch):
     assert hooks.verify_logits(runner, None, torch.zeros(4, 2), None) is None
 
 
-def test_precompile_verify_runs_the_stock_sweep_with_top_k(monkeypatch):
+def test_verify_warm_up_runs_in_precompile(monkeypatch):
+    """The runner's rejection-sampler sweep runs (the predicate does not skip
+    it) and `precompile` warms its top-p-only variant next to it."""
     monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", False, raising=False)
     hooks = MiniMaxM3Hooks()
     seen = []
     runner = SimpleNamespace(
         _is_async_drafter=True,
+        _mtp_prefill_only=False,
+        _greedy_head_owner=None,
         rejection_sampler=SimpleNamespace(synthetic_mode=False),
-        _precompile_rejection_sampler=lambda: seen.append(
-            ("stock", hooks.verify_applies_top_k)
-        ),
     )
     monkeypatch.setattr(
         hooks, "_precompile_rejection_sampler_top_p", lambda r: seen.append("top_p")
     )
+    monkeypatch.setattr(hooks, "_precompile_synthetic_verify_heads", lambda r, p: None)
     monkeypatch.setattr(hooks, "rejection_sampler_pairs", lambda r: [])
-    hooks.verify_applies_top_k = False
-    assert hooks.precompile_verify(runner) is True
-    assert seen == [("stock", True), "top_p"]
+    assert hooks.skip_verify_precompile(runner) is False
+    hooks.precompile(runner)
+    assert seen == ["top_p"]
+    # Prefill-only MTP warms no verify.
+    seen.clear()
+    runner._mtp_prefill_only = True
+    hooks.precompile(runner)
+    assert seen == []
+
+
+def test_skip_verify_precompile_only_for_the_synthetic_verify_only(monkeypatch):
+    monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", True, raising=False)
+    monkeypatch.setattr(
+        envs, "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", True, raising=False
+    )
+    hooks = MiniMaxM3Hooks()
+    runner = SimpleNamespace(
+        _greedy_head_owner=None,
+        rejection_sampler=SimpleNamespace(synthetic_mode=True),
+    )
+    assert hooks.skip_verify_precompile(runner) is True
+    # A greedy head reaches the runner's sweep shapes: keep it.
+    runner._greedy_head_owner = object()
+    assert hooks.skip_verify_precompile(runner) is False
+    runner._greedy_head_owner = None
+    monkeypatch.setattr(
+        envs, "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", False, raising=False
+    )
+    assert hooks.skip_verify_precompile(runner) is False
 
 
 def test_on_load_installs_the_reference_rejection_sampler(monkeypatch):
