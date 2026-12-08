@@ -8662,6 +8662,22 @@ class TPUModelRunner(GPUModelRunner):
                         (num_tokens, self.vocab_size),
                         dtype=torch.float32,
                     ).to(self.device)
+                    # A probabilistic drafter's verify takes its q
+                    # (`_verify_draft_probs`), a separate program per bucket.
+                    warm_draft_probs = None
+                    if (
+                        isinstance(self.drafter, DSparkProposer)
+                        and self.drafter.probabilistic
+                    ):
+                        from vllm_torchtpu.spec_decode.dspark import (
+                            draft_probs_softmax,
+                        )
+
+                        warm_draft_probs = draft_probs_softmax(
+                            torch.zeros(
+                                target_logits_ng.shape, dtype=torch.bfloat16
+                            ).to(self.device)
+                        )
                     if envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS:
                         unkeyed_variants = self._warm_sampler_variants()
                     else:
@@ -8687,6 +8703,7 @@ class TPUModelRunner(GPUModelRunner):
                             accept_u=warm_accept_u,
                             recover_u=warm_recover_u,
                             do_sampling=True,
+                            draft_probs=warm_draft_probs,
                             **variant,
                         )
                         synchronize_tensors(out)

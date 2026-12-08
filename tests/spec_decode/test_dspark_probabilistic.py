@@ -43,7 +43,7 @@ class _FakeDraft:
 
 
 def _probs_fn():
-    f = dspark._draft_probs_from_logits
+    f = dspark.draft_probs_softmax
     return getattr(f, "_torchdynamo_orig_callable", f)
 
 
@@ -93,7 +93,7 @@ def test_take_draft_probs_maps_rows_by_request(monkeypatch):
         _draft_q=[(q_chunk, 0, ["a", "b"])],
     )
     # Verify order differs from the proposal order; "b" verifies 1 draft.
-    monkeypatch.setattr(dspark, "_draft_probs_from_logits", _probs_fn())
+    monkeypatch.setattr(dspark, "draft_probs_softmax", _probs_fn())
     out = DSparkProposer.take_draft_probs(stub, ["b", "a"], [1, 2], 4)
     flat = q_chunk.reshape(-1, V).float()
     expect_rows = [1 * K + 0, 0 * K + 0, 0 * K + 1, 0]
