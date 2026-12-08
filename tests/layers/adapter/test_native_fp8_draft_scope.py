@@ -116,11 +116,7 @@ def registered(monkeypatch):
 
     # Only attention's own binding: a module first imported during the test
     # (one that builds a pallas op at import) must keep the real jax_op.
-    # attention also reads pallas.pallas (the dtype maps), which stays real.
-    real = attention.pallas
-    monkeypatch.setattr(
-        attention, "pallas", SimpleNamespace(jax_op=fake_jax_op, pallas=real.pallas)
-    )
+    monkeypatch.setattr(attention, "pallas", SimpleNamespace(jax_op=fake_jax_op))
     return out
 
 
