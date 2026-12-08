@@ -608,60 +608,6 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         return fused_moe_gmm(**kwargs)
 
 
-def _nvfp4_scalar_weight_loader(
-    layer: torch.nn.Module,
-    param: torch.nn.Parameter,
-    loaded_weight: torch.Tensor,
-    loaded_shard_id: str | int | tuple[str | int, ...] | None = None,
-    *args: Any,
-    **kwargs: Any,
-) -> None:
-    """Load a 0-d checkpoint scale into its fused shard's slot of ``param``.
-
-    ``input_scale`` and ``weight_scale_2`` hold one scalar per fused shard. Not
-    every linear layer's own loader can place a 0-d scale, so this writes the
-    slot directly. A shard's slot is its position in the layer's ``shard_ids``
-    (``q``/``k``/``v``, merged-column indices, or model-specific names such as
-    MiniMax M3's ``index_q``), which is also the order of its output rows.
-    """
-    assert loaded_weight.numel() == 1, (
-        f"NVFP4 per-tensor scale must be a scalar, got {tuple(loaded_weight.shape)}"
-    )
-    if loaded_shard_id is None:
-        loaded_shard_id = kwargs.get("shard_id")
-    value = loaded_weight.item()
-    if loaded_shard_id is None:
-        # An unfused layer, or a fused layer stored fused on disk with one
-        # scale for all of its shards.
-        param.data.fill_(value)
-        return
-    shard_names = tuple(getattr(layer, "shard_ids", ()))
-    if not shard_names:
-        raise ValueError(
-            f"NVFP4 scale received shard id {loaded_shard_id!r}, "
-            f"but {type(layer).__name__} defines no shard_ids."
-        )
-    assert len(shard_names) == param.shape[0], (
-        f"{param.shape[0]} scale slots for shard ids {shard_names}"
-    )
-    shard_ids = (
-        loaded_shard_id if isinstance(loaded_shard_id, tuple) else (loaded_shard_id,)
-    )
-    if not shard_ids:
-        raise ValueError(
-            f"NVFP4 scale has empty shard id tuple; "
-            f"{type(layer).__name__} has shard ids {shard_names}."
-        )
-    for shard_id in shard_ids:
-        # bool is an int subclass, so True would otherwise match shard 1.
-        if isinstance(shard_id, bool) or shard_id not in shard_names:
-            raise ValueError(
-                f"NVFP4 scale has unknown shard id {shard_id!r}; "
-                f"{type(layer).__name__} has shard ids {shard_names}."
-            )
-        param.data.narrow(0, shard_names.index(shard_id), 1).fill_(value)
-
-
 class _NullInputQuantKernel:
     """Placeholder kernel so upstream create_weights' expose_input_quant_key
     is a no-op. TPU NVFP4 is W4A16: activations are not pre-quantized, so the
@@ -768,33 +714,18 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
 
         self.kernel = _NullInputQuantKernel()
 
-        # Shards of one fused layer may have different global scales;
-        # process_weights_after_loading applies each to its own rows.
-        # Use a named function rather than functools.partial: vLLM's layerwise
-        # reload wrapper reads weight_loader.__name__.
-        def scalar_weight_loader(
-            param: torch.nn.Parameter,
-            loaded_weight: torch.Tensor,
-            loaded_shard_id: str | int | tuple[str | int, ...] | None = None,
-            *args: Any,
-            **kwargs: Any,
-        ) -> None:
-            _nvfp4_scalar_weight_loader(
-                layer, param, loaded_weight, loaded_shard_id, *args, **kwargs
-            )
-
+        # Upstream KNvfp4Static and _DROP_INPUT_SCALE register weight_scale_2
+        # and input_scale as PerTensorScaleParameter using weight_loader_v2,
+        # which places each fused shard's scalar into its own slot.
         if not hasattr(layer, "input_scale"):
             layer.register_parameter(
                 "input_scale",
                 PerTensorScaleParameter(
                     data=torch.full((len(output_partition_sizes),), torch.nan),
-                    weight_loader=scalar_weight_loader,
+                    weight_loader=extra_weight_attrs.get("weight_loader"),
                 ),
             )
 
-        for name in ("input_scale", "weight_scale_2"):
-            if hasattr(layer, name):
-                getattr(layer, name).weight_loader = scalar_weight_loader
         # Upstream allocates weight_scale_2 uninitialized. NaN marks a shard
         # whose global scale the checkpoint never supplied.
         if hasattr(layer, "weight_scale_2"):
