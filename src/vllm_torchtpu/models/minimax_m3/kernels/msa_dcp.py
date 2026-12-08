@@ -41,11 +41,13 @@ and runs both steps per head; the caller all-gathers the new K/V and index
 queries of the group's heads along with the query heads.
 """
 
+import contextlib
 import functools
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
@@ -1455,6 +1457,7 @@ def _class_candidates(
     interpret: bool,
     scale_cache: jax.Array | None,
     scale_row: int | None,
+    scheduling_group_id: int | None = None,
 ) -> jax.Array:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
     head-major) of a prefill-sized step: each `msa_indexer` tile class picks
@@ -1469,6 +1472,9 @@ def _class_candidates(
     `msa.fold_index_heads`' head-major rows cost a 4T-row gather (89.5 us
     per layer at 8K tokens). Rows are scored and picked independently, so
     the picks are the same bits in either order.
+
+    `scheduling_group_id`: the large class's scoring and picks join that XLA
+    scheduling group (the caller's asynchronous call overlaps them).
     """
     num_tokens, num_heads, head_dim = index_q.shape
     if msa_indexer._ROW_ALIGN % num_heads:
@@ -1495,9 +1501,9 @@ def _class_candidates(
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
     picks, cols = [], []
-    for scored, block_q, transposed in (
-        (plan.small(), plan.small_block_q, not plan.token_major),
-        (plan.large(), plan.large_block_q, True),
+    for scored, block_q, transposed, group in (
+        (plan.small(), plan.small_block_q, not plan.token_major, None),
+        (plan.large(), plan.large_block_q, True, scheduling_group_id),
     ):
         # A column's query row sits at offset o of its request's folded rows,
         # token o // G of it: position = len - q_len + o // G. Tile rows
@@ -1511,11 +1517,17 @@ def _class_candidates(
         # A class's scores are padded to its worst-case tile count (the large
         # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in
         # its live tiles only.
-        s, b = candidates(
-            scored.scores if transposed else scored.scores[:, None, :],
-            col_pos,
-            live_rows=scored.num_tiles * block_q,
-        )
+        scores = scored.scores
+        in_group = contextlib.nullcontext()
+        if group is not None:
+            scores = xla_metadata.set_xla_metadata(scores, _scheduling_group_id=group)
+            in_group = xla_metadata.set_xla_metadata(_scheduling_group_id=group)
+        with in_group:
+            s, b = candidates(
+                scores if transposed else scores[:, None, :],
+                col_pos,
+                live_rows=scored.num_tiles * block_q,
+            )
         # A token's G rows are consecutive in every tile (tiles start at
         # multiples of _ROW_ALIGN rows), so its picks move as one row of G
         # lists: a gather of T rows of G * 2 * topk, already token-major,
@@ -1745,6 +1757,7 @@ def candidates_dcp(
     tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     return_scores: bool = False,
     decode_rows: int | None = None,
+    scheduling_group_id: int | None = None,
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
@@ -1753,7 +1766,9 @@ def candidates_dcp(
     per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
     rows of a decode request (1 + speculative tokens); a step with more tokens
     than ``max_num_seqs`` such requests scores per tile class, with no
-    conditional (`msa_indexer.is_prefill_step`)."""
+    conditional (`msa_indexer.is_prefill_step`). `scheduling_group_id`: an
+    XLA scheduling group for the large tile class's scoring and picks
+    (`_class_candidates`); prefill-sized steps only."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -1775,11 +1790,16 @@ def candidates_dcp(
         dcp=dcp,
         interpret=interpret,
     )
-    if msa_indexer.is_prefill_step(
+    prefill = msa_indexer.is_prefill_step(
         num_heads * num_tokens,
         max_num_seqs,
         None if decode_rows is None else num_heads * decode_rows,
-    ):
+    )
+    if scheduling_group_id is not None and not prefill:
+        raise ValueError(
+            f"a scheduling group needs a prefill-sized step, got {num_tokens} tokens"
+        )
+    if prefill:
         if return_scores:
             raise ValueError("return_scores: decode steps only")
         prefill_depth = envs.TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS
@@ -1803,6 +1823,7 @@ def candidates_dcp(
             interpret=interpret,
             scale_cache=scale_cache,
             scale_row=scale_row,
+            scheduling_group_id=scheduling_group_id,
         )
         return packed
     if num_heads == 1:
