@@ -158,7 +158,7 @@ def _picks_conv_state(cfg: config.GDNConfig) -> bool:
     window position, conv input rows in an f32 VMEM ref. Part of the
     VLLM_TPU_GDN_DIRECT_SOLVE prefill stack."""
     return (
-        envs.VLLM_TPU_GDN_DIRECT_SOLVE
+        cfg.direct_solve
         and cfg.mode == config.GDNMode.PER_SEQ
         and cfg.seq_tile_size == 1
         and cfg.window_size == 1

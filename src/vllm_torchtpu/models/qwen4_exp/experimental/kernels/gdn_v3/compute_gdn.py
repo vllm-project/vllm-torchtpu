@@ -219,7 +219,7 @@ def _dot_kq_with_v_heads(
 def _chunk_intra_direct(
     q_large: jax.Array,  # [heads_kq, chunk, kq_head_dim]
     k_large: jax.Array,  # [heads_kq, chunk, kq_head_dim]
-    g_cum_sum_log: jax.Array,  # [heads_v, chunk, 1]
+    g_cum_sum_log: jax.Array,  # [heads_v, chunk, 1 or n >= chunk]: columns
     g_cum_sum_log_t: jax.Array,  # [heads_v, 1, chunk]
     beta_t: jax.Array,  # [heads_v, 1, chunk]
     cfg: config.GDNConfig,
@@ -227,17 +227,20 @@ def _chunk_intra_direct(
     """State-independent intra-chunk prep for the direct-solve GDN path.
 
     Factorizes K @ K^T once per KQ head group (`ed54e5b64e`) and omits the
-    triangular inverse buffer `t_inv` (`fab1042538`).
+    triangular inverse buffer `t_inv` (`fab1042538`). The gating columns keep
+    the width `g_cum_sum_log` comes in (see `_lane_broadcast_cols`).
     """
+    chunk = g_cum_sum_log_t.shape[-1]
     # [heads_v, chunk, chunk]
-    g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t
+    g_cum_sum_diff_log = g_cum_sum_log[..., :chunk] - g_cum_sum_log_t
     gating_map = jnp.exp(g_cum_sum_diff_log)
-    # [heads_v, chunk, 1]
-    gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
-    # [heads_v, chunk, 1]
+    # [heads_v, 1, 1]
+    g_cum_sum_last = g_cum_sum_log_t[..., -1:]
+    # [heads_v, chunk, 1 or n]
+    gating_backward = jnp.exp(g_cum_sum_last - g_cum_sum_log)
     gating_forward = jnp.exp(g_cum_sum_log)
     # [heads_v, 1, 1]
-    gating_last = gating_forward[:, -1:]
+    gating_last = jnp.exp(g_cum_sum_last)
 
     mask_dtype = get_mask_dtype(cfg.dtypes.compute)
     iota_r = jax.lax.broadcasted_iota(mask_dtype, gating_map.shape, 1)
@@ -281,10 +284,10 @@ def _chunk_inter_direct(
     q_large: jax.Array,  # [num_kq_heads, chunk, kq_head_dim]
     k_large: jax.Array,  # [num_kq_heads, chunk, kq_head_dim]
     v_large: jax.Array,  # [num_v_heads, chunk, v_head_dim]
-    beta_large: jax.Array,  # [num_v_heads, chunk, 1]
+    beta_large: jax.Array,  # [num_v_heads, chunk, 1 or v_head_dim]
     gating_beta_k_k_t: jax.Array,  # [num_v_heads, chunk, chunk]
-    gating_forward: jax.Array,  # [num_v_heads, chunk, 1]
-    gating_backward: jax.Array,  # [num_v_heads, chunk, 1]
+    gating_forward: jax.Array,  # [num_v_heads, chunk, 1 or v_head_dim]
+    gating_backward: jax.Array,  # [num_v_heads, chunk, 1 or v_head_dim]
     gating_last: jax.Array,  # [num_v_heads, 1, 1]
     out_qk: jax.Array,  # [num_v_heads, chunk, chunk]
     state_prev: jax.Array,  # [num_v_heads, kq_head_dim, v_head_dim]
@@ -413,6 +416,53 @@ def fused_transpose_broadcast(x: jax.Array, src_dim: int, dst_dim: int) -> jax.A
     return jnp.where(mask, x, 0).sum(axis=src_dim, keepdims=True, dtype=dtype)
 
 
+def _lane_broadcast_cols(rows: jax.Array, num_heads: int, width: int) -> jax.Array:
+    """[chunk, >= num_heads] per-token head values -> [num_heads, chunk, width]
+    columns, each head's values broadcast across `width` lanes.
+
+    One lane broadcast per vreg, materialized once: the masked lane sum of
+    `fused_transpose_broadcast` costs a cross-lane reduction per vreg, and a
+    [heads, chunk, 1] column is broadcast again by every consumer.
+    """
+    chunk = rows.shape[0]
+    cols = [
+        jnp.broadcast_to(rows[:, h : h + 1], (chunk, width)) for h in range(num_heads)
+    ]
+    return jnp.stack(cols, axis=0)
+
+
+def _chunked_gdn_direct_wide(
+    q_large: jax.Array,  # [num_kq_heads, chunk, kq_head_dim]
+    k_large: jax.Array,  # [num_kq_heads, chunk, kq_head_dim]
+    v_large: jax.Array,  # [num_v_heads, chunk, v_head_dim]
+    g_cum_sum_rows: jax.Array,  # [chunk, >= num_v_heads]
+    beta_rows: jax.Array,  # [chunk, >= num_v_heads]
+    state_prev: jax.Array,  # [num_v_heads, kq_head_dim, v_head_dim]
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """The direct-solve chunk with its per-head gates laid out by one 2D
+    transpose (rows) and lane broadcasts (v_head_dim-wide columns)."""
+    num_v = cfg.num_v_heads
+    g_cum_sum_log = _lane_broadcast_cols(g_cum_sum_rows, num_v, cfg.v_head_dim)
+    beta_large = _lane_broadcast_cols(beta_rows, num_v, cfg.v_head_dim)
+    g_cum_sum_log_t = jnp.transpose(g_cum_sum_rows)[:num_v, None, :]
+    beta_t = jnp.transpose(beta_rows)[:num_v, None, :]
+    parts = _chunk_intra_direct(
+        q_large, k_large, g_cum_sum_log, g_cum_sum_log_t, beta_t, cfg
+    )
+    return _chunk_inter_direct(
+        q_large, k_large, v_large, beta_large, *parts, state_prev, cfg
+    )
+
+
+def _gate_cum_sum(gating_log: jax.Array) -> jax.Array:
+    """Cumulative decay over the chunk axis (1) of [num_chunks, chunk, heads]."""
+    g_cum_sum_list = [gating_log[:, :1]]
+    for row in range(1, gating_log.shape[1]):
+        g_cum_sum_list.append(g_cum_sum_list[-1] + gating_log[:, row : row + 1])
+    return jnp.concat(g_cum_sum_list, axis=1)
+
+
 def _chunk_gates(
     gating_log: jax.Array,  # [num_chunks, chunk, aligned_num_v_heads]
     beta: jax.Array,  # [num_chunks, chunk, aligned_num_v_heads]
@@ -425,15 +475,10 @@ def _chunk_gates(
     [num_chunks * num_v_heads, chunk, 1] beta (chunk-major over heads), and
     [num_chunks, chunk, aligned_num_v_heads] dense cumsum before transpose.
     """
-    num_chunks, chunk = gating_log.shape[0], gating_log.shape[1]
+    num_chunks = gating_log.shape[0]
 
-    # Compute cumulative sum of decay.
-    # [num_chunks, 1, aligned_num_v_heads]
-    g_cum_sum_list = [gating_log[:, :1]]
-    for row in range(1, chunk):
-        g_cum_sum_list.append(g_cum_sum_list[-1] + gating_log[:, row : row + 1])
     # [num_chunks, chunk, aligned_num_v_heads]
-    g_cum_sum_log = jnp.concat(g_cum_sum_list, axis=1)
+    g_cum_sum_log = _gate_cum_sum(gating_log)
     g_dense = g_cum_sum_log
 
     if num_chunks > 1:
@@ -628,6 +673,16 @@ def chunked_gdn_per_seq(
 ) -> tuple[jax.Array, jax.Array]:
     """Perform chunked GDN over input [num_heads, chunk, head_dim]."""
 
+    if cfg.direct_solve and cfg.chunk_size <= cfg.v_head_dim:
+        return _chunked_gdn_direct_wide(
+            q_large,
+            k_large,
+            v_large,
+            _gate_cum_sum(gating_log)[0],
+            beta[0],
+            state_prev,
+            cfg,
+        )
     g_cum_sum_log, g_cum_sum_log_t, beta_large, g_dense = _chunk_gates(
         gating_log, beta, cfg
     )
@@ -781,7 +836,7 @@ def chunked_gdn(
             state_prev[idx],
             cfg,
         )
-        if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+        if cfg.direct_solve:
             # The caller stores act_out: cast before the token-major swap, so
             # it shuffles half the vregs. Same values (the cast is elementwise).
             out = out.astype(cfg.dtypes.act_out)
