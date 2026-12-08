@@ -618,7 +618,6 @@ class TestEnvsAndSyntax(unittest.TestCase):
                 )
                 with patch.dict(os.environ, {}, clear=False):
                     os.environ.pop(name, None)
-                    os.environ.pop("QWEN4_EXP_HOST_TIER_POLICY", None)
                     self.assertEqual(getattr(mod, name), default_val, name)
 
             with (

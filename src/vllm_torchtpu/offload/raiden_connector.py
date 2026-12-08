@@ -586,6 +586,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_POLICY=victim "
                     "cannot be combined with store_policy='write_back'"
                 )
+            if spec.staging_blocks:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_POLICY=victim "
+                    "cannot be combined with staged offload (staging_blocks > 0)"
+                )
             self._enable_victim_policy(spec, vllm_config)
         if tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC:
             self._enable_victim_async(tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC)
@@ -1103,15 +1108,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def request_finished(self, request: Request, *args, **kwargs):
         tracker = self.__dict__.get("_superseded_tracker")
         if tracker is not None:
-            prompt = int(
-                getattr(
-                    request,
-                    "num_prompt_tokens",
-                    getattr(request, "num_tokens", 0),
-                )
-                or 0
-            )
-            computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+            prompt = int(request.num_prompt_tokens)
+            computed = int(request.num_computed_tokens)
             completed_prompt = prompt > 0 and computed >= prompt
             tpc = self._state_checkpoint_tpc()
             new_boundary = (max(prompt - 1, 0) // tpc) * tpc if tpc > 0 else 0
@@ -1121,13 +1119,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 completed_prompt=completed_prompt,
             )
             if newly:
-                demote_fn = getattr(self._raiden_manager, "demote_keys", None)
-                if callable(demote_fn):
-                    demoted = int(demote_fn(newly))
-                    if demoted:
-                        self.telemetry["ck_demote_superseded"] = (
-                            self.telemetry.get("ck_demote_superseded", 0) + demoted
-                        )
+                demoted = int(self._raiden_manager.demote_keys(newly))
+                if demoted:
+                    self.telemetry["ck_demote_superseded"] = (
+                        self.telemetry.get("ck_demote_superseded", 0) + demoted
+                    )
         return super().request_finished(request, *args, **kwargs)
     def _build_staged_meta(
         self,
