@@ -142,10 +142,15 @@ def _gmm_layer(
     topk,
     shared_gated,
     routed_scale,
+    mesh_index=None,
+    n_ranks=0,
+    hypercube_max_bytes=0,
 ):
     """Above the cap: the layer as the runner computes it with the kernel off,
     shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
-    rank, inside shard_map."""
+    rank, inside shard_map. With hypercube_max_bytes > 0 (the small TP
+    all-reduce op armed it, self-test passed) the all-reduce takes the same
+    kernels as the TP all-reduce, given this rank's mesh_index."""
     routed = fused_moe_func(
         x,
         w1,
@@ -183,6 +188,17 @@ def _gmm_layer(
             )
             * shared
         )
+    if hypercube_max_bytes > 0:
+        from vllm_torchtpu.kernels.collectives import small_all_reduce
+
+        return small_all_reduce.all_reduce(
+            shared + routed,
+            mesh_index,
+            axis_name=EP_AXIS_NAME,
+            n=n_ranks,
+            max_bytes=0,
+            hypercube_max_bytes=hypercube_max_bytes,
+        )
     return jax.lax.psum(shared + routed, EP_AXIS_NAME)
 
 
@@ -207,6 +223,7 @@ def _layer(
     max_tokens,
     shared_gated=True,
     routed_scale=1.0,
+    hypercube_max_bytes=0,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     Gated layers pass `shared_gate_weight` (13-operand op); ungated layers
@@ -230,6 +247,9 @@ def _layer(
             topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
+            mesh_index=rank[0, :1],
+            n_ranks=n_ranks,
+            hypercube_max_bytes=hypercube_max_bytes,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -277,6 +297,13 @@ def _build_op(
     shared_gated: bool = True,
     routed_scale: float = 1.0,
 ):
+    from vllm_torchtpu.distributed.small_all_reduce import (
+        armed_hypercube_max_bytes,
+    )
+
+    # The GMM path's all-reduce takes the hypercube kernel when the small TP
+    # all-reduce op armed it (on the same EP mesh, after its self-test).
+    hypercube_max_bytes = armed_hypercube_max_bytes()
     key = (
         id(mesh),
         n_ranks,
@@ -285,6 +312,7 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        hypercube_max_bytes,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -298,6 +326,7 @@ def _build_op(
         max_tokens=max_tokens,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
+        hypercube_max_bytes=hypercube_max_bytes,
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a

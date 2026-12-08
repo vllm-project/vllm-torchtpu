@@ -112,6 +112,8 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
+    TPU_SMALL_ALL_REDUCE_MAX_BYTES: int = 0
+    TPU_HYPERCUBE_ALL_REDUCE_MAX_BYTES: int = 0
     USE_MOE_FUSED_EP_KERNEL: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
@@ -893,6 +895,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Required with fp8; see docs/reference/env_vars.md.
     "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE": lambda: (
         float(v) if (v := os.getenv("TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE")) else None
+    ),
+    # TP all-reduces of 2-D bf16 tensors of at most this many bytes per device
+    # run on the two-round Pallas kernel (kernels/collectives/
+    # small_all_reduce.py) instead of an XLA all-reduce; 0 (default) is off.
+    # See docs/reference/env_vars.md.
+    "TPU_SMALL_ALL_REDUCE_MAX_BYTES": env_int("TPU_SMALL_ALL_REDUCE_MAX_BYTES", 0),
+    # TP all-reduces above TPU_SMALL_ALL_REDUCE_MAX_BYTES and up to this many
+    # bytes per device run on the 2-D hypercube Pallas kernel
+    # (kernels/collectives/hypercube_all_reduce.py; tpu7x 2x2x1 only); 0
+    # (default) is off. See docs/reference/env_vars.md.
+    "TPU_HYPERCUBE_ALL_REDUCE_MAX_BYTES": env_int(
+        "TPU_HYPERCUBE_ALL_REDUCE_MAX_BYTES", 0
     ),
     # Run the whole expert-parallel MoE layer -- top-k, dispatch, both expert
     # matmuls, combine, and the cross-rank transport -- as one SPMD Pallas
