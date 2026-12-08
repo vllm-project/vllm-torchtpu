@@ -871,7 +871,7 @@ def ragged_paged_attention(
         need = configs.worst_case_schedule_chunks(cfgs)
         if need > configs.MAX_SCHEDULE_CHUNKS:
             logger.warning_once(
-                "Batched RPA %s: a full batch at the longest context needs %d "
+                "Batched RPA %s: the worst-case batch for this shape needs %d "
                 "schedule chunks of %d steps, but the HBM schedule holds %d. A "
                 "step whose schedule runs past it drops the steps beyond the "
                 "cap: the sequences they cover get no attention output, and "

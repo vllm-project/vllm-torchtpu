@@ -397,7 +397,7 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
     monkeypatch.setattr(
         wrapper,
         "logger",
-        SimpleNamespace(warning_once=lambda msg, *args: calls.append(args)),
+        SimpleNamespace(warning_once=lambda msg, *args: calls.append((msg, args))),
     )
     pages_per_seq, page, tokens = 8192, 128, 1024
     kv_shape = wrapper.get_kv_cache_shape(
@@ -420,5 +420,6 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
         spec((3,), jnp.int32),
     )
     assert bool(calls) == warns, calls
-    for _, need, _, cap in calls:
+    for msg, (_, need, _, cap) in calls:
         assert need > cap == configs.MAX_SCHEDULE_CHUNKS
+        assert "the worst-case batch for this shape needs" in msg
