@@ -49,7 +49,7 @@ import contextlib
 import dataclasses
 import operator
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 import sympy
@@ -91,13 +91,23 @@ def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
     return [value for value in values if value is not None]
 
 
+def _shape_env(values: Iterable[Any]) -> Any | None:
+    """The ShapeEnv of the trace these placeholder values came from, if any:
+    a fake tensor's mode holds it, and so does a SymInt's node."""
+    for value in values:
+        if isinstance(value, torch.SymInt):
+            shape_env = value.node.shape_env
+        else:
+            mode = getattr(value, "fake_mode", None)
+            shape_env = None if mode is None else mode.shape_env
+        if shape_env is not None:
+            return shape_env
+    return None
+
+
 def trace_shape_env(graph: fx.GraphModule) -> Any | None:
     """The ShapeEnv of the trace this graph came from, if it has one."""
-    for value in _placeholder_values(graph):
-        mode = getattr(value, "fake_mode", None)
-        if mode is not None and mode.shape_env is not None:
-            return mode.shape_env
-    return None
+    return _shape_env(_placeholder_values(graph))
 
 
 def _finite(value: Any) -> int | None:
@@ -345,15 +355,7 @@ def _symbol_fate(
     text."""
     if not sources:
         return None
-    shape_env = None
-    for graph_input in inputs:
-        value = graph_input.value
-        if isinstance(value, torch.SymInt):
-            shape_env = value.node.shape_env
-        else:
-            shape_env = getattr(getattr(value, "fake_mode", None), "shape_env", None)
-        if shape_env is not None:
-            break
+    shape_env = _shape_env(graph_input.value for graph_input in inputs)
     if shape_env is None:
         return None
     for symbol, symbol_sources in shape_env.var_to_sources.items():
