@@ -32,6 +32,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     DEFAULT_SEQUENCE_LAYOUT_PROTOCOL,
@@ -56,6 +58,44 @@ def attention_block_table_width(
     )
 
 
+@dataclass(frozen=True)
+class HostScheduleSnapshot:
+    """Immutable host-side scheduling tuples for host-side planning.
+
+    Carried on `AttentionMetadata.host_schedule` and excluded from JAX pytree
+    leaves via `drop_fields`. Intended strictly for host code running outside
+    Dynamo/XLA-compiled forwards (reading per-step tuples inside compiled code
+    would specialize on batch values and trigger recompilation) and before any
+    JAX pytree flatten/unflatten boundary.
+    """
+
+    # Cumulative query token offsets in the flattened batch; length
+    # `target_num_reqs + 1`, with padding slots repeating the last end offset.
+    query_start_loc: tuple[int, ...]
+    # Total sequence lengths after this step (`num_computed + scheduled`);
+    # length `target_num_reqs`, zero-padded for inactive slots. Under
+    # `async_scheduling` with speculative decoding, holds the optimistic host
+    # `seq_lens_np` prior to device-side rejected-token subtraction.
+    seq_lens: tuple[int, ...]
+    # Original prompt lengths (excluding generated tokens); length
+    # `target_num_reqs`, zero-padded for inactive slots.
+    prompt_lens: tuple[int, ...]
+    # 0-based token positions where SWA bounded replay starts (0 when inactive);
+    # length `target_num_reqs`, zero-padded for inactive slots.
+    replay_starts: tuple[int, ...]
+
+    @classmethod
+    def zeros(cls, num_reqs: int) -> HostScheduleSnapshot:
+        """Return an all-zero snapshot representing 0 active requests."""
+        zeros = (0,) * num_reqs
+        return cls(
+            query_start_loc=(0,) * (num_reqs + 1),
+            seq_lens=zeros,
+            prompt_lens=zeros,
+            replay_starts=zeros,
+        )
+
+
 @functools.partial(
     jax.tree_util.register_dataclass,
     data_fields=[
@@ -68,13 +108,16 @@ def attention_block_table_width(
         "mamba_slot_read_offsets",
         "mamba_ckpt_indices",
         "mamba_request_distribution",
+        "mamba_prefill_ckpt_offsets",
+        "mamba_prefill_ckpt_indices",
+        "pcp_metadata",
     ],
     meta_fields=[
         "sequence_layout_kind",
         "sequence_layout_protocol",
         "sequence_layout_version",
     ],
-    drop_fields=["query_start_loc_cpu", "seq_lens_cpu"],
+    drop_fields=["query_start_loc_cpu", "seq_lens_cpu", "host_schedule"],
 )
 @dataclass
 class AttentionMetadata:
@@ -119,12 +162,27 @@ class AttentionMetadata:
     # the first two groups. None unless the model has mamba layers and spec
     # decoding is enabled.
     mamba_request_distribution: jax.Array | torch.Tensor | None = None
+    # (max_num_seqs,) int32: per-request internal prefill checkpoint offset in
+    # logical query tokens (0 if none). None when prefill checkpoints are off.
+    mamba_prefill_ckpt_offsets: jax.Array | torch.Tensor | None = None
+    # (max_num_seqs,) int32: this mamba group's block for the internal prefill
+    # checkpoint (-1 if none). Present iff the group declares prefill
+    # checkpoint blocks and mamba_prefill_ckpt_offsets is set.
+    mamba_prefill_ckpt_indices: jax.Array | torch.Tensor | None = None
+    # PCP manager only (see `runner/pcp/manager.py`); None elsewhere.
+    pcp_metadata: PcpMetadata | None = None
     sequence_layout_kind: str = SequenceLayoutKind.ALL.value
     sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
     sequence_layout_version: int = 1
 
     query_start_loc_cpu: Any = field(init=False)
     seq_lens_cpu: Any = field(init=False)
+    # Host-side scheduling snapshot on SequenceLayoutKind.ALL steps and idle
+    # dp_lockstep ALL-layout dummy runs (all-zero) for HostScheduleModel;
+    # init=False so dataclasses.replace() (e.g. Eagle3 draft loops) resets it
+    # to None instead of copying a stale target snapshot, and drop_fields
+    # excludes it across JAX pytree flatten/unflatten.
+    host_schedule: HostScheduleSnapshot | None = field(default=None, init=False)
 
 
 @dataclass
@@ -136,7 +194,8 @@ class AttentionMetadataBuilderContext:
     the parent runner (seq_lens / query_start_loc) live in TPU's own _cpu
     staging tensors, not parent's CpuGpuBuffers) or that have no
     `CommonAttentionMetadata` equivalent (num_reqs, use_max_model_len,
-    start_index, request_distribution, position_ids_override) live here.
+    start_index, request_distribution, position_ids_override, host_schedule)
+    live here.
     """
 
     num_reqs: int
@@ -146,6 +205,7 @@ class AttentionMetadataBuilderContext:
     query_start_loc: torch.Tensor
     request_distribution: torch.Tensor
     position_ids_override: torch.Tensor | None = None
+    host_schedule: HostScheduleSnapshot | None = None
     # Compact-mamba per-request recurrent-slot ids (device int32, length =
     # target_num_reqs). Only the mamba group's builder reads it; None when the
     # model has no mamba layers. See AttentionMetadata.mamba_state_indices.
@@ -158,6 +218,9 @@ class AttentionMetadataBuilderContext:
     # emits no `mamba_ckpt_indices`.
     mamba_ckpt_window: int = 1
     mamba_request_distribution: torch.Tensor | None = None
+    # Device int32 (target_num_reqs,); populated on main-model steps and dummy
+    # runs when GDN layers declare prefill checkpoint blocks.
+    mamba_prefill_ckpt_offsets: torch.Tensor | None = None
     # Unified pool + spec decode only: the runner seeds this with an empty
     # list and each mamba group's builder appends the per-request state
     # block ids it derived from its block table, so the post-sampling
@@ -181,9 +244,46 @@ class AttentionMetadataBuilderContext:
     # means each build() uploads its own table (standalone builds, tests).
     staged_block_tables: dict | None = None
     # Per-chunk batched unified-pool mamba indices: kv_cache_group_id ->
-    # (state_indices, ckpt_indices | None) from the single
-    # `_staged_walk_products_compiled` program; None -> per-group fallback.
+    # (state_indices, ckpt_indices | None, prefill_ckpt_indices | None) from
+    # the single `_staged_walk_products_compiled` program; None -> per-group
+    # fallback.
     staged_mamba_products: dict | None = None
+
+
+def _gather_prefill_ckpt_ids(
+    table: torch.Tensor,
+    state_cols: torch.Tensor,
+    offsets: torch.Tensor,
+    num_speculative_blocks: int,
+) -> torch.Tensor:
+    """Gathers each row's prefill checkpoint block ID, or -1 if unreserved.
+
+    When reserved, the checkpoint block sits at column state_col - 1 (where
+    state_col = (seq_len - 1) // B). A row is masked to -1 when:
+    - offsets == 0 (which also masks padded rows with stale seq_lens) or
+      state_col == 0.
+    - The column holds the null block (0), meaning MambaManager did not
+      reserve a checkpoint on this step (e.g. non-final chunks under
+      prefix_cache_retention_interval=0 in vLLM #59175).
+    - The block ID at state_col - 1 also appears in
+      [state_col, state_col + num_speculative_blocks]. Because the worker's
+      block table is append-only, a speculative block that MambaManager
+      relocated from state_col - 1 into the new state/speculative tail still
+      lingers at its old column in the worker table.
+    """
+    num_cols = table.shape[1]
+    cols = state_cols - 1
+    has_ckpt = (offsets > 0) & (cols >= 0)
+    safe = torch.where(has_ckpt, cols, torch.zeros_like(cols))
+    ids = torch.gather(table, 1, safe.unsqueeze(1)).squeeze(1)
+    tail_cols = state_cols.unsqueeze(1) + torch.arange(
+        num_speculative_blocks + 1, device=table.device, dtype=state_cols.dtype
+    ).unsqueeze(0)
+    in_row = tail_cols < num_cols
+    tail = torch.gather(table, 1, torch.where(in_row, tail_cols, num_cols - 1))
+    moved = ((tail == ids.unsqueeze(1)) & in_row).any(dim=1)
+    reserved = has_ckpt & (ids != 0) & ~moved
+    return torch.where(reserved, ids, torch.full_like(ids, -1))
 
 
 def _staged_walk_products(
@@ -192,6 +292,7 @@ def _staged_walk_products(
     table_geom: tuple,
     mamba_geom: tuple,
     ckpt_window: int,
+    prefill_ckpt_offsets: torch.Tensor | None = None,
 ) -> tuple:
     """Splits the staged flat block-table buffer into per-group tables and
     derives unified-pool mamba state and checkpoint indices."""
@@ -200,9 +301,10 @@ def _staged_walk_products(
         outs.append(staged_dev[off : off + n * t].clone())
     states = []
     ckpts = []
+    prefill_ckpts = []
     if mamba_geom:
         active = seq_lens > 0
-        for ti, t, bs in mamba_geom:
+        for ti, t, bs, prefill_ckpt_spec_blocks in mamba_geom:
             off, n, _ = table_geom[ti]
             tbl = staged_dev[off : off + n * t].view(n, t)
             state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1).to(
@@ -217,30 +319,149 @@ def _staged_walk_products(
                 in_row = (ckpt_offsets < t) & active.unsqueeze(1)
                 safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
                 ckpts.append(torch.gather(tbl, 1, safe) * in_row)
-    return tuple(outs) + tuple(states) + tuple(ckpts)
+            if (
+                prefill_ckpt_offsets is not None
+                and prefill_ckpt_spec_blocks is not None
+            ):
+                prefill_ckpts.append(
+                    _gather_prefill_ckpt_ids(
+                        tbl,
+                        state_offsets,
+                        prefill_ckpt_offsets,
+                        prefill_ckpt_spec_blocks,
+                    )
+                )
+    return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
     table_geom: tuple,
     mamba_geom: tuple,
     ckpt_window: int,
+    prefill_ckpt_offsets: torch.Tensor | None = None,
 ) -> tuple:
-    """One device program for everything the metadata walk consumes:
-    per-group block-table splits (graph outputs are distinct buffers, so no
-    per-group eager clone) plus the unified-pool mamba state/checkpoint
-    gathers. `table_geom` is `((offset, num_reqs, num_blocks), ...)` in walk
-    order; `mamba_geom` is `((table_geom_index, num_blocks, block_size),
-    ...)`; both are static per padding bucket. Returns `tables... +
-    states... + (ckpts... if ckpt_window > 1)`. Issued for every staged walk
-    (dummy runs included) so warmup and lockstep ranks dispatch the same
-    program sequence.
+    """Fused device program for per-group block-table splits and unified-pool
+    mamba state/checkpoint gathers.
+
+    - table_geom: ((offset, num_reqs, num_blocks), ...) in walk order.
+    - mamba_geom: ((table_geom_index, num_blocks, block_size,
+      prefill_ckpt_spec_blocks), ...), where prefill_ckpt_spec_blocks is the
+      group's speculative block count when it declares prefill checkpoints and
+      None otherwise. Both geoms are static per padding bucket.
+    - Returns: tables + states + (ckpts if ckpt_window > 1) + (prefill_ckpts
+      for declaring groups if prefill_ckpt_offsets is given).
+
+    Issued for every staged walk, dummy runs included, so warmup and lockstep
+    ranks dispatch the same program sequence.
     """
     return _staged_walk_products(
-        staged_dev, seq_lens, table_geom, mamba_geom, ckpt_window
+        staged_dev,
+        seq_lens,
+        table_geom,
+        mamba_geom,
+        ckpt_window,
+        prefill_ckpt_offsets,
     )
+
+
+# Default cap on the number of recycled H2D host buffers registered on a runner.
+# Each metadata walk calls `zeros_h2d_source` at most twice (once for the
+# batched block table in `stage_block_table_uploads` / `build()`, and once for
+# compact Mamba slot indices in `_build_mamba_state_indices`). With MTP /
+# speculative decoding (`num_speculative_tokens` up to ~5), one decode step runs
+# 1 target walk + up to (K + 1) draft walks (+ 1 optional DP dummy walk) ~= 8
+# walks (16 buffers). When `SamplingParams.logprob_token_ids` is active,
+# `token_id_logprobs.stage_chunk_inputs` registers 2-3 more buffers per chunk
+# (`target_ids`, `valid_mask`, and optional `use_custom`), up to ~19 buffers
+# per step. Because draft walks run after the step's input-staging fence is
+# recorded, two consecutive decode steps can hold buffers in flight or in the
+# free list at once (~38 buffers); 64 still provides comfortable headroom.
+#
+# TODO: Extract this non-blocking H2D host-buffer staging, fence-lifetime
+# tracking, and recycling pool into a dedicated standalone class/module in a
+# future refactor instead of spreading the state across `TPUModelRunner` and
+# `attention_metadata`.
+_DEFAULT_MAX_H2D_BUFFERS = 64
+
+
+def _noop_release() -> None:
+    pass
+
+
+def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
+    """`host.to(runner.device, non_blocking=True)`, keeping `host` alive until
+    the runner's next input-staging fence has been synchronized.
+
+    TorchTPU reads the CPU source asynchronously without holding a reference
+    to it, so a per-call buffer would otherwise be freed (and its memory
+    reused) while the transfer is still in flight. The runner moves the
+    `(host, release_cb)` entry from `_unfenced_h2d_sources` to
+    `_fenced_h2d_sources` when it records the fence and invokes `release_cb`
+    once that fence has been waited on. Only buffers registered on `runner`
+    by `zeros_h2d_source` are recycled into `_free_h2d_sources`; one-off
+    tensors use a no-op callback and are dropped after synchronization.
+    """
+    assert host.is_contiguous()
+    recycle = id(host) in runner._registered_h2d_sources
+    if recycle:
+        key = (host.numel(), host.dtype)
+
+        def release_cb() -> None:
+            free = runner._free_h2d_sources.pop(key, None)
+            if free is None:
+                free = []
+            free.append(host)
+            runner._free_h2d_sources[key] = free
+    else:
+        release_cb = _noop_release
+    runner._unfenced_h2d_sources.append((host, release_cb))
+    return host.to(runner.device, non_blocking=True)
+
+
+def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Keep `host` alive until the runner's next input-staging fence has been
+    synchronized, for a host tensor that code outside the runner may upload
+    with `non_blocking=True` (see `stage_h2d_upload`)."""
+    runner._unfenced_h2d_sources.append((host, _noop_release))
+
+
+def zeros_h2d_source(
+    runner: Any,
+    numel: int,
+    dtype: torch.dtype = torch.int32,
+    max_buffers: int = _DEFAULT_MAX_H2D_BUFFERS,
+) -> torch.Tensor:
+    """Return a zeroed 1D CPU buffer of `(numel, dtype)`, recycling one
+    released by `_wait_input_staging_fence` when available.
+
+    Buffers up to `max_buffers` are registered in `runner._registered_h2d_sources`
+    so `stage_h2d_upload` recycles them into `runner._free_h2d_sources` once the
+    fence synchronizes. When `max_buffers` is reached, the least-recently-used
+    buffer in `runner._free_h2d_sources` is popped and unregistered before
+    registering the new buffer, bounding both `_registered_h2d_sources` and
+    `_free_h2d_sources`.
+    """
+    free = runner._free_h2d_sources.get((numel, dtype))
+    if free:
+        buf = free.pop().zero_()
+        if id(buf) in runner._registered_h2d_sources:
+            return buf
+    else:
+        buf = torch.zeros((numel,), dtype=dtype, device="cpu", pin_memory=PIN_MEMORY)
+    if len(runner._registered_h2d_sources) >= max_buffers:
+        for old_key, old_free in list(runner._free_h2d_sources.items()):
+            if old_free:
+                evicted = old_free.pop(0)
+                if not old_free:
+                    del runner._free_h2d_sources[old_key]
+                runner._registered_h2d_sources.discard(id(evicted))
+                break
+    if len(runner._registered_h2d_sources) < max_buffers:
+        runner._registered_h2d_sources.add(id(buf))
+    return buf
 
 
 class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
@@ -260,15 +481,17 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             except Exception:
                 cp_world_size = 1
             self.target_block_size *= cp_world_size
+        # Store num_speculative_blocks for groups declaring prefill checkpoints
+        # (None otherwise) so _gather_prefill_ckpt_ids knows how many trailing
+        # speculative columns to scan for relocated blocks.
+        self.prefill_ckpt_spec_blocks: int | None = (
+            kv_cache_spec.num_speculative_blocks
+            if self.is_mamba_group and kv_cache_spec.num_prefill_checkpoint_blocks > 0
+            else None
+        )
+        self.has_prefill_ckpt_blocks = self.prefill_ckpt_spec_blocks is not None
         # Only mamba/GDN layers consume physical state slot ids; attention
         # groups leave AttentionMetadata.mamba_state_indices None.
-
-        block_table_obj = runner.input_batch.block_table[self.kv_cache_group_id]
-        self.block_tables_cpu = torch.zeros(
-            (runner.max_num_reqs, block_table_obj.max_num_blocks_per_req),
-            dtype=torch.int32,
-            device="cpu",
-        )
 
     def _mamba_row_plan(
         self, ctx: AttentionMetadataBuilderContext, target_num_blocks: int
@@ -387,20 +610,25 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             ).to(runner.device)
             input_positions = ctx.position_ids_override
         else:
-            block_tables = self.block_tables_cpu[:target_num_reqs, :target_num_blocks]
-            block_tables.zero_()
-            source_block_tables = block_table_obj.get_cpu_tensor()
-            block_tables[: ctx.num_reqs, :target_num_blocks] = source_block_tables[
-                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-            ]
+            # Per-call buffer: a later chunk or draft walk must not overwrite a
+            # table whose upload is still in flight (see `stage_h2d_upload`).
+            flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
+            block_tables = flat.view(target_num_reqs, target_num_blocks)
+            # Head-tail PCP layers read block tables inside pcp_metadata.
+            # TODO(weiyulin): Evaluate if we want to derive split/replicated block
+            # tables for pcpmanager from md.blocktable
+            if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
+                source_block_tables = block_table_obj.get_cpu_tensor()
+                block_tables[: ctx.num_reqs, :target_num_blocks] = source_block_tables[
+                    ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+                ]
             # Flatten on CPU before H2D to avoid device-side
             # as_strided/reshape materialization on every decode step.
-            block_tables_dev = block_tables.reshape(-1).to(
-                runner.device, non_blocking=True
-            )
+            block_tables_dev = stage_h2d_upload(runner, flat)
             input_positions = runner.position_ids
 
         mamba_ckpt_indices = None
+        mamba_prefill_ckpt_indices = None
         if not self.is_mamba_group:
             mamba_state_indices = None
         elif ctx.mamba_state_indices is not None:
@@ -423,7 +651,11 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             if staged_products is not None:
                 # Derived in the single `_staged_walk_products_compiled`
                 # program alongside the staged tables.
-                mamba_state_indices, mamba_ckpt_indices = staged_products
+                (
+                    mamba_state_indices,
+                    mamba_ckpt_indices,
+                    mamba_prefill_ckpt_indices,
+                ) = staged_products
             else:
                 block_tables_2d = block_tables_dev.reshape(
                     target_num_reqs, target_num_blocks
@@ -449,6 +681,16 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                         dim=1,
                         index=ckpt_index,
                     ) * cast(torch.Tensor, ckpt_in_row)
+                if (
+                    ctx.mamba_prefill_ckpt_offsets is not None
+                    and self.prefill_ckpt_spec_blocks is not None
+                ):
+                    mamba_prefill_ckpt_indices = _gather_prefill_ckpt_ids(
+                        block_tables_2d,
+                        state_index.squeeze(1),
+                        ctx.mamba_prefill_ckpt_offsets,
+                        self.prefill_ckpt_spec_blocks,
+                    )
             if ctx.unified_mamba_state_indices is not None:
                 # Spec decode: expose this group's state blocks for the
                 # post-sampling read-offset scatter.
@@ -462,8 +704,26 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         else:
             mamba_slot_read_offsets = None
             mamba_request_distribution = None
+        mamba_prefill_ckpt_offsets = (
+            ctx.mamba_prefill_ckpt_offsets if self.has_prefill_ckpt_blocks else None
+        )
+        if mamba_prefill_ckpt_offsets is not None:
+            assert mamba_prefill_ckpt_indices is not None, (
+                "Prefill checkpoints need the unified KV pool."
+            )
 
-        return AttentionMetadata(
+        pcp_metadata = (
+            None
+            if runner.pcp_manager is None
+            else runner.pcp_manager.build_metadata(
+                runner=runner,
+                block_table_obj=block_table_obj,
+                target_num_reqs=target_num_reqs,
+                target_num_blocks=target_num_blocks,
+            )
+        )
+
+        metadata = AttentionMetadata(
             input_positions=input_positions,
             block_tables=block_tables_dev,
             seq_lens=ctx.seq_lens,
@@ -473,10 +733,15 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             mamba_slot_read_offsets=mamba_slot_read_offsets,
             mamba_ckpt_indices=mamba_ckpt_indices,
             mamba_request_distribution=mamba_request_distribution,
+            pcp_metadata=pcp_metadata,
+            mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
+            mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
             sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
             sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
             sequence_layout_version=ctx.sequence_layout_descriptor.version,
         )
+        metadata.host_schedule = ctx.host_schedule
+        return metadata
 
 
 def stage_block_table_uploads(
@@ -487,12 +752,12 @@ def stage_block_table_uploads(
 ) -> None:
     """One batched H2D transfer for every block table a walk will build.
 
-    Packs all participating groups' rows into one flat CPU scratch, transfers
-    once, and hands each group's build() a flat view of its region via
-    `ctx.staged_block_tables` (instead of one small per-group H2D per build).
-    `gids` limits staging to a subset of groups; None stages every group.
-    Dummy runs stage the same layout zero-filled so warmup dispatches the
-    program sequence serving will. Views die with the per-chunk context.
+    Packs all participating groups' rows into one CPU buffer owned by this
+    walk, transfers once, and hands each group's build() a flat view of its
+    region via `ctx.staged_block_tables` (instead of one small per-group H2D
+    per build). `gids` limits staging to a subset of groups; None stages every
+    group. Dummy runs stage the same layout zero-filled so warmup dispatches
+    the program sequence serving will. Views die with the per-chunk context.
     """
     if not runner.attn_groups:
         # Pre-initialization dummy runs build metadata before the KV cache
@@ -517,16 +782,15 @@ def stage_block_table_uploads(
         return
 
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
-    scratch = runner._block_table_stage_cpu
-    if scratch is None or scratch.numel() < total:
-        scratch = torch.zeros(
-            (total,), dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
-        )
-        runner._block_table_stage_cpu = scratch
-    flat = scratch[:total]
-    flat.zero_()
+    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
+    # drains, so a later chunk or draft walk must not refill a shared scratch
+    # (see `stage_h2d_upload`).
+    flat = zeros_h2d_source(runner, total)
 
-    if ctx.position_ids_override is None:
+    # Head-tail PCP layers read block tables inside pcp_metadata.
+    if ctx.position_ids_override is None and (
+        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
+    ):
         offset = 0
         for _, block_table_obj, target_num_blocks in entries:
             rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
@@ -537,9 +801,9 @@ def stage_block_table_uploads(
                 ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
             ]
             offset += num_reqs_padded * target_num_blocks
-    # Dummy runs keep the zeroed scratch: same staged layout, null blocks.
+    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = flat.to(runner.device, non_blocking=True)
+    staged_dev = stage_h2d_upload(runner, flat)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices
@@ -554,12 +818,19 @@ def stage_block_table_uploads(
     # (ctx.mamba_state_indices) wins, otherwise the unified layout derives
     # per-group indices — which is what this precompute batches.
     unified_mamba = ctx.mamba_state_indices is None and runner._unified_kv_layout
-    mamba_geom: list[tuple[int, int, int]] = []
+    mamba_geom: list[tuple[int, int, int, int | None]] = []
     mamba_entry_indices: list[int] = []
     if unified_mamba:
         for i, builder in enumerate(entry_builders):
             if builder.is_mamba_group:
-                mamba_geom.append((i, table_geom[i][2], builder.target_block_size))
+                mamba_geom.append(
+                    (
+                        i,
+                        table_geom[i][2],
+                        builder.target_block_size,
+                        builder.prefill_ckpt_spec_blocks,
+                    )
+                )
                 mamba_entry_indices.append(i)
 
     if len(entries) == 1 and not mamba_geom:
@@ -571,22 +842,19 @@ def stage_block_table_uploads(
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
-    if staged_dev.device.type == "tpu":
-        products = _staged_walk_products_compiled(
-            staged_dev,
-            ctx.seq_lens,
-            tuple(table_geom),
-            tuple(mamba_geom),
-            ctx.mamba_ckpt_window,
-        )
-    else:
-        products = _staged_walk_products(
-            staged_dev,
-            ctx.seq_lens,
-            tuple(table_geom),
-            tuple(mamba_geom),
-            ctx.mamba_ckpt_window,
-        )
+    walk = (
+        _staged_walk_products_compiled
+        if staged_dev.device.type == "tpu"
+        else _staged_walk_products
+    )
+    products = walk(
+        staged_dev,
+        ctx.seq_lens,
+        tuple(table_geom),
+        tuple(mamba_geom),
+        ctx.mamba_ckpt_window,
+        ctx.mamba_prefill_ckpt_offsets,
+    )
 
     n_tables = len(entries)
     n_mamba = len(mamba_geom)
@@ -595,9 +863,24 @@ def stage_block_table_uploads(
     }
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]
-        has_ckpt = ctx.mamba_ckpt_window > 1
-        ckpts = products[n_tables + n_mamba :] if has_ckpt else (None,) * n_mamba
-        ctx.staged_mamba_products = {
-            entries[ei][0]: (states[j], ckpts[j] if has_ckpt else None)
-            for j, ei in enumerate(mamba_entry_indices)
-        }
+        rest = products[n_tables + n_mamba :]
+        if ctx.mamba_ckpt_window > 1:
+            ckpts = rest[:n_mamba]
+            rest = rest[n_mamba:]
+        else:
+            ckpts = (None,) * n_mamba
+        # Prefill checkpoint ids follow, one per group that declares them.
+        prefill_ckpts = iter(rest)
+        ctx.staged_mamba_products = {}
+        for j, ei in enumerate(mamba_entry_indices):
+            prefill_ckpt = (
+                next(prefill_ckpts)
+                if ctx.mamba_prefill_ckpt_offsets is not None
+                and mamba_geom[j][3] is not None
+                else None
+            )
+            ctx.staged_mamba_products[entries[ei][0]] = (
+                states[j],
+                ckpts[j],
+                prefill_ckpt,
+            )

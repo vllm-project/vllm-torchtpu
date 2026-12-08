@@ -31,7 +31,9 @@ The checkpoint stores FP8 weights with either block scales or tensor/channel
 scales. At load time we dequantize those weights to float32, then requantize
 them into the runtime FP8 layout consumed by the Pallas matmul bridge in
 `vllm_torchtpu/layers/adapter/linear_common.py`. Activations are quantized
-dynamically inside the bridge. By default the bridge dispatches to a pure-JAX
+dynamically inside the bridge, except that TPU_FP8_LINEAR_W8A16_MAX_ROWS (off
+by default) keeps bf16 activations (W8A16) for small token buckets on the
+per-channel path with FP8 weights. By default the bridge dispatches to a pure-JAX
 `dot_general`-based per-channel FP8 matmul (`xla_quantized_matmul`); setting
 ENABLE_QUANTIZED_MATMUL_KERNEL=1 together with REQUANTIZE_BLOCK_SIZE selects
 the blockwise Pallas kernel path instead.
@@ -39,17 +41,20 @@ the blockwise Pallas kernel path instead.
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable
+from contextlib import nullcontext
 from math import gcd
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
+from jax.experimental.pallas import tpu as pltpu
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
-from vllm.model_executor.layers.fused_moe.oracle.fp8 import refine_fp8_moe_block_shape
 from vllm.model_executor.layers.linear import (
     LinearBase,
+    QKVParallelLinear,
+    RowParallelLinear,
     UnquantizedLinearMethod,
     register_weight_loader_v2_supported_method,
 )
@@ -69,6 +74,9 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.layerwise import (
+    initialize_online_processing,
+)
 from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
     ChannelQuantScaleParameter,
@@ -80,6 +88,10 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+    optimization_barrier_op,
+)
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
@@ -97,6 +109,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
     VllmQuantLinearConfig,
+    should_quantize_on_load,
 )
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
     OnlineFp8Policy,
@@ -106,6 +119,7 @@ from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
 from vllm_torchtpu.layers.core.quant_methods import FP8, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import dequantize_tensor, quantize_tensor
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 if TYPE_CHECKING:
@@ -115,9 +129,19 @@ if TYPE_CHECKING:
         TpuLinear,
         TpuRoutedExperts,
     )
-    from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4Config
 
 logger = init_logger(__name__)
+
+_PROCESSED_ATTR = "_already_called_process_weights_after_loading"
+
+
+def _first_processing_call(layer: torch.nn.Module) -> bool:
+    """vLLM's layerwise loader processes a layer, then calls again after loading."""
+    if getattr(layer, _PROCESSED_ATTR, False):
+        return False
+    setattr(layer, _PROCESSED_ATTR, True)
+    return True
+
 
 _MOE_REQUANT_WEIGHT_DTYPES = {
     "float8_e4m3fn": torch.float8_e4m3fn,
@@ -127,6 +151,16 @@ if hasattr(torch, "float8_e5m2"):
     _MOE_REQUANT_WEIGHT_DTYPES["float8_e5m2"] = torch.float8_e5m2
 
 LinearQuantConfig = tuple[str, torch.dtype, int | None, bool]
+
+# Marks an FP8 attention `o_proj` whose input is the attention-output relayout,
+# and holds the fence op for it. `tag_attn_out_relayout_projections` sets it
+# once the weights are loaded (`patch_attn_out_relayout_tags` runs it after
+# every model load), and `VllmFp8LinearMethodTPU.apply` reads it at trace time
+# and passes the layer input through the op. The op is built when the layer is
+# tagged because Dynamo cannot trace building it. It changes XLA fusion only:
+# the relayout stays in `bf16` instead of being widened to `f32`, and the
+# quantized values are the same.
+ATTN_OUT_FENCE_OP_ATTR = "_tpu_attn_out_fence_op"
 
 
 def _dequantize_fp8_linear(
@@ -406,11 +440,6 @@ def _quantize_and_format_single_moe_weight(
     return w, w_scale
 
 
-# Bytes of the float32 copy one requantization chunk dequantizes at a time.
-# The quantized chunk, its scales and the formatting temporaries come on top.
-_REQUANT_CHUNK_BYTES = 1 << 30
-
-
 def _requantize_expert_chunks(
     weight: torch.Tensor,
     scale: torch.Tensor | None,
@@ -431,7 +460,7 @@ def _requantize_expert_chunks(
     """
     num_experts = weight.shape[0]
     per_expert = weight[0].numel() * 4
-    per_chunk = max(1, _REQUANT_CHUNK_BYTES // per_expert)
+    per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
     weights, scales = [], []
     for start in range(0, num_experts, per_chunk):
         end = min(start + per_chunk, num_experts)
@@ -516,7 +545,8 @@ def _process_fp8_moe_weights(
     needs_padding = padded_intermediate != unpadded_intermediate
     local_real = padded_intermediate
     if needs_padding:
-        local_real = int(unpadded_intermediate or 0)
+        assert unpadded_intermediate is not None
+        local_real = unpadded_intermediate
 
     if weight_block_size is not None:
         # Validate block alignment
@@ -683,6 +713,10 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
             raise NotImplementedError(
                 "FP8 store_dtype is not supported by the TPU quantization path"
             )
+        # vLLM v0.31 rejects online quantization in `Fp8Config` and moved it to
+        # the `fp8_per_tensor` shorthand. The TPU path still quantizes BF16
+        # checkpoints online through its own linear/MoE methods, so construct
+        # the parent as serialized and restore the requested mode.
         super().__init__(
             is_checkpoint_fp8_serialized=True,
             activation_scheme=activation_scheme,
@@ -736,11 +770,10 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                    VllmUnquantizedFusedMoEMethod,
+                    VllmUnquantizedConfig,
                 )
 
-                moe_config = self.get_moe_config(layer)
-                return VllmUnquantizedFusedMoEMethod(moe_config)
+                return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             moe_config = self.get_moe_config(layer)
             return VllmFp8MoEMethodTPU(self, moe_config)
 
@@ -751,10 +784,10 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                    VllmUnquantizedLinearMethod,
+                    VllmUnquantizedConfig,
                 )
 
-                return VllmUnquantizedLinearMethod()
+                return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             return VllmFp8LinearMethodTPU(self, self.get_linear_config(layer))
 
         if isinstance(layer, Attention):
@@ -778,14 +811,22 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
 
-    def __init__(self, quant_config: Fp8Config, moe_config):
+    def __init__(
+        self,
+        quant_config: Fp8Config,
+        moe_config,
+        weight_scale_name: Literal["weight_scale", "weight_scale_inv"] | None = None,
+    ):
         FusedMoEMethodBase.__init__(self, moe_config)
         self.quant_config = quant_config
         self.weight_block_size = quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
-        self.weight_scale_name = (
-            "weight_scale_inv" if self.block_quant else "weight_scale"
-        )
+        # Native fp8 checkpoints name block scales `weight_scale_inv`.
+        if weight_scale_name is None:
+            weight_scale_name = (
+                "weight_scale_inv" if self.block_quant else "weight_scale"
+            )
+        self.weight_scale_name = weight_scale_name
         # Native allocation/loading reads these states in vLLM 0.29.
         # maybe_roundup_sizes refines them when a TP shard is smaller than a
         # checkpoint block.
@@ -794,6 +835,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # vLLM types this as a GPU MoE backend; TPU uses none.
         # pyrefly: ignore[bad-assignment]
         self.fp8_backend = None
+        vllm_config = get_current_vllm_config_or_none()
+        self._dummy_load = (
+            vllm_config is not None and vllm_config.load_config.load_format == "dummy"
+        )
 
     @property
     def supports_internal_mk(self) -> bool:
@@ -844,50 +889,42 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         if self.quant_config.is_checkpoint_fp8_serialized and self.block_quant:
             assert self.weight_block_size is not None
             block_n, block_k = self.weight_block_size
-            full_inter = intermediate_size_per_partition * (moe_parallel_config.tp_size)
-            if hidden_size % block_n or hidden_size % block_k:
+            # Both dimensions occur as N and K across w13 and w2. A partial
+            # final checkpoint block cannot be evenly TP-sharded by the
+            # upstream scale loader. Without MoE TP, retain the existing
+            # padded allocation and zero the unused tail after dequantizing.
+            partial_block = any(
+                self.moe.intermediate_size % block for block in (block_n, block_k)
+            )
+            if (
+                hidden_size % block_n
+                or hidden_size % block_k
+                or (partial_block and moe_parallel_config.tp_size > 1)
+            ):
                 raise ValueError(
-                    f"Weight dimensions ({hidden_size=}, {full_inter=}) "
-                    f"must be divisible by block sizes ({block_n=}, {block_k=})."
+                    "FP8 MoE checkpoint dimensions must be divisible by "
+                    f"block size {self.weight_block_size}; got hidden={hidden_size}, "
+                    f"intermediate={self.moe.intermediate_size}"
                 )
-            if moe_parallel_config.tp_size == 1:
+            if partial_block:
                 block_size = max(block_n, block_k)
                 intermediate_size_per_partition = (
                     (intermediate_size_per_partition + block_size - 1)
                     // block_size
                     * block_size
                 )
-                return hidden_size, intermediate_size_per_partition
-            if full_inter % block_n or full_inter % block_k:
-                raise ValueError(
-                    f"Weight dimensions ({hidden_size=}, {full_inter=}) "
-                    f"must be divisible by block sizes ({block_n=}, {block_k=})."
-                )
-            # Upstream's helper puts hidden_dim in the gcd and refuses blocks
-            # under 32. RoutedExperts writes the rounded sizes back onto
-            # moe_config only after this returns, so hand it a shallow copy
-            # (no __post_init__ rerun) carrying the sizes just computed.
-            moe = copy.copy(self.moe)
-            moe.hidden_dim = hidden_size
-            moe.intermediate_size_per_partition = intermediate_size_per_partition
-            refined = refine_fp8_moe_block_shape(moe, self.weight_block_size)
-            if refined is not None:
-                self.moe_block_shape = refined
-                self.weight_scale_refine = (
-                    block_n // refined[0],
-                    block_k // refined[1],
-                )
             elif (
                 intermediate_size_per_partition % block_n
                 or intermediate_size_per_partition % block_k
             ):
-                raise ValueError(
-                    f"{intermediate_size_per_partition=} does not fit the "
-                    f"checkpoint's {block_n}x{block_k} blocks, and no common "
-                    f"block >= 32 divides it together with {hidden_size=}. "
-                    f"Choose a tensor-parallel size whose shard is a multiple "
-                    f"of 32."
-                )
+                # Reuse RoutedExperts' lossless scale refinement before TP
+                # slicing. The CUDA oracle requires blocks >=32; here these
+                # blocks only serve load-time dequantization, so smaller grids
+                # are valid too. Runtime formatting pads each logical shard
+                # to 128 after dequantization, never before checkpoint slicing.
+                block = gcd(block_n, block_k, intermediate_size_per_partition)
+                self.moe_block_shape = [block, block]
+                self.weight_scale_refine = (block_n // block, block_k // block)
         return hidden_size, intermediate_size_per_partition
 
     def create_weights(
@@ -968,15 +1005,26 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 VllmUnquantizedFusedMoEMethod,
             )
 
-            VllmUnquantizedFusedMoEMethod.create_weights(
-                self,
-                layer,
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition,
-                params_dtype,
-                **extra_weight_attrs,
-            )
+            with torch.device("meta") if self.uses_meta_device else nullcontext():
+                VllmUnquantizedFusedMoEMethod.create_weights(
+                    self,
+                    layer,
+                    num_experts,
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    params_dtype,
+                    **extra_weight_attrs,
+                )
+            if self.uses_meta_device:
+                initialize_online_processing(layer)
+
+    @property
+    def uses_meta_device(self) -> bool:  # pyrefly: ignore[bad-override]
+        return (
+            not self.quant_config.is_checkpoint_fp8_serialized
+            and getattr(self, "_dummy_load", False)
+            and not envs.TPU_EXPERT_PLACEMENT
+        )
 
     @property
     def is_monolithic(self) -> bool:
@@ -995,6 +1043,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
         assert not self.moe.has_bias, "TPU FP8 MoE path does not support bias."
+
+        if self.uses_meta_device and not _first_processing_call(layer):
+            return
 
         self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         activation_str = self._set_tpu_activation(layer)
@@ -1073,6 +1124,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             )
             return
         prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
@@ -1114,8 +1166,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass using TPU-native GMM kernel with FP8 weights."""
+        # vLLM passes x_scale only for input it quantized before the PCP
+        # gather, which this method does not request.
+        assert x_scale is None, "TPU FP8 MoE takes unquantized input"
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None, (
@@ -1163,30 +1219,45 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 layer.w2_weight_scale_inv,
                 router_logits,
                 score_bias_operand(layer),
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
+        from vllm_torchtpu.layers.adapter.moe_tp_decode import (
+            moe_tp_decode_forward,
+            moe_tp_decode_supported,
+        )
+
+        if moe_tp_decode_supported(self):
+            # Armed layer: the runner no longer runs the shared expert or the
+            # all-reduce, so this returns the reduced shared + routed sum.
+            return moe_tp_decode_forward(self, layer, x, router_logits)
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            x,
+            router_logits,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+        )
 
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third
         # reason, the fused EP kernel, returned above.)
-        owns_collectives = (
-            enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
-        )
+        owns_collectives = moe_owns_collectives()
 
         if envs.TPU_MOE_SKIP_PADDED_TOKENS:
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
                 topk_ids,
                 topk_weights,
                 is_local_tensor=owns_collectives,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
 
         # Step 2: EP global->local remap happens inside fused_moe_gmm via an
         # elementwise subtract from `experts_start` (scalar).
         kwargs = {
+            "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
             "w1": layer.w13_weight,
             "w2": layer.w2_weight,
@@ -1201,19 +1272,20 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             "activation": activation_str,
         }
         if owns_collectives:
-            return pipelined_fused_moe_gmm(**kwargs)
-
-        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
-            fused_moe_decode,
-            fused_moe_decode_supported,
-        )
-
-        if fused_moe_decode_supported(self):
-            # Armed layer: the runner no longer runs the shared expert or the
-            # all-reduce, so this returns the reduced shared + routed sum.
-            return fused_moe_decode(self, layer, x, topk_weights, topk_ids)
+            return pipelined_fused_moe_gmm(
+                **kwargs,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
 
         return fused_moe_gmm(**kwargs)
+
+
+def moe_owns_collectives() -> bool:
+    """Whether the FP8 MoE takes its collectives from vLLM (the pipelined
+    collective-and-compute path, or the FP8 all-gather). Layers taking vLLM's
+    collectives stay on pipelined_fused_moe_gmm, so fused_moe_decode stands
+    down on them."""
+    return enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
 
 
 class ChannelQuantScaleParameterTPU(ChannelQuantScaleParameter):
@@ -1337,12 +1409,13 @@ def _wrap_block_scale_weight_loader(weight_loader: Callable) -> Callable:
 class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     """
     TPU FP8 linear method that keeps weights in FP8 at runtime and quantizes
-    activations dynamically inside a Pallas matmul bridge.
+    activations dynamically inside a Pallas matmul bridge, unless
+    TPU_FP8_LINEAR_W8A16_MAX_ROWS is opted in for small token buckets.
 
     Reuses vLLM's Fp8LinearMethod.create_weights() for correct FP8 weight and
     scale parameter allocation (needed by the weight loader). After loading,
     checkpoint FP8 weights are converted to the runtime FP8 layout and applied
-    with dynamically quantized activations through `quantized_matmul`.
+    through `quantized_matmul`.
 
     Inherits from Fp8LinearMethod but skips GPU-specific __init__. Only
     sets attributes needed by create_weights().
@@ -1379,6 +1452,11 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         self.out_dtype = torch.get_default_dtype()
         vllm_fp8.init_fp8_linear_kernel = lambda *args, **kwargs: None
         self.linear_config = linear_config
+        self.w8a16_max_rows = (
+            linear_config.w8a16_max_rows
+            if linear_config is not None
+            else envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
+        )
 
         if quant_config.is_checkpoint_fp8_serialized:
             self._linear_quant_config = _get_linear_quant_config(self.linear_config)
@@ -1610,14 +1688,20 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         weight = fresh_buffer(weight)
         weight_scale = fresh_buffer(weight_scale)
 
-        replace_parameter(
-            layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
-        )
+        # Rebind rather than replace_parameter, which copies a new tensor that
+        # fits into the parameter's existing storage: a weight quantized from a
+        # BF16 checkpoint would keep the BF16-sized buffer, and a reshaped
+        # tensor would be left in the old buffer, undoing fresh_buffer above.
+        layer.weight.data = weight
         if not keep_vllm_layout:
             setattr(layer, WEIGHT_FLIPPED_ATTR, True)
         if hasattr(layer, "weight_scale_inv"):
             delattr(layer, "weight_scale_inv")
-        replace_parameter(layer, "weight_scale", weight_scale)
+        if self.quant_config.is_checkpoint_fp8_serialized:
+            # Registered by create_weights.
+            layer.weight_scale.data = weight_scale
+        else:
+            replace_parameter(layer, "weight_scale", weight_scale)
         # Derive weight_block_size explicitly from weight_scale layout when
         # requant_block_size is unspecified.
         # Setting (1, weight.shape[1]) vs (weight.shape[0], 1) guarantees downstream
@@ -1667,10 +1751,96 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             # Prevent the quantization of activations to FP8 (W8A16).
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
         else:
-            out = quantized_matmul(x, weight, layer.weight_scale)
+            fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
+            if fence is not None:
+                x = fence(x)
+            out = quantized_matmul(
+                x,
+                weight,
+                layer.weight_scale,
+                w8a16_max_rows=self.w8a16_max_rows,
+            )
         if bias is not None:
             out = out + bias
         return out
+
+    def validate_prequantized_config(self, layer: LinearBase) -> None:
+        """Raises at layer init unless `layer` supports pre-quantized W8A8 FP8."""
+        # Static activation scales are ignored at runtime, matching `apply()`.
+        if self.w8a16_max_rows:
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires "
+                f"w8a16_max_rows=0, got {self.w8a16_max_rows}"
+            )
+        if self.online_fp8:
+            policy = self.online_fp8_policy
+            if policy is not None and policy.weight_scheme == "per_block":
+                raise NotImplementedError(
+                    f"{layer.prefix}: pre-quantized FP8 matmul requires "
+                    "per-channel or per-tensor online FP8, got "
+                    f"weight_scheme={policy.weight_scheme!r}"
+                )
+        else:
+            desired_dtype, requant_dtype, requant_block_size, blockwise_kernel = (
+                self._linear_quant_config
+            )
+            if requant_dtype != torch.float8_e4m3fn:
+                raise NotImplementedError(
+                    f"{layer.prefix}: pre-quantized FP8 matmul requires "
+                    "float8_e4m3fn runtime weights, got "
+                    f"REQUANTIZE_WEIGHT_DTYPE={desired_dtype!r}"
+                )
+            if requant_block_size is not None or blockwise_kernel:
+                raise NotImplementedError(
+                    f"{layer.prefix}: pre-quantized FP8 matmul requires "
+                    "per-channel XLA matmul (REQUANTIZE_BLOCK_SIZE=None, "
+                    "ENABLE_QUANTIZED_MATMUL_KERNEL=0), got "
+                    f"requant_block_size={requant_block_size}, "
+                    f"enable_quantized_matmul_kernel={blockwise_kernel}"
+                )
+        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False) or isinstance(
+            layer, VocabParallelEmbedding
+        ):
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires canonical "
+                "(k, n) runtime weight layout"
+            )
+        bias = layer.bias
+        if bias is not None:
+            bias_desc = (
+                f"shape {tuple(bias.shape)}"
+                if isinstance(bias, torch.Tensor)
+                else type(bias).__name__
+            )
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires bias=None, "
+                f"got bias {bias_desc}"
+            )
+
+    def apply_prequantized(
+        self, layer: LinearBase, x_q: torch.Tensor, x_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """Applies `layer`'s per-channel FP8 matmul to pre-quantized activations."""
+        tpu_layer = cast("TpuLinear", layer)
+        if not getattr(layer, WEIGHT_FLIPPED_ATTR, False):
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires transposed "
+                f"(k, n) weights ({WEIGHT_FLIPPED_ATTR}=False)"
+            )
+        if tpu_layer.weight.dtype != torch.float8_e4m3fn:
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires "
+                f"float8_e4m3fn weights, got {tpu_layer.weight.dtype}"
+            )
+        if tpu_layer.weight_scale.ndim != 1:
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires 1-D "
+                f"per-channel weight_scale, got shape "
+                f"{tuple(tpu_layer.weight_scale.shape)}"
+            )
+        return fp8_linear_op.prequantized_fp8_matmul(
+            x_q, x_scale, tpu_layer.weight, tpu_layer.weight_scale
+        )
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         layer = cast("TpuLinear", layer)
@@ -1687,8 +1857,58 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         return layer
 
 
+def _only_child(module: torch.nn.Module, cls: type) -> torch.nn.Module | None:
+    """Return the direct child of type `cls` when there is exactly one."""
+    found = [child for child in module.children() if isinstance(child, cls)]
+    return found[0] if len(found) == 1 else None
+
+
+# Measured on TPU7x (kernel + serving) and v6e (prefill/decode kernel bench).
+_FENCED_ATTN_OUT_CHIPS = frozenset(
+    {pltpu.ChipVersion.TPU_7X, pltpu.ChipVersion.TPU_V6E}
+)
+
+
+def tag_attn_out_relayout_projections(model: torch.nn.Module) -> int:
+    """Tag the FP8 `o_proj` layers that read an attention-output relayout.
+
+    A module that directly owns exactly one `Attention` and exactly one
+    `RowParallelLinear` is an attention block, and that linear is its output
+    projection. The layers are matched by type, so a renamed attribute cannot
+    hide them. Only measured on TPU7x and v6e, so other chips are left untagged.
+
+    Returns the number of tagged layers.
+    """
+    tagged = 0
+    for module in model.modules():
+        attn = _only_child(module, Attention)
+        o_proj = _only_child(module, RowParallelLinear)
+        if attn is None or o_proj is None:
+            continue
+        if hasattr(o_proj, ATTN_OUT_FENCE_OP_ATTR):
+            delattr(o_proj, ATTN_OUT_FENCE_OP_ATTR)
+        if (
+            not isinstance(o_proj.quant_method, VllmFp8LinearMethodTPU)
+            or not isinstance(o_proj.weight, torch.Tensor)
+            or not o_proj.weight.dtype.is_floating_point
+        ):
+            continue
+        if get_chip_version() not in _FENCED_ATTN_OUT_CHIPS:
+            continue
+        # Extra query-side heads carry an output gate that is multiplied into
+        # the attention output before `o_proj`. XLA fuses that multiply into
+        # the quantization and leaves no `f32` relayout to remove, so a fence
+        # there only adds a pass that writes the gated `bf16` tensor to HBM.
+        qkv_proj = _only_child(module, QKVParallelLinear)
+        if qkv_proj is not None and qkv_proj.num_heads != attn.num_heads:
+            continue
+        setattr(o_proj, ATTN_OUT_FENCE_OP_ATTR, optimization_barrier_op())
+        tagged += 1
+    return tagged
+
+
 def resolve_online_fp8(
-    config: VllmFp8Config | VllmNvfp4Config,
+    config: VllmQuantConfig,
     layer: torch.nn.Module,
     prefix: str,
     base_method: QuantizeMethodBase | None,
@@ -1702,6 +1922,15 @@ def resolve_online_fp8(
     if not isinstance(layer, LinearBase):
         raise ValueError(f"Online FP8 target is not a supported Linear: {prefix}")
     if not isinstance(base_method, UnquantizedLinearMethod):
+        if (
+            isinstance(base_method, VllmFp8LinearMethodTPU)
+            and not base_method.quant_config.is_checkpoint_fp8_serialized
+            and should_quantize_on_load(prefix)
+        ):
+            raise ValueError(
+                f"Online FP8 target {prefix} is already quantized on load by "
+                "QUANTIZE_ON_LOAD_PREFIXES; select it with only one of the two"
+            )
         raise ValueError(
             f"Online FP8 target {prefix} already has checkpoint "
             f"method {type(base_method).__name__}"

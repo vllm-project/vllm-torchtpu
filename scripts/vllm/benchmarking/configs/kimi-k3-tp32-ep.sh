@@ -1,4 +1,18 @@
 #!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # shellcheck disable=SC2034  # Variables are sourced by run_benchmarks.sh
 # Nightly perf benchmark for Kimi-K3 on the multihost TPU v7x-32 pod
 # (4 hosts x 8 chips): TP=32 with EP. Single-request latency probe at
@@ -6,7 +20,7 @@
 # metric; the default 5% perf tolerance applies. The baseline was adjusted
 # down after PR #561 put K3 on the unified KV pool, whose pooled KDA path is
 # expected to be slower until it is optimized (see the _source note in
-# baselines/perf/kimi-k3-tp32-ep.baseline.json and issue #991).
+# baselines/perf/v7x/kimi-k3-tp32-ep.baseline.json and issue #991).
 # Serve flags select the tuned MLA path for this model on this topology. The v2
 # MLA tuning table carries an entry for K3 at TP32 keyed on (max_num_tokens,
 # q_heads, kv_dtype, page_size_per_kv_packing, max_num_seqs, pages_per_seq), and

@@ -66,8 +66,20 @@ until curl -sf "localhost:$PORT/health" >/dev/null; do
   sleep 10
 done
 
-python3 "$HERE/smoke_prefix_cache_e2e_divergence.py" \
-  --host localhost --port "$PORT" --model "$MODEL"
+# With GDN internal prefill checkpoints, cold requests prefill the full prompt
+# in one chunk while warm requests compute only the uncached tail from the
+# saved checkpoint state. Across 203 cold/warm CI pairs, this chunking
+# difference gives p50 ~1.9e-3, p99 ~1.04e-2, and max ~1.36e-2 on confident
+# tokens (whereas a wrong state drifts by >0.1). Keep the 1e-2 bound on the
+# run high median while allowing up to 3 of 8 attempts up to 3e-2, unless the
+# caller explicitly overrides PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL.
+divergence_args=(--host localhost --port "$PORT" --model "$MODEL")
+if [ -n "${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL:-}" ]; then
+  divergence_args+=(--logprob-atol "$PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL")
+else
+  divergence_args+=(--logprob-atol 3e-2 --logprob-median-atol 1e-2)
+fi
+python3 "$HERE/smoke_prefix_cache_e2e_divergence.py" "${divergence_args[@]}"
 python3 "$HERE/smoke_prefix_cache_correctness.py" \
   --host localhost --port "$PORT" --model "$MODEL"
 # The one above repeat a single prompt, so a resumed request gets back a slot

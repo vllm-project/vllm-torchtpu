@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Deviceless duck-typed tensor fakes for the Raiden pool-manifest tests.
 
 Moved out of tpu_connector_v2_test_utils.py so that collecting the live
@@ -71,7 +83,7 @@ def kimi_pool_manifest(heads, pool=None, kv_dtype="bfloat16"):
     state_shape = ((3, 3, heads, 128), (heads, 128, 128))
     layout = derive_pooled_gdn_state_layout(
         ssm_bytes=heads * 128 * 128 * 4,
-        conv_bytes=3 * 3 * heads * 128 * 2,
+        conv_bytes=3 * 3 * heads * 128 * 4,
         token_bytes=2560,
     )
     rows = layout.required_tokens
@@ -257,7 +269,7 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
     # allocates them; everything overlaid on NoPE inherits that.
     csa_nope = [words(tokens) for _ in range(2)]
     csa_rope = [words(tokens // 4) for _ in range(2)]
-    indexer = [cache(tokens // 4, 256) for _ in range(2)]
+    indexer = [cache(33, 256) for _ in range(2)]
     hca = cache(tokens * 2, 128)
 
     csa_names = [f"model.layers.{i}.self_attn.attn" for i in range(2)]
@@ -308,3 +320,50 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
         _dsv4_group([hca_state], hca_spec),
     ]
     return named, groups
+
+
+# Qwen3.5-397B seq-on-lane FA: 2 KV heads, head_dim 256, fp8.
+SOL_PRODUCER_SHAPE = (2048, 4, 64, 4, 128)  # 262,144 tokens = 32 blocks of 8192
+SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
+
+
+def sol_tp8_gdn():
+    """TP8 GDN head geometry for seq-on-lane manifest tests."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+    return rpm.GdnHeadGeometry(
+        local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
+    )
+
+
+def seq_on_lane_manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
+    """Build a synthetic Qwen3.5 FA + GDN manifest for seq-on-lane tests."""
+    fa_name = "model.layers.3.self_attn.attn"
+    gdn_name = "model.layers.0.linear_attn"
+    tokens = fa_shape[0] * fa_shape[4]
+    blocks = tokens // 8192
+    conv = FakeTensor((blocks, 3, gdn_geometry.conv_dim), 2, dtype="torch.bfloat16")
+    ssm = FakeTensor(
+        (blocks, gdn_geometry.local_value_heads, 128, 128), 4, dtype="torch.float32"
+    )
+    named = {
+        fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
+        gdn_name: (conv, ssm),
+    }
+    groups = (
+        types.SimpleNamespace(
+            layer_names=(fa_name,),
+            kv_cache_spec=types.SimpleNamespace(
+                block_size=8192, num_kv_heads=num_kv_heads, head_size=256
+            ),
+        ),
+        types.SimpleNamespace(
+            layer_names=(gdn_name,), kv_cache_spec=types.SimpleNamespace()
+        ),
+    )
+    return builder(
+        named_kv_caches=named,
+        kv_cache_groups=groups,
+        raw_tensors=(),
+        gdn_geometry=gdn_geometry,
+    )

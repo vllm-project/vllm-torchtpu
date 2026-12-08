@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from types import SimpleNamespace
 
 import numpy as np
@@ -168,3 +180,10 @@ def test_rejection_sampler_topk_candidates_cpu_parity():
     expected = sampling.apply_top_k_top_p(logits, top_k, top_p, topk_candidates=0)
     result = sampling.apply_top_k_top_p(logits, top_k, top_p, topk_candidates=64)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
+    u = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
+    g = sampling.gumbel_noise_from_uniform(u)
+    assert torch.isfinite(g).all()
+    assert float(g[0]) < float(g[1]) < float(g[2])

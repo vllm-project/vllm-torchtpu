@@ -31,6 +31,9 @@ TENSORCORE_CACHE_LAYOUT = "tensorcore"
 SPARSECORE_CACHE_LAYOUT = "sparsecore"
 DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE = 64
 DEFAULT_ATTENTION_KERNEL_BATCH_SIZE = 16
+# Atoms the native SparseCore gather keeps in flight in its DMA ring; 0 serves
+# the gather with its nested `emit_pipeline` instead.
+DEFAULT_SPARSECORE_GATHER_RING_SLOTS = 4
 # The native SparseCore gather's unit, which `topk_cap` must be a multiple of.
 GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
 
@@ -632,6 +635,7 @@ def _attention_kernel(
         else:
             _async_copy(src=bq_vmem_ref, dst=bq_vmem_ref, sem=sem, wait=True)
             if split_q:
+                assert bq_pe_x2_ref is not None
                 bq_pe_vmem_ref = bq_pe_x2_ref.at[bq_sem_idx, :]
                 _async_copy(src=bq_pe_vmem_ref, dst=bq_pe_vmem_ref, sem=sem, wait=True)
 
@@ -1009,6 +1013,18 @@ def _chunk_kernel_batch_size(
     return small_chunk, _largest_divisor(chunk_size, batch_cap)
 
 
+def supports_split_q(q_nope: jax.Array, q_pe: jax.Array) -> bool:
+    """Whether `(q_nope, q_pe)` satisfies the `q_pe=` split-Q kernel envelope."""
+    return (
+        q_nope.ndim == 3
+        and q_pe.ndim == 3
+        and q_pe.shape[:2] == q_nope.shape[:2]
+        and q_pe.dtype == q_nope.dtype
+        and q_nope.shape[-1] % 128 == 0
+        and q_nope.shape[1] % get_dtype_packing(q_nope.dtype) == 0
+    )
+
+
 def prepare_q_inputs(
     q: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_head_dim],
 ):
@@ -1053,6 +1069,7 @@ def prepare_outputs(
         "sparsecore_atoms_per_batch",
         "sparsecore_gather_wait_mode",
         "sparsecore_gather_pipelined",
+        "sparsecore_gather_ring_slots",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -1068,7 +1085,7 @@ def sparse_ragged_paged_attention(
     # SparseCore: u32[pages, page_size, 128].
     cache_kv_nope: jax.Array,
     # TensorCore: u8[pages, page_size/4, 4, 128].
-    # SparseCore: u32[pages, page_size/4, 128].
+    # SparseCore: u32[pages, page_size/tokens_per_row, 128].
     cache_kv_rope: jax.Array,
     topk_indices: jax.Array,  # i32[max_num_tokens, csa_topk]
     page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
@@ -1086,6 +1103,7 @@ def sparse_ragged_paged_attention(
     sparsecore_atoms_per_batch: int = 16,
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
+    sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -1121,9 +1139,15 @@ def sparse_ragged_paged_attention(
       sparsecore_atoms_per_batch: Native SparseCore gather pipeline atoms per
         owner batch.
       sparsecore_gather_wait_mode: Whether native SparseCore NOPE output DMA
-        overlaps ROPE work.
+        overlaps ROPE work on the `emit_pipeline` path (ignored when the DMA
+        ring path is active).
       sparsecore_gather_pipelined: Whether to pipeline native SparseCore gather
-        serving.
+        serving on the `emit_pipeline` path (ignored when the DMA ring path is
+        active).
+      sparsecore_gather_ring_slots: Serve the native SparseCore gather with a
+        DMA ring of this many atoms (`dsa_gather_native_sc(ring_slots=...)`)
+        instead of its nested `emit_pipeline`; 0 keeps the pipeline.
+        Bit-identical output.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -1184,9 +1208,28 @@ def sparse_ragged_paged_attention(
             or cache_kv_rope.shape[-1] != 128
         ):
             raise ValueError(
-                "sparsecore ROPE cache must be uint32[pages,page_size/4,128]"
+                "sparsecore ROPE cache must be uint32[pages,rope_rows,128]"
+            )
+        rope_rows = cache_kv_rope.shape[1]
+        if rope_rows <= 0 or cache_kv_nope.shape[1] % rope_rows != 0:
+            raise ValueError(
+                "NOPE and ROPE caches must have matching page counts and page geometry"
+            )
+        rope_tokens_per_row = cache_kv_nope.shape[1] // rope_rows
+        rope_words = (
+            128 // rope_tokens_per_row if 128 % rope_tokens_per_row == 0 else -1
+        )
+        if (
+            rope_words <= 0
+            or rope_words % native_sc_gather.NUM_LANES != 0
+            or native_sc_gather.ROPE_PACKING * rope_words > 128
+        ):
+            raise ValueError(
+                f"sparsecore ROPE cache packs {rope_tokens_per_row} tokens per "
+                "128-word row, which is incompatible with SparseCore gather"
             )
     else:
+        rope_tokens_per_row = 4
         if (
             cache_kv_nope.dtype != jnp.uint8
             or cache_kv_nope.ndim != 4
@@ -1203,14 +1246,14 @@ def sparse_ragged_paged_attention(
             raise ValueError(
                 "tensorcore ROPE cache must be uint8[pages,page_size/4,4,128]"
             )
-    if cache_kv_nope.size != 4 * cache_kv_rope.size:
+    if cache_kv_nope.size != rope_tokens_per_row * cache_kv_rope.size:
         raise ValueError(
             f"NOPE cache size ({cache_kv_nope.size}) must be exactly "
-            f"4 * ROPE cache size ({cache_kv_rope.size})"
+            f"{rope_tokens_per_row} * ROPE cache size ({cache_kv_rope.size})"
         )
     if (
         cache_kv_nope.shape[0] != cache_kv_rope.shape[0]
-        or cache_kv_nope.shape[1] != 4 * cache_kv_rope.shape[1]
+        or cache_kv_nope.shape[1] != rope_tokens_per_row * cache_kv_rope.shape[1]
     ):
         raise ValueError(
             "NOPE and ROPE caches must have matching page counts and page geometry"
@@ -1219,12 +1262,12 @@ def sparse_ragged_paged_attention(
     _, actual_num_q_heads, actual_head_dim = q.shape
 
     if q_pe is not None:
-        if q_pe.shape[:2] != q.shape[:2] or q_pe.dtype != q.dtype:
+        if q_pe.ndim != 3 or q_pe.shape[:2] != q.shape[:2] or q_pe.dtype != q.dtype:
             raise ValueError(
-                f"q_pe {q_pe.shape}/{q_pe.dtype} must match q_nope "
+                f"q_pe {q_pe.shape}/{q_pe.dtype} must be 3D and match q_nope "
                 f"{q.shape}/{q.dtype} in tokens, heads and dtype"
             )
-        if actual_head_dim % 128 or actual_num_q_heads % get_dtype_packing(q.dtype):
+        if not supports_split_q(q, q_pe):
             raise ValueError(
                 f"split q needs a 128-multiple nope dim and packed heads, got {q.shape}"
             )
@@ -1343,6 +1386,7 @@ def sparse_ragged_paged_attention(
             sparsecore_atoms_per_batch=sparsecore_atoms_per_batch,
             sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
+            sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
             small_chunk_live_gather=small_chunk_live_gather,
@@ -1432,7 +1476,7 @@ def sparse_attention_chunk(
     # SparseCore: u32[pages, page_size, 128].
     cache_kv_nope: jax.Array,
     # TensorCore: u8[pages, page_size/4, 4, 128].
-    # SparseCore: u32[pages, page_size/4, 128].
+    # SparseCore: u32[pages, page_size / tokens_per_row, 128].
     cache_kv_rope: jax.Array,
     kv_lens: jax.Array,  # i32[max_num_tokens]
     physical_indices: jax.Array | None,  # i32[max_num_tokens, csa_topk]
@@ -1450,6 +1494,7 @@ def sparse_attention_chunk(
     sparsecore_atoms_per_batch: int = 16,
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
+    sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -1729,6 +1774,7 @@ def sparse_attention_chunk(
                 atoms_per_batch=gather_atoms,
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
+                ring_slots=sparsecore_gather_ring_slots,
                 num_live_indices=num_live_capped,
                 live_multiple=kernel_batch_size * topk_cap,
             )
@@ -1762,6 +1808,7 @@ def sparse_attention_chunk(
                 atoms_per_batch=gather_atoms,
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
+                ring_slots=sparsecore_gather_ring_slots,
                 **live_kwargs,
             )
         )

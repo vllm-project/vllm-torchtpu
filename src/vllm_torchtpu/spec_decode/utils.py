@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.nn import Parameter
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.utils import PPMissingLayer
 
 from vllm_torchtpu.layers.core.sequence_layout import (
     AllSequenceLayoutPlanner,
@@ -35,6 +38,9 @@ from vllm_torchtpu.utils import synchronize_tensors
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.model_executor.models.interfaces import SupportsMultiModal
+
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
@@ -44,6 +50,32 @@ _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
     num_reqs=0,
     kv_cache_initialized=False,
 )
+
+
+def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
+    """`t` with its leading dim sliced or padded (with `value`) to `rows`.
+
+    `rows` is always a bucket, never the live request count: torch-tpu compiles
+    a program per shape, so an exact-count slice costs a program per count.
+    """
+    n = t.shape[0]
+    if n == rows:
+        return t
+    if n > rows:
+        return t[:rows]
+    pad = [0] * (2 * (t.dim() - 1)) + [0, rows - n]
+    return F.pad(t, pad, value=value)
+
+
+def dp_lockstep_num_reqs(dp_step_max_reqs: int, local_num_reqs: int) -> int:
+    """Per-chunk request count all EP-DP lockstep ranks size the draft to: the
+    step's all-reduced max (_dp_coordinated_step), not the static max_num_reqs."""
+    num_reqs = max(1, dp_step_max_reqs)
+    assert local_num_reqs <= num_reqs, (
+        f"chunk has {local_num_reqs} requests but the DP-coordinated per-chunk "
+        f"bound is {num_reqs}"
+    )
+    return num_reqs
 
 
 @dataclass
@@ -108,6 +140,23 @@ def _force_draft_tp1():
     finally:
         tp.world_size = saved_ws
         tp.rank_in_group = saved_rank
+
+
+def disable_ep_weight_filter_for_replicated_draft(
+    draft_vllm_config: "VllmConfig",
+) -> None:
+    """Disable EP weight filtering on a replicated draft's VllmConfig copy.
+
+    When a draft is replicated below the target's TP (``draft_tp == 1`` with
+    ``target_tp > 1``), ``_force_draft_tp1()`` collapses the TP group to
+    world_size=1 / rank=0 while ``parallel_config.tensor_parallel_size`` stays
+    at the target's width; leaving ``enable_ep_weight_filter=True`` causes both
+    model loaders to slice a replicated MoE draft down to TP-rank-0's experts
+    only.
+    """
+    draft_parallel_config = copy.copy(draft_vllm_config.parallel_config)
+    draft_parallel_config.enable_ep_weight_filter = False
+    draft_vllm_config.parallel_config = draft_parallel_config
 
 
 def handoff_seed_tokens(
@@ -206,7 +255,7 @@ def maybe_share_embeddings(
     force_share: bool = False,
 ) -> None:
     target_lm = (
-        target_model.get_language_model()
+        cast("SupportsMultiModal", target_model).get_language_model()
         if hasattr(target_model, "get_language_model")
         else target_model
     )
@@ -216,6 +265,24 @@ def maybe_share_embeddings(
         if target_lm_model is not None
         else None
     )
+
+    if isinstance(target_embed, PPMissingLayer):
+        # DeepseekV2-style targets build embed_tokens only on the first PP stage, so
+        # the draft on the last stage keeps its own checkpoint-loaded embedding.
+        draft_embed = getattr(getattr(draft_model, "model", None), "embed_tokens", None)
+        needs_target = force_share or not getattr(
+            draft_model, "has_own_embed_tokens", True
+        )
+        if draft_embed is None or needs_target:
+            raise RuntimeError(
+                "The target's embed_tokens is not on this pipeline stage and the "
+                "draft has no loaded embed_tokens of its own"
+            )
+        logger.info(
+            "Target embed_tokens is not on this pipeline stage; the draft "
+            "keeps its own embed_tokens."
+        )
+        return
 
     if force_share:
         share_embed = True
@@ -333,7 +400,7 @@ def maybe_share_lm_head(
     materialize_if_mismatched: bool = True,
 ) -> None:
     target_lm = (
-        target_model.get_language_model()
+        cast("SupportsMultiModal", target_model).get_language_model()
         if hasattr(target_model, "get_language_model")
         else target_model
     )
@@ -443,12 +510,6 @@ def normalize_draft_config(hf_config) -> dict:
     DFlashProposer and DSparkProposer read dflash_config.mask_token_id and
     load_model reads dflash_config.target_layer_ids; feed both the
     resolved values so the whole base machinery applies unchanged.
-
-    This must also run BEFORE GPUModelRunner.__init__: the upstream V1
-    runner transiently constructs its own EagleProposer for any
-    use_eagle() method (the TPU runner replaces it afterwards), and its
-    _init_parallel_drafting_params only knows pard_token / ptd_token_id /
-    dflash_config.mask_token_id — not dspark_noise_token_id.
     """
     hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
 

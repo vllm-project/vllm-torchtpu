@@ -20,6 +20,7 @@ int4 format.
 import ctypes
 from typing import TYPE_CHECKING, cast
 
+import jax
 import jax.numpy as jnp
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -36,8 +37,8 @@ from vllm.model_executor.utils import set_weight_attrs
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import (
+    TpuMoEActivationMixin,
     fused_moe_gmm,
-    get_fused_moe_activation,
     prebuild_fused_moe_kernel,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -58,7 +59,9 @@ if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuRoutedExperts
 
 
-class VllmCompressedTensorsW4A16MoEMethod(CompressedTensorsWNA16MoEMethod):
+class VllmCompressedTensorsW4A16MoEMethod(
+    TpuMoEActivationMixin, CompressedTensorsWNA16MoEMethod
+):
     """TPU compressed-tensors packed-weight W4 MoE implementation."""
 
     _PACKED_WEIGHT_NAMES = (
@@ -84,23 +87,51 @@ class VllmCompressedTensorsW4A16MoEMethod(CompressedTensorsWNA16MoEMethod):
         # pyrefly: ignore[bad-assignment]
         self.packed_factor = 32 // self.num_bits
         self.strategy = getattr(weight_quant, "strategy", "group")
+        self.symmetric = bool(getattr(weight_quant, "symmetric", True))
+        self.actorder = getattr(weight_quant, "actorder", None)
         group_size = getattr(weight_quant, "group_size", None)
         self.group_size = -1 if group_size is None else int(group_size)
         self.is_transposed = True
+
+        # State the skipped upstream __init__ would have produced by selecting
+        # a GPU/CPU WNA16 backend. The TPU path runs its own GMM kernel and has
+        # no upstream backend, but several inherited members
+        # (get_fused_moe_quant_config, supports_eplb, _setup_kernel,
+        # process_weights_after_loading, ...) read these unconditionally.
+        # Leaving them unset surfaces as
+        #   AttributeError: ... has no attribute 'wna16_backend'
+        # as soon as vLLM calls any inherited hook we do not override (seen
+        # with Kimi-K2.x on vLLM 0.29, whose MoERunner calls
+        # get_fused_moe_quant_config on the first forward).
+        # vLLM types wna16_backend and experts_cls as non-optional because the
+        # upstream __init__ always picks a GPU/CPU backend; TPU uses neither.
+        # pyrefly: ignore[bad-assignment]
+        self.wna16_backend = None
+        # pyrefly: ignore[bad-assignment]
+        self.experts_cls = None
+        self.is_marlin = False
+        self.input_dtype = torch.bfloat16
+        self.moe_kernel = None
 
     @property
     def is_monolithic(self) -> bool:
         return True
 
-    # The inherited version reads self.wna16_backend, which only the upstream
-    # __init__ skipped above sets. RoutedExperts.__init__ asks when EPLB is
-    # enabled, outside VllmMoERunner's reach, and the TPU path has no upstream
-    # MoE backend that could rebalance experts. The inherited
-    # get_fused_moe_quant_config reads it too, but VllmMoERunner never calls
-    # that hook on a monolithic method.
+    # The TPU path has no upstream MoE backend that could rebalance experts.
+    # RoutedExperts.__init__ asks this when EPLB is enabled.
     @property
     def supports_eplb(self) -> bool:
         return False
+
+    def get_fused_moe_quant_config(self, layer: torch.nn.Module):
+        # vLLM 0.29's MoERunner._forward_impl calls
+        # RoutedExperts._ensure_moe_quant_config_init -> this hook on the first
+        # forward. The inherited version keys on self.wna16_backend to pick a
+        # Humming vs. WNA16 config for an upstream modular kernel. The
+        # monolithic TPU path consumes no FusedMoEQuantConfig (apply_monolithic
+        # passes the packed weights and scales straight to fused_moe_gmm), so
+        # mirror the other TPU MoE methods (fp8, nvfp4) and report none.
+        return None
 
     @property
     def supports_internal_mk(self) -> bool:
@@ -241,7 +272,7 @@ class VllmCompressedTensorsW4A16MoEMethod(CompressedTensorsWNA16MoEMethod):
         scale_param: torch.nn.Parameter,
         requant_block: int | None,
         in_group_size: int | None,
-        target_dtype: jnp.dtype,
+        target_dtype: jax.typing.DTypeLike,
     ) -> None:
         target_device = packed_param.device
         w_raw = self._loaded_data(packed_param).to(target_device)
@@ -330,11 +361,12 @@ class VllmCompressedTensorsW4A16MoEMethod(CompressedTensorsWNA16MoEMethod):
 
         release_memory_to_os()
 
-        activation_str = get_fused_moe_activation(layer.activation, layer.moe_config)
+        activation_str = self._set_tpu_activation(layer)
         moe_routing.register_experts_start_buffer(
             layer, device=layer.w13_weight_packed.device
         )
         prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
@@ -349,14 +381,23 @@ class VllmCompressedTensorsW4A16MoEMethod(CompressedTensorsWNA16MoEMethod):
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         layer = cast("TpuRoutedExperts", layer)
-        activation_str = get_fused_moe_activation(layer.activation, layer.moe_config)
+        activation_str = self._tpu_activation_str
+        assert activation_str is not None, (
+            "[moe] process_weights_after_loading did not run for this layer"
+        )
 
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            x,
+            router_logits,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+        )
 
         kwargs = {
+            "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
             "w1": layer.w13_weight_packed,
             "w2": layer.w2_weight_packed,
@@ -372,6 +413,9 @@ class VllmCompressedTensorsW4A16MoEMethod(CompressedTensorsWNA16MoEMethod):
             "rhs_quant_dtype": getattr(layer, "_rhs_quant_dtype", jnp.int4),
         }
         if enable_pipelined_collective_and_compute():
-            return pipelined_fused_moe_gmm(**kwargs)
+            return pipelined_fused_moe_gmm(
+                **kwargs,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
 
         return fused_moe_gmm(**kwargs)

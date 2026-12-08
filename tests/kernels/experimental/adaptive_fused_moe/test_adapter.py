@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Strict admission for the future experimental serving path, without a TPU."""
 
 import dataclasses
@@ -148,6 +160,16 @@ def test_former_fallbacks_raise(context, monkeypatch, case, match):
 def test_fp4_invalid_block_is_an_error(context):
     with pytest.raises(ValueError, match="packed-weight row tile"):
         prebuild(layer(True), rhs_qb=16)
+
+
+def test_silu_bf16_is_an_error(context):
+    """The kernel fuses float32 SiLU; "silu_bf16" must refuse at startup."""
+    _, op = context
+    with pytest.raises(ValueError, match="'silu_bf16' is not wired"):
+        bridge.prebuild_adaptive_fused_moe(
+            layer(), topk=2, renormalize=True, activation="silu_bf16"
+        )
+    op.assert_not_called()
 
 
 def test_forward_without_prebuilt_op_raises():

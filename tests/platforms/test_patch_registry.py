@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Checks staged patch execution without importing the TPU runtime."""
 
 import contextlib
@@ -9,6 +21,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import get_args
 from unittest.mock import Mock
 
 import pytest
@@ -197,44 +210,87 @@ def test_invalid_stage_is_rejected(registry):
         reg.apply("worker")
 
 
+def test_every_declared_stage_is_accepted(registry):
+    reg, callbacks = registry
+    seen = []
+    for stage in get_args(reg.Stage):
+        setattr(callbacks, stage, lambda stage=stage: seen.append(stage))
+        _patch(reg, callbacks, stage, (stage,))
+        reg.apply(stage)
+    assert seen == list(get_args(reg.Stage))
+
+
+def test_vllm_config_is_forwarded_when_requested(registry):
+    reg, callbacks = registry
+    callbacks.with_cfg = Mock()
+    callbacks.without_cfg = Mock()
+    _patch(
+        reg,
+        callbacks,
+        "with_cfg",
+        ("platform_activation",),
+        model_config=True,
+        vllm_config=True,
+    )
+    _patch(
+        reg,
+        callbacks,
+        "without_cfg",
+        ("platform_activation",),
+        model_config=True,
+        vllm_config=False,
+    )
+    model_cfg = object()
+    vllm_cfg = object()
+    reg.apply("platform_activation", model_config=model_cfg, vllm_config=vllm_cfg)
+    callbacks.with_cfg.assert_called_once_with(
+        model_config=model_cfg, vllm_config=vllm_cfg
+    )
+    callbacks.without_cfg.assert_called_once_with(model_config=model_cfg)
+
+
 def test_manifest_preserves_lifecycle_dependencies():
     reg = _load_registry()
     targets = [p.target for p in reg.PATCHES]
     assert len(targets) == len(set(targets))
     stages = {
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
-        for stage in (
-            "import",
-            "platform_activation",
-            "engine_core",
-            "worker_init",
-            "model_load",
-        )
+        for stage in get_args(reg.Stage)
     }
-    assert stages["import"] == ["_patch_jax_pallas_fori_lowering"]
+    assert stages["plugin_load"] == ["_patch_vllm_gqa_dcp_limit"]
+    assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
         "_patch_vllm_dcp_fine_prefix_hits",
         "_patch_vllm_mamba_split_scheduler_block_size",
         "_patch_vllm_offloading_config_build",
+        "_patch_vllm_offload_all_ranks_kv_bytes",
+        "_patch_vllm_offload_fine_prefix_alignment",
         "_patch_vllm_hybrid_kv_load_failure_recovery",
+        "_patch_vllm_abort_on_preemption",
+        "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
-        "patch_disable_eagle_block_drop",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
     )
     assert stages["model_load"] == [
-        "maybe_patch_qwen2_5_vl",
         "maybe_patch_qwen3_vl",
+        "maybe_patch_qwen3_vl_video_prompt",
         "maybe_patch_qwen3_next",
+        "maybe_patch_qwen2",
+        "maybe_patch_qwen3_5_attn_moe_overlap",
+        "maybe_patch_gemma4_dense_sequence_parallel",
     ]
+    gemma4_patch_entry = next(
+        p
+        for p in reg.PATCHES
+        if p.target.endswith(":maybe_patch_gemma4_dense_sequence_parallel")
+    )
+    assert gemma4_patch_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
-    for names in (stages["platform_activation"], stages["worker_init"]):
-        assert names.index("_patch_vllm_force_v1_runner_tpu") < names.index(
-            "_patch_vllm_config_triton_tpu"
-        )
+    assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():
@@ -245,25 +301,15 @@ def test_plugin_import_sets_environment_before_jax():
     env = dict(os.environ, PYTHONPATH=str(source), JAX_PLATFORMS="tpu")
     env.pop("TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS", None)
     code = """
-import builtins
 import os
 import sys
-original_import = builtins.__import__
-seen = []
-def checked_import(name, *args, **kwargs):
-    if name == "jax._src.pallas.mosaic":
-        assert os.environ["TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS"] == "false"
-        assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-        assert "torch_tpu" not in sys.modules
-        seen.append(name)
-        raise ImportError("JAX unavailable")
-    return original_import(name, *args, **kwargs)
-builtins.__import__ = checked_import
 import vllm_torchtpu
-assert seen == ["jax._src.pallas.mosaic"]
+assert os.environ["TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS"] == "false"
+assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
+assert "jax" not in sys.modules
 assert "vllm" not in sys.modules
 assert "torch_tpu" not in sys.modules
-"""  # noqa: E501
+"""
     result = subprocess.run(
         [sys.executable, "-c", code],
         env=env,

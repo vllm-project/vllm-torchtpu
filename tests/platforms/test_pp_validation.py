@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 from types import SimpleNamespace
 
@@ -18,6 +30,7 @@ def _config(
     pcp=1,
     dp=1,
     ep=False,
+    index_topk=None,
 ):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -31,7 +44,9 @@ def _config(
         speculative_config=speculative,
         kv_transfer_config=kv_transfer,
         model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(layer_types=layer_types)
+            hf_text_config=SimpleNamespace(
+                layer_types=layer_types, index_topk=index_topk
+            )
         ),
     )
 
@@ -40,6 +55,21 @@ RAIDEN = SimpleNamespace(kv_connector="TPURaidenConnector", is_kv_producer=True)
 RAIDEN_CONSUMER = SimpleNamespace(
     kv_connector="TPURaidenConnector", is_kv_producer=False
 )
+OFFLOAD = SimpleNamespace(
+    kv_connector="TPURaidenOffloadingConnector", is_kv_producer=True
+)
+
+
+def _multi(*children):
+    return SimpleNamespace(
+        kv_connector="TPUMultiConnector",
+        is_kv_producer=True,
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": name} for name in children]
+        },
+    )
+
+
 # Qwen3.5-0.8B: 24 layers, full attention on every fourth.
 HYBRID_24 = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(24)]
 
@@ -98,19 +128,53 @@ def test_rejects_kv_transfer_connectors_other_than_raiden():
         validate_pipeline_parallel_config(_config(pp=2, kv_transfer=other))
 
 
-def test_accepts_the_raiden_connector():
-    validate_pipeline_parallel_config(_config(pp=2, kv_transfer=RAIDEN))
+@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+def test_accepts_the_raiden_connector(name):
+    """`TPUConnector` is an alias of `TPURaidenConnector` and is accepted
+    identically."""
+    kv_transfer = SimpleNamespace(kv_connector=name, is_kv_producer=True)
+    validate_pipeline_parallel_config(_config(pp=2, kv_transfer=kv_transfer))
 
 
-def test_raiden_rejects_a_stage_of_linear_attention_layers_only(monkeypatch):
+def test_accepts_the_raiden_offloading_connector():
+    validate_pipeline_parallel_config(_config(pp=2, kv_transfer=OFFLOAD))
+
+
+@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+def test_accepts_a_multi_connector_of_raiden_connectors(name):
+    validate_pipeline_parallel_config(
+        _config(pp=2, kv_transfer=_multi(name, "TPURaidenOffloadingConnector"))
+    )
+
+
+def test_rejects_a_multi_connector_with_another_child():
+    with pytest.raises(NotImplementedError, match="TPUConnectorHMA"):
+        validate_pipeline_parallel_config(
+            _config(pp=2, kv_transfer=_multi("TPURaidenConnector", "TPUConnectorHMA"))
+        )
+
+
+def test_offloading_rejects_a_stage_of_linear_attention_layers_only(monkeypatch):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    with pytest.raises(
+        NotImplementedError, match=r"stage 0 holds layers 0-2, linear_attention only"
+    ):
+        validate_pipeline_parallel_config(
+            _config(pp=8, kv_transfer=OFFLOAD, layer_types=HYBRID_24)
+        )
+
+
+@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+def test_raiden_rejects_a_stage_of_linear_attention_layers_only(monkeypatch, name):
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    kv_transfer = SimpleNamespace(kv_connector=name, is_kv_producer=True)
     with pytest.raises(
         NotImplementedError,
         match=r"stage 0 holds layers 0-2, linear_attention "
         r"only.*VLLM_PP_LAYER_PARTITION",
     ):
         validate_pipeline_parallel_config(
-            _config(pp=8, kv_transfer=RAIDEN, layer_types=HYBRID_24)
+            _config(pp=8, kv_transfer=kv_transfer, layer_types=HYBRID_24)
         )
 
 
@@ -179,18 +243,12 @@ def test_raiden_accepts_context_parallel_stages(stage_meshes):
     validate_pipeline_parallel_config(_config(pp=4, pcp=2, kv_transfer=RAIDEN))
 
 
-def test_rejects_the_legacy_ray_executor(monkeypatch):
-    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
-    monkeypatch.setenv("VLLM_USE_RAY_V2_EXECUTOR_BACKEND", "0")
-    with pytest.raises(
-        NotImplementedError, match="legacy Ray.*VLLM_USE_RAY_V2_EXECUTOR_BACKEND=1"
-    ):
-        validate_pipeline_parallel_config(_config(pp=2))
+def test_offloading_accepts_context_parallel_stages(stage_meshes):
+    validate_pipeline_parallel_config(_config(pp=4, pcp=2, kv_transfer=OFFLOAD))
 
 
 def test_accepts_the_ray_v2_executor(monkeypatch):
     monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
-    monkeypatch.setenv("VLLM_USE_RAY_V2_EXECUTOR_BACKEND", "1")
     validate_pipeline_parallel_config(_config(pp=2))
 
 
@@ -200,3 +258,55 @@ def test_raiden_accepts_stages_of_sparse_attention_layers(monkeypatch):
     validate_pipeline_parallel_config(
         _config(pp=8, kv_transfer=RAIDEN, layer_types=["deepseek_sparse_attention"] * 8)
     )
+
+
+def test_the_handoff_accepts_pcp_stages_and_raiden(monkeypatch, stage_meshes):
+    monkeypatch.delenv("TPU_PP_HANDOFF_DEPTH", raising=False)
+    validate_pipeline_parallel_config(_config(pp=4, pcp=8, kv_transfer=RAIDEN))
+    validate_pipeline_parallel_config(_config(pp=8, kv_transfer=OFFLOAD))
+
+
+def test_the_handoff_needs_a_depth_of_at_least_one(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "0")
+    with pytest.raises(ValueError, match="TPU_PP_HANDOFF_DEPTH must be at least 1"):
+        validate_pipeline_parallel_config(_config(pp=2))
+
+
+def test_the_handoff_depth_stays_within_the_receive_flags(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "6")
+    validate_pipeline_parallel_config(_config(pp=8))
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "7")
+    with pytest.raises(ValueError, match="at most 8 receives can be outstanding"):
+        validate_pipeline_parallel_config(_config(pp=8))
+    # four stages keep six steps in flight; the last of two holds one
+    validate_pipeline_parallel_config(_config(pp=4))
+    validate_pipeline_parallel_config(_config(pp=2))
+
+
+def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
+    validate_pipeline_parallel_config(_config(pp=4))
+    with pytest.raises(ValueError, match="2 per forward"):
+        validate_pipeline_parallel_config(_config(pp=4, index_topk=2048))
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "2")
+    validate_pipeline_parallel_config(_config(pp=4, index_topk=2048))
+
+
+@pytest.mark.parametrize(
+    "name,remedy",
+    [
+        ("TPU_PP_HANDOFF", "Unset it"),
+        ("TPU_PP_RING_DEPTH", "set TPU_PP_HANDOFF_DEPTH instead"),
+        ("TPU_PP_LAZY_PUSH", "Unset it"),
+        (
+            "TPU_PP_DYNAMIC_CHUNKS",
+            "set TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS instead",
+        ),
+    ],
+)
+def test_a_removed_pipeline_env_var_that_is_still_set_fails(monkeypatch, name, remedy):
+    monkeypatch.setenv(name, "1")
+    with pytest.raises(ValueError, match=f"{name} has been removed; .*{remedy}"):
+        validate_pipeline_parallel_config(_config(pp=2))
+    # Without a pipeline it changes nothing.
+    validate_pipeline_parallel_config(_config(pp=1))

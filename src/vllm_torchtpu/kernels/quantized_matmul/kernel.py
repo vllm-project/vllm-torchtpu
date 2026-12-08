@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Quantized matmul kernel."""
 
 import functools
@@ -42,12 +54,12 @@ def get_vmem_limit(
     batch_block_size: int,
     out_block_size: int,
     in_block_size: int,
-    x_dtype: jnp.dtype,
-    x_q_dtype: jnp.dtype,
-    w_q_dtype: jnp.dtype,
-    scale_dtype: jnp.dtype,
-    out_dtype: jnp.dtype,
-    acc_dtype: jnp.dtype,
+    x_dtype: jax.typing.DTypeLike,
+    x_q_dtype: jax.typing.DTypeLike,
+    w_q_dtype: jax.typing.DTypeLike,
+    scale_dtype: jax.typing.DTypeLike,
+    out_dtype: jax.typing.DTypeLike,
+    acc_dtype: jax.typing.DTypeLike,
     save_acc: bool,
     save_x_q: bool,
     upper_limit_bytes: int,

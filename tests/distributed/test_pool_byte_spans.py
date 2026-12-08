@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Focused tests for native Stage-3 byte-span lowering.
 
 Every extent the lowering emits must be a whole multiple of its class's
@@ -174,6 +186,7 @@ def test_kda_reshard_matches_rank_blocked_kernel_layout(
                 page_tokens=manifest.storages[0].shape[1] * packing,
                 state_fragment_heads=local_heads,
                 state_fragments=fragments,
+                rope_in_graph=True,
                 layout_getter=lambda tensor: (
                     [3, 2, 1, 0],
                     [[packing, 128], [packing, 1]],
@@ -241,6 +254,7 @@ def _kimi_fingerprint(kv_dtype):
         page_tokens=manifest.storages[0].shape[1] * packing,
         state_fragment_heads=3,
         state_fragments=1,
+        rope_in_graph=True,
         layout_getter=lambda tensor: (
             [3, 2, 1, 0],
             [[packing, 128], [packing, 1]],
@@ -290,7 +304,7 @@ def test_kimi_fa_row_spans_trim_the_tail_to_the_dtype_row(
     )
 
     full_page, tail = registration.spans
-    assert full_page.size_bytes == fa.live_bytes_per_block == 207360
+    assert full_page.size_bytes == fa.live_bytes_per_block == 217600
     assert tail.size_bytes == tail_rows * 2560
 
 
@@ -683,7 +697,7 @@ def test_glm_row_spans_union_partitions_request_bytes():
 # and spends two rows on every one of its 256 page tokens.
 _DSV4_CSA_NOPE = dict(page_tokens=1024, live_bytes_per_block=256 * 512, row_bytes=512)
 _DSV4_CSA_ROPE = dict(page_tokens=1024, live_bytes_per_block=64 * 512, row_bytes=512)
-_DSV4_IDX = dict(page_tokens=1024, live_bytes_per_block=64 * 1024, row_bytes=1024)
+_DSV4_IDX = dict(page_tokens=1024, live_bytes_per_block=33 * 1024, row_bytes=1024)
 _DSV4_HCA = dict(page_tokens=256, live_bytes_per_block=512 * 512, row_bytes=512)
 
 
@@ -747,6 +761,13 @@ def test_dsv4_row_spans_trim_the_tail_to_whole_rows():
     )
     assert hca.spans[-1].size_bytes == 88 * 512
     assert hca.declared_bytes == _DSV4_HCA["live_bytes_per_block"] + 88 * 512
+
+    # SAL indexer puts tokens on the lane axis and head-dim + scale across all
+    # 33 rows, so a partial tail page still needs every row.
+    idx = _dsv4_row_spans(
+        _DSV4_IDX, tag="dsv4.idx.g1", num_tokens=1500, block_ids=[1, 2]
+    )
+    assert idx.spans[-1].size_bytes == 33 * 1024
 
 
 def test_dsv4_row_spans_validation_failures():

@@ -5,6 +5,12 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Single-token KDA decode kernel with paged convolution and recurrent state.
 
 This adapts GDN v3's fused convolution/recurrent path to KDA's per-channel
@@ -212,7 +218,7 @@ def decode_kda(
     has_initial_state: jax.Array,  # [num_seqs] int32/bool
     *,
     lower_bound: float | None = None,
-    compute_dtype: jnp.dtype = jnp.float32,
+    compute_dtype: jax.typing.DTypeLike = jnp.float32,
     scale: float | None = None,
     conv_state_dim_first: bool = False,
     state_transposed: bool = False,

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import jax
 import torch
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -33,6 +33,7 @@ from vllm.models.deepseek_v4 import attention as dsv4_attention
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 
 if TYPE_CHECKING:
@@ -55,6 +56,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor 
 )
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     VllmDeepseekV4Indexer,
+    static_verify_q_len,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -194,6 +196,11 @@ class VllmDeepseekV4MLAAttention(
             dsv4_attention.DeepseekCompressor = orig_compressor
             dsv4_attention.DeepseekV4SWACache = orig_swa_cache
             torch.cuda.Event = orig_cuda_event
+
+        # The Pallas rope, indexer, compressor and o-projection ops take the
+        # table as an operand.
+        rope_in_graph.require_cos_sin_table(self.rotary_emb)
+        rope_in_graph.require_cos_sin_table(self.indexer_rotary_emb)
 
         # Bind compressor key-cache reference to SWA or main layer depending on
         # compression ratio.
@@ -369,6 +376,11 @@ class VllmDeepseekV4MLAAttention(
         # layers -- DSparkDeepseekV4ForCausalLM (DSV4 DSpark). Absent the
         # attribute a layer stays causal, so target layers are unaffected.
         non_causal = bool(getattr(self, "non_causal_multi_token_decode", False))
+        # Speculative verify windows (1 + K tokens) get the kernels' static
+        # query-length pass; the runner places them in the request
+        # distribution's middle segment. Draft layers need it too: their
+        # context-KV insert runs on the target's verify metadata.
+        verify_q_len = static_verify_q_len(vllm_config)
 
         wrapped_fn = functools.partial(
             _attention_csa if is_csa else _attention_hca,
@@ -378,6 +390,7 @@ class VllmDeepseekV4MLAAttention(
             swa_only=swa_only,
             two_caches_same_buffer=two_caches_same_buffer,
             non_causal_block=non_causal,
+            verify_q_len=verify_q_len,
         )
 
         op_type = "swa" if swa_only else ("csa" if is_csa else "hca")
@@ -388,6 +401,7 @@ class VllmDeepseekV4MLAAttention(
             f"_p{logical_page_size}"
             f"{'_aliased' if two_caches_same_buffer else ''}"
             f"{'_ncb' if non_causal else ''}"
+            f"{f'_vq{verify_q_len}' if verify_q_len else ''}"
             f"{'' if built_from_real_caches else '_prof'}"
         )
 
@@ -532,6 +546,15 @@ class VllmDeepseekV4MLAAttention(
         """Apply scaling RoPE to decoupled key states."""
         return self.kv_rope_op(kv, positions, self.mla_attn.rotary_emb.cos_sin_cache)
 
+    def _project_q_rope(
+        self, qr: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Query heads with q-RMSNorm and RoPE: [num_tokens, heads, head_dim]."""
+        q = self.wq_b(qr).view(
+            qr.shape[0], self.mla_attn.n_local_heads, self.mla_attn.head_dim
+        )
+        return self.qnorm_rope(q, positions)
+
     def attention_impl(
         self,
         hidden_states: torch.Tensor,
@@ -542,10 +565,7 @@ class VllmDeepseekV4MLAAttention(
         out: torch.Tensor | None,
     ) -> torch.Tensor:
         """Execute indexing, state compression, and kernel attention dispatch."""
-        q = self.wq_b(qr).view(
-            qr.shape[0], self.mla_attn.n_local_heads, self.mla_attn.head_dim
-        )
-        q = self.qnorm_rope(q, positions)
+        q = self._project_q_rope(qr, positions)
         kv = self.kv_rope(kv, positions)
 
         topk_indices = None
@@ -766,12 +786,11 @@ class VllmDeepseekV4MLAAttention(
         object.__setattr__(self, "_o_proj_op_instance", op)
         return op
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         """Store `wo_a` in the layout the fused o-projection kernel wants,
         which is (self.n_local_heads * self.head_dim // self.n_local_groups,
                   self.n_local_groups * self.o_lora_rank).
         """
-        del act_dtype
         weight = cast(torch.Tensor, self.wo_a.weight)
         transposed = (
             self.n_local_heads * self.head_dim // self.n_local_groups,

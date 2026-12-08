@@ -36,7 +36,10 @@ Core mechanisms:
 - Completion echoes: Terminal jobs discovered by the scheduler manager ship
   down to workers, which echo them back as `completed_jobs` / `finished_recving`
   to unblock waiting requests and maintain reference counting. Failed loads
-  report their destination blocks for automatic recomputation.
+  are also reported by request as `failed_recving`, so the scheduler
+  recomputes or fails them, per `kv_load_failure_policy`. Block ids would
+  be ambiguous here: each KV cache group numbers its blocks independently,
+  and vLLM rejects block-level failures on multi-group layouts.
 
 - Memory reuse (jobs_to_flush): Handled entirely scheduler-side. Fence-pending
   stores are cancelled before launching, while active transfers are drained
@@ -48,7 +51,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import VllmConfig
@@ -56,6 +59,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
+    KVConnectorTransferResults,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    KVConnectorPromMetrics,
+    KVConnectorStats,
+    PromMetric,
+    PromMetricT,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     config as offloading_config_module,
@@ -74,7 +84,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -82,19 +92,29 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     OffloadKey,
 )
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload.metrics import (
+    RaidenOffloadingConnectorStats,
+    TPURaidenOffloadingPromMetrics,
+    compute_load_tokens_by_source,
+    split_external_hit,
+)
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
+    check_kv_leaves_registered,
 )
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -151,8 +171,10 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     finished_store_job_ids: list[int] = field(default_factory=list)
     # Completed load jobs (job_id -> req_id) to echo back and unblock requests.
     finished_load_jobs: dict[int, str] = field(default_factory=dict)
-    # Destination device blocks of failed loads, reported for scheduler recompute.
-    failed_load_device_block_ids: list[int] = field(default_factory=list)
+    # Requests whose load failed, a subset of finished_load_jobs' values,
+    # reported as failed_recving; the scheduler recomputes or fails them per
+    # kv_load_failure_policy.
+    failed_load_req_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -203,9 +225,60 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         kv_cache_config: KVCacheConfig,
     ):
         super().__init__(spec, vllm_config, kv_cache_config)
+        if self.config.sync_load_budget_bytes:
+            raise ValueError(
+                "TPURaidenOffloadingConnector does not support "
+                "sync_load_budget_bytes: its loads always complete asynchronously."
+            )
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+
+    def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
+        """The source spec of the load job this step created for `req_id`."""
+        (job_id,) = self._req_status[req_id].transfer_jobs
+        src_spec = self._current_batch_load_jobs[job_id].src_spec
+        assert isinstance(src_spec, RaidenLoadStoreSpec)
+        return src_spec
+
+    def get_external_cache_hit_sources(
+        self, request: Request, num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        """Split the request's external prefix-cache hit by source tier.
+
+        vLLM's scheduler records the result in
+        `vllm:prompt_tokens_cached_by_source` when it admits a non-preempted
+        request, right after `update_state_after_alloc` populates the load spec
+        from `prepare_load`. For example, a 1536-token hit with 768 tokens in
+        host DRAM and 768 on disk returns `{HOST: 768, DISK: 768}`.
+        """
+        if num_external_tokens == 0:
+            return {}
+        src_spec = self._load_spec(request.request_id)
+        if not src_spec.pinned:
+            # Evicted before `prepare_load` acquired pins: the load fails, and
+            # the scheduler recomputes or fails the request per
+            # `kv_load_failure_policy`. The scheduler has already counted the
+            # tokens as hits, so report them as unspecified.
+            return split_external_hit({}, num_external_tokens)
+        req_status = self._req_status[request.request_id]
+        start_token = req_status.num_locally_computed_tokens
+        group_configs = self.config.kv_group_configs
+        tokens_by_source = compute_load_tokens_by_source(
+            start_token=start_token,
+            end_token=start_token + num_external_tokens,
+            load_key_ranges=req_status.load_key_ranges,
+            key_sources=src_spec.key_sources,
+            tokens_per_chunk_by_group={
+                group.group_idx: group.tokens_per_chunk for group in group_configs
+            },
+            mamba_group_ids={
+                group.group_idx
+                for group in group_configs
+                if isinstance(group.kv_cache_spec, MambaSpec)
+            },
+        )
+        return split_external_hit(tokens_by_source, num_external_tokens)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -256,7 +329,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         #   are overwritten.
         finished_store_ids: list[int] = []
         finished_loads: dict[int, str] = {}
-        failed_load_block_ids: list[int] = []
+        failed_load_req_ids: set[str] = set()
         flush_ids = meta.jobs_to_flush or set()
         launched_flush_ids: set[int] = set()
         for job_id in flush_ids:
@@ -282,7 +355,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             else:
                 assert finished_job.req_id is not None
                 finished_loads[finished_job.job_id] = finished_job.req_id
-                failed_load_block_ids.extend(finished_job.failed_device_block_ids)
+                if not finished_job.success:
+                    failed_load_req_ids.add(finished_job.req_id)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
@@ -293,7 +367,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             fence_job_ids=new_fence_ids,
             finished_store_job_ids=finished_store_ids,
             finished_load_jobs=finished_loads,
-            failed_load_device_block_ids=failed_load_block_ids,
+            failed_load_req_ids=failed_load_req_ids,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -321,9 +395,8 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         """No layout preference, unlike the `OffloadingConnector` this extends.
 
-        Upstream hardcodes "HND" for NIXL on CUDA. On TPU "HND" names
-        SEQ_ALONG_LANE, so inheriting it would select a layout nobody asked
-        for; these pages are opaque bytes to this connector.
+        Upstream asks for "LBHNC" ("BLHNC" with HiSparse), a layout the TPU
+        KV cache does not use; these pages are opaque bytes to this connector.
         """
         return None
 
@@ -333,6 +406,31 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         # enabled. Satisfies `KVConnectorModelRunnerMixin.use_uniform_kv_cache()`
         # preconditions to enable bundled tensor allocation in the TPU model runner.
         return bool(tpu_envs.VLLM_TPU_BLOCK_MAJOR_KV)
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        """Complete a deeper full-attention local hit, behind the Stage-3 flag.
+
+        Upstream offload lookup treats a Mamba group as a one-chunk window, so
+        a hit from this store ends where it holds the recurrent state for its
+        last chunk: a load restores the state the local hit lacks, and a miss
+        lets the scheduler reconcile to the common boundary. Decode composes
+        this connector with TPURaidenConnector in TPUMultiConnector, which
+        needs every child to agree before Stage-3 suffix loads can run. Gated
+        on the prefix-aware flag so standalone offload keeps today's lookup.
+        """
+        # Deferred: tpu_connector is heavy and only this property needs it.
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            _prefix_aware_load_enabled,
+        )
+
+        return _prefix_aware_load_enabled()
+
+    # Whether this connector drains the process-wide Raiden C++ sample buffer
+    # in `get_kv_connector_stats`. Every drain resets the buffer, so exactly one
+    # connector per process may drain it; `TPUMultiConnector` clears the flag on
+    # the other children.
+    owns_raiden_telemetry_drain: bool = True
 
     def __init__(
         self,
@@ -355,6 +453,15 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 "was explicitly set to off. Unset it or set it to '1'."
             )
         os.environ["RAIDEN_DISABLE_SINGLETON_WORKER"] = "1"
+        self._raiden_telemetry_backends = dist_utils.get_raiden_telemetry_backends(
+            vllm_config
+        )
+        dist_utils.configure_raiden_telemetry(backends=self._raiden_telemetry_backends)
+        self._worker_rank: int | None = (
+            dist_utils.get_raiden_worker_telemetry_rank(vllm_config)
+            if role == KVConnectorRole.WORKER
+            else None
+        )
 
         # Call through module to preserve PCP-aware patch on build_offloading_config.
         offloading_config = offloading_config_module.build_offloading_config(
@@ -381,7 +488,6 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # worker metadata.
             self._fenced_jobs: dict[int, int] = {}
             self._completed_jobs: dict[int, int] = {}
-            self._load_error_block_ids: set[int] = set()
             # Registered KV pool byte views whose deferred writes are dispatched before
             # recording fence events.
             self._pool_sync_tensors: list[torch.Tensor] = []
@@ -417,7 +523,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         each as an `int8` byte view.
         """
         assert self.connector_worker is not None
-        num_blocks = self.connector_worker.kv_cache_config.num_blocks
+        kv_cache_config = self.connector_worker.kv_cache_config
+        num_blocks = kv_cache_config.num_blocks
+
+        # Each single-tensor layer's own array page, to check K/V layers by name.
+        layer_page_bytes = {
+            name: layer_kv_cache.untyped_storage().nbytes() // num_blocks
+            for name, layer_kv_cache in kv_caches.items()
+            if isinstance(layer_kv_cache, torch.Tensor)
+        }
+        check_kv_leaves_registered(self._vllm_config, kv_cache_config, layer_page_bytes)
 
         pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
         for layer_kv_cache in kv_caches.values():
@@ -452,6 +567,8 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         # Retain pool tensor references to dispatch their writes during save fences.
         self._pool_sync_tensors = [pool_tensor.tensor for pool_tensor in pool_tensors]
 
+        # One ref list per offloaded group, as vLLM's own registration builds:
+        # groups that are not prefix-cacheable are not offloaded.
         group_data_refs = [
             [
                 CanonicalKVCacheRef(
@@ -459,7 +576,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 )
                 for idx, pool_tensor in enumerate(pool_tensors)
             ]
-            for _ in self.connector_worker.kv_cache_config.kv_cache_groups
+            for _ in offloading_config_module.get_offloading_group_ids(kv_cache_config)
         ]
 
         self.connector_worker._init_worker(
@@ -467,6 +584,21 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
+        # Load failures only travel in get_transfer_results().failed_recving.
+        # Returning a failed request here would pass its load as a good one,
+        # so refuse loudly; callers must use get_transfer_results().
+        results = self.get_transfer_results(finished_req_ids)
+        if results.failed_recving:
+            raise RuntimeError(
+                "TPURaidenOffloadingConnector.get_finished() cannot report the "
+                f"failed loads of requests {sorted(results.failed_recving)}; "
+                "call get_transfer_results() instead"
+            )
+        return results.finished_sending, results.finished_recving
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
         meta = self._get_connector_metadata()
         assert isinstance(meta, RaidenOffloadingConnectorMetadata)
@@ -500,24 +632,13 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         for job_id, req_id in meta.finished_load_jobs.items():
             self._completed_jobs[job_id] = 1
             finished_recving.add(req_id)
-        self._load_error_block_ids.update(meta.failed_load_device_block_ids)
 
-        return set(), finished_recving
-
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        block_ids = self._load_error_block_ids
-        self._load_error_block_ids = set()
-        return block_ids
-
-    def get_block_ids_with_load_errors_group_index(self) -> int | None:
-        """Returns None: offload load errors are not scoped to one KV group.
-
-        The runner reads this whenever ``get_block_ids_with_load_errors``
-        returns a non-empty set. Failed device block ids come from the
-        scheduler-side block table and resolve against every cache group,
-        so there is no single group index to report.
-        """
-        return None
+        # A failed request also stays in finished_recving: that is what
+        # releases it from WAITING_FOR_REMOTE_KVS.
+        return KVConnectorTransferResults(
+            finished_recving=finished_recving,
+            failed_recving=set(meta.failed_load_req_ids),
+        )
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         if not (self._fenced_jobs or self._completed_jobs):
@@ -531,3 +652,50 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         self._completed_jobs = {}
         self._fenced_jobs = {}
         return meta
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        backends = getattr(self, "_raiden_telemetry_backends", None)
+        worker_rank = (
+            getattr(self, "_worker_rank", None)
+            if self.connector_worker is not None
+            else None
+        )
+        samples = (
+            dist_utils.drain_raiden_metric_samples(
+                backends=backends,
+                worker_rank=worker_rank,
+            )
+            if self.owns_raiden_telemetry_drain
+            else {}
+        )
+        if self.connector_scheduler is not None:
+            base_stats = self.connector_scheduler.get_stats()
+            return RaidenOffloadingConnectorStats.from_base_stats(base_stats, samples)
+        if self.connector_worker is not None:
+            return RaidenOffloadingConnectorStats.from_base_stats(None, samples)
+        return None
+
+    @classmethod
+    def build_kv_connector_stats(
+        cls, data: dict[str, Any] | None = None
+    ) -> KVConnectorStats | None:
+        # `data` is inherited from vLLM's KVConnectorStats dataclass, which a
+        # static checker cannot see through vllm's editable install.
+        if data is not None:
+            return RaidenOffloadingConnectorStats(
+                # pyrefly: ignore[unexpected-keyword]
+                data=data,
+            )
+        return RaidenOffloadingConnectorStats()
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> KVConnectorPromMetrics:
+        return TPURaidenOffloadingPromMetrics(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues
+        )

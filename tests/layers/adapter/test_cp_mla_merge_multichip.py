@@ -5,6 +5,12 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """The DCP MLA lse merge over real collectives (`TPU_DCP_LSE_MERGE_A2A`).
 
 The unit tests in `test_cp_mla_attention.py` pin the arithmetic against a
@@ -244,8 +250,8 @@ def _check(rank, world, group, cp_mla):
 
     # Positive control: rotate the send blocks by one rank, so rank d merges
     # the heads meant for rank d-1. The same check must now fail.
-    real = cp_mla._all_to_all
-    cp_mla._all_to_all = lambda x, g: real(torch.roll(x, 1, dims=0), g)
+    real = cp_mla.all_to_all
+    cp_mla.all_to_all = lambda x, g: real(torch.roll(x, 1, dims=0), g)
     try:
         for arm in ("a2a",):
             _set_arm(cp_mla, arm)
@@ -258,7 +264,7 @@ def _check(rank, world, group, cp_mla):
                     traceback.print_exc()
                     report[f"control_rotated/{arm}/{how}"] = {"error": repr(exc)[:400]}
     finally:
-        cp_mla._all_to_all = real
+        cp_mla.all_to_all = real
     return report
 
 

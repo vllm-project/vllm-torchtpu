@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from transformers import DeepseekV4Config
 from vllm.config import (
     CacheConfig,
     CompilationMode,
@@ -29,7 +30,6 @@ from vllm.config import (
 )
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config
 
 import vllm_torchtpu.models.vllm.deepseek_v4.model as model_mod
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_attention_op import (  # noqa: E501
@@ -159,49 +159,13 @@ def _tiny_hf_config():
         hc_eps=1e-5,
         rms_norm_eps=1e-6,
         num_hidden_layers=N_LAYERS,
-        num_hash_layers=1,
+        mlp_layer_types=["hash_moe"] + ["moe"] * (N_LAYERS - 1),
         index_topk=4,
         vocab_size=VOCAB,
     )
 
 
-@pytest.fixture(scope="module")
-def dist_ctx():
-    import torch.distributed as dist
-    from vllm.distributed import (
-        ensure_model_parallel_initialized,
-        init_distributed_environment,
-    )
-
-    if not dist.is_initialized():
-        import portpicker
-
-        port = portpicker.pick_unused_port()
-        init_distributed_environment(
-            world_size=1,
-            rank=0,
-            local_rank=0,
-            distributed_init_method=f"tcp://127.0.0.1:{port}",
-            backend="gloo",
-        )
-    # GroupCoordinator construction consults the current vLLM config.
-    with set_current_vllm_config(VllmConfig()):
-        ensure_model_parallel_initialized(1, 1)
-    yield
-
-
-@pytest.mark.parametrize("compress_ratio", [1, 4, 128])
-def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio):
-    """Exercise upstream construction, including its SWA backend argument."""
-    from vllm.platforms import current_platform
-
-    # CPU CI has no TPU device registered with PyTorch. Keep both the Gloo
-    # group and the compressor's parameter allocations on CPU.
-    monkeypatch.setattr(current_platform, "device_name", "cpu")
-    monkeypatch.setattr(current_platform, "device_type", "cpu")
-    request.getfixturevalue("dist_ctx")
-    # Only skip Pallas op registration, which needs the worker's TPU mesh.
-    monkeypatch.setattr(VllmDeepseekV4Indexer, "_build_indexer_op", lambda self: None)
+def _dsv4_attention_config(compress_ratio: int) -> tuple[VllmConfig, str]:
     hf_config = DeepseekV4Config(
         hidden_size=128,
         num_attention_heads=2,
@@ -225,6 +189,10 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
     config.model_config = SimpleNamespace(
         hf_config=hf_config, dtype=torch.bfloat16, max_model_len=256
     )
+    # VllmConfig resolves this only when built with a model config; 5 is its
+    # value for this max_model_len. The compress_ratio=4 indexer sizes its
+    # prefill buffer from it.
+    config.attention_config.sparse_mla_prefill_workspace_factor = 5
     config.cache_config = CacheConfig(block_size=1024, cache_dtype="fp8_e4m3")
     config.scheduler_config = SchedulerConfig(
         max_model_len=256,
@@ -232,7 +200,22 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
         max_num_seqs=1,
         max_num_batched_tokens=128,
     )
-    prefix = "model.layers.0.self_attn"
+    return config, "model.layers.0.self_attn"
+
+
+@pytest.mark.parametrize("compress_ratio", [0, 4, 128])
+def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio):
+    """Exercise upstream construction, including its SWA backend argument."""
+    from vllm.platforms import current_platform
+
+    # CPU CI has no TPU device registered with PyTorch. Keep both the Gloo
+    # group and the compressor's parameter allocations on CPU.
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    request.getfixturevalue("dist_ctx")
+    # Only skip Pallas op registration, which needs the worker's TPU mesh.
+    monkeypatch.setattr(VllmDeepseekV4Indexer, "_build_indexer_op", lambda self: None)
+    config, prefix = _dsv4_attention_config(compress_ratio)
     with set_current_vllm_config(config):
         attention = VllmDeepseekV4MLAAttention(config, prefix=prefix)
     cache = attention.swa_cache_layer
@@ -247,9 +230,67 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
     assert spec.dtype == torch.uint8
 
 
+def test_attention_keeps_real_cos_sin_table_when_in_graph_enabled(monkeypatch, request):
+    """DSv4 Pallas ops read the table as an operand even with `tpu_rope_in_graph`."""
+    from vllm.model_executor.layers import rotary_embedding as rope_lib
+    from vllm.platforms import current_platform
+
+    import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
+    from vllm_torchtpu import rope_in_graph_flag, rope_patch
+
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    request.getfixturevalue("dist_ctx")
+    monkeypatch.setattr(VllmDeepseekV4Indexer, "_build_indexer_op", lambda self: None)
+
+    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
+    ref_config, ref_prefix = _dsv4_attention_config(4)
+    ref_config.additional_config[rope_in_graph_flag.KEY] = False
+    with set_current_vllm_config(ref_config):
+        ref_attention = VllmDeepseekV4MLAAttention(ref_config, prefix=ref_prefix)
+
+    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
+    config, prefix = _dsv4_attention_config(4)
+    config.additional_config[rope_in_graph_flag.KEY] = True
+    with set_current_vllm_config(config):
+        attention = VllmDeepseekV4MLAAttention(config, prefix=prefix)
+
+    assert attention.rotary_emb._tpu_rope_table_required
+    assert attention.indexer_rotary_emb._tpu_rope_table_required
+    assert isinstance(attention.rotary_emb.cos_sin_cache, torch.Tensor)
+    assert "cos_sin_cache" in attention.rotary_emb._buffers
+    assert isinstance(ref_attention.rotary_emb.cos_sin_cache, torch.Tensor)
+    assert torch.equal(
+        attention.rotary_emb.cos_sin_cache, ref_attention.rotary_emb.cos_sin_cache
+    )
+    assert isinstance(attention.indexer_rotary_emb.cos_sin_cache, torch.Tensor)
+    assert isinstance(ref_attention.indexer_rotary_emb.cos_sin_cache, torch.Tensor)
+    assert torch.equal(
+        attention.indexer_rotary_emb.cos_sin_cache,
+        ref_attention.indexer_rotary_emb.cos_sin_cache,
+    )
+    assert (
+        rope_patch.patch_in_graph_rotary_embedding(
+            attention, allow_table_recovery=False
+        )
+        == 0
+    )
+    assert torch.equal(
+        attention.rotary_emb.cos_sin_cache, ref_attention.rotary_emb.cos_sin_cache
+    )
+    assert torch.equal(
+        attention.indexer_rotary_emb.cos_sin_cache,
+        ref_attention.indexer_rotary_emb.cos_sin_cache,
+    )
+
+
 @pytest.fixture()
 def tiny_fc(dist_ctx, monkeypatch):
     """A real DeepseekV4ForCausalLM at toy scale, kernels stubbed."""
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
     monkeypatch.setattr(model_mod, "DeepseekV4DecoderLayer", _StubDecoderLayer)
     monkeypatch.setattr(model_mod, "mhc_collapse_head", _fake_collapse_head)
     vllm_config = VllmConfig()

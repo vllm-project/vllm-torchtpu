@@ -36,23 +36,7 @@ from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
     validate_online_fp8,
 )
 
-
-@pytest.fixture(autouse=True)
-def tensor_parallel_group(monkeypatch):
-    from vllm.distributed import parallel_state
-
-    group = SimpleNamespace(rank_in_group=0, world_size=1)
-    monkeypatch.setattr(parallel_state, "_TP", group)
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
-    monkeypatch.setattr(
-        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(
-        "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 0)
-    return group
+pytestmark = pytest.mark.usefixtures("tensor_parallel_group")
 
 
 def make_config(kind="fp8", targets=None, exclude=None, **options):
@@ -152,6 +136,28 @@ def test_prequantized_conflict():
 
 
 @pytest.mark.parametrize("kind", ["fp8", "nvfp4"])
+def test_quantize_on_load_conflict_names_env_var(kind, monkeypatch):
+    monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", "proj")
+    config = make_config(kind)
+    config.get_linear_config = lambda layer: None
+    with pytest.raises(ValueError, match="QUANTIZE_ON_LOAD_PREFIXES"):
+        linear(config, "proj")
+
+
+@pytest.mark.parametrize("kind", ["fp8", "nvfp4"])
+def test_checkpoint_quantized_conflict_not_blamed_on_quantize_on_load(
+    kind, monkeypatch
+):
+    """A checkpoint-quantized layer matching both QUANTIZE_ON_LOAD_PREFIXES and
+    tpu_online_fp8 must still report the checkpoint conflict, not the env var."""
+    monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", "quantized")
+    config = make_config(kind, targets=["quantized"])
+    config.get_linear_config = lambda layer: None
+    with pytest.raises(ValueError, match="already has checkpoint"):
+        linear(config, "quantized")
+
+
+@pytest.mark.parametrize("kind", ["fp8", "nvfp4"])
 def test_checkpoint_method_preserved(kind, monkeypatch):
     config = make_config(kind)
     original = object()
@@ -238,6 +244,15 @@ def test_online_ignores_checkpoint_requant_environment(monkeypatch):
     assert layer.weight_scale.shape == (16,)
 
 
+def test_quantized_weight_frees_the_bf16_buffer():
+    layer = linear(make_config())
+    layer.weight.data.fill_(1)
+    layer.quant_method.process_weights_after_loading(layer)
+    weight = layer.weight
+    assert weight.dtype == torch.float8_e4m3fn
+    assert weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()
+
+
 def test_fused_weight_loader_scale_order():
     config = make_config(targets=["merged"])
     layer = MergedColumnParallelLinear(
@@ -310,11 +325,12 @@ def test_existing_jax_matmul_accepts_online_weights(keep_layout, monkeypatch, sc
     from vllm_torchtpu.layers.adapter.quantization import fp8
 
     # Only replace the TorchTPU bridge; execute the existing JAX math on CPU.
-    def cpu_bridge(x, w, scale):
+    def cpu_bridge(x, w, scale, w8a16_max_rows=0):
         result = linear_common._quantized_matmul_jax(
             jnp.asarray(x.float().numpy(), dtype=jnp.bfloat16),
             jnp.asarray(w.float().numpy(), dtype=jnp.float8_e4m3fn),
             jnp.asarray(scale.numpy()),
+            w8a16_max_rows=w8a16_max_rows,
         )
         return torch.from_numpy(np.asarray(result.astype(jnp.float32)).copy()).to(
             x.dtype

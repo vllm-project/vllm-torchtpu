@@ -1,12 +1,34 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Deviceless goldens for the Stage-3 physical-layout identity."""
 
 import pytest
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import layout_fingerprint as rlf
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 
-from .raiden_test_utils import FakeTensor, dsv4_materialization, glm_named_kv_caches
+from .raiden_test_utils import (
+    SOL_LAYOUT,
+    SOL_PRODUCER_SHAPE,
+    FakeTensor,
+    dsv4_materialization,
+    glm_named_kv_caches,
+    kimi_pool_manifest,
+    seq_on_lane_manifest,
+    sol_tp8_gdn,
+)
 
 
 def _manifest(*, page_tokens=4096):
@@ -43,6 +65,7 @@ def test_measured_fa_layout_fingerprint_golden(monkeypatch):
     manifest = _manifest()
     fingerprint, payload = rlf.measured_fa_layout_fingerprint(
         manifest,
+        rope_in_graph=False,
         layout_getter=lambda tensor: ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 0),
         package_version=lambda package: {
             "torch_tpu": "0.1.1.dev20260630090312",
@@ -59,9 +82,10 @@ def test_measured_fa_layout_fingerprint_golden(monkeypatch):
         "element_size_in_bits": 8,
         "kv_layout": "layer-major",
         "gdn_conv_layout": "legacy-split-qk",
+        "rope_in_graph": False,
     }
     assert fingerprint == (
-        "491e9b375a38f65d175e6e38919d29af59bf5149a2c617d0bea69872e3431b77"
+        "782e5dc874e7ea3d75fc40ba36d9e311c7cf3e4e96a7db8acd7e372b6115a36c"
     )
     assert (
         rlf.canonical_layout_fingerprint(dict(reversed(list(payload.items()))))
@@ -79,11 +103,13 @@ def test_block_major_fingerprint_names_the_layout(monkeypatch):
     bm_fingerprint, bm_payload = rlf.measured_fa_layout_fingerprint(
         manifest,
         block_major=True,
+        rope_in_graph=True,
         layout_getter=lambda tensor: row_layout,
         package_version=versions.__getitem__,
     )
     lm_fingerprint, lm_payload = rlf.measured_fa_layout_fingerprint(
         manifest,
+        rope_in_graph=True,
         layout_getter=lambda tensor: page_layout,
         package_version=versions.__getitem__,
     )
@@ -96,12 +122,14 @@ def test_block_major_fingerprint_names_the_layout(monkeypatch):
         rlf.measured_fa_layout_fingerprint(
             manifest,
             block_major=True,
+            rope_in_graph=True,
             layout_getter=lambda tensor: page_layout,
             package_version=versions.__getitem__,
         )
     with pytest.raises(RuntimeError, match="minor-to-major"):
         rlf.measured_fa_layout_fingerprint(
             manifest,
+            rope_in_graph=True,
             layout_getter=lambda tensor: row_layout,
             package_version=versions.__getitem__,
         )
@@ -115,6 +143,7 @@ def test_fingerprint_diverges_across_gdn_conv_layouts(monkeypatch):
     def measure():
         return rlf.measured_fa_layout_fingerprint(
             _manifest(),
+            rope_in_graph=True,
             layout_getter=lambda tensor: ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 0),
             package_version=lambda package: "unused",
         )
@@ -129,6 +158,134 @@ def test_fingerprint_diverges_across_gdn_conv_layouts(monkeypatch):
     assert pair_fingerprint != legacy_fingerprint
 
 
+@pytest.mark.parametrize("kind", ["fa", "dsv4", "glm", "kimi", "sol"])
+def test_fingerprint_diverges_across_rope_in_graph(monkeypatch, kind):
+    """Peers with different tpu_rope_in_graph settings must not share a
+    fingerprint: in-graph cos/sin is not bit-identical to the precomputed
+    table, and K is rotated before KV cache storage."""
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+
+    def measure(rope_in_graph: bool):
+        if kind == "fa":
+            return rlf.measured_fa_layout_fingerprint(
+                _manifest(),
+                rope_in_graph=rope_in_graph,
+                layout_getter=lambda tensor: ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 0),
+                package_version=lambda package: "unused",
+            )
+        if kind == "dsv4":
+            return rlf.measured_dsv4_layout_fingerprint(
+                _dsv4_manifest(),
+                rope_in_graph=rope_in_graph,
+                layout_getter=_glm_layout_getter,
+                package_version=_glm_versions,
+            )
+        if kind == "glm":
+            return rlf.measured_glm_layout_fingerprint(
+                _glm_manifest(),
+                page_tokens=1024,
+                rope_in_graph=rope_in_graph,
+                layout_getter=_glm_layout_getter,
+                package_version=_glm_versions,
+            )
+        if kind == "kimi":
+            manifest = kimi_pool_manifest(3, kv_dtype="float8_e4m3fn")
+            return rlf.measured_kimi_k3_layout_fingerprint(
+                manifest,
+                page_tokens=manifest.storages[0].shape[1] * 4,
+                state_fragment_heads=3,
+                state_fragments=1,
+                rope_in_graph=rope_in_graph,
+                layout_getter=lambda tensor: ([3, 2, 1, 0], [[4, 128], [4, 1]], 0),
+                package_version=_glm_versions,
+            )
+        sol_manifest = seq_on_lane_manifest(
+            SOL_PRODUCER_SHAPE,
+            sol_tp8_gdn(),
+            num_kv_heads=2,
+            builder=sol.build_qwen35_pool_manifest_sol,
+        )
+        return sol.measured_sol_layout_fingerprint(
+            sol_manifest,
+            rope_in_graph=rope_in_graph,
+            layout_getter=lambda tensor: SOL_LAYOUT,
+            package_version=_glm_versions,
+        )
+
+    enabled_fp, enabled_payload = measure(True)
+    disabled_fp, disabled_payload = measure(False)
+
+    assert enabled_payload["rope_in_graph"] is True
+    assert disabled_payload["rope_in_graph"] is False
+    assert enabled_fp != disabled_fp
+
+
+def _gdn_manifest(*, key_heads=2, value_heads=8, conv_itemsize=4, ssm_itemsize=4):
+    """`_manifest` plus one GDN conv and one GDN SSM pool."""
+    manifest = _manifest()
+    head_dim = 128
+    key_bytes = value_bytes = head_dim * conv_itemsize
+    row = (2 * key_heads + value_heads) * head_dim * conv_itemsize
+    conv = (
+        rpm.RegionSpec("gdn_conv_q", 0, row, key_bytes, 3, key_heads),
+        rpm.RegionSpec(
+            "gdn_conv_k", key_heads * key_bytes, row, key_bytes, 3, key_heads
+        ),
+        rpm.RegionSpec(
+            "gdn_conv_v", 2 * key_heads * key_bytes, row, value_bytes, 3, value_heads
+        ),
+    )
+    head_bytes = head_dim * head_dim * ssm_itemsize
+    ssm = (rpm.RegionSpec("gdn_ssm", 0, head_bytes, head_bytes, value_heads),)
+    for tag, regions in (("gdn.conv.g0", conv), ("gdn.ssm.g0", ssm)):
+        manifest.pools.append(
+            rpm.PoolEntry(
+                tag=tag,
+                layer_name="model.layers.0.linear_attn",
+                storage_index=0,
+                base_offset_bytes=0,
+                block_stride_bytes=4096 * 1024,
+                num_blocks=16,
+                regions=regions,
+                dtype_tag="float8_e4m3fn",
+            )
+        )
+    return manifest
+
+
+def _measure_gdn(**kwargs):
+    return rlf.measured_fa_layout_fingerprint(
+        _gdn_manifest(**kwargs),
+        rope_in_graph=True,
+        layout_getter=lambda tensor: ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 0),
+        package_version=lambda package: "unused",
+    )
+
+
+def test_fingerprint_pins_gdn_state_dtypes(monkeypatch):
+    """Peers on different conv or SSM state dtypes must not pair: neither the
+    layout version nor the FA geometry shows the state dtypes."""
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    fp32, payload = _measure_gdn()
+    assert payload["gdn_state_unit_bytes"] == {
+        "gdn_conv_k": 512,
+        "gdn_conv_q": 512,
+        "gdn_conv_v": 512,
+        "gdn_ssm": 65536,
+    }
+    bf16_conv, _ = _measure_gdn(conv_itemsize=2)
+    bf16_ssm, _ = _measure_gdn(ssm_itemsize=2)
+    assert len({fp32, bf16_conv, bf16_ssm}) == 3
+
+
+def test_gdn_state_fingerprint_ignores_head_sharding(monkeypatch):
+    """A producer and a consumer sharding the GDN heads differently pair."""
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    full, _ = _measure_gdn(key_heads=2, value_heads=8)
+    shard, _ = _measure_gdn(key_heads=1, value_heads=4)
+    assert full == shard
+
+
 @pytest.mark.parametrize(
     ("layout", "message"),
     [
@@ -141,6 +298,7 @@ def test_measured_fa_layout_fingerprint_fails_closed(layout, message):
     with pytest.raises(RuntimeError, match=message):
         rlf.measured_fa_layout_fingerprint(
             _manifest(),
+            rope_in_graph=True,
             layout_getter=lambda tensor: layout,
             package_version=lambda package: "unused",
         )
@@ -189,6 +347,7 @@ def test_measured_glm_layout_fingerprint_fails_closed(layout, page_tokens, messa
         rlf.measured_glm_layout_fingerprint(
             _glm_manifest(),
             page_tokens=page_tokens,
+            rope_in_graph=True,
             layout_getter=lambda tensor: layout,
             package_version=lambda package: "unused",
         )
@@ -206,6 +365,7 @@ def test_measured_glm_layout_fingerprint_golden():
     fingerprint, payload = rlf.measured_glm_layout_fingerprint(
         _glm_manifest(),
         page_tokens=1024,
+        rope_in_graph=False,
         layout_getter=_glm_layout_getter,
         package_version=_glm_versions,
     )
@@ -217,6 +377,7 @@ def test_measured_glm_layout_fingerprint_golden():
         "torch_tpu": "torch-tpu-test-version",
         "libtpu": "libtpu-test-version",
         "page_tokens": 1024,
+        "rope_in_graph": False,
         "layouts": {
             "mla.nope": {
                 "page_shape": [1024, 4, 128],
@@ -242,7 +403,7 @@ def test_measured_glm_layout_fingerprint_golden():
         },
     }
     assert fingerprint == (
-        "bfea2b664510bfb11f87b5092431492fddaf535f0f321f01d59a79e139c3bc2b"
+        "fab98b5847d57d99b32df2eca7f6092d78bcf500c41b734516b99e52f5159d3e"
     )
 
 
@@ -257,7 +418,72 @@ def test_glm_fingerprint_rejects_shape_divergence_within_tag():
         rlf.measured_glm_layout_fingerprint(
             manifest,
             page_tokens=1024,
+            rope_in_graph=True,
             layout_getter=_glm_layout_getter,
+            package_version=lambda package: "unused",
+        )
+
+
+def _glm_sparsecore_manifest():
+    # TPU_SPARSE_MLA_{NOPE,ROPE}_LAYOUT=sparsecore: uint32 word rows.
+    named = glm_named_kv_caches()
+    for idx in range(2):
+        named[f"model.layers.{idx}.self_attn.mla_attn"] = (
+            FakeTensor((16, 1024, 128), 4, dtype="torch.uint32"),
+            FakeTensor((16, 256, 128), 4, dtype="torch.uint32"),
+        )
+    return rpm.build_glm_mla_pool_manifest(
+        named_kv_caches=named, raw_tensors=(), block_size_tokens=1024
+    )
+
+
+def test_measured_glm_layout_fingerprint_accepts_sparsecore_rows():
+    fingerprint, payload = rlf.measured_glm_layout_fingerprint(
+        _glm_sparsecore_manifest(),
+        page_tokens=1024,
+        rope_in_graph=True,
+        layout_getter=_glm_layout_getter,
+        package_version=_glm_versions,
+    )
+
+    word_rows = {
+        "row_bytes": 512,
+        "minor_to_major": [2, 1, 0],
+        "tiles": [[8, 128]],
+        "element_size_in_bits": 32,
+    }
+    assert payload["layouts"]["mla.nope"] == word_rows | {"page_shape": [1024, 1, 128]}
+    assert payload["layouts"]["mla.rope"] == word_rows | {"page_shape": [256, 1, 128]}
+    # Same bytes per row, but a tensorcore peer must not pair with it.
+    tensorcore, _ = rlf.measured_glm_layout_fingerprint(
+        _glm_manifest(),
+        page_tokens=1024,
+        rope_in_graph=True,
+        layout_getter=_glm_layout_getter,
+        package_version=_glm_versions,
+    )
+    assert fingerprint != tensorcore
+
+
+@pytest.mark.parametrize(
+    ("layout", "page_tokens", "message"),
+    [
+        (([1, 2, 0], [[8, 128]], 0), 1024, "physical order"),
+        (([2, 1, 0], [[8, 256]], 0), 1024, "tile shape"),
+        (([2, 1, 0], [[3, 128]], 0), 1024, "tile shape"),
+        (([2, 1, 0], [[8, 128]], 0), 512, "page geometry"),
+    ],
+)
+def test_measured_glm_sparsecore_fingerprint_fails_closed(layout, page_tokens, message):
+    def getter(tensor):
+        return layout if len(tensor.shape) == 3 else _glm_layout_getter(tensor)
+
+    with pytest.raises(RuntimeError, match=message):
+        rlf.measured_glm_layout_fingerprint(
+            _glm_sparsecore_manifest(),
+            page_tokens=page_tokens,
+            rope_in_graph=True,
+            layout_getter=getter,
             package_version=lambda package: "unused",
         )
 
@@ -277,6 +503,7 @@ def _dsv4_manifest(**kwargs):
 def test_measured_dsv4_layout_fingerprint_records_every_role():
     _, payload = rlf.measured_dsv4_layout_fingerprint(
         _dsv4_manifest(),
+        rope_in_graph=True,
         layout_getter=_glm_layout_getter,
         package_version=_glm_versions,
     )
@@ -310,6 +537,7 @@ def test_measured_dsv4_layout_fingerprint_records_every_role():
 def test_dsv4_fingerprint_matches_its_host_array_for_aliased_pools():
     _, payload = rlf.measured_dsv4_layout_fingerprint(
         _dsv4_manifest(),
+        rope_in_graph=True,
         layout_getter=_glm_layout_getter,
         package_version=_glm_versions,
     )
@@ -332,6 +560,7 @@ def test_measured_dsv4_layout_fingerprint_fails_closed(layout, message):
     with pytest.raises(RuntimeError, match=message):
         rlf.measured_dsv4_layout_fingerprint(
             _dsv4_manifest(),
+            rope_in_graph=True,
             layout_getter=lambda tensor: layout,
             package_version=lambda package: "unused",
         )
@@ -341,6 +570,7 @@ def test_dsv4_fingerprint_admits_the_shrunk_tile_of_a_small_page():
     """At 16 tokens per page RoPE has 4 rows, which XLA tiles (4, 128)."""
     _, payload = rlf.measured_dsv4_layout_fingerprint(
         _dsv4_manifest(tokens_per_page=16),
+        rope_in_graph=True,
         layout_getter=_glm_layout_getter,
         package_version=_glm_versions,
     )
@@ -351,11 +581,13 @@ def test_dsv4_fingerprint_is_stable_across_pool_capacity():
     """Prefill and decode admit different block counts on the same layout."""
     small, _ = rlf.measured_dsv4_layout_fingerprint(
         _dsv4_manifest(num_blocks=16),
+        rope_in_graph=True,
         layout_getter=_glm_layout_getter,
         package_version=_glm_versions,
     )
     large, _ = rlf.measured_dsv4_layout_fingerprint(
         _dsv4_manifest(num_blocks=64),
+        rope_in_graph=True,
         layout_getter=_glm_layout_getter,
         package_version=_glm_versions,
     )
@@ -379,6 +611,7 @@ def test_glm_stage_without_indexer_fingerprints_like_every_layer():
         return rlf.measured_glm_layout_fingerprint(
             manifest,
             page_tokens=1024,
+            rope_in_graph=True,
             layout_getter=_glm_layout_getter,
             package_version=_glm_versions,
             **kwargs,

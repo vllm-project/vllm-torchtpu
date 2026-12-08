@@ -1,18 +1,18 @@
 # Testing & CI Guide
 
-`vllm-torchtpu` runs continuous integration on Buildkite (`.buildkite/pipeline_tests.yml`) across CPU agents (`cpu_64_core`), 2-chip TPU agents (`tpu_v7x_2_queue`), and 8-chip TPU agents (`tpu_v7x_8_queue`).
+`vllm-torchtpu` runs continuous integration on Buildkite (`.buildkite/pipeline_cpu.yml` and `.buildkite/pipeline_tests.yml`), with each step in a Kubernetes pod: CPU pods for unmarked tests and TPU v7x slices (1x1x1 and 2x2x1) for `tpu_test` and `multichip` tests. A build that sets `CI_EXTRAS=tpu-all` also runs the same TPU tests on TPU v6e slices (1x1 and 2x4), and one that sets `CI_EXTRAS=tpu-v6e` runs them on v6e alone; see `.buildkite/README.md`.
 
 ---
 
 ## Running Tests Locally
 
-Install the `test` dependency group before running `pytest`:
+Install the `test` dependency group and the `multimodal` extra before running `pytest`:
 
 ```bash
-uv pip install --prerelease=allow -e . --group vllm --group test
+uv pip install --prerelease=allow -e '.[multimodal]' --group vllm --group test
 ```
 
-The commands below match the exact marker expressions and file filters executed in `.buildkite/pipeline_tests.yml`:
+The commands below match the exact marker expressions and file filters executed in `.buildkite/pipeline_cpu.yml` (CPU) and `.buildkite/pipeline_tests.yml` (TPU):
 
 ### 1. Fast CPU Unit Tests (No TPU Required)
 
@@ -59,7 +59,7 @@ pytest tests/entrypoints/llm/test_speculative_decoding.py -sv --timeout=3600 \
 
 ### 5. Omni Multimodal & Diffusion TPU Tests (`tests_omni/`)
 
-With `--extra omni` installed, run the `vllm-omni` test suite:
+These tests do not run on the pinned vLLM: the pinned `vllm-omni` 0.32.0rc1 does not install with vLLM 0.34, so CI skips the `-omni` image build and the Omni test steps. Omni support is moving to vllm-omni-torchtpu. With a vLLM that `vllm-omni` installs against, the command is:
 
 ```bash
 pytest tests_omni/ -sv --timeout=1200 -m "not nightly and omni"
@@ -69,16 +69,16 @@ pytest tests_omni/ -sv --timeout=1200 -m "not nightly and omni"
 
 ## Pytest Markers Reference
 
-Every test in `tests/` and `tests_omni/` is routed to the appropriate CI queue using the markers registered in `[tool.pytest.ini_options]` in `pyproject.toml`:
+Every test in `tests/` and `tests_omni/` is routed to the appropriate CI hardware using the markers registered in `[tool.pytest.ini_options]` in `pyproject.toml`:
 
-| Marker | Hardware / CI Queue | Description |
+| Marker | CI hardware (kube pod) | Description |
 | :--- | :--- | :--- |
-| *(unmarked)* | `cpu_64_core` (`CPU_ONLY=1`) | Fast unit tests that do not require physical TPU devices. |
-| `@pytest.mark.tpu_test` | `tpu_v7x_2_queue` (Single-host TPU agent) | Tests that require physical TPU hardware (`torch.device("tpu")`). |
-| `@pytest.mark.multichip` | `tpu_v7x_8_queue` (8-chip TPU agent) | Tests that require more than 2 TPU chips (e.g., TP/EP/DP collectives). |
-| `@pytest.mark.spawns_tpu_workers` | Multi-device TPU agent | Tests that spawn a `torch.distributed.run` worker group spanning the TPU slice; ordered by `tests/conftest.py` to run before any in-process TPU test in the same `pytest` session. |
+| *(unmarked)* | CPU pod (`JAX_PLATFORMS=cpu`) | Fast unit tests that do not require physical TPU devices. |
+| `@pytest.mark.tpu_test` | Single-chip pod: v7x 1x1x1 (1 chip, 2 devices); v6e 1x1 (1 chip, 1 device) with `CI_EXTRAS=tpu-all` or `tpu-v6e` | Tests that require physical TPU hardware (`torch.device("tpu")`). Both chips run the same tests, so a test that needs 2 devices must either carry `multichip` or skip itself when fewer are present. Check the device count in a fixture or the test body, not in a module-level `skipif` (see `pytest_collection_finish` in `tests/conftest.py`). |
+| `@pytest.mark.multichip` | Multi-chip pod: v7x 2x2x1 (4 chips, 8 devices); v6e 2x4 (8 chips, 8 devices) with `CI_EXTRAS=tpu-all` or `tpu-v6e` | Tests that need more devices than the single-chip pod has (e.g., TP/EP/DP collectives). |
+| `@pytest.mark.spawns_tpu_workers` | Multi-chip TPU slice | Tests that spawn a `torch.distributed.run` worker group spanning the TPU slice; ordered by `tests/conftest.py` to run before any in-process TPU test in the same `pytest` session. |
 | `@pytest.mark.nightly` | Nightly CI workflow (`NIGHTLY=1`) | Long-running or full-checkpoint tests excluded from per-PR CI gates. Must still be combined with `tpu_test` or `multichip` if TPU hardware is required. |
-| `@pytest.mark.omni` | `tpu_v7x_2_queue` (`-omni` image) | Tests that run `vllm-omni` multimodal and diffusion models (`tests_omni/`). |
+| `@pytest.mark.omni` | Skipped in CI on the pinned vLLM (was TPU v7x 1x1x1 on the `-omni` image) | Tests that run `vllm-omni` multimodal and diffusion models (`tests_omni/`). |
 
 ---
 

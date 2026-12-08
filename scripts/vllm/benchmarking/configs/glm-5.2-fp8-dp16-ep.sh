@@ -1,4 +1,18 @@
 #!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # shellcheck disable=SC2034  # Variables are sourced by run_benchmarks.sh
 # Nightly perf benchmark for GLM-5.2-FP8 on TPU v7x-16: attention-DP
 # layout TP=1 x DP=16 with EP — every device runs its own chip-local
@@ -14,7 +28,8 @@
 # loads are the regime of the known SparseCore idle-trap (build 187),
 # so the nightly measures the saturated operating point.
 # Sized for decode batch 512 (64 / device across 8 devices per host).
-# Throughput/chip = throughput / 16 (TPxDP recorded in config.json).
+# TPxDP = 16 devices (recorded in config.json) on 8 physical v7x chips, so
+# throughput per chip = throughput / 8.
 MODEL="zai-org/GLM-5.2-FP8"
 # v7x-16 hosts have no attached disk, so weights stream from GCS via
 # --load-format runai_streamer.

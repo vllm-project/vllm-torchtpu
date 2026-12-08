@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -73,6 +74,7 @@ def _vllm_config(
             mamba_page_size_padded=mamba_page_size_padded,
             mamba_cache_mode=None,
             use_kda_recoverssm=False,
+            use_replayssm=False,
         ),
         speculative_config=None,
         num_speculative_tokens=0,
@@ -111,44 +113,6 @@ def _qwen38_gdn_attn(prefix: str, *, tp_size: int = 1):
 
 
 class TestVllmGatedDeltaNetAttention:
-    @pytest.mark.parametrize("page_size", [128, 256, 512])
-    @pytest.mark.parametrize(
-        "num_kv_heads,kv_packing,head_dim,dtype",
-        [
-            (1, 4, 256, jnp.float8_e4m3fn),
-            (1, 2, 256, jnp.bfloat16),
-            (2, 2, 256, jnp.bfloat16),
-            (4, 4, 256, jnp.float8_e4m3fn),
-        ],
-    )
-    def test_seq_on_lane_native_pool_plan(
-        self, monkeypatch, page_size, num_kv_heads, kv_packing, head_dim, dtype
-    ):
-        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
-        from vllm_torchtpu.layers.core.gdn_attention import _build_v3_pool_state_plan
-
-        manager_block_size = 4096 if page_size == 512 else 4352
-        num_kv_heads_x2 = num_kv_heads * 2
-        packed_head_dim = head_dim // kv_packing
-        shape = (10, num_kv_heads_x2, packed_head_dim, kv_packing, page_size)
-        pool = jnp.zeros(shape, dtype=dtype)
-
-        plan = _build_v3_pool_state_plan(
-            pool,
-            conv_dim=1536,
-            n_v=8,
-            d_k=128,
-            d_v=128,
-            kernel_size=4,
-            pool_block_tokens=manager_block_size,
-            qk_pair_layout=False,
-            recurrent_state_dtype=jnp.float32,
-        )
-        assert plan.stride == manager_block_size // page_size
-        assert plan.recurrent.view_dtype == jnp.float32
-        assert plan.conv.view_dtype == jnp.bfloat16
-        assert plan.whole_block_dma is True
-
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
         "run_jax_gdn_attention_pcp_tp_prefill"
@@ -278,7 +242,9 @@ class TestVllmGatedDeltaNetAttention:
         )
         op_args = fake_jax_op.call_args.args
         assert op_args[4] is pool
-        assert op_args[-1] is weight_scale
+        assert op_args[13] is weight_scale
+        # No prefill checkpoint operands were given.
+        assert op_args[14:] == (None, None)
         # Optional bias/scale must not shift the runtime pool donation index.
         assert [arg for arg in op_args if arg is not None][4] is pool
         fake_pool, fake_output, fake_z = fake_jax_op.register_fake.call_args.args[0](
@@ -562,7 +528,8 @@ class TestVllmGatedDeltaNetAttention:
             gdn_impl = attn._build_pooled_gdn_op()
 
         # Mirrors the operand order at the forward's call site, ending with
-        # slot_read_offsets and the per-checkpoint block indices.
+        # slot_read_offsets, the per-checkpoint block indices and the prefill
+        # checkpoint offsets and block ids.
         operands = (
             torch.zeros((2, 64)),  # mixed_qkv
             torch.zeros((2, 64)),  # b
@@ -578,12 +545,19 @@ class TestVllmGatedDeltaNetAttention:
             torch.zeros(2, dtype=torch.int32),  # seq_lens
             torch.zeros(2, dtype=torch.int32),  # slot_read_offsets
             torch.zeros((2, 5), dtype=torch.int32),  # ckpt_indices
+            torch.zeros(2, dtype=torch.int32),  # prefill_ckpt_offsets
+            torch.full((2,), -1, dtype=torch.int32),  # prefill_ckpt_indices
         )
         gdn_impl(*operands)
 
-        # Nothing silently dropped on the way to the kernel.
+        # Nothing silently dropped on the way to the kernel, and mismatched
+        # operand counts fail on CPU rather than slipping through `*args`.
         assert len(captured["args"]) == len(operands)
         assert captured["args"][-1] is operands[-1]
+        with pytest.raises(TypeError):
+            gdn_impl(*operands, torch.zeros(1))
+        with pytest.raises(TypeError):
+            gdn_impl(*operands[:11])
 
     def test_pooled_op_is_shared_by_layers_with_one_kernel_config(
         self, cpu_vllm_config_context
@@ -815,6 +789,8 @@ class TestVllmGatedDeltaNetAttention:
             PartitionSpec(),
             PartitionSpec(),
             PartitionSpec("tp"),
+            PartitionSpec(),
+            PartitionSpec(),
         )
         assert pooled_specs["output_partition_specs"] == (
             PartitionSpec(("tp", "pcp")),
@@ -873,6 +849,7 @@ class TestVllmGatedDeltaNetAttention:
         # speculative decoding is active.
         mock_attn_metadata.mamba_request_distribution = None
         mock_attn_metadata.mamba_slot_read_offsets = None
+        mock_attn_metadata.mamba_prefill_ckpt_offsets = None
         mock_fc.attn_metadata = {"test_layer": mock_attn_metadata}
         mock_get_forward_context.return_value = mock_fc
 
@@ -972,6 +949,7 @@ class TestVllmGatedDeltaNetAttention:
         # speculative decoding is active.
         mock_attn_metadata.mamba_request_distribution = None
         mock_attn_metadata.mamba_slot_read_offsets = None
+        mock_attn_metadata.mamba_prefill_ckpt_offsets = None
         mock_fc.attn_metadata = {"test_layer": mock_attn_metadata}
         mock_get_forward_context.return_value = mock_fc
 
@@ -1056,6 +1034,7 @@ class TestVllmGatedDeltaNetAttention:
         # speculative decoding is active.
         mock_attn_metadata.mamba_request_distribution = None
         mock_attn_metadata.mamba_slot_read_offsets = None
+        mock_attn_metadata.mamba_prefill_ckpt_offsets = None
         mock_fc.attn_metadata = {"test_layer": mock_attn_metadata}
         mock_get_forward_context.return_value = mock_fc
 
@@ -1132,6 +1111,7 @@ class TestVllmGatedDeltaNetAttention:
         # PCP prefill does not consume non-PCP verify rollback offsets.
         mock_attn_metadata.mamba_request_distribution = None
         mock_attn_metadata.mamba_slot_read_offsets = None
+        mock_attn_metadata.mamba_prefill_ckpt_offsets = None
         mock_fc.attn_metadata = {"test_layer": mock_attn_metadata}
         mock_get_forward_context.return_value = mock_fc
 
@@ -1227,6 +1207,7 @@ class TestVllmGatedDeltaNetAttention:
             request_distribution=torch.zeros(3),
             mamba_request_distribution=None,
             mamba_slot_read_offsets=None,
+            mamba_prefill_ckpt_offsets=None,
         )
         mock_get_forward_context.return_value = SimpleNamespace(
             attn_metadata={"test_layer": metadata}
@@ -1306,6 +1287,8 @@ class TestVllmGatedDeltaNetAttention:
         metadata.sequence_layout_protocol = "pcp_streaming"
         metadata.query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
         metadata.request_distribution = torch.zeros(3, dtype=torch.int32)
+        metadata.mamba_prefill_ckpt_offsets = None
+        metadata.mamba_prefill_ckpt_indices = None
         mock_get_forward_context.return_value = SimpleNamespace(
             attn_metadata={"test_layer": metadata}
         )
@@ -1337,7 +1320,8 @@ class TestVllmGatedDeltaNetAttention:
         assert core_args[11] is metadata.query_start_loc
         assert core_args[12] is metadata.request_distribution
         assert core_args[13] is metadata.seq_lens
-        assert len(core_args) == 14
+        assert core_args[14:] == (None, None)
+        assert len(core_args) == 16
         assert torch.equal(attn.norm.call_args.args[0], fused_output)
         assert attn.norm.call_args.args[1] is fused_z
         assert torch.all(output == 5)
@@ -1394,6 +1378,7 @@ class TestVllmGatedDeltaNetAttention:
         # speculative decoding is active.
         mock_attn_metadata.mamba_request_distribution = None
         mock_attn_metadata.mamba_slot_read_offsets = None
+        mock_attn_metadata.mamba_prefill_ckpt_offsets = None
         mock_fc.attn_metadata = {"test_layer": mock_attn_metadata}
         mock_get_forward_context.return_value = mock_fc
 
@@ -1464,6 +1449,7 @@ class TestVllmGatedDeltaNetAttention:
         # speculative decoding is active.
         mock_attn_metadata.mamba_request_distribution = None
         mock_attn_metadata.mamba_slot_read_offsets = None
+        mock_attn_metadata.mamba_prefill_ckpt_offsets = None
         mock_fc.attn_metadata = {"test_layer": mock_attn_metadata}
         mock_get_forward_context.return_value = mock_fc
 
@@ -1509,7 +1495,7 @@ class TestConvWeightReHome:
         weight = torch.nn.Parameter(base.unsqueeze(1), requires_grad=False)
         attn.conv1d = SimpleNamespace(weight=weight)
         aliased_ptr = weight.data_ptr()
-        VllmGatedDeltaNetAttention.process_weights_after_loading(attn, torch.bfloat16)
+        VllmGatedDeltaNetAttention.process_weights_after_loading(attn)
         w = attn.conv1d.weight
         assert w is weight
         assert tuple(w.shape) == (6, 1, 4)
@@ -1536,7 +1522,9 @@ def test_pcp_streaming_is_off_without_a_vllm_config():
 _BM_LAYOUT = BlockMajorPoolLayout(
     num_blocks=4, num_pools=3, split=4, pool_index_by_layer={}
 )
-_BM_POOL_INDEX = 2
+# Pool index 1 maps -1 to -2, so the -1 checkpoint ids below depend on the
+# re-mask after the remap.
+_BM_POOL_INDEX = 1
 
 
 @pytest.mark.parametrize("block_major", [True, False])
@@ -1553,9 +1541,10 @@ def test_fused_pooled_pcp_forward_remaps_state_ids_for_the_block_major_pool(
     captured = {}
 
     def fake_pooled_pcp_op(
-        hidden, _w, _s, _b, _a, _pool, _cw, _cb, _a_log, _dt, state_indices, *_rest
+        hidden, _w, _s, _b, _a, _pool, _cw, _cb, _a_log, _dt, state_indices, *rest
     ):
         captured["state_indices"] = state_indices
+        captured["prefill_ckpt"] = rest[3:]
         out = torch.zeros(hidden.shape[0], 64, 128)
         return out, out
 
@@ -1567,21 +1556,30 @@ def test_fused_pooled_pcp_forward_remaps_state_ids_for_the_block_major_pool(
         gdn_attention_op, "is_pcp_streaming_attention_metadata", lambda _m: True
     )
     state_indices = torch.tensor([0, 1, 3], dtype=torch.int32)
+    ckpt_offsets = torch.tensor([0, 3072, 0], dtype=torch.int32)
+    ckpt_ids = torch.tensor([-1, 2, -1], dtype=torch.int32)
     metadata = SimpleNamespace(
         mamba_state_indices=state_indices,
         query_start_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
         request_distribution=torch.tensor([3, 0, 0], dtype=torch.int32),
         seq_lens=torch.ones(3, dtype=torch.int32),
+        mamba_prefill_ckpt_offsets=ckpt_offsets,
+        mamba_prefill_ckpt_indices=ckpt_ids,
     )
 
     attn._forward_fused_pooled_pcp(torch.zeros(3, 8), torch.zeros(4, 12, 2), metadata)
 
     passed = captured["state_indices"]
+    passed_offsets, passed_ids = captured["prefill_ckpt"]
+    assert passed_offsets is ckpt_offsets
     if block_major:
         expected = flat_manager_ids(state_indices, _BM_POOL_INDEX, 3)
-        assert passed.tolist() == expected.tolist() == [2, 5, 11]
+        assert passed.tolist() == expected.tolist() == [1, 4, 10]
+        # Checkpoint ids take the same remap; "none" stays -1.
+        assert passed_ids.tolist() == [-1, 7, -1]
     else:
         assert passed is state_indices
+        assert passed_ids is ckpt_ids
 
 
 @pytest.mark.parametrize(
@@ -1624,3 +1622,546 @@ def test_pooled_op_block_major_folds_the_pool_and_restores_its_shape(
     assert re.fullmatch(rf"pallas::gdn_attention_pooled{suffix}_\d+", captured["name"])
     assert captured["kernel_pool_shape"] == kernel_pool_shape
     assert tuple(new_pool.shape) == tuple(pool.shape)
+
+
+# --- internal prefill checkpoints ---------------------------------------------
+
+
+def _ckpt_vllm_config(
+    *,
+    pcp_size: int = 8,
+    mamba_cache_mode: str | None = "align",
+    dcp_size: int = 1,
+    architecture: str = "Qwen3_5MoeForCausalLM",
+    prefix_match_unit: int | None = None,
+):
+    config = _vllm_config(pcp_size=pcp_size)
+    config.cache_config.mamba_cache_mode = mamba_cache_mode
+    config.cache_config.prefix_match_unit = prefix_match_unit
+    config.cache_config.mamba_block_size = 384
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    config.model_config = SimpleNamespace(architecture=architecture)
+    return config
+
+
+def _spec_attn():
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    attn.get_state_dtype = lambda: (torch.bfloat16, torch.float32)
+    return attn
+
+
+@pytest.fixture
+def ckpt_env(monkeypatch):
+    monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+    return monkeypatch
+
+
+@pytest.mark.parametrize("pcp_size", [1, 8])
+def test_spec_declares_one_prefill_checkpoint_block_in_align_mode(ckpt_env, pcp_size):
+    spec = _spec_attn().get_kv_cache_spec(_ckpt_vllm_config(pcp_size=pcp_size))
+    plain = _spec_attn().get_kv_cache_spec(
+        _ckpt_vllm_config(pcp_size=pcp_size, mamba_cache_mode="none")
+    )
+
+    assert isinstance(spec, MambaSpec)
+    assert spec.num_prefill_checkpoint_blocks == 1
+    assert spec.prefill_checkpoint_alignment == 1
+    # Only the two checkpoint fields change; the PCP-local state shapes stay.
+    assert spec.shapes == plain.shapes
+    assert spec.page_size_bytes == plain.page_size_bytes
+
+
+@pytest.mark.parametrize(
+    "env, config_kwargs",
+    [
+        ({}, {"mamba_cache_mode": "none"}),
+        ({}, {"mamba_cache_mode": "all"}),
+        ({}, {"dcp_size": 2}),
+        ({"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"}, {}),
+        ({}, {"architecture": "LlamaForCausalLM"}),
+        # A hash block finer than the 3072-token logical Mamba block.
+        ({}, {"prefix_match_unit": 1024}),
+    ],
+)
+def test_spec_declares_no_prefill_checkpoint_block_when_gated_off(
+    ckpt_env, env, config_kwargs
+):
+    for name, value in env.items():
+        ckpt_env.setenv(name, value)
+    spec = _spec_attn().get_kv_cache_spec(_ckpt_vllm_config(**config_kwargs))
+
+    assert isinstance(spec, MambaSpec)
+    assert spec.num_prefill_checkpoint_blocks == 0
+    assert spec.prefill_checkpoint_alignment is None
+
+
+def _pooled_forward_attn(kv_cache):
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.num_spec = 0
+    attn.head_v_dim = 16
+    attn.num_v_heads = 4
+    attn.tp_size = 1
+    attn.prefix = "test_layer"
+    attn._pcp_streaming_configured = False
+    attn.conv1d = SimpleNamespace(weight=torch.randn(1), bias=None)
+    attn.A_log = torch.randn(1)
+    attn.dt_bias = torch.randn(1)
+    attn.kv_cache = kv_cache
+    attn.gdn_op = MagicMock(return_value=torch.zeros(2, 4, 16))
+    attn.gdn_pooled_op = MagicMock(return_value=torch.zeros(2, 4, 16))
+    attn.in_proj_qkv = MagicMock(return_value=(torch.randn(2, 96), None))
+    attn.in_proj_z = MagicMock(return_value=(torch.randn(2, 64), None))
+    attn.in_proj_ba = MagicMock(return_value=(torch.randn(2, 32), None))
+    attn._apply_output_projection = lambda out, _z, _num_tokens: out
+    return attn
+
+
+def _pooled_metadata(offsets, ids):
+    return SimpleNamespace(
+        seq_lens=torch.tensor([8191, 1], dtype=torch.int32),
+        block_tables=torch.zeros(8, dtype=torch.int32),
+        mamba_state_indices=torch.tensor([3, 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+        mamba_request_distribution=None,
+        mamba_slot_read_offsets=None,
+        mamba_ckpt_indices=None,
+        mamba_prefill_ckpt_offsets=offsets,
+        mamba_prefill_ckpt_indices=ids,
+        sequence_layout_kind=SequenceLayoutKind.ALL.value,
+        sequence_layout_protocol="default",
+    )
+
+
+@pytest.mark.parametrize("block_major", [False, True])
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_pooled_forward_passes_prefill_checkpoint_operands(
+    mock_get_forward_context, block_major
+):
+    attn = _pooled_forward_attn((torch.zeros(4, 12, 2),))
+    if block_major:
+        attn._bm_kernel = True
+        attn.set_block_major_pool(_BM_POOL_INDEX, _BM_LAYOUT)
+    offsets = torch.tensor([3072, 0], dtype=torch.int32)
+    ids = torch.tensor([2, -1], dtype=torch.int32)
+    metadata = _pooled_metadata(offsets, ids)
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": metadata}
+    )
+
+    attn.forward(torch.randn(2, 64))
+
+    attn.gdn_op.assert_not_called()
+    args = attn.gdn_pooled_op.call_args.args
+    assert len(args) == 16
+    assert args[14] is offsets
+    if block_major:
+        # The same remap as the state ids (block * 3 + 1); -1 stays -1.
+        assert args[8].tolist() == [10, 4]
+        assert args[15].tolist() == [7, -1]
+    else:
+        assert args[15] is ids
+
+
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_pooled_forward_without_checkpoints_passes_none(mock_get_forward_context):
+    attn = _pooled_forward_attn((torch.zeros(4, 12, 2),))
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(None, None)}
+    )
+
+    attn.forward(torch.randn(2, 64))
+
+    args = attn.gdn_pooled_op.call_args.args
+    assert args[14:] == (None, None)
+
+
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_split_pool_forward_rejects_prefill_checkpoints(mock_get_forward_context):
+    attn = _pooled_forward_attn((torch.zeros(4, 3, 8), torch.zeros(4, 2, 2, 2)))
+    metadata = _pooled_metadata(
+        torch.tensor([3072, 0], dtype=torch.int32),
+        torch.tensor([2, -1], dtype=torch.int32),
+    )
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": metadata}
+    )
+
+    with pytest.raises(AssertionError, match="unified KV pool"):
+        attn.forward(torch.randn(2, 64))
+    attn.gdn_op.assert_not_called()
+
+
+def test_pooled_op_threads_prefill_checkpoint_operands_to_the_core(
+    cpu_vllm_config_context,
+):
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    captured = {}
+
+    def fake_jax_op(name, wrapped_fn, **_kwargs):
+        captured["wrapped_fn"] = wrapped_fn
+        return MagicMock()
+
+    def fake_core(mixed_qkv, _b, _a, pool, *args, **_kwargs):
+        captured["core_args"] = args
+        return pool, mixed_qkv
+
+    with (
+        set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.pallas.jax_op",
+            side_effect=fake_jax_op,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+            "gdn_attention_pooled_core_tpu",
+            side_effect=fake_core,
+        ),
+    ):
+        attn._build_pooled_gdn_op()
+        offsets, ids = MagicMock(), MagicMock()
+        captured["wrapped_fn"](
+            *([MagicMock()] * 3),
+            torch.zeros(4, 12, 2, 3),
+            *([MagicMock()] * 10),
+            offsets,
+            ids,
+        )
+
+    # conv_weight .. ckpt_indices, then the two checkpoint operands.
+    assert captured["core_args"][-2] is offsets
+    assert captured["core_args"][-1] is ids
+
+
+def _set_qkvz_kernel_layout(monkeypatch, flag):
+    if flag is None:
+        monkeypatch.delenv("TPU_GDN_QKVZ_KERNEL_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("TPU_GDN_QKVZ_KERNEL_LAYOUT", flag)
+
+
+@pytest.mark.parametrize(
+    "flag, pcp_enabled, keeps_layout",
+    [
+        (None, False, True),
+        (None, True, True),
+        ("1", False, False),
+        ("1", True, True),
+    ],
+)
+def test_qkvz_layout_follows_the_flag_except_under_pcp(
+    make_gdn_attention, monkeypatch, flag, pcp_enabled, keeps_layout
+):
+    """in_proj_qkvz keeps vLLM's [n_out, n_in] layout by default. With
+    TPU_GDN_QKVZ_KERNEL_LAYOUT it flips to (k, n) like every other linear,
+    except under PCP, whose pooled op reads the weight raw."""
+    from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+
+    _set_qkvz_kernel_layout(monkeypatch, flag)
+    monkeypatch.setattr(
+        VllmGatedDeltaNetAttention,
+        "_pcp_streaming_enabled",
+        staticmethod(lambda: pcp_enabled),
+    )
+    warning_once = MagicMock()
+    monkeypatch.setattr(gdn_attention_op.logger, "warning_once", warning_once)
+
+    attention, _ = make_gdn_attention(1, 0, "fp8_block")
+
+    assert attention._pcp_streaming_configured is pcp_enabled
+    keeps = getattr(attention.in_proj_qkvz, KEEP_VLLM_LAYOUT_ATTR, False)
+    assert keeps is keeps_layout
+    warned = any(
+        "TPU_GDN_QKVZ_KERNEL_LAYOUT" in c.args[0] for c in warning_once.call_args_list
+    )
+    assert warned is (flag is not None and pcp_enabled)
+
+
+def test_flipped_qkvz_projection_matches_the_kept_one(make_gdn_attention, monkeypatch):
+    """TPU_GDN_QKVZ_KERNEL_LAYOUT changes only how in_proj_qkvz is stored: the
+    loaded projection gives the same output in either layout."""
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    generator = torch.Generator().manual_seed(20261103)
+    weight = x = None
+    results = {}
+    for flag in (None, "1"):
+        _set_qkvz_kernel_layout(monkeypatch, flag)
+        attention, _ = make_gdn_attention(1, 0)
+        projection = attention.in_proj_qkvz
+        # Production BF16 models get this method from VllmUnquantizedConfig;
+        # the fixture's bf16 layer has vLLM's stock one, which never flips.
+        projection.quant_method = VllmUnquantizedLinearMethod()
+        if weight is None:
+            # Multiples of 1/16 keep every product and sum exact.
+            n_out, n_in = projection.weight.shape
+            weight = (torch.randint(-8, 9, (n_out, n_in), generator=generator) / 16).to(
+                torch.bfloat16
+            )
+            x = (torch.randint(-8, 9, (3, n_in), generator=generator) / 16).to(
+                torch.bfloat16
+            )
+        projection.weight.data.copy_(weight)
+        projection.quant_method.process_weights_after_loading(projection)
+        output, _ = projection(x)
+        results[flag] = (tuple(projection.weight.shape), output)
+
+    assert results[None][0] == tuple(weight.shape)
+    assert results["1"][0] == tuple(weight.T.shape)
+    expected = (x.float() @ weight.float().T).to(torch.bfloat16)
+    for _, output in results.values():
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_flipped_qkvz_fp8_block_weight_is_the_kept_one_transposed(
+    make_gdn_attention, monkeypatch
+):
+    """On the per-block FP8 path the flag targets, post-load requantization
+    stores the same weight and scales, with the weight in (k, n)."""
+    generator = torch.Generator().manual_seed(20261103)
+    weight = None
+    loaded = {}
+    for flag in (None, "1"):
+        _set_qkvz_kernel_layout(monkeypatch, flag)
+        attention, _ = make_gdn_attention(1, 0, "fp8_block")
+        projection = attention.in_proj_qkvz
+        if weight is None:
+            weight = (
+                torch.randint(
+                    -16, 17, tuple(projection.weight.shape), generator=generator
+                )
+                / 16
+            ).to(torch.float8_e4m3fn)
+        projection.weight.data.copy_(weight)
+        projection.weight_scale_inv.data.fill_(1.0)
+        projection.quant_method.process_weights_after_loading(projection)
+        loaded[flag] = (projection.weight.float(), projection.weight_scale.float())
+
+    kept_weight, kept_scale = loaded[None]
+    flipped_weight, flipped_scale = loaded["1"]
+    assert kept_weight.shape == weight.shape
+    torch.testing.assert_close(flipped_weight, kept_weight.T, rtol=0, atol=0)
+    torch.testing.assert_close(flipped_scale, kept_scale, rtol=0, atol=0)
+
+
+def test_get_shared_mamba_jax_op_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cache keys, fake-op shapes, writeback, and arity checks."""
+    from vllm_torchtpu.layers.adapter.custom_ops import mamba_op_utils
+
+    with pytest.raises(TypeError):
+        # `donate_argnums` is required keyword-only (no Mamba-only default).
+        mamba_op_utils.get_shared_mamba_jax_op(  # type: ignore[call-arg]
+            "test_op", (1,), lambda x, s: (s, x), 4
+        )
+
+    calls: list[tuple[str, tuple[int, ...]]] = []
+    fakes: list = []
+
+    class _FakeOp:
+        def __init__(self, donate_argnums: tuple[int, ...]) -> None:
+            self._donate_argnums = donate_argnums
+
+        def __call__(self, *args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            x = args[0]
+            updated = tuple(args[idx] + 1.0 for idx in self._donate_argnums)
+            return (*updated, x * 2.0)
+
+        def register_fake(self, fake_fn) -> None:
+            fakes.append(fake_fn)
+
+    def _fake_pallas_jax_op(name: str, fn, donate_argnums: tuple[int, ...] = ()):
+        del fn
+        calls.append((name, donate_argnums))
+        return _FakeOp(donate_argnums)
+
+    monkeypatch.setattr(mamba_op_utils.pallas, "jax_op", _fake_pallas_jax_op)
+
+    # 1. Single donated operand, tuple out_shape_tail, cache reuse on exact key.
+    op1 = mamba_op_utils.get_shared_mamba_jax_op(
+        "test_pooled", (8,), lambda x, p: (p, x), (2, 4), donate_argnums=(1,)
+    )
+    op2 = mamba_op_utils.get_shared_mamba_jax_op(
+        "test_pooled", (8,), lambda x, p: (p, x), (2, 4), donate_argnums=(1,)
+    )
+    assert len(calls) == 1 and calls[0][1] == (1,)
+    x_t = torch.ones((3, 2, 4))
+    pool_t = torch.zeros((2, 4))
+    out_t = op1(x_t, pool_t)
+    assert torch.equal(out_t, torch.full((3, 2, 4), 2.0))
+    assert torch.equal(pool_t, torch.ones((2, 4)))
+    fake_pool, fake_out_tuple = fakes[0](x_t, pool_t)
+    assert fake_pool.shape == pool_t.shape and fake_pool.dtype == pool_t.dtype
+    assert fake_out_tuple.shape == (3, 2, 4) and fake_out_tuple.dtype == x_t.dtype
+
+    # Arity mismatch caught via unified positional bounds check.
+    with pytest.raises(TypeError, match="expected 2 positional operands, got 1"):
+        op2(x_t)
+    with pytest.raises(TypeError, match="expected 2 positional operands, got 3"):
+        op2(x_t, pool_t, pool_t)
+
+    # Required keyword-only parameter is rejected before caching/registration.
+    def _bad_kwonly(x, p, *, flag):
+        del flag
+        return p, x
+
+    cached_before = dict(mamba_op_utils._shared_mamba_ops)
+    with pytest.raises(TypeError, match="required keyword-only parameter 'flag'"):
+        mamba_op_utils.get_shared_mamba_jax_op(
+            "test_bad_kwonly", (99,), _bad_kwonly, (2, 4), donate_argnums=(1,)
+        )
+    assert len(calls) == 1
+    assert mamba_op_utils._shared_mamba_ops == cached_before
+
+    # functools.partial-bound keyword-only parameters and optional/varargs work.
+    op_partial = mamba_op_utils.get_shared_mamba_jax_op(
+        "test_partial",
+        (1,),
+        functools.partial(_bad_kwonly, flag=True),
+        (2, 4),
+        donate_argnums=(1,),
+    )
+    assert torch.equal(op_partial(x_t, pool_t), torch.full((3, 2, 4), 2.0))
+
+    op_varargs = mamba_op_utils.get_shared_mamba_jax_op(
+        "test_varargs",
+        (1,),
+        lambda x, p, *rest: (p, x),
+        (2, 4),
+        donate_argnums=(1,),
+    )
+    with pytest.raises(
+        TypeError, match="expected at least 2 positional operands, got 1"
+    ):
+        op_varargs(x_t)
+    assert torch.equal(op_varargs(x_t, pool_t, x_t), torch.full((3, 2, 4), 2.0))
+
+    op_optional = mamba_op_utils.get_shared_mamba_jax_op(
+        "test_optional",
+        (1,),
+        lambda x, p, opt=None: (p, x),
+        (2, 4),
+        donate_argnums=(1,),
+    )
+    with pytest.raises(TypeError, match="expected 2..3 positional operands, got 1"):
+        op_optional(x_t)
+    with pytest.raises(TypeError, match="expected 2..3 positional operands, got 4"):
+        op_optional(x_t, pool_t, x_t, x_t)
+    assert torch.equal(op_optional(x_t, pool_t), torch.full((3, 2, 4), 2.0))
+
+    calls_before_tail = len(calls)
+
+    # 2. Different out_shape_tail (int tail) with same (op_prefix, key) creates a
+    # distinct cached op and registers an int-tail fake.
+    op_int_tail = mamba_op_utils.get_shared_mamba_jax_op(
+        "test_pooled", (8,), lambda x, p: (p, x), 16, donate_argnums=(1,)
+    )
+    assert len(calls) == calls_before_tail + 1
+    fake_pool2, fake_out_int = fakes[-1](x_t, pool_t)
+    assert fake_pool2.shape == pool_t.shape
+    assert fake_out_int.shape == (3, 16) and fake_out_int.dtype == x_t.dtype
+    _ = op_int_tail
+
+    # 3. Different donate_argnums (two donated states) creates a distinct cached
+    # op and writes back both donated operands in order.
+    op_two_states = mamba_op_utils.get_shared_mamba_jax_op(
+        "test_pooled",
+        (8,),
+        lambda x, c, s: (c, s, x),
+        (2, 4),
+        donate_argnums=(1, 2),
+    )
+    assert len(calls) == calls_before_tail + 2 and calls[-1][1] == (1, 2)
+    conv_t = torch.full((4, 3, 8), 2.0)
+    ssm_t = torch.full((4, 2, 4, 4), 5.0)
+    out_two = op_two_states(x_t, conv_t, ssm_t)
+    assert torch.equal(out_two, torch.full((3, 2, 4), 2.0))
+    assert torch.equal(conv_t, torch.full((4, 3, 8), 3.0))
+    assert torch.equal(ssm_t, torch.full((4, 2, 4, 4), 6.0))
+    fake_c, fake_s, fake_out_two = fakes[-1](x_t, conv_t, ssm_t)
+    assert fake_c.shape == conv_t.shape and fake_s.shape == ssm_t.shape
+    assert fake_out_two.shape == (3, 2, 4)
+
+
+def test_extract_mamba_step_metadata_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all state-index and distribution combinations in step metadata."""
+    from vllm_torchtpu.layers.adapter.custom_ops import mamba_op_utils
+
+    qsl_t = torch.tensor([0, 3, 5], dtype=torch.int32)
+    dist_t = torch.tensor([0, 2, 2], dtype=torch.int32)
+    mamba_dist_t = torch.tensor([1, 1, 2], dtype=torch.int32)
+    seq_t = torch.tensor([3, 2], dtype=torch.int32)
+    bt_1d = torch.tensor([7, 9, 4, 5], dtype=torch.int32)
+    state_idx_i64 = torch.tensor([11, 13], dtype=torch.int64)
+
+    # 1. Uniform fallback (mamba_state_indices=None) + spec distribution.
+    meta_uniform_spec = SimpleNamespace(
+        mamba_state_indices=None,
+        block_tables=bt_1d,
+        query_start_loc=qsl_t,
+        request_distribution=dist_t,
+        mamba_request_distribution=mamba_dist_t,
+        seq_lens=seq_t,
+    )
+    slots, qsl, dist, slens = mamba_op_utils.extract_mamba_step_metadata(
+        "layers.0", meta_uniform_spec
+    )
+    assert slots.dtype == torch.int32
+    assert torch.equal(slots, torch.tensor([7, 4], dtype=torch.int32))
+    assert torch.equal(qsl, qsl_t)
+    assert torch.equal(dist, mamba_dist_t)
+    assert torch.equal(slens, seq_t)
+
+    # 2. Compact/unified (mamba_state_indices set) + default distribution.
+    meta_compact_nospec = SimpleNamespace(
+        mamba_state_indices=state_idx_i64,
+        block_tables=None,
+        query_start_loc=qsl_t,
+        request_distribution=dist_t,
+        mamba_request_distribution=None,
+        seq_lens=seq_t,
+    )
+    slots2, _, dist2, _ = mamba_op_utils.extract_mamba_step_metadata(
+        "layers.0", meta_compact_nospec
+    )
+    assert slots2.dtype == torch.int32
+    assert torch.equal(slots2, torch.tensor([11, 13], dtype=torch.int32))
+    assert torch.equal(dist2, dist_t)
+
+    # 3. Compact/unified (mamba_state_indices set) + spec distribution.
+    meta_compact_spec = SimpleNamespace(
+        mamba_state_indices=state_idx_i64,
+        block_tables=bt_1d,
+        query_start_loc=qsl_t,
+        request_distribution=dist_t,
+        mamba_request_distribution=mamba_dist_t,
+        seq_lens=seq_t,
+    )
+    slots3, _, dist3, _ = mamba_op_utils.extract_mamba_step_metadata(
+        "layers.0", meta_compact_spec
+    )
+    assert torch.equal(slots3, torch.tensor([11, 13], dtype=torch.int32))
+    assert torch.equal(dist3, mamba_dist_t)
+
+    # 4. Uniform fallback + default distribution, resolved via forward context.
+    meta_uniform_nospec = SimpleNamespace(
+        mamba_state_indices=None,
+        block_tables=bt_1d,
+        query_start_loc=qsl_t,
+        request_distribution=dist_t,
+        mamba_request_distribution=None,
+        seq_lens=seq_t,
+    )
+    monkeypatch.setattr(
+        mamba_op_utils,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"layers.0": meta_uniform_nospec}),
+    )
+    slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
+    assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
+    assert torch.equal(dist_fc, dist_t)

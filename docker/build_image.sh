@@ -1,4 +1,17 @@
 #!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 set -e
 
 usage() {
@@ -11,6 +24,12 @@ Options:
   -t, --image-tag TAG      Tag for the built image (default: vllm-torchtpu-local)
   -s, --vllm-source DIR    Local vLLM source tree to install in editable mode
       --target TARGET      Dockerfile stage to build: prod, dev, ci, or omni (default: prod)
+      --vllm-rs            Compile vLLM's Rust frontend (vllm-rs) into the image; takes minutes
+      --experimental-rvllm-url LOCATION
+                           Include the native Rust serving runtime (rvllm) from
+                           LOCATION (https:// or a public gs:// path) holding
+                           rvllm and its metadata.json; checked against its sha256
+      --label KEY=VALUE    Label to set on the image; repeat for several
   -h, --help               Show this help and exit
 
 Examples:
@@ -30,6 +49,10 @@ IMAGE_TAG="vllm-torchtpu-local"
 VLLM_SOURCE=""
 VLLM_COMMIT_HASH=""
 TARGET="prod"
+BUILD_VLLM_RS="false"
+WITH_EXPERIMENTAL_RVLLM="false"
+EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
+LABELS=()
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -48,6 +71,23 @@ while [[ $# -gt 0 ]]; do
       ;;
     --target)
       TARGET="$2"
+      shift 2
+      ;;
+    --vllm-rs)
+      BUILD_VLLM_RS="true"
+      shift
+      ;;
+    --experimental-rvllm-url)
+      WITH_EXPERIMENTAL_RVLLM="true"
+      EXPERIMENTAL_RVLLM_DOWNLOAD_URL="$2"
+      shift 2
+      ;;
+    --label)
+      if [[ "${2:-}" != ?*=* ]]; then
+        echo "--label expects KEY=VALUE, got: ${2:-}" >&2
+        exit 1
+      fi
+      LABELS+=("$2")
       shift 2
       ;;
     -h|--help)
@@ -91,27 +131,6 @@ fi
 
 echo "vLLM Commit Hash: $VLLM_COMMIT_HASH"
 
-if [ -z "${ACCESS_TOKEN:-}" ]; then
-  if command -v gcloud >/dev/null 2>&1; then
-    ACCESS_TOKEN="$(gcloud auth print-access-token)"
-    export ACCESS_TOKEN
-  elif command -v curl >/dev/null 2>&1; then
-    METADATA_TOKEN_JSON="$(curl -sf -H "Metadata-Flavor: Google" \
-      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" \
-      || true)"
-    ACCESS_TOKEN="$(printf '%s' "${METADATA_TOKEN_JSON}" | \
-      sed -nE 's/.*"access_token"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')"
-    if [ -n "${ACCESS_TOKEN}" ]; then
-      export ACCESS_TOKEN
-    fi
-  fi
-fi
-
-if [ -z "${ACCESS_TOKEN:-}" ]; then
-  echo "Missing ACCESS_TOKEN and gcloud is unavailable. Private registry authentication will fail."
-  exit 1
-fi
-
 # The staged directory is removed only when this script created it. The EXIT
 # trap also runs after the INT and TERM handlers, so an interrupted or failed
 # docker build leaves nothing behind.
@@ -152,18 +171,24 @@ else
 fi
 
 echo "Build Target: $TARGET"
+echo "Compile vllm-rs: $BUILD_VLLM_RS"
+echo "Include rvllm: $WITH_EXPERIMENTAL_RVLLM"
 DOCKER_ARGS=(
+  --pull \
   --progress=plain \
   -f "${SCRIPT_DIR}/Dockerfile" \
   -t "${IMAGE_TAG}" \
   --target "${TARGET}" \
   --build-arg VLLM_SOURCE="${VLLM_SOURCE}" \
   --build-arg VLLM_COMMIT_HASH="${VLLM_COMMIT_HASH}" \
+  --build-arg BUILD_VLLM_RS="${BUILD_VLLM_RS}" \
+  --build-arg WITH_EXPERIMENTAL_RVLLM="${WITH_EXPERIMENTAL_RVLLM}" \
+  --build-arg EXPERIMENTAL_RVLLM_DOWNLOAD_URL="${EXPERIMENTAL_RVLLM_DOWNLOAD_URL}" \
 )
-
-if [ -n "${ACCESS_TOKEN:-}" ]; then
-  DOCKER_ARGS+=(--secret "id=gcloud_token,env=ACCESS_TOKEN")
-fi
+# A label is image metadata, not a layer: it leaves the layer cache alone.
+for LABEL in "${LABELS[@]}"; do
+  DOCKER_ARGS+=(--label "${LABEL}")
+done
 
 # Run docker build
 DOCKER_BUILDKIT=1 docker build "${DOCKER_ARGS[@]}" "${REPO_ROOT}"

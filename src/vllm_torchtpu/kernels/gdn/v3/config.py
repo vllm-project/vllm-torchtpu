@@ -14,7 +14,7 @@
 
 import dataclasses
 import enum
-from typing import Any
+from typing import Any, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -48,51 +48,6 @@ class Dtypes:
     conv_state: jnp.dtype
 
 
-@dataclasses.dataclass(frozen=True)
-class StateRegion:
-    """Copy-plan for one state region of an indexed external state source.
-
-    A slot's region spans ``nblocks`` consecutive source blocks starting
-    ``kb0`` blocks into the slot's window, rows ``[row0, row0 + nrows)``
-    of each — one contiguous DMA per slot. The raw bytes are accessed
-    through a typed view (``view_dtype`` elements, ``lane_split``-way
-    128-lane split); the leading ``rows_used`` typed rows carry the
-    state, the rest is zero padding.
-    """
-
-    kb0: int
-    nblocks: int
-    row0: int
-    nrows: int
-    view_dtype: jnp.dtype
-    lane_split: int
-    rows_used: int
-    # Optional static typed-row permutation between the pool's stored row
-    # order and the kernel's logical row order: logical_rows[i] is stored
-    # at typed row rows_perm[i].  None or the identity means the stored
-    # order IS the logical order.  Used by the QK pair-blocked conv layout,
-    # where full-width states interleave Q and K row-pairs per tap so that
-    # one whole pool token holds one head-pair's Q and K rows.
-    rows_perm: tuple[int, ...] | None = None
-
-
-@dataclasses.dataclass(frozen=True)
-class StateSourcePlan:
-    """States live in an indexed external source instead of dense per-slot
-    tensors: each state index owns a window of ``stride`` consecutive
-    source blocks holding both state regions.
-
-    The plan describes one checkpoint's geometry. With speculative
-    decoding every checkpoint is an independent source block named by
-    ``MetadataRef.s_idx_to_ckpt_indices`` and reuses this same geometry,
-    so nothing here varies with the verify window."""
-
-    stride: int
-    conv: StateRegion
-    recurrent: StateRegion
-    whole_block_dma: bool = False
-
-
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class GDNConfig:
@@ -110,8 +65,11 @@ class GDNConfig:
     # KDA only, and must be negative. Selects the bounded gate form over the
     # unbounded one; see `fused_conv1d_gdn` for the two and their validation.
     gate_lower_bound: float | None = None
+    # KDA only. Multiplies the delta-rule step size: beta = beta_scale *
+    # sigmoid(b). 1.0 keeps beta in [0, 1]; OLMo 3.5's KDA trains with
+    # allow_neg_eigval, i.e. 2.0 and beta in [0, 2).
+    beta_scale: float = 1.0
     num_buffers: int = 2
-    state_plan: StateSourcePlan | None = None
     # Max tokens per speculative verify window (= num_speculative_tokens + 1),
     # which is also the number of state checkpoints kept per sequence. The
     # kernel reads a sequence's initial state from
@@ -122,6 +80,25 @@ class GDNConfig:
     # shapes and loops can be sized off it unconditionally and the extra axis
     # / iterations fold away in the non-speculative paths.
     window_size: int = 1
+    # Indicate the use of unified pool.
+    is_shared: bool = False
+
+    @property
+    def conv_hbm_offset(self) -> int:
+        if self.is_shared:
+            # In Unified pool. Conv state is stored after recurrent state.
+            # Offset is calculated via recurrent state size.
+            lane_bytes = pltpu.get_tpu_info().num_lanes * 4
+            lane_elements = (
+                lane_bytes // jnp.dtype(self.dtypes.recurrent_state).itemsize
+            )
+            num_elements = self.v_dim_size * self.kq_head_dim
+            return num_elements // lane_elements
+        return 0
+
+    @property
+    def recurrent_hbm_offset(self) -> int:
+        return 0
 
     @property
     def chunk_size(self) -> int:
@@ -130,27 +107,6 @@ class GDNConfig:
         # One tile per sequence, holding its whole verify window. BATCHED is
         # the single-token case of that (window_size == 1).
         return self.window_size
-
-    @property
-    def state_in_pos(self) -> int:
-        """VMEM window position the initial (incoming) state is DMA'd into.
-
-        With a speculative window (`window_size > 1`) the state tile is
-        INPUT_OUTPUT and double buffered: the pipeline issues copy_in for tile
-        i+1 into the slot whose checkpoint copy_out for tile i-1 is still in
-        flight (wait_out(i-1) runs only at the end of step i). If the incoming
-        state shared position 0 with checkpoint 0, the copy_in could overwrite
-        it before the copy_out read it, writing another request's state into
-        checkpoint 0 in HBM. Use a dedicated extra position `window_size`
-        instead, which copy_out never reads. Without a window keep position 0
-        (unchanged layout).
-        """
-        return self.window_size if self.window_size > 1 else 0
-
-    @property
-    def state_window_alloc(self) -> int:
-        """Window positions allocated per sequence in the VMEM state tiles."""
-        return self.window_size + (1 if self.window_size > 1 else 0)
 
     @property
     def seq_tile_size(self) -> int:
@@ -180,13 +136,13 @@ class GDNConfig:
 
     @property
     def triangular_block_size(self) -> int:
-        """Sub-block size of the chunked KDA intra-chunk solve.
+        """Sub-block size of the chunked GDN and KDA intra-chunk solves.
 
-        The diagonal sub-blocks are evaluated on the VPU/XLU with exact
-        pairwise gate differences and the off-diagonal ones as MXU GEMMs,
-        so this trades the two units off against each other: raising it
-        moves work from MXU to XLU. More value heads already means more
-        XLU work, hence the smaller blocks there.
+        The diagonal sub-blocks are evaluated on the VPU/XLU (forward
+        substitution, plus KDA's exact pairwise gate differences) and the
+        off-diagonal ones as MXU GEMMs, so this trades the two units off
+        against each other: raising it moves work from MXU to XLU. More value
+        heads already means more XLU work, hence the smaller blocks there.
         """
         # Within-block forward substitution issues head_groups * B / 2 broadcasts
         # per token. At 1 head group (<= 8 heads), B = 16 is optimal.
@@ -194,14 +150,24 @@ class GDNConfig:
         #   B inversely with head_groups (head_groups * B <= 16).
         # - KDA also tiles Aqk and L into O(1 / B^2) sub-block matmuls per token,
         #   so scale B^2 inversely with head_groups (head_groups * B**2 <= 16**2).
-        head_groups = pl.cdiv(self.num_v_heads, 8)
+        #
+        # B must divide the chunk: the intra-chunk solve walks the chunk in
+        # whole sub-blocks and `invert_triangular_matrix` rejects a non-dividing
+        # B (e.g. 24 local value heads, Qwen3.5/3.6-27B at TP=2, would get
+        # B = 16 // 3 = 5, which does not divide a 128-row chunk).
+        # Chunk sizes are powers of two, so pick the largest power of two
+        # that satisfies the budget instead of the exact quotient.
+        head_groups = pl.cdiv(self.num_v_heads, self.HEADS_PER_GROUP)
         if self.is_kda:
             for b in (16, 8, 4):
                 if head_groups * b * b <= 256:
                     return b
             return 2
         # GDN: between-block updates scale as 1 / B.
-        return max(2, min(16, 16 // head_groups))
+        for b in (16, 8, 4):
+            if head_groups * b <= 16:
+                return b
+        return 2
 
     @property
     def use_recurrent(self) -> bool:
@@ -236,7 +202,12 @@ class GDNConfig:
         suffix = f"_w{self.window_size}" if self.window_size > 1 else ""
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
-        return f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}{suffix}"
+        if self.is_kda and self.beta_scale != 1.0:
+            suffix += "_beta_scaled"
+        return (
+            f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
+            f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
+        )
 
     def get_metadata(self) -> dict[str, str | int | float]:
         cfgs_dict = dataclasses.asdict(self)
@@ -256,19 +227,51 @@ class GDNConfig:
 
     # Fraction of VMEM the kernel may use. A multi-token window holds one
     # state checkpoint per position in VMEM, so for large-head models the
-    # default 0.7 budget is not enough; those get a higher limit and the
+    # default 0.80 budget is not enough; those get a higher limit and the
     # wrapper sizes the tile against the same factor.
-    DEFAULT_VMEM_FRACTION = 0.7
-    WINDOWED_VMEM_FRACTION = 0.9
+    DEFAULT_VMEM_FRACTION: ClassVar[float] = 0.80
+    WINDOWED_VMEM_FRACTION: ClassVar[float] = 0.90
+    # 64 MiB TPU v7x VMEM capacity where dynamic tile timings were calibrated;
+    # capping heuristic sizing here prevents larger-VMEM chips from picking
+    # untimed tiles.
+    CALIBRATED_VMEM_CAPACITY_BYTES: ClassVar[int] = 64 * 1024 * 1024
+    # One TPU sublane group of 8 value heads; sizes triangular_block_size head
+    # groups and gates the KDA full-group prefill chunk cap.
+    HEADS_PER_GROUP: ClassVar[int] = 8
+    # Once n_v >= HEADS_PER_GROUP fills one sublane group, C = 64 saturates the
+    # KDA intra-chunk pipeline while C = 128 doubles per-token off-diagonal work.
+    MAX_KDA_FULL_GROUP_CHUNK: ClassVar[int] = 64
+    # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
+    # descriptors and register spills without reducing per-slot compute.
+    DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
+    MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
-    def get_vmem_limit_bytes(self) -> int:
-        tpu_info = pltpu.get_tpu_info()
-        fraction = (
-            self.WINDOWED_VMEM_FRACTION
-            if self.window_size > 1
-            else self.DEFAULT_VMEM_FRACTION
+    @classmethod
+    def get_vmem_limit_bytes(
+        cls,
+        window_size: int = 1,
+        vmem_capacity_bytes: int | None = None,
+    ) -> int:
+        """Return the VMEM limit for a kernel keeping window_size checkpoints."""
+        capacity = (
+            pltpu.get_tpu_info().vmem_capacity_bytes
+            if vmem_capacity_bytes is None
+            else vmem_capacity_bytes
         )
-        return int(fraction * tpu_info.vmem_capacity_bytes)
+        fraction = (
+            cls.WINDOWED_VMEM_FRACTION if window_size > 1 else cls.DEFAULT_VMEM_FRACTION
+        )
+        return int(fraction * capacity)
+
+    @classmethod
+    def get_tiling_vmem_limit_bytes(cls, window_size: int = 1) -> int:
+        """Return heuristic VMEM budget capped at CALIBRATED_VMEM_CAPACITY_BYTES."""
+        return min(
+            cls.get_vmem_limit_bytes(window_size),
+            cls.get_vmem_limit_bytes(
+                window_size, vmem_capacity_bytes=cls.CALIBRATED_VMEM_CAPACITY_BYTES
+            ),
+        )
 
     def get_scratch_shape_dict(self) -> dict[str, Any]:
         conv_shape = (self.seq_tile_size, self.prev_kernel_size, 1, self.dim_size)

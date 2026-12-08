@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for vllm_torchtpu.layers.adapter.moe_routing helpers."""
 
+import functools
 from types import SimpleNamespace
 
 import pytest
@@ -97,17 +98,28 @@ def test_validate_linear_ep_placement_rejects_round_robin():
         )
 
 
-def _routing_layer(topk=10, renormalize=True):
+def _routing_layer(
+    topk=10,
+    renormalize=True,
+    *,
+    use_grouped_topk=False,
+    num_expert_group=None,
+    topk_group=None,
+    scoring_func="softmax",
+    e_score_correction_bias=None,
+    routed_scaling_factor=1.0,
+):
     return SimpleNamespace(
-        use_grouped_topk=False,
-        num_expert_group=None,
-        topk_group=None,
+        use_grouped_topk=use_grouped_topk,
+        num_expert_group=num_expert_group,
+        topk_group=topk_group,
         renormalize=renormalize,
-        scoring_func="softmax",
+        scoring_func=scoring_func,
         custom_routing_function=None,
-        e_score_correction_bias=None,
-        routed_scaling_factor=1.0,
+        e_score_correction_bias=e_score_correction_bias,
+        routed_scaling_factor=routed_scaling_factor,
         moe_config=SimpleNamespace(experts_per_token=topk),
+        capture_fn=None,
     )
 
 
@@ -207,6 +219,7 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
         "scoring_func",
         "e_score_correction_bias",
         "routed_scaling_factor",
+        "capture_fn",
     ],
 )
 def test_route_requires_declared_routing_fields(monkeypatch, field):
@@ -234,6 +247,93 @@ def test_route_scales_topk_weights_by_the_layer_factor(monkeypatch):
     torch.testing.assert_close(scaled_weights, unit_weights * 2.5)
 
 
+# DeepSeek-V3 noaux_tc scores each expert group by the sum of its top 2.
+_NOAUX_TC_GROUP_TOPK = 2
+
+
+def _reference_noaux_tc(logits, bias, *, n_group, topk_group, topk, scale):
+    """DeepSeek-V3 ``noaux_tc`` routing, written out independently of vLLM.
+
+    The bias picks the groups and the experts; the weights are the unbiased
+    sigmoid scores of the picked experts, renormalized, then scaled.
+    """
+    import torch
+
+    scores = logits.sigmoid()
+    biased = scores + bias
+    n_tokens, n_experts = scores.shape
+    grouped = biased.view(n_tokens, n_group, n_experts // n_group)
+    group_scores = grouped.topk(_NOAUX_TC_GROUP_TOPK, dim=-1).values.sum(dim=-1)
+    groups = group_scores.topk(topk_group, dim=-1).indices
+    keep = torch.zeros(n_tokens, n_group, dtype=torch.bool)
+    keep.scatter_(1, groups, True)
+    keep = keep.repeat_interleave(n_experts // n_group, dim=1)
+    ids = biased.masked_fill(~keep, float("-inf")).topk(topk, dim=-1).indices
+    weights = scores.gather(1, ids)
+    return weights / weights.sum(dim=-1, keepdim=True) * scale, ids
+
+
+# 1.0 leaves the routing weights unscaled; 2.5 folds routed_scaling_factor into them.
+@pytest.mark.parametrize("scale", [1.0, 2.5], ids=["unit_scale", "scale_2_5"])
+def test_route_grouped_sigmoid_topk_matches_noaux_tc_reference(monkeypatch, scale):
+    """Grouped sigmoid top-k with a correction bias matches an independent noaux_tc.
+
+    Sized like DeepSeek-V3's router: 256 experts in 8 groups, top-4 groups, top-8.
+    """
+    import torch
+    from vllm.model_executor.layers.fused_moe.router import grouped_topk_router
+
+    # The TPU backend refuses upstream's @torch.compile(dynamic=True), which
+    # platform activation strips (tpu_platform._DYNAMIC_COMPILE_TARGETS) by one
+    # layer; strip it the same way, unless an engine started in this process
+    # already did.
+    grouped_topk = grouped_topk_router.grouped_topk
+    monkeypatch.setattr(
+        grouped_topk_router,
+        "grouped_topk",
+        getattr(grouped_topk, "__wrapped__", grouped_topk),
+    )
+    torch.manual_seed(0)
+    n_experts, n_group, topk_group, topk = 256, 8, 4, 8
+    logits = torch.randn(128, n_experts)
+    bias = torch.randn(n_experts) * 0.5
+    reference = functools.partial(
+        _reference_noaux_tc, logits, n_group=n_group, topk=topk
+    )
+    ref_weights, ref_ids = reference(bias, topk_group=topk_group, scale=scale)
+    # Preconditions: the bias and the group limit must each change the
+    # selection, or a route() that ignored either could still pass.
+    without = {
+        "bias": reference(torch.zeros_like(bias), topk_group=topk_group, scale=1.0),
+        "group limit": reference(bias, topk_group=n_group, scale=1.0),
+    }
+    for name, (_, other_ids) in without.items():
+        assert not torch.equal(
+            other_ids.sort(dim=-1).values, ref_ids.sort(dim=-1).values
+        ), f"the {name} does not change the selection, so the test cannot cover it"
+
+    layer = _routing_layer(
+        topk=topk,
+        renormalize=True,
+        use_grouped_topk=True,
+        num_expert_group=n_group,
+        topk_group=topk_group,
+        scoring_func="sigmoid",
+        e_score_correction_bias=bias,
+        routed_scaling_factor=scale,
+    )
+    hidden = torch.zeros(logits.shape[0], 16)  # route() reads only its shape and dtype.
+    weights, ids = moe_routing.route(layer, hidden, logits)
+
+    # Neither side promises an order within a token's top-k: compare by id.
+    ids, order = ids.long().sort(dim=-1)
+    ref_ids, ref_order = ref_ids.sort(dim=-1)
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(
+        weights.gather(1, order), ref_weights.gather(1, ref_order), rtol=1e-6, atol=1e-6
+    )
+
+
 def test_route_hash_table_scales_by_the_layer_factor():
     import torch
 
@@ -249,3 +349,117 @@ def test_route_hash_table_scales_by_the_layer_factor():
     )
     assert ids.tolist() == [[2, 3], [0, 1]]
     torch.testing.assert_close(weights, torch.full((2, 2), 0.5))
+
+
+def test_get_topk_weights_dtype():
+    torch = pytest.importorskip("torch")
+    assert moe_routing._get_topk_weights_dtype(torch.bfloat16, False) == torch.bfloat16
+    assert moe_routing._get_topk_weights_dtype(torch.float16, False) == torch.float16
+    assert moe_routing._get_topk_weights_dtype(torch.bfloat16, True) == torch.float32
+    assert moe_routing._get_topk_weights_dtype(torch.float16, True) == torch.float32
+
+
+def test_select_experts_honours_topk_weights_float32(monkeypatch):
+    torch = pytest.importorskip("torch")
+    hidden = torch.randn(4, 8, dtype=torch.bfloat16)
+    logits = torch.randn(4, 16)
+    layer = _routing_layer(topk=2)
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+
+    weights_bf16, _ = moe_routing.select_experts(
+        hidden_states=hidden,
+        router_logits=logits,
+        topk=2,
+        renormalize=True,
+        scoring_fn="softmax",
+        layer=layer,
+        topk_weights_float32=False,
+    )
+    assert weights_bf16.dtype == torch.bfloat16
+
+    weights_fp32, _ = moe_routing.select_experts(
+        hidden_states=hidden,
+        router_logits=logits,
+        topk=2,
+        renormalize=True,
+        scoring_fn="softmax",
+        layer=layer,
+        topk_weights_float32=True,
+    )
+    assert weights_fp32.dtype == torch.float32
+    torch.testing.assert_close(weights_fp32.bfloat16(), weights_bf16)
+
+
+def test_uniform_random_routing_honours_topk_weights_float32():
+    torch = pytest.importorskip("torch")
+    hidden = torch.randn(4, 8, dtype=torch.bfloat16)
+    logits = torch.randn(4, 16)
+
+    weights_bf16, _ = moe_routing._uniform_random_routing(
+        hidden, logits, topk=2, topk_weights_float32=False
+    )
+    assert weights_bf16.dtype == torch.bfloat16
+
+    weights_fp32, _ = moe_routing._uniform_random_routing(
+        hidden, logits, topk=2, topk_weights_float32=True
+    )
+    assert weights_fp32.dtype == torch.float32
+
+
+@pytest.mark.parametrize("branch", ["simulated", "custom_routing_function", "default"])
+def test_route_captures_the_ids_it_returns(monkeypatch, branch):
+    """Every routing branch publishes through the one hook, once.
+
+    `is`, not `equal`: the capturer must record the tensor the kernel consumes,
+    so a branch that captures a recomputed copy fails here.
+    """
+    import torch
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    layer = _routing_layer(topk=2)
+    hidden = torch.ones(3, 4)
+    logits = torch.tensor([[1.0, 2.0, 3.0, 4.0]] * 3)
+    if branch == "simulated":
+        chosen = (torch.ones(3, 2), torch.zeros(3, 2, dtype=torch.int32))
+        monkeypatch.setattr(
+            moe_routing, "maybe_simulate_routing", lambda *a, **k: chosen
+        )
+    elif branch == "custom_routing_function":
+        chosen = (torch.ones(3, 2), torch.ones(3, 2, dtype=torch.int32))
+        layer.custom_routing_function = lambda **k: chosen
+
+    captured = []
+    layer.capture_fn = captured.append
+    _, topk_ids = moe_routing.route(layer, hidden, logits)
+
+    assert len(captured) == 1
+    assert captured[0] is topk_ids
+
+
+def test_route_with_a_capture_fn_traces_fullgraph(monkeypatch):
+    """vLLM traces the MoE forward with fullgraph=True, where a graph break is
+    an error and not a fallback, so the hook has to survive dynamo.
+
+    backend="eager" keeps this about the Python path, which is
+    device-independent.
+    """
+    torch = pytest.importorskip("torch")
+    torch._dynamo.reset()
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    layer = _routing_layer(topk=2)
+    table = torch.full((8, 2), -1, dtype=torch.int32)
+    layer.capture_fn = lambda ids: table[: ids.shape[0]].copy_(ids)
+    hidden = torch.ones(4, 4)
+    logits = torch.randn(4, 8)
+
+    compiled = torch.compile(
+        lambda h, r: moe_routing.route(layer, h, r),
+        fullgraph=True,
+        backend="eager",
+        dynamic=False,
+    )
+    _, topk_ids = compiled(hidden, logits)
+
+    assert torch.equal(table[:4], topk_ids.to(torch.int32))
+    assert torch.equal(table[4:], torch.full((4, 2), -1, dtype=torch.int32))

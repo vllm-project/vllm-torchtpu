@@ -1,17 +1,46 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Unit tests for the DefaultModelLoader EP weight-filter patch.
 
 vLLM 0.27.0's ``should_skip_weight`` only matches names ending in
 ``.weight``, so a compressed-tensors MXFP4 checkpoint (``.weight_packed`` /
 ``.weight_scale``) reads every expert's bytes on every rank. The TPU patch
-widens the suffix allowlist. No TPU, no network.
+widens the suffix allowlist, and skips tensors the loading model marks
+unused (``is_unused_checkpoint_weight``) before they are read. No TPU, no
+network.
 """
 
+import os
+from types import SimpleNamespace
+
+import pytest
 import torch
+import vllm.config
+import vllm.distributed
+from vllm.config.load import LoadConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+    determine_expert_map,
+)
+from vllm.model_executor.model_loader import (
+    default_loader,
+    ep_weight_filter,
+    runai_streamer_loader,
+)
 
 from vllm_torchtpu import model_loader_patches
 from vllm_torchtpu.model_loader_patches import (
+    _compute_local_expert_ids,
     _local_tensor_ranges,
     _should_skip_weight_tpu,
     _start_ep_range_prefetch,
@@ -35,6 +64,8 @@ def _expert_name(expert_id: int, suffix: str) -> str:
 def test_remote_expert_packed_and_scale_skipped():
     assert _should_skip_weight_tpu(_expert_name(500, ".weight_packed"), _LOCAL)
     assert _should_skip_weight_tpu(_expert_name(500, ".weight_scale"), _LOCAL)
+    assert _should_skip_weight_tpu(_expert_name(500, ".weight_scale_inv"), _LOCAL)
+    assert _should_skip_weight_tpu(_expert_name(500, ".weight_scale_2"), _LOCAL)
     assert _should_skip_weight_tpu(_expert_name(500, ".weight"), _LOCAL)
 
 
@@ -48,6 +79,8 @@ def test_remote_expert_dsv4_scale_skipped():
 def test_local_expert_packed_and_scale_kept():
     assert not _should_skip_weight_tpu(_expert_name(27, ".weight_packed"), _LOCAL)
     assert not _should_skip_weight_tpu(_expert_name(27, ".weight_scale"), _LOCAL)
+    assert not _should_skip_weight_tpu(_expert_name(27, ".weight_scale_inv"), _LOCAL)
+    assert not _should_skip_weight_tpu(_expert_name(27, ".weight_scale_2"), _LOCAL)
 
 
 def test_remote_expert_input_scale_kept():
@@ -78,6 +111,31 @@ def test_dense_and_fused_names_kept():
 # ---------------------------------------------------------------------------
 
 
+def _make_tracking_safe_open(real_safe_open, read_tensors, read_files=None):
+    class _TrackingSafeOpen:
+        def __init__(self, filename, *args, **kwargs):
+            self._name = os.path.basename(filename)
+            self._inner = real_safe_open(filename, *args, **kwargs)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def keys(self):
+            return self._inner.keys()
+
+        def get_tensor(self, name):
+            if read_files is not None:
+                read_files.add(self._name)
+            read_tensors.append(name)
+            return self._inner.get_tensor(name)
+
+    return _TrackingSafeOpen
+
+
 def _restore_iterators(monkeypatch):
     from vllm.model_executor.model_loader import default_loader, weight_utils
 
@@ -90,6 +148,11 @@ def _restore_iterators(monkeypatch):
         default_loader,
         "safetensors_weights_iterator",
         default_loader.safetensors_weights_iterator,
+    )
+    monkeypatch.setattr(
+        default_loader.DefaultModelLoader,
+        "_get_weights_iterator",
+        default_loader.DefaultModelLoader._get_weights_iterator,
     )
 
 
@@ -141,8 +204,12 @@ def test_lazy_iterator_filters_remote_packed_and_scale(tmp_path, monkeypatch):
     tensors = {
         f"{e}.0.w1.weight_packed": torch.zeros(8, dtype=torch.uint8),
         f"{e}.0.w1.weight_scale": torch.zeros(1, dtype=torch.uint8),
+        f"{e}.0.w1.weight_scale_inv": torch.zeros(1, dtype=torch.float32),
+        f"{e}.0.w1.weight_scale_2": torch.zeros(1, dtype=torch.float32),
         f"{e}.7.w1.weight_packed": torch.zeros(8, dtype=torch.uint8),
         f"{e}.7.w1.weight_scale": torch.zeros(1, dtype=torch.uint8),
+        f"{e}.7.w1.weight_scale_inv": torch.zeros(1, dtype=torch.float32),
+        f"{e}.7.w1.weight_scale_2": torch.zeros(1, dtype=torch.float32),
         f"{e}.7.w1.input_scale": torch.zeros(1, dtype=torch.float32),
         "model.layers.0.self_attn.o_proj.weight": torch.zeros(2, 2),
     }
@@ -151,28 +218,12 @@ def test_lazy_iterator_filters_remote_packed_and_scale(tmp_path, monkeypatch):
 
     # Track which tensors are actually read from disk.
     read_names = []
-    real_safe_open = weight_utils.safe_open
-
-    class _TrackingSafeOpen:
-        def __init__(self, *args, **kwargs):
-            self._inner = real_safe_open(*args, **kwargs)
-
-        def __enter__(self):
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._inner.__exit__(*args)
-
-        def keys(self):
-            return self._inner.keys()
-
-        def get_tensor(self, name):
-            read_names.append(name)
-            return self._inner.get_tensor(name)
-
     monkeypatch.setattr(weight_utils, "should_skip_weight", _should_skip_weight_tpu)
-    monkeypatch.setattr(weight_utils, "safe_open", _TrackingSafeOpen)
+    monkeypatch.setattr(
+        weight_utils,
+        "safe_open",
+        _make_tracking_safe_open(weight_utils.safe_open, read_names),
+    )
 
     yielded = {
         name
@@ -183,13 +234,19 @@ def test_lazy_iterator_filters_remote_packed_and_scale(tmp_path, monkeypatch):
 
     assert f"{e}.0.w1.weight_packed" in yielded
     assert f"{e}.0.w1.weight_scale" in yielded
+    assert f"{e}.0.w1.weight_scale_inv" in yielded
+    assert f"{e}.0.w1.weight_scale_2" in yielded
     assert f"{e}.7.w1.input_scale" in yielded
     assert "model.layers.0.self_attn.o_proj.weight" in yielded
     assert f"{e}.7.w1.weight_packed" not in yielded
     assert f"{e}.7.w1.weight_scale" not in yielded
+    assert f"{e}.7.w1.weight_scale_inv" not in yielded
+    assert f"{e}.7.w1.weight_scale_2" not in yielded
     # Skipped tensors must never be read from disk, not just not yielded.
     assert f"{e}.7.w1.weight_packed" not in read_names
     assert f"{e}.7.w1.weight_scale" not in read_names
+    assert f"{e}.7.w1.weight_scale_inv" not in read_names
+    assert f"{e}.7.w1.weight_scale_2" not in read_names
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +313,30 @@ def test_local_tensor_ranges_all_local_is_one_range(tmp_path):
     assert _local_tensor_ranges(shard, {0, 5, 6, 7}) == [(base, end)]
 
 
+def test_local_tensor_ranges_skip_the_loading_models_unused_tensors(tmp_path):
+    # The prefetch reads what the lazy iterator reads: neither the other
+    # ranks' experts nor the tensors the loading model (e.g. a draft) marks
+    # unused.
+    shard = _save_shard(tmp_path)
+    base, header = _header(shard)
+
+    def is_unused(name):
+        return "self_attn" in name
+
+    ranges = _local_tensor_ranges(shard, {0}, is_unused)
+
+    covered = set()
+    for lo, hi in ranges:
+        covered.update(range(lo, hi))
+    for name, info in header.items():
+        start, end = (base + o for o in info["data_offsets"])
+        span = set(range(start, end))
+        if is_unused(name) or _should_skip_weight_tpu(name, {0}):
+            assert not span & covered, name
+        else:
+            assert span <= covered, name
+
+
 def test_range_prefetch_reads_only_local_ranges(tmp_path, monkeypatch):
     import os
 
@@ -278,9 +359,10 @@ def test_range_prefetch_reads_only_local_ranges(tmp_path, monkeypatch):
         return real_pread(fd, n, off)
 
     monkeypatch.setattr(model_loader_patches.threading, "Thread", _RecordedThread)
+    monkeypatch.setattr(model_loader_patches, "_prefetches", [])
     monkeypatch.setattr(model_loader_patches.os, "pread", tracking_pread)
 
-    _start_ep_range_prefetch([shard], {0}, num_threads=2, block_size=16)
+    _start_ep_range_prefetch([shard], {0}, None, num_threads=2, block_size=16)
     for thread in started:
         thread.join(timeout=30)
 
@@ -321,16 +403,26 @@ def test_prefetch_strategy_under_filter_switches_to_lazy(tmp_path, monkeypatch):
     monkeypatch.setattr(
         model_loader_patches,
         "_start_ep_range_prefetch",
-        lambda files, ids, threads, block: prefetches.append((files, ids)),
+        lambda files, ids, is_unused, threads, block: prefetches.append(
+            (files, ids, is_unused)
+        ),
     )
     patch_default_loader_ep_weight_filter()
     iterator = weight_utils.safetensors_weights_iterator
 
+    # The loading model's unused-tensor test, as _get_weights_iterator holds it.
+    def predicate(name):
+        return False
+
+    monkeypatch.setattr(model_loader_patches, "_unused_weight_predicate", predicate)
     names = {
         name for name, _ in iterator([shard], False, "prefetch", local_expert_ids={0})
     }
+    monkeypatch.setattr(model_loader_patches, "_unused_weight_predicate", None)
     assert strategies == ["lazy"]
-    assert prefetches == [([shard], {0})]
+    ((files, ids, prefetch_is_unused),) = prefetches
+    assert (files, ids) == ([shard], {0})
+    assert prefetch_is_unused is predicate
     assert f"{_E}.0.w1.scale" in names
     assert f"{_E}.7.w1.scale" not in names
 
@@ -338,3 +430,305 @@ def test_prefetch_strategy_under_filter_switches_to_lazy(tmp_path, monkeypatch):
     list(iterator([shard], False, "prefetch", local_expert_ids=None))
     assert strategies == ["lazy", "prefetch"]
     assert len(prefetches) == 1
+
+
+# ---------------------------------------------------------------------------
+# Unused checkpoint weight filtering (MTP shards + co-located tensors + EP)
+# ---------------------------------------------------------------------------
+
+
+def _write_indexed_mtp_checkpoint(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+
+    shards = {
+        "main.safetensors": {
+            "model.layers.0.self_attn.q_proj.weight": torch.ones(2, 2),
+        },
+        "vocab.safetensors": {
+            "model.embed_tokens.weight": torch.full((4, 2), 2.0),
+        },
+        "head.safetensors": {
+            "lm_head.weight": torch.full((4, 2), 3.0),
+        },
+        "mtp_remote_expert.safetensors": {
+            "mtp.layers.0.mlp.experts.7.w1.weight_packed": torch.ones(
+                8, dtype=torch.uint8
+            ),
+            "mtp.layers.0.mlp.experts.7.w1.weight_scale": torch.ones(
+                1, dtype=torch.uint8
+            ),
+        },
+        "mtp_local_and_main.safetensors": {
+            "model.layers.1.self_attn.o_proj.weight": torch.full((2, 2), 9.0),
+            "mtp.fc.weight": torch.full((2, 4), 4.0),
+            "mtp.layers.0.mlp.experts.0.w1.weight_packed": torch.full(
+                (8,), 5, dtype=torch.uint8
+            ),
+            "mtp.layers.0.mlp.experts.7.w2.weight_packed": torch.full(
+                (8,), 6, dtype=torch.uint8
+            ),
+        },
+    }
+    weight_map = {}
+    for filename, tensors in shards.items():
+        save_file(tensors, str(tmp_path / filename))
+        weight_map.update(dict.fromkeys(tensors, filename))
+    index_path = tmp_path / "model.safetensors.index.json"
+    index_path.write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
+
+
+def test_default_loader_skips_unused_shards_and_colocated_tensors(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import pytest
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader import (
+        default_loader,
+        ep_weight_filter,
+        weight_utils,
+    )
+    from vllm.model_executor.models.qwen3_next_mtp import Qwen3NextMTP
+
+    _write_indexed_mtp_checkpoint(tmp_path)
+
+    monkeypatch.setattr(
+        weight_utils, "should_skip_weight", weight_utils.should_skip_weight
+    )
+    monkeypatch.setattr(
+        ep_weight_filter, "should_skip_weight", ep_weight_filter.should_skip_weight
+    )
+    monkeypatch.setattr(weight_utils, "_tpu_ep_filter_patch", False, raising=False)
+    _restore_iterators(monkeypatch)
+    patch_default_loader_ep_weight_filter()
+
+    read_files = set()
+    read_tensors = []
+    monkeypatch.setattr(
+        weight_utils,
+        "safe_open",
+        _make_tracking_safe_open(weight_utils.safe_open, read_tensors, read_files),
+    )
+
+    loader = object.__new__(default_loader.DefaultModelLoader)
+    loader.load_config = LoadConfig(load_format="safetensors")
+    loader.local_expert_ids = {0}
+    loader._encoder_only_lm_prefixes = None
+
+    # Emulate _load_mtp_draft_sharing_head wrapping is_unused_checkpoint_weight
+    # when embed_tokens and lm_head are borrowed from the target model.
+    base_is_unused = Qwen3NextMTP.is_unused_checkpoint_weight
+    shared_keys = ("embed_tokens", "lm_head")
+    dummy_model = SimpleNamespace(
+        is_unused_checkpoint_weight=lambda name: (
+            base_is_unused(dummy_model, name) or any(key in name for key in shared_keys)
+        )
+    )
+    model_config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        quantization=None,
+    )
+
+    yielded = dict(loader.get_all_weights(model_config, dummy_model))
+
+    # Main, borrowed-head and remote-expert-only shards are never read.
+    assert read_files == {"mtp_local_and_main.safetensors"}
+    # Co-located main-model and remote expert tensors are skipped before get_tensor.
+    assert set(read_tensors) == {
+        "mtp.fc.weight",
+        "mtp.layers.0.mlp.experts.0.w1.weight_packed",
+    }
+    assert set(yielded) == set(read_tensors)
+
+    # A missing shard still fails, even one the draft does not read.
+    (tmp_path / "main.safetensors").unlink()
+    with pytest.raises(FileNotFoundError, match="main.safetensors"):
+        list(loader.get_all_weights(model_config, dummy_model))
+
+
+def _setup_ep_filter_env(
+    monkeypatch,
+    target_cfg,
+    *,
+    ep_size: int = 4,
+    ep_rank: int = 1,
+):
+    state = {"ep_rank": ep_rank}
+    vllm_cfg = SimpleNamespace(
+        model_config=target_cfg,
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+            enable_eplb=False,
+            data_parallel_size=1,
+            tensor_parallel_size=ep_size,
+            prefill_context_parallel_size=1,
+            expert_placement_strategy="linear",
+        ),
+    )
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda: vllm_cfg)
+    monkeypatch.setattr(
+        vllm.distributed,
+        "get_tensor_model_parallel_rank",
+        lambda: state["ep_rank"],
+    )
+    # Isolate from earlier hierarchical-EP tests that permanently wrap
+    # default_loader.compute_local_expert_ids in the same pytest worker.
+    monkeypatch.setattr(
+        default_loader,
+        "compute_local_expert_ids",
+        ep_weight_filter.compute_local_expert_ids,
+    )
+    return vllm_cfg, state
+
+
+def _install_runai_streamer_patch(monkeypatch):
+    rsl_cls = runai_streamer_loader.RunaiModelStreamerLoader
+    monkeypatch.setattr(rsl_cls, "load_weights", rsl_cls.load_weights)
+    monkeypatch.setattr(rsl_cls, "_get_weights_iterator", rsl_cls._get_weights_iterator)
+    monkeypatch.setattr(rsl_cls, "_tpu_sharded_ep_patch", False, raising=False)
+    monkeypatch.setattr(rsl_cls, "_loading_model", None, raising=False)
+    monkeypatch.setattr(rsl_cls, "_loading_model_config", None, raising=False)
+
+    stock_calls = []
+    sharded_calls = []
+    fail_on_call = {"flag": False}
+
+    def fake_orig_iter(self, model_or_path, revision, is_unused_weight=None):
+        stock_calls.append((model_or_path, revision, is_unused_weight))
+        return iter(())
+
+    def fake_orig_load(self, model, model_config):
+        list(self._get_weights_iterator(model_config.model, model_config.revision))
+        if fail_on_call["flag"]:
+            raise RuntimeError("injected stream failure")
+
+    monkeypatch.setattr(rsl_cls, "_get_weights_iterator", fake_orig_iter)
+    monkeypatch.setattr(rsl_cls, "load_weights", fake_orig_load)
+    monkeypatch.setattr(
+        model_loader_patches, "_patch_runai_local_rank_discovery", lambda: None
+    )
+    monkeypatch.setattr(
+        model_loader_patches,
+        "_sharded_runai_weights_iterator",
+        lambda files, local_ids, use_tqdm, model, **_kwargs: (
+            sharded_calls.append(set(local_ids)) or iter(())
+        ),
+    )
+    model_loader_patches.patch_runai_sharded_expert_streaming()
+
+    streamer = object.__new__(rsl_cls)
+    streamer.load_config = LoadConfig(load_format="runai_streamer")
+    monkeypatch.setattr(
+        streamer, "_prepare_weights", lambda path, rev: ["shard-0.safetensors"]
+    )
+    return streamer, stock_calls, sharded_calls, fail_on_call
+
+
+def test_runai_streamer_threads_draft_model_config_expert_count(monkeypatch):
+    target_cfg = SimpleNamespace(
+        model="target-ckpt",
+        revision=None,
+        is_moe=True,
+        get_num_experts=lambda: 256,
+    )
+    draft_cfg = SimpleNamespace(
+        model="draft-ckpt",
+        revision=None,
+        is_moe=True,
+        get_num_experts=lambda: 128,
+    )
+    vllm_cfg, state = _setup_ep_filter_env(monkeypatch, target_cfg)
+
+    # At ep_size=1 all experts are local (returns None); at EP in {2, 4, 8} draft
+    # partitions its 128 experts identically to determine_expert_map.
+    vllm_cfg.parallel_config.tensor_parallel_size = 1
+    state["ep_rank"] = 0
+    assert _compute_local_expert_ids(draft_cfg) is None
+    for ep_size in (2, 4, 8):
+        vllm_cfg.parallel_config.tensor_parallel_size = ep_size
+        per_rank_sets = []
+        for rank in range(ep_size):
+            state["ep_rank"] = rank
+            ids = _compute_local_expert_ids(draft_cfg)
+            assert ids is not None
+            assert len(ids) == 128 // ep_size
+            _, expert_map, _ = determine_expert_map(
+                ep_size=ep_size,
+                ep_rank=rank,
+                global_num_experts=128,
+                expert_placement_strategy="linear",
+            )
+            assert expert_map is not None
+            expected_map_ids = {
+                gid for gid, lid in enumerate(expert_map.tolist()) if lid >= 0
+            }
+            assert ids == expected_map_ids
+            per_rank_sets.append(ids)
+        assert set().union(*per_rank_sets) == set(range(128))
+        assert sum(len(s) for s in per_rank_sets) == 128
+
+    # At ep_size=4, ep_rank=1: target owns {64..127} whereas draft owns {32..63}.
+    vllm_cfg.parallel_config.tensor_parallel_size = 4
+    state["ep_rank"] = 1
+    assert _compute_local_expert_ids() == set(range(64, 128))
+    assert _compute_local_expert_ids(target_cfg) == set(range(64, 128))
+    assert _compute_local_expert_ids(draft_cfg) == set(range(32, 64))
+
+    streamer, stock_calls, sharded_calls, fail_on_call = _install_runai_streamer_patch(
+        monkeypatch
+    )
+    dummy_model = SimpleNamespace()
+    streamer.load_weights(dummy_model, draft_cfg)
+    assert stock_calls == []
+    assert sharded_calls == [set(range(32, 64))]
+    assert streamer._loading_model_config is None
+
+    # Loading the target model still receives the target expert partition.
+    streamer.load_weights(dummy_model, target_cfg)
+    assert sharded_calls == [set(range(32, 64)), set(range(64, 128))]
+    assert streamer._loading_model_config is None
+
+    # _loading_model_config resets in finally even when load_weights raises.
+    fail_on_call["flag"] = True
+    with pytest.raises(RuntimeError, match="injected stream failure"):
+        streamer.load_weights(dummy_model, draft_cfg)
+    assert streamer._loading_model_config is None
+
+
+def test_runai_streamer_falls_back_to_stock_iterator_for_dense_draft(monkeypatch):
+    target_cfg = SimpleNamespace(
+        model="moe-target",
+        revision=None,
+        is_moe=True,
+        get_num_experts=lambda: 256,
+    )
+    dense_draft_cfg = SimpleNamespace(
+        model="dense-draft",
+        revision="rev-draft",
+        is_moe=False,
+        get_num_experts=lambda: 0,
+    )
+    _setup_ep_filter_env(monkeypatch, target_cfg, ep_size=4, ep_rank=1)
+
+    assert _compute_local_expert_ids(dense_draft_cfg) is None
+    assert _compute_local_expert_ids(target_cfg) == set(range(64, 128))
+
+    streamer, stock_calls, sharded_calls, _ = _install_runai_streamer_patch(monkeypatch)
+    dummy_model = SimpleNamespace()
+
+    # Non-MoE draft under an MoE target must take the stock Run:AI iterator.
+    streamer.load_weights(dummy_model, dense_draft_cfg)
+    assert stock_calls == [("dense-draft", "rev-draft", None)]
+    assert sharded_calls == []
+    assert streamer._loading_model_config is None
+
+    # Subsequent MoE target load still uses sharded streaming.
+    streamer.load_weights(dummy_model, target_cfg)
+    assert sharded_calls == [set(range(64, 128))]
+    assert len(stock_calls) == 1
+    assert streamer._loading_model_config is None

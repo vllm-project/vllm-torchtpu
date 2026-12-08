@@ -1,4 +1,18 @@
 #!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # shellcheck disable=SC2034  # Variables are sourced by run_benchmarks.sh
 # Nightly perf + accuracy for DeepSeek-V4-Pro on TPU v7x-16, TP=1 x DP=16 with
 # EP. DP=16 is forced by size: 805 GiB of weights is 72.8 GiB/rank.
@@ -62,9 +76,9 @@ export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="NEW_MODEL_DESIGN,MODEL_IMPL_TYPE,MOE_REQ
 export TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE=1
 SERVER_READY_WAIT_MIN=240
 
-# memory_limit: unbounded streamer buffers got weight load OOM-killed at
-# 897.8 GiB of 945.
-EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:+$EXTRA_SERVE_ARGS }--model-loader-extra-config={\"memory_limit\":4294967296,\"concurrency\":8} --enable-ep-weight-filter --safetensors-load-strategy=prefetch --trust-remote-code --generation-config=vllm --override-generation-config={\"do_sample\":false,\"temperature\":0.0,\"model\":\"deepseek-ai/DeepSeek-V4-Pro-0813\"}"
+# memory_limit: multi-rank TPU hosts default to 40 GiB // local_ranks
+# (5 GiB per rank on 8-chip v7x hosts, floored at the largest tensor).
+EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:+$EXTRA_SERVE_ARGS }--model-loader-extra-config={\"concurrency\":8} --enable-ep-weight-filter --safetensors-load-strategy=prefetch --trust-remote-code --generation-config=vllm --override-generation-config={\"do_sample\":false,\"temperature\":0.0,\"model\":\"deepseek-ai/DeepSeek-V4-Pro-0813\"}"
 
 export CAPTURE_PROFILE="${CAPTURE_PROFILE:-1}"
 export USE_PHASED_PROFILER="$CAPTURE_PROFILE"

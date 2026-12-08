@@ -1,7 +1,18 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -338,8 +349,16 @@ class PcpPreparedBatch:
 
 
 class PcpSequenceLayoutPlanner:
-    def __init__(self, eligibility: PcpSequenceLayoutEligibility):
+    def __init__(
+        self,
+        eligibility: PcpSequenceLayoutEligibility,
+        *,
+        pcp_rank: int | None = None,
+        reserve_host_buffers: Callable[[Any, int], None] | None = None,
+    ):
         self.eligibility = eligibility
+        self._pcp_rank = pcp_rank
+        self._reserve_host_buffers = reserve_host_buffers
         self._all_planner = AllSequenceLayoutPlanner()
 
     @classmethod
@@ -366,7 +385,7 @@ class PcpSequenceLayoutPlanner:
         self, runner: Any, required_num_tokens: int
     ) -> None:
         if self.enabled:
-            _ensure_host_token_buffer_capacity(runner, required_num_tokens)
+            ensure_host_token_buffer_capacity(runner, required_num_tokens)
 
     def prepare_real(
         self,
@@ -381,15 +400,12 @@ class PcpSequenceLayoutPlanner:
         target_num_reqs: int,
         padded_num_reqs: int,
     ) -> SequenceLayoutPlan:
-        decision = self.eligibility.evaluate_runner_chunk(
-            input_batch=runner.input_batch,
-            scheduler_output=scheduler_output,
-            start_index=start_index,
-            num_reqs=num_reqs,
-            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
-            num_tokens_paddings=runner.num_tokens_paddings,
-            max_num_tokens=runner.max_num_tokens,
-            dp_target_bucket=runner._dp_target_bucket,
+        decision = self._decide(
+            runner,
+            scheduler_output,
+            start_index,
+            num_reqs,
+            num_scheduled_tokens_per_req,
         )
         if decision.mode is PcpSequenceLayoutMode.DISABLED:
             return self._all_planner.prepare_real(
@@ -413,7 +429,14 @@ class PcpSequenceLayoutPlanner:
             use_max_model_len,
             target_num_reqs,
             padded_num_reqs,
+            get_native_pcp_rank=(
+                None if self._pcp_rank is None else lambda: self._pcp_rank
+            ),
+            get_native_pcp_world_size=(
+                None if self._pcp_rank is None else lambda: self.eligibility.pcp_size
+            ),
             decision=decision,
+            reserve_host_buffers=self._reserve_host_buffers,
         )
         return SequenceLayoutPlan(
             descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -433,6 +456,52 @@ class PcpSequenceLayoutPlanner:
                 prepared.request_major_to_packed_token_indices
             ),
         )
+
+    def _decide(
+        self,
+        runner: Any,
+        scheduler_output: Any,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+    ) -> PcpSequenceLayoutDecision:
+        return self.eligibility.evaluate_runner_chunk(
+            input_batch=runner.input_batch,
+            scheduler_output=scheduler_output,
+            start_index=start_index,
+            num_reqs=num_reqs,
+            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+            num_tokens_paddings=runner.num_tokens_paddings,
+            max_num_tokens=runner.max_num_tokens,
+            dp_target_bucket=runner._dp_target_bucket,
+        )
+
+    def padded_num_tokens(
+        self,
+        *,
+        runner: Any,
+        scheduler_output: Any,
+        start_index: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+    ) -> int:
+        """The ``local_padded_num_tokens`` of the plan ``prepare_real``
+        builds for this chunk, computed without staging anything."""
+        decision = self._decide(
+            runner,
+            scheduler_output,
+            start_index,
+            len(num_scheduled_tokens_per_req),
+            num_scheduled_tokens_per_req,
+        )
+        if decision.mode is PcpSequenceLayoutMode.DISABLED:
+            return self._all_planner.padded_num_tokens(
+                runner=runner,
+                scheduler_output=scheduler_output,
+                start_index=start_index,
+                num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+            )
+        assert decision.local_padded_tokens is not None
+        return int(decision.local_padded_tokens)
 
     def prepare_dummy(
         self,
@@ -493,7 +562,7 @@ class PcpSequenceLayoutPlanner:
         return _pcp_all_reduce_sum(selected)
 
 
-def _ensure_host_token_buffer_capacity(runner: Any, required_num_tokens: int) -> None:
+def ensure_host_token_buffer_capacity(runner: Any, required_num_tokens: int) -> None:
     """Grow CPU-only token staging buffers for partial sequence layouts."""
     required_num_tokens = int(required_num_tokens)
     if required_num_tokens <= 0:
@@ -506,44 +575,33 @@ def _ensure_host_token_buffer_capacity(runner: Any, required_num_tokens: int) ->
     if current_num_tokens >= required_num_tokens:
         return
 
-    old_input_ids_cpu = runner.input_ids_cpu
-    runner.input_ids_cpu = torch.zeros(
-        required_num_tokens,
-        dtype=old_input_ids_cpu.dtype,
-        device=old_input_ids_cpu.device,
-    )
-    runner.input_ids_cpu[:current_num_tokens] = old_input_ids_cpu
-
-    old_positions_cpu = runner.positions_cpu
-    runner.positions_cpu = torch.zeros(
-        required_num_tokens,
-        dtype=old_positions_cpu.dtype,
-        device=old_positions_cpu.device,
-    )
-    runner.positions_cpu[:current_num_tokens] = old_positions_cpu
-    runner.positions_np = runner.positions_cpu.numpy()
-
+    attrs = ["input_ids_cpu", "positions_cpu"]
     if runner.supports_mm_inputs and hasattr(runner, "is_mm_embed_cpu"):
-        old_is_mm_embed_cpu = runner.is_mm_embed_cpu
-        runner.is_mm_embed_cpu = torch.zeros(
-            required_num_tokens,
-            dtype=old_is_mm_embed_cpu.dtype,
-            device=old_is_mm_embed_cpu.device,
-        )
-        runner.is_mm_embed_cpu[:current_num_tokens] = old_is_mm_embed_cpu
+        attrs.append("is_mm_embed_cpu")
+    for attr in attrs:
+        buf = getattr(runner, attr)
+        cur = int(buf.shape[0])
+        if cur < required_num_tokens:
+            grown = torch.zeros(
+                required_num_tokens,
+                dtype=buf.dtype,
+                device=buf.device,
+                pin_memory=buf.is_pinned(),
+            )
+            grown[:cur] = buf
+            setattr(runner, attr, grown)
+            if attr == "positions_cpu":
+                runner.positions_np = grown.numpy()
 
     if runner.uses_mrope:
-        old_mrope_positions = runner.mrope_positions
-        new_mrope_positions = runner._make_buffer(
-            3, required_num_tokens + 1, dtype=torch.int32
-        )
-        copy_len = min(
-            current_num_tokens + 1,
-            int(old_mrope_positions.cpu.shape[1]),
-            required_num_tokens + 1,
-        )
-        new_mrope_positions.cpu[:, :copy_len] = old_mrope_positions.cpu[:, :copy_len]
-        runner.mrope_positions = new_mrope_positions
+        old_mrope = runner.mrope_positions
+        mrope_cols = int(old_mrope.cpu.shape[1])
+        if mrope_cols < required_num_tokens + 1:
+            new_mrope = runner._make_buffer(
+                3, required_num_tokens + 1, dtype=old_mrope.cpu.dtype
+            )
+            new_mrope.cpu[:, :mrope_cols] = old_mrope.cpu[:, :mrope_cols]
+            runner.mrope_positions = new_mrope
 
 
 def _debug_pcp_layout_window(
@@ -594,6 +652,7 @@ def prepare_pcp_sequence_layout(
     get_native_pcp_rank: Any | None = None,
     get_native_pcp_world_size: Any | None = None,
     decision: PcpSequenceLayoutDecision | None = None,
+    reserve_host_buffers: Callable[[Any, int], None] | None = None,
 ) -> PcpPreparedBatch:
     """Prepare native PCP streaming host state for a real request."""
     del total_num_scheduled_tokens, use_max_model_len, target_num_reqs
@@ -644,7 +703,9 @@ def prepare_pcp_sequence_layout(
     assert local_padded_tokens is not None
     assert padded_total_num_scheduled_tokens is not None
 
-    _ensure_host_token_buffer_capacity(runner, padded_total_num_scheduled_tokens)
+    if reserve_host_buffers is None:
+        reserve_host_buffers = ensure_host_token_buffer_capacity
+    reserve_host_buffers(runner, padded_total_num_scheduled_tokens)
 
     mrope_slice = None
     if runner.uses_mrope:

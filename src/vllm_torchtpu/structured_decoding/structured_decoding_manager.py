@@ -1,5 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -10,6 +21,8 @@ import torch
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.adapter.sample.token_bitmask import unpack_token_bitmask
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
 if TYPE_CHECKING:
@@ -50,6 +63,11 @@ class StructuredDecodingManager:
         self.device_dummy_bitmask = torch.zeros(
             (runner.max_num_reqs, num_words), dtype=torch.int32, device=self.device
         )
+        self.max_num_spec_tokens = (
+            runner.speculative_config.num_speculative_tokens
+            if runner.speculative_config is not None
+            else 0
+        )
         # Only needed with speculative decoding:
         # one row per draft position of the chunk's target_logits, which is
         # padded to a num-tokens bucket (up to max_num_reqs * (1 + K) rows).
@@ -78,6 +96,15 @@ class StructuredDecodingManager:
                 pin_memory=PIN_MEMORY,
             )
 
+    def _mask_stride(self, bitmask: np.ndarray, req_ids: Sequence[str]) -> int:
+        """Rows per structured request in the scheduler's grammar bitmask."""
+        mask_stride = 1 + self.max_num_spec_tokens
+        assert bitmask.shape[0] == len(req_ids) * mask_stride, (
+            f"grammar bitmask has {bitmask.shape[0]} rows for {len(req_ids)} "
+            f"requests, expected {mask_stride} per request"
+        )
+        return mask_stride
+
     def prepare_structured_decoding_input(
         self,
         logits: torch.Tensor,
@@ -88,22 +115,25 @@ class StructuredDecodingManager:
         """Builds the device inputs for `structured_decode` for one chunk.
 
         Bitmask rows follow the order of `structured_output_request_ids`
-        (the scheduler order). Each chunk covers requests
-        [cur_start_idx, cur_end_idx) of the input batch, so global batch
-        indices are shifted to chunk-local rows and requests outside the
-        chunk are skipped.
+        (the scheduler order), with `mask_stride = 1 + max_num_spec_tokens`
+        rows allocated per request when speculative decoding is enabled.
+        Each chunk covers requests [cur_start_idx, cur_end_idx) of the input
+        batch, so global batch indices are shifted to chunk-local rows and
+        requests outside the chunk are skipped.
         """
         padded_num_reqs = logits.shape[0]
         req_id_to_index = self.runner.input_batch.req_id_to_index
 
         bitmask = grammar_output.grammar_bitmask
+        req_ids = grammar_output.structured_output_request_ids
+        mask_stride = self._mask_stride(bitmask, req_ids)
         local_indices = []
         mask_rows = []
-        for mask_row, req_id in enumerate(grammar_output.structured_output_request_ids):
+        for grammar_idx, req_id in enumerate(req_ids):
             batch_index = req_id_to_index.get(req_id)
             if batch_index is not None and cur_start_idx <= batch_index < cur_end_idx:
                 local_indices.append(batch_index - cur_start_idx)
-                mask_rows.append(mask_row)
+                mask_rows.append(grammar_idx * mask_stride)
 
         # Fast path 1: No structured requests in this chunk.
         # Bypass both requirement and bitmask host transfers completely by
@@ -156,9 +186,10 @@ class StructuredDecodingManager:
     ]:
         """Builds the `structured_decode` inputs for one spec decoding chunk.
 
-        On spec decoding path, the scheduler emits `1 + s_r` consecutive
-        bitmask rows for one structured request, where `s_r` is the number of drafts
-        scheduled for this step.
+        On spec decoding path, the scheduler allocates a fixed block of
+        `mask_stride = 1 + max_num_spec_tokens` rows per structured request,
+        where the first `s_r` rows cover the `s_r` drafts scheduled for this
+        step and row `s_r` covers the bonus token.
 
         Returns `(require_target, target_bitmask, require_bonus,
         bonus_bitmask, arange)`; the first two are None when `target_logits`
@@ -181,12 +212,13 @@ class StructuredDecodingManager:
 
         req_id_to_index = self.runner.input_batch.req_id_to_index
         bitmask = grammar_output.grammar_bitmask
-        mask_row = 0
-        for req_id in grammar_output.structured_output_request_ids:
+        req_ids = grammar_output.structured_output_request_ids
+        mask_stride = self._mask_stride(bitmask, req_ids)
+        for grammar_idx, req_id in enumerate(req_ids):
+            mask_row = grammar_idx * mask_stride
             num_drafts = len(scheduled_spec_decode_tokens.get(req_id, ()))
             batch_index = req_id_to_index.get(req_id)
             if batch_index is None or not cur_start_idx <= batch_index < cur_end_idx:
-                mask_row += 1 + num_drafts
                 continue
             local_index = batch_index - cur_start_idx
             if num_drafts:
@@ -210,7 +242,6 @@ class StructuredDecodingManager:
                 bitmask[mask_row + num_drafts]
             )
             self.require_structured_out_cpu[local_index] = True
-            mask_row += 1 + num_drafts
 
         if target_logits is not None:
             require_target = self.require_structured_out_target_cpu[
@@ -315,7 +346,7 @@ class StructuredDecodingManager:
             )
             return target_logits, bonus_logits
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def structured_decode(
         self,
         require_struct_decoding: torch.Tensor,
@@ -343,29 +374,28 @@ class StructuredDecodingManager:
     def apply_grammar_bitmask(
         self, logits: torch.Tensor, grammar_bitmask: torch.Tensor, arange: torch.Tensor
     ) -> torch.Tensor:
-        assert logits.shape[0] == grammar_bitmask.shape[0]
+        # Both input checks use torch._assert, not assert or raise: it survives
+        # python -O, and under torch.compile(fullgraph=True) the caller still
+        # gets a plain AssertionError with the message.
+        torch._assert(
+            logits.shape[0] == grammar_bitmask.shape[0],
+            "grammar_bitmask must have one row per logits row: "
+            f"logits.shape[0]={logits.shape[0]}, "
+            f"grammar_bitmask.shape[0]={grammar_bitmask.shape[0]}",
+        )
         target_dim = logits.shape[-1]
-        if target_dim < self.vocab_size:
-            raise ValueError(
-                "TPU logits vocab dimension must be at least "
-                f"vocab_size ({self.vocab_size}) (padded to hardware alignment "
-                f"boundary), but got logits.shape[-1]={target_dim}"
-            )
-        # Unpack the bitmask for the entire batch at once.
+        torch._assert(
+            target_dim >= self.vocab_size,
+            "TPU logits vocab dimension must be at least "
+            f"vocab_size ({self.vocab_size}) (padded to hardware alignment "
+            f"boundary), but got logits.shape[-1]={target_dim}",
+        )
+        # Unpack the bitmask for the entire batch at once: a set bit allows
+        # the token, so mask the tokens whose bit is clear.
         # grammar_bitmask: (B, N) where B=num_reqs, N=cdiv(vocab_size, 32)
-        # arange: (32,)
-        # (B, N, 1) and (1, 1, 32) broadcast to (B, N, 32)
-        unpacked_bitmask = (
-            torch.bitwise_right_shift(
-                grammar_bitmask[:, :, None], arange[None, None, :]
-            )
-            & 1
-        ) == 0
-        # Reshape to (B, vocab_size) and apply to logits.
-        # (B, N * 32) -> (B, vocab_size)
-        unpacked_bitmask = unpacked_bitmask.reshape(logits.shape[0], -1)[
-            :, : self.vocab_size
-        ]
+        unpacked_bitmask = ~unpack_token_bitmask(
+            grammar_bitmask, arange, self.vocab_size
+        )
         if target_dim > self.vocab_size:
             unpacked_bitmask = torch.nn.functional.pad(
                 unpacked_bitmask,

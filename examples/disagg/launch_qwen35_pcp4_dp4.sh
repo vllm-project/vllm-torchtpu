@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,7 +79,6 @@ DECODE_PORT="${DECODE_PORT:-9400}"
 PROXY_PORT="${PROXY_PORT:-8000}"
 KV_PORT="${KV_PORT:-14579}"
 TPU_KV_TRANSFER_PORT="${TPU_KV_TRANSFER_PORT:-9100}"
-TPU_SIDE_CHANNEL_PORT="${TPU_SIDE_CHANNEL_PORT:-9600}"
 PREFILL_SB_PORT_BASE="${PREFILL_SB_PORT_BASE:-29500}"
 DECODE_SB_PORT_BASE="${DECODE_SB_PORT_BASE:-29510}"
 DECODE_DP_MASTER_PORT="${DECODE_DP_MASTER_PORT:-29520}"
@@ -103,7 +115,11 @@ NUM_GPU_BLOCKS_OVERRIDE_DECODE=72
 
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
+# Prefill token budget. Decode gets its own, by default its compile size: the
+# platform rejects a budget a step could not pad to.
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
+DECODE_COMPILE_SIZE=256
+DECODE_MAX_NUM_BATCHED_TOKENS="${DECODE_MAX_NUM_BATCHED_TOKENS:-${DECODE_COMPILE_SIZE}}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
 ATTENTION_BACKEND="${ATTENTION_BACKEND:-CUSTOM}"
 MAMBA_CACHE_MODE="${MAMBA_CACHE_MODE:-align}"
@@ -114,7 +130,7 @@ ln -sfn "${RUN_DIR}" "${RUN_ROOT}/latest_qwen35_pd_v1_pcp4dp4"
 echo "RUN_DIR=${RUN_DIR}"
 echo "latest=${RUN_ROOT}/latest_qwen35_pd_v1_pcp4dp4"
 
-managed_ports=("${PROXY_PORT}" "${PREFILL_PORT}" "${DECODE_PORT}" "${TPU_SIDE_CHANNEL_PORT}" 27000 28000)
+managed_ports=("${PROXY_PORT}" "${PREFILL_PORT}" "${DECODE_PORT}" 27000 28000)
 for offset in 0 1 2 3; do
   managed_ports+=("$((TPU_KV_TRANSFER_PORT + offset))")
   managed_ports+=("$((9200 + offset))")
@@ -133,7 +149,7 @@ else
 fi
 
 prefill_compilation_config='{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[4096],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}'
-decode_compilation_config='{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[256],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}'
+decode_compilation_config='{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":['"${DECODE_COMPILE_SIZE}"'],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}'
 
 common_args=(
   --host "${SERVE_HOST}"
@@ -147,7 +163,6 @@ common_args=(
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
   --kv-cache-dtype fp8
   --language-model-only
-  --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
   --max-num-seqs "${MAX_NUM_SEQS}"
   --no-disable-hybrid-kv-cache-manager
   --attention-backend "${ATTENTION_BACKEND}"
@@ -158,18 +173,15 @@ common_args=(
   --no-async-scheduling
 )
 
-# TPUConnector (v1) configurations:
-p_kv='{"kv_connector":"TPUConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer"}'
-d_kv='{"kv_connector":"TPUConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer"}'
-
-prefill_namespace="prefill_pcp4_dp4_$(date +%Y%m%d_%H%M%S)"
-decode_namespace="decode_pcp4_dp4_$(date +%Y%m%d_%H%M%S)"
+# TPURaidenConnector configurations:
+p_kv='{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer"}'
+d_kv='{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer"}'
 
 cat >"${RUN_DIR}/launch_params.txt" <<EOF
 RUN_DIR=${RUN_DIR}
 MODEL_PATH=${MODEL_PATH}
 SERVED_MODEL_NAME=${SERVED_MODEL_NAME}
-CONNECTOR=TPUConnector
+CONNECTOR=TPURaidenConnector
 CONNECTOR_MODULE=vllm_torchtpu.distributed.kv_transfer.tpu_connector
 PREFILL_TP=${PREFILL_TP}
 DECODE_TP=${DECODE_TP}
@@ -180,11 +192,12 @@ BLOCK_SIZE_DECODE=${BLOCK_SIZE_DECODE}
 NUM_GPU_BLOCKS_OVERRIDE_PREFILL=${NUM_GPU_BLOCKS_OVERRIDE_PREFILL}
 NUM_GPU_BLOCKS_OVERRIDE_DECODE=${NUM_GPU_BLOCKS_OVERRIDE_DECODE}
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION}
+MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS}
+DECODE_MAX_NUM_BATCHED_TOKENS=${DECODE_MAX_NUM_BATCHED_TOKENS}
 BIND_HOST=${SERVE_HOST} PREFILL_PORT=${PREFILL_PORT} DECODE_PORT=${DECODE_PORT} PROXY_PORT=${PROXY_PORT}
-PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET=${PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET} TPU_KV_TRANSFER_NAMESPACE=${prefill_namespace}
-DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET=${DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET} TPU_KV_TRANSFER_NAMESPACE=${decode_namespace}
+PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET=${PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET}
+DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET=${DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET}
 TPU_KV_TRANSFER_PORT=${TPU_KV_TRANSFER_PORT}
-TPU_SIDE_CHANNEL_PORT=${TPU_SIDE_CHANNEL_PORT}
 ATTENTION_BACKEND=${ATTENTION_BACKEND}
 EOF
 
@@ -202,13 +215,11 @@ export ONEHOT_MOE_PERMUTE_THRESHOLD=32768;
 export TPU_RAGGED_GATHER_REDUCE_IMPL=fallback TPU_RAGGED_GATHER_IMPL=fallback;
 export DP_SCHED_BATCH_PREFILL_MAX_ADMIT_PER_FLUSH=0;
 export TPU_KV_TRANSFER_PORT="${TPU_KV_TRANSFER_PORT}";
-export TPU_SIDE_CHANNEL_PORT="${TPU_SIDE_CHANNEL_PORT}";
 
 # Golden byte-IR env variables:
 export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1
 export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
 export TPU_RAIDEN_QWEN35_ADMISSION=1
-export TPU_KV_RESHARD_TRANSPORT=raiden
 export TPU_KV_RESHARD_DST_PAGE_TOKENS=4096
 export TPU_RAIDEN_TRANSFER_PARALLELISM=4
 unset TPU_KV_RESHARD_TRANSFER_TAGS
@@ -221,13 +232,13 @@ ctrl_common_env=$(cat <<EOF
 EOF
 )
 
-prefill_args=(--port "${PREFILL_PORT}" "${common_args[@]}" --compilation-config "${prefill_compilation_config}" --block-size "${BLOCK_SIZE_PREFILL}" --num-gpu-blocks-override "${NUM_GPU_BLOCKS_OVERRIDE_PREFILL}" --tensor-parallel-size "${PREFILL_TP}" --prefill-context-parallel-size "${PREFILL_PCP}" --cp-kv-cache-interleave-size 256 --kv-transfer-config "${p_kv}")
+prefill_args=(--port "${PREFILL_PORT}" "${common_args[@]}" --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}" --compilation-config "${prefill_compilation_config}" --block-size "${BLOCK_SIZE_PREFILL}" --num-gpu-blocks-override "${NUM_GPU_BLOCKS_OVERRIDE_PREFILL}" --tensor-parallel-size "${PREFILL_TP}" --prefill-context-parallel-size "${PREFILL_PCP}" --cp-kv-cache-interleave-size 256 --kv-transfer-config "${p_kv}")
 
-decode_args=(--port "${DECODE_PORT}" "${common_args[@]}" --compilation-config "${decode_compilation_config}" --block-size "${BLOCK_SIZE_DECODE}" --num-gpu-blocks-override "${NUM_GPU_BLOCKS_OVERRIDE_DECODE}" --tensor-parallel-size "${DECODE_TP}" --prefill-context-parallel-size 1 --data-parallel-size "${DECODE_DP}" --data-parallel-size-local "${DECODE_DP}" --kv-transfer-config "${d_kv}")
+decode_args=(--port "${DECODE_PORT}" "${common_args[@]}" --max-num-batched-tokens "${DECODE_MAX_NUM_BATCHED_TOKENS}" --compilation-config "${decode_compilation_config}" --block-size "${BLOCK_SIZE_DECODE}" --num-gpu-blocks-override "${NUM_GPU_BLOCKS_OVERRIDE_DECODE}" --tensor-parallel-size "${DECODE_TP}" --prefill-context-parallel-size 1 --data-parallel-size "${DECODE_DP}" --data-parallel-size-local "${DECODE_DP}" --kv-transfer-config "${d_kv}")
 
-prefill_cmd="${common_env}"$'\n'"export DEBUG_TPU_LOCAL_RANK_OFFSET='${PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_LOCAL_RANK_OFFSET='${PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_KV_TRANSFER_NAMESPACE='${prefill_namespace}'; export TPU_RAIDEN_JOB_NAME=prefill; export TPU_RAIDEN_ENGINE_ID=prefill-engine; export TPU_RAIDEN_CONTROLLER_ADDRESS=127.0.0.1:27000; export TORCH_TPU_SLICEBUILDER_ADDRESSES='${prefill_sb_addresses}'; python -m vllm.entrypoints.openai.api_server $(printf '%q ' "${prefill_args[@]}")"
+prefill_cmd="${common_env}"$'\n'"export DEBUG_TPU_LOCAL_RANK_OFFSET='${PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_LOCAL_RANK_OFFSET='${PREFILL_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_RAIDEN_JOB_NAME=prefill; export TPU_RAIDEN_ENGINE_ID=prefill-engine; export TPU_RAIDEN_CONTROLLER_ADDRESS=127.0.0.1:27000; export TORCH_TPU_SLICEBUILDER_ADDRESSES='${prefill_sb_addresses}'; python -m vllm.entrypoints.openai.api_server $(printf '%q ' "${prefill_args[@]}")"
 
-decode_cmd="${common_env}"$'\n'"export DEBUG_TPU_LOCAL_RANK_OFFSET='${DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_LOCAL_RANK_OFFSET='${DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_KV_TRANSFER_NAMESPACE='${decode_namespace}'; export TPU_RAIDEN_JOB_NAME=decode; export TPU_RAIDEN_ENGINE_ID=decode-engine; export TPU_RAIDEN_CONTROLLER_ADDRESS=127.0.0.1:28000; export TPU_KV_TRANSFER_PORT=9200; export TORCH_TPU_SLICEBUILDER_ADDRESSES='${decode_sb_addresses}'; export TORCH_TPU_DP_MASTER_PORT='${DECODE_DP_MASTER_PORT}'; python -m vllm.entrypoints.openai.api_server $(printf '%q ' "${decode_args[@]}")"
+decode_cmd="${common_env}"$'\n'"export DEBUG_TPU_LOCAL_RANK_OFFSET='${DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_LOCAL_RANK_OFFSET='${DECODE_DEBUG_TPU_LOCAL_RANK_OFFSET}'; export TPU_RAIDEN_JOB_NAME=decode; export TPU_RAIDEN_ENGINE_ID=decode-engine; export TPU_RAIDEN_CONTROLLER_ADDRESS=127.0.0.1:28000; export TPU_KV_TRANSFER_PORT=9200; export TORCH_TPU_SLICEBUILDER_ADDRESSES='${decode_sb_addresses}'; export TORCH_TPU_DP_MASTER_PORT='${DECODE_DP_MASTER_PORT}'; python -m vllm.entrypoints.openai.api_server $(printf '%q ' "${decode_args[@]}")"
 
 prefill_ctrl_cmd="${ctrl_common_env}"$'\n'"python ${script_dir}/run_raiden_controller.py --port 27000"
 
