@@ -161,6 +161,19 @@ def main():
         return np.asarray(out.astype(jnp.float32))
 
     cand = jnp.concatenate(cands)
+
+    def as_parts(cand):
+        """Each rank's candidates as 4 packed lists over disjoint blocks
+        (`msa_dcp.split_merge`'s parts, [DCP * 4, T, 2 * topk])."""
+        c = np.asarray(cand).reshape(DCP, num_tokens, 2 * TOPK)
+        parts = np.empty((DCP, 4, num_tokens, 2 * TOPK), np.float32)
+        parts[..., :TOPK], parts[..., TOPK:] = -np.inf, -1
+        for p in range(4):
+            n = len(range(p, TOPK, 4))
+            parts[:, p, :, :n] = c[:, :, p:TOPK:4]
+            parts[:, p, :, TOPK : TOPK + n] = c[:, :, TOPK + p :: 4]
+        return jnp.asarray(parts.reshape(DCP * 4, num_tokens, 2 * TOPK))
+
     for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
         if m.startswith("opt="):
             os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
@@ -177,17 +190,8 @@ def main():
         if "parts" in modes:
             # Each rank's candidates as 4 packed lists over disjoint blocks
             # (`msa_dcp.split_merge`'s parts): merged in the fused call.
-            c = np.asarray(cand).reshape(DCP, num_tokens, 2 * TOPK)
-            parts = np.empty((DCP, 4, num_tokens, 2 * TOPK), np.float32)
-            parts[..., :TOPK], parts[..., TOPK:] = -np.inf, -1
-            for p in range(4):
-                n = len(range(p, TOPK, 4))
-                parts[:, p, :, :n] = c[:, :, p:TOPK:4]
-                parts[:, p, :, TOPK : TOPK + n] = c[:, :, TOPK + p :: 4]
             got_p, sel_p = run(
-                msa_dcp_fused.fused_attend_and_merge,
-                jnp.asarray(parts.reshape(DCP * 4, num_tokens, 2 * TOPK)),
-                selection="return",
+                msa_dcp_fused.fused_attend_and_merge, as_parts(cand), selection="return"
             )
             assert np.array_equal(sel_p, got_sel), "parts: selection differs"
             assert int((got_p != got).sum()) == 0, "parts: output differs"
@@ -257,6 +261,16 @@ def main():
         msa_dcp_fused._EARLY_FIRST_COPIES = True
         msa_dcp_fused._LATE_TILES = late
         assert np.array_equal(pre, got), "prechange: output differs"
+    if "parts" in modes:
+        # A non-reuse step's index-split lists merged in the fused call
+        # (fused_opt "ip"): the same output as the call over the merged
+        # candidates, bit for bit.
+        got_p = run(
+            msa_dcp_fused.fused_attend_and_merge, as_parts(cand), row0=6 if shared else 0
+        )
+        assert int((got_p != got).sum()) == 0, "parts: output differs"
+        assert msa_dcp_fused.takes_parts(num_tokens, "ip+" + os.environ.get(
+            msa_dcp_fused.FUSED_OPT_ENV, ""))
     rows = np.arange(DCP * num_tokens) % num_tokens
     assert np.isfinite(want).all(), "non-finite"
     assert np.abs(want[rows < num_real]).max() > 0, "all-zero output"
