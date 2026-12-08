@@ -57,6 +57,14 @@ _DOCKER_BODY = """
 # Simulate cleanup_docker.sh / manifest inspect / pull / build / push / rmi.
 if args[:1] == ["manifest"]:
     sys.exit({manifest_rc})
+if args[:3] == ["buildx", "imagetools", "inspect"]:
+    fmt = args[args.index("--format") + 1]
+    if "Manifest.Digest" in fmt:
+        if not {base_digest!r}:
+            sys.exit(1)
+        print({base_digest!r})
+    elif "revision" in fmt:
+        print({base_revision!r})
 sys.exit(0)
 """
 
@@ -124,6 +132,8 @@ class TestSetupDockerEnv(unittest.TestCase):
         meta_leg: str = "",
         manifest_rc: int = 1,
         extra_env: dict[str, str] | None = None,
+        base_digest: str = "",
+        base_revision: str = "deadbeef",
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
@@ -132,7 +142,15 @@ class TestSetupDockerEnv(unittest.TestCase):
             _write_stub(
                 bin_dir, "buildkite-agent", _AGENT_BODY.format(meta_leg=meta_leg)
             )
-            _write_stub(bin_dir, "docker", _DOCKER_BODY.format(manifest_rc=manifest_rc))
+            _write_stub(
+                bin_dir,
+                "docker",
+                _DOCKER_BODY.format(
+                    manifest_rc=manifest_rc,
+                    base_digest=base_digest,
+                    base_revision=base_revision,
+                ),
+            )
             _write_stub(bin_dir, "curl", _CURL_BODY)
 
             log_path = tmp_path / "calls.jsonl"
@@ -408,6 +426,124 @@ class TestSetupDockerEnv(unittest.TestCase):
         )
         self.assertEqual(_docker_calls(calls, "build"), [])
         self.assertEqual(_meta_sets(calls), [])
+
+    def test_base_image_override_layers_the_wheel_over_the_lkg_image(self) -> None:
+        lkg_repo = (
+            "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/"
+            "vllm-torchtpu/vllm-torchtpu-dev"
+        )
+        digest = "sha256:" + "ab12" * 16
+        delta = f"{_IMAGE_REPO}:base-ab12ab12ab12-torch-tpu_0.2.0.dev20261122_abc"
+        for label, override, pinned in (
+            ("tag", f"{lkg_repo}:lkg", f"{lkg_repo}@{digest}"),
+            ("digest", f"{lkg_repo}@{digest}", f"{lkg_repo}@{digest}"),
+            # A registry port is not a tag.
+            ("port_no_tag", "localhost:5000/img", f"localhost:5000/img@{digest}"),
+            ("port_and_tag", "localhost:5000/img:lkg", f"localhost:5000/img@{digest}"),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    meta_leg="torch-tpu",
+                    manifest_rc=0,
+                    extra_env={"BASE_IMAGE_OVERRIDE": override},
+                    base_digest=digest,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                # Even a digest reference is resolved, so a missing one fails.
+                self.assertIn(
+                    ["buildx", "imagetools", "inspect", override],
+                    [c[:4] for c in _docker_calls(calls, "buildx")],
+                )
+                # The per-commit base is neither pulled nor built.
+                self.assertEqual(_docker_calls(calls, "pull"), [])
+                [build] = _docker_calls(calls, "build")
+                self.assertIn(f"BASE_IMAGE={pinned}", build)
+                self.assertEqual(
+                    [args[1] for args in _docker_calls(calls, "push")], [delta]
+                )
+                self.assertEqual(
+                    _meta_sets(calls),
+                    [
+                        ("CI_IMAGE_TAG", delta),
+                        ("TORCH_TPU_VERSION", "0.2.0.dev20261122+abc"),
+                    ],
+                )
+                notes = [
+                    c["args"][-1]
+                    for c in calls
+                    if c["cmd"] == "buildkite-agent"
+                    and c["args"][:1] == ["annotate"]
+                    and "canary-base-image" in c["args"]
+                ]
+                self.assertEqual(len(notes), 1)
+                self.assertIn(pinned, notes[0])
+
+    def test_base_image_override_fails_fast(self) -> None:
+        for label, meta_leg, digest, err_substr in (
+            ("no_leg", "", "sha256:" + "0" * 64, "not a torch-tpu or tpu-sync canary"),
+            ("missing_image", "tpu-sync", "", "Could not resolve BASE_IMAGE_OVERRIDE"),
+            ("bad_digest", "tpu-sync", "latest", "not a sha256 digest"),
+            ("with_ci_image", "tpu-sync", "sha256:" + "0" * 64, "not both"),
+        ):
+            with self.subTest(case=label):
+                extra_env = {"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"}
+                if label == "with_ci_image":
+                    extra_env["CI_IMAGE"] = "example.com/ci:tag"
+                proc, calls = self._run(
+                    meta_leg=meta_leg,
+                    manifest_rc=0,
+                    extra_env=extra_env,
+                    base_digest=digest,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(err_substr, proc.stderr)
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
+
+    def test_base_image_override_needs_the_images_commit(self) -> None:
+        # The build has to be of the commit the base image was built from, so
+        # its pipeline files and the image's code agree.
+        for revision, why in (
+            ("0ldc0mmit", "was built from commit '0ldc0mmit'"),
+            ("", "<no org.opencontainers.image.revision label>"),
+        ):
+            with self.subTest(revision=revision):
+                proc, calls = self._run(
+                    meta_leg="torch-tpu",
+                    manifest_rc=0,
+                    extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+                    base_digest="sha256:" + "0" * 64,
+                    base_revision=revision,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(why, proc.stderr)
+                self.assertIn("Run the canary at the image's commit", proc.stderr)
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
+
+    def test_base_image_override_keeps_omni_per_commit(self) -> None:
+        # A canary's -omni build ignores the override and layers over this
+        # commit's own -omni image.
+        omni_base = f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni"
+        omni_delta = f"{omni_base}-torch-tpu_0.2.0.dev20261122_abc"
+        proc, calls = self._run(
+            target="omni",
+            meta_leg="torch-tpu",
+            manifest_rc=0,
+            extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+            base_digest="sha256:" + "0" * 64,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(_docker_calls(calls, "buildx"), [])
+        [build] = _docker_calls(calls, "build")
+        self.assertIn(f"BASE_IMAGE={omni_base}", build)
+        self.assertEqual(
+            _meta_sets(calls),
+            [
+                ("CI_IMAGE_TAG-omni", omni_delta),
+                ("TORCH_TPU_VERSION", "0.2.0.dev20261122+abc"),
+            ],
+        )
 
 
 if __name__ == "__main__":
