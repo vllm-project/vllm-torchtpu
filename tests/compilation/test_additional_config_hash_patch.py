@@ -26,20 +26,30 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
+    HELPER_COMPILE_CACHE_KEY,
+    PEER_REPLAY_RUN_ID_KEY,
+    PEER_REPLAY_SCHEDULER_KEY,
     PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
     PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
     RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
+    TPU_ARTIFACT_STORE_KEY,
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
+from vllm_torchtpu.worker import cpu_pinning
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
 PREFILL_KEY = PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY
+HELPER_KEY = HELPER_COMPILE_CACHE_KEY
+SCHEDULER_KEY = PEER_REPLAY_SCHEDULER_KEY
+RUN_ID_KEY = PEER_REPLAY_RUN_ID_KEY
 RAIDEN_TELEMETRY_KEY = RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY
 RUNAI_MEM_KEY = TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 SAMPLING_KEY = VOCAB_PARALLEL_SAMPLING_KEY
+STORE_KEY = TPU_ARTIFACT_STORE_KEY
 
 # Class attributes the patch stamps onto VllmConfig, which monkeypatch cannot
 # roll back on its own because they did not exist beforehand.
@@ -140,6 +150,16 @@ def test_diagnostic_key_is_dropped_next_to_live_keys(patched_compile_factors):
     ) == patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
 
 
+def test_tpu_compile_section_changes_the_factors(patched_compile_factors):
+    """``tpu_compile`` is not one of the diagnostics-only keys the patch
+    carves out, so turning one of its options on changes the compile-cache
+    key, as any other section does."""
+    assert compile_options.SECTION not in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert patched_compile_factors(
+        _StubVllmConfig({compile_options.SECTION: {"fast_compiled_call": True}})
+    ) != patched_compile_factors(_StubVllmConfig({}))
+
+
 def test_untouched_configs_keep_their_upstream_factors(patched_compile_factors):
     config = _StubVllmConfig({"some_plugin_knob": 1})
 
@@ -185,12 +205,34 @@ def test_patch_is_idempotent(patched_compile_factors):
 
 
 def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
-    assert {KEY, PREFILL_KEY, RAIDEN_TELEMETRY_KEY, RUNAI_MEM_KEY, SAMPLING_KEY} == (
-        HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
-    )
+    assert {
+        KEY,
+        PREFILL_KEY,
+        HELPER_KEY,
+        SCHEDULER_KEY,
+        RUN_ID_KEY,
+        RAIDEN_TELEMETRY_KEY,
+        RUNAI_MEM_KEY,
+        SAMPLING_KEY,
+        STORE_KEY,
+        cpu_pinning.KEY,
+    } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
     )
+
+
+def test_artifact_store_setting_reuses_compile_cache(patched_compile_factors):
+    """Turning the TPU artifact store on or off changes where buckets are
+    looked up, not what is compiled, so it keeps vLLM's cache directory."""
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert patched_compile_factors(_StubVllmConfig({STORE_KEY: True})) == baseline
+
+
+def test_cpu_pinning_setting_reuses_compile_cache(patched_compile_factors):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    pinned = _StubVllmConfig({cpu_pinning.KEY: True})
+    assert patched_compile_factors(pinned) == baseline
 
 
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):

@@ -67,10 +67,15 @@ from .text_format import (
     format_regime_table,
 )
 from .verdict import advise, search_layer_groups
-from .vmem import _mesh_divisibility_reasons, format_effective_layout_label
+from .vmem import (
+    _mesh_divisibility_reasons,
+    effective_pcp,
+    effective_tp,
+    format_effective_layout_label,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
 __all__ = [
     "build_parser",
@@ -280,7 +285,7 @@ def _validate_json_dest(dest: str) -> str:
 def _emit_json(payload: dict[str, object], dest: str) -> None:
     """Write formatted JSON to stdout when `dest == '-'`, else to file `dest`."""
     cleaned = _validate_json_dest(dest)
-    blob = json.dumps(payload, indent=2) + "\n"
+    blob = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     if cleaned == "-":
         sys.stdout.write(blob)
     else:
@@ -421,7 +426,14 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
             ("--vmem-budget-mib", float(MIN_VMEM_MIB), None, "[)", None, "VMEM MiB."),
             ("--hbm-utilization-cap", 0.0, 1.0, "(]", HBM_UTILIZATION_CAP, "HBM cap."),
             ("--op-overhead-us", 0.0, None, "[)", 0.0, "Per-op overhead (us)."),
-            ("--per-op-step-us", 0.0, None, "()", None, "Baseline per_op latency."),
+            (
+                "--per-op-step-us",
+                0.0,
+                None,
+                "()",
+                None,
+                "Baseline per_op E2E pipeline step latency (us).",
+            ),
             ("--step-coverage", 0.0, 1.0, "(]", None, "Step coverage in (0, 1]."),
         ),
     )
@@ -429,7 +441,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         "--host-head-us",
         type=_parse_host_head_arg,
         default=(0.0, 0.0, False),
-        help="per_op=<us>,fused=<us>.",
+        help="Per-step host dispatch head per_op=<us>,fused=<us>.",
     )
     parser.add_argument(
         "--dispatch-regime",
@@ -537,72 +549,240 @@ def _is_sweep_mode(args: argparse.Namespace) -> bool:
     return bool(args.regime_sweep)
 
 
-def _validate_cli_combinations(args: argparse.Namespace) -> None:
+FLAG_EXEMPT_DEFAULTS: dict[str, tuple[object, ...]] = {
+    "--objective": ("step",),
+    "--hbm-utilization-cap": (HBM_UTILIZATION_CAP,),
+}
+CLI_NO_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--list-models",
+        "--no-vmem-alias",
+        "--vmem-fit-headroom",
+        "--regime-sweep",
+        "--search-layer-groups",
+        "--explain",
+        "--unresolved",
+        "--no-deployment-preset",
+    }
+)
+CLI_OPTIONAL_VALUE_FLAGS: frozenset[str] = frozenset({"--json"})
+CLI_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--model",
+        "--config",
+        "--hf-repo",
+        "--chip",
+        "--act-dtype",
+        "--kv-dtype",
+        "--state-dtype",
+        "--phase",
+        "--batch",
+        "--decoding-seqs",
+        "--isl",
+        "--osl",
+        "--context",
+        "--spec-tokens",
+        "--chunk-size",
+        "--microbatches",
+        "--segment-layers",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+        "--prefix-hit-rate",
+        "--tp",
+        "--ep",
+        "--dcp",
+        "--kv-split",
+        "--dp",
+        "--pp",
+        "--pcp",
+        "--max-rows-per-call",
+        "--dma-buffers",
+        "--layer-groups",
+        "--moe-mode",
+        "--vmem-budget-mib",
+        "--hbm-utilization-cap",
+        "--op-overhead-us",
+        "--per-op-step-us",
+        "--step-coverage",
+        "--host-head-us",
+        "--dispatch-regime",
+        "--objective",
+        "--measurements",
+    }
+)
+CLI_KNOWN_FLAGS: frozenset[str] = (
+    CLI_NO_VALUE_FLAGS | CLI_OPTIONAL_VALUE_FLAGS | CLI_VALUE_FLAGS
+)
+FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
+    "regime_sweep": (
+        "--search-layer-groups",
+        "--explain",
+        "--phase",
+        "--batch",
+        "--decoding-seqs",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+        "--isl",
+        "--osl",
+        "--context",
+        "--prefix-hit-rate",
+        "--spec-tokens",
+        "--chunk-size",
+        "--microbatches",
+        "--segment-layers",
+        "--kv-split",
+        "--layer-groups",
+        "--moe-mode",
+        "--per-op-step-us",
+        "--step-coverage",
+    ),
+    "search_layer_groups": (
+        "--explain",
+        "--unresolved",
+        "--objective",
+        "--per-op-step-us",
+        "--step-coverage",
+        "--hbm-utilization-cap",
+        "--segment-layers",
+        "--microbatches",
+        "--spec-tokens",
+    ),
+    "single_decode": (
+        "--microbatches",
+        "--chunk-size",
+        "--prefix-hit-rate",
+        "--spec-tokens",
+    ),
+    "single_verify": ("--microbatches", "--chunk-size", "--prefix-hit-rate"),
+    "single_prefill": (
+        "--decoding-seqs",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+        "--spec-tokens",
+        "--max-rows-per-call",
+    ),
+    "single_mixed": ("--microbatches",),
+    "list_models": (),
+}
+
+
+def _match_cli_flag(arg: str, known_flags: Collection[str]) -> tuple[str | None, bool]:
+    """Resolve one `--flag` or `--flag=val` token to `(canonical_flag, has_eq)`."""
+    if not arg.startswith("--") or len(arg) <= len("--"):
+        return None, False
+    raw_flag, sep, _ = arg.partition("=")
+    has_eq = bool(sep)
+    if raw_flag in known_flags:
+        return raw_flag, has_eq
+    matches = [flag for flag in known_flags if flag.startswith(raw_flag)]
+    return (matches[0] if len(matches) == 1 else None), has_eq
+
+
+def _explicit_flags_in_argv(
+    argv: Sequence[str],
+    known_flags: Collection[str],
+    no_value_flags: Collection[str],
+) -> frozenset[str]:
+    """Return canonical `--flag` names explicitly provided in `argv`."""
+    explicit: set[str] = set()
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            break
+        matched, has_eq = _match_cli_flag(arg, known_flags)
+        if matched is not None:
+            explicit.add(matched)
+            if not has_eq and matched not in no_value_flags:
+                is_opt = matched in CLI_OPTIONAL_VALUE_FLAGS
+                has_opt_val = idx + 1 < len(argv) and (
+                    argv[idx + 1] == "-" or not argv[idx + 1].startswith("-")
+                )
+                if not is_opt or has_opt_val:
+                    idx += 1
+        idx += 1
+    return frozenset(explicit)
+
+
+def _is_unset_flag_value(val: object) -> bool:
+    """Return True for `None` or boolean `False` without matching numeric `0`/`0.0`."""
+    return val is None or (type(val) is bool and val is False)
+
+
+def _is_exempt_flag_value(flag: str, val: object) -> bool:
+    """Return True when `val` strictly equals an exempt default for `flag`."""
+    return any(
+        type(val) is type(exempt) and val == exempt
+        for exempt in FLAG_EXEMPT_DEFAULTS.get(flag, ())
+    )
+
+
+def _disallowed_flags_for_mode(
+    mode: str,
+    parsed_flags: Mapping[str, object],
+    explicit_flags: frozenset[str] | None = None,
+) -> list[str]:
+    """Return CLI flags set to values outside `FLAG_APPLICABILITY_TABLE[mode]`."""
+    bad: list[str] = []
+    for flag in FLAG_APPLICABILITY_TABLE[mode]:
+        val = parsed_flags[flag[2:].replace("-", "_")]
+        if explicit_flags is not None:
+            is_disallowed = flag in explicit_flags and not _is_exempt_flag_value(
+                flag, val
+            )
+        else:
+            is_disallowed = not _is_unset_flag_value(val) and (
+                mode == "regime_sweep" or not _is_exempt_flag_value(flag, val)
+            )
+        if is_disallowed:
+            bad.append(f"{flag} {val}" if flag == "--objective" else flag)
+    return bad
+
+
+def _validate_cli_combinations(
+    args: argparse.Namespace,
+    explicit_flags: frozenset[str] | None = None,
+) -> None:
     """Enforce fail-closed CLI mode and flag combinations."""
     _validate_batch_exclusivity(args)
     _validate_non_empty_cli_values(args)
     parsed_flags = vars(args)
-    single_pairs = (
-        ("--phase", "phase"),
-        ("--batch", "batch"),
-        ("--decoding-seqs", "decoding_seqs"),
-        ("--output-tok-s", "output_tok_s"),
-        ("--mean-tpot-ms", "mean_tpot_ms"),
-        ("--isl", "isl"),
-        ("--osl", "osl"),
-        ("--context", "context"),
-        ("--prefix-hit-rate", "prefix_hit_rate"),
-        ("--spec-tokens", "spec_tokens"),
-        ("--chunk-size", "chunk_size"),
-        ("--microbatches", "microbatches"),
-        ("--segment-layers", "segment_layers"),
-        ("--kv-split", "kv_split"),
-        ("--layer-groups", "layer_groups"),
-        ("--moe-mode", "moe_mode"),
-        ("--per-op-step-us", "per_op_step_us"),
-        ("--step-coverage", "step_coverage"),
-    )
-    single_only = [
-        flag_name
-        for flag_name, attr_name in single_pairs
-        if parsed_flags[attr_name] is not None
-    ]
     is_sweep = _is_sweep_mode(args)
     if not args.deployment_preset and not is_sweep:
         msg = "--no-deployment-preset requires a sweep mode (--regime-sweep)"
         raise errors.MegakernelConfigError(msg)
-    if is_sweep and (args.search_layer_groups or args.explain or single_only):
-        bad_sweep = (
-            *(["--search-layer-groups"] if args.search_layer_groups else []),
-            *(["--explain"] if args.explain else []),
-            *single_only,
-        )
-        msg = f"--regime-sweep cannot be combined with {', '.join(bad_sweep)}"
-        raise errors.MegakernelConfigError(msg)
+    if args.list_models:
+        return
+    if is_sweep:
+        if bad := _disallowed_flags_for_mode(
+            "regime_sweep", parsed_flags, explicit_flags
+        ):
+            msg = f"--regime-sweep cannot be combined with {', '.join(bad)}"
+            raise errors.MegakernelConfigError(msg)
+        return
     if args.search_layer_groups and (
-        args.explain
-        or args.unresolved
-        or args.objective != "step"
-        or args.per_op_step_us is not None
-        or args.step_coverage is not None
-    ):
-        bad_search = (
-            *(["--explain"] if args.explain else []),
-            *(["--unresolved"] if args.unresolved else []),
-            *([f"--objective {args.objective}"] if args.objective != "step" else []),
-            *(["--per-op-step-us"] if args.per_op_step_us is not None else []),
-            *(["--step-coverage"] if args.step_coverage is not None else []),
+        bad := _disallowed_flags_for_mode(
+            "search_layer_groups", parsed_flags, explicit_flags
         )
-        msg = f"--search-layer-groups cannot be combined with {', '.join(bad_search)}"
+    ):
+        msg = f"--search-layer-groups cannot be combined with {', '.join(bad)}"
         raise errors.MegakernelConfigError(msg)
-    if (args.phase or DEFAULT_PHASE) == "prefill" and any(
-        seq_arg is not None
-        for seq_arg in (args.decoding_seqs, args.output_tok_s, args.mean_tpot_ms)
+    phase = args.phase or DEFAULT_PHASE
+    if bad := _disallowed_flags_for_mode(
+        f"single_{phase}", parsed_flags, explicit_flags
     ):
-        msg = (
-            "--decoding-seqs, --output-tok-s, and --mean-tpot-ms are not valid "
-            "with --phase prefill"
-        )
+        msg = f"{', '.join(bad)} is not valid with --phase {phase}"
+        raise errors.MegakernelConfigError(msg)
+    eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
+    if args.context is not None and 0 < args.context < eff_isl:
+        msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        phase == "prefill"
+        and (args.chunk_size or 0) > 0
+        and args.microbatches is not None
+    ):
+        msg = "--microbatches cannot be combined with positive --chunk-size"
         raise errors.MegakernelConfigError(msg)
 
 
@@ -822,7 +1002,6 @@ def _run_single_command(
     phase: Phase = args.phase or DEFAULT_PHASE
     batch_size, batch_explicit = _resolve_cli_batch(args)
     tp_degree, ep_degree, dcp_degree = args.tp, args.ep, args.dcp
-    eff_pcp = args.pcp if phase in ("prefill", "mixed") else 1
     initial_layout = ParallelLayout(
         tp=1 if tp_degree is None else tp_degree,
         ep=1 if ep_degree is None else ep_degree,
@@ -852,7 +1031,16 @@ def _run_single_command(
             recommendation.ep,
         )
     else:
-        ep_degree = _resolve_ep(profile, tp_degree, args.dp, eff_pcp, ep_degree)
+        eff_pcp = effective_pcp(base_workload)
+        eff_tp_degree = effective_tp(
+            replace(
+                base_workload,
+                tp=tp_degree,
+                dcp=1 if dcp_degree is None else dcp_degree,
+                pcp=args.pcp,
+            )
+        )
+        ep_degree = _resolve_ep(profile, eff_tp_degree, args.dp, eff_pcp, ep_degree)
     workload = replace(
         base_workload,
         tp=tp_degree,
@@ -893,9 +1081,12 @@ def _run_single_command(
     return exit_code
 
 
-def _dispatch(args: argparse.Namespace) -> int:
+def _dispatch(
+    args: argparse.Namespace,
+    explicit_flags: frozenset[str] | None = None,
+) -> int:
     """Dispatch parsed CLI arguments to listing, regime sweep, or estimate."""
-    _validate_cli_combinations(args)
+    _validate_cli_combinations(args, explicit_flags)
     if args.list_models:
         sys.stdout.write(format_model_listing() + "\n")
         return 0
@@ -915,6 +1106,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv_list and argv_list[0] == "estimate":
         argv_list = argv_list[1:]
     parsed_args = build_parser().parse_args(argv_list)
+    explicit_flags = _explicit_flags_in_argv(
+        argv_list, CLI_KNOWN_FLAGS, CLI_NO_VALUE_FLAGS
+    )
     if parsed_args.list_models:
         min_prefix_len = len("--")
         extra_tokens = [
@@ -925,4 +1119,4 @@ def main(argv: Sequence[str] | None = None) -> int:
         if extra_tokens:
             msg = f"--list-models cannot be combined with {' '.join(extra_tokens)}"
             raise errors.MegakernelConfigError(msg)
-    return _dispatch(parsed_args)
+    return _dispatch(parsed_args, explicit_flags)

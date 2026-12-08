@@ -49,6 +49,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_8I_MULTIHOST_TOPOLOGY_MAP,
     TpuPlatform,
+    _validate_artifact_store_config,
     _validate_executable_reload_config,
     _validate_lora_config,
     _validate_peer_replay_config,
@@ -504,6 +505,25 @@ class TestTpuPlatform:
         else:
             with pytest.raises(NotImplementedError, match=message):
                 TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({"fast_compiled_call": 1}, "must be a bool"),
+            ({"fast_call": True}, "unknown keys"),
+            ("on", "must be a JSON object"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_compile_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """Before any worker arms the options: under a multiprocess executor
+        the workers are spawned only after this check."""
+        vllm_config.additional_config = {"tpu_compile": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
 
     @pytest.mark.parametrize("layout", ["HND", "NHD"])
     @pytest.mark.parametrize(
@@ -2109,6 +2129,31 @@ def test_peer_replay_requires_the_compile_cache(
         _validate_peer_replay_config()
 
 
+@pytest.mark.parametrize(
+    "additional_config, disable_cache, raises",
+    [
+        ({"tpu_artifact_store": True}, "1", "VLLM_DISABLE_COMPILE_CACHE"),
+        ({"tpu_artifact_store": True}, "0", None),
+        ({"tpu_artifact_store": False}, "1", None),
+        ({}, "1", None),
+        ({"tpu_artifact_store": "yes"}, "0", "must be a bool"),
+    ],
+)
+def test_artifact_store_requires_the_compile_cache(
+    monkeypatch, additional_config, disable_cache, raises
+):
+    """The store keeps and replays vLLM's compile-cache artifacts, so turning
+    it on with VLLM_DISABLE_COMPILE_CACHE=1 fails at startup, as for peer
+    replay; a non-bool value fails too. Off by default."""
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", disable_cache)
+    config = SimpleNamespace(additional_config=additional_config)
+    if raises:
+        with pytest.raises(ValueError, match=raises):
+            _validate_artifact_store_config(config)
+    else:
+        _validate_artifact_store_config(config)
+
+
 @pytest.mark.parametrize("wait", ["-1", "nan", "soon"])
 def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
     """TPU_PRECOMPILE_PEER_WAIT_S is first read by the precompile, after the
@@ -2119,6 +2164,36 @@ def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", wait)
     with pytest.raises(ValueError, match="TPU_PRECOMPILE_PEER_WAIT_S"):
         _validate_peer_replay_config()
+
+
+def test_peer_replay_scheduler_validation(monkeypatch):
+    """additional_config.peer_replay_scheduler rejects unknown values, rejects
+    being set when peer replay is off, and populates a persistent run token."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+
+    bad_cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": "bogus"})
+    with pytest.raises(ValueError, match="peer_replay_scheduler"):
+        _validate_peer_replay_config(bad_cfg)
+
+    for mode in ("static", "claims"):
+        cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": mode})
+        with pytest.raises(ValueError, match="TPU_PRECOMPILE_PEER_REPLAY=1"):
+            _validate_peer_replay_config(cfg)
+
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "1")
+    claims_cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": "claims"})
+    _validate_peer_replay_config(claims_cfg)
+    token = claims_cfg.additional_config.get(PEER_REPLAY_RUN_ID_KEY)
+    assert isinstance(token, str) and len(token) == 12
+    _validate_peer_replay_config(claims_cfg)
+    assert claims_cfg.additional_config[PEER_REPLAY_RUN_ID_KEY] == token
 
 
 def _make_ep_filter_vllm_config(
