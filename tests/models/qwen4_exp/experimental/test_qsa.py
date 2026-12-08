@@ -288,6 +288,29 @@ def test_independent_rope_contracts_and_compression_order():
     assert np.max(np.abs(expected - wrong)) > 0.1
 
 
+def _skip_rope_cache_compaction(monkeypatch):
+    """No-op the TPU rope classes' cache compaction: the module function, and the
+    in-graph rope classes' ``_on_table_cache_init`` hook, which holds the function
+    itself (bound when the class was built, so patching the module misses it)."""
+    from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
+
+    from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rope
+
+    compact = getattr(tpu_rope, "_maybe_compact_neox_rope_cache", None)
+    if compact is None:
+        return
+    monkeypatch.setattr(tpu_rope, "_maybe_compact_neox_rope_cache", lambda self: None)
+    pending, seen = [RotaryEmbeddingBase], set()
+    while pending:
+        cls = pending.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        pending.extend(cls.__subclasses__())
+        if cls.__dict__.get("_on_table_cache_init") is compact:
+            monkeypatch.setattr(cls, "_on_table_cache_init", lambda self: None)
+
+
 @pytest.mark.parametrize("dtype", ["auto", "fp8", "fp8_e4m3"])
 def test_model_cache_binding_reaches_real_custom_op_schema(dtype, monkeypatch):
     # Kernel-only tests cannot detect the model passing the wrong number or
@@ -304,11 +327,7 @@ def test_model_cache_binding_reaches_real_custom_op_schema(dtype, monkeypatch):
     )
     # The TPU rope class inspects its cache values to compact it, which fake
     # tensors cannot answer; the cache layout is not what this test checks.
-    monkeypatch.setattr(
-        "vllm_torchtpu.layers.adapter.rotary_embedding._maybe_compact_neox_rope_cache",
-        lambda self: None,
-        raising=False,
-    )
+    _skip_rope_cache_compaction(monkeypatch)
     with torch.device("cpu"), FakeTensorMode():
         model = Qwen4ExpQSA(
             config=attention_config(),

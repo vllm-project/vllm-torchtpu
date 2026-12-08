@@ -148,6 +148,9 @@ def test_tie_skip_without_truncation_check_is_caught():
 
 
 # ------------------------------------------------------------- interpret kernel, flag off/on
+# Four interpreted step-kernel runs per case (~8 min, ~6 GiB on CPU): nightly only, past
+# the PR CPU step's budget (a PR shard was OOM-killed here).
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "ctx,zero", [([3000, 6000], False), ([7000, 100], False), ([6000, 100], True)]
 )
