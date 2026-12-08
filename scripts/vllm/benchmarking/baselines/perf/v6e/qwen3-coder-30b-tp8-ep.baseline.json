@@ -1,10 +1,9 @@
 {
   "isl1024_osl1024_c64": {
     "completed": 320,
-    "median_tpot_ms": 11.804050550466613,
-    "median_ttft_ms": 73.42428799984191,
+    "median_tpot_ms": 12.129314580032025,
     "num_prompts": 320,
-    "output_token_throughput": 4776.832324466004,
-    "total_token_throughput": 9535.448458021436
+    "output_token_throughput": 4643.063914022368,
+    "total_token_throughput": 9268.421755710018
   }
 }
