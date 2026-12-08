@@ -114,6 +114,13 @@ def _every_row_judged(invalid, live_rows, window):
     )
 
 
+def _judge_every_row(monkeypatch):
+    """The reading before L968 and L985: every live row judged, a row
+    non-finite on both sides among them."""
+    monkeypatch.setattr(w0_step.w0_check, "step_inputs", _every_row_judged)
+    monkeypatch.setattr(w0_step.w0_check, "both_nonfinite", lambda inputs, rows: inputs)
+
+
 # Units --------------------------------------------------------------------------
 
 
@@ -239,7 +246,7 @@ def test_step_with_every_input_invalid_is_unjudged_and_does_not_refuse(
     f.x = _nan_rows(f.x, range(LIVE * W))
     w = _w0(f, Schedule(strict=1))
     _words(f, w, fin_rows=range(LIVE * W))
-    monkeypatch.setattr(w0_step.w0_check, "step_inputs", _every_row_judged)
+    _judge_every_row(monkeypatch)
     with pytest.raises(RuntimeError, match="strict, refusal all_rows_nonfinite"):
         _run(f, w, monkeypatch, cpu)
 
@@ -281,7 +288,7 @@ def test_step_with_some_inputs_invalid_is_judged_on_the_rest(monkeypatch, cpu, n
     f = Fixture(PAGES_OK, live=LIVE)
     f.x = _nan_rows(f.x, [W])
     w = _w0(f, Schedule())
-    monkeypatch.setattr(w0_step.w0_check, "step_inputs", _every_row_judged)
+    _judge_every_row(monkeypatch)
     seen = _verdict_spy(monkeypatch)
     _run(f, w, monkeypatch, cpu)
     v = seen["v"]

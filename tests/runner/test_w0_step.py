@@ -1721,11 +1721,14 @@ def test_counts_line_keeps_warmup_shadow_steps_apart(monkeypatch):
     assert "warm-up shadow steps 16 apart, their compare not read" in line
     # The standing readout of the shadow steps' inputs (Flash Ruling 210 L968).
     assert inputs == (
-        "q38 W0 INPUTS (exit): warmup: 0 shadow steps not judged (no live row with "
-        "finite entry streams), 0 judged with requests left out, 0 live rows with "
-        "a non-finite entry stream; serving: 0 shadow steps not judged (no live "
-        "row with finite entry streams), 0 judged with requests left out, 0 live "
-        "rows with a non-finite entry stream; serving requests left out none"
+        "q38 W0 INPUTS (exit): warmup: 0 shadow steps not judged (no request left "
+        "to compare), 0 judged with requests left out, 0 live rows with a "
+        "non-finite entry stream, 0 requests both non-finite (finite entry "
+        "streams, stock and the program non-finite); serving: 0 shadow steps not "
+        "judged (no request left to compare), 0 judged with requests left out, 0 "
+        "live rows with a non-finite entry stream, 0 requests both non-finite "
+        "(finite entry streams, stock and the program non-finite); serving "
+        "requests left out none; serving requests both non-finite none"
     )
 
 

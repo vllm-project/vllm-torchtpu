@@ -287,16 +287,20 @@ def finite_text(named: dict[str, np.ndarray], rows: int) -> tuple[str, str]:
     return f"{', '.join(parts)} of {rows} live rows non-finite", reading
 
 
-# Which live rows a shadow step is judged on (Flash Ruling 210 L968). A live
-# row whose entry stream (the stock front's, which both sides take) holds a
-# non-finite value has invalid inputs. Its request is left out of the
-# compare on both sides, its rows and its written state: the request's later
-# rows read its earlier rows' keys and values, and the state it writes (GDN,
-# KV rows, keys, rings) is computed from every row of its window. A step with
-# no judged row is not judged. On a judged step a judged row non-finite on
-# the program's side alone, or on stock's alone, refuses (``ROWS_PROGRAM_ONLY``,
-# ``ROWS_STOCK_ONLY``); a judged row non-finite on both sides refuses nothing
-# and fails the compare.
+# Which live rows a shadow step is judged on (Flash Ruling 210 L968, Flash
+# Ruling 213 L985). A live row whose entry stream (the stock front's, which
+# both sides take) holds a non-finite value has invalid inputs. Its request is
+# left out of the compare on both sides, its rows and its written state: the
+# request's later rows read its earlier rows' keys and values, and the state
+# it writes (GDN, KV rows, keys, rings) is computed from every row of its
+# window. A request with finite entry streams that holds a row non-finite on
+# both sides has no finite stock result to compare with: it is left out the
+# same way under its own class, "both non-finite", counted and named apart
+# from the pass and fail counts, and refuses nothing (expected in warm-up,
+# whose pool is uninitialised past what the warm-up wrote; a served fault on
+# a serving step). A step with no judged row is not judged. A row with finite
+# entry streams non-finite on the program's side alone, or on stock's alone,
+# refuses (``ROWS_PROGRAM_ONLY``, ``ROWS_STOCK_ONLY``).
 ROWS_PROGRAM_ONLY = "rows_program_only"
 ROWS_STOCK_ONLY = "rows_stock_only"
 # The refusal class of a W0 step after which gate 4 reads page 0, the null
@@ -308,20 +312,32 @@ INPUT_NAMES_KEPT = 256
 
 @dataclasses.dataclass(frozen=True)
 class StepInputs:
-    """A shadow step's live rows by the validity of their inputs: ``invalid``
-    the live rows whose entry stream holds a non-finite value, ``excluded``
-    the requests (batch indices) holding one, ``judged`` the live rows of
-    every other request, ``window`` rows a request."""
+    """A shadow step's live rows by the validity of their inputs and results:
+    ``invalid`` the live rows whose entry stream holds a non-finite value,
+    ``excluded`` the requests (batch indices) holding one, ``both`` the
+    requests left out as both non-finite, ``judged`` the live rows of every
+    other request, ``window`` rows a request."""
 
     live_rows: int
     window: int
     invalid: np.ndarray
     excluded: np.ndarray
     judged: np.ndarray
+    both: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(0, np.int64))
 
     @property
     def unjudged(self) -> bool:
         return self.judged.size == 0
+
+    @property
+    def all_invalid(self) -> bool:
+        """Every live request holds a row with a non-finite entry stream."""
+        return self.excluded.size * self.window >= self.live_rows
+
+    @property
+    def left_out(self) -> np.ndarray:
+        """The requests left out of the compare, of either class."""
+        return np.union1d(self.excluded, self.both).astype(np.int64)
 
 
 def step_inputs(invalid: np.ndarray, live_rows: int, window: int) -> StepInputs:
@@ -331,6 +347,17 @@ def step_inputs(invalid: np.ndarray, live_rows: int, window: int) -> StepInputs:
     rows = np.arange(live_rows)
     judged = rows[~np.isin(rows // window, excluded)]
     return StepInputs(live_rows, window, invalid, excluded, judged)
+
+
+def both_nonfinite(inputs: StepInputs, rows: np.ndarray) -> StepInputs:
+    """``inputs`` with the requests of ``rows`` (rows with finite entry
+    streams non-finite on both sides, ``judged_sides``'s third) left out as
+    both non-finite."""
+    both = np.setdiff1d(
+        np.unique(np.asarray(rows, np.int64) // inputs.window), inputs.excluded
+    ).astype(np.int64)
+    judged = inputs.judged[~np.isin(inputs.judged // inputs.window, both)]
+    return dataclasses.replace(inputs, both=both, judged=judged)
 
 
 def judged_sides(
@@ -862,7 +889,9 @@ class StepWatch:
     diagnostic until Compare's two-sided control reads (L706).
 
     A shadow step's judgement (``judge``, Flash Ruling 210 L968) is read
-    with its words. On a step with no judged row the timeout lane, the caps
+    with its words; its judged rows leave out the requests of both classes
+    (inputs invalid, both non-finite). On a step with no judged row the
+    timeout lane, the caps
     and the meta lanes are read, and the counters' liveness (meta and
     ex.fin, L711), the all-rows-non-finite class and the rowfinite rows are
     not. On a judged step those three read the judged rows: the class needs
@@ -940,6 +969,13 @@ class StepWatch:
         default_factory=lambda: {"warmup": 0, "serving": 0}
     )
     excluded_names: dict = dataclasses.field(default_factory=dict)
+    # Requests left out as both non-finite (Flash Ruling 213 L985), by phase,
+    # and the serving ones by name with how many steps left each out (the
+    # first ``INPUT_NAMES_KEPT`` names).
+    both_requests: dict = dataclasses.field(
+        default_factory=lambda: {"warmup": 0, "serving": 0}
+    )
+    both_names: dict = dataclasses.field(default_factory=dict)
 
     def disarm(self, any_rank: bool) -> None:
         """Disarms the program when any rank read rows dropped at a cap or
@@ -991,21 +1027,24 @@ class StepWatch:
         if meta is not None or rowfinite is not None:
             self.pending.append((step, phase, tuple(req_ids), window, meta, rowfinite))
 
-    def count_inputs(self, phase: str, inputs: StepInputs, names) -> None:
+    def count_inputs(
+        self, phase: str, inputs: StepInputs, names, both_names=()
+    ) -> None:
         """Counts a shadow step by its inputs; ``names`` the requests left
-        out, kept for a serving step."""
+        out for their inputs and ``both_names`` those left out as both
+        non-finite, kept for a serving step."""
         if inputs.unjudged:
             self.unjudged_steps[phase] += 1
         elif inputs.excluded.size:
             self.excluded_steps[phase] += 1
         self.invalid_rows[phase] += int(inputs.invalid.size)
+        self.both_requests[phase] += int(inputs.both.size)
         if phase != "serving":
             return
-        for name in names:
-            if name in self.excluded_names or len(self.excluded_names) < (
-                INPUT_NAMES_KEPT
-            ):
-                self.excluded_names[name] = self.excluded_names.get(name, 0) + 1
+        for kept, got in ((self.excluded_names, names), (self.both_names, both_names)):
+            for name in got:
+                if name in kept or len(kept) < INPUT_NAMES_KEPT:
+                    kept[name] = kept.get(name, 0) + 1
 
     def inputs_line(self) -> str:
         """The standing readout of the shadow steps' inputs, warm-up and
@@ -1014,19 +1053,24 @@ class StepWatch:
         for phase in ("warmup", "serving"):
             parts.append(
                 f"{phase}: {self.unjudged_steps[phase]} shadow steps not judged "
-                f"(no live row with finite entry streams), "
+                f"(no request left to compare), "
                 f"{self.excluded_steps[phase]} judged with requests left out, "
-                f"{self.invalid_rows[phase]} live rows with a non-finite entry stream"
+                f"{self.invalid_rows[phase]} live rows with a non-finite entry "
+                f"stream, {self.both_requests[phase]} requests both non-finite "
+                "(finite entry streams, stock and the program non-finite)"
             )
-        names = self.excluded_names
-        parts.append(
-            f"serving requests left out {dict(names) if names else 'none'}"
-            + (
-                f" (the first {INPUT_NAMES_KEPT} names)"
-                if len(names) >= INPUT_NAMES_KEPT
-                else ""
+        for what, names in (
+            ("left out", self.excluded_names),
+            ("both non-finite", self.both_names),
+        ):
+            parts.append(
+                f"serving requests {what} {dict(names) if names else 'none'}"
+                + (
+                    f" (the first {INPUT_NAMES_KEPT} names)"
+                    if len(names) >= INPUT_NAMES_KEPT
+                    else ""
+                )
             )
-        )
         return "; ".join(parts)
 
     def judge(
