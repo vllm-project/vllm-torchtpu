@@ -4,7 +4,6 @@
 
 import functools
 import math
-from enum import StrEnum
 from typing import NamedTuple
 
 import jax
@@ -18,13 +17,6 @@ class PostPreTuning(NamedTuple):
     mix_group: int
     collapse_columns: int
     vmem_limit_bytes: int
-
-
-class GateInputMode(StrEnum):
-    """HBM DMA control or compiler-managed VMEM input windows."""
-
-    HBM = "hbm"
-    COMPILER = "compiler"
 
 
 def pack_mix_weight(fn: jax.Array) -> jax.Array:
@@ -42,8 +34,17 @@ def _truncate_bf16(values: jax.Array) -> jax.Array:
     return jax.lax.bitcast_convert_type(bits, jnp.float32)
 
 
+def _mask_live_rows(values: jax.Array, live: int, group: int) -> jax.Array:
+    """Zero out padding rows beyond ``live`` within a ragged token group."""
+    if live >= group:
+        return values
+    keep = jax.lax.broadcasted_iota(jnp.int32, values.shape, 0) < live
+    return jnp.where(keep, values, jnp.zeros_like(values))
+
+
 def is_supported_shape(t: int, m: int, d: int) -> bool:
-    return t > 0 and t % 16 == 0 and m == 4 and d == 5120
+    # Up to one tile, only the real rows move: DMAs take whole 8-row tiles.
+    return t > 0 and t % (8 if t <= 128 else 16) == 0 and m == 4 and d == 5120
 
 
 def _token_tile(t: int) -> int:
@@ -69,17 +70,17 @@ def shifted_post_pre_rms(
     hc_sinkhorn_eps: float = 1e-06,
     hc_post_mult_value: float = 2.0,
     sinkhorn_repeat: int = 20,
-    gate_input_mode: GateInputMode = GateInputMode.HBM,
     constrain_activations_to_hbm: bool = True,
     norm_weight: jax.Array | None = None,
     norm_eps: float = 1e-06,
-    unpadded_gates: bool = False,
     early_prep: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Update residuals and collapse with incoming pre; predict gates separately.
+    """Update residuals and collapse with incoming pre; predict the next gates.
 
     TPU7x: M=4, D=5120, positive local T divisible by 16 (by 32 uses 32-token
-    mix groups; otherwise 16-token groups, e.g. T=240 in 80-token tiles).
+    mix groups; otherwise 16-token groups, e.g. T=240 in 80-token tiles), or
+    T up to 128 divisible by 8: one tile of T rounded up to 32, moving only
+    the T real rows (decode's 72 rows need no padded copies around the call).
     Activations are BF16; gates are FP32. Weight is packed BF16 [20480,128].
     Three-component mixing and BF16 residual/collapse rounding are retained;
     streamed square sums change the reference reduction order.
@@ -88,15 +89,22 @@ def shifted_post_pre_rms(
         (residual [T,M*D], next_post [T,M,1], next_comb [T,M,M],
         value [T,D], next_pre [T,M]). Value includes RMSNorm when
         norm_weight [D] is supplied. Other keyword arguments are JIT-static.
-        ``unpadded_gates`` emits the gates T tokens wide instead of padded to a
-        multiple of 128 (T <= 1024), so that between layers the [T,M] views
-        are transposes of the next call's [M,T] gate inputs, not slices.
+        One call: the gates are computed in the epilogue, and all of them move
+        as [M,T] HBM arrays by DMA inside the call (between layers the [T,M]
+        views are transposes of the next call's inputs, not copies).
         ``early_prep`` builds tile 0's gate coefficients while the first
         activation tiles are still in flight instead of after they land.
     """
-    t, d = x.shape
-    token_tile = _token_tile(t)
-    num_tiles = t // token_tile
+    # x may carry padding rows past the T rows of the residual: only the T
+    # real rows are read.
+    t, d = flat.shape[0], x.shape[1]
+    assert x.ndim == 2 and x.shape[0] >= t
+    # Every op is per token except the block-diagonal mix, which multiplies a
+    # group's rows together: pad rows only need to be finite (masked to zero).
+    ragged = t % 32 != 0 and t <= 128
+    rows = -(-t // 32) * 32 if ragged else t
+    token_tile = rows if ragged else _token_tile(t)
+    num_tiles = rows // token_tile
     input_buffers = min(3, num_tiles)
     output_buffers = min(2, num_tiles)
     # Early stores shorten the drain for batches that fit in the input buffers.
@@ -108,7 +116,7 @@ def shifted_post_pre_rms(
     assert info.chip_version == pltpu.ChipVersion.TPU_7X, "Requires TPU7x"
     mixes = m * (m + 2)
     assert is_supported_shape(t, m, d)
-    gate_tokens = (t + 127) // 128 * 128
+    gate_tokens = (rows + 127) // 128 * 128
     tuning = PostPreTuning(
         token_tile, 32 if token_tile % 32 == 0 else 16, 256, 50 * 1024 * 1024
     )
@@ -124,7 +132,6 @@ def shifted_post_pre_rms(
     assert weight.shape == (width, 128) and weight.dtype == jnp.bfloat16
     assert scale.shape == (3,) and base.shape == (mixes,)
     assert scale.dtype == base.dtype == jnp.float32
-    gate_input_mode = GateInputMode(gate_input_mode)
     norm_args = () if norm_weight is None else (norm_weight,)
     if norm_weight is not None:
         assert norm_weight.shape == (d,)
@@ -138,10 +145,13 @@ def shifted_post_pre_rms(
         ph,
         wh,
         norm_refs,
+        scale_h,
+        base_h,
         yh,
         vh,
-        mh,
-        sh,
+        pre_h,
+        post_h,
+        comb_h,
         output_y,
         output_v,
         output_sems,
@@ -157,23 +167,35 @@ def shifted_post_pre_rms(
         norm_square,
         sems,
         projection_buf,
+        gate_pads,
+        gate_params,
+        mh,
+        sh,
+        gate_out,
+        gate_out_sems,
     ):
-        if gate_input_mode == GateInputMode.HBM:
-            por, cr, pr = gate_scratch
-            copy_pairs = [(poh, por), (ch, cr), (ph, pr), (wh, wr)]
-        else:
-            por, cr, pr = (poh, ch, ph)
-            copy_pairs = [(wh, wr)]
+        # Gates arrive and leave as [.., T] HBM arrays moved inside the call:
+        # memory-space inputs cost XLA a copy per gate before the call.
+        por, cr, pr = gate_pads
+        small_copy_pairs = list(zip((poh, ch, ph), gate_scratch)) + list(
+            zip((scale_h, base_h), gate_params)
+        )
         norm_work_refs = norm_refs
         if norm_weight is not None:
-            copy_pairs.insert(-1, (norm_refs[0], norm_weight_scratch[0]))
+            small_copy_pairs.append((norm_refs[0], norm_weight_scratch[0]))
             norm_work_refs = norm_weight_scratch
-        copies = [
+        small_copies = [
             pltpu.make_async_copy(src, dst, sems.at[i])
-            for i, (src, dst) in enumerate(copy_pairs)
+            for i, (src, dst) in enumerate(small_copy_pairs)
         ]
-        for copy in copies[:-1]:
+        weight_copy = pltpu.make_async_copy(wh, wr, sems.at[len(small_copies)])
+        for copy in small_copies:
             copy.start()
+
+        def pad_gates():
+            for source, padded_gate in zip(gate_scratch, gate_pads):
+                padded_gate[...] = jnp.zeros(padded_gate.shape, padded_gate.dtype)
+                padded_gate[..., :t] = source[...]
 
         def load_gate(ref, tile_index):
             if tile % 128 == 0:
@@ -253,23 +275,29 @@ def shifted_post_pre_rms(
 
         def input_copies(tile_index):
             slot = tile_index % input_buffers
-            rows = pl.ds(tile_index * tile, tile)
+            src = pl.ds(0, t) if ragged else pl.ds(tile_index * tile, tile)
+            dst = pl.ds(0, t) if ragged else pl.ds(0, tile)
             return (
                 pltpu.make_async_copy(
-                    xh.at[rows, :], input_x.at[slot], input_sems.at[slot, 0]
+                    xh.at[src, :], input_x.at[slot, dst, :], input_sems.at[slot, 0]
                 ),
                 pltpu.make_async_copy(
-                    rh.at[rows, :], input_residual.at[slot], input_sems.at[slot, 1]
+                    rh.at[src, :],
+                    input_residual.at[slot, dst, :],
+                    input_sems.at[slot, 1],
                 ),
             )
 
         def output_copy(tile_index, component):
             slot = tile_index % output_buffers
-            rows = pl.ds(tile_index * tile, tile)
+            dst = pl.ds(0, t) if ragged else pl.ds(tile_index * tile, tile)
+            src = pl.ds(0, t) if ragged else pl.ds(0, tile)
             source = (output_y, output_v)[component]
             target = (yh, vh)[component]
             return pltpu.make_async_copy(
-                source.at[slot], target.at[rows, :], output_sems.at[slot, component]
+                source.at[slot, src, :],
+                target.at[dst, :],
+                output_sems.at[slot, component],
             )
 
         def output_copies(tile_index):
@@ -282,17 +310,22 @@ def shifted_post_pre_rms(
 
                 @pl.when(tile_index == 0)
                 def wait_gates():
-                    for copy in copies[:-1]:
+                    for copy in small_copies:
                         copy.wait()
+                    pad_gates()
                     prepare(0, 0)
 
             pre_tile = load_gate(pr, tile_index)
             slot = tile_index % 2
             for ri in range(tile // group):
                 r = pl.ds(ri * group, group)
-                acts[:group, :] = xr[r, :]
+                # Rows past T hold stale VMEM on ragged single-tile calls.
+                live = t - ri * group if ragged else group
+                acts[:group, :] = _mask_live_rows(xr[r, :], live, group)
                 for i in range(m):
-                    acts[pl.ds((i + 1) * group, group), :] = rr[r, pl.ds(i * d, d)]
+                    acts[pl.ds((i + 1) * group, group), :] = _mask_live_rows(
+                        rr[r, pl.ds(i * d, d)], live, group
+                    )
                 # Accumulate squares from the rounded residual in column order.
                 residual_squares = jnp.zeros((group, 128), jnp.float32)
                 c = jnp.pad(
@@ -346,14 +379,15 @@ def shifted_post_pre_rms(
             if early_output:
                 output_copy(tile_index, 0).start()
                 output_copy(tile_index, 1).start()
-            prepare(
-                jnp.minimum(tile_index + 1, num_tiles - 1),
-                (tile_index + 1) % 2,
-            )
+            if num_tiles > 1:  # one tile has no next tile to prepare
+                prepare(
+                    jnp.minimum(tile_index + 1, num_tiles - 1),
+                    (tile_index + 1) % 2,
+                )
 
             @pl.when(tile_index == 0)
             def wait_weight():
-                copies[-1].wait()
+                weight_copy.wait()
 
             projection_buf[...] = jax.lax.dot(
                 yr[...], wr[...], preferred_element_type=jnp.float32
@@ -365,10 +399,11 @@ def shifted_post_pre_rms(
             for copy in input_copies(index):
                 copy.start()
             if index == 0:
-                copies[-1].start()
+                weight_copy.start()
         if early_prep:
-            for copy in copies[:-1]:
+            for copy in small_copies:
                 copy.wait()
+            pad_gates()
             prepare(0, 0)
 
         def body(tile_index, unused):
@@ -403,31 +438,58 @@ def shifted_post_pre_rms(
             return unused
 
         jax.lax.fori_loop(0, num_tiles, body, None)
+        store_projection(projection_buf[...], num_tiles - 1)
+        gates = _gate_values(
+            mh[...],
+            sh[...],
+            gate_params[0][...],
+            gate_params[1][...],
+            m=m,
+            hidden_size=d,
+            **gate_constants,
+        )
+        outs = []
+        for index, (value, scratch, target) in enumerate(
+            zip(gates, gate_out, (pre_h, post_h, comb_h))
+        ):
+            scratch[...] = value[..., :t]
+            outs.append(pltpu.make_async_copy(scratch, target, gate_out_sems.at[index]))
+            outs[-1].start()
+        # The last tiles drain while the gates compute.
         for index in range(num_tiles - output_buffers, num_tiles):
             for copy in output_copies(index):
                 copy.wait()
-        store_projection(projection_buf[...], num_tiles - 1)
+        for copy in outs:
+            copy.wait()
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     gate_args = (post.reshape(t, m).T, comb.transpose(1, 2, 0), pre.T)
-    if gate_input_mode == GateInputMode.HBM:
-        gate_spec = hbm
-        gate_args = tuple(
-            pltpu.with_memory_space_constraint(gate, pltpu.HBM) for gate in gate_args
-        )
-        gate_scratch_shapes = tuple(
-            pltpu.VMEM(gate.shape, gate.dtype) for gate in gate_args
-        )
-    else:
-        gate_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
-        gate_scratch_shapes = ()
-    residual, value, mix_values, square = pl.pallas_call(
+    gate_scratch_shapes = tuple(pltpu.VMEM(g.shape, g.dtype) for g in gate_args)
+    gate_pad_shapes = tuple(
+        pltpu.VMEM((*g.shape[:-1], gate_tokens), g.dtype) for g in gate_args
+    )
+    gate_out_shapes = ((m, t), (m, t), (m, m, t))
+    gate_constants = dict(
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        hc_post_mult_value=hc_post_mult_value,
+        sinkhorn_repeat=sinkhorn_repeat,
+    )
+    in_specs = (
+        [hbm] * 6
+        + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
+        + [hbm] * 2
+    )
+    # 3 gate inputs + scale + base + optional norm weight + packed mix weight.
+    num_setup_copies = len(gate_args) + 2 + len(norm_args) + 1
+    num_input_leaves = 8 + len(norm_args)
+    residual, value, new_pre, new_post, new_comb = pl.pallas_call(
         kernel,
-        in_specs=[hbm, hbm, gate_spec, gate_spec, gate_spec, hbm]
-        + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)],
-        out_specs=[hbm, hbm] + [pl.BlockSpec(memory_space=pltpu.VMEM)] * 2,
+        in_specs=in_specs,
+        out_specs=[hbm] * 5,
         out_shape=[jax.ShapeDtypeStruct((t, k), flat.dtype) for k in (width, d)]
-        + [jax.ShapeDtypeStruct((k, gate_tokens), jnp.float32) for k in (mixes, 1)],
+        + [jax.ShapeDtypeStruct(shape, jnp.float32) for shape in gate_out_shapes],
         scratch_shapes=[
             pltpu.VMEM((output_buffers, tile, width), jnp.bfloat16),
             pltpu.VMEM((output_buffers, tile, d), jnp.bfloat16),
@@ -444,15 +506,18 @@ def shifted_post_pre_rms(
             pltpu.VMEM(((m + 1) * group, d), jnp.bfloat16),
             pltpu.VMEM((tile, 1), jnp.float32),
             (pltpu.VMEM((tile, 1), jnp.float32),) if norm_weight is not None else (),
-            pltpu.SemaphoreType.DMA(
-                (len(gate_scratch_shapes) + 1 + int(norm_weight is not None),)
-            ),
+            pltpu.SemaphoreType.DMA((num_setup_copies,)),
             pltpu.VMEM((tile, 128), jnp.float32),
+            gate_pad_shapes,
+            (pltpu.VMEM((3,), jnp.float32), pltpu.VMEM((mixes,), jnp.float32)),
+            pltpu.VMEM((mixes, gate_tokens), jnp.float32),
+            pltpu.VMEM((1, gate_tokens), jnp.float32),
+            tuple(pltpu.VMEM(shape, jnp.float32) for shape in gate_out_shapes),
+            pltpu.SemaphoreType.DMA((len(gate_out_shapes),)),
         ],
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=tuning.vmem_limit_bytes,
-            allow_input_fusion=(False, False, False, False, False, False)
-            + (False,) * len(norm_args),
+            allow_input_fusion=(False,) * num_input_leaves,
         ),
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
@@ -461,24 +526,19 @@ def shifted_post_pre_rms(
         pltpu.with_memory_space_constraint(flat, pltpu.HBM)
         if constrain_activations_to_hbm
         else flat,
-        *gate_args,
+        *(pltpu.with_memory_space_constraint(g, pltpu.HBM) for g in gate_args),
         pltpu.with_memory_space_constraint(weight, pltpu.HBM),
         tuple(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in norm_args),
+        pltpu.with_memory_space_constraint(scale, pltpu.HBM),
+        pltpu.with_memory_space_constraint(base, pltpu.HBM),
     )
-    new_pre, new_post, new_comb = _pre_gates(
-        mix_values,
-        square,
-        scale,
-        base,
-        hidden_size=d,
-        rms_eps=rms_eps,
-        hc_pre_eps=hc_pre_eps,
-        hc_sinkhorn_eps=hc_sinkhorn_eps,
-        hc_post_mult_value=hc_post_mult_value,
-        sinkhorn_repeat=sinkhorn_repeat,
-        tokens=t if unpadded_gates and gate_tokens <= 1024 else None,
+    return (
+        residual,
+        new_post.T[:, :, None],
+        new_comb.transpose(2, 0, 1),
+        value,
+        new_pre.T,
     )
-    return (residual, new_post[:t, :, None], new_comb[:t], value, new_pre[:t])
 
 
 def _rms_norm_inplace(value_ref, weight_ref, square, *, columns: int, eps: float):
@@ -526,27 +586,19 @@ def _pre_gates(
     assert width == t or (block == t and 0 < width < t)
 
     def gate_kernel(mr, sr, scr, br, pre_out, post_out, comb_out):
-        mixed = mr[...] * jax.lax.rsqrt(sr[...] / (m * hidden_size) + rms_eps)
-        scales = scr[...][:, None]
-        bias = br[...][:, None]
-        pre_logits = mixed[:m, :] * scales[:1, :] + bias[:m, :]
-        pre_mix = jax.nn.sigmoid(pre_logits) + hc_pre_eps
-        post_logits = mixed[m : 2 * m, :] * scales[1:2, :] + bias[m : 2 * m, :]
-        post_mix = jax.nn.sigmoid(post_logits) * hc_post_mult_value
-        comb_logits = (mixed[2 * m :, :] * scales[2:3, :] + bias[2 * m :, :]).reshape(
-            m, m, block
+        pre_mix, post_mix, comb_mix = _gate_values(
+            mr[...],
+            sr[...],
+            scr[...],
+            br[...],
+            m=m,
+            hidden_size=hidden_size,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
         )
-        comb_mix = jax.nn.softmax(comb_logits, axis=1) + hc_sinkhorn_eps
-        comb_mix = comb_mix / (
-            jnp.sum(comb_mix, axis=0, keepdims=True) + hc_sinkhorn_eps
-        )
-        for _ in range(sinkhorn_repeat - 1):
-            comb_mix = comb_mix / (
-                jnp.sum(comb_mix, axis=1, keepdims=True) + hc_sinkhorn_eps
-            )
-            comb_mix = comb_mix / (
-                jnp.sum(comb_mix, axis=0, keepdims=True) + hc_sinkhorn_eps
-            )
         pre_out[...] = pre_mix[..., :width]
         post_out[...] = post_mix[..., :width]
         comb_out[...] = comb_mix[..., :width]
@@ -572,3 +624,41 @@ def _pre_gates(
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
     )(mix, square, scale, base)
     return (pre.T, post.T, comb.transpose(2, 0, 1))
+
+
+def _gate_values(
+    mix,
+    square,
+    scale,
+    base,
+    *,
+    m: int,
+    hidden_size: int,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+):
+    """Gates [M,T], [M,T], [M,M,T] from logits [M*(M+2),T], squares [1,T]."""
+    block = mix.shape[-1]
+    mixed = mix * jax.lax.rsqrt(square / (m * hidden_size) + rms_eps)
+    scales = scale[:, None]
+    bias = base[:, None]
+    pre_logits = mixed[:m, :] * scales[:1, :] + bias[:m, :]
+    pre_mix = jax.nn.sigmoid(pre_logits) + hc_pre_eps
+    post_logits = mixed[m : 2 * m, :] * scales[1:2, :] + bias[m : 2 * m, :]
+    post_mix = jax.nn.sigmoid(post_logits) * hc_post_mult_value
+    comb_logits = (mixed[2 * m :, :] * scales[2:3, :] + bias[2 * m :, :]).reshape(
+        m, m, block
+    )
+    comb_mix = jax.nn.softmax(comb_logits, axis=1) + hc_sinkhorn_eps
+    comb_mix = comb_mix / (jnp.sum(comb_mix, axis=0, keepdims=True) + hc_sinkhorn_eps)
+    for _ in range(sinkhorn_repeat - 1):
+        comb_mix = comb_mix / (
+            jnp.sum(comb_mix, axis=1, keepdims=True) + hc_sinkhorn_eps
+        )
+        comb_mix = comb_mix / (
+            jnp.sum(comb_mix, axis=0, keepdims=True) + hc_sinkhorn_eps
+        )
+    return pre_mix, post_mix, comb_mix

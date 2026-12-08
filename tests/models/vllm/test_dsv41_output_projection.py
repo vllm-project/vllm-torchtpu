@@ -109,11 +109,11 @@ def test_buffered_projection_traces_memory_space_boundary(monkeypatch, tokens):
         (288, 0, 0, 288),
         (300, 0, 0, 300),
         (320, 0, 0, 320),
-        (330, 1, 192, 138),
+        (352, 0, 0, 352),
         (416, 1, 224, 192),
         (512, 2, 256, 0),
-        (1024, 4, 256, 0),
-        (2048, 6, 320, 128),
+        (1024, 2, 352, 320),
+        (2048, 5, 352, 288),
     ],
 )
 def test_output_projection_token_tiles(total, count, tokens, rest):
@@ -137,7 +137,8 @@ def test_output_projection_token_tiles(total, count, tokens, rest):
         (288, 7, True),
         (300, 7, True),
         (320, 7, True),
-        (330, 7, False),
+        (352, 7, True),
+        (360, 7, False),
         (384, 7, False),
         (416, 7, True),
         (2048, 7, True),
@@ -164,6 +165,27 @@ def test_project_out_dispatch(monkeypatch, tokens, generation, fused):
     assert ("fused_output_projection" in graph) is fused
     assert "wo_a_projection_buffered" not in graph
     assert "buffered_per_channel_matmul" not in graph
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "tokens,expected_rows",
+    [(1, 16), (72, 80), (288, 288), (300, 304), (352, 352)],
+)
+def test_project_out_output_shape_uses_padded_rows(monkeypatch, tokens, expected_rows):
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.csa2_adapter import _project_out
+
+    assert fo.padded_rows(tokens) == expected_rows
+    for module in (oa, ob, fo):
+        monkeypatch.setattr(module, "get_tpu_version", lambda: 7)
+    jax.clear_caches()
+    try:
+        out_avals = jax.make_jaxpr(_project_out)(*_abstract_inputs(tokens)).out_avals
+    finally:
+        jax.clear_caches()
+    assert len(out_avals) == 1
+    assert out_avals[0].shape == (expected_rows, 5120)
 
 
 def _reference_a(x: jax.Array, w: jax.Array, scale: jax.Array) -> jax.Array:
