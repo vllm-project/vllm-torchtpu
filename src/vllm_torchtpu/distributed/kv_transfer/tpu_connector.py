@@ -2825,6 +2825,12 @@ class TPURaidenConnectorWorker:
         """Layout identity and page geometry of the admitted model."""
         rope_in_graph = rope_in_graph_flag.in_graph_enabled(self.vllm_config)
         if _use_raiden_dsv4_admission():
+            if rope_in_graph:
+                from vllm_torchtpu import rope_in_graph as rope_in_graph_mod
+
+                rope_in_graph = rope_in_graph_mod.effective_in_graph_enabled(
+                    self.vllm_config, is_dsv4=True
+                )
             fingerprint, payload = self._measure_raiden_dsv4_layout(
                 manifest, rope_in_graph=rope_in_graph
             )
@@ -3225,6 +3231,10 @@ class TPURaidenConnectorWorker:
                 )
                 time.sleep(0.5)
 
+        from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
+            canonical_layout_fingerprint_payload,
+        )
+
         self._raiden_controller_facade = facade
         self._raiden_controller_address = controller_address
         self._raiden_work_unit = unit
@@ -3233,7 +3243,8 @@ class TPURaidenConnectorWorker:
         logger.info(
             "Raiden work unit registered controller=%s unit=%s "
             "data=%s listener=%s page_tokens=%d transfer_rank=%d/%d "
-            "interleave_tokens=%d layout_fingerprint=%s",
+            "interleave_tokens=%d layout_fingerprint=%s "
+            "layout_fingerprint_payload=%s",
             controller_address,
             unit,
             data_address,
@@ -3243,6 +3254,7 @@ class TPURaidenConnectorWorker:
             transfer_parallelism,
             interleave_tokens,
             fingerprint,
+            canonical_layout_fingerprint_payload(fingerprint_payload),
         )
         return {
             "controller_address": controller_address,
@@ -5401,9 +5413,10 @@ class TPURaidenConnectorWorker:
                     destination_req_id, pending.local_blocks
                 )
                 hint = (
-                    " (prefill and decode registered different KV layouts; "
-                    "compare layout_fingerprint in each side's 'Raiden work "
-                    "unit registered' log line)"
+                    " (prefill and decode registered different KV layouts or "
+                    "tpu_rope_in_graph settings; compare layout_fingerprint "
+                    "and layout_fingerprint_payload in each side's 'Raiden "
+                    "work unit registered' log line)"
                     if layout_mismatch
                     else ""
                 )

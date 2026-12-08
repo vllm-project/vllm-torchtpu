@@ -2786,7 +2786,13 @@ class TestNamespace(unittest.TestCase):
             world_size=4,
             num_kv_cache_groups=1,
             num_kv_cache_tensors=64,
+            rope_in_graph=False,
         )
+        # Omitting rope_in_graph must fail loudly instead of silently reusing
+        # the table namespace in an in-graph engine.
+        kwargs_without_rope = {k: v for k, v in kwargs.items() if k != "rope_in_graph"}
+        with self.assertRaises(TypeError):
+            derive_offload_namespace(cfg(), **kwargs_without_rope)
         ns = derive_offload_namespace(cfg(), **kwargs)
         self.assertEqual(len(ns), 16)
         self.assertEqual(ns, derive_offload_namespace(cfg(), **kwargs))
@@ -2808,11 +2814,8 @@ class TestNamespace(unittest.TestCase):
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
         # In-graph RoPE salts the namespace; the table mode keeps its keys.
-        self.assertEqual(
-            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=False)
-        )
         self.assertNotEqual(
-            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=True)
+            ns, derive_offload_namespace(cfg(), **{**kwargs, "rope_in_graph": True})
         )
 
     def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
@@ -2831,6 +2834,7 @@ class TestNamespace(unittest.TestCase):
             world_size=4,
             num_kv_cache_groups=5,
             num_kv_cache_tensors=64,
+            rope_in_graph=False,
         )
         ns = derive_offload_namespace(c, **kwargs)
         # Offloading every group keeps existing namespaces unchanged.
@@ -3354,6 +3358,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         world_size=4,
         speculative_config=None,
         additional_config=None,
+        architectures=None,
     ):
         from vllm_torchtpu.offload import raiden_store as rs
 
@@ -3373,6 +3378,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 patch_geometry=False,
                 speculative_config=speculative_config,
                 additional_config=additional_config,
+                architectures=architectures,
             )
 
     def test_vllm_planned_tensors_hold_every_leaf_page(self):
@@ -3638,6 +3644,49 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         self.assertEqual(table, namespace({"tpu_rope_in_graph": False}))
         self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
 
+    def test_dsv4_offload_namespace_follows_in_graph_spec(self):
+        from vllm.model_executor.layers import rotary_embedding as upstream
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        from vllm_torchtpu import rope_in_graph
+
+        worker_config = self._worker_config()
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+
+        def namespace(additional_config):
+            return self._spec(
+                scheduler_config,
+                [worker_config] * 4,
+                additional_config=additional_config,
+                architectures=["DeepseekV4ForCausalLM"],
+            ).key_namespace
+
+        table = namespace({})
+        with patch.object(
+            rope_in_graph,
+            "rope_class_registry",
+            return_value={
+                upstream.DeepseekV4ScalingRotaryEmbedding: (
+                    rope_in_graph.RopeClassEntry()
+                )
+            },
+        ):
+            self.assertEqual(table, namespace({"tpu_rope_in_graph": True}))
+
+        with patch.object(
+            rope_in_graph,
+            "rope_class_registry",
+            return_value={
+                upstream.DeepseekV4ScalingRotaryEmbedding: (
+                    rope_in_graph.RopeClassEntry(
+                        build_spec=lambda m: None,
+                        tier1="custom_op",
+                    )
+                )
+            },
+        ):
+            self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
+
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):
     def test_submit_paths_fail_loudly(self):
@@ -3902,6 +3951,7 @@ def _build_spec(
     patch_geometry=True,
     speculative_config=None,
     additional_config=None,
+    architectures=None,
 ):
     """A real TPURaidenStoreOffloadingSpec over stub configs. With
     `patch_geometry`, kernel geometry, the block-major contract, and the
@@ -3939,6 +3989,9 @@ def _build_spec(
     vllm_config.model_config.model = "org/model"
     vllm_config.model_config.revision = None
     vllm_config.model_config.quantization = None
+    if architectures is not None:
+        vllm_config.model_config.architectures = architectures
+        vllm_config.model_config.hf_config.architectures = architectures
     vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
     vllm_config.speculative_config = speculative_config
     vllm_config.additional_config = additional_config or {}

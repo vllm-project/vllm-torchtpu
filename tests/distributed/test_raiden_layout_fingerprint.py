@@ -622,3 +622,70 @@ def test_glm_stage_without_indexer_fingerprints_like_every_layer():
     assert stage_fp == full_fp
     assert set(full_payload["layouts"]) == {"mla.nope", "mla.rope"}
     assert fingerprint(full)[0] != full_fp
+
+
+def test_canonical_layout_fingerprint_payload_matches_hash():
+    import hashlib
+
+    payload = {"z": 1, "a": {"rope_in_graph": True, "schema": "v1"}}
+    encoded = rlf.canonical_layout_fingerprint_payload(payload)
+    assert encoded == '{"a":{"rope_in_graph":true,"schema":"v1"},"z":1}'
+    assert (
+        rlf.canonical_layout_fingerprint(payload)
+        == hashlib.sha256(encoded.encode("ascii")).hexdigest()
+    )
+
+
+def test_effective_in_graph_enabled_gates_dsv4_on_registry_spec(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.model_executor.layers import rotary_embedding as upstream
+
+    from vllm_torchtpu import rope_in_graph
+
+    assert not rope_in_graph.is_dsv4_config(None)
+    assert not rope_in_graph.is_dsv4_config(MagicMock())
+    dsv4_arch_cfg = SimpleNamespace(
+        additional_config={"tpu_rope_in_graph": True},
+        model_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+    )
+    dsv4_type_cfg = SimpleNamespace(
+        additional_config={"tpu_rope_in_graph": True},
+        model_config=SimpleNamespace(
+            architectures=None,
+            hf_config=SimpleNamespace(architectures=None, model_type="deepseek_v4"),
+        ),
+    )
+    qwen_cfg = SimpleNamespace(
+        additional_config={"tpu_rope_in_graph": True},
+        model_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]),
+    )
+    assert rope_in_graph.is_dsv4_config(dsv4_arch_cfg)
+    assert rope_in_graph.is_dsv4_config(dsv4_type_cfg)
+    assert not rope_in_graph.is_dsv4_config(qwen_cfg)
+
+    monkeypatch.setattr(
+        rope_in_graph,
+        "rope_class_registry",
+        lambda: {
+            upstream.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry()
+        },
+    )
+    assert not rope_in_graph.dsv4_in_graph_supported()
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_arch_cfg)
+    assert not rope_in_graph.effective_in_graph_enabled(dsv4_type_cfg)
+    assert rope_in_graph.effective_in_graph_enabled(qwen_cfg)
+
+    monkeypatch.setattr(
+        rope_in_graph,
+        "rope_class_registry",
+        lambda: {
+            upstream.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(
+                build_spec=lambda m: None, tier1="custom_op"
+            )
+        },
+    )
+    assert rope_in_graph.dsv4_in_graph_supported()
+    assert rope_in_graph.effective_in_graph_enabled(dsv4_arch_cfg)
+    assert rope_in_graph.effective_in_graph_enabled(dsv4_type_cfg)

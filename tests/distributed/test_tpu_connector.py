@@ -3094,8 +3094,24 @@ class TestTPURaidenConnectorWorker:
                 patch(
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True
                 ),
+                patch(f"{_MOD}.logger.info") as info_log,
             ):
                 worker.register_runner(runner)
+
+            registered_logs = [
+                call.args[0] % call.args[1:]
+                for call in info_log.call_args_list
+                if call.args and "Raiden work unit registered" in str(call.args[0])
+            ]
+            assert len(registered_logs) == 1
+            assert "layout_fingerprint=layout-fingerprint-golden" in registered_logs[0]
+            assert (
+                'layout_fingerprint_payload={"element_size_in_bits":8,'
+                '"libtpu":"test-libtpu","minor_to_major":[4,3,2,1,0],'
+                '"schema":"qwen35-fa-raw-layout-fingerprint-v1",'
+                '"tiles":[[4,128],[4,1]],"torch_tpu":"test-torch-tpu"}'
+                in registered_logs[0]
+            )
 
             assert len(facade.register_work_unit_calls) == 1
             call = facade.register_work_unit_calls[0]
@@ -4642,7 +4658,8 @@ class TestTPURaidenConnectorWorker:
         log.assert_called_once()
         message = log.call_args.args[0] % log.call_args.args[1:]
         assert "before receiver arming" in message
-        assert "compare layout_fingerprint" in message
+        assert "tpu_rope_in_graph" in message
+        assert "compare layout_fingerprint and layout_fingerprint_payload" in message
 
     def test_stage3_missing_registration_then_cancelled_does_not_retry(self):
         worker = _make_raiden_worker(
@@ -6830,6 +6847,9 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
     payload = {"rope_in_graph": in_graph}
 
     if family == "dsv4":
+        from vllm_torchtpu import rope_in_graph
+
+        expected_in_graph = in_graph and rope_in_graph.dsv4_in_graph_supported()
         with (
             patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True),
             patch(
@@ -6838,7 +6858,7 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
             ) as measure,
         ):
             result = worker._measure_stage3_layout(manifest)
-        measure.assert_called_once_with(manifest, rope_in_graph=in_graph)
+        measure.assert_called_once_with(manifest, rope_in_graph=expected_in_graph)
         expected_tokens = int(worker.vllm_config.cache_config.block_size)
     elif family == "kimi":
         worker._stage3_kimi = True
@@ -6905,6 +6925,41 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
         expected_tokens = 256
 
     assert result == ("fp", payload, expected_tokens)
+
+
+@pytest.mark.parametrize("has_spec", [False, True])
+def test_stage3_dsv4_layout_follows_in_graph_spec(has_spec):
+    from vllm.model_executor.layers import rotary_embedding as upstream
+
+    from vllm_torchtpu import rope_in_graph
+
+    worker, runner = _block_major_admission_worker()
+    worker.runner = runner
+    worker.vllm_config.additional_config = {"tpu_rope_in_graph": True}
+    manifest = object()
+    entry = (
+        rope_in_graph.RopeClassEntry(build_spec=lambda m: None, tier1="custom_op")
+        if has_spec
+        else rope_in_graph.RopeClassEntry()
+    )
+    payload = {"rope_in_graph": has_spec}
+
+    with (
+        patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True),
+        patch.object(
+            rope_in_graph,
+            "rope_class_registry",
+            return_value={upstream.DeepseekV4ScalingRotaryEmbedding: entry},
+        ),
+        patch(
+            f"{_FINGERPRINT}.measured_dsv4_layout_fingerprint",
+            return_value=("fp", payload),
+        ) as measure,
+    ):
+        result = worker._measure_stage3_layout(manifest)
+
+    measure.assert_called_once_with(manifest, rope_in_graph=has_spec)
+    assert result == ("fp", payload, int(worker.vllm_config.cache_config.block_size))
 
 
 class TestGlmPipelineParallelProducer:

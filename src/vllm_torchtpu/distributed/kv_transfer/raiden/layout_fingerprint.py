@@ -64,6 +64,15 @@ KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
 
 
+def canonical_layout_fingerprint_payload(value: Mapping[str, Any]) -> str:
+    """Return the canonical JSON string hashed by `canonical_layout_fingerprint`."""
+    if not isinstance(value, Mapping):
+        raise TypeError("layout fingerprint payload must be a mapping")
+    return json.dumps(
+        dict(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+
+
 def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
     """Return a stable identity for a calibrated physical-layout payload."""
     if isinstance(value, str):
@@ -73,9 +82,7 @@ def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
         return result
     if not isinstance(value, Mapping):
         raise TypeError("layout fingerprint must be a string or mapping")
-    encoded = json.dumps(
-        dict(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    ).encode("ascii")
+    encoded = canonical_layout_fingerprint_payload(value).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -220,6 +227,7 @@ __all__ = [
     "GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA",
     "KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA",
     "canonical_layout_fingerprint",
+    "canonical_layout_fingerprint_payload",
     "expected_fa_minor_to_major",
     "fa_page_tokens",
     "measured_dsv4_layout_fingerprint",
@@ -337,9 +345,9 @@ def measured_dsv4_layout_fingerprint(
     """Fingerprint of the admitted DeepSeek-V4 cache layout.
 
     No ``page_tokens``: each DSv4 role pages at its own size, so the page shape
-    is recorded per tag rather than checked against one number. Records
-    ``rope_in_graph`` uniformly with the other Stage-3 builders so peers using
-    different rotary modes fail closed as DSv4 adopts in-graph RoPE.
+    is recorded per tag rather than checked against one number. Callers pass
+    the effective ``rope_in_graph`` state (``False`` while DSv4 keeps the
+    precomputed table) so peers fail closed once DSv4 adopts in-graph RoPE.
     """
     layouts = _measure_packed_row_layouts(
         manifest, page_tokens=None, layout_getter=layout_getter, include_page_shape=True

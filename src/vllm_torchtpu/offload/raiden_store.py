@@ -1622,12 +1622,12 @@ def derive_offload_namespace(
     world_size: int,
     num_kv_cache_groups: int,
     num_kv_cache_tensors: int,
+    rope_in_graph: bool,
     cp_geometry: tuple[int, ...] = (),
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
-    rope_in_graph: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -2907,6 +2907,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
         speculative_config = vllm_config.speculative_config
+        rope_in_graph = rope_in_graph_flag.in_graph_enabled(vllm_config)
+        if rope_in_graph:
+            from vllm_torchtpu import rope_in_graph as rope_in_graph_mod
+
+            rope_in_graph = rope_in_graph_mod.effective_in_graph_enabled(vllm_config)
         self.key_namespace = derive_offload_namespace(
             vllm_config,
             kernel_block_size=kernel_block_size,
@@ -2929,7 +2934,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if speculative_config is None
                 else (speculative_config.model, speculative_config.revision)
             ),
-            rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
+            rope_in_graph=rope_in_graph,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
