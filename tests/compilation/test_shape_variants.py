@@ -491,6 +491,7 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
     config, backend = prepare(
         cache_root, splitting_ops=["tpu_shape_variants_test::split"], aot=aot
     )
+    starts = count_starts()
     remembered = []
     remember = shape_variants.remember
 
@@ -517,43 +518,55 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
     def lifts_the_weight(inputs):
         return any(shape_variants._meta_entry(i.value) == weight for i in inputs)
 
-    after_split = [
-        (key, inputs) for key, inputs in remembered if lifts_the_weight(inputs)
-    ]
-    assert after_split, [described(inputs) for _, inputs in remembered]
-    orders = set()
-    for key, inputs in after_split:
-        by_meta = {shape_variants._meta_entry(i.value): i for i in inputs}
-        assert not by_meta[tokens].graph_input, (key, described(inputs))
-        assert by_meta[weight].graph_input and "scale" in by_meta[weight].name, key
-        assert by_meta[buffer].graph_input and "shift" in by_meta[buffer].name, key
-        # Without AOT compile the lifted inputs keep their GraphArgs; AOT
-        # compile calls the backend after Dynamo has deleted them.
-        lifted = (by_meta[weight], by_meta[buffer])
-        assert all((i.source is None) == aot for i in lifted), (key, aot)
-        size_inputs = [i for i in inputs if isinstance(i.value, torch.SymInt)]
-        assert size_inputs and all(i.graph_input for i in size_inputs), key
-        orders.add(
-            tuple(
-                shape_variants._meta_entry(i.value)
-                for i in inputs
-                if shape_variants._meta_entry(i.value) in (weight, buffer)
-            )
-        )
-    # The two traces really lift the two in opposite orders.
-    assert orders == {(weight, buffer), (buffer, weight)}, orders
-    # Every subgraph before the split takes the model's input as a graph input.
-    for key, inputs in remembered:
-        if lifts_the_weight(inputs):
-            continue
-        model_input = [
-            i for i in inputs if shape_variants._meta_entry(i.value) == tokens
+    def check_inputs():
+        after_split = [
+            (key, inputs) for key, inputs in remembered if lifts_the_weight(inputs)
         ]
-        assert model_input and all(i.graph_input for i in model_input), (
-            key,
-            described(inputs),
-        )
+        assert after_split, [described(inputs) for _, inputs in remembered]
+        orders = set()
+        for key, inputs in after_split:
+            by_meta = {shape_variants._meta_entry(i.value): i for i in inputs}
+            assert not by_meta[tokens].graph_input, (key, described(inputs))
+            assert by_meta[weight].graph_input and "scale" in by_meta[weight].name, key
+            assert by_meta[buffer].graph_input and "shift" in by_meta[buffer].name, key
+            # Without AOT compile the lifted inputs keep their GraphArgs; AOT
+            # compile calls the backend after Dynamo has deleted them.
+            lifted = (by_meta[weight], by_meta[buffer])
+            assert all((i.source is None) == aot for i in lifted), (key, aot)
+            size_inputs = [i for i in inputs if isinstance(i.value, torch.SymInt)]
+            assert size_inputs and all(i.graph_input for i in size_inputs), key
+            orders.add(
+                tuple(
+                    shape_variants._meta_entry(i.value)
+                    for i in inputs
+                    if shape_variants._meta_entry(i.value) in (weight, buffer)
+                )
+            )
+        # The two traces really lift the two in opposite orders.
+        assert orders == {(weight, buffer), (buffer, weight)}, orders
+        # Every subgraph before the split takes the model's input as a graph
+        # input.
+        for key, inputs in remembered:
+            if lifts_the_weight(inputs):
+                continue
+            model_input = [
+                i for i in inputs if shape_variants._meta_entry(i.value) == tokens
+            ]
+            assert model_input and all(i.graph_input for i in model_input), (
+                key,
+                described(inputs),
+            )
 
+    def check_calls():
+        for num_tokens in BUCKETS:
+            ARG_ORDER.clear()
+            run(model, config, num_tokens)
+            assert ARG_ORDER and all(in_order for _, _, in_order in ARG_ORDER), (
+                num_tokens,
+                ARG_ORDER,
+            )
+
+    check_inputs()
     # The one-wave buckets were compiled by the first trace and handed to the
     # second, which takes the weight and the buffer the other way round: the
     # handed-over executable still receives them in its own order.
@@ -565,13 +578,24 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
         (4096, 0),
         (4096, 2),
     ]
-    for num_tokens in BUCKETS:
-        ARG_ORDER.clear()
-        run(model, config, num_tokens)
-        assert ARG_ORDER and all(in_order for _, _, in_order in ARG_ORDER), (
-            num_tokens,
-            ARG_ORDER,
-        )
+    check_calls()
+    if not aot:
+        return
+
+    # Second start, same cache dir: both traces come back from their AOT
+    # artifacts and nothing is compiled. The match by name now reads
+    # meta["tensor_dict"] off graphs vLLM rebuilt from those artifacts.
+    assert (starts.traced, starts.loaded) == (2, 0)
+    torch._dynamo.reset()
+    backend.compiled.clear()
+    remembered.clear()
+    starts.traced = starts.loaded = 0
+    model = build(LiftOrderModel, config)
+    assert warm(model, config) == 1
+    assert backend.compiled == []
+    assert (starts.traced, starts.loaded) == (0, 2)
+    check_inputs()
+    check_calls()
 
 
 def test_real_split_graph_inputs_reorder_by_name(tmp_path):
@@ -579,7 +603,8 @@ def test_real_split_graph_inputs_reorder_by_name(tmp_path):
     already deleted every placeholder's GraphArg: the lifted weight and buffer
     are recognised as graph inputs on the real subgraph and the split op's
     output is not, so two traces that lift the weight and the buffer in
-    opposite orders hand a bucket over with the call reordered."""
+    opposite orders hand a bucket over with the call reordered, on a cold
+    start and on a warm start from the AOT artifacts."""
     in_child(partial(_real_split_inputs_reorder_by_name, str(tmp_path)))
 
 
