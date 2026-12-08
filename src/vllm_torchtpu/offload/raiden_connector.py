@@ -338,10 +338,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         request running). The wait ends once no request waits for such a
         load.
 
-        A poll that fails is logged as an error and returns None. It hands
-        every transfer it took back to the worker echo: the next
-        ``build_connector_meta`` reports them to the workers, as it does
-        before the first poll, and the next poll tries again.
+        A poll that fails, also while it waits, is logged as an error and
+        returns None. It hands every transfer it took back to the worker
+        echo, counted or not: the next ``build_connector_meta`` reports them
+        to the workers, as it does before the first poll, and the next poll
+        tries again.
 
         The pipeline chunk scheduler's prefix-aware admission calls it at the
         start of each step."""
@@ -361,7 +362,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> KVConnectorOutput | None:
         """The body of poll_and_complete_transfers. ``taken`` holds the
         finished jobs the poll owns (each job the manager hands out is added
-        to it), and ``store_ids`` the cancelled stores it owns."""
+        to it before it is counted), and ``store_ids`` the cancelled stores
+        it owns. It catches nothing: poll_and_complete_transfers hands both
+        to the worker echo when it raises."""
         manager = self._raiden_manager
         completed_jobs = {
             job_id: self.config.num_workers
@@ -375,27 +378,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if not finished_recving and self._load_awaited(completed_jobs):
             wait_ms = _IDLE_LOAD_WAIT_MS if idle else _LOAD_WAIT_MS
             deadline_ns = time.perf_counter_ns() + int(wait_ms * 1_000_000.0)
-            try:
-                while time.perf_counter_ns() < deadline_ns:
-                    time.sleep(_LOAD_POLL_INTERVAL_S)
-                    polled = manager.poll_finished_jobs()
-                    if polled:
-                        taken.extend(polled)
-                        self._collect_finished(
-                            polled, completed_jobs, finished_recving, failed_jobs
-                        )
-                        if finished_recving or not self._load_awaited(completed_jobs):
-                            break
-                    elif not manager.has_pending_work():
+            while time.perf_counter_ns() < deadline_ns:
+                time.sleep(_LOAD_POLL_INTERVAL_S)
+                polled = manager.poll_finished_jobs()
+                if polled:
+                    taken.extend(polled)
+                    self._collect_finished(
+                        polled, completed_jobs, finished_recving, failed_jobs
+                    )
+                    if finished_recving or not self._load_awaited(completed_jobs):
                         break
-            except Exception:
-                # The transfers collected so far are taken off the manager
-                # already: return them rather than lose them with the wait.
-                logger.exception(
-                    "TPURaidenOffloadingConnector: waiting for a host-tier load "
-                    "failed; returning the %d finished jobs collected before it",
-                    len(completed_jobs),
-                )
+                elif not manager.has_pending_work():
+                    break
         output = None
         if completed_jobs or finished_recving:
             output = KVConnectorOutput(
