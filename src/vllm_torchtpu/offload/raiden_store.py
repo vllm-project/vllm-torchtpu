@@ -150,6 +150,44 @@ _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
 
+def _default_loopback_host() -> str:
+    """Return ``127.0.0.1`` when IPv4 loopback can be bound, else ``::1``.
+
+    On IPv6-only hosts (e.g., containers without an IPv4 loopback address),
+    binding ``127.0.0.1`` fails inside C++ ``RaidenController`` and worker TCP
+    probes to ``127.0.0.1:<port>`` never connect. Probing a disposable
+    ``AF_INET`` bind on port 0 detects IPv4 loopback availability directly.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+        return "127.0.0.1"
+    except OSError:
+        return "::1"
+
+
+def _bracket_ipv6(host: str) -> str:
+    """Wrap bare IPv6 literals in brackets (``::1`` -> ``[::1]``)."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _store_server_ip(store_server_ip: str) -> str:
+    """Return ``store_server_ip`` formatted for ``KVCacheStore``.
+
+    ``KVCacheStore`` concatenates ``store_server_ip + ":" + port`` without
+    bracketing, so bare IPv6 literals must be bracketed (``[::1]``). Empty
+    addresses fall back to the host's bindable loopback address.
+    """
+    return _bracket_ipv6(store_server_ip or _default_loopback_host())
+
+
+def _host_port(host: str, port: int) -> str:
+    """Format ``host:port`` for dialing, bracketing IPv6 literals."""
+    return f"{_bracket_ipv6(host)}:{port}"
+
+
 def _get_ephemeral_port_range(
     path: str = _IP_LOCAL_PORT_RANGE_PATH,
 ) -> tuple[int, int]:
@@ -508,8 +546,9 @@ class RaidenOffloadingManager(OffloadingManager):
                 shard_size_bytes=1,
                 raiden_controller_port=raiden_controller_port,
                 global_registry_address=global_registry_address,
-                # Local-only runs default to 127.0.0.1 to satisfy C++ non-empty check.
-                store_server_ip=store_server_ip or "127.0.0.1",
+                # Local-only runs fall back to the host's bindable loopback
+                # address to satisfy the C++ non-empty check.
+                store_server_ip=_store_server_ip(store_server_ip),
                 # Pool group this store's KV cache flows within (spec
                 # publication and eviction placement).
                 kv_pool_group=kv_pool_group,
@@ -3041,9 +3080,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             )
             rank = coords.engine_rank
             # Direct workers to dial the controller on store_server_ip when configured
-            # (bind-and-advertise), falling back to loopback (127.0.0.1) for local runs.
-            controller_address = (
-                f"{self.store_server_ip or '127.0.0.1'}:{self.raiden_controller_port}"
+            # (bind-and-advertise), falling back to the host's loopback for local runs.
+            controller_address = _host_port(
+                self.store_server_ip or _default_loopback_host(),
+                self.raiden_controller_port,
             )
             backend_configs: list[object] = []
             if self.storage_config is not None:
