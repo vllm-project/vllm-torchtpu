@@ -335,9 +335,8 @@ def glm52_dense_indexer_local(
             if use_stream:
                 if return_scores:
                     raise ValueError("streaming_topk does not support return_scores")
-                scores_i32 = jax.lax.bitcast_convert_type(scored, jnp.int32)
                 return streaming_topk.streaming_topk(
-                    scores_i32,
+                    scored,
                     valid_lengths=tile_lengths,
                     k=k,
                     exclude_neg_inf=True,
