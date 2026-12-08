@@ -142,7 +142,9 @@ def _restore_loader_patches(monkeypatch: pytest.MonkeyPatch):
             "_prepare_weights",
             "_get_weights_iterator",
             "_tpu_draft_indexed_shard_patch",
-            "_tpu_runai_sharded_expert_patch",
+            "_tpu_sharded_ep_patch",
+            "_loading_model",
+            "_loading_model_config",
         ):
             if hasattr(cls, attr):
                 monkeypatch.setattr(cls, attr, getattr(cls, attr))
@@ -151,14 +153,24 @@ def _restore_loader_patches(monkeypatch: pytest.MonkeyPatch):
                 monkeypatch.delattr(cls, attr)
 
 
-def test_default_flag_off(monkeypatch):
+def test_default_flag_off_leaves_loaders_unpatched(monkeypatch):
     monkeypatch.delenv("VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", raising=False)
     assert envs.VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS is False
+    orig_dl_prepare = dl.DefaultModelLoader._prepare_weights
+    orig_rsl_prepare = rsl.RunaiModelStreamerLoader._prepare_weights
+    patch_draft_indexed_shard_loading()
+    assert dl.DefaultModelLoader._prepare_weights is orig_dl_prepare
+    assert rsl.RunaiModelStreamerLoader._prepare_weights is orig_rsl_prepare
+    assert not getattr(dl.DefaultModelLoader, "_tpu_draft_indexed_shard_patch", False)
+    assert not getattr(
+        rsl.RunaiModelStreamerLoader, "_tpu_draft_indexed_shard_patch", False
+    )
 
 
 def test_default_loader_filters_target_shards_and_matches_unfiltered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setenv("VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", "1")
     patch_draft_indexed_shard_loading()
     all_shards, expected_mtp = _make_sharded_checkpoint(tmp_path)
     expected_draft_shards = [all_shards[8], all_shards[9]]
@@ -189,9 +201,7 @@ def test_default_loader_filters_target_shards_and_matches_unfiltered(
                     files, *a, sink=seen_off, **kw
                 ),
             ),
-            draft_weight_load_context(
-                shared_keys=("embed_tokens", "lm_head"), speculative_method="mtp"
-            ),
+            draft_weight_load_context(shared_keys=("embed_tokens", "lm_head")),
         ):
             loader_off.load_weights(draft_off, model_cfg)
 
@@ -210,9 +220,7 @@ def test_default_loader_filters_target_shards_and_matches_unfiltered(
                     files, *a, sink=seen_on, track_files=True, **kw
                 ),
             ),
-            draft_weight_load_context(
-                shared_keys=("embed_tokens", "lm_head"), speculative_method="mtp"
-            ),
+            draft_weight_load_context(shared_keys=("embed_tokens", "lm_head")),
         ):
             loader_on.load_weights(draft_on, model_cfg)
 
@@ -252,6 +260,7 @@ def test_default_loader_filters_target_shards_and_matches_unfiltered(
 def test_runai_loader_filters_draft_shards_both_ep_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local_expert_ids
 ):
+    monkeypatch.setenv("VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", "1")
     patch_runai_sharded_expert_streaming()
     patch_draft_indexed_shard_loading()
     all_shards, expected_mtp = _make_sharded_checkpoint(tmp_path)
@@ -261,7 +270,6 @@ def test_runai_loader_filters_draft_shards_both_ep_paths(
     loader.load_config = LoadConfig()
     loader._is_distributed = False
 
-    monkeypatch.setenv("VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", "1")
     draft_model = _DummyMTPDraft()
     draft_cfg = _make_model_config(str(tmp_path), runner_type="draft")
 
@@ -288,16 +296,14 @@ def test_runai_loader_filters_draft_shards_both_ep_paths(
         ),
         mock.patch.object(
             mlp, "_sharded_runai_weights_iterator", side_effect=_fake_sharded_iter
-        ),
+        ) as sharded_mock,
         mock.patch.object(
             rsl, "list_safetensors", side_effect=lambda path: sorted(all_shards)
         ),
         mock.patch.object(
             rsl, "runai_safetensors_weights_iterator", side_effect=_fake_rsl_iter
         ),
-        draft_weight_load_context(
-            shared_keys=("embed_tokens", "lm_head"), speculative_method="mtp"
-        ),
+        draft_weight_load_context(shared_keys=("embed_tokens", "lm_head")),
     ):
         # Check _prepare_weights path (used by BOTH local_expert_ids=None and ={0}).
         loader._draft_shard_filter_state = (draft_model, draft_cfg)
@@ -307,6 +313,10 @@ def test_runai_loader_filters_draft_shards_both_ep_paths(
         # Also exercise RunaiModelStreamerLoader.load_weights -> _get_weights_iterator
         # on both local_expert_ids={0} (_sharded_runai_weights_iterator) and None.
         loader.load_weights(draft_model, draft_cfg)
+        if local_expert_ids is not None:
+            assert sharded_mock.call_count == 1
+        else:
+            assert sharded_mock.call_count == 0
         assert len(seen_files) == 1
         assert sorted(seen_files[0]) == sorted(expected_draft_shards)
         assert torch.equal(
@@ -337,7 +347,7 @@ def test_shared_keys_and_fallbacks(tmp_path: Path):
     own_head_model = _DummyMTPWithOwnHead()
 
     # Unshared embed/lm_head -> shards 7 & 8 kept alongside shards 9 & 10.
-    with draft_weight_load_context(shared_keys=(), speculative_method="mtp"):
+    with draft_weight_load_context(shared_keys=()):
         kept_unshared = _filter_draft_safetensors_files(
             all_shards,
             hf_folder=str(tmp_path),
@@ -348,9 +358,7 @@ def test_shared_keys_and_fallbacks(tmp_path: Path):
     assert sorted(kept_unshared) == sorted(all_shards[6:10])
 
     # Shared embed/lm_head -> only shards 9 & 10 kept.
-    with draft_weight_load_context(
-        shared_keys=("embed_tokens", "lm_head"), speculative_method="mtp"
-    ):
+    with draft_weight_load_context(shared_keys=("embed_tokens", "lm_head")):
         kept_shared = _filter_draft_safetensors_files(
             all_shards,
             hf_folder=str(tmp_path),
@@ -415,3 +423,58 @@ def test_shared_keys_and_fallbacks(tmp_path: Path):
         )
     assert any("not found" in w for w in warnings)
     assert any("failed reading" in w for w in warnings)
+
+
+def test_load_mtp_draft_sharing_head_propagates_shared_keys(monkeypatch):
+    from vllm.model_executor.model_loader import base_loader
+    from vllm.model_executor.model_loader import utils as loader_utils
+
+    from vllm_torchtpu import model_loader_patches as mlp
+    from vllm_torchtpu.spec_decode import eagle3
+
+    class _DraftMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = torch.nn.Embedding(4, 4)
+            self.lm_head = torch.nn.Linear(4, 4)
+
+        def load_weights(self, weights):
+            return set()
+
+    target = _DraftMod()
+    draft = _DraftMod()
+    proposer = object.__new__(eagle3.Eagle3Proposer)
+    proposer._draft_replicated = False
+    proposer.draft_vllm_config = types.SimpleNamespace(
+        load_config=types.SimpleNamespace(device="cpu"),
+        device_config=types.SimpleNamespace(device="cpu"),
+    )
+
+    observed_ctx = []
+
+    class _FakeLoader:
+        def load_weights(self, model, model_config):
+            ctx = mlp._current_draft_load_context()
+            observed_ctx.append(ctx.shared_keys if ctx is not None else None)
+
+    monkeypatch.setattr(loader_utils, "initialize_model", lambda **kw: draft)
+    monkeypatch.setattr(
+        eagle3,
+        "maybe_share_embeddings",
+        lambda m, t, *a: setattr(m.model, "embed_tokens", t.model.embed_tokens),
+    )
+    monkeypatch.setattr(
+        eagle3,
+        "maybe_share_lm_head",
+        lambda m, t, *a, **kw: setattr(m, "lm_head", t.lm_head),
+    )
+    monkeypatch.setattr(base_loader, "_has_online_quant", lambda m: False)
+    monkeypatch.setattr(
+        base_loader, "process_weights_after_loading", lambda *a, **kw: None
+    )
+
+    draft_cfg = types.SimpleNamespace(dtype=torch.float32)
+    proposer._load_mtp_draft_sharing_head(_FakeLoader(), draft_cfg, target)
+    assert observed_ctx == [("embed_tokens", "lm_head")]
+    assert mlp._current_draft_load_context() is None
