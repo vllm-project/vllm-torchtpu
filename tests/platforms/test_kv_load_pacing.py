@@ -318,6 +318,9 @@ def test_every_waiting_request_starts_and_runs_in_order(monkeypatch, pacing):
         if len(run.connector.started) == len(remote_ids) and not run.queue():
             break
     assert [r for s in run.starts for r in s] == remote_ids
+    # Pass 0 starts r00/r01, skips r02 behind the cap, and admits both local
+    # requests immediately without pacing them.
+    assert run.admitted[0] == ["r03", "r07"]
     admitted = [r for a in run.admitted for r in a]
     assert sorted(admitted) == ids
     # Paced loads and local prefills both go to running oldest first.
@@ -361,3 +364,41 @@ def test_engines_that_are_not_pure_consumers_are_not_paced(monkeypatch, pacing, 
     run = Run(_scheduler(monkeypatch, max_num_seqs=4, role=role))
     ids = [_add(run.scheduler, i) for i in range(6)]
     assert run.step() == ids
+
+
+def test_preempted_and_skip_external_kv_requests_are_not_paced(monkeypatch, pacing):
+    """Preempted remote requests (num_computed_tokens reset to 0, but
+    _remote_kv_processed set) and requests with skip_reading_external_kv=True
+    bypass the cap and do not consume a remote-load slot."""
+    pacing(1)
+    run = Run(_scheduler(monkeypatch, max_num_seqs=4))
+    r0 = _add(run.scheduler, 0)
+    assert run.step() == [r0]
+    run.land([r0])
+    assert run.step() == []
+    assert run.admitted[-1] == [r0]
+
+    # Advance the in-flight step fence so preemption frees r0's blocks cleanly,
+    # then preempt r0 via base Scheduler._preempt_request (bypassing TPU
+    # abort-on-preemption): resets num_computed_tokens to 0 and returns it
+    # to waiting, while _remote_kv_processed stays True.
+    run.scheduler.processed_step_seq = run.scheduler.sched_step_seq
+    req0 = run.scheduler.requests[r0]
+    run.scheduler.running.remove(req0)
+    inspect.unwrap(Scheduler._preempt_request)(
+        run.scheduler, req0, 0.0, drop_stale_output=True
+    )
+    assert req0.num_computed_tokens == 0
+
+    r1 = _add(run.scheduler, 1)
+    run.scheduler.requests[r1].prefix_cache_hit_limit = 0
+    assert run.scheduler.requests[r1].skip_reading_external_kv
+    r2 = _add(run.scheduler, 2)
+    r3 = _add(run.scheduler, 3)
+
+    # r0 (preempted -> resumed) and r1 (skip_reading_external_kv -> new) are
+    # both scheduled into running without consuming the cap=1 slot, so r2 still
+    # starts and r3 is held behind the cap.
+    assert run.step() == [r2]
+    assert [r.request_id for r in run.scheduler.running] == [r0, r1]
+    assert r3 in run.queue()
