@@ -2631,7 +2631,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual([u[0] for u in performance.uploads], [*_PERF, "build"])
         self.assertTrue(heavy(performance))
 
-        # The suites that leave it to NIGHTLY run the heavy steps as before.
+        # The suites that leave it to NIGHTLY follow the build's NIGHTLY.
         for env, expected in (
             ({"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"}, True),
             ({"CI_SUITE": "perf"}, False),
@@ -2664,6 +2664,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 )
                 self.assertEqual(heavy(self._run_next_stage(pr)), expected)
 
+    def test_whole_tree_suites_are_nightly_class_on_main(self) -> None:
+        bp = self.bp
         # CI_SUITE=functional/performance on vllm-torchtpu-ci are treated like
         # their pipelines: whole tree, nightly class on main.
         for env in (
@@ -2685,6 +2687,7 @@ class TestBootstrapUnits(unittest.TestCase):
             with self.subTest(env=env):
                 self.assertFalse(bp.BuildContext.from_env(env).tests_whole_tree)
 
+    def test_whole_tree_suites_ignore_skip_and_docs_only(self) -> None:
         # Functional and performance builds test main as it stands: a
         # docs-only or [skip ci] last commit still uploads every lane, even
         # when triggered without NIGHTLY=1.

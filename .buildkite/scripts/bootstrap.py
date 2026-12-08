@@ -113,14 +113,14 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
         default_suite="default", build_kind="unclassed-nightly", canary_leg="tpu-sync"
     ),
     "vllm-torchtpu-functional": PipelineProfile(
-        default_suite="functional", build_kind="nightly", tests_whole_tree=True
+        default_suite="functional", tests_whole_tree=True
     ),
     "vllm-torchtpu-performance": PipelineProfile(
-        default_suite="performance", build_kind="nightly", tests_whole_tree=True
+        default_suite="performance", tests_whole_tree=True
     ),
 }
-# CI_SUITE values that test the branch as it stands and run at the nightly
-# class, as their pipelines (above) do.
+# CI_SUITE values that test the branch as it stands and, on main, run at the
+# nightly class, as their pipelines (above) do.
 _WHOLE_TREE_SUITES = frozenset({"functional", "performance"})
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
 _MQ_BRANCH_PR_RE = re.compile(r"^gh-readonly-queue/.+/pr-([0-9]+)-[^/]+$")
@@ -467,8 +467,7 @@ class Suite:
     stages: tuple[tuple[str, ...], ...]
     nightly: bool = False
     # Whether the heavy perf/eval steps of pipeline_perf.yml run (HEAVY_PERF);
-    # None follows the build's NIGHTLY, as those steps did when NIGHTLY gated
-    # them.
+    # None follows the build's NIGHTLY.
     heavy_perf: bool | None = None
 
 

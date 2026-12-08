@@ -63,9 +63,9 @@ x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 x-v7x-only: &v7x_only '"${TPU_GENERATION:-v7x}" == "v7x"'
 
 # The heavy perf/eval steps run only when bootstrap.py sets HEAVY_PERF: the
-# full suite (nightly and release builds), the run-full-ci label, the
-# performance suite, and a build started with HEAVY_PERF=1. The functional
-# suite and the light perf schedules leave them out. bootstrap.py substitutes
+# suite decides (performance and run-full-ci run them, functional does not),
+# else the build's NIGHTLY (nightly and release builds run them, the light
+# perf schedules do not). bootstrap.py substitutes
 # the value it decided before upload, since Buildkite evaluates build.env()
 # against the build's initial environment.
 x-heavy: &heavy 'build.env("HEAVY_PERF") == "1"'
