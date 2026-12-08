@@ -137,6 +137,7 @@ def test_shared_features_follow_the_reference_flags(monkeypatch) -> None:
     for flag in (*flags, "TPU_SPEC_SUBST_EXTRACT_FUSION"):
         monkeypatch.setattr(envs, flag, False, raising=False)
     off = minimax_m3.shared_features(cfg)
+    assert off.pop("sampler_top_p_only") is True  # always on, as served
     # compact_new_req_tokens_min is a size, read only with the feature on.
     assert off.pop("compact_new_req_tokens_min") == envs.TPU_COMPACT_NEW_REQ_TOKENS_MIN
     assert not any(off.values())
@@ -146,6 +147,7 @@ def test_shared_features_follow_the_reference_flags(monkeypatch) -> None:
     monkeypatch.setattr(envs, "TPU_SPEC_SUBST_EXTRACT_FUSION", True, raising=False)
     features = minimax_m3.shared_features(cfg)
     assert features["subst_fresh_ids"] and features["subst_extract_fused"]
+    assert features["sampler_top_p_only"] is True
     # Every name is a SharedFeatures field.
     model_features.SharedFeatures(**features)
 
