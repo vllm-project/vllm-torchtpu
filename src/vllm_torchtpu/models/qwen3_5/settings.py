@@ -57,12 +57,13 @@ class Qwen35Settings:
 
     fused_gdn_norm_quant: bool | None = None
     """Compute every GDN layer's gated RMS norm and its out_proj's per-token
-    FP8 quantization in one Pallas kernel and run the FP8 matmul on its rows
-    (``ops/gated_norm_quant_op.py``) instead of ``RMSNormGated`` followed by
-    the FP8 linear. Unset, it is on exactly on the validation entries' legs
-    and off elsewhere (``hooks.fused_gdn_norm_quant``); an engine with LoRA
-    keeps it off, since the fused projection never calls ``out_proj`` and so
-    would drop the adapter vLLM wraps around it. ``true`` turns it on for any
+    FP8 quantization in one Pallas kernel, and have out_proj's FP8 linear
+    contract its rows (``ops/gated_norm_quant_op.py``), instead of
+    ``RMSNormGated`` followed by the FP8 linear quantizing the normed rows.
+    Unset, it is on exactly on the validation entries' legs and off
+    elsewhere (``hooks.fused_gdn_norm_quant``); an engine with LoRA keeps it
+    off, since the adapter vLLM wraps around ``out_proj`` needs the
+    unquantized rows. ``true`` turns it on for any
     Qwen3.5 engine: it is refused at engine start when the engine serves
     LoRA, and loading raises when a GDN layer cannot take the kernel, naming
     the layer and the reason (a model without GDN layers is left alone).

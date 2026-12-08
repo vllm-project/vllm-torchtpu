@@ -51,6 +51,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
+from vllm.model_executor.layers.fusion.quant_activation import as_quantized_activation
 from vllm.model_executor.layers.linear import (
     LinearBase,
     QKVParallelLinear,
@@ -69,7 +70,10 @@ from vllm.model_executor.layers.quantization.fp8 import (
     Fp8LinearMethod,
     Fp8MoEMethod,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    is_layer_skipped,
+    kFp8DynamicTokenSym,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -1751,6 +1755,17 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     def apply(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
+        # `x` may also be rows a fused producer already quantized per token
+        # (vLLM's QuantizedActivation, which upstream's linear kernels take
+        # through the same argument; the fp8 bits as uint8), such as a model's
+        # gated norm hook in front of a GDN out_proj: only the contraction is
+        # left. A QuantizedActivation of another key fails its check.
+        prequantized = as_quantized_activation(x, kFp8DynamicTokenSym)
+        if prequantized is not None:
+            out = self.apply_prequantized(
+                cast(LinearBase, layer), prequantized.data, prequantized.scale
+            )
+            return out if bias is None else out + bias
         layer = cast("TpuLinear", layer)
         weight = layer.weight
         if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):

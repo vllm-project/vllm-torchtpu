@@ -152,8 +152,9 @@ def test_the_setting_overrides_the_rule(name, setting, leg, on):
 
 
 def test_lora_keeps_the_gdn_kernel_off_by_default():
-    """The fused GDN output projection never calls out_proj, so an engine with
-    LoRA keeps RMSNormGated + out_proj; the q/k norm + rope is unaffected."""
+    """The fused GDN gated norm hands out_proj FP8 rows, which a LoRA adapter
+    cannot read, so an engine with LoRA keeps RMSNormGated + out_proj; the
+    q/k norm + rope is unaffected."""
     leg = LEGS["entry decode TP8 + DCP4"][0]
     assert hooks.fused_gdn_norm_quant(_engine(**leg))
     assert not hooks.fused_gdn_norm_quant(_engine(**leg, lora=True))

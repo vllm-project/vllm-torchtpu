@@ -60,7 +60,7 @@ runner-side code that runs before the first compile, such as the runner's
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `fused_gdn_norm_quant` | bool or null | null: on on the validation entries' legs, off elsewhere and with LoRA | `true` computes the GDN layers' gated norm and the out_proj's FP8 quantization in one kernel and runs the FP8 matmul on its rows, on any Qwen3.5 engine (refused at engine start with LoRA; loading raises on a GDN layer the kernel cannot serve); `false` keeps `RMSNormGated` and the FP8 linear. See [Fused kernels](#fused-kernels). |
+| `fused_gdn_norm_quant` | bool or null | null: on on the validation entries' legs, off elsewhere and with LoRA | `true` computes the GDN layers' gated norm and the out_proj's FP8 quantization in one kernel, and out_proj's FP8 linear contracts its rows, on any Qwen3.5 engine (refused at engine start with LoRA; loading raises on a GDN layer the kernel cannot serve); `false` keeps `RMSNormGated` and the FP8 linear. See [Fused kernels](#fused-kernels). |
 | `fused_qk_norm_rope` | bool or null | null: on on the validation entries' legs, off elsewhere | `true` runs the attention layers' gated q split, q/k norms and rope as one kernel on any Qwen3.5 engine; `false` keeps vLLM's eager path. See [Fused kernels](#fused-kernels). |
 
 Each change that adds a setting adds its row here.
@@ -110,17 +110,18 @@ with `register_compile_cache_key`.
 
 - **What it fuses:** each GDN layer's `RMSNormGated` (`rmsnorm(o) * w *
   silu(z)`) and its out_proj's per-token FP8 quantization, in one Pallas call
-  (`kernels/gated_norm_quant/`, bridge `ops/gated_norm_quant_op.py`); the
-  FP8 matmul then runs on the kernel's rows and the TP all-reduce follows as
-  in `out_proj`. The bridge sets the GDN layer's `fused_output_projection`
-  hook after the weights load.
+  (`kernels/gated_norm_quant/`, bridge `ops/gated_norm_quant_op.py`). The
+  bridge sets the fused gated norm hook the GDN layer inherits from vLLM
+  (`_fused_gdn_gated_rms_norm`) after the weights load; the layer hands the
+  kernel's rows to `out_proj`, whose FP8 linear contracts them with its
+  weight, and `out_proj` all-reduces as usual.
 - **Numerics:** the normed rows are rounded to bf16, as `RMSNormGated`
   returns them, and quantized by `quantize_block`, the fp8 linear's own
   quantization, so on the host the rows, scales and outputs equal the
   unfused path's bit for bit.
 - **When the model keeps `RMSNormGated` + the FP8 linear:** an engine with
-  LoRA (the fused projection never calls `out_proj`, so it would skip a LoRA
-  adapter), a model without GDN layers, or, with the setting unset, a GDN
+  LoRA (a LoRA adapter on `out_proj` needs the unquantized rows, not the
+  kernel's FP8 rows), a model without GDN layers, or, with the setting unset, a GDN
   layer the kernel cannot serve (a non-silu or gate-first norm, a grouped
   norm, an out_proj that is not per-channel FP8 in the (k, n) layout, has a
   bias, or runs W8A16 under `TPU_FP8_LINEAR_W8A16_MAX_ROWS`). One log line

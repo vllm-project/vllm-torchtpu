@@ -11,17 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""GDN output projection with the gated norm and fp8 quantization fused.
+"""The GDN gated norm with out_proj's fp8 quantization fused.
 
 In a Qwen3.5 engine (``hooks.maybe_install_fused_gdn_norm_quant``),
 :func:`install_after_loading` has vLLM's loader call
 :func:`route_loaded_model` on every model it finishes, which calls
 :func:`install_if_supported` where the Qwen3.5 rule turns the kernel on
-(``hooks.fused_gdn_norm_quant``). :func:`install` checks
-every gated-delta-net layer and sets its ``fused_output_projection`` to
-:func:`output_projection`: one kernel produces the out-proj's fp8 rows and
-scales from the GDN output and the gate, and the fp8 matmul runs on them,
-instead of ``RMSNormGated`` followed by the fp8 linear.
+(``hooks.fused_gdn_norm_quant``). :func:`install` checks every
+gated-delta-net layer and sets the fused gated norm hook it inherits from
+vLLM (``_fused_gdn_gated_rms_norm``) to :func:`fused_gdn_gated_rms_norm`:
+one kernel produces out_proj's fp8 rows and scales from the GDN output and
+the gate, and out_proj's fp8 linear contracts them with its weight, instead
+of ``RMSNormGated`` followed by the fp8 linear quantizing the normed rows.
 """
 
 import functools
@@ -29,16 +30,20 @@ from collections.abc import Callable
 from typing import cast
 
 import jax
+import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 from vllm.config import get_current_vllm_config
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 
-from vllm_torchtpu.layers.adapter import linear_common
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5 import hooks, settings
@@ -52,44 +57,47 @@ MIN_ROWS = 16
 # Marks the wrapper install_after_loading puts on the loader's post-processing.
 _INSTALLED_ATTR = "_tpu_gdn_fused_norm_quant"
 
-_out_proj_ops: dict[float, Callable] = {}
+_norm_quant_ops: dict[float, Callable] = {}
 
 
 def _build_ops(eps: float) -> None:
-    """Register the fused output projection op for one norm epsilon.
+    """Register the gated norm + fp8 quantization op for one norm epsilon,
+    and the fp8 linear's pre-quantized matmul op that consumes its rows.
 
-    The op computes the gated norm and the out_proj's per-token FP8 rows and
-    scales in one kernel and runs the FP8 matmul on them; registering it
-    inside a traced forward is not allowed, so :func:`install` builds it.
+    The op computes the gated norm and out_proj's per-token FP8 rows and
+    scales in one kernel; registering ops inside a traced forward is not
+    allowed, so :func:`install` builds them.
     """
-    if eps in _out_proj_ops:
+    fp8_linear_op.register_fp8_linear_ops()
+    if eps in _norm_quant_ops:
         return
 
-    def fused_out_proj(
-        o: jax.Array,
-        z: jax.Array,
-        w_norm: jax.Array,
-        w_proj: jax.Array,
-        w_scale: jax.Array,
-    ) -> jax.Array:
+    def gated_norm_quant(
+        o: jax.Array, z: jax.Array, w_norm: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
         if o.shape[0] < MIN_ROWS:
             q, s = gnq.reference(o, z, w_norm, eps)
         else:
             q, s = gnq.gated_norm_quant(o, z, w_norm, eps)
-        return linear_common._prequant_matmul_jax(
-            q.reshape(o.shape[0], -1), s, w_proj, w_scale
-        )
+        # The fp8 bits as uint8, the form the fp8 linear's pre-quantized
+        # matmul (fp8_linear_op.prequantized_fp8_matmul) takes.
+        q = jax.lax.bitcast_convert_type(q.reshape(o.shape[0], -1), jnp.uint8)
+        return q, s
 
-    proj_op = pallas.jax_op(
-        f"pallas::gdn_gated_norm_out_proj_{len(_out_proj_ops)}",
-        fused_out_proj,
+    norm_quant_op = pallas.jax_op(
+        f"pallas::gdn_gated_norm_quant_{len(_norm_quant_ops)}",
+        gated_norm_quant,
     )
 
-    def fake_out_proj(o, z, w_norm, w_proj, w_scale):
-        return o.new_empty((o.shape[0], w_proj.shape[-1]), dtype=torch.bfloat16)
+    def fake_norm_quant(o, z, w_norm):
+        rows = o.shape[0]
+        return (
+            o.new_empty((rows, o.shape[1] * o.shape[2]), dtype=torch.uint8),
+            o.new_empty((rows, 1), dtype=torch.float32),
+        )
 
-    proj_op.register_fake(fake_out_proj)
-    _out_proj_ops[eps] = proj_op
+    norm_quant_op.register_fake(fake_norm_quant)
+    _norm_quant_ops[eps] = norm_quant_op
 
 
 def unsupported_reason(layer: QwenGatedDeltaNetAttention) -> str | None:
@@ -148,9 +156,11 @@ def install(model: torch.nn.Module) -> int:
             )
     for layer in layers:
         _build_ops(float(layer.norm.eps))
-        # torch's Module.__setattr__ stub only accepts modules and tensors.
+        # The hook vLLM's GDN layer inherits (set by its __init__); the layer
+        # runs out_proj on what it returns. torch's Module.__setattr__ stub
+        # only accepts modules and tensors.
         # pyrefly: ignore[bad-argument-type]
-        layer.fused_output_projection = output_projection
+        layer._fused_gdn_gated_rms_norm = fused_gdn_gated_rms_norm
     logger.info(
         "[GDN] %d layers run the gated norm and out_proj fp8 quantization "
         "as one kernel",
@@ -235,20 +245,37 @@ def install_after_loading() -> None:
     base_loader.process_weights_after_loading = process_weights_after_loading
 
 
-def output_projection(
-    layer: QwenGatedDeltaNetAttention, core_attn_out: torch.Tensor, z: torch.Tensor
-) -> torch.Tensor:
-    """core_attn_out: [tokens, local v heads, head_v_dim]; z: 2D or 3D."""
-    out_proj = layer.out_proj
-    if z.ndim == 3:
-        z = z.reshape(core_attn_out.shape[0], -1)
-    output = _out_proj_ops[float(layer.norm.eps)](
-        core_attn_out,
-        z,
-        layer.norm.weight,
-        out_proj.weight,
-        out_proj.weight_scale,
+def fused_gdn_gated_rms_norm(
+    *,
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_v_heads: int,
+    head_v_dim: int,
+    **unused: object,
+) -> QuantizedActivation:
+    """vLLM's fused gated norm hook, called with upstream's arguments: x (the
+    core attention output) and z, both [tokens, local value dim], and the
+    norm's weight and eps.
+
+    Returns out_proj's input pre-quantized: the normed rows as per-token fp8
+    (their bits as uint8) with their f32 scales [tokens, 1]. out_proj's fp8
+    linear contracts them with its weight (``apply_prequantized``) and
+    out_proj all-reduces the result as for any input. The other arguments
+    are not read: ``out`` is not written (the rows are new tensors), and
+    :func:`install` already checked ``out_proj``, ``norm_before_gate`` and
+    ``activation``.
+    """
+    del unused
+    rows = x.shape[0]
+    q, scale = _norm_quant_ops[float(eps)](
+        x.view(rows, num_v_heads, head_v_dim), z, weight
     )
-    if out_proj.reduce_results and out_proj.tp_size > 1:
-        output = tensor_model_parallel_all_reduce(output)
-    return output
+    return QuantizedActivation(
+        data=q,
+        scale=scale,
+        orig_dtype=x.dtype,
+        orig_shape=x.shape,
+        quant_key=kFp8DynamicTokenSym,
+    )

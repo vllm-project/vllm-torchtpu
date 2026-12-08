@@ -249,16 +249,18 @@ def _refuse_fused_gdn_norm_quant_with_lora(
     vllm_config: VllmConfig, chosen: bool | None
 ) -> None:
     """Refuse ``fused_gdn_norm_quant: true`` on an engine with LoRA: the fused
-    projection reads ``out_proj``'s weight and never calls ``out_proj``, so
-    the LoRA layer vLLM wraps around ``out_proj`` after loading would be
-    skipped without an error. The config hook calls this at engine start."""
+    gated norm hands ``out_proj`` its rows already quantized to FP8, and the
+    LoRA layer vLLM wraps around ``out_proj`` after loading needs the
+    unquantized rows (vLLM's LoRA layers declare
+    ``requires_unquantized_input``). The config hook calls this at engine
+    start."""
     if chosen and vllm_config.lora_config is not None:
         raise ValueError(
             f"additional_config[{settings.SECTION!r}]"
             "['fused_gdn_norm_quant'] is true, but the engine serves LoRA "
-            "adapters: the fused GDN output projection never calls "
-            "out_proj, so an adapter on out_proj would be dropped. Unset "
-            "it or serve without LoRA."
+            "adapters: the fused GDN gated norm hands out_proj FP8 rows, "
+            "which a LoRA adapter on out_proj cannot read. Unset it or "
+            "serve without LoRA."
         )
 
 
@@ -275,8 +277,8 @@ def fused_gdn_norm_quant(vllm_config: VllmConfig, log: bool = True) -> bool:
         if log and chosen is None and settings.is_qwen3_5(vllm_config.model_config):
             logger.info_once(
                 "Qwen3.5 fused GDN gated norm + FP8 output projection off: the "
-                "engine serves LoRA adapters, which the fused projection would "
-                "skip."
+                "engine serves LoRA adapters, which cannot read the fused gated "
+                "norm's FP8 rows."
             )
         return False
     return _fused_kernel_on(
