@@ -616,29 +616,80 @@ def test_spread_max_prefix_keeps_long_context_chunks_whole(monkeypatch, queue_na
     )
 
 
-def test_spread_max_prefix_still_spreads_short_context_requests(monkeypatch):
+@pytest.mark.parametrize("queue_name", ["running", "waiting", "kv_holding_waiting"])
+def test_spread_max_prefix_still_spreads_short_context_requests(
+    monkeypatch, queue_name
+):
     # A fresh 12,800-token prompt still spreads over the stages.
     fresh = [_request(0, 12800)]
     assert (
-        _long_context_limit(monkeypatch, running=fresh, max_prefix=32768)._step_limit
+        _long_context_limit(
+            monkeypatch, **{queue_name: fresh}, max_prefix=32768
+        )._step_limit
         == 3200
     )
-    # A short request beside a long one sets the step limit by itself.
-    mixed = [_request(0, 12800, "short"), _request(102400, 108800, "long")]
-    assert (
-        _long_context_limit(monkeypatch, running=mixed, max_prefix=32768)._step_limit
-        == 3200
-    )
-    # The threshold is inclusive: a request at exactly max_prefix is left out.
+    # The threshold is inclusive: a request at exactly max_prefix disables spread.
     edge = [_request(32768, 39168)]
     assert (
-        _long_context_limit(monkeypatch, running=edge, max_prefix=32768)._step_limit
+        _long_context_limit(
+            monkeypatch, **{queue_name: edge}, max_prefix=32768
+        )._step_limit
         is None
     )
     assert (
-        _long_context_limit(monkeypatch, running=edge, max_prefix=32769)._step_limit
+        _long_context_limit(
+            monkeypatch, **{queue_name: edge}, max_prefix=32769
+        )._step_limit
         == 3200
     )
+
+
+def test_spread_max_prefix_mixed_long_and_short_workloads(monkeypatch):
+    # Saturated long-context prefills alongside a small waiting prompt must not
+    # collapse the step limit to the minimum granule (3200).
+    long_running = [_request(102400, 108800, f"long-{i}") for i in range(10)]
+    short_waiting = [_request(0, 100, "short-wait")]
+    assert (
+        _long_context_limit(
+            monkeypatch,
+            running=long_running,
+            waiting=short_waiting,
+            max_prefix=0,
+        )._step_limit
+        == 8192
+    )
+    assert (
+        _long_context_limit(
+            monkeypatch,
+            running=long_running,
+            waiting=short_waiting,
+            max_prefix=32768,
+        )._step_limit
+        is None
+    )
+    # A decode-only long-context request (0 pending prefill tokens) does not
+    # prevent a fresh short prompt from spreading.
+    long_decode = [_request(102400, 102400, "decode")]
+    fresh = [_request(0, 12800, "short")]
+    assert (
+        _long_context_limit(
+            monkeypatch,
+            running=long_decode + fresh,
+            max_prefix=32768,
+        )._step_limit
+        == 3200
+    )
+
+
+def test_spread_max_prefix_init_wires_env(monkeypatch):
+    monkeypatch.setenv("TPU_PP_SPREAD_MAX_PREFIX", "32768")
+
+    def fake_init(self, *args, **kwargs):
+        self.need_mamba_block_aligned_split = False
+
+    with patch.object(Scheduler, "__init__", fake_init):
+        sched = TpuPipelineChunkScheduler()
+    assert sched._spread_max_prefix == 32768
 
 
 def test_spread_max_prefix_rejects_negative_value(monkeypatch):
