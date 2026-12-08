@@ -12,10 +12,10 @@
 | `compressed-tensors` | `fp8` (`W8A8`), `int4` (`W4A8`, `W4A16`), `mxfp4` | `fp8` or `bf16` | Linear, Fused MoE | Automatically selected for Hugging Face checkpoints with `quantization_config.quant_method == "compressed-tensors"`. |
 | `mxfp4` | `fp4` (`e2m1`) + `e8m0` block scales (block size 32) | `bf16` / `fp8` | Linear, Fused MoE | Used by `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, and MXFP4 MoE checkpoints. |
 | `nvfp4` | `fp4` (`e2m1`) + `fp8` block scales | `bf16` / `fp8` | Linear, Fused MoE | Supported for NVFP4 checkpoints (e.g., `Qwen3-30B-A3B-NVFP4`, `Qwen3-Coder-480B-A35B-NVFP4`). |
+| `modelopt_mixed` | Per layer: `fp4` (`e2m1`) + `fp8` block scales, `float8_e4m3fn`, or `bf16` | `bf16` / `fp8` | Linear, Fused MoE | Selected automatically for ModelOpt `MIXED_PRECISION` checkpoints such as `nvidia/Qwen3.8-2.4T-A95B-NVFP4`. `Linear` layers support `FP8`, `NVFP4` and `W4A16_NVFP4`, and `Fused MoE` layers support `NVFP4` and `W4A16_NVFP4`. Both NVFP4 formats run as W4A16 by default. With `--enable-expert-parallel`, NVFP4 `Fused MoE` layers can run as W4A8 instead: with `USE_MOE_FUSED_EP_KERNEL=1` and `MOE_FUSED_EP_ENABLE_W4A8=1`, a layer the fused EP kernel cannot serve stays W4A16. `MOE_FUSED_EP_KERNEL_IMPL=adaptive` also requires `--enable-expert-parallel`, and fails at startup on any layer it cannot serve. Those W4A8 settings apply to `Fused MoE` layers only; NVFP4 `Linear` layers stay W4A16 (for standard block sizes such as `group_size=16`), and FP8 `Linear` layers run as W8A8 with dynamic FP8 activations by default (subject to `TPU_FP8_LINEAR_W8A16_MAX_ROWS` and `REQUANTIZE_*` below). A layer that is omitted, marked `"NONE"`, or listed in `exclude_modules` loads unquantized unless it is selected for [load-time FP8](#4-selective-load-time-fp8-quantization); `exclude_modules` takes precedence over `quantized_layers`. All projections of a fused layer (such as `qkv_proj` or `gate_up_proj`) and all weights of an expert group must share one format and group size, with `NVFP4` and `W4A16_NVFP4` counting as one format; otherwise loading fails with a `ValueError`, including when only some of them are quantized. Checkpoints cannot quantize embeddings or `lm_head`. |
 | `awq` | `int4` (packed) | `bf16` | Linear | Weight-only 4-bit AWQ checkpoints. |
 | `gptq` | `int4` / `int8` | `bf16` | Linear | Weight-only GPTQ checkpoints. |
 | `deepseek_v4_fp8` | `float8_e4m3fn` (with optional `fp4` MoE requantization) | `float8_e4m3fn` | Linear, MLA, Fused MoE | Specialized FP8 + W4A8 MoE path for `DeepSeek-V4`. |
-| `online_fp8` | `bf16` checkpoint -> quantized to `float8_e4m3fn` at load time | `float8_e4m3fn` | Linear, Fused MoE | Quantizes unquantized `bf16` checkpoints to FP8 on the fly during weight loading. |
 
 > [!TIP]
 > **Self-Describing Checkpoints**: When a Hugging Face checkpoint's `config.json` already contains a `quantization_config` section (such as `compressed-tensors`, `fp8`, or `mxfp4`), vLLM detects the format automatically—you do not need to pass `--quantization` unless overriding or enabling online load-time quantization.
@@ -65,4 +65,30 @@ vllm serve deepseek-ai/DeepSeek-V4-Pro-0813 \
   --enable-expert-parallel \
   --quantization deepseek_v4_fp8 \
   --kv-cache-dtype fp8_e4m3
+```
+
+---
+
+## 4. Selective Load-Time FP8 Quantization
+
+To quantize layers that a checkpoint stores in `bfloat16` (an unquantized checkpoint or layers left unquantized via `ignored_layers` / `exclude_modules`) to FP8 at load time, `vllm-torchtpu` provides two mechanisms:
+
+| Aspect | `--additional-config '{"tpu_online_fp8": ...}'` | `QUANTIZE_ON_LOAD_PREFIXES` |
+| :--- | :--- | :--- |
+| **Checkpoint formats** | `fp8`, `nvfp4` (`modelopt_fp4`), `modelopt_mixed` | Unquantized BF16, `compressed-tensors`, `modelopt_mixed`, `nvfp4`, `fp8`, `mxfp4`, `deepseek_v4_fp8` |
+| **Supported layers** | Unquantized `LinearBase` only | Unquantized `LinearBase` (always skips MLA `kv_b_proj`), unquantized `RoutedExperts` (without expert bias), and `VocabParallelEmbedding` / `ParallelLMHead` (`unquantized`, `compressed-tensors`, `modelopt_mixed` only) |
+| **Selection syntax** | `targets` / `exclude` (`fnmatch` globs or exact names; `hf_to_vllm_mapper` applied; rejects partial fused-layer matches) | Comma-separated dot-bounded prefix tokens (e.g., `"self_attn,shared_experts,layers.0.mlp"`) |
+| **Format knobs** | Always `float8_e4m3fn`; `weight_scheme`: `per_channel` (default), `per_tensor`, or `per_block` (`weight_block_size: [N_out, K_in]`, `K_in % 128 == 0`, dividing each TP-sharded `[N, K]` weight) | Fixed per-channel `float8_e4m3fn` for `LinearBase` and embeddings (ignores `REQUANTIZE_*`); `MOE_REQUANTIZE_WEIGHT_DTYPE` / `MOE_REQUANTIZE_BLOCK_SIZE` (default per-channel `float8_e4m3fn`) for `RoutedExperts` |
+| **Load & validation** | Layerwise conversion during sharded weight load (lower peak load HBM) + post-load audit (`validate_online_fp8`) | Converts in `process_weights_after_loading` without `validate_online_fp8` or layerwise sharded conversion |
+
+> [!WARNING]
+> Do not target the same `LinearBase` layer with both `tpu_online_fp8` and `QUANTIZE_ON_LOAD_PREFIXES`: doing so raises a `ValueError` during quantization dispatch. Use only one mechanism per prefix.
+
+```bash
+# Layerwise online FP8 for unquantized Linear layers on NVFP4 / FP8 checkpoints
+vllm serve nvidia/Qwen3-30B-A3B-NVFP4 \
+  --additional-config '{"tpu_online_fp8": {"enabled": true, "targets": ["*self_attn.*_proj"], "weight_scheme": "per_channel"}}'
+
+# Env-var prefix selection (covers excluded LinearBase and RoutedExperts)
+QUANTIZE_ON_LOAD_PREFIXES="self_attn,experts" vllm serve nvidia/Qwen3-30B-A3B-NVFP4
 ```

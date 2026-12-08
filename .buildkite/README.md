@@ -53,27 +53,44 @@ nightly-image cut-over in `.buildkite/release/README.md` completes.
 `pipeline_tests.yml` runs tests marked `tpu_test` (or `multichip`) on TPU v7x
 slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
 include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
-`bootstrap.py` uploads stage 0 (`pipeline_build.yml` and `pipeline_cpu.yml`)
-followed by a `wait` and an `upload-stages` step that uploads the TPU lanes
-(`tests`, `integration`, `verify`, plus `perf` with `run-perf-eval` or
-`run-full-ci`) only after every stage-0 step (both image builds, including
-`-omni`, and the CPU checks) passes. Retrying a failed stage-0 step in Buildkite
-releases the `wait` once the retry passes and runs the uploader step. The
-`oncall-fix` label raises job and Kueue workload priority without changing the
-suite. A `NIGHTLY=1` build on `main` runs at the pre-merge job priority and in
-the fleet's `nightly` Kueue class, so its steps queue level with pull requests,
-in order of age. The torch-tpu and tpu-sync canaries and a `NIGHTLY=1` build off
-`main` stay unclassed, at the lowest job priority.
+`bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
+`pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
+uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
+`run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
+builds, the CPU checks and the test wheels) passes. Retrying a
+failed stage-0 step in Buildkite releases the `wait` once the retry passes and
+runs the uploader step. The `oncall-fix` label raises job and Kueue workload
+priority without changing the suite. A `NIGHTLY=1` build on `main` runs at the
+pre-merge job priority and in the fleet's `nightly` Kueue class, so its steps
+queue level with pull requests, in order of age. The torch-tpu and tpu-sync
+canaries and a `NIGHTLY=1` build off `main` stay unclassed, at the lowest job
+priority.
 
-By default, the `tests` lane's TPU steps run only on TPU v7x. A build picks
-other chips with one of these extras in `CI_EXTRAS` (set it in the Buildkite UI
-or API, alone or with another extra, e.g.
-`CI_EXTRAS=perf-eval,tpu-all`):
+`pipeline_build_wheels.yml` builds the `vllm-torchtpu-core` and `vllm-torchtpu`
+wheels (and the `vllm-torchtpu` sdist) from the build's commit with the
+release's scripts, on the `cpu_64_core` agents that build the CI image, and
+checks that they resolve together from PyPI (`release/check_wheels.sh`). vLLM
+is built at the ref the CI image is built from: the `pyproject.toml` pin,
+unless the build uses another vLLM (upstream HEAD in the
+`vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane
+runs beside the image build in every suite but `perf`. No step of another lane
+depends on it. On a build with two stages the TPU lanes still go up only after
+every stage-0 step passes, this lane included; on a one-stage build a failed
+wheel step fails the build and holds back no TPU step. In the
+`vllm-torchtpu-canary-vllm` pipeline the LKG promotion runs after a `wait`, so
+it needs this lane to pass too. The files are artifacts of the build and are
+uploaded nowhere else: their version, `0.0.0+g<commit>`, is a local version,
+which PyPI rejects.
 
-| `CI_EXTRAS` | The `tests` lane's TPU steps run on |
+By default, the TPU steps of the `tests`, `integration` and `perf` lanes run
+only on TPU v7x. A build picks other chips with one of these extras in
+`CI_EXTRAS` (set it in the Buildkite UI or API, alone or with another extra,
+e.g. `CI_EXTRAS=perf-eval,tpu-all`):
+
+| `CI_EXTRAS` | The TPU steps of those lanes run on |
 |---|---|
 | neither extra | v7x |
-| `tpu-all` | v6e and v7x, each step twice, side by side |
+| `tpu-all` | v6e and v7x, each step twice, side by side (except the steps v6e cannot run, below) |
 | `tpu-v6e` | v6e alone, not alongside v7x |
 
 A build names one of the two at most. `tpu-v6e` is refused on a build that
@@ -84,20 +101,22 @@ build that sets `KUBE_SHAPE_SINGLE` or `KUBE_SHAPE_MULTI` is rejected: the
 generation brings its shapes.
 
 The v6e steps do not pass yet, and they are not `soft_fail`, so a build that
-runs them is expected to fail: for one, the `tests_omni` tests are not
-qualified for v6e's 32 GB of HBM. No build has to set either extra. Use them on
-a manual build to see where v6e stands.
+runs them is expected to fail. The `tests_omni` tests are not qualified for
+v6e's 32 GB of HBM, so the omni steps run on v7x only. No build has to set
+either extra. Use them on a manual build to see where v6e stands.
 
-These extras choose the chips for the `tests` lane only. A build with
+These extras choose the chips for the `tests`, `integration` and `perf` lanes
+only. A build with
 `NIGHTLY=1` also runs the nightly model and feature tests for both chips (the
 "TPU v6e nightly Tests" and "TPU v7x nightly Tests" groups) and the nightly
 report, whatever `CI_EXTRAS` is set to.
 
-In the Buildkite UI, the name of each of the `tests` lane's TPU steps starts
-with the chip it runs on (`v6e ...` or `v7x ...`).
+In the Buildkite UI, the name of each TPU step of those lanes starts with the
+chip it runs on (`v6e ...` or `v7x ...`).
 
-A TPU step in `pipeline_tests.yml` is written once, with no generation in its
-`label` or `key`. For each generation, `bootstrap.py` reads the file through
+A TPU step in `pipeline_tests.yml`, `pipeline_integration.yml` or
+`pipeline_perf.yml` is written once, with no generation in its `label` or
+`key`. For each generation, `bootstrap.py` reads the file through
 `buildkite-agent pipeline upload --dry-run`, puts the generation's name (`v6e`,
 `v7x`) before every label and group name, and the name and an underscore
 (`v6e_`, `v7x_`) before every key the file defines (and before a `depends_on`
@@ -106,6 +125,23 @@ file never goes up unstamped. A step outside the file that waits on one of its
 steps names the prefixed key, as the nightly report in `pipeline_verify.yml`
 does. A new generation is an entry in `tpu_generations.py` (`TpuGeneration`)
 and no change to a step.
+
+The one thing a new step may need: if it can only run on v7x, give it its
+file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only`; in
+`pipeline_tests.yml`, `*pr_v7x_only` or `*nightly_v7x_only`), so v6e's upload
+leaves it out.
+
+The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
+`tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
+the generation's name, so the suite records each generation's test durations
+under its own paths (`v6e/tests/...`, `v7x/tests/...`) and bktec balances a
+generation's shards on its own durations. A new generation gets its prefix from
+`TPU_GENERATION`.
+
+The `integration` and `perf` lanes go up the same way as `tests`, once per
+generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4
+slice where v7x's take a 2x2x1, and each upload fills in the generation's
+`TPU_ACCELERATOR_TYPE`.
 
 `pipeline_perf.yml` holds the perf/eval
 steps. Post-merge builds do not run them, and PR builds run them only when the
@@ -121,11 +157,12 @@ the hours the nightly's perf steps take. The `vllm-torchtpu-canary-vllm`
 pipeline also runs the lane, because its LKG promotion waits on two of its
 steps.
 
-A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane
-and the image build (skipping the `-omni` image and every TPU lane), so what
-runs is the image build, the type check, and the CPU unit tests. The post-merge
-build of such a PR does the same: `bootstrap.py` reads the merged PR's labels
-from GitHub (ignoring `run-perf-eval` and `run-full-ci` post-merge). On a PR,
+A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane,
+the image build and the test wheels (skipping the `-omni` image and every TPU
+lane), so what runs is the image build, the type check, the CPU unit tests and
+the wheel build and check. The post-merge build of such a PR does the same:
+`bootstrap.py` reads the merged PR's labels from GitHub (ignoring
+`run-perf-eval` and `run-full-ci` post-merge). On a PR,
 the suite labels `skip-tpu-ci`, `run-perf-eval`, and `run-full-ci` are mutually
 exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 `oncall-fix` are orthogonal).
@@ -154,11 +191,27 @@ has how to cut a release. Its nightly step runs
 `scripts/publish_nightly_images.sh` on `main`, pushing the `ci`, `dev` and
 `prod` images to GAR as `nightly-YYYYMMDD` and `latest`, and the `dev` image to
 Docker Hub ([`vllm/vllm-torchtpu`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags))
-as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A release publishes the
+as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A `soft_fail`
+follow-up step (`scripts/publish_nightly_experimental_gar.sh`) layers the
+experimental `rvllm` binary onto the nightly `dev` image and pushes
+`vllm-torchtpu-dev-experimental` to GAR only (`nightly-YYYYMMDD` and `latest`).
+A release publishes the
 `prod` image as `vX.Y.Z`, and `latest` if the approver chooses (see
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
 the new pipeline's schedule takes over.
+
+Each nightly and release image carries the commit it was built from in the
+`org.opencontainers.image.revision` label, which maps a tag that names no
+commit, such as a GAR `nightly-YYYYMMDD`, to one. An image built before the
+label was added has none: that covers tags pushed earlier, and releases from
+branches cut earlier, since a release branch runs the tooling it was cut with.
+Read the label without pulling the image (an image without it prints nothing):
+
+```bash
+docker buildx imagetools inspect <image>:<tag> \
+  --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
+```
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or

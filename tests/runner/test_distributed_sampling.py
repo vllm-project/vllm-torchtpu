@@ -187,7 +187,12 @@ def _run_across_ranks(fn_per_rank, tp_size: int, monkeypatch):
     return [out for out in outputs if out is not None]
 
 
-def _make_batch(*params: SamplingParams, max_num_logprobs=None, vocab_size=100000):
+def _make_batch(
+    *params: SamplingParams,
+    max_num_logprobs=None,
+    logprob_token_ids=None,
+    vocab_size=100000,
+):
     requests = {
         f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)
     }
@@ -196,6 +201,7 @@ def _make_batch(*params: SamplingParams, max_num_logprobs=None, vocab_size=10000
         num_reqs=len(params),
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
+        logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
         temperature_cpu_tensor=torch.tensor(
@@ -738,12 +744,12 @@ def test_probe_enforces_exact_head_bias_and_allows_vllm_torchtpu_passthrough():
     assert distributed_sampling.resolve_head_owner(bias_ok, dp_lockstep=False) is (
         bias_ok
     )
-    # Greedy top-tokens ignores head bias until upstream forwarding lands.
+    # top_tokens forwards lm_head.bias, so the greedy path admits this head.
     assert (
         distributed_sampling.resolve_greedy_head_owner(
             bias_ok, dp_lockstep=False, config=Config.GREEDY
         )
-        is None
+        is bias_ok
     )
     # Omitting head.bias or passing a different tensor is rejected.
     assert (
@@ -784,6 +790,12 @@ def test_step_eligible_and_mixed_chunk_routing():
     assert not distributed_sampling.step_eligible(*_make_batch(grammar))
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
+    )
+    assert not distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": [1, 2]})
+    )
+    assert distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": []})
     )
 
     ib_k, reqs_k = _make_batch(

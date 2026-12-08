@@ -25,7 +25,7 @@ import torch.nn as nn
 
 import vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op  # noqa: F401
 import vllm_torchtpu.layers.adapter.rotary_embedding as tpu_rope_mod
-from tests.test_fresh_buffer import _RecordOps
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu import rope_in_graph, rope_in_graph_flag, rope_patch
 
 _HEAD_SIZE = 64
@@ -936,7 +936,7 @@ def test_patched_forward_embeds_inv_freq_without_pow() -> None:
     positions = torch.tensor([0, 1, 13, 127, 511], dtype=torch.int32)
     q, k = _qk(positions.numel())
 
-    with _RecordOps() as rec:
+    with RecordOps() as rec:
         rope(positions, q, k)
     assert "aten.cos" in rec.ops, rec.ops
     assert "aten.pow" not in rec.ops, rec.ops
