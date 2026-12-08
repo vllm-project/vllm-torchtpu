@@ -175,3 +175,27 @@ def test_mxfp8_checkpoint_passes_quant_validation() -> None:
         TpuPlatform.verify_quantization("mxfp8")
         cls = ModelRegistry.models[arch].load_model_cls()
         assert cls.__module__ == "vllm_torchtpu.models.minimax_m3.experimental.model"
+
+
+def test_shared_features_follow_the_profile() -> None:
+    """shared_features() runs before the runner setup selects the profile's
+    settings, so it selects them itself: agentx-c4 turns on what the served
+    c4 config ran with."""
+    from vllm_torchtpu.models import minimax_m3
+    from vllm_torchtpu.models.minimax_m3.experimental import settings
+
+    def cfg(profile=None):
+        additional = {"model_plan": {"profile": profile}} if profile else {}
+        return SimpleNamespace(
+            model_config=SimpleNamespace(architecture="MiniMaxM3SparseForCausalLM"),
+            additional_config=additional,
+        )
+
+    try:
+        c4 = minimax_m3.shared_features(cfg("agentx-c4"))
+        assert c4["sampling_params_reuse"] and c4["subst_extract_fused"]
+        assert c4["release_jax_caches"] is False
+        r5 = minimax_m3.shared_features(cfg())
+        assert r5["release_jax_caches"] and not r5["sampling_params_reuse"]
+    finally:
+        settings.ACTIVE.clear()
