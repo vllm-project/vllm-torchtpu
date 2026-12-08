@@ -228,27 +228,39 @@ it is renamed to `vllm-torchtpu-nightly` (below).
 
 `vllm-torchtpu-nightly` (`pipeline_nightly.yml`) publishes only images that
 passed. `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod`
-images of the commit once (no `-omni`), checks that `prod` imports
+images of the commit once (no `-omni`, `main` only), checks that `prod` imports
 `vllm_torchtpu`, pushes them to GAR as `candidate-<date>-<commit>-<build>`
 (with the commit and vLLM ref as OCI labels), and uploads
 `pipeline_nightly_qualify.yml` with the `dev` digest. That triggers
 `vllm-torchtpu-functional` and `vllm-torchtpu-performance` at the same commit
-with `CI_IMAGE=<dev digest>`, so neither rebuilds it.
-`scripts/annotate_nightly_failures.py` then annotates the nightly build with a
-link to every failed job of either child (it needs a read_builds API token in
-the `NIGHTLY_READ_BUILDS_TOKEN` secret). When both pass, `scripts/promote_nightly_images.sh` copies the tested
-digests, one promotion at a time, to `latest`, `nightly-YYYYMMDD` and, last,
-`lkg` in GAR, and the `dev` digest to Docker Hub as `nightly` and
-`nightly-YYYYMMDD-<commit>-<vllm>`. It skips a commit older than the current
-`lkg` (read from that image's commit label). It then triggers the torch-tpu
-and tpu-sync canaries at the promoted commit with `BASE_IMAGE_OVERRIDE` set to
-the tested `dev` digest, so each canary's pipeline files and base image agree. Only the scheduled build sets
-`KUBE_OWNS_NIGHTLY=1` on the functional build, so a build started by hand never
-commits the support matrices. Once it is live, `vllm-torchtpu-nightly` should
-be the only writer of `latest`, `nightly-YYYYMMDD` and Docker Hub `nightly`:
-turn off the `main` nightly schedules of `vllm-torchtpu-release` and the old
-pipeline at the same time, or they push untested images over the qualified
-ones.
+with `CI_IMAGE=<dev digest>`, so neither rebuilds it. Only the scheduled build
+sets `KUBE_OWNS_NIGHTLY=1` on the functional build, so a build started by hand
+never commits the support matrices. `scripts/annotate_nightly_failures.py`
+annotates the nightly build with a link to every failed job of either child
+(it needs a read_builds API token in the `NIGHTLY_READ_BUILDS_TOKEN` secret).
+
+When both pass, `scripts/promote_nightly_images.sh` copies the tested digests,
+one promotion at a time, to `latest`, `nightly-YYYYMMDD` and, last, `lkg` in
+GAR (`vllm-torchtpu-dev:lkg` last of all). It skips a commit older than the
+current `lkg` (read from that image's commit label). Only when it promoted does
+it upload `pipeline_nightly_publish.yml`, which:
+- triggers `vllm-torchtpu-release` to copy the `dev` digest to Docker Hub as
+  `nightly` and `nightly-YYYYMMDD-<commit>-<vllm>`
+  (`release/promote_nightly_dockerhub.sh`), since only the release queue can
+  read the Docker Hub token (`PUBLISH_DOCKERHUB=0` skips it, `DOCKERHUB_REPO`
+  points it at a scratch repository);
+- builds the experimental `rvllm` image from the promoted `dev` digest;
+- triggers the torch-tpu and tpu-sync canaries at the promoted commit with
+  `BASE_IMAGE_OVERRIDE` set to that digest, so their pipeline files and base
+  image agree;
+- refreshes the failure summary.
+
+Once `vllm-torchtpu-nightly` is live it should be the only nightly: turn off,
+at the same time, the `main` nightly schedules of `vllm-torchtpu-release` and
+`vllm-torchtpu-nightly-image` (both push untested images over the qualified
+ones) and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
+the nightly suites and, with `KUBE_OWNS_NIGHTLY=1`, pushes the support
+matrices).
 
 Each nightly and release image carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no

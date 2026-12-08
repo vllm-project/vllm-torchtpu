@@ -74,11 +74,7 @@ print("vllm_torchtpu", vllm_torchtpu.__file__, "vllm", md.version("vllm"))
   fi
 
   echo "--- :docker: Pushing ${image}"
-  docker push "${image}"
-  repo="${image%:*}"
-  ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${image}" \
-    | grep -m 1 "^${repo}@sha256:")" \
-    || die "no ${repo} digest after the push."
+  ref="$(push_and_digest "${image}")"
   buildkite-agent meta-data set "nightly-candidate-${target}" "${ref}"
   ROWS+="| ${target} | \`${image}\` | \`$(digest_of "${ref}")\` |"$'\n'
 

@@ -186,3 +186,97 @@ dockerhub_login() {
 digest_of() {
     echo "${1##*@}"
 }
+
+# Push <image:tag> and print the digest reference the registry gave it. Push
+# output goes to stderr, so `ref="$(push_and_digest ...)"` gets only the ref.
+push_and_digest() {
+    local image_tag="$1" ref
+    docker push "${image_tag}" >&2
+    ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${image_tag}" \
+        | grep -m 1 "^${image_tag%:*}@sha256:")" \
+        || die "no ${image_tag%:*} digest after the push."
+    echo "${ref}"
+}
+
+# Build <target> as <image:tag> (more build_image.sh arguments after it), then
+# push_and_digest it.
+build_and_push() {
+    local target="$1" image_tag="$2"
+    shift 2
+    ./docker/build_image.sh --target "${target}" -t "${image_tag}" "$@" >&2
+    push_and_digest "${image_tag}"
+}
+
+# Copy <src> (a digest reference) to every tag after it. --prefer-index=false
+# copies the manifest as it is, so each tag serves <src>'s exact digest.
+copy_by_digest() {
+    local src="$1" tag args=()
+    shift
+    for tag in "$@"; do
+        args+=(--tag "${tag}")
+    done
+    docker buildx imagetools create --prefer-index=false "${args[@]}" "${src}"
+}
+
+# The manifest digest the registry serves for <ref>.
+registry_digest() {
+    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])'
+}
+
+# The value of label <key> on image <ref>: nothing if the image does not exist
+# or has no such label. Any other failure to read it (auth, network, a bad
+# response) dies, so a caller can never mistake "could not read" for "none".
+# Handles both a single-platform image and an index.
+image_label() {
+    local ref="$1" key="$2" out err
+    err="$(mktemp)"
+    if ! out="$(docker buildx imagetools inspect "${ref}" --format '{{json .Image}}' 2>"${err}")"; then
+        if grep -qiE ": not found$|manifest unknown|name unknown" "${err}"; then
+            rm -f "${err}"
+            return 0
+        fi
+        cat "${err}" >&2
+        rm -f "${err}"
+        die "cannot read ${ref} to check its ${key}."
+    fi
+    rm -f "${err}"
+    printf '%s' "${out}" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+images = [data] if "config" in data or "rootfs" in data else list(data.values())
+labels = (images[0].get("config") or {}).get("Labels") or {} if images else {}
+print(labels.get(sys.argv[1], ""))
+' "${key}" || die "cannot parse the labels of ${ref}."
+}
+
+# How commit <new> orders against commit <current> in this checkout's history:
+# prints "first" (no <current>), "same", "newer" or "older", and dies on
+# diverged histories or a commit it can't fetch. Unshallows a shallow checkout
+# first, since ordering needs the history between the two.
+commit_order() {
+    local new="$1" current="$2"
+    if [[ -z "${current}" ]]; then
+        echo first
+        return 0
+    fi
+    if [[ "${current}" == "${new}" ]]; then
+        echo same
+        return 0
+    fi
+    if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+        git fetch --quiet --unshallow origin >&2 \
+            || die "cannot unshallow the checkout to order ${current} against ${new}."
+    fi
+    if ! git cat-file -e "${current}^{commit}" 2>/dev/null; then
+        git fetch --quiet origin "${current}" >&2 \
+            || die "cannot fetch ${current} to order it against ${new}."
+    fi
+    if git merge-base --is-ancestor "${current}" "${new}"; then
+        echo newer
+    elif git merge-base --is-ancestor "${new}" "${current}"; then
+        echo older
+    else
+        die "${current} and ${new} are on diverged histories."
+    fi
+}
