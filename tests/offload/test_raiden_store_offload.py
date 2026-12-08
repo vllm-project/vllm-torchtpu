@@ -513,6 +513,7 @@ class TestConstructionGuards(unittest.TestCase):
         vllm_config = MagicMock()
         vllm_config.kv_events_config.enable_kv_cache_events = True
         vllm_config.model_config.is_hybrid = False
+        vllm_config.additional_config = {}
         kv_cache_config = MagicMock()
         kv_cache_config.kv_cache_groups = []
         config = MagicMock()
@@ -1325,11 +1326,15 @@ class TestSchedulerFenceFlow(unittest.TestCase):
 class _FakeFinishedRequest:
     """Request stand-in for the finished-request store path."""
 
-    def __init__(self, req_id, num_tokens, num_computed_tokens, status):
+    def __init__(
+        self, req_id, num_tokens, num_computed_tokens, status, num_prompt_tokens=None
+    ):
         self.request_id = req_id
         self.num_tokens = num_tokens
         self.num_computed_tokens = num_computed_tokens
-        self.num_prompt_tokens = num_tokens
+        self.num_prompt_tokens = (
+            num_tokens if num_prompt_tokens is None else num_prompt_tokens
+        )
         self.status = status
         self.kv_transfer_params = None
 
@@ -1484,12 +1489,16 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         self.assertIn("r1", sched._req_status)
 
     def test_normally_finished_request_keys_untouched(self):
-        # Normal completion: computed = num_tokens - 1, both chunks backed by blocks.
+        # Normal completion: an 8-token prompt and one output token, computed =
+        # num_tokens - 1, both chunks backed by blocks. Upstream caps a finished
+        # request at num_computed_tokens, so the prompt must be fully computed.
         from vllm.v1.request import RequestStatus
 
         store = FakeKVCacheStore()
         sched = self._make_sched(make_manager(store))
-        req = _FakeFinishedRequest("r1", 8, 7, RequestStatus.FINISHED_STOPPED)
+        req = _FakeFinishedRequest(
+            "r1", 9, 8, RequestStatus.FINISHED_STOPPED, num_prompt_tokens=8
+        )
         keys = [_key(0), _key(1)]
         self._track(sched, req, keys, [1, 2])
         jobs = sched._build_store_jobs(self._sched_output("r1"))
@@ -2798,6 +2807,13 @@ class TestNamespace(unittest.TestCase):
         self.assertNotEqual(
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
+        # In-graph RoPE salts the namespace; the table mode keeps its keys.
+        self.assertEqual(
+            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=False)
+        )
+        self.assertNotEqual(
+            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=True)
+        )
 
     def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
         from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
@@ -3332,7 +3348,12 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         )
 
     def _spec(
-        self, kv_cache_config, recorded_configs, world_size=4, speculative_config=None
+        self,
+        kv_cache_config,
+        recorded_configs,
+        world_size=4,
+        speculative_config=None,
+        additional_config=None,
     ):
         from vllm_torchtpu.offload import raiden_store as rs
 
@@ -3351,6 +3372,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 tokens_per_block=self.BLOCK_SIZE,
                 patch_geometry=False,
                 speculative_config=speculative_config,
+                additional_config=additional_config,
             )
 
     def test_vllm_planned_tensors_hold_every_leaf_page(self):
@@ -3598,6 +3620,23 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         self.assertNotEqual(
             base, self._spec(scheduler_config, [worker_config] * 4).key_namespace
         )
+
+    def test_rope_in_graph_reaches_the_namespace(self):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        worker_config = self._worker_config()
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+
+        def namespace(additional_config):
+            return self._spec(
+                scheduler_config,
+                [worker_config] * 4,
+                additional_config=additional_config,
+            ).key_namespace
+
+        table = namespace({})
+        self.assertEqual(table, namespace({"tpu_rope_in_graph": False}))
+        self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
 
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):
@@ -3862,6 +3901,7 @@ def _build_spec(
     tokens_per_block=64,
     patch_geometry=True,
     speculative_config=None,
+    additional_config=None,
 ):
     """A real TPURaidenStoreOffloadingSpec over stub configs. With
     `patch_geometry`, kernel geometry, the block-major contract, and the
@@ -3901,6 +3941,7 @@ def _build_spec(
     vllm_config.model_config.quantization = None
     vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
     vllm_config.speculative_config = speculative_config
+    vllm_config.additional_config = additional_config or {}
     vllm_config.parallel_config.data_parallel_rank = (
         (0 if dp_rank_local is None else dp_rank_local) if dp_rank is None else dp_rank
     )
@@ -4928,7 +4969,7 @@ class TestDivergedHybridHitLookup(unittest.TestCase):
         self.assertEqual(list(job.dst_spec.block_ids), [11, 12, 13, 23])
         (status,) = self.scheduler._jobs.values()
         loaded = {self._key(self.ATTN, chunk) for chunk in (1, 2, 3)}
-        self.assertEqual(status.keys, loaded | {self._key(self.MAMBA, 3)})
+        self.assertEqual(set(status.keys), loaded | {self._key(self.MAMBA, 3)})
         # prepare_load pinned the Mamba state's host blocks for the transfer.
         for sub_hash in sub_hashes(self._key(self.MAMBA, 3)):
             self.assertEqual(self.store.entries[sub_hash].pin_count, 1)
@@ -5048,6 +5089,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
             prefix_cache_retention_interval=None, enable_prefix_caching=True
         ),
         speculative_config=None,
+        num_hash_lookahead_tokens=0,
         parallel_config=SimpleNamespace(world_size=2, decode_context_parallel_size=1),
     )
     return spec, vllm_config, kv_cache_config

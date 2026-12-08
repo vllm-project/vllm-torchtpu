@@ -52,11 +52,13 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -83,6 +85,46 @@ def _configure_tpu_process_env(
         os.environ["WORLD_SIZE"] = str(world_size)
     else:
         os.environ.pop("WORLD_SIZE", None)
+
+
+def _reconcile_tpu_visible_device_paths(local_world_size: int) -> None:
+    """Clear an inherited ``TPU_VISIBLE_DEVICE_PATHS`` when per-rank binding applies.
+
+    ``libtpu`` prioritizes ``TPU_VISIBLE_DEVICE_PATHS`` over ``TPU_VISIBLE_CHIPS``
+    and opens every listed path inside each process, so a pod-wide list breaks
+    per-rank device binding, device-order overrides, and rank offsets. Clear the
+    list when multiple ranks share the host, when more than one path is listed,
+    or when ``VLLM_TPU_DEVICE_ORDER``, ``TPU_LOCAL_RANK_OFFSET``, or
+    ``DEBUG_TPU_LOCAL_RANK_OFFSET`` is set so ``TPU_VISIBLE_CHIPS`` selects the
+    device.
+    """
+    raw_paths = envs.TPU_VISIBLE_DEVICE_PATHS
+    if not raw_paths:
+        return
+    paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+    reasons: list[str] = []
+    if local_world_size > 1:
+        reasons.append(f"local_world_size={local_world_size}")
+    if len(paths) > 1:
+        reasons.append(f"multiple device paths ({len(paths)})")
+    if envs.VLLM_TPU_DEVICE_ORDER:
+        reasons.append(f"VLLM_TPU_DEVICE_ORDER={envs.VLLM_TPU_DEVICE_ORDER!r}")
+    if envs.TPU_LOCAL_RANK_OFFSET:
+        reasons.append(f"TPU_LOCAL_RANK_OFFSET={envs.TPU_LOCAL_RANK_OFFSET}")
+    if envs.DEBUG_TPU_LOCAL_RANK_OFFSET:
+        reasons.append(
+            f"DEBUG_TPU_LOCAL_RANK_OFFSET={envs.DEBUG_TPU_LOCAL_RANK_OFFSET}"
+        )
+    if not reasons:
+        return
+    os.environ.pop("TPU_VISIBLE_DEVICE_PATHS", None)
+    logger.warning_once(
+        "TPUWorker | Clearing TPU_VISIBLE_DEVICE_PATHS=%r (%s); each rank "
+        "binds its device through TPU_VISIBLE_CHIPS, which needs every TPU "
+        "device node of the host to be visible to this process.",
+        raw_paths,
+        ", ".join(reasons),
+    )
 
 
 def _release_free_host_heap() -> None:
@@ -153,6 +195,10 @@ class TPUWorker(WorkerBase):
         devices=None,
         ip: str = "localhost",
     ):
+        # Arm this process's tpu_compile functions (tpu_compile options, all
+        # off by default) before any compiled function can run.
+        compile_options.apply(vllm_config)
+
         from vllm_torchtpu import patch_registry
 
         patch_registry.apply("worker_init")
@@ -384,6 +430,7 @@ class TPUWorker(WorkerBase):
                 init_rank = binding.init_rank
                 init_world = binding.init_world_size
                 dist_init_method = self.distributed_init_method
+            tpu_device_local_world = binding.slice_local_world_size
             local_rank_for_init = binding.init_local_rank
             dist_world_size = binding.world_size
             logger.info(
@@ -439,6 +486,7 @@ class TPUWorker(WorkerBase):
                 local_rank_for_init = binding.init_local_rank
                 dist_world_size = binding.world_size
                 os.environ.update(binding.as_env())
+                tpu_device_local_world = binding.local_world_size
             else:
                 local_world = os.environ.get("LOCAL_WORLD_SIZE") or pc.world_size
                 local_rank_for_init = int(self.local_rank)
@@ -465,6 +513,7 @@ class TPUWorker(WorkerBase):
                 _configure_tpu_process_env(
                     self.rank, tpu_local_rank_env, pc.world_size, tpu_local_world
                 )
+                tpu_device_local_world = tpu_local_world
             if envs.TPU_LOCAL_RANK_OFFSET:
                 logger.info(
                     "TPU local-rank offset binding | rank=%d local_rank=%d "
@@ -475,6 +524,8 @@ class TPUWorker(WorkerBase):
                     binding.local_rank,
                     binding.local_world_size,
                 )
+
+        _reconcile_tpu_visible_device_paths(tpu_device_local_world)
 
         if not self.devices:
             self.devices = [torch.device("tpu")]
@@ -618,8 +669,10 @@ class TPUWorker(WorkerBase):
         else:
             self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
-        # VLLM directive of the percentage of HBM memory the model executor can use
-        gpu_memory_utilization = self.cache_config.gpu_memory_utilization
+        # VLLM directive of the percentage of HBM memory the model executor can use.
+        # gpu_memory_utilization is None when unset; the resolved value applies
+        # its default.
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
 
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
@@ -892,7 +945,11 @@ class TPUWorker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm_torchtpu import patch_registry
 
-        patch_registry.apply("model_load", model_config=self.model_config)
+        patch_registry.apply(
+            "model_load",
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+        )
         self.model_runner.load_model()
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
@@ -919,6 +976,12 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        if cpu_pinning.enabled(self.vllm_config):
+            if self.parallel_config.numa_bind:
+                # The user bound the worker with --numa-bind; keep that.
+                logger.info("CPU pin skipped: --numa-bind is set")
+            else:
+                cpu_pinning.apply(self.rank, self.local_rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -979,6 +1042,10 @@ class TPUWorker(WorkerBase):
         self.model_runner.prewarm_kv_offload_shape(p)
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # Configure helper cache after profile_run so unpinned-KV startup
+        # keeps profile_run's helper sweep on the plain backend; pinned-KV runs
+        # skip profile_run and cache all helper compiles in capture_model.
+        helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)

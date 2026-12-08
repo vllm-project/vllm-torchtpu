@@ -117,7 +117,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
@@ -1601,6 +1601,7 @@ def derive_offload_namespace(
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
+    rope_in_graph: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1619,6 +1620,8 @@ def derive_offload_namespace(
       geometry (`multi_shapes_kv_leaf_counts`), when there are any.
     - Speculative decoding: the drafter model and revision, whose K/V layers
       are stored with the target's.
+    - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
+      cos/sin values that rotate K before it is stored.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1677,6 +1680,10 @@ def derive_offload_namespace(
     if drafter_model is not None:
         # Two drafters of one geometry store different K/V.
         material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
+    if rope_in_graph:
+        # In-graph cos/sin are not bit-identical to the table, so K rotated in
+        # one mode must not be loaded by an engine running the other.
+        material_fields += ("tpu-raiden-offload-ns6-rope-in-graph",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -1904,8 +1911,17 @@ def resolve_attention_geometry(
     """
     from vllm.v1.kv_cache_interface import AttentionSpec
 
+    from vllm_torchtpu.kv_cache_materializer import compresses_rows
+
     groups = kv_cache_config.kv_cache_groups
     assert groups, "TPURaidenOffloadingConnector: no KV cache groups"
+    # The geometry below is derived from the full `block_size`, while a
+    # row-compressing spec's page stores block_size // tokens_per_state rows.
+    if any(compresses_rows(g.kv_cache_spec) for g in groups):
+        raise NotImplementedError(
+            "TPURaidenOffloadingConnector does not support attention specs whose "
+            "page stores block_size // tokens_per_state rows"
+        )
 
     if len(groups) == 1:
         spec0 = groups[0].kv_cache_spec
@@ -2299,13 +2315,13 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             self._stop_registration.wait(delay)
             delay = min(delay * 2, 5.0)
 
-    def submit_store(self, job_id, src_spec, dst_spec) -> bool:
+    def submit_store(self, job_id, device_ptrs, dst_spec) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_store reached a worker; "
             "transfers are controller-driven and jobs must be stripped scheduler-side"
         )
 
-    def submit_load(self, job_id, src_spec, dst_spec, expedited=False) -> bool:
+    def submit_load(self, job_id, src_spec, device_ptrs, expedited=False) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_load reached a worker; transfers are "
             "controller-driven and jobs must be stripped scheduler-side"
@@ -2887,6 +2903,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if speculative_config is None
                 else (speculative_config.model, speculative_config.revision)
             ),
+            rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.

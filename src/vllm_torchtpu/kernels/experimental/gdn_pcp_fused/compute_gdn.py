@@ -28,7 +28,7 @@ def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
     return x / norm
 
 
-def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
+def get_mask_dtype(dtype: jnp.dtype) -> jax.typing.DTypeLike:
     match jnp.dtype(dtype).itemsize:
         case 4:
             return jnp.int32
@@ -202,6 +202,8 @@ def chunked_gdn_per_seq(
 
     # [num_v_heads, 1, chunk]
     g_cum_sum_log_t = fused_transpose_broadcast(g_cum_sum_log, src_dim=1, dst_dim=2)
+    # Transpose beta upfront alongside g_cum_sum_log_t so column-scaling k_k_t
+    # stays lane-local on the VPU instead of row-scaling via XLU broadcasts.
     beta_t = fused_transpose_broadcast(beta_large, src_dim=1, dst_dim=2)
     # [num_v_heads, chunk, chunk]
     g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t

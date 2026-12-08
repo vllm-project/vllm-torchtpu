@@ -21,7 +21,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.forward_context import get_forward_context
 
 if TYPE_CHECKING:

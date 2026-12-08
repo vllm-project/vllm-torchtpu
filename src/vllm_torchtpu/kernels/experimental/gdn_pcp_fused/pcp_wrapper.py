@@ -1042,6 +1042,38 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
             unroll=False,
         )
 
+    def _stage_prologue() -> None:
+        p_id = pl.program_id(0)
+        stage = stage_metadata_ref.tile_stage[p_id]
+        is_stage_start = p_id == stage_metadata_ref.first_tile[stage]
+
+        @pl.when(is_stage_start)
+        def _start_stage() -> None:
+            _wait_qkv_recv(stage)
+            next_stage = stage + 1
+
+            @pl.when(next_stage < active_stages)
+            def _prefetch_next_stage() -> None:
+                # Usually the preceding GDN tiles keep projection ahead.  A
+                # highly imbalanced ragged batch can expose too few tiles; in
+                # that case project only the live rank's exact missing prefix
+                # before its QKV communication reads the HBM blocks.
+                _run_projection_catchup(next_stage)
+
+                @pl.when(stage > 0)
+                def _reuse_slot() -> None:
+                    _wait_qkv_send(stage - 1, active_stages)
+                    barrier_slot = lax.rem(stage, 2)
+                    _all_rank_barrier(
+                        barrier_sems.at[barrier_slot],
+                        rank,
+                        pcp_size,
+                        mesh_axis_names=mesh_axis_names,
+                        pcp_axis_name=pcp_axis_name,
+                    )
+
+                _start_qkv_stage(next_stage)
+
     def _compute_gdn_tile_and_exchange_output(
         b_slot_ref,
         a_slot_ref,
@@ -1062,6 +1094,10 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
         output_send_sems,
         output_recv_sems,
     ) -> None:
+        # JAX 0.12 removed emit_pipeline's body_prologue hook; running the stage
+        # prologue here stays inside scheduler.grid_env() right after copy_in /
+        # wait_in and before any tile work.
+        _stage_prologue()
         p_id = pl.program_id(0)
         stage = stage_metadata_ref.tile_stage[p_id]
         stage_first_tile = stage_metadata_ref.first_tile[stage]
@@ -1235,38 +1271,6 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
         ),
     )
 
-    def _stage_prologue() -> None:
-        p_id = pl.program_id(0)
-        stage = stage_metadata_ref.tile_stage[p_id]
-        is_stage_start = p_id == stage_metadata_ref.first_tile[stage]
-
-        @pl.when(is_stage_start)
-        def _start_stage() -> None:
-            _wait_qkv_recv(stage)
-            next_stage = stage + 1
-
-            @pl.when(next_stage < active_stages)
-            def _prefetch_next_stage() -> None:
-                # Usually the preceding GDN tiles keep projection ahead.  A
-                # highly imbalanced ragged batch can expose too few tiles; in
-                # that case project only the live rank's exact missing prefix
-                # before its QKV communication reads the HBM blocks.
-                _run_projection_catchup(next_stage)
-
-                @pl.when(stage > 0)
-                def _reuse_slot() -> None:
-                    _wait_qkv_send(stage - 1, active_stages)
-                    barrier_slot = lax.rem(stage, 2)
-                    _all_rank_barrier(
-                        barrier_sems.at[barrier_slot],
-                        rank,
-                        pcp_size,
-                        mesh_axis_names=mesh_axis_names,
-                        pcp_axis_name=pcp_axis_name,
-                    )
-
-                _start_qkv_stage(next_stage)
-
     @pl.with_scoped(
         allocations=(
             b_alloc,
@@ -1326,7 +1330,6 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
                 output_recv_sems,
             ),
             allocations=allocations,
-            body_prologue=_stage_prologue,
         )
 
         # If the live batch did not expose enough GDN tiles to hide all of its
