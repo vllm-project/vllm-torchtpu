@@ -171,6 +171,27 @@ class TestAnnotateNightlyFailures(unittest.TestCase):
         self.assertIn("#### Performance: passed", body)
         self.assertNotIn("[cpu]", body)
 
+    def test_trigger_without_step_key_is_matched_by_pipeline(self) -> None:
+        jobs = []
+        for job in PARENT["jobs"]:
+            job = dict(job)
+            job.pop("step_key", None)
+            jobs.append(job)
+        build = {"jobs": jobs}
+        children = {
+            f"{API}/vllm-torchtpu-functional/builds/3": child(
+                "vllm-torchtpu-functional", 3, "passed", []
+            ),
+            f"{API}/vllm-torchtpu-performance/builds/5": child(
+                "vllm-torchtpu-performance", 5, "passed", []
+            ),
+        }
+        results = anf.collect(build, children.__getitem__)
+        self.assertEqual(
+            [r.pipeline for r in results],
+            ["vllm-torchtpu-functional", "vllm-torchtpu-performance"],
+        )
+
     def test_all_passed_is_success(self) -> None:
         responses = {
             f"{API}/vllm-torchtpu-nightly/builds/12": PARENT,

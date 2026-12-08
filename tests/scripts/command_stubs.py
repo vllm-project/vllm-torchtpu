@@ -56,7 +56,9 @@ def write_stub(bin_dir: pathlib.Path, cmd: str, body: str) -> None:
 def read_calls(log_path: pathlib.Path) -> list[dict[str, object]]:
     if not log_path.exists():
         return []
-    return [json.loads(line) for line in log_path.read_text().splitlines()]
+    return [
+        json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()
+    ]
 
 
 def docker_calls(calls: list[dict[str, object]], subcmd: str) -> list[list[str]]:
@@ -86,5 +88,7 @@ def agent_calls(
     return [
         c
         for c in calls
-        if c["cmd"] == "buildkite-agent" and c["args"][: len(prefix)] == list(prefix)
+        if c["cmd"] == "buildkite-agent"
+        and isinstance(c["args"], list)
+        and c["args"][: len(prefix)] == list(prefix)
     ]

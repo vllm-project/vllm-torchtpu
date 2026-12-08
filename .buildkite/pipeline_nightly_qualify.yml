@@ -80,6 +80,10 @@ steps:
       - qualify_performance
     concurrency: 1
     concurrency_group: vllm-torchtpu-nightly-promote
+    # A retry after it passed would upload pipeline_nightly_publish.yml again.
+    retry:
+      manual:
+        permit_on_passed: false
     agents:
       queue: cpu_64_core
     commands:

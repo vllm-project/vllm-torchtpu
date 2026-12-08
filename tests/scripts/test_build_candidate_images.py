@@ -17,6 +17,7 @@ hands its `docker build` to the stub)."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
 import shutil
@@ -105,8 +106,6 @@ sys.exit(subprocess.call(args[1:]))
 
 
 def _ref(target: str) -> str:
-    import hashlib
-
     repo = f"{_GAR}/vllm-torchtpu-{target}"
     return f"{repo}@sha256:" + hashlib.sha256(repo.encode()).hexdigest()
 
