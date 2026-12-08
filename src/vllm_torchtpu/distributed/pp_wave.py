@@ -113,6 +113,7 @@ stage that must drain before each hand-off drains on a helper thread:
   launch failure from the helper thread.
 """
 
+import math
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -121,6 +122,12 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.distributed.pp_buffered import (
+    HIDDEN_STATES,
+    RESIDUAL,
+    _fence,
+    _flush,
+)
 from vllm_torchtpu.distributed.pp_shift import get_or_create_pp_mesh, pp_permute_op
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
@@ -130,19 +137,21 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# The intermediate tensors every stage passes on.
-HIDDEN_STATES = "hidden_states"
-RESIDUAL = "residual"
 
+def hbm_reserve_bytes(
+    max_rows: int,
+    template: dict[str, tuple[tuple[int, ...], torch.dtype]],
+) -> int:
+    """An upper bound on the device memory a stage's wave hand-off holds beyond
+    the model and the KV cache: ``zeros``, one padded outgoing/pending copy, and
+    one permute receive buffer per carried tensor at ``max_rows`` rows."""
 
-def pp_rank_flags(parallel_config: Any) -> tuple[bool, bool]:
-    """(is_first_stage, is_last_stage) for this worker."""
-    if parallel_config.pipeline_parallel_size <= 1:
-        return True, True
-    from vllm.distributed.parallel_state import get_pp_group
+    def row_bytes(key: str) -> int:
+        shape, dtype = template[key]
+        return math.prod(shape) * dtype.itemsize
 
-    group = get_pp_group()
-    return bool(group.is_first_rank), bool(group.is_last_rank)
+    carried = [key for key in template if key != RESIDUAL]
+    return 3 * max_rows * sum(row_bytes(key) for key in carried)
 
 
 def stage_chips() -> int:
@@ -185,22 +194,6 @@ def _launch_now(op, carried: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ..
     out = (out,) if isinstance(out, torch.Tensor) else tuple(out)
     sync.synchronize(list(out), wait=False)
     return out
-
-
-def _flush(tensors: tuple[torch.Tensor, ...]) -> None:
-    """Submits the pending ops producing ``tensors`` without blocking."""
-    from torch_tpu._internal.sync import sync
-
-    sync.synchronize(list(tensors), wait=False)
-
-
-def _fence() -> "TpuEvent":
-    """Records a device event for all work submitted so far."""
-    from torch_tpu._internal.stream.streams import TpuEvent
-
-    event = TpuEvent()
-    event.record()
-    return event
 
 
 class PPWave:
