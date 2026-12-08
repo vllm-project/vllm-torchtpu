@@ -261,7 +261,13 @@ def compressor_forward(
     state_cache: jax.Array | None = None,  # [num_pages, state_page_size, 4, 128] uint8
     seq_along_lane: bool = False,  # indexer only: `cache` is SEQ_ALONG_LANE
 ) -> tuple[jax.Array, jax.Array | None, jax.Array]:
-    """Projects, saves state, then compresses and stores the boundary records."""
+    """Projects, saves state, then compresses and stores the boundary records.
+
+    When ``cos_sin`` is provided, row ``t`` must hold the FP32 cos/sin values
+    for the block-start position ``(positions[t] // compress_ratio) *
+    compress_ratio`` (not raw ``positions[t]``), matching the compressed-block
+    RoPE position the kernel applies.
+    """
     num_tokens = positions.shape[0]
     num_reqs = query_start_loc.shape[0] - 1
     shares_buffer = state_cache is None

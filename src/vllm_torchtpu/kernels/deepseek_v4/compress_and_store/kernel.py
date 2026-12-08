@@ -395,6 +395,11 @@ def compress_norm_rope_store(
 ) -> tuple[jax.Array, jax.Array | None]:
     """Compresses, normalizes, applies RoPE and stores to cache.
 
+    When ``cos_sin`` is provided, row ``t`` must hold the FP32 cos/sin values
+    for the block-start position ``(positions[t] // compress_ratio) *
+    compress_ratio`` (not raw ``positions[t]``), matching the compressed-block
+    RoPE position applied to each boundary record.
+
     With `seq_along_lane` (CSA indexer only), `cache` is the SEQ_ALONG_LANE
     `[num_pages, SAL_SUBLANE_GROUPS, SLOT_PACK, SAL_PAGE_SIZE]` =
     `[num_pages, 33, 4, 256]` array (32 fp8 sublane groups + 1 scale group,

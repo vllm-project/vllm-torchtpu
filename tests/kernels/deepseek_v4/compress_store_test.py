@@ -35,8 +35,6 @@ from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     project_and_save_state_ref as proj_and_save_state_ref,
 )
 
-pytestmark = pytest.mark.tpu_test
-
 
 def generate_kv_slot_mapping(
     num_boundary_tokens: int,
@@ -115,6 +113,7 @@ def normalize_bf16_words_zero_sign(words):
     return jax.lax.bitcast_convert_type(lo | (hi << 16), jnp.int32)
 
 
+@pytest.mark.tpu_test
 class CompressStoreTest(jtu.JaxTestCase):
     def run_compress_store_correctness(
         self,
@@ -926,6 +925,8 @@ class CompressStoreTest(jtu.JaxTestCase):
     def test_compress_store_seq_along_lane(self, cfg):
         self.run_seq_along_lane_matches_head_along_sublane(**cfg)
 
+
+class CompressStoreCosSinCpuTest(jtu.JaxTestCase):
     def test_prepare_boundary_batch_scatters_cos_sin(self):
         # Token 0: decode boundary -> dest 0 (K=1 -> K_aligned=4, pads 1..3).
         # Token 1: non-boundary decode -> dropped.
