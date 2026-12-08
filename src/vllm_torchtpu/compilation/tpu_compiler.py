@@ -48,7 +48,7 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, model_features, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
@@ -610,6 +610,11 @@ def compute_tpu_compilation_hash(
             else None,
         },
     }
+    # Shared features a model directory turned on (model_features) can change
+    # a graph without changing the config; with none on the key is unchanged.
+    features = model_features.non_default()
+    if features:
+        factors["model_features"] = features
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
