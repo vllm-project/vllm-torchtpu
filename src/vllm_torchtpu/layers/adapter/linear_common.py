@@ -23,7 +23,14 @@ from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
-from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    xla_prequantized_matmul,
+    xla_quantized_matmul,
+)
+from vllm_torchtpu.layers.adapter.prequant_registry import (
+    is_fuse_norm_quant_enabled,
+    lookup_prequantized,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -159,6 +166,36 @@ def _get_quantized_matmul_op() -> Callable:
         return op
 
 
+def _quantized_matmul_prequant_bf16_jax(
+    x_q: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_s: jax.Array
+) -> jax.Array:
+    """Per-channel FP8 contraction on pre-quantized `[m, k]` activations."""
+    return xla_prequantized_matmul(
+        x_q, x_scale, w_q, w_s, out_dtype=jnp.bfloat16
+    )
+
+
+def _fake_quantized_matmul_prequant(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_q: torch.Tensor,
+    w_s: torch.Tensor,
+) -> torch.Tensor:
+    del x_scale, w_s
+    return torch.empty(
+        x_q.shape[0], w_q.shape[-1], dtype=torch.bfloat16, device=x_q.device
+    )
+
+
+# Built at import time (no Lock) so TorchDynamo fullgraph traces never hit a
+# Lock on first call.
+_quantized_matmul_prequant_op = pallas.jax_op(
+    "pallas::quantized_matmul_prequant_bf16_kernel",
+    _quantized_matmul_prequant_bf16_jax,
+)
+_quantized_matmul_prequant_op.register_fake(_fake_quantized_matmul_prequant)
+
+
 def quantized_matmul(
     x: torch.Tensor,
     w_q: torch.Tensor,
@@ -180,6 +217,19 @@ def quantized_matmul(
         )
 
     orig_out_shape = (*x.shape[:-1], w_q.shape[-1])
+    if (
+        is_fuse_norm_quant_enabled()
+        and x.ndim == 2
+        and w_s.ndim == 1
+        and not (0 < x.shape[0] <= w8a16_max_rows)
+    ):
+        prequant = lookup_prequantized(x, w_q.dtype)
+        if prequant is not None:
+            x_q, x_scale, out_dtype = prequant
+            if out_dtype == torch.bfloat16:
+                out_2d = _quantized_matmul_prequant_op(x_q, x_scale, w_q, w_s)
+                return out_2d.reshape(orig_out_shape)
+
     x_2d = x.reshape(-1, x.shape[-1])
     out_2d = _get_quantized_matmul_op()(x_2d, w_q, w_s, w8a16_max_rows)
     return out_2d.reshape(orig_out_shape)

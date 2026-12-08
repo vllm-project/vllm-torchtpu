@@ -54,6 +54,8 @@ if TYPE_CHECKING:
     REQUANTIZE_BLOCK_SIZE: int | None = None
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
+    VLLM_TPU_FUSE_NORM_QUANT: bool = False
+    VLLM_TPU_FUSE_NORM_QUANT_BLOCK_M: int = 0
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -620,6 +622,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) keeps W8A8 everywhere.
     "TPU_FP8_LINEAR_W8A16_MAX_ROWS": env_nonnegative_int(
         "TPU_FP8_LINEAR_W8A16_MAX_ROWS", 0
+    ),
+    # Fuse RMSNorm / GemmaRMSNorm (with optional residual add) and dynamic
+    # per-row FP8 activation quantization into a single Pallas TPU kernel pass,
+    # sharing the pre-quantized (x_q, x_scale) tensor with downstream per-channel
+    # FP8 quantized_matmul consumers without redundant HBM round-trips.
+    "VLLM_TPU_FUSE_NORM_QUANT": env_bool("VLLM_TPU_FUSE_NORM_QUANT", False),
+    # Optional block_m override for fused norm+quant Pallas kernels (0 = auto).
+    # Non-zero values must be a multiple of 32 that fits the core VMEM budget;
+    # invalid values raise ValueError.
+    "VLLM_TPU_FUSE_NORM_QUANT_BLOCK_M": env_nonnegative_int(
+        "VLLM_TPU_FUSE_NORM_QUANT_BLOCK_M", 0
     ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(

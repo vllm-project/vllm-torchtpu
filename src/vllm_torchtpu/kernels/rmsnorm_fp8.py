@@ -26,6 +26,11 @@ Data contract:
   ``[M, 128]`` lane-broadcast ``float32`` scales. ``_fused_rmsnorm_fp8_quant``
   slices the scales and returns them as ``[M, 1]``.
 
+- ``fused_add_rmsnorm_fp8_quant`` extends this with an optional ``residual``
+  input/output (rounded to ``bfloat16`` before normalization to match
+  ``ir_ops.fused_add_rms_norm``), an optional ``normed`` ``bfloat16`` output,
+  and row padding/slicing for arbitrary ``M``.
+
 Note: Do not add ``from __future__ import annotations`` in this module so
 downstream custom-op wrappers can inspect live parameter annotations for static
 arguments (``eps``, ``gamma_offset``, ``w8a16_max_rows``,
@@ -69,30 +74,32 @@ def _vmem_limit_bytes(vmem_capacity_bytes: int) -> int:
     return (vmem_capacity_bytes * _VMEM_LIMIT_NUMERATOR) // _VMEM_LIMIT_DENOMINATOR
 
 
-def _validate_fp8_dtype(dtype: jnp.dtype) -> None:
+def _validate_fp8_dtype(
+    dtype: jnp.dtype, caller: str = "fused_rmsnorm_fp8_matmul"
+) -> None:
     resolved = jnp.dtype(dtype)
     if not (jnp.issubdtype(resolved, jnp.floating) and resolved.itemsize == 1):
         raise ValueError(
-            "fused_rmsnorm_fp8_matmul requires a 1-byte floating FP8 dtype, "
-            f"got {resolved}"
+            f"{caller} requires a 1-byte floating FP8 dtype, got {resolved}"
         )
 
 
-def _validate_x_and_gamma(x: jax.Array, gamma: jax.Array) -> tuple[int, int]:
+def _validate_x_and_gamma(
+    x: jax.Array, gamma: jax.Array, caller: str = "fused_rmsnorm_fp8_matmul"
+) -> tuple[int, int]:
     if x.ndim != 2 or x.dtype != jnp.bfloat16:
         raise ValueError(
-            "fused_rmsnorm_fp8_matmul requires 2D bfloat16 input x [M, K], "
+            f"{caller} requires 2D bfloat16 input x [M, K], "
             f"got shape={x.shape}, dtype={x.dtype}"
         )
     m, k = x.shape
     if m <= 0 or k <= 0:
         raise ValueError(
-            "fused_rmsnorm_fp8_matmul requires positive dimensions on x, "
-            f"got shape={x.shape}"
+            f"{caller} requires positive dimensions on x, got shape={x.shape}"
         )
     if gamma.shape != (k,) or gamma.dtype not in (jnp.bfloat16, jnp.float32):
         raise ValueError(
-            "fused_rmsnorm_fp8_matmul requires 1D bfloat16/float32 gamma of "
+            f"{caller} requires 1D bfloat16/float32 gamma of "
             f"shape ({k},), got shape={gamma.shape}, dtype={gamma.dtype}"
         )
     return m, k
@@ -332,3 +339,216 @@ def fused_rmsnorm_fp8_matmul(
     )
     out = out * x_s * jnp.expand_dims(w_s, 0)
     return out.astype(x.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Standalone fused Add + RMSNorm/GemmaRMSNorm + dynamic per-row FP8 quant
+# ---------------------------------------------------------------------------
+
+_DEFAULT_STANDALONE_BM = 64
+_MIN_SCALE = 1e-12
+
+
+def _pad_rows(x: jax.Array, bm: int) -> jax.Array:
+    """Pads 2D array `[m, k]` along axis 0 to a multiple of `bm`."""
+    rem = x.shape[0] % bm
+    return x if rem == 0 else jnp.pad(x, ((0, bm - rem), (0, 0)))
+
+
+def _standalone_tile_bytes(
+    m: int, bm: int, k: int, *, has_residual: bool, return_normed: bool
+) -> int:
+    # Extra bf16 I/O on top of _tile_vmem_bytes: residual in+out (4B) and
+    # normed_bf16 out (2B), double-buffered when m > bm.
+    extra_io_bytes = (4 if has_residual else 0) + (2 if return_normed else 0)
+    io_mult = 2 if m > bm else 1
+    return _tile_vmem_bytes(m, bm, k) + io_mult * extra_io_bytes * bm * k
+
+
+def _select_standalone_bm(
+    m: int,
+    k: int,
+    *,
+    has_residual: bool,
+    return_normed: bool,
+    bm: int | None,
+    vmem_capacity_bytes: int,
+) -> int:
+    """Selects a Pallas row tile `bm` (multiple of 32) fitting VMEM."""
+    limit = _vmem_limit_bytes(vmem_capacity_bytes)
+    if bm is not None and bm > 0:
+        if bm % _FP8_M_ALIGN != 0:
+            raise ValueError(
+                f"bm must be a multiple of {_FP8_M_ALIGN}, got bm={bm}"
+            )
+        req = _standalone_tile_bytes(
+            m, bm, k, has_residual=has_residual, return_normed=return_normed
+        )
+        if req > limit:
+            raise ValueError(
+                f"bm={bm} requires {req} VMEM bytes for k={k}, "
+                f"exceeding limit {limit}"
+            )
+        return bm
+    preferred = min(_DEFAULT_STANDALONE_BM, max(_FP8_M_ALIGN, m))
+    for candidate in (64, 32):
+        if candidate > preferred:
+            continue
+        tile_bytes = _standalone_tile_bytes(
+            m,
+            candidate,
+            k,
+            has_residual=has_residual,
+            return_normed=return_normed,
+        )
+        if tile_bytes <= limit:
+            return candidate
+    return _FP8_M_ALIGN
+
+
+def _xla_add_rmsnorm_fp8_quant(
+    x: jax.Array,
+    gamma: jax.Array,
+    residual: jax.Array | None,
+    *,
+    eps: float,
+    gamma_offset: float,
+    quant_dtype: jnp.dtype,
+    return_normed: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
+    """Pure-XLA reference / fallback for `fused_add_rmsnorm_fp8_quant`."""
+    res_out = None
+    if residual is not None:
+        h = (x.astype(jnp.float32) + residual.astype(jnp.float32)).astype(x.dtype)
+        res_out = h
+    else:
+        h = x
+    normed = _rmsnorm(h, gamma, eps, gamma_offset)
+    x_q, x_scale = quantize_block(
+        normed.astype(jnp.float32), axis=1, target_dtype=quant_dtype
+    )
+    return x_q, x_scale, res_out, (normed if return_normed else None)
+
+
+def fused_add_rmsnorm_fp8_quant(
+    x: jax.Array,
+    gamma: jax.Array,
+    residual: jax.Array | None = None,
+    *,
+    eps: float = 1e-6,
+    gamma_offset: float = 0.0,
+    quant_dtype: jnp.dtype = jnp.float8_e4m3fn,
+    return_normed: bool = True,
+    bm: int | None = None,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
+    """Fuses optional residual add + RMSNorm/GemmaRMSNorm + FP8 row-quant.
+
+    Returns ``(x_q, x_scale, res_out, normed)``; falls back to pure XLA off TPU
+    or when ``K < 128`` or ``K % 128 != 0``.
+    """
+    caller = "fused_add_rmsnorm_fp8_quant"
+    m_orig, k = _validate_x_and_gamma(x, gamma, caller=caller)
+    _validate_fp8_dtype(quant_dtype, caller=caller)
+    if residual is not None and residual.shape != x.shape:
+        raise ValueError(f"residual shape {residual.shape} != x shape {x.shape}")
+    if vmem_capacity_bytes < 0:
+        raise ValueError(
+            f"vmem_capacity_bytes must be >= 0, got {vmem_capacity_bytes}"
+        )
+
+    if jax.default_backend() != "tpu" or k < _LANE_ALIGN or k % _LANE_ALIGN != 0:
+        return _xla_add_rmsnorm_fp8_quant(
+            x, gamma, residual, eps=eps, gamma_offset=gamma_offset,
+            quant_dtype=quant_dtype, return_normed=return_normed,
+        )
+
+    if vmem_capacity_bytes == 0:
+        vmem_capacity_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes)
+
+    tile_bm = _select_standalone_bm(
+        m_orig, k, has_residual=residual is not None,
+        return_normed=return_normed, bm=bm,
+        vmem_capacity_bytes=vmem_capacity_bytes,
+    )
+    x_pad = _pad_rows(x, tile_bm)
+    m_pad = x_pad.shape[0]
+    w_f32 = gamma.astype(jnp.float32)
+    if gamma_offset != 0.0:
+        w_f32 = w_f32 + gamma_offset
+    w_2d = jnp.broadcast_to(w_f32[None, :], (16, k))
+    inv_k = 1.0 / float(k)
+    fp8_max = float(jnp.finfo(quant_dtype).max)
+    inv_fp8_max = 1.0 / fp8_max
+    out_dtype = x.dtype
+    has_res = residual is not None
+
+    def _kernel(*refs):
+        x_ref, w_ref = refs[0], refs[1]
+        idx = 2
+        res_ref = refs[idx] if has_res else None
+        idx += int(has_res)
+        xq_ref, xs_ref = refs[idx], refs[idx + 1]
+        idx += 2
+        res_out_ref = refs[idx] if has_res else None
+        idx += int(has_res)
+        normed_ref = refs[idx] if return_normed else None
+
+        h_f32 = x_ref[...].astype(jnp.float32)
+        if res_ref is not None and res_out_ref is not None:
+            res_bf16 = (h_f32 + res_ref[...].astype(jnp.float32)).astype(
+                out_dtype
+            )
+            res_out_ref[...] = res_bf16
+            h_f32 = res_bf16.astype(jnp.float32)
+
+        mean_sq = jnp.sum(h_f32 * h_f32, axis=-1, keepdims=True) * inv_k
+        normed = h_f32 * jax.lax.rsqrt(mean_sq + eps) * w_ref[0:1, :]
+        if normed_ref is not None:
+            normed_ref[...] = normed.astype(out_dtype)
+
+        max_abs = jnp.max(jnp.abs(normed), axis=-1, keepdims=True)
+        safe_max = jnp.maximum(max_abs, _MIN_SCALE)
+        scale = safe_max * inv_fp8_max
+        xq_ref[...] = jnp.clip(
+            normed * (fp8_max / safe_max), -fp8_max, fp8_max
+        ).astype(quant_dtype)
+        xs_ref[...] = jnp.broadcast_to(scale, (tile_bm, _SCALE_LANES))
+
+    tile_spec = pl.BlockSpec((tile_bm, k), lambda i: (i, 0))
+    scale_spec = pl.BlockSpec((tile_bm, _SCALE_LANES), lambda i: (i, 0))
+    in_specs = [tile_spec, pl.BlockSpec((16, k), lambda i: (0, 0))]
+    call_args: list[jax.Array] = [x_pad, w_2d]
+    if residual is not None:
+        in_specs.append(tile_spec)
+        call_args.append(_pad_rows(residual, tile_bm))
+
+    out_shapes = [
+        jax.ShapeDtypeStruct((m_pad, k), quant_dtype),
+        jax.ShapeDtypeStruct((m_pad, _SCALE_LANES), jnp.float32),
+    ]
+    out_specs = [tile_spec, scale_spec]
+    if has_res:
+        out_shapes.append(jax.ShapeDtypeStruct((m_pad, k), out_dtype))
+        out_specs.append(tile_spec)
+    if return_normed:
+        out_shapes.append(jax.ShapeDtypeStruct((m_pad, k), out_dtype))
+        out_specs.append(tile_spec)
+
+    outs = pl.pallas_call(
+        _kernel,
+        out_shape=out_shapes,
+        grid=(m_pad // tile_bm,),
+        in_specs=tuple(in_specs),
+        out_specs=tuple(out_specs),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
+        ),
+        name="fused_add_rmsnorm_fp8_quant",
+    )(*call_args)
+
+    res_out = outs[2][:m_orig] if has_res else None
+    normed_out = outs[2 + int(has_res)][:m_orig] if return_normed else None
+    return outs[0][:m_orig], outs[1][:m_orig, 0:1], res_out, normed_out
