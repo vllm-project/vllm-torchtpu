@@ -7709,8 +7709,11 @@ class TPURaidenConnectorWorker:
         (`_glm_producer_staging_pages`). A storage holding a pool of unknown
         kind, or a GLM pool under any other GLM transfer, reports 0, which
         keeps it on the full host mirror (see RESHARD_BOUNDED_STAGING_DESIGN.md).
+        So does a storage holding a pool whose class tag
+        TPU_RAIDEN_FULL_MIRROR_TAGS names.
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import class_tag
 
         group_of_layer: dict[str, int] = {}
         for index, group in enumerate(kv_cache_groups or ()):
@@ -7731,9 +7734,13 @@ class TPURaidenConnectorWorker:
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
         full_mirror: set[int] = set()
+        mirror_tags = dist_utils.get_raiden_full_mirror_tags()
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
+            if class_tag(tag) in mirror_tags:
+                full_mirror.add(storage)
+                continue
             if tag.startswith(rpm.TAG_FA):
                 blocks = fa_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):

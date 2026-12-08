@@ -2888,6 +2888,26 @@ class TestTPURaidenConnectorWorker:
                 hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
             assert hints == [0] * 8
 
+    def test_raiden_staging_hints_keep_named_tags_on_full_mirror(self, monkeypatch):
+        groups = (SimpleNamespace(layer_names=("layers.0",)),)
+
+        def pool(tag, storage_index):
+            return SimpleNamespace(
+                tag=tag, layer_name="layers.0", storage_index=storage_index
+            )
+
+        manifest = SimpleNamespace(
+            pools=[pool("mla.nope", 0), pool("mla.rope", 1), pool("dsa.idx", 2)]
+        )
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+        worker.vllm_config.cache_config.block_size = 256
+        worker.vllm_config.parallel_config.decode_context_parallel_size = 16
+        worker.vllm_config.model_config.max_model_len = 1_048_576
+        monkeypatch.setenv("TPU_RAIDEN_FULL_MIRROR_TAGS", "mla.rope, dsa.idx")
+        with patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=True):
+            hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+        assert hints == [256, 0, 0]
+
     def test_v2_stage3_startup_registration_payload_golden(self):
         cases = (
             # role, dp rank, transfer rank, unit replica, data/listener hosts

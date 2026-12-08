@@ -260,6 +260,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING",
     # Where the engine core completes finished offload loads.
     "TPU_RAIDEN_SCHEDULER_COMPLETION",
+    "TPU_RAIDEN_FULL_MIRROR_TAGS",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
     # Stage-3 load submit after the forward dispatch (same submits).
     "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",

@@ -312,6 +312,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
     TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING: bool = False
+    TPU_RAIDEN_FULL_MIRROR_TAGS: str = ""
     TPU_SCHED_KV_PREFETCH_WAITING: int = 0
     TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
@@ -2542,6 +2543,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING": env_bool(
         "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING"
     ),
+    # Pool class tags (comma-separated, e.g. "mla.rope,dsa.idx") whose storages
+    # keep the full host mirror while the others use bounded staging.
+    "TPU_RAIDEN_FULL_MIRROR_TAGS": env_str("TPU_RAIDEN_FULL_MIRROR_TAGS", ""),
     # Decode KV prefetch past a full running set (core/kv_prefetch_scheduler.py):
     # up to this many waiting requests start their remote KV pull while every
     # slot is taken, so a freed slot is refilled on the next step. 0 = off.
