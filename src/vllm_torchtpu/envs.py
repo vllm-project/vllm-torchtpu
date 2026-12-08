@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_PREFILL_LEGACY: bool = False
+    TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA: bool = False
     TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES: bool = False
     TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES: bool = False
     TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS: bool = True
@@ -1262,6 +1263,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SP norm tiling and one-piece packed scales.
     "TPU_MINIMAX_M3_SP_PREFILL_LEGACY": env_bool(
         "TPU_MINIMAX_M3_SP_PREFILL_LEGACY", default=False
+    ),
+    # With TPU_MOE_DECODE_STREAM_FOLD_COMBINE: the
+    # TPU_MOE_DECODE_STREAM_FOLD_RAGGED buckets also fold on the XLA one-hot path
+    # (no route-plan kernel), every routed row in VMEM, as the c32 point serves
+    # (set 1 there). Same values. Default off: those buckets fold only through the
+    # route-plan sublane fold.
+    "TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA": env_bool(
+        "TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA", default=False
     ),
     # Fused DCP-2 decode: the last _LATE_TILES tiles' partials signal their own
     # semaphores, so the LSE merge of the earlier tiles' rows runs while those

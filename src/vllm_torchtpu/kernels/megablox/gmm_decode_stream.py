@@ -854,7 +854,8 @@ def fold_vmem_bytes(num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB) -> i
 
 
 def fold_rcap(
-    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, sublane=False
+    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, sublane=False,
+    ragged=False,
 ) -> int | None:
     """Routed rows the folded kernel keeps in VMEM: all T * topk if they fit,
     else the largest power-of-two multiple of 128 that does (one of the
@@ -862,7 +863,10 @@ def fold_rcap(
     with more valid rows takes the unfolded path. None if 128 rows do not fit
     or the shapes do not suit the fold. ``sublane``: token counts that are
     whole bf16 sublane tiles, with the routed rows rounded up to a 128-row
-    slot block (rows past T * topk are never valid)."""
+    slot block (rows past T * topk are never valid). ``ragged``
+    (TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA, the c32 point's ragged fold): any
+    T in whole 16-row tiles with whole 128-row slot blocks, the last gather
+    tile shorter."""
     size_m = num_tokens * topk
     buckets, _ = plan(size_m, num_tokens)
     mcap = buckets[-1]
@@ -870,7 +874,7 @@ def fold_rcap(
         if num_tokens % _SUB or n != k1:
             return None
         size_m = pl.cdiv(size_m, _SLOT_BLOCK) * _SLOT_BLOCK
-    elif num_tokens % mcap or size_m % _SLOT_BLOCK or n != k1:
+    elif num_tokens % (_SUB if ragged else mcap) or size_m % _SLOT_BLOCK or n != k1:
         return None
     try:
         capacity = pltpu.get_tpu_info().vmem_capacity_bytes

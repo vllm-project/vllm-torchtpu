@@ -183,6 +183,7 @@ def test_switch_defaults_keep_the_dcp4_tree():
         ("TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE", True),
         ("TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES", False),
         ("TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES", False),
+        ("TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA", False),
         ("TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", True),
         ("TPU_MINIMAX_M3_REASONING_FAST_SEARCH", True),
         ("TPU_DRAFT_DCP_SHARED_RANK_BUFFER", True),
@@ -250,3 +251,46 @@ def test_fused_decode_switch_helpers(monkeypatch):
         assert F._late_tiles_enabled() is on
     monkeypatch.setattr(F, "_EARLY_FIRST_COPIES", False)
     assert F._early_copies_enabled() is False
+
+
+def test_fold_ragged_xla_plan_c32(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA (the c32 point) at the c32 served
+    decode MoE shapes (EP8, 18 local slots, K 6144, F 3072, top-4, stream
+    1536:3, FOLD_COMBINE=768, FOLD_RAGGED=192): T192 folds on the XLA path
+    with every routed row in VMEM; off, it stays unfolded (as the c48 tree
+    plans it without the route-plan kernel); T128 folds either way."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream as S
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "768")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", "1536:3@2048")
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda t, *a: t % 128 == 0)
+    _set(monkeypatch, "TPU_MOE_DECODE_STREAM_FOLD_RAGGED", "192")
+    fp4, k, f, g = jnp.float4_e2m1fn, 6144, 3072, 18
+    args = (
+        jax.ShapeDtypeStruct((g, k, 2 * f), fp4),
+        jax.ShapeDtypeStruct((g, f, k), fp4),
+        jax.ShapeDtypeStruct((g, k // 128, 1, 2 * f), jnp.float32),
+        jax.ShapeDtypeStruct((g, f // 128, 1, k), jnp.float32),
+    )
+
+    def plan(t):
+        return M._stream_fold_plan(
+            jax.ShapeDtypeStruct((t, k), jnp.bfloat16), *args,
+            jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
+            activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
+            onehot_moe_permute_threshold=2048, tc_shared=False,
+        )
+
+    _set(monkeypatch, "TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA", False)
+    assert plan(192) is None
+    t128 = plan(128)
+    assert t128 is not None
+    _set(monkeypatch, "TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA", True)
+    assert plan(192) == (1536, 3, 768)
+    assert plan(160) is None  # not listed
+    assert plan(128) == t128

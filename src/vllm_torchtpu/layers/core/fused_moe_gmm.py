@@ -1599,8 +1599,12 @@ def fused_moe_func(
         with_valid_count=_VALID_COUNT_FROM_SORT,
         defer_bounded_permute=fold is not None,
     )
-    if fold is not None and x is not None:
-        fold = None  # the bounded permute did not apply; nothing deferred
+    if fold is not None and x is not None and (
+        not envs.TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA or fold[2] < num_tokens * topk
+    ):
+        # The bounded permute did not apply; nothing deferred. (A ragged XLA
+        # fold keeping every routed row in VMEM never reads x.)
+        fold = None
     if fold is not None:
         valid_count = (
             sorted_valid_count[0]
@@ -1864,6 +1868,21 @@ def _large_fold_rcap() -> int:
     return envs.TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP
 
 
+def _fold_ragged_xla(num_tokens: int) -> bool:
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA on and this bucket listed in
+    TPU_MOE_DECODE_STREAM_FOLD_RAGGED ("1"/"on": every bucket)."""
+    if not envs.TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA:
+        return False
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_RAGGED or "").strip().lower()
+    if raw in ("", "0", "off", "false", "no"):
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    return num_tokens in {
+        int(x) for x in raw.replace("/", ",").split(",") if x.strip()
+    }
+
+
 def _stream_fold_plan(
     hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, *, topk,
     activation, rhs_quant_dtype, padded_hidden_size,
@@ -1885,6 +1904,12 @@ def _stream_fold_plan(
     stream = _decode_stream_spec()
     num_tokens, hidden_size = hidden_states.shape
     rows = num_tokens * topk
+    # TPU_MOE_DECODE_STREAM_FOLD_RAGGED_XLA (the c32 point): the listed
+    # TPU_MOE_DECODE_STREAM_FOLD_RAGGED buckets fold on the XLA one-hot path
+    # too (no bounded one-hot kernels: only when every routed row stays in
+    # VMEM, so the cond's unfolded branch is never needed).
+    ragged_xla = not sublane and _fold_ragged_xla(num_tokens)
+    bounded = _use_bounded_onehot(num_tokens, rows, hidden_states)
     if (
         stream is None
         or num_tokens > _fold_max_tokens()
@@ -1898,7 +1923,7 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not (sublane or _use_bounded_onehot(num_tokens, rows, hidden_states))
+        or not (sublane or bounded or ragged_xla)
     ):
         return None
     chunk, slots, max_m = stream
@@ -1914,9 +1939,11 @@ def _stream_fold_plan(
         max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap, sublane=sublane,
+        max_rcap, sublane=sublane, ragged=ragged_xla,
     )
     if rcap is None:
+        return None
+    if ragged_xla and not bounded and not sublane and rcap < rows:
         return None
     if (num_tokens, rcap) not in _fold_logged:
         _fold_logged.add((num_tokens, rcap))
