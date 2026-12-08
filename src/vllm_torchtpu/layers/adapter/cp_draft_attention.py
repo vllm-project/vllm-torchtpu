@@ -690,9 +690,16 @@ def attend_pages(
     k_mult = sm_scale * (1.0 if k_scale is None else k_scale)
     v_mult = 1.0 if v_scale is None else v_scale
 
+    # TPU_DRAFT_ATTEND_LEAN (the c32 point): no unpack mask, one-compare
+    # visibility select, no DMA bounds / semaphore checks.
+    lean = envs.TPU_DRAFT_ATTEND_LEAN
+
     def unpack(raw, slot):
-        # The narrowing conversion keeps the low bits: no mask needed.
-        part = raw >> (bits * slot) if slot else raw
+        if lean:
+            # The narrowing conversion keeps the low bits: no mask needed.
+            part = raw >> (bits * slot) if slot else raw
+        else:
+            part = (raw >> (bits * slot)) & ((1 << bits) - 1)
         return pltpu.bitcast(part.astype(jnp.dtype(f"uint{bits}")), kv_cache.dtype)
 
     def kernel(
@@ -876,9 +883,22 @@ def attend_pages(
             scores, values = [], []
             for half in range(halves):
                 k_pos = page_key_positions(half) if "pagemask" in opt else key_positions(col, half)
-                visible = jax.lax.bitcast_convert_type(k_pos - lo, jnp.uint32) < span
-                if "x_nobias" in opt:
-                    visible = True
+                if lean:
+                    visible = jax.lax.bitcast_convert_type(k_pos - lo, jnp.uint32) < span
+                    if "x_nobias" in opt:
+                        visible = True
+                else:
+                    visible = (
+                        (k_pos < cache_len)
+                        & (cache_len + q_tok - k_pos < sliding_window)
+                        & (q_tok < qlen_ref[r])
+                    )
+                    # Masked keys must hold finite values (the cache is
+                    # zero-initialised and writes clip): an add, unlike a
+                    # select, would carry a NaN score through.
+                    bias = jnp.where(visible, 0.0, _NEG_INF)
+                    if "x_nobias" in opt:
+                        bias = 0.0
                 k = unpack(kv_u32, 2 * half)[:, :head_dim].astype(mxu_dtype)
                 v = unpack(kv_u32, 2 * half + 1)[:, :head_dim].astype(jnp.float32)
                 if "x_novmask" in opt:
@@ -892,7 +912,10 @@ def attend_pages(
                 )
                 # A select, so a masked key's score (garbage, NaN included)
                 # never reaches the softmax.
-                scores.append(jnp.where(visible, s * k_mult, _NEG_INF))
+                if lean:
+                    scores.append(jnp.where(visible, s * k_mult, _NEG_INF))
+                else:
+                    scores.append(s * k_mult + bias)
             m = functools.reduce(
                 jnp.maximum, [jnp.max(s, axis=-1, keepdims=True) for s in scores]
             )
@@ -981,8 +1004,8 @@ def attend_pages(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=48 * 1024 * 1024,
-            disable_bounds_checks=True,
-            disable_semaphore_checks=True,
+            disable_bounds_checks=lean,
+            disable_semaphore_checks=lean,
         ),
         interpret=interpret,
         name="dcp_draft_attend_pages",

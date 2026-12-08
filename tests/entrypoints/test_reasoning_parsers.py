@@ -64,8 +64,25 @@ def test_long_prompt_without_start_marker():
     assert contains_token_sequence(prompt, (start,))
 
 
-def test_registered_under_minimax_m3():
+def test_registered_under_minimax_m3(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_REASONING_FAST_SEARCH", True, raising=False)
     register_reasoning_parsers()
     parser_cls = ReasoningParserManager.get_reasoning_parser("minimax_m3")
     assert parser_cls is TpuMiniMaxM3ReasoningParser
     assert issubclass(parser_cls, MiniMaxM3ReasoningParser)
+
+
+def test_not_registered_without_the_switch(monkeypatch):
+    """TPU_MINIMAX_M3_REASONING_FAST_SEARCH off (the default): nothing is
+    registered, vLLM's parser stays."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_REASONING_FAST_SEARCH", False, raising=False)
+    calls = []
+    monkeypatch.setattr(
+        ReasoningParserManager, "register_module", lambda *a, **k: calls.append(a)
+    )
+    register_reasoning_parsers()
+    assert not calls

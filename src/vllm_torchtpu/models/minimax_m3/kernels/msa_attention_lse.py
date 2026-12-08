@@ -1006,7 +1006,11 @@ def _kernel(
             signalling semaphore ``sem_at``. Streaming without a page cache,
             every copy of a ring slot signals its one semaphore, so a wait sized
             to ``n`` pages waits for any ``n`` of them."""
-            if kv_hbm_ref.shape[-1] == row_width:  # one KV head: whole rows
+            # TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS: one KV head: whole rows.
+            if (
+                kv_hbm_ref.shape[-1] == row_width
+                and _envs().TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS
+            ):
                 src = kv_hbm_ref.at[pl.ds(page, n)]
             else:
                 src = kv_hbm_ref.at[
@@ -3244,6 +3248,12 @@ def _packed_plan(
         name="minimax_m3_msa_prefill_plan",
     )(rows)
     return packed.reshape(num_calls, length), offsets
+
+
+def _envs():
+    from vllm_torchtpu import envs
+
+    return envs
 
 
 def _env_flag(name: str) -> bool:

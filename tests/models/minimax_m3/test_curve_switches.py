@@ -177,6 +177,44 @@ def test_switch_defaults_keep_the_dcp4_tree():
         ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST_DRAFT", True),
         ("TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_ANY_SHAPE", False),
         ("TPU_HBM_PIN_OPERANDS", False),
+        ("TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", False),
+        ("TPU_MINIMAX_M3_REASONING_FAST_SEARCH", False),
+        ("TPU_DRAFT_DCP_SHARED_RANK_BUFFER", False),
+        ("TPU_VOCAB_EMBED_INT32_BOUNDS", False),
+        ("TPU_DRAFT_ATTEND_LEAN", False),
+        ("TPU_TP_PALLAS_SMALL_GATHER_16BIT", False),
+        ("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", False),
     ):
         assert envs.environment_variables[name]() == want, name
 
+
+
+def test_vocab_embed_bound_dtype(monkeypatch):
+    """TPU_VOCAB_EMBED_INT32_BOUNDS picks the embedding patch's bound dtype."""
+    import torch
+
+    import vllm_torchtpu
+
+    _set(monkeypatch, "TPU_VOCAB_EMBED_INT32_BOUNDS", False)
+    assert vllm_torchtpu._bound_dtype() is torch.int64
+    _set(monkeypatch, "TPU_VOCAB_EMBED_INT32_BOUNDS", True)
+    assert vllm_torchtpu._bound_dtype() is torch.int32
+
+
+def test_one_step_pairs_route(monkeypatch):
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP routes the page-major prefill
+    to `msa_prefill_pairs_onestep`."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_prefill_pairs_onestep
+
+    seen = []
+    monkeypatch.setattr(
+        msa_prefill_pairs_onestep,
+        "msa_sparse_attention_lse_pairs",
+        lambda *a, **k: seen.append(1) or "one-step",
+    )
+    _set(monkeypatch, "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY", "")
+    _set(monkeypatch, "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", True)
+    got = msa_prefill_pairs.msa_sparse_attention_lse_pairs.__wrapped__(
+        *([None] * 6), sm_scale=1.0, scale_cache=None
+    )
+    assert got == "one-step" and seen

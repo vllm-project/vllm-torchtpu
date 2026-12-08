@@ -32,6 +32,15 @@ from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel  # noqa: E
 N = 8
 
 
+@pytest.fixture(autouse=True)
+def _sixteen_bit(monkeypatch):
+    """These tests cover the 16-bit copies (TPU_TP_PALLAS_SMALL_GATHER_16BIT,
+    the c32 point); `test_*_packed_words` covers the default."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_TP_PALLAS_SMALL_GATHER_16BIT", True, raising=False)
+
+
 @pytest.fixture
 def interpret(monkeypatch):
     if len(jax.devices()) < N:

@@ -34,6 +34,15 @@ from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel  # noqa: E
 N = 8
 
 
+@pytest.fixture(autouse=True)
+def _sixteen_bit(monkeypatch):
+    """These tests cover the 16-bit copies (TPU_TP_PALLAS_SMALL_GATHER_16BIT,
+    the c32 point); `test_*_packed_words` covers the default."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_TP_PALLAS_SMALL_GATHER_16BIT", True, raising=False)
+
+
 @pytest.fixture
 def interpret(monkeypatch):
     if len(jax.devices()) < N:
@@ -134,6 +143,25 @@ def test_tp_all_gather_matches_concat(armed, monkeypatch):
         want = torch.cat([x] * N, dim=dim)
         assert torch.equal(got, want)
     assert op.calls == [(3, 8), (3, 8)]
+
+
+def test_tp_all_gather_packed_words(armed, monkeypatch):
+    """TPU_TP_PALLAS_SMALL_GATHER_16BIT off (the default, as the DCP-4 / c4 /
+    c16 points serve): bf16 pairs travel as 32-bit words, same values; a
+    16-bit tensor handed to all_gather_small directly falls back."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_TP_PALLAS_SMALL_GATHER_16BIT", False, raising=False)
+    par, op, _ = armed
+    import vllm.distributed as vd
+
+    monkeypatch.setattr(vd, "get_tp_group", lambda: type("G", (), {"ranks": list(range(N))})())
+    x = torch.randn(3, 8).bfloat16()
+    for dim in (0, -1):
+        got = par.tp_all_gather(x, dim=dim)
+        assert torch.equal(got, torch.cat([x] * N, dim=dim))
+    assert op.calls == [(3, 4), (3, 4)]
+    assert par.all_gather_small(list(range(N)), x) is None
 
 
 def test_flag_default_off(monkeypatch):

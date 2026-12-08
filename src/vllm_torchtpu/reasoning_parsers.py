@@ -90,6 +90,13 @@ class TpuMiniMaxM3ReasoningParser(MiniMaxM3ReasoningParser):
 
 
 def register_reasoning_parsers() -> None:
+    """With TPU_MINIMAX_M3_REASONING_FAST_SEARCH (the c32 point sets it):
+    `--reasoning-parser minimax_m3` resolves to the C-speed searches. Off
+    keeps vLLM's parser."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_MINIMAX_M3_REASONING_FAST_SEARCH:
+        return
     ReasoningParserManager.register_module(
         "minimax_m3", module=TpuMiniMaxM3ReasoningParser
     )

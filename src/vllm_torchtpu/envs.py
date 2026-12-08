@@ -103,6 +103,13 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_PREFILL_LEGACY: bool = False
+    TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS: bool = False
+    TPU_MINIMAX_M3_REASONING_FAST_SEARCH: bool = False
+    TPU_DRAFT_DCP_SHARED_RANK_BUFFER: bool = False
+    TPU_VOCAB_EMBED_INT32_BOUNDS: bool = False
+    TPU_DRAFT_ATTEND_LEAN: bool = False
+    TPU_TP_PALLAS_SMALL_GATHER_16BIT: bool = False
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP: bool = False
     TPU_MINIMAX_M3_MSA_WORK_LIST_LANE_SORT: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY: str = ""
     TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY: bool = False
@@ -1234,6 +1241,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_PREFILL_LEGACY": env_bool(
         "TPU_MINIMAX_M3_SP_PREFILL_LEGACY", default=False
     ),
+    # MSA attention page copies take whole cache rows when they hold one KV head
+    # (no run-time head slice). Same bytes. Default off; the c32 point (20261208a)
+    # sets 1.
+    "TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS": env_bool("TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", default=False),
+    # --reasoning-parser minimax_m3 resolves to a subclass whose think-marker
+    # searches run at C speed (reasoning_parsers.py). Same results; API server
+    # only. Default off; the c32 point (20261208a) sets 1.
+    "TPU_MINIMAX_M3_REASONING_FAST_SEARCH": env_bool("TPU_MINIMAX_M3_REASONING_FAST_SEARCH", default=False),
+    # DFlash sharded draft DCP: every draft layer shares one draft_dcp_rank buffer
+    # (one rank input per compiled draft step). Default off; the c32 point
+    # (20261208a) sets 1.
+    "TPU_DRAFT_DCP_SHARED_RANK_BUFFER": env_bool("TPU_DRAFT_DCP_SHARED_RANK_BUFFER", default=False),
+    # Vocab-parallel embedding patch: int32 shard-bound buffers and uncast int32
+    # ids (no s64 scalar inputs). Same values. Default off; the c32 point
+    # (20261208a) sets 1.
+    "TPU_VOCAB_EMBED_INT32_BOUNDS": env_bool("TPU_VOCAB_EMBED_INT32_BOUNDS", default=False),
+    # DCP draft attend kernel: no unpack mask, one-compare visibility select, no
+    # DMA bounds / semaphore checks. Same values. Default off; the c32 point
+    # (20261208a) sets 1.
+    "TPU_DRAFT_ATTEND_LEAN": env_bool("TPU_DRAFT_ATTEND_LEAN", default=False),
+    # Pallas small all-gather / group exchange copy 16-bit tensors as they are
+    # instead of packing pairs into 32-bit words. Same bits. Default off; the c32
+    # point (20261208a) sets 1.
+    "TPU_TP_PALLAS_SMALL_GATHER_16BIT": env_bool("TPU_TP_PALLAS_SMALL_GATHER_16BIT", default=False),
+    # Page-major MSA prefill (msa_prefill_pairs_onestep): one-step blocks, slot-
+    # lane sums, local pairs last. Default off; the c32 point (20261208a) sets 1.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP": env_bool("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", default=False),
     # MSA decode work list (`msa_attention_lse._work_list_kernel`): unions of
     # up to 6 tiles by [n, n] compares and of more by lane bitonic sorts, as
     # the c16 point served (set 1 there). Default off: every union by the

@@ -332,7 +332,10 @@ class DFlashProposer:
                             uniform_blocks=True,
                             rank_buffer=rank_buffer,
                         )
-                        rank_buffer = attn_obj.draft_dcp_rank
+                        # TPU_DRAFT_DCP_SHARED_RANK_BUFFER: later layers share
+                        # this layer's rank buffer (one rank input per step).
+                        if envs.TPU_DRAFT_DCP_SHARED_RANK_BUFFER:
+                            rank_buffer = attn_obj.draft_dcp_rank
                     attn_impl.initialize_kernel(attn_obj)
             prepare_kv_write = getattr(
                 self.draft_model.model, "prepare_draft_kv_write", None

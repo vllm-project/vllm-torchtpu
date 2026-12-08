@@ -1227,6 +1227,10 @@ def all_gather_small(ranks, x: torch.Tensor) -> torch.Tensor | None:
     # gathers.
     if not armed.rank_ordered:
         return None
+    # 16-bit tensors as they are only with TPU_TP_PALLAS_SMALL_GATHER_16BIT
+    # (the c32 point); else 32-bit only, as before.
+    if x.element_size() == 2 and not envs.TPU_TP_PALLAS_SMALL_GATHER_16BIT:
+        return None
     # The kernel holds the gathered tensor (n x x) in VMEM.
     if (
         kernel.gather_view(x.numel(), x.element_size()) is None
@@ -1247,11 +1251,18 @@ def tp_all_gather(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
     from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 
     gathered = None
-    if _ARMED is not None:
-        gathered = all_gather_small(get_tp_group().ranks, x)
+    words = x
+    if not envs.TPU_TP_PALLAS_SMALL_GATHER_16BIT:
+        # 16-bit pairs of the last dim as 32-bit words.
+        if x.element_size() == 2 and x.shape[-1] % 2 == 0:
+            words = x.contiguous().view(torch.int32)
+        if words.element_size() != 4:
+            words = None
+    if _ARMED is not None and words is not None:
+        gathered = all_gather_small(get_tp_group().ranks, words)
     if gathered is None:
         return tensor_model_parallel_all_gather(x, dim)
-    blocks = gathered.view(-1, *x.shape)  # [n, *x.shape]
+    blocks = gathered.view(x.dtype).view(-1, *x.shape)  # [n, *x.shape]
     dim = dim % x.dim()
     return torch.cat(blocks.unbind(0), dim=dim) if dim else blocks.flatten(0, 1)
 
@@ -1303,19 +1314,26 @@ def tp_group_exchange(
     armed = _ARMED
     if armed is None or armed.group_ops is None or armed.group_stride != stride:
         return None
+    words = x
+    if not envs.TPU_TP_PALLAS_SMALL_GATHER_16BIT:
+        # 16-bit pairs of the last dim as 32-bit words (32-bit views only).
+        if x.element_size() == 2 and x.shape[-1] % 2 == 0:
+            words = x.contiguous().view(torch.int32)
+        if words.element_size() != 4:
+            return None
     g = len(armed.ranks) // stride
     if not gather and x.shape[0] != g:
         raise ValueError(f"tp_group_exchange: {x.shape[0]} blocks for a group of {g}")
-    numel = x.numel() if gather else x.numel() // g
+    numel = words.numel() if gather else words.numel() // g
     if (
-        kernel.gather_view(numel, x.element_size()) is None
-        or numel * x.element_size() > _SMALL_GATHER_MAX_BYTES
+        kernel.gather_view(numel, words.element_size()) is None
+        or numel * words.element_size() > _SMALL_GATHER_MAX_BYTES
     ):
         return None
-    out = armed.group_ops[0 if gather else 1](x.contiguous(), armed.rank)
+    out = armed.group_ops[0 if gather else 1](words.contiguous(), armed.rank)
     if gather:
-        return out.view(g, *x.shape)
-    return out.view(x.shape)
+        return out.view(x.dtype).view(g, *x.shape)
+    return out.view(x.dtype).view(x.shape)
 
 
 def reduce_body(armed: _Armed):

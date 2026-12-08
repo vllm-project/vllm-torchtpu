@@ -121,3 +121,13 @@ def test_attend_opt_env(monkeypatch):
     assert cda.attend_opt() == frozenset({"pagemask", "pf3"})
     monkeypatch.setenv("TPU_DRAFT_ATTEND_OPT", "")
     assert cda.attend_opt() == frozenset()
+
+
+@pytest.mark.parametrize("opt", ["pagemask+pf3", "pf3"])
+def test_opt_bitwise_lean(monkeypatch, opt):
+    """TPU_DRAFT_ATTEND_LEAN (the c32 point: no unpack mask, one-compare
+    select, no DMA bounds / semaphore checks) keeps `test_opt_bitwise`'s bits."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_DRAFT_ATTEND_LEAN", True, raising=False)
+    test_opt_bitwise(2, True, opt, 3)

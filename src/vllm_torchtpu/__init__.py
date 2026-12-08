@@ -2051,13 +2051,26 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     )
 
 
+def _int32_bounds() -> bool:
+    from vllm_torchtpu import envs
+
+    return bool(envs.TPU_VOCAB_EMBED_INT32_BOUNDS)
+
+
+def _bound_dtype():
+    import torch
+
+    return torch.int32 if _int32_bounds() else torch.int64
+
+
 def _patch_vllm_vocab_parallel_embedding() -> None:
     """Register shard index bounds as module buffers in VocabParallelEmbedding.
 
     Prevents TorchTPU from baking rank-specific integer literals into the MLIR
     graph as scalar constants, ensuring identical CompilationCacheKeys across
-    all TP ranks. The bounds are int32 like the token ids: int64 scalar inputs
-    each cost the compiled step a split into 32-bit halves.
+    all TP ranks. With TPU_VOCAB_EMBED_INT32_BOUNDS (the c32 point sets it)
+    the bounds are int32 like the token ids (int64 scalar inputs each cost
+    the compiled step a split into 32-bit halves) and the ids go in uncast.
     """
     import torch
     import vllm.model_executor.layers.vocab_parallel_embedding as vpe
@@ -2075,33 +2088,33 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             self.register_buffer(
                 "org_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int32
+                    self.shard_indices.org_vocab_start_index, dtype=_bound_dtype()
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int32),
+                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=_bound_dtype()),
                 persistent=False,
             )
             self.register_buffer(
                 "num_org_vocab_padding",
                 torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int32
+                    self.shard_indices.num_org_vocab_padding, dtype=_bound_dtype()
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int32
+                    self.shard_indices.added_vocab_start_index, dtype=_bound_dtype()
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_end_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int32
+                    self.shard_indices.added_vocab_end_index, dtype=_bound_dtype()
                 ),
                 persistent=False,
             )
@@ -2137,7 +2150,9 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
         else:
             masked_input = input_
-        output_parallel = self.quant_method.embedding(self, masked_input)
+        output_parallel = self.quant_method.embedding(
+            self, masked_input if _int32_bounds() else masked_input.long()
+        )
         if self.tp_size > 1:
             assert input_mask is not None
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
