@@ -15,6 +15,7 @@
 # RowParallelLinear in `linear` and GateLinear in `gate_linear` only affect
 # layers built after the import, so this module must be imported before any
 # model is constructed.
+from vllm_torchtpu.kv_cache_dtypes import register_kv_cache_dtypes
 from vllm_torchtpu.layers.adapter import attention as attention
 from vllm_torchtpu.layers.adapter import gate_linear as gate_linear
 from vllm_torchtpu.layers.adapter import linear as linear
@@ -24,6 +25,7 @@ from vllm_torchtpu.tokenizers import register_tokenizers
 
 
 def register_layers() -> None:
+    register_kv_cache_dtypes()
     register_models()
     register_model_directories()
     register_tokenizers()

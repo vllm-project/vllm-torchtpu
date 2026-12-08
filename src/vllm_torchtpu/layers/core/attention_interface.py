@@ -438,7 +438,7 @@ def sharded_ragged_paged_attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
-    # Per-token FP4 KV scales and their dtype (None unless nvfp4).
+    # Per-token FP4 KV scales and their dtype (None unless fp4_per_token_head).
     dynamic_k_scale: jax.Array | None = None,
     dynamic_v_scale: jax.Array | None = None,
     per_token_scale_dtype: jnp.dtype | None = None,
@@ -492,7 +492,7 @@ def sharded_ragged_paged_attention(
         in_specs += (P("model"),)
         args += (attention_sink,)
 
-    # Per-token FP4 KV cache (--kv-cache-dtype nvfp4). The
+    # Per-token FP4 KV cache (--kv-cache-dtype fp4_per_token_head). The
     # `[T, num_kv_heads, 1]` scales are passed to shard_map as arguments sharded
     # on the KV-head axis like k/v, so each TP shard gets only its own heads'
     # scales.
@@ -734,7 +734,7 @@ def attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
-    # Per-token FP4 KV scales and their dtype (None unless nvfp4).
+    # Per-token FP4 KV scales and their dtype (None unless fp4_per_token_head).
     dynamic_k_scale: jax.Array | None = None,
     dynamic_v_scale: jax.Array | None = None,
     per_token_scale_dtype: jnp.dtype | None = None,
@@ -783,7 +783,7 @@ def attention(
         shard=shard,
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
-        # Per-token FP4 KV scales (None unless nvfp4).
+        # Per-token FP4 KV scales (None unless fp4_per_token_head).
         dynamic_k_scale=dynamic_k_scale,
         dynamic_v_scale=dynamic_v_scale,
         per_token_scale_dtype=per_token_scale_dtype,

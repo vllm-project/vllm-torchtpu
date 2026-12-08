@@ -1122,7 +1122,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
     # Dtype of the per-token scale stored next to each token's packed FP4 K/V
-    # when --kv-cache-dtype nvfp4 is used with the batched RPA (CUSTOM) backend.
+    # when --kv-cache-dtype fp4_per_token_head is used with the batched RPA
+    # (CUSTOM) backend.
     "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE": env_with_choices(
         "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE",
         "bfloat16",

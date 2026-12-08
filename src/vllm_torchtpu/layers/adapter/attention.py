@@ -82,6 +82,7 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     SparseMLAKVCacheSpec,
 )
 from vllm_torchtpu.kernels.mla.v2 import kernel as mla_v2_kernel
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
 from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp_mla_attention
 from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
@@ -188,7 +189,7 @@ def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
 def _is_per_token_fp4_kv_cache_dtype(cache_dtype: str | torch.dtype) -> bool:
     if isinstance(cache_dtype, torch.dtype):
         return cache_dtype == torch.uint8
-    return cache_dtype.lower().strip() in ("nvfp4", "uint8")
+    return cache_dtype.lower().strip() in (FP4_PER_TOKEN_HEAD, "uint8")
 
 
 # Determines the dtype of the scale factors themselves, based on the value of
@@ -213,8 +214,8 @@ def _per_token_fp4_kv_cache_shape(
     """
     if head_size == 64:
         raise NotImplementedError(
-            "--kv-cache-dtype nvfp4 needs the batched RPA kernel, which has no "
-            "head_dim==64 variant. Use --kv-cache-dtype fp8 or auto."
+            "--kv-cache-dtype fp4_per_token_head needs the batched RPA kernel, "
+            "which has no head_dim==64 variant. Use --kv-cache-dtype fp8 or auto."
         )
     return rpa_batched_wrapper.get_kv_cache_shape(
         total_num_pages=num_blocks,
@@ -354,7 +355,7 @@ def _pallas_rpa_kernel_impl(
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     block_major: bool = False,
     subpage_split: int = 1,
-    # Per-token FP4 KV scales and their dtype (None unless nvfp4).
+    # Per-token FP4 KV scales and their dtype (None unless fp4_per_token_head).
     dynamic_k_scale: jax.Array | None = None,
     dynamic_v_scale: jax.Array | None = None,
     per_token_scale_dtype: Any = None,
@@ -370,10 +371,12 @@ def _pallas_rpa_kernel_impl(
         if per_token_scale_dtype is not None:
             # A 4-D shared packed pool holds layers of differing
             # page geometry; re-viewing it as packed FP4 pages is untested, so
-            # fail closed. TODO: support nvfp4 on shared packed KV pools.
+            # fail closed.
+            # TODO: support fp4_per_token_head on shared packed KV pools.
             raise NotImplementedError(
-                "--kv-cache-dtype nvfp4 does not support shared packed KV pools "
-                "(attention layers of differing page geometry in one pool) yet. "
+                "--kv-cache-dtype fp4_per_token_head does not support shared packed "
+                "KV pools (attention layers of differing page geometry in one pool) "
+                "yet. "
                 "Use --kv-cache-dtype fp8 or auto for this model."
             )
         if uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
@@ -441,7 +444,7 @@ def _pallas_rpa_kernel_impl(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         kv_layout=kv_layout,
-        # Forward the per-token FP4 KV scales (None unless nvfp4).
+        # Forward the per-token FP4 KV scales (None unless fp4_per_token_head).
         dynamic_k_scale=dynamic_k_scale,
         dynamic_v_scale=dynamic_v_scale,
         per_token_scale_dtype=per_token_scale_dtype,
@@ -956,11 +959,11 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     for every multiple of 128 listed below.
     """
 
-    # Nvfp4 is the per-token FP4 KV cache, which only this
+    # fp4_per_token_head is the per-token FP4 KV cache, which only this
     # backend implements (see `_per_token_fp4_kv_cache_shape`).
     supported_kv_cache_dtypes = [
         *PallasAttentionBackend.supported_kv_cache_dtypes,
-        "nvfp4",
+        FP4_PER_TOKEN_HEAD,
     ]
 
     @staticmethod
@@ -1164,7 +1167,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
         )
-        # Per-token FP4 KV cache (--kv-cache-dtype nvfp4). K/V
+        # Per-token FP4 KV cache (--kv-cache-dtype fp4_per_token_head). K/V
         # are quantized in `forward` with one scale per token and KV head; the
         # scales ride inside each K/V row of the SEQ_ALONG_LANE pool.
         self._per_token_fp4 = _is_per_token_fp4_kv_cache_dtype(kv_cache_dtype)
@@ -1172,8 +1175,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
         if self._per_token_fp4:
             if not self._pool_is_seq_along_lane:
                 raise NotImplementedError(
-                    "--kv-cache-dtype nvfp4 needs --attention-backend CUSTOM and "
-                    "the HND (SEQ_ALONG_LANE) KV cache layout; got "
+                    "--kv-cache-dtype fp4_per_token_head needs --attention-backend "
+                    "CUSTOM and the HND (SEQ_ALONG_LANE) KV cache layout; got "
                     f"{type(self).__name__} with {self.kv_layout}."
                 )
             self._per_token_scale_dtype = _per_token_scale_dtype()
@@ -1515,7 +1518,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             unsupported_features.append("sliding window")
         if self._per_token_fp4:
             # The PCP streaming kernel has no per-token scales.
-            unsupported_features.append("--kv-cache-dtype nvfp4")
+            unsupported_features.append("--kv-cache-dtype fp4_per_token_head")
         if self.sinks is not None:
             unsupported_features.append("attention sinks")
         if self.logits_soft_cap is not None:
@@ -1644,7 +1647,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # The bundled kernel has no per-token scale inputs.
             raise NotImplementedError(
                 "VLLM_TPU_BLOCK_MAJOR_KV=1 does not support --kv-cache-dtype "
-                "nvfp4. Unset VLLM_TPU_BLOCK_MAJOR_KV or use another KV dtype."
+                "fp4_per_token_head. Unset VLLM_TPU_BLOCK_MAJOR_KV or use another "
+                "KV dtype."
             )
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
@@ -1710,7 +1714,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 # The DCP kernels have no per-token scale inputs.
                 raise NotImplementedError(
                     "Decode context parallelism does not support "
-                    "--kv-cache-dtype nvfp4. Use --kv-cache-dtype fp8 or auto."
+                    "--kv-cache-dtype fp4_per_token_head. Use --kv-cache-dtype fp8 "
+                    "or auto."
                 )
             # These backends allocate NHD even when the global layout is HND.
             # Passing HND to LONGCTX would reinterpret the physical KV pool.
@@ -1988,7 +1993,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 attn_metadata.query_start_loc,
                 attn_metadata.request_distribution,
                 sink,
-                *per_token_scales,  # Empty unless nvfp4
+                *per_token_scales,  # Empty unless fp4_per_token_head
             )
 
         # Drop the padding added above so callers see the layer's own width.

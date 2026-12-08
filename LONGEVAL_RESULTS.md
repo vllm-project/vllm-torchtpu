@@ -1,5 +1,7 @@
 # Accuracy and reasoning tokens: nvfp4 vs fp8 KV cache
 
+`nvfp4` below is the per-token FP4 KV cache, now `--kv-cache-dtype fp4_per_token_head` (it was named `nvfp4` at the commit measured).
+
 PR commit `69ee73cd0`, batched RPA (`--attention-backend CUSTOM`); fp8 also uses `VLLM_KV_CACHE_LAYOUT=HND` so both share the SEQ_ALONG_LANE layout. One v7x 2x2x1 host per run. Better value in **bold**.
 
 ## Summary (finished pairs)

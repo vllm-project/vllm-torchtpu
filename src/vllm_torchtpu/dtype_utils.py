@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import torch
 
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
+
 # TPU supports fp8 as a storage dtype, but it does not support converting from
 # uint8 to fp32 directly. Because of this, TPU uses a different dtype mapping
 # than GPU.
@@ -31,7 +33,7 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "int8": torch.int8,
     "uint8": torch.uint8,
     # Per-token FP4 KV cache, packed two e2m1 values per uint8.
-    "nvfp4": torch.uint8,
+    FP4_PER_TOKEN_HEAD: torch.uint8,
 }
 
 

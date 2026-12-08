@@ -46,6 +46,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
@@ -1195,15 +1196,24 @@ class TpuPlatform(Platform):
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
-        # Per-token FP4 (--kv-cache-dtype nvfp4) only supports the batched RPA kernel's
-        # SEQ_ALONG_LANE layout (vLLM's HND / LBHNC) implements. Pin the layout here so
-        # users do not also have to set VLLM_KV_CACHE_LAYOUT=HND, and fail early for
-        # unsupported setups.
-        if vllm_config.cache_config.cache_dtype == "nvfp4":
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        # Upstream's "nvfp4" KV cache is NVIDIA's layout (an fp8 scale per 16
+        # values); the TPU per-token FP4 KV cache has its own name.
+        if cache_dtype.startswith("nvfp4"):
+            raise NotImplementedError(
+                f"--kv-cache-dtype {cache_dtype} is not supported on TPU. For "
+                f"the per-token FP4 KV cache use --kv-cache-dtype "
+                f"{FP4_PER_TOKEN_HEAD} --attention-backend CUSTOM."
+            )
+        # Per-token FP4 (--kv-cache-dtype fp4_per_token_head) only supports the
+        # batched RPA kernel's SEQ_ALONG_LANE layout (vLLM's HND / LBHNC)
+        # implements. Pin the layout here so users do not also have to set
+        # VLLM_KV_CACHE_LAYOUT=HND, and fail early for unsupported setups.
+        if cache_dtype == FP4_PER_TOKEN_HEAD:
             if backend is not PallasBatchedRPAAttentionBackend:
                 raise NotImplementedError(
-                    "--kv-cache-dtype nvfp4 (per-token FP4 KV cache) is only "
-                    "implemented by the batched RPA kernel. Add "
+                    "--kv-cache-dtype fp4_per_token_head (per-token FP4 KV cache) "
+                    "is only implemented by the batched RPA kernel. Add "
                     "--attention-backend CUSTOM."
                 )
             if (
@@ -1211,9 +1221,9 @@ class TpuPlatform(Platform):
                 and vllm_config.model_config.get_head_size() == 64
             ):
                 raise NotImplementedError(
-                    "--kv-cache-dtype nvfp4 needs the batched RPA kernel, which "
-                    "has no head_dim==64 variant. Use --kv-cache-dtype fp8 or "
-                    "auto for this model."
+                    "--kv-cache-dtype fp4_per_token_head needs the batched RPA "
+                    "kernel, which has no head_dim==64 variant. Use "
+                    "--kv-cache-dtype fp8 or auto for this model."
                 )
             # Spec decode is not currently supported because the draft model's attention
             # layers can have the same KV pool but with a different head_dim. However,
@@ -1222,10 +1232,10 @@ class TpuPlatform(Platform):
             # to retrieve the original head_dim to know how much to pad the draft
             # output. So, we fail closed until the pool's logical head width is passed
             # down explicitly.
-            # TODO: support speculative decoding with nvfp4.
+            # TODO: support speculative decoding with fp4_per_token_head.
             if vllm_config.speculative_config is not None:
                 raise NotImplementedError(
-                    "--kv-cache-dtype nvfp4 does not support speculative "
+                    "--kv-cache-dtype fp4_per_token_head does not support speculative "
                     "decoding yet. Remove --speculative-config or use "
                     "--kv-cache-dtype fp8 or auto."
                 )
@@ -1241,9 +1251,10 @@ class TpuPlatform(Platform):
                 and unified_kv_layout_enabled(vllm_config)
             ):
                 raise NotImplementedError(
-                    "--kv-cache-dtype nvfp4 does not fit the unified KV pool of "
-                    "hybrid models. Set TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 and "
-                    "pass --no-enable-prefix-caching --block-size 256."
+                    "--kv-cache-dtype fp4_per_token_head does not fit the unified "
+                    "KV pool of hybrid models. Set "
+                    "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 and pass "
+                    "--no-enable-prefix-caching --block-size 256."
                 )
             supported = [VllmKVCacheLayout.LBHNC.name]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
@@ -1819,9 +1830,16 @@ class TpuPlatform(Platform):
     def is_kv_cache_dtype_supported(
         cls, kv_cache_dtype: str, _model_config: ModelConfig
     ) -> bool:
-        # "nvfp4" is the per-token FP4 KV cache of the batched
+        # FP4_PER_TOKEN_HEAD is the per-token FP4 KV cache of the batched
         # RPA (CUSTOM) backend; check_and_update_config rejects other backends.
-        supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2", "nvfp4"}
+        supported = {
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            "fp8_e5m2",
+            FP4_PER_TOKEN_HEAD,
+        }
         return kv_cache_dtype in supported
 
     @classmethod
