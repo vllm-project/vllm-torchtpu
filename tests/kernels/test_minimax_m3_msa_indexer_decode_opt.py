@@ -128,6 +128,20 @@ def test_decode_opt_same_bits_folded_heads(monkeypatch, spec):
         np.testing.assert_array_equal(g, b)
 
 
+def test_small_pages_min_rows_fallback(monkeypatch):
+    """Below SMALL_PAGES_MIN_ROWS a 256-page call runs 128-page groups: the same
+    bits, padded to the 256-page width (ops/msa.py's fake shape)."""
+    ctx = [128 * 150, 128 * 33 + 1, 128 * 130]
+    args, cu = _case(7, ctx, 6, 300)
+    spec = "noclamp,lanes,unpair,ds,pp3,counts"
+    base = _run(monkeypatch, "noclamp,lanes", args)
+    monkeypatch.setattr(msa_indexer, "SMALL_PAGES_MIN_ROWS", 1 << 20)
+    got = _run(monkeypatch, spec, args, pages_per_step=256)
+    assert base.shape[-1] == 384 and got.shape[-1] == 512
+    for b, g in zip(_valid(base, cu, ctx), _valid(got, cu, ctx)):
+        np.testing.assert_array_equal(g, b)
+
+
 def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp,full,counts,tail16"

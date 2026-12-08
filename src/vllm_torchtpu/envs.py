@@ -1554,7 +1554,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # their order up to that rounding). The other items (noclamp, full,
     # counts, tail<N>, defer, lanes, tm/tm8, unpair, ds, pp<N>) are the
     # `msa_indexer.DecodeOpt` fields; all but tm/tm8 are bit-identical.
-    # Empty = off.
+    # Empty = off. Its pages per grid step: TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_
+    # PER_STEP (read at import in msa_indexer, as ..._LARGE_PAGES_PER_STEP).
     "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", ""
     ),
