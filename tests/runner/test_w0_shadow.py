@@ -241,6 +241,7 @@ def _w0(f: Fixture, schedule):
     w.refusals = {}
     w.strict_error = None
     w.not_loaded = None
+    w.counts = {"warmup": {}, "serving": {}}
     w._step = f.step
     w.stock_model = f.stock
     w._contexts = lambda runner, tag: contextlib.nullcontext()
@@ -405,6 +406,8 @@ def test_shadow_step_refuses_duplicate_pages(monkeypatch, cpu):
     w = _w0(f, Schedule())
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+    # Every rank agrees before entry (Flash Ruling 208 L962): stock serves.
+    assert w.counts["serving"] == {"stock:dup_pages": 1}
 
 
 def test_warmup_shadow_step_on_shared_pages_runs_to_compile(monkeypatch, cpu):
@@ -564,6 +567,8 @@ def test_kv_row_on_a_gdn_page_is_refused(monkeypatch, cpu):
     }
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+    # Every rank agrees before entry (Flash Ruling 208 L962): stock serves.
+    assert w.counts["serving"] == {"stock:dup_pages": 1}
 
 
 KEY_PAGE, RING_PAGES = 36, (37, 38)
@@ -783,6 +788,8 @@ def test_a_key_span_on_a_gdn_page_is_refused(monkeypatch, cpu):
     w.keys.source = OnGdn()
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+    # Every rank agrees before entry (Flash Ruling 208 L962): stock serves.
+    assert w.counts["serving"] == {"stock:dup_pages": 1}
 
 
 def _times_spy(w):

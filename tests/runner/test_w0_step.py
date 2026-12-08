@@ -1692,24 +1692,39 @@ def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
     step goes to stock, and every later step too, in warm-up as in serving
     (Flash Ruling 193 L902); under ``strict`` the error reaches the caller."""
     w = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w.sink = "sink"
+    w.plant_off = "off"
 
     def fail(*a):
         raise RuntimeError("TPU halted")
 
-    w._program_step = fail
+    w._step = fail
     assert _route(w) == (False, None)
     assert w.watch.dead and "TPU halted" in w.watch.disarmed
     assert w.counts["serving"]["stock:device_error"] == 1
+    # The next step's entry agreement keeps every rank out for the process.
     assert _route(w) == (False, None)
     assert w.counts["serving"]["stock:disarmed"] == 1
+    assert w.entry_off == "refused before entry: rank 0 disarmed"
+    assert _route(w) == (False, None)
+    assert w.counts["serving"]["stock:disarmed"] == 2 and w.entry_agreements == 2
     assert w.refusals == {"step_error": 1}
     w2 = _w0("serve", Schedule(first=0, every=0, readback=0))
-    w2._program_step = fail
+    w2.sink = "sink"
+    w2.plant_off = "off"
+    w2._step = fail
+    w2._readback_before = lambda kw: ("p", "c")
+    # The warm-up's odd eligible steps are served program steps.
+    w2.eligible["warmup"] = 1
     assert _route(w2, phase="warmup") == (False, None)
     assert w2.watch.dead and w2.counts["warmup"]["stock:device_error"] == 1
     for phase in ("warmup", "serving"):
         w3 = _w0("serve", Schedule(first=0, every=0, readback=0, strict=1))
-        w3._program_step = fail
+        w3.sink = "sink"
+        w3.plant_off = "off"
+        w3._step = fail
+        w3._readback_before = lambda kw: ("p", "c")
+        w3.eligible["warmup"] = 1
         with pytest.raises(RuntimeError, match="TPU halted"):
             _route(w3, phase=phase)
         assert w3.strict_error.endswith(
@@ -2539,18 +2554,27 @@ def test_a_failure_before_arm_leaves_stock_serving(cls, monkeypatch):
     held = []
 
     def failing(runner, w):
-        w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
+        w.tp = SimpleNamespace(rank_in_group=3, world_size=8, cpu_group=None)
         w._load_phase = cls
         w.save_buf = torch.zeros(1024, dtype=torch.int32)
         w.kv = SimpleNamespace(buf=torch.zeros(256))
         held.extend([weakref.ref(w.save_buf), weakref.ref(w.kv.buf)])
         raise RuntimeError(f"planted {cls} failure")
 
+    # The ranks agree on the bind (Flash Ruling 208 L962): rank 3 failed.
+    gathered = []
+    monkeypatch.setattr(
+        w0_check,
+        "gather_strings",
+        lambda value, group, world: gathered.append(value)
+        or ["", "", "", value, "", "", "", ""],
+    )
     w = _w0("shadow")
     w.not_loaded = None
     w.kv = None
     monkeypatch.setattr(w, "_bind_and_warmup", lambda runner: failing(runner, w))
     w.bind_and_warmup(SimpleNamespace(device=torch.device("cpu")))
+    assert gathered == [cls]
     assert w.not_loaded == (cls, f"RuntimeError: planted {cls} failure")
     assert w.refusals == {f"load:{cls}": 1}
     assert all(ref() is None for ref in held)
