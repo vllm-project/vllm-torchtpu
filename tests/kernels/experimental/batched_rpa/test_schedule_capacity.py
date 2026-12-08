@@ -24,6 +24,7 @@ import pytest
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
+    kernel,
     schedule,
     schedule_cp,
     wrapper,
@@ -308,6 +309,64 @@ def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch):
     np.testing.assert_array_equal(
         k_idx, np.arange(capacity * batch).reshape(capacity, batch)
     )
+
+
+class _UncheckedScalars:
+    """Per-sequence scalars read the way rpa_kernel reads SMEM, without
+    bounds checks: a negative index has no entry, so it raises here instead
+    of wrapping to the last entry as a numpy array would."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def __getitem__(self, idx):
+        if int(idx) < 0:
+            raise IndexError(f"scalar read at index {int(idx)}")
+        return self.values[int(idx)]
+
+
+# One step, two lanes: lane 0 holds sequence 1's KV block 2, lane 1 is padded
+# (s_idx -1). Sequence 1 has 300 cached tokens and 4 new ones.
+_PADDED_STEP = SimpleNamespace(
+    s_idx=np.array([[1, -1]]), q_idx=np.array([[0, 0]]), k_idx=np.array([[2, 0]])
+)
+_LANES = SimpleNamespace(
+    batch_size=2,
+    bq_sz=16,
+    bkv_sz=128,
+    serve=SimpleNamespace(
+        skip_kv_update=False, attention_scope=configs.AttentionScope.CACHE_ONLY
+    ),
+)
+
+
+def test_stitch_metadata_reads_no_scalar_at_a_padded_lane():
+    meta = kernel.fetch_stitch_metadata(
+        0,
+        _PADDED_STEP,
+        _UncheckedScalars([0, 4, 8]),  # cu_q_lens
+        _UncheckedScalars([7, 300]),  # kv_cache_lens
+        _UncheckedScalars([4, 4]),  # kv_new_lens
+        cfgs=_LANES,
+    )
+    # Lane 0: KV tokens 256..303 are 44 cached and 4 new ones; the new ones
+    # start at query 4 of the step. The padded lane gets zeros.
+    assert [int(x) for x in meta.bkv_sz_frm_cache] == [44, 0]
+    assert [int(x) for x in meta.bkv_sz_frm_new] == [4, 0]
+    assert [int(x) for x in meta.new_kv_len_start] == [4, 0]
+
+
+def test_compute_metadata_reads_no_scalar_at_a_padded_lane():
+    meta = kernel.fetch_compute_metadata(
+        0,
+        _PADDED_STEP,
+        _UncheckedScalars([7, 300]),  # q_offsets
+        _UncheckedScalars([7, 300]),  # kv_cache_lens (read by CACHE_ONLY)
+        cfgs=_LANES,
+    )
+    assert [int(x) for x in meta.causal_offset] == [256 - 300, 0]
+    assert meta.local_k_end is not None
+    assert [int(x) for x in meta.local_k_end] == [300 - 256, 0]
 
 
 @pytest.mark.parametrize(("num_seqs", "warns"), [(8, False), (1024, True)])
