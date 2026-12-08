@@ -2359,7 +2359,7 @@ class TestInitializeAttentionKernelsThreshold:
     local RPA kernel are pinned to 1, which pulls the shared threshold down
     to 1. A tp=1 draft under a tp=1 target keeps the target's kernel and its
     K+1-wide tile on a seq-along-lane or block-major pool, which the local
-    kernel refuses when it is built."""
+    kernel refuses when it is built, and whenever its tile is K+1 wide."""
 
     def _make_runner(
         self,
@@ -2370,6 +2370,7 @@ class TestInitializeAttentionKernelsThreshold:
         pp=1,
         block_major=False,
         seq_along_lane=False,
+        is_eagle=False,
     ):
         from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 
@@ -2382,7 +2383,14 @@ class TestInitializeAttentionKernelsThreshold:
             tensor_parallel_size=target_tp, pipeline_parallel_size=pp
         )
         runner.reorder_batch_threshold = 1
-        runner.drafter = SimpleNamespace(_draft_attn_layer_names=set(draft_names))
+        if is_eagle:
+            from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+            runner.drafter = MagicMock(
+                spec=Eagle3Proposer, _draft_attn_layer_names=set(draft_names)
+            )
+        else:
+            runner.drafter = SimpleNamespace(_draft_attn_layer_names=set(draft_names))
         runner.speculative_config = SimpleNamespace(draft_tensor_parallel_size=draft_tp)
         runner._initialize_attention_kernels = (
             TPUModelRunner._initialize_attention_kernels.__get__(runner)
@@ -2432,21 +2440,29 @@ class TestInitializeAttentionKernelsThreshold:
         assert runner.reorder_batch_threshold == 1
 
     @pytest.mark.parametrize("pp", [1, 8])
-    def test_draft_under_a_tp1_target_on_a_flat_pool_keeps_the_local_kernel(self, pp):
-        """On a pool the local kernel reads, a tp=1 draft under a tp=1 target
-        keeps the local kernel and its 1-wide tile, as on main, on one stage
-        and on a pipeline stage alike."""
+    @pytest.mark.parametrize(
+        "width,is_eagle,uses_local",
+        [(1, True, True), (4, True, False), (4, False, True)],
+    )
+    def test_draft_under_a_tp1_target_on_a_flat_pool(
+        self, pp, width, is_eagle, uses_local
+    ):
+        """Under a tp=1 target on a flat pool, only a K+1-wide Eagle/MTP draft
+        keeps the target kernel; 1-wide and non-Eagle (DFlash/DSpark) drafts
+        use the local kernel."""
         runner, layers = self._make_runner(
-            {"target": 4, "draft": 4},
+            {"target": width, "draft": width},
             draft_names=("draft",),
             draft_tp=1,
             target_tp=1,
             pp=pp,
+            is_eagle=is_eagle,
         )
         self._run(runner, layers)
-        assert layers["draft"].impl.decode_query_size == 1
-        assert "_kernel_entry" in vars(layers["draft"].impl)
-        assert runner.reorder_batch_threshold == 1
+        expected_w = 1 if uses_local else width
+        assert layers["draft"].impl.decode_query_size == expected_w
+        assert ("_kernel_entry" in vars(layers["draft"].impl)) is uses_local
+        assert runner.reorder_batch_threshold == expected_w
 
     @pytest.mark.parametrize("pp", [1, 8])
     @pytest.mark.parametrize(
@@ -3098,6 +3114,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
 
     runner = SimpleNamespace(
         device=torch.device("cpu"),
+        model_adapter=None,
         max_model_len=64,
         max_num_tokens=64,
         max_num_reqs=4,
@@ -4752,7 +4769,8 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         device_config=SimpleNamespace(device=real_device("cpu")),
         device=real_device("cpu"),
         vllm_config=SimpleNamespace(device_config=None, quant_config=None),
-        model_config=SimpleNamespace(quantization=None, seed=42),
+        model_config=SimpleNamespace(quantization=None, seed=42, architecture=None),
+        kv_cache_manager=SimpleNamespace(),
         is_pooling_model=False,
         _sampling_generator=None,
     )

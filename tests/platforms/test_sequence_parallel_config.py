@@ -354,6 +354,27 @@ def test_moe_remote_scatter_warns_once_on_models_that_ignore_it(
     assert warn.called is warns
 
 
+def test_moe_remote_scatter_does_not_warn_under_routing_moe(
+    monkeypatch: pytest.MonkeyPatch, validate_moe_remote_scatter
+) -> None:
+    """Routing MoE layers read the flag for any model."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.platforms import tpu_platform
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", True)
+    validate_moe_remote_scatter(
+        SimpleNamespace(
+            additional_config={"tpu_moe_remote_scatter": True},
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="qwen3_5_text")
+            ),
+        )
+    )
+    assert not warn.called
+
+
 def test_moe_remote_scatter_validation_skips_model_less_config(
     validate_moe_remote_scatter,
 ) -> None:
