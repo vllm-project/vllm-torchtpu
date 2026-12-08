@@ -96,7 +96,19 @@ class SupersedeTracker:
         pool = self.pool
         if pool is None:
             return False
-        return pool.get_cached_block(block_hash, [group]) is not None
+        # Bypass the same-step unwritten filter (matching _gpu_cached): by
+        # on_finished the forward has already run and written the block.
+        pool_state = getattr(pool, "__dict__", None)
+        unwritten = (
+            pool_state.pop("_tpu_unwritten_block_ids", None)
+            if pool_state is not None
+            else None
+        )
+        try:
+            return pool.get_cached_block(block_hash, [group]) is not None
+        finally:
+            if unwritten is not None and pool_state is not None:
+                pool_state["_tpu_unwritten_block_ids"] = unwritten
 
     def resident(self, block_hash: bytes, batch: frozenset = frozenset()) -> bool:
         """Every state group's checkpoint at the boundary is in HBM, in the
