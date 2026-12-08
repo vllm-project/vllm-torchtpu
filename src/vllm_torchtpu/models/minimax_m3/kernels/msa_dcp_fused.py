@@ -1213,9 +1213,11 @@ def fused_attend_and_merge(
     if candidates.ndim == 3 and selection != "given" and async_inputs:
         # "ai" copies the candidates from HBM: the parts merge here.
         candidates = msa_dcp.merge_packed_candidates(candidates.astype(jnp.float32), topk)
-    parts_build = candidates.ndim == 3 and selection != "given"
-    if parts_build and from_scores is not None:
-        raise ValueError("from_scores takes block scores, not candidate parts")
+    # From scores ("cs"), `candidates` is the block scores [T, 1, P], 3-D too:
+    # never parts (`takes_parts` keeps "ip" off with "cs").
+    parts_build = (
+        candidates.ndim == 3 and selection != "given" and from_scores is None
+    )
     parts_scratch = (
         [
             pltpu.VMEM(
