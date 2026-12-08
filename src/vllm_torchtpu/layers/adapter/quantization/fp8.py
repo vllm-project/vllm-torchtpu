@@ -398,12 +398,13 @@ def _quantize_and_format_single_moe_weight(
     quant_dtype: torch.dtype,
     block_size: int | None,
     activation: str = "",
-    fp4_packed: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
 
     Handles swigluoai deinterleaving (for w13), 128-alignment padding,
     block alignment validation, quantization, transpose, and scale reshaping.
+    An FP4 target returns the weight packed as uint8 [E, K // 2, N];
+    `_requantize_expert_chunks` unpacks it once.
     """
     if activation == "swigluoai" and name == "w13":
         w1 = w[:, ::2, :]
@@ -434,7 +435,7 @@ def _quantize_and_format_single_moe_weight(
 
     if fp4_moe_requant.is_fp4(quant_dtype):
         return fp4_moe_requant.quantize_fp4_moe_weight_kmajor(
-            w, name=name, block_size=block_size, pack=fp4_packed
+            w, name=name, block_size=block_size
         )
 
     w, w_scale = quantize_tensor(
@@ -472,13 +473,12 @@ def _requantize_expert_chunks(
     One concatenation joins the chunks rather than slice writes into a
     preallocated tensor: on TPU an in-place slice write is a program that
     rewrites the whole tensor, once per chunk.
+    An FP4 target quantizes every chunk to packed uint8 and converts the
+    joined weight to `float4_e2m1fn_x2` once, whatever the chunk count.
     """
     num_experts = weight.shape[0]
     per_expert = weight[0].numel() * 4
     per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
-    format_kwargs, fp4_packed = fp4_moe_requant.pack_chunks(
-        format_kwargs, per_chunk, num_experts
-    )
     weights, scales = [], []
     for start in range(0, num_experts, per_chunk):
         end = min(start + per_chunk, num_experts)
@@ -494,10 +494,13 @@ def _requantize_expert_chunks(
         weights.append(w)
         scales.append(w_scale)
     if len(weights) == 1:
-        return weights[0], scales[0]
-    w = torch.cat(weights, dim=0)
-    w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
-    return fp4_moe_requant.finish_chunks(w, fp4_packed), w_scale
+        w, w_scale = weights[0], scales[0]
+    else:
+        w = torch.cat(weights, dim=0)
+        w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
+    if fp4_moe_requant.is_fp4(format_kwargs.get("quant_dtype")):
+        w = fp4_moe_requant.unpack_fp4_moe_weight(w)
+    return w, w_scale
 
 
 def _quantize_and_format_moe_weights(
@@ -1139,7 +1142,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         is_fp4 = fp4_moe_requant.is_fp4(layer.w13_weight.dtype)
         if is_fp4 and self._use_adaptive_fused_moe:
             fp4_moe_requant.refuse_adaptive_fused_moe(requant_dtype_name)
-            self._use_adaptive_fused_moe = False
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,

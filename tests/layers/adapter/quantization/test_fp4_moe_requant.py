@@ -38,7 +38,7 @@ def _fake_fp4_quantizer(calls):
     """Stands in for `quantize_native_fp4_kmajor`: records its input and
     returns tensors of the layout the real op produces."""
 
-    def quantize(w, block, pack=True):
+    def quantize(w, block, pack=False):
         calls.append((tuple(w.shape), w.dtype, block, pack, w.is_contiguous()))
         e, k, n = w.shape
         if pack:
@@ -49,6 +49,31 @@ def _fake_fp4_quantizer(calls):
         return weight, scale
 
     return quantize
+
+
+def _fake_unpack(unpacked):
+    """Stands in for `unpack_packed_fp4_kmajor_torch` (a TPU op): records its
+    input and returns the `float4_e2m1fn_x2` layout the real op produces."""
+
+    def unpack(w_u8):
+        unpacked.append((tuple(w_u8.shape), w_u8.dtype))
+        e, half_k, n = w_u8.shape
+        return torch.empty((e, 2 * half_k, n // 2), dtype=FP4)
+
+    return unpack
+
+
+def _stub_fp4_ops(monkeypatch, calls=None, unpacked=None):
+    monkeypatch.setattr(
+        fp4_mod,
+        "quantize_native_fp4_kmajor",
+        _fake_fp4_quantizer([] if calls is None else calls),
+    )
+    monkeypatch.setattr(
+        fp4_mod,
+        "unpack_packed_fp4_kmajor_torch",
+        _fake_unpack([] if unpacked is None else unpacked),
+    )
 
 
 def _stub_moe_kernel_setup(monkeypatch):
@@ -66,7 +91,9 @@ def _stub_moe_kernel_setup(monkeypatch):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("value", ["fp4", "float4_e2m1fn", "FP4"])
+@pytest.mark.parametrize(
+    "value", ["fp4", "float4_e2m1fn", "FP4", "float4", "mxfp4", "nvfp4"]
+)
 @pytest.mark.parametrize("block", [None, 256])
 def test_moe_requant_config_accepts_fp4(monkeypatch, value, block):
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", value)
@@ -106,10 +133,8 @@ def test_fp4_online_experts_kmajor_layout(make_fp8_experts, monkeypatch, block):
         monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
     else:
         monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", str(block))
-    calls = []
-    monkeypatch.setattr(
-        fp4_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer(calls)
-    )
+    calls, unpacked = [], []
+    _stub_fp4_ops(monkeypatch, calls, unpacked)
     _stub_moe_kernel_setup(monkeypatch)
 
     # 2 experts, hidden 256, intermediate 256 (tp_size=1).
@@ -122,10 +147,15 @@ def test_fp4_online_experts_kmajor_layout(make_fp8_experts, monkeypatch, block):
     k13, k2 = hidden, inter
     b13 = k13 if block is None else block
     b2 = k2 if block is None else block
-    # The quantizer is handed the padded weight already K-major, as float32.
+    # The quantizer is handed the padded weight already K-major, as float32,
+    # and packs it; one chunk is still unpacked once.
     assert calls == [
-        ((e, k13, 2 * inter), torch.float32, b13, False, True),
-        ((e, k2, hidden), torch.float32, b2, False, True),
+        ((e, k13, 2 * inter), torch.float32, b13, True, True),
+        ((e, k2, hidden), torch.float32, b2, True, True),
+    ]
+    assert unpacked == [
+        ((e, k13 // 2, 2 * inter), torch.uint8),
+        ((e, k2 // 2, hidden), torch.uint8),
     ]
     assert layer.w13_weight.dtype == FP4 and layer.w2_weight.dtype == FP4
     # float4_e2m1fn_x2 halves the last (N) axis; K stays logical for gmm_v2.
@@ -139,10 +169,11 @@ def test_fp4_online_experts_kmajor_layout(make_fp8_experts, monkeypatch, block):
 
 @pytest.mark.cpu_test
 def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypatch):
-    """The adaptive fused EP kernel is not engaged for FP4 on this path."""
+    """The adaptive fused MoE kernel never falls back to GMM and does not serve
+    FP4 on this path, so loading fails instead of silently running GMM."""
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
     monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")
-    monkeypatch.setattr(fp4_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer([]))
+    _stub_fp4_ops(monkeypatch)
     _stub_moe_kernel_setup(monkeypatch)
 
     def no_adaptive(*args, **kwargs):
@@ -155,10 +186,8 @@ def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypa
     layer = make_fp8_experts(
         VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
     )
-    layer.quant_method.process_weights_after_loading(layer)
-
-    assert layer.w13_weight.dtype == FP4
-    assert not layer.quant_method._use_adaptive_fused_moe
+    with pytest.raises(ValueError, match="MOE_FUSED_EP_KERNEL_IMPL=adaptive"):
+        layer.quant_method.process_weights_after_loading(layer)
 
 
 class _FakeMoEConfig:
@@ -178,9 +207,7 @@ def test_fp8_checkpoint_requantizes_to_fp4(monkeypatch):
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
     monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
     calls = []
-    monkeypatch.setattr(
-        fp4_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer(calls)
-    )
+    _stub_fp4_ops(monkeypatch, calls)
 
     e, inter, hidden, b = 2, 128, 384, 128
     gen = torch.Generator().manual_seed(0)
@@ -210,8 +237,8 @@ def test_fp8_checkpoint_requantizes_to_fp4(monkeypatch):
 
     assert (name, block) == ("float4_e2m1fn", None)
     assert calls == [
-        ((e, hidden, 2 * inter), torch.float32, hidden, False, True),
-        ((e, inter, hidden), torch.float32, inter, False, True),
+        ((e, hidden, 2 * inter), torch.float32, hidden, True, True),
+        ((e, inter, hidden), torch.float32, inter, True, True),
     ]
     assert w13.dtype == FP4 and w2.dtype == FP4
     assert tuple(w13.shape) == (e, hidden, inter)
@@ -221,24 +248,17 @@ def test_fp8_checkpoint_requantizes_to_fp4(monkeypatch):
 
 
 @pytest.mark.cpu_test
-def test_fp4_chunked_requant_joins_packed_chunks(monkeypatch):
-    """Several chunks are quantized packed, joined as uint8 and unpacked once:
-    torch_tpu has no concatenation for `float4_e2m1fn_x2`."""
+@pytest.mark.parametrize("chunked", [False, True])
+def test_fp4_requant_joins_packed_chunks(monkeypatch, chunked):
+    """Every chunk is quantized packed and the joined uint8 weight is unpacked
+    once, with one chunk or several: torch_tpu has no concatenation for
+    `float4_e2m1fn_x2`, and one program builds the runtime weight either way."""
     from types import SimpleNamespace
 
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
     monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
     calls, unpacked = [], []
-    monkeypatch.setattr(
-        fp4_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer(calls)
-    )
-
-    def fake_unpack(w_u8):
-        unpacked.append((tuple(w_u8.shape), w_u8.dtype))
-        e, half_k, n = w_u8.shape
-        return torch.empty((e, 2 * half_k, n // 2), dtype=FP4)
-
-    monkeypatch.setattr(fp4_mod, "unpack_packed_fp4_kmajor_torch", fake_unpack)
+    _stub_fp4_ops(monkeypatch, calls, unpacked)
     e, inter, hidden = 6, 128, 256
     layer = SimpleNamespace(
         w13_weight=torch.nn.Parameter(
@@ -249,15 +269,21 @@ def test_fp4_chunked_requant_joins_packed_chunks(monkeypatch):
             torch.zeros(e, hidden, inter, dtype=torch.bfloat16), requires_grad=False
         ),
     )
-    # Two experts of w13 per chunk: 3 chunks for w13 and 2 for w2.
-    monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(2 * 2 * inter * hidden * 4))
+    if chunked:
+        # Two experts of w13 per chunk: 3 chunks for w13 and 2 for w2.
+        monkeypatch.setenv(
+            "TPU_MOE_REQUANT_CHUNK_BYTES", str(2 * 2 * inter * hidden * 4)
+        )
+    else:
+        monkeypatch.delenv("TPU_MOE_REQUANT_CHUNK_BYTES", raising=False)
 
     w13, w13_s, w2, w2_s, name, _ = fp8_mod._quantize_bf16_moe_weights(
         layer, activation="silu"
     )
 
     assert name == "float4_e2m1fn"
-    assert all(pack for *_, pack, _ in calls) and len(calls) == 5
+    assert all(pack for *_, pack, _ in calls)
+    assert len(calls) == (5 if chunked else 2)
     assert unpacked == [
         ((e, hidden // 2, 2 * inter), torch.uint8),
         ((e, inter // 2, hidden), torch.uint8),
@@ -270,7 +296,7 @@ def test_fp4_chunked_requant_joins_packed_chunks(monkeypatch):
 
 @pytest.mark.cpu_test
 def test_fp4_requant_rejects_indivisible_block(monkeypatch):
-    monkeypatch.setattr(fp4_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer([]))
+    _stub_fp4_ops(monkeypatch)
     w = torch.zeros(1, 256, 384)
     with pytest.raises(ValueError, match="not divisible by block_size=256"):
         fp8_mod._quantize_and_format_single_moe_weight(
@@ -290,7 +316,7 @@ def test_fp4_requant_rejects_indivisible_block(monkeypatch):
 )
 def test_fp4_requant_rejects_odd_dims(monkeypatch, name, shape):
     """Two fp4 values share a byte, so per-channel FP4 needs even dims."""
-    monkeypatch.setattr(fp4_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer([]))
+    _stub_fp4_ops(monkeypatch)
     with pytest.raises(ValueError, match="needs even"):
         fp8_mod._quantize_and_format_single_moe_weight(
             torch.zeros(shape), name=name, quant_dtype=FP4, block_size=None
@@ -378,12 +404,16 @@ def test_fp4_requant_gmm_matches_dequantized_reference(
         )
         assert name == "float4_e2m1fn"
     else:
+        # The formatter returns packed uint8; the load path unpacks it once.
         w13_q, w13_s = fp8_mod._quantize_and_format_single_moe_weight(
             w13.to(device), name="w13", quant_dtype=FP4, block_size=block
         )
         w2_q, w2_s = fp8_mod._quantize_and_format_single_moe_weight(
             w2.to(device), name="w2", quant_dtype=FP4, block_size=block
         )
+        assert w13_q.dtype == torch.uint8 and w2_q.dtype == torch.uint8
+        w13_q = fp4_mod.unpack_fp4_moe_weight(w13_q)
+        w2_q = fp4_mod.unpack_fp4_moe_weight(w2_q)
     assert w13_q.dtype == FP4 and w2_q.dtype == FP4
 
     common = dict(
@@ -408,43 +438,3 @@ def test_fp4_requant_gmm_matches_dequantized_reference(
     ).cpu()
 
     torch.testing.assert_close(actual.float(), expected.float(), atol=3e-2, rtol=3e-2)
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("block", [None, 128])
-def test_fp4_chunked_requant_matches_whole(device, monkeypatch, block):
-    """Requantizing a few experts at a time, then concatenating the
-    `float4_e2m1fn_x2` chunks on the device, gives the whole-tensor result."""
-    from types import SimpleNamespace
-
-    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
-    if block is None:
-        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
-    else:
-        monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", str(block))
-
-    e, inter, hidden = 6, 256, 512
-    gen = torch.Generator().manual_seed(0)
-
-    def param(t):
-        return torch.nn.Parameter(t.to(device), requires_grad=False)
-
-    layer = SimpleNamespace(
-        w13_weight=param(
-            torch.randn(e, 2 * inter, hidden, generator=gen).to(torch.bfloat16)
-        ),
-        w2_weight=param(
-            torch.randn(e, hidden, inter, generator=gen).to(torch.bfloat16)
-        ),
-    )
-    whole = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
-    # w13 chunks of two experts: 2 * (2 * inter * hidden) float32 bytes.
-    monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(2 * 2 * inter * hidden * 4))
-    chunked = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
-
-    for a, b in zip(whole[:4], chunked[:4]):
-        assert a.dtype == b.dtype and a.shape == b.shape
-        a, b = a.cpu(), b.cpu()
-        if a.dtype == FP4:
-            a, b = a.view(torch.uint8), b.view(torch.uint8)
-        assert torch.equal(a, b)
