@@ -18,9 +18,12 @@ verify rows, glm-mk-capture d127/128tok-c1-s0 rank 0: its attention metadata,
 positions and scheduler view in data/mk_d127_128tok_c1s0.npz). CPU only.
 """
 
+import contextlib
 import dataclasses
 import functools
+import json
 import os
+import re
 import types
 
 import numpy as np
@@ -3783,8 +3786,8 @@ def test_engine_deals_once_per_live_set(monkeypatch):
     the live requests stay: growing contexts reuse it and its operand, a
     batch reordering of the same requests maps it to their new indices, a
     join or a finish deals again. The call takes the order operand with the
-    bounds after the maps; the warm-up's call the live-prefix bounds of its
-    requests. The host time is counted a step."""
+    bounds after the maps; the warm-up's call its requests in batch order
+    and their live-prefix bounds. The host time is counted a step."""
     seqs = [c + 4 for c in P1_C8]
     eng, runner, sched, seen = _p1_engine(monkeypatch, seqs)
     eng.begin_step(runner, sched, 1)
@@ -3827,7 +3830,7 @@ def test_engine_deals_once_per_live_set(monkeypatch):
         query_start_loc=torch.zeros(9), seq_lens=torch.zeros(48),
         block_tables=torch.zeros(8 * 1024),
     )  # fmt: skip
-    assert eng._warm_bounds(64, md) == [0, 4, 8, 12, 16]
+    assert eng._warm_deal(64, md) == (list(range(16)), [0, 4, 8, 12, 16])
     eng._force = None
     assert eng.deal_time.steps == 5
     # The scheduled requests not the batch's first ones: batch order in the
@@ -3851,6 +3854,147 @@ def test_engine_refuses_a_group_extent_key_without_the_order_operand():
     x = torch.zeros(64, dtype=torch.int32)
     with pytest.raises(ValueError, match="takes the deal's share bounds"):
         eng._run(64, x, x, list(range(8)), None)
+
+
+# The warm-up's dummy runs: request slots and table entries a request.
+WARM_REQS, WARM_BLOCKS = 48, 8
+
+
+def _warm_engine(monkeypatch, rule, reads_tables_only, probe):
+    """An engine of buckets 64 and 32 whose index splits over shares of 4
+    requests by `rule` ("group_extent", "scan_tiles", or None: no share
+    order), and a runner whose dummy run lays a warm-up step's metadata
+    (WARM_REQS request slots, zero lengths and block tables) and calls the
+    engine's forward as tpu_runner._forward_model does. With `probe` set,
+    TPU_MK_PAGE0_PROBE is that period and the page 0 probe wraps the runner.
+    Returns the engine, the runner, the order operand each step call took
+    (None without one), the seq_lens each call saw, and the probe's lines."""
+    from vllm_torchtpu.runner import page0_probe
+
+    eng, _, _, _ = _order_engine(monkeypatch, [8] * 16)
+    eng.rows = [64, 32]
+    eng.op = types.SimpleNamespace(reads_tables_only=reads_tables_only)
+    eng.ops = {64: eng.op, 32: eng.op}
+    scans = {
+        "group_extent": _p1_scan(),
+        "scan_tiles": MT.ShareScan(4, 2048, True, 4, 4, 4),
+    }
+    eng.share_scan = {} if rule is None else {64: scans[rule], 32: scans[rule]}
+    eng.warm_shapes = {}
+    eng.layer_pools = [
+        types.SimpleNamespace(layer=3, pools={"nope": torch.zeros(4, 8)})
+    ]
+    fc = types.SimpleNamespace(attn_metadata=None)
+    import vllm.forward_context
+
+    monkeypatch.setattr(vllm.forward_context, "get_forward_context", lambda: fc)
+    monkeypatch.setattr("vllm_torchtpu.utils.synchronize_tensors", lambda *a: None)
+    seen, lens = [], []
+
+    def step(ids, pos, scratch, order=None):
+        seen.append(order)
+        lens.append(fc.attn_metadata["L0"].seq_lens.clone())
+        return ids
+
+    eng.steps = {64: step, 32: step}
+
+    def dummy_run(num_tokens, num_reqs, num_blocks, use_max_model_len=True):
+        fc.attn_metadata = {
+            "L0": types.SimpleNamespace(
+                query_start_loc=torch.zeros(num_reqs + 1, dtype=torch.int32),
+                seq_lens=torch.zeros(num_reqs, dtype=torch.int32),
+                block_tables=torch.zeros(num_reqs * num_blocks, dtype=torch.int32),
+            )
+        }
+        x = torch.zeros(num_tokens, dtype=torch.int32)
+        try:
+            return eng.try_forward(runner, x, x, None, None)
+        finally:
+            fc.attn_metadata = None
+
+    @contextlib.contextmanager
+    def precompile_timed(name):
+        yield
+
+    runner = types.SimpleNamespace(
+        _mk_engine=eng,
+        _dummy_run=dummy_run,
+        num_reqs_max_model_len=WARM_REQS,
+        max_num_blocks_per_req=WARM_BLOCKS,
+        initialize_kv_cache=lambda *a, **k: None,
+        _precompile_timed=precompile_timed,
+        execute_model=lambda *a, **k: None,
+    )
+    lines = []
+    if probe:
+        monkeypatch.setenv("TPU_MK_PAGE0_PROBE", str(probe))
+    else:
+        monkeypatch.delenv("TPU_MK_PAGE0_PROBE", raising=False)
+    monkeypatch.setattr(page0_probe.atexit, "register", lambda f: None)
+    monkeypatch.setattr(
+        page0_probe,
+        "logger",
+        types.SimpleNamespace(warning=lambda f, *a: lines.append(f % a)),
+    )
+    page0_probe.install(runner)
+    assert (runner._dummy_run is dummy_run) == (not probe)
+    return eng, runner, seen, lens, lines
+
+
+@pytest.mark.parametrize("probe", [0, 500])
+@pytest.mark.parametrize("reads_tables_only", [False, True])
+@pytest.mark.parametrize("rule", ["group_extent", "scan_tiles", None])
+def test_warm_up_dummy_runs_at_every_bucket(
+    monkeypatch, rule, reads_tables_only, probe
+):
+    """MkEngine._dummy, the megakernel warm-up's forced call of each bucket,
+    under every share rule, with the stock or the warm-up's own metadata
+    (WarmStep), with the page 0 probe on and off. Under "group_extent" the
+    call's order operand holds the warm-up's live requests in batch order
+    and their live-prefix bounds, the form an unordered served step takes,
+    and its live count is the requests the warm-up's metadata lays; under
+    "scan_tiles" batch order alone; with no share order no operand. Its
+    control: the call with no live order beside the bounds raises in
+    order_operand."""
+    eng, runner, seen, lens, lines = _warm_engine(
+        monkeypatch, rule, reads_tables_only, probe
+    )
+    for rows in eng.rows:
+        step = eng.steps[rows]
+        eng._dummy(runner, rows)
+        assert eng._force is None and eng.steps[rows] is step
+        R = rows // MT.ROWS_PER_REQ
+        live = min(R, WARM_REQS)
+        if rule is None:
+            assert seen[-1] is None
+            continue
+        op = seen[-1].numpy().tolist()
+        assert op[: 2 * R] == list(range(R)) * 2
+        if rule == "scan_tiles":
+            assert op == MT.order_operand([], R).tolist()
+            continue
+        bounds = eng.share_scan[rows].prefix_bounds(live)
+        assert op == MT.order_operand(list(range(live)), R, bounds).tolist()
+        assert op[2 * R :] == bounds and bounds[-1] == live
+        if reads_tables_only:
+            # (WarmStep's metadata: the operand's live count is its requests)
+            assert int((lens[-1] > 0).sum()) == bounds[-1]
+    if probe:
+        assert lines[0] == f"PAGE0_PROBE installed (period {probe} served steps)"
+        rec = json.loads(lines[1].split(" ", 1)[1])
+        assert rec["tag"] == "dummy#1" and rec["rows"] == 64
+        assert rec["mk_forced"] == 64 and rec["words"] == 0
+    else:
+        assert lines == []
+    if rule == "group_extent":
+        eng._operand_memo = None
+        eng._warm_deal = lambda b, md: (None, eng.share_scan[b].prefix_bounds(16))
+        with pytest.raises(
+            ValueError,
+            match=re.escape("bounds [0, 4, 8, 12, 16]: not the shares of 0 live"),
+        ):
+            eng._dummy(runner, 64)
+        assert eng._force is None
 
 
 def test_deal_host_time_is_printed_in_the_host_phases(monkeypatch):

@@ -797,6 +797,12 @@ class ShareScan:
         from slot p x ireq), the deal of a step left in batch order."""
         return share_bounds(share_caps(live, self.ireq), self.shares)
 
+    def prefix_deal(self, live: int) -> tuple[list[int], list[int]]:
+        """The (order, bounds) of `live` requests left in batch order: slot k
+        takes batch request k, in the live-prefix shares. The order carries
+        the live count the bounds end at (`order_operand`)."""
+        return list(range(live)), self.prefix_bounds(live)
+
 
 def share_scan(spec: dict) -> ShareScan | None:
     """The index split of a step program (`spec`: mk_serve's fill_spec) where

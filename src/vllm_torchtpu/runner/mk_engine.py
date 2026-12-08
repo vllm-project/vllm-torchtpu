@@ -1433,7 +1433,7 @@ class MkEngine:
         self.order_counts["steps"] += 1
         if any(i >= n for i in at.values()):
             self.order_counts["unordered"] += 1
-            return list(range(n)), sc.prefix_bounds(n)
+            return sc.prefix_deal(n)
         key = (bucket, frozenset(at))
         memo = self._deal_memo
         if memo is not None and memo[0] == key:
@@ -1461,15 +1461,18 @@ class MkEngine:
                 )
         return order, list(bounds)
 
-    def _warm_bounds(self, bucket: int, md: Any) -> list[int] | None:
-        """The forced warm-up call's share bounds under "group_extent": its
-        verify requests (mk_alternate.warm_metadata: the bucket's request
-        slots, at most the metadata's) in the live-prefix shares."""
+    def _warm_deal(
+        self, bucket: int, md: Any
+    ) -> tuple[list[int] | None, list[int] | None]:
+        """The forced warm-up call's (order, bounds): under "group_extent"
+        its verify requests (mk_alternate.warm_metadata: the bucket's request
+        slots, at most the metadata's) left in batch order, as `_step_deal`
+        deals an unordered step; else batch order (None) and no bounds."""
         sc = self.share_scan.get(bucket)
         if sc is None or sc.rule == SO.RULE:
-            return None
+            return None, None
         live = min(bucket // MT.ROWS_PER_REQ, int(md.seq_lens.shape[0]))
-        return sc.prefix_bounds(live)
+        return sc.prefix_deal(live)
 
     def _run(self, bucket, input_ids, positions, order, bounds=None) -> torch.Tensor:
         """The bucket's step program on the step's rows; where the share order
@@ -1585,9 +1588,7 @@ class MkEngine:
             self._count("mk_probe", f"b{bucket}")
             return out
         if forced:
-            return self._run(
-                bucket, input_ids, positions, None, self._warm_bounds(bucket, md)
-            )
+            return self._run(bucket, input_ids, positions, *self._warm_deal(bucket, md))
         out = self._mk_step(runner, bucket, input_ids, positions, md)
         self._count("mk", f"b{bucket}")
         self._count(f"mk_b{bucket}", "")
