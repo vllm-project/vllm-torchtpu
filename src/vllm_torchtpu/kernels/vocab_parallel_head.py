@@ -38,7 +38,7 @@ def make_head(
     assert 0 < valid <= vocab
     shard = vocab // world
 
-    def local(x, w):
+    def local(x: jax.Array, w: jax.Array) -> jax.Array:
         rows, width = x.shape
         every = _exchange(jnp.broadcast_to(x, (world, rows, width)), axis).reshape(
             -1, width
