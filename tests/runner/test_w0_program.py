@@ -1053,17 +1053,186 @@ def test_check_win_reads_each_layers_packed_columns(monkeypatch):
     ]
     calls = []
 
-    def check(win, blocks, rows, hidden, layer):
-        calls.append((win.shape, blocks[0][3][1], hidden, layer))
+    def check(raw, blocks, rows, layer):
+        calls.append((raw.shape, blocks[0][3][1], layer))
         return len(blocks)
 
-    monkeypatch.setattr(ww, "check_win_columns", check)
+    monkeypatch.setattr(ww, "check_raw_columns", check)
     monkeypatch.setattr(ww, "win_sources", lambda *a: None)
     got = {"win:t3": np.zeros((2, 3, 2560, 16), np.float32)}
     tensors = _tensors(6)
     attn = {3: None, 7: None}
     assert p.check_win(got, attn, tensors, {"t3": 4}) == 2
-    assert calls == [((3, 2560, 16), 3, 2560, 3), ((3, 2560, 16), 3, 2560, 7)]
+    # A snapshot whose DecodeBuild has no in_defer: the N-blocks in column order.
+    assert calls == [((2560, 48), 3, 3), ((2560, 48), 3, 7)]
+
+
+# One QSA layer's in-projection of 100 columns at tn 16, its column blocks as
+# Compare's qsa_win_columns names them, and the index's columns [48, 72).
+WIN_TN, WIN_N = 16, 100
+WIN_BLOCKS = [
+    ("q", 0, 16, ("q_proj", "own", "query")),
+    ("g", 16, 16, ("q_proj", "own", "gate")),
+    ("k", 32, 8, ("k_proj", "own", "kv head")),
+    ("v", 40, 8, ("v_proj", "own", "kv head")),
+    ("iqk", 48, 24, ("index_qk_proj", "own", "index")),
+    ("gate1", 72, 16, ("q_proj", 1, "gate")),
+    ("gate2", 88, 12, ("q_proj", 2, "gate")),
+]
+# Compare's in_col_slabs (its rule, for the test): the N-blocks that hold a
+# column the index reads first, then the others, each group in column order.
+WIN_COLUMNS = tuple((c, min(WIN_TN, WIN_N - c)) for c in range(0, WIN_N, WIN_TN))
+WIN_SLABS = WIN_COLUMNS[3:5] + WIN_COLUMNS[:3] + WIN_COLUMNS[5:]
+
+
+def _win_raws():
+    """Each layer's raw in-projection [hidden, N], bf16-exact."""
+    rng = np.random.default_rng(11)
+    return {
+        li: rng.standard_normal((2560, WIN_N))
+        .astype(ml_dtypes.bfloat16)
+        .astype(np.float32)
+        for li in (3, 7)
+    }
+
+
+def _win_operand(raws, runs):
+    """``win:t3`` over layers 3 and 7: slab ``j`` holds raw columns
+    ``runs[j]``, padded to tn (Compare's DenseC.operand under col_slabs, and
+    its column order where ``runs`` are the blocks in column order)."""
+    return np.stack(
+        [
+            np.stack(
+                [
+                    np.pad(raws[li][:, c : c + w], ((0, 0), (0, WIN_TN - w)))
+                    for c, w in runs
+                ]
+            )
+            for li in (3, 7)
+        ]
+    )
+
+
+def _win_program(monkeypatch, raws, defer):
+    """The adapter over a snapshot whose DENSE in_defer is ``defer`` (``None``:
+    a DecodeBuild without in_defer), the engine's rows of each column block
+    read from ``raws``."""
+    from vllm_torchtpu.runner import w0_weights as ww
+
+    serve = FakeServe(folds=True)
+    serve.db.qcfgs["t3"] = SimpleNamespace(world=4, heads=2, hd=4)
+    serve.layers_by_kind = {"t3": [3, 7]}
+    if defer is not None:
+        serve.db.dense = {"tn_in_qsa": WIN_TN}
+        serve.db.in_defer = lambda c: bool(defer)
+
+        def in_slabs(c, tn):
+            assert (c, tn) == ("t3", WIN_TN)
+            return WIN_SLABS, 2
+
+        serve.db.in_slabs = in_slabs
+    p = _program(serve)
+    p.win_columns = lambda c, place: WIN_BLOCKS
+    monkeypatch.setattr(ww, "win_sources", lambda t, a, li, *rest: _win_rows(raws[li]))
+    return p
+
+
+def _win_rows(raw):
+    by = {source: (col, width) for _n, col, width, source in WIN_BLOCKS}
+
+    def rows(source):
+        col, width = by[source]
+        return raw[:, col : col + width].T
+
+    return rows
+
+
+def test_check_win_reads_the_in_defer_operand_at_its_slabs_others_in_column_order(
+    monkeypatch,
+):
+    """From one raw in-projection: under DENSE in_defer the operand holds its
+    N-blocks in in_slabs' order (the index's blocks first) and the check
+    reads each at its column run; under in_defer 0, or a snapshot without
+    in_defer, the operand is in column order and is read so."""
+    raws = _win_raws()
+    tensors, attn = _tensors(6), {3: None, 7: None}
+    defer_op = _win_operand(raws, WIN_SLABS)
+    column_op = _win_operand(raws, WIN_COLUMNS)
+    assert not np.array_equal(defer_op, column_op)
+    p = _win_program(monkeypatch, raws, defer=1)
+    assert p.check_win({"win:t3": defer_op}, attn, tensors, {"t3": 4}) == 14
+    assert p.win_reader("t3", 2560)[1] == "at in_slabs' column runs from " + str(
+        [48, 64, 0, 16, 32, 80, 96]
+    )
+    for defer in (0, None):
+        p = _win_program(monkeypatch, raws, defer=defer)
+        assert p.check_win({"win:t3": column_op}, attn, tensors, {"t3": 4}) == 14
+        assert p.win_reader("t3", 2560)[1] == "in column order"
+
+
+def test_check_win_column_order_reading_of_the_in_defer_operand_fails(monkeypatch):
+    """Control: the in_defer operand read in column order (the check before
+    it read in_slabs) finds the index's block where the queries are."""
+    from vllm_torchtpu.runner import w0_weights as ww
+
+    raws = _win_raws()
+    tensors, attn = _tensors(6), {3: None, 7: None}
+    defer_op = _win_operand(raws, WIN_SLABS)
+    p = _win_program(monkeypatch, raws, defer=0)
+    with pytest.raises(
+        ww.W0WeightError,
+        match=r"layer 3: win columns \[0, 16\) \(q, .*\(win:t3 read in column order\)",
+    ):
+        p.check_win({"win:t3": defer_op}, attn, tensors, {"t3": 4})
+    with pytest.raises(ww.W0WeightError, match=r"win columns \[0, 16\) \(q, "):
+        ww.check_win_columns(defer_op[0], WIN_BLOCKS, _win_rows(raws[3]), 2560, 3)
+
+
+@pytest.mark.parametrize(
+    "layer, slab, col, block",
+    [
+        (0, 4, 3, r"\[32, 40\) \(k"),
+        (1, 6, 1, r"\[88, 100\) \(gate2"),
+        (0, 0, 15, r"\[48, 72\) \(iqk"),
+    ],
+)
+def test_check_win_catches_an_altered_slab_of_the_in_defer_operand(
+    monkeypatch, layer, slab, col, block
+):
+    """One element of one N-block of the in_defer operand altered: the check
+    names the column block that holds it at its layer."""
+    from vllm_torchtpu.runner import w0_weights as ww
+
+    raws = _win_raws()
+    defer_op = _win_operand(raws, WIN_SLABS)
+    defer_op[layer, slab, 5, col] += 1.0
+    p = _win_program(monkeypatch, raws, defer=1)
+    li = (3, 7)[layer]
+    with pytest.raises(ww.W0WeightError, match=rf"layer {li}: win columns {block}"):
+        p.check_win({"win:t3": defer_op}, {3: None, 7: None}, _tensors(6), {"t3": 4})
+
+
+def test_check_win_reads_by_win_raw_where_the_snapshot_has_it(monkeypatch):
+    """A StepServe with win_raw (Compare's reader of the operand at its
+    blocks' column runs) is read by it, ahead of in_defer and in_slabs."""
+    from vllm_torchtpu.runner import w0_weights as ww
+
+    raws = _win_raws()
+    defer_op = _win_operand(raws, WIN_SLABS)
+    p = _win_program(monkeypatch, raws, defer=None)
+    p.serve.db.in_defer = lambda c: pytest.fail("in_defer read beside win_raw")
+    reads = []
+
+    def win_raw(c, op):
+        reads.append((c, op.shape))
+        return ww.raw_columns(op, 2560, WIN_SLABS)
+
+    p.serve.win_raw = win_raw
+    assert (
+        p.check_win({"win:t3": defer_op}, {3: None, 7: None}, _tensors(6), {"t3": 4})
+        == 14
+    )
+    assert reads == [("t3", (7, 2560, WIN_TN))] * 2
 
 
 def test_fills_follow_the_fill_spec_and_a_new_lane_operand_is_host_filled():

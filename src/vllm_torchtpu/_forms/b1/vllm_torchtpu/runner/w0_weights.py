@@ -23,10 +23,12 @@ names in the same order, so the gathers line up.
 ``check_members`` is the engine side of the QSA fold's member order: the DCP
 group's q rows gathered rank by rank, in member order, against the engine's
 own ``q_proj_group_weight`` (the group's rows its loader took from the
-checkpoint), bitwise. ``check_win_columns`` checks where the packed
-in-projection holds each source (Compare's ``qsa_win_columns``: the rank's
-queries, gates, k, v and index columns, then each other member's gates at
-the column the fold reads them from) against the engine's own rows.
+checkpoint), bitwise. ``check_raw_columns`` checks where the packed
+in-projection, read back to its raw columns, holds each source (Compare's
+``qsa_win_columns``: the rank's queries, gates, k, v and index columns, then
+each other member's gates at the column the fold reads them from) against
+the engine's own rows; ``untile`` reads N-blocks in column order,
+``raw_columns`` N-blocks laid as column runs in another order.
 """
 
 from __future__ import annotations
@@ -258,15 +260,42 @@ def win_sources(
     return rows
 
 
+def raw_columns(t: np.ndarray, k: int, runs) -> np.ndarray:
+    """A dense operand's slabs ``[T, tk, tn]`` laid as column runs back to
+    the raw ``[K, N]``: N-block ``g`` (``T / len(runs)`` K-slabs, K-block
+    inner) holds raw columns ``[runs[g][0], runs[g][0] + runs[g][1])`` in its
+    first ``runs[g][1]`` columns (Compare's ``DenseC.col_slabs``,
+    ``DenseC.slab_columns``: the runs in the operand's order)."""
+    t = np.asarray(t)
+    tiles, tk, tn = t.shape
+    runs = [(int(c), int(w)) for c, w in runs]
+    kb, rest = divmod(tiles, len(runs))
+    if rest or kb * tk < k or not all(0 < w <= tn for _, w in runs):
+        raise W0WeightError(
+            f"an operand of {tuple(t.shape)} does not hold the column runs "
+            f"{runs} at K {k}"
+        )
+    out = np.zeros((k, max(c + w for c, w in runs)), t.dtype)
+    for g, (c, w) in enumerate(runs):
+        out[:, c : c + w] = t[g * kb : (g + 1) * kb].reshape(kb * tk, tn)[:k, :w]
+    return out
+
+
 def check_win_columns(win: np.ndarray, blocks, rows_of, hidden: int, layer: int) -> int:
-    """One QSA layer's packed in-projection (``win`` slabs, bf16) against the
-    engine's rows of each column block (Compare's ``qsa_win_columns``:
-    (block, first column, width, source)), bitwise as bf16; the gate blocks
-    are where the fold reads each DCP member's gates. Returns the blocks
-    checked; raises on a mismatch."""
+    """``check_raw_columns`` over a packed in-projection whose N-blocks are
+    in column order (``win`` slabs, ``untile``)."""
+    return check_raw_columns(untile(np.asarray(win), hidden), blocks, rows_of, layer)
+
+
+def check_raw_columns(raw: np.ndarray, blocks, rows_of, layer: int) -> int:
+    """One QSA layer's in-projection as raw columns ``[hidden, N]`` (bf16)
+    against the engine's rows of each column block (Compare's
+    ``qsa_win_columns``: (block, first column, width, source)), bitwise as
+    bf16; the gate blocks are where the fold reads each DCP member's gates.
+    Returns the blocks checked; raises on a mismatch."""
     import ml_dtypes
 
-    raw = untile(np.asarray(win), hidden).astype(np.float32)
+    raw = np.asarray(raw).astype(np.float32)
     for name, col, width, source in blocks:
         want = rows_of(source)
         want = want[:width].T.astype(ml_dtypes.bfloat16).astype(np.float32)
