@@ -27,7 +27,7 @@ from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
-from vllm_torchtpu.runner import min_tokens, repetition_penalty
+from vllm_torchtpu.runner import bounded_replay, min_tokens, repetition_penalty
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
@@ -61,7 +61,11 @@ def _make_runner(
     block_size=16,
 ):
     num_reqs = len(scheduled_tokens)
-    max_model_len = max(64, max(prompt_tokens) + 16)
+    max_seq_len = max(
+        max(int(p), int(c) + int(s))
+        for p, c, s in zip(prompt_tokens, num_computed_tokens, scheduled_tokens)
+    )
+    max_model_len = max(64, max_seq_len + 16)
     target_num_reqs = max_num_reqs
     max_num_tokens = max(token_paddings)
 
@@ -94,7 +98,11 @@ def _make_runner(
     runner._pp_topk_buffer = None  # noqa: SLF001 -- runner stub state
     runner.dp_size = dp_size
     runner.dp_rank = dp_rank
-    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner.scheduler_config = SimpleNamespace(
+        async_scheduling=False,
+        max_num_batched_tokens=max_num_tokens,
+        max_num_scheduled_tokens=None,
+    )
     runner.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=pcp_size,
         cp_kv_cache_interleave_size=block_size,
@@ -208,6 +216,8 @@ def _make_runner(
     runner._collect_mamba_state_seed_copies = (
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
+    runner._bounded_replay = bounded_replay.BoundedReplayTracker()
+    runner._needs_host_schedule = False
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
         np.array([], dtype=np.int32),
         np.array([], dtype=np.int32),
@@ -222,7 +232,9 @@ def _make_runner(
         runner.mrope_positions = make_buffer(3, max_num_tokens + 1, dtype=torch.int32)
 
         def fill_mrope_positions(_scheduler_output):
-            positions = torch.arange(max_num_tokens + 1, dtype=torch.int32)
+            positions = torch.arange(
+                runner.mrope_positions.cpu.shape[1], dtype=torch.int32
+            )
             runner.mrope_positions.cpu[0] = positions
             runner.mrope_positions.cpu[1] = positions + 1000
             runner.mrope_positions.cpu[2] = positions + 2000
@@ -237,7 +249,7 @@ def _make_runner(
             dtype=torch.int32,
         )
 
-    pages_per_req = max(4, (max(prompt_tokens) + block_size - 1) // block_size)
+    pages_per_req = max(4, (max_seq_len + block_size - 1) // block_size)
     block_tables = torch.zeros((num_reqs, pages_per_req), dtype=torch.int32)
     next_block = 0
     for req_idx, seq_len in enumerate(prompt_tokens):
@@ -314,6 +326,7 @@ def _scheduler_output(scheduled_tokens):
             f"req{i}": int(n) for i, n in enumerate(scheduled_tokens)
         },
         scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
     )
 
 
@@ -365,6 +378,8 @@ def _make_sample_runner(
         execute_model_state=None,
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             num_reqs=len(req_ids),
             req_ids=list(req_ids),
             req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
@@ -382,6 +397,10 @@ def _make_sample_runner(
         ),
         requests=requests,
         num_prompt_logprobs={},
+        _unfenced_h2d_sources=[],
+        _fenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
         _pre_async_results=None,
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
@@ -428,6 +447,8 @@ def _make_sample_runner(
         _update_mamba_slot_read_offsets=lambda *_args: None,
         _update_num_xla_graphs=lambda *_args: None,
         _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
+        # One chunk per step: the async-spec source holds max_num_reqs rows.
+        _async_spec_source_rows=lambda: max_num_reqs,
         _stage_timing=MagicMock(),
     )
     runner._stage_timing.take_samples.return_value = ([], [])
@@ -447,6 +468,7 @@ def _make_sample_runner(
         TPUModelRunner._scheduled_draft_counts,
         TPUModelRunner._assemble_async_spec_substitution,
         TPUModelRunner._assemble_async_prefill_bootstrap,
+        TPUModelRunner._park_async_spec_source,
         TPUModelRunner._sample_chunk_logits,
         TPUModelRunner._sample_plain_chunk,
         TPUModelRunner._sample_spec_verify_chunk,
@@ -455,6 +477,8 @@ def _make_sample_runner(
         TPUModelRunner.spec_gather_bonus_and_target_logits,
         TPUModelRunner.spec_logprob_row_tokens,
         TPUModelRunner.gather_logprobs,
+        TPUModelRunner.gather_logprobs_for_token_ids,
+        TPUModelRunner.gather_logprobs_with_token_ids,
         TPUModelRunner.maybe_wait_for_kv_save,
         TPUModelRunner.get_finished_kv_transfers,
         TPUModelRunner._build_kv_connector_output,

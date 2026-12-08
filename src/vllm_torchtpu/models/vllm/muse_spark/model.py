@@ -14,8 +14,8 @@
 """Muse Spark text model on TPU, with DP attention and TP or DP×TP EP experts.
 
 Upstream source: ``vllm/models/muse_spark/nvidia/model.py``
-(``MuseSpark1xAttention``, ``MuseSpark1xMoE``, ``MuseSpark1xDecoderLayer``,
-``MuseSpark1xModel`` and ``MuseSpark1xForCausalLM``). The residual gate and the
+(``MuseSparkAttention``, ``MuseSparkMoE``, ``MuseSparkDecoderLayer``,
+``MuseSparkModel`` and ``MuseSparkForCausalLM``). The residual gate and the
 logit soft cap are imported unchanged from
 ``vllm/models/muse_spark/common/layers.py``.
 
@@ -74,7 +74,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.muse_spark.common.layers import (
     MulTanhSoftCap,
-    MuseSpark1xNormPreservingResidualConnection,
+    MuseSparkNormPreservingResidualConnection,
 )
 from vllm.sequence import IntermediateTensors
 
@@ -109,9 +109,12 @@ from .layers import (
 from .weights import selected_packed_expert_outputs
 
 if TYPE_CHECKING:
+    from vllm.models.muse_spark.common.audio import AutoEncoder
     from vllm.transformers_utils.configs.muse_spark import MuseSparkTextConfig
 
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuRoutedExperts
+
+    from .vision import NaViT
 
 
 class MuseRoutedExperts(RoutedExperts):
@@ -490,13 +493,11 @@ class MuseDecoderLayer(nn.Module):
         self.post_feedforward_layernorm = MuseRMSNormWithInputScale(
             config.hidden_size, config.post_norm_eps, zero_centered=True
         )
-        self.post_attention_residual_gate = MuseSpark1xNormPreservingResidualConnection(
+        self.post_attention_residual_gate = MuseSparkNormPreservingResidualConnection(
             config.hidden_size, temperature=config.residual_gate_temperature
         )
-        self.post_feedforward_residual_gate = (
-            MuseSpark1xNormPreservingResidualConnection(
-                config.hidden_size, temperature=config.residual_gate_temperature
-            )
+        self.post_feedforward_residual_gate = MuseSparkNormPreservingResidualConnection(
+            config.hidden_size, temperature=config.residual_gate_temperature
         )
 
     def forward(self, positions: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
@@ -560,6 +561,10 @@ class MuseModel(nn.Module):
 
 class _MuseModelComponents(nn.Module):
     language_model: MuseModel
+    # A tower whose modalities are all disabled is vLLM's StageMissingLayer.
+    vision_tower: "NaViT"
+    vision_projection: RowParallelLinear
+    audio_tower: "AutoEncoder"
 
 
 class MuseSparkForCausalLM(nn.Module):
