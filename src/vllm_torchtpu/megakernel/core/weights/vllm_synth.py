@@ -181,27 +181,28 @@ class SyntheticVLLMWeightSource:
             covered.update(chosen.targets)
             covered.update(chosen.scale_targets)
 
-        canon = {
-            d.name: _coerce_canonical_hf_entry(d, hf_norm, fuse_members) for d in decls
+        layer_keys = {d.name for d in decls} | {
+            d.transform.fuse_into for d in decls if d.transform.fuse_into is not None
         }
+        hf_layer = {
+            k: v[ord_idx : ord_idx + 1] if v.ndim >= 2 else v
+            for k, v in hf_norm.items()
+            if k in layer_keys
+        }
+        canon: dict[str, jax.Array] = {}
+        for d in decls:
+            coerced = _coerce_canonical_hf_entry(d, hf_layer, fuse_members)
+            canon[d.name] = coerced[0] if coerced.ndim == len(d.shape) + 1 else coerced
         for tp_rank in range(R):
             bufs = self._buffers.setdefault((lyr, ord_idx, tp_rank), {})
             for al in chosen_aliases:
                 w_pieces: list[jax.Array] = []
                 for tn in al.targets:
                     td = decl_map[tn]
-                    arr_all = canon[tn]
-                    arr = (
-                        arr_all[ord_idx]
-                        if arr_all.ndim == len(td.shape) + 1
-                        else arr_all
-                    )
+                    arr = canon[tn]
                     if not al.already_fp8 and jnp.dtype(td.dtype) == jnp.dtype(FP8):
                         sd = scale_for_map[tn]
-                        s_all = canon[sd.name]
-                        s_arr = (
-                            s_all[ord_idx] if s_all.ndim == len(sd.shape) + 1 else s_all
-                        )
+                        s_arr = canon[sd.name]
                         arr = (arr.astype(F32) * s_arr[None, :].astype(F32)).astype(
                             BF16
                         )
@@ -227,9 +228,7 @@ class SyntheticVLLMWeightSource:
                 if al.scale_source is not None and al.scale_targets:
                     s_pieces = [
                         self._build_scale_piece(
-                            canon[sn][ord_idx]
-                            if canon[sn].ndim == len(decl_map[sn].shape) + 1
-                            else canon[sn],
+                            canon[sn],
                             decl_map[sn],
                             al,
                             lyr=lyr,

@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -26,7 +26,7 @@ import numpy as np
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 
-from . import cache, kernel, pool
+from . import cache, kernel, planner, pool
 from . import weights as w_mod
 from .dma import vmem
 from .exec_spec import ExecSpec
@@ -64,6 +64,14 @@ class VerifyCtx:
     inputs_by_t: Mapping[int, tuple[Any, Any, Any, Any]] = dataclasses.field(
         default_factory=dict
     )
+    make_inputs: Callable[[int, int], tuple[Any, Any, Any, Any]] | None = None
+
+    def inputs_for_t(self, idx: int, t_val: int) -> tuple[Any, Any, Any, Any]:
+        if int(t_val) in self.inputs_by_t:
+            return self.inputs_by_t[int(t_val)]
+        if self.make_inputs is not None:
+            return self.make_inputs(idx, int(t_val))
+        raise KeyError(int(t_val))
 
 
 def prof_exec(
@@ -127,6 +135,35 @@ def check_derived_artifacts(
     return res_cls("derived_artifacts", st, tolerance=tols, reason=rsn, details=det)
 
 
+def _check_rank_source(
+    vc: VerifyCtx,
+    ex: ExecSpec,
+    src: Any,
+    g_m: ModelGeometry,
+    flat_hf: Sequence[Any],
+    stats: list[Any],
+) -> None:
+    lw = w_mod.load_weights
+    for r in range(ex.R):
+        w_flat = lw(vc.m_def, ex, src, g=g_m, tp_rank=r)["w_flat"]
+        for idx, a in enumerate(flat_hf):
+            a_r = a[r] if a.ndim > 0 else a
+            rk = w_flat[idx]
+            a_u = np.ascontiguousarray(np.asarray(a_r)).view(np.uint8)
+            b_u = np.ascontiguousarray(np.asarray(rk)).view(np.uint8)
+            if (
+                a_r.shape != rk.shape
+                or a_r.dtype != rk.dtype
+                or not np.array_equal(a_u, b_u)
+            ):
+                ab, rl, ul, cs = err_metrics(rk, a_r)
+                stats[0] = max(stats[0], max(ab, 1e-7))
+                stats[1] = max(stats[1], rl)
+                stats[2] = max(stats[2], max(1, ul))
+                stats[3] = min(stats[3], cs)
+        del w_flat
+
+
 def check_loader_parity(
     vc: VerifyCtx,
     ex: ExecSpec,
@@ -138,35 +175,34 @@ def check_loader_parity(
     `MappingWeightSource`, and `SyntheticVLLMWeightSource` (`moe_tp=True` & `False`).
     """
     modes = (True, False) if int(getattr(vc.g, "E", 0)) > 0 else (vc.g.moe_tp,)
-    stats, total_tensors, lw = [0.0, 0.0, 0, 1.0], 0, w_mod.load_weights
+    stats: list[Any] = [0.0, 0.0, 0, 1.0]
+    total_tensors = 0
     for mtp in modes:
         g_m = dataclasses.replace(vc.g, moe_tp=mtp)
+        spec_m = vc.m_def.to_model_spec(g_m, moe_tp=mtp, R=ex.R)
+        w_names = planner.plan(spec_m, ex).w_names
         w_hf_mk = w_mod.load_hf(vc.m_def, ex, w_hf_q, g=g_m)
+        flat_hf: list[Any] = []
+        for k in w_names:
+            v = w_hf_mk[k]
+            flat_hf.extend(v if isinstance(v, (tuple, list)) else (v,))
+        del w_hf_mk
+        total_tensors = max(total_tensors, len(flat_hf))
+
         w_log_m = (
             w_log
             if mtp == vc.g.moe_tp
             else w_mod.load_logical_weights(vc.m_def, ex, w_hf_q, g=g_m)
         )
         src_m = w_mod.MappingWeightSource(w_log_m)
+        _check_rank_source(vc, ex, src_m, g_m, flat_hf, stats)
+        del src_m
+        if mtp != vc.g.moe_tp:
+            del w_log_m
+
         src_v = w_mod.SyntheticVLLMWeightSource(vc.m_def, ex, w_hf_q, g=g_m)
-        map_d = [lw(vc.m_def, ex, src_m, g=g_m, tp_rank=r) for r in range(ex.R)]
-        vllm_r = [
-            lw(vc.m_def, ex, src_v, g=g_m, tp_rank=r)["w_flat"] for r in range(ex.R)
-        ]
-        map_r = [d["w_flat"] for d in map_d]
-        flat_hf: list[Any] = []
-        for k in map_d[0]["plan"].w_names:
-            v = w_hf_mk[k]
-            flat_hf.extend(v if isinstance(v, (tuple, list)) else (v,))
-        total_tensors = max(total_tensors, len(flat_hf))
-        for ranks in (map_r, vllm_r):
-            for idx, a in enumerate(flat_hf):
-                b = jnp.stack([rk[idx] for rk in ranks], axis=0)
-                a_u, b_u = np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
-                if a.shape != b.shape or not np.array_equal(a_u, b_u):
-                    ab, rl, ul, cs = err_metrics(b, a)
-                    stats[0], stats[1] = max(stats[0], max(ab, 1e-7)), max(stats[1], rl)
-                    stats[2], stats[3] = max(stats[2], max(1, ul)), min(stats[3], cs)
+        _check_rank_source(vc, ex, src_v, g_m, flat_hf, stats)
+        del src_v, flat_hf
     ok = stats[2] == 0 and stats[0] == 0.0
     st: Literal["passed", "failed"] = "passed" if ok else "failed"
     rsn = "" if ok else f"loader mismatch (ulp={stats[2]}, abs={stats[0]:.4g})"
@@ -215,10 +251,10 @@ def run_kernel_vs_ref(
         return res
 
     pk_i = w_mod.pack_inputs
-    for T in vc.t_vals:
+    for i, T in enumerate(vc.t_vals):
         B = max(1, vc.B_per_T * int(T))
         ex_b = prof_exec(prof, g, R=R, B=B, T=int(T), ctx=vc.ctx, interp=True)
-        pos, hid, w_l, st_l = vc.inputs_by_t[int(T)]
+        pos, hid, w_l, st_l = vc.inputs_for_t(i, int(T))
         if include_direct:
             ex_d = with_cache(
                 ex_b, paged_kv=False, fused_pool_io=False, pool_gather=False
@@ -262,11 +298,14 @@ def run_kernel_vs_ref(
                 failed=failed,
                 state_decls=decls_d,
             )
+            del pos_m, hid_m, w_m, st_m, step_d, out_h, out_st, ref_h, ref_st, u_st
 
         if play is not None:
             pt, ck, roff, min_p = pool.allocate_test_layout(play, ex_b)
+            # Size the CPU-interpret test pool tightly to `min_p` (aligned to 32)
+            # rather than allocating `CacheExec`'s 4096-page production pool.
             ex_pw = with_cache(
-                ex_b, paged_kv=True, num_pages=max(cache_exec(ex_b).num_pages, min_p)
+                ex_b, paged_kv=True, num_pages=max(32, ((int(min_p) + 31) // 32) * 32)
             )
             ref_hp, ref_stp = m_def.reference_step(
                 g, ex_pw, pos, hid, w_l, st_l, paged_kv=True, pool_io=True
@@ -315,6 +354,9 @@ def run_kernel_vs_ref(
                 m_out=m_pw,
                 failed=failed,
             )
+            del pos_p, hid_p, w_p, st_p, p_fn, out_hp, raw_out
+            del ref_hp, ref_stp, pool_got, pool_ref
+        del pos, hid, w_l, st_l
 
     st: Literal["passed", "failed"] = "passed" if not failed else "failed"
     tols = {"hidden_atol": h_atol, "hidden_min_cos": h_cos}
