@@ -1333,6 +1333,19 @@ def test_prepare_routed_onehot_permute_matches_plain_gather():
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@pytest.fixture
+def plain_ragged_gather(monkeypatch):
+    """Swap the SparseCore `ragged_gather_v2` for the plain gather it falls
+    back to on a host without SparseCore, so the EP ragged permute gives the
+    same rows on any host."""
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "ragged_gather_v2",
+        lambda x, indices, _starts, _counts: x[indices],
+    )
+
+
+@pytest.mark.usefixtures("plain_ragged_gather")
 def test_prepare_routed_ragged_permute_falls_back_past_the_counting_sort_block(
     monkeypatch,
 ):
@@ -1360,11 +1373,6 @@ def test_prepare_routed_ragged_permute_falls_back_past_the_counting_sort_block(
     assert not np.array_equal(order, np.arange(rows))
     assert not np.array_equal(np.argsort(order), order)
 
-    monkeypatch.setattr(
-        fused_moe_gmm,
-        "ragged_gather_v2",
-        lambda x, indices, starts, counts: x[indices],
-    )
     real_counting_sort = fused_moe_gmm._counting_sort_positions
     calls = []
 
@@ -1577,6 +1585,7 @@ def _count_primitive(jaxpr, name: str) -> int:
         (160, False, False, 0, 3),
     ],
 )
+@pytest.mark.usefixtures("plain_ragged_gather")
 def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
     monkeypatch,
     num_tokens,
@@ -1614,13 +1623,6 @@ def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
     if skip_padded_tokens:
         # The last two tokens are padding: zero routing weight drops them.
         topk_weights = topk_weights.at[-2:].set(0.0)
-
-    # Mock ragged_gather_v2 on non-TPU hosts so EP ragged_permute traces cleanly.
-    monkeypatch.setattr(
-        fused_moe_gmm,
-        "ragged_gather_v2",
-        lambda hs, idx, _off, _cnt: hs[idx],
-    )
 
     common = dict(
         local_num_experts=local_num_experts,
@@ -1682,6 +1684,7 @@ def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
         (32, True, True, 511, 1),
     ],
 )
+@pytest.mark.usefixtures("plain_ragged_gather")
 def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     monkeypatch, num_tokens, use_ep, use_sparse_core, threshold, expected_sorts
 ):
@@ -1696,9 +1699,6 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     topk_weights = jnp.linspace(
         0.01, 0.2, num_tokens * topk, dtype=jnp.bfloat16
     ).reshape(num_tokens, topk)
-    monkeypatch.setattr(
-        fused_moe_gmm, "ragged_gather_v2", lambda hs, idx, _off, _cnt: hs[idx]
-    )
     common = dict(
         local_num_experts=local_num_experts,
         topk=topk,
