@@ -1900,14 +1900,19 @@ def attend_and_merge(
 
             return fn
 
-        if not buckets:
-            return attend(rows)(q, candidates, q_dec)
+        branches = [attend(n) for n in (*buckets, rows)]
+        out = jax.eval_shape(branches[-1], q, candidates, q_dec)
+
+        def no_rows(q, candidates, q_dec):
+            # A step without decode rows (every step of a prefill-only
+            # server): the merge below drops every row, so skip the smallest
+            # bucket's collectives (~46 us per layer at 8K tokens).
+            return jnp.zeros(out.shape, out.dtype)
+
         # TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: the smallest bucket that
         # holds the step's decode rows (a lax.switch in the same program).
-        index = sum((cu_d[-1] > b).astype(jnp.int32) for b in buckets)
-        return jax.lax.switch(
-            index, [attend(n) for n in (*buckets, rows)], q, candidates, q_dec
-        )
+        index = sum((cu_d[-1] > b).astype(jnp.int32) for b in (0, *buckets))
+        return jax.lax.switch(index, [no_rows, *branches], q, candidates, q_dec)
 
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     hp_args = (q, kv_cache, scale_cache, candidates, seq_lens, block_tables)
