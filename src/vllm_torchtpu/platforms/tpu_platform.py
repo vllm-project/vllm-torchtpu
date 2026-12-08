@@ -762,7 +762,6 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
-        "VLLM_TPU_DEFER_KV_CONNECTOR_INIT",
         "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
@@ -1143,8 +1142,9 @@ class TpuPlatform(Platform):
         additional_config_flags.additional_config_bool(
             vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
         )
-        # Likewise for a non-bool CPU pinning value.
+        # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
+        additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,

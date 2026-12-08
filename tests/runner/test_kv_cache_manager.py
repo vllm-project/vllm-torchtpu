@@ -3735,9 +3735,13 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
         bound_kv_caches = mock_bind.call_args.args[0]
         assert calls == []
         assert runner.kv_cache_manager._pending_kv_caches is bound_kv_caches
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is True
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is True
 
         runner.register_kv_connector_caches()
         assert runner.kv_cache_manager._pending_kv_caches is None
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is False
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is False
         # Subsequent calls are no-ops once pending caches have been consumed.
         runner.register_kv_connector_caches()
 
@@ -3750,3 +3754,6 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     assert calls[1][1] is copy_kv_blocks
     assert calls[2][1] is runner
     assert all(cfg is runner.vllm_config for _, _, cfg in calls)
+    runner._update_num_xla_graphs.assert_called_once_with(
+        "register_kv_connector_caches"
+    )

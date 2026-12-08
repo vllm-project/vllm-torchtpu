@@ -2343,12 +2343,20 @@ class KVCacheManager:
         if not self.runner.enforce_eager:
             self.runner._precompile_substitute_placeholder_token()
 
-    def register_kv_connector_caches(self) -> None:
-        """Register pending KV caches with the active KV transfer connector."""
+    @property
+    def has_pending_kv_connector_caches(self) -> bool:
+        """Whether KV caches are stashed awaiting connector registration."""
+        return self._pending_kv_caches is not None
+
+    def register_kv_connector_caches(self) -> bool:
+        """Register pending KV caches with the active KV transfer connector.
+
+        Returns True if connector registration ran, False otherwise.
+        """
         kv_caches = self._pending_kv_caches
         self._pending_kv_caches = None
         if kv_caches is None or not has_kv_transfer_group():
-            return
+            return False
         kv_connector = get_kv_transfer_group()
         # Register KV caches with connector. TPURaidenOffloadingConnector
         # deduplicates strided views by underlying storage, registering only
@@ -2366,3 +2374,4 @@ class KVCacheManager:
         register_runner = getattr(kv_connector, "register_runner", None)
         if register_runner is not None:
             register_runner(self.runner)
+        return True

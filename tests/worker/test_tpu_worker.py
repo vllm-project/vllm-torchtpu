@@ -1008,7 +1008,29 @@ def test_kv_connector_handshake_metadata_uses_pp_tp_rank_key(
     get_group.return_value.get_handshake_metadata.return_value = metadata
     get_pp_group.return_value.rank_in_group = 2
     worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = SimpleNamespace(has_pending_kv_connector_caches=False)
 
+    assert worker.get_kv_connector_handshake_metadata() == {(2, 3): metadata}
+
+
+@patch("vllm_torchtpu.worker.tpu_worker.get_pp_group")
+@patch("vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank", return_value=3)
+@patch("vllm_torchtpu.worker.tpu_worker.get_kv_transfer_group")
+@patch("vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group", return_value=True)
+def test_kv_connector_handshake_metadata_raises_while_registration_pending(
+    _has_group, get_group, _get_tp_rank, get_pp_group
+):
+    """Fail fast at handshake time if deferred registration never ran."""
+    metadata = object()
+    get_group.return_value.get_handshake_metadata.return_value = metadata
+    get_pp_group.return_value.rank_in_group = 2
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = SimpleNamespace(has_pending_kv_connector_caches=True)
+
+    with pytest.raises(RuntimeError, match="register_kv_connector_caches"):
+        worker.get_kv_connector_handshake_metadata()
+
+    worker.model_runner.has_pending_kv_connector_caches = False
     assert worker.get_kv_connector_handshake_metadata() == {(2, 3): metadata}
 
 
@@ -1266,7 +1288,6 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
     freeze_gc_heap()."""
     from vllm_torchtpu.worker import tpu_worker
 
-    monkeypatch.setenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", "1")
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
     events: list[str] = []
     cpu_group = object()
@@ -1345,28 +1366,40 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
 
 
 @pytest.mark.parametrize(
-    ("defer_env", "elastic_ep", "expect_eager"),
+    ("additional_config", "elastic_ep", "expect_eager"),
     [
-        pytest.param(None, "0", False, id="default-deferred"),
-        pytest.param("1", "0", False, id="explicit-deferred"),
-        pytest.param("0", "0", True, id="opt-out-eager"),
-        pytest.param("1", "1", True, id="elastic-ep-scale-up-eager"),
+        pytest.param({}, "0", False, id="default-deferred"),
+        pytest.param(
+            {"tpu_defer_kv_connector_init": True},
+            "0",
+            False,
+            id="explicit-deferred",
+        ),
+        pytest.param(
+            {"tpu_defer_kv_connector_init": False},
+            "0",
+            True,
+            id="opt-out-eager",
+        ),
+        pytest.param(
+            {"tpu_defer_kv_connector_init": True},
+            "1",
+            True,
+            id="elastic-ep-scale-up-eager",
+        ),
     ],
 )
 def test_initialize_from_config_defers_or_eagerly_registers_kv_connector(
-    monkeypatch, defer_env, elastic_ep, expect_eager
+    monkeypatch, additional_config, elastic_ep, expect_eager
 ):
     """initialize_from_config defers connector registration by default, but
-    registers eagerly when opted out or under VLLM_ELASTIC_EP_SCALE_UP_LAUNCH."""
-    if defer_env is None:
-        monkeypatch.delenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", defer_env)
+    registers eagerly when opted out via additional_config or under
+    VLLM_ELASTIC_EP_SCALE_UP_LAUNCH."""
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
 
     worker = TPUWorker.__new__(TPUWorker)
     worker.cache_config = MagicMock(num_gpu_blocks=None)
-    worker.vllm_config = MagicMock()
+    worker.vllm_config = MagicMock(additional_config=additional_config)
     worker.model_runner = MagicMock()
     kv_cache_config = MagicMock(num_blocks=2048)
 
@@ -1387,30 +1420,52 @@ def test_initialize_from_config_defers_or_eagerly_registers_kv_connector(
         ]
 
 
-def test_defer_kv_connector_env_ignored_by_compile_hash_and_propagated():
-    """VLLM_TPU_DEFER_KV_CONNECTOR_INIT is ignored by compile hashing and
-    propagated to workers via TpuPlatform.additional_env_vars."""
-    from vllm_torchtpu.compilation import tpu_compiler
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+def test_defer_kv_connector_init_flag_defaults_and_rejects_non_bool():
+    """tpu_defer_kv_connector_init defaults to True and rejects non-bool values."""
+    from vllm_torchtpu.additional_config_flags import (
+        DEFER_KV_CONNECTOR_INIT_KEY,
+        defer_kv_connector_init_enabled,
+    )
 
-    assert "VLLM_TPU_DEFER_KV_CONNECTOR_INIT" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
-    assert "VLLM_TPU_DEFER_KV_CONNECTOR_INIT" in TpuPlatform.additional_env_vars
+    assert defer_kv_connector_init_enabled(None) is True
+    assert (
+        defer_kv_connector_init_enabled(SimpleNamespace(additional_config={})) is True
+    )
+    assert (
+        defer_kv_connector_init_enabled(
+            SimpleNamespace(additional_config={DEFER_KV_CONNECTOR_INIT_KEY: False})
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match=DEFER_KV_CONNECTOR_INIT_KEY):
+        defer_kv_connector_init_enabled(
+            SimpleNamespace(additional_config={DEFER_KV_CONNECTOR_INIT_KEY: "0"})
+        )
 
 
 @pytest.mark.parametrize(
-    ("has_kv", "defer_env", "elastic_ep"),
+    ("has_kv", "additional_config", "elastic_ep"),
     [
-        pytest.param(False, "1", "0", id="no-kv-connector"),
-        pytest.param(True, "0", "0", id="defer-disabled"),
-        pytest.param(True, "1", "1", id="elastic-ep-scale-up"),
+        pytest.param(False, {}, "0", id="no-kv-connector"),
+        pytest.param(
+            True,
+            {"tpu_defer_kv_connector_init": False},
+            "0",
+            id="defer-disabled",
+        ),
+        pytest.param(
+            True,
+            {"tpu_defer_kv_connector_init": True},
+            "1",
+            id="elastic-ep-scale-up",
+        ),
     ],
 )
 def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
-    monkeypatch, has_kv, defer_env, elastic_ep
+    monkeypatch, has_kv, additional_config, elastic_ep
 ):
     """Skip pre-registration GC, heap release, barrier, and registration when
     deferred KV connector initialization does not apply."""
-    monkeypatch.setenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", defer_env)
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
     register_kv_connector_caches = MagicMock()
     worker = SimpleNamespace(
@@ -1419,7 +1474,7 @@ def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
             register_kv_connector_caches=register_kv_connector_caches,
         ),
         compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config={}),
+        vllm_config=SimpleNamespace(additional_config=additional_config),
     )
 
     with (
