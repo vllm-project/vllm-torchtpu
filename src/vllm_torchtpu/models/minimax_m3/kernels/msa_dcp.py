@@ -2007,6 +2007,13 @@ def _attend_selected(
         q_head_major=q_head_major,
         interpret=interpret,
     )
+    if envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC:
+        msa_attention_lse._proof(
+            "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC",
+            "MSA prefill attention page-major in every prefill step "
+            "(no union test, no conditional)",
+        )
+        return pairs(q, kv_cache, keys, scale_cache, args)
     # Page-major attention costs per selected pair, the tiles per page of
     # each tile's union: steps whose tokens share most pages keep the tiles.
     return jax.lax.cond(

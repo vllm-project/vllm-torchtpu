@@ -54,6 +54,7 @@ from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_
 from vllm_torchtpu.kernels.collectives import pair_reduce_scatter
 from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
+from vllm_torchtpu.kernels.collectives import rows_all_to_all
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh_ar
@@ -93,6 +94,8 @@ class _Armed:
     # without the int8 payload modes (qar, qdq, RH i8 / i8rs -> bf16), so the
     # draft keeps the precision it ships in. `op` itself when `op` has none.
     draft_op: Any = None
+    # HBM row-block all-to-all op (TPU_MINIMAX_M3_SP_A2A_PALLAS), or None.
+    a2a_op: Any = None
 
 
 _ARMED: _Armed | None = None
@@ -568,6 +571,59 @@ def _make_gather_op(mesh):
     return op
 
 
+def _make_a2a_op(mesh):
+    """(q [n, R, K], s [n, R2, 128], rank) -> the same shapes, block j of each
+    to mesh rank j (`rows_all_to_all`); bytes unchanged."""
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    specs = (P(axis), P(axis), P(axis))
+    sharded = jax.shard_map(
+        lambda q, s, rank: rows_all_to_all.all_to_all((q, s), rank, n),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(P(axis), P(axis)),
+        check_vma=False,
+    )
+
+    def fn(q: jax.Array, s: jax.Array, rank: jax.Array) -> tuple[jax.Array, jax.Array]:
+        args = (q, s, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::tp_rows_all_to_all",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(P(axis), P(axis)),
+    )
+    op.register_fake(lambda q, s, rank: (q.new_empty(q.shape), s.new_empty(s.shape)))
+    return op
+
+
+def _a2a_selftest(op, rank: torch.Tensor, mesh_index: int, n: int, device) -> bool:
+    """Whether block j of every rank reaches rank j unchanged (f32 blocks of
+    100 * sender + j; an e4m3 block alongside, also routed)."""
+    s = np.array([[100 * mesh_index + j] * 128 for j in range(n)], np.float32)
+    s = s.reshape(n, 1, 128)
+    q = torch.full((n, 32, 128), float(mesh_index), dtype=torch.float32)
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        q_out, s_out = op(
+            q.to(torch.float8_e4m3fn).to(device), torch.from_numpy(s).to(device), rank
+        )
+        q_out, s_out = q_out.float().cpu().numpy(), s_out.cpu().numpy()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    want_s = np.array([[100 * src + mesh_index] * 128 for src in range(n)], np.float32)
+    want_q = np.broadcast_to(np.arange(n, dtype=np.float32)[:, None, None], (n, 32, 128))
+    return bool(np.array_equal(s_out.reshape(n, 128), want_s)) and bool(
+        np.array_equal(q_out, want_q)
+    )
+
+
 def _make_group_op(mesh, stride: int, gather: bool):
     axis = mesh.axis_names[0]
     n = int(mesh.size)
@@ -964,6 +1020,17 @@ def arm(hidden: int, device: torch.device) -> bool:
                 group_stride = stride
                 logger.info("tp_group_exchange: armed over groups of stride %d;"
                             " self-test passed", stride)
+    a2a_op = None
+    if envs.TPU_MINIMAX_M3_SP_A2A_PALLAS:
+        if not rank_ordered:
+            logger.warning("tp_rows_all_to_all: not armed: mesh index != TP rank"
+                           " on some rank")
+        else:
+            a2a_op = _make_a2a_op(mesh)
+            if not all(_gather(_a2a_selftest(a2a_op, rank, mesh_index, n, device))):
+                raise RuntimeError("tp_rows_all_to_all: self-test failed")
+            logger.info("tp_rows_all_to_all: armed (TPU_MINIMAX_M3_SP_A2A_PALLAS);"
+                        " self-test passed")
     draft_op = _make_draft_op(op, op_args, rank, mesh_index, n, hidden, device)
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
@@ -978,6 +1045,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         max_bytes=max_bytes,
         op_args=op_args,
         draft_op=draft_op,
+        a2a_op=a2a_op,
     )
     logger.info(
         "tp_all_reduce: armed over %d ranks (mesh index %d), Pallas up to %d B views"
@@ -1088,6 +1156,15 @@ def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
     if x.dtype != torch.bfloat16 or x.dim() != 2:
         return None
     return armed.rs_op(x, armed.rank)
+
+
+def rows_all_to_all_op(ranks):
+    """(op, rank) of the armed HBM row all-to-all for the group of `ranks`
+    (TPU_MINIMAX_M3_SP_A2A_PALLAS), or None."""
+    armed = _ARMED
+    if armed is None or armed.a2a_op is None or tuple(ranks) != armed.ranks:
+        return None
+    return armed.a2a_op, armed.rank
 
 
 def armed_rank(ranks) -> torch.Tensor | None:

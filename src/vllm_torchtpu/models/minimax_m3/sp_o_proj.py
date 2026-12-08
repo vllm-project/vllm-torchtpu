@@ -315,6 +315,18 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     order = _rotate_blocks if _replicated(o_proj, tp) else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
         q, r = _quantize_op(attn)
+        a2a = (
+            pallas_all_reduce.rows_all_to_all_op(get_tp_group().ranks)
+            if envs.TPU_MINIMAX_M3_SP_A2A_PALLAS and pieces == 1
+            else None
+        )
+        if a2a is not None and (rows // tp) % 128 == 0:
+            op, rank = a2a
+            per = rows // tp
+            q, r = op(q.view(tp, per, k), r.view(tp, per // 128, 128), rank)
+            q = order(q)
+            r = order(r.reshape(tp, per, 1))
+            return _o_proj_e4m3_op(q, r, w, o_proj.weight_scale)
         if pieces == 1:
             q = order(all_to_all_rows(q).view(tp, rows // tp, k))
             r = order(all_to_all_rows(r).view(tp, rows // tp, 1))

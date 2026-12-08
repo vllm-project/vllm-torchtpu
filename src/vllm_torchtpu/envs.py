@@ -412,6 +412,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN: str = ""
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC: bool = False
+    TPU_MINIMAX_M3_SP_A2A_PALLAS: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
@@ -1224,6 +1226,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-to-all as e4m3 rows with power-of-two row scales, and o_proj
     # contracts e4m3 x e4m3 (a change to o_proj's input precision).
     "TPU_MINIMAX_M3_SP_A2A_E4M3": env_bool("TPU_MINIMAX_M3_SP_A2A_E4M3", default=False),
+    # With TPU_MINIMAX_M3_SP_A2A_E4M3: the e4m3 heads and their f32 row scales
+    # cross in one Pallas call of direct remote DMAs
+    # (kernels/collectives/rows_all_to_all.py) instead of two XLA
+    # all-to-alls. The bytes move unchanged: same bits. Armed with the Pallas
+    # TP all-reduce on a rank-ordered mesh; rows per rank must be a multiple
+    # of 128 (others keep XLA's).
+    "TPU_MINIMAX_M3_SP_A2A_PALLAS": env_bool(
+        "TPU_MINIMAX_M3_SP_A2A_PALLAS", default=False
+    ),
     # With TPU_MINIMAX_M3_SP_A2A_E4M3: the e4m3 row quantization of the heads
     # runs as Pallas (kernels/sp_quant_rows.py):
     # "2k" (two passes, amax then quantize, scales by XLA's expression: same
@@ -2980,6 +2991,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each
     # output slot with a max over the candidate (lane) axis instead of over
     # a middle axis. Same values; avoids a slow XLA layout at some row counts.
+    # MiniMax M3 DCP prefill attention (`msa_dcp._attend_selected`): with
+    # TPU_MINIMAX_M3_MSA_PREFILL_PAIRS on, run the page-major pairs kernel
+    # directly (no union-inflation test, no conditional, no tile branch in the
+    # program). Same kernel and outputs as a threshold every step exceeds.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC": env_bool(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC", default=False
+    ),
     "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT": env_bool(
         "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT", default=False
     ),

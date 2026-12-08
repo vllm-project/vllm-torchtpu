@@ -418,3 +418,38 @@ def test_turn_variant_parse(monkeypatch):
         monkeypatch.setenv(env, bad)
         with pytest.raises(ValueError):
             msa_prefill_pairs._turn_variant()
+
+
+@pytest.mark.parametrize(
+    "num_heads,num_tokens,q_head_major", [(1, 300, True), (2, 200, False)]
+)
+def test_static_pairs_match_conditional_pairs(
+    prefill_config, num_heads, num_tokens, q_head_major
+):
+    # TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC drops the union test and the
+    # conditional: same outputs as a threshold every step exceeds.
+    x = _inputs(num_heads, num_tokens, seed=10 + num_heads)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "0.001")
+    jax.clear_caches()
+    out, lse = _attend(x, q_head_major)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC", "1")
+    jax.clear_caches()
+    s_out, s_lse = _attend(x, q_head_major)
+    np.testing.assert_array_equal(s_out, out)
+    np.testing.assert_array_equal(s_lse, lse)
+
+
+def test_static_pairs_no_selected_pages(prefill_config):
+    # A step whose tokens select nothing on this rank: zeros and -inf LSE,
+    # as the tile kernel gives.
+    x = _inputs(2, 128, seed=7)
+    x["sel"] = jnp.full_like(x["sel"], -1)
+    jax.clear_caches()
+    tile_out, tile_lse = _attend(x)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "0.001")
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC", "1")
+    jax.clear_caches()
+    out, lse = _attend(x)
+    np.testing.assert_array_equal(out, tile_out)
+    np.testing.assert_array_equal(np.isfinite(lse), np.isfinite(tile_lse))
+    assert not np.isfinite(lse).any()
