@@ -247,6 +247,26 @@ class TestTpuCompilerCache:
         assert plain_by_rule != plain_set_on
         assert leg_by_rule == leg_set_on
 
+    def test_tpu_hash_finds_the_qwen3_5_kernels_and_bridges(self):
+        """The Qwen3.5 kernels (models/qwen3_5/kernels/) and their custom-op
+        bridges (models/qwen3_5/ops/) enter the key as discovered model
+        directories, with no _RUNTIME_CACHE_KEY_PATHS entry."""
+        root = tpu_compiler_module._source_root()
+        hashed = {
+            path.relative_to(root).as_posix()
+            for path in _iter_runtime_cache_key_files(root)
+        }
+        assert {
+            "vllm_torchtpu/models/qwen3_5/kernels/qk_norm_rope_gate/kernel.py",
+            "vllm_torchtpu/models/qwen3_5/kernels/row_tiles.py",
+            "vllm_torchtpu/models/qwen3_5/ops/fused_qk_norm_rope.py",
+        } <= hashed
+        assert not [
+            path
+            for path in tpu_compiler_module._RUNTIME_CACHE_KEY_PATHS
+            if path.startswith("vllm_torchtpu/models/qwen3_5/")
+        ]
+
     def test_tpu_hash_covers_the_quantize_scale_form(self, monkeypatch):
         """The reciprocal-scale flag changes the traced quantize graph without
         changing the config, so an executable traced with one value must not
