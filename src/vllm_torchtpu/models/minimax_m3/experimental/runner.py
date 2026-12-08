@@ -28,9 +28,8 @@ What is here is model-owned, each behind its reference env flag:
   TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY /
   TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS choose what warm-up compiles
   (`precompile_verify`, `precompile`);
-- the top-p-only sampler variant (no request sets top-k; `sample_from_logits`
-  and the rejection sampler) and TPU_SAMPLER_TOP_P_KERNEL (experimental
-  `sample/`);
+- the top-p-only sampler variant in the rejection sampler (no request sets
+  top-k) and TPU_SAMPLER_TOP_P_KERNEL (experimental `sample/`);
 - canonical parameter buffers, the draft DCP pair merge (`on_load`).
 """
 
@@ -228,8 +227,6 @@ class MiniMaxM3Hooks(ModelHooks):
         # This rank's TP rank (int32 [1]) when the synthetic one-row verify
         # splits its requests' rows over the TP ranks; set at load.
         self.synthetic_row_rank: torch.Tensor | None = None
-        # True while the runner's own sampler sweeps warm the stock variants.
-        self.warming_stock_sampler = False
         # apply_top_k of the runner's own non-greedy verify call this chunk.
         self.verify_applies_top_k = True
         self._sampler_variants_seen: set[str] = set()
@@ -287,63 +284,6 @@ class MiniMaxM3Hooks(ModelHooks):
         if not runner._sampler_applies_topk_topp() or runner.speculative_config is None:
             return True
         return not runner.input_batch.no_top_k
-
-    def sample_from_logits(
-        self,
-        runner: Any,
-        logits: torch.Tensor,
-        temperatures: torch.Tensor,
-        u: torch.Tensor,
-        top_k: torch.Tensor,
-        top_p: torch.Tensor,
-        *,
-        all_greedy: bool = False,
-        topk_candidates: int = 0,
-        apply_topk_topp: bool = True,
-        precompile: bool = False,
-    ) -> torch.Tensor:
-        """`sample_from_logits` with the step's `sampler_applies_top_k` (the
-        reference passes it at both sample_tokens call sites). On the stock
-        sweep (`precompile`) the full graph is warmed, and with speculative
-        decoding the top-p-only graph next to it."""
-        apply_top_k = (
-            precompile
-            or self.warming_stock_sampler
-            or self.sampler_applies_top_k(runner)
-        )
-        out = sample_from_logits_top_k(
-            logits,
-            temperatures,
-            u,
-            top_k,
-            top_p,
-            all_greedy=all_greedy,
-            topk_candidates=topk_candidates,
-            apply_topk_topp=apply_topk_topp,
-            apply_top_k=apply_top_k,
-        )
-        if (
-            precompile
-            and runner.speculative_config is not None
-            and not all_greedy
-            and topk_candidates == 0
-            and apply_topk_topp
-        ):
-            # The top-p-only graph at this shape (sampler_applies_top_k), once.
-            num_reqs = logits.shape[0]
-            synchronize_tensors(
-                sample_from_logits_top_k(
-                    logits,
-                    torch.ones((num_reqs, 1), dtype=runner._hidden_states_dtype).to(
-                        runner.device
-                    ),
-                    torch.rand_like(logits, dtype=torch.float32),
-                    torch.zeros((num_reqs, 1), dtype=torch.int32).to(runner.device),
-                    torch.ones((num_reqs, 1), dtype=torch.float32).to(runner.device),
-                    apply_top_k=False,
-                )
-            )
-        return out
 
     # --- synthetic one-row verify ------------------------------------------------
 
@@ -797,12 +737,8 @@ class MiniMaxM3Hooks(ModelHooks):
             and runner._greedy_head_owner is None
         )
         if not synthetic_only:
-            self.warming_stock_sampler = True
             self.verify_applies_top_k = True
-            try:
-                runner._precompile_rejection_sampler()
-            finally:
-                self.warming_stock_sampler = False
+            runner._precompile_rejection_sampler()
             self._precompile_rejection_sampler_top_p(runner)
         head_pairs = self.rejection_sampler_pairs(runner)
         if synthetic:
