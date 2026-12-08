@@ -347,9 +347,6 @@ class Selection:
         """Steps this build actually skips."""
         return self.would_skip if self.mode == "on" else ()
 
-    def skip_reasons(self) -> dict[str, str]:
-        return {step: SKIP_REASON for step in self.skipped}
-
     def record(self) -> dict[str, Any]:
         """The build meta-data entry shadow-mode audits read."""
         return {

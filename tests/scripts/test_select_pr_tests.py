@@ -295,7 +295,6 @@ class SelectPrTestsTest(unittest.TestCase):
         files = ["scripts/vllm/integration/run_a.sh"]
         shadow = self._select(files, "shadow")
         self.assertEqual(shadow.skipped, ())
-        self.assertEqual(shadow.skip_reasons(), {})
         self.assertEqual(
             set(shadow.would_skip), self.config.selectable - {"integration_a"}
         )
@@ -323,7 +322,6 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertIn("would skip 5 of 6", sel.summary())
         on = self._select(files, "on")
         self.assertIn("skipped 5 of 6", on.summary())
-        self.assertTrue(all(len(r) <= 70 for r in on.skip_reasons().values()))
         full = self._select(["src/x.py"], "on")
         self.assertIn("`src/x.py` needs the full build", full.summary())
         off = self._select(files, "off")
