@@ -475,6 +475,164 @@ class TestVpVerifyAndFallback:
         assert out.shape == (3, 3)
         assert stats.tolist() == [6, 2, 4]
 
+    def test_vp_verify_fb_cand_draws_fallback_exceeds_rows(self):
+        """cand_draws=True works when fallback_rows > num_bonus + num_target."""
+        (
+            full_logits,
+            bonus_idx,
+            target_idx,
+            temps,
+            _top_k,
+            top_p,
+            _bonus_u,
+            accept_u,
+            _recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+        ) = self._make_problem(tp=1, shard=48)
+        # num_bonus=3, num_target=6 -> total 9 rows; request fallback_rows=16.
+        top_k = torch.tensor([[0], [0], [0]], dtype=torch.int32)
+        kc, block = 4, 8
+        bonus_u_c = torch.rand((3, kc), dtype=torch.float32)
+        recover_u_c = torch.rand((6, kc), dtype=torch.float32)
+        fb_u = torch.rand((16, 48), dtype=torch.float32)
+        out, stats = vp_sampler.vp_verify_fb(
+            full_logits,
+            0,
+            lambda x: x,
+            bonus_idx,
+            target_idx,
+            temps,
+            top_k,
+            top_p,
+            bonus_u_c,
+            accept_u,
+            recover_u_c,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            None,
+            2,
+            False,
+            torch.tensor([3], dtype=torch.int32),
+            fallback_rows=16,
+            cand_draws=True,
+            fb_u=fb_u,
+            kc=kc,
+            block=block,
+        )
+        assert out.shape == (3, 3)
+        assert stats.tolist() == [6, 6, 0]
+
+    def test_vp_verify_fb_sentinel_tie_triggers_fallback(self):
+        """A tie at the shard's kc-th and (kc+1)-th logits matching the global
+        k-th value triggers the sentinel completeness fallback and matches
+        full-vocab verify."""
+        torch.manual_seed(17)
+        tp, shard, kc, block = 2, 48, 4, 8
+        (
+            full_logits,
+            bonus_idx,
+            target_idx,
+            temps,
+            _top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+        ) = self._make_problem(tp=tp, shard=shard)
+        # Request 1 is non-greedy; set top_k=kc on all requests so no range rows
+        # exist, and force a 5-way tie on shard 0 for request 1's bonus row so
+        # shard 0's (kc+1)-th logit equals the global kc-th value.
+        top_k = torch.tensor([[kc], [kc], [kc]], dtype=torch.int32)
+        b_row = int(bonus_idx[1].item())
+        full_logits[b_row] = -10.0
+        full_logits[b_row, : kc + 1] = 5.0
+        shards = full_logits.chunk(tp, dim=-1)
+
+        # True multi-rank simulation: rank 0 and rank 1 gather each other's outputs.
+        def run_tie_verify():
+            vals_list, ids_list, sent_list = zip(
+                *(
+                    vp_sampler.local_candidates_ext(
+                        shards[r], r * shard, kc=kc, block=block
+                    )
+                    for r in range(tp)
+                )
+            )
+            all_c = torch.cat(list(vals_list), dim=-1)
+            all_ci = torch.cat(list(ids_list), dim=-1)
+            all_s = torch.cat(list(sent_list), dim=-1)
+
+            def fake_ag(x):
+                if x.shape[-1] == kc and x.dtype == torch.int32:
+                    return all_ci
+                if x.shape[-1] == kc:
+                    return all_c
+                if x.shape[-1] == 1:
+                    return all_s
+                rows_out = []
+                for row in x:
+                    idx = int(torch.where((shards[0] == row).all(dim=-1))[0][0])
+                    rows_out.append(full_logits[idx])
+                return torch.stack(rows_out, dim=0)
+
+            return vp_sampler.vp_verify_fb(
+                shards[0],
+                0,
+                fake_ag,
+                bonus_idx,
+                target_idx,
+                temps,
+                top_k,
+                top_p,
+                bonus_u,
+                accept_u,
+                recover_u,
+                draft_token_ids,
+                draft_lengths,
+                segment_ids,
+                group_indices,
+                None,
+                2,
+                False,
+                torch.tensor([3], dtype=torch.int32),
+                fallback_rows=4,
+                cand_draws=False,
+                fb_u=None,
+                kc=kc,
+                block=block,
+            )
+
+        got, stats = run_tie_verify()
+        ref = _reference_verify_full(
+            full_logits,
+            bonus_idx,
+            target_idx,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            2,
+        )
+        assert stats[0].item() == 1
+        assert stats[1].item() == 1
+        assert stats[2].item() == 0
+        assert torch.equal(got, ref)
+
 
 class TestVerifyFuse:
     """VLLM_TPU_HXS_VERIFY_FUSE: packed glue gathers, bitwise identical."""
