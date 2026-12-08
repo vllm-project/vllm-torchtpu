@@ -264,6 +264,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_DFLASH_SEED_FROM_SEQ_LENS: bool = True
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -2191,6 +2192,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replacing it (same executables per draft bucket). Same drafts.
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
+    ),
+    # DFlash/DSpark seeded draft (`_tpu_build_dflash_inputs_seed`): anchor on
+    # the target's per-request lengths instead of its token-bucket-shaped
+    # positions, so the program is keyed on request buckets only and a
+    # prefill seed at a token bucket warm-up did not pair with this request
+    # count (2048/3072/4096 tokens) hits the warmed program. Same values.
+    "TPU_DFLASH_SEED_FROM_SEQ_LENS": env_bool(
+        "TPU_DFLASH_SEED_FROM_SEQ_LENS", default=True
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.

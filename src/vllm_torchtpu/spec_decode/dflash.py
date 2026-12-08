@@ -590,14 +590,16 @@ class DFlashProposer:
                 INVALID_TOKEN_ID,
             )
         elif device_seed is not None:
+            target_seq_lens = self._seed_target_seq_lens(chunk)
             input_ids, positions, seq_lens = self._tpu_build_dflash_inputs_seed(
                 device_seed,
                 query_start_loc_device,
-                position_ids_device,
+                position_ids_device if target_seq_lens is None else None,
                 num_reqs_device,
                 block_size,
                 padded_len,
                 self.mask_token_id,
+                target_seq_lens,
             )
         else:
             raise RuntimeError(
@@ -606,6 +608,24 @@ class DFlashProposer:
             )
 
         return input_ids, positions, seq_lens
+
+    def _seed_target_seq_lens(self, chunk: DraftChunkInputs) -> torch.Tensor | None:
+        """The target's per-request lengths for the seed builder
+        (TPU_DFLASH_SEED_FROM_SEQ_LENS), or None to anchor on the positions.
+        A request's chunk tokens sit at consecutive positions ending at its
+        length - 1 (as `_fold_applies` relies on), so the anchors are the
+        same; the program then reads only request-bucket-shaped tensors and
+        is not keyed on the step's token bucket."""
+        if not envs.TPU_DFLASH_SEED_FROM_SEQ_LENS:
+            return None
+        attn_ctx = chunk.attn_ctx
+        if (
+            getattr(attn_ctx, "position_ids_override", None) is not None
+            or getattr(attn_ctx, "seq_lens", None) is None
+            or chunk.position_ids.dim() > 1  # M-RoPE positions
+        ):
+            return None
+        return attn_ctx.seq_lens
 
     def _zero_draft_lengths(self, num_reqs: int) -> torch.Tensor:
         """Cached all-zero `draft_lengths` for a chunk without spec
@@ -1485,11 +1505,12 @@ class DFlashProposer:
         self,
         device_seed: torch.Tensor,
         query_start_loc: torch.Tensor,
-        position_ids: torch.Tensor,
+        position_ids: torch.Tensor | None,
         num_reqs: torch.Tensor,
         block_size: int,
         padded_len: int,
         mask_token_id: int,
+        target_seq_lens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Compiled XLA graph that builds the drafter's inputs from a
@@ -1499,12 +1520,17 @@ class DFlashProposer:
             device_seed: 1D Tensor of shape [rows] containing base tokens,
                 `rows` the chunk's bucketed request count.
             query_start_loc: 1D Tensor containing starting query locations per request.
-            position_ids: 1D Tensor containing position IDs.
+            position_ids: 1D Tensor containing position IDs, or None with
+                ``target_seq_lens``.
             num_reqs: Number of active requests, as a device scalar (int32).
             block_size: K + 1 (1 base token + K draft mask slots).
             padded_len: Total length of the flattened tensors
                 (padded_num_reqs * block_size).
             mask_token_id: The vocabulary ID for the MASK token.
+            target_seq_lens: The target step's per-request lengths
+                (TPU_DFLASH_SEED_FROM_SEQ_LENS): the anchors come from them
+                instead of ``position_ids`` (same values), so the program is
+                not keyed on the step's token bucket.
 
         Returns:
             input_ids: 1D Tensor of shape [padded_len] formatted as:
@@ -1522,7 +1548,11 @@ class DFlashProposer:
 
         # Anchor one past the last prompt token in the chunk.
         _, valid_mask, _, last_positions = self._request_window_bounds(
-            query_start_loc, position_ids, num_reqs, padded_num_reqs
+            query_start_loc,
+            position_ids,
+            num_reqs,
+            padded_num_reqs,
+            target_seq_lens=target_seq_lens,
         )
         base_pos = ((last_positions + 1) * valid_mask).to(torch.int32)
 
