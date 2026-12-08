@@ -309,21 +309,24 @@ class TestTpuCompilerCache:
         default rule in models/qwen3_5/hooks.py, which reads the KV role and
         LoRA. Among engines that differ only in the KV role, LoRA and the
         setting, two get the same key exactly when the loader routes both or
-        neither, and an engine's key is the same each time it is computed."""
-        from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+        neither, and an engine's key is the same each time it is computed.
+        The GDN kernel's own patch registers the decision with
+        register_compile_cache_key, without the q/k norm + rope patch."""
+        from vllm.model_executor.model_loader import base_loader
 
         from vllm_torchtpu.compilation import tpu_compiler
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
         from vllm_torchtpu.models.qwen3_5 import hooks
         from vllm_torchtpu.models.qwen3_5.ops import gated_norm_quant_op
 
-        # The Qwen3.5 patch registers the fused kernels' decisions with
-        # register_compile_cache_key before the first compile. It also wraps
-        # Qwen3NextAttention: undo that after the test.
-        for name in ("__init__", "_project_qkv_gate"):
-            monkeypatch.setattr(
-                Qwen3NextAttention, name, getattr(Qwen3NextAttention, name)
-            )
+        # The GDN patch registers the fused kernels' decisions before the
+        # first compile. It also wraps vLLM's post-load processing: undo that
+        # after the test.
+        monkeypatch.setattr(
+            base_loader,
+            "process_weights_after_loading",
+            base_loader.process_weights_after_loading,
+        )
         monkeypatch.setattr(tpu_compiler, "_COMPILE_HASH_COMPUTED", False)
         monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
         # Every GDN layer can take the kernel, so the loader routes exactly
@@ -355,8 +358,9 @@ class TestTpuCompilerCache:
             "decode_set_off": engine("kv_consumer", fused_gdn_norm_quant=False),
             "prefill_set_on": engine("kv_producer", fused_gdn_norm_quant=True),
         }
+        assert "model:qwen3_5" not in tpu_compiler._model_env_factors(engines["decode"])
         assert (
-            hooks.maybe_install_fused_qk_norm_rope(engines["decode"].model_config)
+            hooks.maybe_install_fused_gdn_norm_quant(engines["decode"].model_config)
             is None
         )
         routed, keys = {}, {}
@@ -384,6 +388,10 @@ class TestTpuCompilerCache:
         for a in engines:
             for b in engines:
                 assert (keys[a] == keys[b]) == (routed[a] == routed[b]), (a, b)
+        assert tpu_compiler._model_env_factors(engines["decode"])["model:qwen3_5"] == {
+            "fused_gdn_norm_quant": True,
+            "fused_qk_norm_rope": True,
+        }
 
     def test_tpu_hash_covers_the_quantize_scale_form(self, monkeypatch):
         """The reciprocal-scale flag changes the traced quantize graph without
