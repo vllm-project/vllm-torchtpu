@@ -2007,7 +2007,7 @@ def _pair_loop(
 
     if rows is not None:
         copy_rows, wait_rows, row_page, window_ref, row_slots = rows
-        assert row_slots >= 4, row_slots  # slot g + 2 is free once g starts
+        assert row_slots >= 2 * n_par, row_slots  # slot g + n_par is free once g starts
 
     def start(group_id):
         slot = group_id % ring
@@ -3119,8 +3119,10 @@ def decode_opt() -> dict:
     ``from=<n>``: ``widths`` and ``pps`` apply from n tokens (default
     `msa_dcp._DECODE_OPT_MIN_TOKENS`; any applicable item also keeps the DCP 2
     fused call off from there, `msa_dcp_fused.eligible`); ``quad`` (with
-    ``pair``; ``quad=<n>``: from n tokens): paired calls run four one-group
-    tiles at a time (`_pair_loop`). Empty = off (the defaults)."""
+    ``pair``, no effect alone; ``quad=<n>``: from n tokens): paired calls run
+    four one-group tiles at a time (`_pair_loop`), over twice the streamed
+    page buffers (8 x ``pps`` pages: ~4 MiB at 24). Empty = off (the
+    defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -3432,15 +3434,16 @@ def _chunked_call(
         call = functools.partial(call, carry_full_width=True)
     if decode and decode_pair():
         rows = decode_pair_rows(num_tokens)
+        quad = decode_quad(num_tokens)
         _proof(
             DECODE_OPT_ENV,
             "MSA decode tiles run "
-            + ("four" if decode_quad(num_tokens) else "two")
+            + ("four" if quad else "two")
             + " at a time (pair"
             + (", table rows streamed)" if rows else ")"),
         )
         call = functools.partial(
-            call, pair="quad" if decode_quad(num_tokens) else True, pair_rows=rows
+            call, pair="quad" if quad else True, pair_rows=rows
         )
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
