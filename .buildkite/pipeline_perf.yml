@@ -19,7 +19,7 @@
 # generation's shapes, chip type and name, and puts the name before every label
 # and key (tpu_generations.py), so no step here names a generation.
 #
-# A step only v7x can run uses `if: *v7x_only` (or *nightly_v7x_only), so
+# A step only v7x can run uses `if: *v7x_only` (or *heavy_v7x_only), so
 # v6e's upload leaves it out: its model does not fit in a v6e 2x4 slice's
 # 256 GB of HBM (a v7x-8 has 768 GB), or one replica of it in a v6e chip's
 # 32 GB; it needs native fp4; it needs a 2-chip v6e slice, which torch_tpu
@@ -61,7 +61,15 @@ x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 
 # The `if` of a step only v7x runs (see the header).
 x-v7x-only: &v7x_only '"${TPU_GENERATION:-v7x}" == "v7x"'
-x-nightly-v7x-only: &nightly_v7x_only 'build.env("NIGHTLY") == "1" && "${TPU_GENERATION:-v7x}" == "v7x"'
+
+# The heavy perf/eval steps run only when bootstrap.py sets HEAVY_PERF: the
+# full suite (nightly and release builds), the run-full-ci label, the
+# performance suite, and a build started with HEAVY_PERF=1. The functional
+# suite and the light perf schedules leave them out. bootstrap.py substitutes
+# the value it decided before upload, since Buildkite evaluates build.env()
+# against the build's initial environment.
+x-heavy: &heavy 'build.env("HEAVY_PERF") == "1"'
+x-heavy-v7x-only: &heavy_v7x_only 'build.env("HEAVY_PERF") == "1" && "${TPU_GENERATION:-v7x}" == "v7x"'
 
 # The eight-core general suites' settings. TPU_ACCELERATOR_TYPE follows the
 # generation: the server reads the chip from it, the results upload names the
@@ -120,10 +128,10 @@ steps:
         commands:
           - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config qwen3-0.6b-tp1 --run-lm-eval
 
-      # Nightly runs
+      # Heavy runs (HEAVY_PERF; see x-heavy above)
       - label: "Perf/Eval: Nightly general suite"
         <<: *perf_step
-        if: 'build.env("NIGHTLY") == "1"'
+        if: *heavy
         parallelism: 3
         env: *general_suite_env
         plugins:
@@ -139,7 +147,7 @@ steps:
       # Qwen3.5-35B FP8 replica on each device, more than a v6e chip's 32 GB.
       - label: "Perf/Eval: Nightly qwen3.5-35b-fp8-dp8-ep"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env: *general_suite_env
         plugins:
           - *kube_plugin
@@ -148,7 +156,7 @@ steps:
 
       - label: "Perf/Eval: Nightly qwen3-coder-480b-fp8-tp8-ep"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
@@ -164,7 +172,7 @@ steps:
       # this model run once, on the -ep (short) config above.
       - label: "Perf: Nightly qwen3-coder-480b-fp8-tp8-ep-full"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
@@ -180,7 +188,7 @@ steps:
       # pages made offload reloads up to 8x more transfers.
       - label: "Perf: Nightly qwen3-32b-tp8-offload-prefix"
         <<: *perf_step
-        if: 'build.env("NIGHTLY") == "1"'
+        if: *heavy
         env:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
@@ -195,7 +203,7 @@ steps:
       # of parallelism, so the evals run only on the tp1-dp8 layout.
       - label: "Perf/Eval: Nightly qwen3.5-397b-fp8-tp1-dp8-ep"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           UPLOAD_TO_VLLM_CI: "1"
           SHAPE: *shape_multi
@@ -210,7 +218,7 @@ steps:
 
       - label: "Perf: Nightly qwen3.5-397b-fp8-tp2-dp4-ep"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           UPLOAD_TO_VLLM_CI: "1"
           SHAPE: *shape_multi
@@ -224,7 +232,7 @@ steps:
 
       - label: "Perf/Eval: Nightly deepseek-v4-flash-dp8-ep"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
@@ -241,7 +249,7 @@ steps:
 
       - label: "Perf: Nightly qwen3.5-397b-fp8-tp8-dp1-ep"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           UPLOAD_TO_VLLM_CI: "1"
           SHAPE: *shape_multi
@@ -255,7 +263,7 @@ steps:
 
       - label: "Perf/Eval: Nightly Kimi-K2.6 Real"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
@@ -271,7 +279,7 @@ steps:
 
       - label: "Perf/Eval: Nightly beam-1.0-501b-fp8-tp8-ep"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
@@ -293,7 +301,7 @@ steps:
         # a sixteen-chip workload against a tag that was never pushed and holds
         # the fleet in ImagePullBackOff.
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "14400"
@@ -314,7 +322,7 @@ steps:
       # the v7x-8 steps rather than taking chips from them.
       - label: "Perf: Nightly Qwen3.5-397B 1P1D P/D benchmark"
         <<: *perf_step
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         env:
           CREATED_BY: "${BUILDKITE_SOURCE:-buildkite}"
           BQ_UPLOAD: "1"
