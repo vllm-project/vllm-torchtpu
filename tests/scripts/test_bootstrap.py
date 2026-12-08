@@ -2598,12 +2598,20 @@ class TestBootstrapUnits(unittest.TestCase):
             return ifs
 
         def heavy(fx: _RunRecorder) -> bool:
+            """Whether fx runs the heavy steps. Every "Nightly " step must be
+            gated the same way, and no other step gated at all."""
             ifs = perf_ifs(fx)
-            [light] = [v for k, v in ifs.items() if "qwen3-0.6b-tp1" in k]
-            self.assertNotIn("HEAVY_PERF", light)
-            [big] = [v for k, v in ifs.items() if "Nightly general suite" in k]
-            self.assertNotIn("build.env", big)
-            return big.startswith('"1" == "1"')
+            gated = {k: v for k, v in ifs.items() if "Nightly " in k}
+            self.assertTrue(gated)
+            for label, cond in ifs.items():
+                self.assertNotIn("build.env", cond, msg=label)
+                if label in gated:
+                    self.assertRegex(cond, r'^"[01]" == "1"', msg=label)
+                else:
+                    self.assertNotRegex(cond, r'^"[01]" == "1"', msg=label)
+            runs = {cond.startswith('"1" == "1"') for cond in gated.values()}
+            self.assertEqual(len(runs), 1, msg=gated)
+            return runs.pop()
 
         functional = self._run_bootstrap(
             {"CI_SUITE": "functional", "BUILDKITE_SOURCE": "schedule"}
@@ -2670,6 +2678,7 @@ class TestBootstrapUnits(unittest.TestCase):
         # their pipelines: whole tree, nightly class on main.
         for env in (
             {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"},
+            {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"},
             {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci", "CI_SUITE": "functional"},
             {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci", "CI_SUITE": "performance"},
         ):
