@@ -299,6 +299,9 @@ def finite_text(named: dict[str, np.ndarray], rows: int) -> tuple[str, str]:
 # and fails the compare.
 ROWS_PROGRAM_ONLY = "rows_program_only"
 ROWS_STOCK_ONLY = "rows_stock_only"
+# The refusal class of a W0 step after which gate 4 reads page 0, the null
+# block, changed (Flash Ruling 208 L961: no step writes it).
+PAGE0_CHANGED = "page0"
 # Serving requests left out that the standing readout names.
 INPUT_NAMES_KEPT = 256
 
@@ -919,6 +922,10 @@ class StepWatch:
     pending: list = dataclasses.field(default_factory=list)
     # By program step: (judged live rows, row refusals) of a shadow step.
     judgements: dict = dataclasses.field(default_factory=dict)
+    # Refusals read on the host after a W0 step (gate 4's page 0), (why,
+    # class, line) each, for the next drain.
+    held: list = dataclasses.field(default_factory=list)
+    page0_steps: int = 0
     # Shadow steps by their inputs (Flash Ruling 210 L968), by phase: not
     # judged, judged with requests left out, and the live rows whose entry
     # stream was non-finite; the serving requests left out by name, with how
@@ -938,9 +945,7 @@ class StepWatch:
         """Disarms the program when any rank read rows dropped at a cap or
         counters that are not live."""
         if any_rank and self.disarmed is None:
-            self.disarmed = (
-                self.seen or "dropped rows or dead counters read on another rank"
-            )
+            self.disarmed = self.seen or "a refusal read on another rank's drain"
 
     def _saw(self, why: str, cls: str = "watch") -> None:
         if self.seen is None:
@@ -969,6 +974,16 @@ class StepWatch:
         self.dead = True
         if self.disarmed is None:
             self.disarmed = f"device error in a W0 call: {why}"
+
+    @property
+    def waiting(self) -> bool:
+        """Whether a drain has words or held refusals to read."""
+        return bool(self.pending or self.held)
+
+    def hold(self, why: str, cls: str, line: str) -> None:
+        """Holds a refusal this rank read after a W0 step for the next drain,
+        which the ranks agree on."""
+        self.held.append((why, cls, line))
 
     def push(
         self, step: int, phase: str, req_ids, window: int, meta, rowfinite
@@ -1160,8 +1175,13 @@ class StepWatch:
                         f"out ({named}; diagnostic until Compare's two-sided control, "
                         "L706)"
                     )
+        for why, cls, line in self.held:
+            self.page0_steps += cls == PAGE0_CHANGED
+            self._saw(why, cls)
+            lines.append(line)
         self.pending.clear()
         self.judgements.clear()
+        self.held.clear()
         return lines
 
 

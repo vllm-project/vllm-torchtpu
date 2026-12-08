@@ -119,7 +119,8 @@ IN_PLACE_PRIVATE = ("scratch", "table:step", "step")
 # Why a rank stays out of the program on a step, the classes the ranks agree
 # on before any rank enters (Flash Ruling 208 L962), most severe first:
 # ``error`` (the rank's work before entry raised), ``watch`` (the drain read
-# dropped rows, dead counters or timed-out polls), ``disarmed`` (W0 already
+# a refusal: dropped rows, dead counters, non-finite rows, timed-out polls,
+# a changed page 0), ``disarmed`` (W0 already
 # disarmed on the rank), ``spans`` (a serving shadow step's spans cannot be
 # saved and restored). ``spans`` leaves the step to stock; every other class,
 # and ranks at different agreement counts (``desync``), keep every rank out
@@ -1174,7 +1175,7 @@ class ShadowPrep:
     layer-major over every request slot, -1 where unused), gate 4's sample
     and before-checksums, the host operands with their times and upload, and
     the KV and key spans (host, and device: ``key_dev`` (part, pages, first
-    rows, the indices of the spans compared, layers) a key part) whose bytes
+    rows, the indices of the spans used, layers) a key part) whose bytes
     the buffers hold."""
 
     indices: list
@@ -2227,7 +2228,7 @@ class W0:
         (False, None) is returned, stock serving the step on every rank."""
         cls = err = value = None
         try:
-            pending = bool(self.watch.pending)
+            pending = self.watch.waiting
             self._drain_read()
             if self.watch.disarmed is not None:
                 cls = "disarmed"
@@ -2364,7 +2365,7 @@ class W0:
         before this one, so the reads wait on nothing later) and logs what
         they hold; returns the lines. What this rank saw that disarms is in
         ``watch.seen``."""
-        if not self.watch.pending:
+        if not self.watch.waiting:
             return []
         lines = self.watch.drain(lambda t: t.cpu().numpy())
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
@@ -2375,10 +2376,9 @@ class W0:
         return lines
 
     def _drain(self) -> None:
-        """``_drain_read``, then disarms the program when any rank read rows
-        dropped at a cap or counters that are not live (agreed by
-        ``_any_rank``)."""
-        if not self.watch.pending:
+        """``_drain_read``, then disarms the program when any rank's drain
+        read a refusal (agreed by ``_any_rank``)."""
+        if not self.watch.waiting:
             return
         lines = self._drain_read()
         before = self.watch.disarmed
@@ -2789,10 +2789,7 @@ class W0:
             dev = self._runner.device
             pd, rd = torch.from_numpy(p).to(dev), torch.from_numpy(r).to(dev)
             part.save(self.pool, part.buf, pd, rd)
-            # The compare reads the live slots' spans; the pad slots' ring
-            # spans (layer -1, after them) are saved and restored only, since
-            # no request's state is in them (Flash Ruling 208 L961 (ii)).
-            key_dev.append((part, pd, rd, np.nonzero(lay >= 0)[0], lay))
+            key_dev.append((part, pd, rd, np.nonzero(p >= 0)[0], lay))
         t_pack = time.perf_counter_ns()
         host_pack = self._upload(arrays)
         pack_span = (t_pack, time.perf_counter_ns())
@@ -2995,7 +2992,10 @@ class W0:
 
     def _readback_after(self, pages, before, d: Pending, where: str = ""):
         """Gate 4's verdict on the sampled pages; returns (passed, metrics,
-        the sampled pages)."""
+        the sampled pages). Page 0 (the null block) changed by the W0 step is
+        a refusal (Flash Ruling 208 L961): this rank's watch holds it for its
+        next drain, which the ranks agree on (a shadow step's own drain, or
+        the next entry's agreement), so every rank refuses together."""
         after = self.checksum_program(self.pool, pages)
         sampled = pages.cpu().numpy().tolist()
         ok, m = w0_check.readback_verdict(
@@ -3003,6 +3003,15 @@ class W0:
         )
         if d.phase == "serving":
             self.readbacks[ok] += 1
+        if 0 in m["changed_pages"]:
+            at = where or f"served step {self.served}"
+            self.watch.hold(
+                f"page 0 changed at {d.phase} {at}",
+                w0_check.PAGE0_CHANGED,
+                f"PAGE0 CHANGED {d.phase} {at}: gate 4 reads page 0, the null "
+                "block, changed by the W0 step (no step writes it, Flash Ruling "
+                "208 L961); the program is disarmed for the rest of the run",
+            )
         if self.tp is None or int(self.tp.rank_in_group) == 0:
             logger.info(
                 "q38 W0 READBACK %s (%s, %s): %s",
@@ -3019,8 +3028,9 @@ class W0:
         read (its checksum after the swap back against before the dry run),
         and the bytes the dry run changed on page 0, by the pool role whose
         write set names the rows: the GDN pool (a span is a whole page), the
-        QSA paired KV pool (one row a span), the packed key pool (key blocks,
-        rings, the pad slots' rings), and outside every span."""
+        QSA paired KV pool (one row a span), the packed key pool (key blocks
+        and rings), and outside every span. A changed page 0 refuses
+        (``_readback_after``)."""
         _, m, sampled = readback
         if 0 not in sampled:
             gate4 = "not sampled"
@@ -3042,13 +3052,11 @@ class W0:
         at = sp.kv_pages == 0
         named["qsa_pool"][sp.kv_rows[at]] = True
         spans["qsa_pool"] = int(at.sum())
-        pads = 0
-        for part, pages, first, lay in sp.key_spans:
+        for part, pages, first, _ in sp.key_spans:
             at = pages == 0
             for r in first[at].tolist():
                 named["qsai_cpool"][r : r + part.span_rows] = True
             spans["qsai_cpool"] += int(at.sum())
-            pads += int((at & (lay < 0)).sum())
         anywhere = np.any(np.stack(list(named.values())), axis=0)
         hit = np.nonzero(changed)[0].tolist()
         runs: list[list[int]] = []
@@ -3063,8 +3071,7 @@ class W0:
             "page 0 %s; the dry run changed %d bytes in %d rows of page 0 (rows "
             "%s); by pool role, bytes changed in the rows its write set names on "
             "page 0 (its spans there): gdn_pool %d (%d), qsa_pool %d (%d), "
-            "qsai_cpool %d (%d, %d of them the pad slots' rings); outside every "
-            "span %d",
+            "qsai_cpool %d (%d); outside every span %d",
             d.phase,
             self.shadows,
             self.program_steps,
@@ -3080,7 +3087,6 @@ class W0:
             spans["qsa_pool"],
             int(changed[named["qsai_cpool"]].sum()),
             spans["qsai_cpool"],
-            pads,
             int(changed[~anywhere].sum()),
         )
 

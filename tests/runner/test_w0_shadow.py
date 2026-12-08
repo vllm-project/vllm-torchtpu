@@ -884,50 +884,63 @@ def _pad_w0(f, monkeypatch, spans=None):
     return w
 
 
-def test_pad_ring_span_saved_and_page0_restored_after_the_shadow_step(monkeypatch, cpu):
-    """Flash Ruling 208 L961 (ii): the program's pad-slot ring writes onto
-    page 0 are saved and restored like any written span, so page 0 holds its
-    bytes from before the step, gate 4 reads it unchanged, the pool is
-    stock's, and the verdict (the live spans) passes. Controls: with the pad
-    spans left out page 0 keeps the dry run's bytes and gate 4 fails on page
-    0; with every pad slot's spans (KeySource before) the disjoint check
-    refuses and stock serves without the program."""
+_KEY_SPANS = w0_tables.KeySource.spans
+
+
+def _interim_pad_span(self, host):
+    """KeySource.spans with the interim handling 2b2f2349b5 had (Flash Ruling
+    208 L961 (ii)): the pad slots' ring pages laid once each after the live
+    rings, layer -1, so the shadow step saves and restores page 0."""
+    keys, (rp, rr, rl) = _KEY_SPANS(self, host)
+    live = rp[rp >= 0]
+    pages = np.full(rp.shape, -1, np.int32)
+    pages[: live.size + 1] = np.concatenate([live, [0]])
+    return keys, (pages, rr, rl)
+
+
+def test_pad_write_onto_page0_is_refused(monkeypatch, cpu):
+    """Flash Ruling 210 L971: a pad lays no span, so a program that writes
+    the pad slots' rings onto page 0 (as 87d7d0dd did) leaves page 0 changed
+    after the swap back; gate 4 reads it and the step refuses under page0:
+    strict raises, otherwise W0 is disarmed. The live spans' verdict is
+    taken. Control: the interim handling (the pad span saved and restored)
+    absorbs the write, page 0 reads unchanged and nothing refuses."""
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch)
+    w.schedule = Schedule(strict=1)
+    with pytest.raises(RuntimeError, match="strict, refusal page0: page 0 changed"):
+        _run(f, w, monkeypatch, cpu)
+    assert w.readbacks == {True: 0, False: 1}
+    assert f.pool[0, 2].eq(-1).all()
+
     f = PadFixture(PAGES_OK)
     w = _pad_w0(f, monkeypatch)
     seen = _verdict_spy(monkeypatch)
+    assert _run(f, w, monkeypatch, cpu) is not None
+    assert w.refusals == {"page0": 1} and w.watch.page0_steps == 1
+    assert w.watch.disarmed == "page 0 changed at serving shadow step 1"
+    assert seen["v"].passed, seen["v"].reasons
+
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch, _interim_pad_span)
     page0 = f.pool0[0].clone()
     assert _run(f, w, monkeypatch, cpu) is not None
     assert torch.equal(f.pool[0], page0)
-    assert torch.equal(f.pool, f.stock_only())
     assert w.readbacks == {True: 1, False: 0}
-    assert seen["v"].passed, seen["v"].reasons
-    rings = seen["v"].metrics["written_qsa_keys.rings"]
-    assert sorted(rings) == ["0.bf16", "0.int"] and rings["0.int"]["rows"] == 2
+    assert w.refusals == {} and w.watch.disarmed is None
 
-    real = w0_tables.KeySource.spans
 
-    def pads_left_out(self, host):
-        keys, (rp, rr, rl) = real(self, host)
-        return keys, (np.where(rl >= 0, rp, -1).astype(np.int32), rr, rl)
-
-    f = PadFixture(PAGES_OK)
-    w = _pad_w0(f, monkeypatch, pads_left_out)
-    assert _run(f, w, monkeypatch, cpu) is not None
-    assert f.pool[0, 2].eq(-1).all() and not torch.equal(f.pool[0], page0)
-    assert w.readbacks == {True: 0, False: 1}
-
-    def every_pad_slot(self, host):
-        keys, (rp, rr, rl) = real(self, host)
-        live = rp[rl >= 0]
-        pages = np.full(rp.shape, -1, np.int32)
-        pages[: live.size + 3] = np.concatenate([live, np.zeros(3, np.int32)])
-        return keys, (pages, rr, rl)
-
-    f = PadFixture(PAGES_OK)
-    w = _pad_w0(f, monkeypatch, every_pad_slot)
-    assert _run(f, w, monkeypatch, cpu) is None
-    assert torch.equal(f.pool, f.pool0)
-    assert w.counts["serving"] == {"stock:dup_pages": 1}
+def test_a_key_writing_no_pad_slot_passes_page0(monkeypatch, cpu):
+    """The real KeySource over the pad tables with a program that writes no
+    pad slot (the next key's form): page 0 unchanged, no refusal, the
+    verdict passes and the pool is stock's."""
+    f = KeyFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch)
+    seen = _verdict_spy(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    assert w.readbacks == {True: 1, False: 0}
+    assert w.refusals == {} and seen["v"].passed, seen["v"].reasons
+    assert torch.equal(f.pool, f.stock_only())
 
 
 def _page0_lines(monkeypatch):
@@ -946,10 +959,10 @@ def _page0_lines(monkeypatch):
 def test_page0_line_names_gate4_and_the_dry_runs_bytes_by_pool_role(monkeypatch, cpu):
     """Flash Ruling 208 L963: every shadow step logs, on every rank, gate 4's
     page-0 result and the bytes the dry run changed on page 0 by the pool
-    role whose write set names the rows. With the pad slots' rings saved
-    (L961 (ii)) page 0 passes and the changed bytes are the packed key
-    pool's, in its one pad span; with the pad spans left out (control) gate
-    4 fails on page 0 and the same bytes lie outside every span."""
+    role whose write set names the rows. A pad lays no span (L971), so the
+    pad rings' bytes lie outside every span and gate 4 fails on page 0; with
+    the interim pad span (control) page 0 passes and the bytes are the packed
+    key pool's, in its one span there."""
     f = PadFixture(PAGES_OK)
     w = _pad_w0(f, monkeypatch)
     lines = _page0_lines(monkeypatch)
@@ -960,27 +973,19 @@ def test_page0_line_names_gate4_and_the_dry_runs_bytes_by_pool_role(monkeypatch,
     assert n > 0
     assert lines == [
         "q38 W0 PAGE0 (serving, shadow 1, program step 1, rank 0, live 3): gate 4 "
-        f"page 0 PASS (unchanged); the dry run changed {n} bytes in 3 rows of page "
+        f"page 0 FAIL (changed); the dry run changed {n} bytes in 3 rows of page "
         "0 (rows 0-2); by pool role, bytes changed in the rows its write set names "
         "on page 0 (its spans there): gdn_pool 0 (0), qsa_pool 0 (0), qsai_cpool "
-        f"{n} (1, 1 of them the pad slots' rings); outside every span 0"
+        f"0 (0); outside every span {n}"
     ]
 
-    real = w0_tables.KeySource.spans
-
-    def pads_left_out(self, host):
-        keys, (rp, rr, rl) = real(self, host)
-        return keys, (np.where(rl >= 0, rp, -1).astype(np.int32), rr, rl)
-
     f = PadFixture(PAGES_OK)
-    w = _pad_w0(f, monkeypatch, pads_left_out)
+    w = _pad_w0(f, monkeypatch, _interim_pad_span)
     lines = _page0_lines(monkeypatch)
     _run(f, w, monkeypatch, cpu)
     (line,) = lines
-    assert "gate 4 page 0 FAIL (changed)" in line
-    assert line.endswith(
-        f"qsai_cpool 0 (0, 0 of them the pad slots' rings); outside every span {n}"
-    )
+    assert "gate 4 page 0 PASS (unchanged)" in line
+    assert line.endswith(f"qsai_cpool {n} (1); outside every span 0")
     # A step whose sample leaves page 0 out says so.
     f = PadFixture(PAGES_OK)
     w = _pad_w0(f, monkeypatch)
