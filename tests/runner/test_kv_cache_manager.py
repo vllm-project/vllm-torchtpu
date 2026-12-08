@@ -809,43 +809,6 @@ class TestKVCacheManager:
         #                   = 2,096,323  (vs 2,358,467 with no reserve)
         assert self.runner.cache_config.num_gpu_blocks_override == 2096323
 
-    def test_estimate_kv_connector_hbm_reserve_checks_connector_and_children(self):
-        direct = MagicMock()
-        direct.kv_transfer_config = SimpleNamespace(
-            kv_connector=_FakeReserveSpec.__name__,
-            kv_connector_module_path=_FakeReserveSpec.__module__,
-            kv_connector_extra_config={},
-        )
-        assert utils.estimate_kv_connector_hbm_reserve(direct) == (
-            _FakeReserveSpec.RESERVE_BYTES
-        )
-
-        multi = MagicMock()
-        multi.kv_transfer_config = SimpleNamespace(
-            kv_connector="TPUMultiConnector",
-            kv_connector_module_path="vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
-            kv_connector_extra_config={
-                "connectors": [
-                    {
-                        "kv_connector": _FakeReserveSpec.__name__,
-                        "kv_connector_module_path": _FakeReserveSpec.__module__,
-                        "kv_connector_extra_config": {},
-                    },
-                    {
-                        "kv_connector": "NoReserve",
-                        "kv_connector_module_path": _FakeReserveSpec.__module__,
-                        "kv_connector_extra_config": {
-                            "spec_name": _FakeReserveSpec.__name__,
-                            "spec_module_path": _FakeReserveSpec.__module__,
-                        },
-                    },
-                ]
-            },
-        )
-        assert utils.estimate_kv_connector_hbm_reserve(multi) == (
-            2 * _FakeReserveSpec.RESERVE_BYTES
-        )
-
     @patch(
         "vllm_torchtpu.runner.tpu_runner.PallasAttentionBackend.get_kv_cache_page_size_bytes",
         return_value=4096,
@@ -3675,3 +3638,41 @@ def test_owned_only_groups_get_their_native_regions_padded(
     assert {spec.page_size_bytes for spec in out.values()} == {
         small.page_size_bytes + large.page_size_bytes
     }
+
+
+def test_estimate_kv_connector_hbm_reserve_checks_connector_and_children():
+    direct = MagicMock()
+    direct.kv_transfer_config = SimpleNamespace(
+        kv_connector=_FakeReserveSpec.__name__,
+        kv_connector_module_path=_FakeReserveSpec.__module__,
+        kv_connector_extra_config={},
+    )
+    assert utils.estimate_kv_connector_hbm_reserve(direct) == (
+        _FakeReserveSpec.RESERVE_BYTES
+    )
+
+    multi = MagicMock()
+    multi.kv_transfer_config = SimpleNamespace(
+        kv_connector="TPUMultiConnector",
+        kv_connector_module_path="vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": _FakeReserveSpec.__name__,
+                    "kv_connector_module_path": _FakeReserveSpec.__module__,
+                    "kv_connector_extra_config": {},
+                },
+                {
+                    "kv_connector": "NoReserve",
+                    "kv_connector_module_path": _FakeReserveSpec.__module__,
+                    "kv_connector_extra_config": {
+                        "spec_name": _FakeReserveSpec.__name__,
+                        "spec_module_path": _FakeReserveSpec.__module__,
+                    },
+                },
+            ]
+        },
+    )
+    assert utils.estimate_kv_connector_hbm_reserve(multi) == (
+        2 * _FakeReserveSpec.RESERVE_BYTES
+    )
