@@ -2169,8 +2169,18 @@ def _attend_selected(
         prefill=num_tokens >= _MIN_CANDIDATE_TOKENS,
     )
     threshold = msa_prefill_pairs.threshold()
-    if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
+    pairs_min = min(
+        envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS or _MIN_CANDIDATE_TOKENS,
+        _MIN_CANDIDATE_TOKENS,
+    )
+    if scale_cache is None or num_tokens < pairs_min or not threshold:
         return tiles(q, kv_cache, keys, scale_cache, args)
+    if num_tokens < _MIN_CANDIDATE_TOKENS:
+        msa_attention_lse._proof(
+            "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS",
+            f"MSA attention page-major also in {num_tokens}-token steps "
+            f"(pairs from {pairs_min} tokens)",
+        )
     msa_attention_lse._proof(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
         "MSA prefill attention page-major in steps whose 16-token tiles hold "

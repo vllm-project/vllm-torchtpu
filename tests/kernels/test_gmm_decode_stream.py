@@ -29,8 +29,9 @@ def test_parse_spec():
     assert S.parse_spec("on") == (768, 4, 512)
     assert S.parse_spec("1536:3") == (1536, 3, 512)
     assert S.parse_spec("768:4@256") == (768, 4, 256)
+    assert S.parse_spec("1536:3@8192") == (1536, 3, 8192)
     with pytest.raises(ValueError):
-        S.parse_spec("768:4@4096")
+        S.parse_spec("768:4@32768")
     with pytest.raises(ValueError):
         S.parse_spec("700:4")
     with pytest.raises(ValueError):
@@ -86,6 +87,7 @@ def _reference(lhs, w1, s1, w2, s2, gs, act):
         ([1, 1, 1, 1, 1, 1], 256, 3, 64, 32),  # many entries in one slab
         ([5, 140, 0, 2, 60, 40], 256, 3, 640, 160),  # > 512 rows: split, bf16 tiles
         ([30, 0, 100, 0, 0, 3], 128, 2, 512, 128),  # <= 512 rows, group split at 128
+        ([200, 0, 130, 7, 0, 300], 256, 3, 2560, 640),  # past FP8_DECODE_MAX_M
     ],
 )
 def test_stream_matches_dequantized_reference(group_sizes, chunk, slots, m, max_group):

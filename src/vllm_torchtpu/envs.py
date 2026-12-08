@@ -422,6 +422,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC: bool = False
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_SP_A2A_PALLAS: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
@@ -3081,6 +3082,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # program). Same kernel and outputs as a threshold every step exceeds.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC": env_bool(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC", default=False
+    ),
+    # With TPU_MINIMAX_M3_MSA_PREFILL_PAIRS on: steps of at least this many
+    # tokens (below the 1024-token prefill bound) also take the page-major
+    # pairs kernel (`msa_dcp._attend_selected`), e.g. 512 for a c32 step of
+    # 256 decode rows plus a short prefill chunk; the tile branch of those
+    # steps keeps its decode-sized configuration. Pairs match the tiles to
+    # tolerance (not bitwise). 0 (default) = the 1024-token bound.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS", 0
     ),
     "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT": env_bool(
         "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT", default=False

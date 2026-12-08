@@ -54,6 +54,15 @@ _NCOL = 256  # output columns per matmul (MXU width)
 _SUB = 16  # bf16 sublane tiling of lhs / out rows
 _ACT_COLS = 512  # columns per activation / output-merge step
 _VMEM_MARGIN = 2 << 20  # Mosaic internal scratch over vmem_bytes()
+# Largest '@<max size_m>' of TPU_GMM_V2_DECODE_STREAM. Up to
+# gmm_v2.FP8_DECODE_MAX_M the stream gives gmm_v2's decode-tile values. Past
+# it (short prefill chunks, e.g. 1024 tokens x top-4 = 4096 routed rows) gmm_v2
+# runs its prefill tiles (fp8 x fp8 with TPU_GMM_FP8_W8A8) and the stream,
+# with bf16 lhs rows, gives other (unquantized-lhs) values. VMEM does not grow
+# with size_m (one entry of at most 128 rows at a time; the entry table is
+# SMEM), but a group of more than 128 rows re-streams its expert per entry,
+# so the stream pays only while the local groups stay small.
+STREAM_MAX_M = 16384
 
 
 def plan(size_m: int, max_group_size: int | None) -> tuple[tuple[int, ...], int | None]:
@@ -90,8 +99,10 @@ def parse_spec(raw: str) -> tuple[int, int, int] | None:
     if chunk % _QB or slots < 2:
         raise ValueError(f"TPU_GMM_V2_DECODE_STREAM={raw!r}: chunk % 128, slots >= 2")
     max_m = int(max_m) if max_m else 512
-    if max_m > _gmm.FP8_DECODE_MAX_M:
-        raise ValueError(f"TPU_GMM_V2_DECODE_STREAM={raw!r}: max size_m <= 2048")
+    if max_m > STREAM_MAX_M:
+        raise ValueError(
+            f"TPU_GMM_V2_DECODE_STREAM={raw!r}: max size_m <= {STREAM_MAX_M}"
+        )
     return chunk, slots, max_m
 
 

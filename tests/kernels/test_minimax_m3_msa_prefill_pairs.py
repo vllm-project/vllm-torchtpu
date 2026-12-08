@@ -453,3 +453,29 @@ def test_static_pairs_no_selected_pages(prefill_config):
     np.testing.assert_array_equal(out, tile_out)
     np.testing.assert_array_equal(np.isfinite(lse), np.isfinite(tile_lse))
     assert not np.isfinite(lse).any()
+
+
+def test_pairs_min_tokens_short_steps(prefill_config):
+    # TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS: a step below the prefill
+    # bound (here 256 tokens) takes the pairs kernel from that many tokens;
+    # unset, it keeps its decode-sized tiles bit for bit.
+    prefill_config.setattr(msa_dcp, "_MIN_CANDIDATE_TOKENS", 256)
+    prefill_config.setattr(msa_dcp, "DCP_SMALL_BATCH_TOKENS", 256)
+    x = _inputs(1, 200, seed=21)
+    jax.clear_caches()
+    tile_out, tile_lse = _attend(x)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "0.001")
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC", "1")
+    jax.clear_caches()
+    off_out, off_lse = _attend(x)
+    np.testing.assert_array_equal(off_out, tile_out)
+    np.testing.assert_array_equal(off_lse, tile_lse)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS", "128")
+    jax.clear_caches()
+    out, lse = _attend(x)
+    ref_out, ref_lse = _reference(x)
+    seen = np.isfinite(ref_lse)
+    np.testing.assert_array_equal(np.isfinite(lse), seen)
+    np.testing.assert_allclose(lse[seen], ref_lse[seen], atol=2e-3)
+    np.testing.assert_allclose(out, ref_out, atol=1e-2 * np.abs(ref_out).max())
+    assert not np.array_equal(out, tile_out)  # the pairs kernel ran
