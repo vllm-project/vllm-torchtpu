@@ -82,6 +82,7 @@ and the runtime halts the device. A one-chip stage never showed this and
 launches the hand-off without waiting.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -202,6 +203,8 @@ class PPWave:
         self.burst_launches = 0
         self.forwards = 0
         self.pending: tuple[torch.Tensor, ...] | None = None
+        # (burst launch number, fn): collectives every stage issues in lockstep.
+        self.scheduled: list[tuple[int, Callable[[], None]]] = []
         logger.info(
             "PP wave: rank %d/%d column %d/%d, hand-off carries %s",
             self.rank,
@@ -218,6 +221,7 @@ class PPWave:
         with TraceAnnotation("PP:Handoff"):
             if self.drain_before_handoff:
                 _drain_slice()
+            self._run_scheduled(self.burst_launches)
             out = _launch_now(self.op, carried)
         self.launches += 1
         self.burst_launches += 1
@@ -328,6 +332,31 @@ class PPWave:
             self.pending = self.zeros
         self._check_count()
 
+    def schedule_after_forward(self, forward: int, fn: Callable[[], None]) -> None:
+        """Runs ``fn`` (same order on every stage) once all stages ran ``forward``."""
+        if not self.burst_open:
+            fn()
+            return
+        if not 0 <= forward < self.forwards:
+            raise ValueError(
+                f"PP wave rank {self.rank}: forward {forward} is not a finished "
+                f"forward of this burst ({self.forwards} so far)"
+            )
+        # Launch forward + size comes after forward ``forward`` on every stage.
+        if self.burst_launches > forward + self.size:
+            raise RuntimeError(
+                f"PP wave rank {self.rank}: launch {forward + self.size} already passed"
+            )
+        self.scheduled.append((forward + self.size, fn))
+
+    def _run_scheduled(self, upto: int | None) -> None:
+        if not self.scheduled:
+            return
+        due = [item for item in self.scheduled if upto is None or item[0] <= upto]
+        self.scheduled = [item for item in self.scheduled if item not in due]
+        for _, fn in due:
+            fn()
+
     def settle(self) -> None:
         """Bring every stage to the same launch count and close the burst;
         called once nothing is in flight."""
@@ -341,6 +370,10 @@ class PPWave:
             zero_launches = self.size - 2 - self.rank if self.rank < self.last else 0
             for _ in range(zero_launches):
                 self._launch(self.zeros)
+            if self.scheduled and self.drain_before_handoff:
+                _drain_slice()
+            # Every stage is at the same launch count with nothing in flight.
+            self._run_scheduled(None)
         # Every stage now holds forwards + size - 1 launches.
         self._check_count(self.size - 1 - max(self.rank, 1))
         if self.bursts <= 5 or self.bursts % 100 == 0:
