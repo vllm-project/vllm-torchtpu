@@ -123,14 +123,8 @@ def test_served_kernels_push_their_outputs_through_the_read_wait():
     ]
     assert "copy = push.Push(\n                    nope_inputs[stream]," in body
     assert "**push.pipeline_output_kwargs()," in body
-    topk = (SRC / "deepseek_v4" / "sparsecore_topk.py").read_text()
-    assert (
-        topk.count(
-            "push.sync_push(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])"
-        )
-        == 2
-    )
-    assert (
-        "pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])"
-        not in topk
-    )
+    # Whitespace is dropped so a call wrapped over lines still counts.
+    topk = "".join((SRC / "deepseek_v4" / "sparsecore_topk.py").read_text().split())
+    row_out = "rowbuf_vmem.at[pl.ds(0,k)],out_hbm.at[pl.ds(out_off,k)])"
+    assert topk.count("push.sync_push(" + row_out) == 2
+    assert "pltpu.sync_copy(" + row_out not in topk
