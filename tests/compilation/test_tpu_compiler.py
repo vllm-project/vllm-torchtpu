@@ -213,12 +213,23 @@ class TestTpuCompilerCache:
     def test_tpu_hash_covers_the_qwen3_5_fused_kernel_decision(self, monkeypatch):
         """Each Qwen3.5 attention layer decides when it is built, outside
         tracing, whether it traces the fused q/k norm + rope (the setting, or
-        the default rule in models/qwen3_5/hooks.py). Two engines whose
-        decisions differ get different keys; the same decision, by the rule
-        or by the setting, gives the same key."""
+        the default rule in models/qwen3_5/hooks.py). The model's patch hook
+        registers that decision with register_compile_cache_key before the
+        first compile. Two engines whose decisions differ get different keys;
+        the same decision, by the rule or by the setting, gives the same key.
+        Another model's hook call registers nothing, and its key never asks
+        the Qwen3.5 rule."""
+        from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+
+        from vllm_torchtpu.compilation import tpu_compiler
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
         from vllm_torchtpu.models.qwen3_5 import hooks
 
+        # The hook also wraps Qwen3NextAttention: undo that after the test.
+        for name in ("__init__", "_project_qkv_gate"):
+            monkeypatch.setattr(
+                Qwen3NextAttention, name, getattr(Qwen3NextAttention, name)
+            )
         monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
         qwen3_5 = "Qwen3_5MoeForConditionalGeneration"
         # A validation entry's decode leg (TP8 + DCP4), where the rule holds.
@@ -227,6 +238,21 @@ class TestTpuCompilerCache:
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
         ):
+            other = self._config(architecture="LlamaForCausalLM")
+            assert hooks.maybe_install_fused_qk_norm_rope(other.model_config) is False
+            with patch.object(
+                hooks, "fused_kernel_cache_factors", side_effect=AssertionError
+            ):
+                compute_tpu_compilation_hash(other)
+            assert tpu_compiler._model_env_factors(other) == {}
+
+            # A new process: the hook runs at platform activation or model
+            # load, before the first compile.
+            monkeypatch.setattr(tpu_compiler, "_COMPILE_HASH_COMPUTED", False)
+            assert (
+                hooks.maybe_install_fused_qk_norm_rope(self._config(**leg).model_config)
+                is None
+            )
             leg_by_rule = compute_tpu_compilation_hash(self._config(**leg))
             leg_set_on = compute_tpu_compilation_hash(
                 self._config(**leg, qwen3_5={"fused_qk_norm_rope": True})
@@ -242,10 +268,15 @@ class TestTpuCompilerCache:
             plain_set_on = compute_tpu_compilation_hash(
                 self._config(architecture=qwen3_5, qwen3_5={"fused_qk_norm_rope": True})
             )
+            # A second call (a retried patch) after the hash is harmless.
+            hooks.maybe_install_fused_qk_norm_rope(self._config(**leg).model_config)
 
         assert leg_by_rule != leg_set_off
         assert plain_by_rule != plain_set_on
         assert leg_by_rule == leg_set_on
+        assert tpu_compiler._model_env_factors(self._config(**leg)) == {
+            "model:qwen3_5": {"fused_qk_norm_rope": True}
+        }
 
     def test_tpu_hash_finds_the_qwen3_5_kernels_and_bridges(self):
         """The Qwen3.5 kernels (models/qwen3_5/kernels/) and their custom-op

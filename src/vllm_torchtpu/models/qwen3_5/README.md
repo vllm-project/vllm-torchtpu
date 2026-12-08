@@ -72,7 +72,10 @@ setting. Unset, a kernel runs exactly on the validation entries' legs
 (`kv_producer`) at TP1 without context parallelism, or as a decode leg
 (`kv_consumer`) at TP2 without decode context parallelism or at TP8 with
 DCP4. Every other engine, including C1 and both legs of C3 below, keeps
-vLLM's path unless the setting is `true`.
+vLLM's path unless the setting is `true`. Each layer decides when it is
+built, so the decisions enter the compile cache key as `model:qwen3_5`
+(`hooks.fused_kernel_cache_factors`), which the patch registers with
+`register_compile_cache_key`.
 
 ### q/k norm + rope + gate (`fused_qk_norm_rope`)
 
