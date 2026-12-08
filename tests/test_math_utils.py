@@ -23,7 +23,7 @@ import sys
 import pytest
 
 from vllm_torchtpu import math_utils, utils
-from vllm_torchtpu.math_utils import largest_divisor
+from vllm_torchtpu.math_utils import largest_divisor, next_power_of_2
 
 
 @pytest.mark.parametrize(
@@ -41,6 +41,13 @@ from vllm_torchtpu.math_utils import largest_divisor
 )
 def test_largest_divisor_values(x: int, cap: int, expected: int) -> None:
     assert largest_divisor(x, cap) == expected
+
+
+@pytest.mark.parametrize(
+    ("x", "expected"), [(1, 1), (2, 2), (3, 4), (16, 16), (17, 32), (1000, 1024)]
+)
+def test_next_power_of_2_values(x: int, expected: int) -> None:
+    assert next_power_of_2(x) == expected
 
 
 def test_utils_reexports_largest_divisor() -> None:

@@ -219,7 +219,11 @@ def get_scale_factors(
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class StitchMetadata:
-    """Scalars needed to merge newly arrived KV into the cached KV window."""
+    """Scalars that merge newly arrived KV into the cached KV window.
+
+    Their sum is also the tile's valid KV count, which bounds the V mask and
+    the non-causal QK mask (see `_tile_kv_len`).
+    """
 
     bkv_sz_frm_cache: list[jax.Array]
     bkv_sz_frm_new: list[jax.Array]
@@ -236,6 +240,16 @@ class ComputeMetadata:
     local_k_end: list[jax.Array] | None = None
 
 
+def _tile_kv_len(stitch_meta: StitchMetadata, b_idx: int) -> jax.Array:
+    """Number of valid KV tokens in this lane's KV tile.
+
+    That is `min(kv_len - k_id, bkv_sz)` clamped at 0: the whole tile, or in a
+    sequence's last tile, where its KV ends. Both the V mask and the non-causal
+    QK mask bound keys with it.
+    """
+    return stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
+
+
 def _compute_valid_kv_mask(
     token: jax.Array,
     b_idx: int,
@@ -245,9 +259,7 @@ def _compute_valid_kv_mask(
     """Builds a boolean mask for valid token slices before PV."""
     # PV reduces over the whole tile: zero probabilities do not isolate NaNs
     # from stale VMEM or another request in a fetched new-KV page.
-    valid = token < (
-        stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
-    )
+    valid = token < _tile_kv_len(stitch_meta, b_idx)
     if step_meta.local_k_start is not None:
         valid &= token >= step_meta.local_k_start[b_idx]
     if step_meta.local_k_end is not None:
@@ -373,12 +385,25 @@ def generate_mask(
     *,
     bq_start: int,
     step_meta: ComputeMetadata,
+    stitch_meta: StitchMetadata,
     cfgs: configs.RpaConfigs,
-) -> jax.Array:
-    """Generates causal, sliding window, and attention scope mask for QK computation."""
+) -> list[jax.Array]:
+    """Generates the per-batch-lane QK masks.
+
+    Causal attention combines the causal, sliding-window and attention-scope
+    masks. Non-causal attention bounds keys by the tile's valid KV count only.
+    """
     b, k_heads, tq, s = shape
 
     kv_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 2)
+    if not cfgs.model.causal:
+        # Every query sees its sequence's whole KV range. The causal mask stops
+        # keys at each query's position, which also keeps them off the stale
+        # tail of a partial last tile; this bound does that instead. Sliding
+        # window and attention scopes are rejected for non-causal in
+        # `RpaConfigs.validate_inputs`.
+        return [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
+
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
     q_iota //= cfgs.aligned_num_q_heads_per_kv_head
     q_kv_diff = q_iota - kv_iota
@@ -442,8 +467,9 @@ def rpa_body(
     # pyrefly: ignore[bad-assignment]
     kv_in_vref = pltpu.annotate(kv_in_vref, no_hazard_no_deps=True)
 
-    # Step 1: Fetch the metadata the stitch needs. Everything the mask needs is
-    # deferred until after the fence below, so it does not gate the writeback.
+    # Step 1: Fetch the metadata the stitch needs. Everything else the masks
+    # need is deferred until after the fence below, so it does not gate the
+    # writeback.
     stitch_meta = fetch_stitch_metadata(
         step,
         schedule_ref,
@@ -640,6 +666,7 @@ def rpa_body(
             ),
             bq_start=bq_start,
             step_meta=step_meta,
+            stitch_meta=stitch_meta,
             cfgs=cfgs,
         )
 
@@ -802,6 +829,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
+    if not cfgs.model.causal:
+        name += "-nc"
     return name
 
 

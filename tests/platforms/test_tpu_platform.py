@@ -26,11 +26,13 @@ from vllm.config import (
     CacheConfig,
     CompilationConfig,
     KVTransferConfig,
+    LoadConfig,
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
     VllmConfig,
 )
+from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import DynamicShapesType
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -40,15 +42,19 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.platforms.tpu_platform import (
     TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP,
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_8I_MULTIHOST_TOPOLOGY_MAP,
     TpuPlatform,
+    _validate_artifact_store_config,
+    _validate_executable_reload_config,
     _validate_lora_config,
     _validate_peer_replay_config,
     _validate_phased_profiling_config,
+    _validate_routed_experts_config,
     get_tpu_multihost_topology,
 )
 
@@ -311,6 +317,7 @@ class TestTpuPlatform:
         vllm_config.scheduler_config.async_scheduling = False
         vllm_config.speculative_config = None
         vllm_config.lora_config = None
+        vllm_config.aux_output_config = AuxOutputConfig()
         vllm_config.parallel_config = MagicMock()
         vllm_config.parallel_config.prefill_context_parallel_size = 1
         vllm_config.parallel_config.nnodes = 1
@@ -434,6 +441,25 @@ class TestTpuPlatform:
         with pytest.raises(NotImplementedError, match="rejection_sample_method"):
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_rejects_async_scheduling_with_ngram(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        # The message names what _tpu_async_scheduling_incompatibility reports.
+        vllm_config.speculative_config = MagicMock(
+            rejection_sample_method="standard", method="ngram"
+        )
+        vllm_config.speculative_config.use_eagle.return_value = False
+        vllm_config.scheduler_config.async_scheduling = True
+        with pytest.raises(
+            NotImplementedError,
+            match="Async scheduling with ngram-based speculative decoding",
+        ):
+            TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize(
         ("mamba_cache_mode", "speculative_config", "async_scheduling", "message"),
         [
@@ -479,6 +505,25 @@ class TestTpuPlatform:
         else:
             with pytest.raises(NotImplementedError, match=message):
                 TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({"fast_compiled_call": 1}, "must be a bool"),
+            ({"fast_call": True}, "unknown keys"),
+            ("on", "must be a JSON object"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_compile_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """Before any worker arms the options: under a multiprocess executor
+        the workers are spawned only after this check."""
+        vllm_config.additional_config = {"tpu_compile": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
 
     @pytest.mark.parametrize("layout", ["HND", "NHD"])
     @pytest.mark.parametrize(
@@ -656,16 +701,24 @@ class TestTpuPlatform:
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
     )
     def test_check_and_update_config_accepts_tpu_disagg_connectors(
-        self, mock_prepare_env, mock_apply_patches, vllm_config, connector_name
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        connector_name,
+        raiden_pd_env,
     ):
+        if connector_name in ("TPUConnector", "TPURaidenConnector"):
+            raiden_pd_env(TPU_RAIDEN_QWEN35_ADMISSION="1")
+            vllm_config.parallel_config.prefill_context_parallel_size = 4
+            kv_role = "kv_producer"
+        else:
+            raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
+            kv_role = "kv_both"
         vllm_config.kv_transfer_config = KVTransferConfig(
-            kv_connector=connector_name, kv_role="kv_both"
+            kv_connector=connector_name, kv_role=kv_role
         )
-        if connector_name == "TPUConnector":
-            vllm_config.kv_transfer_config.kv_connector_module_path = (
-                "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
-            )
-        elif connector_name == "TPUMultiConnector":
+        if connector_name == "TPUMultiConnector":
             vllm_config.kv_transfer_config.kv_connector_extra_config = {
                 "connectors": [
                     {
@@ -677,6 +730,225 @@ class TestTpuPlatform:
         vllm_config.cache_config.block_size = 16
 
         TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        (
+            "connector_name",
+            "extra_config",
+            "env",
+            "architecture",
+            "pcp_size",
+            "match",
+        ),
+        [
+            pytest.param(
+                "TPURaidenConnector",
+                {"use_raiden_connector": True},
+                {"TPU_RAIDEN_QWEN35_ADMISSION": "1"},
+                None,
+                4,
+                r"kv_connector_extra_config\['use_raiden_connector'\] has been "
+                r"removed",
+                id="use_raiden_connector",
+            ),
+            pytest.param(
+                "TPUConnector",
+                {"use_raiden_connector": False},
+                {"TPU_RAIDEN_QWEN35_ADMISSION": "1"},
+                None,
+                4,
+                r"kv_connector_extra_config\['use_raiden_connector'\] has been "
+                r"removed",
+                id="use_raiden_connector_alias",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_USE_RAIDEN_CONNECTOR": "0",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                },
+                None,
+                4,
+                r"TPU_USE_RAIDEN_CONNECTOR has been removed",
+                id="removed_use_raiden_connector_env",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_SIDE_CHANNEL_PORT": "9600",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                },
+                None,
+                4,
+                r"TPU_SIDE_CHANNEL_PORT has been removed",
+                id="removed_side_channel_port_env",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_KV_SHM_POOL_GB": "128",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                },
+                None,
+                4,
+                r"TPU_KV_SHM_POOL_GB has been removed",
+                id="removed_shm_pool_gb_env",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_KV_RESHARD_TRANSPORT": "zmq",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                },
+                None,
+                4,
+                r"Valid options: \['raiden'\]",
+                id="zmq_transport",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "0",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                },
+                None,
+                4,
+                r"requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and one of",
+                id="cache_manager_disabled",
+            ),
+            pytest.param(
+                "TPUConnector",
+                {},
+                {},
+                None,
+                4,
+                r"requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and one of",
+                id="no_admission_flag",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                    "TPU_RAIDEN_GLM_ADMISSION": "1",
+                },
+                None,
+                4,
+                r"mutually exclusive",
+                id="multiple_admission_flags",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {"TPU_RAIDEN_QWEN35_ADMISSION": "1"},
+                None,
+                1,
+                r"Raiden Qwen3\.5 admission topology",
+                id="qwen35_invalid_tp1_pcp1_topology",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {"TPU_RAIDEN_KIMIK3_ADMISSION": "1"},
+                "Qwen3_5MoeForConditionalGeneration",
+                1,
+                r"TPU_RAIDEN_KIMIK3_ADMISSION requires "
+                r"KimiK3ForConditionalGeneration or KimiLinearForCausalLM",
+                id="kimi_flag_on_non_kimi_model",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {"TPU_RAIDEN_QWEN35_ADMISSION": "1"},
+                "KimiK3ForConditionalGeneration",
+                4,
+                r"Kimi K3 requires TPU_RAIDEN_KIMIK3_ADMISSION=1",
+                id="non_kimi_flag_on_kimi_model",
+            ),
+            pytest.param(
+                "TPUMultiConnector",
+                {
+                    "connectors": [
+                        {
+                            "kv_connector": "TPURaidenConnector",
+                            "kv_role": "kv_producer",
+                            "kv_connector_extra_config": {
+                                "use_raiden_connector": True,
+                            },
+                        }
+                    ]
+                },
+                {"TPU_RAIDEN_QWEN35_ADMISSION": "1"},
+                None,
+                4,
+                r"kv_connector_extra_config\['use_raiden_connector'\] has been "
+                r"removed",
+                id="multi_child_use_raiden_connector",
+            ),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_rejects_invalid_raiden_pd_config(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        raiden_pd_env,
+        connector_name,
+        extra_config,
+        env,
+        architecture,
+        pcp_size,
+        match,
+    ):
+        """Stale ZMQ-era or incomplete Raiden P/D settings fail in the platform
+        config hook, before the executor spends minutes loading weights."""
+        raiden_pd_env(**env)
+        vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+        if architecture is not None:
+            vllm_config.model_config.architecture = architecture
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector=connector_name,
+            kv_role="kv_producer",
+            kv_connector_extra_config=extra_config,
+        )
+        vllm_config.cache_config.block_size = 16
+
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_validates_raiden_child_of_multi_connector(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, raiden_pd_env
+    ):
+        """A Raiden P/D child inside TPUMultiConnector is validated too."""
+        raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER="0")
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="TPUMultiConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "TPUConnector", "kv_role": "kv_producer"}
+                ]
+            },
+        )
+        vllm_config.cache_config.block_size = 16
+
+        with pytest.raises(
+            ValueError, match=r"requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1"
+        ):
+            TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         ("compile_sizes", "shapes_type", "expected_type"),
@@ -955,16 +1227,65 @@ class TestTpuPlatform:
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
         monkeypatch.setattr(tpu_platform.envs, "USE_TPU_PCP_MANAGER", use_pcp_manager)
         vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+        vllm_config.model_config.use_mla = False
+        vllm_config.model_config.is_multimodal_model = True
+        vllm_config.model_config.multimodal_config = SimpleNamespace(
+            language_model_only=True
+        )
+        vllm_config.model_config.runner_type = "generate"
         vllm_config.model_config.get_head_size.return_value = 128
         vllm_config.cache_config.block_size = 256
+        vllm_config.compilation_config.compile_sizes = [16, 32, 512]
         vllm_config.parallel_config.prefill_context_parallel_size = 4
+        vllm_config.parallel_config.decode_context_parallel_size = 1
+        vllm_config.parallel_config.pipeline_parallel_size = 1
+        vllm_config.parallel_config.data_parallel_size = 1
+        vllm_config.parallel_config.is_moe_model = False
         vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
+        vllm_config.speculative_config = None
+        vllm_config.lora_config = None
+        vllm_config.kv_transfer_config = None
 
         with pytest.raises(ValueError, match="multiple of 16"):
             TpuPlatform.check_and_update_config(vllm_config)
 
         vllm_config.parallel_config.cp_kv_cache_interleave_size = 128
         TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_default_compile_sizes_cover_512_interleaved_pcp(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(tpu_platform.envs, "USE_TPU_PCP_MANAGER", True)
+        vllm_config.model_config.architecture = "LlamaForCausalLM"
+        vllm_config.model_config.use_mla = False
+        vllm_config.model_config.is_multimodal_model = False
+        vllm_config.model_config.multimodal_config = None
+        vllm_config.model_config.runner_type = "generate"
+        vllm_config.model_config.get_head_size.return_value = 128
+        vllm_config.cache_config.block_size = 256
+        vllm_config.compilation_config.compile_sizes = None
+        vllm_config.scheduler_config.max_num_batched_tokens = 256
+        vllm_config.scheduler_config.max_num_scheduled_tokens = None
+        vllm_config.parallel_config.prefill_context_parallel_size = 4
+        vllm_config.parallel_config.decode_context_parallel_size = 1
+        vllm_config.parallel_config.pipeline_parallel_size = 1
+        vllm_config.parallel_config.data_parallel_size = 1
+        vllm_config.parallel_config.is_moe_model = False
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 128
+        vllm_config.speculative_config = None
+        vllm_config.lora_config = None
+        vllm_config.kv_transfer_config = None
+
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert 512 in vllm_config.compilation_config.compile_sizes
 
     @pytest.mark.parametrize(
         ("initial_cls", "expected_cls"),
@@ -1239,6 +1560,99 @@ class TestLoRAConfigValidation:
         assert "lora_dtype torch.float16" in str(excinfo.value)
 
 
+class TestRoutedExpertsConfigValidation:
+    """Startup rejects each setting that routed-experts capture does not
+    support yet, and names it in the error."""
+
+    @staticmethod
+    def _config(
+        *,
+        enabled=True,
+        data_parallel_size=1,
+        use_sequence_parallel_moe=False,
+        speculative_config=None,
+        kv_transfer_config=None,
+        kv_offloading_size=None,
+    ):
+        return SimpleNamespace(
+            aux_output_config=AuxOutputConfig(enable_return_routed_experts=enabled),
+            parallel_config=SimpleNamespace(
+                data_parallel_size=data_parallel_size,
+                use_sequence_parallel_moe=use_sequence_parallel_moe,
+            ),
+            speculative_config=speculative_config,
+            kv_transfer_config=kv_transfer_config,
+            cache_config=SimpleNamespace(kv_offloading_size=kv_offloading_size),
+        )
+
+    def test_a_supported_config_passes(self):
+        _validate_routed_experts_config(self._config())
+
+    def test_without_capture_nothing_is_checked(self):
+        _validate_routed_experts_config(
+            self._config(enabled=False, use_sequence_parallel_moe=True)
+        )
+
+    @pytest.mark.parametrize(
+        "kwargs,env,setting",
+        [
+            (
+                {"use_sequence_parallel_moe": True},
+                {},
+                "MoE sequence parallelism",
+            ),
+            ({}, {"TPU_K3_SP_PREFILL": "1"}, "TPU_K3_SP_PREFILL"),
+            (
+                {},
+                {"MOE_FUSED_EP_KERNEL_IMPL": "adaptive"},
+                "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+            ),
+            ({}, {"TPU_EXPERT_PLACEMENT": "/tmp/p.json"}, "TPU_EXPERT_PLACEMENT"),
+            (
+                {
+                    "speculative_config": SimpleNamespace(
+                        method="dspark", enable_adaptive_verification=True
+                    )
+                },
+                {},
+                "enable_adaptive_verification",
+            ),
+            ({"kv_transfer_config": object()}, {}, "kv_transfer_config"),
+            ({"kv_offloading_size": 4.0}, {}, "--kv-offloading-size"),
+        ],
+    )
+    def test_unsupported_setting_is_named(self, monkeypatch, kwargs, env, setting):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        with pytest.raises(NotImplementedError, match=setting):
+            _validate_routed_experts_config(self._config(**kwargs))
+
+    def test_speculative_decoding_passes(self):
+        """The runner drops each request's rows of rejected drafts."""
+        _validate_routed_experts_config(
+            self._config(
+                speculative_config=SimpleNamespace(
+                    method="mtp", enable_adaptive_verification=False
+                )
+            )
+        )
+
+    def test_data_parallel_passes(self):
+        """Each DP rank returns its own rows."""
+        _validate_routed_experts_config(self._config(data_parallel_size=2))
+
+    def test_fused_ep_v2_is_left_to_the_loaded_layers(self, monkeypatch):
+        """Setting MOE_FUSED_EP_KERNEL_IMPL=v2 alone does not fail startup: it
+        only allows the fused EP kernel, and each MoE layer decides when its
+        weights load whether to use it. A layer that does not use the kernel
+        still picks its experts in `route()`. Layers that use it are rejected
+        after the model loads."""
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v2")
+
+        _validate_routed_experts_config(self._config())
+
+
 def test_config_hook_registers_tpu_kv_connectors_by_name():
     """Verify TPU KV connectors are registered in the factory by name idempotently.
 
@@ -1263,6 +1677,12 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
     ):
         cls = KVConnectorFactory.get_connector_class_by_name(name)
         assert cls.__name__ == name
+
+    # `TPUConnector` is registered as an alias of the same class, so the
+    # multi-connector metrics path resolves it like `TPURaidenConnector`.
+    assert KVConnectorFactory.get_connector_class_by_name(
+        "TPUConnector"
+    ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
 
 
 def _device_left_unset():
@@ -1410,6 +1830,8 @@ def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatc
 
     import vllm.model_executor.models.utils as utils
 
+    from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
+
     reg = isolated_registry
     monkeypatch.setattr(
         reg,
@@ -1426,6 +1848,7 @@ def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatc
     monkeypatch.setattr(utils, "_tpu_static_merge_mm_patch", False, raising=False)
     reg.apply("platform_activation")
     wrapper = utils._merge_multimodal_embeddings
+    assert wrapper is merge_multimodal_embeddings
     late_model = ModuleType("vllm.model_executor.models.test_late_model")
     late_model._merge_multimodal_embeddings = object()
     monkeypatch.setitem(sys.modules, late_model.__name__, late_model)
@@ -1706,6 +2129,31 @@ def test_peer_replay_requires_the_compile_cache(
         _validate_peer_replay_config()
 
 
+@pytest.mark.parametrize(
+    "additional_config, disable_cache, raises",
+    [
+        ({"tpu_artifact_store": True}, "1", "VLLM_DISABLE_COMPILE_CACHE"),
+        ({"tpu_artifact_store": True}, "0", None),
+        ({"tpu_artifact_store": False}, "1", None),
+        ({}, "1", None),
+        ({"tpu_artifact_store": "yes"}, "0", "must be a bool"),
+    ],
+)
+def test_artifact_store_requires_the_compile_cache(
+    monkeypatch, additional_config, disable_cache, raises
+):
+    """The store keeps and replays vLLM's compile-cache artifacts, so turning
+    it on with VLLM_DISABLE_COMPILE_CACHE=1 fails at startup, as for peer
+    replay; a non-bool value fails too. Off by default."""
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", disable_cache)
+    config = SimpleNamespace(additional_config=additional_config)
+    if raises:
+        with pytest.raises(ValueError, match=raises):
+            _validate_artifact_store_config(config)
+    else:
+        _validate_artifact_store_config(config)
+
+
 @pytest.mark.parametrize("wait", ["-1", "nan", "soon"])
 def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
     """TPU_PRECOMPILE_PEER_WAIT_S is first read by the precompile, after the
@@ -1716,6 +2164,36 @@ def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", wait)
     with pytest.raises(ValueError, match="TPU_PRECOMPILE_PEER_WAIT_S"):
         _validate_peer_replay_config()
+
+
+def test_peer_replay_scheduler_validation(monkeypatch):
+    """additional_config.peer_replay_scheduler rejects unknown values, rejects
+    being set when peer replay is off, and populates a persistent run token."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+
+    bad_cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": "bogus"})
+    with pytest.raises(ValueError, match="peer_replay_scheduler"):
+        _validate_peer_replay_config(bad_cfg)
+
+    for mode in ("static", "claims"):
+        cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": mode})
+        with pytest.raises(ValueError, match="TPU_PRECOMPILE_PEER_REPLAY=1"):
+            _validate_peer_replay_config(cfg)
+
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "1")
+    claims_cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": "claims"})
+    _validate_peer_replay_config(claims_cfg)
+    token = claims_cfg.additional_config.get(PEER_REPLAY_RUN_ID_KEY)
+    assert isinstance(token, str) and len(token) == 12
+    _validate_peer_replay_config(claims_cfg)
+    assert claims_cfg.additional_config[PEER_REPLAY_RUN_ID_KEY] == token
 
 
 def _make_ep_filter_vllm_config(
@@ -1830,3 +2308,260 @@ def test_check_and_update_config_preserves_programmatic_ep_weight_filter(
     vllm_config = _make_ep_filter_vllm_config(enable_ep_weight_filter=initial_filter)
     TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.parallel_config.enable_ep_weight_filter is initial_filter
+
+
+@pytest.mark.parametrize(
+    (
+        "reload_env",
+        "check_recomp",
+        "tier2",
+        "tier3",
+        "world_size",
+        "expect_recomp_warn",
+        "expect_tier_warn",
+    ),
+    [
+        pytest.param("0", "1", "", "", 1, False, False, id="reload-off"),
+        pytest.param("1", "1", "shm", "", 1, True, False, id="check-recompilation-on"),
+        pytest.param(
+            "1", "0", "", "", 1, False, True, id="single-rank-default-no-cache"
+        ),
+        pytest.param(
+            "1", "0", "disabled", "/tmp/t3", 8, False, True, id="tier2-disabled"
+        ),
+        pytest.param("1", "0", "", "", 8, False, False, id="multi-rank-default-tier2"),
+        pytest.param(
+            "1", "0", "", "/tmp/t3", 1, False, False, id="single-rank-tier3-set"
+        ),
+        pytest.param("1", "0", "shm", "", 1, False, False, id="single-rank-tier2-set"),
+    ],
+)
+def test_validate_executable_reload_config(
+    monkeypatch,
+    reload_env,
+    check_recomp,
+    tier2,
+    tier3,
+    world_size,
+    expect_recomp_warn,
+    expect_tier_warn,
+):
+    from types import SimpleNamespace
+
+    from vllm_torchtpu import envs
+
+    for name, val in (
+        ("VLLM_TPU_RELOAD_COMPILED_EXECUTABLE", reload_env),
+        ("VLLM_XLA_CHECK_RECOMPILATION", check_recomp),
+        ("TORCH_TPU_TIER2_COMPILATION_CACHE", tier2),
+        ("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", tier3),
+    ):
+        monkeypatch.delitem(vars(envs), name, raising=False)
+        if val:
+            monkeypatch.setenv(name, val)
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+
+    fake_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            world_size_across_dp=world_size,
+            prefill_context_parallel_size=1,
+            nnodes=1,
+        )
+    )
+    with patch.object(tpu_platform.logger, "warning_once") as warn_once:
+        _validate_executable_reload_config(fake_cfg)
+
+    joined = "\n".join(call.args[0] for call in warn_once.call_args_list)
+    assert ("VLLM_XLA_CHECK_RECOMPILATION" in joined) == expect_recomp_warn
+    assert ("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT" in joined) == expect_tier_warn
+
+
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_warns_for_single_rank_reload_without_caches(
+    mock_prepare_env, mock_apply_patches, monkeypatch
+):
+    from vllm_torchtpu import envs
+
+    for name in (
+        "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
+        "VLLM_XLA_CHECK_RECOMPILATION",
+        "TORCH_TPU_TIER2_COMPILATION_CACHE",
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+    ):
+        monkeypatch.delitem(vars(envs), name, raising=False)
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VLLM_TPU_RELOAD_COMPILED_EXECUTABLE", "1")
+
+    with (
+        _device_left_unset(),
+        patch.object(tpu_platform.logger, "warning_once") as warn,
+    ):
+        VllmConfig()
+
+    joined = "\n".join(call.args[0] for call in warn.call_args_list)
+    assert "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT" in joined
+
+
+@pytest.fixture
+def runai_default_env(monkeypatch):
+    """Unset every env var the Run:AI ``memory_limit`` default depends on.
+
+    Each name is set before it is deleted so that monkeypatch also restores
+    the ``TORCH_TPU_DP_*`` values ``check_and_update_config`` writes for DP > 1.
+    """
+    for name in (
+        "RUNAI_STREAMER_MEMORY_LIMIT",
+        "TPU_MULTIHOST_BACKEND",
+        "TORCH_TPU_DP_SIZE",
+        "TORCH_TPU_DP_MASTER_ADDR",
+        "TORCH_TPU_DP_MASTER_PORT",
+    ):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+def _runai_vllm_config(
+    load_format: str, pc_kwargs: dict, extra_config: dict
+) -> VllmConfig:
+    with _device_left_unset():
+        return VllmConfig(
+            load_config=LoadConfig(
+                load_format=load_format,
+                model_loader_extra_config=dict(extra_config),
+            ),
+            parallel_config=ParallelConfig(**pc_kwargs),
+        )
+
+
+@pytest.mark.parametrize(
+    "load_format, pc_kwargs, extra_config, expected_limit",
+    [
+        # 16 ranks share the 40 GiB budget: there is no per-rank minimum.
+        (
+            "runai_streamer",
+            {"tensor_parallel_size": 16},
+            {"concurrency": 8},
+            (40 << 30) // 16,
+        ),
+        (
+            "runai_streamer_sharded",
+            {"tensor_parallel_size": 8},
+            {"pattern": "shard-{rank}.safetensors"},
+            5 << 30,
+        ),
+        # distributed=True still streams once per rank on TPU.
+        ("runai_streamer", {"tensor_parallel_size": 8}, {"distributed": True}, 5 << 30),
+        # vLLM sets distributed_executor_backend="ray" inside a Ray placement
+        # group. Without TPU_MULTIHOST_BACKEND=ray the platform runs
+        # TpuMultiprocExecutor, so the mp default applies.
+        (
+            "runai_streamer",
+            {"tensor_parallel_size": 8, "distributed_executor_backend": "ray"},
+            {},
+            5 << 30,
+        ),
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_default_runai_streamer_memory_limit_splits_the_host_budget(
+    mock_prepare_env,
+    mock_apply_patches,
+    runai_default_env,
+    load_format,
+    pc_kwargs,
+    extra_config,
+    expected_limit,
+):
+    vllm_config = _runai_vllm_config(load_format, pc_kwargs, extra_config)
+
+    assert vllm_config.additional_config == {
+        TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: expected_limit
+    }
+    # The default stays out of the loader config and the env: either would
+    # apply it without the load-time floor at the largest tensor.
+    assert vllm_config.load_config.model_loader_extra_config == extra_config
+    assert "RUNAI_STREAMER_MEMORY_LIMIT" not in os.environ
+
+
+@pytest.mark.parametrize(
+    "load_format, pc_kwargs, extra_config, env_limit, multihost_backend",
+    [
+        ("runai_streamer", {"tensor_parallel_size": 1}, {}, None, None),
+        # A node without a local engine has no rank to cap.
+        (
+            "runai_streamer",
+            {
+                "tensor_parallel_size": 8,
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 0,
+            },
+            {},
+            None,
+            None,
+        ),
+        ("safetensors", {"tensor_parallel_size": 8}, {}, None, None),
+        # Any memory_limit counts as set, including 0 (the largest range).
+        (
+            "runai_streamer",
+            {"tensor_parallel_size": 8},
+            {"memory_limit": 0},
+            None,
+            None,
+        ),
+        ("runai_streamer", {"tensor_parallel_size": 8}, {}, "8589934592", None),
+        # Under Ray each worker derives the cap at load time instead.
+        ("runai_streamer", {"tensor_parallel_size": 8}, {}, None, "ray"),
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_default_runai_streamer_memory_limit_skips_when_unneeded_or_overridden(
+    mock_prepare_env,
+    mock_apply_patches,
+    runai_default_env,
+    monkeypatch,
+    load_format,
+    pc_kwargs,
+    extra_config,
+    env_limit,
+    multihost_backend,
+):
+    if env_limit is not None:
+        monkeypatch.setenv("RUNAI_STREAMER_MEMORY_LIMIT", env_limit)
+    if multihost_backend is not None:
+        monkeypatch.setenv("TPU_MULTIHOST_BACKEND", multihost_backend)
+
+    vllm_config = _runai_vllm_config(load_format, pc_kwargs, extra_config)
+
+    assert TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY not in vllm_config.additional_config
+    assert vllm_config.load_config.model_loader_extra_config == extra_config
+    assert os.environ.get("RUNAI_STREAMER_MEMORY_LIMIT") == env_limit
+
+
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
+    mock_prepare_env, mock_apply_patches, runai_default_env
+):
+    """EngineCore re-runs check_and_update_config after collapsing non-MoE DP
+    to 1; the front-end cap must not grow from 5 GiB to 20 GiB."""
+    vllm_config = _runai_vllm_config(
+        "runai_streamer",
+        {
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 4,
+            "data_parallel_size_local": 4,
+        },
+        {},
+    )
+    assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+    vllm_config.parallel_config.reconfigure_for_independent_dp_rank()
+    assert vllm_config.parallel_config.data_parallel_size == 1
+    assert vllm_config.parallel_config.data_parallel_size_local == 1
+    with _device_left_unset():
+        TpuPlatform.check_and_update_config(vllm_config)
+    assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
