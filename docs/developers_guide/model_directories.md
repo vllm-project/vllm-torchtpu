@@ -4,7 +4,9 @@ A model directory is a package directly under `src/vllm_torchtpu/models/`, such
 as `models/qwen4_exp/`. It holds one model family's code and registers that
 model with vLLM itself through a `register()` function in its `__init__.py`.
 `MODEL_DIRECTORIES` in `models/__init__.py` lists the directories whose
-`register()` runs, in order. The legacy package
+`register()` runs, in order. A tier inside a model directory can be a model
+directory of its own, listed by its dotted path (`qwen4_exp.experimental`); it
+follows the same contract. The legacy package
 `models/vllm/` is not a model directory: `register_models()` there registers its
 models centrally, and new code does not go under it. Its entries move into the
 directories' `register()` one model at a time (Qwen4Exp first); once it is empty
@@ -72,6 +74,9 @@ against stand-ins for vLLM's `ModelRegistry` and `MODELS_CONFIG_MAP`.
    registered in `models/vllm.register_models()` moves its entries here.
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
    the one line outside the model directory, and the shared owners review it.
+   A tier that overrides its model directory's registration (for example
+   `qwen4_exp.experimental`) is listed by its dotted path after that
+   directory, so the core package never imports the tier.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.
