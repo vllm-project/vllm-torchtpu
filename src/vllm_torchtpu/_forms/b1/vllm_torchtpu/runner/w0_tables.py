@@ -253,15 +253,26 @@ class OwnerTables:
 
     def read(self, md: dict) -> dict[str, np.ndarray]:
         """One step's tables on the host by kind, int32 [owners, requests,
-        entries], each owner's rows padded with zeros to the kind's widest. A
-        raw ring's table is one state slot a request ([requests]), laid as its
-        entry 0."""
+        entries], each owner's rows padded with zeros to the kind's widest.
+
+        The attention metadata builder lays every group's table flat, request
+        row by request row ([rows x width], rows = its ``seq_lens``' length;
+        layers/core/attention_metadata.py ``build``), so each is reshaped by
+        that row count. A raw ring's state slot is its row's entry 0."""
+
+        def rows_of(n):
+            m = md[n]
+            flat = m.block_tables.reshape(-1)
+            rows = int(m.seq_lens.shape[0])
+            if rows == 0 or flat.shape[0] % rows:
+                raise ValueError(
+                    f"W0: {n}'s block table of {flat.shape[0]} entries is not "
+                    f"{rows} request rows"
+                )
+            return flat.reshape(rows, -1)
 
         def stack(names):
-            tabs = [
-                md[n].block_tables.reshape(md[n].block_tables.shape[0], -1)
-                for n in names
-            ]
+            tabs = [rows_of(n) for n in names]
             width = max(int(t.shape[-1]) for t in tabs)
             tabs = [
                 torch.nn.functional.pad(t, (0, width - int(t.shape[-1]))) for t in tabs
