@@ -14,14 +14,15 @@
 
 # Test wheels: build the vllm-torchtpu-core and vllm-torchtpu wheels (and the
 # vllm-torchtpu sdist) from this commit with the release's own scripts, check
-# that they resolve together from PyPI, then install them into a new venv on a
-# TPU and serve from it. Stage 0, beside the CI image build, which the last
-# step waits for. No step of another lane depends on these steps. On a build
-# with a second stage (PR, merge queue, /ci run) the TPU lanes go up only after
-# every stage-0 step passes, these included; on a one-stage build a failure
-# here fails the build and holds back no TPU step. In the
-# vllm-torchtpu-canary-vllm pipeline the LKG promotion (pipeline_promote.yml)
-# runs after a `wait`, so it needs these steps to pass too.
+# that the two wheels resolve together, then install them into a new venv on a
+# TPU and serve from it. Both of those steps take the wheels from this build's
+# artifacts. Stage 0, beside the CI image build, which the last step waits for.
+# No step of another lane depends on these steps. On a build with a second
+# stage (PR, merge queue, /ci run) the TPU lanes go up only after every stage-0
+# step passes, these included; on a one-stage build a failure here fails the
+# build and holds back no TPU step. In the vllm-torchtpu-canary-vllm pipeline
+# the LKG promotion (pipeline_promote.yml) runs after a `wait`, so it needs
+# these steps to pass too.
 #
 # The last step, the smoke test, holds one TPU chip. It is in this lane on
 # purpose, so the wheel steps stay one chain, and it is the one TPU step of
@@ -74,7 +75,7 @@ steps:
             export VLLM_REF_OVERRIDE
             bash .buildkite/release/build_vllm_torchtpu_wheel.sh
 
-      - label: ":mag: Check the wheels resolve from PyPI"
+      - label: ":mag: Check the artifact wheels resolve together"
         key: "check_wheels"
         depends_on: "build_vllm_torchtpu_wheel"
         <<: *wheel_step
@@ -85,7 +86,7 @@ steps:
       # (release/smoke_test_wheels.sh). The pod runs the CI image, so the step
       # waits for the image build too. The shape and the chip type are v7x's
       # (scripts/tpu_generations.py).
-      - label: ":rocket: Smoke test the wheels on a TPU"
+      - label: ":rocket: Smoke test the artifact wheels on a TPU"
         key: "smoke_test_wheels"
         # 1 on a build that runs TPU lanes, and on an upload of this file on
         # its own.
@@ -95,8 +96,8 @@ steps:
           - "build_docker"
         agents:
           queue: "kube"
-        # Covers the wait for a TPU as well as the run, as on the TPU lanes'
-        # steps. TPU_MAX_RUNTIME_SECONDS below bounds the run itself.
+        # Covers the wait for a TPU as well as the run. TPU_MAX_RUNTIME_SECONDS
+        # below bounds the run itself, and has to stay under this.
         timeout_in_minutes: 120
         env:
           SHAPE: "tpu7x-standard-1t/1x1x1"

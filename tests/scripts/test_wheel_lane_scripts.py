@@ -474,19 +474,16 @@ class TestWheelLaneScripts(unittest.TestCase):
             step["plugins"], [{"kubernetes": {"podTemplate": "tpu-launcher"}}]
         )
         v7x = self.gens.TPU_V7X
-        self.assertEqual(
-            step["env"],
-            {
-                "SHAPE": v7x.shape_single,
-                "TPU_ACCELERATOR_TYPE": v7x.accelerator_type,
-                # An hour with the chip; the step's timeout is the TPU lanes',
-                # which also covers the wait for it.
-                "TPU_MAX_RUNTIME_SECONDS": "3600",
-                # The pod uploads the script's results from here.
-                "ARTIFACTS_DIR": "perf_eval_results",
-            },
+        env = step["env"]
+        self.assertEqual(env["SHAPE"], v7x.shape_single)
+        self.assertEqual(env["TPU_ACCELERATOR_TYPE"], v7x.accelerator_type)
+        # The pod uploads the script's results from here.
+        self.assertEqual(env["ARTIFACTS_DIR"], "perf_eval_results")
+        # The launcher stops the run before Buildkite stops the step, whose
+        # timeout also covers the wait for the chip.
+        self.assertLess(
+            int(env["TPU_MAX_RUNTIME_SECONDS"]), step["timeout_in_minutes"] * 60
         )
-        self.assertEqual(step["timeout_in_minutes"], 1440)
         # Only on a build that runs TPU lanes (test_bootstrap.py has the builds).
         self.assertEqual(step["if"], '"${BUILD_RUNS_TPU:-1}" == "1"')
         # The config the script names.

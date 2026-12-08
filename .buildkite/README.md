@@ -69,10 +69,11 @@ priority.
 `pipeline_build_wheels.yml` builds the `vllm-torchtpu-core` and `vllm-torchtpu`
 wheels (and the `vllm-torchtpu` sdist) from the build's commit with the
 release's scripts, on the `cpu_64_core` agents that build the CI image, and
-checks that they resolve together from PyPI (`release/check_wheels.sh`). Its
-last step (`release/smoke_test_wheels.sh`) then installs the wheels into a new
-venv in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
+checks that the two wheels resolve together (`release/check_wheels.sh`). Its
+last step (`release/smoke_test_wheels.sh`) then installs them into a new venv
+in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
 completes; the pod runs the CI image, so the step waits for the image build.
+Both steps take the wheels from the build's artifacts.
 That step is the one TPU step of stage 0, kept in this lane so the wheel steps
 stay one chain. It runs only on a build that runs TPU lanes, so `pr+cpu-only`
 builds still use no TPU.
