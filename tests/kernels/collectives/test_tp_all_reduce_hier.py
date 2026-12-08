@@ -77,9 +77,11 @@ def interpret(monkeypatch):
             functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
         )
     hier._call.cache_clear()
+    hier._call_q.cache_clear()
     flat._call.cache_clear()
     yield
     hier._call.cache_clear()
+    hier._call_q.cache_clear()
     flat._call.cache_clear()
 
 
@@ -104,7 +106,8 @@ def _run(parts, order, direct_rows, mode="ag"):
     return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
 
 
-@pytest.mark.parametrize("mode", hier.MODES)
+# full_i8 rounds its int8 payload: not exact on integers (test_full_i8_bits).
+@pytest.mark.parametrize("mode", [m for m in hier.MODES if m != "full_i8"])
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,direct_rows", [(32, 0), (32, 8), (8, 8), (24, 0)])
 def test_integer_sums_are_exact(interpret, mode, order, rows, direct_rows):
@@ -170,6 +173,106 @@ def test_full_mode_bits(interpret, order, rows, direct_rows):
     want = np.asarray(jnp.asarray(acc, jnp.bfloat16).astype(jnp.float32))
     for i in range(N):
         np.testing.assert_array_equal(got[i], want)
+
+
+@functools.partial(jax.jit, static_argnums=2)
+def _q_add(keep, sent, s):
+    """keep + the receiver's dequantized copy of `sent`, as one XLA program
+    (the kernel's add of a dequantized partial, so XLA contracts it alike)."""
+    return keep + hier.dequantize(*hier.quantize(sent, s))
+
+
+def _full_i8_model(parts, order):
+    """Mode full_i8 on the host: chunk k = core * 4 + pos is reduced by that
+    core; its own chip's pair sum (f32) plus the other chips' pair sums, each
+    int8-quantized by its sender, added in _PEERS order (f32); the total is
+    quantized once and every core gets its dequantized bf16 bits."""
+    devs = _devices(order)
+    tab = hier.layout_table(devs)
+    rows, hidden = parts.shape[1:]
+    w = hidden // N
+    s = hier.q_scale_rows(rows)
+    out = np.zeros((rows, hidden), np.float32)
+    for i in range(N):
+        pos, core = tab[hier.POS, i], tab[hier.CORE, i]
+        k = core * 4 + pos
+        cols = slice(k * w, (k + 1) * w)
+
+        def pair(p, i=i, cols=cols):
+            a = tab[hier.AT + p, i]
+            b = tab[hier.SIB, a]
+            return jnp.asarray(parts[a, :, cols]) + jnp.asarray(parts[b, :, cols])
+
+        acc = pair(pos)
+        for mask in hier._PEERS:
+            acc = _q_add(acc, pair(pos ^ mask), s)
+        tot = hier.dequantize(*hier.quantize(acc, s)).astype(jnp.bfloat16)
+        out[:, cols] = np.asarray(tot.astype(jnp.float32))
+    return out
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows", [32, 64, 96])
+def test_full_i8_bits(interpret, order, rows):
+    """Every core returns the same bits, the host model's (floor(v / s + 1/2):
+    a rare rounding tie may land on the other side)."""
+    parts = _random_parts(rows, 2048, seed=rows + 3)
+    got = _run(parts, order, 0, "full_i8")
+    want = _full_i8_model(parts, order)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], got[0])
+    assert np.mean(got[0] != want) < 1e-4
+
+
+def test_full_i8_precision(interpret, monkeypatch):
+    """int8 legs: the error against the exact sum stays in the int8 class
+    (tp_all_reduce_rh i8's ~1% rel L2), far above bf16 rounding, far below 3%;
+    and the bits test's model tells a wrong scale grouping apart."""
+    rows, hidden = 96, 2048
+    parts = _random_parts(rows, hidden, seed=11)
+    out = _run(parts, ORDERS[0], 0, "full_i8")
+    exact = parts.astype(np.float64).sum(0)
+    rel = np.linalg.norm(out[0] - exact) / np.linalg.norm(exact)
+    assert 1e-3 < rel < 0.02, rel
+    monkeypatch.setattr(hier, "q_scale_rows", lambda m: 1)
+    assert np.mean(out[0] != _full_i8_model(parts, ORDERS[0])) > 0.1
+
+
+def test_full_i8_shapes():
+    assert [hier.q_scale_rows(m) for m in (32, 64, 96, 128, 160)] == [4, 8, 6, 8, 5]
+    assert hier.q_supported(96, 6144) and hier.q_supported(64, 6144)
+    assert not hier.q_supported(48, 6144)  # not whole int8 row tiles
+    assert not hier.q_supported(96, 6144 + 128)
+
+
+@pytest.mark.parametrize(
+    "rows,mode,hq_max,want",
+    [
+        (64, "i8", 96, "hier_i8"),
+        (96, "i8", 96, "hier_i8"),  # RH would fall back to bf16 here
+        (128, "i8", 96, "rh"),  # above the cap
+        (96, "i8", 0, "rh"),  # flag off
+        (96, "bf16", 96, "rh"),  # the draft op's mode: never int8
+        (96, "i8f4", 96, "hier_i8"),
+        (96, "e2m1", 96, "rh"),
+        (32, "i8", 96, "pallas"),  # below RH_MIN_ROWS
+    ],
+)
+def test_rh_hier_i8_routing(monkeypatch, rows, mode, hq_max, want):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    calls = []
+    monkeypatch.setattr(par.kernel, "all_reduce", lambda x, r, n, d=0: calls.append("pallas") or x)
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, r, t, m="f32", p=1: calls.append("rh") or x)
+    monkeypatch.setattr(par.hier_ar, "all_reduce",
+                        lambda x, r, t, d=0, m="ag": calls.append(
+                            "hier_i8" if m == "full_i8" else "hier") or x)
+    tab = hier.layout_table(_devices(range(N)))
+    body = par._body(N, 589824, "x", direct_rows=16, rh_tab=object(), rh_min_rows=64,
+                     rh_mode=mode, rh_max_rows=512, rh_pad64_min_rows=136,
+                     hq_tab=tab if hq_max else None, hq_max_rows=hq_max)
+    body(np.zeros((rows, 6144), np.float32), None)
+    assert calls == [want]
 
 
 def test_parts():

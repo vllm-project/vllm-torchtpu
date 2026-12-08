@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC: str = ""
     TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_HIER_I8_MAX_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1673,6 +1674,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # is unchanged. 0 (default) = off.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS", 0
+    ),
+    # Modes i8 / i8rs / i8f4: target RH buckets of at most this many rows (multiples
+    # of 32) run tp_all_reduce_hier mode full_i8 instead (d2d pair sums, one
+    # int8 ICI reduce-scatter and all-gather among the same-index cores: 2 ICI
+    # hops against RH's 4), also where RH would fall back to bf16 (96 rows).
+    # The draft op (RH bf16) is unchanged. 0 (default) = off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_HIER_I8_MAX_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_HIER_I8_MAX_ROWS", 0
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore
