@@ -34,6 +34,7 @@ import pytest
 import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -46,6 +47,7 @@ from vllm.v1.request import RequestStatus
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import lower_dsv4_row_spans
 from vllm_torchtpu.distributed.kv_transfer.raiden.telemetry_utils import (
     DEFAULT_LABEL_VALUE,
     METRIC_TYPE_COUNTER,
@@ -64,6 +66,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 from .raiden_test_utils import (
     dsv4_kv_cache_groups,
     dsv4_materialization,
+    dsv41_materialization,
     glm_named_kv_caches,
     uniform_type_group,
 )
@@ -199,6 +202,37 @@ def test_stage3_transfer_groups_match_between_worker_and_scheduler_configs():
     plan = _stage3_transfer_groups(worker_groups, multi_group=True)
     assert plan == _stage3_transfer_groups(groups, multi_group=True)
     assert [group.window_tokens for group in plan] == [None, None, 512]
+
+
+def _make_stage3_dsv41_kv_cache_config() -> KVCacheConfig:
+    """A DeepSeek-V4.1-shaped scheduler config: paged attention groups, a
+    bounded-replay SWA group and two ring-buffer state groups."""
+    _, groups = dsv41_materialization()
+    worker_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    return generate_scheduler_kv_cache_config([worker_config])
+
+
+# One block table per DeepSeek-V4.1 cache group for a 200-token transfer: four
+# 64-token pages, the first SWA page behind the 128-token window, and one block
+# per ring.
+_DSV41_BLOCK_TABLES = ([1, 2, 3, 4], [5, 6, 7, 8], [0, 9, 10, 11], [12], [13])
+
+
+def test_stage3_transfer_groups_mark_ring_buffer_groups_as_slots():
+    _, worker_groups = dsv41_materialization()
+    plan = _stage3_transfer_groups(worker_groups, multi_group=True)
+    assert plan == _stage3_transfer_groups(
+        _make_stage3_dsv41_kv_cache_config().kv_cache_groups, multi_group=True
+    )
+    assert [(group.page_tokens, group.window_tokens, group.slot) for group in plan] == [
+        (64, None, False),
+        (64, None, False),
+        (64, 128, False),
+        (8, None, True),
+        (8, None, True),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -907,6 +941,42 @@ class TestTPUConnector:
 
         mock_raiden_sched_cls.return_value.request_finished.assert_not_called()
         mock_raiden_worker_cls.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("cache_config", "admission", "loaded", "vllm_default"),
+        [
+            # vLLM's default leaves out the bounded-replay SWA group and the
+            # ring groups, which a Stage-3 load restores too.
+            (_make_stage3_dsv41_kv_cache_config, "DSV4", (0, 1, 2, 3, 4), (0, 1)),
+            # A model with neither keeps the default answer.
+            (_make_stage3_hybrid_kv_cache_config, "GLM", (0, 1, 2, 3), (0, 1, 2, 3)),
+        ],
+    )
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_stage3_load_restores_every_transfer_group(
+        self,
+        mock_raiden_sched_cls,
+        mock_raiden_worker_cls,
+        raiden_pd_env,
+        cache_config,
+        admission,
+        loaded,
+        vllm_default,
+    ):
+        env = {f"TPU_RAIDEN_{admission}_ADMISSION": "1"}
+        if admission == "DSV4":
+            env["TPU_RAIDEN_TRANSFER_PARALLELISM"] = "1"
+        raiden_pd_env(**env)
+        cache_config = cache_config()
+        connector = TPUConnector(
+            _make_vllm_config(is_producer=False),
+            KVConnectorRole.SCHEDULER,
+            cache_config,
+        )
+
+        assert connector.get_loaded_kv_cache_group_ids(MagicMock()) == loaded
+        assert cache_config.prefix_cacheable_group_ids == vllm_default
 
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
@@ -1916,6 +1986,71 @@ class TestTPURaidenConnectorScheduler:
             assert "requires src_parallelism=1, got 8" in reason
         else:
             assert reason is None
+
+    def test_stage3_dsv41_consumer_loads_a_ring_group_as_one_block(self, raiden_pd_env):
+        raiden_pd_env(
+            TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1"
+        )
+        req = self._stage3_request(num_tokens=200, src_parallelism=1)
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = _DSV41_BLOCK_TABLES
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=64)
+        consumer._stage3_transfer_groups = _stage3_transfer_groups(
+            _make_stage3_dsv41_kv_cache_config().kv_cache_groups, multi_group=True
+        )
+
+        consumer.on_new_request(req)
+        consumer.update_state_after_alloc(req, blocks, 200)
+
+        load = consumer.reqs_to_load["wire-dst"]
+        assert not load.fail_only
+        assert load.group_block_ids == [list(ids) for ids in _DSV41_BLOCK_TABLES]
+
+    @pytest.mark.parametrize(("computed_tokens", "sent"), [(200, True), (231, False)])
+    def test_stage3_dsv41_producer_sends_a_ring_only_at_the_handoff(
+        self, raiden_pd_env, computed_tokens, sent
+    ):
+        """31 tokens past the handoff no paged group shows a difference: the
+        tables still hold four pages and the window still hides one."""
+        raiden_pd_env(
+            TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1"
+        )
+        producer = _make_raiden_scheduler(is_producer=True, block_size=64)
+        producer._stage3_transfer_groups = _stage3_transfer_groups(
+            _make_stage3_dsv41_kv_cache_config().kv_cache_groups, multi_group=True
+        )
+        req = MagicMock()
+        req.request_id = "dsv41-producer"
+        req.num_prompt_tokens = 200
+        req.num_computed_tokens = computed_tokens
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        req.kv_transfer_params = {"_p_side_truncated": True}
+        tables = [list(ids) for ids in _DSV41_BLOCK_TABLES]
+
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+                create=True,
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_JOB_NAME", "prefill", create=True),
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer-engine", create=True
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1, create=True),
+            patch(f"{_MOD}.get_uuid", return_value=777),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
+        ):
+            delay, _ = producer.request_finished(
+                req, tables[0], mamba_block_ids=None, group_block_ids=tables
+            )
+            meta = producer.build_connector_meta()
+
+        assert delay is sent
+        if sent:
+            assert meta.reqs_to_send[req.request_id].group_block_ids == tables
+        else:
+            assert meta.reqs_to_send == {}
 
     def test_stage3_consumer_normalizes_numeric_strings(self):
         req = self._stage3_request(
@@ -3203,8 +3338,10 @@ class TestTPURaidenConnectorWorker:
         ):
             uninitialized._ensure_raiden_transfer_engine()
 
-    @pytest.mark.parametrize("admission", ["glm", "dsv4"])
-    def test_register_runner_admits_glm_and_dsv4(self, admission):
+    @pytest.mark.parametrize(
+        ("admission", "dsv41"), [("glm", False), ("dsv4", False), ("dsv4", True)]
+    )
+    def test_register_runner_admits_glm_and_dsv4(self, admission, dsv41):
         """GLM and DSv4 reach Stage-3 pool admission through register_runner
         with only the cache manager and their own admission flag set."""
         if admission == "glm":
@@ -3217,7 +3354,12 @@ class TestTPURaidenConnectorWorker:
             host, engine_id, parallelism = "10.0.0.1", "glm0", 8
             topology = "tp8_prefill"
         else:
-            named, groups = dsv4_materialization()
+            if dsv41:
+                materialized, groups = dsv41_materialization()
+                named = materialized.kv_caches
+            else:
+                materialized = None
+                named, groups = dsv4_materialization()
             worker = _make_raiden_worker(
                 tp_rank=0,
                 tp_size=1,
@@ -3233,9 +3375,10 @@ class TestTPURaidenConnectorWorker:
         worker.named_kv_caches = named
         runner = SimpleNamespace(
             kv_caches=list(named.values()),
-            kv_cache_raw_tensors=[],
+            kv_cache_raw_tensors=materialized.raw_tensors if dsv41 else [],
             kv_cache_config=kv_cache_config,
             bm_pool_layout=None,
+            dsv41_materialized_kv=materialized if dsv41 else None,
         )
         engine = _FakeAdmissionRaidenEngine(
             transfer_address=f"{host}:31001", listener_address=f"{host}:31002"
@@ -3278,6 +3421,15 @@ class TestTPURaidenConnectorWorker:
         assert worker.raiden_admission_summary()["topology"] == topology
         if admission == "dsv4":
             assert len(worker._stage3_dsv4_plan) > 0
+        if dsv41:
+            assert [pool.tag for pool in worker._stage3_dsv4_plan] == [
+                "dsv4.csa.nope.r2.g0",
+                "dsv4.csa.scale.r2.g0",
+                "dsv4.idx.r2.g1",
+                "dsv4.swa.g2",
+                "dsv4.state.csa.g3",
+                "dsv4.state.idx.g4",
+            ]
 
     def test_stage3_producer_unit_ids_are_unique_and_enumerable(self):
         fields = [
@@ -6321,6 +6473,51 @@ def test_dsv4_window_trim_rejects_a_table_that_still_repeats_a_page():
         worker._stage3_dsv4_group_blocks(
             SimpleNamespace(group_block_ids=[[0] * 10 + [41, 41]]), 1534
         )
+
+
+def test_dsv41_pool_plan_moves_a_ring_group_as_one_whole_block():
+    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True, dp_size=8)
+    materialized, groups = dsv41_materialization()
+    manifest = rpm.build_dsv41_pool_manifest(
+        kv_cache_groups=groups, materialized=materialized
+    )
+    plan = worker._measure_dsv4_pool_plan(manifest, groups)
+
+    pages = worker._stage3_dsv4_group_blocks(
+        SimpleNamespace(group_block_ids=_DSV41_BLOCK_TABLES), 200
+    )
+
+    # The paged groups keep the 200-token extent, less the 64-token SWA page
+    # behind the window. A ring group is its one block, a page of 8 rows.
+    assert [(group.pages, group.num_tokens) for group in pages] == [
+        ([1, 2, 3, 4], 200),
+        ([5, 6, 7, 8], 200),
+        ([9, 10, 11], 136),
+        ([12], 8),
+        ([13], 8),
+    ]
+    declared = {
+        pool.tag: lower_dsv4_row_spans(
+            tag=pool.tag,
+            num_tokens=pages[pool.plan_position].num_tokens,
+            transfer_rank=0,
+            parallelism=1,
+            page_tokens=pool.page_tokens,
+            live_bytes_per_block=pool.live_bytes_per_block,
+            row_bytes=pool.row_bytes,
+            block_ids=pages[pool.plan_position].pages,
+        ).declared_bytes
+        for pool in plan
+    }
+    # 200 tokens at two per record are three 32-record pages and four records.
+    assert declared == {
+        "dsv4.csa.nope.r2.g0": 100 * 512,
+        "dsv4.csa.scale.r2.g0": 100 * 4,
+        "dsv4.idx.r2.g1": 4 * 4608,
+        "dsv4.swa.g2": 3 * 65536,
+        "dsv4.state.csa.g3": 8 * 4096,
+        "dsv4.state.idx.g4": 8 * 1024,
+    }
 
 
 def test_dsv4_pool_plan_rejects_a_tag_outside_the_transfer_plan():

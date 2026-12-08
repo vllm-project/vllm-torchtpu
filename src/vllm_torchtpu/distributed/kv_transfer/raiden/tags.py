@@ -42,6 +42,14 @@ TAG_DSV4_SWA = "dsv4.swa"
 TAG_DSV4_STATE_CSA = "dsv4.state.csa"
 TAG_DSV4_STATE_IDX = "dsv4.state.idx"
 TAG_DSV4_STATE_HCA = "dsv4.state.hca"
+# DeepSeek-V4.1: the FP32 scale pool beside an FP8 compressed-KV pool, one
+# scale per 512-byte row.
+TAG_DSV4_CSA_SCALE = "dsv4.csa.scale"
+
+
+def dsv4_ratio_tag(base_tag: str, tokens_per_state: int) -> str:
+    """``dsv4.csa.nope`` + ratio 2 -> ``dsv4.csa.nope.r2``."""
+    return f"{base_tag}.r{int(tokens_per_state)}"
 
 
 def dsv4_group_tag(base_tag: str, group_index: int) -> str:

@@ -102,8 +102,8 @@ byte range and a list of integers.
 
 **Each cache group gets its own transfer record.** Stage 3 used to hold a single
 page size for the whole model. It now builds one `_Stage3TransferGroup` per
-group, carrying that group's index, page size and window
-(`_Stage3TransferGroup` in `tpu_connector.py`):
+group, carrying that group's index, page size and window, and whether it is a
+ring-buffer group (`_Stage3TransferGroup` in `tpu_connector.py`):
 
 ```python
 @dataclass(frozen=True)
@@ -111,7 +111,19 @@ class _Stage3TransferGroup:
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    slot: bool = False
 ```
+
+**A ring-buffer group moves as one block.** A `CircularBufferSpec` group gives
+a request one block for its whole life (`CircularBufferManager` in vLLM's
+`single_type_kv_cache_manager.py`), a ring of `block_size` rows, so its block
+table has one entry at any prompt length. `_stage3_transfer_groups` marks such
+a group `slot=True`. The decode scheduler does not count pages for it
+(`_update_stage3_state_after_alloc`), the producer scheduler passes its table
+on untrimmed (`_stage3_publish_send`), and the worker lowers it as one full
+page (`_stage3_dsv4_group_blocks`). It has no window, so section 4 does not
+apply to it. None of DeepSeek-V4-Flash's cache groups is a ring-buffer group. The
+compressor state caches of DeepSeek-V4.1 are (section 5).
 
 **Every pool tag names its group,** via a `.g<N>` suffix (`dsv4_group_tag` in
 `tags.py`). This is the fix for 2b: `dsv4.swa.g1` reads page
@@ -239,6 +251,11 @@ recycled pages arrive as page 0 twice, one destination named by two sources,
 which Raiden rejects and which takes the engine down with it. That rejection is
 inferred from the crash; `tpu_sync`'s native code is not in this tree.
 
+A ring-buffer group has no page table to show the overrun: the ring holds the
+rows of the last tokens computed, in the same one block. So
+`_stage3_publish_send` also drops the send when a ring-buffer group exists and
+`num_computed_tokens` is past the transfer prefix.
+
 A real disaggregated deployment never gets here, because everything goes through
 the proxy. We got here because our accuracy oracle queries prefill alone for a
 non-disaggregated baseline.
@@ -251,3 +268,46 @@ without a window never gets a null in its block table. Qwen3.5 and GLM have one
 full-attention group,
 so nothing in section 4 can reach them. Before this PR no windowed model went
 down the Raiden path at all.
+
+## 5. DeepSeek-V4.1
+
+DeepSeek-V4.1 keeps its caches in shared pools, not in one array per layer.
+The pool is `int32[rows, 128]`, rows of 512 bytes, and a layer's cache is a byte
+range inside every block of it. FP8 compressed KV also has a `float32[rows]`
+pool with one scale per pool row. `build_dsv41_pool_manifest` in
+`pool_manifest.py` reads the pools and the per-layer ranges from
+`TPUModelRunner.dsv41_materialized_kv` and emits one pool entry per layer:
+
+```
+  cache                 pool tag                       a page is
+  --------------------  -----------------------------  -------------------------
+  compressed KV, FP8    dsv4.csa.nope.r<R>.g<N>        records of 512 bytes
+    its scales          dsv4.csa.scale.r<R>.g<N>       scales of 4 bytes
+  compressed KV, other  dsv4.hca.r<R>.g<N>             records
+  indexer cache         dsv4.idx.r<R>.g<N>             one unit of whole pool rows
+  SWA                   dsv4.swa.g<N>                  one unit
+  compressor state      dsv4.state.{csa,idx,hca}.g<N>  the rows of the ring
+```
+
+`<R>` is the layer's `tokens_per_state` (`dsv4_ratio_tag` in `tags.py`) and
+`<N>` its cache group. Scale `r` belongs to pool row `r`, so the scale entry's
+offset and stride are the main entry's divided by 128. A pool split into two
+banks is refused.
+
+**What the fingerprint records.** `measured_dsv4_layout_fingerprint` records
+for each tag the page shape, the physical dimension order and the tiles. For a
+shared pool the page shape comes from the pool entry's region, and
+`_measure_packed_row_layouts` requires row-major order and at most one tile
+level, spanning every dimension but the first. The pool's row count is not
+recorded, since each peer sizes its own pool. The token order inside an SWA
+page is not recorded either: the page moves as one unit, so two peers that
+write SWA pages in different token orders get the same fingerprint.
+
+**Ring-buffer groups and bounded replay.** The compressor state caches declare
+`CircularBufferSpec` and move as section 3 describes. Under SWA bounded replay
+the SWA group is not prefix-cacheable, and vLLM recomputes its window after a
+load unless the connector reports the group as loaded
+(`_load_restores_replay_window` in vLLM's `scheduler.py`).
+`TPURaidenConnector.get_loaded_kv_cache_group_ids` reports every transfer
+group, because a multi-group Stage-3 load pulls the whole transfer prefix into
+every group.

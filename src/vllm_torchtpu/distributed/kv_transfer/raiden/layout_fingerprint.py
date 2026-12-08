@@ -365,13 +365,19 @@ def _measure_packed_row_layouts(
     """Validate live packed-row storage for the model-specific fingerprints.
 
     The transfer copies raw bytes, so a prefix of rows must also be a byte
-    prefix of the page. That only holds for the natural
-    [blocks, rows, packing, width] physical order, so reject anything else --
-    for every pool, since one odd layer would corrupt just that layer.
+    prefix of the page. That only holds for the natural physical order, so
+    reject anything else -- for every pool, since one odd layer would corrupt
+    just that layer. Three storage shapes are admitted:
+
+    - rank 4, [blocks, rows, packing, width], under the packed two-level tile;
+    - rank 3 with 4-byte elements, [blocks, rows, width]: DSv4's CSA word
+      rows, checked as packing-1 rows under one full-width tile level;
+    - rank 1 or 2 with 4-byte elements, [rows] or [rows, width]: a
+      DeepSeek-V4.1 pool shared by many pages, under at most one full-width
+      tile level. Its page geometry is the pool entry's region.
 
     Pass ``page_tokens`` when every tag shares one page, which GLM and Kimi do
-    and DSv4 does not. DSv4's CSA arrays are rank-3 int32 word rows instead,
-    checked as packing-1 rows under one full-width tile level.
+    and DSv4 does not.
     """
     if not isinstance(manifest, PoolManifest):
         raise TypeError("manifest must be a PoolManifest")
@@ -388,10 +394,13 @@ def _measure_packed_row_layouts(
         tag = class_tag(pool.tag)
         tensor = manifest.storages[pool.storage_index]
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
-        word_rows = len(shape) == 3 and int(tensor.element_size()) == 4
-        if len(shape) != 4 and not word_rows:
+        itemsize = int(tensor.element_size())
+        word_rows = len(shape) == 3 and itemsize == 4
+        flat = len(shape) in (1, 2) and itemsize == 4
+        if len(shape) != 4 and not word_rows and not flat:
             raise RuntimeError(
-                f"admitted {pool.tag} storage must be rank-4: shape={shape}"
+                f"admitted {pool.tag} storage must be rank-4, or rank 1 to 3 "
+                f"with 4-byte elements: shape={shape}, element_size={itemsize}"
             )
         known = shape_by_tag.setdefault(tag, shape)
         if known != shape:
@@ -408,9 +417,13 @@ def _measure_packed_row_layouts(
         tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
         # The measured element bits are unreliable (0 for these tensors);
         # the dtype is authoritative.
-        element_bits = 8 * int(tensor.element_size())
-        rows, width = shape[1], shape[-1]
-        packing = 1 if word_rows else shape[2]
+        element_bits = 8 * itemsize
+        if flat:
+            (region,) = pool.regions
+            rows, packing, width = region.num_units, 1, region.unit_bytes // itemsize
+        else:
+            rows, width = shape[1], shape[-1]
+            packing = 1 if word_rows else shape[2]
         if page_tokens is not None:
             if tag == TAG_MLA_NOPE:
                 page_rows_tokens = rows
@@ -424,7 +437,9 @@ def _measure_packed_row_layouts(
                     f"match page_tokens {page_tokens}"
                 )
         expected_order = (
-            _row_major_minor_to_major(3) if word_rows else ROW_CACHE_MINOR_TO_MAJOR
+            _row_major_minor_to_major(len(shape))
+            if word_rows or flat
+            else ROW_CACHE_MINOR_TO_MAJOR
         )
         if minor_to_major != expected_order:
             raise RuntimeError(
@@ -432,7 +447,13 @@ def _measure_packed_row_layouts(
                 f"tag={pool.tag}, layer={pool.layer_name}, "
                 f"minor_to_major={minor_to_major}"
             )
-        if word_rows:
+        tile_rule = f"the packed tile shape (({packing},128),({packing},1))"
+        if flat:
+            # Tiles that span every dim but the first keep the storage in
+            # row-major order, and pad it only past its last row.
+            tiles_ok = len(tiles) <= 1 and all(tile[1:] == shape[1:] for tile in tiles)
+            tile_rule = "at most one tile level, spanning every dim but the first"
+        elif word_rows:
             # A row prefix is a byte prefix only under one tile level that
             # spans the row and divides the page. XLA shrinks the (8, 128)
             # tile on pages under 8 rows rather than padding them.
@@ -442,8 +463,7 @@ def _measure_packed_row_layouts(
             tiles_ok = tiles == ((packing, 128), (packing, 1))
         if not tiles_ok:
             raise RuntimeError(
-                "Packed-row transfers require the packed tile shape "
-                f"(({packing},128),({packing},1)): tag={pool.tag}, "
+                f"Packed-row transfers require {tile_rule}: tag={pool.tag}, "
                 f"layer={pool.layer_name}, tiles={tiles}"
             )
         measured = per_tag.setdefault(

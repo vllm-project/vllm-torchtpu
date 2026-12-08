@@ -67,6 +67,7 @@ from .tags import (
     TAG_DSA_IDX,
     TAG_DSV4_CSA_NOPE,
     TAG_DSV4_CSA_ROPE,
+    TAG_DSV4_CSA_SCALE,
     TAG_DSV4_HCA,
     TAG_DSV4_IDX,
     TAG_DSV4_STATE_CSA,
@@ -80,6 +81,7 @@ from .tags import (
     TAG_MLA_ROPE,
     class_tag,
     dsv4_group_tag,
+    dsv4_ratio_tag,
     layer_tag,
 )
 
@@ -1752,3 +1754,113 @@ def build_dsv4_pool_manifest(
         raise ManifestError(f"pools disagree on num_blocks: {sorted(block_counts)}")
     manifest.geometry_by_tag()  # raises on per-tag geometry divergence
     return manifest
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1.
+# ---------------------------------------------------------------------------
+
+# One row of a DeepSeek-V4.1 `int32[rows, 128]` pool: `ROW_BYTES` in
+# `kernels/experimental/deepseek_v41/cache/kernel.py`, which imports JAX.
+DSV41_POOL_ROW_BYTES = 512
+
+
+def _dsv41_kv_tag(layer_name: str, scale_pools: Mapping[str, Any]) -> str:
+    """The compressed-KV role of a DeepSeek-V4.1 layer.
+
+    An FP8 layer, which is a layer with a scale pool, takes the CSA tag, and
+    any other compressed-KV layer the HCA tag.
+    """
+    if layer_name.endswith(DSV4_INDEXER_CACHE_SUFFIX):
+        return TAG_DSV4_IDX
+    return TAG_DSV4_CSA_NOPE if layer_name in scale_pools else TAG_DSV4_HCA
+
+
+def build_dsv41_pool_manifest(
+    *, kv_cache_groups: Sequence[Any], materialized: Any
+) -> PoolManifest:
+    """Builds the Pool Manifest for DeepSeek-V4.1 shared word-row pools.
+
+    ``materialized`` is ``TPUModelRunner.dsv41_materialized_kv``. It maps each
+    layer to the ``int32[rows, 128]`` pool it lives in (``native_raw_cache``)
+    and to ``((blocks, rows, width), dtype, block stride bytes, offset
+    bytes)`` (``native_cache_layouts``), and each FP8 compressed-KV layer to a
+    ``float32[rows]`` pool holding one scale per pool row (``scale_pools``).
+    An allocator that gives each layer a private typed array has no
+    ``scale_pools`` and is not handled here.
+
+    One pool is emitted per layer, plus one for the scales of an FP8 layer:
+
+    - Compressed KV and compressor state: a page is ``rows`` records.
+    - SWA and indexer cache: a page is one unit. An indexer page is laid out
+      across whole pool rows, so its unit is its record bytes rounded up to a
+      row.
+
+    The manifest moves an SWA page as one unit and records no token order
+    inside the page, so two peers that write SWA pages in different token
+    orders get equal tags and an equal layout fingerprint.
+    """
+    scale_pools = materialized.scale_pools
+    storages = _StorageTable()
+    pools: list[PoolEntry] = []
+    for group_index, group in enumerate(kv_cache_groups):
+        for layer_name in group.layer_names:
+            raw = materialized.native_raw_cache[layer_name]
+            if isinstance(raw, tuple):
+                raise ManifestError(
+                    f"DSv4.1 layer {layer_name} lives in a two-bank pool; "
+                    "DSv4.1 admission supports single-bank pools only"
+                )
+            (num_blocks, rows, width), dtype, stride_bytes, offset_bytes = (
+                materialized.native_cache_layouts[layer_name]
+            )
+            row_bytes = width * dtype.itemsize
+            # (tag, storage, main-pool bytes per storage byte, units, unit bytes)
+            if layer_name.endswith(DSV4_STATE_CACHE_SUFFIX):
+                state_tag = _DSV4_STATE_TAG_BY_KV_TAG[
+                    _dsv41_kv_tag(
+                        dsv4_compressed_kv_layer_name(layer_name), scale_pools
+                    )
+                ]
+                claims = [(state_tag, raw, 1, rows, row_bytes)]
+            elif "swa_cache" in layer_name:
+                claims = [(TAG_DSV4_SWA, raw, 1, 1, rows * row_bytes)]
+            else:
+                kv_tag = _dsv41_kv_tag(layer_name, scale_pools)
+                ratio = _dsv4_layer_spec(
+                    group.kv_cache_spec, layer_name
+                ).tokens_per_state
+                if kv_tag == TAG_DSV4_IDX:
+                    page_rows = -(-rows * row_bytes // DSV41_POOL_ROW_BYTES)
+                    rows, row_bytes = 1, page_rows * DSV41_POOL_ROW_BYTES
+                claims = [(dsv4_ratio_tag(kv_tag, ratio), raw, 1, rows, row_bytes)]
+                if kv_tag == TAG_DSV4_CSA_NOPE:
+                    # Scale `r` belongs to pool row `r`, so a byte position in
+                    # the scale pool is the main pool's divided by a constant.
+                    scale = scale_pools[layer_name]
+                    scale_bytes = _element_size(scale)
+                    claims.append(
+                        (
+                            dsv4_ratio_tag(TAG_DSV4_CSA_SCALE, ratio),
+                            scale,
+                            DSV41_POOL_ROW_BYTES // scale_bytes,
+                            rows,
+                            scale_bytes,
+                        )
+                    )
+            for tag_base, storage, shrink, units, unit_bytes in claims:
+                pools.append(
+                    PoolEntry(
+                        tag=dsv4_group_tag(tag_base, group_index),
+                        layer_name=layer_name,
+                        storage_index=storages.index_for(storage),
+                        base_offset_bytes=offset_bytes // shrink,
+                        block_stride_bytes=stride_bytes // shrink,
+                        num_blocks=num_blocks,
+                        regions=_dsv4_row_region(row_bytes=unit_bytes, num_rows=units),
+                        dtype_tag=_dtype_tag(storage),
+                    )
+                )
+    return PoolManifest(
+        binding=BINDING_ALIASED_RAW, storages=storages.storages, pools=pools
+    )
