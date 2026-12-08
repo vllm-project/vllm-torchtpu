@@ -25,7 +25,10 @@ PORT="${PORT:-8000}"
 STARTUP_TIMEOUT_S="${STARTUP_TIMEOUT_S:-900}"
 
 # Confirm the pod is running the minimal prod image (tcmalloc + procps present;
-# build/dev tools absent) so a misconfigured step cannot pass vacuously on dev.
+# OS build/dev tools absent) so a misconfigured step cannot pass vacuously on dev.
+# PyPI `ninja` (/usr/local/bin/ninja) is a runtime dependency of vLLM
+# (requirements/common.txt) and is expected in prod; assert Debian's
+# `ninja-build` package is absent instead.
 if [[ -z "${LD_PRELOAD:-}" || ! -e "${LD_PRELOAD}" ]]; then
   echo "PROD_SERVE_SMOKE_FAIL: LD_PRELOAD is unset or missing (${LD_PRELOAD:-<unset>})" >&2
   exit 1
@@ -34,12 +37,16 @@ if ! command -v ps >/dev/null 2>&1; then
   echo "PROD_SERVE_SMOKE_FAIL: expected procps (ps) in prod image" >&2
   exit 1
 fi
-for tool in gcc g++ cmake ninja git; do
+for tool in gcc g++ cmake git; do
   if command -v "${tool}" >/dev/null 2>&1; then
     echo "PROD_SERVE_SMOKE_FAIL: unexpected build tool '${tool}' in prod image" >&2
     exit 1
   fi
 done
+if [[ "$(dpkg-query -W -f='${Status}' ninja-build 2>/dev/null || true)" == *"install ok installed"* ]]; then
+  echo "PROD_SERVE_SMOKE_FAIL: unexpected Debian package 'ninja-build' in prod image" >&2
+  exit 1
+fi
 
 vllm serve "${MODEL}" \
   --tensor-parallel-size 1 \
