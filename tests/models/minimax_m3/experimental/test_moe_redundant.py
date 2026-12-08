@@ -665,9 +665,14 @@ def test_prepare_off_or_unsupported(monkeypatch):
     monkeypatch.setattr(rx, "ENABLED", True)
     monkeypatch.setattr(rx, "SLOTS_PER_RANK", 1)
     monkeypatch.setattr(rx, "_placement_cache", {})
+    widened = []
+    monkeypatch.setattr(rx, "_widen_ep_weight_filter", lambda: widened.append(1))
     layer.moe_config.moe_parallel_config.use_ep = False
     assert rx.prepare(layer) == 0
     assert not hasattr(layer, "_rx_plan")
+    # The filter is off whenever the flag is set: a static permutation relies
+    # on it to fetch its slots' experts (expert_load).
+    assert widened == [1]
 
 
 def test_install_registers_physical_buffers(monkeypatch):

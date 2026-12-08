@@ -56,16 +56,11 @@ class _FakeExperts(torch.nn.Module):
         expert_id,
         return_success=False,
     ):
-        from vllm_torchtpu.models.minimax_m3.experimental import expert_load
-
         e = self._map_global_expert_id_to_local_expert_id(expert_id)
         if e == -1:
             return False if return_success else None
         param.data[e].copy_(loaded_weight)
-        # What the staging hook in model_loader_patches records.
-        expert_load.MiniMaxExpertLoadPolicy().note_write(
-            self, e, None, expert_id, weight_name, shard_id
-        )
+        mp.note_write(self, expert_id, weight_name, shard_id)
         return True if return_success else None
 
 
@@ -372,3 +367,27 @@ def test_permuted_router_emits_physical_ids(monkeypatch, seed):
     torch.testing.assert_close(wp, w, rtol=0, atol=0)
     got = _ep_moe(x, phys, wp, w1_local, w2_local, starts)
     torch.testing.assert_close(got, base, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("redundant", [0, 2])
+@pytest.mark.parametrize("which", ["gmm", "slots"])
+def test_permutation_loads_only_with_redundant_experts(monkeypatch, redundant, which):
+    """With redundant experts every rank reads every expert (moe_redundant
+    turns the EP weight filter off); without them a permutation raises."""
+    from vllm_torchtpu.models.minimax_m3.experimental import (
+        expert_load,
+        moe_permutation,
+    )
+
+    monkeypatch.setattr(mp, "ENABLED", which == "gmm")
+    monkeypatch.setattr(moe_permutation, "ENABLED", which == "slots")
+    monkeypatch.setattr(
+        expert_load,
+        "envs",
+        SimpleNamespace(VLLM_TPU_MOE_REDUNDANT_EXPERTS=redundant),
+    )
+    if redundant:
+        expert_load.register()
+    else:
+        with pytest.raises(NotImplementedError, match="redundant experts"):
+            expert_load.register()

@@ -398,6 +398,10 @@ def prepare(layer: Any) -> int:
     """
     if not ENABLED:
         return 0
+    # Every rank reads every expert while the flag is set, even where the
+    # replicas do not apply: a static permutation (TPU_MOE_EXPERT_PERMUTATION)
+    # relies on it to fetch its slots' experts (expert_load).
+    _widen_ep_weight_filter()
     use_ep, ep, _ = _layer_ep(layer)
     num_logical = int(layer.global_num_experts)
     reason = None
@@ -432,7 +436,6 @@ def prepare(layer: Any) -> int:
             reason,
         )
         return 0
-    _widen_ep_weight_filter()
     if FAST:
         logger.warning_once(
             "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_FAST=1: copy assignment by "
