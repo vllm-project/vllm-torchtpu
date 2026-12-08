@@ -214,10 +214,18 @@ def test_bare_minimum_auto_parallelism_and_regime_table() -> None:
         core_ready_scope="per_op",
     )
     assert "kv_or_state_dtype_not_in_core" in k3_small.core_blockers
+    k3_by_label = {entry.label: entry for entry in sweep_k3.regimes}
     _assert_core_readiness_entry(
-        sweep_k3.regimes[-1],
+        k3_by_label["Preset Prefill Window (W=2048)"],
         recommended_scope="layer_group",
         core_support="outside_core_limits",
+        core_ready=False,
+        core_ready_scope="per_op",
+    )
+    _assert_core_readiness_entry(
+        sweep_k3.regimes[-1],
+        recommended_scope="per_op",
+        core_support="baseline",
         core_ready=False,
         core_ready_scope="per_op",
     )
@@ -748,11 +756,27 @@ def test_every_output_number_has_provenance_tag(model_slug: str) -> None:
 def test_single_layer_is_fused_layer_not_megakernel() -> None:
     """Verify one call per layer is reported as a fused layer, not a megakernel."""
     row = _regime("kimi-k3", "Decode Saturated")
-    assert row.recommended_scope == "single_layer"
-    assert row.verdict == "fused_layer_likely"
-    assert _regime("kimi-k3", "Preset Prefill Window (W=2048)").verdict == (
-        "megakernel_likely"
+    assert row.recommended_scope == "whole_step"
+    assert row.verdict == "megakernel_likely"
+    assert _regime("kimi-k3", "Preset Prefill Window (W=2048)").recommended_scope == (
+        "layer_group"
     )
+    assert _regime("qwen3.5-397b", "Chunked Prefill").verdict == "megakernel_likely"
+    cross_slice = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=19200,
+            tp=1,
+            dp=256,
+            ep=256,
+            moe_mode="grouped_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    assert cross_slice.recommended_scope == "single_layer"
+    assert cross_slice.verdict == "fused_layer_likely"
 
 
 def _throughput_rounding_abs_tol(expected_tok_s: float, step_bound_us: float) -> float:
@@ -764,9 +788,9 @@ def _throughput_rounding_abs_tol(expected_tok_s: float, step_bound_us: float) ->
 def test_throughput_counts_all_window_tokens_per_physical_chip() -> None:
     """Verify tok/s/chip conserves DP * TP * PP * PCP / devices_per_chip."""
     row = _regime("kimi-k3", "Preset Prefill Window (W=2048)")
-    expected = 2048 / 512 / (row.step_bound_us * 1e-6)
+    expected = 2048 / 16 / (row.step_bound_us * 1e-6)
     got = float(row.metrics["throughput_tok_s_per_chip"]["value"])
-    assert row.active_tokens == 2048 // 32
+    assert row.active_tokens == 2048 // 8
     assert got == pytest.approx(
         expected, abs=_throughput_rounding_abs_tol(expected, row.step_bound_us)
     )
@@ -975,7 +999,7 @@ def test_pd_disagg_alignment_qwen35_kimi_k3_and_dcn_handoff(
         core_ready=False,
         core_ready_scope="per_op",
     )
-    assert k_by_lbl["Preset Prefill Window (W=2048)"].layout == "TP32 x EP32 x PCP32"
+    assert k_by_lbl["Preset Prefill Window (W=2048)"].layout == "TP4 x EP32 x PCP8"
     _assert_core_readiness_entry(
         k_by_lbl["Preset Prefill Window (W=2048)"],
         recommended_scope="layer_group",
@@ -983,7 +1007,7 @@ def test_pd_disagg_alignment_qwen35_kimi_k3_and_dcn_handoff(
         core_ready=False,
         core_ready_scope="per_op",
     )
-    assert k_by_lbl["Preset Prefill Window (W=8192)"].recommended_scope == "layer_group"
+    assert k_by_lbl["Preset Prefill Window (W=8192)"].recommended_scope == "per_op"
 
     measurements_file = tmp_path / "dcn_meas.json"
     measurements_file.write_text(
@@ -2002,10 +2026,6 @@ def test_cli_json_matches_api_over_case_grid(
             str(case_workload.osl),
             "--context",
             str(case_workload.context),
-            "--spec-tokens",
-            str(case_workload.spec_tokens),
-            "--chunk-size",
-            str(case_workload.chunk_size),
             "--tp",
             str(case_workload.tp),
             "--ep",
@@ -2020,6 +2040,10 @@ def test_cli_json_matches_api_over_case_grid(
             str(case_workload.pcp),
             "--json",
         ]
+        if case_workload.spec_tokens > 0:
+            argv.extend(["--spec-tokens", str(case_workload.spec_tokens)])
+        if case_workload.chunk_size > 0:
+            argv.extend(["--chunk-size", str(case_workload.chunk_size)])
         exit_code = advisor.main(argv)
         cli_payload = json.loads(capsys.readouterr().out)
         api_rep = advisor.advise(
@@ -2420,8 +2444,81 @@ def test_cli_moe_mode_pins_when_passed_and_searches_when_omitted(
     ]
     assert advisor.main([*base_argv, "--moe-mode", "masked_on_chip"]) == 0
     pinned_out = capsys.readouterr().out
-    assert "Recommended: single_layer" in pinned_out
-    assert "whole_step skipped despite lower floor" in pinned_out
+    assert "Recommended: per_op [moe=grouped_in_hbm]" in pinned_out
+    assert "build=False" in pinned_out
+
+    assert (
+        advisor.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--batch",
+                "16",
+                "--context",
+                "4096",
+                "--tp",
+                "8",
+                "--ep",
+                "8",
+                "--moe-mode",
+                "masked_on_chip",
+            ]
+        )
+        == 0
+    )
+    low_batch_pinned = capsys.readouterr().out
+    assert "Recommended: whole_step [moe=masked_on_chip]" in low_batch_pinned
+    assert "build=True" in low_batch_pinned
+
+    assert (
+        advisor.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--batch",
+                "600",
+                "--context",
+                "32768",
+                "--tp",
+                "2",
+                "--dp",
+                "8",
+                "--ep",
+                "16",
+                "--moe-mode",
+                "grouped_on_chip",
+            ]
+        )
+        == 0
+    )
+    ici_multi_host_out = capsys.readouterr().out
+    assert "Recommended: whole_step [moe=grouped_on_chip]" in ici_multi_host_out
+    assert "build=True" in ici_multi_host_out
+
+    assert (
+        advisor.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--batch",
+                "9600",
+                "--context",
+                "32768",
+                "--tp",
+                "2",
+                "--dp",
+                "128",
+                "--ep",
+                "256",
+                "--moe-mode",
+                "grouped_on_chip",
+            ]
+        )
+        == 0
+    )
+    cross_slice_out = capsys.readouterr().out
+    assert "Recommended: single_layer [moe=grouped_on_chip]" in cross_slice_out
+    assert "build=False" in cross_slice_out
 
     assert advisor.main(base_argv) == 0
     unpinned_out = capsys.readouterr().out
@@ -3814,8 +3911,10 @@ def test_tailoring_guide_rule2_scopes_bounded_single_pass_with_headroom() -> Non
     )
     assert sweep.max_vmem_tokens == 397
     assert single_layer_max == 414
+    expected_ridge_tokens = 7532
+    assert sweep.ridge_tokens == expected_ridge_tokens
     rule_two = sweep.tailoring_guide[1]
-    assert "(397 < T <= 2049 tokens)" in rule_two
+    assert f"(397 < T <= {sweep.ridge_tokens} tokens)" in rule_two
     assert (
         "use scope='single_layer' for 397 < T <= 414 so activations fit a single pass"
         in rule_two
@@ -3826,17 +3925,31 @@ def test_tailoring_guide_rule2_scopes_bounded_single_pass_with_headroom() -> Non
 
 def test_tailoring_guide_rule2_handles_compute_saturated_and_unequal_ceilings() -> None:
     """Verify Rule 2 handles `max_tokens >= ridge_tokens` and `single_layer < ref`."""
-    v6e_sweep = advisor.advise_regimes(
-        "kimi-k3",
-        "v6e",
-        options=advisor.RegimeSweepOptions(tp=64, ep=64),
+    dense_profile = models.finalize_model_profile(
+        advisor.ModelProfile(
+            name="dense-compute-sat-gqa",
+            num_layers=8,
+            hidden_size=4096,
+            intermediate_size=14336,
+            num_attention_heads=32,
+            num_kv_heads=8,
+            head_dim=128,
+            weight_dtype="fp8",
+            kv_dtype="fp8",
+        )
     )
-    assert v6e_sweep.max_vmem_tokens == 727
-    assert v6e_sweep.ridge_tokens == 699
-    v6e_rule_two = v6e_sweep.tailoring_guide[1]
-    assert "(T > 727 tokens, past T_ridge=699)" in v6e_rule_two
-    assert "compute saturates before the on-chip scratchpad fills" in v6e_rule_two
-    assert "max_vmem_tokens=727 for both whole_step and single_layer" in v6e_rule_two
+    sat_sweep = advisor.advise_regimes(
+        dense_profile,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(tp=8),
+    )
+    expected_vmem_tokens, expected_ridge = 607, 311
+    assert sat_sweep.max_vmem_tokens == expected_vmem_tokens
+    assert sat_sweep.ridge_tokens == expected_ridge
+    sat_rule_two = sat_sweep.tailoring_guide[1]
+    assert "(T > 607 tokens, past T_ridge=311)" in sat_rule_two
+    assert "compute saturates before the on-chip scratchpad fills" in sat_rule_two
+    assert "max_vmem_tokens=607 for both whole_step and single_layer" in sat_rule_two
 
     ring_1x1_sweep = advisor.advise_regimes(
         "qwen3.5-397b",
@@ -4106,3 +4219,566 @@ def test_sweep_header_and_rule1_keep_fixed_slot_label_when_ring_at_floor(
     assert "min 2-slot static=" not in header_line
     assert "adaptive weight ring" not in sweep.tailoring_guide[0]
     assert f"{sweep.dma_buffers}-slot weight staging" in sweep.tailoring_guide[0]
+
+
+def test_kimi_k3_prefill_preset_uses_tp4_ep32_pcp8_mesh() -> None:
+    """Verify Kimi-K3 prefill preset uses TP4 x EP32 x PCP8 (32 cores / 16 chips)."""
+    k3_preset = advisor.DEPLOYMENT_PRESETS["kimi-k3"]
+    assert (k3_preset.prefill.tp, k3_preset.prefill.ep, k3_preset.prefill.pcp) == (
+        4,
+        32,
+        8,
+    )
+    assert "TP4 x EP32 x PCP8 prefill" in k3_preset.source
+
+    sweep = advisor.advise_regimes("kimi-k3", "tpu7x")
+    assert sweep.prefill_parallelism is not None
+    assert sweep.prefill_parallelism.label() == "TP4 x EP32 x PCP8"
+    prefill_entry = next(
+        entry
+        for entry in sweep.regimes
+        if entry.label == "Preset Prefill Window (W=2048)"
+    )
+    assert prefill_entry.layout == "TP4 x EP32 x PCP8"
+    assert prefill_entry.active_tokens == 2048 // 8
+
+
+def test_moe_tie_break_prefers_grouped_on_chip_at_high_batch_and_in_sweep() -> None:
+    """Verify exact MoE tie-breaking selects grouped_on_chip when tiles match."""
+    for slug, wl_hi, wl_lo in (
+        (
+            "glm-5.2",
+            advisor.WorkloadSpec(phase="decode", tp=16, ep=16, dcp=8, batch=64),
+            advisor.WorkloadSpec(phase="decode", tp=16, ep=16, dcp=8, batch=16),
+        ),
+        (
+            "kimi-k3",
+            advisor.WorkloadSpec(phase="decode", tp=32, ep=32, dcp=32, batch=64),
+            advisor.WorkloadSpec(phase="decode", tp=32, ep=32, dcp=32, batch=16),
+        ),
+    ):
+        hi_report = advisor.advise(slug, wl_hi, "tpu7x")
+        hi_grouped = advisor.advise(
+            slug,
+            dataclasses.replace(
+                wl_hi, moe_mode="grouped_on_chip", moe_mode_explicit=True
+            ),
+            "tpu7x",
+        )
+        hi_masked = advisor.advise(
+            slug,
+            dataclasses.replace(
+                wl_hi, moe_mode="masked_on_chip", moe_mode_explicit=True
+            ),
+            "tpu7x",
+        )
+        assert hi_report.recommended_moe_mode == "grouped_on_chip"
+        assert hi_report.per_token_vmem_bytes == hi_grouped.per_token_vmem_bytes
+        assert hi_report.per_token_vmem_bytes < hi_masked.per_token_vmem_bytes
+
+        lo_report = advisor.advise(slug, wl_lo, "tpu7x")
+        lo_masked = advisor.advise(
+            slug,
+            dataclasses.replace(
+                wl_lo, moe_mode="masked_on_chip", moe_mode_explicit=True
+            ),
+            "tpu7x",
+        )
+        assert lo_report.recommended_moe_mode == "masked_on_chip"
+        assert lo_report.per_token_vmem_bytes == lo_masked.per_token_vmem_bytes
+
+    glm_bf16 = advisor.resolve_model_profile("glm-5.2", expert_dtype="bf16")
+    glm_sweep_b16 = advisor.advise_regimes(
+        glm_bf16,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(tp=16, ep=16, dcp=8),
+    )
+    glm_ref = glm_sweep_b16.regimes[constants.DECODE_MED_REF_INDEX]
+    assert glm_ref.recommended_moe_mode == "grouped_on_chip"
+    glm_direct_grouped = advisor.advise(
+        glm_bf16,
+        advisor.WorkloadSpec(
+            phase="decode",
+            tp=16,
+            ep=16,
+            dcp=8,
+            batch=16,
+            moe_mode="grouped_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    glm_direct_masked = advisor.advise(
+        glm_bf16,
+        advisor.WorkloadSpec(
+            phase="decode",
+            tp=16,
+            ep=16,
+            dcp=8,
+            batch=16,
+            moe_mode="masked_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    assert glm_sweep_b16.per_token_vmem_bytes == glm_direct_grouped.per_token_vmem_bytes
+    assert glm_sweep_b16.per_token_vmem_bytes < glm_direct_masked.per_token_vmem_bytes
+
+
+def test_cli_regime_sweep_tp1_ep8_dcp8_promotes_effective_tp_without_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `--regime-sweep --tp 1 --ep 8 --dcp 8` promotes decode TP cleanly."""
+    exit_code = advisor.main(
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--chip",
+            "tpu7x",
+            "--regime-sweep",
+            "--tp",
+            "1",
+            "--ep",
+            "8",
+            "--dcp",
+            "8",
+        ]
+    )
+    assert exit_code == 0
+    stdout = capsys.readouterr().out
+    assert "Decode Parallelism: TP8 x EP8 x DCP8" in stdout
+    assert "Sublayer meshes: decode Attn: TP8 x DCP8" in stdout
+    assert "Long Prefill (B=1, T=4096)           | TP8 x EP8" in stdout
+
+
+def test_pinned_masked_moe_mode_keeps_masked_vmem_in_sweep_and_order_free() -> None:
+    """Verify explicit masked_on_chip pins sweep VMEM and unpinned choice matches."""
+    glm_bf16 = advisor.resolve_model_profile("glm-5.2", expert_dtype="bf16")
+    pinned_sweep = advisor.advise_regimes(
+        glm_bf16,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            tp=16,
+            ep=16,
+            dcp=8,
+            base_workload=specs.WorkloadSpec(
+                moe_mode="masked_on_chip", moe_mode_explicit=True
+            ),
+        ),
+    )
+    direct_pinned = advisor.advise(
+        glm_bf16,
+        specs.WorkloadSpec(
+            phase="decode",
+            batch=16,
+            tp=16,
+            ep=16,
+            dcp=8,
+            moe_mode="masked_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    expected_bytes, expected_tokens = 190464, 264
+    assert pinned_sweep.per_token_vmem_bytes == direct_pinned.per_token_vmem_bytes
+    assert pinned_sweep.per_token_vmem_bytes == expected_bytes
+    assert pinned_sweep.max_vmem_tokens == expected_tokens
+    inherited_modes = {
+        entry.recommended_moe_mode
+        for entry in pinned_sweep.regimes
+        if entry.label.startswith(
+            ("Decode Small", "Decode Low", "Decode Med", "Spec Verify Small")
+        )
+    }
+    assert inherited_modes == {"masked_on_chip"}
+
+    unpinned_grouped = advisor.advise_regimes(
+        glm_bf16,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            tp=16,
+            ep=16,
+            dcp=8,
+            base_workload=specs.WorkloadSpec(
+                moe_mode="grouped_on_chip", moe_mode_explicit=False
+            ),
+        ),
+    )
+    unpinned_masked = advisor.advise_regimes(
+        glm_bf16,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            tp=16,
+            ep=16,
+            dcp=8,
+            base_workload=specs.WorkloadSpec(
+                moe_mode="masked_on_chip", moe_mode_explicit=False
+            ),
+        ),
+    )
+    assert unpinned_grouped.per_token_vmem_bytes == unpinned_masked.per_token_vmem_bytes
+    assert unpinned_grouped.max_vmem_tokens == unpinned_masked.max_vmem_tokens
+    assert [entry.recommended_moe_mode for entry in unpinned_grouped.regimes] == [
+        entry.recommended_moe_mode for entry in unpinned_masked.regimes
+    ]
+
+    for batch_size in (16, 64):
+        report_from_grouped = advisor.advise(
+            glm_bf16,
+            specs.WorkloadSpec(
+                phase="decode",
+                batch=batch_size,
+                tp=16,
+                ep=16,
+                dcp=8,
+                moe_mode="grouped_on_chip",
+                moe_mode_explicit=False,
+            ),
+            "tpu7x",
+        )
+        report_from_masked = advisor.advise(
+            glm_bf16,
+            specs.WorkloadSpec(
+                phase="decode",
+                batch=batch_size,
+                tp=16,
+                ep=16,
+                dcp=8,
+                moe_mode="masked_on_chip",
+                moe_mode_explicit=False,
+            ),
+            "tpu7x",
+        )
+        assert (
+            report_from_grouped.recommended_moe_mode
+            == report_from_masked.recommended_moe_mode
+        )
+        assert (
+            report_from_grouped.per_token_vmem_bytes
+            == report_from_masked.per_token_vmem_bytes
+        )
+
+
+def test_pp_sweep_displays_stage_and_e2e_floors_with_legend_note() -> None:
+    """Verify PP>1 sweep formats 1-stage and E2E pipeline floors with a table note."""
+    sweep = advisor.advise_regimes(
+        "qwen3.5-397b",
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(tp=1, ep=1, pp=8),
+    )
+    rendered = text_format.format_regime_table(sweep)
+    assert (
+        "PP>1 rows list 1-stage floor in the table; see E2E Pipeline Floor in "
+        "Investment Triage and metrics['step_floor_us'] for full-pipeline step latency."
+        in rendered
+    )
+    triage_lines = [
+        line for line in rendered.splitlines() if "E2E Pipeline Floor=[" in line
+    ]
+    assert len(triage_lines) == len(sweep.regimes)
+    for line in triage_lines:
+        assert "1-Stage Peak Floor Band=[" in line
+
+
+def test_regime_sweep_tp1_dcp_rejects_explicit_pcp_gt_1() -> None:
+    """Verify sweep shorthand rejects tp=1 with dcp>1 when explicit pcp>1."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    with pytest.raises(MegakernelConfigError, match="tp=1 shorthand with dcp > 1"):
+        advisor.advise_regimes(
+            profile,
+            chip,
+            options=advisor.RegimeSweepOptions(tp=1, ep=8, dcp=8, pcp=2),
+        )
+
+
+def test_single_run_tp1_dcp_derives_ep_matching_sweep(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify single-run --tp 1 --dcp 8 derives EP from promoted TP matching sweep."""
+    rc = advisor.main(
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--tp",
+            "1",
+            "--dcp",
+            "8",
+            "--json",
+            "-",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["layout"] == "TP8 x EP8 x DCP8"
+
+
+def test_text_format_microbatch_sweep_avoids_stage_labels() -> None:
+    """Verify PP=1 microbatch sweeps print 1-Microbatch labels instead of 1-Stage."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(
+        profile,
+        chip,
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            ep=8,
+            base_workload=advisor.WorkloadSpec(microbatches=4),
+        ),
+    )
+    text = advisor.format_regime_table(sweep)
+    assert "1-Microbatch Peak Floor Band" in text
+    assert "E2E Microbatch Floor" in text
+    assert "PP>1 rows list 1-stage floor" not in text
+
+
+def test_step_floor_kind_formats_without_stage_substring() -> None:
+    """Verify summary and sweep use typed step_floor_kind, not source text."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    pp_report = advisor.advise(
+        profile,
+        advisor.WorkloadSpec(phase="decode", batch=4, context=4096, tp=1, ep=1, pp=8),
+        chip,
+    )
+    assert pp_report.step_floor_kind == "pipeline"
+    orig_metric = pp_report.metrics["step_floor_us"]
+    reworded_metrics: dict[str, specs.ProvenanceMetric] = {
+        **pp_report.metrics,
+        "step_floor_us": specs.ProvenanceMetric(
+            value=orig_metric["value"],
+            unit=orig_metric["unit"],
+            tag=orig_metric["tag"],
+            source="reworded pipeline floor without the legacy token",
+            band=orig_metric["band"],
+        ),
+    }
+    reworded_report = dataclasses.replace(pp_report, metrics=reworded_metrics)
+    summary = advisor.format_advisor_summary(reworded_report)
+    assert "End-to-End Pipeline Step Floor" in summary
+    assert "(scope lines above are 1 stage)" in summary
+
+    pp_sweep = advisor.advise_regimes(
+        profile,
+        chip,
+        options=advisor.RegimeSweepOptions(tp=1, ep=1, pp=8),
+    )
+    assert all(entry.step_floor_kind == "pipeline" for entry in pp_sweep.regimes)
+    reworded_entries = tuple(
+        dataclasses.replace(
+            entry,
+            metrics={
+                **entry.metrics,
+                "step_floor_us": specs.ProvenanceMetric(
+                    value=entry.metrics["step_floor_us"]["value"],
+                    unit=entry.metrics["step_floor_us"]["unit"],
+                    tag=entry.metrics["step_floor_us"]["tag"],
+                    source="reworded pipeline floor without legacy token",
+                    band=entry.metrics["step_floor_us"]["band"],
+                ),
+            },
+        )
+        for entry in pp_sweep.regimes
+    )
+    reworded_sweep = dataclasses.replace(pp_sweep, regimes=reworded_entries)
+    table = advisor.format_regime_table(reworded_sweep)
+    assert "1-Stage Peak Floor Band" in table
+    assert "E2E Pipeline Floor" in table
+    assert "PP>1 rows list 1-stage floor" in table
+
+
+def test_glm52_prefill_preset_uses_tp16_ep16() -> None:
+    """Verify glm-5.2 prefill preset uses TP16 x EP16 and records labels."""
+    sweep = advisor.advise_regimes(
+        advisor.resolve_model_profile("glm-5.2"),
+        advisor.resolve_chip_spec("tpu7x"),
+        options=advisor.RegimeSweepOptions(),
+    )
+    prefill = next(
+        entry for entry in sweep.regimes if entry.label.startswith("Long Prefill")
+    )
+    assert prefill.layout == "TP16 x EP16"
+    assert sweep.submodule_labels["prefill"] == "Attn: TP16 · MoE: EP16"
+    assert prefill.step_bound_us > 0.0
+
+
+def test_cli_moe_mode_choices_and_dense_mlp_on_moe_model(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI --moe-mode covers all four choices and rejects dense_mlp on MoE."""
+    for mode, expected_scope in (
+        ("grouped_on_chip", "whole_step"),
+        ("masked_on_chip", "whole_step"),
+        ("grouped_in_hbm", "single_layer"),
+    ):
+        assert (
+            advisor.main(
+                [
+                    "--model",
+                    "qwen3.5-397b",
+                    "--batch",
+                    "16",
+                    "--tp",
+                    "8",
+                    "--ep",
+                    "8",
+                    "--moe-mode",
+                    mode,
+                ]
+            )
+            == 0
+        )
+        out = capsys.readouterr().out
+        assert f"Recommended: {expected_scope}" in out
+    with pytest.raises(MegakernelConfigError, match="dense_mlp"):
+        advisor.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--batch",
+                "16",
+                "--tp",
+                "8",
+                "--ep",
+                "8",
+                "--moe-mode",
+                "dense_mlp",
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--model", "qwen3.5-397b", "--dcp", "4", "--kv-split", "8"],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--phase",
+            "prefill",
+            "--isl",
+            "1024",
+            "--context",
+            "512",
+        ],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--search-layer-groups",
+            "--hbm-utilization-cap",
+            "0.8",
+        ],
+        ["--model", "qwen3.5-397b", "--search-layer-groups", "--segment-layers", "2"],
+        ["--model", "qwen3.5-397b", "--search-layer-groups", "--microbatches", "2"],
+        ["--model", "qwen3.5-397b", "--search-layer-groups", "--spec-tokens", "2"],
+        ["--model", "qwen3.5-397b", "--phase", "decode", "--microbatches", "2"],
+        ["--model", "qwen3.5-397b", "--phase", "decode", "--chunk-size", "256"],
+        ["--model", "qwen3.5-397b", "--phase", "decode", "--prefix-hit-rate", "0.5"],
+        ["--model", "qwen3.5-397b", "--phase", "decode", "--spec-tokens", "2"],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--phase",
+            "prefill",
+            "--chunk-size",
+            "256",
+            "--microbatches",
+            "2",
+        ],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--phase",
+            "prefill",
+            "--max-rows-per-call",
+            "16",
+        ],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--regime-sweep",
+            "--moe-mode",
+            "masked_on_chip",
+        ],
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--layer-groups", "8"],
+    ],
+)
+def test_cli_mode_and_phase_flag_rejections(argv: list[str]) -> None:
+    """Verify incompatible CLI flag combinations fail closed."""
+    with pytest.raises(MegakernelConfigError):
+        advisor.main(argv)
+
+
+def test_cli_json_rejects_nan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CLI JSON output fails closed on non-finite NaN values."""
+    real_advise = cli.advise
+
+    def _nan_report(*args: object, **kwargs: object) -> object:
+        """Return a real AdvisorReport carrying a NaN scalar for CLI JSON test."""
+        return dataclasses.replace(
+            real_advise(*args, **kwargs),
+            step_arithmetic_intensity=float("nan"),
+        )
+
+    monkeypatch.setattr(cli, "advise", _nan_report)
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        advisor.main(["--model", "qwen3.5-397b", "--json"])
+
+
+def test_advise_regimes_preserves_explicit_moe_mode_vmem() -> None:
+    """Verify advise_regimes preserves explicit base_workload.moe_mode in VMEM."""
+    profile = advisor.resolve_model_profile("kimi-k3")
+    masked = advisor.advise_regimes(
+        profile,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            base_workload=specs.WorkloadSpec(
+                moe_mode="masked_on_chip", moe_mode_explicit=True
+            )
+        ),
+    )
+    grouped = advisor.advise_regimes(
+        profile,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            base_workload=specs.WorkloadSpec(
+                moe_mode="grouped_on_chip", moe_mode_explicit=True
+            )
+        ),
+    )
+    assert (
+        masked.vmem_breakdown_bytes["moe_scratch_bytes"]
+        != grouped.vmem_breakdown_bytes["moe_scratch_bytes"]
+    )
+    assert masked.per_token_vmem_bytes != grouped.per_token_vmem_bytes
+
+
+def test_prefill_recommend_parallelism_uses_batch1_and_inherits_base_fields() -> None:
+    """Verify prefill recommend_parallelism skips invalid DCP and keeps base fields."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    base = specs.WorkloadSpec(
+        phase="prefill",
+        batch=1,
+        isl=4096,
+        osl=512,
+        moe_mode="masked_on_chip",
+        moe_mode_explicit=True,
+        efficiency=specs.EfficiencySpec(eta_hbm=0.77),
+    )
+    rec = advisor.recommend_parallelism(
+        profile,
+        "tpu7x",
+        options=advisor.ParallelismSearchOptions(phase="prefill", base_workload=base),
+    )
+    assert rec.dp == 1
+    assert rec.tp >= 1
+    decode_dcp = advisor.recommend_parallelism(
+        profile,
+        "tpu7x",
+        options=advisor.ParallelismSearchOptions(
+            phase="decode",
+            dcp=16,
+            base_workload=dataclasses.replace(base, phase="decode"),
+        ),
+    )
+    assert decode_dcp.tp * decode_dcp.pcp >= decode_dcp.dcp
