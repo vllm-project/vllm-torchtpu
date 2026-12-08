@@ -7865,12 +7865,18 @@ class TPUModelRunner(GPUModelRunner):
                             synchronize_tensors(shard)
                         primary = shard
                     # Distinct tensors: Dynamo guards on inputs that alias.
+                    # Dtypes as served (get_spec_decode_metadata and the
+                    # async draft extract): row_map, target_logits_indices,
+                    # draft_token_ids and group_indices int32, segment_ids
+                    # int64. Dynamo also guards on dtype, so an input dtype
+                    # the served step never passes warms a program it never
+                    # reuses.
                     token_inputs = (
                         primary,
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
-                        torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
+                        torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                     )
                 (

@@ -1025,6 +1025,81 @@ def test_precompile_covers_every_runtime_shape(monkeypatch, trim_rows, paddings)
         assert (224, 56, full) in warmed
 
 
+_VERIFY_INT_INPUTS = (
+    "target_logits_indices",
+    "bonus_logits_indices",
+    "draft_token_ids",
+    "draft_lengths",
+    "segment_ids",
+    "group_indices",
+)
+
+
+def _served_verify_dtypes() -> dict[str, torch.dtype]:
+    """The integer verify inputs as a served step passes them: the metadata
+    of get_spec_decode_metadata, the fused head's row map, and the draft ids
+    of the async drafter's extract (which replace the metadata's)."""
+    nd = np.asarray([K, 1, 0, K], dtype=np.int32)
+    runner = SimpleNamespace(
+        input_ids_cpu=torch.zeros(4096, dtype=torch.int32),
+        arange_np=np.arange(4096, dtype=np.int64),
+        num_tokens_paddings=TOKEN_PADDINGS,
+        device=torch.device("cpu"),
+    )
+    md = SpeculativeDecodingManager(runner).get_spec_decode_metadata(
+        nd, np.cumsum(nd + 1).astype(np.int32), 8
+    )
+    rows = int(np.sum(nd + 1))
+    compiled = TPUModelRunner._tpu_subst_and_extract_drafts
+    extract = getattr(compiled, "_torchdynamo_orig_callable", None)
+    assert extract is not None and extract is not compiled
+    _, async_draft_ids = extract(
+        None,
+        torch.zeros(64, dtype=torch.int64),
+        md.final_logits_indices,
+        md.target_logits_indices,
+        rows,
+    )
+    assert async_draft_ids.dtype == md.draft_token_ids.dtype
+    row_map = TPUModelRunner._identity_row_map(
+        SimpleNamespace(device=torch.device("cpu")), rows
+    )
+    return {
+        "row_map": row_map.dtype,
+        **{name: getattr(md, name).dtype for name in _VERIFY_INT_INPUTS},
+    }
+
+
+@pytest.mark.parametrize("fuse_lm_head", [False, True])
+def test_precompile_inputs_carry_the_served_dtypes(monkeypatch, fuse_lm_head):
+    """Dynamo guards on dtype: a warm-up input in a dtype the served step
+    never passes warms a program the served step never reuses, so that
+    program compiles while serving instead."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    runner, _, _ = _sweep_runner()
+    warmed: list[dict[str, torch.dtype]] = []
+
+    def verify(shard, *args, **kwargs):
+        warmed.append({n: t.dtype for n, t in zip(_VERIFY_INT_INPUTS, args)})
+        return torch.zeros(1)
+
+    def verify_hidden(hidden, row_map, *args, **kwargs):
+        dtypes = {n: t.dtype for n, t in zip(_VERIFY_INT_INPUTS, args)}
+        warmed.append({"row_map": row_map.dtype, **dtypes})
+        return torch.zeros(1)
+
+    runner.spec_verify_on_shard = verify
+    if fuse_lm_head:
+        runner._vp_fuse_lm_head = True
+        runner.spec_verify_hidden_on_shard = verify_hidden
+    TPUModelRunner._precompile_vocab_parallel_target(runner)
+    assert warmed
+    served = _served_verify_dtypes()
+    for dtypes in warmed:
+        assert len(dtypes) == len(_VERIFY_INT_INPUTS) + fuse_lm_head
+        assert dtypes == {name: served[name] for name in dtypes}
+
+
 def test_precompile_restores_the_default_generator(monkeypatch):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     # The device's default generator, as torch.tpu.default_generators has it.
