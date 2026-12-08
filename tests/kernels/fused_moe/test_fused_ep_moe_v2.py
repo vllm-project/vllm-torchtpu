@@ -1069,6 +1069,56 @@ def test_slab_run_copy_and_sort_lookup_are_bit_exact(
     np.testing.assert_array_equal(outs[True], outs[False])
 
 
+@pytest.mark.parametrize(
+    "t_local", [kernel.COMBINE_MIN_TOKENS, 2 * kernel.COMBINE_MIN_TOKENS]
+)
+@pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])
+def test_pallas_combine_landed_matches_row_dma_path_on_chip(
+    monkeypatch, wire_dtype, t_local
+):
+    """`build_combine_kernel(landed=True)` lowers through Mosaic and gives the
+    default per-row DMA combine's output bit for bit at a production-like
+    shape (hidden 4096, topk 10), for FP8 and bf16 wire rows. 512 tokens run
+    past COMBINE_PARITIES steps, so the out-buffer wait and the reuse of an
+    output parity run too."""
+    topk, lane_blocks = 10, 32
+    hidden = lane_blocks * 128
+    recv_rows = t_local * topk + 256
+    rng = np.random.default_rng(0)
+    with jax.default_device(jax.devices()[0]):
+        arrivals = jnp.asarray(
+            rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.float32
+        ).astype(wire_dtype)
+        pos = jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), dtype=jnp.int32)
+        coef = jnp.asarray(rng.standard_normal((t_local, topk)), dtype=jnp.float32)
+        args = dict(
+            t_local=t_local,
+            topk=topk,
+            hidden=hidden,
+            lane_blocks=lane_blocks,
+            wire_dtype=wire_dtype,
+            out_dtype=jnp.bfloat16,
+        )
+        names = []
+        pallas_call = kernel.pl.pallas_call
+
+        def recording_pallas_call(*a, **kw):
+            names.append(kw.get("name", ""))
+            return pallas_call(*a, **kw)
+
+        monkeypatch.setattr(kernel.pl, "pallas_call", recording_pallas_call)
+        default_fn = kernel._build_combine_kernel(**args)
+        landed_fn = kernel._build_combine_kernel(**args, landed=True)
+        default = np.asarray(default_fn(arrivals, coef, pos), dtype=np.float32)
+        landed = np.asarray(landed_fn(arrivals, coef, pos), dtype=np.float32)
+    # The arrival buffer fits in VMEM here, so the landed kernel really ran.
+    assert any(n.startswith("moe_v2_combine_landed_") for n in names), names
+    np.testing.assert_array_equal(landed, default)
+    rows = np.asarray(arrivals.astype(jnp.float32)).reshape(recv_rows, hidden)
+    expected = (rows[np.asarray(pos)] * np.asarray(coef)[..., None]).sum(axis=1)
+    np.testing.assert_allclose(default, expected, rtol=2e-2, atol=1e-1)
+
+
 @pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])
 def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
     wire_dtype,

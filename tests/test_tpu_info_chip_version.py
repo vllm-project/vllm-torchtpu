@@ -66,3 +66,14 @@ def test_no_accelerator_type(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         assert tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_7X
     assert "defaulting to TPU7x" in caplog.text
+
+
+def test_get_num_cores_per_chip_does_not_cache_the_import_time_chip(monkeypatch):
+    # A Ray worker logs its TPU info during `import vllm` and receives the
+    # driver's TPU_ACCELERATOR_TYPE only later, in initialize_worker.
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: None)
+    with pytest.raises(ValueError, match="Unrecognized TPU accelerator type ''"):
+        tpu_info.get_num_cores_per_chip()
+
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "v6e-8")
+    assert tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E
