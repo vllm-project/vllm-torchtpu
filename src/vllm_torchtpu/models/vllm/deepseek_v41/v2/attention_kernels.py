@@ -31,6 +31,23 @@ class _GatheredKVCache:
     layout: tuple = ()
     values: tuple[torch.Tensor, torch.Tensor | None] | None = None
     valid_counts: torch.Tensor | None = None
+    inv_rope: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = dataclasses.field(
+        default_factory=list
+    )
+
+    def get_inv_rope(
+        self, cos_sin: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor | None:
+        for cached_cs, cached_pos, rope in self.inv_rope:
+            if cached_cs is cos_sin and cached_pos is positions:
+                return rope
+        return None
+
+    def put_inv_rope(
+        self, cos_sin: torch.Tensor, positions: torch.Tensor, rope: torch.Tensor
+    ) -> torch.Tensor:
+        self.inv_rope.append((cos_sin, positions, rope))
+        return rope
 
     def get(
         self, source: Any, records: torch.Tensor, layout: tuple
