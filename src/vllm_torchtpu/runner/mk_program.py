@@ -928,6 +928,48 @@ def fill(
     return out
 
 
+# The residual forms the cut step serves (the builder's DecodeBuild.res_form, the
+# serve's res_exit): None and "share" / "ahead" on the rank's rows ("res"),
+# "whole" on every row of every rank (res.wa, res.wc). A serve record without
+# res_form (a builder before it) names its form by its exit alone.
+CUT_RES_FORMS = (None, "share", "ahead", "whole")
+RES_FORM_OF_EXIT = {None: None, "pair": "share", "normed": "ahead"}
+RES_WHOLE = ("res.wa", "res.wc")
+
+
+def cut_residual(sv, roles) -> tuple:
+    """(residual form, pair rows, the position of the row-share residual "res"
+    or None) of a cut step's serve record `sv` and operand roles: a form the
+    wrapper does not serve (CUT_RES_FORMS), pair rows that disagree with it, or
+    "res" present in the whole form (or absent in another) refused by name."""
+    # (getattr: a serve record from a builder before res_form / pair_rows names
+    # a row-share form by its exit)
+    form = getattr(sv, "res_form", RES_FORM_OF_EXIT.get(sv.exit))
+    pair_rows = getattr(sv, "pair_rows", "share")
+    if form not in CUT_RES_FORMS:
+        raise ValueError(
+            f"cut step: residual form {form!r} is not one the wrapper serves "
+            f"{CUT_RES_FORMS}"
+        )
+    if (form == "whole") != (pair_rows == "whole"):
+        raise ValueError(
+            f"cut step: residual form {form!r} with pair rows {pair_rows!r}"
+        )
+    res_pos = next(
+        (i for i, r in enumerate(roles) if r[1] == "rows" and r[2] == "res"), None
+    )
+    if (res_pos is None) != (form == "whole"):
+        raise ValueError(
+            f"cut step: residual form {form!r} "
+            f"{'without' if res_pos is None else 'with'} the row-share residual 'res'"
+        )
+    if form == "whole" and {r[2] for r in roles if r[1] == "rows"} & set(
+        RES_WHOLE
+    ) != set(RES_WHOLE):
+        raise ValueError(f"cut step: the whole residual without both of {RES_WHOLE}")
+    return form, pair_rows, res_pos
+
+
 class ProgramOp:
     """The composed decode program wrapped as the adapter's op."""
 
@@ -999,6 +1041,14 @@ class ProgramOp:
         cpu = _cpu_device()
         with jax.default_device(cpu) if cpu is not None else _null():
             sv = MS.Serve(cfg, ranks=tp_ranks())
+        # (getattr: a serve record from a builder before res_form)
+        form = getattr(sv, "res_form", None)
+        if form == "whole" or form not in CUT_RES_FORMS:
+            raise ValueError(
+                f"program op: residual form {form!r} is not one it serves (the "
+                f"whole residual res.wa / res.wc is the cut step's, "
+                f"TPU_MK_ENGINE_OP=cut)"
+            )
         self.serve = sv
         self.info["build_s"] = round(time.monotonic() - t0, 1)
         rank = int(get_tensor_model_parallel_rank())
@@ -1961,9 +2011,7 @@ class CutOp(ProgramOp):
             self.scale_check("bind")
         self.donate = donate
         self.scratch_bufs = scratch
-        self.res_pos = next(
-            i for i, r in enumerate(self.roles) if r[1] == "rows" and r[2] == "res"
-        )
+        self.res_form, self.pair_rows, self.res_pos = cut_residual(sv, self.roles)
         # The carried gather's planted buffer ("plant:" + its name, the build's
         # emit.PLANT_IN): the part that holds the level fills its own buffer from
         # this operand before the first layer reads it, so it takes the carried
@@ -2023,10 +2071,15 @@ class CutOp(ProgramOp):
         self.exit, self.pair = sv.exit, list(sv.pair)
         self.out_pos = {o: k for k, o in enumerate(sv.outs)}
         self.xn_pos = next(
-            (i for i, r in enumerate(self.roles) if self.pair and r[0] == self.pair[0]),
+            (
+                i
+                for i, r in enumerate(self.roles)
+                if self.exit == "normed" and r[0] == self.pair[0]
+            ),
             None,
         )
         self.info["exit"] = self.exit
+        self.info["res_form"] = self.res_form
         self._flags_bind()
         if envs.TPU_MK_RO_DIGEST:
             self.ro_digest_bind()
@@ -3634,6 +3687,13 @@ class CutOp(ProgramOp):
             return tensor_model_parallel_all_gather(
                 torch.narrow(rows, 0, 0, n).contiguous(), dim=0
             )
+        if self.exit == "pair" and self.pair_rows == "whole":
+            # Every row on every rank: the last combine's gathered update in
+            # the carried gather's buffer at parity 0, and res.wa.
+            rows = self.spec["rows"]
+            upd = self._carried_rows(outs[self.out_pos[self.pair[0]]][0], rows)
+            res = outs[self.out_pos[self.pair[1]]]
+            return upd, torch.narrow(res, 0, 0, rows).contiguous()
         if self.exit == "pair":
             upd = outs[self.out_pos[self.pair[0]]]
             res = outs[self.out_pos[self.pair[1]]]
@@ -3725,6 +3785,20 @@ class CutOp(ProgramOp):
             words = torch.nn.functional.pad(words, (0, 0, 0, seg - nb * n))
         return words.reshape(m * seg, 128).view(tdt)
 
+    def _carried_rows(self, buf: torch.Tensor, rows: int) -> torch.Tensor:
+        """The first `rows` step rows (bf16) of the carried gather's buffer at
+        parity 0, `buf` as _carried_lay lays it."""
+        sh = self.carried_short
+        if sh is None:
+            return torch.narrow(buf, 0, 0, rows).to(torch.bfloat16)
+        n, nb, seg, m = sh["n"], sh["nb"], sh["seg"], sh["members"]
+        w = buf[: m * seg].view(torch.int32).reshape(m, seg, 128)[:, : nb * n]
+        w = w.reshape(m, nb, n, 128).permute(0, 2, 1, 3).reshape(m * n, nb * 128)
+        lo = (w << 16).view(torch.float32)
+        hi = (w & -65536).view(torch.float32)
+        out = torch.cat([lo, hi], dim=1).to(torch.bfloat16)
+        return torch.narrow(out, 0, 0, rows)
+
     def entry_rows(self, backbone, h_full) -> dict[int, torch.Tensor]:
         """The step's input rows by operand position: res the rank's raw rows,
         the carried gather every row, and under the "normed" exit (residual
@@ -3741,6 +3815,12 @@ class CutOp(ProgramOp):
                 x = torch.zeros(shp, dtype=tdt, device=h_full.device)
                 if det == "res":
                     x[:n] = share_rows(h_full, self.rank_words[1:2], n).to(tdt)
+                elif det == "res.wc":
+                    # (the whole residual before the first layer: the step's
+                    # rows on every rank; res.wa starts nought)
+                    x[: h_full.shape[0]] = h_full.to(tdt)
+                elif det == "res.wa":
+                    pass
                 else:
                     src = normed if normed is not None else h_full
                     lay = self._carried_lay(src, tdt)
@@ -3778,6 +3858,10 @@ class CutOp(ProgramOp):
                 out["carried_plant_normed"] = bool(
                     torch.equal(x[0, :L], lay_n.to(x.dtype))
                 )
+            elif role == "rows" and det == "res.wc":
+                out["res_wc_raw"] = bool(torch.equal(x[:rows], h.to(x.dtype)))
+            elif role == "rows" and det == "res.wa":
+                out["res_wa_nought"] = not bool(x.any())
             elif role == "rows" and det == "res":
                 out["res_raw"] = bool(
                     torch.equal(x[:n], h[self.share0 : self.share0 + n].to(x.dtype))
