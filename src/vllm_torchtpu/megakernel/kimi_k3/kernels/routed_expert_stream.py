@@ -742,6 +742,7 @@ def _stream(
     gate_up_ring, down_ring, expert_output, copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None,
     before_latent=None, advance_latent=None, under_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
     final_groups=None, hot_routes=0, narrow_rows=0, before_visit=None, advance_latent_ready=None, triple_passes=False, unrolled_quantize=False,
+    compact_few_rows=False,
 ):
     """One layer of the routed-expert stream; see the module docstring. ``compact`` (a trace-time constant of ``m``) picks between the
     two row paths at the four places they differ: the compact row buffers, a pass's row fetch, the accumulator and
@@ -788,7 +789,8 @@ def _stream(
     ``hot_routes`` (replica slots, 0: off): the hot routes come from ``router_scores``' lanes ``expert_replicas.ROUTES_LANE``.. and the
     tables cover ``EXPERTS + hot_routes`` local experts, so the replica slots are visited last (and count in a group's last expert).
     ``narrow_rows`` (``NARROW_ROWS`` or 0: off; with ``sixteen_rows``): a visit of at most that many rows runs one pass of exactly its
-    rows with :func:`_narrow_block_dot` (reassociated block sums) instead of a ``TILE``-row pass."""
+    rows with :func:`_narrow_block_dot` (reassociated block sums) instead of a ``TILE``-row pass.
+    ``compact_few_rows``: the compact path runs the few-row passes too, their rows accumulated into its f32 buffer."""
     m, _ = selected_experts.shape
     experts = EXPERTS + hot_routes
     hot = router_scores.at[:, pl.ds(expert_replicas.ROUTES_LANE, 128)] if hot_routes else None
@@ -819,7 +821,7 @@ def _stream(
     assert not narrow_rows or (sixteen_rows and not sequential and narrow_rows < TILE), "narrow passes ride the paired visit body"
     row_pack = ROW_PACK_ROWS if m <= ROW_PACK_MAX_M else WIDE_ROW_PACK_ROWS
     # a single-pass visit of at most max(row_pack) rows runs a few-row pass, unless narrow passes run the 1- and 2-row visits
-    few_rows = sixteen_rows and REPACKED and not compact and bool(row_pack) and not narrow_rows
+    few_rows = sixteen_rows and REPACKED and (compact_few_rows or not compact) and bool(row_pack) and not narrow_rows
     looped = m >= 2 * TOKEN_LANES and chunk % 8 == 0 and _config().attention_dp == 2 and not unrolled_quantize
 
     # scoped scratch in allocation order: name -> spec
@@ -1179,7 +1181,8 @@ def _stream(
                     stage_rows(b.table_smem[4, following], 0)
 
             def compute_pass(start, staged_rows=False, rows=TILE, narrow=False, held=False):
-                """``held``: a few-row pass whose ``rows`` are all the expert's; it accumulates them into ``expert_output`` itself."""
+                """``held``: a few-row pass whose ``rows`` are all the expert's; it accumulates them into ``expert_output`` (the compact
+                path: its f32 buffer) itself."""
                 row0 = first + start
                 # the previous visit (or the prologue) staged the rows of a visit's first pass
                 lhs = b.lhs_ref[...] if staged_rows else pass_rows(row0, expert_id, rows)
@@ -1211,6 +1214,11 @@ def _stream(
                 if held:  # in the dots' block, without pass_out's store and reload; an expert's rows hold distinct tokens
                     assert stage is not None, rows
                     tokens = [token_of(row0 + r, expert_id) for r in range(rows)]
+                    if compact:
+                        sums = [b.mix[t] + out[r] for r, t in enumerate(tokens)]
+                        for t, total in zip(tokens, sums):
+                            b.mix[t] = total
+                        return
                     sums = [expert_output[pl.ds(t, 1), pl.ds(0, K)].reshape(KS, 128) + out[r] for r, t in enumerate(tokens)]
                     for t, total in zip(tokens, sums):
                         expert_output[pl.ds(t, 1), pl.ds(0, K)] = total.reshape(1, K)
@@ -1593,14 +1601,15 @@ def run_routed_expert_stream(
     gate_up_accumulator, down_accumulator, processed_routes_vmem, first_compact_source_vmem, second_compact_source_vmem,
     copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None,
     under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, final_groups=None, hot_routes=0,
-    narrow_rows=0, before_visit=None, advance_latent_ready=None, triple_passes=False, unrolled_quantize=False, **unused,
+    narrow_rows=0, before_visit=None, advance_latent_ready=None, triple_passes=False, unrolled_quantize=False, compact_few_rows=False,
+    **unused,
 ):
     """``decode_megakernel._run_routed_expert_stream``'s signature; the scale rings, accumulators and compact sources are Kimi's loop's and
     unused here (the repacked arrays carry the scales; ``unused`` absorbs Kimi's scheduling options). ``before_latent``: the wait for the
     latent all-gather, which only the gathered and compact paths overlap with their routing-only work; the one-row and dense feeds wait
     first, as the caller used to (after ``under_latent``, see ``_stream``). ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
     ``early_setup``, ``final_groups``, ``hot_routes``, ``narrow_rows``, ``before_visit``, ``advance_latent_ready``, ``triple_passes``,
-    ``unrolled_quantize``: ``_stream``'s."""
+    ``unrolled_quantize``, ``compact_few_rows``: ``_stream``'s."""
     m = selected_experts.shape[0]
     gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
     args = (
@@ -1625,4 +1634,4 @@ def run_routed_expert_stream(
         _stream(*args, **sizes, before_latent=before_latent, advance_latent=advance_latent, under_latent=under_latent, after_latent=after_latent,
                 router_scores=router_scores, sixteen_rows=sixteen_row_passes, early_setup=early_setup, final_groups=final_groups,
                 hot_routes=hot_routes, narrow_rows=narrow_rows, before_visit=before_visit, advance_latent_ready=advance_latent_ready,
-                triple_passes=triple_passes, unrolled_quantize=unrolled_quantize)
+                triple_passes=triple_passes, unrolled_quantize=unrolled_quantize, compact_few_rows=compact_few_rows)

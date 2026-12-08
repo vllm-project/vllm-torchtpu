@@ -806,6 +806,7 @@ class IndexScorer:
                              f"{batch * heads} rows")
         self.selection: Any = None  # one TopkSelect per pass of select_rows rows (a list when there are several)
         self.after_select: Any = None  # runs once the last pass's select is done, whether or not the step scores
+        self.before_select: Any = None  # runs once before the first pass's select, whether or not the step scores
         # Set by the attention before score_and_select when it builds the gather lists itself (compact_lists).
         self.defer_lists = False
         # The scores view holds one pass's rows (select_rows): all of them, a half or a quarter.
@@ -1316,6 +1317,8 @@ class IndexScorer:
                     copy.wait()
             if after_score is not None and g == 0:
                 after_score()
+            if self.before_select is not None and g == 0:
+                self.before_select()
             pl.when(self.runs)(lambda selection=selection: selection.run(self.s.scores))
             if self.s.gather is not None:
                 from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather

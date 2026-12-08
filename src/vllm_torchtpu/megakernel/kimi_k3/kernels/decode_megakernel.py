@@ -74,6 +74,9 @@ STREAM_TRIPLE_PASS_SHAPES = ((24, 4), (32, 4), (48, 4), (64, 4))
 # Of those, the 256-row shapes whose stream quantizes the latent in unrolled chunks (the stream's unrolled_quantize), not the loop
 # plain B256 needs for its VMEM.
 STREAM_UNROLLED_QUANTIZE_SHAPES = ((64, 4),)
+# Of those, the compact-path shapes (at most 64 rows) whose one- and two-row visits run the few-row passes (the stream's
+# compact_few_rows), not a whole 8-row pass after the scale expansion (slower at plain B32).
+STREAM_COMPACT_FEW_ROW_SHAPES = ((64, 1), (16, 4), (4, 8))
 LATENT_STAGED_SELECTIONS = {(96, 1): 6, (16, 4): 4, (24, 4): 4, (32, 4): 4, (48, 4): 6, (64, 1): 10, (128, 1): 6, (64, 4): 6}
 # Of those, the shapes whose host stage starts its seven die-to-die copies to the sibling after its nine chip-to-chip forwards, not
 # between them: a core's copies leave one after another, the forwards feed the other chips' stage 3 and the sibling's copies are only
@@ -92,16 +95,23 @@ KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (8, 4), (16, 
 # of each in turn, so their independent chains fill each other's latency (static LLO, B32x4 sixteen-row trip: 3647
 # recurrence bundles one sequence at a time, 2930 four side by side).
 KDA_SIDE_BY_SIDE_SEQUENCES = 4
-# Attention DP2 verifies (with KernelConfig.kda_projection_ahead_shapes) whose rolled recurrence trips run the next held
-# shard's input-projection dots in the trip's own region (kda's fused_chunk_work), not in a loop after it.
-KDA_FUSED_AHEAD_SHAPES = ((48, 4), (64, 4), (4, 8), (16, 4), (24, 4), (32, 4))
-# KDA_FUSED_AHEAD_SHAPES verifies (with KDA_HEAD_RECURRENCE_SHAPES) whose recurrence trips running at least this many fused
+# KDA_FUSED_AHEAD_SHAPES plain shapes whose KDA output-projection ring starts two chunks before the last held shard's
+# recurrence ends, not at the input ring's last dot (inside the first shard's chunks), so its loads do not delay that
+# last shard's state reads.
+KDA_OUTPUT_LATE_SHAPES = ((64, 1), (80, 1), (96, 1))
+# Attention DP2 shapes (with KernelConfig.kda_projection_ahead_shapes) whose rolled recurrence trips (plain decode: the first
+# held shard's chunks) run the next held shard's input-projection dots in the trip's own region (kda's fused_chunk_work), not
+# in a loop after it, so the MXU-bound dots overlap the vector-bound recurrence. Plain shapes match by requests (plain B48
+# and B80 share B64's and B96's shape keys). Not plain B32 or B48: their two or three chunks would each wait for five to
+# seven dots' weights before their recurrence starts. Not plain B128: slower there.
+KDA_FUSED_AHEAD_SHAPES = ((48, 4), (64, 4), (4, 8), (16, 4), (24, 4), (32, 4), (64, 1), (80, 1), (96, 1))
+# KDA_FUSED_AHEAD_SHAPES (with KDA_HEAD_RECURRENCE_SHAPES) whose recurrence trips running at least this many fused
 # input-projection dots broadcast each row's keys by XLU lane broadcasts, not on the MXU, so the dots' weight pushes do not
 # queue behind the recurrence's broadcast matmuls. Static LLO, sixteen-row trip: B16x4 with 0 / 2 / 6 / 7 dots 2824 /
 # 3524 / 5152 / 5600 bundles, 3839 / 3907 / 3915 / 4244 with lane-broadcast keys; B24x4 with 4 / 5 dots 4302 / 4711,
 # 3978 / 3957; B32x4 with 3 dots 3938 / 3955. At B32x4 lane keys from 3 dots also keep the trips' spills in VMEM (128x4
 # compile: from 4 dots 64.47M, MXU keys only 64.94M of 63.94M).
-KDA_LANE_KEY_FUSED_DOTS = {(16, 4): 4, (24, 4): 4, (32, 4): 3}
+KDA_LANE_KEY_FUSED_DOTS = {(16, 4): 4, (24, 4): 4, (32, 4): 3, (64, 1): 1, (96, 1): 1}
 # Attention DP2 shapes whose KDA output projection runs after the state stream drains, outside the state chunk buffers'
 # scope: the projection's reduction scratch and those buffers then never share VMEM.
 KDA_PROJECT_AFTER_STATE_SHAPES = ((48, 4), (64, 4))
@@ -3612,6 +3622,7 @@ def moe(
     expert_early_setup: bool = False,
     expert_triple_passes: bool = False,
     expert_unrolled_quantize: bool = False,
+    expert_compact_few_rows: bool = False,
     single_owner_transport: bool = False,
     routed_send_in_expert_region: bool = False,
     in_stream_routed_tail: bool = False,
@@ -3680,6 +3691,7 @@ def moe(
     ``expert_early_setup``: the routed expert stream's ``early_setup``.
     ``expert_triple_passes``: the routed expert stream's ``triple_passes``.
     ``expert_unrolled_quantize``: the routed expert stream's ``unrolled_quantize``.
+    ``expert_compact_few_rows``: the routed expert stream's ``compact_few_rows``.
     ``routed_send_in_expert_region``: the expert stream, the latent-up copy
     start and the routed reduction's first sends run in a loop of one trip,
     which the instruction overlays place as one region.
@@ -6444,6 +6456,7 @@ def moe(
             "early_setup": expert_early_setup,
             "triple_passes": expert_triple_passes,
             "unrolled_quantize": expert_unrolled_quantize,
+            "compact_few_rows": expert_compact_few_rows,
             "final_groups": (ROUTED_SEND_GROUP_TOKENS, send_routed_group) if early_routed_sends else None,
             "hot_routes": EXPERT_REPLICA_SLOTS if hot_expert_replicas else 0,
             **({"narrow_rows": routed_expert_stream.NARROW_ROWS} if narrow_visits else {}),
@@ -6824,6 +6837,14 @@ KDA_REGION_B_SLOTS = 5
 # instead of beside the layer's pre-attention mix, row gather and state prime. Layer 0 and layer 1 (after the dense
 # layer 0's MLP) still issue their own.
 KDA_REGION_B_IN_TAIL_SHAPES = ((8, 4), (16, 4), (24, 4), (32, 4))
+# Attention DP2 plain decode and verifies (requests, rows a request): an MLA layer's region-B weights load from the
+# previous layer's MoE tail, once its latent-up projection has read region B: query-up (its second held shard
+# in the output gate's range), key-value-up, and in the rest of that range q-down ring positions past the arena's
+# slots. The gate loads into its range after the query-up products.
+MLA_REGION_B_IN_TAIL_SHAPES = (
+    (32, 1), (48, 1), (64, 1), (80, 1), (96, 1), (128, 1),
+    (8, 4), (16, 4), (24, 4), (32, 4), (48, 4), (4, 8),
+)
 
 
 def _stream_base(name, depth):
@@ -6928,7 +6949,8 @@ def _dp_dcp_weight_streams(dp: int, group_rows: int, sequence_rows: int, pages: 
         depths = {16: (10, 9), 24: (7, 7), 32: (7, 7)}.get(group_rows, (4, 4))
         if sequence_rows == 1 and group_rows == 48:
             depth = KDA_RING_DEPTH_DP2_B96 if pages <= KDA_RING_DP2_B96_MAX_PAGES else KDA_RING_DEPTH_DP2_B96 - 1
-            depths = (depth, depths[1])
+            # The KDA ring (with its output slots) sizes the arena; MLA q-down's slots fill it beside key-value-down.
+            depths = (depth, depth - 1)
         elif (2 * group_rows // sequence_rows, sequence_rows) in KDA_RING_DEPTHS_DP2_VERIFY:
             depths = (KDA_RING_DEPTHS_DP2_VERIFY[2 * group_rows // sequence_rows, sequence_rows], depths[1])
     streams = {"k_projection": (13 * dp, depths[0]), "m_qa": (12, depths[1]), "m_kb": (dp, dp)}
@@ -7512,10 +7534,9 @@ def _kda_output_peer_slot(chunks, depth, region_a, per_shard, leading, count):
 def _traced_slot(stream, position):
     """Position ``position``'s (traced) ring slot of a column stream of 128-column BF16 chunks and its semaphore:
     the slot is a row range of one view of the stream's pool at a computed offset, so the caller needs no branch
-    per slot."""
-    if (stream.slots is None or set(stream.sizes) != {128}
-            or stream.full.dtype != jnp.bfloat16 or stream.successor is not None):
-        raise ValueError("A traced ring slot needs a ring of 128-column BF16 chunks and no successor")
+    per slot. A caller that consumes the last position starts the stream's successor."""
+    if stream.slots is None or set(stream.sizes) != {128} or stream.full.dtype != jnp.bfloat16:
+        raise ValueError("A traced ring slot needs a ring of 128-column BF16 chunks")
     slot = position % stream.depth
     base_depth = stream.depth - stream.overflow
     offsets, stride = stream.slot_offsets, stream.slot_bytes
@@ -7746,8 +7767,8 @@ def kda(
     rolled = staged and state_stream is not None
     if after_recurrence_chunk is not None and not rolled:
         raise ValueError("after_recurrence_chunk needs a rolled recurrence")
-    if fused_chunk_work is not None and not (rolled and sequence_rows > 1):
-        raise ValueError("fused_chunk_work needs a rolled verify recurrence")
+    if fused_chunk_work is not None and not (rolled and (sequence_rows > 1 or chunk_by_head)):
+        raise ValueError("fused_chunk_work needs a rolled verify or by-head recurrence")
     if lane_key_dots is not None and not (fused_chunk_work is not None and chunk_by_head):
         raise ValueError("lane_key_dots needs fused_chunk_work and chunk_by_head")
     if output_gate_rows is not None and not (rolled and projected_rows is not None):
@@ -7967,16 +7988,20 @@ def kda(
                     state_ref[...] = next_recurrent_state.astype(state_ref.dtype)
                 return attended_rows
 
-            def recurrence_by_row_head(rows, history_ref, state_ref, attended_ref):
+            def recurrence_by_row_head(rows, history_ref, state_ref, attended_ref, lane_keys=False):
                 """``recurrence`` of a streamed chunk one row and head at a time, with each row's keys and
                 queries broadcast down the state's key axis on the MXU (``_sublane_broadcasts``) instead of by
-                XLU lane broadcasts, which bound the whole-chunk form. The same operations in the same order
-                on every element; the attended rows go to ``attended_ref``."""
+                XLU lane broadcasts, which bound the whole-chunk form; with ``lane_keys`` the keys are lane
+                broadcasts, as the decays are. The same operations in the same order on every element; the
+                attended rows go to ``attended_ref``."""
                 convolution_window, query, key, value = filtered_rows(rows, history_ref[:, :, :, :head_count])
                 decays, rates = jnp.exp(decay[rows]), jax.nn.sigmoid(update_rate[rows])
                 for row in range(row_chunk):
                     columns = _sublane_broadcasts(
-                        [vector[row, head] for vector in (key, query) for head in range(head_count)])
+                        [vector[row, head] for vector in ((query,) if lane_keys else (key, query))
+                         for head in range(head_count)])
+                    if lane_keys:
+                        columns = [key[row, head][:, None] for head in range(head_count)] + columns
                     for head in range(head_count):
                         key_columns, query_columns = columns[head], columns[head_count + head]
                         state = state_ref[row, head].astype(jnp.float32) * decays[row, head][:, None]
@@ -8010,7 +8035,22 @@ def kda(
                     @pl.loop(0, chunk_count)
                     def run_rolled_chunk(index):
                         history_chunk, state_chunk = state_stream.acquire_rolled(index)
-                        if chunk_by_head:
+                        if chunk_by_head and fused_chunk_work is not None:
+                            def run_chunk(items):
+                                # Every DMA wait first: a wait is a scheduling boundary.
+                                for item in range(items):
+                                    fused_chunk_work.wait(index, item)
+                                for item in range(items):
+                                    fused_chunk_work.work(index, item)
+                                recurrence_by_row_head(
+                                    index, history_chunk, state_chunk,
+                                    attended_vmem.at[pl.ds(pl.multiple_of(index * chunk, chunk), chunk)],
+                                    lane_keys=lane_key_dots is not None and items >= lane_key_dots)
+
+                            fused_count = fused_chunk_work.count(index)
+                            for items in fused_chunk_work.counts:
+                                pl.when(fused_count == items)(functools.partial(run_chunk, items))
+                        elif chunk_by_head:
                             assert attended_vmem is not None
                             recurrence_by_row_head(index, history_chunk, state_chunk, attended_vmem.at[
                                 pl.ds(pl.multiple_of(index * chunk, chunk), chunk)])
@@ -9032,6 +9072,8 @@ def mla_dcp_shards(
     early_fields: bool = False,
     live_ref: TensorLike | None = None,
     output_after_select: bool = False,
+    region_b_started: bool = False,
+    output_before_select: bool = False,
     hand_out: Callable[[], None] | None = None,
 ) -> None:
     """One MLA layer of attention DP under DCP: the rank's held TP32 shards
@@ -9060,14 +9102,19 @@ def mla_dcp_shards(
     the group's padding rows read no pages and chunks after its last live row are
     skipped (``mla_dcp.DcpAttention.live_ref``). ``output_after_select``: the
     output projection's copy starts after the select, whose scores overlay it
-    (``_dsa_layout``'s ``scores_over_output``). ``hand_out`` starts the new rows'
+    (``_dsa_layout``'s ``scores_over_output``); ``output_before_select``: after the scores, under the select's
+    exchanges. ``region_b_started``: the previous layer's MoE tail started the
+    query-up and key-value-up streams and the q-down stream's overflow positions, whose overflow slots lie over the
+    output gate's range: its copy starts after the query-up products. ``hand_out`` starts the new rows'
     copies out once ``new_key_ref`` and ``new_value_ref`` are final, so they
     cross under the attention."""
     index_keys = weights.index_key_projection is not None
     if index_keys != (index is not None):
         raise ValueError("K3.1's DP layer takes its index scratch")
-    if output_after_select and not index_keys:
+    if (output_after_select or output_before_select) and not index_keys:
         raise ValueError("output_after_select defers the output projection's copy past K3.1's select")
+    if output_after_select and output_before_select:
+        raise ValueError("The output projection's copy starts after the select or before it, not both")
     rows = hidden_ref.shape[0]
     shards = attended_out.shape[0]
     up_stream = streams["key_value_up"]
@@ -9082,8 +9129,16 @@ def mla_dcp_shards(
         else:
             getattr(weight_copies, name).start()
 
-    for name in ("query_up", "key_value_up", "output_gate"):
-        start_copy(name)
+    if region_b_started and not all(name in streams for name in ("query_down", "query_up", "key_value_up")):
+        raise ValueError("region_b_started needs the q-down, query-up and key-value-up streams")
+    if not region_b_started:
+        for name in ("query_up", "key_value_up", "output_gate"):
+            start_copy(name)
+
+    def start_output_gate_copy():
+        """``region_b_started``: once the q-down and query-up products have read the slots over the gate's range."""
+        if region_b_started:
+            pl.when(guard)(lambda: start_copy("output_gate"))
     dcp_skip = _config().dcp_skip
     if index is not None and sequence_rows > 1 and dcp[0].dtype != jnp.float8_e4m3fn:
         raise ValueError("K3.1's verify rows attend cached FP8 sequences only")
@@ -9126,6 +9181,8 @@ def mla_dcp_shards(
         dcp_attention.index = scorer
         if output_after_select:
             scorer.after_select = lambda: pl.when(guard)(lambda: start_copy("output"))
+        if output_before_select:
+            scorer.before_select = lambda: pl.when(guard)(lambda: start_copy("output"))
         ring_in_attention = dsa_decode.ring_in_attention(rows, local_tokens, sequence_rows)
         if not ring_in_attention:
             scorer.prime()
@@ -9156,7 +9213,7 @@ def mla_dcp_shards(
     def start_output_projection_copy():
         if index_keys:
             weight_copies.index_key.start()
-        if not output_after_select:
+        if not output_after_select and not output_before_select:
             start_copy("output")
 
     query_latent = (
@@ -9170,6 +9227,7 @@ def mla_dcp_shards(
         queries = [_shard_dot(streams["query_up"], query_latent, shard, guard).astype(jnp.bfloat16)
                    for shard in range(shards)]
         shard_queries = queries
+        start_output_gate_copy()
 
         @pl.when(scorer.active)
         def send_fields_early(scorer=scorer, queries=queries):
@@ -9215,6 +9273,8 @@ def mla_dcp_shards(
                 (latent_query, query[:, head, 128:192].astype(jnp.float32), jnp.zeros((rows, 64), jnp.float32)),
                 axis=1,
             ) * scale)
+    if shard_queries is None:
+        start_output_gate_copy()
 
     def index_key():
         weight_copies.index_key.wait()
@@ -14218,6 +14278,25 @@ def stack(
             pooled_shape("k_projection"), local_weights["k_projection"].dtype) // ring_depth
     kda_region_b_in_tail = (bool(kda_region_b_slots) and dp2_shape in KDA_REGION_B_IN_TAIL_SHAPES
                             and not hbm_mixed_by_core and "moe" not in DEBUG_SKIP)
+    # MLA_REGION_B_IN_TAIL_SHAPES: the output gate's range takes the query-up shards past the stream's slots, then as
+    # many whole q-down ring slots as fit (at most the chunks the arena's slots leave out).
+    mla_region_b_in_tail = (dp2_request_shape in MLA_REGION_B_IN_TAIL_SHAPES and POOLED_WEIGHTS
+                            and "moe" not in DEBUG_SKIP and "m_qa" in stream_config)
+    query_down_region_b_slots = query_up_region_b_slots = 0
+    if mla_region_b_in_tail:
+        gate_bytes = pool_alias.storage_size(pooled_shape("m_gate"), local_weights["m_gate"].dtype)
+        query_up_chunks, query_up_depth = stream_config.get("m_qb", (1, 1))
+        query_up_region_b_slots = query_up_chunks - query_up_depth
+        query_up_slot_bytes = pool_alias.storage_size(
+            pooled_shape("m_qb"), local_weights["m_qb"].dtype) // query_up_depth
+        if query_up_region_b_slots * query_up_slot_bytes > gate_bytes:
+            raise ValueError("MLA_REGION_B_IN_TAIL_SHAPES: the query-up shards must fit in the output gate's range")
+        query_down_chunks, query_down_depth = stream_config["m_qa"]
+        query_down_slot_bytes = pool_alias.storage_size(
+            pooled_shape("m_qa"), local_weights["m_qa"].dtype) // query_down_depth
+        query_down_region_b_slots = min(
+            (gate_bytes - query_up_region_b_slots * query_up_slot_bytes) // query_down_slot_bytes,
+            query_down_chunks - query_down_depth)
     pool_weights = {
         name: jax.ShapeDtypeStruct(pooled_shape(name), value.dtype)
         for name, value in local_weights.items()
@@ -15952,6 +16031,11 @@ def stack(
             if name == "k_projection" and kda_region_b_slots:
                 # From region B's start (_pool_layout): a KDA layer holds nothing there before its MoE prepare.
                 overflow = (pool_layout["latent_up"], kda_region_b_slots)
+            if name == "m_qb" and query_up_region_b_slots:
+                overflow = (pool_layout["m_gate"], query_up_region_b_slots)
+            if name == "m_qa" and query_down_region_b_slots:
+                overflow = (pool_layout["m_gate"] + query_up_region_b_slots * query_up_slot_bytes,
+                            query_down_region_b_slots)
             base = _stream_base(name, depth + (overflow[1] if overflow else 0))
             order = None
             if axis == "rows":
@@ -16042,6 +16126,19 @@ def stack(
                 "m_qa", layer_weights["m_qa"].at[state_index], attention_views(base)[1][0],
                 offset=base if POOLED_WEIGHTS else None,
             )
+
+        def start_mla_region_b(index):
+            """MLA_REGION_B_IN_TAIL_SHAPES: MLA layer ``index``'s region-B loads (query-up, key-value-up and the
+            q-down ring's positions in the output gate's range); the attention base is unused."""
+            state_index = index // 4
+            query_down_stream = query_down_weight_stream(state_index)
+            assert query_down_stream is not None
+            query_down_stream.start_overflow()
+            for name in ("m_qb", "m_kb"):
+                stream = weight_stream(name, layer_weight(name, state_index), pool_view(name), offset=pool_layout[name])
+                assert stream is not None
+                stream.start()
+                stream.start_overflow()
 
         def kda_streams(state_index, base=0):
             kda_views = attention_views(base)[0]
@@ -16362,6 +16459,14 @@ def stack(
                 (overflow slots only: the attention base is unused)."""
                 index = layer_index + 1
                 pl.when((index < layers) & (index % 4 != 3) & (index != 92))(lambda: start_kda_region_b(index, 0))
+
+            def next_region_b():
+                """The next layer's region-B loads, once this layer's latent-up projection has read region B."""
+                if kda_region_b_in_tail:
+                    next_kda_region_b()
+                if mla_region_b_in_tail:
+                    index = layer_index + 1
+                    pl.when((index < layers) & ((index % 4 == 3) | (index == 92)))(lambda: start_mla_region_b(index))
 
             def capture_aux_hidden(source=None, gather_owned_rows=False):
                 source = prefix_vmem if source is None else source
@@ -16965,6 +17070,7 @@ def stack(
                         streams = kda_streams(state_index, attention_base)
                         chunks_per_shard = group_rows // kda_row_chunk
                         input_stream = streams.get("input")
+                        input_successor = input_stream.successor if input_stream is not None else None
                         # DP4 runs its 24- and 32-row groups through one traced-shard
                         # body: four unrolled copies stall on instruction overlays.
                         rolled_shards = (
@@ -17036,7 +17142,7 @@ def stack(
 
                             return project_next
 
-                        def fused_project_ahead(projection, shard, last=None):
+                        def fused_project_ahead(projection, shard, last=None, start_successor=True):
                             """``project_ahead`` as kda's ``fused_chunk_work`` and an ``after_recurrence_chunk``: each
                             of this shard's recurrence chunks runs its share of its ``trip_positions`` dots in its own
                             region, beside the recurrence, then refills the slots they freed."""
@@ -17064,6 +17170,8 @@ def stack(
                                 projection[chunk_index(position(index, item))] = _dot(
                                     group_input_vmem[...], slot[...]).astype(jnp.bfloat16)
 
+                            start_next = input_successor.start if input_successor is not None and start_successor else None
+
                             def refill(index):
                                 guard = communication_workspace.reduction_phase[0] >= 0
                                 for item in range(max(counts)):
@@ -17073,6 +17181,10 @@ def stack(
                                              & (at + input_stream.depth < input_stream.chunks))
                                     def start(at=at):
                                         _traced_slot_copy(input_stream, at + input_stream.depth).start()
+
+                                    if start_next is not None:
+                                        pl.when(guard & (item < trip_count(index)) & (at == input_stream.chunks - 1))(
+                                            start_next)
 
                             return SimpleNamespace(counts=counts, count=trip_count, wait=wait, work=work), refill
 
@@ -17235,11 +17347,25 @@ def stack(
                                 state_stream.finish()
                                 continue
                             ahead: dict[str, Any] = {}
-                            if ahead_projection is not None and shard == 0:
+                            plain_fused = dp2_request_shape in KDA_FUSED_AHEAD_SHAPES
+                            late_output = plain_fused and dp2_request_shape in KDA_OUTPUT_LATE_SHAPES
+                            if ahead_projection is not None and shard == 0 and plain_fused:
+                                fused, refill = fused_project_ahead(ahead_projection, shard, last=False,
+                                                                    start_successor=not late_output)
+                                fused.counts = tuple(items for items in fused.counts if items)
+                                ahead = {"fused_chunk_work": fused, "after_recurrence_chunk": refill,
+                                         "lane_key_dots": KDA_LANE_KEY_FUSED_DOTS.get(dp2_shape)}
+                            elif ahead_projection is not None and shard == 0:
                                 ahead = {"after_recurrence_chunk": project_ahead(ahead_projection, shard)}
                             elif ahead_projection is not None:
                                 ahead = {"projected_rows": jnp.concatenate(
                                     [ahead_projection[c] for c in range(ahead_projection.shape[0])], axis=1)}
+                                if late_output and input_successor is not None:
+                                    def start_output(index, *, start=input_successor.start):
+                                        guard = communication_workspace.reduction_phase[0] >= 0
+                                        pl.when(guard & (index == max(0, chunks_per_shard - 2)))(start)
+
+                                    ahead["after_recurrence_chunk"] = start_output
                             kda(
                                 group_input_vmem,
                                 group_input_vmem,
@@ -17549,6 +17675,10 @@ def stack(
                                               or verify8_dp2 and batch_size == 16),
                                 live_ref=live_ref if plain_dp2 and batch_size > 32 or verify4_dp2 and batch_size >= 64 else None,
                                 output_after_select=scores_over_output,
+                                region_b_started=mla_region_b_in_tail,
+                                # With the region-B loads in the previous tail, the output projection's copy waits for
+                                # the scores too: out of the projections' way, under the select's exchanges.
+                                output_before_select=mla_region_b_in_tail and not scores_over_output,
                                 hand_out=lambda: [copy.start() for copy in copies],
                             )
                             commit_scope = _phase_start("q8_mla_commit")
@@ -18107,6 +18237,7 @@ def stack(
                         routed_stream and not ROUTED_EXPERT_REPACKED and verify_shape in NATIVE_STREAM_EARLY_SHAPES),
                     expert_triple_passes=dp2_shape in STREAM_TRIPLE_PASS_SHAPES,
                     expert_unrolled_quantize=dp2_shape in STREAM_UNROLLED_QUANTIZE_SHAPES,
+                    expert_compact_few_rows=dp2_shape in STREAM_COMPACT_FEW_ROW_SHAPES,
                     routed_send_in_expert_region=(dp2_shape in ROUTED_SEND_REGION_SHAPES
                                                   and (batch_size != 48 or ROUTED_SEND_REGION_PLAIN48)),
                     pipelined_sibling_tail=dp2_request_shape in ROUTED_TAIL_SHARD_PIPELINE_SHAPES,
@@ -18174,7 +18305,7 @@ def stack(
                         STREAM_EXPERT_LOOP_SHAPES if routed_stream else _config().expert_sixteen_row_pass_shapes),
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
-                    after_latent_up=next_kda_region_b if kda_region_b_in_tail else None,
+                    after_latent_up=next_region_b if kda_region_b_in_tail or mla_region_b_in_tail else None,
                     prepare_started=prepare_started,
                     overlap_router_latent=((attention_dp == 2 and batch_size in (128, 256) and sequence_rows == 1)
                                            or verify256_dp2
@@ -18840,8 +18971,12 @@ def stack(
         # The aux capture's copy; with aux_direct_capture also _aux_rows_copies' (send, receive, own).
         tpu.SemaphoreType.DMA((4 if aux_direct_capture else 1,)),
         tpu.SemaphoreType.DMA((dense_slabs,)),
-        tpu.SemaphoreType.DMA((_stream_semaphore_count(
-            {**stream_config, "k_projection": kda_overflow_ring} if kda_region_b_slots else stream_config),)),
+        tpu.SemaphoreType.DMA((_stream_semaphore_count({
+            **stream_config,
+            **({"k_projection": kda_overflow_ring} if kda_region_b_slots else {}),
+            **({"m_qa": (stream_config["m_qa"][0], stream_config["m_qa"][1] + query_down_region_b_slots)}
+               if query_down_region_b_slots else {}),
+        }),)),
         *(
             (
                 # Attention DP: the group's attention input rows, each shard's
