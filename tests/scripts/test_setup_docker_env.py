@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -25,11 +26,18 @@ import tempfile
 import unittest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / ".buildkite" / "scripts" / "setup_docker_env.sh"
+_COPIED_FILES = (
+    ".buildkite/scripts/setup_docker_env.sh",
+    ".buildkite/scripts/cleanup_docker.sh",
+    ".buildkite/release/lib.sh",
+    "docker/build_image.sh",
+)
 _IMAGE_REPO = (
     "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/"
     "vllm-torchtpu-ci/vllm-torchtpu"
 )
+_FULL_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+_REVISION_LABEL = "org.opencontainers.image.revision"
 
 _STUB_TEMPLATE = """#!{python}
 import json
@@ -54,9 +62,13 @@ elif args[:3] == ["meta-data", "get", "TORCHTPU_NIGHTLY_LEG"]:
 """
 
 _DOCKER_BODY = """
-# Simulate cleanup_docker.sh / manifest inspect / pull / build / push / rmi.
+# Simulate cleanup_docker.sh / manifest inspect / pull / build / push / buildx / rmi.
 if args[:1] == ["manifest"]:
     sys.exit({manifest_rc})
+if args[:1] == ["pull"]:
+    sys.exit({pull_rc})
+if args[:1] == ["buildx"]:
+    sys.exit({buildx_rc})
 sys.exit(0)
 """
 
@@ -96,6 +108,26 @@ def _docker_calls(calls: list[dict[str, object]], subcmd: str) -> list[list[str]
     ]
 
 
+def _build_labels(build_args: list[str]) -> list[str]:
+    return [
+        build_args[i + 1]
+        for i, arg in enumerate(build_args)
+        if arg == "--label" and i + 1 < len(build_args)
+    ]
+
+
+def _expected_marker_tag_call(marker_prefix: str, base_tag: str) -> list[str]:
+    return [
+        "buildx",
+        "imagetools",
+        "create",
+        "--prefer-index=false",
+        "-t",
+        f"{_IMAGE_REPO}:{marker_prefix}-{base_tag}",
+        f"{_IMAGE_REPO}:{base_tag}",
+    ]
+
+
 def _meta_sets(calls: list[dict[str, object]]) -> list[tuple[str, str]]:
     return [
         (c["args"][2], c["args"][3])
@@ -123,16 +155,32 @@ class TestSetupDockerEnv(unittest.TestCase):
         target: str = "dev",
         meta_leg: str = "",
         manifest_rc: int = 1,
+        pull_rc: int = 0,
+        buildx_rc: int = 0,
         extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
+            # Run against a throwaway copy so docker/build_image.sh stages its
+            # placeholder vllm/ directory without touching the real checkout.
+            repo_dir = tmp_path / "repo"
+            for rel in _COPIED_FILES:
+                dest = repo_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(_REPO_ROOT / rel, dest)
+
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
             _write_stub(
                 bin_dir, "buildkite-agent", _AGENT_BODY.format(meta_leg=meta_leg)
             )
-            _write_stub(bin_dir, "docker", _DOCKER_BODY.format(manifest_rc=manifest_rc))
+            _write_stub(
+                bin_dir,
+                "docker",
+                _DOCKER_BODY.format(
+                    manifest_rc=manifest_rc, pull_rc=pull_rc, buildx_rc=buildx_rc
+                ),
+            )
             _write_stub(bin_dir, "curl", _CURL_BODY)
 
             log_path = tmp_path / "calls.jsonl"
@@ -144,9 +192,10 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "ACCESS_TOKEN": "fake-token",
                 **(extra_env or {}),
             }
+            script = repo_dir / ".buildkite" / "scripts" / "setup_docker_env.sh"
             proc = subprocess.run(
-                ["bash", str(_SCRIPT), target],
-                cwd=_REPO_ROOT,
+                ["bash", str(script), target],
+                cwd=repo_dir,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -408,6 +457,239 @@ class TestSetupDockerEnv(unittest.TestCase):
         )
         self.assertEqual(_docker_calls(calls, "build"), [])
         self.assertEqual(_meta_sets(calls), [])
+
+    def test_true_main_fresh_build_labels_and_publishes_main_tags(self) -> None:
+        for target, suffix in (("dev", ""), ("prod", "-prod")):
+            with self.subTest(target=target):
+                base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+                base_image = f"{_IMAGE_REPO}:{base_tag}"
+                proc, calls = self._run(
+                    target=target,
+                    manifest_rc=1,
+                    extra_env={
+                        "BUILDKITE_BRANCH": "main",
+                        "BUILDKITE_COMMIT": _FULL_COMMIT,
+                        "BUILDKITE_PULL_REQUEST": "false",
+                        "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                builds = _docker_calls(calls, "build")
+                self.assertEqual(len(builds), 1)
+                self.assertEqual(
+                    _build_labels(builds[0]), [f"{_REVISION_LABEL}={_FULL_COMMIT}"]
+                )
+                self.assertEqual(
+                    [args[1] for args in _docker_calls(calls, "push")], [base_image]
+                )
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [_expected_marker_tag_call("main", base_tag)],
+                )
+                subcmds = [
+                    c["args"][0]
+                    for c in calls
+                    if c["cmd"] == "docker"
+                    and isinstance(c["args"], list)
+                    and c["args"]
+                ]
+                self.assertLess(subcmds.index("push"), subcmds.index("buildx"))
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
+
+    def test_true_main_reuse_fast_path_publishes_main_tags_without_building(
+        self,
+    ) -> None:
+        for target, suffix, pr_env in (
+            ("dev", "", {}),
+            ("prod", "-prod", {"BUILDKITE_PULL_REQUEST": "false"}),
+        ):
+            with self.subTest(target=target):
+                base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+                base_image = f"{_IMAGE_REPO}:{base_tag}"
+                proc, calls = self._run(
+                    target=target,
+                    manifest_rc=0,
+                    extra_env={
+                        "BUILDKITE_BRANCH": "main",
+                        "BUILDKITE_COMMIT": _FULL_COMMIT,
+                        **pr_env,
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(
+                    _docker_calls(calls, "manifest"),
+                    [["manifest", "inspect", base_image]],
+                )
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [_expected_marker_tag_call("main", base_tag)],
+                )
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
+
+    def test_marker_tag_publish_failure_warns_and_keeps_build_green(self) -> None:
+        base_tag = f"{_FULL_COMMIT}-vllmsha123"
+        base_image = f"{_IMAGE_REPO}:{base_tag}"
+        proc, calls = self._run(
+            manifest_rc=0,
+            buildx_rc=1,
+            extra_env={"BUILDKITE_BRANCH": "main", "BUILDKITE_COMMIT": _FULL_COMMIT},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("Failed to publish CI marker tag", proc.stderr)
+        self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", base_image)])
+
+    def test_opt_in_non_fork_pr_publishes_pr_marker_tag(self) -> None:
+        base_tag = f"{_FULL_COMMIT}-vllmsha123"
+        base_image = f"{_IMAGE_REPO}:{base_tag}"
+        for label, repo_url, labels in (
+            (
+                "https_repo_comma_labels",
+                "https://github.com/vllm-project/vllm-torchtpu.git",
+                "ready, run-ubench-eval",
+            ),
+            (
+                "ssh_repo_newline_labels",
+                "git@github.com:vllm-project/vllm-torchtpu.git",
+                "ready\nrun-ubench-eval\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    manifest_rc=0,
+                    extra_env={
+                        "BUILDKITE_BRANCH": "joeywan/feature",
+                        "BUILDKITE_COMMIT": _FULL_COMMIT,
+                        "BUILDKITE_PULL_REQUEST": "4321",
+                        "BUILDKITE_PULL_REQUEST_REPO": repo_url,
+                        "BUILDKITE_PULL_REQUEST_LABELS": labels,
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [_expected_marker_tag_call("pr-4321", base_tag)],
+                )
+                self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", base_image)])
+
+    def test_untrusted_or_unlabeled_pr_skips_pr_marker_tag(self) -> None:
+        pr_base_env = {
+            "BUILDKITE_BRANCH": "feat/topic",
+            "BUILDKITE_COMMIT": _FULL_COMMIT,
+            "BUILDKITE_PULL_REQUEST": "4321",
+            "BUILDKITE_PULL_REQUEST_REPO": (
+                "https://github.com/vllm-project/vllm-torchtpu.git"
+            ),
+            "BUILDKITE_PULL_REQUEST_LABELS": "ready,run-ubench-eval",
+        }
+        skip_cases = (
+            ("missing_repo_fails_closed", {"BUILDKITE_PULL_REQUEST_REPO": ""}),
+            (
+                "fork_repo_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "https://github.com/external-fork/vllm-torchtpu.git"
+                    )
+                },
+            ),
+            ("missing_opt_in_label", {"BUILDKITE_PULL_REQUEST_LABELS": "ready"}),
+            (
+                "substring_label_not_matched",
+                {"BUILDKITE_PULL_REQUEST_LABELS": "dry-run-ubench-eval-2"},
+            ),
+            (
+                "non_numeric_pr",
+                {"BUILDKITE_PULL_REQUEST": "not-a-number"},
+            ),
+        )
+        for name, overrides in skip_cases:
+            with self.subTest(case=name):
+                proc, calls = self._run(
+                    manifest_rc=0,
+                    extra_env={**pr_base_env, **overrides},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(_docker_calls(calls, "buildx"), [])
+
+    def test_short_commit_fresh_build_omits_revision_label(self) -> None:
+        proc, calls = self._run(
+            manifest_rc=1,
+            extra_env={
+                "BUILDKITE_BRANCH": "feat/local",
+                "BUILDKITE_COMMIT": "deadbeef",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        builds = _docker_calls(calls, "build")
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(_build_labels(builds[0]), [])
+        self.assertEqual(_docker_calls(calls, "buildx"), [])
+
+    def test_non_main_or_override_builds_skip_main_tags(self) -> None:
+        custom_image = f"{_IMAGE_REPO}:prebuilt-image"
+        main_env = {"BUILDKITE_BRANCH": "main", "BUILDKITE_COMMIT": _FULL_COMMIT}
+        skip_cases = (
+            ("pr_build_on_main", "dev", 1, {"BUILDKITE_PULL_REQUEST": "1234"}),
+            ("merge_queue", "dev", 0, {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"}),
+            ("non_main_branch", "dev", 0, {"BUILDKITE_BRANCH": "feat/topic"}),
+            ("tag_build", "dev", 0, {"BUILDKITE_TAG": "v0.30.0"}),
+            ("ci_image_override_dev", "dev", 0, {"CI_IMAGE": custom_image}),
+            ("ci_image_override_prod", "prod", 0, {"CI_IMAGE": custom_image}),
+            ("vllm_commit_override", "dev", 0, {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
+            (
+                "vllm_canary_slug",
+                "dev",
+                0,
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
+            ),
+            ("vllm_canary_suite", "dev", 0, {"CI_SUITE": "vllm-canary"}),
+            ("legacy_integration_suite", "dev", 0, {"CI_SUITE": "integration"}),
+            (
+                "dev_sandbox_slug",
+                "dev",
+                0,
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev"},
+            ),
+            ("legacy_torchtpu_nightly", "dev", 0, {"TORCHTPU_NIGHTLY": "1"}),
+            ("unresolved_head_commit", "dev", 0, {"BUILDKITE_COMMIT": "HEAD"}),
+        )
+        for name, target, manifest_rc, overrides in skip_cases:
+            with self.subTest(case=name):
+                proc, calls = self._run(
+                    target=target,
+                    manifest_rc=manifest_rc,
+                    extra_env={**main_env, **overrides},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(_docker_calls(calls, "buildx"), [])
+                if manifest_rc == 1:
+                    self.assertEqual(
+                        _build_labels(_docker_calls(calls, "build")[0]),
+                        [f"{_REVISION_LABEL}={_FULL_COMMIT}"],
+                    )
+                if name == "ci_image_override_dev":
+                    self.assertEqual(
+                        _meta_sets(calls), [("CI_IMAGE_TAG", custom_image)]
+                    )
+
+        with self.subTest(case="wheel_canary_labels_base_without_main_tags"):
+            proc, calls = self._run(
+                meta_leg="torch-tpu",
+                manifest_rc=1,
+                pull_rc=1,
+                extra_env={**main_env, "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev9"},
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(_docker_calls(calls, "buildx"), [])
+            self.assertEqual(
+                _build_labels(_docker_calls(calls, "build")[0]),
+                [f"{_REVISION_LABEL}={_FULL_COMMIT}"],
+            )
 
 
 if __name__ == "__main__":
