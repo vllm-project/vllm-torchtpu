@@ -21,6 +21,7 @@ vllm-torchtpu step, and verify_built_wheel on a local version.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import importlib.util
 import io
 import os
@@ -29,33 +30,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
 from collections.abc import Mapping, Sequence
+from typing import Any
+from unittest import mock
 
 import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BUILDKITE = _REPO_ROOT / ".buildkite"
+_SCRIPTS_DIR = _BUILDKITE / "scripts"
 
-
-def _load(name: str) -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        name, _BUILDKITE / "scripts" / f"{name}.py"
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    # dataclasses looks the module up by name while the class is being made.
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        del sys.modules[name]
-    return module
-
-
-wheel_utils = _load("wheel_utils")
-tpu_generations = _load("tpu_generations")
+_spec = importlib.util.spec_from_file_location(
+    "wheel_utils", _SCRIPTS_DIR / "wheel_utils.py"
+)
+assert _spec is not None and _spec.loader is not None
+wheel_utils = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(wheel_utils)
 
 # A buildkite-agent that keeps meta-data as files under $STUB_DIR/meta and logs
 # each call with the directory it was made from.
@@ -90,10 +81,11 @@ echo "version=$1 vllm=${VLLM_REF_OVERRIDE:-pin}" >> "${STUB_DIR}/build.log"
 """
 # A uv whose `venv` makes a venv with a python3 that sees only the venv's own
 # packages, and whose `pip install` puts there what $STUB_INSTALL names: the two
-# packages and their metadata ("full"), without vllm_torchtpu ("no-core"), or
-# with another version of vllm-torchtpu-core ("old-core").
+# packages and their metadata ("full"), without vllm_torchtpu ("no-core"), with
+# another version of vllm-torchtpu-core ("old-core"), or without the vllm
+# command ("no-cli"). Each call is logged after the UV_TORCH_BACKEND it ran with.
 _UV = """#!/bin/bash
-echo "$*" >> "${STUB_DIR}/uv.log"
+echo "[${UV_TORCH_BACKEND:-}] $*" >> "${STUB_DIR}/uv.log"
 case "$1" in
     venv)
         venv="${!#}"
@@ -120,8 +112,10 @@ case "$1" in
             mkdir -p "${site}/vllm_torchtpu"
             touch "${site}/vllm_torchtpu/__init__.py"
         fi
-        printf '#!/bin/bash\\n' > "${venv}/bin/vllm"
-        chmod +x "${venv}/bin/vllm"
+        if [[ "${STUB_INSTALL}" != "no-cli" ]]; then
+            printf '#!/bin/bash\\n' > "${venv}/bin/vllm"
+            chmod +x "${venv}/bin/vllm"
+        fi
         ;;
 esac
 """
@@ -142,6 +136,18 @@ exit "${STUB_BENCH_EXIT:-0}"
 
 
 class TestWheelLaneScripts(unittest.TestCase):
+    gens: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # As test_tpu_generations.py loads it: taken out of sys.modules
+        # afterwards only if this class put it there.
+        if "tpu_generations" not in sys.modules:
+            cls.addClassCleanup(sys.modules.pop, "tpu_generations", None)
+        with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
+            cls.gens = importlib.import_module("tpu_generations")
+
     def setUp(self) -> None:
         self.tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.stub = self.tmp / "stub"
@@ -346,11 +352,13 @@ class TestWheelLaneScripts(unittest.TestCase):
             verify("0.0.0+000123456789", "0.0.0+000123456789")
 
     def _smoke(self, **env: str) -> subprocess.CompletedProcess[str]:
-        """Run smoke_test_wheels.sh from a checkout whose PYTHONPATH names it,
-        as the CI image's does, with stubs for uv and run_benchmarks.sh."""
-        uv = self.stub / "bin" / "uv"
-        uv.write_text(_UV, encoding="utf-8")
-        uv.chmod(0o755)
+        """Run smoke_test_wheels.sh as the CI image does: from a checkout that
+        PYTHONPATH names, with a vllm of the image's own on PATH. uv and
+        run_benchmarks.sh are stubs."""
+        for name, body in (("uv", _UV), ("vllm", "#!/bin/bash\n")):
+            path = self.stub / "bin" / name
+            path.write_text(body, encoding="utf-8")
+            path.chmod(0o755)
         root = self._tree(
             ["release/smoke_test_wheels.sh"],
             {
@@ -363,6 +371,8 @@ class TestWheelLaneScripts(unittest.TestCase):
             cwd=root,
             **{
                 "PYTHONPATH": str(root),
+                # Not the install guide's backend, which the script must set.
+                "UV_TORCH_BACKEND": "other",
                 "ARTIFACTS_DIR": "perf_eval_results",
                 "STUB_PYTHON": sys.executable,
                 "STUB_INSTALL": "full",
@@ -387,10 +397,11 @@ class TestWheelLaneScripts(unittest.TestCase):
         # The wheels of the build, installed as the install guide says.
         self.assertIn("artifact download dist/* .", self._log("agent.log"))
         venv, install = self._log("uv.log").splitlines()
-        self.assertRegex(venv, r"^venv --python 3\.12 \S+/venv$")
+        self.assertRegex(venv, r"^\[other\] venv --python 3\.12 \S+/venv$")
+        # torch and torchvision from the PyTorch CPU index.
         self.assertRegex(
             install,
-            r"^pip install --no-config --python \S+/venv/bin/python "
+            r"^\[cpu\] pip install --no-config --python \S+/venv/bin/python "
             r"--find-links \S+/dist vllm-torchtpu==1\.2\.3$",
         )
         # The server runs outside the checkout, without the image's PYTHONPATH
@@ -412,21 +423,25 @@ class TestWheelLaneScripts(unittest.TestCase):
             ),
             ({"STUB_RESULT": '{"completed": 320}'}, "not every request completed"),
             ({}, "no result file"),
-            (
-                {
-                    "STUB_RESULT": '{"completed": 320, "num_prompts": 320}',
-                    "STUB_BENCH_EXIT": "1",
-                },
-                "",
-            ),
         ):
             with self.subTest(env=env):
                 failed = self._smoke(**env)
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertIn(error, failed.stderr)
 
+        # A failed run_benchmarks.sh fails the step with its exit code, before
+        # any result is read. The message is run_benchmarks.sh's own, which the
+        # stub does not print, so only the exit code is checked.
+        failed = self._smoke(
+            STUB_RESULT='{"completed": 320, "num_prompts": 320}', STUB_BENCH_EXIT="3"
+        )
+        self.assertEqual(failed.returncode, 3)
+        self.assertNotIn("requests completed", failed.stdout)
+
     def test_smoke_test_serves_nothing_unless_the_venv_has_the_wheels(self) -> None:
         for install, error in (
+            # The only vllm on PATH is the image's.
+            ("no-cli", f"vllm on PATH is '{self.stub}/bin/vllm', not the venv's"),
             ("no-core", "vllm_torchtpu is not installed in the venv"),
             ("old-core", "vllm-torchtpu-core is 1.2.2, not 1.2.3"),
         ):
@@ -453,11 +468,27 @@ class TestWheelLaneScripts(unittest.TestCase):
         self.assertEqual(
             step["commands"], [f"{run} bash .buildkite/release/smoke_test_wheels.sh"]
         )
-        # One v7x chip, on the fleet the TPU lanes run on.
+        # One v7x chip, in a pod of the fleet the TPU lanes run on.
         self.assertEqual(step["agents"], {"queue": "kube"})
-        v7x = tpu_generations.TPU_V7X
-        self.assertEqual(step["env"]["SHAPE"], v7x.shape_single)
-        self.assertEqual(step["env"]["TPU_ACCELERATOR_TYPE"], v7x.accelerator_type)
+        self.assertEqual(
+            step["plugins"], [{"kubernetes": {"podTemplate": "tpu-launcher"}}]
+        )
+        v7x = self.gens.TPU_V7X
+        self.assertEqual(
+            step["env"],
+            {
+                "SHAPE": v7x.shape_single,
+                "TPU_ACCELERATOR_TYPE": v7x.accelerator_type,
+                # An hour with the chip; the step's timeout is the TPU lanes',
+                # which also covers the wait for it.
+                "TPU_MAX_RUNTIME_SECONDS": "3600",
+                # The pod uploads the script's results from here.
+                "ARTIFACTS_DIR": "perf_eval_results",
+            },
+        )
+        self.assertEqual(step["timeout_in_minutes"], 1440)
+        # Only on a build that runs TPU lanes (test_bootstrap.py has the builds).
+        self.assertEqual(step["if"], '"${BUILD_RUNS_TPU:-1}" == "1"')
         # The config the script names.
         script = (_BUILDKITE / "release/smoke_test_wheels.sh").read_text(
             encoding="utf-8"

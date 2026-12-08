@@ -1768,6 +1768,42 @@ class TestBootstrapUnits(unittest.TestCase):
         for _, content, _ in (*oncall_full.uploads[1:], *oncall_stage1.uploads):
             self.assertNotIn('build.env("NIGHTLY")', content)
 
+    def test_wheel_smoke_test_runs_only_on_a_build_that_runs_tpu(self) -> None:
+        # The step is in stage 0, which every suite with the wheel lane uploads,
+        # and holds a TPU chip: its `if` keeps it off the builds that run no TPU.
+        def smoke_if(rec: _RunRecorder) -> str:
+            (content,) = [c for tag, c, _ in rec.uploads if tag == "build_wheels"]
+            (group,) = yaml.safe_load(content)["steps"]
+            (step,) = [s for s in group["steps"] if s["key"] == "smoke_test_wheels"]
+            return step["if"]
+
+        pr = {"BUILDKITE_PULL_REQUEST": "42"}
+        post_merge = {
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_SOURCE": "webhook",
+            "BUILDKITE_MESSAGE": "fix: tweak (#99)",
+        }
+        for name, env, labels, runs_tpu in (
+            ("default", {}, (), True),
+            ("nightly", {"NIGHTLY": "1"}, (), True),
+            ("pr", {**pr, "BUILDKITE_BUILD_AUTHOR_EMAIL": "a@example.com"}, (), True),
+            ("/ci run", {"CI_RUN_TPU": "1"}, (), True),
+            ("post-merge", post_merge, (), True),
+            # pr+cpu-only.
+            (
+                "skip-tpu-ci",
+                {**pr, "BUILDKITE_PULL_REQUEST_LABELS": "ready,skip-tpu-ci"},
+                (),
+                False,
+            ),
+            ("skip-tpu-ci post-merge", post_merge, ("skip-tpu-ci",), False),
+            ("/ci precheck", {"CI_PRECHECK": "1", "CI_RUN_TPU": "1"}, (), False),
+            ("pr push after cutover", {**pr, "CI_PR_PUSH_CPU_ONLY": "1"}, (), False),
+        ):
+            with self.subTest(build=name):
+                rec = self._run_bootstrap(env, labels=labels)
+                self.assertEqual(smoke_if(rec), f'"{int(runs_tpu)}" == "1"')
+
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
         # ["build_wheels", "cpu", "build"].

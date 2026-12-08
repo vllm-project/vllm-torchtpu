@@ -73,6 +73,9 @@ checks that they resolve together from PyPI (`release/check_wheels.sh`). Its
 last step (`release/smoke_test_wheels.sh`) then installs the wheels into a new
 venv in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
 completes; the pod runs the CI image, so the step waits for the image build.
+That step is the one TPU step of stage 0, kept in this lane so the wheel steps
+stay one chain. It runs only on a build that runs TPU lanes, so `pr+cpu-only`
+builds still use no TPU.
 vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane

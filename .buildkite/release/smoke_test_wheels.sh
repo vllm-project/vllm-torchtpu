@@ -32,7 +32,7 @@ source "${SCRIPT_DIR}/lib.sh"
 CONFIG="qwen3-0.6b-tp1"
 VERSION="$(release_version)"
 WORK="$(mktemp -d)"
-trap 'rm -rf "${WORK}"' EXIT
+trap 'rm -rf "${WORK:?}"' EXIT
 
 # The pod uploads what is under ARTIFACTS_DIR (kubernetes/run.sh), which is
 # relative to the directory the step starts in.
@@ -42,7 +42,7 @@ if [[ -n "${ARTIFACTS_DIR:-}" ]]; then
     [[ "${RESULTS}" == /* ]] || RESULTS="${PWD}/${RESULTS}"
 fi
 # Only this run's result files are read below.
-rm -rf "${RESULTS}"
+rm -rf "${RESULTS:?}"
 
 unset PYTHONPATH
 cd "${WORK}"
