@@ -178,6 +178,8 @@ def test_switch_defaults_keep_the_dcp4_tree():
         ("TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_ANY_SHAPE", False),
         ("TPU_HBM_PIN_OPERANDS", False),
         ("TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE", True),
+        ("TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES", False),
+        ("TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES", False),
         ("TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", True),
         ("TPU_MINIMAX_M3_REASONING_FAST_SEARCH", True),
         ("TPU_DRAFT_DCP_SHARED_RANK_BUFFER", True),
@@ -231,3 +233,17 @@ def test_fold_wide_combine_switch(monkeypatch):
     assert S._fold_cols(384, 1536) == 512
     _set(monkeypatch, "TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE", False)
     assert S._fold_cols(128, 1536) == 512
+
+
+def test_fused_decode_switch_helpers(monkeypatch):
+    """The fused DCP-2 decode's early first copies and late tiles follow
+    their switches (the c32 point sets both)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused as F
+
+    for on in (False, True):
+        _set(monkeypatch, "TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES", on)
+        _set(monkeypatch, "TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES", on)
+        assert F._early_copies_enabled() is on
+        assert F._late_tiles_enabled() is on
+    monkeypatch.setattr(F, "_EARLY_FIRST_COPIES", False)
+    assert F._early_copies_enabled() is False
