@@ -413,7 +413,7 @@ def _substitute_placeholder_token(
 ):
     """Substitute placeholder tokens from TPU for async scheduler.
 
-    Padding scheme (set up by `_apply_async_token_substitution`):
+    Padding scheme (set up by `_pad_and_stage_substitution_indices`):
       - `token_in_tpu_cur_input_indices`: real-slot indices followed by all
         other indices in ascending order; the tail entries re-target slots
         that should keep their current values.
@@ -454,6 +454,43 @@ def _substitute_placeholder_token(
     update_values = torch.where(mask, new_token_values, original_values)
     input_ids.scatter_(0, token_in_tpu_cur_input_indices, update_values)
     return input_ids
+
+
+def _pad_and_stage_substitution_indices(
+    runner: "TPUModelRunner",
+    num_tokens: int,
+    token_in_tpu_cur_input_indices: np.ndarray,
+    token_in_tpu_pre_next_tokens_indices: np.ndarray,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad the two index arrays to `num_tokens` with the padding scheme of
+    `_substitute_placeholder_token` and upload them through `stage_h2d_upload`.
+
+    Both padded arrays are host tensors built for this call; staging keeps
+    them alive until the runner's next `_wait_input_staging_fence()`.
+    """
+    idx_pad_len = num_tokens - len(token_in_tpu_cur_input_indices)
+    _missing_mask = np.ones(num_tokens, dtype=bool)
+    _missing_mask[token_in_tpu_cur_input_indices] = False
+    missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
+    padded_token_in_tpu_cur_input_indices = np.concatenate(
+        (token_in_tpu_cur_input_indices, missing_values)
+    )
+
+    padded_token_in_tpu_pre_next_tokens_indices = np.pad(
+        token_in_tpu_pre_next_tokens_indices,
+        (0, idx_pad_len),
+        mode="constant",
+        constant_values=-1,
+    )
+
+    return (
+        stage_h2d_upload(
+            runner, torch.from_numpy(padded_token_in_tpu_cur_input_indices)
+        ),
+        stage_h2d_upload(
+            runner, torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices)
+        ),
+    )
 
 
 logger = init_logger(__name__)
@@ -2834,51 +2871,25 @@ class TPUModelRunner(GPUModelRunner):
                 cur_input_indices = self._cached_cur_input_indices
                 pre_next_tokens_indices = self._cached_pre_next_tokens_indices
             else:
-                idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-                _missing_mask = np.ones(len(input_ids), dtype=bool)
-                _missing_mask[token_in_tpu_cur_input_indices] = False
-                missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-                padded_token_in_tpu_cur_input_indices = np.concatenate(
-                    (token_in_tpu_cur_input_indices, missing_values)
-                )
-
-                padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                    token_in_tpu_pre_next_tokens_indices,
-                    (0, idx_pad_len),
-                    mode="constant",
-                    constant_values=-1,
-                )
-
-                cur_input_indices = stage_h2d_upload(
-                    self, torch.from_numpy(padded_token_in_tpu_cur_input_indices)
-                )
-                pre_next_tokens_indices = stage_h2d_upload(
-                    self, torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices)
+                cur_input_indices, pre_next_tokens_indices = (
+                    _pad_and_stage_substitution_indices(
+                        self,
+                        len(input_ids),
+                        token_in_tpu_cur_input_indices,
+                        token_in_tpu_pre_next_tokens_indices,
+                    )
                 )
                 self._cached_subst_key = subst_key
                 self._cached_cur_input_indices = cur_input_indices
                 self._cached_pre_next_tokens_indices = pre_next_tokens_indices
         else:
-            idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-            _missing_mask = np.ones(len(input_ids), dtype=bool)
-            _missing_mask[token_in_tpu_cur_input_indices] = False
-            missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-            padded_token_in_tpu_cur_input_indices = np.concatenate(
-                (token_in_tpu_cur_input_indices, missing_values)
-            )
-
-            padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                token_in_tpu_pre_next_tokens_indices,
-                (0, idx_pad_len),
-                mode="constant",
-                constant_values=-1,
-            )
-
-            cur_input_indices = stage_h2d_upload(
-                self, torch.from_numpy(padded_token_in_tpu_cur_input_indices)
-            )
-            pre_next_tokens_indices = stage_h2d_upload(
-                self, torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices)
+            cur_input_indices, pre_next_tokens_indices = (
+                _pad_and_stage_substitution_indices(
+                    self,
+                    len(input_ids),
+                    token_in_tpu_cur_input_indices,
+                    token_in_tpu_pre_next_tokens_indices,
+                )
             )
 
         return _substitute_placeholder_token(
