@@ -34,6 +34,31 @@ from vllm_torchtpu.runner import (
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 
 
+class _FakeProcessor(torch.nn.Module):
+    def __init__(
+        self,
+        *,
+        org_vocab_size: int = 248320,
+        vocab_size: int | None = None,
+        scale: float = 1.0,
+        soft_cap: float | None = None,
+    ):
+        super().__init__()
+        self.logits_as_input = False
+        self.soft_cap = soft_cap
+        self.scale = scale
+        self.org_vocab_size = org_vocab_size
+        self.vocab_size = org_vocab_size if vocab_size is None else vocab_size
+        self.last_bias = None
+
+    def get_top_tokens(self, *_a, **_k):
+        return None
+
+    def _get_logits(self, h, _head, embedding_bias=None, **_k):
+        self.last_bias = embedding_bias
+        return h
+
+
 class _FakeHead(torch.nn.Module):
     def __init__(
         self,
@@ -42,26 +67,29 @@ class _FakeHead(torch.nn.Module):
         start: int = 0,
         end: int = 31040,
         padding: int = 0,
+        added: int = 0,
         org_vocab_size: int = 248320,
+        vocab_size: int | None = None,
         scale: float = 1.0,
         soft_cap: float | None = None,
+        bias: torch.Tensor | None = None,
     ):
         super().__init__()
         self.lm_head = SimpleNamespace(
             tp_size=tp_size,
+            bias=bias,
             shard_indices=SimpleNamespace(
                 org_vocab_start_index=start,
                 org_vocab_end_index=end,
                 num_org_vocab_padding=padding,
+                num_added_elements=added,
             ),
         )
-        self.logits_processor = SimpleNamespace(
-            get_top_tokens=lambda *_a, **_k: None,
-            _get_logits=lambda h, *_a, **_k: h,
-            logits_as_input=False,
-            soft_cap=soft_cap,
-            scale=scale,
+        self.logits_processor = _FakeProcessor(
             org_vocab_size=org_vocab_size,
+            vocab_size=vocab_size,
+            scale=scale,
+            soft_cap=soft_cap,
         )
 
 
@@ -98,6 +126,30 @@ class TestVpsWiring:
         assert vps_wiring.resolve_vps_head(_FakeHead(padding=16), 160, 32)[0] is None
         assert vps_wiring.resolve_vps_head(_FakeHead(scale=0.5), 160, 32)[0] is None
         assert vps_wiring.resolve_vps_head(_FakeHead(end=160 * 32), 160, 32)[0] is None
+        # Padded trailing shard: rank 0 sees padding=0, org_vocab_size != tp*width.
+        assert (
+            vps_wiring.resolve_vps_head(
+                _FakeHead(org_vocab_size=248300), 160, 32
+            )[0]
+            is None
+        )
+        # Added tokens on shard rejected.
+        assert vps_wiring.resolve_vps_head(_FakeHead(added=4), 160, 32)[0] is None
+
+        # Custom non-passthrough compute_logits rejected.
+        class _CustomLogits(_FakeHead):
+            def compute_logits(self, hidden_states):
+                return hidden_states + 1
+
+        assert vps_wiring.resolve_vps_head(_CustomLogits(), 160, 32)[0] is None
+
+        # local_logits forwards lm_head.bias.
+        bias = torch.ones(4)
+        biased = _FakeHead(bias=bias)
+        vh_b, _ = vps_wiring.resolve_vps_head(biased, 160, 32)
+        assert vh_b is not None
+        vps_wiring.local_logits(vh_b, torch.zeros((2, 4)))
+        assert biased.logits_processor.last_bias is bias
 
     def test_step_eligible(self):
         batch = SimpleNamespace(

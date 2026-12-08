@@ -45,12 +45,10 @@ CAP = 64
 
 
 def _tp_rank() -> int:
-    try:
-        from vllm.distributed import get_tensor_model_parallel_rank
+    from vllm_torchtpu.distributed.dcp import get_tp_group_or_none
 
-        return int(get_tensor_model_parallel_rank())
-    except Exception:  # noqa: BLE001 - no TP group (tests, single chip)
-        return 0
+    g = get_tp_group_or_none()
+    return 0 if g is None else int(g.rank_in_group)
 
 
 def gather(vec: list[int]) -> list[list[int]]:
@@ -59,13 +57,12 @@ def gather(vec: list[int]) -> list[list[int]]:
     Returns ``[list(vec)]`` when no TP group is initialized or ``world_size <= 1``.
     Raises ``RuntimeError`` on collective failure (fail-stop).
     """
-    try:
-        from vllm.distributed.parallel_state import get_tp_group
+    from vllm_torchtpu.distributed.dcp import get_tp_group_or_none
 
-        g = get_tp_group()
-        world = int(getattr(g, "world_size", 1))
-    except Exception:  # noqa: BLE001 - no TP group (tests, single chip)
+    g = get_tp_group_or_none()
+    if g is None:
         return [list(vec)]
+    world = int(g.world_size)
     if world <= 1:
         return [list(vec)]
     t = torch.tensor([int(v) for v in vec], dtype=torch.int64)
