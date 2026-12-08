@@ -7612,6 +7612,9 @@ class TPUModelRunner(GPUModelRunner):
 
         self._mk_engine = mk_engine.maybe_create(self)
         self._mk_plant = mk_plant.maybe_create()
+        from vllm_torchtpu.runner import page0_probe
+
+        page0_probe.install(self)
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.

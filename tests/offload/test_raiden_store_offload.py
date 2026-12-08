@@ -1321,6 +1321,36 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         with patch.object(OffloadingConnectorScheduler, "update_connector_output"):
             sched.update_connector_output(output)
 
+    def test_a_restore_onto_the_null_block_is_refused_under_the_megakernel(self):
+        """With TPU_MK_ENGINE the offload restore refuses device block 0 (the
+        pools' zero page the decode megakernel reads) before it submits the
+        load; without it the load is submitted as before."""
+        from vllm_torchtpu import mk_envs
+
+        manager = make_manager(FakeKVCacheStore())
+        manager.submit_load_job = MagicMock()
+        sched = self._make_scheduler(manager)
+        with patch.object(mk_envs, "TPU_MK_ENGINE", True, create=True):
+            with self.assertRaisesRegex(
+                AssertionError, "the offload restore writes block 0"
+            ):
+                self._build_meta(
+                    sched,
+                    self._stock_meta(
+                        load_jobs={3: self._load_job([_key(0), _key(1)], [7, 0])}
+                    ),
+                )
+            manager.submit_load_job.assert_not_called()
+            self._build_meta(
+                sched, self._stock_meta(load_jobs={4: self._load_job([_key(0)], [7])})
+            )
+            self.assertEqual(manager.submit_load_job.call_count, 1)
+        with patch.object(mk_envs, "TPU_MK_ENGINE", False, create=True):
+            self._build_meta(
+                sched, self._stock_meta(load_jobs={5: self._load_job([_key(0)], [0])})
+            )
+        self.assertEqual(manager.submit_load_job.call_count, 2)
+
     def test_store_jobs_parked_until_all_ranks_fence(self):
         store = FakeKVCacheStore()
         manager = make_manager(store)

@@ -428,11 +428,17 @@ def test_begin_step_keeps_the_admitted_steps_request_ids():
     eng.by_reqs, eng._step_reqs = {}, 0
     eng._pending = eng._force = None
     eng.steps = {64: None}
+    eng.geometry = MT.TableGeometry.for_cap(
+        ctx_cap=131072, num_pages=4096, page=256, dcp=1, interleave=1, member=0
+    )
     ids = [f"r{i}" for i in range(16)]
+    # (every block table entry block 7: no step writes block 0)
+    table = torch.full((16, 512), 7, dtype=torch.int32)
     ib = types.SimpleNamespace(
         req_id_to_index={r: 15 - i for i, r in enumerate(ids)},
         num_computed_tokens_cpu=np.full(16, 86000),
         num_prompt_tokens=np.full(16, 83968),
+        block_table=[types.SimpleNamespace(get_cpu_tensor=lambda: table)],
     )
     runner = types.SimpleNamespace(input_batch=ib, num_tokens_paddings=[64])
     sched = types.SimpleNamespace(

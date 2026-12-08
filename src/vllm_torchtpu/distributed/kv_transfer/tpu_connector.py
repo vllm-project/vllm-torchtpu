@@ -67,7 +67,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
-from vllm_torchtpu import fold_envs
+from vllm_torchtpu import fold_envs, mk_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -93,6 +93,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.mk_tables import assert_off_null_page
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -2034,6 +2035,12 @@ class TPURaidenConnectorScheduler:
             mamba_state_block_ids = _select_committed_mamba_blocks(
                 mamba_block_ids, self._stage3_mamba_num_speculative_blocks
             )
+        # (the allocator's blocks of the request, never its null block,
+        # which the decode megakernel reads as the pools' zero page; the
+        # fold's targets are these blocks, and its scratch is the top of the
+        # pool, kept out of the scheduler's blocks)
+        if mk_envs.TPU_MK_ENGINE:
+            assert_off_null_page(local_block_ids, "the prefill-to-decode fill")
         if _raiden_glm_dcp_fold():
             self._stage3_fold_emit(
                 request,

@@ -132,6 +132,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu import mk_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.metrics import (
@@ -147,6 +148,7 @@ from vllm_torchtpu.offload.raiden_store import (
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
 )
+from vllm_torchtpu.runner.mk_tables import assert_off_null_page
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -816,6 +818,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 len(device_block_ids),
                 len(src_spec.keys),
             )
+            # (the allocator's blocks of the request, never its null block,
+            # which the decode megakernel reads as the pools' zero page)
+            if mk_envs.TPU_MK_ENGINE:
+                assert_off_null_page(device_block_ids, "the offload restore")
             manager.submit_load_job(
                 job_id,
                 src_spec.keys,

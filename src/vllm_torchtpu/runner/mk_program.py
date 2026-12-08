@@ -141,10 +141,11 @@ def check_share_rule(rule: dict | None, spec: dict | None, rows: int) -> None:
             )
 
 
-def share_positions(sv, spec: dict, ranks: int = 16) -> dict[str, list[int]]:
-    """Each split index kind's share on every rank (the fill spec's
-    share_pos), {} where no kind splits its requests over share ranks. Under
-    "group_extent" every rank's share is one of the deal's shares."""
+def share_positions(sv, spec: dict, ranks: int) -> dict[str, list[int]]:
+    """Each split index kind's share on every one of the step's `ranks` (the
+    fill spec's share_pos), {} where no kind splits its requests over share
+    ranks. Under "group_extent" every rank's share is one of the deal's
+    shares."""
     sc = MT.share_scan(spec)
     if sc is None:
         return {}
@@ -345,12 +346,28 @@ TORCH_DTYPES = {
     "uint8": torch.uint8,
     "int8": torch.int8,
 }
+# Torch dtypes whose element holds several of the program's values along the
+# last axis (torch_tpu hands a float4_e2m1fn_x2 [..., n] to JAX as
+# float4_e2m1fn [..., 2 n]): the values an element holds.
+PACKED = {}
+if hasattr(torch, "float4_e2m1fn_x2"):
+    TORCH_DTYPES["float4_e2m1fn"] = torch.float4_e2m1fn_x2
+    PACKED[torch.float4_e2m1fn_x2] = 2
 
 
 def torch_dtype(dt: Any) -> torch.dtype:
     name = getattr(dt, "name", None) or getattr(dt, "__name__", None) or str(dt)
     name = name.split(".")[-1].strip("'>")
     return TORCH_DTYPES[name]
+
+
+def tp_ranks() -> int:
+    """The step's ranks: the engine's TP group, every rank of which holds a row
+    share of the step and runs the program (the mesh, the row shares and the
+    flag rows a rank are counted over it)."""
+    from vllm.distributed import get_tensor_model_parallel_world_size
+
+    return int(get_tensor_model_parallel_world_size())
 
 
 def _cpu_device():
@@ -911,6 +928,48 @@ def fill(
     return out
 
 
+# The residual forms the cut step serves (the builder's DecodeBuild.res_form, the
+# serve's res_exit): None and "share" / "ahead" on the rank's rows ("res"),
+# "whole" on every row of every rank (res.wa, res.wc). A serve record without
+# res_form (a builder before it) names its form by its exit alone.
+CUT_RES_FORMS = (None, "share", "ahead", "whole")
+RES_FORM_OF_EXIT = {None: None, "pair": "share", "normed": "ahead"}
+RES_WHOLE = ("res.wa", "res.wc")
+
+
+def cut_residual(sv, roles) -> tuple:
+    """(residual form, pair rows, the position of the row-share residual "res"
+    or None) of a cut step's serve record `sv` and operand roles: a form the
+    wrapper does not serve (CUT_RES_FORMS), pair rows that disagree with it, or
+    "res" present in the whole form (or absent in another) refused by name."""
+    # (getattr: a serve record from a builder before res_form / pair_rows names
+    # a row-share form by its exit)
+    form = getattr(sv, "res_form", RES_FORM_OF_EXIT.get(sv.exit))
+    pair_rows = getattr(sv, "pair_rows", "share")
+    if form not in CUT_RES_FORMS:
+        raise ValueError(
+            f"cut step: residual form {form!r} is not one the wrapper serves "
+            f"{CUT_RES_FORMS}"
+        )
+    if (form == "whole") != (pair_rows == "whole"):
+        raise ValueError(
+            f"cut step: residual form {form!r} with pair rows {pair_rows!r}"
+        )
+    res_pos = next(
+        (i for i, r in enumerate(roles) if r[1] == "rows" and r[2] == "res"), None
+    )
+    if (res_pos is None) != (form == "whole"):
+        raise ValueError(
+            f"cut step: residual form {form!r} "
+            f"{'without' if res_pos is None else 'with'} the row-share residual 'res'"
+        )
+    if form == "whole" and {r[2] for r in roles if r[1] == "rows"} & set(
+        RES_WHOLE
+    ) != set(RES_WHOLE):
+        raise ValueError(f"cut step: the whole residual without both of {RES_WHOLE}")
+    return form, pair_rows, res_pos
+
+
 class ProgramOp:
     """The composed decode program wrapped as the adapter's op."""
 
@@ -981,7 +1040,15 @@ class ProgramOp:
         self._oproj_begin(int(get_tensor_model_parallel_rank()))
         cpu = _cpu_device()
         with jax.default_device(cpu) if cpu is not None else _null():
-            sv = MS.Serve(cfg, ranks=16)
+            sv = MS.Serve(cfg, ranks=tp_ranks())
+        # (getattr: a serve record from a builder before res_form)
+        form = getattr(sv, "res_form", None)
+        if form == "whole" or form not in CUT_RES_FORMS:
+            raise ValueError(
+                f"program op: residual form {form!r} is not one it serves (the "
+                f"whole residual res.wa / res.wc is the cut step's, "
+                f"TPU_MK_ENGINE_OP=cut)"
+            )
         self.serve = sv
         self.info["build_s"] = round(time.monotonic() - t0, 1)
         rank = int(get_tensor_model_parallel_rank())
@@ -1005,7 +1072,7 @@ class ProgramOp:
             if n not in set(sv.step_tables())
         }
         check_float_tables(self.info["float_tables"], self.static)
-        if int(st["shard_row0"][0]) != rank * (spec["rows"] // 16):
+        if int(st["shard_row0"][0]) != rank * (spec["rows"] // tp_ranks()):
             raise ValueError(
                 f"rank {rank}: the program's row share starts at "
                 f"{int(st['shard_row0'][0])}"
@@ -1051,7 +1118,7 @@ class ProgramOp:
             if role == "pool":
                 li, what = det
                 t = pools[li][what]
-                if t.dtype != tdt or t.numel() != _numel(shp):
+                if t.dtype != tdt or _values(t) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(t.shape)} {t.dtype}, program {shp} {tdt}"
                     )
@@ -1082,7 +1149,7 @@ class ProgramOp:
                     "s2": "w2_weight_scale_inv",
                 }[what]
                 t = named[f"model.layers.{li}.mlp.experts.routed_experts.{key}"]
-                if t.dtype != tdt or t.numel() != _numel(shp):
+                if t.dtype != tdt or _values(t) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(t.shape)} {t.dtype}, program {shp} {tdt}"
                     )
@@ -1362,7 +1429,7 @@ class ProgramOp:
 
         from vllm_torchtpu.distributed.sharded_jax_op import _callable_cls_and_kwargs
 
-        mesh = get_pallas_mesh(axis_names=(AXIS,), mesh_shape=(16,))
+        mesh = get_pallas_mesh(axis_names=(AXIS,), mesh_shape=(tp_ranks(),))
         built = sv.built
         prog_shapes = [shp for _, shp, _ in sv.inputs]
         n_in = len(sv.inputs)
@@ -1473,7 +1540,7 @@ class ProgramOp:
             self.spec, tables, self.table_lens, self.cos_sin, rank=self.rank_words
         )
         rows = self.spec["rows"]
-        n = rows // 16
+        n = rows // tp_ranks()
         xs: list[torch.Tensor] = []
         for (name, role, det, shp, tdt), a in zip(self.roles, self.args):
             if role == "rows":
@@ -1710,7 +1777,7 @@ class CutOp(ProgramOp):
         share = os.path.join(self.root, "share")
         if os.path.isdir(share):
             self.info["share_links"] = MS.link_share(share)
-        mesh = get_pallas_mesh(axis_names=(AXIS,), mesh_shape=(16,))
+        mesh = get_pallas_mesh(axis_names=(AXIS,), mesh_shape=(tp_ranks(),))
         # The program's page writer by default: stock's takes the pool in
         # another layout, which the step then copies at every cut (F5.1).
         writer = None
@@ -1726,7 +1793,7 @@ class CutOp(ProgramOp):
             self._oproj_begin(int(get_tensor_model_parallel_rank()))
         cpu = _cpu_device()
         with jax.default_device(cpu) if cpu is not None else _null():
-            sv = MS.CutServe(cfg, mesh, ranks=16, index_writer=writer)
+            sv = MS.CutServe(cfg, mesh, ranks=tp_ranks(), index_writer=writer)
         self.serve = sv
         self.info["build_s"] = round(time.monotonic() - t0, 1)
         rank = int(get_tensor_model_parallel_rank())
@@ -1750,7 +1817,7 @@ class CutOp(ProgramOp):
         if why:
             raise ValueError(f"{self.config_path}: the build: {why}")
         self.spec = spec
-        self.share_positions = share_positions(sv, spec)
+        self.share_positions = share_positions(sv, spec, tp_ranks())
         self._union_bind(sv, backbone)
         self._flag_readbacks(sv)
         tabs = dict(sv.static_tables(rank))
@@ -1808,9 +1875,9 @@ class CutOp(ProgramOp):
         self.share0 = (
             int(tabs["shard_row0"][0])
             if "shard_row0" in tabs
-            else rank * (spec["rows"] // 16)
+            else rank * (spec["rows"] // tp_ranks())
         )
-        if not 0 <= self.share0 <= spec["rows"] - spec["rows"] // 16:
+        if not 0 <= self.share0 <= spec["rows"] - spec["rows"] // tp_ranks():
             raise ValueError(
                 f"rank {rank}: the row share starts at {self.share0}, past the "
                 f"step's {spec['rows']} rows"
@@ -1856,7 +1923,7 @@ class CutOp(ProgramOp):
             if role == "pool":
                 li, what = det
                 x = pools[li][what]
-                if x.dtype != tdt or x.numel() != _numel(shp):
+                if x.dtype != tdt or _values(x) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(x.shape)} {x.dtype}, step {shp} {tdt}"
                     )
@@ -1878,7 +1945,7 @@ class CutOp(ProgramOp):
                     "s2": "w2_weight_scale_inv",
                 }[what]
                 x = named[f"model.layers.{li}.mlp.experts.routed_experts.{key}"]
-                if x.dtype != tdt or x.numel() != _numel(shp):
+                if x.dtype != tdt or _values(x) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(x.shape)} {x.dtype}, step {shp} {tdt}"
                     )
@@ -1887,7 +1954,7 @@ class CutOp(ProgramOp):
                 # parameter, or the attention module's tensor, Serve.role)
                 li, src, _what = det
                 x = self._engine_source(src)
-                if x is None or x.dtype != tdt or x.numel() != _numel(shp):
+                if x is None or x.dtype != tdt or _values(x) != _numel(shp):
                     held = None if x is None else (tuple(x.shape), x.dtype)
                     raise ValueError(
                         f"{n}: the engine's {src} is {held}, the step takes {shp} {tdt}"
@@ -1913,7 +1980,7 @@ class CutOp(ProgramOp):
             if (
                 role in ("pool", "index", "expert", "engine")
                 and x is not None
-                and tuple(x.shape) != tuple(shp)
+                and _jax_shape(x) != tuple(int(v) for v in shp)
             ):
                 # The engine's tensor holds the step's elements in the step's
                 # order under another shape: the op reshapes it inside its
@@ -1944,9 +2011,7 @@ class CutOp(ProgramOp):
             self.scale_check("bind")
         self.donate = donate
         self.scratch_bufs = scratch
-        self.res_pos = next(
-            i for i, r in enumerate(self.roles) if r[1] == "rows" and r[2] == "res"
-        )
+        self.res_form, self.pair_rows, self.res_pos = cut_residual(sv, self.roles)
         # The carried gather's planted buffer ("plant:" + its name, the build's
         # emit.PLANT_IN): the part that holds the level fills its own buffer from
         # this operand before the first layer reads it, so it takes the carried
@@ -1958,7 +2023,24 @@ class CutOp(ProgramOp):
             if sv.carried and r[0] == plant_in + sv.carried
         }
         self.carried_short = self._carried_short(sv)
-        self.info["carried"] = "short" if self.carried_short else "plain"
+        # (getattr: a serve record from a builder before carried_cols lays rows)
+        self.carried_cols = (
+            0 if self.carried_short else int(getattr(sv, "carried_cols", 0))
+        )
+        self.carried_width = int(sv.db.hidden) if self.carried_cols else 0
+        if self.carried_cols and self.res_form != "whole":
+            raise ValueError(
+                f"cut step: the carried gather in column blocks with residual "
+                f"form {self.res_form!r}: the row-share residual's column "
+                f"shares are not laid"
+            )
+        self.info["carried"] = (
+            "short"
+            if self.carried_short
+            else f"cols {self.carried_cols}"
+            if self.carried_cols
+            else "plain"
+        )
         rot = backbone.layers[0].self_attn.rotary_emb
         self.cos_sin_host = rot.cos_sin_cache.detach().to("cpu")
         pack = bool(envs.TPU_MK_CUT_ROTARY_PACK)
@@ -2006,10 +2088,15 @@ class CutOp(ProgramOp):
         self.exit, self.pair = sv.exit, list(sv.pair)
         self.out_pos = {o: k for k, o in enumerate(sv.outs)}
         self.xn_pos = next(
-            (i for i, r in enumerate(self.roles) if self.pair and r[0] == self.pair[0]),
+            (
+                i
+                for i, r in enumerate(self.roles)
+                if self.exit == "normed" and self.pair and r[0] == self.pair[0]
+            ),
             None,
         )
         self.info["exit"] = self.exit
+        self.info["res_form"] = self.res_form
         self._flags_bind()
         if envs.TPU_MK_RO_DIGEST:
             self.ro_digest_bind()
@@ -2174,12 +2261,12 @@ class CutOp(ProgramOp):
                 self.rank,
             )
             return
-        self.union = MT.UnionFlags(sv.flag_rows, caps, spec["world"], ranks=16)
+        self.union = MT.UnionFlags(sv.flag_rows, caps, spec["world"], ranks=tp_ranks())
         self.info["union_flags"] = len(self.union.labels)
 
     def _union_output(self, sv, stored) -> int | None:
         """The union flags' place among the stored step's outputs, its out
-        aval checked (int32, [16 x the rows CutServe.flag_rows labels, at
+        aval checked (int32, [ranks x the rows CutServe.flag_rows labels, at
         least the flag word]); None where the step returns none."""
         if self.union is None:
             return None
@@ -2190,7 +2277,9 @@ class CutOp(ProgramOp):
         shp = tuple(int(v) for v in av.shape)
         rows = self._flag_rows()
         side = (self.export_meta or {}).get("flag_rows")
-        if side is not None and 16 * _flag_row_count(side) != (shp[0] if shp else 0):
+        if side is not None and tp_ranks() * _flag_row_count(side) != (
+            shp[0] if shp else 0
+        ):
             # (a record that does not count its own module's rows is not the
             # module's: the output's rows are checked alone)
             logger.warning(
@@ -2211,7 +2300,7 @@ class CutOp(ProgramOp):
         if (
             str(av.dtype) != "int32"
             or len(shp) != 2
-            or shp[0] != 16 * n
+            or shp[0] != tp_ranks() * n
             or shp[1] <= MT.FLAG_RAISED
         ):
             more = ""
@@ -2223,7 +2312,7 @@ class CutOp(ProgramOp):
                 )
             raise ValueError(
                 f"{MT.UNION_FLAGS}: the stored step's output is {list(shp)} "
-                f"{av.dtype}, not int32 [{16 * n}, > {MT.FLAG_RAISED}] "
+                f"{av.dtype}, not int32 [{tp_ranks() * n}, > {MT.FLAG_RAISED}] "
                 f"({rows['union']} union, {len(rows['own'])} own-token and "
                 f"{len(rows['guard'])} guard rows a rank{more})"
             )
@@ -2273,7 +2362,7 @@ class CutOp(ProgramOp):
             # (an older build's read-back names no layers: the message gives
             # the ordinal alone)
             layers = self.own_rb.get("flag_layers", {})
-            own = MT.OwnFlags(names, layers, spec["world"], ranks=16)
+            own = MT.OwnFlags(names, layers, spec["world"], ranks=tp_ranks())
             pos = {r[0]: i for i, r in enumerate(self.roles)}
             self.own_pos = tuple(pos[n] for n in names)
         guard = None
@@ -2303,7 +2392,7 @@ class CutOp(ProgramOp):
                 self.guard_rb.get("flag_layers", {}),
                 self.guard_rb.get("words", {}),
                 spec["world"],
-                ranks=16,
+                ranks=tp_ranks(),
                 shares={n: v for n, v in g_shares.items() if n in g_names},
             )
             pos = {r[0]: i for i, r in enumerate(self.roles)}
@@ -2333,7 +2422,9 @@ class CutOp(ProgramOp):
                     f"counter rows {c_names} are not the counter read-back's "
                     f"{list(self.counter_rb['counters'])}"
                 )
-            counters = MT.CounterRows(c_names, self.counter_rb["words"], ranks=16)
+            counters = MT.CounterRows(
+                c_names, self.counter_rb["words"], ranks=tp_ranks()
+            )
             pos = {r[0]: i for i, r in enumerate(self.roles)}
             missing = [n for n in c_names if n not in pos]
             if missing:
@@ -2352,7 +2443,7 @@ class CutOp(ProgramOp):
                 k_names,
                 self.core_layers or {},
                 spec["world"],
-                ranks=16,
+                ranks=tp_ranks(),
                 ordinals=self.core_ordinals,
             )
             self.core_pos = tuple(pos[n] for n in k_names)
@@ -2375,9 +2466,9 @@ class CutOp(ProgramOp):
                 # (a quarantine row the wrapper cannot clear after the warm-up
                 # stays raised from a warm-up row)
                 raise ValueError(f"quarantine rows {missing}: no operand of the step")
-            quar = MT.QuarFlags(q_names, int(spec["rows"]), 16)
+            quar = MT.QuarFlags(q_names, int(spec["rows"]), tp_ranks())
             if self.share0 != self.rank * quar.per_rank:
-                # (the reader maps rank r's bit i to row r x rows/16 + i)
+                # (the reader maps rank r's bit i to row r x rows/ranks + i)
                 raise ValueError(
                     f"quarantine rows: rank {self.rank}'s row share starts at "
                     f"{self.share0}, not {self.rank * quar.per_rank}"
@@ -2519,7 +2610,7 @@ class CutOp(ProgramOp):
 
         from vllm_torchtpu.distributed.sharded_jax_op import _callable_cls_and_kwargs
 
-        mesh = get_pallas_mesh(axis_names=(AXIS,), mesh_shape=(16,))
+        mesh = get_pallas_mesh(axis_names=(AXIS,), mesh_shape=(tp_ranks(),))
         step = sv.fn.__wrapped__
         n_all = len(sv.order)
         out_specs = tuple(P(AXIS) for _ in sv.outs)
@@ -2527,11 +2618,11 @@ class CutOp(ProgramOp):
         in_sharding = NamedSharding(mesh, P(AXIS))
 
         reshape_to = {
-            i: (int(shp[0]) * 16,) + tuple(int(v) for v in shp[1:])
+            i: (int(shp[0]) * tp_ranks(),) + tuple(int(v) for v in shp[1:])
             for i, ((n, role, det, shp, tdt), a) in enumerate(
                 zip(self.roles, self.args)
             )
-            if a is not None and tuple(a.shape) != tuple(int(v) for v in shp)
+            if a is not None and _jax_shape(a) != tuple(int(v) for v in shp)
         }
 
         def placed(*a):
@@ -2555,19 +2646,17 @@ class CutOp(ProgramOp):
         )
         avals = []
         for (n, role, det, shp, tdt), a in zip(self.roles, self.args):
-            loc = tuple(a.shape) if a is not None else tuple(shp)
-            jdt = (
-                _np(torch.empty(0, dtype=tdt)).dtype if a is None else _np(a[:0]).dtype
-            )
+            loc = _jax_shape(a) if a is not None else tuple(shp)
+            jdt = _jax_dtype(tdt if a is None else a.dtype)
             avals.append(
                 jax.ShapeDtypeStruct(
-                    (loc[0] * 16,) + loc[1:], jdt, sharding=in_sharding
+                    (loc[0] * tp_ranks(),) + loc[1:], jdt, sharding=in_sharding
                 )
             )
         stored = self._lowered_step(sv, jit_fn, avals, donate)
         self._share_words_bind(self.info.get("share_rule"))
         self.out_meta = [
-            ((o.shape[0] // 16,) + tuple(o.shape[1:]), torch_dtype(o.dtype))
+            ((o.shape[0] // tp_ranks(),) + tuple(o.shape[1:]), torch_dtype(o.dtype))
             for o in stored.out_avals
         ]
         self.flags_pos = fpos = self._union_output(sv, stored)
@@ -3128,10 +3217,10 @@ class CutOp(ProgramOp):
         """One decode MoE layer as a kernel of its own (the file at
         TPU_MK_CUT_MOEITEM, the one the runner runs) on the engine's
         routed-expert tensors of TPU_MK_CUT_MOEITEM_LAYER, over a mesh of the
-        16 ranks. Each arm runs at each inner count (the layer repeated inside
+        step's ranks. Each arm runs at each inner count (the layer repeated inside
         one call), ``calls`` calls back to back ``reps`` times, results read
         back; the time a layer is the slope between inner counts, so the cost
-        of a call apart from its layers (16 processes launching at once) drops
+        of a call apart from its layers (every rank's process launching at once) drops
         out. Every call takes rows of its own, uploaded from the host, so no
         two calls have the same operands."""
         import importlib.util
@@ -3188,7 +3277,7 @@ class CutOp(ProgramOp):
             a.reshape(-1)[k % a.size] = 0x4479  # bf16 1000.0
             return bf16(a)
 
-        mesh = get_pallas_mesh(axis_names=("d",), mesh_shape=(16,))
+        mesh = get_pallas_mesh(axis_names=("d",), mesh_shape=(tp_ranks(),))
         names = ("tab", "x", "gate", "g", "gw", "w13", "w2", "s13", "s2")
         ops: dict = {}
 
@@ -3585,7 +3674,7 @@ class CutOp(ProgramOp):
         )
         if self.step_pack is not None:
             dyn[STEP_PACK] = self._step_pack(dyn)
-        n = self.spec["rows"] // 16
+        n = self.spec["rows"] // tp_ranks()
         entry = self.entry_rows(backbone, h_full)
         xs: list[torch.Tensor] = []
         for i, ((name, role, det, shp, tdt), a) in enumerate(
@@ -3615,6 +3704,13 @@ class CutOp(ProgramOp):
             return tensor_model_parallel_all_gather(
                 torch.narrow(rows, 0, 0, n).contiguous(), dim=0
             )
+        if self.exit == "pair" and self.pair_rows == "whole":
+            # Every row on every rank: the last combine's gathered update in
+            # the carried gather's buffer at parity 0, and res.wa.
+            rows = self.spec["rows"]
+            upd = self._carried_rows(outs[self.out_pos[self.pair[0]]][0], rows)
+            res = outs[self.out_pos[self.pair[1]]]
+            return upd, torch.narrow(res, 0, 0, rows).contiguous()
         if self.exit == "pair":
             upd = outs[self.out_pos[self.pair[0]]]
             res = outs[self.out_pos[self.pair[1]]]
@@ -3695,6 +3791,15 @@ class CutOp(ProgramOp):
         packed.to_halves), field-major (block k of a member's rows at segment
         rows k x n, padded to whole tiles)."""
         sh = self.carried_short
+        if sh is None and getattr(self, "carried_cols", 0):
+            # column blocks [hidden / 128 x T, 128], block b the rows'
+            # columns b x 128 .. at rows b x T (decode.col_block)
+            t = self.carried_cols
+            r = torch.zeros((t, rows.shape[1]), dtype=rows.dtype, device=rows.device)
+            k = min(t, rows.shape[0])
+            r[:k] = rows[:k]
+            w = rows.shape[1] // 128
+            return r.reshape(t, w, 128).transpose(0, 1).reshape(w * t, 128).to(tdt)
         if sh is None:
             return rows.to(tdt)
         n, nb, seg, m = sh["n"], sh["nb"], sh["seg"], sh["members"]
@@ -3706,13 +3811,35 @@ class CutOp(ProgramOp):
             words = torch.nn.functional.pad(words, (0, 0, 0, seg - nb * n))
         return words.reshape(m * seg, 128).view(tdt)
 
+    def _carried_rows(self, buf: torch.Tensor, rows: int) -> torch.Tensor:
+        """The first `rows` step rows (bf16) of the carried gather's buffer at
+        parity 0, `buf` as _carried_lay lays it."""
+        sh = self.carried_short
+        if sh is None and getattr(self, "carried_cols", 0):
+            t = self.carried_cols
+            w = self.carried_width // 128
+            got = buf[: w * t].reshape(w, t, 128).transpose(0, 1).reshape(t, w * 128)
+            out = torch.zeros((rows, w * 128), dtype=torch.bfloat16, device=buf.device)
+            k = min(t, rows)
+            out[:k] = got[:k].to(torch.bfloat16)
+            return out
+        if sh is None:
+            return torch.narrow(buf, 0, 0, rows).to(torch.bfloat16)
+        n, nb, seg, m = sh["n"], sh["nb"], sh["seg"], sh["members"]
+        w = buf[: m * seg].view(torch.int32).reshape(m, seg, 128)[:, : nb * n]
+        w = w.reshape(m, nb, n, 128).permute(0, 2, 1, 3).reshape(m * n, nb * 128)
+        lo = (w << 16).view(torch.float32)
+        hi = (w & -65536).view(torch.float32)
+        out = torch.cat([lo, hi], dim=1).to(torch.bfloat16)
+        return torch.narrow(out, 0, 0, rows)
+
     def entry_rows(self, backbone, h_full) -> dict[int, torch.Tensor]:
         """The step's input rows by operand position: res the rank's raw rows,
         the carried gather every row, and under the "normed" exit (residual
         form "ahead", the norm ahead of the gather) the carried gather and
         res.normed through the first layer's input norm, as the driver lays
         them (_carry_operands, _ahead_rows)."""
-        n = self.spec["rows"] // 16
+        n = self.spec["rows"] // tp_ranks()
         normed = None
         if self.exit == "normed":
             normed = backbone.layers[0].input_layernorm(h_full)
@@ -3722,6 +3849,12 @@ class CutOp(ProgramOp):
                 x = torch.zeros(shp, dtype=tdt, device=h_full.device)
                 if det == "res":
                     x[:n] = share_rows(h_full, self.rank_words[1:2], n).to(tdt)
+                elif det == "res.wc":
+                    # (the whole residual before the first layer: the step's
+                    # rows on every rank; res.wa starts nought)
+                    x[: h_full.shape[0]] = h_full.to(tdt)
+                elif det == "res.wa":
+                    pass
                 else:
                     src = normed if normed is not None else h_full
                     lay = self._carried_lay(src, tdt)
@@ -3741,7 +3874,7 @@ class CutOp(ProgramOp):
         from vllm.distributed import tensor_model_parallel_all_gather
 
         h = backbone.embed_input_ids(input_ids)
-        n = self.spec["rows"] // 16
+        n = self.spec["rows"] // tp_ranks()
         ent = self.entry_rows(backbone, h)
         rows = h.shape[0]
         out: dict = {"rows": int(rows), "share0": int(self.share0), "n": int(n)}
@@ -3759,6 +3892,10 @@ class CutOp(ProgramOp):
                 out["carried_plant_normed"] = bool(
                     torch.equal(x[0, :L], lay_n.to(x.dtype))
                 )
+            elif role == "rows" and det == "res.wc":
+                out["res_wc_raw"] = bool(torch.equal(x[:rows], h.to(x.dtype)))
+            elif role == "rows" and det == "res.wa":
+                out["res_wa_nought"] = not bool(x.any())
             elif role == "rows" and det == "res":
                 out["res_raw"] = bool(
                     torch.equal(x[:n], h[self.share0 : self.share0 + n].to(x.dtype))
@@ -6038,8 +6175,30 @@ def check_bases(names: list[str], xs: list) -> None:
 
 def _fits(t: torch.Tensor | None, shp, dt: torch.dtype) -> bool:
     """Whether engine tensor `t` is the kernel's input of shape `shp` and
-    dtype `dt` in place (the same dtype and element count)."""
-    return t is not None and t.dtype == dt and t.numel() == _numel(shp)
+    dtype `dt` in place (the same dtype and count of values)."""
+    return t is not None and t.dtype == dt and _values(t) == _numel(shp)
+
+
+def _values(t: torch.Tensor) -> int:
+    """The program's values tensor `t` holds: its elements, times the values a
+    packed element holds (`PACKED`)."""
+    return t.numel() * PACKED.get(t.dtype, 1)
+
+
+def _jax_shape(t: torch.Tensor) -> tuple:
+    """Tensor `t`'s shape as JAX takes it: a packed dtype's last axis times the
+    values an element holds (`PACKED`)."""
+    shp = tuple(int(v) for v in t.shape)
+    k = PACKED.get(t.dtype, 1)
+    return shp[:-1] + (shp[-1] * k,) if k > 1 and shp else shp
+
+
+def _jax_dtype(dt: torch.dtype):
+    """The numpy (ml_dtypes) dtype JAX takes torch dtype `dt` as: a packed
+    float4_e2m1fn_x2 element's values as float4_e2m1fn."""
+    if PACKED.get(dt, 1) > 1:
+        return importlib.import_module("ml_dtypes").float4_e2m1fn
+    return _np(torch.empty(0, dtype=dt)).dtype
 
 
 def _numel(shp) -> int:

@@ -18,9 +18,12 @@ verify rows, glm-mk-capture d127/128tok-c1-s0 rank 0: its attention metadata,
 positions and scheduler view in data/mk_d127_128tok_c1s0.npz). CPU only.
 """
 
+import contextlib
 import dataclasses
 import functools
+import json
 import os
+import re
 import types
 
 import numpy as np
@@ -170,6 +173,13 @@ def test_parse_rows_and_runner_bucket():
     assert mk_engine.padded_rows([16, 32, 64, 96, 128, 160], 96) == 96
 
 
+def _host_table(reqs, width, block=7):
+    """The input batch's block tables, one a KV cache group: every entry
+    `block`, so no admitted step writes block 0, the pools' zero page."""
+    t = torch.full((reqs, width), block, dtype=torch.int32)
+    return [types.SimpleNamespace(get_cpu_tensor=lambda: t)]
+
+
 def test_engine_counts_declines_and_runs_admitted_steps(monkeypatch):
     """begin_step counts a decline at once; an admitted step is counted when
     try_forward runs its program."""
@@ -185,6 +195,9 @@ def test_engine_counts_declines_and_runs_admitted_steps(monkeypatch):
     eng.readback_at, eng._pending_reqs = set(), 0
     eng.steps = {128: lambda ids, pos, scratch: ids * 0 + 7}
     eng.scratch, eng.md_layer = [], "L0"
+    eng.geometry = MT.TableGeometry.for_cap(
+        ctx_cap=131072, num_pages=4096, page=256, dcp=1, interleave=1, member=0
+    )
     md = types.SimpleNamespace(
         query_start_loc=torch.zeros(49),
         seq_lens=torch.zeros(48),
@@ -197,6 +210,7 @@ def test_engine_counts_declines_and_runs_admitted_steps(monkeypatch):
         req_id_to_index={r: i for i, r in enumerate(ids)},
         num_computed_tokens_cpu=np.full(32, 86000),
         num_prompt_tokens=np.full(32, 83968),
+        block_table=_host_table(32, 512),
     )
     runner = types.SimpleNamespace(
         input_batch=ib, num_tokens_paddings=[64, 96, 128, 160]
@@ -712,7 +726,17 @@ def _front_op(spec, lens, names):
 
 
 def _front_run(
-    cap, rank, form, trace, seqs=None, width=None, order=None, spec_fn=None, **geo
+    cap,
+    rank,
+    form,
+    trace,
+    seqs=None,
+    width=None,
+    order=None,
+    spec_fn=None,
+    stamp=None,
+    entry_test=False,
+    **geo,
 ):
     """The step's front graph (mk_engine.run_step through the cut op's
     operands) on the captured step's first 9 requests: traced (`trace`) to
@@ -722,7 +746,9 @@ def _front_run(
     --max-num-seqs) and block table entries a request instead of the
     captured step's 48 and 1024; `order` is the step's order operand
     (mk_tables.order_operand), `spec_fn` the fill spec by rank and form
-    (_front_spec where None); `geo` replaces fields of the table
+    (_front_spec where None); `stamp` the call's stamp operand (the row
+    quarantine's sum_live word 1) and `entry_test` layer 0's entry test, whose
+    mask comes back as "entry"; `geo` replaces fields of the table
     geometry."""
     from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -741,6 +767,11 @@ def _front_run(
     tb = MT.fill_tables(*args, 64, g)
     if order is not None and len(order) > 32:
         tb["share_bounds"] = t(np.asarray(order[32:], np.int32))
+    if spec.get("sum_live"):
+        lens[spec["sum_live"]] = 8
+    st = None if stamp is None else torch.tensor([stamp], dtype=torch.int32)
+    if st is not None:
+        tb["stamp"] = st
     names = sorted(MP.fill(spec, tb, lens, cs))
     op = _front_op(spec, lens, names)
     # (the engine's columns of the rank, which no op reads)
@@ -750,9 +781,14 @@ def _front_run(
         op.rank_words, op.cos_sin = rank_words, cos_sin
         step = types.SimpleNamespace(rows=64, geometry=g, backbone=_FrontBackbone(),
                                      op=op, cols=cols, check_acc=check_acc,
-                                     member=member, entry_test=False)  # fmt: skip
+                                     member=member, entry_test=entry_test)  # fmt: skip
         md = types.SimpleNamespace(seq_lens=seq, query_start_loc=qsl, block_tables=bt)
-        out = mk_engine.run_step(step, md, ids, pos, [], *od)
+        o_in = od[0] if order is not None else None
+        s_in = od[-1] if stamp is not None else None
+        out = mk_engine.run_step(step, md, ids, pos, [], o_in, s_in)
+        if entry_test:
+            out, entry = out
+            return [out, check_acc] + op.seen + [entry]
         return [out, check_acc] + op.seen
 
     ins = (
@@ -766,17 +802,22 @@ def _front_run(
             cs,
         ]
         + ([] if order is None else [t(np.asarray(order, np.int32))])
+        + ([] if st is None else [st])
     )
     if not trace:
         got = front(*ins)
-        return dict(zip(["out", "check"] + [r[0] for r in op.roles], got))
+        keys = ["out", "check"] + [r[0] for r in op.roles]
+        return dict(zip(keys + (["entry"] if entry_test else []), got))
     gm = make_fx(front)(*ins)
     gm.graph.eliminate_dead_code()
     gm.recompile()
+    # (make_fx keeps a tensor constant as a buffer of the module, older
+    # releases as a plain attribute)
+    held = {**vars(gm), **dict(gm.named_buffers())}
     consts = [
         (k, v.dtype, tuple(v.shape), v.tolist())
-        for k, v in sorted(vars(gm).items())
-        if k.startswith("_tensor_constant")
+        for k, v in sorted(held.items())
+        if k.startswith("_tensor_constant") and isinstance(v, torch.Tensor)
     ]
     return gm.code, consts
 
@@ -831,6 +872,67 @@ def test_front_graph_is_one_graph_across_ranks(cap, form, monkeypatch):
             assert torch.equal(got[f"dsai_{c}_trc"], tr)
         assert torch.equal(got["res"][:4], h[4 * rank : 4 * rank + 4])
         assert torch.equal(got["xn"][:4], (h * 2.0)[4 * rank : 4 * rank + 4])
+
+
+def _quar_spec(rank, form):
+    """_front_spec with the row quarantine's step table (sum_live)."""
+    return {**_front_spec(rank, form), "sum_live": "quar_live"}
+
+
+@pytest.mark.parametrize("form", ["k5", "mg"])
+def test_quarantine_front_graph_is_one_graph_across_ranks_and_stamps(
+    cap, form, monkeypatch
+):
+    """Under the row quarantine (layer 0's entry test, and the sum_live step
+    table holding the step's live rows and the call's stamp) the step's front
+    graph traces to one graph, constants included, on ranks of every DCP
+    member and index share and at every stamp: stage 2's per-call stamp and
+    stage 1's constant one reach the cut op only through the stamp operand
+    the fill lays into sum_live, so no rank and no call compiles a front piece
+    of its own, and the op's operands carry no rank or stamp as a constant of
+    the graph. The control: the same front with the rank folded into sum_live
+    as a constant traces to a graph that differs by rank."""
+    import vllm.distributed
+
+    from vllm_torchtpu.runner import mk_program as MP
+
+    monkeypatch.setattr(MP, "check_bases", lambda names, xs: None)
+    monkeypatch.setattr(
+        vllm.distributed,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=0: torch.cat([x] * 16, dim),
+    )
+
+    def run(rank, stamp, trace=True):
+        return _front_run(
+            cap, rank, form, trace, spec_fn=_quar_spec, stamp=stamp, entry_test=True
+        )
+
+    ref = run(0, 1)
+    for rank, stamp in ((1, 1), (4, 2), (6, 1), (11, 0x7FFFFFFF), (15, 5)):
+        assert run(rank, stamp) == ref, (rank, stamp)
+    assert _front_run(cap, 0, form, trace=True) != ref
+    # 9 live requests of 4 rows each
+    for rank, stamp in ((0, 1), (9, 0x7FFFFFFF)):
+        got = run(rank, stamp, trace=False)
+        assert got["quar_live"].tolist() == [36, stamp, 0, 0, 0, 0, 0, 0]
+        assert got["quar_live"].dtype == torch.int32
+        assert got["entry"].tolist() == [0] * 64
+
+    fill = MP.fill
+    folded = {"rank": 0}
+
+    def fill_folding_the_rank(spec, tables, lens, *a, **k):
+        out = fill(spec, tables, lens, *a, **k)
+        out["quar_live"] = out["quar_live"] + torch.tensor(
+            [folded["rank"]] * 8, dtype=torch.int32
+        )
+        return out
+
+    monkeypatch.setattr(MP, "fill", fill_folding_the_rank)
+    planted = run(0, 1)
+    folded["rank"] = 4
+    assert run(4, 1) != planted
 
 
 def test_front_graph_settings_are_the_ones_it_traces(cap, monkeypatch):
@@ -3084,6 +3186,7 @@ def _order_engine(monkeypatch, seqs, bucket=64, ireq=4, own_scan=True):
         req_id_to_index={r: i for i, r in enumerate(ids)},
         num_computed_tokens_cpu=np.asarray(seqs) - 4,
         num_prompt_tokens=np.full(n, 1024),
+        block_table=_host_table(n, 1024),
     )
     runner = types.SimpleNamespace(input_batch=ib, num_tokens_paddings=[bucket])
     sched = types.SimpleNamespace(
@@ -3683,8 +3786,8 @@ def test_engine_deals_once_per_live_set(monkeypatch):
     the live requests stay: growing contexts reuse it and its operand, a
     batch reordering of the same requests maps it to their new indices, a
     join or a finish deals again. The call takes the order operand with the
-    bounds after the maps; the warm-up's call the live-prefix bounds of its
-    requests. The host time is counted a step."""
+    bounds after the maps; the warm-up's call its requests in batch order
+    and their live-prefix bounds. The host time is counted a step."""
     seqs = [c + 4 for c in P1_C8]
     eng, runner, sched, seen = _p1_engine(monkeypatch, seqs)
     eng.begin_step(runner, sched, 1)
@@ -3727,7 +3830,7 @@ def test_engine_deals_once_per_live_set(monkeypatch):
         query_start_loc=torch.zeros(9), seq_lens=torch.zeros(48),
         block_tables=torch.zeros(8 * 1024),
     )  # fmt: skip
-    assert eng._warm_bounds(64, md) == [0, 4, 8, 12, 16]
+    assert eng._warm_deal(64, md) == (list(range(16)), [0, 4, 8, 12, 16])
     eng._force = None
     assert eng.deal_time.steps == 5
     # The scheduled requests not the batch's first ones: batch order in the
@@ -3751,6 +3854,147 @@ def test_engine_refuses_a_group_extent_key_without_the_order_operand():
     x = torch.zeros(64, dtype=torch.int32)
     with pytest.raises(ValueError, match="takes the deal's share bounds"):
         eng._run(64, x, x, list(range(8)), None)
+
+
+# The warm-up's dummy runs: request slots and table entries a request.
+WARM_REQS, WARM_BLOCKS = 48, 8
+
+
+def _warm_engine(monkeypatch, rule, reads_tables_only, probe):
+    """An engine of buckets 64 and 32 whose index splits over shares of 4
+    requests by `rule` ("group_extent", "scan_tiles", or None: no share
+    order), and a runner whose dummy run lays a warm-up step's metadata
+    (WARM_REQS request slots, zero lengths and block tables) and calls the
+    engine's forward as tpu_runner._forward_model does. With `probe` set,
+    TPU_MK_PAGE0_PROBE is that period and the page 0 probe wraps the runner.
+    Returns the engine, the runner, the order operand each step call took
+    (None without one), the seq_lens each call saw, and the probe's lines."""
+    from vllm_torchtpu.runner import page0_probe
+
+    eng, _, _, _ = _order_engine(monkeypatch, [8] * 16)
+    eng.rows = [64, 32]
+    eng.op = types.SimpleNamespace(reads_tables_only=reads_tables_only)
+    eng.ops = {64: eng.op, 32: eng.op}
+    scans = {
+        "group_extent": _p1_scan(),
+        "scan_tiles": MT.ShareScan(4, 2048, True, 4, 4, 4),
+    }
+    eng.share_scan = {} if rule is None else {64: scans[rule], 32: scans[rule]}
+    eng.warm_shapes = {}
+    eng.layer_pools = [
+        types.SimpleNamespace(layer=3, pools={"nope": torch.zeros(4, 8)})
+    ]
+    fc = types.SimpleNamespace(attn_metadata=None)
+    import vllm.forward_context
+
+    monkeypatch.setattr(vllm.forward_context, "get_forward_context", lambda: fc)
+    monkeypatch.setattr("vllm_torchtpu.utils.synchronize_tensors", lambda *a: None)
+    seen, lens = [], []
+
+    def step(ids, pos, scratch, order=None):
+        seen.append(order)
+        lens.append(fc.attn_metadata["L0"].seq_lens.clone())
+        return ids
+
+    eng.steps = {64: step, 32: step}
+
+    def dummy_run(num_tokens, num_reqs, num_blocks, use_max_model_len=True):
+        fc.attn_metadata = {
+            "L0": types.SimpleNamespace(
+                query_start_loc=torch.zeros(num_reqs + 1, dtype=torch.int32),
+                seq_lens=torch.zeros(num_reqs, dtype=torch.int32),
+                block_tables=torch.zeros(num_reqs * num_blocks, dtype=torch.int32),
+            )
+        }
+        x = torch.zeros(num_tokens, dtype=torch.int32)
+        try:
+            return eng.try_forward(runner, x, x, None, None)
+        finally:
+            fc.attn_metadata = None
+
+    @contextlib.contextmanager
+    def precompile_timed(name):
+        yield
+
+    runner = types.SimpleNamespace(
+        _mk_engine=eng,
+        _dummy_run=dummy_run,
+        num_reqs_max_model_len=WARM_REQS,
+        max_num_blocks_per_req=WARM_BLOCKS,
+        initialize_kv_cache=lambda *a, **k: None,
+        _precompile_timed=precompile_timed,
+        execute_model=lambda *a, **k: None,
+    )
+    lines = []
+    if probe:
+        monkeypatch.setenv("TPU_MK_PAGE0_PROBE", str(probe))
+    else:
+        monkeypatch.delenv("TPU_MK_PAGE0_PROBE", raising=False)
+    monkeypatch.setattr(page0_probe.atexit, "register", lambda f: None)
+    monkeypatch.setattr(
+        page0_probe,
+        "logger",
+        types.SimpleNamespace(warning=lambda f, *a: lines.append(f % a)),
+    )
+    page0_probe.install(runner)
+    assert (runner._dummy_run is dummy_run) == (not probe)
+    return eng, runner, seen, lens, lines
+
+
+@pytest.mark.parametrize("probe", [0, 500])
+@pytest.mark.parametrize("reads_tables_only", [False, True])
+@pytest.mark.parametrize("rule", ["group_extent", "scan_tiles", None])
+def test_warm_up_dummy_runs_at_every_bucket(
+    monkeypatch, rule, reads_tables_only, probe
+):
+    """MkEngine._dummy, the megakernel warm-up's forced call of each bucket,
+    under every share rule, with the stock or the warm-up's own metadata
+    (WarmStep), with the page 0 probe on and off. Under "group_extent" the
+    call's order operand holds the warm-up's live requests in batch order
+    and their live-prefix bounds, the form an unordered served step takes,
+    and its live count is the requests the warm-up's metadata lays; under
+    "scan_tiles" batch order alone; with no share order no operand. Its
+    control: the call with no live order beside the bounds raises in
+    order_operand."""
+    eng, runner, seen, lens, lines = _warm_engine(
+        monkeypatch, rule, reads_tables_only, probe
+    )
+    for rows in eng.rows:
+        step = eng.steps[rows]
+        eng._dummy(runner, rows)
+        assert eng._force is None and eng.steps[rows] is step
+        R = rows // MT.ROWS_PER_REQ
+        live = min(R, WARM_REQS)
+        if rule is None:
+            assert seen[-1] is None
+            continue
+        op = seen[-1].numpy().tolist()
+        assert op[: 2 * R] == list(range(R)) * 2
+        if rule == "scan_tiles":
+            assert op == MT.order_operand([], R).tolist()
+            continue
+        bounds = eng.share_scan[rows].prefix_bounds(live)
+        assert op == MT.order_operand(list(range(live)), R, bounds).tolist()
+        assert op[2 * R :] == bounds and bounds[-1] == live
+        if reads_tables_only:
+            # (WarmStep's metadata: the operand's live count is its requests)
+            assert int((lens[-1] > 0).sum()) == bounds[-1]
+    if probe:
+        assert lines[0] == f"PAGE0_PROBE installed (period {probe} served steps)"
+        rec = json.loads(lines[1].split(" ", 1)[1])
+        assert rec["tag"] == "dummy#1" and rec["rows"] == 64
+        assert rec["mk_forced"] == 64 and rec["words"] == 0
+    else:
+        assert lines == []
+    if rule == "group_extent":
+        eng._operand_memo = None
+        eng._warm_deal = lambda b, md: (None, eng.share_scan[b].prefix_bounds(16))
+        with pytest.raises(
+            ValueError,
+            match=re.escape("bounds [0, 4, 8, 12, 16]: not the shares of 0 live"),
+        ):
+            eng._dummy(runner, 64)
+        assert eng._force is None
 
 
 def test_deal_host_time_is_printed_in_the_host_phases(monkeypatch):
@@ -4062,15 +4306,15 @@ def test_share_positions_are_the_deals_shares():
     from vllm_torchtpu.runner import mk_program as MP
 
     sv = types.SimpleNamespace(fill_spec=lambda r: _p1_spec(r))
-    got = MP.share_positions(sv, _p1_spec(0))
+    got = MP.share_positions(sv, _p1_spec(0), 16)
     assert got == {c: [r // 4 for r in range(16)] for c in FRONT_DSA}
     sv = types.SimpleNamespace(fill_spec=lambda r: _p1_spec(r % 8))
     with pytest.raises(ValueError, match="not the deal's 4 shares"):
-        MP.share_positions(sv, _p1_spec(0))
+        MP.share_positions(sv, _p1_spec(0), 16)
     spec = _front_spec(0, "prefix_2")
     for d in spec["dsa"].values():
         d["ireq"] = 16
-    assert MP.share_positions(sv, spec) == {}
+    assert MP.share_positions(sv, spec, 16) == {}
 
 
 def _p1_words_op(rank, pack=True):

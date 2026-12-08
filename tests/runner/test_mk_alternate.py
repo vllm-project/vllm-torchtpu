@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """The two-step alternation check (runner/mk_alternate.py), on the host.
 
 A verify step (MTP K = 3) with 1 to 3 rejected drafts run by one path and the
@@ -311,15 +323,21 @@ def _index_rows(md, g):
     return MA.index_writer_rows(tb, ROWS)
 
 
-def test_warm_metadata_meets_the_index_writer_contract():
-    """The runner's dummy step puts every request on page 0: the rows the
-    megakernel hands stock's index writer break its rule on runs. The
+def test_warm_metadata_meets_the_index_writer_contract(monkeypatch):
+    """The runner's dummy step puts every request on page 0, the null block:
+    the megakernel's tables drop those rows, so stock's index writer gets
+    none of them, and in a step with only some requests on page 0 the rows
+    left keep its rule on runs. Kept, the page-0 rows break that rule. The
     warm-up's metadata gives each request its own pages."""
     md = _dummy_md()
     g0 = MT.TableGeometry.for_cap(
         ctx_cap=131072, num_pages=2904, page=256, dcp=4, interleave=4, member=0
     )
-    assert MA.sal_run_violations(_index_rows(md, g0), 256)
+    assert (_index_rows(md, g0) < 0).all()
+    with monkeypatch.context() as mp:
+        # The control: no page is the null block, so no row is dropped.
+        mp.setattr(MT, "NULL_PAGE", -1)
+        assert MA.sal_run_violations(_index_rows(md, g0).tolist(), 256)
     seq, qsl, bt = MA.warm_metadata(
         md.seq_lens, md.query_start_loc, md.block_tables, ROWS, 2904
     )
@@ -335,10 +353,22 @@ def test_warm_metadata_meets_the_index_writer_contract():
             ctx_cap=131072, num_pages=2904, page=256, dcp=4, interleave=4, member=m
         )
         rows = _index_rows(warm, g)
-        assert not MA.sal_run_violations(rows, 256)
+        assert not MA.sal_run_violations(rows.tolist(), 256)
         if m == 0:
             # Positions 0..3 are member 0's: one run of 4 a request.
             assert (rows >= 0).sum() == ROWS
+    # The even requests on page 0, the odd ones on their own pages.
+    half = bt.reshape(48, -1).clone()
+    half[0:R:2] = 0
+    mixed = types.SimpleNamespace(
+        seq_lens=seq, query_start_loc=qsl, block_tables=half.reshape(-1)
+    )
+    per_req = _index_rows(mixed, g0).reshape(R, 4)
+    assert (per_req[0::2] < 0).all() and (per_req[1::2] >= 0).all()
+    assert not MA.sal_run_violations(per_req.reshape(-1).tolist(), 256)
+    with monkeypatch.context() as mp:
+        mp.setattr(MT, "NULL_PAGE", -1)
+        assert MA.sal_run_violations(_index_rows(mixed, g0).tolist(), 256)
 
 
 def test_sal_run_predicate_matches_the_writer():
@@ -433,10 +463,13 @@ def test_engine_routes_admitted_steps_through_the_probe(monkeypatch):
         lambda: types.SimpleNamespace(attn_metadata={"L0": md}),
     )
     ids = [f"r{i}" for i in range(8)]
+    # (every block table entry block 7: no step writes block 0)
+    table = torch.full((8, 128), 7, dtype=torch.int32)
     ib = types.SimpleNamespace(
         req_id_to_index={r: i for i, r in enumerate(ids)},
         num_computed_tokens_cpu=np.full(8, 900),
         num_prompt_tokens=np.full(8, 800),
+        block_table=[types.SimpleNamespace(get_cpu_tensor=lambda: table)],
     )
     runner = types.SimpleNamespace(input_batch=ib, num_tokens_paddings=[16, 32])
 
