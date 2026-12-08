@@ -2529,7 +2529,7 @@ class W0:
         streams = (_host(streams_w, live_rows), _host(streams_s, live_rows))
         # Before the drain, whose refusal raises under strict: the line is the
         # step's only reading of stock's side when the watch refuses it.
-        self._log_finite(d, sp, x, mixed, streams, outs, live_rows)
+        self._log_finite(d, sp, x, mixed, streams, outs, stats, live_rows)
         self._drain()
         # The program's sink row past the step's last (pad request 64's, row
         # 256) has no writer and varies between calls (Flash Ruling 167 L799):
@@ -2933,15 +2933,21 @@ class W0:
             int(changed[~anywhere].sum()),
         )
 
-    def _log_finite(self, d: Pending, sp: ShadowPrep, x, mixed, streams, outs, rows):
+    def _log_finite(
+        self, d: Pending, sp: ShadowPrep, x, mixed, streams, outs, stats, rows
+    ):
         """One line a rank on every shadow step: the live rows holding a
         non-finite value in the entry streams both sides take (the stock
         front's), in stock's mixed rows and streams, in the program's, and the
         rows the program's ex.fin flags, with the side they sit on
-        (``w0_check.finite_reading``); then two inputs of the step as they
-        stood before the dry run: page 0's e4m3fn NaN codes (the null block
-        every masked lane reads) and the non-finite f32 words by region of the
-        first GDN span (the program's first GDN layer, request 0)."""
+        (``w0_check.finite_reading``); the GDN layers whose written state is
+        non-finite on the program's side and on stock's alone (``stats``, the
+        GDN compare's, ``w0_check.gdn_layers_nonfinite``), the first of them
+        bounding the layer where the rows first went non-finite; then two
+        inputs of the step as they stood before the dry run: page 0's e4m3fn
+        NaN codes (the null block every masked lane reads) and the non-finite
+        f32 words by region of the first GDN span (the program's first GDN
+        layer, request 0)."""
         fin = dict(zip(self.other_roles, outs[4:])).get("rowfinite")
         flagged = (
             None if fin is None else w0_check.flagged_rows(fin.cpu().numpy(), rows)
@@ -2957,15 +2963,30 @@ class W0:
             flagged,
             rows,
         )
+        n_layers = len(self.gdn_prefixes)
+        program, stock = w0_check.gdn_layers_nonfinite(
+            stats.cpu().numpy(),
+            n_layers,
+            int(self.save_buf.shape[0]) // n_layers,
+            d.num_reqs,
+            len(self.gdn_class.regions),
+        )
+
+        def layers(found: list[int]) -> str:
+            first = f" (first {self.gdn_prefixes[found[0]]})" if found else ""
+            return f"{len(found)} of {n_layers}{first}"
+
         page0 = self.page0_bufs[0].cpu().numpy()
         gdn0 = ", ".join(
             f"{name} {n}" for (name, _, _), n in zip(self.gdn_class.regions, sp.gdn0)
         )
         logger.info(
             "q38 W0 FINITE (%s, shadow %d, program step %d, rank %d, live %d): %s; "
-            "reading: %s; before the dry run, page 0 holds %d e4m3fn NaN codes "
-            "(0x7F/0xFF) in %d bytes, the first GDN span (the program's first GDN "
-            "layer, request 0) non-finite f32 words by region: %s",
+            "reading: %s; GDN layers whose written state is non-finite: on the "
+            "program's side %s, on stock's alone %s; before the dry run, page 0 "
+            "holds %d e4m3fn NaN codes (0x7F/0xFF) in %d bytes, the first GDN span "
+            "(the program's first GDN layer, request 0) non-finite f32 words by "
+            "region: %s",
             d.phase,
             self.shadows,
             self.program_steps,
@@ -2973,6 +2994,8 @@ class W0:
             d.num_reqs,
             text,
             reading,
+            layers(program),
+            layers(stock),
             w0_check.e4m3_nan_codes(page0),
             int(page0.nbytes),
             gdn0 or "not read",

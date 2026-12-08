@@ -54,6 +54,19 @@ def _nan_rows(t: torch.Tensor, rows) -> torch.Tensor:
     return t
 
 
+def _layers(program: int, stock: int) -> str:
+    """The line's GDN-layer clause with ``program`` and ``stock`` layers
+    non-finite, the first of each being the fixture's first GDN layer."""
+
+    def side(n: int) -> str:
+        return f"{n} of 2" + (" (first g1)" if n else "")
+
+    return (
+        "GDN layers whose written state is non-finite: on the program's side "
+        f"{side(program)}, on stock's alone {side(stock)}"
+    )
+
+
 def _expected_tail(f: Fixture) -> str:
     """The line's page-0 and GDN-span clauses from the fixture's starting
     pool, read independently of w0_check."""
@@ -133,7 +146,7 @@ def test_shadow_step_logs_the_program_side_alone_non_finite(monkeypatch, cpu):
         f"q38 W0 FINITE (serving, shadow 1, program step 1, rank 0, live {LIVE}): "
         "entry streams 0, stock mixed 0, stock streams 0, program mixed 4 (rows "
         f"4-7), program streams 1 (rows 4) of {LIVE * W} live rows non-finite; "
-        f"reading: program only; {_expected_tail(f)}"
+        f"reading: program only; {_layers(0, 0)}; {_expected_tail(f)}"
     ]
 
 
@@ -148,7 +161,10 @@ def test_shadow_step_logs_both_sides_and_the_entry_streams(monkeypatch, cpu):
     _run(f, w, monkeypatch, cpu)
     (line,) = lines
     assert "entry streams 1 (rows 8), stock mixed 1 (rows 8)" in line
-    assert "program mixed 1 (rows 8)" in line and "reading: entry streams;" in line
+    assert "program mixed 1 (rows 8)" in line
+    # Request 2's entry row is the fake layers' input: both sides write a
+    # non-finite state in both GDN layers, which counts on the program's side.
+    assert f"reading: entry streams; {_layers(2, 0)};" in line
 
     f = Fixture(PAGES_OK, live=LIVE)
     w = _w0(f, Schedule())
@@ -167,7 +183,7 @@ def test_shadow_step_logs_both_sides_and_the_entry_streams(monkeypatch, cpu):
     _run(f, w, monkeypatch, cpu)
     (line,) = lines
     assert f"stock mixed {LIVE * W} (rows 0-{LIVE * W - 1})" in line
-    assert "reading: both;" in line
+    assert f"reading: both; {_layers(0, 0)};" in line
 
     f = Fixture(PAGES_OK, live=LIVE)
     w = _w0(f, Schedule())
@@ -175,9 +191,52 @@ def test_shadow_step_logs_both_sides_and_the_entry_streams(monkeypatch, cpu):
     _run(f, w, monkeypatch, cpu)
     (line,) = lines
     assert (
-        f"program streams 0 of {LIVE * W} live rows non-finite; reading: neither;"
-        in line
+        f"program streams 0 of {LIVE * W} live rows non-finite; reading: neither; "
+        f"{_layers(0, 0)};"
+    ) in line
+
+
+def test_gdn_layers_nonfinite_reads_each_side_from_the_compare_stats():
+    """Per (layer, request) span, lanes 4r and 4r + 1 of the compare stats
+    are region r's max |stock - program| and max |program| (inf where
+    non-finite); pad requests' spans are not read."""
+    layers, requests, regions = 3, 4, 2
+    s = np.zeros((16, 128), np.float32)
+
+    def at(layer, req, lane, v):
+        s[layer * requests + req, lane] = v
+
+    at(1, 0, 4 * 1 + 1, np.inf)  # program non-finite at layer 1, request 0
+    at(1, 0, 4 * 1, np.inf)
+    at(2, 1, 0, np.inf)  # stock alone non-finite at layer 2
+    at(0, 3, 1, np.inf)  # a pad request (live 3): not read
+    got = w0_check.gdn_layers_nonfinite(s, layers, requests, 3, regions)
+    assert got == ([1], [2])
+    assert w0_check.gdn_layers_nonfinite(s, layers, requests, 4, regions) == (
+        [0, 1],
+        [2],
     )
+
+
+def test_shadow_step_names_the_first_gdn_layer_stock_alone_wrote_non_finite(
+    monkeypatch, cpu
+):
+    """Stock fed a non-finite row of request 1 writes non-finite state in
+    both GDN layers while the program's stays finite: on stock's alone, 2 of
+    2, and the rows read "stock only"."""
+    f = Fixture(PAGES_OK, live=LIVE)
+    w = _w0(f, Schedule())
+    stock = f.stock
+
+    def nan_stock(x, *a, **k):
+        return stock(_nan_rows(x, [W]), *a, **k)
+
+    w.stock_model = nan_stock
+    lines = _finite_lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    (line,) = lines
+    assert "stock mixed 1 (rows 4), stock streams 1 (rows 4)" in line
+    assert f"reading: stock only; {_layers(0, 2)};" in line
 
 
 def test_shadow_step_counts_page0_nan_codes_and_the_first_gdn_span(monkeypatch, cpu):
@@ -198,7 +257,8 @@ def test_shadow_step_counts_page0_nan_codes_and_the_first_gdn_span(monkeypatch, 
     _run(f, w, monkeypatch, cpu)
     (line,) = lines
     tail = _expected_tail(f)
-    assert line.endswith(tail)
+    # Both sides read and write the planted page: the program's side holds it.
+    assert line.endswith(f"{_layers(1, 0)}; {tail}")
     nan_codes = int(tail.split("page 0 holds ")[1].split(" ")[0])
     assert nan_codes >= 40
     assert "r0 1, r1 1, r2 1" in tail

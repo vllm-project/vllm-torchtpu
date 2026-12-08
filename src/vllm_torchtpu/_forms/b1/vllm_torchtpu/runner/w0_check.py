@@ -272,6 +272,26 @@ def finite_line(
     return f"{', '.join(parts)} of {rows} live rows non-finite", reading
 
 
+def gdn_layers_nonfinite(
+    stats: np.ndarray, layers: int, requests: int, live: int, regions: int
+) -> tuple[list[int], list[int]]:
+    """The GDN layers (ordinals in the program's order) whose written state
+    is non-finite in some live request's span, from ``compare_spans`` stats
+    (spans layer-major, ``requests`` a layer; stock's written words ``a``,
+    the program's ``b``): on the program's side (a region's max |b| lane
+    inf), and on stock's side alone (a region's max |a - b| lane inf with
+    the program's side finite). A layer's state is written from its input
+    rows and the state it reads, so the first layer on the program's side
+    bounds where its rows first went non-finite."""
+    s = np.asarray(stats, np.float64)[: layers * requests]
+    s = s.reshape(layers, requests, -1)[:, :live]
+    diff = s[..., [4 * r for r in range(regions)]]
+    ref = s[..., [4 * r + 1 for r in range(regions)]]
+    program = np.isinf(ref).any(axis=(1, 2))
+    stock = (np.isinf(diff) & ~np.isinf(ref)).any(axis=(1, 2))
+    return np.nonzero(program)[0].tolist(), np.nonzero(stock)[0].tolist()
+
+
 # The sink on a shadow step (Flash Ruling 148 L709). A row holds the token ids
 # the target's last QSA layer selected for that token row (top groups of
 # ``ratio`` tokens each, then the partial group's tokens, -1 pads), which
