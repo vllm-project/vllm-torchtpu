@@ -21,7 +21,6 @@ import gc
 import os
 import time
 import types
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
@@ -198,21 +197,12 @@ def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
     dp_rank = int(worker._dp_rank)
     ep_group = None
     if pc.enable_expert_parallel:
-        if getattr(worker.model_config, "is_moe", None) is False:
-            raise ValueError(
-                "--enable-expert-parallel is not supported for dense models."
-            )
         ep_group = get_ep_group()
+        # Under EP, expert sharding reads DP group position rather than the
+        # data_parallel_index label, which Ray slices may permute.
         dp_group = get_dp_group()
-        if int(dp_group.world_size) > 1 and (dp_size, dp_rank) != (
-            int(dp_group.world_size),
-            int(dp_group.rank_in_group),
-        ):
-            raise ValueError(
-                f"Worker DP binding (dp_size={dp_size}, dp_rank={dp_rank}) "
-                f"does not match dp_group (world_size={int(dp_group.world_size)}, "
-                f"rank_in_group={int(dp_group.rank_in_group)})."
-            )
+        dp_size = int(dp_group.world_size)
+        dp_rank = int(dp_group.rank_in_group)
     return resolve_sharding_coords(
         parallel_config=pc,
         tp_rank=tp_rank,
@@ -1097,20 +1087,6 @@ class TPUWorker(WorkerBase):
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
-    def sync_weights(
-        self,
-        updated_weights,
-        mappings: dict[str, tuple[str, tuple[str]]],
-        transpose_keys: dict[str, tuple[int]],
-        reshard_fn=None,
-    ) -> None:
-        return self.model_runner._sync_weights(
-            updated_weights=updated_weights,
-            mappings=mappings,
-            transpose_keys=transpose_keys,
-            reshard_fn=reshard_fn,
-        )
-
     def get_weight_mapping_manifest(self, *, expert_axis_grouped: bool = True) -> str:
         """Return the serialized ``weight_mapping`` JSON manifest for this model."""
         from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest
@@ -1125,47 +1101,32 @@ class TPUWorker(WorkerBase):
 
     def apply_converted_weights(
         self,
-        converted_weights: Mapping[str, torch.Tensor],
+        weights_path: str,
         manifest_json: str | None = None,
     ) -> None:
-        """Local test/debug RPC: install pre-converted global tensors in place.
+        """Local test/debug RPC: load converted safetensors and install in place.
 
-        Delegates manifest validation, rank slicing, and exact key/shape/dtype
-        checks to
-        :func:`vllm_torchtpu.weight_sync.weight_installer.stage_converted_weights`,
-        then copies shards in-place without calling ``load_weights()`` or
-        ``process_weights_after_loading()`` and materializes TPU buffers via
-        ``synchronize_tensors()``.
+        Guards against active megakernels and delegates manifest validation,
+        rank slicing, in-place copy, and per-parameter TPU synchronization to
+        :func:`vllm_torchtpu.weight_sync.weight_installer.install_converted_weights`.
         """
+        from vllm_torchtpu.megakernel.adapter import guard_weight_update
         from vllm_torchtpu.weight_sync.weight_installer import (
-            stage_converted_weights,
+            install_converted_weights,
         )
 
+        guard_weight_update(self.model_runner)
         manifest_str = (
             manifest_json
             if manifest_json is not None
             else self.get_weight_mapping_manifest()
         )
-        staged = stage_converted_weights(
+        install_converted_weights(
             self.get_model(),
-            converted_weights,
+            weights_path,
             manifest_str,
             _resolve_sharding_coords(self),
         )
-
-        updated_tensors: list[torch.Tensor] = []
-        with torch.no_grad():
-            for param, shard in staged:
-                src = (
-                    utils.fresh_buffer(shard)
-                    if shard.device.type == "tpu"
-                    else shard.contiguous()
-                )
-                param.data.copy_(src)
-                updated_tensors.append(param.data)
-
-        if updated_tensors and any(t.device.type == "tpu" for t in updated_tensors):
-            utils.synchronize_tensors(updated_tensors, wait=True)
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():

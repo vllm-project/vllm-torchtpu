@@ -13,12 +13,12 @@
 # limitations under the License.
 """Tier 2 TPU E2E parity test for the Distributed RL Weight Conversion Protocol.
 
-Verifies that a vLLM TPU engine initialized with ``load_format="dummy"`` and
-populated via:
+Verifies that a vLLM TPU engine initialized with ``load_format="dummy"``,
+warmed with a request and prefix-cache reset, and populated via:
 
 1. ``collective_rpc("get_weight_mapping_manifest")``
-2. Pure-PyTorch ``from_hf(dst_rule, hf_weights)``
-3. ``collective_rpc("apply_converted_weights", args=(converted, dst_rule))``
+2. Pure-PyTorch ``from_hf(dst_rule, hf_weights)`` staged to a temp ``.safetensors``
+3. ``collective_rpc("apply_converted_weights", args=(weights_path, dst_rule))``
 
 produces identical greedy tokens and matching logprobs compared to a baseline
 ``LLM(...)`` loaded through standard vLLM ``load_model()``.
@@ -34,6 +34,8 @@ import glob
 import importlib.util
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +56,14 @@ def _has_torch_tpu() -> bool:
 
 _HAS_TORCH_TPU = _has_torch_tpu()
 
-DEFAULT_MODEL = os.environ.get("RL_E2E_MODEL", "Qwen/Qwen2.5-0.5B")
+_TPU_LAUNCH_ENV_KEYS = (
+    "TORCH_TPU_TOPOLOGY",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "WORLD_SIZE",
+)
 
 DEFAULT_PROMPTS = [
     "The capital of France is",
@@ -62,6 +71,22 @@ DEFAULT_PROMPTS = [
     "Write a Python function to compute factorial:",
     "Hello, my name is",
 ]
+
+
+@contextmanager
+def _isolated_tpu_launch_env() -> Iterator[None]:
+    """Save, clear, and restore TPU bootstrap env vars around an LLM run."""
+    saved = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
+    for k in _TPU_LAUNCH_ENV_KEYS:
+        os.environ.pop(k, None)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def load_hf_state_dict(
@@ -174,20 +199,9 @@ def _save_converted_weights(weights: dict[str, torch.Tensor], path: Path) -> Non
     save_file(serializable, str(path))
 
 
-def _apply_converted_weights_from_file(
-    worker: Any,
-    weights_path: str,
-    manifest_json: str,
-) -> None:
-    from safetensors.torch import load_file
-
-    converted_weights = load_file(weights_path, device="cpu")
-    worker.apply_converted_weights(converted_weights, manifest_json)
-
-
 def run_e2e_parity(
     *,
-    model: str = DEFAULT_MODEL,
+    model: str = "Qwen/Qwen2.5-0.5B",
     tensor_parallel_size: int = 1,
     enable_expert_parallel: bool = False,
     max_model_len: int = 256,
@@ -197,10 +211,17 @@ def run_e2e_parity(
     prompts: list[str] | None = None,
 ) -> None:
     """Run baseline vs dummy+converted-weights E2E parity check on TPU."""
+    from torch_tpu._internal.utils import hardware
     from vllm import LLM, SamplingParams
     from vllm.distributed import cleanup_dist_env_and_memory
 
     from tests.tpu_release import wait_for_tpu_release
+
+    num_devices = hardware.get_tpu_device_count()
+    if num_devices < tensor_parallel_size:
+        pytest.skip(
+            f"Requires >= {tensor_parallel_size} TPU devices, found {num_devices}"
+        )
 
     test_prompts = prompts or DEFAULT_PROMPTS
     sampling_params = SamplingParams(
@@ -220,30 +241,32 @@ def run_e2e_parity(
     }
 
     # 1. Baseline: standard vLLM checkpoint load_model()
-    baseline_llm = LLM(**common_kwargs)
-    try:
-        baseline_outputs = baseline_llm.generate(
-            test_prompts, sampling_params=sampling_params
-        )
-        baseline_results = _extract_tokens_and_logprobs(baseline_outputs)
-    finally:
-        _shutdown_llm(baseline_llm)
-        del baseline_llm
-        gc.collect()
-        cleanup_dist_env_and_memory()
-        wait_for_tpu_release()
+    with _isolated_tpu_launch_env():
+        baseline_llm = LLM(**common_kwargs)
+        try:
+            baseline_outputs = baseline_llm.generate(
+                test_prompts, sampling_params=sampling_params
+            )
+            baseline_results = _extract_tokens_and_logprobs(baseline_outputs)
+        finally:
+            _shutdown_llm(baseline_llm)
+            del baseline_llm
+            gc.collect()
+            cleanup_dist_env_and_memory()
+            wait_for_tpu_release()
 
-    # 2. Protocol path: dummy init -> get_weight_mapping_manifest ->
-    #    from_hf -> apply_converted_weights
+    # 2. Protocol path: dummy init -> serve & reset prefix cache ->
+    #    get_weight_mapping_manifest -> from_hf -> apply_converted_weights
     hf_weights = load_hf_state_dict(model)
 
-    # vLLM v1's untyped collective_rpc msgpack args do not reconstruct
-    # torch.Tensor values across IPC, so stage converted weights in a temp
-    # safetensors file and load them inside each worker via a callable RPC.
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with _isolated_tpu_launch_env():
         rl_llm = LLM(**common_kwargs, load_format="dummy")
         try:
+            # Exercise updating a live worker that already served requests and
+            # populated prefix-cache blocks under the previous (dummy) weights.
+            rl_llm.generate(test_prompts[:1], sampling_params=sampling_params)
+            rl_llm.reset_prefix_cache()
+
             manifests = rl_llm.collective_rpc("get_weight_mapping_manifest")
             assert len(manifests) == tensor_parallel_size
             dst_rule = manifests[0]
@@ -259,7 +282,7 @@ def run_e2e_parity(
                 weights_path = Path(tmp_dir) / "converted.safetensors"
                 _save_converted_weights(converted_weights, weights_path)
                 rl_llm.collective_rpc(
-                    _apply_converted_weights_from_file,
+                    "apply_converted_weights",
                     args=(str(weights_path), dst_rule),
                 )
 
@@ -287,11 +310,12 @@ def run_e2e_parity(
     not _HAS_TORCH_TPU,
     reason="torch_tpu package is not installed",
 )
+@pytest.mark.parametrize("model", ["Qwen/Qwen2.5-0.5B"])
 @pytest.mark.parametrize("tensor_parallel_size", [1, 2])
-def test_qwen2_5_weight_conversion_e2e(tensor_parallel_size: int) -> None:
+def test_qwen2_5_weight_conversion_e2e(model: str, tensor_parallel_size: int) -> None:
     """Verify Qwen2.5 dense parity via dummy load + weight conversion RPC."""
     run_e2e_parity(
-        model=DEFAULT_MODEL,
+        model=model,
         tensor_parallel_size=tensor_parallel_size,
         enable_expert_parallel=False,
     )

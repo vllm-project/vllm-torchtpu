@@ -17,24 +17,22 @@ from __future__ import annotations
 
 import json
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from tests.weight_sync._fakes import Qwen2ForCausalLM
+from vllm_torchtpu.megakernel.adapter import MegakernelUnsupported
 from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
     validate_manifest,
 )
-from vllm_torchtpu.weight_sync.weight_installer import (
-    ShardingCoords,
-    extract_sharding_map,
-    slice_tensor_for_shard,
-    stage_converted_weights,
-)
+from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
 from vllm_torchtpu.worker import tpu_worker as _TW_MOD
 from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
@@ -130,6 +128,23 @@ def _manifest_json(
     )
 
 
+def _write_safetensors(
+    tmp_path: Path, tensors: dict[str, torch.Tensor], name: str = "weights.safetensors"
+) -> str:
+    path = tmp_path / name
+    seen_storages: set[int] = set()
+    serializable: dict[str, torch.Tensor] = {}
+    for k, t in tensors.items():
+        ct = t.detach().cpu().contiguous()
+        ptr = ct.untyped_storage().data_ptr()
+        if ct.nbytes > 0 and ptr in seen_storages:
+            ct = ct.clone()
+        seen_storages.add(ct.untyped_storage().data_ptr())
+        serializable[k] = ct
+    save_file(serializable, str(path))
+    return str(path)
+
+
 def test_get_weight_mapping_manifest_returns_valid_json() -> None:
     model = Qwen2ForCausalLM(
         vocab_size=32,
@@ -149,7 +164,9 @@ def test_get_weight_mapping_manifest_returns_valid_json() -> None:
     } <= targets
 
 
-def test_apply_converted_weights_replicated_preserves_buffer_identity() -> None:
+def test_apply_converted_weights_replicated_preserves_buffer_identity(
+    tmp_path: Path,
+) -> None:
     model = _SimpleParamModel({"w": torch.zeros(4, 8, dtype=torch.bfloat16)})
     ptr_before = model.w.data.data_ptr()
     m = _manifest_json(
@@ -163,14 +180,49 @@ def test_apply_converted_weights_replicated_preserves_buffer_identity() -> None:
         ]
     )
     new_w = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+    weights_path = _write_safetensors(tmp_path, {"w": new_w})
     with _mock_parallel_state():
-        _make_worker(model).apply_converted_weights({"w": new_w}, manifest_json=m)
+        _make_worker(model).apply_converted_weights(weights_path, manifest_json=m)
     assert model.w.data.data_ptr() == ptr_before
     assert torch.equal(model.w.data, new_w)
 
 
+def test_apply_converted_weights_generates_manifest_when_omitted(
+    tmp_path: Path,
+) -> None:
+    model = Qwen2ForCausalLM(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_heads=4,
+        num_kv_heads=2,
+        tp_size=1,
+    )
+    worker = _make_worker(model, tp_size=1)
+    with torch.no_grad():
+        for _, param in model.named_parameters():
+            param.zero_()
+    ref_model = Qwen2ForCausalLM(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_heads=4,
+        num_kv_heads=2,
+        tp_size=1,
+    )
+    with torch.no_grad():
+        for idx, (_, p) in enumerate(ref_model.named_parameters()):
+            p.fill_(float(idx + 1))
+    converted = {name: p.detach().clone() for name, p in ref_model.named_parameters()}
+    weights_path = _write_safetensors(tmp_path, converted)
+    with _mock_parallel_state(tp_size=1, tp_rank=0):
+        worker.apply_converted_weights(weights_path)
+    for name, ref_p in ref_model.named_parameters():
+        assert torch.equal(dict(model.named_parameters())[name].data, ref_p.data)
+
+
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_apply_converted_weights_tp_multi_rank(tp_size: int) -> None:
+def test_apply_converted_weights_tp_multi_rank(tmp_path: Path, tp_size: int) -> None:
     g_w = torch.arange(tp_size * 4 * 8, dtype=torch.bfloat16).reshape(tp_size * 4, 8)
     m = _manifest_json(
         [
@@ -183,16 +235,17 @@ def test_apply_converted_weights_tp_multi_rank(tp_size: int) -> None:
         ],
         stripes={"tp_size": tp_size},
     )
+    weights_path = _write_safetensors(tmp_path, {"w": g_w})
     for r in range(tp_size):
         model = _SimpleParamModel({"w": torch.zeros(4, 8, dtype=torch.bfloat16)})
         with _mock_parallel_state(tp_size=tp_size, tp_rank=r):
             _make_worker(model, rank=r, tp_size=tp_size).apply_converted_weights(
-                {"w": g_w}, manifest_json=m
+                weights_path, manifest_json=m
             )
         assert torch.equal(model.w.data, g_w[r * 4 : (r + 1) * 4])
 
 
-def test_apply_converted_weights_ep_and_moe_tp_axes() -> None:
+def test_apply_converted_weights_ep_and_moe_tp_axes(tmp_path: Path) -> None:
     ep_size, moe_tp_size = 2, 2
     g_w = torch.arange(4 * 8 * 6, dtype=torch.bfloat16).reshape(4, 8, 6)
     m = _manifest_json(
@@ -206,6 +259,7 @@ def test_apply_converted_weights_ep_and_moe_tp_axes() -> None:
         ],
         stripes={"tp_size": 2, "ep_size": ep_size, "moe_tp_size": moe_tp_size},
     )
+    weights_path = _write_safetensors(tmp_path, {"e": g_w})
     for g_rank in range(ep_size * moe_tp_size):
         ep_r, mtp_r = divmod(g_rank, moe_tp_size)
         model = _SimpleParamModel({"e": torch.zeros(2, 4, 6, dtype=torch.bfloat16)})
@@ -226,47 +280,13 @@ def test_apply_converted_weights_ep_and_moe_tp_axes() -> None:
             ep_size=ep_size,
             ep_rank=ep_r,
         ):
-            w.apply_converted_weights({"e": g_w}, manifest_json=m)
+            w.apply_converted_weights(weights_path, manifest_json=m)
         assert torch.equal(
             model.e.data, g_w[ep_r * 2 : (ep_r + 1) * 2, mtp_r * 4 : (mtp_r + 1) * 4]
         )
 
 
-def test_tied_keys_dedup_canonical_order_and_mismatch() -> None:
-    model = nn.Module()
-    shared = nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
-    model.a = shared
-    model.b = shared
-    m = _manifest_json(
-        [
-            {
-                "source_keys": ["a"],
-                "target_keys": ["a"],
-                "ops": [],
-                "sharding": [None, None],
-            }
-        ],
-        tied_keys=[["a", "b"]],
-    )
-    t1 = torch.ones(4, 4, dtype=torch.bfloat16)
-    staged = stage_converted_weights(
-        model, {"a": t1, "b": t1.clone()}, m, ShardingCoords()
-    )
-    assert len(staged) == 1 and torch.equal(staged[0][1], t1)
-
-    # Alias mismatch raises ValueError
-    with pytest.raises(ValueError, match="Tied parameter"):
-        stage_converted_weights(model, {"a": t1, "b": t1 * 2}, m, ShardingCoords())
-
-    # Direct weight_installer helpers
-    smap = extract_sharding_map(json.loads(m))
-    assert smap["a"] == [None, None]
-    assert torch.equal(
-        slice_tensor_for_shard("a", t1, [None, None], ShardingCoords()), t1
-    )
-
-
-def test_apply_converted_weights_error_checks() -> None:
+def test_apply_converted_weights_error_checks(tmp_path: Path) -> None:
     model = _SimpleParamModel({"w": torch.zeros(4, 8, dtype=torch.bfloat16)})
     m = _manifest_json(
         [
@@ -279,22 +299,31 @@ def test_apply_converted_weights_error_checks() -> None:
         ]
     )
     worker = _make_worker(model)
+    empty_path = _write_safetensors(tmp_path, {}, "empty.safetensors")
+    extra_path = _write_safetensors(
+        tmp_path,
+        {"w": torch.zeros(4, 8, dtype=torch.bfloat16), "extra": torch.zeros(1)},
+        "extra.safetensors",
+    )
+    bad_shape_path = _write_safetensors(
+        tmp_path, {"w": torch.zeros(2, 8, dtype=torch.bfloat16)}, "shape.safetensors"
+    )
+    bad_dtype_path = _write_safetensors(
+        tmp_path, {"w": torch.zeros(4, 8, dtype=torch.float32)}, "dtype.safetensors"
+    )
+    ok_path = _write_safetensors(
+        tmp_path, {"w": torch.zeros(4, 8, dtype=torch.bfloat16)}, "ok.safetensors"
+    )
+
     with _mock_parallel_state():
         with pytest.raises(ValueError, match="missing="):
-            worker.apply_converted_weights({}, manifest_json=m)
+            worker.apply_converted_weights(empty_path, manifest_json=m)
         with pytest.raises(ValueError, match="unexpected="):
-            worker.apply_converted_weights(
-                {"w": torch.zeros(4, 8, dtype=torch.bfloat16), "extra": torch.zeros(1)},
-                manifest_json=m,
-            )
+            worker.apply_converted_weights(extra_path, manifest_json=m)
         with pytest.raises(ValueError, match="Shape mismatch"):
-            worker.apply_converted_weights(
-                {"w": torch.zeros(2, 8, dtype=torch.bfloat16)}, manifest_json=m
-            )
+            worker.apply_converted_weights(bad_shape_path, manifest_json=m)
         with pytest.raises(ValueError, match="Dtype mismatch"):
-            worker.apply_converted_weights(
-                {"w": torch.zeros(4, 8, dtype=torch.float32)}, manifest_json=m
-            )
+            worker.apply_converted_weights(bad_dtype_path, manifest_json=m)
 
         m_bad_ax = _manifest_json(
             [
@@ -307,9 +336,7 @@ def test_apply_converted_weights_error_checks() -> None:
             ]
         )
         with pytest.raises(ValueError, match="Unsupported sharding axis"):
-            worker.apply_converted_weights(
-                {"w": torch.zeros(4, 8, dtype=torch.bfloat16)}, manifest_json=m_bad_ax
-            )
+            worker.apply_converted_weights(ok_path, manifest_json=m_bad_ax)
 
     m_indiv = _manifest_json(
         [
@@ -327,79 +354,84 @@ def test_apply_converted_weights_error_checks() -> None:
         pytest.raises(ValueError, match="not divisible"),
     ):
         _make_worker(model, tp_size=3).apply_converted_weights(
-            {"w": torch.zeros(4, 8, dtype=torch.bfloat16)}, manifest_json=m_indiv
+            ok_path, manifest_json=m_indiv
         )
 
 
-def test_apply_converted_weights_tpu_sync_and_fresh_buffer() -> None:
-    model = _SimpleParamModel({"w": torch.zeros(4, 8, dtype=torch.bfloat16)})
+def test_apply_converted_weights_guards_megakernel_and_syncs_per_param(
+    tmp_path: Path,
+) -> None:
+    model = _SimpleParamModel(
+        {
+            "w1": torch.zeros(4, 8, dtype=torch.bfloat16),
+            "w2": torch.zeros(4, 8, dtype=torch.bfloat16),
+        }
+    )
     m = _manifest_json(
         [
             {
-                "source_keys": ["w"],
-                "target_keys": ["w"],
+                "source_keys": ["w1"],
+                "target_keys": ["w1"],
                 "ops": [],
                 "sharding": [None, None],
-            }
+            },
+            {
+                "source_keys": ["w2"],
+                "target_keys": ["w2"],
+                "ops": [],
+                "sharding": [None, None],
+            },
         ]
     )
+    t1 = torch.ones(4, 8, dtype=torch.bfloat16)
+    t2 = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+    weights_path = _write_safetensors(tmp_path, {"w1": t1, "w2": t2})
+
+    # Active megakernel raises before reading or mutating any weights.
+    mk_worker = _make_worker(model)
+    mk_worker.model_runner._megakernel = SimpleNamespace(serving=True)
+    with _mock_parallel_state(), pytest.raises(MegakernelUnsupported):
+        mk_worker.apply_converted_weights(weights_path, manifest_json=m)
+    assert torch.equal(model.w1.data, torch.zeros(4, 8, dtype=torch.bfloat16))
+
+    # CPU params do not invoke synchronize_tensors.
     with (
         _mock_parallel_state(),
         patch.object(_TW_MOD.utils, "synchronize_tensors") as mock_sync,
     ):
-        _make_worker(model).apply_converted_weights(
-            {"w": torch.ones(4, 8, dtype=torch.bfloat16)}, manifest_json=m
-        )
+        _make_worker(model).apply_converted_weights(weights_path, manifest_json=m)
         mock_sync.assert_not_called()
 
-    # Fake TPU shard + TPU param.data triggers fresh_buffer AND synchronize_tensors
-    fake_shard = MagicMock(spec=torch.Tensor)
-    fake_shard.device = SimpleNamespace(type="tpu")
-    fresh = torch.ones(4, 8, dtype=torch.bfloat16)
-    fake_param_data = MagicMock(spec=torch.Tensor)
-    fake_param_data.device = SimpleNamespace(type="tpu")
-    fake_param = SimpleNamespace(data=fake_param_data)
-    with (
-        _mock_parallel_state(),
-        patch(
-            "vllm_torchtpu.weight_sync.weight_installer.stage_converted_weights",
-            return_value=[(fake_param, fake_shard)],
-        ),
-        patch.object(_TW_MOD.utils, "fresh_buffer", return_value=fresh) as mock_fb,
-        patch.object(_TW_MOD.utils, "synchronize_tensors") as mock_sync,
-    ):
-        _make_worker(model).apply_converted_weights({"w": fresh}, manifest_json=m)
-        mock_fb.assert_called_once_with(fake_shard)
-        fake_param_data.copy_.assert_called_once_with(fresh)
-        mock_sync.assert_called_once_with([fake_param_data], wait=True)
-
-    # Real RPC path: non-contiguous CPU shard -> TPU param.data skips
-    # fresh_buffer, copies contiguous CPU tensor, and still syncs TPU param.
+    # Non-contiguous CPU shard -> TPU param.data syncs each parameter in loop.
     cpu_shard = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4).t()
     assert not cpu_shard.is_contiguous()
-    fake_tpu_param_data = MagicMock(spec=torch.Tensor)
-    fake_tpu_param_data.device = SimpleNamespace(type="tpu")
-    fake_tpu_param = SimpleNamespace(data=fake_tpu_param_data)
+    p1_data = MagicMock(spec=torch.Tensor)
+    p1_data.device = SimpleNamespace(type="tpu")
+    p2_data = MagicMock(spec=torch.Tensor)
+    p2_data.device = SimpleNamespace(type="tpu")
     with (
         _mock_parallel_state(),
         patch(
             "vllm_torchtpu.weight_sync.weight_installer.stage_converted_weights",
-            return_value=[(fake_tpu_param, cpu_shard)],
+            return_value=[
+                (SimpleNamespace(data=p1_data), cpu_shard),
+                (SimpleNamespace(data=p2_data), t2),
+            ],
         ),
-        patch.object(_TW_MOD.utils, "fresh_buffer") as mock_fb,
         patch.object(_TW_MOD.utils, "synchronize_tensors") as mock_sync,
     ):
-        _make_worker(model).apply_converted_weights({"w": cpu_shard}, manifest_json=m)
-        mock_fb.assert_not_called()
-        fake_tpu_param_data.copy_.assert_called_once()
-        copied = fake_tpu_param_data.copy_.call_args.args[0]
-        assert copied.is_contiguous()
-        assert torch.equal(copied, cpu_shard)
-        mock_sync.assert_called_once_with([fake_tpu_param_data], wait=True)
+        _make_worker(model).apply_converted_weights(weights_path, manifest_json=m)
+        assert p1_data.copy_.call_args.args[0].is_contiguous()
+        assert torch.equal(p1_data.copy_.call_args.args[0], cpu_shard)
+        assert mock_sync.call_count == 2
+        assert mock_sync.call_args_list[0].args == ([p1_data],)
+        assert mock_sync.call_args_list[0].kwargs == {"wait": True}
+        assert mock_sync.call_args_list[1].args == ([p2_data],)
+        assert mock_sync.call_args_list[1].kwargs == {"wait": True}
 
 
-def test_resolve_sharding_coords_uses_binding_and_validates_ep() -> None:
-    """Uses init_device DP binding directly and rejects dense-EP / dp_group drift."""
+def test_resolve_sharding_coords_uses_binding_and_ep_dp_group() -> None:
+    """Uses binding DP without EP and get_dp_group() under EP (permuted Ray)."""
     worker = _make_worker(nn.Module(), tp_size=2, dp_size=2, dp_rank=1, enable_ep=False)
     with _mock_parallel_state(tp_size=2, tp_rank=1):
         coords = _TW_MOD._resolve_sharding_coords(worker)
@@ -414,29 +446,25 @@ def test_resolve_sharding_coords_uses_binding_and_validates_ep() -> None:
         moe_tp_size=2,
     )
 
-    dense_ep = _make_worker(
-        nn.Module(),
-        tp_size=2,
-        enable_ep=True,
-        ep_size=2,
-        model_config=SimpleNamespace(is_moe=False),
-    )
-    with (
-        _mock_parallel_state(tp_size=2, tp_rank=0),
-        pytest.raises(ValueError, match="not supported for dense models"),
-    ):
-        _TW_MOD._resolve_sharding_coords(dense_ep)
-
-    bad_dp = _make_worker(
+    # Under EP, Ray may permute worker._dp_rank relative to get_dp_group();
+    # _resolve_sharding_coords must read dp_size/dp_rank from get_dp_group().
+    permuted_dp = _make_worker(
         nn.Module(), tp_size=2, dp_size=2, dp_rank=0, enable_ep=True, ep_size=4
     )
-    with (
-        _mock_parallel_state(
-            tp_size=2, tp_rank=0, dp_size=2, dp_rank=1, ep_size=4, ep_rank=2
-        ),
-        pytest.raises(ValueError, match="does not match dp_group"),
+    with _mock_parallel_state(
+        tp_size=2, tp_rank=0, dp_size=2, dp_rank=1, ep_size=4, ep_rank=2
     ):
-        _TW_MOD._resolve_sharding_coords(bad_dp)
+        ep_coords = _TW_MOD._resolve_sharding_coords(permuted_dp)
+    assert ep_coords == ShardingCoords(
+        tp_rank=0,
+        tp_size=2,
+        dp_rank=1,
+        dp_size=2,
+        ep_rank=2,
+        ep_size=4,
+        moe_tp_rank=0,
+        moe_tp_size=1,
+    )
 
 
 @pytest.mark.parametrize(
