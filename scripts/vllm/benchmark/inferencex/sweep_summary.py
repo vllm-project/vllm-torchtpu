@@ -32,16 +32,22 @@ AgentX replay) and eval_conc_sweep.sh (the lm_eval ladder) can be unit tested
          conc_<N>/HARD_TIMEOUT marker exists is labelled as such whether or not
          it produced an aggregate, and one unreadable aggregate costs its own
          row rather than the table.
+  normalize-eval-results --suite SUITE --suite-dir DIR --output PATH
+      -> copy the newest results_*.json under DIR to PATH, ensuring a valid
+         check_regression.py accuracy metric exists under results[SUITE].
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
+import importlib.util
 import json
 import math
 import os
+import pathlib
 import sys
+from collections.abc import Callable
 from typing import Any
 
 MMLU_PRO_SUBJECTS = 14
@@ -104,6 +110,112 @@ def dotted_get(d: Any, path: str) -> float | None:
 def newest_results_file(output_dir: str) -> str | None:
     files = glob.glob(os.path.join(output_dir, "**", "results_*.json"), recursive=True)
     return max(files, key=os.path.getmtime) if files else None
+
+
+_CHECK_REGRESSION_HELPERS: tuple[tuple[str, ...], Callable[[str], str]] | None = None
+
+
+def _check_regression_helpers() -> tuple[tuple[str, ...], Callable[[str], str]]:
+    global _CHECK_REGRESSION_HELPERS
+    if _CHECK_REGRESSION_HELPERS is None:
+        bench_dir = pathlib.Path(__file__).resolve().parents[2] / "benchmarking"
+        mod_name = "_ix_check_regression"
+        spec = importlib.util.spec_from_file_location(
+            mod_name, bench_dir / "check_regression.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        prev = sys.modules.get(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
+        _CHECK_REGRESSION_HELPERS = (tuple(mod.ACC_KEYS), mod.stderr_key)
+    return _CHECK_REGRESSION_HELPERS
+
+
+def _is_valid_score(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and 0.0 <= float(val) <= 1.0
+    )
+
+
+def ensure_check_regression_metric(metrics: Any, *, copy_stderr: bool) -> bool:
+    """Ensure ``metrics`` carries a valid ``check_regression.ACC_KEYS`` entry.
+
+    Falls back from ``exact_match,strict-match`` and any other ``exact_match``
+    or ``acc`` filter to ``acc,none`` (copying its paired stderr to
+    ``acc_stderr,none`` only when ``copy_stderr`` is true).
+    """
+    if not isinstance(metrics, dict):
+        return False
+    acc_keys, stderr_key = _check_regression_helpers()
+    if any(_is_valid_score(metrics.get(k)) for k in acc_keys):
+        return True
+    fallback_keys = ["exact_match,strict-match"]
+    for key in metrics:
+        base, _, _ = key.partition(",")
+        if (
+            key not in fallback_keys
+            and not base.endswith("_stderr")
+            and base in ("exact_match", "acc")
+        ):
+            fallback_keys.append(key)
+    for key in fallback_keys:
+        val = metrics.get(key)
+        if _is_valid_score(val):
+            metrics["acc,none"] = float(val)
+            err_val = metrics.get(stderr_key(key))
+            if copy_stderr and _is_valid_score(err_val):
+                metrics["acc_stderr,none"] = float(err_val)
+            return True
+    return False
+
+
+def normalize_eval_results(
+    suite: str,
+    suite_dir: str | os.PathLike[str],
+    out_path: str | os.PathLike[str],
+) -> pathlib.Path:
+    """Normalize the newest ``results_*.json`` under ``suite_dir`` for gating."""
+    newest = newest_results_file(os.fspath(suite_dir))
+    if newest is None:
+        raise FileNotFoundError(
+            f"No results_*.json found for {suite} under {suite_dir}"
+        )
+    newest_path = pathlib.Path(newest)
+    payload = json.loads(newest_path.read_text())
+    results = payload.get("results") if isinstance(payload, dict) else None
+    metrics = results.get(suite) if isinstance(results, dict) else None
+    # A gsm8k variant task (gsm8k_cot) files its metrics under its own name.
+    if (
+        metrics is None
+        and suite == "gsm8k"
+        and isinstance(results, dict)
+        and len(results) == 1
+    ):
+        only_metrics = next(iter(results.values()))
+        if isinstance(only_metrics, dict):
+            metrics = dict(only_metrics)
+            results[suite] = metrics
+    # kimi_vendor_eval.py writes a constant exact_match_stderr of 0.0, not a
+    # measured one. Copied, check_regression.py would read the run as exact and
+    # narrow the gate.
+    if not ensure_check_regression_metric(metrics, copy_stderr=suite == "gsm8k"):
+        raise ValueError(
+            f"{newest_path} does not contain a valid accuracy metric for {suite}"
+        )
+    dest = pathlib.Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(payload, indent=2) + "\n")
+    return dest
 
 
 def lm_eval_score(output_dir: str, task: str) -> tuple[str, float, float]:
@@ -235,6 +347,10 @@ def main(argv: list[str] | None = None) -> int:
         help="physical accelerators serving the benchmark; what they cost per "
         "hour is the tokens-per-dollar divisor",
     )
+    s = sub.add_parser("normalize-eval-results")
+    s.add_argument("--suite", required=True)
+    s.add_argument("--suite-dir", required=True)
+    s.add_argument("--output", required=True)
     a = p.parse_args(argv)
 
     if a.cmd == "lm-eval-score":
@@ -256,6 +372,12 @@ def main(argv: list[str] | None = None) -> int:
         print(gsm8k_row(a.output_dir, a.conc))
     elif a.cmd == "agentx-table":
         print(agentx_table(a.results_dir, a.base, a.concs, a.chips))
+    elif a.cmd == "normalize-eval-results":
+        try:
+            normalize_eval_results(a.suite, a.suite_dir, a.output)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            print(f"{e}", file=sys.stderr)
+            return 1
     return 0
 
 

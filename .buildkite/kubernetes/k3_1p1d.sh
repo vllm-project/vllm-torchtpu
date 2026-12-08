@@ -47,6 +47,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="${K3_PD_CONFIG:-kimi-k3-tp8-dp4-ep-1p1d}"
 PORT=8000
 PROXY_PORT=8100
+# shellcheck disable=SC2034  # read by mp_serve_args in multihost_lib.sh
 DP_RPC_PORT=29500
 # DP replicas per host.
 DP_LOCAL=1
@@ -63,6 +64,9 @@ INDEX="${JOB_COMPLETION_INDEX:-0}"
 # shellcheck source=.buildkite/kubernetes/multihost_lib.sh
 # shellcheck disable=SC1091
 source "${HERE}/multihost_lib.sh"
+# shellcheck source=.buildkite/kubernetes/disagg_proxy_lib.sh
+# shellcheck disable=SC1091
+source "${HERE}/disagg_proxy_lib.sh"
 pod_setup
 use_mp_backend
 export VLLM_HOST_IP="$POD_IP"
@@ -97,10 +101,15 @@ SERVE_ARGS=() K3_1P1D_INPUTS=() K3_1P1D_IMPORTS=()
 # engine, with the registry's host:port.
 K3_1P1D_REGISTRY_ARGS=() K3_1P1D_STORE_NODE_ARGS=() K3_1P1D_REGISTRY_ADDRESS=""
 MODEL_URI="${MODEL_URI:-}"
+# shellcheck disable=SC2034  # defaults read by the sourced config and mp_serve_args
 ENABLE_EP=false
+# shellcheck disable=SC2034
 QUANTIZATION=""
+# shellcheck disable=SC2034
 ATTENTION_BACKEND="CUSTOM"
+# shellcheck disable=SC2034
 ASYNC_SCHEDULING=true
+# shellcheck disable=SC2034
 EXTRA_SERVE_ARGS=""
 # shellcheck source=/dev/null
 source "scripts/vllm/benchmarking/configs/${CONFIG}.sh" || exit 2
@@ -317,17 +326,9 @@ for url in "http://127.0.0.1:${PORT}" "http://${DECODE_HOST}:${PORT}"; do
 done
 
 echo "--- Starting the proxy on port ${PROXY_PORT}"
-python3 examples/disagg/toy_proxy_server.py \
-  --host 0.0.0.0 --port "$PROXY_PORT" \
-  --prefiller-hosts 127.0.0.1 --prefiller-ports "$PORT" \
-  --decoder-hosts "$DECODE_HOST" --decoder-ports "$PORT" \
-  >"$run_dir/proxy.log" 2>&1 &
-proxy_pid=$!
-if ! timeout 120 bash -c "until curl -sf -o /dev/null http://127.0.0.1:${PROXY_PORT}/healthcheck; do sleep 2; done"; then
-  echo "ERROR: proxy not ready"
-  tail -50 "$run_dir/proxy.log" || true
-  exit 1
-fi
+# shellcheck disable=SC2153  # set by pod_setup in multihost_lib.sh
+start_disagg_proxy toy "$REPO_DIR" 127.0.0.1 "$DECODE_HOST" \
+  "$PORT" "$PROXY_PORT" "$run_dir/proxy.log" || exit 1
 
 echo "--- Completions through the proxy"
 python3 "$HERE/check_completions.py" \

@@ -29,4 +29,7 @@ MAX_NUM_SEQS=32
 # gsm8k is left out: the TP1xDP8 config has no gsm8k baseline, so it would gate
 # nothing.
 EVAL_SUITES="mmlu_pro,json_schema"
-PERF_SUITES="bench_serve"
+# disagg_benchmark.sh drives the pd_disagg_* speed cells itself and always
+# passes --perf-suites (default none; set DISAGG_PERF_SUITES=bench_serve to
+# delegate speed cells to run_eval_flow.sh).
+PERF_SUITES="none"
