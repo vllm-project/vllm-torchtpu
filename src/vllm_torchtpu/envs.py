@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_GATHER_ATOMS: str = ""
     TPU_MLA_GATHER_EARLY_DMA: bool = False
     TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS: int = 32
+    TPU_MLA_GATHER_READ_RING: int = 0
     TPU_DCP_MLA_MASK_IN_KERNEL: bool = False
     TPU_DCP_MLA_FUSED_PREP: bool = False
     TPU_DCP_MLA_MIXED_LIVE: bool = False
@@ -1168,6 +1169,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS": env_int(
         "TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS", 32
     ),
+    # DCP sparse MLA, live-group gathers (TPU_DCP_MLA_MIXED_LIVE buckets above
+    # the fused-prep decode buckets; not with the prefill window cache or
+    # 64-word NoPE): the native SparseCore gather serves each owner's atoms in
+    # one loop keeping this many atoms' row reads in flight (0 = the
+    # double-buffered per-batch atom pipeline). A ring outside 2..8, or one
+    # that does not divide a power-of-two atoms per batch, keeps the atom
+    # pipeline (`native_sc_gather.read_ring_supported`). Same rows.
+    "TPU_MLA_GATHER_READ_RING": env_int("TPU_MLA_GATHER_READ_RING", 0),
     # DCP sparse MLA, decode buckets (<= 32 tokens): drop the per-layer
     # owns mask / dummy key / lse select glue. The kernel takes each token's
     # true kv_len (0 = this rank owns none of its top-k), attends nothing for
