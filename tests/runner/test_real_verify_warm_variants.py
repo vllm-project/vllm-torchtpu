@@ -150,6 +150,7 @@ def _runner(rec: _Recorder, run_keyed=None):
         "_precompile_real_verify_keyed",
         "_precompile_synthetic_verify_heads",
         "_keyed_row_split_args",
+        "_compiled_call",
         "_keyed_real_verify",
         "_real_verify_variants",
         "_note_real_verify_variant",
