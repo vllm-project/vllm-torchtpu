@@ -319,7 +319,8 @@ def _kernel_local_argmax(
 def _build_local_argmax(m_pad: int, k: int, n: int, dtype, t: int, nbuf: int):
     if t % LANE or n < t or n % SUBLANE_BF16:
         raise ValueError(
-            f"tile {t} must be a multiple of {LANE} and n={n} >= {t} a multiple of {SUBLANE_BF16}"
+            f"tile {t} must be a multiple of {LANE} and n={n} >= {t} "
+            f"a multiple of {SUBLANE_BF16}"
         )
     tiles = _full_tiles_of(n, t)
     nbuf = max(1, min(nbuf, len(tiles)))
@@ -535,7 +536,8 @@ def _kernel_verify_stats(
 def _build_verify_stats(m_pad: int, k: int, n: int, dtype, t: int, nbuf: int):
     if t % LANE or n < t or n % SUBLANE_BF16:
         raise ValueError(
-            f"tile {t} must be a multiple of {LANE} and n={n} >= {t} a multiple of {SUBLANE_BF16}"
+            f"tile {t} must be a multiple of {LANE} and n={n} >= {t} "
+            f"a multiple of {SUBLANE_BF16}"
         )
     n_pad = n_pad256(n)
     tiles = tiles_of(n, t)

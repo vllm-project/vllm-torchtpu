@@ -49,6 +49,7 @@ local descriptor of the same bytes (small_collectives/common.py).
 """
 
 import dataclasses
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -93,6 +94,7 @@ class _Spec:
 
 
 def _make_spec(cores: int) -> _Spec:
+    priority: dict[int, tuple[int, ...]]
     if cores == 16:
         phases, nsub = 3, 3
         priority = {2: (2, 3, 1, 0), 1: (1, 0), 0: (0,)}
@@ -1124,15 +1126,13 @@ def matmul_reduce_scatter(
     H = w_q.shape[1]
     if not matmul_reduce_scatter_supports(T, K, H, w_q.dtype, cores=cores):
         raise ValueError(
-            f"matmul_reduce_scatter ({cores} cores) does not take [{T}, {K}] x [{K}, {H}]"
+            f"matmul_reduce_scatter ({cores} cores) does not take "
+            f"[{T}, {K}] x [{K}, {H}]"
         )
     r = T // cores
     W = H // nsub
     RC = 16
-    if fast and r >= 256 and W % 256 == 0:
-        CC = 256
-    else:
-        CC = 512 if W % 512 == 0 else LANES
+    CC = 256 if fast and r >= 256 and W % 256 == 0 else (512 if W % 512 == 0 else LANES)
     top_k = phases - 1
     # Slot visitation order that fires every inter-chip phase as early as its
     # inputs are ready so k=top_k..0 all overlap with remaining matmuls.
@@ -1452,10 +1452,7 @@ def matmul_reduce_scatter_bf16_chunks(
     r = chunk // cores
     W = H // nsub
     RC = 16
-    if r >= 256 and W % 256 == 0:
-        CC = 256
-    else:
-        CC = 512 if W % 512 == 0 else LANES
+    CC = 256 if r >= 256 and W % 256 == 0 else (512 if W % 512 == 0 else LANES)
     qs_rows = (
         64 if (r >= 64 and r % 64 == 0) else (32 if (r >= 32 and r % 32 == 0) else r)
     )
@@ -1553,7 +1550,7 @@ def matmul_reduce_scatter_bf16_chunks(
 
         def quantize_list(c, blks, prefetched_0=None):
             n_blks = len(blks)
-            copies = [None] * n_blks
+            copies: list[Any] = [None] * n_blks
             if prefetched_0 is not None:
                 copies[0] = prefetched_0
             else:
@@ -1690,6 +1687,7 @@ def matmul_reduce_scatter_bf16_chunks(
                         _wait(slot(buf, j, i), recv.at[j * slots + i])
                         project_add(slot(buf, j, i), at(spec.rs_own + j * chips + i), j)
                     else:
+                        assert tmp is not None  # unpacked from scratch when use_tmp
                         project(tmp.at[done_k % 2], at(spec.rs_own + j * chips + i), j)
                         _wait(slot(buf, j, i), recv.at[j * slots + i])
                         add_into(slot(buf, j, i), tmp.at[done_k % 2])
@@ -1741,7 +1739,10 @@ def matmul_reduce_scatter_bf16_chunks(
         pltpu.SemaphoreType.DMA,
         pltpu.SemaphoreType.DMA((2,)),
     ]
-    tag = f"{'fa' if fuse_own_add else 'tmp'}_{'ov' if overlap_quant else 'seq'}_q{qs_rows}_cc{CC}"
+    tag = (
+        f"{'fa' if fuse_own_add else 'tmp'}_{'ov' if overlap_quant else 'seq'}"
+        f"_q{qs_rows}_cc{CC}"
+    )
     kw = {"interpret": interpret} if interpret is not None else {}
     return pl.pallas_call(
         kernel,

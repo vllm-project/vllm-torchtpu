@@ -3606,7 +3606,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None,
         llama_4_scaling: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Project ``q_c`` via decode fused q_b absorb (chip-pairs or single) or plain q_b_proj."""
+        """Project ``q_c`` via decode fused q_b absorb or plain ``q_b_proj``.
+
+        The fused absorb runs chip-pairs or single.
+        """
         assert self.q_b_proj is not None
         decode_fused_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
         qb_pairs_pq = getattr(self, "_qb_pairs_op_pq", None)

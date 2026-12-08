@@ -358,7 +358,8 @@ def test_released_held_prompt_reprobes_tier_after_carrier_bridges_hbm():
     assert tier.probes == 0
     s.waiting.prepend_request(child)
 
-    # Step 2: parent finishes 4 chunks into HBM -> child is released and sees chunks 4..8 in tier!
+    # Step 2: parent finishes 4 chunks into HBM -> child is released and sees
+    # chunks 4..8 in tier!
     s.running = []
     hbm["child"] = 4 * CHUNK
     assert s._hold_prompts_behind_running_prefixes() == []

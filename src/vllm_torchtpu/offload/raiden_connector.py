@@ -564,6 +564,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             num_tokens = block.block_hash_num_tokens
             if not num_tokens:
                 continue
+            group_id = None
             cached = key_cache.get(block_hash)
             if cached is None:
                 group_id = get_group_id(block_hash)
@@ -586,6 +587,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             ):
                 continue
             if key is None:
+                # Only the uncached branch leaves key None, and it sets group_id.
+                assert group_id is not None
                 key = make_offload_key(get_block_hash(block_hash), group_id)
                 key_cache[block_hash] = (chunk_tokens, key)
             if key in failed_keys or key in seen:

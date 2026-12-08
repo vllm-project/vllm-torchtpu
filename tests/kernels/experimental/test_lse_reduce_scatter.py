@@ -471,7 +471,8 @@ def test_native_fp8_w_tpu7x_export_and_env_wiring(monkeypatch):
 
     assert np.array_equal(run_interpret(True), run_interpret(False))
 
-    # Under TPU_7X export (`interpret=None`), `native_fp8_w=True` emits the `-wfp8` custom call.
+    # Under TPU_7X export (`interpret=None`), `native_fp8_w=True` emits the
+    # `-wfp8` custom call.
     info_7x = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1)
 
     def export_mlir(native_fp8_w: bool) -> str:

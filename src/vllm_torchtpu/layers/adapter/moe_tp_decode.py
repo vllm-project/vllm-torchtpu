@@ -47,7 +47,7 @@ import faulthandler
 import hashlib
 import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -691,7 +691,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     """The op's per-rank body under shard_map over `axis`: the fused kernel at
     the token counts it admits, else this rank's partial from the usual path
     and a psum."""
-    ar = dict(
+    ar: dict[str, Any] = dict(
         ag_pairs=statics.ag_pairs,
         exchange_pieces=statics.exchange_pieces,
         rs_pairs=statics.rs_pairs,
@@ -1979,7 +1979,8 @@ def _forward_armed(
         if split:
             assert split_slot is not None
             split_slot.value = None
-    op = getattr(quant_method, op_split_attr if split else op_attr)
+    # `split` is only set when op_split_attr is not None.
+    op = getattr(quant_method, cast(str, op_split_attr) if split else op_attr)
     extra: tuple = ()
     if op_prequant_attr is not None:
         slot = getattr(layer, PREQUANT_MOE_ATTR, None)

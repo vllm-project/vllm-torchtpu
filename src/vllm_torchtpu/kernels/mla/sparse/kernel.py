@@ -3516,6 +3516,7 @@ def _attention_kernel(
             pe_head_step = min(
                 num_q_heads, 8 * get_dtype_packing(bq_pe_stage_ref.dtype)
             )
+            assert bq_pe_x2_ref is not None  # unpacked with bq_pe_stage_ref
             pe_stride = bq_pe_x2_ref.shape[-1] // num_q_heads
             pe_off = pe_stride - 128
             for h0 in range(0, num_q_heads, pe_head_step):

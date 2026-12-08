@@ -93,7 +93,8 @@ def small_all_gather(
         raise ValueError(f"small_all_gather takes a flat block, got {x.shape}")
     if mode not in ("oneshot", "pairs", "pairs_vmem"):
         raise ValueError(
-            f"small_all_gather mode must be 'oneshot', 'pairs', or 'pairs_vmem', got {mode!r}"
+            "small_all_gather mode must be 'oneshot', 'pairs', or 'pairs_vmem', "
+            f"got {mode!r}"
         )
     n = num_cores
     if mode in ("pairs", "pairs_vmem") and (n < 4 or n % 2 != 0):

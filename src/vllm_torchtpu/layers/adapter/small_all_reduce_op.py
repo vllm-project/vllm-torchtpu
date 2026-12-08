@@ -955,6 +955,7 @@ def small_all_gather_pair_f32_or(
         or pair.device.type == "cpu"
     ):
         return fallback(pair)
+    assert _AG_PAIR_F32_OP is not None  # small_all_gather_pair_f32_armed
     return _AG_PAIR_F32_OP(pair, _RANK)
 
 

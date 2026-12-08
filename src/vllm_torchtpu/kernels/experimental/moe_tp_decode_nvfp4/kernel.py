@@ -662,7 +662,8 @@ def _quantize_blocks_f32(x, q_ref, scale_ref):
 
 
 def _quantize_blocks_dense_packed_f32(x, q_ref, scale_ref):
-    """`_quantize_blocks_f32` storing block k's scale in lane k of `scale_ref [m, lanes]`."""
+    """`_quantize_blocks_f32` storing block k's scale in lane k of
+    `scale_ref [m, lanes]`."""
     m, h = x.shape
     lanes = scale_ref.shape[-1]
     lane = lax.broadcasted_iota(jnp.int32, (m, lanes), 1)
@@ -867,6 +868,7 @@ def _store_slot_table(
             sel = rank_masked[r0:] == float(j)
             rj = jnp.sum(jnp.where(sel, rows_f[r0:], 0.0), axis=0, keepdims=True)
             if wslot_ref is not None:
+                assert w_loc is not None  # set above whenever wslot_ref is given
                 wj = jnp.sum(jnp.where(sel, w_loc[r0:], 0.0), axis=0, keepdims=True)
                 wslot_ref[j : j + 1, :] = jnp.where(
                     jnp.logical_and(n_e > j, in_tab_col), wj, 0.0

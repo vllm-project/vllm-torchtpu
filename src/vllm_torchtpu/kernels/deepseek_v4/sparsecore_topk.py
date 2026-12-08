@@ -418,12 +418,15 @@ def _topk_body(
             lvl_mask=0xFF,
             comp_state=None,
             allow_compact=False,
-        ):
+        ) -> Any:
             hist_bound = jnp.where(done, 0, NUM_BUCKETS // LANES)
             zero_hist(hist_bound)
             lo_excl, hi_incl = key_window(prefix, shift)
 
             if comp_state is not None:
+                # comp_state is passed only under use_p1_compact, which
+                # requires both candidate buffers.
+                assert cand_key_vmem is not None and cand_col_vmem is not None
                 c_flag, c_chunks = comp_state
                 if allow_compact:
                     n_surv = c_hi + cnt

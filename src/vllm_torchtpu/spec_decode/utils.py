@@ -415,7 +415,7 @@ def install_vocab_parallel_draft_argmax(
     tp_size = int(heads[0].tp_size)
     org_vocab_start = int(shard.org_vocab_start_index)
     num_org_local = int(shard.org_vocab_end_index - shard.org_vocab_start_index)
-    head_weight = getattr(heads[0], "weight", None)
+    head_weight: Any = getattr(heads[0], "weight", None)
     head_device = (
         head_weight.device
         if isinstance(head_weight, torch.Tensor)
@@ -542,7 +542,7 @@ def _resolve_draft_hbm_local_argmax_target(
     if head is None:
         return None
     qm = getattr(head, "quant_method", None)
-    w = getattr(head, "weight", None)
+    w: Any = getattr(head, "weight", None)
     if (
         getattr(head, "bias", None) is not None
         or not isinstance(qm, lm_head_hbm.HbmLmHeadMethod)

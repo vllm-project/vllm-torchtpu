@@ -343,8 +343,8 @@ def sample_on_shard(
         and torch.compiler.is_compiling()
         and rng_key is not None
     ):
-        from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
-            MAX_N_PAD,
+        from vllm_torchtpu.kernels.vp_spec_verify_pallas import MAX_N_PAD
+        from vllm_torchtpu.layers.adapter.sample.vp_spec_verify_op import (
             get_vp_post_topp_race_and_mass_op,
         )
 

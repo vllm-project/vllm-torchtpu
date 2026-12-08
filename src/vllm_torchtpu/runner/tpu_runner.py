@@ -2546,6 +2546,7 @@ class TPUModelRunner(GPUModelRunner):
             self._subst_idx_prep_cache = (prep_key, res)
             return res
 
+        assert layout_plan is not None  # None takes the identity fast path
         token_in_tpu_cur_input_indices_list = []
         token_in_tpu_pre_next_tokens_indices_list = []
         acc_cur_len = 0
@@ -3128,6 +3129,8 @@ class TPUModelRunner(GPUModelRunner):
             num_reqs = state.num_reqs_list[0]
             md = state.spec_decode_metadata_list[0]
             if md.draft_lengths.shape[0] == nt_chunk.shape[0]:
+                # padded_drafts_list came from the drafter, so both are set.
+                assert self.speculative_config is not None and drafter is not None
                 K = self.speculative_config.num_speculative_tokens
                 bound = max_reqs * (1 + K)
                 num_reqs_dev = drafter._get_int32_scalar(num_reqs, nt_chunk.device)
@@ -5394,7 +5397,7 @@ class TPUModelRunner(GPUModelRunner):
         fused_hidden = isinstance(logits, tuple)
         tensor_ref = logits[0] if fused_hidden else logits
         if getattr(self, "_vp_small_coll", False) and tensor_ref.device.type == "tpu":
-            from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
+            from vllm_torchtpu.layers.adapter.sample.vp_spec_verify_op import (
                 prebuild_vp_spec_verify_ops,
             )
 
@@ -7642,7 +7645,7 @@ class TPUModelRunner(GPUModelRunner):
             default_gen_state = default_gen.get_state()
         fuse_lm_head = bool(getattr(self, "_vp_fuse_lm_head", False))
         if getattr(self, "_vp_small_coll", False) and self.device.type == "tpu":
-            from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
+            from vllm_torchtpu.layers.adapter.sample.vp_spec_verify_op import (
                 prebuild_vp_spec_verify_ops,
             )
 

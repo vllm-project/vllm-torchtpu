@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import functools
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -31,9 +30,6 @@ MAX_CAND = 16
 _THREEFRY_C240 = 0x1BD11BDA
 _THREEFRY_ROTS = (13, 15, 26, 6, 17, 29, 16, 24)
 _INV_2POW24 = 1.0 / 16777216.0
-
-_CAND_MASS_OP: Any = None
-_POST_TOPP_OP: Any = None
 
 
 def _pad_rows_8(m: int) -> int:
@@ -386,48 +382,3 @@ def vp_post_topp_race_and_mass(
     win_idx = jnp.where(race_max == -jnp.inf, jnp.int32(0), win_idx)
     race_gid = (win_idx + vocab_start).astype(jnp.float32)
     return jnp.concatenate([draft_prob, kept_mass, race_max, race_gid], axis=-1)
-
-
-def get_vp_topp_cand_mass_op() -> Any:
-    """Torch op `(probs_pad [m, n_pad] f32, thresholds [num_cand, m] f32) -> [num_cand, m] f32`."""
-    global _CAND_MASS_OP
-    if _CAND_MASS_OP is None:
-        import torch
-        from torch_tpu._internal import pallas
-
-        op = pallas.jax_op("pallas::vp_topp_cand_mass", vp_topp_cand_mass)
-        op.register_fake(
-            lambda probs_pad, thresholds: torch.empty(
-                thresholds.shape[0],
-                probs_pad.shape[0],
-                dtype=torch.float32,
-                device=probs_pad.device,
-            )
-        )
-        _CAND_MASS_OP = op
-    return _CAND_MASS_OP
-
-
-def get_vp_post_topp_race_and_mass_op() -> Any:
-    """Torch op `(probs_pad, eff_thr, local_excl, rng_key, meta) -> [m, 4] f32`."""
-    global _POST_TOPP_OP
-    if _POST_TOPP_OP is None:
-        import torch
-        from torch_tpu._internal import pallas
-
-        op = pallas.jax_op(
-            "pallas::vp_post_topp_race_and_mass", vp_post_topp_race_and_mass
-        )
-        op.register_fake(
-            lambda probs_pad, eff_thr, local_excl, rng_key, meta: torch.empty(
-                probs_pad.shape[0], 4, dtype=torch.float32, device=probs_pad.device
-            )
-        )
-        _POST_TOPP_OP = op
-    return _POST_TOPP_OP
-
-
-def prebuild_vp_spec_verify_ops() -> None:
-    """Register both `pallas.jax_op`s outside `torch.compile` traces."""
-    get_vp_topp_cand_mass_op()
-    get_vp_post_topp_race_and_mass_op()

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -78,7 +78,7 @@ def resolve_head(model: torch.nn.Module) -> VocabShardHead:
     start = int(shard.padded_org_vocab_start_index)
     dev = head.weight.device
     if dev.type == "tpu":
-        from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
+        from vllm_torchtpu.layers.adapter.sample.vp_spec_verify_op import (
             prebuild_vp_spec_verify_ops,
         )
 
@@ -114,7 +114,7 @@ def can_fuse_lm_head(head: VocabShardHead | None) -> bool:
     ):
         return False
     qm = getattr(lm_head, "quant_method", None)
-    w = getattr(lm_head, "weight", None)
+    w: Any = getattr(lm_head, "weight", None)
     return (
         getattr(lm_head, "bias", None) is None
         and bool(getattr(qm, "lm_head_hbm", False))

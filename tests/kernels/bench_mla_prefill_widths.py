@@ -134,7 +134,8 @@ def test_bench_prefill_4096_live_widths():
 
     # Three realistic DCP16 ownership distributions (mean 128 = 2048 / 16):
     # D1: Independent uniform picks -> Binomial(2048, 1/16), sd ~11.
-    # D2: 4-token clumped picks (--cp-kv-cache-interleave-size 4) -> 4 * Binomial(512, 1/16), sd ~22.
+    # D2: 4-token clumped picks (--cp-kv-cache-interleave-size 4)
+    #     -> 4 * Binomial(512, 1/16), sd ~22.
     # D3: Dispersed / non-uniform -> Normal(128, 30) with 2% overflow >256.
     dists = {
         "D1_binom_sd11": rng.binomial(TOPK, 1.0 / 16.0, size=QUERY_TOKENS),
@@ -235,7 +236,6 @@ def test_bench_prefill_4096_live_widths():
         hist = {int(a) * 64: int((atoms == a).sum()) for a in sorted(set(atoms))}
         print(f"\n--- Distribution {dist_name}: 16-tok step atom*64 hist={hist} ---")
         ref_out_bits = None
-        ref_lse_bits = None
         base_us = None
         for arm_name, fn in compiled.items():
             args = (

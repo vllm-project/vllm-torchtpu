@@ -1984,7 +1984,7 @@ def sized_merge_local(
         and tokens % 16 == 0
         and tokens <= online_max_single_pass_tokens
     ):
-        from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (  # noqa: E501
             dcp_online_lse_combine,
             online_lse_combine_supported,
         )
@@ -2188,7 +2188,7 @@ def prebuild_sized_merge(world: int) -> None:
     _SIZED_MERGE_OPS[world] = merge
 
 
-_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int], Any] = {}
+_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int, bool], Any] = {}
 _DCP_CHIP_PAIRS_CACHE: dict[tuple, bool] = {}
 
 

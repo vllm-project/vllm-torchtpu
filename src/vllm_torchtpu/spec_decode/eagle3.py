@@ -5,7 +5,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -130,6 +130,7 @@ def _maybe_pad_dim1(t: torch.Tensor, target_len: int) -> torch.Tensor:
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.spec_decode.mtp_kv_only import MtpKvOnlyModel
 
 logger = init_logger(__name__)
 
@@ -854,7 +855,7 @@ class Eagle3Proposer:
         (seq_lens,) = seq_lens_set.values()
         attn_ctx = getattr(chunk, "attn_ctx", None)
         if attn_ctx is not None and seq_lens is getattr(attn_ctx, "seq_lens", None):
-            seq_lens = seq_lens.clone()
+            seq_lens = cast(torch.Tensor, seq_lens).clone()
             replaced_sl: dict[int, AttentionMetadata] = {}
             attn_metadata = {
                 name: replaced_sl.setdefault(
@@ -1071,7 +1072,7 @@ class Eagle3Proposer:
                         mtp=self.draft_model,
                         allow_fused_uv_oproj=allow_fused_uv_oproj,
                     )
-                self._mtp_kv_only_model._return_hidden = True
+                cast("MtpKvOnlyModel", self._mtp_kv_only_model)._return_hidden = True
             except Exception:
                 logger.warning(
                     "Could not build MTP Pass-2 eh-reuse program; Pass 2 keeps "
@@ -1079,7 +1080,7 @@ class Eagle3Proposer:
                     exc_info=True,
                 )
                 self._mtp_pass2_model = None
-                self._mtp_kv_only_model._return_hidden = False
+                cast("MtpKvOnlyModel", self._mtp_kv_only_model)._return_hidden = False
         logger.info(
             "MTP draft step 0 of chunks with >= %d tokens runs a KV-only pass "
             "over every row, then the full layer on one row per request.",
@@ -1203,7 +1204,7 @@ class Eagle3Proposer:
         """Route only the draft indexer layer in Pass 2 through `MODE_MIXED`
         (`[0, 0, num_reqs]`), matching upstream `verify_share.py:106-111`,
         while leaving the MLA layer on `[num_reqs, num_reqs, num_reqs]`."""
-        device = getattr(self.runner, "device", None)
+        device: Any = getattr(self.runner, "device", None)
         if (
             not isinstance(device, torch.device)
             or device.type != "tpu"
@@ -1400,6 +1401,7 @@ class Eagle3Proposer:
         use_pass2_fast = getattr(self, "_mtp_pass2_model", None) is not None and bool(
             getattr(self._mtp_kv_only_model, "_return_hidden", False)
         )
+        eh_hidden = None
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -1424,6 +1426,7 @@ class Eagle3Proposer:
 
         loop_inputs = self._chunk_loop_inputs(chunk, num_rejected, chunk_index)
         if use_pass2_fast:
+            assert eh_hidden is not None  # set under use_pass2_fast above
             rejected_dev, loop_qsl, loop_reqdist = loop_inputs
             if (
                 rejected_dev is not None
@@ -2344,7 +2347,7 @@ class Eagle3Proposer:
         )
         # IndexShare: each chunk's step-0 top-k rows, saved right after its
         # compaction (see _mtp_compact_and_save).
-        saved_topk_per_chunk: list[list[torch.Tensor]] = []
+        saved_topk_per_chunk: list[list[torch.Tensor] | None] = []
         # Two-pass chunks (TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS): the
         # one-query-per-request inputs pass 2 built, reused by the loop steps.
         pass2_loop_inputs: dict[int, tuple] = {}
@@ -2744,7 +2747,9 @@ class Eagle3Proposer:
                             # Chunk-major: the buffer holds another chunk's
                             # rows (the last step 0's, or the previous
                             # program's install). Same rule as below.
-                            self._mtp_restore_topk(saved_topk_per_chunk[ci])
+                            self._mtp_restore_topk(
+                                cast("list[torch.Tensor]", saved_topk_per_chunk[ci])
+                            )
                         run_draft_step(ci, step)
             else:
                 # Separate: one draft forward and one lm-head per step.
@@ -2760,7 +2765,9 @@ class Eagle3Proposer:
                             # rule, no dependence on the chunk count. With a
                             # single chunk this is a self-copy of a few
                             # hundred KiB.
-                            self._mtp_restore_topk(saved_topk_per_chunk[ci])
+                            self._mtp_restore_topk(
+                                cast("list[torch.Tensor]", saved_topk_per_chunk[ci])
+                            )
                         run_draft_step(ci, step)
 
         # EP-DP lockstep: pad this rank's draft-forward count up to the

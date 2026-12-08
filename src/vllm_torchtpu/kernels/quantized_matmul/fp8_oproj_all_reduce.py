@@ -250,7 +250,7 @@ def _kernel(
             for c_k in range(chips):
 
                 @pl.when(chip == c_k)
-                def _(c_k=c_k):
+                def _(c_k=c_k, step=step, cs=cs):
                     all_recv[step, c_k] = cs
 
             for d in range(1, chips):
@@ -643,7 +643,8 @@ def _build(
         grid_spec=grid_spec,
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         name=(
-            f"fp8_{uv_tag}oproj_all_reduce{pairs_tag}{'_w' if waves else ''}_m{m}_k{k}_n{n_out}"
+            f"fp8_{uv_tag}oproj_all_reduce{pairs_tag}{'_w' if waves else ''}"
+            f"_m{m}_k{k}_n{n_out}"
         ),
     )
 

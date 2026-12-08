@@ -69,9 +69,7 @@ def spec_method_eligible(speculative_config: SpeculativeConfig | None) -> bool:
     if method in _HOST_CONTEXT_SPEC_METHODS:
         return False
     use_ngram_gpu = getattr(speculative_config, "use_ngram_gpu", None)
-    if callable(use_ngram_gpu) and bool(use_ngram_gpu()):
-        return False
-    return True
+    return not (callable(use_ngram_gpu) and bool(use_ngram_gpu()))
 
 
 def _request_has_penalties_or_prompt_readers(request: CachedRequestState) -> bool:
@@ -86,9 +84,7 @@ def _request_has_penalties_or_prompt_readers(request: CachedRequestState) -> boo
         return True
     if sp.prompt_logprobs is not None:
         return True
-    if getattr(sp, "logits_processors", None):
-        return True
-    return False
+    return bool(getattr(sp, "logits_processors", None))
 
 
 @dataclass

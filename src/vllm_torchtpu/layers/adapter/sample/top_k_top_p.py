@@ -347,8 +347,8 @@ def vocab_parallel_topp_threshold(
             return small_all_reduce_f32_or(x, tensor_model_parallel_all_reduce)
 
         if probs.device.type == "tpu" and torch.compiler.is_compiling():
-            from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
-                MAX_N_PAD,
+            from vllm_torchtpu.kernels.vp_spec_verify_pallas import MAX_N_PAD
+            from vllm_torchtpu.layers.adapter.sample.vp_spec_verify_op import (
                 get_vp_topp_cand_mass_op,
             )
 
