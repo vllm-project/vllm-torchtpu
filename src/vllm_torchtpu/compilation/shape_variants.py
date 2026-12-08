@@ -279,7 +279,9 @@ def _input_permutation(
     creation order (``getitem_7``), so in another trace the same name can
     stand for a different value; they are paired in their relative order and
     must keep their dtype and shape. When that leaves an input unmatched,
-    every input is matched by position, dtype and shape, as on main.
+    every input is matched by position, dtype and shape, as on main, unless a
+    named input is found by name at another position: the inputs moved, and a
+    call by position would hand the executable the wrong ones.
     """
     if len(stored) != len(current):
         return None
@@ -302,6 +304,9 @@ def _input_permutation(
         # positions, so perm is a permutation once every input is matched.
         if -1 not in perm:
             return perm
+    current_position = {current[j].name: j for j in current_named}
+    if any(current_position.get(stored[i].name, i) != i for i in stored_named):
+        return None
     return identity if _signature(stored) == _signature(current) else None
 
 
@@ -446,8 +451,8 @@ def _handover_error(key: str, delta: str) -> ShapeSpecializationError:
         f"{key} was compiled by another trace of this model whose inputs "
         f"cannot be matched to this trace's ({delta}): named graph inputs are "
         "matched by name and the rest in their order, all by dtype and shape, "
-        "or failing that every input by position. Either the "
-        "graph is split, so its subgraph boundaries move with the "
+        "or failing that every input by position unless a named one moved. "
+        "Either the graph is split, so its subgraph boundaries move with the "
         "specialization, or the two "
         "sides of a token-count branch lift different buffers; a bucket cannot "
         "be handed between such traces. A split comes from "

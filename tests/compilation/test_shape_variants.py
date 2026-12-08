@@ -1041,6 +1041,27 @@ def test_handover_of_renamed_inputs_refuses_a_positional_mismatch():
         session.get("dir", "key", _stub_graph(list(renamed), renamed))
 
 
+def test_handover_refuses_a_positional_call_once_named_inputs_moved():
+    """One named input was renamed, so the inputs cannot all be matched by
+    name, and two others of equal dtype and shape swapped places. Every
+    dtype and shape still agrees by position, but a call by position would
+    hand each of the two the other's argument, so the bucket is refused."""
+    metas = {
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_alias_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_gate_": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_up_": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+    }
+    session = shape_variants.BucketExecutables()
+    stored = _stub_graph(["l_self_weight_", "l_self_gate_", "l_self_up_"], metas)
+    session.put("dir", "key", stored, lambda *a: a)
+    current = _stub_graph(["l_self_alias_", "l_self_up_", "l_self_gate_"], metas)
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError, match="cannot be matched"
+    ):
+        session.get("dir", "key", current)
+
+
 def test_handover_refuses_an_input_whose_shape_changed():
     session = shape_variants.BucketExecutables()
     session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
