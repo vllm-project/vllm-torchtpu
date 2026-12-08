@@ -243,6 +243,12 @@ def _w0(f: Fixture, schedule):
     w.strict_error = None
     w.not_loaded = None
     w.counts = {"warmup": {}, "serving": {}}
+    # Page 0 before and after the dry run (the page-0 line), a page's words.
+    w.page0_bufs = tuple(
+        torch.zeros((1, ROWS, WIDTH), dtype=torch.int32) for _ in range(2)
+    )
+    w.page0_pages = torch.zeros(1, dtype=torch.int32)
+    w.page0_program = lambda pool, buf, pages: buf.copy_(pool[0:1])
     w._step = f.step
     w.stock_model = f.stock
     w._contexts = lambda runner, tag: contextlib.nullcontext()
@@ -891,6 +897,68 @@ def test_pad_ring_span_saved_and_page0_restored_after_the_shadow_step(monkeypatc
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
     assert w.counts["serving"] == {"stock:dup_pages": 1}
+
+
+def _page0_lines(monkeypatch):
+    got = []
+    info = w0_step.logger.info
+
+    def spy(fmt, *a):
+        if fmt.startswith("q38 W0 PAGE0"):
+            got.append(fmt % a)
+        return info(fmt, *a)
+
+    monkeypatch.setattr(w0_step.logger, "info", spy)
+    return got
+
+
+def test_page0_line_names_gate4_and_the_dry_runs_bytes_by_pool_role(monkeypatch, cpu):
+    """Flash Ruling 208 L963: every shadow step logs, on every rank, gate 4's
+    page-0 result and the bytes the dry run changed on page 0 by the pool
+    role whose write set names the rows. With the pad slots' rings saved
+    (L961 (ii)) page 0 passes and the changed bytes are the packed key
+    pool's, in its one pad span; with the pad spans left out (control) gate
+    4 fails on page 0 and the same bytes lie outside every span."""
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch)
+    lines = _page0_lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    p0 = f.pool0[0, :3].numpy()
+    wrote = np.concatenate([np.zeros((2, WIDTH), np.int32), np.full((1, WIDTH), -1)])
+    n = int((p0.view(np.uint8) != wrote.astype(np.int32).view(np.uint8)).sum())
+    assert n > 0
+    assert lines == [
+        "q38 W0 PAGE0 (serving, shadow 1, program step 1, rank 0, live 3): gate 4 "
+        f"page 0 PASS (unchanged); the dry run changed {n} bytes in 3 rows of page "
+        "0 (rows 0-2); by pool role, bytes changed in the rows its write set names "
+        "on page 0 (its spans there): gdn_pool 0 (0), qsa_pool 0 (0), qsai_cpool "
+        f"{n} (1, 1 of them the pad slots' rings); outside every span 0"
+    ]
+
+    real = w0_tables.KeySource.spans
+
+    def pads_left_out(self, host):
+        keys, (rp, rr, rl) = real(self, host)
+        return keys, (np.where(rl >= 0, rp, -1).astype(np.int32), rr, rl)
+
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch, pads_left_out)
+    lines = _page0_lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    (line,) = lines
+    assert "gate 4 page 0 FAIL (changed)" in line
+    assert line.endswith(
+        f"qsai_cpool 0 (0, 0 of them the pad slots' rings); outside every span {n}"
+    )
+    # A step whose sample leaves page 0 out says so.
+    f = PadFixture(PAGES_OK)
+    w = _pad_w0(f, monkeypatch)
+    w.sample_program = lambda table, ctx, valid: torch.tensor(
+        list(UNTOUCHED), dtype=torch.int32
+    )
+    lines = _page0_lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    assert "gate 4 page 0 not sampled" in lines[0]
 
 
 def test_a_key_span_on_a_gdn_page_is_refused(monkeypatch, cpu):

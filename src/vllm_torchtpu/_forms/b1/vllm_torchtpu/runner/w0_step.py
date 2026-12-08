@@ -1169,8 +1169,9 @@ class ShadowPrep:
     """A shadow step's work before entry (``W0._shadow_prepare``): the GDN
     fill inputs, the saved GDN span pages (device; ``used`` the host's), gate
     4's sample and before-checksums, the host operands with their times and
-    upload, and the KV and key spans (device; ``key_dev`` (part, pages, first
-    rows, spans compared, layers) a key part) whose bytes the buffers hold."""
+    upload, and the KV and key spans (host, and device: ``key_dev`` (part,
+    pages, first rows, spans compared, layers) a key part) whose bytes the
+    buffers hold."""
 
     indices: list
     read: Any
@@ -1183,9 +1184,12 @@ class ShadowPrep:
     host_pack: Any
     pack_span: tuple[int, int]
     kv_pages: np.ndarray
+    kv_rows: np.ndarray
     kv_pages_d: Any
     kv_rows_d: Any
     key_dev: list
+    # (part, pages, first rows, layers) a key part, on the host.
+    key_spans: list
 
 
 class W0:
@@ -1577,6 +1581,13 @@ class W0:
         self.save_buf = torch.empty(
             (n_spans, SAVE_ROWS, 256), dtype=torch.int32, device=device
         )
+        # Page 0 (the null block) as words before a shadow step's dry run and
+        # after it, for the page-0 line (``_log_page0``). Allocation only.
+        self.page0_bufs = tuple(
+            torch.empty((1, SAVE_ROWS, 256), dtype=torch.int32, device=device)
+            for _ in range(2)
+        )
+        self.page0_pages = torch.zeros((1,), dtype=torch.int32, device=device)
         shapes = {o.name: o.shape for o in pspec.operands}
         key_cls = [c for c in pspec.span_classes if c.name == "qsa_keys"]
         if key_cls:
@@ -1830,6 +1841,10 @@ class W0:
         def checksum_program(pool, pages):
             return checksum(pool, pages, torch.zeros_like(pages))
 
+        def page0_program(pool, buf, pages):
+            buf.copy_(gather(pool, buf, pages, torch.zeros_like(pages)))
+            return pages
+
         g = self.program.spec.gdn_fill
 
         def fill_program(indices, read_offsets, context_lens, positions, valid):
@@ -1856,6 +1871,7 @@ class W0:
         self.top1_program = _compile(top1_program, "q38_w0_top1")
         self.sample_program = _compile(sample_program, "q38_w0_sample")
         self.checksum_program = _compile(checksum_program, "q38_w0_checksum")
+        self.page0_program = _compile(page0_program, "q38_w0_page0")
         self.fill_program = _compile(fill_program, "q38_w0_fill")
 
     def _build_kv_programs(self, op) -> None:
@@ -2449,13 +2465,15 @@ class W0:
             times["dry"] = (t, time.perf_counter_ns())
         mixed_w, streams_w, x, sink_w = outs[:4]
         self._watch_push(d, outs)
+        self.page0_program(self.pool, self.page0_bufs[1], self.page0_pages)
         self.swap_program(self.pool, self.save_buf, pages)
         if kv is not None:
             kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         for part, pd, rd, *_ in key_dev:
             part.swap(self.pool, part.buf, pd, rd)
         synchronize_tensors([self.save_buf, self.pool])
-        self._readback_after(rb_pages, rb_before, d, f"shadow step {self.shadows}")
+        rb = self._readback_after(rb_pages, rb_before, d, f"shadow step {self.shadows}")
+        self._log_page0(d, sp, rb)
         t = time.perf_counter_ns()
         with (
             self._contexts(runner, STOCK_TAG),
@@ -2615,12 +2633,14 @@ class W0:
         t_pack = time.perf_counter_ns()
         host_pack = self._upload(arrays)
         pack_span = (t_pack, time.perf_counter_ns())
+        self.page0_program(self.pool, self.page0_bufs[0], self.page0_pages)
         # Each program timed from its enqueue to its outputs ready (Ruling 132
         # L620), with the device queue drained before each.
         synchronize_tensors(
             [
                 self.save_buf,
                 self.pool,
+                self.page0_bufs[0],
                 *([kv.buf] if kv else []),
                 *(k[0].buf for k in key_dev),
             ]
@@ -2638,9 +2658,11 @@ class W0:
                 host_pack=host_pack,
                 pack_span=pack_span,
                 kv_pages=kv_pages,
+                kv_rows=kv_rows,
                 kv_pages_d=kv_pages_d,
                 kv_rows_d=kv_rows_d,
                 key_dev=key_dev,
+                key_spans=[(part, p, r, lay) for part, (p, r), lay in key_spans],
             ),
             None,
         )
@@ -2799,10 +2821,13 @@ class W0:
         pages = self.sample_program(table, kw["context_lens"], kw["valid_tokens"])
         return pages, self.checksum_program(self.pool, pages)
 
-    def _readback_after(self, pages, before, d: Pending, where: str = "") -> None:
+    def _readback_after(self, pages, before, d: Pending, where: str = ""):
+        """Gate 4's verdict on the sampled pages; returns (passed, metrics,
+        the sampled pages)."""
         after = self.checksum_program(self.pool, pages)
+        sampled = pages.cpu().numpy().tolist()
         ok, m = w0_check.readback_verdict(
-            before.cpu().numpy(), after.cpu().numpy(), pages.cpu().numpy().tolist()
+            before.cpu().numpy(), after.cpu().numpy(), sampled
         )
         if d.phase == "serving":
             self.readbacks[ok] += 1
@@ -2814,6 +2839,78 @@ class W0:
                 where or f"served step {self.served}",
                 m,
             )
+        return ok, m, sampled
+
+    def _log_page0(self, d: Pending, sp: ShadowPrep, readback) -> None:
+        """One line a rank on every shadow step (Flash Ruling 208 L963): gate
+        4's result on page 0, the null block every request's masked lanes
+        read (its checksum after the swap back against before the dry run),
+        and the bytes the dry run changed on page 0, by the pool role whose
+        write set names the rows: the GDN pool (a span is a whole page), the
+        QSA paired KV pool (one row a span), the packed key pool (key blocks,
+        rings, the pad slots' rings), and outside every span."""
+        _, m, sampled = readback
+        if 0 not in sampled:
+            gate4 = "not sampled"
+        else:
+            gate4 = "FAIL (changed)" if 0 in m["changed_pages"] else "PASS (unchanged)"
+        before, after = (b.cpu().numpy() for b in self.page0_bufs)
+        rows = int(before.shape[1])
+        diff = before.reshape(rows, -1).view(np.uint8) != after.reshape(rows, -1).view(
+            np.uint8
+        )
+        changed = diff.sum(axis=1)
+        named = {
+            r: np.zeros(rows, bool) for r in ("gdn_pool", "qsa_pool", "qsai_cpool")
+        }
+        spans = dict.fromkeys(named, 0)
+        gdn = int((sp.used == 0).sum())
+        named["gdn_pool"][:] = gdn > 0
+        spans["gdn_pool"] = gdn
+        at = sp.kv_pages == 0
+        named["qsa_pool"][sp.kv_rows[at]] = True
+        spans["qsa_pool"] = int(at.sum())
+        pads = 0
+        for part, pages, first, lay in sp.key_spans:
+            at = pages == 0
+            for r in first[at].tolist():
+                named["qsai_cpool"][r : r + part.span_rows] = True
+            spans["qsai_cpool"] += int(at.sum())
+            pads += int((at & (lay < 0)).sum())
+        anywhere = np.any(np.stack(list(named.values())), axis=0)
+        hit = np.nonzero(changed)[0].tolist()
+        runs: list[list[int]] = []
+        for r in hit:
+            if runs and runs[-1][1] == r - 1:
+                runs[-1][1] = r
+            else:
+                runs.append([r, r])
+        text = ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in runs[:8])
+        logger.info(
+            "q38 W0 PAGE0 (%s, shadow %d, program step %d, rank %d, live %d): gate 4 "
+            "page 0 %s; the dry run changed %d bytes in %d rows of page 0 (rows "
+            "%s); by pool role, bytes changed in the rows its write set names on "
+            "page 0 (its spans there): gdn_pool %d (%d), qsa_pool %d (%d), "
+            "qsai_cpool %d (%d, %d of them the pad slots' rings); outside every "
+            "span %d",
+            d.phase,
+            self.shadows,
+            self.program_steps,
+            0 if self.tp is None else int(self.tp.rank_in_group),
+            d.num_reqs,
+            gate4,
+            int(changed.sum()),
+            len(hit),
+            (text + (", ..." if len(runs) > 8 else "")) or "none",
+            int(changed[named["gdn_pool"]].sum()),
+            spans["gdn_pool"],
+            int(changed[named["qsa_pool"]].sum()),
+            spans["qsa_pool"],
+            int(changed[named["qsai_cpool"]].sum()),
+            spans["qsai_cpool"],
+            pads,
+            int(changed[~anywhere].sum()),
+        )
 
     # Warm-up --------------------------------------------------------------------
 

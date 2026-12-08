@@ -176,6 +176,9 @@ def _shadow_rank(r, cpu, dup_rank):
     w.fill_program = lambda *a: ()
     w.plants = {None: "plant"}
     w.shadow_sink = "shadow sink"
+    w.page0_bufs = (torch.zeros(1), torch.zeros(1))
+    w.page0_pages = torch.zeros(1, dtype=torch.int32)
+    w.page0_program = lambda pool, buf, pages: pages
     return w
 
 
