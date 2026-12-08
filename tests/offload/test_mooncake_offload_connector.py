@@ -932,3 +932,254 @@ def test_dsv4_overlaid_and_mla_offload_scopes_prefix_cacheable_groups(monkeypatc
         assert bad_res[0].success is False
     finally:
         worker.shutdown()
+
+
+def test_dsv4_heterogeneous_block_size_scheduler_worker_key_prefix_match(monkeypatch):
+    """Regression test for multi-group hybrid models (e.g. DeepSeek-V4) where
+    EngineCore overwrites `vllm_config.cache_config.block_size` to
+    `min(prefix_cacheable group block sizes)` (128) while worker subprocesses
+    retain the pre-mutation value (1024).
+
+    Scheduler (`MooncakeOffloadingManager`) and worker
+    (`MooncakeStoreOffloadingWorker`) MUST derive identical `key_prefix` values
+    from the shared `OffloadingConfig.groups` so lookups hit and `prepare_store`
+    deduplicates already-stored blocks.
+    """
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    def _make_dsv4_vllm_cfg(*, dp_rank: int, cache_block_size: int):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                model="deepseek-ai/DeepSeek-V4-Flash-0731", dtype="bfloat16"
+            ),
+            cache_config=SimpleNamespace(
+                cache_dtype="fp8_e4m3",
+                block_size=cache_block_size,
+                mamba_cache_mode="none",
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                data_parallel_size=8,
+                data_parallel_size_local=8,
+                data_parallel_rank=dp_rank,
+                data_parallel_rank_local=dp_rank,
+                nnodes_within_dp=1,
+            ),
+        )
+
+    # Exact DSv4 divergence observed in EngineCore._initialize_kv_caches:
+    # workers keep block_size=1024 (from TpuPlatform), while EngineCore mutates
+    # cache_config.block_size = min(128, 128, 1024) = 128.
+    worker_vllm_cfg = _make_dsv4_vllm_cfg(dp_rank=0, cache_block_size=1024)
+    scheduler_vllm_cfg = _make_dsv4_vllm_cfg(dp_rank=3, cache_block_size=128)
+
+    dsv4_offload_cfg = SimpleNamespace(
+        extra_config={
+            "master_server_address": "10.0.0.1:50051",
+            "metadata_server": "P2PHANDSHAKE",
+            "host_segment_size": "16GB",
+            "local_buffer_size": "512MB",
+            "namespace": "dsv4",
+        },
+        cache=SimpleNamespace(blocks_per_chunk=1, tokens_per_hash=128),
+        groups=(
+            SimpleNamespace(group_id=0, tokens_per_block=128),
+            SimpleNamespace(group_id=1, tokens_per_block=128),
+            SimpleNamespace(group_id=2, tokens_per_block=1024),
+        ),
+        parallel=SimpleNamespace(
+            world_size=1,
+            tp_size=1,
+            pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+        ),
+        enable_kv_cache_events=False,
+    )
+    kv_cfg = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(block_size=128, prefix_cacheable=True)
+            ),
+            SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(block_size=128, prefix_cacheable=True)
+            ),
+            SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(block_size=1024, prefix_cacheable=True)
+            ),
+            SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(block_size=16, prefix_cacheable=False)
+            ),
+            SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(block_size=32, prefix_cacheable=False)
+            ),
+        ],
+        hisparse_host_num_blocks=None,
+        prefix_cacheable_group_ids=(0, 1, 2),
+    )
+
+    shared_store = _FakeMooncakeStore()
+    worker_spec = TPUMooncakeStoreOffloadingSpec(
+        dsv4_offload_cfg,  # type: ignore[arg-type]
+        worker_vllm_cfg,  # type: ignore[arg-type]
+        kv_cfg,  # type: ignore[arg-type]
+        store_factory=lambda: shared_store,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(),
+    )
+    scheduler_spec = TPUMooncakeStoreOffloadingSpec(
+        dsv4_offload_cfg,  # type: ignore[arg-type]
+        scheduler_vllm_cfg,  # type: ignore[arg-type]
+        kv_cfg,  # type: ignore[arg-type]
+        manager_store=shared_store,
+    )
+    assert worker_spec.key_prefix == scheduler_spec.key_prefix
+
+    # Different per-group block sizes with identical min(128) must stay isolated.
+    alt_offload_cfg = SimpleNamespace(
+        **{
+            **dsv4_offload_cfg.__dict__,
+            "groups": (
+                SimpleNamespace(group_id=0, tokens_per_block=128),
+                SimpleNamespace(group_id=1, tokens_per_block=128),
+                SimpleNamespace(group_id=2, tokens_per_block=2048),
+            ),
+        }
+    )
+    assert (
+        build_mooncake_key_prefix(
+            scheduler_vllm_cfg,
+            offloading_config=alt_offload_cfg,  # type: ignore[arg-type]
+            namespace="dsv4",
+        )
+        != scheduler_spec.key_prefix
+    )
+
+    # Single-group models must remain compatible with standalone calls and
+    # invariant to single-group cache_config.block_size drift too.
+    single_offload_cfg = SimpleNamespace(
+        groups=(SimpleNamespace(group_id=0, tokens_per_block=1152),)
+    )
+    single_worker_cfg = _make_dsv4_vllm_cfg(dp_rank=0, cache_block_size=1024)
+    single_sched_cfg = _make_dsv4_vllm_cfg(dp_rank=0, cache_block_size=1152)
+    assert build_mooncake_key_prefix(
+        single_worker_cfg,
+        offloading_config=single_offload_cfg,  # type: ignore[arg-type]
+    ) == build_mooncake_key_prefix(
+        single_sched_cfg,
+        offloading_config=single_offload_cfg,  # type: ignore[arg-type]
+    )
+    assert build_mooncake_key_prefix(
+        single_sched_cfg,
+        offloading_config=single_offload_cfg,  # type: ignore[arg-type]
+    ) == build_mooncake_key_prefix(single_sched_cfg)
+
+    # Passing kv_cache_config without offloading_config derives the exact same
+    # multi-group DSv4 prefix across scheduler/worker block_size divergence.
+    assert (
+        build_mooncake_key_prefix(
+            worker_vllm_cfg,
+            kv_cache_config=kv_cfg,  # type: ignore[arg-type]
+            namespace="dsv4",
+        )
+        == build_mooncake_key_prefix(
+            scheduler_vllm_cfg,
+            kv_cache_config=kv_cfg,  # type: ignore[arg-type]
+            namespace="dsv4",
+        )
+        == scheduler_spec.key_prefix
+    )
+
+    # Single-group DCP=8 logical block_size=2048 (phys=256) matches standalone call.
+    dcp8_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(model="nvidia/GLM-5.2-NVFP4", dtype="bfloat16"),
+        cache_config=SimpleNamespace(cache_dtype="fp8", block_size=256),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=8,
+        ),
+    )
+    dcp8_offload_cfg = SimpleNamespace(
+        groups=(SimpleNamespace(group_id=0, tokens_per_block=2048),)
+    )
+    assert build_mooncake_key_prefix(
+        dcp8_cfg,
+        offloading_config=dcp8_offload_cfg,  # type: ignore[arg-type]
+    ) == build_mooncake_key_prefix(dcp8_cfg)
+
+    # End-to-end DP0 worker store -> DP3 scheduler lookup + prepare_store dedup -> load.
+    pools = [torch.zeros(8, 128, dtype=torch.int8) for _ in range(3)]
+    canonical = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=p, page_size_bytes=128) for p in pools],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=128)],
+            [CanonicalKVCacheRef(tensor_idx=1, page_size_bytes=128)],
+            [CanonicalKVCacheRef(tensor_idx=2, page_size_bytes=128)],
+        ],
+    )
+    worker = worker_spec.get_worker(canonical)
+    manager = scheduler_spec.get_manager()
+    try:
+        k_g0 = make_offload_key(b"dsv4_swa0_blk23", 0)
+        k_g1 = make_offload_key(b"dsv4_swa1_blk23", 1)
+        k_g2 = make_offload_key(b"dsv4_mla_blk0", 2)
+        all_keys = [k_g0, k_g1, k_g2]
+        ctx = ReqContext(req_id="dsv4-repeat")
+
+        # Before store: all 3 groups miss.
+        for key in all_keys:
+            assert manager.lookup(key, ctx) == LookupResult.MISS
+
+        # Worker (with cache_config.block_size=1024) stores all 3 groups.
+        assert (
+            worker.submit_store(
+                1,
+                GPULoadStoreSpec(
+                    [1, 2, 3], group_sizes=[1, 1, 1], block_indices=[0, 0, 0]
+                ),
+                MooncakeLoadStoreSpec(all_keys),
+            )
+            is True
+        )
+        res = _wait_for_results(worker, expected=1)
+        assert res[0].success is True
+
+        # Scheduler on another DP rank (with cache_config.block_size=128) MUST
+        # hit every group and skip re-storing already-present keys.
+        with manager.prefetch_lookup_scope(all_keys):
+            for key in all_keys:
+                assert manager.lookup(key, ctx) == LookupResult.HIT
+
+        dedup_store = manager.prepare_store(all_keys, ctx)
+        assert dedup_store is not None
+        assert dedup_store.keys_to_store == []
+
+        # Load into fresh blocks succeeds.
+        load_spec = manager.prepare_load(all_keys, ctx)
+        assert (
+            worker.submit_load(
+                2,
+                load_spec,
+                GPULoadStoreSpec(
+                    [4, 5, 6], group_sizes=[1, 1, 1], block_indices=[0, 0, 0]
+                ),
+            )
+            is True
+        )
+        load_res = _wait_for_results(worker, expected=1)
+        assert load_res[0].success is True
+        assert load_res[0].transfer_size == 3 * 128
+    finally:
+        worker.shutdown()
+        manager.shutdown()
