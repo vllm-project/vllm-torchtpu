@@ -69,6 +69,12 @@ warmest-first admission, each step this scheduler:
   term still bounds how long a short-output request is passed over (W x the
   max_tokens gap / the aging rate seconds). It turns the aged key on without
   ``VLLM_TPU_PREFILL_SRPT`` and, like SRPT, changes only which prefill runs.
+* with ``VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT`` = M > 0, a step that the
+  decode cadence, prefill coalescing, the spacing debt or the TPOT hold would
+  make decode-only still runs the running prefill chunks of requests with
+  ``max_tokens`` >= M (and no other prefill), so a long-output request's
+  prompt finishes back to back; the step is charged to the cadence and debt
+  as usual, so the other prefills wait for it.
 * with ``VLLM_TPU_PREFILL_DECODE_CADENCE`` = N, runs prefill and decode in
   separate steps the way a fixed prefill-decode interval does: after a step
   that runs prefill, N decode-only steps per full step of prefill tokens
@@ -274,6 +280,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
         self.lof = envs.VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT
+        self.lof_exempt = envs.VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT
+        # Exempt step: only running chunks of long-output requests prefill.
+        self._exempt_only = False
+        self._exempt_steps = 0
         # Longest-output-first rides the aged key, so it turns that key on.
         self.srpt = envs.VLLM_TPU_PREFILL_SRPT or self.lof > 0
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
@@ -365,6 +375,15 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             credit += self.lof * max(request.max_tokens, 0)
         return credit
 
+    def _is_exempt(self, request: Request) -> bool:
+        """A started prefill of a request asking for at least
+        ``lof_exempt`` output tokens (its chunks skip the holds)."""
+        return (
+            self.lof_exempt > 0
+            and request.is_prefill_chunk
+            and request.max_tokens >= self.lof_exempt
+        )
+
     def _srpt_key(self, request: Request) -> float:
         """Aged shortest-remaining key of a running prefill chunk."""
         return self._remaining(request) - self._age_tokens(request)
@@ -448,9 +467,22 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 self._fit_cap, self._fit_used = fit, 0
                 self._fit_steps += 1
             spacing = not fit
-        defer = throttle_prefills or spacing
         prefilling = [r for r in self.running if r.is_prefill_chunk]
-        self._reserve = {} if defer else self._plan_reserve(prefilling)
+        self._exempt_only = (
+            spacing
+            and not throttle_prefills
+            and self.lof_exempt > 0
+            and any(self._is_exempt(r) for r in prefilling)
+        )
+        if self._exempt_only:
+            # Long-output chunks run back to back through cadence, spacing
+            # and TPOT holds; nothing else prefills this step.
+            spacing = False
+            self._exempt_steps += 1
+        defer = throttle_prefills or spacing
+        self._reserve = (
+            {} if defer or self._exempt_only else self._plan_reserve(prefilling)
+        )
         capacity_bound = self.prefill_capacity_bound
         if spacing:
             # Scheduler.schedule() defers prefill only while not capacity-bound.
@@ -655,6 +687,13 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         )
         if (
             self._in_schedule
+            and self._exempt_only
+            and num_computed_tokens < request.num_prompt_tokens
+            and not (running and self._is_exempt(request))
+        ):
+            num_new_tokens = 0
+        if (
+            self._in_schedule
             and self._fit_cap is not None
             and num_computed_tokens < request.num_prompt_tokens
         ):
@@ -738,10 +777,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             )
             if self.cadence or self.coalesce_tokens:
                 logger.info(
-                    "PrefillSpacingScheduler: cadence=%d coalesce=%d bound=%d",
+                    "PrefillSpacingScheduler: cadence=%d coalesce=%d bound=%d "
+                    "lof_exempt=%d",
                     self._cadence_steps,
                     self._coalesce_steps,
                     self._bound_steps,
+                    self._exempt_steps,
                 )
 
     def update_from_output(

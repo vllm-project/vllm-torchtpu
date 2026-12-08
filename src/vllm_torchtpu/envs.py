@@ -396,6 +396,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_SRPT: bool = False
     VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S: float = 256.0
     VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT: float = 0.0
+    VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT: int = 0
     VLLM_TPU_PREFILL_DECODE_CADENCE: int = 0
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
@@ -2865,6 +2866,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # aged key even without VLLM_TPU_PREFILL_SRPT. 0 (default): off.
     "VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT": env_nonnegative_float(
         "VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT", 0.0
+    ),
+    # PrefillSpacingScheduler: running prefill chunks of requests whose
+    # max_tokens is at least this many skip the decode cadence, coalescing,
+    # spacing debt and TPOT holds (only they prefill on such a step), so a
+    # long-output prompt finishes back to back. 0 (default): off.
+    "VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT", 0
     ),
     # PrefillSpacingScheduler decode-priority cadence: after a step that runs
     # prefill while requests decode, run this many decode-only steps per full
