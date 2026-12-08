@@ -74,7 +74,10 @@ def read_rows_fn(interpret: bool = False):
     # jax_op reads the argument types from these annotations, which is why this
     # module has no `from __future__ import annotations`.
     def read_fn(pool: jax.Array, idx: jax.Array) -> jax.Array:
-        return gather(pool.reshape(-1, pool.shape[-2], pool.shape[-1]), idx)
+        sublanes, lanes = pool.shape[-2], pool.shape[-1] * pool.dtype.itemsize
+        if pool.dtype != jnp.uint8:
+            pool = jax.lax.bitcast_convert_type(pool, jnp.uint8)
+        return gather(pool.reshape(-1, sublanes, lanes), idx)
 
     return read_fn
 
@@ -86,7 +89,7 @@ def read_rows_op():
     op = pallas.jax_op("pallas::tpu_tier_check_read_rows", read_rows_fn())
     op.register_fake(
         lambda pool, idx: torch.empty(
-            (idx.shape[0], pool.shape[-2], pool.shape[-1]),
+            (idx.shape[0], pool.shape[-2], pool.shape[-1] * pool.element_size()),
             dtype=torch.uint8,
             device=idx.device,
         )
