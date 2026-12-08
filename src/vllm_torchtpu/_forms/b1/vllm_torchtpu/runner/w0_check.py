@@ -242,22 +242,37 @@ def _runs(rows: np.ndarray, most: int = 4) -> str:
     return text + (", ..." if len(runs) > most else "")
 
 
+def finite_rows(
+    sides: Sequence[tuple[str, np.ndarray]],
+    flagged: np.ndarray | None,
+    rows: int,
+) -> dict[str, np.ndarray]:
+    """For each named side (``entry streams``, ``stock mixed``, ``stock
+    streams``, ``program mixed``, ``program streams``; host rows) the live
+    rows of ``rows`` holding a non-finite value, then as ``program ex.fin``
+    the rows the program's ex.fin flags (None: no rowfinite output)."""
+    named = {name: nonfinite_rows(a, rows) for name, a in sides}
+    if flagged is not None:
+        named["program ex.fin"] = np.asarray(flagged)
+    return named
+
+
 def finite_line(
     sides: Sequence[tuple[str, np.ndarray]],
     flagged: np.ndarray | None,
     rows: int,
 ) -> tuple[str, str]:
-    """The FINITE line's counts and its reading: for each named side
-    (``entry streams``, ``stock mixed``, ``stock streams``, ``program
-    mixed``, ``program streams``; host rows) the live rows of ``rows``
-    holding a non-finite value with their first runs, then the rows the
-    program's ex.fin flags (None: no rowfinite output)."""
+    """The FINITE line's counts and its reading (``finite_text`` of
+    ``finite_rows``)."""
+    return finite_text(finite_rows(sides, flagged, rows), rows)
+
+
+def finite_text(named: dict[str, np.ndarray], rows: int) -> tuple[str, str]:
+    """The FINITE line's counts and its reading from ``finite_rows``: each
+    side's rows with their first runs, and the side they sit on."""
     counts: dict[str, int] = {}
     parts = []
-    named = [(name, nonfinite_rows(a, rows)) for name, a in sides]
-    if flagged is not None:
-        named.append(("program ex.fin", np.asarray(flagged)))
-    for name, bad in named:
+    for name, bad in named.items():
         counts[name] = int(bad.size)
         parts.append(
             f"{name} {bad.size}" + (f" (rows {_runs(bad)})" if bad.size else "")
@@ -270,6 +285,77 @@ def finite_line(
     )
     reading = finite_reading(counts.get("entry streams", 0), stock, program)
     return f"{', '.join(parts)} of {rows} live rows non-finite", reading
+
+
+# Which live rows a shadow step is judged on (Flash Ruling 210 L968). A live
+# row whose entry stream (the stock front's, which both sides take) holds a
+# non-finite value has invalid inputs. Its request is left out of the
+# compare on both sides, its rows and its written state: the request's later
+# rows read its earlier rows' keys and values, and the state it writes (GDN,
+# KV rows, keys, rings) is computed from every row of its window. A step with
+# no judged row is not judged. On a judged step a judged row non-finite on
+# the program's side alone, or on stock's alone, refuses (``ROWS_PROGRAM_ONLY``,
+# ``ROWS_STOCK_ONLY``); a judged row non-finite on both sides refuses nothing
+# and fails the compare.
+ROWS_PROGRAM_ONLY = "rows_program_only"
+ROWS_STOCK_ONLY = "rows_stock_only"
+# Serving requests left out that the standing readout names.
+INPUT_NAMES_KEPT = 256
+
+
+@dataclasses.dataclass(frozen=True)
+class StepInputs:
+    """A shadow step's live rows by the validity of their inputs: ``invalid``
+    the live rows whose entry stream holds a non-finite value, ``excluded``
+    the requests (batch indices) holding one, ``judged`` the live rows of
+    every other request, ``window`` rows a request."""
+
+    live_rows: int
+    window: int
+    invalid: np.ndarray
+    excluded: np.ndarray
+    judged: np.ndarray
+
+    @property
+    def unjudged(self) -> bool:
+        return self.judged.size == 0
+
+
+def step_inputs(invalid: np.ndarray, live_rows: int, window: int) -> StepInputs:
+    """``StepInputs`` from the live rows whose entry stream is non-finite."""
+    invalid = np.asarray(invalid, np.int64)
+    excluded = np.unique(invalid // window)
+    rows = np.arange(live_rows)
+    judged = rows[~np.isin(rows // window, excluded)]
+    return StepInputs(live_rows, window, invalid, excluded, judged)
+
+
+def judged_sides(
+    bad: dict[str, np.ndarray], judged: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """From ``finite_rows``, the judged rows non-finite on the program's side
+    alone (mixed, streams or ex.fin), on stock's alone (mixed or streams), and
+    on both."""
+    empty = np.zeros(0, np.int64)
+
+    def union(names):
+        got = [np.asarray(bad[n], np.int64) for n in names if n in bad]
+        return np.union1d(empty, np.concatenate(got)) if got else empty
+
+    program = np.intersect1d(
+        judged, union(("program mixed", "program streams", "program ex.fin"))
+    )
+    stock = np.intersect1d(judged, union(("stock mixed", "stock streams")))
+    return (
+        np.setdiff1d(program, stock),
+        np.setdiff1d(stock, program),
+        np.intersect1d(program, stock),
+    )
+
+
+def rows_text(rows: np.ndarray) -> str:
+    """Row indices as their first runs (``0-3, 8``)."""
+    return _runs(rows)
 
 
 def gdn_layers_nonfinite(
@@ -318,19 +404,26 @@ def _ctx_bin(n: int) -> str:
 
 
 def sink_check(
-    w: np.ndarray, s: np.ndarray, live_rows: int, lens: Sequence[int], ratio: int
+    w: np.ndarray,
+    s: np.ndarray,
+    live_rows: int,
+    lens: Sequence[int],
+    ratio: int,
+    rows: Sequence[int] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The program's sink rows ``w`` (the step's rows, pad rows included)
-    against stock's ``s`` on the ``live_rows`` live rows, ``lens`` each live
-    row's request context in tokens (its computed tokens plus the step's
-    window): the step's metrics and its failures by the three parts above."""
+    against stock's ``s`` on the ``live_rows`` live rows (``rows`` of them
+    when given, the judged ones), ``lens`` each live row's request context in
+    tokens (its computed tokens plus the step's window): the step's metrics
+    and its failures by the three parts above."""
     w = np.asarray(w)
     s = np.asarray(s)
+    rows = range(live_rows) if rows is None else [int(r) for r in rows]
     count, repeat, outside = [], [], []
     exact_rows, exact_bad = 0, []
     equal = 0
     overlaps: list[tuple[float, int, int]] = []
-    for r in range(live_rows):
+    for r in rows:
         ids = w[r][w[r] != -1]
         ref = s[r][s[r] != -1]
         n = int(lens[r])
@@ -352,7 +445,7 @@ def sink_check(
     pad = w[live_rows:]
     pad_bad = [live_rows + int(i) for i in np.nonzero((pad != -1).any(axis=1))[0]]
     m: dict[str, Any] = {
-        "rows_equal": equal / live_rows if live_rows else 1.0,
+        "rows_equal": equal / len(rows) if len(rows) else 1.0,
         "exact_rows": exact_rows,
         "exact_unequal": len(exact_bad),
         "overlap_rows": len(overlaps),
@@ -477,9 +570,11 @@ def shadow_verdict(
     row_norms: Sequence[tuple[str, np.ndarray, np.ndarray, int, Sequence[str]]] = (),
     sink_lens: Sequence[int],
     sink_ratio: int,
+    judged: Sequence[int] | None = None,
 ) -> ShadowVerdict:
-    """The verdict of one shadow step: (W0, stock) pairs of each output (the
-    sink's W0 side the step's rows, pad rows included, checked by
+    """The verdict of one shadow step on its ``judged`` live rows (every live
+    row when None; Flash Ruling 210 L968): (W0, stock) pairs of each output
+    (the sink's W0 side the step's rows, pad rows included, checked by
     ``sink_check`` with ``sink_lens`` and ``sink_ratio``), per
     row class ``(name, compare stats, used spans, region bounds)``, per
     row-norm class ``(name, compare_rows stats, layer of each span, used
@@ -491,14 +586,23 @@ def shadow_verdict(
     byte, or with more than ``KV_ONE_STEP_SHARE_MAX`` of its bytes one code
     off."""
     reasons: list[str] = []
+    rows = np.arange(live_rows) if judged is None else np.asarray(judged, np.int64)
+    n = int(rows.size)
+
+    def pick(pair):
+        return tuple(np.asarray(a)[rows] for a in pair)
+
     m = {
-        "mixed_row_max_rel": row_max_rel(*mixed, live_rows),
-        "streams_row_max_rel": row_max_rel(*streams, live_rows),
-        "top1_agree": top1_agree(*top1, live_rows),
-        "ctx": ctx_census(ctx),
+        "mixed_row_max_rel": row_max_rel(*pick(mixed), n),
+        "streams_row_max_rel": row_max_rel(*pick(streams), n),
+        "top1_agree": top1_agree(*pick(top1), n),
+        "ctx": ctx_census([ctx[r] for r in rows]),
         "live_rows": live_rows,
+        "judged_rows": n,
     }
-    m["sink"], sink_fails = sink_check(*sink, live_rows, sink_lens, sink_ratio)
+    m["sink"], sink_fails = sink_check(
+        *sink, live_rows, sink_lens, sink_ratio, rows=None if judged is None else rows
+    )
     if not m["mixed_row_max_rel"] <= ROW_MAX_REL:
         reasons.append(
             f"mixed row_max_rel {m['mixed_row_max_rel']:.4g} > {ROW_MAX_REL}"
@@ -607,18 +711,29 @@ SORTED_CAP = 3840
 # and another output's words fall outside.
 META_ENTRIES_LIVE = (1, SLOTS_CAP)
 META_SORTED_LIVE = (1, 3760)
+# On a judged step with requests left out (Flash Ruling 210 L968) the meta
+# words still count every row the program routes, the left-out ones too,
+# whose non-finite scores send their picks wherever they fall (on j-b5060d48
+# every pick to rank 0's experts). The upper bounds hold whatever the rows
+# hold (they are the worst case of every row on one rank), so they are read
+# on every judged step. The lower bound (each rank reached by some pick) is
+# the premise L711 set for a step of judged rows, every E step holding more
+# than half of the 256-row bucket; it is read when the judged rows alone are
+# as many, and not read on a step with fewer.
+META_FLOOR_ROWS = 129
 
 
-def meta_not_live(words) -> str | None:
-    """Why a step's meta words are not a live write, or None."""
-    entries, rows = int(words[META_ENTRIES]), int(words[META_SORTED])
+def meta_not_live(words, floor: bool = True) -> str | None:
+    """Why a step's meta words are not a live write, or None; ``floor``
+    False takes 0 as the lower bound of both lanes."""
     bad = []
-    lo, hi = META_ENTRIES_LIVE
-    if not lo <= entries <= hi:
-        bad.append(f"lane 0 = {entries} outside {lo}-{hi}")
-    lo, hi = META_SORTED_LIVE
-    if not lo <= rows <= hi:
-        bad.append(f"lane 1 = {rows} outside {lo}-{hi}")
+    for lane, (lo, hi) in (
+        (META_ENTRIES, META_ENTRIES_LIVE),
+        (META_SORTED, META_SORTED_LIVE),
+    ):
+        v, lo = int(words[lane]), lo if floor else 0
+        if not lo <= v <= hi:
+            bad.append(f"lane {lane} = {v} outside {lo}-{hi}")
     return "; ".join(bad) or None
 
 
@@ -629,11 +744,12 @@ def meta_not_live(words) -> str | None:
 ALL_ROWS_NONFINITE = "all_rows_nonfinite"
 
 
-def all_rows_nonfinite(v, live: int) -> bool:
+def all_rows_nonfinite(v, live: int, rows: np.ndarray | None = None) -> bool:
     """Whether a step's rowfinite words flag every one of its ``live`` live
-    rows non-finite: as flags (lane 0 of [rows, 128], or flat), every live
-    row set and no pad row set; as a count, at least ``live``."""
-    if live <= 0:
+    rows non-finite (every one of ``rows``, the judged live rows, when given):
+    as flags (lane 0 of [rows, 128], or flat), every such row set and no pad
+    row set; as a count, at least ``live`` (a count names no row)."""
+    if live <= 0 or (rows is not None and len(rows) == 0):
         return False
     v = np.asarray(v)
     flags = v[:, 0] if v.ndim == 2 else v.reshape(-1)
@@ -643,7 +759,8 @@ def all_rows_nonfinite(v, live: int) -> bool:
         return int(flags[0]) >= live
     if flags.size < live:
         return False
-    return bool(np.all(flags[:live] != 0)) and not np.any(flags[live:])
+    at = flags[:live] if rows is None else flags[np.asarray(rows, np.int64)]
+    return bool(np.all(at != 0)) and not np.any(flags[live:])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -739,7 +856,19 @@ class StepWatch:
     they leave on the ranks the router skipped. Short of every live row, the
     live rows rowfinite selected out (``rowfinite``: a count, or a flag per
     row that names the requests) are logged with their requests, a
-    diagnostic until Compare's two-sided control reads (L706)."""
+    diagnostic until Compare's two-sided control reads (L706).
+
+    A shadow step's judgement (``judge``, Flash Ruling 210 L968) is read
+    with its words. On a step with no judged row the timeout lane, the caps
+    and the meta lanes are read, and the counters' liveness (meta and
+    ex.fin, L711), the all-rows-non-finite class and the rowfinite rows are
+    not. On a judged step those three read the judged rows: the class needs
+    every judged row flagged, the rowfinite rows are the judged ones, the
+    meta words' lower bound is read when the judged rows number at least
+    ``meta_floor_rows`` (``META_FLOOR_ROWS``) and their upper bounds always;
+    and the step's row refusals (``ROWS_PROGRAM_ONLY``, ``ROWS_STOCK_ONLY``)
+    are read after the class. A step with no judgement (a served step) is
+    read on every live row."""
 
     refusal: CapRefusal | None = None
     fin_live: FinLive | None = None
@@ -775,6 +904,9 @@ class StepWatch:
     fin_dead_steps: int = 0
     rowfinite_steps: int = 0
     rowfinite_rows: int = 0
+    program_only_steps: int = 0
+    stock_only_steps: int = 0
+    meta_floor_rows: int = META_FLOOR_ROWS
     # The most entries and sorted rows any step's layer took (how near the
     # caps steps run).
     max_entries: int = 0
@@ -785,6 +917,22 @@ class StepWatch:
     seen: str | None = None
     seen_class: str | None = None
     pending: list = dataclasses.field(default_factory=list)
+    # By program step: (judged live rows, row refusals) of a shadow step.
+    judgements: dict = dataclasses.field(default_factory=dict)
+    # Shadow steps by their inputs (Flash Ruling 210 L968), by phase: not
+    # judged, judged with requests left out, and the live rows whose entry
+    # stream was non-finite; the serving requests left out by name, with how
+    # many steps left each out (the first ``INPUT_NAMES_KEPT`` names).
+    unjudged_steps: dict = dataclasses.field(
+        default_factory=lambda: {"warmup": 0, "serving": 0}
+    )
+    excluded_steps: dict = dataclasses.field(
+        default_factory=lambda: {"warmup": 0, "serving": 0}
+    )
+    invalid_rows: dict = dataclasses.field(
+        default_factory=lambda: {"warmup": 0, "serving": 0}
+    )
+    excluded_names: dict = dataclasses.field(default_factory=dict)
 
     def disarm(self, any_rank: bool) -> None:
         """Disarms the program when any rank read rows dropped at a cap or
@@ -828,6 +976,54 @@ class StepWatch:
         if meta is not None or rowfinite is not None:
             self.pending.append((step, phase, tuple(req_ids), window, meta, rowfinite))
 
+    def count_inputs(self, phase: str, inputs: StepInputs, names) -> None:
+        """Counts a shadow step by its inputs; ``names`` the requests left
+        out, kept for a serving step."""
+        if inputs.unjudged:
+            self.unjudged_steps[phase] += 1
+        elif inputs.excluded.size:
+            self.excluded_steps[phase] += 1
+        self.invalid_rows[phase] += int(inputs.invalid.size)
+        if phase != "serving":
+            return
+        for name in names:
+            if name in self.excluded_names or len(self.excluded_names) < (
+                INPUT_NAMES_KEPT
+            ):
+                self.excluded_names[name] = self.excluded_names.get(name, 0) + 1
+
+    def inputs_line(self) -> str:
+        """The standing readout of the shadow steps' inputs, warm-up and
+        serving apart, the serving requests left out by name."""
+        parts = []
+        for phase in ("warmup", "serving"):
+            parts.append(
+                f"{phase}: {self.unjudged_steps[phase]} shadow steps not judged "
+                f"(no live row with finite entry streams), "
+                f"{self.excluded_steps[phase]} judged with requests left out, "
+                f"{self.invalid_rows[phase]} live rows with a non-finite entry stream"
+            )
+        names = self.excluded_names
+        parts.append(
+            f"serving requests left out {dict(names) if names else 'none'}"
+            + (
+                f" (the first {INPUT_NAMES_KEPT} names)"
+                if len(names) >= INPUT_NAMES_KEPT
+                else ""
+            )
+        )
+        return "; ".join(parts)
+
+    def judge(
+        self, step: int, phase: str, req_ids, window: int, judged, refusals=()
+    ) -> None:
+        """Records a shadow step's judged live rows (indices) and its row
+        refusals ((class, why, line) each), read by the next ``drain`` with
+        the step's words (a step without words is read for them alone)."""
+        if not any(p[0] == step for p in self.pending):
+            self.pending.append((step, phase, tuple(req_ids), window, None, None))
+        self.judgements[step] = (np.asarray(judged, np.int64), tuple(refusals))
+
     def drain(self, to_host: Callable[[Any], np.ndarray]) -> list[str]:
         """Reads every pending step's words; returns the lines to log."""
         lines = []
@@ -835,6 +1031,9 @@ class StepWatch:
         self.seen_class = None
         for step, phase, req_ids, window, meta, rowfinite in self.pending:
             live = len(req_ids) * window
+            judged, row_refusals = self.judgements.pop(step, (None, ()))
+            unjudged = judged is not None and judged.size == 0
+            floor = judged is None or judged.size >= self.meta_floor_rows
             fin = None if rowfinite is None else np.asarray(to_host(rowfinite))
             off = (
                 self.fin_live.mismatch(fin, live)
@@ -850,10 +1049,19 @@ class StepWatch:
                 overflow = int(words[META_OVERCAP])
                 self.meta_steps += 1
                 self.overflow_steps += bool(overflow)
+                if unjudged:
+                    note = "; the step is not judged: liveness not read"
+                elif not floor:
+                    note = (
+                        f"; {judged.size} judged rows, fewer than "
+                        f"{self.meta_floor_rows}: lower bound not read"
+                    )
+                else:
+                    note = ""
                 lines.append(
                     f"META {phase} step {step}: lanes 0-2 = {entries}, {rows}, "
                     f"{overflow} (most entries, most sorted rows, list1 tile overflow "
-                    "OR; lane 2 refuses nothing)"
+                    f"OR; lane 2 refuses nothing){note}"
                 )
                 if self.timeout_lane is not None:
                     self.last_timeout = int(words[self.timeout_lane])
@@ -870,19 +1078,36 @@ class StepWatch:
                     )
             # Lane 0 of an ex.fin write unlike FinLive's prediction (``off``) is
             # not read as flags.
-            if fin is not None and off is None and all_rows_nonfinite(fin, live):
+            if (
+                not unjudged
+                and fin is not None
+                and off is None
+                and all_rows_nonfinite(fin, live, judged)
+            ):
                 self.nonfinite_steps += 1
+                rows_named = (
+                    f"all {live} live rows"
+                    if judged is None or judged.size == live
+                    else f"all {judged.size} judged rows of {live} live"
+                )
                 self._saw(
-                    f"all rows non-finite at {phase} step {step}: ex.fin flags all "
-                    f"{live} live rows non-finite",
+                    f"all rows non-finite at {phase} step {step}: ex.fin flags "
+                    f"{rows_named} non-finite",
                     ALL_ROWS_NONFINITE,
                 )
                 lines.append(
-                    f"ALL ROWS NON-FINITE {phase} step {step}: ex.fin flags all "
-                    f"{live} live rows non-finite (the step's meta counts the "
+                    f"ALL ROWS NON-FINITE {phase} step {step}: ex.fin flags "
+                    f"{rows_named} non-finite (the step's meta counts the "
                     "routing of non-finite rows); the program is disarmed for the "
                     "rest of the run"
                 )
+            for cls, why, line in row_refusals:
+                if cls == ROWS_PROGRAM_ONLY:
+                    self.program_only_steps += 1
+                elif cls == ROWS_STOCK_ONLY:
+                    self.stock_only_steps += 1
+                self._saw(why, cls)
+                lines.append(line)
             if words is not None:
                 why = self.refusal.dropped(words) if self.refusal is not None else None
                 if why:
@@ -892,7 +1117,7 @@ class StepWatch:
                         f"OVERCAP {phase} step {step}: {why}; the program is disarmed "
                         "for the rest of the run"
                     )
-                dead = meta_not_live(words)
+                dead = None if unjudged else meta_not_live(words, floor)
                 if dead:
                     self.meta_dead_steps += 1
                     self._saw(f"meta not live at {phase} step {step}: {dead}")
@@ -900,7 +1125,7 @@ class StepWatch:
                         f"META NOT LIVE {phase} step {step}: {dead}; the program is "
                         "disarmed for the rest of the run"
                     )
-            if fin is not None:
+            if fin is not None and not unjudged:
                 if self.fin_live is not None:
                     self.fin_steps += 1
                     if off:
@@ -914,6 +1139,8 @@ class StepWatch:
                 # flat flags, or a count.
                 v = fin[:, 0] if fin.ndim == 2 else fin.reshape(-1)
                 rows = np.nonzero(v)[0] if v.size > 1 else np.zeros(0, np.int64)
+                if judged is not None:
+                    rows = np.intersect1d(rows, judged)
                 count = int(rows.size) if v.size > 1 else int(v[0])
                 if count and self.name_rows:
                     self.rowfinite_steps += 1
@@ -926,12 +1153,15 @@ class StepWatch:
                         }
                     )
                     named = f"requests {reqs}" if v.size > 1 else "requests not named"
+                    part = judged is not None and judged.size < live
                     lines.append(
-                        f"ROWFINITE {phase} step {step}: {count} live rows selected "
+                        f"ROWFINITE {phase} step {step}: {count} "
+                        f"{'judged' if part else 'live'} rows selected "
                         f"out ({named}; diagnostic until Compare's two-sided control, "
                         "L706)"
                     )
         self.pending.clear()
+        self.judgements.clear()
         return lines
 
 

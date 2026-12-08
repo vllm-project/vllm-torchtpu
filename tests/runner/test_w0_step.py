@@ -1744,9 +1744,17 @@ def test_counts_line_keeps_warmup_shadow_steps_apart(monkeypatch):
         w0_step.logger, "info", lambda fmt, *a: lines.append(fmt % a), raising=False
     )
     w.log_counts("exit")
-    (line,) = lines
+    line, inputs = lines
     assert "shadow steps 2 (fail 1, plant missed 0; the serving ones" in line
     assert "warm-up shadow steps 16 apart, their compare not read" in line
+    # The standing readout of the shadow steps' inputs (Flash Ruling 210 L968).
+    assert inputs == (
+        "q38 W0 INPUTS (exit): warmup: 0 shadow steps not judged (no live row with "
+        "finite entry streams), 0 judged with requests left out, 0 live rows with "
+        "a non-finite entry stream; serving: 0 shadow steps not judged (no live "
+        "row with finite entry streams), 0 judged with requests left out, 0 live "
+        "rows with a non-finite entry stream; serving requests left out none"
+    )
 
 
 def test_reset_flags_from_the_sidecar_and_the_arm_check():
