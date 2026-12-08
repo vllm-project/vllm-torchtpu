@@ -269,8 +269,16 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         "adapter.dense_attn",
         "ops.dense_attn",
     }
+    assert local("distributed/sequence_parallel.py") == set()
+    assert local("distributed/mesh.py") == set()
+    assert local("layers/moe.py") <= {"adapter.moe", "distributed.mesh"}
     assert local("layers/attention/__init__.py") <= {"layers.attention.attention"}
-    assert local("model.py") <= {"layers.attention", "layers.ple"}
+    assert local("model.py") <= {
+        "layers.attention",
+        "layers.moe",
+        "layers.ple",
+        "distributed.sequence_parallel",
+    }
 
 
 # ── Real Qwen4ExpAttention / AttentionDesc / Qwen4ExpQSA CPU tests ─────────
