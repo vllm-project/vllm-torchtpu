@@ -38,11 +38,18 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.distributed import tensor_model_parallel_all_gather
 
+from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
+    _mask_shard_padding,
+)
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     TEMPERATURE_EPS,
     assemble_rejection_output,
 )
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import MASKED_LOGIT_VALUE
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+    MASKED_LOGIT_VALUE,
+    SAMPLING_EPS,
+    gumbel_noise_from_uniform,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -54,11 +61,6 @@ if TYPE_CHECKING:
         CachedRequestState,
         InputBatch,
     )
-
-# Greedy rows (temperature at or below this) take the argmax, as
-# tpu_runner._sample_from_logits_impl decides.
-SAMPLING_EPS = 1e-5
-
 
 def shard_candidates(
     owner: torch.nn.Module, hidden_states: torch.Tensor, k: int
@@ -72,15 +74,13 @@ def shard_candidates(
     head = cast("VocabParallelEmbedding", owner.lm_head)
     bias = getattr(head, "bias", None)
     local = processor(head, hidden_states, bias, skip_gather=True)
-    num_pad = head.shard_indices.num_org_vocab_padding
-    if num_pad > 0:
-        pad = torch.zeros_like(local, dtype=torch.bool)
-        pad[..., -num_pad:] = True
-        local = torch.where(pad, torch.full_like(local, float("-inf")), local)
-    # A direct top-k on the bf16 logits: the dot writes them rows-minor, so a
-    # vocab-block reshape for a two-stage selection would relayout the shard.
+    # Read rank-specific shard bounds from device buffers so every TP rank
+    # traces an identical graph around the collective.
+    vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32)
+    num_pad = cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32)
+    local = _mask_shard_padding(local, num_pad)
     values, ids = torch.topk(local, k, dim=-1, sorted=False)
-    ids = ids + head.shard_indices.org_vocab_start_index
+    ids = ids + vocab_start
     pairs = torch.cat([values.float(), ids.float()], dim=-1)
     if head.tp_size > 1:
         pairs = tensor_model_parallel_all_gather(pairs, dim=-1)
@@ -159,7 +159,7 @@ def _bonus_tokens(
     top_p: torch.Tensor,
     u: torch.Tensor,
 ) -> torch.Tensor:
-    """tpu_runner._sample_from_logits_impl on candidates: temperature in the
+    """TPUModelRunner.sample_from_logits on candidates: temperature in the
     logits dtype, top-k/top-p, then the Gumbel-max draw. int32 [rows]."""
     logits = values.to(temperatures.dtype)
     is_greedy = (temperatures <= SAMPLING_EPS).squeeze(-1)
@@ -170,10 +170,7 @@ def _bonus_tokens(
         scaled,
         torch.full_like(scaled, MASKED_LOGIT_VALUE),
     )
-    u = torch.clamp(
-        u, min=torch.finfo(u.dtype).tiny, max=1.0 - torch.finfo(u.dtype).eps
-    )
-    noisy = masked + (-torch.log(-torch.log(u)))
+    noisy = masked + gumbel_noise_from_uniform(u)
     sampled = torch.gather(ids, 1, noisy.argmax(dim=-1, keepdim=True)).squeeze(-1)
     return torch.where(is_greedy, candidate_argmax(values, ids).long(), sampled).to(
         torch.int32
@@ -200,9 +197,10 @@ def verify_candidates_impl(
     synthetic_mode: bool,
     width: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Non-greedy spec verify of one chunk on candidates: tpu_runner's
-    _verify_fused_impl with each row's `width` candidates in place of its
-    logits, merged here from the ranks' `pairs`.
+    """Non-greedy spec verify of one chunk on candidates: mirrors
+    ``TPUModelRunner.sample_from_logits`` + ``_random_rejection_sample_impl``
+    with each row's ``width`` candidates in place of full logits, merged here
+    from the ranks' ``pairs``.
 
     `temperatures` is in the logits dtype; `bonus_u` and `recover_u` hold one
     uniform per candidate. Returns the [num_reqs, K+1] selected tokens and
