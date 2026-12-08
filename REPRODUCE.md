@@ -18,10 +18,11 @@ Run ids and internal labels were removed from those lines. No other file differs
 
 The stack's current server runs commit `9f3bbcd56870fec58114cf2788af8f03e999a3f0`, also not published. It is the
 commit above plus the two commits that follow this file on this branch: host-order DMA and contiguous allocation. This
-branch's code at its tip (apart from this file) differs from it only in the same test lines. That server adds two settings to the
-configuration below (see "Host-order DMA" after the stack's environment): host-order DMA on, and contiguous allocation
-present but off. The prefill server of a prefill/decode disaggregated deployment of this stack uses the same code and
-settings, plus KV-transfer settings that this file does not cover.
+branch's code at its tip (apart from this file) differs from it only in the same test lines. That server changes the
+configuration below in three places (see "Host-order DMA" after the stack's server): host-order DMA on, contiguous
+allocation present but off, and a larger host KV tier (`cpu_bytes_to_use` 728533827584 bytes, 678.5 GiB, instead of
+633507676160 bytes, 590 GiB). The end-to-end prefill/decode (P/D) runs use the same code with a 590 GiB host cache and
+additional P/D connector settings, not covered here.
 
 ## What the stack is
 
@@ -64,7 +65,7 @@ Every commit keeps its author. Pull requests the stack's commits come from or po
 | PP chunk scheduler: count skipped requests | Follows merged PR [#2341](https://github.com/vllm-project/vllm-torchtpu/pull/2341) |
 | Finished Raiden offload loads completed on the scheduler | Carries the completion poll of open PR [#3083](https://github.com/vllm-project/vllm-torchtpu/pull/3083) |
 | Host-order DMA: local loads in host-block order, stores in device-block order (`TPU_OFFLOAD_HOST_ORDER_DMA`, default off) | Port of open PR [#4226](https://github.com/vllm-project/vllm-torchtpu/pull/4226) (DRZDONG), also in dongruizi's commit [40797badfb](https://github.com/vllm-project/vllm-torchtpu/commit/40797badfb9d45c9ec71723a5993928f31fb640c) on the public branch `dongruizi/mm31-20261201-structure-new`. Here it is an env flag instead of a host-store tuning key, and it has no staged-load ordering (this branch has no staged loads). The commit carries a `Co-authored-by: dongruizi` trailer |
-| Contiguous allocation: fresh blocks handed out as runs of consecutive ids (`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR`, default 1 = off), and load copy-run counters | The allocator is a port of open PR [#4227](https://github.com/vllm-project/vllm-torchtpu/pull/4227) (DRZDONG), also in dongruizi's commits [06cdb5969e](https://github.com/vllm-project/vllm-torchtpu/commit/06cdb5969e3421e093aa5002dc7c2fa5cbaebf0b) (public branch `hhb/offload-host-tier`) and [40797badfb](https://github.com/vllm-project/vllm-torchtpu/commit/40797badfb9d45c9ec71723a5993928f31fb640c). The env flag, the lazy-window scan cap and the copy-run counters are first published here. #4227's later commit [5b8bc0095b](https://github.com/vllm-project/vllm-torchtpu/commit/5b8bc0095bfa08c6ff6d878874b4f79aa9f35a5d) ("oldest_runs skips a cached block over the budget") is not in this copy. The commit carries a `Co-authored-by: dongruizi` trailer |
+| Contiguous allocation: fresh blocks handed out as runs of consecutive ids (`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR`, default 1 = off), and load copy-run counters | The allocator is a port of open PR [#4227](https://github.com/vllm-project/vllm-torchtpu/pull/4227) (DRZDONG), also in dongruizi's commits [06cdb5969e](https://github.com/vllm-project/vllm-torchtpu/commit/06cdb5969e3421e093aa5002dc7c2fa5cbaebf0b) (public branch `hhb/offload-host-tier`) and [40797badfb](https://github.com/vllm-project/vllm-torchtpu/commit/40797badfb9d45c9ec71723a5993928f31fb640c). The env flag, the lazy offload window as the scan cap, and the copy-run counters are first published here. #4227's later commit [5b8bc0095b](https://github.com/vllm-project/vllm-torchtpu/commit/5b8bc0095bfa08c6ff6d878874b4f79aa9f35a5d) ("oldest_runs skips a cached block over the budget") is not in this copy. The commit carries a `Co-authored-by: dongruizi` trailer |
 | All other commits | First published on this branch |
 
 ## Hardware
@@ -380,15 +381,21 @@ vllm serve "$MODEL_DIR" \
 ### Host-order DMA (the current server)
 
 The current server runs commit `9f3bbcd56870fec58114cf2788af8f03e999a3f0` (this branch's tip differs from it only in
-the test lines listed at the top) with these two lines added to the environment above. Nothing else changes.
+the test lines listed at the top) with two changes to the stack's server above. Nothing else changes.
 
-```bash
-export TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR=1
-export TPU_OFFLOAD_HOST_ORDER_DMA=1
-```
+1. These two lines are added to the environment:
 
-`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR=1` is the default and keeps contiguous allocation off; the line records the
-value the server ran with. The baseline below uses neither line.
+   ```bash
+   export TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR=1
+   export TPU_OFFLOAD_HOST_ORDER_DMA=1
+   ```
+
+   `TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR=1` is the default and keeps contiguous allocation off; the line records the
+   value the server ran with.
+2. The host KV tier is larger: in `--kv-transfer-config`, `"cpu_bytes_to_use":728533827584` (678.5 GiB) replaces
+   `"cpu_bytes_to_use":633507676160`. The host needs more RAM than that; the serving container had 900Gi.
+
+The baseline below uses neither change.
 
 ## The baseline's server (TP8 x DCP8, no pipeline stages)
 
