@@ -385,6 +385,55 @@ def k20_opt() -> tuple[str, ...]:
     return items
 
 
+# TPU_MINIMAX_M3_INDEXER_BSL items (unpaired prefill tiles of kernel v3, read
+# only with TPU_MINIMAX_M3_INDEXER_PREFILL_OPT "unpair"). "st<N>" (2 <= N <=
+# 8): super-tiles. A grid step fetches its page group once and scores it
+# against up to N consecutive block_q-row tiles of one request in a loop; each
+# tile's scores are the same dots as without it (bitwise) and are copied out
+# to the tile's own columns, so the output layout (and all glue) is unchanged.
+# The page copies per score drop N-fold. "probe_nowait" / "probe_noout"
+# (timing probes with "st", wrong scores): no page copies / no output copies.
+_BSL_PROBES = ("probe_nowait", "probe_noout")
+_BSL_LOGGED = False
+
+
+def _bsl_super_n() -> int:
+    """The BslOpt super-tile size if the unpaired prefill tiles may use it."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_MINIMAX_M3_INDEXER_BSL or not prefill_opt().unpair:
+        return 0
+    return bsl_opt().super_n
+
+
+class BslOpt(NamedTuple):
+    super_n: int = 0
+    probes: tuple[str, ...] = ()
+
+
+def bsl_opt() -> BslOpt:
+    """Parse `TPU_MINIMAX_M3_INDEXER_BSL` (through envs, at trace time)."""
+    global _BSL_LOGGED
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_INDEXER_BSL
+    super_n, probes = 0, []
+    for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
+        n = item[2:] if item.startswith("st") else ""
+        if n.isdigit() and 2 <= int(n) <= 8:
+            super_n = int(n)
+        elif item in _BSL_PROBES:
+            probes.append(item)
+        else:
+            raise ValueError(f"TPU_MINIMAX_M3_INDEXER_BSL: unknown item {item!r} in {spec!r}")
+    if probes and not super_n:
+        raise ValueError(f"TPU_MINIMAX_M3_INDEXER_BSL: probes need st<N>, got {spec!r}")
+    if spec and not _BSL_LOGGED:
+        _BSL_LOGGED = True
+        logger.info("TPU_MINIMAX_M3_INDEXER_BSL=%s on: MSA indexer prefill super-tiles.", spec)
+    return BslOpt(super_n, tuple(probes))
+
+
 # TPU_MINIMAX_M3_INDEXER_DECODE_K21 items. "cw": decode batches over a wide
 # table in transposed row blocks pick their candidates' scan width
 # (`msa_dcp.local_candidates`); same picks bit for bit.
@@ -789,6 +838,9 @@ def _kernel_v3(
     dyn_slot=False,
     issue_chunks=_DMA_ISSUE_CHUNKS,
     q_heads=0,
+    super_n=0,
+    num_seqs=0,
+    bsl_probes=(),
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -825,8 +877,14 @@ def _kernel_v3(
     page_size = _page_tokens(rows, cache_ref.dtype)
     chunk = _v3_chunk(pages_per_step, block_q, page_size, max_chunk)
     num_keys = page_table_lib.num_keys(block_tables_ref)
-    pages_per_seq = num_keys // seq_pages_ref.shape[0]
+    # With `super_n`, seq_pages_ref is [num_seqs] pages of each request, then
+    # each super-tile's tile0 << 8 | live tiles (BslOpt).
+    pages_per_seq = num_keys // (num_seqs or seq_pages_ref.shape[0])
     step, num_steps = pl.program_id(0), pl.num_programs(0)
+    if super_n:
+        # q_ref holds super_n tiles' rows: score one block_q tile at a time.
+        block_q = q_ref.shape[0] // super_n
+    nowait = "probe_nowait" in bsl_probes
     # The pages as 32-bit words: a dense VMEM layout, so each key vreg is one
     # load (a packed [S / p, p, D] page tiles VMEM in (p, D) tiles).
     words = cache_ref.bitcast(jnp.uint32).reshape(cache_ref.shape[0], rows, head_dim)
@@ -866,6 +924,8 @@ def _kernel_v3(
         """Wait for the slot's `live` page copies: the slot's semaphore counts
         their bytes, so one wait per set bit of `live` waits for them all
         (a wait per page cost two serial bundles each)."""
+        if nowait:
+            return
         live = jnp.minimum(live, pages_per_step)
         if fast_issue:
             full = live >= pages_per_step
@@ -888,6 +948,8 @@ def _kernel_v3(
         """Start the copies of a group's `pages` that are below its `live`
         pages, alternate pages on the second DMA queue (priority 1). With
         `full` (static) every page is live: no predicates."""
+        if nowait:
+            return
         # The group's table run, set up once for all its page reads.
         run = page_table_lib.run_start(block_tables_ref, base) if run_safe else None
         if full:
@@ -979,6 +1041,9 @@ def _kernel_v3(
         pair_off=0,
         deferred=False,
         acc=None,
+        q_sub=None,
+        out_at=None,
+        issue_when=None,
     ):
         """Score pages ``[first, first + size)`` (default a chunk), issuing
         the ahead group's descriptors `share` among the first page pairs of
@@ -989,13 +1054,18 @@ def _kernel_v3(
         def issue(j):
             j += pair_off
             if j < chunk // 2:
-                start(
+                go = functools.partial(
+                    start,
                     next_base,
                     next_live,
                     share[j * per_pair : (j + 1) * per_pair],
                     (slot + ahead) % slots,
                     next_full,
                 )
+                if issue_when is None:
+                    go()
+                else:
+                    pl.when(issue_when)(go)
 
         if quad:
             m = _chunk_maxima_t4(q_pair, buf.at[slot], first, chunk, live, issue)
@@ -1073,14 +1143,17 @@ def _kernel_v3(
             return k if fp8_q else k.astype(jnp.bfloat16)
 
         m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
-            q_pair,
+            q_pair if q_sub is None else q_sub,
             page_keys,
             chunk,
             scale_cols if folded and (fp8_q or token_scores) else None,
         )
         if row_scale is not None:
             m = m * row_scale.T
-        if transposed:
+        if out_at is not None:
+            obuf_ref = defer_refs[0]
+            obuf_ref[out_at[0], out_at[1], pl.ds(first, chunk), :] = m
+        elif transposed:
             o_ref[:, pl.ds(first, chunk)] = m.T
         else:
             o_ref[pl.ds(first, chunk), :] = m
@@ -1112,6 +1185,75 @@ def _kernel_v3(
         o_ref[rows_, lanes] = jnp.where(hit, m, o_ref[rows_, lanes])
 
     share = per_pair * (chunk // 2)
+    if super_n:
+        obuf, osem, ocnt = defer_refs
+        sinfo = seq_pages_ref[num_seqs + (work_ref[step] >> _TILE_SHIFT)]
+        n_sub, tile0 = sinfo & 0xFF, sinfo >> 8
+        orow = pl.multiple_of((work_ref[step] & _GROUP_MASK) * pages_per_step, 8)
+        oslot = step % 2
+        noout = "probe_noout" in bsl_probes
+
+        def out_copy(s, r, col):
+            return pltpu.make_async_copy(
+                obuf.at[s, r],
+                o_ref.at[pl.ds(orow, pages_per_step), pl.ds(col, block_q)],
+                osem.at[s],
+            )
+
+        def out_wait(s):
+            # The slot's copies from two steps back (one block's bytes each).
+            if noout:
+                return
+            for i in range(super_n):
+                pl.when(i < ocnt[s])(out_copy(s, 0, 0).wait)
+
+        @pl.when(step == 0)
+        def _():
+            ocnt[0] = 0
+            ocnt[1] = 0
+
+    def super_body(slot, scored, next_full):
+        """BslOpt super-tiles: the group's pages, fetched once, scored against
+        each of the step's `n_sub` tiles in turn (the same dots as one tile per
+        step), each tile's [pages_per_step, block_q] maxima copied to its own
+        output columns."""
+        out_wait(oslot)
+
+        def sub_tile(r, carry):
+            @pl.when(r < n_sub)
+            def _():
+                row = pl.multiple_of(r * block_q, _ROW_ALIGN)
+                q_r = q_ref[pl.ds(row, block_q), :].astype(jnp.bfloat16)
+                for c in range(num_chunks):
+                    pages = range(
+                        min(c * share, pages_per_step),
+                        min((c + 1) * share, pages_per_step),
+                    )
+                    if c < scored:
+                        score_chunk(
+                            slot, c * chunk, pages, next_full,
+                            q_sub=q_r, out_at=(oslot, r), issue_when=r == 0,
+                        )  # fmt: skip
+                    else:
+                        pl.when(r == 0)(
+                            functools.partial(
+                                start, next_base, next_live, pages,
+                                (slot + ahead) % slots, next_full,
+                            )
+                        )  # fmt: skip
+                if not noout:
+                    out_copy(oslot, r, (tile0 + r) * block_q).start()
+
+            return carry
+
+        jax.lax.fori_loop(0, super_n, sub_tile, 0)
+        ocnt[oslot] = n_sub
+
+        @pl.when(step == num_steps - 1)
+        def _():
+            out_wait(0)
+            out_wait(1)
+
     tail_split = (
         0 < tail < chunk
         and chunk % tail == 0
@@ -1125,6 +1267,9 @@ def _kernel_v3(
         request's last page (their scores are never read) and only issue
         their share of the ahead group's descriptors."""
         wait_pages(live, slot)
+        if super_n:
+            super_body(slot, scored, next_full)
+            return
         done = []
         acc = jnp.zeros((block_q, pages_per_step), jnp.float32) if lane_maxima else None
         if defer:
@@ -1567,6 +1712,13 @@ def _class_scores(
         k20 = k20_opt() if popt.unpair else ()
         if "fb" in k20:
             dopt = dopt._replace(full=True)
+        bsl = bsl_opt() if popt.unpair and not token_major and not v3_fp8_q else BslOpt()
+        super_n = bsl.super_n
+        if super_n and q_rows.shape[0] - num_tokens < super_n * block_q:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_INDEXER_BSL st{super_n}: queries padded by "
+                f"{q_rows.shape[0] - num_tokens} rows, need {super_n * block_q}"
+            )
         defer_scratch = []
         if dopt.defer:
             out_specs = pl.BlockSpec(out_shape.shape, lambda w, *_: (0, 0))
@@ -1606,6 +1758,68 @@ def _class_scores(
             q_heads=0 if q_heads is None else heads,
         )
         q_spec = grid_spec.in_specs[0]
+        v3_grid = grid_spec.grid
+        v3_work, v3_tile_info, v3_seq_pages = work, tile_info, seq_pages
+        super_scratch = []
+        if super_n:
+            # Super-tiles: runs of up to super_n consecutive tiles of one
+            # request; the work list walks their page groups.
+            start_row = (cu_q_lens[:-1] // _ROW_ALIGN) * _ROW_ALIGN
+            tps = -(-jnp.where(seq_in_class, cu_q_lens[1:] - start_row, 0) // block_q)
+            sps = -(-tps // super_n)
+            sup_ends = jnp.cumsum(sps)
+            sup = jnp.arange(max_tiles, dtype=jnp.int32)
+            sup_seq = jnp.minimum(
+                jnp.searchsorted(sup_ends, sup, side="right", method="compare_all").astype(
+                    jnp.int32
+                ),
+                max_num_seqs - 1,
+            )
+            k = sup - lookup(sup_ends - sps, sup_seq)
+            n_sub = jnp.clip(lookup(tps, sup_seq) - k * super_n, 0, super_n)
+            n_sub = jnp.where(sup < sup_ends[-1], n_sub, 0)
+            tile0 = jnp.clip(lookup(first_tile, sup_seq) + k * super_n, 0, max_tiles - 1)
+            sup_row0 = lookup(tile_row0, tile0)
+            v3_tile_info = (
+                jnp.clip(sup_row0, 0, num_tokens // _ROW_ALIGN * _ROW_ALIGN) << _ROW_SHIFT
+            ) | sup_seq
+            gps = jnp.where(
+                sup < sup_ends[-1],
+                jnp.maximum(-(-lookup(seq_pages, sup_seq) // pages_per_step), 1),
+                0,
+            )
+            g_ends = jnp.cumsum(gps)
+            w_sup = jnp.minimum(
+                jnp.searchsorted(g_ends, w, side="right", method="compare_all").astype(
+                    jnp.int32
+                ),
+                max_tiles - 1,
+            )
+            in_sup = w_sup[:, None] == sup[None, :]
+            w_group = w - jnp.sum(jnp.where(in_sup, (g_ends - gps)[None, :], 0), axis=1)
+            v3_work = (w_sup << _TILE_SHIFT) | jnp.clip(w_group, 0, _GROUP_MASK)
+            v3_seq_pages = jnp.concatenate(
+                [seq_pages.astype(jnp.int32), (tile0 << 8) | n_sub]
+            )
+            v3_grid = (jnp.maximum(g_ends[-1], 1),)
+            q_spec = pl.BlockSpec(
+                (pl.Element(super_n * block_q), pl.Element(head_dim)),
+                lambda w, work, tile_info, *_: (
+                    pl.multiple_of(
+                        tile_info[work[w] >> _TILE_SHIFT] >> _ROW_SHIFT, _ROW_ALIGN
+                    ),
+                    0,
+                ),
+            )
+            out_specs = pl.BlockSpec(memory_space=pl.ANY)
+            super_scratch = [
+                pltpu.VMEM((2, super_n, pages_per_step, block_q), jnp.float32),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SMEM((2,), jnp.int32),
+            ]
+            v3_options.update(
+                super_n=super_n, num_seqs=max_num_seqs, bsl_probes=bsl.probes
+            )
         if q_heads is not None and not v3_options["lane_maxima"]:
             raise NotImplementedError("q_heads needs the folded decode tiles' lanes")
         if q_heads is not None:
@@ -1633,15 +1847,15 @@ def _class_scores(
         else:
             kernel_fn = functools.partial(_kernel_v3, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
-            operands = (work, tile_info, table, seq_pages, q_rows, index_cache)
+            operands = (v3_work, v3_tile_info, table, v3_seq_pages, q_rows, index_cache)
         scores_t = pl.pallas_call(
             kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_prefetch,
-                grid=grid_spec.grid,
+                grid=v3_grid,
                 in_specs=[q_spec, *in_specs],
                 out_specs=out_specs,
-                scratch_shapes=[*ring_scratch, *defer_scratch],
+                scratch_shapes=[*ring_scratch, *defer_scratch, *super_scratch],
             ),
             out_shape=out_shape,
             compiler_params=params,
@@ -1834,7 +2048,7 @@ def class_plan(
         scale_row=scale_row,
         # One padded f32 copy of the queries for both classes (~32 us per
         # layer each at DCP 8, c64 twin j-0a66fa2e).
-        q_pad=max(block_q, large_block_q),
+        q_pad=max(block_q, large_block_q * max(_bsl_super_n(), 1)),
     )
     # Large requests have more than block_q tokens each.
     max_large = min(max_num_seqs, num_tokens // (block_q + 1))

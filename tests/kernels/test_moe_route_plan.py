@@ -137,6 +137,26 @@ def test_fold_plan_matches_reference(t, skip_padded, rank):
         np.testing.assert_array_equal(np.asarray(g).astype(np.float32), np.asarray(r))
 
 
+@pytest.mark.parametrize("t", [16, 48, 96, 160, 320])
+@pytest.mark.parametrize("rank", [0, 5])
+def test_fold_plan_sublane_tokens(t, rank):
+    """Token counts that are not whole lanes: the row table's lanes run to the
+    next multiple of 128 with -1 past T; every other output is unpadded."""
+    ids, w = _inputs(t, seed=7 * t + rank, pad_rows=t // 4, nonfinite=True)
+    start = rank * SLOTS
+    sizes, revert_t, weights, valid = mrp.fold_plan(
+        jnp.asarray(ids), jnp.asarray(w, jnp.bfloat16), jnp.int32(start),
+        num_experts=SLOTS, skip_padded=True, interpret=True,
+    )
+    lanes = -(-t // 128) * 128
+    assert revert_t.shape == (TOPK, lanes)
+    assert (np.asarray(revert_t)[:, t:] == -1).all()
+    want = _fold_reference(ids, w, start, True)
+    got = (sizes, revert_t[:, :t], weights, valid)
+    for g, r in zip(got, want):
+        np.testing.assert_array_equal(np.asarray(g).astype(np.float32), np.asarray(r))
+
+
 def test_fold_plan_fault_is_caught():
     ids, w = _inputs(128, seed=2)
     got = mrp.fold_plan(
@@ -153,3 +173,11 @@ def test_fold_plan_fault_is_caught():
 )
 def test_fold_supported(t, ok):
     assert mrp.fold_supported(t, TOPK, SLOTS) is ok
+
+
+@pytest.mark.parametrize(
+    "t,ok",
+    [(32, True), (96, True), (320, True), (512, True), (24, False), (640, False)],
+)
+def test_fold_supported_sublane(t, ok):
+    assert mrp.fold_supported(t, TOPK, SLOTS, sublane=True) is ok

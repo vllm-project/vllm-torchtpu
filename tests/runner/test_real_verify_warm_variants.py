@@ -58,8 +58,11 @@ FINAL_ENV = {
     "TPU_SAMPLER_KEYED_RNG": "1",
     "TPU_SAMPLER_KEYED_ROW_SPLIT": "1",
     "TPU_SAMPLER_TOP_P_KERNEL": "1",
+    "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS": "0",
 }
 FLAG = "TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS"
+# c64 v4c: the bonus rows ride the split head's all-to-all too.
+BONUS_ENV = {**FINAL_ENV, "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS": "1"}
 
 
 def _key(name, args, kwargs):
@@ -145,6 +148,7 @@ def _runner(rec: _Recorder, run_keyed=None):
         "_verify_split_logits",
         "_compiled_call",
         "_verify_rows_split",
+        "_verify_bonus_split",
         "_precompile_split_verify",
         "_precompile_real_verify_keyed",
         "_precompile_synthetic_verify_heads",
@@ -182,8 +186,10 @@ def _runner(rec: _Recorder, run_keyed=None):
     )
 
     def split_head(hidden, final_idx, bonus_idx, target_idx, split_bonus=False):
+        # TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: this rank's block of the bonus rows.
+        bonus_rows = bonus_idx.shape[0] // TP if split_bonus else bonus_idx.shape[0]
         return (
-            torch.zeros((bonus_idx.shape[0], VOCAB), dtype=hidden.dtype),
+            torch.zeros((bonus_rows, VOCAB), dtype=hidden.dtype),
             torch.zeros((target_idx.shape[0] // TP, VOCAB), dtype=hidden.dtype),
         )
 
@@ -337,8 +343,13 @@ def _serve_keys(runner, rec, pairs, batch_kwargs):
         start = len(rec.keys)
         if runner._verify_rows_split(num_tokens):
             block = torch.zeros((num_tokens // TP, VOCAB), dtype=torch.bfloat16)
+            head_bonus = (
+                bonus[: num_reqs // TP]
+                if runner._verify_bonus_split(num_reqs)
+                else bonus
+            )
             runner._sample_split_verify(
-                _SplitVerifyLogits(bonus, block), md, 0, n, None
+                _SplitVerifyLogits(head_bonus, block), md, 0, n, None
             )
         gathered = torch.zeros((num_tokens, VOCAB), dtype=torch.bfloat16)
         runner._sample_real_verify_keyed(bonus, gathered, md, None, 0, n)
@@ -346,11 +357,13 @@ def _serve_keys(runner, rec, pairs, batch_kwargs):
     return served
 
 
+@pytest.mark.parametrize("env", [FINAL_ENV, BONUS_ENV], ids=["final", "bonus"])
 @pytest.mark.parametrize("flag", [False, True])
-def test_every_served_verify_program_is_warmed(monkeypatch, flag):
+def test_every_served_verify_program_is_warmed(monkeypatch, flag, env):
     """No first-use compile: each served key (default-param requests, the
-    AgentX workload's "top_p" variant) is one the warm-up compiled."""
-    runner, rec = _warm(monkeypatch, FINAL_ENV, flag)
+    AgentX workload's "top_p" variant) is one the warm-up compiled, with
+    and without TPU_SPEC_VERIFY_ROW_SPLIT_BONUS."""
+    runner, rec = _warm(monkeypatch, env, flag)
     warmed = set(rec.keys)
     pairs = _pairs(runner)
     assert len(pairs) == 28
@@ -358,6 +371,14 @@ def test_every_served_verify_program_is_warmed(monkeypatch, flag):
     assert len(served) == 28 + 26
     assert {k[0] for k in served} == {"random_rejection_sample_keyed"}
     assert set(served) <= warmed
+    # Path proof: with BONUS the split steps hand the keyed program one
+    # rank's bonus block ([reqs / TP, vocab], the third argument).
+    bonus_rows = {k[1][2][1][0] for k in served if k[1][1][1][0] < k[1][0][1][0]}
+    split_reqs = {r for t, r in pairs if runner._verify_rows_split(t)}
+    if env is BONUS_ENV:
+        assert bonus_rows == {r // TP for r in split_reqs}
+    else:
+        assert bonus_rows == split_reqs
 
 
 def test_poison_a_variant_warm_up_skipped_is_caught(monkeypatch):

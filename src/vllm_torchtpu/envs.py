@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
+    TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
@@ -103,13 +104,13 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_PREFILL_LEGACY: bool = False
-    TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS: bool = False
-    TPU_MINIMAX_M3_REASONING_FAST_SEARCH: bool = False
-    TPU_DRAFT_DCP_SHARED_RANK_BUFFER: bool = False
-    TPU_VOCAB_EMBED_INT32_BOUNDS: bool = False
-    TPU_DRAFT_ATTEND_LEAN: bool = False
+    TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS: bool = True
+    TPU_MINIMAX_M3_REASONING_FAST_SEARCH: bool = True
+    TPU_DRAFT_DCP_SHARED_RANK_BUFFER: bool = True
+    TPU_VOCAB_EMBED_INT32_BOUNDS: bool = True
+    TPU_DRAFT_ATTEND_LEAN: bool = True
     TPU_TP_PALLAS_SMALL_GATHER_16BIT: bool = False
-    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP: bool = False
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP: bool = True
     TPU_MINIMAX_M3_MSA_WORK_LIST_LANE_SORT: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY: str = ""
     TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY: bool = False
@@ -145,6 +146,9 @@ if TYPE_CHECKING:
     TPU_MOE_DECODE_STREAM_ROW_MASK: bool = False
     TPU_HBM_PIN_OPERANDS: bool = False
     TPU_MOE_ROUTE_PREP: bool = False
+    TPU_MOE_DECODE_STREAM_FOLD_SUBLANE: int = 0
+    TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE: bool = True
+    TPU_MOE_DECODE_STREAM_FOLD_RAGGED: str = ""
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -195,6 +199,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_DECODE_K21: str = ""
     TPU_MINIMAX_M3_INDEXER_K20: str = ""
+    TPU_MINIMAX_M3_INDEXER_BSL: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
@@ -387,6 +392,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
+    TPU_SAMPLER_TOPP_BF16_COARSE: bool = False
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -1107,6 +1113,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": env_str(
         "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", ""
     ),
+    # MiniMax-M3 e4m3 linears on the bf16 path (token buckets outside
+    # TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS' split and below the materialized
+    # bf16 weight copy) as a Pallas matmul over a VMEM-resident weight that
+    # widens it to bf16 once per call, one column block at a time
+    # (models/minimax_m3/kernels/e4m3_dot.py `widen_matmul`), instead of the
+    # XLA dot fusion that converts it inside the dot. Same "name[@lo-hi],..."
+    # list as TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS; taken where the call fits
+    # a 32 MiB VMEM limit. A listed qkv_proj also applies its input RMSNorm's
+    # multiplies in the kernel (the decoder layer passes it the residual rows,
+    # their inverse RMS and the norm weight). Same math as the XLA ops (the
+    # dot may sum in another order). "" (default) off.
+    "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS": env_str(
+        "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS", ""
+    ),
     # MSA indexer decode steps: compose the folded rows' score columns
     # (small_col[row_order]) by a one-hot lookup before the large/small
     # conditional, instead of a SparseCore-offloaded gather inside it
@@ -1241,33 +1261,56 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_PREFILL_LEGACY": env_bool(
         "TPU_MINIMAX_M3_SP_PREFILL_LEGACY", default=False
     ),
-    # MSA attention page copies take whole cache rows when they hold one KV head
-    # (no run-time head slice). Same bytes. Default off; the c32 point (20261208a)
-    # sets 1.
-    "TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS": env_bool("TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", default=False),
+    # The folded decode MoE kernel's epilogue combine steps through a whole
+    # (or half a) weight chunk of columns up to 256 tokens instead of 512
+    # columns (gmm_decode_stream._fold_cols). Default on, as the c48 point
+    # serves; the c56 point (source fde526578b) sets 0.
+    "TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE": env_bool(
+        "TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE", default=True
+    ),
+    # MSA attention page copies take whole cache rows when they hold one KV
+    # head (no run-time head slice). Same bytes.
+    # Default on, as the c32 and c48 points serve; c4 / c16 / c56 set 0.
+    "TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS": env_bool(
+        "TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", default=True
+    ),
     # --reasoning-parser minimax_m3 resolves to a subclass whose think-marker
-    # searches run at C speed (reasoning_parsers.py). Same results; API server
-    # only. Default off; the c32 point (20261208a) sets 1.
-    "TPU_MINIMAX_M3_REASONING_FAST_SEARCH": env_bool("TPU_MINIMAX_M3_REASONING_FAST_SEARCH", default=False),
-    # DFlash sharded draft DCP: every draft layer shares one draft_dcp_rank buffer
-    # (one rank input per compiled draft step). Default off; the c32 point
-    # (20261208a) sets 1.
-    "TPU_DRAFT_DCP_SHARED_RANK_BUFFER": env_bool("TPU_DRAFT_DCP_SHARED_RANK_BUFFER", default=False),
-    # Vocab-parallel embedding patch: int32 shard-bound buffers and uncast int32
-    # ids (no s64 scalar inputs). Same values. Default off; the c32 point
-    # (20261208a) sets 1.
-    "TPU_VOCAB_EMBED_INT32_BOUNDS": env_bool("TPU_VOCAB_EMBED_INT32_BOUNDS", default=False),
-    # DCP draft attend kernel: no unpack mask, one-compare visibility select, no
-    # DMA bounds / semaphore checks. Same values. Default off; the c32 point
-    # (20261208a) sets 1.
-    "TPU_DRAFT_ATTEND_LEAN": env_bool("TPU_DRAFT_ATTEND_LEAN", default=False),
-    # Pallas small all-gather / group exchange copy 16-bit tensors as they are
-    # instead of packing pairs into 32-bit words. Same bits. Default off; the c32
-    # point (20261208a) sets 1.
-    "TPU_TP_PALLAS_SMALL_GATHER_16BIT": env_bool("TPU_TP_PALLAS_SMALL_GATHER_16BIT", default=False),
-    # Page-major MSA prefill (msa_prefill_pairs_onestep): one-step blocks, slot-
-    # lane sums, local pairs last. Default off; the c32 point (20261208a) sets 1.
-    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP": env_bool("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", default=False),
+    # searches run at C speed (reasoning_parsers.py). Same results; API
+    # server only.
+    # Default on, as the c32 and c48 points serve; c4 / c16 / c56 set 0.
+    "TPU_MINIMAX_M3_REASONING_FAST_SEARCH": env_bool(
+        "TPU_MINIMAX_M3_REASONING_FAST_SEARCH", default=True
+    ),
+    # DFlash sharded draft DCP: every draft layer shares one draft_dcp_rank
+    # buffer (one rank input per compiled draft step).
+    # Default on, as the c32 and c48 points serve; c4 / c16 / c56 set 0.
+    "TPU_DRAFT_DCP_SHARED_RANK_BUFFER": env_bool(
+        "TPU_DRAFT_DCP_SHARED_RANK_BUFFER", default=True
+    ),
+    # Vocab-parallel embedding patch: int32 shard-bound buffers and uncast
+    # int32 ids (no s64 scalar inputs). Same values.
+    # Default on, as the c32 and c48 points serve; c4 / c16 / c56 set 0.
+    "TPU_VOCAB_EMBED_INT32_BOUNDS": env_bool(
+        "TPU_VOCAB_EMBED_INT32_BOUNDS", default=True
+    ),
+    # DCP draft attend kernel: no unpack mask, one-compare visibility select,
+    # no DMA bounds / semaphore checks. Same values.
+    # Default on, as the c32 and c48 points serve; c4 / c16 / c56 set 0.
+    "TPU_DRAFT_ATTEND_LEAN": env_bool(
+        "TPU_DRAFT_ATTEND_LEAN", default=True
+    ),
+    # Pallas small all-gather / group exchange copy 16-bit tensors as they
+    # are instead of packing pairs into 32-bit words. Same bits. Default off;
+    # the c32 point sets 1.
+    "TPU_TP_PALLAS_SMALL_GATHER_16BIT": env_bool(
+        "TPU_TP_PALLAS_SMALL_GATHER_16BIT", default=False
+    ),
+    # Page-major MSA prefill by msa_prefill_pairs_onestep (one-step blocks,
+    # slot-lane sums, local pairs last).
+    # Default on, as the c32 and c48 points serve; c4 / c16 / c56 set 0.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP": env_bool(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", default=True
+    ),
     # MSA decode work list (`msa_attention_lse._work_list_kernel`): unions of
     # up to 6 tiles by [n, n] compares and of more by lane bitonic sorts, as
     # the c16 point served (set 1 there). Default off: every union by the
@@ -1419,7 +1462,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # counting sort, valid count and one-hot builds as separate XLA ops. With
     # TPU_MOE_DECODE_STREAM_FOLD_COMBINE it also builds the folded kernel's
     # metadata (moe_route_plan.fold_plan, whole-lane buckets up to 512
-    # tokens). Same values. Default off.
+    # tokens, and sublane-tiled ones with TPU_MOE_DECODE_STREAM_FOLD_SUBLANE).
+    # Same values. Default off.
     "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL"),
     # EP one-hot decode MoE with TPU_GMM_V2_DECODE_STREAM: the streamed expert
     # kernel zeroes its out rows past the computed prefix (async copies from a
@@ -1729,6 +1773,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", 512
     ),
+    # With TPU_MOE_DECODE_STREAM_FOLD_COMBINE and TPU_MOE_ROUTE_PLAN_KERNEL:
+    # the fold also takes decode buckets of up to this many tokens whose token
+    # count is a multiple of 16 but not of 128 (32-96, 160-224, 288-480
+    # tokens), which otherwise run the dense one-hot permute and combine over
+    # every routed slot or the bounded kernels with XLA routing metadata
+    # (buckets past 256 tokens also need TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS
+    # raised). Same values. 0 (default) = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_SUBLANE": env_nonnegative_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_SUBLANE", 0
+    ),
+    # Exact sublane-tiled bucket list (comma/slash separated, e.g. "192")
+    # the route-plan fold takes as TPU_MOE_DECODE_STREAM_FOLD_SUBLANE does,
+    # without folding every smaller bucket (the bound folds 32-96 too, which
+    # lose in the program). Same values. Empty (default) = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_RAGGED": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_RAGGED", ""
+    ),
     # gmm_decode_stream_fold: move epilogue work under the first weight
     # chunks' DMA. "+"-joined items: "comb" builds the combine matrix in the
     # prologue, "mask" zeroes the unwritten routed-buffer blocks there so the
@@ -1776,6 +1837,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ahead group start its page copies unpredicated. Use "ds+fb" ("fb"
     # alone multiplies the bodies and measured ~5x slower). Empty = off.
     "TPU_MINIMAX_M3_INDEXER_K20": env_str("TPU_MINIMAX_M3_INDEXER_K20", ""),
+    # MSA indexer prefill super-tiles for the unpaired prefill tiles (needs
+    # TPU_MINIMAX_M3_INDEXER_PREFILL_OPT "unpair"): "st<N>" (2..8) = a page
+    # group fetched once per run of up to N tiles of one request and scored
+    # per tile, bitwise, same output layout. "probe_*" = bench timing probes
+    # (wrong scores). Empty = off.
+    "TPU_MINIMAX_M3_INDEXER_BSL": env_str("TPU_MINIMAX_M3_INDEXER_BSL", ""),
     # TPU_MOE_SKIP_PADDED_TOKENS drops padded rows from the grouped matmul only
     # in batches of at least this many routes (T * top_k); smaller batches run
     # them as with the skip off (bitwise for real rows). 0 = every size.
@@ -2796,6 +2863,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # finally the full-vocabulary bisection. Same threshold up to the float32
     # summation order. Empty (default): the full bisection only.
     "TPU_SAMPLER_TOPP_CANDIDATES": env_str("TPU_SAMPLER_TOPP_CANDIDATES", ""),
+    # The top-k / top-p float32 bisection on bfloat16 values (the keyed
+    # verify's bonus sampler: bf16 logits and temperatures) resolves the 16
+    # low bits in one step: 17 reductions over the vocabulary instead of 32,
+    # same threshold for every input (see top_k_top_p._bf16_low_bits).
+    "TPU_SAMPLER_TOPP_BF16_COARSE": env_bool("TPU_SAMPLER_TOPP_BF16_COARSE", default=False),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.

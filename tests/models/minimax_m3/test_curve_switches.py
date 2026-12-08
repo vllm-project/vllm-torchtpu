@@ -177,13 +177,14 @@ def test_switch_defaults_keep_the_dcp4_tree():
         ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST_DRAFT", True),
         ("TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_ANY_SHAPE", False),
         ("TPU_HBM_PIN_OPERANDS", False),
-        ("TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", False),
-        ("TPU_MINIMAX_M3_REASONING_FAST_SEARCH", False),
-        ("TPU_DRAFT_DCP_SHARED_RANK_BUFFER", False),
-        ("TPU_VOCAB_EMBED_INT32_BOUNDS", False),
-        ("TPU_DRAFT_ATTEND_LEAN", False),
+        ("TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE", True),
+        ("TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS", True),
+        ("TPU_MINIMAX_M3_REASONING_FAST_SEARCH", True),
+        ("TPU_DRAFT_DCP_SHARED_RANK_BUFFER", True),
+        ("TPU_VOCAB_EMBED_INT32_BOUNDS", True),
+        ("TPU_DRAFT_ATTEND_LEAN", True),
         ("TPU_TP_PALLAS_SMALL_GATHER_16BIT", False),
-        ("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", False),
+        ("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_ONE_STEP", True),
     ):
         assert envs.environment_variables[name]() == want, name
 
@@ -218,3 +219,15 @@ def test_one_step_pairs_route(monkeypatch):
         *([None] * 6), sm_scale=1.0, scale_cache=None
     )
     assert got == "one-step" and seen
+
+
+def test_fold_wide_combine_switch(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE=0 (c56) keeps the folded
+    combine's 512-column steps; on (c48) a 1536-column chunk at T <= 256."""
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream as S
+
+    _set(monkeypatch, "TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE", True)
+    assert S._fold_cols(128, 1536) == 1536
+    assert S._fold_cols(384, 1536) == 512
+    _set(monkeypatch, "TPU_MOE_DECODE_STREAM_FOLD_WIDE_COMBINE", False)
+    assert S._fold_cols(128, 1536) == 512
