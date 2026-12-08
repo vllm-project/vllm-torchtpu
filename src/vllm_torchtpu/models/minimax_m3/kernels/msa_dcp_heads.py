@@ -526,14 +526,19 @@ def _merge_partials_a2a(
     return merged.reshape(num_tokens, local, head_dim)
 
 
-# `tp_all_reduce.all_gather_small` holds the gathered candidates in VMEM.
-_PALLAS_CAND_GATHER_MAX_BYTES = 4 << 20
+# `tp_all_reduce.all_gather_small` holds the gathered candidates in VMEM
+# (default scoped limit); the torch-side caller's cap.
+_PALLAS_CAND_GATHER_MAX_BYTES = 2 << 20
 
 
-def _gather_candidates(candidates: jax.Array, axis: str, dcp: int) -> jax.Array:
+def _gather_candidates(
+    candidates: jax.Array, axis: str, rank: jax.Array, dcp: int
+) -> jax.Array:
     """Every rank's packed ``candidates [R, C]`` f32, ``[dcp, R, C]``: by the
     Pallas direct-copy all-gather on steps of at most
-    TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS rows, else by XLA's."""
+    TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS rows, else by XLA's.
+    ``rank``: this rank's index along `axis` (an input, not `lax.axis_index`;
+    see `attend_and_merge`)."""
     from vllm_torchtpu import envs
 
     rows = candidates.shape[0]
@@ -542,7 +547,6 @@ def _gather_candidates(candidates: jax.Array, axis: str, dcp: int) -> jax.Array:
         and dcp * candidates.size * candidates.dtype.itemsize
         <= _PALLAS_CAND_GATHER_MAX_BYTES
     ):
-        rank = jax.lax.axis_index(axis)
         gathered = tp_all_reduce.all_gather_small(candidates, rank, dcp, axis=axis)
         return gathered.reshape(dcp, *candidates.shape)
     return jax.lax.all_gather(candidates, axis, axis=0)
@@ -576,7 +580,7 @@ def _dcp_attend(
         q_all = msa_fp4.rotate_queries(q)
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    cand_all = _gather_candidates(candidates, axis, dcp)
+    cand_all = _gather_candidates(candidates, axis, rank, dcp)
     out, lse = msa_dcp.msa_attend_dcp(
         q_all,
         kv_cache,

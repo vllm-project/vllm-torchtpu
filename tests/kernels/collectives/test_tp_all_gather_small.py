@@ -76,7 +76,9 @@ def test_all_gather_small_over_named_axis(interpret):
         got = kernel.all_gather_small(x, rank, N, axis="dcp").reshape(N, *x.shape)
         return jnp.all(got == jax.lax.all_gather(x, "dcp", axis=0))[None]
 
-    f = jax.shard_map(body, mesh=mesh, in_specs=P("dcp"), out_specs=P("dcp"), check_vma=False)
+    f = jax.shard_map(
+        body, mesh=mesh, in_specs=P("dcp"), out_specs=P("dcp"), check_vma=False
+    )
     assert np.asarray(jax.jit(f)(xs)).all()
 
 
