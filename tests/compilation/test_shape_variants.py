@@ -829,12 +829,21 @@ def test_precompile_backbone_trace_first_env_guards(
             assert compiled_batches == []
 
 
-def _stub_graph(order, metas=None, graph_inputs=True):
+# What Dynamo left on a stub graph's placeholder (see _stub_graph).
+GRAPHARG = "grapharg"
+TENSOR_DICT = "tensor_dict"
+
+
+def _stub_graph(order, metas=None, marks=None):
     """A GraphModule whose placeholders carry the given names and metas.
 
-    With ``graph_inputs`` each placeholder is a Dynamo graph input read from a
-    source of its own name, as a lifted buffer or weight is; without, they are
-    a split subgraph's intermediates, which carry no source.
+    ``marks`` says what Dynamo left on each placeholder: ``GRAPHARG``, a
+    GraphArg read from a source of the placeholder's own name, as a lifted
+    buffer or weight has when vLLM compiles without AOT compile; a ``Source``,
+    a GraphArg read from that source; ``TENSOR_DICT``, only the attributes
+    Dynamo records on a lifted tensor, as on an AOT-compiled graph. A
+    placeholder ``marks`` leaves out carries nothing, as a split subgraph's
+    intermediate. Without ``marks``, every placeholder is a ``GRAPHARG``.
     """
     if metas is None:
         metas = {
@@ -842,13 +851,19 @@ def _stub_graph(order, metas=None, graph_inputs=True):
             "gate_weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
             "dp_metadata": torch.empty(3, dtype=torch.int32),
         }
+    if marks is None:
+        marks = dict.fromkeys(order, GRAPHARG)
     graph = fx.Graph()
     nodes = []
     for name in order:
         node = graph.placeholder(name)
         node.meta["val"] = metas[name]
-        if graph_inputs:
-            node.meta["grapharg"] = SimpleNamespace(source=LocalSource(name))
+        mark = marks.get(name)
+        if mark == TENSOR_DICT:
+            node.meta["tensor_dict"] = {}
+        elif mark is not None:
+            source = LocalSource(name) if mark == GRAPHARG else mark
+            node.meta["grapharg"] = SimpleNamespace(source=source)
         nodes.append(node)
     graph.output(tuple(nodes))
     return fx.GraphModule(nn.Module(), graph)
@@ -968,9 +983,9 @@ def test_handover_matches_intermediates_by_position_not_by_name():
     }
     session = shape_variants.BucketExecutables()
     compiled = lambda *args: args  # noqa: E731
-    stored = _stub_graph(["getitem_7", "getitem_8"], metas, graph_inputs=False)
+    stored = _stub_graph(["getitem_7", "getitem_8"], metas, marks={})
     session.put("dir", "key", stored, compiled)
-    current = _stub_graph(["getitem_8", "getitem_7"], metas, graph_inputs=False)
+    current = _stub_graph(["getitem_8", "getitem_7"], metas, marks={})
     assert session.get("dir", "key", current) is compiled
 
 
@@ -988,8 +1003,8 @@ def test_handover_serves_renumbered_intermediates_of_different_shapes():
     session = shape_variants.BucketExecutables()
     compiled = lambda *args: args  # noqa: E731
     order = ["getitem_7", "getitem_8"]
-    session.put("dir", "key", _stub_graph(order, stored_metas, False), compiled)
-    renumbered = _stub_graph(["getitem_8", "getitem_7"], current_metas, False)
+    session.put("dir", "key", _stub_graph(order, stored_metas, {}), compiled)
+    renumbered = _stub_graph(["getitem_8", "getitem_7"], current_metas, {})
     assert session.get("dir", "key", renumbered) is compiled
 
 
@@ -1000,21 +1015,14 @@ def test_handover_reorders_graph_inputs_around_positional_intermediates():
         "l_self_bias_": torch.empty(2, dtype=torch.bfloat16),
         "getitem_3": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
     }
-
-    def graph(order):
-        g = _stub_graph(order, metas)
-        for node in g.graph.nodes:
-            if node.name.startswith("getitem"):
-                del node.meta["grapharg"]
-        return g
+    named = dict.fromkeys(["l_self_weight_", "l_self_bias_"], GRAPHARG)
 
     session = shape_variants.BucketExecutables()
     received = []
-    stored = graph(["getitem_3", "l_self_weight_", "l_self_bias_"])
+    stored = _stub_graph(["getitem_3", "l_self_weight_", "l_self_bias_"], metas, named)
     session.put("dir", "key", stored, lambda *a: received.append(a))
-    runnable = session.get(
-        "dir", "key", graph(["getitem_3", "l_self_bias_", "l_self_weight_"])
-    )
+    current = _stub_graph(["getitem_3", "l_self_bias_", "l_self_weight_"], metas, named)
+    runnable = session.get("dir", "key", current)
     runnable("x", "bias", "weight")
     assert received == [("x", "weight", "bias")]
 
@@ -1034,17 +1042,14 @@ def test_handover_refuses_named_inputs_moved_beside_a_changed_intermediate():
         "getitem_3": torch.empty(4, 2 * HIDDEN, dtype=torch.bfloat16),
     }
 
-    def graph(order, metas):
-        g = _stub_graph(order, metas)
-        for node in g.graph.nodes:
-            if node.name.startswith("getitem"):
-                del node.meta["grapharg"]
-        return g
+    named = dict.fromkeys(["l_self_weight_", "l_self_bias_"], GRAPHARG)
 
     session = shape_variants.BucketExecutables()
-    stored = graph(["getitem_3", "l_self_weight_", "l_self_bias_"], stored_metas)
+    stored_order = ["getitem_3", "l_self_weight_", "l_self_bias_"]
+    stored = _stub_graph(stored_order, stored_metas, named)
     session.put("dir", "key", stored, lambda *a: a)
-    current = graph(["getitem_3", "l_self_bias_", "l_self_weight_"], current_metas)
+    current_order = ["getitem_3", "l_self_bias_", "l_self_weight_"]
+    current = _stub_graph(current_order, current_metas, named)
     with pytest.raises(shape_variants.ShapeSpecializationError, match="getitem_3"):
         session.get("dir", "key", current)
 
@@ -1060,24 +1065,16 @@ def test_handover_reorders_graph_inputs_that_carry_no_grapharg():
         "l_self_bias_": torch.empty(2, dtype=torch.bfloat16),
         str(size.node.expr): size,
     }
-
-    def graph(order):
-        g = fx.Graph()
-        for name in order:
-            node = g.placeholder(name)
-            node.meta["val"] = metas[name]
-            if name.startswith("l_"):
-                node.meta["tensor_dict"] = {}
-        g.output(tuple(g.nodes))
-        return fx.GraphModule(nn.Module(), g)
+    # The size symbol carries no mark: it is recognised by its own name.
+    lifted = dict.fromkeys(["l_self_weight_", "l_self_bias_"], TENSOR_DICT)
 
     symbol = str(size.node.expr)
     session = shape_variants.BucketExecutables()
     received = []
-    stored = graph([symbol, "l_self_weight_", "l_self_bias_"])
+    stored = _stub_graph([symbol, "l_self_weight_", "l_self_bias_"], metas, lifted)
     assert all(i.graph_input for i in shape_variants._inputs(stored))
     session.put("dir", "key", stored, lambda *a: received.append(a))
-    current = graph([symbol, "l_self_bias_", "l_self_weight_"])
+    current = _stub_graph([symbol, "l_self_bias_", "l_self_weight_"], metas, lifted)
     runnable = session.get("dir", "key", current)
     runnable(4, "bias", "weight")
     assert received == [(4, "weight", "bias")]
@@ -1124,32 +1121,8 @@ def _token_symint(shape_env, source, hint=4):
     return shape_env.create_symintnode(symbol, hint=hint, source=source)
 
 
-def _int_graph(order, metas, sources=None):
-    """A GraphModule with the given placeholders, int ones among them;
-    ``sources`` maps a name to the Dynamo source it was read from."""
-    sources = sources or {}
-    graph = fx.Graph()
-    for name in order:
-        node = graph.placeholder(name)
-        node.meta["val"] = metas[name]
-        if name in sources:
-            node.meta["grapharg"] = SimpleNamespace(source=sources[name])
-    graph.output(tuple(graph.nodes))
-    return fx.GraphModule(nn.Module(), graph)
-
-
 POSITIONS_SIZE = TensorPropertySource(LocalSource("positions"), TensorProperty.SIZE, 0)
 HIDDEN_SIZE = TensorPropertySource(LocalSource("hidden"), TensorProperty.SIZE, 0)
-
-
-def _int_metas():
-    env = ShapeEnv()
-    return {
-        "s_pos": _token_symint(env, POSITIONS_SIZE),
-        "s_hid": _token_symint(env, HIDDEN_SIZE),
-        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
-        "weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
-    }
 
 
 def _trace_int_metas(specialize_hidden):
@@ -1172,8 +1145,9 @@ def test_input_delta_reads_an_int_inputs_sources_off_its_symbol():
     """The graphs vLLM compiles carry no GraphArg, so the refusal finds an int
     input's sources on its symbol, in its own trace's ShapeEnv, and names
     what the other trace's ShapeEnv concluded about the same source."""
-    stored = _int_graph(["s_pos", "s_hid", "hidden", "weight"], _trace_int_metas(False))
-    current = _int_graph(["s_pos", "hidden", "weight"], _trace_int_metas(True))
+    stored_metas, current_metas = _trace_int_metas(False), _trace_int_metas(True)
+    stored = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], stored_metas, {})
+    current = _stub_graph(["s_pos", "hidden", "weight"], current_metas, {})
     session = shape_variants.BucketExecutables()
     session.put("dir", "key", stored, lambda *a: a)
 
@@ -1218,8 +1192,8 @@ def test_input_delta_matches_each_source_of_an_int_inputs_symbol(
         "weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
     }
     assert _token_symint(current_env, read_by_the_other_trace) == 4  # pinned
-    stored = _int_graph(["s_pos", "s_hid", "hidden", "weight"], stored_metas)
-    current = _int_graph(["s_pos", "hidden", "weight"], current_metas)
+    stored = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], stored_metas, {})
+    current = _stub_graph(["s_pos", "hidden", "weight"], current_metas, {})
     session = shape_variants.BucketExecutables()
     session.put("dir", "key", stored, lambda *a: a)
 
@@ -1233,10 +1207,10 @@ def test_input_delta_matches_each_source_of_an_int_inputs_symbol(
 
 
 def test_input_delta_names_the_earlier_trace_for_an_input_only_this_one_takes():
-    metas = _int_metas()
+    metas = _trace_int_metas(False)
     sources = {"s_pos": POSITIONS_SIZE, "s_hid": HIDDEN_SIZE}
-    stored = _int_graph(["s_pos", "hidden", "weight"], metas, sources)
-    current = _int_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
+    stored = _stub_graph(["s_pos", "hidden", "weight"], metas, sources)
+    current = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
     session = shape_variants.BucketExecutables()
     session.put("dir", "key", stored, lambda *a: a)
 
@@ -1251,10 +1225,10 @@ def test_input_delta_names_the_earlier_trace_for_an_input_only_this_one_takes():
 
 
 def test_input_delta_names_the_int_input_one_trace_dropped():
-    metas = _int_metas()
+    metas = _trace_int_metas(False)
     sources = {"s_pos": POSITIONS_SIZE, "s_hid": HIDDEN_SIZE}
-    stored = _int_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
-    current = _int_graph(["s_pos", "hidden", "weight"], metas, sources)
+    stored = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
+    current = _stub_graph(["s_pos", "hidden", "weight"], metas, sources)
     session = shape_variants.BucketExecutables()
     session.put("dir", "key", stored, lambda *a: a)
 
