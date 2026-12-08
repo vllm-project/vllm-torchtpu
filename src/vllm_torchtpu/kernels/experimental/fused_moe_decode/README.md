@@ -51,18 +51,16 @@ out = fused_moe_decode(
 
 ### Serving
 
-`layers/adapter/fused_moe_decode.py` arms eligible layers once after load. That
-includes the MTP drafter. An armed layer runs this kernel for steps of up to
-`FUSED_MOE_DECODE_KERNEL_MAX_TOKENS` tokens (default 256). On `VllmMoERunner`
-layers with `dp_size == 1` and `pcp_size == 1`, the choice is made at trace
-time during backbone warmup: steps above the cap run the unmodified stock
-`MoERunner` / `fused_moe_gmm` path, and arming keeps `_shared_experts` and
-`routed_scaling_factor` intact. Modules compiled outside warmup (such as the
-MTP drafter) do not branch on the token count, so drafter steps above the cap
-still run the in-op GMM fallback. On non-static layers (`dp_size > 1`,
-`pcp_size > 1`, or plain `MoERunner`), steps above the cap run the regular GMM
-MoE, the shared expert and one all-reduce inside the same exported program, and
-arming clears `_shared_experts` and sets `routed_scaling_factor` to 1.0.
+`layers/adapter/fused_moe_decode.py` arms eligible `VllmMoERunner` layers
+(`dp_size == 1`, `pcp_size == 1`) once after load, including the MTP drafter.
+An armed layer runs this kernel for steps of up to
+`FUSED_MOE_DECODE_KERNEL_MAX_TOKENS` tokens (default 256) and keeps
+`_shared_experts` and `routed_scaling_factor` intact. During backbone warmup,
+the choice is made at trace time so steps above the cap run the unmodified
+stock `MoERunner` / `fused_moe_gmm` path. Modules compiled outside warmup
+(such as the MTP drafter and `profile_run`'s throwaway HBM-profiling compile)
+do not branch on the token count, so steps above the cap there run the op's
+in-op GMM fallback instead.
 
 Two shared-expert conventions are served: Qwen3.5's gated shared expert, and
 GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. Every EP
@@ -84,7 +82,8 @@ Use it when all of these hold:
   `DeepseekV2MLP` (GLM-5.2). The activation dtype is not FP16 when
   `routed_scaling_factor` is not 1, and there are no routed input/output
   transforms.
-- `i`, `i_s` and `H / n_ranks` are multiples of 128, and `i_s <= i`.
+- `H` is a multiple of 512, `i`, `i_s` and `H / n_ranks` are multiples of 128,
+  and `i_s <= i`.
 - Experts of any size. Those whose 3 whole-expert slots do not fit VMEM
   (GLM-5.2 EP16) stream in blocks; see Design.
 
@@ -131,6 +130,11 @@ arms only with TP attention (DP 1).
   accumulator. The choice depends on expert size only, so Qwen3.5 and GLM-5.2
   TP keep whole experts and the unchanged program. The kernel name ends in
   `-ib_<ib>`.
+- **Single-rank (`n_ranks=1`) mode.** At `TP=1` (`world_size == 1`), the kernel
+  runs locally without cross-rank collectives: it skips the entry barrier,
+  omits the collective scratch buffers (`acc_bf16`, `recv`, `red`) and DMA
+  semaphores, passes `collective_id=None`, and writes the FP32 accumulator
+  directly to the output.
 - **Numerics.** Hidden states and the activated intermediate are quantized to
   FP8 with one scale per row per 512 columns, the block `gmm_v2` uses with the
   kernel off (in blocked mode the intermediate per row per block). Each block's
