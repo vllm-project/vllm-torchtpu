@@ -1,0 +1,325 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for the routing MoE bridge (layers/adapter/routing_moe.py).
+
+Only the op body test needs a TPU: the refusals and arming are decided before
+any op is built, `_build_op` is stubbed where prebuild would reach it, and the
+expert relabelling is plain Python.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+from jax.sharding import Mesh, NamedSharding
+from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
+
+import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import routing_moe as bridge
+
+_STUB_EP = 2
+
+
+def _moe_config(
+    *,
+    use_ep=True,
+    pcp_size=1,
+    dp_size=1,
+    sequence_parallel=False,
+    skip_final_all_reduce=False,
+):
+    return SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(use_ep=use_ep),
+        pcp_size=pcp_size,
+        dp_size=dp_size,
+        is_sequence_parallel=sequence_parallel,
+        skip_final_all_reduce=skip_final_all_reduce,
+    )
+
+
+def _layer(experts=4, hidden=8, inter=16, **overrides):
+    """A layer the integration would accept."""
+    layer = torch.nn.Module()
+    layer.w13_weight = torch.zeros(
+        experts, hidden, 2 * inter, dtype=torch.float8_e4m3fn
+    )
+    layer.w2_weight = torch.zeros(experts, inter, hidden, dtype=torch.float8_e4m3fn)
+    layer.w13_weight_scale_inv = torch.ones(experts, 1, 1, 2 * inter)
+    layer.w2_weight_scale_inv = torch.ones(experts, 1, 1, hidden)
+    layer.global_num_experts = experts * _STUB_EP
+    layer.moe_config = _moe_config()
+    for name, value in overrides.items():
+        setattr(layer, name, value)
+    return layer
+
+
+def _prebuild(
+    layer, *, has_mesh=True, ep_order=(0, 1), build_op=None, additional_config=None
+):
+    """Call prebuild with the distributed lookups and the op build stubbed."""
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
+    build_op = build_op or (lambda *_args, **_kwargs: "op")
+    vllm_config = SimpleNamespace(additional_config=additional_config or {})
+    with (
+        patch.object(
+            bridge, "get_current_vllm_config_or_none", return_value=vllm_config
+        ),
+        patch.object(bridge, "build_ep_mesh", return_value=mesh),
+        patch.object(bridge, "ep_mesh_index", return_value=1),
+        patch.object(bridge, "ep_rank_order", return_value=ep_order),
+        patch.object(bridge, "_build_op", side_effect=build_op),
+    ):
+        return bridge.prebuild_routing_moe(layer, activation="silu")
+
+
+@pytest.fixture(autouse=True)
+def _armed():
+    """Every test here runs as if the operator asked for the kernel."""
+    with patch.object(envs, "TPU_USE_ROUTING_MOE", True):
+        yield
+
+
+def test_off_without_the_flag():
+    with patch.object(envs, "TPU_USE_ROUTING_MOE", False):
+        assert _prebuild(_layer()) is None
+
+
+def test_arms_on_a_supported_layer():
+    assert _prebuild(_layer()) == "op"
+
+
+@pytest.mark.parametrize(
+    "overrides, has_mesh, want",
+    [
+        (dict(moe_config=_moe_config(use_ep=False)), True, "expert-parallel"),
+        (dict(moe_config=_moe_config(pcp_size=2)), True, "context parallelism"),
+        (
+            dict(moe_config=_moe_config(skip_final_all_reduce=True)),
+            True,
+            "reduces the MoE output itself",
+        ),
+        ({}, False, "no EP group"),
+        (dict(global_num_experts=9), True, "split evenly"),
+    ],
+)
+def test_refuses_an_unsupported_layer(overrides, has_mesh, want):
+    """A layer the integration can't run raises, rather than running on
+    another backend."""
+    with pytest.raises(ValueError, match=want):
+        _prebuild(_layer(**overrides), has_mesh=has_mesh)
+
+
+@pytest.mark.parametrize(
+    "additional_config, remote",
+    [({"tpu_moe_remote_scatter": True}, True), ({}, False)],
+    ids=["set", "unset"],
+)
+def test_scatter_mode_follows_the_additional_config(additional_config, remote):
+    seen = []
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    _prebuild(
+        layer,
+        build_op=lambda *args, **kw: seen.append(args) or "op",
+        additional_config=additional_config,
+    )
+    assert seen[0][3] is remote
+
+
+def test_remote_scatter_refuses_replicated_tokens():
+    """Remote scatter needs each device to hold its own tokens."""
+    with pytest.raises(ValueError, match="hold its own tokens"):
+        _prebuild(_layer(), additional_config={"tpu_moe_remote_scatter": True})
+
+
+@pytest.mark.parametrize(
+    "dp_size, sequence_parallel, use_sp",
+    [(1, False, False), (1, True, True), (2, False, True)],
+    ids=["dp1", "dp1_sp", "dp2"],
+)
+def test_use_sp_follows_the_token_layout(dp_size, sequence_parallel, use_sp):
+    """Every device holds the same tokens only at DP=1 without MoE SP."""
+    seen = []
+    layer = _layer(
+        moe_config=_moe_config(dp_size=dp_size, sequence_parallel=sequence_parallel)
+    )
+    _prebuild(layer, build_op=lambda *args, **kw: seen.append(args) or "op")
+    assert seen[0][4] is use_sp
+
+
+def test_forward_passes_the_layer_and_the_router_output():
+    """routing_moe hands the op the router's top-k (ids as int32), the layer's
+    experts and scales, and the EP shard index prebuild put on the layer."""
+    layer = _layer()
+    calls = []
+    owner = SimpleNamespace()
+    setattr(
+        owner,
+        bridge.ROUTING_MOE_OP_ATTR,
+        _prebuild(layer, build_op=lambda *a, **k: lambda *args: calls.append(args)),
+    )
+    x, weights = torch.ones(3, 8), torch.ones(3, 2)
+    ids = torch.zeros(3, 2, dtype=torch.int64)
+    bridge.routing_moe(owner, layer, x, weights, ids)
+    (args,) = calls
+    assert args[0] is x and args[1] is weights
+    assert args[2].dtype == torch.int32 and torch.equal(args[2], ids.int())
+    experts = (
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+    )
+    assert all(got is want for got, want in zip(args[3:7], experts, strict=True))
+    assert args[7].tolist() == [1]
+
+
+def test_fp8_forward_hands_the_router_output_to_the_op(fp8_moe_runner_kit):
+    """apply_monolithic picks the experts with the shared router, input_ids
+    included (hash routing here), and hands them to the op."""
+    kit = fp8_moe_runner_kit
+    moe_cfg = kit.moe_config(use_ep=True, n_ranks=2, topk=2, hidden=8)
+    qm = kit.fp8_method(moe_cfg)
+    routed = kit.routed_experts(
+        moe_cfg,
+        qm,
+        local_experts=4,
+        global_experts=8,
+        hidden=8,
+        inter=16,
+        scoring_func="softmax",
+        use_grouped_topk=False,
+        random_weights=False,
+    )
+    routed.hash_indices_table = torch.tensor([[5, 1], [2, 7], [0, 3]])
+    routed.register_buffer(
+        bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR, torch.tensor([0], dtype=torch.int32)
+    )
+    calls = []
+    setattr(qm, bridge.ROUTING_MOE_OP_ATTR, lambda *args: calls.append(args) or args[0])
+    x = torch.ones(3, 8, dtype=torch.bfloat16)
+    qm.apply_monolithic(routed, x, torch.zeros(3, 8), input_ids=torch.tensor([2, 0, 1]))
+    (args,) = calls
+    assert args[2].tolist() == [[0, 3], [5, 1], [2, 7]]
+
+
+def test_identity_ep_order_needs_no_relabelling():
+    seen = []
+    _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(args) or "op")
+    assert seen[0][2] is None
+
+
+def test_relabel_table():
+    """Mesh index m holds EP rank order[m]'s experts, and the kernel reads
+    expert e as mesh index e // local_experts."""
+    order = (2, 0, 3, 1)
+    table = bridge._relabel_table(order, local_experts=3)
+    for g, kernel_id in enumerate(table):
+        assert order[kernel_id // 3] == g // 3
+        assert kernel_id % 3 == g % 3
+    assert sorted(table) == list(range(12))
+
+
+@pytest.fixture
+def two_devices():
+    # In a fixture rather than a module-level skipif: asking JAX for its
+    # devices at collection claims the TPU (see tests/conftest.py).
+    if jax.device_count() < 2:
+        pytest.skip(f"needs 2 devices, saw {jax.device_count()}")
+    return jax.devices()[:2]
+
+
+def _quantize_fp8(w):
+    """FP8 [E, K, N] with one scale per output channel, [E, 1, 1, N]."""
+    amax = np.maximum(np.abs(w).max(axis=1, keepdims=True), 1e-12)
+    scale = (amax / float(jnp.finfo(jnp.float8_e4m3fn).max)).astype(np.float32)
+    return np.asarray(w / scale, jnp.float8_e4m3fn), scale[:, None]
+
+
+def _topk(gating, topk):
+    """Softmax top-k, renormalized: the router's output the op is given."""
+    scores = np.exp(gating - gating.max(-1, keepdims=True))
+    scores /= scores.sum(-1, keepdims=True)
+    ids = np.argsort(-scores, axis=-1, kind="stable")[:, :topk]
+    weights = np.take_along_axis(scores, ids, axis=-1)
+    return (weights / weights.sum(-1, keepdims=True)).astype(np.float32), ids
+
+
+def _reference_moe(x, weights, ids, w1, w2):
+    """Float32 SiLU(gate) * up, down, summed with the top-k weights."""
+    inter = w2.shape[1]
+    out = np.zeros(x.shape, np.float32)
+    for k in range(ids.shape[1]):
+        h = np.einsum("th,thn->tn", x, w1[ids[:, k]])
+        gate, up = h[:, :inter], h[:, inter:]
+        act = gate / (1 + np.exp(-gate)) * up
+        out += weights[:, k : k + 1] * np.einsum("ti,tih->th", act, w2[ids[:, k]])
+    return out
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("remote_scatter", [True, False], ids=["remote", "local"])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["in_order", "swapped"])
+@pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
+def test_op_body_matches_a_reference(two_devices, use_sp, order, remote_scatter):
+    """The function _build_op exports, on a 2-device EP mesh with operands laid
+    out by tokamax's specs, against a float32 reference. Covers both token
+    layouts, the relabelling for a mesh that holds the EP ranks out of order,
+    and both scatter modes."""
+    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 16
+    rng = np.random.default_rng(0)
+    w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    w1_q, w1_scale = _quantize_fp8(w1)
+    w2_q, w2_scale = _quantize_fp8(w2)
+    # Distinct tokens: each device holds its own `rows`. Replicated: every
+    # device holds the same `rows`.
+    tokens = ep * rows if use_sp else rows
+    x = np.asarray(rng.standard_normal((tokens, hidden)) * 0.5, jnp.bfloat16)
+    gating = rng.standard_normal((tokens, ep * local)).astype(np.float32)
+    weights, ids = _topk(gating, topk)
+
+    # Mesh index m holds the experts of EP rank order[m].
+    held = np.concatenate([np.arange(r * local, (r + 1) * local) for r in order])
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter)
+    cfg = bridge._moe_config(mesh, "silu", moe_plan, use_sp)
+
+    def put(a, spec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
+
+    moe = bridge._moe_fn(mesh, cfg, moe_plan, None if order == (0, 1) else order)
+    out = jax.jit(moe)(
+        put(x, cfg.act_pspec),
+        put(weights, cfg.act_pspec),
+        put(ids.astype(np.int32), cfg.act_pspec),
+        put(w1_q[held], cfg.w1_pspec),
+        put(w2_q[held], cfg.w2_pspec),
+        put(w1_scale[held], cfg.w1_scale_pspec),
+        put(w2_scale[held], cfg.w2_scale_pspec),
+        put(np.arange(ep, dtype=np.int32), cfg.ep_shard_idx_pspec),
+    )
+
+    w1_deq = w1_q.astype(np.float32) * w1_scale[:, 0]
+    w2_deq = w2_q.astype(np.float32) * w2_scale[:, 0]
+    want = _reference_moe(x.astype(np.float32), weights, ids, w1_deq, w2_deq)
+    got = np.asarray(out, np.float32)
+    # The kernel may also quantize the activations to FP8, so the bound per
+    # element is loose and the relative L2 error is the tight check (the bounds
+    # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
+    assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
+    np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
