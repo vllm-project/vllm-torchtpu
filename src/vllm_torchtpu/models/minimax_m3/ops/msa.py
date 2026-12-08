@@ -1759,11 +1759,27 @@ def _get_msa_dcp_fp4_op(
                 )
             # A Full layer's fused attention call merges the lanes' lists itself
             # (`msa_dcp_fused`: in the call, ahead of its barrier).
+            # fused_opt "ip": a non-reuse step bound for the fused call does
+            # the same (the conditions of its call below).
             parts_to_fused = (
                 mine is not None
                 and kv_heads == 1
                 and select_op is not None
                 and select_op is fused_select_op
+            ) or (
+                mine is not None
+                and kv_heads == 1
+                and select_op is None
+                and fused_op is not None
+                and q_dec is None
+                and not (q_all is not None and early_q_op is not None)
+                and heads_op is None
+                and attend_rot_op is None
+                and not _packed_step(q.shape[0])
+                and msa_dcp_fused.eligible(
+                    k.shape[0], fused_max, dcp=dcp, kv_heads=kv_heads
+                )
+                and msa_dcp_fused.takes_parts(k.shape[0])
             )
             if parts_to_fused:
                 candidates = mine.squeeze(1)  # [lanes, T, 2 * topk]
