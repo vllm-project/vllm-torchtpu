@@ -636,6 +636,11 @@ def _nvfp4_scalar_weight_loader(
         param.data.fill_(value)
         return
     shard_names = tuple(getattr(layer, "shard_ids", ()))
+    if not shard_names:
+        raise ValueError(
+            f"NVFP4 scale received shard id {loaded_shard_id!r}, "
+            f"but {type(layer).__name__} defines no shard_ids."
+        )
     assert len(shard_names) == param.shape[0], (
         f"{param.shape[0]} scale slots for shard ids {shard_names}"
     )
@@ -805,8 +810,8 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
         global_scale = layer.weight_scale_2.data.flatten().to(torch.float32)
         if bool(torch.isnan(global_scale).any()):
             raise ValueError(
-                "NVFP4 weight_scale_2 was not loaded for every shard of "
-                f"{getattr(layer, 'prefix', type(layer).__name__)!r}."
+                f"NVFP4 weight_scale_2 was not loaded for every shard of "
+                f"{type(layer).__name__} ({global_scale.numel()} shards)."
             )
         weight_scale = layer.weight_scale.data.to(torch.float32)  # [N, K/group]
         if global_scale.numel() == 1:
@@ -823,7 +828,7 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
             )
             row_scale = (
                 global_scale.cpu()
-                .repeat_interleave(torch.tensor(shard_rows))
+                .repeat_interleave(torch.tensor(shard_rows, device="cpu"))
                 .unsqueeze(1)
                 .to(weight_scale.device)
             )  # [N, 1]
