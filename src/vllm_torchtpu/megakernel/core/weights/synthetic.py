@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import jax
@@ -37,6 +38,7 @@ from .logical import (
     switch_branch_for_layer,
 )
 from .spec_inputs import (
+    draw_normal_chunked,
     pack_spec_inputs,
     random_spec_inputs,
     random_spec_logical_weights,
@@ -95,11 +97,10 @@ def random_hf_weights(
         if d.transform.scale_for is not None:
             return jnp.abs(jax.random.normal(next(it), sh, dtype=F32)) * 0.02 + 0.01
         if d.transform.quantize is not None or jnp.dtype(d.dtype) == jnp.dtype(FP8):
-            return (jax.random.normal(next(it), sh, dtype=F32) * 0.25).astype(FP8)
+            return draw_normal_chunked(next(it), sh, FP8, scale=0.25)
         mean = 0.0 if d.init is None else float(d.init.mean)
         std = 0.05 if d.init is None else float(d.init.std)
-        raw = jax.random.normal(next(it), sh, dtype=d.dtype) * std
-        return jnp.ones(sh, dtype=d.dtype) + raw if mean == 1.0 else raw + mean
+        return draw_normal_chunked(next(it), sh, d.dtype, scale=std, mean=mean)
 
     hf: dict[str, jax.Array] = {}
     for nm in (pre_n, post_n):
@@ -126,7 +127,12 @@ def random_hf_weights(
 
 
 def random_logical_inputs(
-    key: jax.Array, g: Any, ex: ExecSpec, *, model_def: Any = None
+    key: jax.Array,
+    g: Any,
+    ex: ExecSpec,
+    *,
+    model_def: Any = None,
+    logical_weights: Mapping[str, Any] | None = None,
 ) -> tuple[jax.Array, jax.Array, dict[str, Any], dict[str, Any]]:
     """Generate declaration-driven logical inputs for `reference_step`."""
     m_def, geom = _resolve_model_and_geom(g, model_def)
@@ -144,13 +150,16 @@ def random_logical_inputs(
         else (base_pos[:, None] + jnp.arange(ex.T, dtype=I32)[None, :]).reshape(ex.B)
     )
     hidden = jax.random.normal(k_hid, (ex.B, int(geom.H)), dtype=BF16) * 0.1
-    hf = random_hf_weights(k_hf, geom, model_def=m_def)
-    logical_weights = load_logical_weights(m_def, ex, hf, g=geom)
+    if logical_weights is not None:
+        w_l = dict(logical_weights)
+    else:
+        hf = random_hf_weights(k_hf, geom, model_def=m_def)
+        w_l = load_logical_weights(m_def, ex, hf, g=geom)
 
     logical_states: dict[str, Any] = {}
     for k_m, mod in zip(k_mods, mods):
         logical_states.update(mod.init_logical_states(k_m, geom, ex, counts[mod.name]))
-    return pos, hidden, logical_weights, logical_states
+    return pos, hidden, w_l, logical_states
 
 
 def pack_inputs(

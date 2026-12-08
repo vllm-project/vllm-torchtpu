@@ -15,7 +15,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import dataclasses
+import gc
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -26,7 +30,7 @@ import numpy as np
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 
-from . import cache, kernel, pool
+from . import cache, kernel, planner, pool
 from . import weights as w_mod
 from .dma import vmem
 from .exec_spec import ExecSpec
@@ -127,46 +131,119 @@ def check_derived_artifacts(
     return res_cls("derived_artifacts", st, tolerance=tols, reason=rsn, details=det)
 
 
+def _current_rss_bytes() -> int:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def _reclaim_cpu_memory(rss_clear_bytes: int = 2200 * 1024 * 1024) -> None:
+    """Release dead buffers and trim arenas; clear JAX caches under RSS pressure."""
+    gc.collect()
+    if _current_rss_bytes() >= rss_clear_bytes:
+        jax.clear_caches()
+        gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _array_digest(arr: Any) -> tuple[tuple[int, ...], str, bytes]:
+    raw = np.ascontiguousarray(np.asarray(arr)).view(np.uint8)
+    return (
+        tuple(int(d) for d in arr.shape),
+        str(arr.dtype),
+        hashlib.sha256(raw).digest(),
+    )
+
+
 def check_loader_parity(
     vc: VerifyCtx,
     ex: ExecSpec,
     w_hf_q: Mapping[str, Any],
-    w_log: Mapping[str, Any],
+    w_log: Mapping[str, Any] | None,
     res_cls: type[CheckResult],
+    *,
+    saved_w_log: list[dict[str, Any]] | None = None,
 ) -> CheckResult:
     """Verify exact declaration self-consistency across `load_hf`,
     `MappingWeightSource`, and `SyntheticVLLMWeightSource` (`moe_tp=True` & `False`).
     """
     modes = (True, False) if int(getattr(vc.g, "E", 0)) > 0 else (vc.g.moe_tp,)
+    # Run the non-default mode first so the default `w_log` (if saved) stays live last.
+    ordered_modes = tuple(sorted(modes, key=lambda m: m == vc.g.moe_tp))
     stats, total_tensors, lw = [0.0, 0.0, 0, 1.0], 0, w_mod.load_weights
-    for mtp in modes:
+
+    for mtp in ordered_modes:
         g_m = dataclasses.replace(vc.g, moe_tp=mtp)
+        spec_m = vc.m_def.to_model_spec(g_m, moe_tp=mtp, R=ex.R)
+        w_names = planner.plan(spec_m, ex).w_names
         w_hf_mk = w_mod.load_hf(vc.m_def, ex, w_hf_q, g=g_m)
+        ref_digests: list[list[tuple[tuple[int, ...], str, bytes]]] = []
+        for k in w_names:
+            v = w_hf_mk[k]
+            for a in v if isinstance(v, (tuple, list)) else (v,):
+                ref_digests.append([_array_digest(a[r]) for r in range(ex.R)])
+        total_tensors = max(total_tensors, len(ref_digests))
+        del w_hf_mk
+        _reclaim_cpu_memory()
+
+        flat_hf_cache: list[Any] | None = None
+
+        def _record_mismatch(
+            idx: int,
+            r: int,
+            rk: Any,
+            *,
+            _g_m: Any = g_m,
+            _w_names: tuple[str, ...] = w_names,
+        ) -> None:
+            nonlocal flat_hf_cache
+            if flat_hf_cache is None:
+                w_hf_re = w_mod.load_hf(vc.m_def, ex, w_hf_q, g=_g_m)
+                flat_hf_cache = []
+                for k in _w_names:
+                    v = w_hf_re[k]
+                    flat_hf_cache.extend(v if isinstance(v, (tuple, list)) else (v,))
+                del w_hf_re
+            a = flat_hf_cache[idx]
+            a_r = a[r] if a.ndim > 0 else a
+            ab, rl, ul, cs = err_metrics(rk, a_r)
+            stats[0], stats[1] = max(stats[0], max(ab, 1e-7)), max(stats[1], rl)
+            stats[2], stats[3] = max(stats[2], max(1, ul)), min(stats[3], cs)
+
+        src_v = w_mod.SyntheticVLLMWeightSource(vc.m_def, ex, w_hf_q, g=g_m)
+        for r in range(ex.R):
+            v_flat = lw(vc.m_def, ex, src_v, g=g_m, tp_rank=r)["w_flat"]
+            for idx, rk in enumerate(v_flat):
+                if _array_digest(rk) != ref_digests[idx][r]:
+                    _record_mismatch(idx, r, rk)
+            del v_flat
+        del src_v
+        _reclaim_cpu_memory()
+
         w_log_m = (
             w_log
-            if mtp == vc.g.moe_tp
+            if (w_log is not None and mtp == vc.g.moe_tp)
             else w_mod.load_logical_weights(vc.m_def, ex, w_hf_q, g=g_m)
         )
         src_m = w_mod.MappingWeightSource(w_log_m)
-        src_v = w_mod.SyntheticVLLMWeightSource(vc.m_def, ex, w_hf_q, g=g_m)
-        map_d = [lw(vc.m_def, ex, src_m, g=g_m, tp_rank=r) for r in range(ex.R)]
-        vllm_r = [
-            lw(vc.m_def, ex, src_v, g=g_m, tp_rank=r)["w_flat"] for r in range(ex.R)
-        ]
-        map_r = [d["w_flat"] for d in map_d]
-        flat_hf: list[Any] = []
-        for k in map_d[0]["plan"].w_names:
-            v = w_hf_mk[k]
-            flat_hf.extend(v if isinstance(v, (tuple, list)) else (v,))
-        total_tensors = max(total_tensors, len(flat_hf))
-        for ranks in (map_r, vllm_r):
-            for idx, a in enumerate(flat_hf):
-                b = jnp.stack([rk[idx] for rk in ranks], axis=0)
-                a_u, b_u = np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
-                if a.shape != b.shape or not np.array_equal(a_u, b_u):
-                    ab, rl, ul, cs = err_metrics(b, a)
-                    stats[0], stats[1] = max(stats[0], max(ab, 1e-7)), max(stats[1], rl)
-                    stats[2], stats[3] = max(stats[2], max(1, ul)), min(stats[3], cs)
+        for r in range(ex.R):
+            d_r = lw(vc.m_def, ex, src_m, g=g_m, tp_rank=r)
+            for idx, rk in enumerate(d_r["w_flat"]):
+                if _array_digest(rk) != ref_digests[idx][r]:
+                    _record_mismatch(idx, r, rk)
+            del d_r
+        del src_m, flat_hf_cache
+        if mtp == vc.g.moe_tp and saved_w_log is not None:
+            saved_w_log[:] = [dict(w_log_m)]
+        elif w_log is None or mtp != vc.g.moe_tp:
+            del w_log_m
+        _reclaim_cpu_memory()
     ok = stats[2] == 0 and stats[0] == 0.0
     st: Literal["passed", "failed"] = "passed" if ok else "failed"
     rsn = "" if ok else f"loader mismatch (ulp={stats[2]}, abs={stats[0]:.4g})"
@@ -262,11 +339,15 @@ def run_kernel_vs_ref(
                 failed=failed,
                 state_decls=decls_d,
             )
+            del pos_m, hid_m, w_m, st_m, step_d, out_h, out_st, ref_h, ref_st, u_st
+            _reclaim_cpu_memory()
 
         if play is not None:
             pt, ck, roff, min_p = pool.allocate_test_layout(play, ex_b)
+            # Size the CPU-interpret test pool tightly to `min_p` (aligned to 32)
+            # rather than allocating `CacheExec`'s 4096-page production pool.
             ex_pw = with_cache(
-                ex_b, paged_kv=True, num_pages=max(cache_exec(ex_b).num_pages, min_p)
+                ex_b, paged_kv=True, num_pages=max(32, ((int(min_p) + 31) // 32) * 32)
             )
             ref_hp, ref_stp = m_def.reference_step(
                 g, ex_pw, pos, hid, w_l, st_l, paged_kv=True, pool_io=True
@@ -315,6 +396,9 @@ def run_kernel_vs_ref(
                 m_out=m_pw,
                 failed=failed,
             )
+            del pos_p, hid_p, w_p, st_p, p_fn, out_hp, raw_out
+            del ref_hp, ref_stp, pool_got, pool_ref
+            _reclaim_cpu_memory()
 
     st: Literal["passed", "failed"] = "passed" if not failed else "failed"
     tols = {"hidden_atol": h_atol, "hidden_min_cos": h_cos}

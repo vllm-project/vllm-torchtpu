@@ -21,6 +21,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -33,6 +34,57 @@ from ..pool.config import POOL_STATE_NAME
 from ..spec import ModelSpec, SwitchSlot
 from .eplb import default_eplb_cores, encode_eplb_ecopy
 from .spec_pack import pack_spec_logical_weights, switch_branch_for_layer
+
+_DRAW_CHUNK_ELEMS = 2_097_152
+
+
+@jax.jit
+def _draw_fp8_chunk(key: jax.Array, scale: jax.Array) -> jax.Array:
+    return (jax.random.normal(key, (_DRAW_CHUNK_ELEMS,), dtype=F32) * scale).astype(FP8)
+
+
+def draw_normal_chunked(
+    key: jax.Array,
+    shape: tuple[int, ...],
+    dtype: Any,
+    *,
+    scale: float = 1.0,
+    mean: float = 0.0,
+) -> jax.Array:
+    """Draw a normal tensor without multi-GB temporary buffers on large shapes."""
+    dt = jnp.dtype(dtype)
+    total = math.prod(shape)
+    is_fp8 = dt == jnp.dtype(FP8)
+    if total <= _DRAW_CHUNK_ELEMS:
+        if is_fp8:
+            return (jax.random.normal(key, shape, dtype=F32) * scale).astype(FP8)
+        raw = jax.random.normal(key, shape, dtype=dt) * scale
+        return jnp.ones(shape, dtype=dt) + raw if mean == 1.0 else raw + mean
+    n_full, rem = divmod(total, _DRAW_CHUNK_ELEMS)
+    keys = jax.random.split(key, n_full + (1 if rem else 0))
+    out = np.empty(total, dtype=dt)
+    scale_f32 = jnp.asarray(scale, dtype=F32)
+    for i in range(n_full):
+        if is_fp8:
+            part = _draw_fp8_chunk(keys[i], scale_f32)
+        else:
+            raw = jax.random.normal(keys[i], (_DRAW_CHUNK_ELEMS,), dtype=dt) * scale
+            part = (
+                jnp.ones((_DRAW_CHUNK_ELEMS,), dtype=dt) + raw
+                if mean == 1.0
+                else raw + mean
+            )
+        out[i * _DRAW_CHUNK_ELEMS : (i + 1) * _DRAW_CHUNK_ELEMS] = np.asarray(part)
+    if rem:
+        if is_fp8:
+            tail = (jax.random.normal(keys[-1], (rem,), dtype=F32) * scale).astype(FP8)
+        else:
+            raw = jax.random.normal(keys[-1], (rem,), dtype=dt) * scale
+            tail = jnp.ones((rem,), dtype=dt) + raw if mean == 1.0 else raw + mean
+        out[n_full * _DRAW_CHUNK_ELEMS :] = np.asarray(tail)
+    arr = jnp.asarray(out.reshape(shape))
+    del out
+    return arr
 
 
 def _transpose_with_lead(
@@ -164,11 +216,10 @@ def random_spec_logical_weights(
         if d.transform.scale_for is not None:
             return jnp.abs(jax.random.normal(next(it), sh, dtype=F32)) * 0.02 + 0.01
         if d.transform.quantize is not None or jnp.dtype(d.dtype) == jnp.dtype(FP8):
-            return (jax.random.normal(next(it), sh, dtype=F32) * 0.25).astype(FP8)
+            return draw_normal_chunked(next(it), sh, FP8, scale=0.25)
         mean = 0.0 if d.init is None else float(d.init.mean)
         std = 0.05 if d.init is None else float(d.init.std)
-        raw = jax.random.normal(next(it), sh, dtype=d.dtype) * std
-        return jnp.ones(sh, dtype=d.dtype) + raw if mean == 1.0 else raw + mean
+        return draw_normal_chunked(next(it), sh, d.dtype, scale=std, mean=mean)
 
     logical_weights: dict[str, Any] = {}
     moe_tp = bool(geom.moe_tp)
@@ -236,15 +287,13 @@ def random_spec_logical_weights(
                         continue
                     if wd.layout == "stacked":
                         sh = (R, n_l, *wd.lead_dims, wd.K, n_part)
-                        logical_weights[t_name] = (
-                            jax.random.normal(next(it), sh, dtype=F32) * scale
-                        ).astype(dt)
+                        logical_weights[t_name] = draw_normal_chunked(
+                            next(it), sh, dt, scale=scale
+                        )
                     else:
                         sh = (R, *wd.lead_dims, wd.K, n_part)
                         logical_weights[t_name] = tuple(
-                            (jax.random.normal(next(it), sh, dtype=F32) * scale).astype(
-                                dt
-                            )
+                            draw_normal_chunked(next(it), sh, dt, scale=scale)
                             for _ in range(n_l)
                         )
 

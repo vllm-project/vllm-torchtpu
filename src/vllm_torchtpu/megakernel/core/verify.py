@@ -34,6 +34,7 @@ from .runtime.policy import BucketPolicy
 from .spec import ModelSpec
 from .verify_checks import (
     VerifyCtx,
+    _reclaim_cpu_memory,
     check_derived_artifacts,
     check_loader_parity,
     prof_exec,
@@ -130,16 +131,18 @@ def verify_model(
     moe_tp: bool | None = None,
     profile: str | Profile | None = None,
     tolerances: ToleranceSpec = DEFAULT_TOLERANCES,
+    geometry: ModelGeometry | None = None,
 ) -> VerificationReport:
     """Run the end-to-end generic verification suite for a registered `ModelDef`.
 
-    Executes on `ModelDef.shrink(periods=periods, R=R)` across `R` JAX devices:
-    `derived_artifacts` (VMEM/SMEM chip fit + pool layout), `loader_parity` (exact
-    0-ULP parity across `load_hf`, `MappingWeightSource`, `SyntheticVLLMWeightSource`
-    for `moe_tp=True` and `False`), `kernel_vs_reference` (`DirectHBM` and
-    `PallasWriter` vs `reference_step` across `T_values`, checking hidden + all
-    reference/pool states), `approx_profiles` (`numerics="approx"` profiles), and
-    `reference_vs_hf` (when `hf=True` or `oracle is not None`).
+    Executes on `geometry` when supplied, or `ModelDef.shrink(periods=periods, R=R)`
+    across `R` JAX devices: `derived_artifacts` (VMEM/SMEM chip fit + pool layout),
+    `loader_parity` (exact 0-ULP parity across `load_hf`, `MappingWeightSource`,
+    `SyntheticVLLMWeightSource` for `moe_tp=True` and `False`),
+    `kernel_vs_reference` (`DirectHBM` and `PallasWriter` vs `reference_step` across
+    `T_values`, checking hidden + all reference/pool states), `approx_profiles`
+    (`numerics="approx"` profiles), and `reference_vs_hf` (when `hf=True` or
+    `oracle is not None`).
     """
     m_name = str(getattr(target, "name", target))
     m_def: Any = None
@@ -158,7 +161,10 @@ def verify_model(
         m_def = get_model(target)
         m_name = m_def.name
         eff_mtp = True if moe_tp is None else bool(moe_tp)
-        g = dataclasses.replace(m_def.shrink(periods=periods, R=R), moe_tp=eff_mtp)
+        base_g = m_def.shrink(periods=periods, R=R) if geometry is None else geometry
+        g = dataclasses.replace(base_g, moe_tp=eff_mtp)
+        if getattr(g, "_model_def", None) is None:
+            object.__setattr__(g, "_model_def", m_def)
         spec = m_def.to_model_spec(g, moe_tp=eff_mtp, R=R)
         all_have_hf = all(m.has_hf_params for m in spec.all_modules())
         all_have_ref = all(m.has_reference for m in spec.all_modules())
@@ -170,15 +176,10 @@ def verify_model(
         ex_t1 = prof_exec(prof, g, R=R, B=max(1, B_per_T), T=1, ctx=ctx, interp=True)
         in_by_t: dict[int, tuple[Any, Any, Any, Any]] = {}
         if all_have_hf:
-            for i, T in enumerate(t_v):
-                b_i = max(1, B_per_T * int(T))
-                ex_i = prof_exec(prof, g, R=R, B=b_i, T=int(T), ctx=ctx, interp=True)
-                in_by_t[int(T)] = w_mod.random_logical_inputs(
-                    jax.random.key(seed + 100 + i), g, ex_i, model_def=m_def
-                )
             w_hf = w_mod.random_hf_weights(jax.random.key(seed), g, model_def=m_def)
             w_hf_q = w_mod.normalize_hf_for_vllm(m_def, ex_t1, w_hf, g=g)
-            w_log = w_mod.load_logical_weights(m_def, ex_t1, w_hf_q, g=g)
+            del w_hf
+            _reclaim_cpu_memory()
         else:
             w_hf_q = None
             w_log = w_mod.random_spec_logical_weights(jax.random.key(seed), spec, ex_t1)
@@ -198,6 +199,7 @@ def verify_model(
     no_ref_mod = next((m for m in spec.all_modules() if not m.has_reference), None)
     no_hf_nm = getattr(no_hf_mod, "name", "")
     no_ref_nm = getattr(no_ref_mod, "name", "")
+    saved_w_log: list[dict[str, Any]] = []
     checks = [
         setup_res,
         _safe_run(
@@ -206,7 +208,14 @@ def verify_model(
         (
             _safe_run(
                 "loader_parity",
-                lambda: check_loader_parity(vc, ex_t1, w_hf_q, w_log, CheckResult),
+                lambda: check_loader_parity(
+                    vc,
+                    ex_t1,
+                    w_hf_q,
+                    w_log,
+                    CheckResult,
+                    saved_w_log=saved_w_log,
+                ),
             )
             if all_have_hf
             else CheckResult(
@@ -216,6 +225,28 @@ def verify_model(
             )
         ),
     ]
+    need_hf_later = bool(hf or oracle is not None) or not all_have_ref
+    if all_have_hf:
+        w_log = (
+            saved_w_log.pop()
+            if saved_w_log
+            else w_mod.load_logical_weights(m_def, ex_t1, w_hf_q, g=g)
+        )
+        if not need_hf_later:
+            w_hf_q = None
+        _reclaim_cpu_memory()
+        in_by_t = {}
+        for i, T in enumerate(vc.t_vals):
+            b_i = max(1, B_per_T * int(T))
+            ex_i = prof_exec(prof, g, R=R, B=b_i, T=int(T), ctx=ctx, interp=True)
+            in_by_t[int(T)] = w_mod.random_logical_inputs(
+                jax.random.key(seed + 100 + i),
+                g,
+                ex_i,
+                model_def=m_def,
+                logical_weights=w_log,
+            )
+        vc = dataclasses.replace(vc, inputs_by_t=in_by_t)
     if all_have_ref:
         checks.append(
             _safe_run(
