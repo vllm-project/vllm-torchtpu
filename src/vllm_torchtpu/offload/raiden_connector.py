@@ -1214,14 +1214,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tokens_per_chunk = group_config.tokens_per_chunk
             hashes_per_chunk = group_config.hashes_per_chunk
             start_chunk = num_local_tokens // tokens_per_chunk
-            keys = [
+            keys = (
                 make_offload_key(block_hashes[idx], group_config.group_idx)
                 for idx in range(
                     (start_chunk + 1) * hashes_per_chunk - 1,
                     len(block_hashes),
                     hashes_per_chunk,
                 )
-            ]
+            )
             num_chunks = self._raiden_manager.count_resident_prefix(keys)
             group_end = (start_chunk + num_chunks) * tokens_per_chunk
             hit_end = group_end if hit_end is None else min(hit_end, group_end)

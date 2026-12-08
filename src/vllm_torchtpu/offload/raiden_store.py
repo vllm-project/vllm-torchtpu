@@ -79,6 +79,7 @@ from __future__ import annotations
 import collections
 import enum
 import hashlib
+import itertools
 import math
 import os
 import socket
@@ -132,6 +133,9 @@ if TYPE_CHECKING:
     import torch
 
 logger = init_logger(__name__)
+
+# Keys in `count_resident_prefix`'s first probe; each later probe doubles it.
+_RESIDENT_PROBE_FIRST_BATCH = 4
 
 # Upper bound (seconds) on a scheduler-side drain of in-flight store/load
 # jobs whose source/destination blocks are about to be reused.
@@ -1015,26 +1019,37 @@ class RaidenOffloadingManager(OffloadingManager):
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
 
-    def count_resident_prefix(self, keys: Sequence[OffloadKey]) -> int:
+    def count_resident_prefix(self, keys: Iterable[OffloadKey]) -> int:
         """Number of leading `keys` whose bytes are (or are being saved) on host.
 
-        For admission ranking only (`ExternalPrefixProbe`): one unpinned probe,
+        For admission ranking only (`ExternalPrefixProbe`): unpinned probes,
         so it leaves no pins, no LRU reorder and no per-request state. A save
         in flight counts as resident, as `lookup` would answer HIT_PENDING.
         Peer and storage-tier entries are not counted.
+
+        `keys` is consumed in doubling batches up to the first miss, so a
+        lazy iterable of a long cold prompt costs a few keys, not all of them.
         """
-        if not keys:
-            return 0
-        sub_hashes = self._expand_keys(list(keys))
+        it = iter(keys)
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        hbm = self._block_status.HBM
         resident = 0
-        for sub_hash, block in self._probe(sub_hashes):
-            status = block.status
-            if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM) or (
-                status == self._block_status.HBM and sub_hash in self._hash_to_admission
-            ):
-                resident += 1
-            else:
+        batch = _RESIDENT_PROBE_FIRST_BATCH
+        while chunk := list(itertools.islice(it, batch)):
+            sub_hashes = self._expand_keys(chunk)
+            found = 0
+            for sub_hash, block in self._probe(sub_hashes):
+                status = block.status
+                if status in host or (
+                    status == hbm and sub_hash in self._hash_to_admission
+                ):
+                    found += 1
+                else:
+                    break
+            resident += found
+            if found < len(sub_hashes):
                 break
+            batch *= 2
         return resident // self._device_block_size_factor
 
     def touch(self, keys, req_context: ReqContext) -> None:
