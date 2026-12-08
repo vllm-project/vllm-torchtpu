@@ -750,7 +750,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # same experts of one rank; NaN logits route them nowhere (the gate
             # and mask of VllmFp8MoEMethodTPU.apply_monolithic, on this rank's rows).
             router_logits = torch.where(
-                valid_tokens[:, None], router_logits, float("nan")
+                valid_tokens[:, None],
+                router_logits,
+                torch.full_like(router_logits, float("nan")),
             )
         w1_scale, w2_scale = adaptive_moe.runtime_channel_scales(
             routed, routed.w13_weight_scale_inv, routed.w2_weight_scale_inv
