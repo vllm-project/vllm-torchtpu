@@ -1282,23 +1282,19 @@ class TpuPlatform(Platform):
                     "set TPU_KERNEL_ITER_MODE=1 or drop those boundaries."
                 )
 
-        # Disable inductor-specific fusion passes (only available on CUDA).
-        for _pass_attr in (
-            "fuse_norm_quant",
-            "fuse_act_quant",
-            "fuse_attn_quant",
-            "eliminate_noops",
-            "fuse_allreduce_rms",
-            "fuse_act_padding",
-            "fuse_rope_kvcache",
-            "fuse_rope_kvcache_cat_mla",
-            "fuse_qk_norm_rope_kvcache",
-            "enable_qk_norm_rope_fusion",
-            "fuse_mla_dual_rms_norm",
-            "enable_sp",
-        ):
-            if hasattr(compilation_config.pass_config, _pass_attr):
-                setattr(compilation_config.pass_config, _pass_attr, False)
+        # Disable inductor-specific fusion passes (CUDA/ROCm only).
+        pass_config = compilation_config.pass_config
+        pass_config.fuse_norm_quant = False
+        pass_config.fuse_act_quant = False
+        pass_config.fuse_attn_quant = False
+        pass_config.eliminate_noops = False
+        pass_config.fuse_allreduce_rms = False
+        pass_config.fuse_act_padding = False
+        pass_config.fuse_rope_kvcache = False
+        pass_config.fuse_rope_kvcache_cat_mla = False
+        pass_config.fuse_qk_norm_rope_kvcache = False
+        pass_config.enable_qk_norm_rope_fusion = False
+        pass_config.fuse_mla_dual_rms_norm = False
 
         # Set compile_sizes to match the token padding buckets used by
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
