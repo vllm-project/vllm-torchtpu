@@ -1146,7 +1146,7 @@ class TpuPlatform(Platform):
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY,
-            additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+            additional_config_sections.MOE_REMOTE_SCATTER_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
@@ -2066,7 +2066,7 @@ _MOE_REMOTE_SCATTER_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"}
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it."""
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
+        vllm_config, additional_config_sections.MOE_REMOTE_SCATTER_KEY
     ):
         return
     if vllm_config.model_config is None:

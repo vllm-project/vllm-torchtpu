@@ -20,10 +20,10 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from vllm_torchtpu.additional_config_flags import (
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import (
     DENSE_SEQUENCE_PARALLEL_KEY,
     MOE_REMOTE_SCATTER_KEY,
-    additional_config_bool,
 )
 
 if TYPE_CHECKING:

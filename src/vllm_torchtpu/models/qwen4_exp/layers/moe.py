@@ -30,10 +30,8 @@ from vllm.model_executor.models.qwen3_next import (
     Qwen3NextSparseMoeBlock,
 )
 
-from vllm_torchtpu.additional_config_flags import (
-    MOE_REMOTE_SCATTER_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import MOE_REMOTE_SCATTER_KEY
 from vllm_torchtpu.models.qwen4_exp.adapter.moe import build_moe
 from vllm_torchtpu.models.qwen4_exp.adapter.router import softmax_topk
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh

@@ -41,6 +41,14 @@ from typing import Any
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
 # models/vllm/gemma4_patch.py.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
+# Opt-in remote token-owner scatter in tokamax routing MoE (requires pure EP and
+# --enable-hc-sp), off by default: read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
+# models/qwen4_exp/layers/moe.py.
+# TODO: Which choice is faster depends on the TPU generation. Once each
+# generation has numbers, pick the default per generation and keep this key as
+# an override.
+MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 # moe_reference_parity.py
 SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # layers/adapter/attention.py
@@ -69,6 +77,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
     {
         # keep-sorted start
         DENSE_SEQUENCE_PARALLEL_KEY,
+        MOE_REMOTE_SCATTER_KEY,
         SILU_BF16_KEY,
         SPARSE_MLA_SC_GATHER_RING_KEY,
         TOPK_WEIGHTS_FLOAT32_KEY,
