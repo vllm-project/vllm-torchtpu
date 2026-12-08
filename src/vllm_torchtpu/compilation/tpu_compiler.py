@@ -279,6 +279,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
+    # Load-time MoE requantization timing only; weights and graphs are identical.
+    "VLLM_TPU_MOE_EARLY_REQUANT",
     # Offloading tier entries and hit length only.
     "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
