@@ -383,6 +383,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
@@ -2686,6 +2687,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of two (`models.minimax_m3.dcp_pack`). 0 keeps two gathers.
     "TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 head-parallel DCP steps (`msa_dcp_heads`) of at most this many
+    # tokens all-gather the packed top-k candidates with the Pallas direct-copy
+    # all-gather (`tp_all_reduce.all_gather_small`) instead of XLA's. Same
+    # values. 0 (default) keeps XLA's.
+    "TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS", 0
     ),
     # MiniMax M3 decode steps of at most this many tokens (DCP 2, one KV head
     # per pair: c4 / c16 with fp8 caches, or 4-bit caches) run the attention

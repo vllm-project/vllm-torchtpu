@@ -23,6 +23,7 @@ import torch
 
 jax = pytest.importorskip("jax")
 
+import jax.numpy as jnp  # noqa: E402
 from jax.experimental import pallas as pl  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
@@ -62,6 +63,21 @@ def test_all_gather_small_is_exact_in_rank_order(interpret, shape):
     out = np.asarray(jax.jit(f)(xs, ranks)).reshape(N, N * shape[0], *shape[1:])
     for i in range(N):
         np.testing.assert_array_equal(out[i], xs)
+
+
+def test_all_gather_small_over_named_axis(interpret):
+    """`axis`: on a 2-axis mesh (a size-1 lane axis, as the DCP mesh) the
+    gather runs over the named axis, rank = its axis index."""
+    mesh = Mesh(np.array(jax.devices()[:N]).reshape(1, N), ("lane", "dcp"))
+    xs = np.random.default_rng(0).standard_normal((N * 24, 128)).astype(np.float32)
+
+    def body(x):
+        rank = jax.lax.axis_index("dcp")
+        got = kernel.all_gather_small(x, rank, N, axis="dcp").reshape(N, *x.shape)
+        return jnp.all(got == jax.lax.all_gather(x, "dcp", axis=0))[None]
+
+    f = jax.shard_map(body, mesh=mesh, in_specs=P("dcp"), out_specs=P("dcp"), check_vma=False)
+    assert np.asarray(jax.jit(f)(xs)).all()
 
 
 def test_gather_view():

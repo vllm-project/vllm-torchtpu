@@ -136,12 +136,16 @@ def _call(n: int, m: int, h: int):
 
 
 @functools.cache
-def _gather_call(n: int, m: int, w: int, dtype):
+def _gather_call(n: int, m: int, w: int, dtype, axis: str | None = None):
+    def peer(d):
+        # On a mesh of more axes, `axis` names the one gathered over.
+        return (d,) if axis is None else {axis: d}
+
     def kernel(rank_ref, x_ref, out_ref, send_sem, recv_sem):
         me = rank_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(n):
-            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+            pl.semaphore_signal(barrier, inc=1, device_id=peer(d), device_id_type=_MESH)
         pl.semaphore_wait(barrier, n)
 
         def block(t):
@@ -154,7 +158,7 @@ def _gather_call(n: int, m: int, w: int, dtype):
                 block(me),
                 send_sem.at[step],
                 recv_sem.at[me],
-                device_id=(lax.rem(me + step, n),),
+                device_id=peer(lax.rem(me + step, n)),
                 device_id_type=_MESH,
             )
             copy.start()
@@ -190,15 +194,19 @@ def gather_view(numel: int, itemsize: int) -> tuple[int, int] | None:
     return rows, _LANES
 
 
-def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
+def all_gather_small(
+    x: jax.Array, rank: jax.Array, n: int, axis: str | None = None
+) -> jax.Array:
     """Concatenation over the n ranks (rank order) of a small 32-bit x
     [rows, ...] along rows: one barrier and one direct copy to every peer, a
     latency-bound replacement for XLA's TensorCore all-gather of a few KiB
-    (16 KiB of row scales: ~20 us there). Call under shard_map."""
+    (16 KiB of row scales: ~20 us there). Call under shard_map; `axis`, the
+    mesh axis gathered over when the mesh has more than one (rank is the
+    index along it)."""
     m, w = gather_view(x.size, x.dtype.itemsize)
     flat = x.reshape(-1)
     flat = jnp.pad(flat, (0, m * w - flat.size))
-    out = _gather_call(n, m, w, x.dtype)(
+    out = _gather_call(n, m, w, x.dtype, axis)(
         rank.reshape(1).astype(jnp.int32), flat.reshape(m, w)
     )
     out = out.reshape(n, m * w)[:, : x.size]

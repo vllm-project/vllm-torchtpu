@@ -42,6 +42,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import tp_all_reduce
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -525,6 +526,28 @@ def _merge_partials_a2a(
     return merged.reshape(num_tokens, local, head_dim)
 
 
+# `tp_all_reduce.all_gather_small` holds the gathered candidates in VMEM.
+_PALLAS_CAND_GATHER_MAX_BYTES = 4 << 20
+
+
+def _gather_candidates(candidates: jax.Array, axis: str, dcp: int) -> jax.Array:
+    """Every rank's packed ``candidates [R, C]`` f32, ``[dcp, R, C]``: by the
+    Pallas direct-copy all-gather on steps of at most
+    TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS rows, else by XLA's."""
+    from vllm_torchtpu import envs
+
+    rows = candidates.shape[0]
+    if (
+        rows <= envs.TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS
+        and dcp * candidates.size * candidates.dtype.itemsize
+        <= _PALLAS_CAND_GATHER_MAX_BYTES
+    ):
+        rank = jax.lax.axis_index(axis)
+        gathered = tp_all_reduce.all_gather_small(candidates, rank, dcp, axis=axis)
+        return gathered.reshape(dcp, *candidates.shape)
+    return jax.lax.all_gather(candidates, axis, axis=0)
+
+
 def _dcp_attend(
     q,
     kv_cache,
@@ -553,7 +576,7 @@ def _dcp_attend(
         q_all = msa_fp4.rotate_queries(q)
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+    cand_all = _gather_candidates(candidates, axis, dcp)
     out, lse = msa_dcp.msa_attend_dcp(
         q_all,
         kv_cache,
