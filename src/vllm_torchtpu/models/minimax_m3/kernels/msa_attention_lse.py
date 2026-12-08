@@ -156,6 +156,12 @@ elif PREFILL_STEP_WIDTHS != _STEP_WIDTHS:
 # selections, 1-2 groups a tile; bench j-caec1354).
 TILES_PER_STEP = 4
 _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
+# Decode calls with `pair` (`_attention_call`): table rows a group copies as
+# one window when its pages' words span fewer (else one row a page; a
+# sequence's page keys at DCP 4 and ~450K context span < 8 rows), and the
+# groups whose page copies are in flight ahead of the running pair.
+_PAIR_TABLE_WINDOW_ROWS = 8
+_PAIR_AHEAD = 6
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
 # 2206 -> 2026, forced 2150 -> 2075 us per call), 8/16-bit ones do not.
@@ -707,6 +713,8 @@ def _kernel(
     tiles_per_head: int = 0,
     precision: frozenset = frozenset(),
     pair: bool = False,
+    pair_ahead: int = 2,
+    table_window_rows: int = 0,
     table_rows=None,
     carry_full_width: bool = False,
     on_write=None,
@@ -848,7 +856,8 @@ def _kernel(
     # `table_rows`: a ring slot holds `pages_per_step` table rows, one per
     # page, or (`row_window`) the window of as many rows from the group's
     # first page's row, when its last page's falls in it.
-    window = pages_per_step * _TABLE_ROW
+    slot_words = pages_per_step * _TABLE_ROW
+    window = min(pages_per_step, table_window_rows or pages_per_step) * _TABLE_ROW
     row_slots = table_rows[1].shape[0] if table_rows is not None else 0
     windows = page_table_ref.shape[0] >= window  # a table this small: rows only
 
@@ -856,7 +865,7 @@ def _kernel(
         """Copy of ``n`` table words from word `start` to word `at` of ring
         slot `slot`; with no `start`, one sized for a wait only."""
         rows_ref, sems, _ = table_rows
-        dst = rows_ref.at[pl.ds(pl.multiple_of(slot * window + at, _TABLE_ROW), n)]
+        dst = rows_ref.at[pl.ds(pl.multiple_of(slot * slot_words + at, _TABLE_ROW), n)]
         src = (
             dst
             if start is None
@@ -942,10 +951,15 @@ def _kernel(
                 n *= 2
 
     def row_page(slot, g, key, fits, start):
+        """``table[key]`` from ring slot `slot`; `fits` a run-time bool, or a
+        static one for a loop specialized to a window or to one row a page."""
         word = page_table_lib.word_index(page_table_ref, key)
-        at = slot * window + jnp.where(
-            fits, word - start, g * _TABLE_ROW + word % _TABLE_ROW
-        )
+        if fits is True:
+            at = (slot * slot_words - start) + word
+        else:
+            # Words are never negative: the row offset is a mask, not a remainder.
+            own = slot * slot_words + g * _TABLE_ROW + (word & (_TABLE_ROW - 1))
+            at = own if fits is False else jnp.where(fits, slot * slot_words + word - start, own)
         return page_table_lib.from_word(page_table_ref, key, table_rows[0][at])
 
     def group_head(w):
@@ -2013,6 +2027,7 @@ def _kernel(
             if table_rows is None
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
+        ahead=pair_ahead,
     )
 
 
@@ -2020,7 +2035,7 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None,
+    group_head, o_ref, rows=None, ahead=2,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -2030,18 +2045,20 @@ def _pair_loop(
     bound, ~2.5 ops per bundle); the pair's rows (an even tile's and the
     next) fill whole packed output tiles, so they store at once instead of
     each merging into a shared one. Other steps run their groups one by one.
-    Pages stream through a ring of 4 group slots, group ``g`` in slot
-    ``g % 4``: before the groups ``[w, w + n)`` run, groups ``w + 2 ..
-    w + n + 1`` start (2 groups in flight ahead of the running ones).
+    Pages stream through a ring of ``ahead + 2`` group slots, group ``g`` in
+    slot ``g % (ahead + 2)``: before the groups ``[w, w + n)`` run, groups
+    ``w + ahead .. w + n + ahead - 1`` start (`ahead` groups in flight ahead
+    of the running ones; even, so a pair's two groups start together).
 
     With `rows` ``(copy_rows, wait_rows, row_page, window_ref, row_slots)``
     (`_kernel`'s table-row ring; the table is not in SMEM), group ``g``'s
-    table rows go to ring slot ``g % row_slots``: groups 0 and 1's at the
-    call's start, group ``g + 2``'s when group ``g``'s page copies start
-    (after they read their own rows), so every group's rows are in flight
-    for a group's start before they are waited on. The page copies are the
-    same: the same pages into the same slots."""
+    table rows go to ring slot ``g % row_slots``: groups ``0 .. ahead - 1``'s
+    at the call's start, group ``g + ahead``'s when group ``g``'s page copies
+    start (after they read their own rows), so every group's rows are in
+    flight `ahead` groups before its own page copies start. The page copies
+    are the same: the same pages into the same slots."""
     ring = sem_ref.shape[0]
+    assert ahead >= 2 and ahead % 2 == 0 and ring >= ahead + 2, (ahead, ring)
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
 
@@ -2064,46 +2081,52 @@ def _pair_loop(
 
     if rows is not None:
         copy_rows, wait_rows, row_page, window_ref, row_slots = rows
-        assert row_slots >= 4, row_slots  # slot g + 2 is free once g starts
+        # Slot g + ahead is free once g starts.
+        assert row_slots >= ahead + 2, (row_slots, ahead)
 
     def start(group_id):
         slot = group_id % ring
         base = msa_attention._slot(work_meta_ref[group_id], pages_per_step, 0)
         kv_head = group_head(group_id)
-        if rows is not None:
-            row_slot = group_id % row_slots
-            fits = window_ref[2 * row_slot] != 0
-            row_start = window_ref[2 * row_slot + 1]
-            wait_rows(group_id, row_slot, fits)
-
-        def one(g, queue=0):
-            key = work_page_ref[base + g]
-            if rows is None:
-                page = page_table_lib.load(page_table_ref, key)
-            else:
-                page = row_page(row_slot, g, key, fits, row_start)
-            for copy in copies(slot, slot, page, kv_head, g=g):
-                copy.start(priority=queue)
-
         count = work_count_ref[group_id]
 
-        def start4(i, carry):
-            for j in range(_START_UNROLL):
-                one(_START_UNROLL * i + j, j % 2)
-            return carry
+        def run(page_of):
+            def one(g, queue=0):
+                page = page_of(g, work_page_ref[base + g])
+                for copy in copies(slot, slot, page, kv_head, g=g):
+                    copy.start(priority=queue)
 
-        jax.lax.fori_loop(0, count // _START_UNROLL, start4, 0)
+            def start4(i, carry):
+                for j in range(_START_UNROLL):
+                    one(_START_UNROLL * i + j, j % 2)
+                return carry
 
-        def start1(g, carry):
-            one(g)
-            return carry
+            jax.lax.fori_loop(0, count // _START_UNROLL, start4, 0)
 
-        jax.lax.fori_loop(count - count % _START_UNROLL, count, start1, 0)
-        if rows is not None:
-            # Slot (g + 2) % row_slots last held group g - 2's rows (started).
-            pl.when(group_id + 2 < num_groups)(
-                functools.partial(copy_rows, group_id + 2)
-            )
+            def start1(g, carry):
+                one(g)
+                return carry
+
+            jax.lax.fori_loop(count - count % _START_UNROLL, count, start1, 0)
+
+        if rows is None:
+            run(lambda g, key: page_table_lib.load(page_table_ref, key))
+            return
+        row_slot = group_id % row_slots
+        fits = window_ref[2 * row_slot] != 0
+        row_start = window_ref[2 * row_slot + 1]
+        wait_rows(group_id, row_slot, fits)
+
+        def run_rows(window):  # one loop per row layout (`row_page`'s static `fits`)
+            run(lambda g, key: row_page(row_slot, g, key, window, row_start))
+
+        pl.when(fits)(functools.partial(run_rows, True))
+        pl.when(jnp.logical_not(fits))(functools.partial(run_rows, False))
+        # Slot (g + ahead) % row_slots last held the rows of a group that has
+        # started.
+        pl.when(group_id + ahead < num_groups)(
+            functools.partial(copy_rows, group_id + ahead)
+        )
 
     def start_if(group_id):
         pl.when(group_id < num_groups)(functools.partial(start, group_id))
@@ -2121,14 +2144,14 @@ def _pair_loop(
 
     @pl.when(lo == 0)
     def _first():
+        # Loops, not unrolled: each start is a few hundred scalar bundles.
+        first = jnp.minimum(num_groups, ahead)
         if rows is not None:
-            for d in range(2):
-                pl.when(d < num_groups)(functools.partial(copy_rows, d))
-        start_if(0)
-        start_if(1)
+            jax.lax.fori_loop(0, first, lambda d, c: (copy_rows(d), c)[1], 0)
+        jax.lax.fori_loop(0, first, lambda d, c: (start(d), c)[1], 0)
 
     def one_by_one(w, carry):
-        start_if(w + 2)
+        start_if(w + ahead)
         wait(w)
         g = group(w, mode="setup")
         g.run_widths()
@@ -2139,8 +2162,8 @@ def _pair_loop(
 
     def two_at_a_time(i, carry):
         w = lo + 2 * i
-        start_if(w + 2)
-        start_if(w + 3)
+        start_if(w + ahead)
+        start_if(w + ahead + 1)
         wait(w)
         wait(w + 1)
         outs = ([], [])
@@ -2250,6 +2273,7 @@ def _attention_call(
     pair=False,
     carry_full_width=False,
     pair_rows=False,
+    pair_ahead=_PAIR_AHEAD,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2336,10 +2360,10 @@ def _attention_call(
     # stream use the cache's flat buffer, so no more VMEM up to its size).
     k16 = k16_levers() if fp4 else frozenset()
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
-    # `pair` (decode, streamed): two running groups + two in flight.
+    # `pair` (decode, streamed): two running groups + `pair_ahead` in flight.
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
     if pair:
-        ring = 4
+        ring = 2 + pair_ahead
     # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
     # stays out of SMEM, its rows copied a group ahead (two ahead measured the
     # same). A table copies in whole rows: a plain one is padded to them, a
@@ -2449,6 +2473,8 @@ def _attention_call(
             | max_free_levers()
             | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
             pair=pair,
+            pair_ahead=pair_ahead,
+            table_window_rows=_PAIR_TABLE_WINDOW_ROWS if pair else 0,
             carry_full_width=carry_full_width,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
