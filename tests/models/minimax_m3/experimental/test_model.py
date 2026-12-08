@@ -155,7 +155,13 @@ def _hook_config(**overrides) -> SimpleNamespace:
 
 @pytest.mark.parametrize(
     "cache_dtype,indexer_kv_dtype",
-    [("auto", "auto"), ("fp8", "auto"), ("fp8", "fp8"), ("bfloat16", "bf16")],
+    [
+        ("auto", "auto"),
+        ("fp8", "auto"),
+        ("fp8", "fp8"),
+        ("bfloat16", "bf16"),
+        ("int4_per_token_head", "auto"),
+    ],
 )
 def test_config_pins_block_size_to_sparse_block(cache_dtype, indexer_kv_dtype) -> None:
     config = _hook_config(cache_dtype=cache_dtype, indexer_kv_dtype=indexer_kv_dtype)
@@ -169,8 +175,11 @@ def test_config_pins_block_size_to_sparse_block(cache_dtype, indexer_kv_dtype) -
     [
         (dict(tensor_parallel_size=2), NotImplementedError),
         (dict(cache_dtype="fp8_e5m2"), NotImplementedError),
-        # 4-bit MSA caches are the model's choice, not a --kv-cache-dtype name.
-        (dict(cache_dtype="int4_per_token_head"), NotImplementedError),
+        # 4-bit MSA caches store 4-bit index keys: indexer_kv_dtype stays unset.
+        (
+            dict(cache_dtype="int4_per_token_head", indexer_kv_dtype="fp8"),
+            NotImplementedError,
+        ),
         (dict(cache_dtype="fp8", indexer_kv_dtype="bf16"), NotImplementedError),
         (
             dict(speculative_config=SimpleNamespace(method="eagle3")),
@@ -207,21 +216,17 @@ def test_config_rejects_unsupported(overrides, error) -> None:
         TPUMiniMaxM3Config.verify_and_update_config(_hook_config(**overrides))
 
 
-def test_config_int4_msa_cache_profile() -> None:
-    """The agentx-int4 profile stores 4-bit index keys with --kv-cache-dtype
-    fp8; indexer_kv_dtype must stay unset, and bf16 KV has no int4 variant."""
-    int4 = {"model_plan": {"profile": "agentx-int4"}}
-    config = _hook_config(cache_dtype="fp8")
-    config.additional_config = int4
+def test_config_int4_msa_cache_dtype() -> None:
+    """--kv-cache-dtype int4_per_token_head stores both MSA caches (and so the
+    index keys) in 4 bits; indexer_kv_dtype must stay unset."""
+    config = _hook_config(cache_dtype="int4_per_token_head")
     TPUMiniMaxM3Config.verify_and_update_config(config)
-    config = _hook_config(cache_dtype="fp8", indexer_kv_dtype="fp8")
-    config.additional_config = int4
-    with pytest.raises(NotImplementedError, match="leave indexer_kv_dtype unset"):
-        TPUMiniMaxM3Config.verify_and_update_config(config)
-    config = _hook_config(cache_dtype="auto")
-    config.additional_config = int4
-    with pytest.raises(ValueError, match="msa_cache"):
-        TPUMiniMaxM3Config.verify_and_update_config(config)
+    for indexer_kv_dtype in ("fp8", "bf16"):
+        config = _hook_config(
+            cache_dtype="int4_per_token_head", indexer_kv_dtype=indexer_kv_dtype
+        )
+        with pytest.raises(NotImplementedError, match="leave indexer_kv_dtype unset"):
+            TPUMiniMaxM3Config.verify_and_update_config(config)
 
 
 @pytest.mark.parametrize(
@@ -231,17 +236,16 @@ def test_config_int4_msa_cache_profile() -> None:
         ("bfloat16", torch.bfloat16),
         ("fp8", torch.float8_e4m3fn),
         ("fp8_e4m3", torch.float8_e4m3fn),
+        # 4-bit caches (`kernels.msa_fp4`) are stored as uint8.
+        ("int4_per_token_head", torch.uint8),
     ],
 )
 def test_msa_cache_dtype(name, want) -> None:
-    cache_config = SimpleNamespace(cache_dtype=name)
-    assert attention_mod.cache_dtype(cache_config) == want
-    # 4-bit caches (`kernels.msa_fp4`) are stored as uint8.
-    assert attention_mod.cache_dtype(cache_config, int4=True) == torch.uint8
+    assert attention_mod.cache_dtype(SimpleNamespace(cache_dtype=name)) == want
 
 
 def test_msa_cache_dtype_rejects_other_names() -> None:
-    for name in ("fp8_e5m2", "int4_per_token_head"):
+    for name in ("fp8_e5m2", "int8"):
         with pytest.raises(NotImplementedError):
             attention_mod.cache_dtype(SimpleNamespace(cache_dtype=name))
 
@@ -474,6 +478,10 @@ def test_checkpoint_loads_and_mxfp8_dequantizes(tiny_model, monkeypatch) -> None
         ),
     )
 
+    # Served, bias-free MXFP8 linears stay e4m3 (TPU_MINIMAX_M3_FP8_LINEARS);
+    # the bf16 path below is the one the others take.
+    assert attn.qkv_proj.quant_method.keep_fp8
+    monkeypatch.setattr(attn.qkv_proj.quant_method, "keep_fp8", False)
     # Linears: the fused qkv holds [q | k | v | index_q | index_k] dequantized.
     attn.qkv_proj.quant_method.process_weights_after_loading(attn.qkv_proj)
     p = f"{_LM}.layers.0.self_attn"
@@ -598,6 +606,7 @@ def _initialize_stock_kernel(monkeypatch, dcp: int, kv_replicated: bool) -> dict
     impl.logits_soft_cap = None
     impl.decode_query_size = 1
     impl._bm_kernel = False
+    impl.use_causal_mask = True
     impl.kv_replicated_over_dcp = kv_replicated
     with set_vllm_model_wrapper_context(
         mesh=None, vllm_config=_served_vllm_config(dcp)
