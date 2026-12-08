@@ -13,12 +13,12 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.attention_preprocessing import rope_gather
 from vllm_torchtpu.kernels.deepseek_v4.o_projection import wo_a_projection
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
+from vllm_torchtpu.kernels.deepseek_v41.csa2 import v8_kernels
 from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
 )
-from vllm_torchtpu.kernels.deepseek_v41.csa2 import v8_kernels
 from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
 from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
     csa2_gather_chunk_size,
@@ -123,8 +123,7 @@ def _attend(
 ) -> jax.Array:
     swa_pages = swa_word_pages(raw if high is None else (raw, high), page_size)
     if (
-        high is None
-        and not non_causal
+        not non_causal
         and page_size == 64
         and cos_sin.ndim == 2
         and v8_kernels.can_use_decode1_v8(q, swa_pages, metadata)
@@ -178,8 +177,7 @@ def _attend_swa(
     """Attention over the SWA window alone: the layers whose compress ratio is 0."""
     swa_pages = swa_word_pages(raw if high is None else (raw, high), page_size)
     if (
-        high is None
-        and not non_causal
+        not non_causal
         and page_size == 64
         and cos_sin.ndim == 2
         and v8_kernels.can_use_swa_v8(q, swa_pages, metadata)
@@ -234,25 +232,24 @@ def _gather_attend(
     non_causal: bool,
     bq: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    use_v8_sc = (
-        high is None
-        and high_scales is None
-        and v8_kernels.can_use_sc_gather_v8(selected, pages, main_page_size)
-    )
+    use_v8_sc = (high is None) == (
+        high_scales is None
+    ) and v8_kernels.can_use_sc_gather_v8(selected, pages, main_page_size)
     if use_v8_sc:
+        main_words = raw if high is None else (raw, high)
+        main_scales = scales if high_scales is None else (scales, high_scales)
         swa_pages = swa_word_pages(
             swa if swa_high is None else (swa, swa_high), swa_page_size
         )
         if (
-            swa_high is None
-            and not non_causal
+            not non_causal
             and swa_page_size == 64
             and cos_sin.ndim == 2
             and v8_kernels.can_use_decode1_v8(q, swa_pages, metadata)
         ):
             words_out, scales_rows128 = v8_kernels.gather_csa2_kv_v8(
-                raw,
-                scales,
+                main_words,
+                main_scales,
                 selected,
                 pages,
                 main_page_size,
@@ -276,8 +273,8 @@ def _gather_attend(
             counts = jnp.sum(scales_2d >= 0.0, axis=1, dtype=jnp.int32)
             return output, words_out, jnp.maximum(scales_2d, jnp.float32(0.0)), counts
         words_out, scales_2d, counts = v8_kernels.gather_csa2_kv_v8_for_csa2(
-            raw,
-            scales,
+            main_words,
+            main_scales,
             selected,
             pages,
             main_page_size,
@@ -730,7 +727,6 @@ def attention(
             and q.dtype == torch.bfloat16
             and metadata.shape[0] == 48
             and 2 <= metadata.shape[1] <= v8_kernels.FIXED_MAX_SWA_COLS
-            and swa.raw_hi is None
             and not non_causal
             and swa.shape[1] == 64
         )

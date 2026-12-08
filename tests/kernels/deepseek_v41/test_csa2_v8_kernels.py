@@ -47,6 +47,110 @@ def _pack_swa_words(pages):
     return jax.lax.bitcast_convert_type(words, jnp.int32).reshape(count, 128, 128)
 
 
+def _split_main_banks(words, scales, main_pages, page_records, fraction=0.45):
+    """Split a main pool into two unequal banks, each with a dirty record 0.
+
+    Bank 0 is the first ``fraction`` of the pages with record 0 made dirty (words all
+    ones, NaN scale). Bank 1 starts with one extra dirty page (words all ones, NaN
+    scales) followed by the remaining pages. The pages after the split move up by one in
+    the combined numbering, so ``main_pages`` is remapped and the dirty page is never
+    referenced. Returns a dict with the two-bank tuples, the equivalent single-bank
+    arrays and the remapped page table.
+    """
+    pages = words.shape[0] // page_records
+    split = min(max(int(pages * fraction), 2), pages - 1)
+    cut = split * page_records
+    words_lo = words[:cut].at[0].set(-1)
+    scales_lo = scales[:cut].at[0].set(jnp.nan)
+    words_hi = jnp.concatenate(
+        (jnp.full((page_records, 128), -1, jnp.int32), words[cut:])
+    )
+    scales_hi = jnp.concatenate(
+        (jnp.full((page_records,), jnp.nan, jnp.float32), scales[cut:])
+    )
+    assert words_lo.shape[0] != words_hi.shape[0]
+    return dict(
+        words_banks=(words_lo, words_hi),
+        scales_banks=(scales_lo, scales_hi),
+        words=jnp.concatenate((words_lo, words_hi)),
+        scales=jnp.concatenate((scales_lo, scales_hi)),
+        main_pages=jnp.where(main_pages >= split, main_pages + 1, main_pages),
+        split_pages=split,
+    )
+
+
+def _split_swa(swa, fraction=0.45):
+    """Two unequal SWA banks; global page ids index their concatenation."""
+    split = min(max(int(swa.shape[0] * fraction), 1), swa.shape[0] - 1)
+    return swa[:split], swa[split:]
+
+
+def _two_bank_case(case, fraction=0.45):
+    """``_make_case`` output plus two-bank main and SWA pools; the single-bank entries
+    are the reference.
+    """
+    main = _split_main_banks(
+        case["words"], case["scales"], case["main_pages"], PAGE, fraction
+    )
+    out = dict(case)
+    out.update(
+        words_banks=main["words_banks"],
+        scales_banks=main["scales_banks"],
+        words=main["words"],
+        scales=main["scales"],
+        main_pages=main["main_pages"],
+        split_pages=main["split_pages"],
+        swa_banks=_split_swa(case["swa"], fraction),
+        swa_word_banks=_split_swa(_pack_swa_words(case["swa"]), fraction),
+    )
+    return out
+
+
+def _assert_two_bank_gather(
+    words_banks,
+    scales_banks,
+    words,
+    scales,
+    selected,
+    main_pages,
+    page_records,
+    starts,
+    positions,
+    ratio,
+):
+    """The two-bank gather equals the prepare_main_records reference over the combined
+    single-bank pool.
+    """
+    records, expected_counts = prepare_main_records(
+        selected, main_pages, starts, page_size=page_records
+    )
+    valid = records >= 0
+    safe = jnp.maximum(records, 0)
+    got_words, got_scales, counts = v8_kernels.gather_csa2_kv_v8_for_csa2(
+        words_banks,
+        scales_banks,
+        selected,
+        main_pages,
+        page_records,
+        starts,
+        positions,
+        ratio,
+    )
+    assert (
+        got_words.shape == (selected.shape[0], 512, 128)
+        and got_words.dtype == jnp.int32
+    )
+    assert got_scales.shape == selected.shape and got_scales.dtype == jnp.float32
+    np.testing.assert_array_equal(counts, expected_counts)
+    np.testing.assert_array_equal(
+        got_scales, jnp.where(valid, scales[safe], jnp.float32(0))
+    )
+    np.testing.assert_array_equal(
+        jnp.where(valid[:, :, None], got_words, 0),
+        jnp.where(valid[:, :, None], words[safe], 0),
+    )
+
+
 def _inverse_rope(cos_sin, positions):
     """The [T, 2, 128] inverse-rotation table csa2 consumes."""
     table = cos_sin[positions]
@@ -93,9 +197,13 @@ def _make_case(tokens, lengths, context, seed):
     columns = (int(positions.max()) + 64) // PAGE + 2
     table = rng.permutation(np.arange(1, 1 + requests * columns, dtype=np.int32))
     table = table.reshape(requests, columns)
-    swa = jnp.asarray(
-        rng.standard_normal((1 + requests * columns, PAGE, 512)) * 0.3, jnp.bfloat16
-    ).at[0].set(0)
+    swa = (
+        jnp.asarray(
+            rng.standard_normal((1 + requests * columns, PAGE, 512)) * 0.3, jnp.bfloat16
+        )
+        .at[0]
+        .set(0)
+    )
     starts_j = jnp.asarray(starts)
     positions_j = jnp.asarray(positions)
     metadata, _, _ = prepare_swa_metadata(
@@ -225,7 +333,7 @@ def test_gather_then_csa2_matches_pipeline(sparsecore_device, name):
 
 
 def _check_physical_records_gather():
-    """compress_ratio=None keeps prepare_main_records' contract for physical record IDs."""
+    """compress_ratio=None matches prepare_main_records for physical record IDs."""
     tokens, live, page_records = 64, 48, 256
     rng = np.random.default_rng(11)
     positions = np.zeros((tokens,), np.int32)
@@ -272,9 +380,11 @@ def test_gather_for_csa2_physical_records_match_prepare_main_records(sparsecore_
     _check_physical_records_gather()
 
 
-def test_gather_for_csa2_1m_context_page_table(sparsecore_device):
-    """1M-context Decode: a (48, 2048) page table (98,304 entries, 384 KiB) over a small physical pool."""
-    tokens, requests, page_records, columns, pool_pages = 288, 48, 256, 2048, 512
+def _make_1m_context_gather(page_records=256, pool_pages=512):
+    """1M-context Decode inputs: a (48, 2048) page table (98,304 entries, 384 KiB) over
+    a small physical pool.
+    """
+    tokens, requests, columns = 288, 48, 2048
     rng = np.random.default_rng(23)
     lengths = [6] * requests
     starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
@@ -295,9 +405,19 @@ def test_gather_for_csa2_1m_context_page_table(sparsecore_device):
     words = words.at[0].set(-1)
     selected, main_pages = jnp.asarray(selected), jnp.asarray(main_pages)
     starts, positions = jnp.asarray(starts), jnp.asarray(positions)
-    assert main_pages.shape == (48, 2048) and words.shape == (512 * 256, 128)
+    assert main_pages.shape == (48, 2048) and words.shape == (
+        pool_pages * page_records,
+        128,
+    )
     assert v8_kernels.can_use_sc_gather_v8(selected, main_pages, page_records)
+    return words, scales, selected, main_pages, starts, positions
 
+
+def test_gather_for_csa2_1m_context_page_table(sparsecore_device):
+    page_records = 256
+    words, scales, selected, main_pages, starts, positions = _make_1m_context_gather(
+        page_records
+    )
     records, expected_counts = prepare_main_records(
         selected, main_pages, starts, page_size=page_records
     )
@@ -457,7 +577,9 @@ def test_cpu_gather_cos_sin_and_predicates():
         v8_kernels.gather_cos_sin_colmajor(table, positions), table[positions]
     )
     selected = jnp.zeros((4, 512), jnp.int32)
-    assert not v8_kernels.can_use_sc_gather_v8(selected, jnp.zeros((1, 4), jnp.int32), 64)
+    assert not v8_kernels.can_use_sc_gather_v8(
+        selected, jnp.zeros((1, 4), jnp.int32), 64
+    )
     q = jnp.zeros((48, 64, 512), jnp.bfloat16)
     swa = jnp.zeros((2, 64, 512), jnp.bfloat16)
     meta = jnp.zeros((48, 4), jnp.int32)
@@ -492,4 +614,321 @@ def test_cpu_gather_matches_reference_selection():
     np.testing.assert_array_equal(
         jnp.where(valid[:, :, None], words, 0),
         jnp.where(valid[:, :, None], case["words"][jnp.maximum(records, 0)], 0),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Two-bank KV pools: main KV rows in (lo, hi) banks and SWA pages in (lo, hi) banks.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_gather_for_csa2_two_bank(sparsecore_device, name):
+    tokens, lengths, context = CASES[name]
+    case = _two_bank_case(_make_case(tokens, lengths, context, seed=7))
+    assert case["words_banks"][0].shape[0] != case["words_banks"][1].shape[0]
+    _assert_two_bank_gather(
+        case["words_banks"],
+        case["scales_banks"],
+        case["words"],
+        case["scales"],
+        case["selected"],
+        case["main_pages"],
+        PAGE,
+        case["starts"],
+        case["positions"],
+        RATIO,
+    )
+
+
+@pytest.mark.parametrize("edge", ["all-bank-0", "all-bank-1", "all-invalid"])
+def test_gather_for_csa2_two_bank_edge_splits(sparsecore_device, edge):
+    tokens, lengths, context = CASES["verify-288"]
+    base = _make_case(tokens, lengths, context, seed=19)
+    total_pages = base["words"].shape[0] // PAGE
+    case = _two_bank_case(base)
+    split = case["split_pages"]
+    pages = base["main_pages"]
+    selected = case["selected"]
+    if edge == "all-bank-0":
+        main_pages = 1 + pages % (
+            split - 1
+        )  # combined pages 1 .. split - 1, all in bank 0
+    elif edge == "all-bank-1":
+        main_pages = (
+            split + 1 + pages % (total_pages - split)
+        )  # combined pages split + 1 .. total_pages
+    else:
+        main_pages = case["main_pages"]
+        selected = jnp.full_like(selected, -1)
+    main_pages = main_pages.astype(jnp.int32)
+    _assert_two_bank_gather(
+        case["words_banks"],
+        case["scales_banks"],
+        case["words"],
+        case["scales"],
+        selected,
+        main_pages,
+        PAGE,
+        case["starts"],
+        case["positions"],
+        RATIO,
+    )
+    if edge == "all-invalid":
+        _, scales, counts = v8_kernels.gather_csa2_kv_v8_for_csa2(
+            case["words_banks"],
+            case["scales_banks"],
+            selected,
+            main_pages,
+            PAGE,
+            case["starts"],
+            case["positions"],
+            RATIO,
+        )
+        np.testing.assert_array_equal(counts, 0)
+        np.testing.assert_array_equal(scales, 0)
+
+
+def test_gather_for_csa2_1m_context_two_bank(sparsecore_device):
+    """1M-context decode (48 x 2048 page table, R = 256) with the pool split into two
+    unequal banks.
+    """
+    page_records = 256
+    words, scales, selected, main_pages, starts, positions = _make_1m_context_gather(
+        page_records
+    )
+    main = _split_main_banks(words, scales, main_pages, page_records)
+    assert main["words_banks"][0].shape[0] != main["words_banks"][1].shape[0]
+    assert v8_kernels.can_use_sc_gather_v8(selected, main["main_pages"], page_records)
+    _assert_two_bank_gather(
+        main["words_banks"],
+        main["scales_banks"],
+        main["words"],
+        main["scales"],
+        selected,
+        main["main_pages"],
+        page_records,
+        starts,
+        positions,
+        None,
+    )
+
+
+@pytest.mark.parametrize("name", ["verify-288", "prefill-2048", "packed-2048"])
+def test_gather_then_csa2_two_bank_matches_pipeline(sparsecore_device, name):
+    tokens, lengths, context = CASES[name]
+    case = _two_bank_case(_make_case(tokens, lengths, context, seed=11))
+    bq = 6 if tokens <= 384 else 16
+    rope = _inverse_rope(case["cos_sin"], case["positions"])
+    records, counts = prepare_main_records(
+        case["selected"], case["main_pages"], case["starts"], page_size=PAGE
+    )
+    expected, _, _ = csa2_pipeline(
+        case["q"],
+        case["words"],
+        case["scales"],
+        records,
+        case["swa"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        rope,
+        case["metadata"],
+        None,
+        counts,
+        chunk_size=csa2_gather_chunk_size(tokens),
+        bq=bq,
+        scale=SCALE,
+        compress_ratio=RATIO,
+    )
+    words, scales, v8_counts = v8_kernels.gather_csa2_kv_v8_for_csa2(
+        case["words_banks"],
+        case["scales_banks"],
+        case["selected"],
+        case["main_pages"],
+        PAGE,
+        case["starts"],
+        case["positions"],
+        RATIO,
+    )
+    actual = csa2(
+        case["q"],
+        words,
+        scales,
+        case["swa_word_banks"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        rope,
+        swa_metadata=case["metadata"],
+        main_lengths=v8_counts,
+        compress_ratio=RATIO,
+        scale=SCALE,
+        bq=bq,
+    )
+    _close(actual, expected)
+
+
+@pytest.mark.parametrize("mode", ["direct", "reuse"])
+def test_decode1_two_bank_matches_csa2(sparsecore_device, mode):
+    case = _two_bank_case(
+        _make_case(48, [1] * 48, [200 + 61 * r % 311 for r in range(48)], seed=13)
+    )
+    swa_banks = case["swa_word_banks"]
+    assert v8_kernels.can_use_decode1_v8(case["q"], swa_banks, case["metadata"])
+    words, scales_rows128 = v8_kernels.gather_csa2_kv_v8(
+        case["words_banks"],
+        case["scales_banks"],
+        case["selected"],
+        case["main_pages"],
+        PAGE,
+        case["starts"],
+        case["positions"],
+        RATIO,
+    )
+    assert scales_rows128.shape == (48 * 4, 128)
+    scales_2d = scales_rows128.reshape(48, 512)
+    counts = jnp.sum(scales_2d >= 0.0, axis=1, dtype=jnp.int32)
+    clean = jnp.maximum(scales_2d, 0.0)
+    expected = csa2(
+        case["q"],
+        words,
+        clean,
+        _pack_swa_words(case["swa"]),
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        _inverse_rope(case["cos_sin"], case["positions"]),
+        swa_metadata=case["metadata"],
+        main_lengths=counts,
+        compress_ratio=RATIO,
+        scale=SCALE,
+        bq=6,
+    )
+    marked, lengths = (scales_rows128, None) if mode == "direct" else (clean, counts)
+    actual = v8_kernels.attend_decode1_v8(
+        case["q"],
+        words,
+        marked,
+        swa_banks,
+        case["metadata"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        case["cos_sin"],
+        SCALE,
+        main_lengths=lengths,
+    )
+    _close(actual, expected)
+
+
+@pytest.mark.parametrize("words_pool", [False, True], ids=["bf16-swa", "int32-swa"])
+@pytest.mark.parametrize(
+    "tokens,lengths,context",
+    [
+        CASES["verify-288"],
+        CASES["prefill-2048"],
+        (48, [1] * 48, [200 + 61 * r % 311 for r in range(48)]),
+    ],
+    ids=["verify-288", "prefill-2048", "decode-48"],
+)
+def test_swa_v8_two_bank_matches_csa2(tpu, tokens, lengths, context, words_pool):
+    case = _make_case(tokens, lengths, context, seed=17)
+    single = _pack_swa_words(case["swa"]) if words_pool else case["swa"]
+    banks = _split_swa(single)
+    assert banks[0].shape[0] != banks[1].shape[0]
+    assert v8_kernels.can_use_swa_v8(case["q"], banks, case["metadata"])
+    expected = csa2(
+        case["q"],
+        None,
+        None,
+        single,
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        _inverse_rope(case["cos_sin"], case["positions"]),
+        swa_metadata=case["metadata"],
+        scale=SCALE,
+        bq=6 if tokens <= 384 else 16,
+    )
+    actual = v8_kernels.attend_swa_v8(
+        case["q"],
+        banks,
+        case["metadata"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        case["cos_sin"],
+        SCALE,
+    )
+    _close(actual, expected)
+
+
+def test_can_use_v8_swa_bank_tuples(tpu):
+    """Two valid, matching banks are accepted; mismatched banks and longer tuples are
+    rejected.
+    """
+    q = jnp.zeros((48, 64, 512), jnp.bfloat16)
+    meta = jnp.zeros((48, 4), jnp.int32)
+    bf16 = jnp.zeros((3, 64, 512), jnp.bfloat16)
+    words = jnp.zeros((3, 128, 128), jnp.int32)
+    for check in (v8_kernels.can_use_decode1_v8, v8_kernels.can_use_swa_v8):
+        assert check(q, (bf16, bf16[:2]), meta)
+        assert check(q, (words, words[:1]), meta)
+        assert not check(q, (bf16, words), meta)
+        assert not check(q, (bf16, bf16, bf16), meta)
+        assert not check(q, (bf16, bf16[:0]), meta)
+
+
+@pytest.mark.cpu_test
+def test_valid_swa_pages_bank_tuples():
+    bf16 = jnp.zeros((3, 64, 512), jnp.bfloat16)
+    words = jnp.zeros((3, 128, 128), jnp.int32)
+    assert v8_kernels._valid_swa_pages(bf16) and v8_kernels._valid_swa_pages(words)
+    assert v8_kernels._valid_swa_pages((bf16, bf16[:2]))
+    assert v8_kernels._valid_swa_pages((words, words[:1]))
+    assert not v8_kernels._valid_swa_pages((bf16, words))
+    assert not v8_kernels._valid_swa_pages(
+        (bf16, jnp.zeros((2, 32, 512), jnp.bfloat16))
+    )
+    assert not v8_kernels._valid_swa_pages((bf16, bf16, bf16))
+    assert not v8_kernels._valid_swa_pages((bf16, bf16[:0]))
+    assert not v8_kernels._valid_swa_pages(jnp.zeros((3, 64, 512), jnp.float32))
+    with pytest.raises(ValueError):
+        v8_kernels._normalize_main_banks((bf16, bf16), bf16)
+    with pytest.raises(ValueError):
+        v8_kernels._normalize_main_banks(
+            (words, words), (jnp.zeros((3,)), jnp.zeros((2,)))
+        )
+
+
+@pytest.mark.cpu_test
+def test_cpu_fallback_two_bank_gather_matches_single_bank():
+    """The XLA fallback of gather_csa2_kv_v8 gives identical rows for two banks and the
+    combined pool.
+    """
+    if jax.default_backend() == "tpu":
+        pytest.skip("CPU fallback check")
+    case = _two_bank_case(
+        _make_case(288, [6] * 48, [300 + 37 * r % 97 for r in range(48)], seed=5)
+    )
+    args = (
+        case["selected"],
+        case["main_pages"],
+        PAGE,
+        case["starts"],
+        case["positions"],
+        RATIO,
+    )
+    one = v8_kernels.gather_csa2_kv_v8(case["words"], case["scales"], *args)
+    two = v8_kernels.gather_csa2_kv_v8(case["words_banks"], case["scales_banks"], *args)
+    scales_one = one[1].reshape(288, 512)
+    scales_two = two[1].reshape(288, 512)
+    valid = scales_one >= 0
+    np.testing.assert_array_equal(scales_two, scales_one)
+    np.testing.assert_array_equal(
+        jnp.where(valid[:, :, None], two[0], 0), jnp.where(valid[:, :, None], one[0], 0)
+    )
+    _assert_two_bank_gather(
+        case["words_banks"], case["scales_banks"], case["words"], case["scales"], *args
     )
