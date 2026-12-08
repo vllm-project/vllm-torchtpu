@@ -258,3 +258,209 @@ def test_warmup_refuses_a_zero_page_that_reads_back_non_zero(monkeypatch):
     eng.warmup(None)
     assert eng.unbound is not None and "layer 0's nope pool" in eng.unbound
     assert eng._zeroed_at is None
+
+
+class _PoolWrites(torch.utils._python_dispatch.TorchDispatchMode):
+    """Records every aten write into the storage of `pools`, as whole (the
+    destination spans its storage from offset 0) or partial (a view of
+    part of it), and the largest output of an op that is not a view."""
+
+    def __init__(self, pools):
+        super().__init__()
+        self.sizes = {
+            t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in pools
+        }
+        self.whole, self.partial, self.largest = [], [], 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        for i, a in enumerate(func._schema.arguments):
+            if a.alias_info is None or not a.alias_info.is_write:
+                continue
+            t = args[i] if i < len(args) else kwargs.get(a.name)
+            if not isinstance(t, torch.Tensor):
+                continue
+            key = t.untyped_storage().data_ptr()
+            if key in self.sizes:
+                whole = (
+                    t.storage_offset() == 0
+                    and t.numel() * t.element_size() == self.sizes[key]
+                )
+                (self.whole if whole else self.partial).append(key)
+        out = func(*args, **kwargs)
+        if isinstance(out, torch.Tensor) and not func.is_view:
+            self.largest = max(self.largest, out.numel() * out.element_size())
+        return out
+
+
+def _big_pools(pages):
+    """One layer's pools in the d84 decode's stored forms (uint32 nope and
+    rope, uint8 lane-major index) at `pages` pages, page 0 holding the one
+    token a stock dummy run writes there and every other page non-zero."""
+    nope = torch.full((pages, 256, 128), 7, dtype=torch.uint32)
+    rope = torch.full((pages, 32, 128), 9, dtype=torch.uint32)
+    index = torch.full((pages, 33, 4, 256), 3, dtype=torch.uint8)
+    for t in (nope, rope, index):
+        t[0] = 0
+    nope[0, 0] = 1
+    rope[0, 0, :16] = 1
+    index[0, :, :, 0] = 1
+    return [MA.LayerPools(0, {"index": index, "nope": nope, "rope": rope})]
+
+
+def test_null_page_read_takes_one_page_a_pool_and_one_host_read(monkeypatch):
+    """The check counts each pool's block 0 over that page alone (no op
+    output larger than a page of the widest form, at any pool size) and
+    reads every count with one host copy; it names the stock dummy run's
+    one token on each pool."""
+    lp = _big_pools(1024)
+    page_bytes = max(t[0].numel() * t.element_size() for t in lp[0].pools.values())
+    reads = []
+    cpu = torch.Tensor.cpu
+
+    def counted(self, *a, **k):
+        reads.append(tuple(self.shape))
+        return cpu(self, *a, **k)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", counted)
+    rec = _PoolWrites([t for p in lp for t in p.pools.values()])
+    with rec:
+        got = MT.null_page_words(lp)
+    assert got == [(0, "index", 33 * 4), (0, "nope", 128), (0, "rope", 16)]
+    assert len(reads) == 1 and reads[0] == (3,)
+    assert rec.largest <= page_bytes and not rec.whole and not rec.partial
+
+
+def test_zero_null_page_writes_each_pool_whole_and_keeps_its_buffer():
+    """zero_null_page writes every pool exactly once and whole (from its
+    kernel's result, the donated pool on the device), never through a page
+    view, which torch_tpu would write back as a new buffer of the whole pool
+    off the one Raiden registered; each pool keeps its storage, block 0
+    reads zero and every other page is unchanged. Its control, the
+    page-view write, is a partial write of every pool."""
+    lp = _big_pools(64) + pools()
+    flat = [t for p in lp for t in p.pools.values()]
+    ptrs = [t.untyped_storage().data_ptr() for t in flat]
+    keep = [t[1:].clone() for t in flat]
+    assert MT.null_page_refusal(lp) is not None
+    rec = _PoolWrites(flat)
+    with rec:
+        assert MT.zero_null_page(lp) == len(flat)
+    assert not rec.partial
+    assert sorted(rec.whole) == sorted(ptrs)
+    assert [t.untyped_storage().data_ptr() for t in flat] == ptrs
+    assert MT.null_page_refusal(lp) is None
+    for t, k in zip(flat, keep):
+        assert torch.equal(t[1:].view(torch.uint8), k.view(torch.uint8))
+
+    ctl = _big_pools(64)
+    flat = [t for p in ctl for t in p.pools.values()]
+    rec = _PoolWrites(flat)
+    with rec:
+        for t in flat:
+            t[MT.NULL_PAGE].copy_(torch.zeros(t.shape[1:], dtype=t.dtype))
+    assert len(rec.partial) == len(flat) and not rec.whole
+
+
+@pytest.mark.parametrize(
+    "page,dtype",
+    [((256, 128), "uint32"), ((32, 128), "uint32"), ((33, 4, 256), "uint8")],
+)
+def test_the_device_kernel_writes_the_page_in_place(page, dtype):
+    """The kernel the device op runs, lowered for the TPU at each d84 pool
+    form: the pool is donated to the result (tf.aliasing_output), and its
+    one Mosaic call takes the pool as the operand its output aliases, so
+    the step allocates no pool."""
+    import re
+
+    import jax
+    import jax.numpy as jnp
+
+    dt = getattr(jnp, dtype)
+    p = jax.ShapeDtypeStruct((2904, *page), dt)
+    z = jax.ShapeDtypeStruct((1, *page), dt)
+    exp = jax.export.export(
+        jax.jit(MT.null_page_jax, donate_argnums=(0,)), platforms=["tpu"]
+    )(p, z)
+    txt = exp.mlir_module()
+    main = next(line for line in txt.splitlines() if "func.func public @main" in line)
+    ty = "x".join(map(str, (2904, *page))) + ("xui32" if dtype == "uint32" else "xui8")
+    assert f"%arg0: tensor<{ty}> {{tf.aliasing_output = 0" in main
+    calls = re.findall(r"stablehlo\.custom_call @(\w+)\(([^)]*)\)", txt)
+    assert [c[0] for c in calls] == ["tpu_custom_call"]
+    assert calls[0][1].split(", ") == ["%arg1", "%arg0"]
+    assert re.findall(r"output_operand_alias<[^>]*operand_index = (\d+)", txt) == ["1"]
+
+
+def test_the_device_program_writes_pools_only_whole():
+    """The device program's graph (its body over the device ops, traced on
+    fake pools): each pool feeds its null-page op and is the destination of
+    one whole copy_ of that op's result; nothing slices a pool."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    forms = [MT.PageForm((256, 128), "uint32"), MT.PageForm((33, 4, 256), "uint8")]
+    ops = [MT._null_page_op(f, False) for f in forms]
+    run = MT.null_page_run(ops, (0, 1, 0))
+    with FakeTensorMode():
+        pools = [
+            torch.empty((64, 256, 128), dtype=torch.uint32),
+            torch.empty((64, 33, 4, 256), dtype=torch.uint8),
+            torch.empty((64, 256, 128), dtype=torch.uint32),
+        ]
+        zeros = [torch.empty((1, 256, 128), dtype=torch.uint32)]
+        zeros.append(torch.empty((1, 33, 4, 256), dtype=torch.uint8))
+        g = make_fx(run, tracing_mode="fake")(pools, zeros)
+    places = [n for n in g.graph.nodes if n.op == "placeholder"]
+    for pool in places[:3]:
+        users = sorted(str(u.target) for u in pool.users)
+        assert len(users) == 2 and users[0] == "aten.copy_.default", users
+        assert users[1].startswith("pallas.mk_null_page_"), users
+        dst = next(u for u in pool.users if str(u.target) == "aten.copy_.default")
+        assert str(dst.args[1].target).startswith("pallas.mk_null_page_")
+
+
+@pytest.mark.parametrize("rows", [32, 64])
+def test_the_warm_up_dummy_writes_no_page_zero_on_any_member(rows):
+    """The megakernel warm-up step's page writes (its tables from WarmStep's
+    metadata, mk_alternate.warm_metadata) name no row of block 0 on any
+    DCP member, in the step's tables and the engine writer alike; the stock
+    dummy run's metadata (zero block tables, one token at position 0 a
+    request) writes nothing through them either. Block 0's one token after
+    the warm-up is the stock dummy runs' (position 0, DCP member 0), which
+    the check names and zero_null_page clears."""
+    S, W, pages = 48, 64, 2904
+    seq, qsl, bt = MA.warm_metadata(
+        torch.zeros(S, dtype=torch.int32),
+        torch.zeros(S + 1, dtype=torch.int32),
+        torch.zeros(S * W, dtype=torch.int32),
+        rows,
+        pages,
+    )
+    stock_seq = torch.ones(S, dtype=torch.int32)
+    stock_qsl = torch.arange(S + 1, dtype=torch.int32).clamp(max=rows // 4 * 4)
+    stock_bt = torch.zeros(S * W, dtype=torch.int32)
+    for member in range(4):
+        g = MT.TableGeometry.for_cap(
+            ctx_cap=1048576,
+            num_pages=pages,
+            page=256,
+            dcp=4,
+            interleave=4,
+            member=member,
+        )
+        tb = MT.fill_tables(seq, qsl, bt, rows, g)
+        er = MT.engine_write_rows(seq, qsl, bt, rows, g)
+        nl = tb["nlrow"].reshape(-1)
+        got = sorted(int(r) for r in nl[nl >= 0])
+        assert got == sorted(int(r) for r in er[er >= 0])
+        assert all(r >= 256 for r in got)
+        assert bool((got != []) == (member == 0))
+        tb = MT.fill_tables(stock_seq, stock_qsl, stock_bt, rows, g)
+        er = MT.engine_write_rows(stock_seq, stock_qsl, stock_bt, rows, g)
+        assert not bool((tb["nlrow"] >= 0).any()) and not bool((er >= 0).any())
+    lp = _big_pools(8)
+    why = MT.null_page_refusal(lp)
+    assert why is not None and "layer 0's index pool holds 132 non-zero" in why
+    MT.zero_null_page(lp)
+    assert MT.null_page_refusal(lp) is None

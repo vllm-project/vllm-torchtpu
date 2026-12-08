@@ -62,6 +62,7 @@ raised one.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import threading
 import time
@@ -656,25 +657,29 @@ def null_block_id() -> int:
 
 
 def null_page_words(layer_pools) -> list[tuple[int, str, int]]:
-    """(layer, pool, non-zero bytes) of block NULL_PAGE of every pool of
-    `layer_pools` (`LayerPools`' nope, rope and index) whose bytes there are
-    not all zero."""
-    out = []
+    """(layer, pool, non-zero elements) of block NULL_PAGE of every pool of
+    `layer_pools` (`LayerPools`' nope, rope and index) that holds any. Each
+    pool's page is counted on the device over the page's own elements, and
+    one host read takes every count."""
+    keys, counts = [], []
     for lp in layer_pools:
         for what, t in lp.pools.items():
-            # (read on the host: a device-side dtype view of a pool is a copy)
-            n = int(
-                torch.count_nonzero(t[NULL_PAGE].cpu().contiguous().view(torch.uint8))
-            )
-            if n:
-                out.append((int(lp.layer), what, n))
-    return out
+            p = t[NULL_PAGE]
+            if p.is_floating_point():
+                # (one-byte floats have no device compare; float32 holds them)
+                p = p.float()
+            keys.append((int(lp.layer), what))
+            counts.append((p != 0).sum().to(torch.int64).reshape(1))
+    if not counts:
+        return []
+    got = torch.cat(counts).cpu().tolist()
+    return [(li, what, int(n)) for (li, what), n in zip(keys, got) if n]
 
 
 def null_page_refusal(layer_pools) -> str | None:
     """Why the engine may not serve with these pools (the allocator's null block
     is not block NULL_PAGE, or block NULL_PAGE of a pool holds a non-zero
-    byte), or None."""
+    element), or None."""
     nb = null_block_id()
     if nb != NULL_PAGE:
         return f"the allocator's null block is block {nb}, not {NULL_PAGE}"
@@ -683,23 +688,154 @@ def null_page_refusal(layer_pools) -> str | None:
         li, what, n = bad[0]
         return (
             f"block {NULL_PAGE} of layer {li}'s {what} pool holds {n} non-zero "
-            f"bytes ({len(bad)} pools)"
+            f"elements ({len(bad)} pools)"
         )
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class PageForm:
+    """A pool's page shape and dtype, which a null-page kernel is built for."""
+
+    page_shape: tuple[int, ...]
+    dtype: str
+
+    @classmethod
+    def of(cls, pool: torch.Tensor) -> PageForm:
+        return cls(
+            page_shape=tuple(int(d) for d in pool.shape[1:]),
+            dtype=str(pool.dtype).replace("torch.", ""),
+        )
+
+
+def null_page_jax(pool, zero, *, interpret: bool = False):
+    """`pool` with block NULL_PAGE replaced by `zero` (one page `[1, *page]`),
+    `pool` aliased to the result: one DMA writes the page and no other byte
+    of the pool moves."""
+    import jax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    def body(zero_ref, pool_in_ref, pool_out_ref):
+        del pool_in_ref
+
+        def copy(sem):
+            dma = pltpu.make_async_copy(
+                zero_ref, pool_out_ref.at[pl.ds(NULL_PAGE, 1)], sem
+            )
+            dma.start()
+            dma.wait()
+
+        pl.run_scoped(copy, pltpu.SemaphoreType.DMA)
+
+    return pl.pallas_call(
+        body,
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        grid=(1,),
+        in_specs=[
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        input_output_aliases={1: 0},
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="mk_null_page",
+    )(zero, pool)
+
+
+@functools.cache
+def _null_page_op(form: PageForm, interpret: bool):
+    """The op that writes a zero page over one pool's block NULL_PAGE: on the
+    device a jax_op that donates the pool (its result is the pool's own
+    buffer), on the host the same kernel interpreted."""
+    if interpret:
+        import jax.numpy as jnp
+
+        def host(pool, zero):
+            n = pool.shape[0]
+            out = null_page_jax(
+                jnp.asarray(pool.reshape(n, -1).view(torch.uint8).numpy()),
+                jnp.asarray(zero.reshape(1, -1).view(torch.uint8).numpy()),
+                interpret=True,
+            )
+            return torch.from_numpy(np.array(out)).view(pool.dtype).reshape(pool.shape)
+
+        return host
+
+    import jax
+    from torch_tpu._internal import pallas
+
+    def fn(pool, zero):
+        return null_page_jax(pool, zero)
+
+    fn.__annotations__ = {"pool": jax.Array, "zero": jax.Array, "return": jax.Array}
+    shape = "x".join(map(str, form.page_shape))
+    op = pallas.jax_op(
+        f"pallas::mk_null_page_{shape}_{form.dtype}", fn, donate_argnums=(0,)
+    )
+
+    def fake(pool, zero):
+        del zero
+        return torch.empty_like(pool)
+
+    op.register_fake(fake)
+    return op
+
+
+@functools.cache
+def null_page_program(forms: tuple[PageForm, ...], interpret: bool = False):
+    """One program writing a zero page over block NULL_PAGE of pools of these
+    forms, called as ``program(pools, zeros)`` with one zero page
+    ``[1, *page]`` of each distinct form in first-seen order.
+
+    Each pool is donated to its op and written back whole with ``copy_``
+    inside the compiled graph, as the fold program writes the pools
+    (glm_dcp_fold._fold_program), so every pool keeps its HBM buffer, the
+    one Raiden registered, and the step allocates no pool. A ``copy_`` into
+    a page view of a pool would instead make a new buffer of the whole pool
+    (torch_tpu's view write-back does not donate the base).
+    """
+    kinds = tuple(dict.fromkeys(forms))
+    run = null_page_run(
+        [_null_page_op(f, interpret) for f in kinds],
+        tuple(kinds.index(f) for f in forms),
+    )
+    if interpret:
+        return run
+    from vllm_torchtpu.compilation.decorators import tpu_compile
+
+    return tpu_compile(run)
+
+
+def null_page_run(ops: Sequence[Callable], which: Sequence[int]) -> Callable:
+    """The body of `null_page_program`: pool i is written back whole from
+    ``ops[which[i]](pool, zeros[which[i]])``, and nothing else writes it."""
+
+    def run(pools, zeros):
+        for pool, k in zip(pools, which):
+            pool.copy_(ops[k](pool, zeros[k]))
+
+    return run
+
+
 def zero_null_page(layer_pools) -> int:
     """Block NULL_PAGE of every pool of `layer_pools` (nope, rope and index)
-    set to zero words (the runner's stock warmups write it through their zero
-    block tables); the pools zeroed."""
-    n = 0
-    for lp in layer_pools:
-        for t in lp.pools.values():
-            # (zeros made on the host and uploaded: uint32 and float8 have no
-            # device fill kernel, as the engine makes its pools)
-            t[NULL_PAGE].copy_(torch.zeros(t.shape[1:], dtype=t.dtype).to(t.device))
-            n += 1
-    return n
+    set to zero words in place (the runner's stock warmups write it through
+    their zero block tables), by `null_page_program`; the pools zeroed. Pools
+    on the host take the same kernel interpreted."""
+    pools = [t for lp in layer_pools for t in lp.pools.values()]
+    if not pools:
+        return 0
+    forms = tuple(PageForm.of(t) for t in pools)
+    dev = pools[0].device
+    # (zero pages made on the host and uploaded: uint32 and float8 have no
+    # device fill kernel, as the engine makes its pools)
+    zeros = [
+        torch.zeros((1, *f.page_shape), dtype=getattr(torch, f.dtype)).to(dev)
+        for f in dict.fromkeys(forms)
+    ]
+    null_page_program(forms, dev.type == "cpu")(pools, zeros)
+    return len(pools)
 
 
 def check_counts(

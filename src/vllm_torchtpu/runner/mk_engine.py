@@ -1134,6 +1134,7 @@ class MkEngine:
         # capture_model's last), and no forward may come between it and the
         # first served step (`begin_step` holds that). From here on the page
         # writers take no row of block 0 (`fill_tables`, `assert_off_null_page`).
+        hbm_pre = _hbm()
         zeroed = MT.zero_null_page(self.layer_pools)
         why = MT.null_page_refusal(self.layer_pools)
         if not _all_ranks(why is None):
@@ -1148,6 +1149,10 @@ class MkEngine:
             seconds=round(time.monotonic() - t0, 1),
             # (the pools whose block 0 the warmup zeroed and read zero)
             null_page_pools=zeroed,
+            # (free HBM before the zero page and after its check: a pool the
+            # zeroing moved off its buffer while Raiden holds the old one
+            # shows as a drop of at least that pool's bytes)
+            hbm_pre_null_page=hbm_pre,
             hbm=_hbm(),
             caches=len(self.caches),
             cache_bytes=sum(t.numel() * t.element_size() for t in self.caches),
@@ -2091,19 +2096,11 @@ class MkEngine:
         """Page 0 of each backbone layer's pools on this rank (latent, rotary,
         index): the count of its elements that are not zero, by
         "<layer>.<pool>", for those with any. Form A's contract (spec-rowquar
-        site D) is that none has any for the pools' life. One device read."""
-        keys, counts = [], []
-        for lp in self.layer_pools:
-            for name, t in sorted(lp.pools.items()):
-                p0 = t[0]
-                if p0.is_floating_point():
-                    p0 = p0.float()
-                keys.append(f"{lp.layer}.{name}")
-                counts.append((p0 != 0).sum().to(torch.int64).reshape(1))
-        if not counts:
-            return {}
-        got = torch.cat(counts).cpu().tolist()
-        return {k: int(n) for k, n in zip(keys, got) if n}
+        site D) is that none has any for the pools' life. One device read
+        (MT.null_page_words, the warmup's check)."""
+        return {
+            f"{li}.{what}": n for li, what, n in MT.null_page_words(self.layer_pools)
+        }
 
     def _guard_hits(
         self, bucket: int, flags: Any, a: Any, order: Any, bounds: Any = None
