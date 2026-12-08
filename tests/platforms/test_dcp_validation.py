@@ -17,7 +17,9 @@ A DCP group must hold one KV head, and the Raiden connector has no
 dp x tp x dcp consumer layout. Each violation would be a wrong answer at
 runtime, so what is pinned here is that startup refuses it with the admissible
 set named, and admits every layout that keeps them, the PCP manager's
-DCP = TP x PCP included.
+DCP = TP x PCP included. An architecture registered as spanning KV heads
+(distributed/dcp.py) is exempt from the head rule where its DCP group is wider
+than a KV head's TP replicas, and only there.
 """
 
 import itertools
@@ -29,12 +31,13 @@ import torch
 
 # Initialize vLLM's plugin registry before importing the plugin package.
 import vllm  # noqa: F401
-from vllm.config import KVTransferConfig, ModelConfig
+from vllm.config import KVTransferConfig, ModelConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
 )
 from vllm.transformers_utils.config import get_config, get_hf_text_config
 
+from vllm_torchtpu.distributed import dcp as distributed_dcp
 from vllm_torchtpu.platforms.dcp_validation import (
     DcpStaticSupportValidator,
     _child_configs,
@@ -79,11 +82,14 @@ def _vllm_config(
     kv_heads=2,
     use_mla=False,
     connector=None,
+    architectures=("StockAttentionForCausalLM",),
 ):
     model_config = None
     if kv_heads is not None:
         model_config = SimpleNamespace(
-            get_total_num_kv_heads=lambda: kv_heads, use_mla=use_mla
+            get_total_num_kv_heads=lambda: kv_heads,
+            use_mla=use_mla,
+            architectures=list(architectures),
         )
     return SimpleNamespace(
         model_config=model_config,
@@ -194,6 +200,122 @@ def test_qwen3_5_397b_at_tp8_admits_exactly_dcp_1_2_4():
             continue
         admitted.add(dcp)
     assert admitted == {1, 2, 4}
+
+
+_SPANNING = "KvHeadSpanningForCausalLM"
+
+
+@pytest.fixture
+def registered(monkeypatch):
+    """The KV-head-spanning DCP registry of distributed/dcp.py holding only
+    _SPANNING, with its patch of vLLM's GQA check installed; both are undone
+    after the test."""
+    monkeypatch.setattr(
+        ModelConfig,
+        "verify_with_parallel_config",
+        ModelConfig.verify_with_parallel_config,
+    )
+    monkeypatch.setattr(distributed_dcp, "_KV_HEAD_SPANNING_DCP_ARCHITECTURES", set())
+    distributed_dcp._patch_vllm_gqa_dcp_limit()
+    distributed_dcp.register_kv_head_spanning_dcp_architectures(_SPANNING)
+
+
+def _vllm_admits(arch, tp, dcp_size, kv_heads, q_heads):
+    """Whether vLLM's GQA check, with the registry's patch, admits the
+    layout. The model stand-in carries the fields that check reads."""
+    model = SimpleNamespace(
+        architectures=[arch],
+        use_mla=False,
+        model_arch_config=SimpleNamespace(
+            total_num_attention_heads=q_heads, total_num_kv_heads=kv_heads
+        ),
+        get_total_num_kv_heads=lambda: kv_heads,
+        multimodal_config=None,
+    )
+    parallel = ParallelConfig(
+        tensor_parallel_size=tp, decode_context_parallel_size=dcp_size
+    )
+    try:
+        ModelConfig.verify_with_parallel_config(model, parallel)
+    except ValueError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "tp,kv_heads,dcp_size,q_heads",
+    [
+        # Qwen3.5-397B's shape (2 KV heads) at TP8 and DCP8, refused above.
+        (8, 2, 8, 32),
+        (16, 2, 16, 32),
+        # 3 TP replicas per KV head: a group of 6 holds 2 whole heads.
+        (12, 4, 6, 48),
+        # TP equal to the KV heads: every rank holds its own head.
+        (4, 4, 4, 32),
+    ],
+)
+def test_registered_architecture_may_span_kv_heads(
+    registered, tp, kv_heads, dcp_size, q_heads
+):
+    """A registered architecture runs a DCP group wider than a KV head's TP
+    replicas with its own kernel, so the head rule leaves to the registry
+    every such layout the registry's check admits. The same layout is still
+    refused for an architecture that is not registered."""
+    assert _vllm_admits(_SPANNING, tp, dcp_size, kv_heads, q_heads)
+    spanning = _vllm_config(
+        tp_size=tp, dcp_size=dcp_size, kv_heads=kv_heads, architectures=[_SPANNING]
+    )
+    assert distributed_dcp.dcp_group_spans_kv_heads(spanning)
+    config = DcpStaticSupportValidator.validate_platform_config(spanning)
+    assert config.dcp_size == dcp_size
+    assert dcp_size not in admissible_dcp_sizes(tp, kv_heads)
+    with pytest.raises(ValueError, match="must share one KV head"):
+        DcpStaticSupportValidator.validate_platform_config(
+            _vllm_config(tp_size=tp, dcp_size=dcp_size, kv_heads=kv_heads)
+        )
+
+
+@pytest.mark.parametrize(
+    "tp,kv_heads,dcp_size,q_heads",
+    [
+        # Within one KV head's TP replicas, yet across two heads' ranks.
+        (6, 2, 2, 12),
+        (12, 4, 2, 48),
+        (12, 2, 4, 48),
+    ],
+)
+def test_registered_architecture_keeps_the_head_rule_within_a_heads_replicas(
+    registered, tp, kv_heads, dcp_size, q_heads
+):
+    """A DCP group no wider than a KV head's TP replicas runs the stock
+    kernels even for a registered architecture, and vLLM's check admits it,
+    so the head rule still refuses one that holds two heads."""
+    assert _vllm_admits(_SPANNING, tp, dcp_size, kv_heads, q_heads)
+    config = _vllm_config(
+        tp_size=tp, dcp_size=dcp_size, kv_heads=kv_heads, architectures=[_SPANNING]
+    )
+    assert not distributed_dcp.dcp_group_spans_kv_heads(config)
+    with pytest.raises(ValueError, match="register_kv_head_spanning_dcp_architectures"):
+        DcpStaticSupportValidator.validate_platform_config(config)
+
+
+def test_the_head_rule_refusal_names_the_registry():
+    """The refusal keeps its words and adds where a registered architecture
+    is exempt."""
+    with pytest.raises(ValueError) as refused:
+        DcpStaticSupportValidator.validate_platform_config(
+            _vllm_config(tp_size=8, dcp_size=8, kv_heads=2)
+        )
+    assert str(refused.value) == (
+        "A DCP group must share one KV head: with 2 KV heads over TP 8 x PCP 1, "
+        "a DCP group of 8 ranks (PCP ranks innermost, then consecutive TP ranks) "
+        "holds more than one head, so --decode-context-parallel-size must be one "
+        "of [1, 2, 4]. An architecture registered with "
+        "register_kv_head_spanning_dcp_architectures (in "
+        "vllm_torchtpu.distributed.dcp) is exempt where its DCP group is wider "
+        "than a KV head's TP replicas: its own attention kernel serves such a "
+        "group."
+    )
 
 
 @pytest.mark.parametrize("tp,pcp,dcp", [(2, 4, 8), (1, 4, 4), (4, 2, 8)])
