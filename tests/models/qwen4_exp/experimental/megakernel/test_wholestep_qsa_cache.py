@@ -264,18 +264,36 @@ ACTIVE = [True, True, True, False, True, True, False, True]
 ACCEPTED = [1, 4, 2, 0, 3, 1, 0, 4]
 
 
-@pytest.mark.parametrize(
-    "fused,batched,stacked",
-    [
-        (False, False, False),
-        (False, True, False),
-        (True, False, False),
-        (False, True, True),
-    ],
-)  # the fused writer keeps the per-layer sequence (batched is ignored there)
-@pytest.mark.parametrize("pad", [0, 4])
-@pytest.mark.parametrize("unique", [False, True])
-@pytest.mark.parametrize("reuse_ring", [False, True])
+# (fused, batched, stacked): the fused writer keeps the per-layer sequence (batched is
+# ignored there).
+WRITERS = [
+    (False, False, False),
+    (False, True, False),
+    (True, False, False),
+    (False, True, True),
+]
+# Each case interprets two QSA layers' writes twice on CPU (~20-40 s, ~1.9 GiB). The PR
+# CPU step keeps one case per writer, which between them cover every option (pad, unique,
+# reuse_ring); the rest of the matrix runs nightly.
+PR_CASES = {
+    (False, False, 0, False, False, False),  # per-layer writer
+    (False, False, 0, True, False, False),  # fused writer
+    (True, False, 4, False, True, False),  # batched writer, ring reuse, padding
+    (True, True, 4, False, True, True),  # stacked writer, unique, ring reuse, padding
+}
+WRITE_CASES = [
+    pytest.param(*case, marks=() if case in PR_CASES else pytest.mark.nightly)
+    for case in (
+        (reuse_ring, unique, pad, *writer)
+        for reuse_ring in (False, True)
+        for unique in (False, True)
+        for pad in (0, 4)
+        for writer in WRITERS
+    )
+]
+
+
+@pytest.mark.parametrize("reuse_ring,unique,pad,fused,batched,stacked", WRITE_CASES)
 def test_wholestep_qsa_writes_match_stock_over_two_steps(
     interpret, monkeypatch, fused, batched, stacked, pad, unique, reuse_ring
 ):
