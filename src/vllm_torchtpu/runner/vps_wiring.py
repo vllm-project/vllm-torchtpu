@@ -67,9 +67,8 @@ def verify_fuse() -> bool:
 
 
 VERIFY_FUSE_ENGAGED = (
-    "q38 HXSMALL VLLM_TPU_HXS_VERIFY_FUSE engaged: VPS verify glue: 1 packed "
-    "candidate-row gather (was 6), 2 packed per-row parameter gathers (were 7), "
-    "int32 flag math and al sums"
+    "VLLM_TPU_HXS_VERIFY_FUSE engaged: VPS verify uses packed candidate-row "
+    "and per-row parameter gathers with int32 flag math and accept-length sums"
 )
 
 
@@ -121,15 +120,6 @@ class VpsHead:
     tp_size: int
 
 
-def _find_head(model: torch.nn.Module) -> tuple[Any, Any]:
-    for module in model.modules():
-        processor = getattr(module, "logits_processor", None)
-        head = getattr(module, "lm_head", None)
-        if hasattr(processor, "get_top_tokens") and hasattr(head, "shard_indices"):
-            return processor, head
-    return None, None
-
-
 def resolve_vps_head(
     model: torch.nn.Module,
     block: int,
@@ -141,25 +131,29 @@ def resolve_vps_head(
 
     Refused under expert-parallel DP lockstep (an idle engine issues the
     full-logits collective in lockstep with busy peers). Requires ``kc + 1``
-    whole blocks of ``block`` per shard to support the fallback sentinel.
+    whole blocks of ``block`` per shard to support the fallback sentinel, and
+    uniform unpadded shards across all TP ranks so every rank reaches the same
+    decision.
     """
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    from vllm_torchtpu.runner.greedy_top_tokens import find_passthrough_head_owner
+
     if dp_lockstep:
         return (
             None,
-            "expert-parallel DP lockstep "
-            "(an idle engine issues the full-logits collective)",
+            (
+                "expert-parallel DP lockstep "
+                "(an idle engine issues the full-logits collective)"
+            ),
         )
-    if not getattr(type(model), "plain_compute_logits", False) and getattr(
-        getattr(type(model), "compute_logits", None), "__module__", ""
-    ).startswith("vllm_torchtpu."):
-        return (
-            None,
-            "the model's compute_logits is TPU-specific and does not opt in "
-            "with plain_compute_logits",
-        )
-    processor, head = _find_head(model)
-    if processor is None:
-        return None, "no module with an lm_head and a logits_processor"
+    owner, reason = find_passthrough_head_owner(model)
+    if owner is None:
+        return None, reason or "no eligible lm_head and logits_processor"
+    processor = owner.logits_processor
+    head = owner.lm_head
+    if isinstance(processor, LogitsProcessorWithLoRA):
+        return None, "LogitsProcessorWithLoRA is not supported by VPS"
     if getattr(processor, "logits_as_input", False):
         return None, "logits_as_input"
     if (
@@ -169,11 +163,19 @@ def resolve_vps_head(
         return None, "the logits processor applies a soft cap or a scale"
     si = head.shard_indices
     tp = int(getattr(head, "tp_size", 1))
+    org_vocab_size = int(processor.org_vocab_size)
+    padded_vocab_size = int(getattr(processor, "vocab_size", org_vocab_size))
     width = int(si.org_vocab_end_index - si.org_vocab_start_index)
     if tp < 2:
         return None, "the LM head is not tensor-parallel"
-    if int(getattr(si, "num_org_vocab_padding", 0)) != 0:
-        return None, "the vocab shard carries padding"
+    if (
+        int(getattr(si, "num_org_vocab_padding", 0)) != 0
+        or int(getattr(si, "num_added_elements", 0)) != 0
+        or padded_vocab_size != org_vocab_size
+        or org_vocab_size % tp != 0
+        or org_vocab_size != tp * width
+    ):
+        return None, "the vocab shards carry padding or added tokens"
     if width % block or width // block < kc + 1:
         return (
             None,
@@ -185,7 +187,7 @@ def resolve_vps_head(
             head,
             int(si.org_vocab_start_index),
             width,
-            int(processor.org_vocab_size),
+            org_vocab_size,
             tp,
         ),
         "",
@@ -208,4 +210,6 @@ def step_eligible(input_batch: Any, requests: Mapping[str, Any]) -> bool:
 
 def local_logits(vh: VpsHead, hidden: torch.Tensor) -> torch.Tensor:
     """Compute the rank's vocab shard of target logits ``[rows, shard_width]``."""
-    return vh.processor._get_logits(hidden, vh.head, None, skip_gather=True)
+    return vh.processor._get_logits(
+        hidden, vh.head, getattr(vh.head, "bias", None), skip_gather=True
+    )

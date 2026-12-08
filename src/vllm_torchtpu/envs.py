@@ -1424,8 +1424,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_VPS_TOPK_KEYS": env_bool("VLLM_TPU_VPS_TOPK_KEYS", default=False),
     # "1": the VPS fallback verify's glue gathers run packed (one candidate-row
     # gather, one parameter gather per index vector, int32 flag math and
-    # accept-length sums); bitwise identical. Also in the megakernel registry
-    # (HXSMALL armed line).
+    # accept-length sums); bitwise identical.
     "VLLM_TPU_HXS_VERIFY_FUSE": env_with_choices(
         "VLLM_TPU_HXS_VERIFY_FUSE", "0", ["0", "1"]
     ),
@@ -1445,13 +1444,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L4_VPS_STATS_ASYNC": env_bool(
         "VLLM_TPU_L4_VPS_STATS_ASYNC", default=False
     ),
-    # Precompile only the served VPS verify path (at its in-range fallback
-    # width) during rejection-sampler warmup. Host-only.
+    # Precompile only the served VPS verify path (at its in-range F=0 width)
+    # during rejection-sampler warmup; non-VPS or F>0 paths compile lazily if
+    # encountered at serving time.
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY": env_bool(
         "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY", default=False
     ),
-    # Cap request buckets precompiled in _precompile_rejection_sampler (0=no cap).
-    # Host-only.
+    # Cap request buckets precompiled in _precompile_rejection_sampler (0=no cap);
+    # request buckets above the cap compile lazily if encountered at serving time.
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS": env_nonnegative_int(
         "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS", 0
     ),

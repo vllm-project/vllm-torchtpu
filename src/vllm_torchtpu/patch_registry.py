@@ -117,7 +117,7 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch(
         "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",
-        ("engine_core",),
+        _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.

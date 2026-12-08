@@ -5492,15 +5492,9 @@ class TPUModelRunner(GPUModelRunner):
             chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = (
                 None
             )
-            vps_skip_topk = self._vps_fb_path and envs.VLLM_TPU_L4_SAMP_FB_ORDER
-            vps_chunk = (
-                vps_step
-                and not vps_skip_topk
-                and spec_decode_metadata is not None
-                and self._sampler_topk_candidates(start_index, end_index, None) > 0
-            )
+            vps_chunk = False
             vps_fb = 0
-            if vps_step and spec_decode_metadata is not None and self._vps_fb_path:
+            if vps_step and spec_decode_metadata is not None:
                 fb_rows = self._vps_fallback_rows(start_index, end_index)
                 vps_chunk = fb_rows is not None
                 vps_fb = fb_rows or 0
@@ -6850,6 +6844,14 @@ class TPUModelRunner(GPUModelRunner):
 
     def _log_vps_fallback(self, chunks: int, counts: list[int]) -> None:
         flagged, covered, uncovered = counts
+        if uncovered > 0:
+            logger.warning_once(
+                "VPS_FALLBACK encountered uncovered flagged rows "
+                "(uncovered_rows=%d, max_rows=%d); those rows fell back to "
+                "candidate-only sampling and may differ from full-vocab verify.",
+                uncovered,
+                self._vps_fb_max,
+            )
         logger.info(
             "VPS_FALLBACK chunks=%d flagged_rows=%d covered_rows=%d "
             "uncovered_rows=%d max_rows=%d draws=%s",
@@ -9446,6 +9448,14 @@ class TPUModelRunner(GPUModelRunner):
         max_reqs = self.max_num_reqs
         cap = int(envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS or 0)
         if cap > 0:
+            if cap < max_reqs:
+                logger.warning(
+                    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS=%d < max_num_reqs=%d; "
+                    "verify buckets above %d will compile lazily if served.",
+                    cap,
+                    max_reqs,
+                    cap,
+                )
             max_reqs = min(max_reqs, cap)
         req_bucket = next(
             (b for b in self.num_reqs_paddings if b >= max_reqs),

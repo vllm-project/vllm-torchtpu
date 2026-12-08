@@ -147,6 +147,8 @@ def check_admissible(
             problems.append("prompt_logprobs")
         if getattr(sp, "logits_processors", None):
             problems.append("logits_processors")
+        if getattr(sp, "thinking_token_budget", None) is not None:
+            problems.append("thinking_token_budget")
     if problems:
         raise PromptTailError(
             f"request {getattr(new_req, 'req_id', '?')} arrived with a "
