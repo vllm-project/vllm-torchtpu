@@ -161,9 +161,10 @@ def streaming_topk(
     """Return exact Top-K token IDs for each score row.
 
     Args:
-        scores: Int32 words encoding FP32 scores [rows, N], request-major.
-            NaNs are unsupported. The scorer writes a flat buffer; flattening
-            the DMA source preserves its layout across the TC/SC boundary.
+        scores: Float32 [rows, N] (2D tiled, preserved zero-copy from TensorCore
+            scorers like dense_logits_v2) or int32 words encoding FP32 scores
+            [rows, N] (flattened 1D to match streamindex_topk's flat buffer).
+            Request-major; NaNs are unsupported.
         valid_lengths: Optional int32 [rows], clipped to [0, N]; None uses N.
             With logical_blocks, use [requests, queries], whose product is rows.
         k: Number of selected tokens per row.
@@ -182,8 +183,9 @@ def streaming_topk(
         Int32 [rows, k] token IDs, padded with -1. IDs are score-column indices
         unless logical_blocks supplies a logical token mapping.
     """
-    if scores.ndim != 2 or scores.dtype != jnp.int32:
-        raise ValueError("scores must be a rank-2 array of fp32 score words")
+    is_f32 = scores.dtype == jnp.float32
+    if scores.ndim != 2 or scores.dtype not in (jnp.int32, jnp.float32):
+        raise ValueError("scores must be a rank-2 float32 or int32-word array")
     batch_size, width = scores.shape
     if not 1 <= k <= width:
         raise ValueError("k must be in [1, N]")
@@ -224,12 +226,15 @@ def streaming_topk(
     input_alignment = hbm_alignment if block_size % hbm_alignment == 0 else block_size
     padding = -width % input_alignment
     if padding:
+        pad_val = (
+            jnp.float32(-jnp.inf)
+            if is_f32
+            else jax.lax.bitcast_convert_type(jnp.float32(-jnp.inf), jnp.int32)
+        )
         scores = jnp.pad(
             scores,
             ((0, 0), (0, padding)),
-            constant_values=jax.lax.bitcast_convert_type(
-                jnp.float32(-jnp.inf), jnp.int32
-            ),
+            constant_values=pad_val,
         )
         width += padding
     info = plsc.get_sparse_core_info()
@@ -307,7 +312,7 @@ def streaming_topk(
         out_type=out_type,
         mesh=mesh,
         scratch_types=(
-            pltpu.VMEM((buffers, block_size), jnp.int32),
+            pltpu.VMEM((buffers, block_size), jnp.float32 if is_f32 else jnp.int32),
             pltpu.VMEM((candidate_buffers * capacity,), jnp.float32),
             pltpu.VMEM((candidate_buffers * id_capacity,), jnp.int32),
             pltpu.VMEM((k,), jnp.float32),
@@ -657,23 +662,27 @@ def streaming_topk(
                     copy.start()
 
             def full():
-                move(
-                    scores_ref.at[
+                src = (
+                    scores_ref.at[row, pl.ds(block_id * block_size, block_size)]
+                    if is_f32
+                    else scores_ref.at[
                         pl.ds(row * width + block_id * block_size, block_size)
-                    ],
-                    blocks.at[slot],
+                    ]
                 )
+                move(src, blocks.at[slot])
 
             tail_size = width % block_size
             if tail_size:
 
                 def tail():
-                    move(
-                        scores_ref.at[
+                    src = (
+                        scores_ref.at[row, pl.ds(width - tail_size, tail_size)]
+                        if is_f32
+                        else scores_ref.at[
                             pl.ds(row * width + width - tail_size, tail_size)
-                        ],
-                        blocks.at[slot, pl.ds(0, tail_size)],
+                        ]
                     )
+                    move(src, blocks.at[slot, pl.ds(0, tail_size)])
 
                 if width < block_size:
                     tail()
@@ -681,6 +690,10 @@ def streaming_topk(
                     jax.lax.cond(block_id == num_blocks - 1, tail, full)
             else:
                 full()
+
+        def load_block_f32(slot, start):
+            vec = blocks[slot, pl.ds(start, lanes)]
+            return vec if is_f32 else jax.lax.bitcast_convert_type(vec, jnp.float32)
 
         subcore = jax.lax.axis_index("subcore")
         core = jax.lax.axis_index("core")
@@ -763,16 +776,8 @@ def streaming_topk(
                             0, paired_size, 2 * lanes, carry=count, unroll=loop_unroll
                         )
                         def append_pairs(i, count):
-                            keys0 = jax.lax.bitcast_convert_type(
-                                blocks[slot, pl.ds(chunk * chunk_size + i, lanes)],
-                                jnp.float32,
-                            )
-                            keys1 = jax.lax.bitcast_convert_type(
-                                blocks[
-                                    slot, pl.ds(chunk * chunk_size + (i + lanes), lanes)
-                                ],
-                                jnp.float32,
-                            )
+                            keys0 = load_block_f32(slot, chunk * chunk_size + i)
+                            keys1 = load_block_f32(slot, chunk * chunk_size + i + lanes)
                             raw0 = keys0.view(jnp.uint32)
                             raw1 = keys1.view(jnp.uint32)
                             packed = raw0 >> jnp.uint32(BF16_BITS) | raw1 & jnp.uint32(
@@ -804,11 +809,8 @@ def streaming_topk(
 
                         count = append_pairs
                         if paired_size != chunk_size:
-                            keys = jax.lax.bitcast_convert_type(
-                                blocks[
-                                    slot, pl.ds(chunk * chunk_size + paired_size, lanes)
-                                ],
-                                jnp.float32,
+                            keys = load_block_f32(
+                                slot, chunk * chunk_size + paired_size
                             )
                             ids = offset + paired_size + lane_ids
                             projected = (
@@ -839,10 +841,7 @@ def streaming_topk(
                                 0, chunk_size, lanes, carry=count, unroll=loop_unroll
                             )
                             def append_candidates(i, count):
-                                keys = jax.lax.bitcast_convert_type(
-                                    blocks[slot, pl.ds(chunk * chunk_size + i, lanes)],
-                                    jnp.float32,
-                                )
+                                keys = load_block_f32(slot, chunk * chunk_size + i)
                                 ids = offset + i + lane_ids
                                 if use_float:
                                     cutoff = jnp.full(
@@ -936,9 +935,7 @@ def streaming_topk(
                     unroll=loop_unroll,
                 )
                 def bootstrap(i, count):
-                    keys = jax.lax.bitcast_convert_type(
-                        blocks[0, pl.ds(i, lanes)], jnp.float32
-                    )
+                    keys = load_block_f32(0, i)
                     ids = block_id * block_size + i + lane_ids
                     accept = ids < length
                     if exclude_neg_inf:
@@ -997,7 +994,7 @@ def streaming_topk(
         else ()
     )
     result = kernel(
-        scores.reshape(-1),
+        scores if is_f32 else scores.reshape(-1),
         lengths,
         block_order,
         (logical_blocks,) if mapped else (),
