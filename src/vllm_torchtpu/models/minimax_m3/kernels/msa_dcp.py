@@ -1365,16 +1365,19 @@ def _class_candidates(
     concatenate, column gather and transpose, ~110 us per layer at c48)
     moved 32x the bytes, which the transposing pick kernel then turned back.
 
-    ``index_q [T, G, D]``: ``G > 1`` heads are folded into each request's
-    query rows (`msa.fold_index_heads`), as `msa.partial_block_scores` does.
+    ``index_q [T, G, D]``: the ``G`` heads are folded into each request's
+    query rows token-major (request ``s`` owns rows ``[G * cu[s], G * cu[s +
+    1])``, token ``t``'s head ``h`` at row ``G * t + h``): a reshape, where
+    `msa.fold_index_heads`' head-major rows cost a 4T-row gather (89.5 us
+    per layer at 8K tokens). Rows are scored and picked independently, so
+    the picks are the same bits in either order.
     """
-    num_tokens, num_heads, _ = index_q.shape
-    if num_heads == 1:
-        folded = index_q
-        rows = jnp.arange(num_tokens, dtype=jnp.int32)[None]
-    else:
-        folded, rows = msa.fold_index_heads(index_q, local_lens, cu_q_lens)
-        folded = folded[:, None]
+    num_tokens, num_heads, head_dim = index_q.shape
+    folded = index_q.reshape(num_heads * num_tokens, 1, head_dim)
+    rows = (  # [T, G]
+        num_heads * jnp.arange(num_tokens, dtype=jnp.int32)[:, None]
+        + jnp.arange(num_heads, dtype=jnp.int32)[None, :]
+    )
     folded_cu = num_heads * cu_q_lens
     plan = msa_indexer.class_plan(
         folded,
@@ -1398,12 +1401,14 @@ def _class_candidates(
         (plan.large(), plan.large_block_q, True),
     ):
         # A column's query row sits at offset o of its request's folded rows,
-        # token o mod q_len of it: position = len - q_len + o mod q_len.
+        # token o // G of it: position = len - q_len + o // G. Tile rows
+        # outside the request (never gathered back) clip to its tokens.
         per_tile = functools.partial(msa_indexer.lookup, index=scored.tile_seq)
         row = scored.tile_row0[:, None] + jnp.arange(block_q, dtype=jnp.int32)[None, :]
         offset = row - per_tile(folded_cu[:-1])[:, None]
         q_len = jnp.maximum(per_tile(q_lens), 1)[:, None]
-        col_pos = (per_tile(seq_lens)[:, None] - q_len + offset % q_len).reshape(-1)
+        token = jnp.clip(offset // num_heads, 0, q_len - 1)
+        col_pos = (per_tile(seq_lens)[:, None] - q_len + token).reshape(-1)
         # A class's scores are padded to its worst-case tile count (the large
         # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in
         # its live tiles only.
@@ -1414,16 +1419,17 @@ def _class_candidates(
         )
         picks.append(pack_candidates(s, b))
         # Each head's and token's column in this class (`_class_scores`).
-        start = msa_indexer.lookup(scored.tile_start, seq_of_token)[None]
+        start = msa_indexer.lookup(scored.tile_start, seq_of_token)[:, None]
         off = rows - start
         col = (
-            msa_indexer.lookup(scored.first_tile, seq_of_token)[None] + off // block_q
+            msa_indexer.lookup(scored.first_tile, seq_of_token)[:, None]
+            + off // block_q
         ) * block_q
         cols.append(jnp.clip(col + off % block_q, 0, picks[-1].shape[0] - 1))
     # A head's and token's picks: its large-class column if its request is
     # large, else its small-class one.
     col = jnp.where(
-        msa_indexer.lookup(plan.is_large, seq_of_token)[None],
+        msa_indexer.lookup(plan.is_large, seq_of_token)[:, None],
         picks[0].shape[0] + cols[1],
         cols[0],
     )
@@ -1434,17 +1440,14 @@ def _class_candidates(
         def flat(x):
             return jnp.broadcast_to(x, col.shape).reshape(-1)
 
-        large = flat(msa_indexer.lookup(plan.is_large, seq_of_token)[None])
+        large = flat(msa_indexer.lookup(plan.is_large, seq_of_token)[:, None])
         packed = jnp.where(
             large[:, None], picks[1][flat(cols[1])], picks[0][flat(cols[0])]
         )
     else:
-        packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
-    return (
-        packed.reshape(num_heads, num_tokens, -1)
-        .transpose(1, 0, 2)
-        .reshape(num_tokens, -1)
-    )
+        packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [T * G, 2 * topk]
+    # Gathered in (token, head) order: already the token-major layout.
+    return packed.reshape(num_tokens, -1)
 
 
 def _write_tokens(
