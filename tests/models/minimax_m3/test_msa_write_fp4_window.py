@@ -1,0 +1,123 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Prefill-sized 4-bit MSA writes quantized per run in the write kernel
+(`msa_write.write_fp4_window_runs`), interpret mode: the same cache bytes as
+the XLA quantization (`msa.write_fp4_xla`) for DCP-strided owner pages,
+requests starting mid-page, one to four KV heads, a shared scale page, and
+head-major keys read at lane offsets of one ``[G, T, 3D]`` gather."""
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_fp4, msa_write
+
+PAGE, D, DCP, RANK = 128, 128, 4, 1
+
+
+def _case(rng, heads, q_lens, starts, pages_total=40):
+    """Requests with `q_lens` new tokens at positions from `starts`; a
+    token's logical block goes to DCP rank ``block % DCP``, and only this
+    rank's blocks get a page (the others' tokens are dropped)."""
+    pages, pos = [], []
+    free = list(rng.permutation(np.arange(1, pages_total)))
+    for q, s in zip(q_lens, starts):
+        owned = {}
+        for p in range(s, s + q):
+            block = p // PAGE
+            if block % DCP == RANK and block not in owned:
+                owned[block] = free.pop()
+            pages.append(owned.get(block, msa._DROPPED_PAGE))
+            pos.append(p)
+    kv = rng.integers(0, 256, (pages_total, PAGE // 8, 4, 2 * heads * D), np.uint8)
+    idx = rng.integers(0, 256, (pages_total, PAGE // 8 + 1, 4, D), np.uint8)
+    sc = rng.uniform(0.0, 1.0, (pages_total, msa_fp4.SCALE_ROWS, PAGE)).astype(
+        np.float32
+    )
+    t = len(pos)
+    k = rng.standard_normal((t, heads, D)) * rng.uniform(0.1, 4.0, (t, heads, 1))
+    v = rng.standard_normal((t, heads, D))
+    ik = rng.standard_normal((t, D))
+    k[0, 0] = 0.0  # an all-zero vector: scale 0
+    as_bf16 = lambda x: jnp.asarray(x, jnp.bfloat16)  # noqa: E731
+    return (
+        tuple(jnp.asarray(x) for x in (kv, idx, sc)),
+        (as_bf16(k), as_bf16(v), as_bf16(ik)),
+        jnp.asarray(pages, jnp.int32),
+        jnp.asarray(pos, jnp.int32),
+    )
+
+
+def _assert_same(ref, got):
+    for a, b in zip(ref, got):
+        a, b = msa_fp4.pages_of(a), msa_fp4.pages_of(b)
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+CASES = [
+    (4, [1024], [0], 0),  # one chunk from a page boundary
+    (4, [300, 500, 224], [5000, 77, 1300], 0),  # mid-page starts, 3 requests
+    (2, [640, 128], [129, 0], 4),  # shared scale page rows
+    (1, [544], [3], 2),
+]
+
+
+@pytest.mark.parametrize("heads,q_lens,starts,row0", CASES)
+def test_window_write_bitwise(heads, q_lens, starts, row0):
+    rng = np.random.default_rng(heads * 10 + len(q_lens))
+    caches, (k, v, ik), pages, pos = _case(rng, heads, q_lens, starts)
+    caches = (*caches[:2], msa_fp4.with_row0(caches[2], row0))
+    seqs = len(q_lens) + 1
+    assert msa_write.fp4_window_fits(
+        caches[0], msa_fp4.pages_of(caches[2]), row0,
+        k.transpose(1, 0, 2), v.transpose(1, 0, 2), ik,
+    )  # fmt: skip
+    ref = msa.write_fp4_xla(*caches, k, v, ik, pages, pos, max_num_seqs=seqs,
+                            interpret=True)  # fmt: skip
+    got = msa.write_fp4(*caches, k, v, ik, pages, pos, max_num_seqs=seqs,
+                        interpret=True)  # fmt: skip
+    _assert_same(ref, got)
+    assert msa_fp4.split_scales(got[2])[1] == row0
+    assert not np.array_equal(np.asarray(ref[0]), np.asarray(caches[0]))
+
+
+def test_window_write_head_major_columns():
+    """K and V read at lanes 0 / 128 of one head-major [G, T, 3D] array."""
+    heads = 4
+    rng = np.random.default_rng(7)
+    caches, (k, v, ik), pages, pos = _case(rng, heads, [700, 324], [60, 2000])
+    iq = jnp.asarray(rng.standard_normal(k.shape), jnp.bfloat16)
+    kvq = jnp.concatenate([k, v, iq], axis=-1).transpose(1, 0, 2)  # [G, T, 3D]
+    ref = msa.write_fp4_xla(*caches, k, v, ik, pages, pos, max_num_seqs=3,
+                            interpret=True)  # fmt: skip
+    scale_pages, row0 = msa_fp4.split_scales(caches[2])
+    got = msa_write.write_fp4_window_runs(
+        caches[0], caches[1], scale_pages, row0, kvq, kvq, ik, pages,
+        pos % PAGE, max_runs=msa_write.max_write_runs(k.shape[0], 3, PAGE),
+        k_col=0, v_col=D, interpret=True,
+    )  # fmt: skip
+    _assert_same(ref, got)
+
+
+def test_window_write_fault_caught():
+    """A one-token shift of the window source is caught by the comparison."""
+    heads = 2
+    rng = np.random.default_rng(3)
+    caches, (k, v, ik), pages, pos = _case(rng, heads, [600], [17])
+    ref = msa.write_fp4_xla(*caches, k, v, ik, pages, pos, max_num_seqs=2,
+                            interpret=True)  # fmt: skip
+    got = msa.write_fp4(*caches, jnp.roll(k, 1, axis=0), v, ik, pages, pos,
+                        max_num_seqs=2, interpret=True)  # fmt: skip
+    with pytest.raises(AssertionError):
+        _assert_same(ref, got)
