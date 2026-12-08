@@ -11,60 +11,59 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for .buildkite/scripts/promote_nightly_images.sh."""
+"""Tests for the nightly promotion scripts: GAR (promote_nightly_images.sh) and
+Docker Hub on the release queue (release/promote_nightly_dockerhub.sh)."""
 
 from __future__ import annotations
 
 import json
 import os
 import pathlib
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from command_stubs import (  # noqa: E402
+    agent_calls,
+    docker_calls,
+    read_calls,
+    write_stub,
+)
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / ".buildkite" / "scripts" / "promote_nightly_images.sh"
+_PROMOTE = _REPO_ROOT / ".buildkite" / "scripts" / "promote_nightly_images.sh"
+_DOCKERHUB = _REPO_ROOT / ".buildkite" / "release" / "promote_nightly_dockerhub.sh"
 _GAR = "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu"
 _DIGEST = {t: "sha256:" + c * 64 for t, c in (("ci", "1"), ("dev", "2"), ("prod", "3"))}
-
-_STUB = """#!{python}
-import json, os, pathlib, sys
-args = sys.argv[1:]
-with pathlib.Path(os.environ["TEST_CALL_LOG"]).open("a") as fh:
-    fh.write(json.dumps({{"cmd": {cmd!r}, "args": args}}) + "\\n")
-{body}
-"""
+_DEV_REF = f"{_GAR}/vllm-torchtpu-dev@{_DIGEST['dev']}"
+_PUBLISH_ENV = "PROMOTED_DEV_IMAGE,NIGHTLY_DATE,NIGHTLY_VLLM_REF"
 
 _AGENT = """
-meta = json.loads(os.environ["TEST_META"])
+meta = json.loads(os.environ.get("TEST_META", "{}"))
 if args[:2] == ["meta-data", "get"]:
     print(meta[args[2]])
 """
 
+# imagetools inspect: TEST_LABEL_ERROR fails it; an unset TEST_LABEL_COMMIT
+# means the image doesn't exist; otherwise it's the image's revision label.
 _DOCKER = """
 if args[:3] == ["buildx", "imagetools", "inspect"]:
     fmt = args[args.index("--format") + 1]
     if "Image" in fmt:
-        if os.environ.get("TEST_LKG_ERROR"):
-            print(os.environ["TEST_LKG_ERROR"], file=sys.stderr)
+        if os.environ.get("TEST_LABEL_ERROR"):
+            print(os.environ["TEST_LABEL_ERROR"], file=sys.stderr)
             sys.exit(1)
-        lkg = os.environ.get("TEST_LKG_COMMIT")
-        if lkg is None:
+        commit = os.environ.get("TEST_LABEL_COMMIT")
+        if commit is None:
             print("ERROR: docker.io/x:lkg: not found", file=sys.stderr)
             sys.exit(1)
-        labels = {"org.opencontainers.image.revision": lkg} if lkg else {}
+        labels = {"org.opencontainers.image.revision": commit} if commit else {}
         print(json.dumps({"config": {"Labels": labels}, "rootfs": {}}))
     else:
         print(json.dumps({"digest": os.environ["TEST_HUB_DIGEST"]}))
 """
-
-
-def _stub(bin_dir: pathlib.Path, cmd: str, body: str) -> None:
-    path = bin_dir / cmd
-    path.write_text(_STUB.format(python=sys.executable, cmd=cmd, body=body))
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -83,7 +82,19 @@ def _git(repo: pathlib.Path, *args: str) -> str:
     ).stdout.strip()
 
 
-class TestPromoteNightlyImages(unittest.TestCase):
+def _tags(create: list[str]) -> list[str]:
+    return [create[i + 1] for i, a in enumerate(create) if a == "--tag"]
+
+
+def _creates(calls):
+    return [
+        c
+        for c in docker_calls(calls, "buildx")
+        if c[1] == "imagetools" and c[2] == "create"
+    ]
+
+
+class _ScriptTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = pathlib.Path(self._tmp.name)
@@ -96,36 +107,28 @@ class TestPromoteNightlyImages(unittest.TestCase):
             self.commits.append(_git(self.repo, "rev-parse", "HEAD"))
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        _stub(self.bin, "buildkite-agent", _AGENT)
-        _stub(self.bin, "docker", _DOCKER)
+        write_stub(self.bin, "buildkite-agent", _AGENT)
+        write_stub(self.bin, "docker", _DOCKER)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _run(self, commit: str, lkg: str | None, **env: str):
+    def run_script(self, script, commit, label_commit, **env):
         log = self.tmp / "calls.jsonl"
         log.unlink(missing_ok=True)
-        meta = {
-            "nightly-date": "20261203",
-            "nightly-vllm-ref": "f" * 40,
-            **{
-                f"nightly-candidate-{t}": f"{_GAR}/vllm-torchtpu-{t}@{d}"
-                for t, d in _DIGEST.items()
-            },
-        }
         full_env = {
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "HOME": str(self.tmp),
             "TEST_CALL_LOG": str(log),
-            "TEST_META": json.dumps(meta),
+            "TEST_LOG_ENV": _PUBLISH_ENV,
             "TEST_HUB_DIGEST": _DIGEST["dev"],
             "BUILDKITE_COMMIT": commit,
             **env,
         }
-        if lkg is not None:
-            full_env["TEST_LKG_COMMIT"] = lkg
+        if label_commit is not None:
+            full_env["TEST_LABEL_COMMIT"] = label_commit
         proc = subprocess.run(
-            ["bash", str(_SCRIPT)],
+            ["bash", str(script)],
             cwd=self.repo,
             env=full_env,
             stdin=subprocess.DEVNULL,
@@ -133,40 +136,40 @@ class TestPromoteNightlyImages(unittest.TestCase):
             text=True,
             check=False,
         )
-        calls = [json.loads(line) for line in log.read_text().splitlines()]
-        creates = [
-            c["args"]
-            for c in calls
-            if c["cmd"] == "docker"
-            and c["args"][:3] == ["buildx", "imagetools", "create"]
-        ]
-        metas = [
-            tuple(c["args"][2:4])
-            for c in calls
-            if c["cmd"] == "buildkite-agent" and c["args"][:2] == ["meta-data", "set"]
-        ]
-        return proc, creates, metas
+        return proc, read_calls(log)
 
-    @staticmethod
-    def _tags(create: list[str]) -> list[str]:
-        return [create[i + 1] for i, a in enumerate(create) if a == "--tag"]
 
-    def test_promotes_newer_commit_and_moves_lkg_last(self) -> None:
+class TestPromoteNightlyImages(_ScriptTest):
+    META = {
+        "nightly-date": "20261203",
+        "nightly-vllm-ref": "f" * 40,
+        **{
+            f"nightly-candidate-{t}": f"{_GAR}/vllm-torchtpu-{t}@{d}"
+            for t, d in _DIGEST.items()
+        },
+    }
+
+    def promote(self, commit, lkg, **env):
+        return self.run_script(
+            _PROMOTE, commit, lkg, TEST_META=json.dumps(self.META), **env
+        )
+
+    def test_promotes_newer_commit_and_moves_dev_lkg_last(self) -> None:
         for lkg in ("", self.commits[0], self.commits[2]):
             with self.subTest(lkg=lkg):
-                proc, creates, metas = self._run(self.commits[2], lkg)
+                proc, calls = self.promote(self.commits[2], lkg)
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                creates = _creates(calls)
+                order = ("ci", "prod", "dev") * 2
                 self.assertEqual(len(creates), 6)
-                for create in creates:
+                for create, target in zip(creates, order):
                     self.assertIn("--prefer-index=false", create)
-                # Every copy's source is that target's own tested digest.
-                for create, target in zip(creates, ("ci", "dev", "prod") * 2):
+                    # Every copy's source is that target's own tested digest.
                     self.assertEqual(
                         create[-1], f"{_GAR}/vllm-torchtpu-{target}@{_DIGEST[target]}"
                     )
-                ci_tags = self._tags(creates[0])
                 self.assertEqual(
-                    ci_tags,
+                    _tags(creates[0]),
                     [
                         f"{_GAR}/vllm-torchtpu-ci:latest",
                         f"{_GAR}/vllm-torchtpu-ci:nightly-20261203",
@@ -174,79 +177,117 @@ class TestPromoteNightlyImages(unittest.TestCase):
                         f"{_GAR}/torchtpu-vllm-ci:nightly-20261203",
                     ],
                 )
+                # lkg last, and dev:lkg (the ordering pointer) last of all.
                 self.assertEqual(
-                    [self._tags(c) for c in creates[3:]],
-                    [[f"{_GAR}/vllm-torchtpu-{t}:lkg"] for t in ("ci", "dev", "prod")],
+                    [_tags(c) for c in creates[3:]],
+                    [[f"{_GAR}/vllm-torchtpu-{t}:lkg"] for t in ("ci", "prod", "dev")],
                 )
-                self.assertEqual(metas, [("nightly_date_tag", "nightly-20261203")])
+                # No Docker Hub here: that's the release queue's job.
+                self.assertFalse(any("docker.io" in a for c in creates for a in c))
+                [upload] = agent_calls(calls, "pipeline", "upload")
+                self.assertTrue(
+                    upload["args"][2].endswith("pipeline_nightly_publish.yml")
+                )
+                self.assertEqual(
+                    upload["env"],
+                    {
+                        "PROMOTED_DEV_IMAGE": _DEV_REF,
+                        "NIGHTLY_DATE": "20261203",
+                        "NIGHTLY_VLLM_REF": "f" * 40,
+                    },
+                )
 
     def test_missing_lkg_image_promotes(self) -> None:
-        proc, creates, _ = self._run(self.commits[1], None)
+        proc, calls = self.promote(self.commits[1], None)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertEqual(len(creates), 6)
+        self.assertEqual(len(_creates(calls)), 6)
+
+    def test_older_commit_is_skipped_and_publishes_nothing(self) -> None:
+        proc, calls = self.promote(self.commits[0], self.commits[2])
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("lkg is already the newer", proc.stdout)
+        self.assertEqual(_creates(calls), [])
+        self.assertEqual(agent_calls(calls, "pipeline", "upload"), [])
 
     def test_unreadable_lkg_fails_instead_of_promoting(self) -> None:
-        proc, creates, metas = self._run(
-            self.commits[0], None, TEST_LKG_ERROR="ERROR: unauthorized: denied"
+        proc, calls = self.promote(
+            self.commits[0], None, TEST_LABEL_ERROR="ERROR: unauthorized: denied"
         )
         self.assertEqual(proc.returncode, 1)
         self.assertIn("cannot read", proc.stderr)
-        self.assertEqual(creates, [])
-        self.assertEqual(metas, [])
-
-    def test_older_commit_is_skipped(self) -> None:
-        proc, creates, metas = self._run(self.commits[0], self.commits[2])
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertIn("lkg is already the newer", proc.stdout)
-        self.assertEqual(creates, [])
-        self.assertEqual(metas, [])
+        self.assertEqual(_creates(calls), [])
+        self.assertEqual(agent_calls(calls, "pipeline", "upload"), [])
 
     def test_diverged_history_fails(self) -> None:
         _git(self.repo, "checkout", "-q", "--orphan", "other")
         _git(self.repo, "commit", "-q", "--allow-empty", "-m", "orphan")
         orphan = _git(self.repo, "rev-parse", "HEAD")
-        proc, creates, _ = self._run(self.commits[2], orphan)
+        proc, calls = self.promote(self.commits[2], orphan)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("diverged histories", proc.stderr)
-        self.assertEqual(creates, [])
+        self.assertEqual(_creates(calls), [])
 
-    def test_docker_hub_gets_the_dev_digest(self) -> None:
-        proc, creates, _ = self._run(
-            self.commits[2],
-            "",
-            PUBLISH_DOCKERHUB="1",
-            DOCKERHUB_REPO="vllm/vllm-torchtpu",
-            DOCKERHUB_USERNAME="vllm",
-            DOCKERHUB_TOKEN_VLLM_TORCHTPU="secret",
+
+class TestPromoteNightlyDockerHub(_ScriptTest):
+    def push(self, commit, hub_commit, **env):
+        return self.run_script(
+            _DOCKERHUB,
+            commit,
+            hub_commit,
+            **{
+                "NIGHTLY_DOCKERHUB_IMAGE": _DEV_REF,
+                "NIGHTLY_DATE": "20261203",
+                "NIGHTLY_VLLM_REF": "f" * 40,
+                "DOCKERHUB_TOKEN_VLLM_TORCHTPU": "secret",
+                **env,
+            },
+        )
+
+    def test_copies_the_dev_digest_and_checks_it(self) -> None:
+        for hub in (None, "", self.commits[0], self.commits[2]):
+            with self.subTest(hub=hub):
+                proc, calls = self.push(self.commits[2], hub)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                [create] = _creates(calls)
+                self.assertEqual(
+                    create[-1], f"{_GAR}/vllm-torchtpu-dev@{_DIGEST['dev']}"
+                )
+                self.assertEqual(
+                    _tags(create),
+                    [
+                        f"docker.io/vllm/vllm-torchtpu:nightly-20261203-{self.commits[2][:7]}-fffffff",
+                        "docker.io/vllm/vllm-torchtpu:nightly",
+                    ],
+                )
+
+    def test_scratch_repo(self) -> None:
+        proc, calls = self.push(
+            self.commits[2], None, RELEASE_DOCKERHUB_REPO="someone/scratch"
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertEqual(len(creates), 7)
-        hub = creates[3]
-        self.assertEqual(hub[-1], f"{_GAR}/vllm-torchtpu-dev@{_DIGEST['dev']}")
-        self.assertEqual(
-            self._tags(hub),
-            [
-                f"docker.io/vllm/vllm-torchtpu:nightly-20261203-{self.commits[2][:7]}-fffffff",
-                "docker.io/vllm/vllm-torchtpu:nightly",
-            ],
-        )
+        [create] = _creates(calls)
+        self.assertIn("docker.io/someone/scratch:nightly", _tags(create))
 
-    def test_docker_hub_digest_mismatch_fails_before_lkg(self) -> None:
-        proc, creates, metas = self._run(
-            self.commits[2],
-            "",
-            PUBLISH_DOCKERHUB="1",
-            DOCKERHUB_REPO="vllm/vllm-torchtpu",
-            DOCKERHUB_USERNAME="vllm",
-            DOCKERHUB_TOKEN_VLLM_TORCHTPU="secret",
-            TEST_HUB_DIGEST="sha256:" + "9" * 64,
-        )
+    def test_older_commit_never_moves_nightly_back(self) -> None:
+        proc, calls = self.push(self.commits[0], self.commits[2])
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("already the newer", proc.stdout)
+        self.assertEqual(_creates(calls), [])
+
+    def test_digest_mismatch_fails(self) -> None:
+        proc, _ = self.push(self.commits[2], None, TEST_HUB_DIGEST="sha256:" + "9" * 64)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("not the qualified", proc.stderr)
-        self.assertFalse(
-            any(t.endswith(":lkg") for c in creates for t in self._tags(c))
+
+    def test_needs_a_digest_reference(self) -> None:
+        proc, calls = self.push(
+            self.commits[2],
+            None,
+            NIGHTLY_DOCKERHUB_IMAGE=f"{_GAR}/vllm-torchtpu-dev:lkg",
         )
-        self.assertEqual(metas, [])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not a digest reference", proc.stderr)
+        self.assertEqual(_creates(calls), [])
 
 
 if __name__ == "__main__":

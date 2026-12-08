@@ -71,8 +71,9 @@ steps:
 
   # Only when both children passed. One promotion at a time, and
   # promote_nightly_images.sh skips a commit older than the current lkg, so a
-  # slow run never moves the tags back.
-  - label: ":rocket: Promote qualified images (GAR latest, nightly, lkg; Docker Hub nightly)"
+  # slow run never moves the tags back. It uploads pipeline_nightly_publish.yml
+  # (Docker Hub, the experimental image, the canaries) only when it promoted.
+  - label: ":rocket: Promote qualified images (GAR latest, nightly, lkg)"
     key: promote_nightly_images
     depends_on:
       - qualify_functional
@@ -81,60 +82,5 @@ steps:
     concurrency_group: vllm-torchtpu-nightly-promote
     agents:
       queue: cpu_64_core
-    env:
-      PUBLISH_DOCKERHUB: "1"
-      DOCKERHUB_REPO: "vllm/vllm-torchtpu"
-      DOCKERHUB_USERNAME: "vllm"
-    secrets:
-      - DOCKERHUB_TOKEN_VLLM_TORCHTPU
     commands:
       - bash .buildkite/scripts/promote_nightly_images.sh
-
-  # Built from the promoted dev digest, never a tag another pipeline may have
-  # moved. A run that promoted nothing (an older commit) sets no
-  # nightly_date_tag (meta-data exists exits 100); any other error fails.
-  - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
-    key: publish_nightly_experimental_gar
-    depends_on: promote_nightly_images
-    soft_fail: true
-    agents:
-      queue: cpu_64_core
-    commands:
-      - |
-        rc=0
-        buildkite-agent meta-data exists nightly_date_tag || rc=$$?
-        case "$$rc" in
-          0) BASE_IMAGE="$$(buildkite-agent meta-data get nightly-candidate-dev)" bash .buildkite/scripts/publish_nightly_experimental_gar.sh ;;
-          100) echo "Nothing promoted; skipping." ;;
-          *) echo "meta-data exists nightly_date_tag failed (exit $$rc)" >&2; exit 1 ;;
-        esac
-
-  # The wheel canaries, at the commit just promoted and over its tested dev
-  # image, so their pipeline files and the image agree (setup_docker_env.sh
-  # refuses a base image of another commit). Async: the nightly doesn't wait
-  # on them.
-  - trigger: vllm-torchtpu-canary-torchtpu
-    label: ":hatching_chick: torch-tpu canary over the qualified image"
-    key: canary_torchtpu
-    depends_on: promote_nightly_images
-    async: true
-    build:
-      commit: "${BUILDKITE_COMMIT}"
-      branch: "${BUILDKITE_BRANCH}"
-      message: "torch-tpu canary over qualified ${BUILDKITE_COMMIT}"
-      env:
-        NIGHTLY: "1"
-        BASE_IMAGE_OVERRIDE: "${CANDIDATE_DEV_IMAGE}"
-
-  - trigger: vllm-torchtpu-canary-tpu-sync
-    label: ":hatching_chick: tpu-sync canary over the qualified image"
-    key: canary_tpu_sync
-    depends_on: promote_nightly_images
-    async: true
-    build:
-      commit: "${BUILDKITE_COMMIT}"
-      branch: "${BUILDKITE_BRANCH}"
-      message: "tpu-sync canary over qualified ${BUILDKITE_COMMIT}"
-      env:
-        NIGHTLY: "1"
-        BASE_IMAGE_OVERRIDE: "${CANDIDATE_DEV_IMAGE}"

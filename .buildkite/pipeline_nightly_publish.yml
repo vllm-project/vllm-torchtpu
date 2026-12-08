@@ -1,0 +1,89 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Step 5 of vllm-torchtpu-nightly: what builds on the images just promoted.
+# scripts/promote_nightly_images.sh uploads this file only when it promoted,
+# with PROMOTED_DEV_IMAGE (<registry>/vllm-torchtpu-dev@sha256:...),
+# NIGHTLY_DATE and NIGHTLY_VLLM_REF in its environment; the upload interpolates
+# them and the BUILDKITE_* variables below.
+
+steps:
+  # Docker Hub nightly, from the release queue: only it can read the Docker Hub
+  # token (release/README.md). A build that sets PUBLISH_DOCKERHUB=0 skips it,
+  # and DOCKERHUB_REPO points it at a scratch repository.
+  - trigger: vllm-torchtpu-release
+    label: ":docker: Docker Hub nightly (vllm-torchtpu-release)"
+    key: nightly_dockerhub
+    if: build.env("PUBLISH_DOCKERHUB") != "0"
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: "${BUILDKITE_BRANCH}"
+      message: "Docker Hub nightly for qualified ${BUILDKITE_COMMIT}"
+      env:
+        NIGHTLY_DOCKERHUB_IMAGE: "${PROMOTED_DEV_IMAGE}"
+        NIGHTLY_DATE: "${NIGHTLY_DATE}"
+        NIGHTLY_VLLM_REF: "${NIGHTLY_VLLM_REF}"
+        RELEASE_DOCKERHUB_REPO: "${DOCKERHUB_REPO:-vllm/vllm-torchtpu}"
+
+  # The experimental rvllm image, built from the promoted dev digest, never a
+  # tag another pipeline may have moved.
+  - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
+    key: publish_nightly_experimental_gar
+    soft_fail: true
+    agents:
+      queue: cpu_64_core
+    env:
+      BASE_IMAGE: "${PROMOTED_DEV_IMAGE}"
+      DATE_TAG: "nightly-${NIGHTLY_DATE}"
+    commands:
+      - bash .buildkite/scripts/publish_nightly_experimental_gar.sh
+
+  # The wheel canaries, at the promoted commit and over its tested dev image,
+  # so their pipeline files and the image agree (setup_docker_env.sh refuses a
+  # base image of another commit). Async: the nightly doesn't wait on them.
+  - trigger: vllm-torchtpu-canary-torchtpu
+    label: ":hatching_chick: torch-tpu canary over the qualified image"
+    key: canary_torchtpu
+    async: true
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: "${BUILDKITE_BRANCH}"
+      message: "torch-tpu canary over qualified ${BUILDKITE_COMMIT}"
+      env:
+        NIGHTLY: "1"
+        BASE_IMAGE_OVERRIDE: "${PROMOTED_DEV_IMAGE}"
+
+  - trigger: vllm-torchtpu-canary-tpu-sync
+    label: ":hatching_chick: tpu-sync canary over the qualified image"
+    key: canary_tpu_sync
+    async: true
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: "${BUILDKITE_BRANCH}"
+      message: "tpu-sync canary over qualified ${BUILDKITE_COMMIT}"
+      env:
+        NIGHTLY: "1"
+        BASE_IMAGE_OVERRIDE: "${PROMOTED_DEV_IMAGE}"
+
+  # Refresh the failure summary: after a retried trigger step passes, the one
+  # posted before promotion still says the images were not promoted.
+  - label: ":memo: Refresh the qualification summary"
+    key: annotate_after_promote
+    soft_fail: true
+    agents:
+      queue: cpu
+    secrets:
+      - NIGHTLY_READ_BUILDS_TOKEN
+    commands:
+      - python3 .buildkite/scripts/annotate_nightly_failures.py

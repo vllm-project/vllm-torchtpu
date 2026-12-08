@@ -24,10 +24,13 @@
 #   3. Annotate this build with links to every failed job of either child
 #      (scripts/annotate_nightly_failures.py).
 #   4. Once both pass, copy the tested digests to latest, nightly-YYYYMMDD and
-#      lkg in GAR and to nightly on Docker Hub (scripts/promote_nightly_images.sh).
+#      lkg in GAR (scripts/promote_nightly_images.sh).
+#   5. Only if it promoted: Docker Hub nightly through vllm-torchtpu-release,
+#      the experimental image, and the canaries at this commit.
 #
 # Steps 2-4 are in pipeline_nightly_qualify.yml, which step 1 uploads once it
-# knows the candidate digest. Official releases stay on vllm-torchtpu-release.
+# knows the candidate digest; step 5 is pipeline_nightly_publish.yml, which
+# step 4 uploads. Official releases stay on vllm-torchtpu-release.
 
 steps:
   - label: ":docker: Build candidate images (ci, dev, prod)"
@@ -35,5 +38,10 @@ steps:
     agents:
       queue: cpu_64_core
     timeout_in_minutes: 180
+    # A retry after it passed would build new images and overwrite the
+    # nightly-candidate-* digests that the children were not triggered with.
+    retry:
+      manual:
+        permit_on_passed: false
     commands:
       - bash .buildkite/scripts/build_candidate_images.sh
