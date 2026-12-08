@@ -132,6 +132,11 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
             return swigluoai(acc_gate, acc_up)
         case "silu_and_mul_with_clamp":
             return silu_and_mul_with_clamp(acc_gate, acc_up)
+        case str() if fuse_act.startswith("swiglustep:"):
+            limit = float(fuse_act.split(":")[1])
+            # vLLM SwigluStepAndMul clamps after SiLU, unlike DeepSeek-V4.
+            gate = jnp.minimum(jax.nn.silu(acc_gate), limit)
+            return gate * jnp.clip(acc_up, -limit, limit)
         case str() if fuse_act.startswith("situ:"):
             _, beta, linear_beta = fuse_act.split(":")
             linear_beta = None if linear_beta == "none" else float(linear_beta)
