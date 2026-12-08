@@ -2125,20 +2125,18 @@ class W0:
         """The step's meta words and rowfinite count, kept for ``_drain``."""
         self.program_steps += 1
         got = dict(zip(self.other_roles, outs[4:]))
-        # Every rank reads its meta words (its experts' counts) and checks
-        # ex.fin's liveness (Flash Ruling 148 L711); the rowfinite flags are
+        # Every rank reads its meta words (its experts' counts) and ex.fin,
+        # checking its liveness (Flash Ruling 148 L711) and a step with every
+        # live row non-finite (Flash Ruling 204 L945); the rowfinite flags are
         # the same on every rank, so rank 0 alone names their rows.
         self.watch.name_rows = self.tp is None or int(self.tp.rank_in_group) == 0
-        rowfinite = got.get("rowfinite")
-        if self.watch.fin_live is None and not self.watch.name_rows:
-            rowfinite = None
         self.watch.push(
             self.program_steps,
             d.phase,
             d.req_ids,
             self.k + 1,
             got.get("meta"),
-            rowfinite,
+            got.get("rowfinite"),
         )
 
     def _drain(self) -> None:
@@ -2159,7 +2157,7 @@ class W0:
         if self.watch.disarmed is not None and lines:
             logger.error("q38 W0 disarmed: %s", self.watch.disarmed)
         if before is None and self.watch.disarmed is not None:
-            self._refuse("watch", self.watch.disarmed)
+            self._refuse(self.watch.seen_class or "watch", self.watch.disarmed)
 
     def _any_rank(self, seen: bool) -> bool:
         """Whether any TP rank saw ``seen`` (a max over the TP CPU group; the
@@ -2833,8 +2831,8 @@ class W0:
             "dropping rows at a cap %d "
             "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
             "refuses nothing); timed-out polls on %d; dry runs over the %s ms "
-            "bound %d (wall ms p50 / p99 / max %s over %d); meta not live on %d; "
-            "ex.fin not live on %d of %d "
+            "bound %d (wall ms p50 / p99 / max %s over %d); all rows non-finite on "
+            "%d; meta not live on %d; ex.fin not live on %d of %d "
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
             "largest expert-list entries %d, sorted rows %d (rank 0); refusals by "
             "class %s (strict %d); not loaded %s; disarmed %s",
@@ -2858,6 +2856,7 @@ class W0:
             self.watch.dry_over_steps,
             w0_check.percentiles(self.watch.dry_ms),
             len(self.watch.dry_ms),
+            self.watch.nonfinite_steps,
             self.watch.meta_dead_steps,
             self.watch.fin_dead_steps,
             self.watch.fin_steps,

@@ -616,25 +616,22 @@ def test_step_watch_reads_compares_counter_outputs():
     assert (watch.max_entries, watch.max_sorted) == (143, 3840)
 
 
-def test_rowfinite_read_on_rank_0_only():
+def test_rowfinite_read_on_every_rank_named_on_rank_0():
+    """Every rank reads ex.fin (Flash Ruling 148 L711, Flash Ruling 204 L945),
+    with or without a liveness form; rank 0 alone names the rowfinite rows."""
     w = _w0()
     w.other_roles = ["rowfinite", "meta"]
     pushed = []
     w.watch.push = lambda *a: pushed.append(a)
     d = w0_step.Pending("E", None, 1, "serving", [10], ("r0",))
     outs = ("m", "s", "x", "sel", "FIN", "META")
-    w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
-    w._watch_push(d, outs)
-    assert w.watch.name_rows is False
-    w.tp = SimpleNamespace(rank_in_group=0, world_size=8)
-    w._watch_push(d, outs)
-    assert w.watch.name_rows is True
-    assert [(a[4], a[5]) for a in pushed] == [("META", None), ("META", "FIN")]
-    # With a liveness form every rank reads ex.fin (Flash Ruling 148 L711).
-    w.watch.fin_live = w0_check.FinLive()
-    w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
-    w._watch_push(d, outs)
-    assert pushed[-1][5] == "FIN" and w.watch.name_rows is False
+    for fin_live in (None, w0_check.FinLive()):
+        w.watch.fin_live = fin_live
+        for rank in (3, 0):
+            w.tp = SimpleNamespace(rank_in_group=rank, world_size=8)
+            w._watch_push(d, outs)
+            assert w.watch.name_rows is (rank == 0)
+    assert [(a[4], a[5]) for a in pushed] == [("META", "FIN")] * 4
 
 
 def test_serve_mode_disarms_after_a_refusal_flag_step(monkeypatch):

@@ -502,6 +502,30 @@ def meta_not_live(words) -> str | None:
     return "; ".join(bad) or None
 
 
+# The refusal class of a program step whose ex.fin flags every live row
+# non-finite (Flash Ruling 204 L945). The router then puts every pick on the
+# lowest expert ids, so the ranks that hold none of them write zero counts and
+# the counters' liveness (L711) would name the counters, not the rows.
+ALL_ROWS_NONFINITE = "all_rows_nonfinite"
+
+
+def all_rows_nonfinite(v, live: int) -> bool:
+    """Whether a step's rowfinite words flag every one of its ``live`` live
+    rows non-finite: as flags (lane 0 of [rows, 128], or flat), every live
+    row set and no pad row set; as a count, at least ``live``."""
+    if live <= 0:
+        return False
+    v = np.asarray(v)
+    flags = v[:, 0] if v.ndim == 2 else v.reshape(-1)
+    if flags.size == 0:
+        return False
+    if flags.size == 1:
+        return int(flags[0]) >= live
+    if flags.size < live:
+        return False
+    return bool(np.all(flags[:live] != 0)) and not np.any(flags[live:])
+
+
 @dataclasses.dataclass(frozen=True)
 class FinLive:
     """The value ex.fin's write carries that the engine predicts on every
@@ -588,8 +612,13 @@ class StepWatch:
     logged only), meta words that are not a live write (``meta_not_live``,
     on every rank and step), and ex.fin words unlike the engine's prediction
     (``fin_live``, a ``FinLive``, the form the program's sidecar states).
-    The live rows rowfinite selected out (``rowfinite``: a count, or a flag
-    per row that names the requests) are logged with their requests, a
+    A step whose rowfinite words flag every live row non-finite disarms
+    under its own class (``ALL_ROWS_NONFINITE``, Flash Ruling 204 L945),
+    read on every rank after the timed-out polls and before the caps and the
+    counters' liveness, so the refusal names the rows, not the zero counts
+    they leave on the ranks the router skipped. Short of every live row, the
+    live rows rowfinite selected out (``rowfinite``: a count, or a flag per
+    row that names the requests) are logged with their requests, a
     diagnostic until Compare's two-sided control reads (L706)."""
 
     refusal: CapRefusal | None = None
@@ -621,6 +650,7 @@ class StepWatch:
     overflow_steps: int = 0
     overcap_steps: int = 0
     meta_dead_steps: int = 0
+    nonfinite_steps: int = 0
     fin_steps: int = 0
     fin_dead_steps: int = 0
     rowfinite_steps: int = 0
@@ -630,8 +660,10 @@ class StepWatch:
     max_entries: int = 0
     max_sorted: int = 0
     disarmed: str | None = None
-    # The first over-cap this rank read in the last ``drain``.
+    # The first over-cap this rank read in the last ``drain``, and its
+    # refusal class.
     seen: str | None = None
+    seen_class: str | None = None
     pending: list = dataclasses.field(default_factory=list)
 
     def disarm(self, any_rank: bool) -> None:
@@ -642,9 +674,10 @@ class StepWatch:
                 self.seen or "dropped rows or dead counters read on another rank"
             )
 
-    def _saw(self, why: str) -> None:
+    def _saw(self, why: str, cls: str = "watch") -> None:
         if self.seen is None:
             self.seen = why
+            self.seen_class = cls
 
     def dry_run(self, phase: str, step: int, ms: float) -> str | None:
         """Counts a serving dry run over its bound; returns why it is, None for
@@ -679,7 +712,16 @@ class StepWatch:
         """Reads every pending step's words; returns the lines to log."""
         lines = []
         self.seen = None
+        self.seen_class = None
         for step, phase, req_ids, window, meta, rowfinite in self.pending:
+            live = len(req_ids) * window
+            fin = None if rowfinite is None else np.asarray(to_host(rowfinite))
+            off = (
+                self.fin_live.mismatch(fin, live)
+                if fin is not None and self.fin_live is not None
+                else None
+            )
+            words = None
             if meta is not None:
                 words = np.asarray(to_host(meta)).reshape(-1)
                 entries, rows = int(words[META_ENTRIES]), int(words[META_SORTED])
@@ -706,6 +748,22 @@ class StepWatch:
                         "SparseCore ones); the program is disarmed for the rest of the "
                         "run"
                     )
+            # Lane 0 of an ex.fin write unlike FinLive's prediction (``off``) is
+            # not read as flags.
+            if fin is not None and off is None and all_rows_nonfinite(fin, live):
+                self.nonfinite_steps += 1
+                self._saw(
+                    f"all rows non-finite at {phase} step {step}: ex.fin flags all "
+                    f"{live} live rows non-finite",
+                    ALL_ROWS_NONFINITE,
+                )
+                lines.append(
+                    f"ALL ROWS NON-FINITE {phase} step {step}: ex.fin flags all "
+                    f"{live} live rows non-finite (the step's meta counts the "
+                    "routing of non-finite rows); the program is disarmed for the "
+                    "rest of the run"
+                )
+            if words is not None:
                 why = self.refusal.dropped(words) if self.refusal is not None else None
                 if why:
                     self.overcap_steps += 1
@@ -722,11 +780,9 @@ class StepWatch:
                         f"META NOT LIVE {phase} step {step}: {dead}; the program is "
                         "disarmed for the rest of the run"
                     )
-            if rowfinite is not None:
-                v = np.asarray(to_host(rowfinite))
+            if fin is not None:
                 if self.fin_live is not None:
                     self.fin_steps += 1
-                    off = self.fin_live.mismatch(v, len(req_ids) * window)
                     if off:
                         self.fin_dead_steps += 1
                         self._saw(f"ex.fin not live at {phase} step {step}: {off}")
@@ -736,7 +792,7 @@ class StepWatch:
                         )
                 # A flag a row in lane 0 of [rows, 128] (Compare's ex.fin), or
                 # flat flags, or a count.
-                v = v[:, 0] if v.ndim == 2 else v.reshape(-1)
+                v = fin[:, 0] if fin.ndim == 2 else fin.reshape(-1)
                 rows = np.nonzero(v)[0] if v.size > 1 else np.zeros(0, np.int64)
                 count = int(rows.size) if v.size > 1 else int(v[0])
                 if count and self.name_rows:
