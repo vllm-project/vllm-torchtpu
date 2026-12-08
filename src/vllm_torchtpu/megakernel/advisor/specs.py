@@ -1667,6 +1667,7 @@ class BucketScheduleEntry:
     core_ready_scope: FusionScope = "per_op"
     core_blockers: tuple[str, ...] = ()
     step_floor_kind: StepFloorKind = "single"
+    hbm_pool_overflow: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Serialize `BucketScheduleEntry` to a JSON-compatible dictionary."""

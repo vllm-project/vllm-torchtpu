@@ -2640,7 +2640,6 @@ def _can_coalesce_bucket(
     prev: BucketScheduleEntry,
     entry: RegimeEntry,
     *,
-    prev_hbm_pool_overflow: bool,
     split_from_earlier: bool,
     entry_has_context_split: bool,
 ) -> bool:
@@ -2652,7 +2651,7 @@ def _can_coalesce_bucket(
         prev.recommended_scope,
         prev.recommended_moe_mode,
         prev.num_vmem_splits,
-        prev_hbm_pool_overflow,
+        prev.hbm_pool_overflow,
         prev.verdict,
         prev.core_support,
         prev.core_ready_scope,
@@ -2701,7 +2700,6 @@ def build_bucket_schedule(sweep: AdvisorSweepReport) -> BucketScheduleReport:
     entries: list[BucketScheduleEntry] = []
     can_coalesce = False
     split_from_earlier = False
-    prev_hbm_pool_overflow = False
     for entry in sorted_entries:
         if not _entry_is_bucket_eligible(entry):
             can_coalesce = False
@@ -2719,7 +2717,6 @@ def build_bucket_schedule(sweep: AdvisorSweepReport) -> BucketScheduleReport:
             and _can_coalesce_bucket(
                 prev,
                 entry,
-                prev_hbm_pool_overflow=prev_hbm_pool_overflow,
                 split_from_earlier=split_from_earlier,
                 entry_has_context_split=has_ctx_split,
             )
@@ -2743,7 +2740,6 @@ def build_bucket_schedule(sweep: AdvisorSweepReport) -> BucketScheduleReport:
                 and prev is not None
                 and entry.active_tokens <= prev.max_active_tokens
             )
-            prev_hbm_pool_overflow = entry.hbm_pool_overflow
             entries.append(
                 BucketScheduleEntry(
                     phase=entry.phase,
@@ -2761,6 +2757,7 @@ def build_bucket_schedule(sweep: AdvisorSweepReport) -> BucketScheduleReport:
                     core_ready_scope=entry.core_ready_scope,
                     core_blockers=entry.core_blockers,
                     step_floor_kind=entry.step_floor_kind,
+                    hbm_pool_overflow=entry.hbm_pool_overflow,
                 )
             )
             can_coalesce = True

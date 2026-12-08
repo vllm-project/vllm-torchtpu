@@ -569,6 +569,7 @@ def test_bucket_schedule_invariants_and_json_roundtrip(
     assert hints["core_support"] is advisor_specs.SupportStatus
     assert hints["core_ready_scope"] is advisor.FusionScope
     assert hints["step_floor_kind"] is advisor_specs.StepFloorKind
+    assert hints["hbm_pool_overflow"] is bool
 
     sweep = advisor.advise_regimes(model_slug, chip_name)
     schedule = advisor.build_bucket_schedule(sweep)
@@ -630,6 +631,7 @@ def test_bucket_schedule_invariants_and_json_roundtrip(
                 prev_bucket.core_ready_scope,
                 prev_bucket.core_blockers,
                 prev_bucket.step_floor_kind,
+                prev_bucket.hbm_pool_overflow,
                 prev_bucket.num_vmem_splits,
             ) != (
                 bucket.recommended_scope,
@@ -639,6 +641,7 @@ def test_bucket_schedule_invariants_and_json_roundtrip(
                 bucket.core_ready_scope,
                 bucket.core_blockers,
                 bucket.step_floor_kind,
+                bucket.hbm_pool_overflow,
                 bucket.num_vmem_splits,
             )
         prev_by_group[group_key] = bucket
@@ -650,6 +653,7 @@ def test_bucket_schedule_invariants_and_json_roundtrip(
     assert roundtrip == schedule.to_dict()
     if roundtrip["buckets"]:
         assert "step_floor_kind" in roundtrip["buckets"][0]
+        assert "hbm_pool_overflow" in roundtrip["buckets"][0]
 
 
 def test_bucket_schedule_excludes_all_oom_and_preserves_verdicts() -> None:
@@ -2658,9 +2662,9 @@ def test_bucket_schedule_splits_and_context_boundaries_no_coalesce() -> None:
         dataclasses.replace(base_sweep, regimes=(no_ovf_row, ovf_row))
     )
     assert [
-        (bucket.min_active_tokens, bucket.max_active_tokens)
+        (bucket.min_active_tokens, bucket.max_active_tokens, bucket.hbm_pool_overflow)
         for bucket in ovf_sched.buckets
-    ] == [(tok_16, tok_16), (tok_32, tok_32)]
+    ] == [(tok_16, tok_16, False), (tok_32, tok_32, True)]
 
     multi_ctx_entries = (
         dataclasses.replace(
@@ -2961,3 +2965,54 @@ def test_single_scope_band_svg_domain_uses_step_bound_not_strict_floor() -> None
     circle_xs = [float(node.attrib["cx"]) for node in elements if node.tag == "circle"]
     x_start = min(grid_xs)
     assert min(circle_xs) - x_start < max_left_offset_px
+
+
+def test_bucket_schedule_emits_hbm_pool_overflow_in_json(tmp_path: Path) -> None:
+    """Verify bucket schedules preserve and serialize `hbm_pool_overflow`."""
+    decode_overflow_tokens = 150
+    verify_overflow_tokens = 600
+    sweep = advisor.advise_regimes("qwen3.5-397b", "tpu7x")
+    eligible_rows = [
+        entry
+        for entry in sweep.regimes
+        if entry.hbm_fits
+        and not entry.verdict.startswith("invalid_config(")
+        and entry.max_vmem_tokens > 0
+    ]
+    rows_by_key: dict[tuple[str, str, int], list[advisor_specs.RegimeEntry]] = {}
+    for row in eligible_rows:
+        rows_by_key.setdefault((row.phase, row.layout, row.active_tokens), []).append(
+            row
+        )
+
+    schedule = advisor.build_bucket_schedule(sweep)
+    out_path = tmp_path / "buckets.json"
+    advisor.write_bucket_schedule(sweep, out_path)
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    json_buckets = payload["buckets"]
+    assert len(json_buckets) == len(schedule.buckets)
+
+    for bucket, json_bucket in zip(schedule.buckets, json_buckets, strict=True):
+        matching_rows = [
+            row
+            for tok in range(bucket.min_active_tokens, bucket.max_active_tokens + 1)
+            for row in rows_by_key.get((bucket.phase, bucket.layout, tok), [])
+            if row.effective_context <= bucket.effective_context
+        ]
+        assert matching_rows
+        expected_overflow_flags = {row.hbm_pool_overflow for row in matching_rows}
+        assert len(expected_overflow_flags) == 1
+        expected_overflow = next(iter(expected_overflow_flags))
+        assert bucket.hbm_pool_overflow is expected_overflow
+        assert json_bucket["hbm_pool_overflow"] is expected_overflow
+
+    overflow_buckets = [b for b in json_buckets if b["hbm_pool_overflow"] is True]
+    non_overflow_buckets = [b for b in json_buckets if b["hbm_pool_overflow"] is False]
+    assert overflow_buckets
+    assert non_overflow_buckets
+    overflow_keys = {
+        (b["phase"], b["min_active_tokens"], b["max_active_tokens"])
+        for b in overflow_buckets
+    }
+    assert ("decode", decode_overflow_tokens, decode_overflow_tokens) in overflow_keys
+    assert ("verify", verify_overflow_tokens, verify_overflow_tokens) in overflow_keys
