@@ -30,37 +30,37 @@ class MetadataTest(parameterized.TestCase):
             "standard_decode",
             256,
             16,
-            40704,
+            81664,
         ),
         (
             "batched_decode_bs4",
             256,
             64,
-            36608,
+            77568,
         ),
         (
             "prefill_chunk",
             1,
             64,
-            42240,
+            83200,
         ),
         (
             "ragged_prefill_batch",
             64,
             32,
-            41472,
+            82432,
         ),
         (
             "small_batch",
             4,
             8,
-            42240,
+            83200,
         ),
         (
             "long_context_64k",
             128,
             128,
-            36736,
+            77696,
         ),
     )
     def test_generate_max_steps(
@@ -893,3 +893,23 @@ class SmemBudgetCheckTest(absltest.TestCase):
 
 if __name__ == "__main__":
     absltest.main()
+
+
+class SmemBudgetV7xTest(absltest.TestCase):
+    """The step budget on a 1 MiB SMEM: a fixed margin, not half of it."""
+
+    def setUp(self):
+        super().setUp()
+        v7x = mock.Mock(smem_capacity_bytes=1024 * 1024, num_lanes=128)
+        patcher = mock.patch.object(metadata.pltpu, "get_tpu_info", return_value=v7x)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_dcp2_block256_16_seqs_1m_fits(self):
+        # PP4xTP2xDCP2 prefill: 1M tokens / (256 x 2) = 2048 pages per seq.
+        self.assertEqual(metadata.generate_max_steps(16, 2048), 72320)
+        metadata._check_smem_budget(32768, 16, 2048, 256, 2)
+
+    def test_over_budget_still_rejected(self):
+        with self.assertRaisesRegex(ValueError, "smem holds 72320"):
+            metadata._check_smem_budget(73728, 16, 2048, 256, 2)

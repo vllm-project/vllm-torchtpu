@@ -124,7 +124,7 @@ def generate_max_steps(
 
     tpu_info = pltpu.get_tpu_info()
     smem_limit_bytes = tpu_info.smem_capacity_bytes - (32 * 1024)
-    smem_limit_bytes //= 2  # Use half of the SMEM for metadata.
+    smem_limit_bytes -= 16 * 1024  # Margin for Mosaic's own SMEM; overflow fails at compile time.
     available_bytes = max(0, smem_limit_bytes - fixed_bytes)
 
     # MetadataRef contains 3 int32 arrays (batch_tile_idx, bq_idx, bkv_idx)
