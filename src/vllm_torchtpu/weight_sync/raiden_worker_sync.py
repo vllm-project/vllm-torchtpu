@@ -947,6 +947,115 @@ class RaidenWorkerSync:
                     n,
                 )
 
+    def dump_installed(self, root: str, *, round_index: int, scope: str = "all") -> str:
+        """Write this rank's bound tensors, as installed, to
+        `<root>/round<N>/rank<tp_rank>.pt` plus a JSON manifest (debug).
+
+        Staged fp4 experts are read back from the parameter (uint8 bytes of
+        `float4_e2m1fn_x2`, low nibble = even N); others as stored. With scope
+        "experts", only routed experts, their scales and the non-layer tensors
+        (embeddings, lm_head, final norm) are written.
+        """
+        import json
+        import os
+
+        if self._bound_model is None:
+            raise RuntimeError(f"{self.job_name}: bind() must run before a dump.")
+        out_dir = os.path.join(root, f"round{round_index}")
+        os.makedirs(out_dir, exist_ok=True)
+        params = dict(self._bound_model.named_parameters(remove_duplicate=False))
+        tensors: dict[str, torch.Tensor] = {}
+        entries = []
+        t0 = time.monotonic()
+        for v in self.variables:
+            if scope == "experts" and not (
+                ".routed_experts." in v.name or ".layers." not in v.name
+            ):
+                continue
+            param = params.get(v.name)
+            src = v.tensor if param is None else param.detach()
+            if src.dtype == FP4_PACKED_DTYPE:
+                data = _fp4_to_bytes(src).cpu()
+                kind = "fp4_x2_bytes"
+            else:
+                data = src.cpu()
+                kind = "raw"
+            tensors[v.name] = data.contiguous()
+            entries.append(
+                {
+                    "name": v.name,
+                    "kind": kind,
+                    "dtype": str(data.dtype),
+                    "param_dtype": str(src.dtype),
+                    "shape": list(data.shape),
+                    "global_shape": list(v.global_shape),
+                    "shard_dim": v.shard_dim,
+                    "num_shards": v.num_shards,
+                    "shard_domain": v.shard_domain,
+                    "staged_fp4": v.staged_fp4,
+                }
+            )
+        from vllm_torchtpu.utils import ep_rank as compute_ep_rank
+
+        manifest = {
+            "job_name": self.job_name,
+            "round": round_index,
+            "scope": scope,
+            "tp_rank": self.tp_rank,
+            "tp_size": self.tp_size,
+            "dp_rank": self.dp_rank,
+            "dp_size": self.dp_size,
+            "ep_rank": compute_ep_rank(
+                dp_rank=self.dp_rank, tp_rank=self.tp_rank, tp_size=self.tp_size
+            ),
+            "tensors": entries,
+        }
+        base = os.path.join(out_dir, f"rank{self.tp_rank}")
+        torch.save(tensors, base + ".pt.tmp")
+        os.replace(base + ".pt.tmp", base + ".pt")
+        with open(base + ".json", "w") as f:
+            json.dump(manifest, f, indent=1)
+        logger.warning(
+            "[raiden_dump] %s: wrote %d tensors (round %d) to %s.pt in %.1fs.",
+            self.job_name,
+            len(entries),
+            round_index,
+            base,
+            time.monotonic() - t0,
+        )
+        return base
+
+    def load_dump(self, path: str) -> int:
+        """Install a `dump_installed` rank file into the bound model (debug).
+        Returns the number of tensors installed."""
+        if self._bound_model is None:
+            raise RuntimeError(f"{self.job_name}: bind() must run before a load.")
+        tensors = torch.load(path, map_location="cpu")
+        params = dict(self._bound_model.named_parameters(remove_duplicate=False))
+        n = 0
+        with torch.no_grad():
+            for name, data in tensors.items():
+                param = params[name]
+                if param.dtype == FP4_PACKED_DTYPE:
+                    new = _bytes_to_fp4(data.to(param.device))
+                else:
+                    new = data.to(device=param.device, dtype=param.dtype)
+                if tuple(new.shape) != tuple(param.shape):
+                    raise RuntimeError(
+                        f"{name}: dump {tuple(new.shape)} != "
+                        f"param {tuple(param.shape)}."
+                    )
+                if param.device.type == "tpu" or param.dtype != FP4_PACKED_DTYPE:
+                    param.data.copy_(new)
+                else:
+                    param.data.view(torch.uint8).copy_(new.view(torch.uint8))
+                n += 1
+        if any(p.device.type == "tpu" for p in params.values()):
+            from vllm_torchtpu.utils import synchronize_device
+
+            synchronize_device()
+        return n
+
     def _install_staged(self, staged: list[BoundVariable]) -> None:
         assert self._bound_model is not None
         params = dict(self._bound_model.named_parameters(remove_duplicate=False))
@@ -1179,6 +1288,8 @@ class RaidenWeightTransferEngine(
         self._h2d_completed_in_session: bool = False
         self._weight_update_failed: bool = False
         self._last_checksums: dict[str, float | int] = {}
+        # Completed weight-update rounds (debug dump trigger).
+        self._rounds = 0
 
     def set_sharding_coords(self, coords: ShardingCoords) -> None:
         """Record worker-resolved sharding coordinates prior to binding."""
@@ -1388,6 +1499,13 @@ class RaidenWeightTransferEngine(
 
             if envs.VTT_RAIDEN_DIGEST:
                 self._sync.log_expert_digests("finish")
+            self._rounds += 1
+            if envs.VTT_RAIDEN_DUMP and self._rounds == envs.VTT_RAIDEN_DUMP_ROUND:
+                self._sync.dump_installed(
+                    envs.VTT_RAIDEN_DUMP,
+                    round_index=self._rounds,
+                    scope=envs.VTT_RAIDEN_DUMP_SCOPE,
+                )
         self._weight_update_active = False
         self._h2d_completed_in_session = False
 
