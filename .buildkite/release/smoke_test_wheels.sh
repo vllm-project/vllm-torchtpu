@@ -22,7 +22,8 @@
 #
 # The CI image has vllm and vllm_torchtpu installed from source and names the
 # checkout in PYTHONPATH. So the script clears PYTHONPATH, works outside the
-# checkout, and stops unless both packages are the venv's.
+# checkout, and stops unless both packages are the venv's. The checks written
+# in Python are in wheel_smoke.py.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -64,26 +65,8 @@ export PATH="${VENV}/bin:${PATH}"
 echo "--- :mag: The packages that run are the venv's"
 [[ "$(command -v vllm)" == "${VENV}/bin/vllm" ]] \
     || die "vllm on PATH is '$(command -v vllm)', not the venv's."
-python3 - "${VENV}" "${VERSION}" <<'EOF'
-import importlib.metadata
-import importlib.util
-import os
-import sys
-
-venv, version = os.path.realpath(sys.argv[1]), sys.argv[2]
-for module in ("vllm", "vllm_torchtpu"):
-    # find_spec locates the package without importing it.
-    spec = importlib.util.find_spec(module)
-    origin = os.path.realpath(spec.origin) if spec and spec.origin else None
-    print(f"{module}: {origin}")
-    if origin is None or not origin.startswith(venv + os.sep):
-        sys.exit(f"ERROR: {module} is not installed in the venv ({origin}).")
-for dist in ("vllm-torchtpu", "vllm-torchtpu-core"):
-    found = importlib.metadata.version(dist)
-    print(f"{dist}=={found}")
-    if found != version:
-        sys.exit(f"ERROR: {dist} is {found}, not {version}.")
-EOF
+# With the venv's Python, which is the one on PATH now.
+python3 "${SCRIPT_DIR}/wheel_smoke.py" check_venv "${VENV}" "${VERSION}"
 echo "vllm serve runs from the venv's wheels: $(command -v vllm)"
 
 echo "+++ :rocket: Serving from the venv (run_benchmarks.sh --config ${CONFIG})"
@@ -93,24 +76,4 @@ bash "${REPO_ROOT}/scripts/vllm/benchmarking/run_benchmarks.sh" \
 # run_benchmarks.sh fails when the server dies, not when requests fail
 # (`vllm bench serve` exits 0 either way), so read the result files.
 echo "--- :white_check_mark: Requests completed"
-python3 - "${RESULTS}" <<'EOF'
-import json
-import pathlib
-import sys
-
-# <cell>.json is a measured run; <cell>.warmupN.json and <cell>.profile.json
-# are not.
-results = sorted(
-    path
-    for path in pathlib.Path(sys.argv[1]).glob("isl*_osl*_c*.json")
-    if path.name.count(".") == 1
-)
-if not results:
-    sys.exit(f"ERROR: no result file in {sys.argv[1]}.")
-for path in results:
-    result = json.loads(path.read_text(encoding="utf-8"))
-    completed, prompts = result.get("completed"), result.get("num_prompts")
-    print(f"{path.name}: {completed} of {prompts} requests completed")
-    if not prompts or completed != prompts:
-        sys.exit(f"ERROR: {path.name}: not every request completed.")
-EOF
+python3 "${SCRIPT_DIR}/wheel_smoke.py" check_results "${RESULTS}"

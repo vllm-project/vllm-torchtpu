@@ -24,12 +24,14 @@ import contextlib
 import importlib
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -41,12 +43,18 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BUILDKITE = _REPO_ROOT / ".buildkite"
 _SCRIPTS_DIR = _BUILDKITE / "scripts"
 
-_spec = importlib.util.spec_from_file_location(
-    "wheel_utils", _SCRIPTS_DIR / "wheel_utils.py"
-)
-assert _spec is not None and _spec.loader is not None
-wheel_utils = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(wheel_utils)
+
+def _load(path: pathlib.Path) -> types.ModuleType:
+    """The module in `path`, run without an entry in sys.modules."""
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+wheel_utils = _load(_SCRIPTS_DIR / "wheel_utils.py")
+wheel_smoke = _load(_BUILDKITE / "release" / "wheel_smoke.py")
 
 # A buildkite-agent that keeps meta-data as files under $STUB_DIR/meta and logs
 # each call with the directory it was made from.
@@ -360,7 +368,7 @@ class TestWheelLaneScripts(unittest.TestCase):
             path.write_text(body, encoding="utf-8")
             path.chmod(0o755)
         root = self._tree(
-            ["release/smoke_test_wheels.sh"],
+            ["release/smoke_test_wheels.sh", "release/wheel_smoke.py"],
             {
                 "release/lib.sh": _FAKE_LIB,
                 "../scripts/vllm/benchmarking/run_benchmarks.sh": _FAKE_BENCH,
@@ -454,6 +462,119 @@ class TestWheelLaneScripts(unittest.TestCase):
                 self.assertIn(error, failed.stderr)
                 self.assertNotIn("runs from the venv's wheels", failed.stdout)
                 self.assertEqual(self._log("bench.log"), "")
+
+    def test_check_results_wants_every_request_of_every_measured_run(self) -> None:
+        results = self.tmp / "results"
+        results.mkdir()
+
+        def check() -> str:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                wheel_smoke.check_results(str(results))
+            return out.getvalue()
+
+        def write(name: str, **result: int) -> None:
+            (results / name).write_text(json.dumps(result), encoding="utf-8")
+
+        with self.assertRaisesRegex(SystemExit, "no result file in"):
+            check()
+        # Neither a warmup nor a profile run is a measured one, and config.json
+        # is not a result.
+        write("isl1024_osl1024_c8.warmup1.json", completed=0, num_prompts=320)
+        write("isl1024_osl1024_c8.profile.json", completed=0, num_prompts=8)
+        write("config.json")
+        with self.assertRaisesRegex(SystemExit, "no result file in"):
+            check()
+
+        write("isl1024_osl1024_c8.json", completed=320, num_prompts=320)
+        write("isl512_osl128_c4.json", completed=16, num_prompts=16)
+        self.assertEqual(
+            check().splitlines(),
+            [
+                "isl1024_osl1024_c8.json: 320 of 320 requests completed",
+                "isl512_osl128_c4.json: 16 of 16 requests completed",
+            ],
+        )
+
+        for result, name in (
+            ({"completed": 15, "num_prompts": 16}, "fewer completed"),
+            ({"completed": 16}, "no request count"),
+            ({"completed": 0, "num_prompts": 0}, "no requests"),
+        ):
+            with self.subTest(name):
+                write("isl512_osl128_c4.json", **result)
+                with self.assertRaisesRegex(
+                    SystemExit, r"isl512_osl128_c4\.json: not every request completed"
+                ):
+                    check()
+
+    def test_check_venv_wants_the_wheels_packages_from_the_venv(self) -> None:
+        # In another Python, as the script runs it: where a package loads from
+        # is a property of the interpreter that asks.
+        venv = self.tmp / "venv"
+        elsewhere = self.tmp / "image"
+
+        def package(root: pathlib.Path, module: str) -> None:
+            (root / module).mkdir(parents=True)
+            (root / module / "__init__.py").touch()
+
+        def distribution(name: str, version: str) -> None:
+            info = venv / "site" / f"{name.replace('-', '_')}-{version}.dist-info"
+            info.mkdir(parents=True)
+            (info / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+                encoding="utf-8",
+            )
+
+        def check(*path: pathlib.Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(_BUILDKITE / "release" / "wheel_smoke.py"),
+                    "check_venv",
+                    str(venv),
+                    "1.2.3",
+                ],
+                env={**self.env, "PYTHONPATH": os.pathsep.join(map(str, path))},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        package(venv / "site", "vllm")
+        package(elsewhere, "vllm_torchtpu")
+        distribution("vllm-torchtpu", "1.2.3")
+        # vllm_torchtpu loads, but from outside the venv.
+        outside = check(venv / "site", elsewhere)
+        self.assertNotEqual(outside.returncode, 0)
+        self.assertRegex(
+            outside.stderr, r"ERROR: vllm_torchtpu is not installed in the venv \(\S+"
+        )
+
+        package(venv / "site", "vllm_torchtpu")
+        distribution("vllm-torchtpu-core", "1.2.2")
+        old = check(venv / "site", elsewhere)
+        self.assertNotEqual(old.returncode, 0)
+        self.assertIn("ERROR: vllm-torchtpu-core is 1.2.2, not 1.2.3.", old.stderr)
+
+        shutil.rmtree(venv / "site" / "vllm_torchtpu_core-1.2.2.dist-info")
+        distribution("vllm-torchtpu-core", "1.2.3")
+        done = check(venv / "site", elsewhere)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertRegex(
+            done.stdout, r"(?m)^vllm_torchtpu: \S+/venv/site/vllm_torchtpu/"
+        )
+        self.assertIn("vllm-torchtpu-core==1.2.3", done.stdout)
+
+        # An unknown command names the two there are.
+        unknown = subprocess.run(
+            [sys.executable, str(_BUILDKITE / "release" / "wheel_smoke.py"), "nope"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("{check_venv|check_results}", unknown.stderr)
 
     def test_lane_smoke_tests_the_wheels_on_a_tpu_after_the_check(self) -> None:
         doc = yaml.safe_load(
