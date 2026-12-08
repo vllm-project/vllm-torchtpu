@@ -167,13 +167,32 @@ def _fused_col_rules(
     along the per-rank width axis so TP sharding stays contiguous.
     """
     is_matrix = len(tail) == 1
+    has_mixed_tmp = any(k.startswith(TMP_KEY_PREFIX) for k in src_keys) and any(
+        not k.startswith(TMP_KEY_PREFIX) for k in src_keys
+    )
     if tp_size == 1:
+        prefix_rules: list[dict[str, Any]] = []
+        eff_src_keys = src_keys
+        if has_mixed_tmp:
+            eff_src_keys = []
+            for idx, src_k in enumerate(src_keys):
+                if src_k.startswith(TMP_KEY_PREFIX):
+                    eff_src_keys.append(src_k)
+                else:
+                    tmp_k = f"{TMP_KEY_PREFIX}{name}:seg{idx}"
+                    prefix_rules.append(_rule([src_k], [tmp_k], []))
+                    eff_src_keys.append(tmp_k)
         ops: list[OpSpec] = (
-            [{"concat": {"axis": 0, "sizes": seg_sizes}}] if len(src_keys) > 1 else []
+            [{"concat": {"axis": 0, "sizes": seg_sizes}}]
+            if len(eff_src_keys) > 1
+            else []
         )
         if flipped:
             ops.append({"transpose": {"axes": [1, 0]}})
-        return [_rule(src_keys, [name], ops, [None] * (1 + len(tail)))]
+        return [
+            *prefix_rules,
+            _rule(eff_src_keys, [name], ops, [None] * (1 + len(tail))),
+        ]
 
     sharding: list[str | None] = (
         ([None, "tp"] if flipped else ["tp", None])
@@ -182,7 +201,14 @@ def _fused_col_rules(
     )
     # Fast path for equal-width, non-replicated segments (e.g. gate_up_proj):
     # concat on axis 0, then interleave [seg, tp, local_w] -> [tp, seg, local_w].
-    if len(set(seg_sizes)) == 1 and all(r == 1 for r in reps) and len(src_keys) > 1:
+    # Skip when src_keys mixes __tmp__:* and real keys so invert_manifest() does
+    # not produce a rule whose target_keys mix temporary and real keys.
+    if (
+        len(set(seg_sizes)) == 1
+        and all(r == 1 for r in reps)
+        and len(src_keys) > 1
+        and not has_mixed_tmp
+    ):
         local_w = _exact_div(seg_sizes[0], tp_size, f"{name} segment width")
         ops = [
             {"concat": {"axis": 0, "sizes": seg_sizes}},
