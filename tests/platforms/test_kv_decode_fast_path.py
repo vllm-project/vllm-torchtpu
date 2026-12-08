@@ -61,12 +61,19 @@ _PATCHED = (
 )
 
 
-@pytest.fixture
-def served_patches(monkeypatch):
+@pytest.fixture(
+    params=[
+        pytest.param((False, False), id="retention_off"),
+        pytest.param((True, False), id="retention_on"),
+        pytest.param((True, True), id="pin_hit"),
+    ]
+)
+def served_patches(request, monkeypatch):
     """The engine core's KV patches as served, plus the fast path."""
     import vllm_torchtpu
     from vllm_torchtpu.core import mamba_checkpoint_retention
 
+    retention, pin_hit = request.param
     for owner, name in _PATCHED:
         cur = getattr(owner, name, False)
         monkeypatch.setattr(
@@ -75,7 +82,9 @@ def served_patches(monkeypatch):
             inspect.unwrap(cur) if callable(cur) else cur,
             raising=False,
         )
-    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
+    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
+    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1" if retention else "0")
+    monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "1" if pin_hit else "0")
     monkeypatch.setenv("VLLM_TPU_KV_DECODE_FAST_PATH", "1")
     vllm_torchtpu._patch_vllm_same_step_prefix_hits()
     mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
@@ -148,11 +157,25 @@ def test_fast_path_replay_matches_upstream_every_step(
     )
 
 
-def test_fingerprints_cover_every_function_the_thresholds_encode():
-    names = set(fast_path._FINGERPRINTS)
+def test_fingerprints_cover_every_function_the_thresholds_encode(monkeypatch):
+    import vllm_torchtpu
+    from vllm_torchtpu.core import mamba_checkpoint_retention
+
+    for owner, name in _PATCHED:
+        cur = getattr(owner, name, False)
+        monkeypatch.setattr(
+            owner,
+            name,
+            inspect.unwrap(cur) if callable(cur) else cur,
+            raising=False,
+        )
+    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
+    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
+    vllm_torchtpu._patch_vllm_same_step_prefix_hits()
+    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    assert fast_path._FINGERPRINTS
     assert all(value for value in fast_path._FINGERPRINTS.values())
-    for name in fast_path._analysed_functions():
-        assert name in names
+    assert set(fast_path._analysed_functions()) == set(fast_path._FINGERPRINTS)
 
 
 def test_fingerprints_match_installed_vllm(monkeypatch):
@@ -301,3 +324,80 @@ def test_fast_path_single_token_steps_match_at_every_boundary(
         check(step)
     # Every threshold was crossed and most steps skipped the groups.
     assert counts["get_num_blocks_to_allocate"] < 2_300 / 4
+
+
+def test_pop_blocks_for_free_and_remove_skipped_blocks_invalidate_plan(
+    served_patches, monkeypatch
+):
+    """Explicit plan invalidation on remove_skipped_blocks and pop_blocks_for_free."""
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.request import Request, RequestStatus
+
+    config, scheduler_block, hash_block = replay.served_kv_cache_config(
+        monkeypatch, 4_000
+    )
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(hash_block, sha256)
+    managers, requests = [], []
+    for enabled in (True, False):
+        manager = replay.make_manager(config, scheduler_block, hash_block)
+        if not enabled:
+            manager.__dict__[fast_path._STATE] = None
+        managers.append(manager)
+        requests.append(
+            Request(
+                "r",
+                list(range(6_000)),
+                SamplingParams(max_tokens=100),
+                None,
+                block_hasher=hasher,
+            )
+        )
+
+    for manager, req in zip(managers, requests):
+        start = 0
+        while start < 6_000:
+            end = min(6_000, start + scheduler_block)
+            assert (
+                manager.allocate_slots(req, end - start, num_lookahead_tokens=3)
+                is not None
+            )
+            req.num_computed_tokens = start = end
+        req.status = RequestStatus.RUNNING
+        req.append_output_token_ids(10_000)
+        manager.cache_blocks(req, req.num_computed_tokens)
+
+    state = fast_path._state(managers[0])
+    assert state is not None
+    # One steady decode step ensures the plan is cached in every retention mode.
+    for manager, req in zip(managers, requests):
+        assert manager.allocate_slots(req, 1, num_lookahead_tokens=3) is not None
+        req.num_computed_tokens += 1
+        req.append_output_token_ids(10_001)
+        manager.cache_blocks(req, req.num_computed_tokens)
+    assert "r" in state.plans
+
+    for manager, req in zip(managers, requests):
+        manager.remove_skipped_blocks(req.request_id, req.num_computed_tokens)
+    assert "r" not in state.plans
+
+    for manager, req in zip(managers, requests):
+        assert manager.allocate_slots(req, 1, num_lookahead_tokens=3) is not None
+        req.num_computed_tokens += 1
+        req.append_output_token_ids(10_002)
+        manager.cache_blocks(req, req.num_computed_tokens)
+    assert "r" in state.plans
+
+    world_states = []
+    for manager in managers:
+        world = replay.World.__new__(replay.World)
+        world.kv, world.log = manager, []
+        world_states.append(replay.snapshot(world))
+    assert world_states[0] == world_states[1]
+
+    blocks_fast = managers[0].pop_blocks_for_free(requests[0])
+    blocks_base = managers[1].pop_blocks_for_free(requests[1])
+    assert "r" not in state.plans
+    assert [b.block_id for b in blocks_fast] == [b.block_id for b in blocks_base]
