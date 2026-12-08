@@ -152,6 +152,47 @@ def _unpack_qkv_2d(
     return act_scratch_ref.at[:, : cfg.chunk_size]
 
 
+def _picks_conv_state(cfg: config.GDNConfig) -> bool:
+    """Whether a tile reads its conv state at its real size (`_pick_conv_state`)
+    instead of `causal_conv1d`'s select over every row: one sequence, one
+    window position, conv input rows in an f32 VMEM ref. Part of the
+    VLLM_TPU_GDN_DIRECT_SOLVE prefill stack."""
+    return (
+        envs.VLLM_TPU_GDN_DIRECT_SOLVE
+        and cfg.mode == config.GDNMode.PER_SEQ
+        and cfg.seq_tile_size == 1
+        and cfg.window_size == 1
+        and not cfg.raw_qkv
+        and not cfg.uses_factored_window
+    )
+
+
+def _pick_conv_state(
+    real_size: jax.Array,  # scalar
+    prev_conv: jax.Array,  # [1, prev_kernel_size, 1, dim] f32
+    rows_ref: jax.Ref,  # [1, >= chunk, 1, dim]: the tile's conv input rows
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """`compute_conv1d.causal_conv1d`'s window-1 conv state of one sequence
+    tile, read at the tile's real size instead of selected over every row.
+
+    Row j of the state is row `c + j` of concat(prev_conv, rows) with
+    c = real_size for 0 < real_size < chunk, else chunk (a full tile, or an
+    empty one, keeps the static last rows like the select loop).
+    """
+    kprev = cfg.prev_kernel_size
+    full = (real_size <= 0) | (real_size >= cfg.chunk_size)
+    c = jnp.where(full, cfg.chunk_size, real_size)
+    state_rows = []
+    for j in range(kprev):
+        i = c + j
+        row = rows_ref[0, pl.ds(jnp.maximum(i - kprev, 0), 1)].astype(jnp.float32)
+        for p in range(1, kprev):
+            row = jnp.where(i == p, prev_conv[0, p : p + 1], row)
+        state_rows.append(row)
+    return jnp.concat(state_rows, axis=0).reshape(1, 1, kprev, 1, cfg.dim_size)
+
+
 def _log_conv_inputs(qkv_rows, metadata_ref, p_id, idx):
     """q38 GDN-FIX: the conv inputs a LOG-mode tile logs for sequence `idx`.
 
@@ -417,13 +458,19 @@ def inner_kernel(
     if weights_ref.conv.bias is not None:
         conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
 
+    picks_conv_state = _picks_conv_state(cfg)
     qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
         real_sizes=real_sizes,
         lhs=qkv_in_compact,
         conv_weight=conv_weight,
         conv_bias=conv_bias,
         cfg=cfg,
+        with_state=not picks_conv_state,
     )
+    if picks_conv_state:
+        new_conv_state = _pick_conv_state(
+            metadata_ref.p_id_to_r_size[p_id, 0], prev_conv, qkv_work_ref, cfg
+        )
 
     if cfg.state_plan is None:
         conv_state_out_slot_ref[...] = new_conv_state

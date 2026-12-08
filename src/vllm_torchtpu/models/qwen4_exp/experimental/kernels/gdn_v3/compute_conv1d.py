@@ -40,8 +40,10 @@ def causal_conv1d(
     conv_weight: jax.Array,  # [prev_kernel_size, 1, dim_size]
     conv_bias: jax.Array | None,  # [dim_size]
     cfg: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array]:
-    """Perform causal Conv1D. Returns Conv1D output and convolution states.
+    with_state: bool = True,
+) -> tuple[jax.Array, jax.Array | None]:
+    """Perform causal Conv1D. Returns Conv1D output and convolution states
+    (None without `with_state`, for a caller that reads them itself).
 
     States are [seq, window_size, prev_kernel_size, q, dim_size]: checkpoint
     w holds the last prev_kernel_size inputs ending at token
@@ -73,6 +75,8 @@ def causal_conv1d(
     # kernel iterate each rows and perform masking to fetch correct values.
     # NOTE: lhs[:, : prev_kernel_size] can be skipped since they were loaded from
     # previous conv states.
+    if not with_state:
+        return jnp.stack(out_list, axis=1), None
     real_sizes = real_sizes.reshape(-1, 1, 1, 1)
     state_list = []
     # NOTE: Even though for loop is invoked multiple times, since they are
