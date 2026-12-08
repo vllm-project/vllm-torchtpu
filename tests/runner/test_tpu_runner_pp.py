@@ -29,6 +29,9 @@ from vllm_torchtpu.distributed.pp_ring import (
     hbm_reserve_bytes as ring_hbm_reserve_bytes,
 )
 from vllm_torchtpu.distributed.pp_wave import PPWave
+from vllm_torchtpu.distributed.pp_wave import (
+    hbm_reserve_bytes as wave_hbm_reserve_bytes,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
 )
@@ -335,13 +338,21 @@ class TestHandOffConstruction:
         assert built == [("PPRing", (device, 64, TEMPLATE), {"depth": 3}), "warmup"]
         assert type(runner._pp_wave).__name__ == "PPRing"
 
-    def test_the_default_builds_the_wave(self, monkeypatch, built):
+    def test_the_default_builds_buffered_and_wave_is_opt_in(self, monkeypatch, built):
         monkeypatch.delenv("TPU_PP_HANDOFF", raising=False)
+        monkeypatch.delenv("TPU_PP_HANDOFF_DEPTH", raising=False)
         runner = self._runner()
 
         TPUModelRunner.capture_model(runner)
 
         device = torch.device("cpu")
+        assert built == [("PPBuffered", (device, 64, TEMPLATE), {"depth": 2}), "warmup"]
+        assert type(runner._pp_handoff).__name__ == "PPBuffered"
+
+        built.clear()
+        monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
+        runner = self._runner()
+        TPUModelRunner.capture_model(runner)
         assert built == [("PPWave", (device, 64, TEMPLATE), {}), "warmup"]
         assert type(runner._pp_wave).__name__ == "PPWave"
 
@@ -370,7 +381,7 @@ class TestHandOffConstruction:
         runner.parallel_config.pipeline_parallel_size = 1
         assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
 
-    def test_ring_reserves_memory_and_wave_reserves_none(self, monkeypatch):
+    def test_ring_and_wave_reserve_memory(self, monkeypatch):
         monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
         monkeypatch.setenv("TPU_PP_RING_DEPTH", "3")
         runner = self._runner()
@@ -380,7 +391,11 @@ class TestHandOffConstruction:
         assert runner._pp_intermediate_template is TEMPLATE
         assert reserve == ring_hbm_reserve_bytes(64, TEMPLATE, 3, 8 + 16 + 32 + 64) > 0
         monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
-        assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
+        assert (
+            TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner)
+            == wave_hbm_reserve_bytes(64, TEMPLATE)
+            > 0
+        )
         monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
         runner.parallel_config.pipeline_parallel_size = 1
         assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
@@ -569,3 +584,28 @@ class TestRingPushAndSettle:
         for name in ("pp_push", "pp_settle"):
             getattr(TPUModelRunner, name)(runner)
         assert ring.transfers == 0 and not ring._sends
+
+    def test_wave_push_settle_warmup_and_drain_flag(self):
+        wave = MagicMock(spec=PPWave)
+        wave.drain_before_handoff = True
+        runner = _runner(
+            _pp_handoff=None,
+            _pp_wave=wave,
+            num_tokens_paddings=[16, 32],
+            num_reqs_max_model_len=4,
+            max_num_blocks_per_req=8,
+            most_model_len=None,
+        )
+        TPUModelRunner.pp_push(runner)
+        TPUModelRunner.pp_settle(runner)
+        wave.push.assert_called_once_with()
+        wave.settle.assert_called_once_with()
+        assert TPUModelRunner.pp_drains_before_handoff(runner) is True
+        wave.drain_before_handoff = False
+        assert TPUModelRunner.pp_drains_before_handoff(runner) is False
+
+        wave.settle.reset_mock()
+        with patch.object(tpu_runner, "synchronize_device"):
+            TPUModelRunner._warmup_handoff_forwards(runner)
+        assert runner._dummy_run.call_count == 2
+        wave.settle.assert_called_once_with()

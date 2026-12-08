@@ -231,7 +231,16 @@ def _assert_same_logprobs_lists(actual, expected):
         assert np.array_equal(a, e), field
 
 
-def step_runner(chunks, bucket, forward_model, **overrides):
+def step_runner(
+    chunks,
+    bucket,
+    forward_model,
+    *,
+    chunk_attn_metadata=None,
+    pad_reqs_extra=0,
+    chunk_input_ids=None,
+    **overrides,
+):
     """A runner stand-in that runs one step as `chunks` forwards through the
     real `execute_model` and `sample_tokens`, on the last PP stage by
     default.
@@ -241,15 +250,24 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         bucket: the token bucket every forward pads to.
         forward_model: stands in for the backbone; returns (hidden states,
             None) for each forward.
+        chunk_attn_metadata: optional per-chunk attention metadata objects to
+            return from `_prepare_inputs`.
+        pad_reqs_extra: extra padding added to `padded_num_reqs` returned by
+            `_prepare_inputs` so tests can distinguish padded vs unpadded counts.
+        chunk_input_ids: optional per-chunk `input_ids` tensors written to
+            `runner.input_ids` during `_prepare_inputs`.
         overrides: runner attributes to set instead of the defaults.
     """
     req_ids = [req_id for chunk in chunks for req_id, _ in chunk]
     chunk_starts = list(np.cumsum([0, *map(len, chunks)]))
 
     def prepare_inputs(_so, start_index, _num_decode, _num_windowed):
-        chunk = chunks[chunk_starts.index(start_index)]
+        chunk_idx = chunk_starts.index(start_index)
+        chunk = chunks[chunk_idx]
         counts = [n for _, n in chunk]
         runner.query_start_loc_np[: len(chunk) + 1] = np.cumsum([0, *counts])
+        if chunk_input_ids is not None:
+            runner.input_ids = chunk_input_ids[chunk_idx]
         runner._last_sequence_layout_plan = SequenceLayoutPlan(
             descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
             token_slice=slice(0, bucket),
@@ -262,8 +280,11 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         empty = torch.empty(0, dtype=torch.int32)
         logits_indices = torch.tensor(np.cumsum(counts) - 1)
         end_index = start_index + len(chunk)
-        return (None, logits_indices, len(chunk), len(chunk), end_index, empty,
-                empty, None, None, None)  # fmt: skip
+        attn_meta = (
+            chunk_attn_metadata[chunk_idx] if chunk_attn_metadata is not None else None
+        )
+        return (attn_meta, logits_indices, len(chunk) + pad_reqs_extra, len(chunk),
+                end_index, empty, empty, None, None, None)  # fmt: skip
 
     num_reqs = len(req_ids)
     attributes = dict(
@@ -293,6 +314,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _shard_head_owner=None,
         _shard_candidates_this_step=lambda: False,
         _distributed_sampling_step_eligible=lambda: False,
+        _vps_step_eligible=lambda: False,
+        _submit_deferred_kv_loads=lambda: None,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
         vllm_config=SimpleNamespace(),
@@ -305,6 +328,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
             num_logprobs={},
             logprob_token_ids={},
             all_greedy=True,
+            generators={},
             num_tokens_no_spec=[n for chunk in chunks for _, n in chunk],
             num_computed_tokens_cpu=np.zeros(num_reqs, dtype=np.int32),
             token_ids_cpu=np.zeros((num_reqs, 2 * bucket), dtype=np.int32),

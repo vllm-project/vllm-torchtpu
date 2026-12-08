@@ -261,10 +261,18 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
             )
         ),
     ]
+    chunk_attn_metadata = [{"chunk": 0}, {"chunk": 1}]
+    chunk_input_ids = [
+        torch.tensor([11, 12], dtype=torch.int32),
+        torch.tensor([21, 0], dtype=torch.int32),
+    ]
     runner = step_runner(
         [[("r0", 2)], [("r1", 1)]],
         2,
         MagicMock(side_effect=[(out, None) for out in chunk_outputs]),
+        chunk_attn_metadata=chunk_attn_metadata,
+        pad_reqs_extra=3,
+        chunk_input_ids=chunk_input_ids,
         _pp_handoff=None if pp_is_last else handoff,
         _pp_is_last=pp_is_last,
         _pp_take_topk_indices=lambda *_args: None,
@@ -315,11 +323,12 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
         assert adapter.calls[0] == "begin_step"
         snapshots = adapter.calls[1:]
         assert [s.row_start for s in snapshots] == [0, 1]
-        for snapshot in snapshots:
+        for idx, snapshot in enumerate(snapshots):
             assert snapshot.token_store is adapter.token_store
             assert snapshot.num_requests == 1
             assert snapshot.num_tokens_padded == 2  # the step bucket
-            assert snapshot.input_ids is not None
+            assert snapshot.attention_metadata is chunk_attn_metadata[idx]
+            assert torch.equal(snapshot.input_ids, chunk_input_ids[idx])
         assert forwarded == [{"chunk": 0}, {"chunk": 1}]
     else:
         assert forwarded == [None, None]

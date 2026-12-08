@@ -135,7 +135,7 @@ if TYPE_CHECKING:
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
     TPU_KV_CACHE_GROUP_SIZE_RULE: str = "min"
-    TPU_PP_HANDOFF: str = "wave"
+    TPU_PP_HANDOFF: str = "buffered"
     TPU_PP_RING_DEPTH: int = 2
     TPU_PP_EXTRA_STEPS_IN_FLIGHT: int = -1
     TPU_PP_WARM_FIRST: bool = False
@@ -1234,13 +1234,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_KV_CACHE_GROUP_SIZE_RULE": env_with_choices(
         "TPU_KV_CACHE_GROUP_SIZE_RULE", "min", ["gcd", "min"]
     ),
-    # How pipeline stages hand activations on: "wave" runs one collective
-    # launch on every stage per forward (distributed/pp_wave.py), "ring"
-    # sends each forward's output point to point (distributed/pp_ring.py),
-    # "buffered" runs upstream's buffered hand-off (distributed/pp_buffered.py,
-    # depth TPU_PP_HANDOFF_DEPTH).
+    # How pipeline stages hand activations on: "buffered" (default) runs the
+    # buffered point-to-point hand-off (distributed/pp_buffered.py, depth
+    # TPU_PP_HANDOFF_DEPTH), "wave" runs one collective launch on every stage
+    # per forward (distributed/pp_wave.py), and "ring" sends each forward's
+    # output point to point (distributed/pp_ring.py).
     "TPU_PP_HANDOFF": env_with_choices(
-        "TPU_PP_HANDOFF", "wave", ["wave", "ring", "buffered"]
+        "TPU_PP_HANDOFF", "buffered", ["buffered", "wave", "ring"]
     ),
     # With TPU_PP_HANDOFF=ring: the forwards a stage may queue for sending
     # to the next stage before end_forward waits for room.
