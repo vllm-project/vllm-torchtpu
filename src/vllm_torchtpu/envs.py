@@ -2273,6 +2273,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DRAFT_SEED_WARM_ALL": env_bool(
         "VLLM_TPU_DRAFT_SEED_WARM_ALL", default=False
     ),
+    # Qwen3.8 MTP warm-up (experimental spec_decode/eagle3.py
+    # _precompile_draft_seed): a prefill-only drafter also warms the draft seed
+    # program at every request count 1..max_num_reqs, the index lengths its
+    # device_seed bootstrap can take. Warm-up only: the same programs.
+    "VLLM_TPU_DRAFT_SEED_WARM_ALL": env_bool(
+        "VLLM_TPU_DRAFT_SEED_WARM_ALL", default=False
+    ),
     # Spec decode on hybrid models: scatter post-verify mamba read offsets of
     # all groups in one compiled program.
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(

@@ -1837,6 +1837,8 @@ class TPURaidenConnectorScheduler:
             table = tables.get(req_id)
             if not table:
                 continue
+            if tpu_envs.VLLM_TPU_S3_REGISTER_AHEAD_CLIP:
+                table = self._stage3_computed_tables(table, computed_tokens)
             fa_block_ids = table[self._stage3_fa_group_index]
             mamba_block_ids = [
                 table[group_index] for group_index in self._stage3_mamba_group_indices

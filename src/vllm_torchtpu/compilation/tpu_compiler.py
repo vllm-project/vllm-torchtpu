@@ -448,6 +448,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_L6_AOT_SKIP",
     "VLLM_TPU_L6_AOT_SKIP_CHECK",
     "VLLM_TPU_S3_SUBMARKS",
+    "VLLM_TPU_S3_REGISTER_AHEAD_CLIP",
     # q38 L6-HOST lever harness (core/l6_ab.py): host-only windows and CHECK
     # bound, read per step, never at trace time.
     "VLLM_TPU_L6_AB_PERIOD_MS",
@@ -495,7 +496,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
     "VLLM_TPU_OFFLOAD_TIER_POLICY",
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
+    "VLLM_TPU_OFFLOAD_YOUNG_GUARD",
     "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE",
+    "VLLM_TPU_OFFLOAD_LOAD_FENCE",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
