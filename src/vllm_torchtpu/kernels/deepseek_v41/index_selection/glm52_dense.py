@@ -71,16 +71,21 @@ def _resolve_chunk_rows(
     score_width: int,
     chunk_rows: int | None,
 ) -> int:
-    """Choose a query chunk size dividing `tokens` that bounds live score HBM."""
+    """Choose a query chunk size dividing `tokens` that enables TC/SC overlap
+    on prefill buckets while bounding live score HBM."""
     if chunk_rows is not None and 0 < chunk_rows <= tokens and tokens % chunk_rows == 0:
         return chunk_rows
-    # Small score buffers (<= 256 MiB, e.g. T=1024 at 64K prefill window) run
-    # unchunked in a single TC+SC launch without chunk pipelining overhead.
-    if tokens * score_width <= _MAX_SCORE_BUFFER_ELEMENTS // 4:
-        return tokens
+    # Decode buckets (<= 128 rows, e.g. T=48) stay unchunked so cross-request
+    # lookahead stays intact and all 32 SparseCore subcores stay fed.
     if tokens <= 128 and tokens * score_width <= _MAX_SCORE_BUFFER_ELEMENTS:
         return tokens
-    cap = max(1, min(256, _MAX_SCORE_BUFFER_ELEMENTS // max(score_width, 1)))
+    # Prefill buckets (> 128 rows) always split into >= 2 tiles (up to 256 rows
+    # per tile, capped to <= 1 GiB score buffer) so TensorCore scoring and
+    # SparseCore top-k overlap across both narrow (64K) and wide (1M) branches.
+    cap = max(
+        1,
+        min(256, tokens // 2, _MAX_SCORE_BUFFER_ELEMENTS // max(score_width, 1)),
+    )
     for cand in range(min(tokens, cap), 0, -1):
         if tokens % cand == 0:
             return cand
