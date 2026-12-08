@@ -900,6 +900,9 @@ if _KERNEL_MERGE_MIN_CANDIDATES != 64:
         _KERNEL_MERGE_MIN_CANDIDATES,
     )
 _MERGE_BLOCK_TOKENS = 256
+# Token blocks of at least this many rows merge transposed (`_merge_kernel_t`),
+# padded to a multiple of `_TRANSPOSED_ROWS`.
+_MERGE_TRANSPOSED_MIN_TOKENS = 64
 
 
 def merge_head_candidates(
@@ -914,6 +917,10 @@ def merge_head_candidates(
         rows = candidates.reshape(dcp, num_tokens * num_heads, 2 * topk)
         return merge_candidates(rows, topk).reshape(num_tokens, num_heads, topk)
     block_t = min(_MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
+    if block_t >= _MERGE_TRANSPOSED_MIN_TOKENS:
+        # Padded up to transposed rows: 192 rows took 11.4 us per layer lane-major,
+        # 256 rows 2.7 us transposed (decode twin j-efcb74af).
+        block_t = -(-block_t // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
     pad = -num_tokens % block_t
     c = jnp.pad(candidates, ((0, 0), (0, pad), (0, 0)))
     kernel = _merge_kernel_t if block_t % _TRANSPOSED_ROWS == 0 else _merge_kernel
