@@ -224,7 +224,7 @@ def _is_graph_input(node: fx.Node) -> bool:
         return "tensor_dict" in node.meta
     if isinstance(value, torch.SymInt):
         expr = value.node.expr
-        return bool(getattr(expr, "is_Symbol", False)) and str(expr) == node.name
+        return isinstance(expr, sympy.Symbol) and str(expr) == node.name
     return False
 
 
