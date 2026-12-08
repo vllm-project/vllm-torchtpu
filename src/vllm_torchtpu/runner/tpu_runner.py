@@ -182,6 +182,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     retain_h2d_source,
     stage_block_table_uploads,
     stage_h2d_upload,
+    sync_stage_inc_flag,
     zeros_h2d_source,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
@@ -209,7 +210,6 @@ from vllm_torchtpu.runner import (
     greedy_top_tokens,
     hostdiet,
     newreq_refresh,
-    pam_incr,
     pp_last_async_drafter,
     pp_last_async_output,
     prompt_logprobs,
@@ -1680,7 +1680,7 @@ class TPUModelRunner(GPUModelRunner):
         self._profiler_rank = profiler_rank
         self._profiler_world_size = profiler_world_size
         hostdiet.set_rank(profiler_rank)
-        pam_incr.patch_pam_incr()
+        sync_stage_inc_flag()
         newreq_blkarr.patch_worker(self)
         newreq_refresh.patch_refresh_skip(self)
         pcp_config = PcpStaticSupportValidator.from_vllm_config(vllm_config)

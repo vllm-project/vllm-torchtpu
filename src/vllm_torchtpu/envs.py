@@ -2182,8 +2182,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log each rank's cumulative model-step counts by padded token bucket
     # every N steps (0 disables; runner/step_buckets.py).
     "VLLM_TPU_LOG_STEP_BUCKETS": env_nonnegative_int("VLLM_TPU_LOG_STEP_BUCKETS", 0),
-    # Row-incremental target-walk block-table packing into two dedicated host
-    # buffers.
+    # Compatibility alias for VLLM_TPU_BLOCK_TABLE_STAGE_INC (unified
+    # row-incremental block-table staging in attention_metadata.py).
     "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
     # Worker lockstep generation-2 GC period in steps (0 disables policy).
     "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),

@@ -63,7 +63,6 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner.steady_decode_metadata i
     SteadyWalkProducts,
     mamba_offsets_stable,
 )
-from vllm_torchtpu.runner import pam_incr as _pam_incr
 
 logger = init_logger(__name__)
 
@@ -547,14 +546,6 @@ def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_ke
             stage_key,
             upload_reuse=envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE,
         )
-    if _pam_incr.enabled():
-        from vllm_torchtpu.layers.core import attention_metadata as _am
-
-        if getattr(_am._pack_and_upload, _pam_incr._PATCH_FLAG, False):
-            runner.__dict__.pop("_block_table_pack_delta", None)
-            return _am._pack_and_upload(
-                runner, ctx, entries, num_reqs_padded, table_geom, stage_key
-            )
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
     # VLLM_TPU_BLOCK_TABLE_PACK_DELTA (with UPLOAD_REUSE): re-pack only the
     # changed tables.

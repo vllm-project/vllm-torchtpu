@@ -178,30 +178,45 @@ def test_block_table_stage_inc_stage_uploads_and_fenced_h2d(monkeypatch):
             staged_mamba_indices={},
         )
 
-    # 1. Initial call: full pack via per-walk H2D source (distinct from CPU mirror).
+    # 1. Initial call: full pack uploads directly from pool buffer 0 (in flight).
     ctx1 = _make_ctx()
     am.stage_block_table_uploads(runner, cast(Any, ctx1), num_reqs_padded=4)
     assert len(runner._unfenced_h2d_sources) == 1
-    host_buf_1 = runner._unfenced_h2d_sources[0][0]
-    assert host_buf_1.data_ptr() != runner._block_table_stage_cpu.data_ptr()
+    host_buf_1, release_1 = runner._unfenced_h2d_sources[0]
     assert ctx1.staged_block_tables[0][:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
     assert am._STAGE_INC_STATS["full"] == stats_before["full"] + 1
 
-    # 2. Unchanged step: reuses previous staged device tensor with no new H2D.
+    # 2. Unchanged step: reuses previous staged device tensor with no new H2D
+    #    even while buffer 0 is still in flight.
     ctx2 = _make_ctx()
     am.stage_block_table_uploads(runner, cast(Any, ctx2), num_reqs_padded=4)
     assert len(runner._unfenced_h2d_sources) == 1
     assert ctx2.staged_block_tables[0][:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
     assert am._STAGE_INC_STATS["inc"] == stats_before["inc"] + 1
 
-    # 3. Mutate row 1: incremental pack allocates a new H2D source without
-    #    mutating host_buf_1.
+    # 3. Mutate row 1 while buffer 0 is still in flight: picks a second pool
+    #    buffer without mutating host_buf_1.
     bt.append_row([21, 22], 1)
     ctx3 = _make_ctx()
     am.stage_block_table_uploads(runner, cast(Any, ctx3), num_reqs_padded=4)
     assert len(runner._unfenced_h2d_sources) == 2
+    host_buf_2, release_2 = runner._unfenced_h2d_sources[1]
+    assert host_buf_2.data_ptr() != host_buf_1.data_ptr()
     assert host_buf_1[:8].tolist() == [10, 11, 0, 0, 20, 0, 0, 0]
     assert ctx3.staged_block_tables[0][:8].tolist() == [10, 11, 0, 0, 20, 21, 22, 0]
+    assert am._STAGE_INC_STATS["full"] == stats_before["full"] + 2
+
+    # 4. After the staging fence releases both buffers, the next mutation reuses
+    #    buffer 2 incrementally in place with zero extra full-buffer copy.
+    release_1()
+    release_2()
+    bt.append_row([12], 0)
+    ctx4 = _make_ctx()
+    am.stage_block_table_uploads(runner, cast(Any, ctx4), num_reqs_padded=4)
+    assert len(runner._unfenced_h2d_sources) == 3
+    host_buf_3, _ = runner._unfenced_h2d_sources[2]
+    assert host_buf_3.data_ptr() == host_buf_2.data_ptr()
+    assert ctx4.staged_block_tables[0][:8].tolist() == [10, 11, 12, 0, 20, 21, 22, 0]
     assert am._STAGE_INC_STATS["inc"] == stats_before["inc"] + 2
 
 
