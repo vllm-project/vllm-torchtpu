@@ -32,6 +32,7 @@ name = Core qwen4_exp must not import experimental/ or alibaba/
 type = forbidden
 source_modules =
     vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.distributed
     vllm_torchtpu.models.qwen4_exp.model
     vllm_torchtpu.models.qwen4_exp.layers
     vllm_torchtpu.models.qwen4_exp.ops

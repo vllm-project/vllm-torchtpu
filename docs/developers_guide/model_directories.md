@@ -46,6 +46,11 @@ def register() -> None:
     MODELS_CONFIG_MAP["MyModelForCausalLM"] = TPUMyModelConfig
 ```
 
+`register()` does not add to the compile cache key. `register_compile_cache_key`
+(`compilation/tpu_compiler.py`) imports torch, `torch_tpu` and vLLM, so a model
+directory calls it from runner-side code that runs before the first compile,
+such as the runner's `__init__`.
+
 ## Imports
 
 Because `register()` runs in every process for every model:
@@ -87,6 +92,19 @@ into `vllm_config`, as `_TPUQwen2Config` does, and the model code reads it from
 `vllm_config`. A hook that changes process state instead, for example a second
 `ModelRegistry.register_model`, has no effect in the process that loads the
 model.
+
+To turn on a shared `--additional-config` setting by default for the model,
+use `setdefault` in the hook, so an explicit user value still wins. For
+example, worker CPU pinning (`vllm_torchtpu/worker/cpu_pinning.py`):
+
+```python
+class _MyModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config) -> None:
+        from vllm_torchtpu.worker import cpu_pinning
+
+        vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
+```
 
 ## Order and overrides
 
