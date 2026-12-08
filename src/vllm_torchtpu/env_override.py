@@ -70,12 +70,37 @@ os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
 os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
 
 
-# TPU_PREMAPPED_BUFFER_SIZE is intentionally left unset (delegating to
-# torch_tpu's own default), including when TPU_USE_RAIDEN_KV_CACHE_MANAGER is
-# enabled. With recent tpu-sync-torch builds on libtpu >= 0.0.47, Raiden's
-# XlaHostMemoryAllocator::Allocate() directly calls mmap() +
-# MADV_POPULATE_WRITE + PJRT_Client_DmaMap() for every host staging buffer and
-# bypasses PremappedMemoryManager.
+# 256 MiB per worker (2 GiB on an 8-worker host).
+_RAIDEN_PREMAPPED_BUFFER_DEFAULT_BYTES = 256 << 20
+
+
+def _apply_raiden_premapped_buffer_default() -> None:
+    """Size libtpu's premapped (DMA-mapped) host buffer pool for Raiden P/D.
+
+    Recent ``tpu-sync-torch`` builds on ``libtpu >= 0.0.47`` directly allocate
+    and DMA-map Raiden's host staging arenas via ``PJRT_Client_DmaMap()``, so
+    the legacy 16 GiB/worker (128 GiB/host) sizing for full Raiden host mirrors
+    is no longer needed.
+
+    However, leaving ``TPU_PREMAPPED_BUFFER_SIZE`` unset on ``torch_tpu``
+    <= 0.3.0 causes ``torch_tpu`` to pin it to ``"0"`` at import time,
+    disabling libtpu's ``PremappedMemoryManager`` for regular per-step
+    CPU<->TPU small-tensor transfers (input tokens, slot mappings, block
+    tables, sampled tokens) and regressing decode latency and burst
+    KV-transfer tails. Setting a compact 256 MiB/worker default preserves fast
+    premapped small-tensor DMA while reclaiming ~126 GiB/host (~98.4%) vs. the
+    legacy 16 GiB/worker default on 8-worker hosts (~15 GiB/host on 4-worker
+    v6e hosts). Must run before ``torch_tpu`` is imported; overridable by
+    presetting ``TPU_PREMAPPED_BUFFER_SIZE`` (including ``"0"``).
+    """
+    if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
+        os.environ.setdefault(
+            "TPU_PREMAPPED_BUFFER_SIZE",
+            str(_RAIDEN_PREMAPPED_BUFFER_DEFAULT_BYTES),
+        )
+
+
+_apply_raiden_premapped_buffer_default()
 
 
 # Per-tensor-core VMEM capacity by TPU family (used to set the SC-offload

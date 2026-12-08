@@ -302,14 +302,26 @@ def test_tpu_kv_reshard_transport_rejects_non_raiden(monkeypatch, raw):
 
 
 @pytest.mark.parametrize(
-    "raw",
-    ["1", "true", "TRUE", "yes", "on", " On ", "0", "false", "", None],
+    ("raw", "expected"),
+    [
+        ("1", str(256 << 20)),
+        ("true", str(256 << 20)),
+        ("TRUE", str(256 << 20)),
+        ("yes", str(256 << 20)),
+        ("on", str(256 << 20)),
+        (" On ", str(256 << 20)),
+        ("0", None),
+        ("false", None),
+        ("no", None),
+        ("off", None),
+        ("", None),
+        (None, None),
+    ],
 )
-def test_env_override_leaves_premapped_buffer_size_unset(monkeypatch, raw):
-    """env_override leaves TPU_PREMAPPED_BUFFER_SIZE unset across all
-    TPU_USE_RAIDEN_KV_CACHE_MANAGER spellings because Raiden's
-    XlaHostMemoryAllocator directly DMA-maps its host buffers via
-    PJRT_Client_DmaMap()."""
+def test_env_override_sets_raiden_premapped_buffer_default(monkeypatch, raw, expected):
+    """env_override sets the 256 MiB/worker premapped buffer default iff
+    TPU_USE_RAIDEN_KV_CACHE_MANAGER is truthy and TPU_PREMAPPED_BUFFER_SIZE is
+    unset."""
     from vllm_torchtpu import env_override
 
     monkeypatch.delitem(vars(envs), "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)
@@ -324,10 +336,11 @@ def test_env_override_leaves_premapped_buffer_size_unset(monkeypatch, raw):
         env_mock["TPU_USE_RAIDEN_KV_CACHE_MANAGER"] = raw
     with patch.dict(os.environ, env_mock, clear=True):
         importlib.reload(env_override)
-        assert "TPU_PREMAPPED_BUFFER_SIZE" not in os.environ
+        assert os.environ.get("TPU_PREMAPPED_BUFFER_SIZE") == expected
 
 
-def test_env_override_keeps_a_preset_premapped_buffer_size(monkeypatch):
+@pytest.mark.parametrize("preset", ["123", "0"])
+def test_env_override_keeps_a_preset_premapped_buffer_size(monkeypatch, preset):
     from vllm_torchtpu import env_override
 
     monkeypatch.delitem(vars(envs), "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)
@@ -337,11 +350,11 @@ def test_env_override_keeps_a_preset_premapped_buffer_size(monkeypatch):
     env_mock = {
         "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES": "0",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "1",
-        "TPU_PREMAPPED_BUFFER_SIZE": "123",
+        "TPU_PREMAPPED_BUFFER_SIZE": preset,
     }
     with patch.dict(os.environ, env_mock, clear=True):
         importlib.reload(env_override)
-        assert os.environ["TPU_PREMAPPED_BUFFER_SIZE"] == "123"
+        assert os.environ["TPU_PREMAPPED_BUFFER_SIZE"] == preset
 
 
 def test_spec_warmup_off_spellings(monkeypatch):

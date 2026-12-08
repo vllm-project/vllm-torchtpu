@@ -6425,7 +6425,7 @@ class TPURaidenConnectorWorker:
                 logger.warning(
                     "Raiden bounded host staging unavailable in the installed "
                     "tpu_sync (%s); falling back to the full host mirror "
-                    "(make sure TPU_PREMAPPED_BUFFER_SIZE covers it)",
+                    "(ensure the host has enough DRAM for the full KV mirror)",
                     exc,
                 )
                 summary = dict(engine.register_pools(pool_dicts))
