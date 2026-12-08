@@ -44,11 +44,21 @@ except Exception:
 
 
 def fp8_linear_jax(
-    x: jax.Array, w_q: jax.Array, w_scale: jax.Array, w8a16_max_rows: int = 0
+    x: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    w8a16_max_rows: int = 0,
+    w_q_lo: jax.Array | None = None,
+    w_scale_lo: jax.Array | None = None,
 ) -> jax.Array:
     """``x @ dequant(w_q)`` for ``x`` [m, k], ``w_q`` FP8 [k, n], ``w_scale`` [n].
 
     ``m`` is static at trace time, so each token bucket compiles one branch.
+    When ``VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC`` is enabled, prefill buckets
+    (``m > w8a16_max_rows``) recover full BF16 mantissa fidelity via dual-FP8
+    residual dequantization (when ``w_q_lo`` is supplied) or 2-pass FP8
+    activation residual accumulation, while decode buckets (``m <=
+    w8a16_max_rows``) read only the 1-byte ``w_q`` tensor (W8A16).
     """
     if x.shape[1] != w_q.shape[0]:
         raise ValueError(
@@ -61,6 +71,37 @@ def fp8_linear_jax(
             x, w_q.astype(x.dtype), dims, preferred_element_type=jnp.float32
         )
         return (out * w_scale[None, :]).astype(x.dtype)
+    if envs.VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC:
+        if w_q_lo is not None and w_scale_lo is not None:
+            w_deq = (
+                w_q.astype(jnp.float32) * w_scale[None, :]
+                + w_q_lo.astype(jnp.float32) * w_scale_lo[None, :]
+            ).astype(x.dtype)
+            return jax.lax.dot_general(
+                x, w_deq, dims, preferred_element_type=jnp.float32
+            ).astype(x.dtype)
+        x32 = x.astype(jnp.float32)
+        if envs.VLLM_TPU_FP8_LINEAR_FAST_QUANT:
+            amax_hi = jnp.max(jnp.abs(x), axis=1, keepdims=True).astype(jnp.float32)
+        else:
+            amax_hi = jnp.max(jnp.abs(x32), axis=1, keepdims=True)
+        s_hi = jnp.maximum(amax_hi, FP8_MIN_AMAX) / FP8_MAX
+        x_hi = jnp.clip(x32 / s_hi, -FP8_MAX, FP8_MAX).astype(w_q.dtype)
+        r_x = x32 - x_hi.astype(jnp.float32) * s_hi
+        s_lo = (
+            jnp.maximum(jnp.max(jnp.abs(r_x), axis=1, keepdims=True), FP8_MIN_AMAX)
+            / FP8_MAX
+        )
+        x_lo = jnp.clip(r_x / s_lo, -FP8_MAX, FP8_MAX).astype(w_q.dtype)
+        out_hi = (
+            jax.lax.dot_general(x_hi, w_q, dims, preferred_element_type=jnp.float32)
+            * s_hi
+        )
+        out_lo = (
+            jax.lax.dot_general(x_lo, w_q, dims, preferred_element_type=jnp.float32)
+            * s_lo
+        )
+        return ((out_hi + out_lo) * w_scale[None, :]).astype(x.dtype)
     if envs.VLLM_TPU_FP8_LINEAR_FAST_QUANT:
         # Bit-exact BF16 abs+reduce_max skips widening the full [m, k] tensor
         # to f32 before reduction while keeping quantization values bit-exact.
@@ -79,7 +120,33 @@ def fp8_linear_jax(
     return (out * (amax / FP8_MAX) * w_scale[None, :]).astype(x.dtype)
 
 
+def _fp8_linear_single_op_jax(
+    x: jax.Array, w_q: jax.Array, w_scale: jax.Array, w8a16_max_rows: int = 0
+) -> jax.Array:
+    return fp8_linear_jax(x, w_q, w_scale, w8a16_max_rows=w8a16_max_rows)
+
+
+def fp8_linear_dual_jax(
+    x: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    w_q_lo: jax.Array,
+    w_scale_lo: jax.Array,
+    w8a16_max_rows: int = 0,
+) -> jax.Array:
+    """Dual-FP8 custom-op body with non-optional Tensor operands."""
+    return fp8_linear_jax(
+        x,
+        w_q,
+        w_scale,
+        w8a16_max_rows=w8a16_max_rows,
+        w_q_lo=w_q_lo,
+        w_scale_lo=w_scale_lo,
+    )
+
+
 _fp8_linear_op: Callable[..., Any] | None = None
+_fp8_linear_dual_op: Callable[..., Any] | None = None
 _fp8_linear_op_lock = Lock()
 
 
@@ -93,7 +160,7 @@ def _get_fp8_linear_op() -> Callable[..., Any]:
         if op is None:
             from torch_tpu._internal import pallas
 
-            op = pallas.jax_op("qwen4_exp::fp8_linear", fp8_linear_jax)
+            op = pallas.jax_op("qwen4_exp::fp8_linear", _fp8_linear_single_op_jax)
 
             def _fake(
                 x: torch.Tensor,
@@ -109,6 +176,34 @@ def _get_fp8_linear_op() -> Callable[..., Any]:
     return op
 
 
+def _get_fp8_linear_dual_op() -> Callable[..., Any]:
+    global _fp8_linear_dual_op
+    op = _fp8_linear_dual_op
+    if op is not None:
+        return op
+    with _fp8_linear_op_lock:
+        op = _fp8_linear_dual_op
+        if op is None:
+            from torch_tpu._internal import pallas
+
+            op = pallas.jax_op("qwen4_exp::fp8_linear_dual", fp8_linear_dual_jax)
+
+            def _fake_dual(
+                x: torch.Tensor,
+                w_q: torch.Tensor,
+                w_scale: torch.Tensor,
+                w_q_lo: torch.Tensor,
+                w_scale_lo: torch.Tensor,
+                w8a16_max_rows: int = 0,
+            ) -> torch.Tensor:
+                del w_scale, w_q_lo, w_scale_lo, w8a16_max_rows
+                return x.new_empty(x.shape[0], w_q.shape[1])
+
+            op.register_fake(_fake_dual)
+            _fp8_linear_dual_op = op
+    return op
+
+
 def _call_fp8_linear(
     op: Callable[..., Any],
     x: torch.Tensor,
@@ -118,4 +213,18 @@ def _call_fp8_linear(
 ) -> torch.Tensor:
     x_2d = x.reshape(-1, x.shape[-1])
     out = op(x_2d, w_q, w_scale, w8a16_max_rows)
+    return out.reshape(*x.shape[:-1], w_q.shape[1])
+
+
+def _call_fp8_linear_dual(
+    op: Callable[..., Any],
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_q_lo: torch.Tensor,
+    w_scale_lo: torch.Tensor,
+    w8a16_max_rows: int,
+) -> torch.Tensor:
+    x_2d = x.reshape(-1, x.shape[-1])
+    out = op(x_2d, w_q, w_scale, w_q_lo, w_scale_lo, w8a16_max_rows)
     return out.reshape(*x.shape[:-1], w_q.shape[1])

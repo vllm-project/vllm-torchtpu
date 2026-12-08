@@ -815,6 +815,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             keywords["main_slot"] = main_slot
         self._qproj_fill = None
         self._qproj_fill_fp8 = None
+        self._qproj_fill_fp8_dual = None
         if envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND:
             from .kernels.streamindex_topk import config as streamindex_config
             from .ops.qsa_op import build_pooled_qsa_nocond_op
@@ -838,6 +839,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 )
                 self._qproj_fill_fp8 = partial(
                     qsa_qproj_fill_op.qproj_fill_fp8,
+                    group_base=self._indexer_group_base,
+                    chunk_override=envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK,
+                )
+                self._qproj_fill_fp8_dual = partial(
+                    qsa_qproj_fill_op.qproj_fill_fp8_dual,
                     group_base=self._indexer_group_base,
                     chunk_override=envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK,
                 )
@@ -1537,8 +1543,30 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             and not self.single_graph
         ):
             q_weight_scale = getattr(self.q_proj, "weight_scale", None)
+            q_weight_res = getattr(self.q_proj, "weight_residual", None)
+            q_weight_res_scale = getattr(self.q_proj, "weight_residual_scale", None)
             qproj_fill_fp8 = getattr(self, "_qproj_fill_fp8", None)
+            qproj_fill_fp8_dual = getattr(self, "_qproj_fill_fp8_dual", None)
             if (
+                qproj_fill_fp8_dual is not None
+                and q_weight_scale is not None
+                and q_weight_res is not None
+                and q_weight_res_scale is not None
+                and self.q_proj.weight.dtype == torch.float8_e4m3fn
+            ):
+                qgate = qproj_fill_fp8_dual(
+                    hidden,
+                    self.q_proj.weight,
+                    q_weight_scale,
+                    q_weight_res,
+                    q_weight_res_scale,
+                    int(metadata.context_lens.shape[0]),
+                    self.max_query_len,
+                    w8a16_max_rows=getattr(
+                        self.q_proj.quant_method, "w8a16_max_rows", 64
+                    ),
+                )
+            elif (
                 qproj_fill_fp8 is not None
                 and q_weight_scale is not None
                 and self.q_proj.weight.dtype == torch.float8_e4m3fn

@@ -53,6 +53,7 @@ class NonepMoEConfig:
     use_sparse_core: bool = True
     onehot_permute_threshold: int | None = None
     dense_expert_threshold: int = 0
+    fp4_w4a8: bool = False
 
     def __post_init__(self) -> None:
         permute = self.permute.lower()
@@ -96,6 +97,7 @@ class NonepMoEConfig:
             or self.combine_packed
             or self.combine_presorted
             or bool(self.sc_combine_dense)
+            or self.fp4_w4a8
         )
 
 
@@ -150,6 +152,7 @@ def _build_fused_moe_custom_op(
         combine_presorted=config.combine_presorted,
         sc_combine_dense=config.sc_combine_dense,
         dense_expert_threshold=config.dense_expert_threshold,
+        nonep_fp4_w4a8=config.fp4_w4a8,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)

@@ -246,10 +246,12 @@ def gmm_wrapper(
     pack_out=False,
     bucket=0,
     lhs_packed_dtype=None,
+    fp4_w4a8=False,
 ):
-    # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
-    # fp4 accuracy (error compounds across MoE layers) with no decode speedup
-    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
+    # fp4 weights: keep bf16 activations unless W4A8 is opted in. Quantizing
+    # activations to fp8 collapses fp4 accuracy (error compounds across MoE
+    # layers) with no decode speedup (decode is weight-HBM-bound). fp8/int4
+    # weights keep the default fp8 act.
     is_fp4_weight = (
         jnp.issubdtype(rhs.dtype, jnp.floating)
         and jax.dtypes.itemsize_bits(rhs.dtype) == 4
@@ -264,11 +266,12 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=(not is_fp4_weight) or fp4_w4a8,
         rhs_quant_dtype=rhs_quant_dtype,
         **({"tile_info": tiling_with_bucket(bucket)} if bucket else {}),
         **({"experts_per_visit": experts_per_visit} if experts_per_visit > 1 else {}),
         **({"pack_out": True} if pack_out else {}),
+        **({"fp4_w4a8": True} if fp4_w4a8 else {}),
         **(
             {"lhs_packed_dtype": lhs_packed_dtype}
             if lhs_packed_dtype is not None
@@ -293,6 +296,7 @@ def mlp_wrapper(
     lhs_packed_dtype=None,
     out_buffer=None,
     out_row_offset=None,
+    fp4_w4a8=False,
 ):
     """Both non-EP GMMs as one fused expert-MLP kernel (``gmm_v2.gmm_mlp_v2``,
     ``nonep_fused_mlp``): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
@@ -312,6 +316,7 @@ def mlp_wrapper(
         rhs_quant_dtype=rhs_quant_dtype,
         pack_out=pack_out,
         experts_per_visit=experts_per_visit,
+        **({"fp4_w4a8": True} if fp4_w4a8 else {}),
         **(
             {"lhs_packed_dtype": lhs_packed_dtype}
             if lhs_packed_dtype is not None
@@ -413,10 +418,21 @@ def nonep_fp8_dispatch_ok(
     use_sparse_core: bool,
     rhs_quant_dtype: jnp.dtype | None,
     padded_hidden_size: int,
+    fp4_w4a8: bool = False,
 ) -> bool:
     """Whether packed FP8 dispatch (``nonep_gather="sc_fp8"``) can serve this
-    call: SparseCore path with FP8 E4M3 weights carrying scales, BF16
-    activations with no width padding, no biases, and FP8 TPU hardware."""
+    call: SparseCore path with FP8 E4M3 weights (or block-scaled FP4 E2M1 under
+    ``fp4_w4a8``) carrying scales, BF16 activations with no width padding, no
+    biases, and FP8 TPU hardware."""
+    weight_ok = w1.dtype == jnp.float8_e4m3fn or (
+        fp4_w4a8
+        and w1.dtype == jnp.float4_e2m1fn
+        and w1_scale is not None
+        and w1_scale.ndim >= 2
+        and w1_scale.shape[1] > 0
+        and w1.shape[1] % w1_scale.shape[1] == 0
+        and LHS_QUANT_BLOCK % (w1.shape[1] // w1_scale.shape[1]) == 0
+    )
     if not (
         use_sparse_core
         and activation is not None
@@ -424,7 +440,7 @@ def nonep_fp8_dispatch_ok(
         and w2_bias is None
         and w1_scale is not None
         and hidden_states.dtype == jnp.bfloat16
-        and w1.dtype == jnp.float8_e4m3fn
+        and weight_ok
         and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
         and hidden_states.shape[1] == padded_hidden_size
         and hidden_states.shape[1] % LHS_QUANT_BLOCK == 0
@@ -772,14 +788,11 @@ def prepare_routed_gmm_inputs(
     )
 
 
-def _fused_mlp_weight_ok(w: jax.Array, scale: jax.Array | None) -> bool:
-    """FP8 weights, or native FP4 whose scale block is below the MXU width.
-
-    gmm_mlp_v2 always asks for lhs quantization, which only takes effect when
-    the weight is dequantized after the matmul (block >= MXU width). Below
-    that the FP4 weight is dequantized to bf16 in VMEM and the activations
-    stay bf16 -- the same W4A16 numerics as gmm_wrapper's FP4 rule.
-    """
+def _fused_mlp_weight_ok(
+    w: jax.Array, scale: jax.Array | None, *, fp4_w4a8: bool = False
+) -> bool:
+    """FP8 weights, or native FP4 whose scale block is below the MXU width
+    (or divides ``LHS_QUANT_BLOCK`` under ``fp4_w4a8``)."""
     bits = jax.dtypes.itemsize_bits(w.dtype)
     if bits == 8:
         return True
@@ -788,7 +801,9 @@ def _fused_mlp_weight_ok(w: jax.Array, scale: jax.Array | None) -> bool:
     if scale.ndim != 4 or scale.shape[1] <= 0 or w.shape[1] % scale.shape[1]:
         return False
     block = w.shape[1] // scale.shape[1]
-    return block < pltpu.get_tpu_info().mxu_column_size
+    return block < pltpu.get_tpu_info().mxu_column_size or (
+        fp4_w4a8 and LHS_QUANT_BLOCK % block == 0
+    )
 
 
 def _local_ragged_combine_eligible(
@@ -878,6 +893,7 @@ def moe_gmm(
     chunk_copy_mode: str = "vector",
     combine_presorted: bool = False,
     sc_combine_dense: str = "",
+    nonep_fp4_w4a8: bool = False,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -946,8 +962,8 @@ def moe_gmm(
         and w2_bias is None
         and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
         and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
-        and _fused_mlp_weight_ok(w1, w1_scale)
-        and _fused_mlp_weight_ok(w2, w2_scale)
+        and _fused_mlp_weight_ok(w1, w1_scale, fp4_w4a8=nonep_fp4_w4a8)
+        and _fused_mlp_weight_ok(w2, w2_scale, fp4_w4a8=nonep_fp4_w4a8)
         and w1.shape[2] == 2 * w2.shape[1]
     )
     gmm2_res = None
@@ -972,6 +988,7 @@ def moe_gmm(
                     experts_per_visit=epv,
                     pack_out=packed,
                     lhs_packed_dtype=nonep_lhs_packed_dtype,
+                    fp4_w4a8=nonep_fp4_w4a8,
                 ),
             )
             logger.info_once(
@@ -1004,6 +1021,7 @@ def moe_gmm(
                 experts_per_visit=epv,
                 pack_out=packed,
                 lhs_packed_dtype=nonep_lhs_packed_dtype,
+                fp4_w4a8=nonep_fp4_w4a8,
             )
             logger.info_once("MoE expert GMMs run as one fused expert-MLP kernel.")
         except ValueError as e:
@@ -1025,6 +1043,7 @@ def moe_gmm(
             experts_per_visit=epv,
             bucket=bucket,
             lhs_packed_dtype=nonep_lhs_packed_dtype,
+            fp4_w4a8=nonep_fp4_w4a8,
         )
         packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
         gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -1041,6 +1060,7 @@ def moe_gmm(
             experts_per_visit=epv,
             pack_out=packed,
             bucket=bucket,
+            fp4_w4a8=nonep_fp4_w4a8,
         )
     if packed:
         return ragged_gather_reduce_v3(
@@ -1176,6 +1196,7 @@ def moe_gmm_rows(
         "combine_presorted",
         "sc_combine_dense",
         "dense_expert_threshold",
+        "nonep_fp4_w4a8",
     ),
 )
 def fused_moe_func(
@@ -1209,6 +1230,7 @@ def fused_moe_func(
     combine_presorted: bool = False,
     sc_combine_dense: str = "",
     dense_expert_threshold: int | None = None,
+    nonep_fp4_w4a8: bool = False,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -1339,6 +1361,7 @@ def fused_moe_func(
             use_sparse_core=use_sparse_core,
             rhs_quant_dtype=rhs_quant_dtype,
             padded_hidden_size=padded_hidden_size,
+            fp4_w4a8=nonep_fp4_w4a8,
         ):
             lhs_packed_dtype = hidden_states.dtype
             logger.info_once(
@@ -1444,5 +1467,6 @@ def fused_moe_func(
         chunk_copy_mode=chunk_copy_mode,
         combine_presorted=combine_presorted,
         sc_combine_dense=sc_combine_dense,
+        nonep_fp4_w4a8=nonep_fp4_w4a8,
     )
     return x[:num_tokens, :hidden_size]

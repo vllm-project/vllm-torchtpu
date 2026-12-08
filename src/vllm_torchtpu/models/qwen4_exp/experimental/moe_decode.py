@@ -106,6 +106,7 @@ from .kernels.fused_moe_decode.kernel import (
     ar2d_applies,
     routed_tile_rows,
 )
+from .ops.router_topk_fast import route_with_fast_topk
 
 logger = init_logger(__name__)
 
@@ -1313,7 +1314,9 @@ def fused_moe_decode_forward(
     kernel."""
     if not is_armed(method):
         return None
-    topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+    topk_weights, topk_ids = route_with_fast_topk(
+        layer, x, router_logits, fallback_route_fn=moe_routing.route
+    )
     if not fused_moe_decode_masks_padding(method):
         # With FUSED_MOE_DECODE_KERNEL_PADDING_MASK the op zeroes the padded
         # rows' weights itself.

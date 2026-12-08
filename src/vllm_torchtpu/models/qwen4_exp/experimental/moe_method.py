@@ -46,6 +46,7 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 from . import envs
 from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
 from .kernels.nonep_moe import vllm_adapter as nonep_moe
+from .ops.router_topk_fast import route_with_fast_topk
 
 SEQUENCE_PARALLEL_OP_ATTR = adaptive_moe.FUSED_MOE_EP_SP_OP_ATTR
 
@@ -79,10 +80,13 @@ def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
         onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
         dense_expert_threshold=envs.TPU_MOE_DENSE_EXPERT_THRESHOLD,
     )
-    if "dispatch_chunks" in _NONEP_MOE_CONFIG_FIELDS:
+    config_fields = {f.name for f in dataclasses.fields(nonep_moe.NonepMoEConfig)}
+    if "dispatch_chunks" in config_fields:
         kwargs["dispatch_chunks"] = dispatch_chunks
-    if "combine_presorted" in _NONEP_MOE_CONFIG_FIELDS:
+    if "combine_presorted" in config_fields:
         kwargs["combine_presorted"] = combine_presorted
+    if "fp4_w4a8" in config_fields:
+        kwargs["fp4_w4a8"] = envs.TPU_MOE_NONEP_FP4_W4A8
     return nonep_moe.NonepMoEConfig(**kwargs)
 
 
@@ -196,11 +200,12 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
             assert activation_str is not None, (
                 "[moe] process_weights_after_loading did not run for this layer"
             )
-            topk_weights, topk_ids = moe_routing.route(
+            topk_weights, topk_ids = route_with_fast_topk(
                 layer,
                 x,
                 router_logits,
                 topk_weights_float32=self._tpu_topk_weights_float32,
+                fallback_route_fn=moe_routing.route,
             )
             skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
             if skip_padded_tokens:

@@ -18,6 +18,7 @@ from vllm_torchtpu.core.pp_chunks import (
     chunk_buckets,
     chunk_granularity,
     chunk_pairs,
+    measure_profile_point,
     profile_points,
     schedule_pairs,
     step_limit,
@@ -250,6 +251,18 @@ def test_the_schedule_capacity_bounds_a_chunk_deep_in_a_prompt():
     assert model.chunk(0, 16384, 0, 0.0, 0.0) == 16384
 
 
+def test_measure_profile_point_legacy_and_stabilized():
+    legacy_calls = iter([42.5, 41.2, 99.0])
+    assert measure_profile_point(lambda: next(legacy_calls), 0, 0) == pytest.approx(
+        41.2
+    )
+    # One cold warmup spike (55.0) + one post-warmup outlier (48.0) discarded.
+    stabilized_calls = iter([55.0, 41.3, 41.2, 48.0, 41.4, 41.1])
+    assert measure_profile_point(lambda: next(stabilized_calls), 1, 5) == pytest.approx(
+        41.3
+    )
+
+
 def test_fit_keeps_the_schedule_capacity():
     model = StepCostModel.fit([_stage()], 0.1, 4096, (12345, 256, 512))
     assert model.schedule == (12345, 256, 512)
@@ -288,3 +301,37 @@ def test_step_limit_clamps_to_the_full_step():
     # 14000 tokens a stage round up to 17408 with 4352-token granules, past
     # the 16K step.
     assert step_limit(8 * 14000, 8, 4352, 16384) == 16384
+
+
+def test_measure_profile_point_min_agg_and_median_stage_slope():
+    calls = iter([52.0, 42.1, 40.9, 41.4, 43.0, 41.0])
+    assert measure_profile_point(
+        lambda: next(calls), 1, 5, agg="min"
+    ) == pytest.approx(40.9)
+
+    pp0 = [
+        (1600, 0, 15.3),
+        (3200, 0, 22.9),
+        (6400, 0, 40.9),
+        (6400, 6400, 42.7),
+        (6400, 12800, 43.7),
+    ]
+    pp_mid = [
+        (1600, 0, 15.0),
+        (3200, 0, 22.5),
+        (6400, 0, 39.5),
+        (6400, 6400, 39.6),
+        (6400, 12800, 39.7),
+    ]
+    pp7 = [
+        (1600, 0, 13.5),
+        (3200, 0, 19.8),
+        (6400, 0, 34.5),
+        (6400, 6400, 34.6),
+        (6400, 12800, 34.7),
+    ]
+    stage_samples = [pp0] + [pp_mid] * 6 + [pp7]
+    m_max = StepCostModel.fit(stage_samples, 0.20, 1600, slope_agg="max")
+    m_med = StepCostModel.fit(stage_samples, 0.20, 1600, slope_agg="median")
+    assert m_max.chunk(112000, 16000, 0, 0.0, 0.0) == 3200
+    assert m_med.chunk(112000, 16000, 0, 0.0, 0.0) == 6400

@@ -130,6 +130,8 @@ if TYPE_CHECKING:
     TPU_PP_LONE_PROMPT_CHUNKS: bool = True
     TPU_PP_EQUAL_COST_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
+    TPU_PP_PROFILE_WARMUP: int = 0
+    TPU_PP_PROFILE_SAMPLES: int = 0
     TPU_PP_HANDOFF_DEPTH: int = 2
     TPU_KV_CACHE_GROUP_SIZE_RULE: str = "min"
     TPU_PP_HANDOFF: str = "wave"
@@ -421,6 +423,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_LOAD_FP8: bool = False
     VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8: bool = False
     VLLM_TPU_FP8_LINEAR_FAST_QUANT: bool = False
+    VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC: bool = False
     VLLM_TPU_QSA_SC_GATHER_VMEM_FIT: bool = False
     VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE: bool = False
     VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS: bool = False
@@ -432,6 +435,13 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE: int = 0
     VLLM_TPU_QSA_PREFILL_UNION_DOT16: bool = False
     VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE: bool = False
+    TPU_PP_PROFILE_ROBUST_SLOPE: bool = False
+    TPU_MOE_NONEP_FP4_W4A8: bool = False
+    VLLM_TPU_DECODE_TP_AR: str = ""
+    VLLM_TPU_DECODE_TP_AR_MAX_ROWS: str = ""
+    VLLM_TPU_DECODE_TP_AR_PAD16: str = ""
+    VLLM_TPU_GDN_STEP_KERNEL_METADATA: bool = False
+    VLLM_TPU_GDN_V3_SINGLE_LAUNCH: bool = False
 
 
 def env_with_choices(
@@ -1245,6 +1255,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With TPU_PP_EQUAL_COST_CHUNKS: fraction above the time of a full
     # prefix-free step that a step may take before its chunks are shortened.
     "TPU_PP_CHUNK_SLACK": lambda: float(os.getenv("TPU_PP_CHUNK_SLACK", "0.1")),
+    # Pipeline parallelism: warmup forwards before timing each point in
+    # `TPUModelRunner.profile_pipeline_chunks` (0 keeps legacy behavior).
+    "TPU_PP_PROFILE_WARMUP": env_nonnegative_int("TPU_PP_PROFILE_WARMUP", 0),
+    # Pipeline parallelism: timed forwards per profile point averaged by
+    # median when > 0 (0 keeps the legacy 2-run minimum).
+    "TPU_PP_PROFILE_SAMPLES": env_nonnegative_int("TPU_PP_PROFILE_SAMPLES", 0),
+    # Pipeline parallelism: exclude PP0 host-staging drift and aggregate stage
+    # attention slopes by median instead of single-stage outlier max.
+    "TPU_PP_PROFILE_ROBUST_SLOPE": env_bool(
+        "TPU_PP_PROFILE_ROBUST_SLOPE", default=False
+    ),
     # Pipeline parallelism: the forwards a stage may queue for sending to the
     # next stage before end_forward waits for room (distributed/pp_buffered.py).
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
@@ -2512,6 +2533,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_FP8_LINEAR_FAST_QUANT": env_bool(
         "VLLM_TPU_FP8_LINEAR_FAST_QUANT", default=False
     ),
+    "VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC": env_bool(
+        "VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC", default=False
+    ),
     "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT": env_bool(
         "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT", default=False
     ),
@@ -2554,6 +2578,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_NONEP_DISPATCH_CHUNKS", "1", ["1", "2", "4"], case_sensitive=False
     ),
     "TPU_MOE_NONEP_FUSED_MLP": env_bool("TPU_MOE_NONEP_FUSED_MLP"),
+    "TPU_MOE_NONEP_FP4_W4A8": env_bool("TPU_MOE_NONEP_FP4_W4A8", default=False),
     "TPU_MOE_NONEP_GATHER": env_with_choices(
         "TPU_MOE_NONEP_GATHER",
         "xla",
@@ -2712,6 +2737,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_QCHAIN_EDITS": env_str("VLLM_TPU_QSA_QCHAIN_EDITS", "1234"),
     "VLLM_TPU_QSA_ZERO_PREFIX_FAST": env_bool(
         "VLLM_TPU_QSA_ZERO_PREFIX_FAST", default=False
+    ),
+    "VLLM_TPU_DECODE_TP_AR": env_str("VLLM_TPU_DECODE_TP_AR", ""),
+    "VLLM_TPU_DECODE_TP_AR_MAX_ROWS": env_str("VLLM_TPU_DECODE_TP_AR_MAX_ROWS", ""),
+    "VLLM_TPU_DECODE_TP_AR_PAD16": env_str("VLLM_TPU_DECODE_TP_AR_PAD16", ""),
+    "VLLM_TPU_GDN_STEP_KERNEL_METADATA": env_bool(
+        "VLLM_TPU_GDN_STEP_KERNEL_METADATA", default=False
+    ),
+    "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": env_bool(
+        "VLLM_TPU_GDN_V3_SINGLE_LAUNCH", default=False
     ),
 }
 

@@ -325,9 +325,12 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     if envs.QWEN4_EXP_PACK_MAIN_KV is not None:
         factors["QWEN4_EXP_PACK_MAIN_KV"] = bool(envs.QWEN4_EXP_PACK_MAIN_KV)
     for flag in (
+        "VLLM_TPU_ROUTER_TOPK_FAST",
+        "TPU_MOE_NONEP_FP4_W4A8",
         "VLLM_TPU_QSA_LOAD_FP8",
         "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8",
         "VLLM_TPU_FP8_LINEAR_FAST_QUANT",
+        "VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC",
         "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT",
         "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE",
         "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS",

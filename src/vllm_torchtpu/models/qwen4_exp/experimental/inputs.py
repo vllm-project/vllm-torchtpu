@@ -1155,9 +1155,22 @@ class Qwen4ExpAdapter(ModelAdapter):
                 mesh=runner.mesh, vllm_config=runner.vllm_config
             ),
         ):
-            if profile_prefix is not None and intermediate_tensors is not None:
+            if profile_prefix is not None:
                 # The inputs reach the device before the clock starts.
-                synchronize_tensors(list(intermediate_tensors.tensors.values()))
+                if intermediate_tensors is not None:
+                    synchronize_tensors(list(intermediate_tensors.tensors.values()))
+                elif top_envs.TPU_PP_PROFILE_ROBUST_SLOPE:
+                    synchronize_tensors(
+                        [
+                            ids,
+                            positions,
+                            *(
+                                v
+                                for v in kwargs.values()
+                                if isinstance(v, torch.Tensor)
+                            ),
+                        ]
+                    )
             started = time.perf_counter()
             forward_kwargs: dict[str, Any] = {
                 "input_ids": ids,

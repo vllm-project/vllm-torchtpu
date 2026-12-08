@@ -362,6 +362,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_NONEP_DISPATCH_CHUNKS", "1", ["1", "2", "4"], case_sensitive=False
     ),
     "TPU_MOE_NONEP_FUSED_MLP": env_bool("TPU_MOE_NONEP_FUSED_MLP"),
+    "TPU_MOE_NONEP_FP4_W4A8": env_bool("TPU_MOE_NONEP_FP4_W4A8"),
     "TPU_MOE_NONEP_GATHER": env_with_choices(
         "TPU_MOE_NONEP_GATHER",
         "xla",
@@ -381,6 +382,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         case_sensitive=False,
     ),
     "TPU_MOE_NONEP_RFORM_PORT": env_bool("TPU_MOE_NONEP_RFORM_PORT"),
+    "TPU_MOE_ROUTER_TOPK": env_with_choices(
+        "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
+    ),
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
     "TPU_QWEN4_HC_DECODE_COMPARE": env_bool("TPU_QWEN4_HC_DECODE_COMPARE"),
     "TPU_QWEN4_HC_DECODE_FOLD": env_bool("TPU_QWEN4_HC_DECODE_FOLD"),
@@ -441,6 +445,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_FAST_METADATA_BUILD": env_bool("VLLM_TPU_FAST_METADATA_BUILD"),
     "VLLM_TPU_FP8_LINEAR_FAST_QUANT": env_bool(
         "VLLM_TPU_FP8_LINEAR_FAST_QUANT", default=False
+    ),
+    "VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC": env_bool(
+        "VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC", default=False
     ),
     "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED": env_bool(
         "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", default=True

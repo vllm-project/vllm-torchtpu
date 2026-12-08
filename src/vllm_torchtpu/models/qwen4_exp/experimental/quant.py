@@ -51,10 +51,13 @@ from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
+from . import envs
 from .ops.fp8_linear import (
     FP8_MAX,
     FP8_MIN_AMAX,
     _call_fp8_linear,
+    _call_fp8_linear_dual,
+    _get_fp8_linear_dual_op,
     _get_fp8_linear_op,
 )
 
@@ -114,6 +117,35 @@ def quantize_weight_per_channel(
     return w_q.contiguous().to(FP8_DTYPE), scale.reshape(-1)
 
 
+def quantize_weight_per_channel_with_residual(
+    weight: torch.Tensor, transpose: bool = True
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantizes an [n_out, n_in] weight into primary + residual FP8 tensors.
+
+    ``w_q * w_scale + w_q_lo * w_scale_lo`` recovers full BF16 mantissa fidelity
+    on prefill buckets (``rows > w8a16_max_rows``) while decode buckets read
+    only the 1-byte ``w_q`` tensor.
+    """
+    w_q, w_scale = quantize_weight_per_channel(weight, transpose=transpose)
+    w = weight.to(torch.float32)
+    w_deq = w_q.to(torch.float32)
+    if transpose:
+        w_deq = w_deq.t()
+    residual = w - w_deq * w_scale.unsqueeze(1)
+    scale_lo = (
+        residual.abs().amax(dim=1, keepdim=True).clamp(min=FP8_MIN_AMAX) / FP8_MAX
+    )
+    w_q_lo = (residual / scale_lo).clamp(-FP8_MAX, FP8_MAX)
+    if transpose:
+        w_q_lo = w_q_lo.t()
+    return (
+        w_q,
+        w_scale,
+        w_q_lo.contiguous().to(FP8_DTYPE),
+        scale_lo.reshape(-1),
+    )
+
+
 class Qwen4ExpFp8LinearMethod(LinearMethodBase):
     """Loads a BF16 projection and runs it as W8A8 FP8 (see module docstring).
 
@@ -123,9 +155,11 @@ class Qwen4ExpFp8LinearMethod(LinearMethodBase):
 
     def __init__(self, w8a16_max_rows: int = DEFAULT_W8A16_MAX_ROWS) -> None:
         self.w8a16_max_rows = w8a16_max_rows
+        self.prefill_high_prec = bool(envs.VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC)
         # Built at model construction: the forward is traced by torch.compile,
         # which cannot enter the lock that guards building the op.
         self._op = _get_fp8_linear_op()
+        self._dual_op = _get_fp8_linear_dual_op() if self.prefill_high_prec else None
 
     def create_weights(
         self,
@@ -159,9 +193,18 @@ class Qwen4ExpFp8LinearMethod(LinearMethodBase):
         # A consumer that reads `.weight` raw expects vLLM's [n_out, n_in];
         # keep that layout and flip the view in `apply` instead.
         keep_layout = getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
-        w_q, w_scale = quantize_weight_per_channel(
-            weight.data, transpose=not keep_layout
-        )
+        w_q_lo: torch.Tensor | None = None
+        w_scale_lo: torch.Tensor | None = None
+        if self.prefill_high_prec:
+            w_q, w_scale, w_q_lo, w_scale_lo = (
+                quantize_weight_per_channel_with_residual(
+                    weight.data, transpose=not keep_layout
+                )
+            )
+        else:
+            w_q, w_scale = quantize_weight_per_channel(
+                weight.data, transpose=not keep_layout
+            )
         # As a requantization source, the BF16 parameter is replaced by one
         # owning the FP8 buffer (keeping `weight_loader`) instead of having
         # the FP8 bytes copied into its twice-as-large storage, which would
@@ -173,17 +216,26 @@ class Qwen4ExpFp8LinearMethod(LinearMethodBase):
         # the scale is still a view of its [n, 1] reduction.
         replace_parameter(layer, "weight", w_q)
         replace_parameter(layer, "weight_scale", fresh_buffer(w_scale))
-        if w_q.device.type == "tpu":
-            synchronize_tensors(
+        sync_list = [
+            cast(torch.Tensor, layer.weight),
+            cast(torch.Tensor, layer.weight_scale),
+        ]
+        if w_q_lo is not None and w_scale_lo is not None:
+            replace_parameter(layer, "weight_residual", w_q_lo)
+            replace_parameter(layer, "weight_residual_scale", fresh_buffer(w_scale_lo))
+            sync_list.extend(
                 [
-                    cast(torch.Tensor, layer.weight),
-                    cast(torch.Tensor, layer.weight_scale),
+                    cast(torch.Tensor, layer.weight_residual),
+                    cast(torch.Tensor, layer.weight_residual_scale),
                 ]
             )
+        if w_q.device.type == "tpu":
+            synchronize_tensors(sync_list)
         logger.info_once(
             "Qwen4Exp FP8 projections: BF16 weights quantized to per-channel "
-            "float8_e4m3fn at load (W8A8 above %d rows).",
+            "float8_e4m3fn at load (W8A8 above %d rows, prefill_high_prec=%s).",
             self.w8a16_max_rows,
+            self.prefill_high_prec,
         )
 
     def apply(
@@ -193,10 +245,26 @@ class Qwen4ExpFp8LinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         w_q = cast(torch.Tensor, layer.weight)
-        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+        keep_layout = getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
+        if keep_layout:
             w_q = w_q.transpose(0, 1)  # stored [n_out, n_in]; the op takes (k, n)
         w_scale = cast(torch.Tensor, layer.weight_scale)
-        out = _call_fp8_linear(self._op, x, w_q, w_scale, self.w8a16_max_rows)
+        if self.prefill_high_prec and self._dual_op is not None:
+            w_q_lo = cast(torch.Tensor, layer.weight_residual)
+            if keep_layout:
+                w_q_lo = w_q_lo.transpose(0, 1)
+            w_scale_lo = cast(torch.Tensor, layer.weight_residual_scale)
+            out = _call_fp8_linear_dual(
+                self._dual_op,
+                x,
+                w_q,
+                w_scale,
+                w_q_lo,
+                w_scale_lo,
+                self.w8a16_max_rows,
+            )
+        else:
+            out = _call_fp8_linear(self._op, x, w_q, w_scale, self.w8a16_max_rows)
         if bias is not None:
             out = out + bias
         return out

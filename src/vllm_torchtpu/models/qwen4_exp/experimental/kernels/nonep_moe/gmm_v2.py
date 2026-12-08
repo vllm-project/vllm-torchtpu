@@ -324,6 +324,8 @@ class InputConfigs:
     # lhs only: the lhs ref is the packed fp8 carrier (pack_fp8_rows) of rows
     # of `dtype`; the kernel unpacks each tile instead of quantizing it.
     packed_fp8: bool = False
+    # rhs only: keep FP4 sub-MXU block scales post-matmul under W4A8.
+    subblock_w4a8: bool = False
 
     @property
     def should_unpack(self) -> bool:
@@ -334,7 +336,7 @@ class InputConfigs:
     @property
     def should_dequantize_before_matmul(self) -> bool:
         """Dequantize rhs before matmul if block size limits MXU utilization."""
-        if not self.has_scale:
+        if not self.has_scale or self.subblock_w4a8:
             return False
         assert self.quant_block_size is not None
         mxu_size = pltpu.get_tpu_info().mxu_column_size
@@ -813,21 +815,47 @@ def inner_kernel(
                     if not tpu_info.is_matmul_supported(lhs_q_dtype, block_rhs.dtype):
                         block_rhs = block_rhs.astype(lhs_q_dtype)
 
-                    block_acc = jnp.matmul(
-                        block_lhs_q,
-                        block_rhs,
-                        preferred_element_type=preferred_element_type,
-                    ).astype(cfgs.acc_dtype)
+                    span_k = end_k - start_k
+                    if (
+                        cfgs.rhs_cfgs.should_dequantize_after_matmul
+                        and rhs_qbs < span_k
+                    ):
+                        sub_acc_sum = jnp.zeros(
+                            (bucket_m, col_size), dtype=jnp.float32
+                        )
+                        for rel_k in range(0, span_k, rhs_qbs):
+                            rel_end = min(span_k, rel_k + rhs_qbs)
+                            sub_acc = jnp.matmul(
+                                block_lhs_q[:, rel_k:rel_end],
+                                block_rhs[rel_k:rel_end, :],
+                                preferred_element_type=preferred_element_type,
+                            )
+                            b_id = (start_k + rel_k) // rhs_qbs
+                            rhs_scale_replicated = tiled_rhs_ref.get_scale(
+                                replicate_size=bucket_m
+                            )[b_id, :, start_n : start_n + col_size]
+                            sub_acc_sum += sub_acc * rhs_scale_replicated.astype(
+                                jnp.float32
+                            )
+                        block_acc = (
+                            sub_acc_sum * block_scale.astype(jnp.float32)
+                        ).astype(cfgs.acc_dtype)
+                    else:
+                        block_acc = jnp.matmul(
+                            block_lhs_q,
+                            block_rhs,
+                            preferred_element_type=preferred_element_type,
+                        ).astype(cfgs.acc_dtype)
 
-                    block_acc *= block_scale.astype(cfgs.acc_dtype)
+                        block_acc *= block_scale.astype(cfgs.acc_dtype)
 
-                    # Apply rhs subchannel scale per quant block.
-                    if cfgs.rhs_cfgs.should_dequantize_after_matmul:
-                        b_id = start_k // rhs_qbs
-                        rhs_scale_replicated = tiled_rhs_ref.get_scale(
-                            replicate_size=bucket_m
-                        )[b_id, :, start_n : start_n + col_size]
-                        block_acc *= rhs_scale_replicated.astype(cfgs.acc_dtype)
+                        # Apply rhs subchannel scale per quant block.
+                        if cfgs.rhs_cfgs.should_dequantize_after_matmul:
+                            b_id = start_k // rhs_qbs
+                            rhs_scale_replicated = tiled_rhs_ref.get_scale(
+                                replicate_size=bucket_m
+                            )[b_id, :, start_n : start_n + col_size]
+                            block_acc *= rhs_scale_replicated.astype(cfgs.acc_dtype)
 
                     acc_n += block_acc
                 acc_list.append(acc_n)
@@ -1557,6 +1585,7 @@ def gmm_mlp_v2(
     lhs_packed_dtype: jnp.dtype | None = None,
     out_buffer: jax.Array | None = None,
     out_row_offset: jax.Array | int | None = None,
+    fp4_w4a8: bool = False,
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, w1, fuse_act), w2) as one fused expert-MLP kernel
     (experts_per_visit in (1, 2), non-EP group offset 0).
@@ -1591,6 +1620,7 @@ def gmm_mlp_v2(
         zero_initialize=False,
         rhs_quant_dtype=rhs_quant_dtype,
         experts_per_visit=experts_per_visit,
+        fp4_w4a8=fp4_w4a8,
     )
     cfgs1 = make_gmm_configs(
         lhs_desc,
@@ -2010,6 +2040,7 @@ def make_gmm_configs(
     experts_per_visit: int = 1,
     pack_out: bool = False,
     lhs_packed_fp8: bool = False,
+    fp4_w4a8: bool = False,
 ):
     """Fills the GMM config for the GMM kernel.
 
@@ -2039,6 +2070,20 @@ def make_gmm_configs(
         has_scale = False
         block_size = dims.size_k
 
+    has_compact_scale = (
+        rhs_scale is not None
+        and rhs_scale.ndim == 3
+        and rhs_scale.dtype == jnp.uint8
+    )
+    subblock_w4a8 = bool(
+        fp4_w4a8
+        and has_scale
+        and not has_compact_scale
+        and rhs_quant_dtype is not None
+        and jnp.dtype(rhs_quant_dtype) == jnp.dtype(jnp.float4_e2m1fn)
+        and block_size > 0
+        and LHS_QUANT_BLOCK % block_size == 0
+    )
     rhs_cfgs = InputConfigs(
         quant_dtype=rhs_quant_dtype,
         quant_block_size=block_size,
@@ -2046,11 +2091,8 @@ def make_gmm_configs(
         has_bias=rhs_bias is not None,
         has_scale=has_scale,
         has_global_scale=rhs_global_scale is not None,
-        has_compact_scale=(
-            rhs_scale is not None
-            and rhs_scale.ndim == 3
-            and rhs_scale.dtype == jnp.uint8
-        ),
+        has_compact_scale=has_compact_scale,
+        subblock_w4a8=subblock_w4a8,
     )
 
     lhs_q_dtype = None
@@ -2232,6 +2274,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "experts_per_visit",
         "pack_out",
         "lhs_packed_dtype",
+        "fp4_w4a8",
     ]
 )
 def gmm_v2(
@@ -2255,6 +2298,7 @@ def gmm_v2(
     experts_per_visit: int = 1,
     pack_out: bool = False,
     lhs_packed_dtype: jnp.dtype | None = None,
+    fp4_w4a8: bool = False,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -2331,6 +2375,7 @@ def gmm_v2(
         experts_per_visit=experts_per_visit,
         pack_out=pack_out,
         lhs_packed_fp8=lhs_packed_dtype is not None,
+        fp4_w4a8=fp4_w4a8,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles

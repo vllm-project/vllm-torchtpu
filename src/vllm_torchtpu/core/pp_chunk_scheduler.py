@@ -489,6 +489,7 @@ def install_chunk_limits_from_workers(scheduler: Any, executor: Any) -> None:
         envs.TPU_PP_CHUNK_SLACK,
         granularity,
         schedule,
+        slope_agg="median" if envs.TPU_PP_PROFILE_ROBUST_SLOPE else "max",
     )
     scheduler.install_cost_model(model)
 

@@ -56,6 +56,7 @@ a very long prompt.
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from statistics import median
 
@@ -161,6 +162,32 @@ def profile_points(
     return points
 
 
+def measure_profile_point(
+    run_fn: Callable[[], float],
+    warmup: int = 0,
+    samples: int = 0,
+    *,
+    agg: str = "median",
+) -> float:
+    """Measure one pipeline-profile point cleanly.
+
+    With ``warmup == 0`` and ``samples <= 0`` (the default), runs ``run_fn`` twice
+    and takes ``min`` (legacy behavior). When either flag is positive, discards
+    ``warmup`` untimed forwards and takes ``median`` (or ``min`` when
+    ``agg == "min"``) over ``max(samples, 1)`` timed runs so startup jitter does
+    not distort ``StepCostModel.fit``.
+    """
+    if warmup <= 0 and samples <= 0:
+        return min(float(run_fn()) for _ in range(2))
+    for _ in range(max(0, warmup)):
+        run_fn()
+    repeat = max(1, samples)
+    vals = [float(run_fn()) for _ in range(repeat)]
+    if agg == "min":
+        return float(min(vals))
+    return float(median(vals))
+
+
 @dataclass
 class StepCostModel:
     """Per-stage step time in ms as a function of the step's shape."""
@@ -180,6 +207,8 @@ class StepCostModel:
         slack: float,
         granularity: int,
         schedule: tuple[int, int, int] | None = None,
+        *,
+        slope_agg: str = "max",
     ) -> "StepCostModel":
         """``stage_samples`` holds one list of (tokens, prefix, ms) per
         stage. Every stage yields a ladder and a slope; the model keeps the
@@ -221,7 +250,11 @@ class StepCostModel:
                 + ", ".join(str(sorted(ladder)) for ladder in ladders)
             )
         linear = {b: max(ladder[b] for ladder in ladders) for b in buckets}
-        attn = max(slopes)
+        attn = (
+            float(median(slopes))
+            if slope_agg == "median" and slopes
+            else max(slopes)
+        )
         top = buckets[-1]
         full_step = linear[top] + attn * top * top / 2
         return cls(

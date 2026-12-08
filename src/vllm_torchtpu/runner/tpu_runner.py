@@ -199,11 +199,11 @@ from vllm_torchtpu.runner import (
     distributed_sampling,
     gc_worker,
     greedy_top_tokens,
-    pp_last_async_drafter,
-    pp_last_async_output,
     hostdiet,
     newreq_refresh,
     pam_incr,
+    pp_last_async_drafter,
+    pp_last_async_output,
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
@@ -10590,7 +10590,7 @@ class TPUModelRunner(GPUModelRunner):
         """Time this stage's forward at the points the pipeline chunk
         scheduler fits its step cost model from. Returns the chunk limits
         (`pipeline_chunk_limits`) and (tokens, prefix, ms) samples."""
-        from vllm_torchtpu.core.pp_chunks import profile_points
+        from vllm_torchtpu.core.pp_chunks import measure_profile_point, profile_points
 
         limits = self.pipeline_chunk_limits()
         pcp = self.parallel_config.prefill_context_parallel_size
@@ -10599,22 +10599,34 @@ class TPUModelRunner(GPUModelRunner):
         points = profile_points(
             buckets, self.max_num_tokens, self.max_model_len, limits["schedule"]
         )
+        warmup = envs.TPU_PP_PROFILE_WARMUP
+        samples_count = envs.TPU_PP_PROFILE_SAMPLES
+        robust_slope = envs.TPU_PP_PROFILE_ROBUST_SLOPE
+        primed_buckets: set[int] = set()
         samples = []
         started = time.perf_counter()
         for tokens, prefix in points:
-            # Each point is timed twice; the faster run is kept.
-            timings = []
-            for _ in range(2):
+
+            def _run_point(t=tokens, p=prefix) -> float:
                 elapsed_ms = self._dummy_run(
-                    tokens,
+                    t,
                     self.num_reqs_max_model_len,
                     self.max_num_blocks_per_req,
                     use_max_model_len=True,
-                    profile_prefix=prefix,
+                    profile_prefix=p,
                 )
                 assert elapsed_ms is not None
-                timings.append(elapsed_ms)
-            ms = min(timings)
+                return elapsed_ms
+
+            if robust_slope and tokens not in primed_buckets:
+                _run_point()
+                primed_buckets.add(tokens)
+            ms = measure_profile_point(
+                _run_point,
+                warmup=warmup,
+                samples=samples_count,
+                agg="min" if robust_slope else "median",
+            )
             samples.append((int(tokens) * pcp, int(prefix), float(ms)))
         logger.info(
             "Pipeline step profile (%d points, %.1f s): %s",
@@ -13981,22 +13993,6 @@ class TPUModelRunner(GPUModelRunner):
         output = copy.copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.kv_connector_output = kv_connector_output
         return output
-
-    def _padded_sampling_params(
-        self,
-        cur_start_idx: int,
-        cur_end_idx: int,
-        padded_num_reqs: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self._padded_sampling_params(
-            cur_start_idx,
-            cur_end_idx,
-            logits.shape[0],
-            temp_dtype or logits.dtype,
-            logits.device,
-        )
 
     def _padded_sampling_params(
         self,

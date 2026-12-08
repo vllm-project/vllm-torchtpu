@@ -265,3 +265,114 @@ def qproj_fill_fp8(
         chunk_override=chunk_override,
         w8a16_max_rows=w8a16_max_rows,
     )
+
+
+def qproj_fill_fp8_dual_jax(
+    hidden: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    w_q_lo: jax.Array,
+    w_scale_lo: jax.Array,
+    *,
+    group_base: int,
+    slots: int,
+    max_query_len: int,
+    chunk_override: int,
+    w8a16_max_rows: int = 0,
+) -> jax.Array:
+    """Scheduled dual-FP8 ``q_proj`` fill for high-precision prefill mode."""
+    from .fp8_linear import fp8_linear_dual_jax
+
+    rows = hidden.shape[0]
+    slices = fill_slices(rows, slots, max_query_len, chunk_override)
+    _TRACED[
+        (
+            int(rows),
+            int(slots),
+            int(max_query_len),
+            int(chunk_override),
+            int(group_base),
+            "fp8_dual",
+        )
+    ] = slices
+    if slices < 1:
+        return fp8_linear_dual_jax(
+            hidden, w_q, w_scale, w_q_lo, w_scale_lo, w8a16_max_rows
+        )
+    slice_w8a16 = w8a16_max_rows if rows <= w8a16_max_rows else 0
+    bounds = [(rows * g // slices) // _ALIGN * _ALIGN for g in range(slices)] + [rows]
+    parts = []
+    for g in range(slices):
+        part = fp8_linear_dual_jax(
+            hidden[bounds[g] : bounds[g + 1]],
+            w_q,
+            w_scale,
+            w_q_lo,
+            w_scale_lo,
+            slice_w8a16,
+        )
+        parts.append(
+            xla_metadata.set_xla_metadata(part, _scheduling_group_id=group_base + g)
+        )
+    _log_engaged(rows, slices, group_base, "fp8_dual")
+    return jnp.concatenate(parts, axis=0)
+
+
+QPROJ_FILL_FP8_DUAL_OP = pallas.jax_op(
+    "qwen4_exp::qsa_qproj_fill_fp8_dual", qproj_fill_fp8_dual_jax
+)
+
+
+@QPROJ_FILL_FP8_DUAL_OP.register_fake
+def _fake_qproj_fill_fp8_dual(
+    hidden,
+    w_q,
+    w_scale,
+    w_q_lo,
+    w_scale_lo,
+    *,
+    group_base,
+    slots,
+    max_query_len,
+    chunk_override,
+    w8a16_max_rows=0,
+):
+    del (
+        w_scale,
+        w_q_lo,
+        w_scale_lo,
+        group_base,
+        slots,
+        max_query_len,
+        chunk_override,
+        w8a16_max_rows,
+    )
+    return hidden.new_empty((hidden.shape[0], w_q.shape[1]))
+
+
+def qproj_fill_fp8_dual(
+    hidden: torch.Tensor,
+    w_q: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_q_lo: torch.Tensor,
+    w_scale_lo: torch.Tensor,
+    slots: int,
+    max_query_len: int,
+    *,
+    group_base: int,
+    chunk_override: int,
+    w8a16_max_rows: int = 0,
+) -> torch.Tensor:
+    """Run dual-FP8 ``q_proj`` through the scheduled fill custom op."""
+    return QPROJ_FILL_FP8_DUAL_OP(
+        hidden,
+        w_q,
+        w_scale,
+        w_q_lo,
+        w_scale_lo,
+        group_base=group_base,
+        slots=slots,
+        max_query_len=max_query_len,
+        chunk_override=chunk_override,
+        w8a16_max_rows=w8a16_max_rows,
+    )
