@@ -30,7 +30,8 @@ unexpected early readers fail loudly instead of silently reading wrong tokens.
 
 Requests that may read earlier prompt positions (prompt embeddings,
 ``prompt_is_token_ids``, multimodal features, resumed output tokens,
-``replay_start``, penalties, prompt logprobs, or per-request logits processors)
+``replay_start``, penalties, prompt logprobs, per-request logits processors,
+or ``thinking_token_budget``)
 or engines with custom logits processors or ngram drafting keep the full list.
 """
 
@@ -85,6 +86,7 @@ def eligible(nrd: Any) -> bool:
         or getattr(sp, "repetition_penalty", 1.0) != 1.0
         or getattr(sp, "prompt_logprobs", None) is not None
         or getattr(sp, "logits_processors", None)
+        or getattr(sp, "thinking_token_budget", None) is not None
     )
 
 
@@ -141,12 +143,9 @@ def patch_new_request_data_for_prompt_tail(vllm_config: Any) -> bool:
     if window <= 0:
         return False
     if window < MIN_WINDOW:
-        logger.info(
-            "PD prompt tail: off (W < %d: VLLM_TPU_PD_PROMPT_TAIL=%d)",
-            MIN_WINDOW,
-            window,
+        raise ValueError(
+            f"VLLM_TPU_PD_PROMPT_TAIL must be 0 or >= {MIN_WINDOW}, got {window}."
         )
-        return False
     why = _refusal(vllm_config)
     if why is not None:
         logger.info("PD prompt tail: off (%s)", why)

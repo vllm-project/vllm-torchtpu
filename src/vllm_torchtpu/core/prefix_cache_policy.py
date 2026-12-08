@@ -299,6 +299,11 @@ def patch_demote_stale_checkpoints() -> None:
             if not block.is_null and block.block_hash is not None:
                 own.setdefault(block.block_id, block)
 
+    # Mirrors MambaManager._remove_blocks_in_range in
+    # vllm.v1.core.single_type_kv_cache_manager (vLLM 0.19.x). Cannot wrap the
+    # upstream method because it calls self.block_pool.free_blocks(removed)
+    # inline before returning; identical except release goes through
+    # _release_with_demote.
     @wraps(original_remove_range)
     def _remove_blocks_in_range(
         self, request_id: str, first_block: int, last_block: int
@@ -320,6 +325,11 @@ def patch_demote_stale_checkpoints() -> None:
             _release_with_demote(self, request_id, removed)
         self._num_retired_blocks[request_id] = last_block
 
+    # Mirrors MambaManager.remove_skipped_blocks in
+    # vllm.v1.core.single_type_kv_cache_manager (vLLM 0.19.x) for
+    # mamba_cache_mode == "align". Cannot wrap the upstream method because it
+    # frees blocks[last] inline; identical except release goes through
+    # _release_with_demote.
     @wraps(original_remove_skipped)
     def remove_skipped_blocks(
         self,
