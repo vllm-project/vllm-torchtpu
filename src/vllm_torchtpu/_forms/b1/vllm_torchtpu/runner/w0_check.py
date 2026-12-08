@@ -172,6 +172,126 @@ def top1_agree(ta: np.ndarray, tb: np.ndarray, rows: int) -> float:
     return float(np.mean(np.asarray(ta[:rows]) == np.asarray(tb[:rows])))
 
 
+# Which side a shadow step's non-finite rows sit on (the FINITE line). Both
+# sides take the same entry streams (the stock front's), so a non-finite
+# entry row reaches both; stock non-finite where the program is too means the
+# step's inputs are not valid for either; the program alone means a program
+# fault on that input.
+FINITE_ENTRY = "entry streams"
+FINITE_BOTH = "both"
+FINITE_PROGRAM = "program only"
+FINITE_STOCK = "stock only"
+FINITE_NEITHER = "neither"
+
+
+def nonfinite_rows(a: np.ndarray, rows: int) -> np.ndarray:
+    """The rows below ``rows`` of ``a`` holding a non-finite value."""
+    x = np.asarray(a[:rows])
+    if x.shape[0] == 0:
+        return np.zeros(0, np.int64)
+    x = x.reshape(x.shape[0], -1)
+    return np.nonzero(~np.isfinite(x).all(axis=1))[0]
+
+
+def flagged_rows(fin: np.ndarray, rows: int) -> np.ndarray:
+    """The rows below ``rows`` an ex.fin write flags non-finite (lane 0 of
+    [rows, 128], or flat flags)."""
+    v = np.asarray(fin)
+    flags = v[:, 0] if v.ndim == 2 else v.reshape(-1)
+    return np.nonzero(flags[:rows])[0]
+
+
+def e4m3_nan_codes(words: np.ndarray) -> int:
+    """How many bytes of ``words`` are e4m3fn NaN codes (0x7F, 0xFF): the
+    bytes a reader of the pool as fp8 KV takes as NaN."""
+    b = np.ascontiguousarray(words).reshape(-1).view(np.uint8)
+    return int(np.count_nonzero((b & 0x7F) == 0x7F))
+
+
+def nonfinite_words(span: np.ndarray, regions: Sequence[tuple[int, int]]) -> list[int]:
+    """Non-finite f32 words in each row range ``(lo, hi)`` of one span
+    ([rows, words] int32)."""
+    f = np.ascontiguousarray(span).view(np.float32)
+    return [int(np.count_nonzero(~np.isfinite(f[lo:hi]))) for lo, hi in regions]
+
+
+def finite_reading(entry: int, stock: int, program: int) -> str:
+    """The side a step's non-finite rows sit on, from the live rows non-finite
+    in the entry streams, on stock's side (mixed or streams) and on the
+    program's (mixed, streams or ex.fin)."""
+    if entry:
+        return FINITE_ENTRY
+    if stock and program:
+        return FINITE_BOTH
+    if program:
+        return FINITE_PROGRAM
+    if stock:
+        return FINITE_STOCK
+    return FINITE_NEITHER
+
+
+def _runs(rows: np.ndarray, most: int = 4) -> str:
+    """Row indices as runs (``0-3, 8``), the first ``most`` of them."""
+    runs: list[list[int]] = []
+    for r in np.asarray(rows).tolist():
+        if runs and runs[-1][1] == r - 1:
+            runs[-1][1] = r
+        else:
+            runs.append([r, r])
+    text = ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in runs[:most])
+    return text + (", ..." if len(runs) > most else "")
+
+
+def finite_line(
+    sides: Sequence[tuple[str, np.ndarray]],
+    flagged: np.ndarray | None,
+    rows: int,
+) -> tuple[str, str]:
+    """The FINITE line's counts and its reading: for each named side
+    (``entry streams``, ``stock mixed``, ``stock streams``, ``program
+    mixed``, ``program streams``; host rows) the live rows of ``rows``
+    holding a non-finite value with their first runs, then the rows the
+    program's ex.fin flags (None: no rowfinite output)."""
+    counts: dict[str, int] = {}
+    parts = []
+    named = [(name, nonfinite_rows(a, rows)) for name, a in sides]
+    if flagged is not None:
+        named.append(("program ex.fin", np.asarray(flagged)))
+    for name, bad in named:
+        counts[name] = int(bad.size)
+        parts.append(
+            f"{name} {bad.size}" + (f" (rows {_runs(bad)})" if bad.size else "")
+        )
+    stock = max(counts.get("stock mixed", 0), counts.get("stock streams", 0))
+    program = max(
+        counts.get("program mixed", 0),
+        counts.get("program streams", 0),
+        counts.get("program ex.fin", 0),
+    )
+    reading = finite_reading(counts.get("entry streams", 0), stock, program)
+    return f"{', '.join(parts)} of {rows} live rows non-finite", reading
+
+
+def gdn_layers_nonfinite(
+    stats: np.ndarray, layers: int, requests: int, live: int, regions: int
+) -> tuple[list[int], list[int]]:
+    """The GDN layers (ordinals in the program's order) whose written state
+    is non-finite in some live request's span, from ``compare_spans`` stats
+    (spans layer-major, ``requests`` a layer; stock's written words ``a``,
+    the program's ``b``): on the program's side (a region's max |b| lane
+    inf), and on stock's side alone (a region's max |a - b| lane inf with
+    the program's side finite). A layer's state is written from its input
+    rows and the state it reads, so the first layer on the program's side
+    bounds where its rows first went non-finite."""
+    s = np.asarray(stats, np.float64)[: layers * requests]
+    s = s.reshape(layers, requests, -1)[:, :live]
+    diff = s[..., [4 * r for r in range(regions)]]
+    ref = s[..., [4 * r + 1 for r in range(regions)]]
+    program = np.isinf(ref).any(axis=(1, 2))
+    stock = (np.isinf(diff) & ~np.isinf(ref)).any(axis=(1, 2))
+    return np.nonzero(program)[0].tolist(), np.nonzero(stock)[0].tolist()
+
+
 # The sink on a shadow step (Flash Ruling 148 L709). A row holds the token ids
 # the target's last QSA layer selected for that token row (top groups of
 # ``ratio`` tokens each, then the partial group's tokens, -1 pads), which

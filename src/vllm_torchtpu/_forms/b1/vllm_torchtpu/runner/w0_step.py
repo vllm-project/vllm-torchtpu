@@ -1193,6 +1193,9 @@ class ShadowPrep:
     key_dev: list
     # (part, pages, first rows, layers) a key part, on the host.
     key_spans: list
+    # Non-finite f32 words in each GDN region of span 0 (the program's first
+    # GDN layer, request 0) as the step reads it, before the dry run.
+    gdn0: tuple[int, ...] = ()
 
 
 class W0:
@@ -2521,8 +2524,13 @@ class W0:
             + [p[1] for p in planes]
             + [k[1] for k in key_rows]
         )
-        self._drain()
         live_rows = d.num_reqs * (self.k + 1)
+        mixed = (_host(mixed_w, live_rows), _host(mixed_s, live_rows))
+        streams = (_host(streams_w, live_rows), _host(streams_s, live_rows))
+        # Before the drain, whose refusal raises under strict: the line is the
+        # step's only reading of stock's side when the watch refuses it.
+        self._log_finite(d, sp, x, mixed, streams, outs, stats, live_rows)
+        self._drain()
         # The program's sink row past the step's last (pad request 64's, row
         # 256) has no writer and varies between calls (Flash Ruling 167 L799):
         # the check reads the step's rows only.
@@ -2532,8 +2540,8 @@ class W0:
                 f"the step's {int(self.binding.rows)}"
             )
         verdict = w0_check.shadow_verdict(
-            mixed=(_host(mixed_w, live_rows), _host(mixed_s, live_rows)),
-            streams=(_host(streams_w, live_rows), _host(streams_s, live_rows)),
+            mixed=mixed,
+            streams=streams,
             top1=(t_w.cpu().numpy(), t_s.cpu().numpy()),
             sink=(_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
             written=[
@@ -2649,6 +2657,14 @@ class W0:
                 *(k[0].buf for k in key_dev),
             ]
         )
+        gdn0: tuple[int, ...] = ()
+        if pages_h.size and int(pages_h[0]) >= 0:
+            gdn0 = tuple(
+                w0_check.nonfinite_words(
+                    self.save_buf[0].cpu().numpy(),
+                    [(lo, hi) for _, lo, hi in self.gdn_class.regions],
+                )
+            )
         return (
             ShadowPrep(
                 indices=indices,
@@ -2667,6 +2683,7 @@ class W0:
                 kv_rows_d=kv_rows_d,
                 key_dev=key_dev,
                 key_spans=[(part, p, r, lay) for part, (p, r), lay in key_spans],
+                gdn0=gdn0,
             ),
             None,
         )
@@ -2914,6 +2931,74 @@ class W0:
             spans["qsai_cpool"],
             pads,
             int(changed[~anywhere].sum()),
+        )
+
+    def _log_finite(
+        self, d: Pending, sp: ShadowPrep, x, mixed, streams, outs, stats, rows
+    ):
+        """One line a rank on every shadow step: the live rows holding a
+        non-finite value in the entry streams both sides take (the stock
+        front's), in stock's mixed rows and streams, in the program's, and the
+        rows the program's ex.fin flags, with the side they sit on
+        (``w0_check.finite_reading``); the GDN layers whose written state is
+        non-finite on the program's side and on stock's alone (``stats``, the
+        GDN compare's, ``w0_check.gdn_layers_nonfinite``), the first of them
+        bounding the layer where the rows first went non-finite; then two
+        inputs of the step as they stood before the dry run: page 0's e4m3fn
+        NaN codes (the null block every masked lane reads) and the non-finite
+        f32 words by region of the first GDN span (the program's first GDN
+        layer, request 0)."""
+        fin = dict(zip(self.other_roles, outs[4:])).get("rowfinite")
+        flagged = (
+            None if fin is None else w0_check.flagged_rows(fin.cpu().numpy(), rows)
+        )
+        text, reading = w0_check.finite_line(
+            [
+                ("entry streams", _host(x, rows)),
+                ("stock mixed", mixed[1]),
+                ("stock streams", streams[1]),
+                ("program mixed", mixed[0]),
+                ("program streams", streams[0]),
+            ],
+            flagged,
+            rows,
+        )
+        n_layers = len(self.gdn_prefixes)
+        program, stock = w0_check.gdn_layers_nonfinite(
+            stats.cpu().numpy(),
+            n_layers,
+            int(self.save_buf.shape[0]) // n_layers,
+            d.num_reqs,
+            len(self.gdn_class.regions),
+        )
+
+        def layers(found: list[int]) -> str:
+            first = f" (first {self.gdn_prefixes[found[0]]})" if found else ""
+            return f"{len(found)} of {n_layers}{first}"
+
+        page0 = self.page0_bufs[0].cpu().numpy()
+        gdn0 = ", ".join(
+            f"{name} {n}" for (name, _, _), n in zip(self.gdn_class.regions, sp.gdn0)
+        )
+        logger.info(
+            "q38 W0 FINITE (%s, shadow %d, program step %d, rank %d, live %d): %s; "
+            "reading: %s; GDN layers whose written state is non-finite: on the "
+            "program's side %s, on stock's alone %s; before the dry run, page 0 "
+            "holds %d e4m3fn NaN codes (0x7F/0xFF) in %d bytes, the first GDN span "
+            "(the program's first GDN layer, request 0) non-finite f32 words by "
+            "region: %s",
+            d.phase,
+            self.shadows,
+            self.program_steps,
+            0 if self.tp is None else int(self.tp.rank_in_group),
+            d.num_reqs,
+            text,
+            reading,
+            layers(program),
+            layers(stock),
+            w0_check.e4m3_nan_codes(page0),
+            int(page0.nbytes),
+            gdn0 or "not read",
         )
 
     # Warm-up --------------------------------------------------------------------
