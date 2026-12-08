@@ -774,11 +774,12 @@ class Qwen4ExpExportableLLM:
             mamba_ckpt_indices=mamba_ckpt_indices,
             mamba_slot_read_offsets=mamba_slot_read_offsets,
         )
+        backbone = self._model.model
         with (
             _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
         ):
-            out = self._model(
+            out = backbone(
                 input_ids,
                 positions,
                 query_start_loc=query_start_loc,
