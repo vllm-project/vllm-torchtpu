@@ -18,6 +18,7 @@ from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
     prepare_swa_metadata,
     publish_csa2_kv,
 )
+from vllm_torchtpu.kernels.deepseek_v41.csa2 import v8_kernels
 from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
 from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
     csa2_gather_chunk_size,
@@ -74,11 +75,23 @@ def _publish_swa_banked(
 
 def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
     # Q/K already carry RoPE; CSA2 consumes this small inverse-rotation table.
-    table = rope_gather.by_row_blocks(
-        lambda rows: cos_sin[rows],
-        positions,
-        envs.TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER,
-    ).astype(jnp.float32)
+    if cos_sin.ndim == 3 and tuple(cos_sin.shape[1:]) == (2, 128):
+        return cos_sin  # already built by the "inverse_rope" op
+    if (
+        v8_kernels.is_tpu_target()
+        and cos_sin.ndim == 2
+        and cos_sin.shape[1] == 64
+        and cos_sin.shape[0] >= 128
+        and cos_sin.shape[0] % 128 == 0
+    ):
+        # Reads the rows without copying the full table.
+        table = v8_kernels.gather_cos_sin_colmajor(cos_sin, positions)
+    else:
+        table = rope_gather.by_row_blocks(
+            lambda rows: cos_sin[rows],
+            positions,
+            envs.TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER,
+        ).astype(jnp.float32)
     cos = jnp.concatenate(
         (jnp.ones((positions.shape[0], 64)), jnp.repeat(table[:, :32], 2, axis=1)),
         axis=1,
@@ -108,11 +121,32 @@ def _attend(
     non_causal: bool,
     bq: int,
 ) -> jax.Array:
+    swa_pages = swa_word_pages(raw if high is None else (raw, high), page_size)
+    if (
+        high is None
+        and not non_causal
+        and page_size == 64
+        and cos_sin.ndim == 2
+        and v8_kernels.can_use_decode1_v8(q, swa_pages, metadata)
+    ):
+        return v8_kernels.attend_decode1_v8(
+            q,
+            words,
+            scales,
+            swa_pages,
+            metadata,
+            starts,
+            positions,
+            sink.astype(jnp.float32),
+            cos_sin,
+            scale,
+            main_lengths=counts,
+        )
     return csa2(
         q,
         words,
         scales,
-        swa_word_pages(raw if high is None else (raw, high), page_size),
+        swa_pages,
         starts,
         positions,
         sink.astype(jnp.float32),
@@ -142,11 +176,29 @@ def _attend_swa(
     bq: int,
 ) -> jax.Array:
     """Attention over the SWA window alone: the layers whose compress ratio is 0."""
+    swa_pages = swa_word_pages(raw if high is None else (raw, high), page_size)
+    if (
+        high is None
+        and not non_causal
+        and page_size == 64
+        and cos_sin.ndim == 2
+        and v8_kernels.can_use_swa_v8(q, swa_pages, metadata)
+    ):
+        return v8_kernels.attend_swa_v8(
+            q,
+            swa_pages,
+            metadata,
+            starts,
+            positions,
+            sink.astype(jnp.float32),
+            cos_sin,
+            scale,
+        )
     return csa2(
         q,
         None,
         None,
-        swa_word_pages(raw if high is None else (raw, high), page_size),
+        swa_pages,
         starts,
         positions,
         sink.astype(jnp.float32),
@@ -182,6 +234,74 @@ def _gather_attend(
     non_causal: bool,
     bq: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    use_v8_sc = (
+        high is None
+        and high_scales is None
+        and v8_kernels.can_use_sc_gather_v8(selected, pages, main_page_size)
+    )
+    if use_v8_sc:
+        swa_pages = swa_word_pages(
+            swa if swa_high is None else (swa, swa_high), swa_page_size
+        )
+        if (
+            swa_high is None
+            and not non_causal
+            and swa_page_size == 64
+            and cos_sin.ndim == 2
+            and v8_kernels.can_use_decode1_v8(q, swa_pages, metadata)
+        ):
+            words_out, scales_rows128 = v8_kernels.gather_csa2_kv_v8(
+                raw,
+                scales,
+                selected,
+                pages,
+                main_page_size,
+                main_starts,
+                positions,
+                compress_ratio=None,
+            )
+            output = v8_kernels.attend_decode1_v8(
+                q,
+                words_out,
+                scales_rows128,
+                swa_pages,
+                metadata,
+                starts,
+                positions,
+                sink.astype(jnp.float32),
+                cos_sin,
+                scale,
+            )
+            scales_2d = scales_rows128.reshape(q.shape[0], 512)
+            counts = jnp.sum(scales_2d >= 0.0, axis=1, dtype=jnp.int32)
+            return output, words_out, jnp.maximum(scales_2d, jnp.float32(0.0)), counts
+        words_out, scales_2d, counts = v8_kernels.gather_csa2_kv_v8_for_csa2(
+            raw,
+            scales,
+            selected,
+            pages,
+            main_page_size,
+            main_starts,
+            positions,
+            compress_ratio=None,
+        )
+        output = csa2(
+            q,
+            words_out,
+            scales_2d,
+            swa_pages,
+            starts,
+            positions,
+            sink.astype(jnp.float32),
+            _inverse_rope(cos_sin, positions),
+            swa_metadata=metadata,
+            swa_bounds=bounds if non_causal else None,
+            main_lengths=counts,
+            compress_ratio=ratio,
+            scale=scale,
+            bq=bq,
+        )
+        return output, words_out, scales_2d, counts
     records, counts = prepare_main_records(
         selected,
         pages,
@@ -452,6 +572,12 @@ def initialize_csa2_ops() -> None:
             _fake_gather_attend,
         ),
         (
+            "inverse_rope",
+            _inverse_rope,
+            (P(), P()),
+            lambda cs, pos: cs.new_empty((pos.shape[0], 2, 128), dtype=torch.float32),
+        ),
+        (
             "project",
             _project,
             (P(),) * 3,
@@ -594,6 +720,27 @@ def attention(
     assert main_starts is not None and main.scale is not None
     cache = attention_kernels._active_gathered_kv
     layout = ("csa2", page_size)
+    if cache is not None and "inverse_rope" in _ops:
+        # The 48-token decode kernel reads the raw table in-kernel; every other
+        # path consumes the [T, 2, 128] table, built once per stage and shared.
+        reads_raw = (
+            q.shape[0] == 48
+            and q.shape[1] == 64
+            and q.shape[2] == 512
+            and q.dtype == torch.bfloat16
+            and metadata.shape[0] == 48
+            and 2 <= metadata.shape[1] <= v8_kernels.FIXED_MAX_SWA_COLS
+            and swa.raw_hi is None
+            and not non_causal
+            and swa.shape[1] == 64
+        )
+        if not reads_raw:
+            rope = cache.get_inv_rope(cos_sin, positions)
+            if rope is None:
+                rope = cache.put_inv_rope(
+                    cos_sin, positions, _ops["inverse_rope"](cos_sin, positions.int())
+                )
+            cos_sin = rope
     gathered = cache.get(main, records, layout) if cache is not None else None
     if gathered is None:
         output, words, scales, counts = _ops["gather_attend"](
