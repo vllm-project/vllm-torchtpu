@@ -251,27 +251,43 @@ def test_a_dcp_new_token_pass_gets_a_schedule_for_all_its_steps(monkeypatch):
     assert int(jax.device_get(out.actual_steps)[0]) == steps
 
 
-@pytest.mark.tpu_test
-def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch):
+@pytest.mark.parametrize(
+    "interpret",
+    [
+        pytest.param(True, id="interpret"),
+        pytest.param(False, id="tpu", marks=pytest.mark.tpu_test),
+    ],
+)
+def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch, interpret):
+    """One 16-token q block over 600 KV blocks of 16 tokens schedules 600
+    (q block, KV block) pairs, 300 steps on 2 lanes, while the HBM schedule
+    holds one chunk of 128 steps: the second chunk and the remainder must be
+    dropped, not written past the schedule. In Pallas TPU interpret mode (on
+    TPU7x's chip info) a write past the HBM schedule raises."""
+    if interpret:
+        info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+        monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     # Checked here, not in a skipif, so collection starts no JAX backend.
-    if jax.default_backend() != "tpu":
+    elif jax.default_backend() != "tpu":
         pytest.skip("Mosaic lowering (dynamic DMA sizes)")
     monkeypatch.setattr(
         configs.RpaConfigs, "max_schedule_size_multiplier", property(lambda s: 1)
     )
-    num_seqs, pages = 4, 8192
+    page, kv_blocks = 16, 600
     serve = configs.ServingConfigs(
-        num_seqs=num_seqs,
-        page_size=128,
-        total_q_tokens=128,
-        num_page_indices=num_seqs * pages,
+        num_seqs=1,
+        page_size=page,
+        total_q_tokens=page,
+        num_page_indices=kv_blocks,
         dtype_q=jnp.dtype(jnp.bfloat16),
         dtype_kv=jnp.dtype(jnp.bfloat16),
         dtype_out=jnp.dtype(jnp.bfloat16),
-        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        # Chunks of the fewest steps (one lane group).
+        smem_fraction_limit_for_schedule_generation=1e-3,
     )
     cfgs = configs.RpaConfigs(
-        block=configs.BlockSizes(bq_sz=128, bq_c_sz=128, bkv_sz=128, batch_size=2),
+        block=configs.BlockSizes(bq_sz=page, bq_c_sz=page, bkv_sz=page, batch_size=2),
         model=configs.ModelConfigs(
             num_q_heads=2,
             num_kv_heads=1,
@@ -285,24 +301,25 @@ def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch):
         mode=configs.RpaCase.MIXED,
         vmem_limit_bytes=64 << 20,
     )
-    ctx = pages * 128 - 128  # one 128-token q-block over ~8191 KV blocks
-    capacity = cfgs.max_steps_ub
-    if (ctx // 128 + 1) // 2 <= capacity:
-        pytest.skip("SMEM large enough that this shape does not overflow")
+    capacity, batch = cfgs.max_steps_ub, cfgs.batch_size
+    # The schedule overflows once inside the loop (the second full chunk)
+    # and once at the end (the remainder).
+    assert capacity == 128 and kv_blocks > 2 * capacity * batch
+    ctx = (kv_blocks - 1) * page
     i32 = lambda x: jnp.asarray(x, jnp.int32)  # noqa: E731
     out = schedule.generate_rpa_metadata(
-        i32([0, 128, 128, 128, 128]),
-        i32([ctx, 0, 0, 0]),
-        i32([ctx, 0, 0, 0]),
-        i32([128, 0, 0, 0]),
-        i32([0, 0, 1]),
-        jnp.arange(num_seqs * pages, dtype=jnp.int32),  # page_indices
+        i32([0, page]),  # cu_q_lens
+        i32([ctx]),  # q_offsets: the new tokens follow the cache
+        i32([ctx]),  # kv_cache_lens
+        i32([page]),  # kv_new_lens
+        i32([0, 0, 1]),  # distribution: one MIXED sequence
+        jnp.arange(kv_blocks, dtype=jnp.int32),  # page_indices
         cfgs,
+        interpret=pltpu.InterpretParams() if interpret else False,
     )
     assert int(jax.device_get(out.actual_steps)[0]) == capacity
     # The HBM schedule holds exactly the first `capacity` steps, in order: the
     # overflowing chunks were dropped, not written over (or past) them.
-    batch = cfgs.batch_size
     s_idx = np.asarray(jax.device_get(out.s_idx.data)).reshape(capacity, batch)
     k_idx = np.asarray(jax.device_get(out.k_idx.data)).reshape(capacity, batch)
     assert (s_idx == 0).all()
