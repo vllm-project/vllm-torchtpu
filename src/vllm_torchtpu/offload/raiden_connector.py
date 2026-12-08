@@ -33,6 +33,11 @@ Core mechanisms:
   retirement across engine steps before acknowledging via `fenced_jobs`.
   The scheduler launches `save()` only after all ranks have acknowledged.
 
+- Load fence (VLLM_TPU_OFFLOAD_LOAD_FENCE=on, default off): a load into a
+  block that a request scheduled in a pass still in flight held ships its job
+  ID in `fence_job_ids` like a store and is submitted once all ranks have
+  acknowledged (offload/load_fence.py); every other load is submitted at once.
+
 - Completion echoes: Terminal jobs discovered by the scheduler manager ship
   down to workers, which echo them back as `completed_jobs` / `finished_recving`
   to unblock waiting requests and maintain reference counting. Failed loads
@@ -441,7 +446,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
+            parked_loads = self.__dict__.get("_parked_loads", ())
             for job_id, count in meta.fenced_jobs.items():
+                if job_id in parked_loads:
+                    self._ack_parked_load(job_id, count)
+                    continue
                 parked = self._fence_pending.get(job_id)
                 if parked is None:
                     # Cancelled while the acks were in flight.
