@@ -32,11 +32,11 @@ from .constants import (
     COLLECTIVE_PATH_XLA,
     COMPILED_XLA_GAP_P50_US,
     COMPILED_XLA_GAP_P90_US,
-    CORES_PER_HOST,
     DCP_COLLECTIVES_PER_ATTN_LAYER,
     DCP_LSE_MERGE_VEC_OPS,
     DEFAULT_LAUNCH_GAP_UPPER_US,
     DEFAULT_LAUNCH_GAP_VAL_US,
+    DEFAULT_MAX_ICI_SLICE_CORES,
     DENSE_FFN_TILE_CAP,
     DSA_OUTPUT_RESCALE_VEC_OPS,
     DSA_SOFTMAX_VEC_OPS,
@@ -56,6 +56,7 @@ from .constants import (
     LSE_SCALARS_PER_HEAD,
     MEGACORE_CORES,
     MIN_FIRST_DMA_SLOT_BYTES,
+    MULTI_LAYER_FUSED_SCOPES,
     PER_OP_COLLECTIVE_CALL_FACTOR,
     PER_OP_DSA_KV_ROUNDTRIP_FACTOR,
     PER_OP_INDEXER_SCORE_ROUNDTRIP_BYTES,
@@ -92,10 +93,11 @@ from .vmem import (
     compute_all_reduce_transfer_cost,
     compute_per_token_vmem_bytes,
     dsa_query_gather_dim,
-    effective_pcp,
-    effective_tp,
+    effective_dcp,
+    effective_moe_mode_for_scope,
     evaluate_core_legality,
     fit_vmem_budget_bytes,
+    resolve_effective_mesh,
     validate_advise_inputs,
 )
 
@@ -170,6 +172,96 @@ class _ScopeEvalConfig:
 
 
 @dataclass(frozen=True)
+class StageSlice:
+    """Contiguous decoder layer slice `[start_layer, end_layer)` for one PP stage."""
+
+    stage_index: int
+    start_layer: int
+    end_layer: int
+    num_layers: int
+    attn_layers: int
+    linear_layers: int
+    moe_layers: int
+    indexer_layers: int
+
+
+@dataclass(frozen=True)
+class StagePlan:
+    """Contiguous `divmod(L, pp)` stage split with stage 0 as slowest stage."""
+
+    pp: int
+    stages: tuple[StageSlice, ...]
+    slowest_stage: StageSlice
+    handoff_count: int
+
+
+def _split_residual(rem: int, room: list[int]) -> list[int]:
+    """Allocate `rem` integer units proportionally within stage `room` caps."""
+    total = sum(room)
+    if rem <= 0 or total <= 0:
+        return [0] * len(room)
+    target = min(rem, total)
+    out = [min(c, (target * c) // total) for c in room]
+    left = target - sum(out)
+    order = sorted(
+        range(len(room)),
+        key=lambda idx: ((target * room[idx]) % total, -idx),
+        reverse=True,
+    )
+    while left > 0:
+        for idx in order:
+            if left <= 0:
+                break
+            if out[idx] < room[idx]:
+                out[idx] += 1
+                left -= 1
+    return out
+
+
+def build_stage_plan(profile: ModelProfile, workload: WorkloadSpec) -> StagePlan:
+    """Partition layers across `pp` stages keeping stage 0 as slowest stage."""
+    pp, total = max(1, workload.pp), profile.num_layers
+    idx_tot = profile.num_indexer_layers if has_dsa_profile(profile) else 0
+    base, rem = divmod(total, pp)
+    caps = [base + (1 if s < rem else 0) for s in range(pp)]
+    n0, rest = caps[0], caps[1:]
+    s0_a = min(n0, ceil(profile.num_attention_layers * n0 / total))
+    s0_m = min(n0, ceil(profile.num_moe_layers * n0 / total))
+    s0_l = min(n0 - s0_a, ceil(profile.num_linear_layers * n0 / total))
+    s0_x = min(s0_a, ceil(idx_tot * n0 / total))
+    a_r = _split_residual(profile.num_attention_layers - s0_a, rest)
+    l_r = _split_residual(
+        profile.num_linear_layers - s0_l,
+        [c - a for c, a in zip(rest, a_r, strict=True)],
+    )
+    m_r = _split_residual(profile.num_moe_layers - s0_m, rest)
+    x_r = _split_residual(idx_tot - s0_x, a_r)
+    attns, lins, moes, idxs = [s0_a, *a_r], [s0_l, *l_r], [s0_m, *m_r], [s0_x, *x_r]
+    cur, stages = 0, []
+    for i, n in enumerate(caps):
+        stages.append(
+            StageSlice(i, cur, cur + n, n, attns[i], lins[i], moes[i], idxs[i])
+        )
+        cur += n
+    st_tuple = tuple(stages)
+    slowest = max(st_tuple, key=lambda s: (s.num_layers, -s.stage_index))
+    return StagePlan(pp, st_tuple, slowest, max(0, pp - 1))
+
+
+def stage_layer_groups(
+    layer_groups: tuple[int, ...], stage: StageSlice
+) -> tuple[int, ...]:
+    """Clip global `layer_groups` spans to `[stage.start_layer, stage.end_layer)`."""
+    clipped: list[int] = []
+    cur = 0
+    for size in layer_groups:
+        if (ovl := min(cur + size, stage.end_layer) - max(cur, stage.start_layer)) > 0:
+            clipped.append(ovl)
+        cur += size
+    return tuple(clipped)
+
+
+@dataclass(frozen=True)
 class _LayerParamParts:
     """Sharded per-layer head, parameter, and expert counts for a model slice."""
 
@@ -227,7 +319,6 @@ class _ScopeContext:
     num_ar: int
     ar_hops: int
     ar_intra_hops: int
-    ar_inter_latency_s: float
     ar_transfer_time_s: float
     ar_transfer_strict_s: float
     ar_base_lat_s: float
@@ -241,6 +332,8 @@ class _ScopeContext:
     flops_dense: float
     flops_kv: float
     flops_moe: float
+    weight_dense_flops_per_tok: float
+    weight_moe_flops_per_tok: float
     peak_w: float
     peak_e: float
     bf16_peak: float
@@ -268,6 +361,13 @@ class _ScopeContext:
     dcp_post_attn_transfer_s: float = 0.0
     dcp_post_attn_hops: int = 0
     dcp_hops: int = 0
+    per_token_fused_bytes_masked: int = 0
+    per_token_fused_bytes_grouped: int = 0
+    real_step_tokens: float = 0.0
+    eff_pcp: int = 1
+    eff_dcp: int = 1
+    max_ici_cores: int = DEFAULT_MAX_ICI_SLICE_CORES
+    stage_plan: StagePlan | None = None
 
 
 @dataclass(frozen=True)
@@ -435,27 +535,6 @@ def experts_hit_busiest(
     return max(1.0, expected_group_max * (experts_local / experts_per_group))
 
 
-def can_group_moe_in_scope(
-    scope: FusionScope,
-    effective_tp_ranks: int,
-    ep_dp: int,
-    moe_mode: str,
-) -> bool:
-    """Return whether `scope` can group routed expert tokens on chip or in HBM.
-
-    Returns:
-        True when tokens can be grouped within the chip or host topology.
-    """
-    return (
-        scope not in ("whole_step", "layer_group")
-        or ep_dp == 1
-        or (
-            effective_tp_ranks * ep_dp <= CORES_PER_HOST
-            and moe_mode in GROUPED_MOE_MODES
-        )
-    )
-
-
 def compute_break_even_host_head_delta_us(
     scope_device_us: float,
     per_op_device_us: float,
@@ -466,6 +545,15 @@ def compute_break_even_host_head_delta_us(
         Non-negative latency saving threshold in microseconds.
     """
     return round(max(0.0, scope_device_us - per_op_device_us), 2)
+
+
+def is_hbm_pool_overflow(
+    hbm_used_bytes: float,
+    hbm_capacity_bytes: float,
+    hbm_utilization_cap: float,
+) -> bool:
+    """Return whether used HBM bytes exceed the capped HBM pool."""
+    return hbm_used_bytes > hbm_utilization_cap * hbm_capacity_bytes
 
 
 def validate_workload(
@@ -486,9 +574,10 @@ def validate_workload(
     if has_hard:
         return tuple(reasons)
     scope_context = _build_scope_context(resolved_profile, workload, chip_spec)
-    if (
-        scope_context.hbm_used
-        > workload.hbm_utilization_cap * chip_spec.hbm_capacity_bytes
+    if is_hbm_pool_overflow(
+        scope_context.hbm_used,
+        chip_spec.hbm_capacity_bytes,
+        workload.hbm_utilization_cap,
     ):
         reasons.append("hbm_pool_overflow")
     return tuple(reasons)
@@ -501,7 +590,12 @@ def _compute_layer_parts(
     ep: int,
     eff_latent_tp: int,
 ) -> _LayerParamParts:
-    """Compute sharded layer head counts, FFN/MoE dimensions, and parameter totals."""
+    """Compute sharded layer head counts, FFN/MoE dimensions, and parameter totals.
+
+    Local K/V projections operate on the `kv_heads` span across TP ranks divided
+    by `kv_split` (`max(1, tp_ranks // kv_split)`), keeping full KV weight rows
+    on each context shard without splitting projection parameters across DCP ranks.
+    """
     head_dim = profile.head_dim
     kv_lora = profile.kv_lora_rank
     qk_nope = profile.qk_nope_head_dim or head_dim
@@ -635,14 +729,23 @@ class _ScopeContextBuilder:
         profile: ModelProfile,
         workload: WorkloadSpec,
         chip_spec: ChipSpec,
+        stage_slice: StageSlice | None = None,
+        *,
+        include_pp_handoff: bool = True,
     ) -> None:
         """Initialize workload geometry, sharding counts, and layer parts."""
-        self.profile = profile
-        self.workload = workload
-        self.chip_spec = chip_spec
-        self.eff_tp = effective_tp(workload)
-        self.kv_split = max(workload.kv_split, workload.dcp)
-        self.eff_pcp = effective_pcp(workload)
+        self.profile, self.workload, self.chip_spec = profile, workload, chip_spec
+        mesh = resolve_effective_mesh(workload, chip_spec)
+        self.eff_tp, self.kv_split, self.eff_pcp, self.eff_dcp, self.max_ici_cores = (
+            mesh.eff_tp,
+            mesh.eff_kv_split,
+            mesh.eff_pcp,
+            mesh.eff_dcp,
+            mesh.max_ici_cores,
+        )
+        self.include_pp_handoff = include_pp_handoff
+        self.stage_plan = build_stage_plan(profile, workload)
+        self.active_stage = stage_slice or self.stage_plan.slowest_stage
         uncached_isl = max(1, round(workload.isl * (1.0 - workload.prefix_hit_rate)))
         self.batch_local = ceil(workload.batch / workload.dp)
         self.prefill_tokens_per_req = (
@@ -651,7 +754,7 @@ class _ScopeContextBuilder:
             else 0
         )
         self.chunk_tokens = ceil((workload.chunk_size or uncached_isl) / self.eff_pcp)
-        self.layers_local = ceil(profile.num_layers / workload.pp)
+        self.layers_local = self.active_stage.num_layers
         self.eff_ctx = workload.context or (
             workload.isl + (0 if workload.phase == "prefill" else workload.osl // 2)
         )
@@ -682,6 +785,22 @@ class _ScopeContextBuilder:
             else (self.chunk_tokens if workload.phase == "mixed" else 0)
         )
         self.active_tokens = self.decode_tokens + self.prefill_rows
+        self.real_step_tokens = (
+            float(
+                workload.chunk_size
+                or (self.batch_local * uncached_isl)
+                / max(1, workload.microbatches or 1)
+            )
+            if workload.phase == "prefill"
+            else float(
+                self.decode_tokens
+                + (
+                    workload.chunk_size or uncached_isl
+                    if workload.phase == "mixed"
+                    else 0
+                )
+            )
+        )
         self.kv_read_batches = (
             min(
                 float(self.batch_local),
@@ -690,28 +809,10 @@ class _ScopeContextBuilder:
             if workload.phase == "prefill"
             else float(self.batch_local)
         )
-        self.local_attn = min(
-            self.layers_local,
-            ceil(profile.num_attention_layers * self.layers_local / profile.num_layers),
-        )
-        self.local_moe = min(
-            self.layers_local,
-            ceil(profile.num_moe_layers * self.layers_local / profile.num_layers),
-        )
-        self.local_lin = min(
-            self.layers_local - self.local_attn,
-            ceil(profile.num_linear_layers * self.layers_local / profile.num_layers),
-        )
-        self.local_indexer = (
-            min(
-                self.local_attn,
-                ceil(
-                    profile.num_indexer_layers * self.layers_local / profile.num_layers
-                ),
-            )
-            if has_dsa_profile(profile)
-            else 0
-        )
+        self.local_attn = self.active_stage.attn_layers
+        self.local_moe = self.active_stage.moe_layers
+        self.local_lin = self.active_stage.linear_layers
+        self.local_indexer = self.active_stage.indexer_layers
         cores_per_chip = chip_spec.cores_per_device * chip_spec.devices_per_chip
         eff_latent_tp = (
             workload.latent_proj_tp
@@ -764,7 +865,7 @@ class _ScopeContextBuilder:
             }
 
         kv_lora, qk_rope = profile.kv_lora_rank, profile.qk_rope_head_dim
-        dcp = max(1, workload.dcp)
+        dcp = effective_dcp(workload)
         is_sparse_gather = raw_attn_ctx > profile.index_topk
         kv_seq_split = max(1, self.kv_split, self.eff_pcp)
         active_kv_split = max(1, self.kv_split)
@@ -1023,20 +1124,18 @@ class _ScopeContextBuilder:
                 else 2.0 * self.active_tokens * parts.q_dim
             )
         )
+        weight_dense_flops_per_tok = 2.0 * (
+            base_dense_params
+            + self.local_moe * profile.hidden_size * profile.num_experts
+            + self.local_indexer * parts.indexer_key_weight_proj_params
+        )
         flops_dense = (
-            2.0
-            * self.active_tokens
-            * (
-                base_dense_params
-                + self.local_moe * profile.hidden_size * profile.num_experts
-                + self.local_indexer * parts.indexer_key_weight_proj_params
-            )
+            weight_dense_flops_per_tok * self.active_tokens
             + flops_kv
             + float(dsa["flops_indexer_score"])
         )
-        flops_moe = (
+        weight_moe_flops_per_tok = (
             2.0
-            * self.active_tokens
             * parts.ep_dp
             * self.local_moe
             * profile.top_k
@@ -1046,6 +1145,7 @@ class _ScopeContextBuilder:
             if parts.experts_local > 0
             else 0.0
         )
+        flops_moe = weight_moe_flops_per_tok * self.active_tokens
         gqa_scratch = (
             2 * ATTN_TILE_TOKENS * (FP32_BYTES * max(profile.head_dim, kv_lora))
             + 2 * ATTN_TILE_TOKENS * ATTN_TILE_TOKENS * FP32_BYTES
@@ -1128,6 +1228,18 @@ class _ScopeContextBuilder:
             else profile.weight_dtype
         )
         buf_slots = workload.dma_buffers
+        per_token_masked = compute_per_token_vmem_bytes(
+            profile, workload, moe_mode_override="masked_on_chip"
+        )["total_per_token_bytes"]
+        per_token_grouped = compute_per_token_vmem_bytes(
+            profile, workload, moe_mode_override="grouped_on_chip"
+        )["total_per_token_bytes"]
+        per_token_fused = (
+            per_token_grouped
+            if workload.moe_mode in GROUPED_MOE_MODES
+            else per_token_masked
+        )
+        stage_groups = stage_layer_groups(workload.layer_groups, self.active_stage)
         return _ScopeContext(
             vmem_budget=vmem_budget,
             single_layer_dense_staging_bytes=min(
@@ -1142,13 +1254,7 @@ class _ScopeContextBuilder:
             ffn_scratch=ffn_scratch,
             layers_local=self.layers_local,
             num_segments=num_segments,
-            num_layer_groups=(
-                ceil(
-                    len(workload.layer_groups) * self.layers_local / profile.num_layers
-                )
-                if workload.layer_groups
-                else 0
-            ),
+            num_layer_groups=len(stage_groups),
             local_moe_layers=self.local_moe,
             local_attn_layers=self.local_attn,
             local_linear_layers=self.local_lin,
@@ -1160,9 +1266,7 @@ class _ScopeContextBuilder:
             nh_local=parts.nh_local,
             q_dim=parts.q_dim,
             base_dense_params=base_dense_params,
-            per_token_fused_bytes=compute_per_token_vmem_bytes(profile, workload)[
-                "total_per_token_bytes"
-            ],
+            per_token_fused_bytes=per_token_fused,
             token_residual_bytes=self.token_residual_bytes,
             w_static=static_weight_bytes,
             exp_bytes=exp_bytes,
@@ -1175,7 +1279,6 @@ class _ScopeContextBuilder:
             ),
             ar_hops=ar_cost.hop_count,
             ar_intra_hops=ar_hops,
-            ar_inter_latency_s=0.0,
             ar_transfer_time_s=ar_cost.transfer_time_s,
             ar_transfer_strict_s=ar_cost.nominal_volume_bytes
             / chip_spec.ici_egress_bw_bytes_per_s,
@@ -1189,7 +1292,7 @@ class _ScopeContextBuilder:
             pp_stage_time=(
                 self.token_residual_bytes / chip_spec.ici_link_bw_bytes_per_s
                 + chip_spec.collective_latency_s
-                if workload.pp > 1
+                if workload.pp > 1 and self.include_pp_handoff
                 else 0.0
             ),
             pcp_ring_time=pcp_ring_time,
@@ -1206,6 +1309,8 @@ class _ScopeContextBuilder:
             flops_dense=flops_dense,
             flops_kv=flops_kv,
             flops_moe=flops_moe,
+            weight_dense_flops_per_tok=weight_dense_flops_per_tok,
+            weight_moe_flops_per_tok=weight_moe_flops_per_tok,
             peak_w=chip_spec.peak_flops(profile.weight_dtype, profile.act_dtype),
             peak_e=chip_spec.peak_flops(
                 profile.expert_dtype or profile.weight_dtype, profile.act_dtype
@@ -1251,6 +1356,13 @@ class _ScopeContextBuilder:
             dcp_post_attn_transfer_s=float(dsa_dcp["post_s"]),
             dcp_post_attn_hops=int(dsa_dcp["post_hops"]),
             dcp_hops=int(dsa_dcp["dcp_hops"]),
+            per_token_fused_bytes_masked=per_token_masked,
+            per_token_fused_bytes_grouped=per_token_grouped,
+            real_step_tokens=self.real_step_tokens,
+            eff_pcp=self.eff_pcp,
+            eff_dcp=self.eff_dcp,
+            max_ici_cores=self.max_ici_cores,
+            stage_plan=self.stage_plan,
         )
 
 
@@ -1263,6 +1375,27 @@ def _build_scope_context(
 ) -> _ScopeContext:
     """Assemble `_ScopeContext` for `profile`, `workload`, and `chip_spec`."""
     return _ScopeContextBuilder(profile, workload, chip_spec).build(plan_error, meas)
+
+
+def _non_overlapped_sync_parts(
+    ctx: _ScopeContext,
+    *,
+    n_splits: int = 1,
+    xla_ar_factor: int = 1,
+) -> float:
+    """Return `pp_and_a2a_sync_s` for non-overlapped ICI pipeline and MoE dispatch."""
+    a2a_sync_s = (
+        ctx.local_moe_layers
+        * (ctx.a2a_time + 2 * n_splits * xla_ar_factor * ctx.lat_coll)
+        if ctx.local_moe_layers > 0 and ctx.ep_dp > 1
+        else 0.0
+    )
+    return ctx.pp_stage_time + a2a_sync_s
+
+
+def _per_op_non_overlapped_comm_us(ctx: _ScopeContext) -> float:
+    """Return non-overlapped collective duration in us for `per_op` floor."""
+    return _non_overlapped_sync_parts(ctx, n_splits=1, xla_ar_factor=1) * 1e6
 
 
 class _ScopePricer:
@@ -1302,23 +1435,21 @@ class _ScopePricer:
 
         # Resolve routed weight traffic, padding, and activation HBM traffic.
         tile_tokens = ceil(self.ctx.active_tokens / max(1, self.n_splits))
-        can_group_moe = can_group_moe_in_scope(
-            scope, self.ctx.eff_tp, self.ctx.ep_dp, self.workload.moe_mode
+        active_moe_mode = effective_moe_mode_for_scope(
+            scope,
+            self.workload,
+            self.ctx.eff_tp,
+            self.ctx.ep_dp,
+            self.ctx.max_ici_cores,
         )
-        grouped_moe = can_group_moe and (
-            scope == "per_op"
-            or self.workload.moe_mode in GROUPED_MOE_MODES
-            or tile_tokens * self.ctx.ep_dp >= self.ctx.row_floor
-        )
+        grouped_moe = scope == "per_op" or active_moe_mode in GROUPED_MOE_MODES
         w_step, moe_pad = self._moe_weights_and_padding(
             tile_tokens,
-            tiled=self.tiled or scope == "single_layer",
             grouped=grouped_moe,
+            n_splits=self.n_splits,
         )
         if scope == "per_op":
-            _, masked_pad = self._moe_weights_and_padding(
-                tile_tokens, tiled=False, grouped=False
-            )
+            _, masked_pad = self._moe_weights_and_padding(tile_tokens, grouped=False)
             moe_pad = min(moe_pad, masked_pad)
         self.step_weights_bytes = w_step
         self.moe_pad_factor = moe_pad
@@ -1387,14 +1518,12 @@ class _ScopePricer:
             + self.ctx.local_moe_layers * e_strict * self.ctx.exp_bytes
         )
 
-    def _moe_weights_and_padding(
-        self, tile_tokens: int, *, tiled: bool, grouped: bool
-    ) -> tuple[float, float]:
-        """Return step weight bytes read and the MoE matmul padding factor."""
+    def _pass_moe_pad_factor(self, pass_tokens: int, *, grouped: bool) -> float:
+        """Return MoE matmul padding factor for one pass of `pass_tokens`."""
         experts_local, ep_dp = self.ctx.experts_local, self.ctx.ep_dp
-        if experts_local == 0:
-            return self.ctx.w_static, 1.0
-        tokens_ep = tile_tokens * ep_dp
+        if experts_local == 0 or pass_tokens <= 0:
+            return 1.0
+        tokens_ep = pass_tokens * ep_dp
         experts_hit = _experts_hit(
             tokens_ep, self.profile.top_k, self.profile.num_experts, experts_local
         )
@@ -1402,24 +1531,59 @@ class _ScopePricer:
             1.0,
             tokens_ep * self.profile.top_k * experts_local / self.profile.num_experts,
         )
-        avg_m = max(1.0, pairs / experts_hit)
-        hit = (
-            _experts_hit(
-                self.ctx.active_tokens * ep_dp,
-                self.profile.top_k,
-                self.profile.num_experts,
-                experts_local,
-            )
-            if tiled
-            else experts_hit
+        if grouped:
+            avg_m = max(1.0, pairs / experts_hit)
+            return ceil(avg_m / self.ctx.row_floor) * self.ctx.row_floor / avg_m
+        padded_tokens_ep = ceil(tokens_ep / self.ctx.row_floor) * self.ctx.row_floor
+        return max(1.0, (padded_tokens_ep * experts_hit) / pairs)
+
+    def _moe_weights_and_padding(
+        self,
+        tile_tokens: int,
+        *,
+        grouped: bool,
+        n_splits: int = 1,
+    ) -> tuple[float, float]:
+        """Return step weight bytes read and the MoE matmul padding factor."""
+        experts_local, ep_dp = self.ctx.experts_local, self.ctx.ep_dp
+        if experts_local == 0:
+            return self.ctx.w_static, 1.0
+        hit = _experts_hit(
+            self.ctx.active_tokens * ep_dp,
+            self.profile.top_k,
+            self.profile.num_experts,
+            experts_local,
         )
         w_step = (
             self.ctx.w_static + self.ctx.local_moe_layers * hit * self.ctx.exp_bytes
         )
-        if grouped:
-            return w_step, ceil(avg_m / self.ctx.row_floor) * self.ctx.row_floor / avg_m
-        padded_tokens_ep = ceil(tokens_ep / self.ctx.row_floor) * self.ctx.row_floor
-        return w_step, max(1.0, (padded_tokens_ep * experts_hit) / pairs)
+        if not grouped and n_splits > 1:
+            max_rows_ep = self.vmem_budget.max_vmem_tokens * ep_dp
+            tot_pad_rows = (
+                ceil(self.ctx.active_tokens * ep_dp / self.ctx.row_floor)
+                * self.ctx.row_floor
+                if max_rows_ep >= self.ctx.row_floor
+                else n_splits * self.ctx.row_floor
+            )
+            full_pairs = max(
+                1.0,
+                self.ctx.active_tokens
+                * ep_dp
+                * self.profile.top_k
+                * experts_local
+                / self.profile.num_experts,
+            )
+            moe_pad = max(1.0, (tot_pad_rows * hit) / full_pairs)
+        elif n_splits <= 1 or self.ctx.active_tokens % n_splits == 0:
+            moe_pad = self._pass_moe_pad_factor(tile_tokens, grouped=grouped)
+        else:
+            q, r = divmod(self.ctx.active_tokens, n_splits)
+            hi_pad = self._pass_moe_pad_factor(q + 1, grouped=grouped)
+            lo_pad = self._pass_moe_pad_factor(q, grouped=grouped) if q > 0 else 0.0
+            moe_pad = (
+                r * (q + 1) * hi_pad + (n_splits - r) * q * lo_pad
+            ) / self.ctx.active_tokens
+        return w_step, moe_pad
 
     def _routed_achievable_ratio(self) -> float:
         """Return busiest-rank to mean routed-expert load imbalance ratio."""
@@ -1530,6 +1694,10 @@ class _ScopePricer:
             step_hops += n_splits * xla_ar_factor * ctx.dcp_post_attn_hops
             step_transfer_s += ctx.dcp_post_attn_transfer_s
             has_dcp = True
+        if ctx.eff_pcp > 1 and ctx.local_attn_layers > 0:
+            step_hops += (
+                n_splits * xla_ar_factor * (ctx.eff_pcp - 1) * ctx.local_attn_layers
+            )
         step_coll_s = step_transfer_s + step_hops * ctx.lat_coll
 
         ar_and_pcp_s = (
@@ -1546,23 +1714,15 @@ class _ScopePricer:
             + ctx.pcp_ring_time
             + step_coll_s
         )
-        a2a_sync_s = (
-            ctx.local_moe_layers
-            * (ctx.a2a_time + 2 * n_splits * xla_ar_factor * ctx.lat_coll)
-            if ctx.local_moe_layers > 0 and ctx.ep_dp > 1
-            else 0.0
-        )
-        dcn_sync_s = (
-            0.0
-            if has_measured_ar
-            else eff_num_ar * n_splits * xla_ar_factor * ctx.ar_inter_latency_s
+        pp_and_a2a_s = _non_overlapped_sync_parts(
+            ctx, n_splits=n_splits, xla_ar_factor=xla_ar_factor
         )
         if self.overlapped_comm:
-            sync_stage_s = dcn_sync_s + ctx.pp_stage_time + a2a_sync_s
-            comm_s = ar_and_pcp_s - dcn_sync_s
+            sync_stage_s = pp_and_a2a_s
+            comm_s = ar_and_pcp_s
         else:
             sync_stage_s = 0.0
-            comm_s = ar_and_pcp_s + ctx.pp_stage_time + a2a_sync_s
+            comm_s = ar_and_pcp_s + pp_and_a2a_s
         return _CollectiveSummary(
             sync_stage_s=sync_stage_s,
             comm_s=comm_s,
@@ -1578,11 +1738,12 @@ class _ScopePricer:
     def _non_dsa_dcp_gather_terms(self, step_call_mult: int) -> tuple[float, int, bool]:
         """Compute non-DSA cross-DCP gather transfer seconds and hops on egress ICI."""
         ctx, profile, workload = self.ctx, self.profile, self.workload
+        dcp = effective_dcp(workload)
         has_non_dsa_dcp = (
             not ctx.has_dsa
             and ctx.local_attn_layers > 0
-            and workload.dcp > 1
-            and (workload.dcp & (workload.dcp - 1)) == 0
+            and dcp > 1
+            and (dcp & (dcp - 1)) == 0
             and workload.phase in ("decode", "verify")
         )
         if not has_non_dsa_dcp:
@@ -1600,12 +1761,12 @@ class _ScopePricer:
         )
         wire_bytes = (
             ctx.local_attn_layers
-            * (workload.dcp - 1)
+            * (dcp - 1)
             * ctx.active_tokens
             * ctx.nh_local
             * bytes_per_head_tok
         )
-        dcp_hops = round(math.log2(workload.dcp))
+        dcp_hops = round(math.log2(dcp))
         calls_per_layer = DCP_COLLECTIVES_PER_ATTN_LAYER * (
             step_call_mult if self.scope == "per_op" else 1
         )
@@ -2151,6 +2312,7 @@ def _build_scope_estimate(
         host_head_us=round(head_us, 2),
         ranking_metric="step_bound_us",
         binding_unit=params.binding_unit,
+        vmem_min_static_mib=round(vmem_budget.min_static_vmem_bytes / (1 << 20), 3),
     )
 
 
@@ -2160,8 +2322,10 @@ def _evaluate_whole_step_microbatched(
     workload: WorkloadSpec,
     scope_cfg: _ScopeEvalConfig,
     measurements: MeasurementsData | None = None,
+    *,
+    scope: FusionScope = "whole_step",
 ) -> tuple[ScopeEstimate, float, float]:
-    """Price whole_step above its single-call row limit using unrounded sums."""
+    """Price multi-layer fused scope above single-call row limit using raw sums."""
     tokens_per_req = scope_context.active_tokens // scope_context.batch_local
     per_call = scope_context.single_call_rows // tokens_per_req
     full_calls = scope_context.batch_local // per_call
@@ -2180,18 +2344,20 @@ def _evaluate_whole_step_microbatched(
         )
         sub_ctx = replace(
             built_sub,
+            first_slot_bytes=(
+                0.0
+                if scope_context.first_slot_bytes == 0.0
+                else built_sub.first_slot_bytes
+            ),
             lat_coll=scope_context.lat_coll,
             lat_coll_upper=scope_context.lat_coll_upper,
             ar_base_lat_s=scope_context.ar_base_lat_s,
-            ar_inter_latency_s=scope_context.ar_inter_latency_s,
             pp_stage_time=(
                 0.0 if scope_context.pp_stage_time == 0.0 else built_sub.pp_stage_time
             ),
             launch_gap_upper_us=scope_context.launch_gap_upper_us,
         )
-        parts.append(
-            _ScopePricer("whole_step", sub_ctx, profile, sub_wl).price(scope_cfg)
-        )
+        parts.append(_ScopePricer(scope, sub_ctx, profile, sub_wl).price(scope_cfg))
 
     full_est, full_step_us, sub_pure_us, full_raw = parts[0]
     rest_est, rest_step_us, _, rest_raw = (
@@ -2238,6 +2404,7 @@ def _evaluate_whole_step_microbatched(
     calls = [full_est] * full_calls + ([rest_est] if rest_est is not None else [])
     combined_budget = _ScopeVmemBudget(
         static_vmem_bytes=0,
+        min_static_vmem_bytes=0,
         act_bytes=summed_raw.act_bytes,
         ops_per_step=sum(call.ops_per_step for call in calls),
         max_vmem_tokens=full_est.max_vmem_tokens,
@@ -2255,7 +2422,7 @@ def _evaluate_whole_step_microbatched(
         else ("ep" if workload.ep > 1 else "tp")
     )
     combined = _build_scope_estimate(
-        "whole_step",
+        scope,
         scope_context,
         profile,
         workload,
@@ -2273,7 +2440,11 @@ def _evaluate_whole_step_microbatched(
         ),
     )
     return (
-        replace(combined, vmem_static_mib=full_est.vmem_static_mib),
+        replace(
+            combined,
+            vmem_static_mib=full_est.vmem_static_mib,
+            vmem_min_static_mib=full_est.vmem_min_static_mib,
+        ),
         full_calls * full_step_us + rest_step_us + step_head_us,
         sub_pure_us,
     )
@@ -2305,11 +2476,16 @@ def _evaluate_scopes(
             upper_per_op_coll_factor=upper_per_op_coll_factor,
         )
         if (
-            scope == "whole_step"
+            scope in MULTI_LAYER_FUSED_SCOPES
             and 0 < scope_context.single_call_rows < scope_context.active_tokens
         ):
             scope_est, step_us, sub_pure_us = _evaluate_whole_step_microbatched(
-                scope_context, profile, workload, cfg, measurements=measurements
+                scope_context,
+                profile,
+                workload,
+                cfg,
+                measurements=measurements,
+                scope=scope,
             )
         else:
             scope_est, step_us, sub_pure_us, _ = _ScopePricer(
@@ -2404,6 +2580,111 @@ def _prepare_scope_evaluation(
         eval_ctx.launch_gap_upper_us,
         step_coverage,
     )
+
+
+@dataclass(frozen=True)
+class PipelineScopeTotals:
+    """Exact StagePlan E2E latency, achievable time, and op totals per scope."""
+
+    e2e_bound_us: float
+    e2e_upper_us: float
+    e2e_achievable_us: float
+    e2e_ops: int
+    host_head_us: float
+
+
+def evaluate_pipeline_stage_totals(
+    profile: ModelProfile,
+    eval_workload: WorkloadSpec,
+    chip_spec: ChipSpec,
+    stage0_estimates: tuple[ScopeEstimate, ...],
+    stage_opts: tuple[float | None, MeasurementsData | None] = (None, None),
+) -> dict[FusionScope, PipelineScopeTotals]:
+    """Sum exact per-stage `ScopeEstimate` timings across `StagePlan` for `pp > 1`."""
+    launch_gap_upper_us, measurements = stage_opts
+    stage_plan = build_stage_plan(profile, eval_workload)
+    gap_hi = (
+        max(eval_workload.op_overhead_us, DEFAULT_LAUNCH_GAP_UPPER_US)
+        if launch_gap_upper_us is None
+        else launch_gap_upper_us
+    )
+    mb_extra = max(
+        0,
+        (
+            max(1, eval_workload.microbatches)
+            if eval_workload.phase == "prefill" and eval_workload.chunk_size == 0
+            else 1
+        )
+        - 1,
+    )
+    acc: list[list[float]] = [[0.0, 0.0, 0.0, 0.0] for _ in stage0_estimates]
+    slowest_by_scope: list[tuple[tuple[float, int], ScopeEstimate] | None] = [
+        None for _ in stage0_estimates
+    ]
+    cache: dict[tuple[object, ...], tuple[ScopeEstimate, ...]] = {}
+    for idx, stage in enumerate(stage_plan.stages):
+        inc = idx < stage_plan.pp - 1
+        key = (
+            stage.num_layers,
+            stage.attn_layers,
+            stage.linear_layers,
+            stage.moe_layers,
+            stage.indexer_layers,
+            stage_layer_groups(eval_workload.layer_groups, stage),
+            inc,
+        )
+        if key not in cache:
+            if stage == stage_plan.slowest_stage and inc:
+                cache[key] = stage0_estimates
+            else:
+                sub_ctx = replace(
+                    _ScopeContextBuilder(
+                        profile,
+                        eval_workload,
+                        chip_spec,
+                        stage_slice=stage,
+                        include_pp_handoff=inc,
+                    ).build("", measurements),
+                    launch_gap_upper_us=gap_hi,
+                )
+                cache[key] = tuple(
+                    _evaluate_scopes(
+                        sub_ctx, profile, eval_workload, measurements=measurements
+                    )[0]
+                )
+        for i, est in enumerate(cache[key]):
+            row = acc[i]
+            step_no_head = est.step_bound_us - est.host_head_us
+            row[0] += step_no_head
+            row[1] += max(est.step_bound_us, est.step_upper_us) - est.host_head_us
+            row[2] += est.step_achievable_us - est.host_head_us
+            row[3] += est.ops_per_step
+            cand_key = (step_no_head, -idx)
+            prev_slow = slowest_by_scope[i]
+            if prev_slow is None or cand_key > prev_slow[0]:
+                slowest_by_scope[i] = (cand_key, est)
+    if mb_extra > 0:
+        for i, slow_entry in enumerate(slowest_by_scope):
+            if slow_entry is None:
+                continue
+            _, est = slow_entry
+            row = acc[i]
+            row[0] += mb_extra * (est.step_bound_us - est.host_head_us)
+            row[1] += mb_extra * (
+                max(est.step_bound_us, est.step_upper_us) - est.host_head_us
+            )
+            row[2] += mb_extra * (est.step_achievable_us - est.host_head_us)
+            row[3] += mb_extra * est.ops_per_step
+    return {
+        est0.scope: PipelineScopeTotals(
+            acc[i][0] + est0.host_head_us,
+            acc[i][1] + est0.host_head_us,
+            acc[i][2] + est0.host_head_us,
+            round(acc[i][3]),
+            est0.host_head_us,
+        )
+        for i, est0 in enumerate(stage0_estimates)
+    }
 
 
 def _evaluate_scopes_with_context(

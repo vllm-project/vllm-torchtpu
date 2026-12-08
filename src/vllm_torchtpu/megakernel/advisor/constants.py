@@ -231,6 +231,8 @@ AR_BYTE_MATCH_MIN_RATIO: float = 0.5
 AR_BYTE_MATCH_MAX_RATIO: float = 2.0
 # Recurrent step reads and writes state once each (2x resident bytes).
 RECURRENT_STATE_RW_PASSES: float = 2.0
+# XLA per-op collectives stage one HBM read and one HBM write around ICI transfer.
+XLA_COLLECTIVE_HBM_STAGING_PASSES: float = 2.0
 DEFAULT_USABLE_VMEM_MIB = CORE_LIMITS.vmem_mib
 # Minimum 256 KiB DMA slot floor and 1/4-layer weight slice for pipeline fill/drain.
 MIN_FIRST_DMA_SLOT_BYTES = 1 << 18
@@ -258,7 +260,7 @@ RMSNORM_RESIDUAL_VEC_OPS_PER_ELEM = 8.0
 SWIGLU_ACT_VEC_OPS_PER_ELEM = 4.0
 SUB_BYTE_UNPACK_VEC_OPS_PER_ELEM = 2.0
 SUB_BYTE_EXPERT_DTYPES: frozenset[str] = frozenset({"nvfp4", "mxfp4", "fp4", "int4"})
-CORES_PER_HOST = 8
+DEFAULT_MAX_ICI_SLICE_CORES = 128
 DEFAULT_LAUNCH_GAP_VAL_US = 2.0
 DEFAULT_LAUNCH_GAP_UPPER_US = 8.0
 COMPILED_XLA_GAP_P50_US = 1.0
@@ -268,6 +270,7 @@ PER_OP_COLLECTIVE_CALL_FACTOR = 2
 BOUNDARY_SYNC_HOP_FACTOR = 2.0
 SUBLAYER_BOUNDARIES_PER_LAYER = 2
 DCP_COLLECTIVES_PER_ATTN_LAYER = 2
+QUANTILE_DECIMALS = 4
 COLLECTIVE_PATH_IN_KERNEL = "in_kernel"
 COLLECTIVE_OP_ALL_REDUCE = "all-reduce"
 # 128-byte HBM burst/cacheline alignment for scattered sparse-KV row gathers.
@@ -293,3 +296,50 @@ DCP_LSE_MERGE_VEC_OPS: float = 6.0
 PER_OP_INDEXER_SCORE_ROUNDTRIP_BYTES: float = 2.0 * FP32_BYTES
 PER_OP_DSA_KV_ROUNDTRIP_FACTOR: float = 2.0
 FUSED_ELIGIBLE_PHASES: tuple[str, ...] = ("decode", "verify")
+DECODER_COVERAGE_STATEMENT: str = (
+    "decoder layer stack; excludes embedding, LM head, sampling, "
+    "draft heads and modality towers"
+)
+# Fused scopes that execute across stacked layers in one kernel call.
+MULTI_LAYER_FUSED_SCOPES: tuple[str, ...] = ("layer_group", "whole_step")
+EQUAL_SPLIT_GROUP_COUNTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
+LAYER_GROUP_PRICING_NOTE: str = (
+    "Numbers price one fused kernel per group; a runtime whose groups are "
+    "compiled calls of per-op kernels runs at per_op. In this analytical "
+    "model, layer_group cost depends on group count rather than individual "
+    "group sizes."
+)
+DEFAULT_CHIP = "tpu7x"
+DEFAULT_PHASE = "decode"
+DEFAULT_PREFILL_ISL = 4096
+DEFAULT_SPEC_TOKENS = 3
+RECOMMEND_DEFAULT_BATCH = 16
+RECOMMEND_HIGH_BATCH = 64
+RECOMMEND_HIGH_CTX = 32768
+SATURATION_BASE_BATCH = 256
+SATURATION_BATCH_CAP = 600
+INVALID_CONFIG_EXIT_CODE = 2
+DEFAULT_PREFILL_OSL = 0
+DEFAULT_DECODE_OSL = 1024
+TP_CANDIDATE_DEGREES: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
+MAX_DCP_POWER_BITS = 16
+DECODE_MED_REF_INDEX = 2
+MIN_PROVENANCE_BAND_LEN = 2
+MAX_TABLE_BLOCKERS = 2
+MOE_MODE_SHORT_HINTS: Mapping[str, str] = {
+    "masked_on_chip": "Routed experts stream into VMEM; token rows are masked "
+    "per expert inside the fused call; no reordering",
+    "grouped_on_chip": "Tokens are grouped by expert inside VMEM, then each "
+    "expert runs on its rows inside the fused call",
+    "grouped_in_hbm": "Tokens are sorted by expert in HBM; the MoE is its own "
+    "call, so the kernel boundary falls at each MoE",
+    "dense_mlp": "Dense feed-forward; no routed experts",
+}
+SCOPE_HINTS: Mapping[str, str] = {
+    "whole_step": "one call for the whole step; [T, H] stays in VMEM. Rows past "
+    "max_rows_per_call run as separate calls that stream weights again; "
+    "tiling inside each layer past the VMEM ceiling is not implemented",
+    "layer_group": "one call per group of N layers, tiled like whole_step",
+    "single_layer": "one call per layer",
+    "per_op": "one call per operator; activations hand off through HBM",
+}
