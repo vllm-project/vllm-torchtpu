@@ -368,7 +368,7 @@ def test_patched_model_init_marks_backbone_layers_and_logs_threshold(
 def test_first_layer_token_check_runs_only_when_sharded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Layer-0 token-count check fires only when the FP8 sharded path is active."""
+    """Layer-0 token-count check fires on sharded layers at any token count."""
     monkeypatch.setattr(qwen3_5_patch, "tensor_model_parallel_all_reduce", lambda x: x)
     hidden_size = 16
     layer = _make_decoder_layer(
@@ -394,9 +394,12 @@ def test_first_layer_token_check_runs_only_when_sharded(
     assert residual_out is not None
 
     layer.uses_sharded_residual = True
-    layer.fp8_overlap_min_tokens = 0
-    with pytest.raises(RuntimeError, match="token counts must match"):
-        _overlap_forward(layer, x, None, pos)
+    # The check must not depend on the token count, or the backbone traces on
+    # either side of the threshold build subgraphs with different inputs.
+    for min_tokens in (0, pos.shape[-1] + 1):
+        layer.fp8_overlap_min_tokens = min_tokens
+        with pytest.raises(RuntimeError, match="token counts must match"):
+            _overlap_forward(layer, x, None, pos)
 
 
 _BF16_FINFO = torch.finfo(torch.bfloat16)
@@ -1103,7 +1106,12 @@ class _FakeLinearAttn(nn.Module):
 
 
 class _FakeFullAttn(nn.Module):
-    """Fake full attention module consuming hidden_states and positions."""
+    """Fake full attention module consuming hidden_states and positions.
+
+    Positions are reduced, not broadcast against the hidden rows: a broadcast
+    would unify the two token-count symbols in every trace and hide a model
+    that unifies them in only some traces.
+    """
 
     def __init__(self, d: int) -> None:
         """Initialize weight parameter."""
@@ -1113,10 +1121,8 @@ class _FakeFullAttn(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
-        """Combine projected hidden states with broadcast positions."""
-        return (hidden_states @ self.w) + positions.unsqueeze(-1).to(
-            hidden_states.dtype
-        )
+        """Combine projected hidden states with a positions-derived scalar."""
+        return (hidden_states @ self.w) + positions.sum().to(hidden_states.dtype)
 
 
 class _FakeMLP(nn.Module):
