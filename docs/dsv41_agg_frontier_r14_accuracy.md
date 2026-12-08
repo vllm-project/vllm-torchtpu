@@ -51,21 +51,26 @@ exact frontier serving settings of each point, following the same flow as
 - **Real rejection sampling for speculative decoding.** Perf runs use the
   InferenceX-required synthetic acceptance (golden AL 3.51). Evals must use real
   rejection sampling, otherwise generated text is not the target model's output.
-- No `--reasoning-parser` on the server. The thinking text and the final answer
-  are both in `content`. strict-match takes the last `#### N`, so this scores
-  correctly.
+- Default runs omit `--reasoning-parser`, so thinking text and the final answer
+  both land in `content` (strict-match takes the last `#### N`). We also
+  validated `--reasoning-parser deepseek_v41` on the Group A gate point, which
+  separates thinking out of `content` cleanly (0 `<think>` tags in `content`, 0
+  strict-invalid answers) and matches DSv4.1's spaced tool-call tokens.
 
 ## Results
 
 | Config | Group | Concurrency | strict-match | flexible-extract | strict invalid | null responses | Verdict |
 |---|---|---|---|---|---|---|---|
 | chunk 384, KV 28G | A (gate) | 256 | 0.9727 ± 0.0045 | 0.9719 ± 0.0045 | 4 | 0 | PASS |
+| chunk 384, KV 28G, `--reasoning-parser deepseek_v41` | A (gate) | 256 | 0.9719 ± 0.0045 | 0.9712 ± 0.0046 | 0 | 0 | PASS |
 | chunk 256, KV 28G | A | 192 | 0.9719 ± 0.0045 | 0.9712 ± 0.0046 | 1 | 0 | PASS |
 | chunk 128, KV 26G | A | 96 | 0.9727 ± 0.0045 | 0.9719 ± 0.0045 | 1 | 0 | PASS |
 | chunk 1024, KV 12G | B (gate) | 32 | 0.9712 ± 0.0046 | 0.9689 ± 0.0048 | 7 | 0 | PASS |
 
-All runs: 1319/1319 questions scored, and 1311 to 1318 responses closed the
-thinking block normally.
+All runs: 1319/1319 questions scored. Without a reasoning parser, 1311 to 1318
+responses closed the thinking block normally; with `--reasoning-parser
+deepseek_v41`, 0 `<think>` tags leaked into `content` and 0 responses were
+strict-invalid.
 
 Notes:
 
