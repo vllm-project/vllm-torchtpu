@@ -28,6 +28,14 @@ rather than an error:
    against head-0 pages on ranks 0..3. An MLA cache is one latent that every
    rank holds, so every DCP size vLLM admits holds one head, including the
    PCP manager's DCP = TP x PCP (GLM-5.2 at TP2, PCP4, DCP8).
+   The one exception is an architecture registered with
+   ``register_kv_head_spanning_dcp_architectures`` (``distributed/dcp.py``).
+   It runs its own attention kernel and KV cache spec, which hold several KV
+   heads per rank, so where its DCP group is wider than a KV head's TP
+   replicas (``dcp_group_spans_kv_heads``) this rule is left to that module:
+   its patch of vLLM's GQA check makes such a group hold whole KV heads, and
+   a stock attention layer refuses to run one. A registered architecture's
+   narrower groups run the stock kernels and keep this rule.
 2. The Raiden connector names a decode engine's layout from its parallel sizes.
    ``TPURaidenConnectorWorker._raiden_qwen35_admission_topology`` (in
    ``distributed/kv_transfer/tpu_connector.py``) names tp{T}dcp{D}_decode only
@@ -53,6 +61,7 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
+from vllm_torchtpu.distributed.dcp import dcp_group_spans_kv_heads
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -184,14 +193,22 @@ class DcpStaticSupportValidator:
             admissible = admissible_dcp_sizes(
                 config.tp_size, config.num_kv_heads, config.pcp_size
             )
-            if config.dcp_size not in admissible:
+            # A registered architecture's own kernel serves a DCP group wider
+            # than a KV head's TP replicas; distributed/dcp.py checks it.
+            if config.dcp_size not in admissible and not dcp_group_spans_kv_heads(
+                vllm_config
+            ):
                 raise ValueError(
                     "A DCP group must share one KV head: with "
                     f"{config.num_kv_heads} KV heads over TP {config.tp_size} x "
                     f"PCP {config.pcp_size}, a DCP group of {config.dcp_size} "
                     "ranks (PCP ranks innermost, then consecutive TP ranks) holds "
                     "more than one head, so --decode-context-parallel-size must "
-                    f"be one of {list(admissible)}."
+                    f"be one of {list(admissible)}. An architecture registered "
+                    "with register_kv_head_spanning_dcp_architectures (in "
+                    "vllm_torchtpu.distributed.dcp) is exempt where its DCP "
+                    "group is wider than a KV head's TP replicas: its own "
+                    "attention kernel serves such a group."
                 )
         if config.dp_size > 1 and config.kv_role is not None and config.pcp_size == 1:
             raiden = _raiden_connector(vllm_config)
