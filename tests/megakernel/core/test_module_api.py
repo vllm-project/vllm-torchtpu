@@ -70,6 +70,7 @@ from vllm_torchtpu.megakernel.core.weights.logical import (
     switch_branch_for_layer,
 )
 from vllm_torchtpu.megakernel.core.weights.spec_inputs import (
+    draw_normal_chunked,
     pack_spec_logical_weights,
     random_spec_inputs,
 )
@@ -154,6 +155,10 @@ _SYNTH_TINY = dataclasses.replace(
     _SynthModel.shrink(_SYNTH_DEFAULT_HF_CONFIG, periods=1), moe_tp=True
 )
 _SYNTH_TINY_EP = dataclasses.replace(_SYNTH_TINY, moe_tp=False)
+_SYNTH_COMPACT = dataclasses.replace(
+    _SYNTH_TINY, H=256, NH=4, NKV=2, KH=2, VH=4, I=256, IS=256, moe_tp=True
+)
+_SYNTH_COMPACT_EP = dataclasses.replace(_SYNTH_COMPACT, moe_tp=False)
 
 
 def _synth_layer_cache_decls(g: mk.ModelGeometry):
@@ -191,11 +196,10 @@ def _draw_synth_hf_weights(
         if d.transform.scale_for is not None:
             return jnp.abs(jax.random.normal(next(it), sh, dtype=F32)) * 0.02 + 0.01
         if d.transform.quantize is not None or jnp.dtype(d.dtype) == jnp.dtype(FP8):
-            return (jax.random.normal(next(it), sh, dtype=F32) * 0.25).astype(FP8)
+            return draw_normal_chunked(next(it), sh, FP8, scale=0.25)
         mean = 0.0 if d.init is None else float(d.init.mean)
         std = 0.05 if d.init is None else float(d.init.std)
-        raw = jax.random.normal(next(it), sh, dtype=d.dtype) * std
-        return jnp.ones(sh, dtype=d.dtype) + raw if mean == 1.0 else raw + mean
+        return draw_normal_chunked(next(it), sh, d.dtype, scale=std, mean=mean)
 
     hf: dict[str, jax.Array] = {}
     for nm in (pre_n, post_n):
@@ -299,7 +303,8 @@ def test_derive_pool_layout_from_module_cache_decls():
 
 def test_hf_params_transforms_and_vllm_aliases():
     """`hf_params` transforms, `load_logical_weights`, `load_hf`, and `VLLMAlias`."""
-    hf_cfg_tp = _make_mock_hf_config(_SYNTH_TINY)
+    g_c = _SYNTH_COMPACT
+    hf_cfg_tp = _make_mock_hf_config(g_c)
     in_norm_mod = Norm.bind("input_layernorm", zero_centered=True).resolve(hf_cfg_tp)
     post_norm_mod = Norm.bind("post_attention_layernorm", zero_centered=True).resolve(
         hf_cfg_tp
@@ -312,10 +317,10 @@ def test_hf_params_transforms_and_vllm_aliases():
 
     # Check HF checkpoint names, shapes, hf_shapes, and derived pads.
     gqa_by_name = {d.name: d for d in gqa_mod.hf_params("self_attn")}
-    assert gqa_by_name["qn"].shape == (_SYNTH_TINY.NH, _SYNTH_TINY.HD)
-    assert gqa_by_name["qn"].hf_shape == (_SYNTH_TINY.HD,)
-    assert gqa_by_name["kn"].shape == (_SYNTH_TINY.NKV, _SYNTH_TINY.HD)
-    assert gqa_by_name["kn"].hf_shape == (_SYNTH_TINY.HD,)
+    assert gqa_by_name["qn"].shape == (g_c.NH, g_c.HD)
+    assert gqa_by_name["qn"].hf_shape == (g_c.HD,)
+    assert gqa_by_name["kn"].shape == (g_c.NKV, g_c.HD)
+    assert gqa_by_name["kn"].hf_shape == (g_c.HD,)
     assert gqa_by_name["k_proj"].transform.transpose == (0, 2, 1)
 
     gdn_by_name = {d.name: d for d in gdn_mod.hf_params("linear_attn")}
@@ -356,7 +361,7 @@ def test_hf_params_transforms_and_vllm_aliases():
     assert set(moe_fused.keys()) == {"sh13", "sh13_s", "e13", "e13_s"}
 
     # Verify _draw_synth_hf_weights draws at d.hf_shape and emits only decl names.
-    hf_decl_only = _draw_synth_hf_weights(jax.random.PRNGKey(0), _SYNTH_TINY)
+    hf_decl_only = _draw_synth_hf_weights(jax.random.PRNGKey(0), g_c)
     expected_decl_names = {
         d.name
         for mod in (
@@ -371,20 +376,21 @@ def test_hf_params_transforms_and_vllm_aliases():
     }
     assert set(hf_decl_only) == expected_decl_names
     for d in gqa_mod.hf_params():
-        assert hf_decl_only[d.name].shape == (_SYNTH_TINY.NATT, *d.hf_shape)
+        assert hf_decl_only[d.name].shape == (g_c.NATT, *d.hf_shape)
     for d in gdn_mod.hf_params():
-        assert hf_decl_only[d.name].shape == (_SYNTH_TINY.NGDN, *d.hf_shape)
+        assert hf_decl_only[d.name].shape == (g_c.NGDN, *d.hf_shape)
     for d in moe_mod_tp.hf_params():
-        assert hf_decl_only[d.name].shape == (_SYNTH_TINY.L, *d.hf_shape)
+        assert hf_decl_only[d.name].shape == (g_c.L, *d.hf_shape)
+    del hf_decl_only
 
     # Verify load_logical_weights + pack_logical_weights match load_hf bitwise
     # across TP, EP, and EPLB geometries and stack_e=False/True.
     ex_base = ExecSpec(R=2, B=2, T=1, ctx=2048)
-    g_eplb = dataclasses.replace(_SYNTH_TINY_EP, e_slots=72)
+    g_eplb = dataclasses.replace(_SYNTH_COMPACT_EP, e_slots=72)
     e_cores_eplb = mk.default_eplb_cores(g_eplb, ex_base.R)
     for g_case, e_cores in (
-        (_SYNTH_TINY, None),
-        (_SYNTH_TINY_EP, None),
+        (_SYNTH_COMPACT, None),
+        (_SYNTH_COMPACT_EP, None),
         (g_eplb, e_cores_eplb),
     ):
         hf = _draw_synth_hf_weights(jax.random.PRNGKey(0), g_case)
@@ -418,6 +424,8 @@ def test_hf_params_transforms_and_vllm_aliases():
                         np.asarray(v_a).view(np.uint8),
                         np.asarray(v_b).view(np.uint8),
                     )
+            del w_mk, w_mk_direct
+        del hf, w_l
 
     # Verify apply_hf_transforms rejects wrong shapes and unsupported transform fields.
     q_decl = gqa_by_name["q_proj"]
@@ -732,7 +740,7 @@ class _SingleLayerGDNGeometry(mk.ModelGeometry):
 @pytest.mark.parametrize("T", [1, 2])
 def test_gqa_module_reference_matches_kernel_make_step_cpu(T: int, paged_kv: bool):
     """`GQAModule.reference` matches `kernel.make_step` on a 1-module GQA model."""
-    g = dataclasses.replace(_SYNTH_TINY, L=1, att_every=1)
+    g = dataclasses.replace(_SYNTH_COMPACT, L=1, att_every=1)
     cache_cfg = (
         CacheExec(paged_kv=True, num_pages=64)
         if paged_kv
@@ -828,26 +836,26 @@ def test_gdn_module_reference_matches_kernel_make_step_cpu(T: int):
     ex = ExecSpec(R=2, B=2, T=T, ctx=128, interpret=True, tiles=_TINY_STEP_TILES)
     mesh = _cpu_mesh(ex.R)
 
-    spec_full = _SynthModel.to_model_spec(_SYNTH_TINY, R=ex.R)
+    spec_full = _SynthModel.to_model_spec(_SYNTH_COMPACT, R=ex.R)
     pos, hid_l, w_l4, st_l4 = random_spec_inputs(
         jax.random.PRNGKey(20 + T), spec_full, ex
     )
     g = _SingleLayerGDNGeometry(
         L=1,
         att_every=2,
-        H=_SYNTH_TINY.H,
-        NH=_SYNTH_TINY.NH,
-        NKV=_SYNTH_TINY.NKV,
-        HD=_SYNTH_TINY.HD,
-        ROT=_SYNTH_TINY.ROT,
-        KH=_SYNTH_TINY.KH,
-        VH=_SYNTH_TINY.VH,
-        KD=_SYNTH_TINY.KD,
-        VD=_SYNTH_TINY.VD,
-        E=_SYNTH_TINY.E,
-        TOPK=_SYNTH_TINY.TOPK,
-        I=_SYNTH_TINY.I,
-        IS=_SYNTH_TINY.IS,
+        H=_SYNTH_COMPACT.H,
+        NH=_SYNTH_COMPACT.NH,
+        NKV=_SYNTH_COMPACT.NKV,
+        HD=_SYNTH_COMPACT.HD,
+        ROT=_SYNTH_COMPACT.ROT,
+        KH=_SYNTH_COMPACT.KH,
+        VH=_SYNTH_COMPACT.VH,
+        KD=_SYNTH_COMPACT.KD,
+        VD=_SYNTH_COMPACT.VD,
+        E=_SYNTH_COMPACT.E,
+        TOPK=_SYNTH_COMPACT.TOPK,
+        I=_SYNTH_COMPACT.I,
+        IS=_SYNTH_COMPACT.IS,
     )
     w_l: dict[str, Any] = {
         "in_norm": w_l4["in_norm"][:1],
@@ -921,7 +929,7 @@ def test_gdn_module_reference_matches_kernel_make_step_cpu(T: int):
 @pytest.mark.parametrize("moe_tp", [True, False])
 def test_moe_module_reference_matches_kernel_make_step_cpu(moe_tp: bool):
     """`MoEModule.reference` matches `kernel.make_step` on a 1-module MoE model."""
-    g = dataclasses.replace(_SYNTH_TINY, L=1, att_every=1, moe_tp=moe_tp)
+    g = dataclasses.replace(_SYNTH_COMPACT, L=1, att_every=1, moe_tp=moe_tp)
     ex = ExecSpec(R=2, B=2, T=1, ctx=128, interpret=True, tiles=_TINY_STEP_TILES)
     mesh = _cpu_mesh(ex.R)
 
@@ -976,7 +984,7 @@ def test_slice_alias_targets_jax_array_ops_and_loader_validations():
     )
 
     ops = JaxArrayOps()
-    g = _SYNTH_TINY
+    g = _SYNTH_COMPACT
     ex = ExecSpec(R=2, B=2, T=1, ctx=128)
     moe_decls = {d.name: d for d in MoEModule(geometry=g).hf_params("mlp")}
     gdn_decls = {d.name: d for d in GDNModule(geometry=g).hf_params("linear_attn")}
@@ -1092,6 +1100,7 @@ def test_slice_alias_targets_jax_array_ops_and_loader_validations():
     hf_bad = dict(hf_valid, sh2=jnp.zeros((g.L, g.H * g.IS, 1), dtype=FP8))
     with pytest.raises(ValueError, match="trailing shape"):
         mk.load_logical_weights(_SynthModel, ex, hf_bad, g=g)
+    del hf_valid, hf_bad
 
     # Transposed 2D hf_shape (L, H, IS) on sh2 (shape=(IS, H), transpose=(1, 0)) works
     g_rect = dataclasses.replace(g, IS=512)
@@ -1107,9 +1116,10 @@ def test_slice_alias_targets_jax_array_ops_and_loader_validations():
         np.asarray(w_l_trans["sh2"]).view(np.uint8),
         np.asarray(w_l_canon["sh2"]).view(np.uint8),
     )
+    del hf_rect, sh2_kn, w_l_trans, w_l_canon
 
     # 6. EPLB branch validates expert dtype/shape
-    g_eplb = dataclasses.replace(_SYNTH_TINY_EP, e_slots=72)
+    g_eplb = dataclasses.replace(_SYNTH_COMPACT_EP, e_slots=72)
     hf_ep = _draw_synth_hf_weights(jax.random.PRNGKey(4), g_eplb)
     with pytest.raises(ValueError, match="dtype"):
         mk.load_logical_weights(

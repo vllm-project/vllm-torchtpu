@@ -258,10 +258,27 @@ def _use_cpu_and_register_synth_model(monkeypatch: pytest.MonkeyPatch):
         yield
 
 
+def _compact_synth_full_geom(R: int = 2) -> mk.ModelGeometry:
+    """Compact valid geometry derived from `_SynthFullModel.shrink` for CPU tests."""
+    return dataclasses.replace(
+        _SynthFullModel.shrink(periods=1, R=R),
+        H=256,
+        I=256,
+        IS=256,
+        NH=4,
+        NKV=2,
+        KH=2,
+        VH=4,
+    )
+
+
 @pytest.mark.slow
 def test_verify_model_all_registered():
     """`mk.verify_model("synth_full", hf=False)` passes all checks across default T."""
-    rep = mk.verify_model("synth_full", hf=False)
+    _SynthFullModel.shrink(periods=1, R=2).check(mk.ExecSpec(R=2, B=2, T=1, ctx=256))
+    rep = mk.verify_model(
+        "synth_full", hf=False, geometry=_compact_synth_full_geom(R=2)
+    )
     rep.assert_passed(allow_skipped=False)
     by_name = {c.name: c for c in rep.checks}
     assert set(by_name) == {
@@ -297,8 +314,13 @@ def test_verify_model_hf(monkeypatch: pytest.MonkeyPatch):
             del weights, inputs
             raise ImportError("transformers model class unavailable")
 
+    g_compact = _compact_synth_full_geom(R=2)
     rep_skip = mk.verify_model(
-        _SkipHFModel, hf=True, approx_profiles=False, T_values=(1,)
+        _SkipHFModel,
+        hf=True,
+        approx_profiles=False,
+        T_values=(1,),
+        geometry=g_compact,
     )
     assert rep_skip.passed
     hf_skip = {c.name: c for c in rep_skip.checks}["reference_vs_hf"]
@@ -320,7 +342,11 @@ def test_verify_model_hf(monkeypatch: pytest.MonkeyPatch):
             )
 
     rep_pass = mk.verify_model(
-        _PassHFModel, hf=True, approx_profiles=False, T_values=(1,)
+        _PassHFModel,
+        hf=True,
+        approx_profiles=False,
+        T_values=(1,),
+        geometry=g_compact,
     )
     rep_pass.assert_passed(allow_skipped=False)
     hf_pass = {c.name: c for c in rep_pass.checks}["reference_vs_hf"]

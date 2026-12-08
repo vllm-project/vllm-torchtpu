@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
 import os
 from dataclasses import replace
 from typing import Any
@@ -39,6 +42,13 @@ from vllm_torchtpu.models.qwen3_5.megakernel.profiles.baseline import (
 def _use_cpu_default_device():
     with jax.default_device(jax.devices("cpu")[0]):
         yield
+
+
+def _reclaim_cpu() -> None:
+    jax.clear_caches()
+    gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 def _cpu_mesh(R: int) -> Mesh:
@@ -1375,6 +1385,7 @@ def test_eplb_ecopy_stack_e_and_load_logical_weights(T: int, B: int):
         "rec": jnp.concatenate([st_l["rec"][0], st_l["rec"][1]], axis=2)[None, ...],
     }
     ref_r1, _ = qwen35.reference_step(g_r1, ex_r1, pos, hid_l, w_r1_l, st_r1)
+    del hf_r1, w_r1_l, st_r1
 
     # Directly verify GDN `lin_in` & `lin_in_s` layout against unsharded HF tensors
     lay_gdn = mk.GDNModule.lin_in_layout(g_ep, ex_base)
@@ -1409,6 +1420,7 @@ def test_eplb_ecopy_stack_e_and_load_logical_weights(T: int, B: int):
     assert jnp.all(
         w_ep_l["lin_in"][..., lay_gdn.A_OFF + vh : lay_gdn.NLI].astype(jnp.float32) == 0
     )
+    del hf_w, hf_unfused
 
     ref_ep, _ = qwen35.reference_step(g_ep, ex_base, pos, hid_l, w_ep_l, st_l)
     ref_tp, _ = qwen35.reference_step(g_tp, ex_base, pos, hid_l, w_tp_l, st_l)
@@ -1422,7 +1434,10 @@ def test_eplb_ecopy_stack_e_and_load_logical_weights(T: int, B: int):
         )
         step, _ = qwen35.make_step(mesh, g_cfg, ex_cfg)
         out_h, _ = step(p_in, h_mk, w_mk, s_mk)
-        return mk.unfold(out_h, ex_cfg.R)[0, :B]
+        res = jnp.asarray(np.asarray(mk.unfold(out_h, ex_cfg.R)[0, :B]).copy())
+        del p_in, h_mk, w_mk, s_mk, step, out_h
+        _reclaim_cpu()
+        return res
 
     out_ep = run_cfg(g_ep, ex_base, w_ep_l)
     out_eplb_opt0 = run_cfg(g_eplb, ex_opt0, w_eplb_l)
@@ -1430,6 +1445,7 @@ def test_eplb_ecopy_stack_e_and_load_logical_weights(T: int, B: int):
     out_eplb_vec = run_cfg(g_eplb, ex_vec, w_eplb_l)
     out_eplb_unstacked = run_cfg(g_eplb, ex_eplb_unstacked, w_eplb_l)
     out_tp = run_cfg(g_tp, ex_base, w_tp_l)
+    del w_tp_l
 
     # Prove that replica routing actually occurred: corrupting redundant slots [64:68]
     # changes the output of ecopy_opt=0, ecopy_opt=1 (scalar), and route_vec=True (VEC).
@@ -1452,6 +1468,7 @@ def test_eplb_ecopy_stack_e_and_load_logical_weights(T: int, B: int):
             ref_opt_out.astype(jnp.float32),
             atol=1e-3,
         )
+    del w_eplb_zero_rep, w_ep_l, w_eplb_l
 
     np.testing.assert_array_equal(
         np.asarray(out_eplb_unstacked), np.asarray(out_eplb_vec)
@@ -1469,9 +1486,11 @@ def test_eplb_ecopy_stack_e_and_load_logical_weights(T: int, B: int):
         # route_vec=True vs route_vec=False (ecopy_opt=0 and ecopy_opt=1)
         hf_rand = mk.random_hf_weights(jax.random.key(299), g_ep)
         hf_rand_unfused = {k: v for k, v in hf_rand.items() if k not in fused_keys}
+        del hf_rand
         w_eplb_rand = mk.load_logical_weights(
             qwen35.Qwen35, ex_base, hf_rand_unfused, g=g_eplb
         )
+        del hf_rand_unfused
         out_rand_opt0 = run_cfg(g_eplb, ex_opt0, w_eplb_rand)
         out_rand_opt1 = run_cfg(g_eplb, ex_po2c, w_eplb_rand)
         out_rand_vec = run_cfg(g_eplb, ex_vec, w_eplb_rand)
@@ -2192,14 +2211,14 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
     mesh = _cpu_mesh(2)
     tp = NamedSharding(mesh, P("tp"))
     g = _tiny_geom(L=4, att_every=4)
-    # B=56: read slots span 3 * 56 = 168 plus disjoint write slots -> 2048 pages.
+    # B=56: read slots span 3 * 56 = 168 plus disjoint write slots -> 1792 pages.
     ex_base = _tiny_exec(
         R=2,
         B=B,
         T=T,
         ctx=256,
         paged_kv=True,
-        num_pages=512 if B <= 8 else 2048,
+        num_pages=256 if B <= 8 else 1792,
         stack_e=False,
     )
     # The fused GDN path always runs the head-major recurrence, so the split
@@ -2249,6 +2268,7 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
     _, hid_mk, w_mk, _ = mk.pack_inputs(
         pos, hid_l, w_l, st_l, g, ex, mesh=mesh, build_default_pool=True
     )
+    del hid_l, w_l
     pt, ckpt, roff, _ = mk.default_pool_layout(g, ex)
     if T == 1:
         # Exercise 2-column [read_slot, write_slot] ckpt_indices with roff=-1 on
@@ -2260,7 +2280,7 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
 
     def _fresh_pools():
         return tuple(
-            jax.device_put(np.asarray(r).copy(), tp)
+            jax.device_put(r, tp)
             for r in mk.states_to_pool(
                 g,
                 ex,
@@ -2274,20 +2294,29 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
     step_split, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
+    pools_s = _fresh_pools()
+    out_s_j, raw_s_j = step_split(pos, hid_mk, w_mk, pools_s, pt, ckpt, roff)
+    out_s = jnp.asarray(np.asarray(out_s_j).copy())
+    raw_s = tuple(np.asarray(r).copy() for r in raw_s_j)
+    del step_split, pools_s, out_s_j, raw_s_j
+    _reclaim_cpu()
+
     step_fused, _ = mk.PallasWriter(fused_pool_io=True).make_step(
         mesh, spec, ex, donate=True
     )
-
-    pools_s = _fresh_pools()
     pools_f = _fresh_pools()
     hlo_f = step_fused.lower(pos, hid_mk, w_mk, pools_f, pt, ckpt, roff).as_text("hlo")
     ok_f, msg_f = mk.check_pooled_step_hlo(
         hlo_f, page_size=mk.cache_exec(ex).page_size, kvh=1, hd=g.HD, fused_pool_io=True
     )
     assert ok_f, msg_f
+    del hlo_f
 
-    out_s, raw_s = step_split(pos, hid_mk, w_mk, pools_s, pt, ckpt, roff)
-    out_f, raw_f = step_fused(pos, hid_mk, w_mk, pools_f, pt, ckpt, roff)
+    out_f_j, raw_f_j = step_fused(pos, hid_mk, w_mk, pools_f, pt, ckpt, roff)
+    out_f = jnp.asarray(np.asarray(out_f_j).copy())
+    raw_f = tuple(np.asarray(r).copy() for r in raw_f_j)
+    del step_fused, pools_f, out_f_j, raw_f_j
+    _reclaim_cpu()
 
     kinds = _pool_page_kinds(pt, ckpt, g_per_att=g.att_every - 1)
     pools_cmp = (raw_f, raw_s, mk.cache_exec(ex).num_pages, kinds)
@@ -2357,6 +2386,8 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
             _assert_pools_equal_up_to_rec_ulp(
                 r_cs, r_s, mk.cache_exec(ex).num_pages, kinds, max_ulp=rec_ulp
             )
+        del step_cstage, out_cs, raw_cs
+        _reclaim_cpu()
 
     if (T, B) == (1, 2):
         # Verify act_mode="ref" with explicit active_seqs mask [1, 0]
@@ -2365,24 +2396,24 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
         step_s_ref, _ = mk.PallasWriter(fused_pool_io=False).make_step(
             mesh, spec, ex_ref, donate=False
         )
+        out_sr_j, raw_sr_j = step_s_ref(
+            pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff, act_mask
+        )
+        out_sr = np.asarray(out_sr_j).view(np.uint8).copy()
+        raw_sr = tuple(np.asarray(r).view(np.uint8).copy() for r in raw_sr_j)
+        del step_s_ref, out_sr_j, raw_sr_j
+        _reclaim_cpu()
         step_f_ref, _ = mk.PallasWriter(fused_pool_io=True).make_step(
             mesh, spec, ex_ref, donate=True
-        )
-        out_sr, raw_sr = step_s_ref(
-            pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff, act_mask
         )
         out_fr, raw_fr = step_f_ref(
             pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff, act_mask
         )
-        np.testing.assert_array_equal(
-            np.asarray(out_fr).view(np.uint8),
-            np.asarray(out_sr).view(np.uint8),
-        )
+        np.testing.assert_array_equal(np.asarray(out_fr).view(np.uint8), out_sr)
         for r_fr, r_sr in zip(raw_fr, raw_sr):
-            np.testing.assert_array_equal(
-                np.asarray(r_fr).view(np.uint8),
-                np.asarray(r_sr).view(np.uint8),
-            )
+            np.testing.assert_array_equal(np.asarray(r_fr).view(np.uint8), r_sr)
+        del step_f_ref, out_fr, raw_fr, out_sr, raw_sr
+        _reclaim_cpu()
 
         # Also trace non-interpret TPU path for fused_pool_io=True
         ex_tpu = mk.with_cache(
@@ -2436,7 +2467,7 @@ def test_candidate30_fused_profile_vs_split(B: int, seed: int):
         T=T,
         ctx=256,
         interpret=True,
-        cache=mk.CacheExec(paged_kv=True, num_pages=512 if B <= 8 else 2048),
+        cache=mk.CacheExec(paged_kv=True, num_pages=256 if B <= 8 else 512),
     )
     ex = prof.exec_for(base, B=B, T=T, g=g)
     t = ex.resolved_tiles
@@ -2466,6 +2497,7 @@ def test_candidate30_fused_profile_vs_split(B: int, seed: int):
     _, hid_mk, w_mk, _ = mk.pack_inputs(
         pos, hid_l, w_l, st_l, g, ex, mesh=mesh, build_default_pool=True
     )
+    del hid_l, w_l
     pt, ckpt, roff, _ = mk.default_pool_layout(g, ex)
 
     def _fresh_pools():
@@ -2477,11 +2509,17 @@ def test_candidate30_fused_profile_vs_split(B: int, seed: int):
     step_s, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
+    out_s_j, raw_s_j = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    out_s = jnp.asarray(np.asarray(out_s_j).copy())
+    raw_s = tuple(np.asarray(r).copy() for r in raw_s_j)
+    del step_s, out_s_j, raw_s_j
+    _reclaim_cpu()
+
     step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
         mesh, spec, ex, donate=True
     )
-    out_s, raw_s = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
     out_f, raw_f = step_f(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    del step_f
     kinds = _pool_page_kinds(pt, ckpt, g_per_att=g.att_every - 1)
     _xfail_on_cpu_fused_artifact(
         out_f,
@@ -2521,11 +2559,7 @@ def test_pool_gather_verify_wide_cpu_interpret():
     step_gpr, info_gpr = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex_gpr, donate=False
     )
-    step_split, info_split = mk.PallasWriter(fused_pool_io=False).make_step(
-        mesh, spec, ex_split, donate=False
-    )
     assert info_gpr["plan"].module_params["gdn"].GPR is True
-    assert info_split["plan"].module_params["gdn"].GPR is False
     # KVE is enabled in CPU interpret mode when kv_ering=True
     assert info_gpr["plan"].module_params["gqa"].KVE is True
     assert "kvbuf" not in info_gpr["vmem_shapes"]
@@ -2559,20 +2593,21 @@ def test_pool_gather_verify_wide_cpu_interpret():
     _, hid_mk, w_mk, _ = mk.pack_inputs(
         pos, hid_l, w_l, st_l, g, ex_gpr, mesh=mesh, build_default_pool=True
     )
+    del hid_l, w_l
     pt, ckpt, roff, _ = mk.default_pool_layout(g, ex_gpr)
 
-    def _fresh_pools(roff_init=roff):
+    def _fresh_pools(st_in=st_l, pt_in=pt, ckpt_in=ckpt, roff_init=roff):
         return tuple(
             jax.device_put(np.asarray(r).copy(), tp)
             for r in mk.states_to_pool(
-                g, ex_gpr, st_l, pt, ckpt, jnp.maximum(roff_init, 0)
+                g, ex_gpr, st_in, pt_in, ckpt_in, jnp.maximum(roff_init, 0)
             )
         )
 
     pools = _fresh_pools()
     jaxpr_gpr = str(
         jax.make_jaxpr(
-            lambda p, h, w, r, pt_i, ck_i, ro_i: step_gpr_tpu(
+            lambda p, h, w, r, pt_i, ck_i, ro_i, _fn=step_gpr_tpu: _fn(
                 p, h, w, r, pt_i, ck_i, ro_i
             )
         )(pos, hid_mk, w_mk, pools, pt, ckpt, roff)
@@ -2580,65 +2615,74 @@ def test_pool_gather_verify_wide_cpu_interpret():
     assert "decode_megakernel" in jaxpr_gpr
     assert "gather_gdn_states" not in jaxpr_gpr
     assert "scatter_pool_states" in jaxpr_gpr
+    del step_gpr_tpu, pools, jaxpr_gpr
 
-    out_gpr, raw_gpr = step_gpr(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
-    out_split, raw_split = step_split(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
-    np.testing.assert_array_equal(
-        np.asarray(out_gpr).view(np.uint8),
-        np.asarray(out_split).view(np.uint8),
-    )
-    for r_g, r_s in zip(raw_gpr, raw_split):
-        np.testing.assert_array_equal(
-            np.asarray(r_g).view(np.uint8),
-            np.asarray(r_s).view(np.uint8),
-        )
-
-    # Verify GPR cold-start (read_offsets = -1 on sequence 0 with 0x7F NaN-corrupted
-    # initial pool pages for sequence 0) matches split 3-stage bit-for-bit.
-    roff_cold = roff.at[:, 0].set(-1)
-    pools_cold_gpr = []
-    pools_cold_split = []
-    for r_arr in _fresh_pools():
-        p_np = (
-            np.asarray(r_arr)
-            .reshape(
-                R,
-                mk.cache_exec(ex_gpr).num_pages,
+    def _corrupt_cold_pools(ckpt_in=ckpt, _fresh=_fresh_pools):
+        corrupted_list = []
+        for r_arr in _fresh():
+            p_np = (
+                np.asarray(r_arr)
+                .reshape(
+                    R,
+                    mk.cache_exec(ex_gpr).num_pages,
+                    2,
+                    64,
+                    4,
+                    mk.cache_exec(ex_gpr).page_size,
+                )
+                .copy()
+            )
+            for sub in range(g.att_every - 1):
+                s0_slot = int(ckpt_in[sub, 0, 0])
+                p_np[:, s0_slot * 5 : (s0_slot + 1) * 5].view(np.uint8)[:] = 0x7F
+            corrupted = p_np.reshape(
+                R * mk.cache_exec(ex_gpr).num_pages,
                 2,
                 64,
                 4,
                 mk.cache_exec(ex_gpr).page_size,
             )
-            .copy()
-        )
-        for sub in range(g.att_every - 1):
-            s0_slot = int(ckpt[sub, 0, 0])
-            p_np[:, s0_slot * 5 : (s0_slot + 1) * 5].view(np.uint8)[:] = 0x7F
-        corrupted = p_np.reshape(
-            R * mk.cache_exec(ex_gpr).num_pages,
-            2,
-            64,
-            4,
-            mk.cache_exec(ex_gpr).page_size,
-        )
-        pools_cold_gpr.append(jax.device_put(corrupted.copy(), tp))
-        pools_cold_split.append(jax.device_put(corrupted.copy(), tp))
-    out_gpr_cold, raw_gpr_cold = step_gpr(
-        pos, hid_mk, w_mk, tuple(pools_cold_gpr), pt, ckpt, roff_cold
+            corrupted_list.append(jax.device_put(corrupted.copy(), tp))
+        return tuple(corrupted_list)
+
+    roff_cold = roff.at[:, 0].set(-1)
+    out_gpr_j, raw_gpr_j = step_gpr(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    out_gpr = np.asarray(out_gpr_j).view(np.uint8).copy()
+    raw_gpr = tuple(np.asarray(r).view(np.uint8).copy() for r in raw_gpr_j)
+    del out_gpr_j, raw_gpr_j
+    out_gpr_cold_j, raw_gpr_cold_j = step_gpr(
+        pos, hid_mk, w_mk, _corrupt_cold_pools(), pt, ckpt, roff_cold
     )
+    assert jnp.all(jnp.isfinite(out_gpr_cold_j))
+    out_gpr_cold = np.asarray(out_gpr_cold_j).view(np.uint8).copy()
+    raw_gpr_cold = tuple(np.asarray(r).view(np.uint8).copy() for r in raw_gpr_cold_j)
+    del step_gpr, info_gpr, out_gpr_cold_j, raw_gpr_cold_j
+    _reclaim_cpu()
+
+    step_split, info_split = mk.PallasWriter(fused_pool_io=False).make_step(
+        mesh, spec, ex_split, donate=False
+    )
+    assert info_split["plan"].module_params["gdn"].GPR is False
+    out_split, raw_split = step_split(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    np.testing.assert_array_equal(out_gpr, np.asarray(out_split).view(np.uint8))
+    for r_g, r_s in zip(raw_gpr, raw_split):
+        np.testing.assert_array_equal(r_g, np.asarray(r_s).view(np.uint8))
+    del out_split, raw_split, out_gpr, raw_gpr
+
+    # Verify GPR cold-start (read_offsets = -1 on sequence 0 with 0x7F NaN-corrupted
+    # initial pool pages for sequence 0) matches split 3-stage bit-for-bit.
     out_split_cold, raw_split_cold = step_split(
-        pos, hid_mk, w_mk, tuple(pools_cold_split), pt, ckpt, roff_cold
+        pos, hid_mk, w_mk, _corrupt_cold_pools(), pt, ckpt, roff_cold
     )
-    assert jnp.all(jnp.isfinite(out_gpr_cold))
     np.testing.assert_array_equal(
-        np.asarray(out_gpr_cold).view(np.uint8),
-        np.asarray(out_split_cold).view(np.uint8),
+        out_gpr_cold, np.asarray(out_split_cold).view(np.uint8)
     )
     for r_g, r_s in zip(raw_gpr_cold, raw_split_cold):
-        np.testing.assert_array_equal(
-            np.asarray(r_g).view(np.uint8),
-            np.asarray(r_s).view(np.uint8),
-        )
+        np.testing.assert_array_equal(r_g, np.asarray(r_s).view(np.uint8))
+    del _fresh_pools, _corrupt_cold_pools, step_split, info_split
+    del out_split_cold, raw_split_cold, out_gpr_cold, raw_gpr_cold
+    del pos, st_l, hid_mk, w_mk, pt, ckpt, roff, roff_cold
+    _reclaim_cpu()
 
     # Verify KVE (kv_ering=True vs False) and GQ (gq_pack=True vs False) on
     # R=4, NKV=2, NH=16, T=4, B=8: G=2, nh=4 -> G*nh == QR == 8 and
@@ -2677,22 +2721,13 @@ def test_pool_gather_verify_wide_cpu_interpret():
         tiles=ex_gq_off.resolved_tiles.with_modules({"gqa": {"kv_ering": True}}),
     )
     spec_gq = qwen35.qwen35_spec(g_gq)
-    steps, infos = {}, {}
-    for name, ex_v in (("on", ex_gq_on), ("off", ex_gq_off), ("kve", ex_kve)):
-        steps[name], infos[name] = mk.PallasWriter(fused_pool_io=False).make_step(
-            mesh4, spec_gq, ex_v, donate=False
-        )
-    ap = {k: v["plan"].module_params["gqa"] for k, v in infos.items()}
-    assert (ap["on"].GQ, ap["on"].KVE) == (True, True)
-    assert (ap["off"].GQ, ap["off"].KVE) == (False, False)
-    assert (ap["kve"].GQ, ap["kve"].KVE) == (False, True)
-
     pos4, hid_l4, w_l4, st_l4 = mk.random_logical_inputs(
         jax.random.key(844), g_gq, ex_gq_on
     )
     _, hid_mk4, w_mk4, _ = mk.pack_inputs(
         pos4, hid_l4, w_l4, st_l4, g_gq, ex_gq_on, mesh=mesh4, build_default_pool=True
     )
+    del hid_l4, w_l4
     pt4, ckpt4, roff4, _ = mk.default_pool_layout(g_gq, ex_gq_on)
     tp4 = NamedSharding(mesh4, P("tp"))
 
@@ -2702,24 +2737,35 @@ def test_pool_gather_verify_wide_cpu_interpret():
             for r in mk.states_to_pool(g_gq, ex_gq_on, st_l4, pt4, ckpt4, roff4)
         )
 
-    outs = {
-        k: step(pos4, hid_mk4, w_mk4, _pools4(), pt4, ckpt4, roff4)
-        for k, step in steps.items()
-    }
+    ap: dict[str, Any] = {}
+    outs: dict[str, tuple[np.ndarray, tuple[np.ndarray, ...]]] = {}
+    for name, ex_v in (("on", ex_gq_on), ("off", ex_gq_off), ("kve", ex_kve)):
+        step_v, info_v = mk.PallasWriter(fused_pool_io=False).make_step(
+            mesh4, spec_gq, ex_v, donate=False
+        )
+        ap[name] = info_v["plan"].module_params["gqa"]
+        o_h, o_r = step_v(pos4, hid_mk4, w_mk4, _pools4(), pt4, ckpt4, roff4)
+        outs[name] = (
+            np.asarray(o_h).copy(),
+            tuple(np.asarray(r).view(np.uint8).copy() for r in o_r),
+        )
+        del step_v, info_v, o_h, o_r
+        _reclaim_cpu()
+    assert (ap["on"].GQ, ap["on"].KVE) == (True, True)
+    assert (ap["off"].GQ, ap["off"].KVE) == (False, False)
+    assert (ap["kve"].GQ, ap["kve"].KVE) == (False, True)
     # KVE only changes where KV blocks are staged: numerics class `exact`.
     np.testing.assert_array_equal(
-        np.asarray(outs["kve"][0]).view(np.uint8),
-        np.asarray(outs["off"][0]).view(np.uint8),
+        outs["kve"][0].view(np.uint8),
+        outs["off"][0].view(np.uint8),
     )
     for r_k, r_off in zip(outs["kve"][1], outs["off"][1]):
-        np.testing.assert_array_equal(
-            np.asarray(r_k).view(np.uint8), np.asarray(r_off).view(np.uint8)
-        )
+        np.testing.assert_array_equal(r_k, r_off)
     # GQ packs G*nh query heads per MXU tile and merges partial softmax in a
     # different order: numerics class `approx` (a few bf16 ULP on CPU).
     np.testing.assert_allclose(
-        np.asarray(outs["on"][0]).astype(np.float32),
-        np.asarray(outs["off"][0]).astype(np.float32),
+        outs["on"][0].astype(np.float32),
+        outs["off"][0].astype(np.float32),
         atol=2e-2,
         rtol=2e-2,
     )

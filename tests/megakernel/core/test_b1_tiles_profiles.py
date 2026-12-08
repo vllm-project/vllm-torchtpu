@@ -15,7 +15,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import dataclasses
+import gc
 import os
 import subprocess
 import sys
@@ -251,14 +254,30 @@ _QWEN35 = qwen35.qwen35_spec(qwen35.TINY).name
 _QWEN35_DEFAULT = mk.model_default_profile(_QWEN35).name
 
 
+def _reclaim_cpu() -> None:
+    jax.clear_caches()
+    gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _min_pages(g: Any, *, R: int, B: int, T: int, ctx: int) -> int:
+    ex_probe = mk.ExecSpec(
+        R=R, B=B, T=T, ctx=ctx, cache=mk.CacheExec(paged_kv=True, num_pages=2048)
+    )
+    _, _, _, min_np = mk.default_pool_layout(g, ex_probe)
+    return max(128, ((int(min_np) + 63) // 64) * 64)
+
+
 def _flip_exec(
     prof: mk.Profile | str, *, T: int, B: int, geom_kw: dict | None = None, **tile_kw
 ) -> tuple[Any, mk.ExecSpec]:
     """Geometry + ExecSpec of one tiny paged bucket under `prof` (+ tile overrides)."""
     g = _geom(**(geom_kw or {}))
+    n_pages = _min_pages(g, R=2, B=B, T=T, ctx=256)
     base = mk.ExecSpec(
         R=2, B=B, T=T, ctx=256, stack_e=False, interpret=True,
-        cache=mk.CacheExec(paged_kv=True, num_pages=512 if B <= 8 else 2048),
+        cache=mk.CacheExec(paged_kv=True, num_pages=n_pages),
     )  # fmt: skip
     ex = mk.get_profile(prof).exec_for(base, B=B, T=T, g=g)
     ex = dataclasses.replace(
@@ -268,15 +287,18 @@ def _flip_exec(
 
 
 def _pooled_outputs(prof: mk.Profile | str, *, T: int, B: int, **kw: Any) -> list:
-    """Bytes of hidden + pools of one tiny paged pooled step under `prof` (cached)."""
+    """Bytes of hidden + pools of one tiny paged pooled step under `prof`."""
+    if kw:
+        return _pooled_outputs_uncached(prof, T=T, B=B, **kw)
     key = (
         prof if isinstance(prof, str) else id(prof),
         T,
         B,
-        repr(sorted(kw.items())),
     )
     if key not in _OUT_CACHE:
-        _OUT_CACHE[key] = _pooled_outputs_uncached(prof, T=T, B=B, **kw)
+        # Keep only the most recent baseline entry so pool arrays don't accumulate.
+        _OUT_CACHE.clear()
+        _OUT_CACHE[key] = _pooled_outputs_uncached(prof, T=T, B=B)
     return _OUT_CACHE[key]
 
 
@@ -297,11 +319,15 @@ def _pooled_outputs_uncached(
         jax.device_put(np.asarray(r).copy(), tp)
         for r in mk.states_to_pool(g, ex, st_l, pt, ckpt, roff)
     )
+    del hid_l, w_l, st_l
     step, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
     out, raw = step(pos, hid_mk, w_mk, pools, pt, ckpt, roff)
-    return [np.asarray(x).view(np.uint8) for x in (out, *raw)]
+    res = [np.asarray(x).view(np.uint8).copy() for x in (out, *raw)]
+    del step, out, raw, pools, hid_mk, w_mk, pos, pt, ckpt, roff
+    _reclaim_cpu()
+    return res
 
 
 def _assert_same(a: list, b: list) -> None:
@@ -636,7 +662,9 @@ def test_candidate30_fused_mid_buckets_vs_split(
         T=T,
         ctx=256,
         interpret=True,
-        cache=mk.CacheExec(paged_kv=True, num_pages=2048),
+        cache=mk.CacheExec(
+            paged_kv=True, num_pages=_min_pages(g, R=2, B=B, T=T, ctx=256)
+        ),
     )
     ex = prof.exec_for(base, B=B, T=T, g=g)
     t = ex.resolved_tiles
@@ -686,6 +714,12 @@ def test_candidate30_fused_mid_buckets_vs_split(
     step_s, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
+    out_s_j, raw_s_j = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    out_s = np.asarray(out_s_j).copy()
+    raw_s = tuple(np.asarray(r).copy() for r in raw_s_j)
+    del step_s, out_s_j, raw_s_j
+    _reclaim_cpu()
+
     step_f, info_f = mk.PallasWriter(
         fused_pool_io=prof.fused_pool_io, max_b_low=prof.fused_pool_io_max_b
     ).make_step(mesh, spec, ex, donate=True)
@@ -699,8 +733,8 @@ def test_candidate30_fused_mid_buckets_vs_split(
     )
     assert ok_f, msg_f
 
-    out_s, raw_s = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
     out_f, raw_f = step_f(pos, hid_mk, w_mk, pools_f, pt, ckpt, roff)
+    del step_f, pools_f
     kinds = _pool_page_kinds(pt, ckpt, g_per_att=g.att_every - 1)
     _xfail_on_cpu_fused_artifact(
         out_f,
