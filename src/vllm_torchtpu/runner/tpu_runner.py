@@ -9925,8 +9925,12 @@ class TPUModelRunner(GPUModelRunner):
             self._pp_wave.settle()
 
     def pp_drains_before_handoff(self) -> bool:
-        """Whether this stage drains its device before each wave hand-off."""
-        return bool(self._pp_wave is not None and self._pp_wave.drain_before_handoff)
+        """Whether this stage drains the whole slice before each wave hand-off."""
+        return bool(
+            self._pp_wave is not None
+            and self._pp_wave.drain_before_handoff
+            and getattr(self._pp_wave, "_drain_group", None) is None
+        )
 
     def _sample_tokens_pp_intermediate_stage(self) -> ModelRunnerOutput:
         """Sampling runs on the last stage only; earlier stages report just
