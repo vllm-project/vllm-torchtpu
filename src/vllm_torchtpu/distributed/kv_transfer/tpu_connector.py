@@ -5265,6 +5265,12 @@ class TPURaidenConnectorWorker:
             registered_ahead = (
                 pipeline or getattr(req_meta, "registered_ahead", False) is True
             )
+            if unit is not None and unit.is_finished(req_id):
+                # The finish arrived while the exchange ran: register it armed.
+                registered_ahead = False
+                expiration_time = time.time() + float(
+                    dist_utils.get_p2p_wait_pull_timeout()
+                )
             self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=uuid,
                 local_block_ids=registered_ids,
@@ -7063,6 +7069,9 @@ class TPURaidenConnectorWorker:
                         expiration_time=now
                         + float(dist_utils.get_p2p_wait_pull_timeout()),
                     )
+                elif registration is None and self._pp_identity_unit is not None:
+                    # Still exchanging: arm it when it registers, or it never reports.
+                    self._pp_identity_unit.mark_finished(req_id)
         if self.is_producer and self._raiden_stage3_enabled():
             self._pp_identity_after_step()
         self._poll_finished(engine)

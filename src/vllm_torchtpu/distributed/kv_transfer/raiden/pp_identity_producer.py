@@ -48,6 +48,7 @@ class _Request:
     exchanged: bool = False
     synced: bool = False
     registered: bool = False
+    finished: bool = False
     dropped: bool = False
     lease: tuple[int, ...] | None = None
 
@@ -176,6 +177,18 @@ class PPIdentityUnit:
         req = self._live(req_id)
         if req is not None:
             req.registered = True
+
+    def mark_finished(self, req_id: str) -> bool:
+        """Records a scheduler finish that arrived before registration."""
+        req = self._live(req_id)
+        if req is None or req.registered:
+            return False
+        req.finished = True
+        return True
+
+    def is_finished(self, req_id: str) -> bool:
+        req = self._live(req_id)
+        return req is not None and req.finished
 
     def release(self, req_id: str) -> None:
         """Frees the request's leases, each after its exchange if not run yet."""

@@ -381,3 +381,136 @@ def test_staging_account():
     account.release("a")
     assert account.free_blocks == 2
     np.testing.assert_equal(account.num_blocks, 5)
+
+
+def test_finish_before_the_exchange_lands_still_reports(admitted):
+    worker, _, group = admitted
+    facade, _ = _ready(worker, group)
+    wave = _Wave(forwards=1)
+    worker.runner = SimpleNamespace(_pp_wave=wave)
+    unit = worker._pp_identity_unit
+    with _Patches(_env()):
+        worker.process_send_load(_send())
+        worker._pp_identity_after_step()
+        # The scheduler finishes the request while its exchange is still queued.
+        worker.get_finished({"req"})
+        assert "req" not in worker._stage3_registered_sends
+        ((_, fn),) = wave.scheduled
+        fn()
+        worker._pp_identity_after_step()
+        registration = worker._stage3_registered_sends["req"]
+        assert not registration.finish_pending
+        assert registration.expiration_time != float("inf")
+        worker._stage3_send_outcomes["req"] = "done"
+        done, _ = worker.get_finished(set())
+    assert "req" in done
+    assert unit.leases.free_blocks == _STAGING_BLOCKS and unit.requests == ()
+    assert len(facade.register_request_blocks_calls) == 1
+
+
+def test_finish_after_registration_still_arms_once(admitted):
+    worker, _, group = admitted
+    _ready(worker, group)
+    worker.runner = SimpleNamespace(_pp_wave=None)
+    with _Patches(_env()):
+        worker.process_send_load(_send())
+        worker._pp_identity_after_step()
+        assert worker._stage3_registered_sends["req"].finish_pending
+        worker._stage3_send_outcomes["req"] = "done"
+        held, _ = worker.get_finished(set())
+        assert "req" not in held
+        done, _ = worker.get_finished({"req"})
+    assert "req" in done
+
+
+def _ahead_patches(staging_blocks):
+    return [
+        patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
+        patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=True),
+        patch(f"{_MOD}._xclimb_glm_stage3_register_ahead_enabled", return_value=True),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY", True),
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_PP_IDENTITY_STAGING_BLOCKS",
+            staging_blocks,
+        ),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_MAX_TRANSFER_TOKENS", None),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=8),
+    ]
+
+
+def _ahead_request(req_id, prompt):
+    req = SimpleNamespace(
+        request_id=req_id,
+        num_prompt_tokens=prompt,
+        num_computed_tokens=prompt,
+        max_tokens=1,
+        resumable=False,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params=None,
+    )
+    return req
+
+
+def _schedule(producer, req, blocks, computed, *, waited=False):
+    """One step that completes the prompt from ``computed`` cached tokens."""
+    if not waited:
+        producer.update_state_after_alloc(req, SimpleNamespace(), 0)
+    new = SimpleNamespace(
+        req_id=req.request_id, block_ids=(blocks,), num_computed_tokens=computed
+    )
+    output = SimpleNamespace(
+        scheduled_new_reqs=[new],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[],
+            resumed_req_ids=set(),
+            new_block_ids=[],
+            num_computed_tokens=[],
+        ),
+        num_scheduled_tokens={req.request_id: req.num_prompt_tokens - computed},
+        preempted_req_ids=set(),
+    )
+    return producer.build_connector_meta(output)
+
+
+# (prompt, prefix hit): HBM hits, a full hit, and tails that are not 2048-multiples.
+_PREFIX_CASES = [
+    (119_615, 119_552),  # long_reuse: 59 decode pages, a 830-token tail page
+    (7_442, 7_168),  # CHAT after the needle probes
+    (8_292, 8_291),  # every prompt token cached: the scheduler recomputes one
+    (5_000, 0),  # cold, three pages with a 904-token tail
+]
+
+
+@pytest.mark.parametrize("host_tier", [False, True])
+@pytest.mark.parametrize("prompt,hit", _PREFIX_CASES)
+def test_prefix_hit_publishes_the_whole_prompt_and_frees_staging(
+    prompt, hit, host_tier
+):
+    pages = -(-(prompt - 1) // 2048)
+    blocks = list(range(1000, 1000 + -(-prompt // 512)))
+    with _Patches(_ahead_patches(pages)):
+        producer = _pp_producer()
+        for turn in range(3):
+            req = _ahead_request(f"r{turn}", prompt)
+            if host_tier:
+                # A Raiden host-tier hit allocates while WAITING_FOR_REMOTE_KVS and
+                # schedules later, as a new request whose computed tokens include it.
+                producer.update_state_after_alloc(req, SimpleNamespace(), hit)
+            meta = _schedule(producer, req, blocks, hit, waited=host_tier)
+            send = meta.reqs_to_send[req.request_id]
+            assert send.num_tokens == prompt - 1
+            assert list(send.local_block_ids) == blocks
+            assert producer._pp_identity_account.free_blocks == 0
+            delay, params = producer.request_finished(req, blocks)
+            assert delay and params["uuid"] == send.uuid
+            assert params["num_tokens"] == prompt - 1
+            producer.build_connector_meta(None)
+            # Staging holds exactly one request; the next turn needs this release.
+            producer.update_connector_output(
+                SimpleNamespace(finished_sending={req.request_id})
+            )
+            assert producer._pp_identity_account.free_blocks == pages
