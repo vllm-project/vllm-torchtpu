@@ -43,10 +43,12 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq):
     return args, cu
 
 
-def _run(monkeypatch, spec, args, lower=False, index_heads=1):
+def _run(monkeypatch, spec, args, lower=False, index_heads=1, pages_per_step=None):
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", spec)
     jax.clear_caches()
     opts = msa.block_score_options(index_heads)
+    if pages_per_step:
+        opts["small_pages_per_step"] = pages_per_step
     f = jax.jit(
         functools.partial(
             msa_indexer.block_scores.__wrapped__, interpret=True, fp8_q=False, **opts
@@ -99,18 +101,28 @@ def test_decode_opt_same_bits(monkeypatch, spec):
     )
 
 
-@pytest.mark.parametrize("spec", ["noclamp,lanes,unpair,ds,pp3,counts"])
+@pytest.mark.parametrize(
+    "spec",
+    ["noclamp,lanes,unpair,ds,pp3,counts", "256:noclamp,lanes,unpair,ds,pp3,counts"],
+)
 def test_decode_opt_same_bits_folded_heads(monkeypatch, spec):
-    """32-row tiles: 4 index heads folded per request (DCP 8 decode)."""
+    """32-row tiles: 4 index heads folded per request (DCP 8 decode); a
+    ``256:`` prefix scores 256 pages per grid step (table runs: 512 per row)."""
+    pages_per_step, _, spec = spec.rpartition(":")
+    pages_per_step = int(pages_per_step or 0) or None
     ctx = CTX[:3]
-    args, cu = _case(5, ctx, 6, 471)
+    args, cu = _case(5, ctx, 6, 512 if pages_per_step else 471)
     q = jnp.repeat(args[0], 4, axis=0) * jnp.tile(
         jnp.array([1.0, -0.5, 0.25, 2.0], jnp.bfloat16), len(ctx) * 8
     )[:, None, None]
     cu4 = 4 * cu
     args = (q, *args[1:4], jnp.asarray(cu4), args[5])
     base = _valid(_run(monkeypatch, "noclamp,lanes", args, index_heads=4), cu4, ctx)
-    got = _valid(_run(monkeypatch, spec, args, index_heads=4), cu4, ctx)
+    got = _valid(
+        _run(monkeypatch, spec, args, index_heads=4, pages_per_step=pages_per_step),
+        cu4,
+        ctx,
+    )
     for b, g in zip(base, got):
         assert np.isfinite(b).all()
         np.testing.assert_array_equal(g, b)

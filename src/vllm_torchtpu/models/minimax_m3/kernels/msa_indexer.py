@@ -62,7 +62,17 @@ if DEFAULT_PAGES_PER_STEP <= 0 or DEFAULT_PAGES_PER_STEP % 32:
 # The block_q class (decode, MTP verify) runs the v3 DMA ring; 128 pages per
 # step keep more bytes in flight (j-dba77583: 32 req x 8 tokens at 128K,
 # 1.95 -> 1.66 ms). The large prefill class keeps DEFAULT_PAGES_PER_STEP.
-DEFAULT_SMALL_PAGES_PER_STEP = 128
+# TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_PER_STEP: a multiple of 128 (token-major
+# blocks); 256 halves the decode grid steps at long context and, with
+# DECODE_OPT counts + ds, pads a request's last group to 32 pages instead of
+# a power-of-two chunk count. Bit-identical (each page maximum is one dot).
+SMALL_PAGES_PER_STEP_ENV = "TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_PER_STEP"
+DEFAULT_SMALL_PAGES_PER_STEP = int(os.environ.get(SMALL_PAGES_PER_STEP_ENV, "128"))
+if DEFAULT_SMALL_PAGES_PER_STEP <= 0 or DEFAULT_SMALL_PAGES_PER_STEP % 128:
+    raise ValueError(
+        f"{SMALL_PAGES_PER_STEP_ENV} must be a positive multiple of 128, got "
+        f"{DEFAULT_SMALL_PAGES_PER_STEP}"
+    )
 DEFAULT_KERNEL = "v3"
 # Rows per token-major query tile of the block_q class (see `block_scores`).
 _SMALL_TILE_Q = 64
@@ -107,6 +117,14 @@ if DEFAULT_PAGES_PER_STEP != 32:
         LARGE_PAGES_PER_STEP_ENV,
         DEFAULT_PAGES_PER_STEP,
         DEFAULT_PAGES_PER_STEP,
+    )
+
+if DEFAULT_SMALL_PAGES_PER_STEP != 128:
+    logger.info(
+        "%s=%d: MSA indexer decode tiles score %d pages per grid step.",
+        SMALL_PAGES_PER_STEP_ENV,
+        DEFAULT_SMALL_PAGES_PER_STEP,
+        DEFAULT_SMALL_PAGES_PER_STEP,
     )
 
 if fp8_queries_enabled():
