@@ -315,6 +315,21 @@ class TestPromoteNightlyDockerHub(_ScriptTest):
                     ],
                 )
 
+    def test_logs_in_with_a_throwaway_docker_config(self) -> None:
+        proc, calls = self.push(self.commits[2], None, TEST_LOG_ENV="DOCKER_CONFIG")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        [login] = [c for c in calls if c["args"][:1] == ["login"]]
+        config = login["env"]["DOCKER_CONFIG"]
+        self.assertTrue(config)
+        self.assertNotEqual(config, str(self.tmp / ".docker"))
+        # The throwaway config is removed when the script exits.
+        self.assertFalse(pathlib.Path(config).exists())
+        # Every Docker Hub copy runs under that same config.
+        for create in [
+            c for c in calls if c["args"][:3] == ["buildx", "imagetools", "create"]
+        ]:
+            self.assertEqual(create["env"]["DOCKER_CONFIG"], config)
+
     def test_scratch_repo(self) -> None:
         proc, calls = self.push(
             self.commits[2], None, RELEASE_DOCKERHUB_REPO="someone/scratch"

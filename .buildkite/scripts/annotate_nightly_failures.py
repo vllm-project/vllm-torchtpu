@@ -46,6 +46,8 @@ _FAILED_STATES = frozenset({"failed", "timed_out", "expired"})
 # (pipeline_nightly_qualify.yml). The build's other triggers - Docker Hub and
 # the canaries, uploaded after a promotion - don't decide qualification.
 QUALIFY_STEP_KEYS = frozenset({"qualify_functional", "qualify_performance"})
+# The pipelines those triggers start, for a job the API gives no step key.
+QUALIFY_PIPELINES = frozenset({"vllm-torchtpu-functional", "vllm-torchtpu-performance"})
 # A Buildkite annotation body is capped at 1 MiB; this keeps it well under.
 _MAX_JOBS_LISTED = 200
 
@@ -90,6 +92,15 @@ def failed_jobs(
     return hard, soft
 
 
+def _is_qualify_trigger(job: Mapping[str, Any]) -> bool:
+    """Whether `job` is one of the two qualify triggers: by its step key, or,
+    when the API leaves that out, by the pipeline its build runs in."""
+    if job.get("step_key"):
+        return job["step_key"] in QUALIFY_STEP_KEYS
+    url = str((job.get("triggered_build") or {}).get("url", ""))
+    return any(f"/pipelines/{slug}/builds/" in url for slug in QUALIFY_PIPELINES)
+
+
 def collect(build: Mapping[str, Any], fetch: Fetch) -> list[ChildResult]:
     """Fetch the build triggered by each trigger job of `build`."""
     results: list[ChildResult] = []
@@ -98,7 +109,7 @@ def collect(build: Mapping[str, Any], fetch: Fetch) -> list[ChildResult]:
         # `retried`; only the latest attempt's child build counts.
         if job.get("type") != "trigger" or job.get("retried"):
             continue
-        if job.get("step_key") not in QUALIFY_STEP_KEYS:
+        if not _is_qualify_trigger(job):
             continue
         label = _job_name(job)
         triggered = job.get("triggered_build")

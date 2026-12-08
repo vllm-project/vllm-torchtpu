@@ -90,6 +90,11 @@ only (`nightly-YYYYMMDD` and `latest`).
   `ci-release@cloud-ullm-inference-ci-cd.iam.gserviceaccount.com` on
   `gs://tpu-commons-ci` so `publish_nightly_experimental_gar` can fetch the
   experimental `rvllm` binary.
+- Buildkite: `vllm-torchtpu-nightly`, in another cluster, must be able to trigger
+  this pipeline for `nightly_dockerhub`. A triggered build runs as the user
+  who created the triggering build (for a schedule, the schedule's owner), so
+  that user needs build access to `vllm-torchtpu-release`. Check it with one
+  hand-started nightly before the cut-over.
 
 ## Cut-over from vllm-torchtpu-nightly-image
 

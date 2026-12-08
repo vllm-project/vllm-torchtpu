@@ -14,9 +14,10 @@
 # limitations under the License.
 
 # Copy the qualified nightly dev image to Docker Hub as nightly and
-# nightly-YYYYMMDD-<commit>-<vllm>, by digest. vllm-torchtpu-nightly triggers
-# this (pipeline_nightly_publish.yml) on the release queue, the only one that
-# can read the Docker Hub token, with:
+# nightly-YYYYMMDD-<commit>-<vllm>, by digest. It is the nightly_dockerhub step
+# of release/pipeline.yml, on the release queue (the only one that can read the
+# Docker Hub token); vllm-torchtpu-nightly triggers that build from
+# pipeline_nightly_publish.yml with:
 #   NIGHTLY_DOCKERHUB_IMAGE  the promoted dev image, <repo>@sha256:...
 #   NIGHTLY_DATE             its nightly date, YYYYMMDD
 #   NIGHTLY_VLLM_REF         the vLLM ref it was built with
