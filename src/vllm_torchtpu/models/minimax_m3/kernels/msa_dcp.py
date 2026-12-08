@@ -189,6 +189,7 @@ def _candidates_kernel_t(
     dcp,
     chunk,
     pretransposed,
+    step=None,
 ):
     """`_candidates_kernel` with the row block transposed in VMEM: columns
     on sublanes, rows on lanes (``pos_ref [1, rows]``, outputs ``[topk,
@@ -205,11 +206,19 @@ def _candidates_kernel_t(
     columns, ~70k bundles), a 157k-context 8K-token pick took 970 us, and
     149 us with only the bodies up to its 768 columns compiled.
 
+    `step` (pretransposed only, a divisor of `chunk`): the widths are
+    multiples of `step`, and the columns past the last whole chunk are
+    scanned in `step`-column steps by a second body.
+
     The masked scores go to `s_ref` while the first pick folds them; every
     later pick reads them back, drops the previous pick and folds again:
     one pass per pick."""
     rank = rank_ref[0]
-    num_chunks = widths_ref[pl.program_id(0)] // chunk
+    step = chunk if step is None else step
+    width = widths_ref[pl.program_id(0)]
+    num_chunks = width // chunk
+    num_steps = width % chunk // step
+    tail = num_chunks * chunk
     rows = pos_ref.shape[1]
     num_visible = pos_ref[...] // block_size + 1  # [1, rows]
     # Each fold slot keeps the max of its columns and the first column
@@ -237,11 +246,27 @@ def _candidates_kernel_t(
         )
         return best
 
-    def mask(j, acc):
-        base = pl.multiple_of(j * chunk, chunk)
+    def scan(body, acc):
+        # Whole chunks, then the tail in steps: columns in increasing order.
+        acc = jax.lax.fori_loop(
+            0,
+            num_chunks,
+            lambda j, a: body(pl.multiple_of(j * chunk, chunk), chunk, a),
+            acc,
+        )
+        if step == chunk:
+            return acc
+        return jax.lax.fori_loop(
+            0,
+            num_steps,
+            lambda j, a: body(pl.multiple_of(tail + j * step, step), step, a),
+            acc,
+        )
+
+    def mask(base, size, acc):
         if not pretransposed:
-            block = scores_ref[:, pl.ds(base, chunk)].T
-        for h in range(0, chunk, slots):
+            block = scores_ref[:, pl.ds(base, size)].T
+        for h in range(0, size, slots):
             if pretransposed:
                 s = scores_ref[pl.ds(base + h, slots), :]
             else:
@@ -265,9 +290,8 @@ def _candidates_kernel_t(
     def pick(k, picked):
         picked = jnp.broadcast_to(picked, (slots, rows))
 
-        def drop_and_fold(j, acc):
-            base = pl.multiple_of(j * chunk, chunk)
-            for h in range(0, chunk, slots):
+        def drop_and_fold(base, size, acc):
+            for h in range(0, size, slots):
                 cols = iota + (base + h)
                 s = s_ref[pl.ds(base + h, slots), :]
                 s = jnp.where(cols == picked, _NEG_INF, s)
@@ -275,9 +299,9 @@ def _candidates_kernel_t(
                 acc = fold(acc, s, cols)
             return acc
 
-        return emit(k, jax.lax.fori_loop(0, num_chunks, drop_and_fold, empty))
+        return emit(k, scan(drop_and_fold, empty))
 
-    picked = emit(0, jax.lax.fori_loop(0, num_chunks, mask, empty))
+    picked = emit(0, scan(mask, empty))
     jax.lax.fori_loop(1, topk, pick, picked)
 
 
@@ -391,16 +415,32 @@ def local_candidates(
         # dynamic chunk count, so no code is added (~-10 us per layer at 128
         # and 256 decode rows, K21 mb1); row-major blocks are unchanged.
         chunk = _pick_chunk(num_cols, pretransposed)
+        # Prefill picks round their widths to `_FOLD_SLOTS` columns: most
+        # row blocks see fewer than one chunk (an 8K chunk at 19k context
+        # sees 19 columns at DCP 8), and every scanned column costs `topk`
+        # passes over the block.
+        step = (
+            _FOLD_SLOTS
+            if pretransposed
+            and num_tokens > _MIN_CANDIDATE_TOKENS
+            and chunk % _FOLD_SLOTS == 0
+            and num_cols % _FOLD_SLOTS == 0
+            else chunk
+        )
         if num_tokens > _MIN_CANDIDATE_TOKENS or (
             num_cols > _K21_CW_MIN_COLS and "cw" in msa_indexer.decode_k21()
         ):
             last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
             needed = -(-(last_pos // block_size + 1) // dcp)
-            row_widths = jnp.minimum(-(-needed // chunk) * chunk, num_cols)
+            row_widths = jnp.minimum(-(-needed // step) * step, num_cols)
         else:
             row_widths = jnp.full((num_blocks,), num_cols, jnp.int32)
         kernel = functools.partial(
-            _candidates_kernel_t, chunk=chunk, pretransposed=pretransposed, **params
+            _candidates_kernel_t,
+            chunk=chunk,
+            pretransposed=pretransposed,
+            step=step,
+            **params,
         )
         operands = (rank_array(rank), row_widths, s, p.T)
         widths_spec = [pl.BlockSpec(memory_space=pltpu.SMEM)]
