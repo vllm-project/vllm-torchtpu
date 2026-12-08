@@ -220,9 +220,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_LONE_PROMPT_CHUNKS",
     "TPU_PP_EQUAL_COST_CHUNKS",
     "TPU_PP_CHUNK_SLACK",
-    # The depth of the hand-off between pipeline stages: it runs outside the
-    # compiled forwards, which take the same inputs at any depth.
+    # The depth and transport of the hand-off between pipeline stages: it runs
+    # outside the compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
+    "TPU_PP_HANDOFF",
+    "TPU_PP_RING_DEPTH",
+    "TPU_PP_EXTRA_STEPS_IN_FLIGHT",
     # The chunk scheduler's waiting order (engine side): it changes which
     # requests/buckets a step carries, not the compiled programs.
     "TPU_PP_WARM_FIRST",
@@ -324,6 +327,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
+    # Builds the vllm_torchtpu::pp_permute custom op for PP wave hand-off.
+    "vllm_torchtpu/distributed/pp_shift.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
