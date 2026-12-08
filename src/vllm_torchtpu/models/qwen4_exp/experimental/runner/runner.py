@@ -106,6 +106,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
     candidate,
+    inbuild_seed,
     subst,
     verify,
 )
@@ -635,6 +636,9 @@ class Qwen38Runner(TPUModelRunner):
         from vllm_torchtpu.models.qwen4_exp.experimental import hooks
 
         hooks.register_runtime()
+        # VLLM_TPU_INBUILD (runner/inbuild_seed.py): a no-op unless the switch is
+        # on; refuses a collector whose source differs from the one it transcribes.
+        inbuild_seed.install()
         super().__init__(*args, **kwargs)
         # #2723: stage timings are recorded only with a KV connector sink.
         self._stage_timing = SinkStageTiming(int(self._stage_timing._rank))
@@ -1352,6 +1356,10 @@ class Qwen38Runner(TPUModelRunner):
             if 0 <= prev != curr:
                 crossings.append((row, prev, curr))
         if not crossings:
+            return
+        if inbuild_seed.ENABLED and inbuild_seed.stage(self, crossings):
+            # VLLM_TPU_INBUILD: the same plan built from arrays, staged with the
+            # same uploads and programs (speculative checkpoint path only).
             return
 
         # Speculative decoding: the checkpoint group slides with the state

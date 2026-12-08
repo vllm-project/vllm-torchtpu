@@ -306,6 +306,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # and compiled programs are unchanged).
     "VLLM_TPU_GDN_SEED_COPY_PACKED",
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
+    # Array build of a crossing step's GDN seed-copy plan: host only, the same
+    # uploads and programs (models/qwen4_exp/experimental/runner/inbuild_seed.py).
+    "VLLM_TPU_INBUILD",
+    "VLLM_TPU_INBUILD_CHECK",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
     "VLLM_TPU_ARRIVAL_TOUCH",
     "VLLM_TPU_PIN_WAITING_PREFIX",
@@ -808,6 +812,8 @@ _TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
     "VLLM_TPU_GDN_NORM_WEIGHT_F32": ("", "0"),
     # models/qwen4_exp/experimental/moe_decode.py
     "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK": ("", "0"),
+    # models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py
+    "VLLM_TPU_DECODE_ROWS_GLUE": ("", "0"),
     # Registered. runner/tpu_runner.py load_model: the padding state exists
     # when the fused MoE decode kernel arms, so its padding mask can arm.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM": ("", "0", "false", "no", "off"),

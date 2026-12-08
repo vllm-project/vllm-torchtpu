@@ -827,6 +827,43 @@ def _both_segments_kernel(
 # Pieces of `fused_conv1d_gdn(lean_glue=...)`; True takes all of them.
 LEAN_GLUE_PIECES = ("no_ckpt", "zero_fill", "ba_packed")
 
+# VLLM_TPU_DECODE_ROWS_GLUE: unset, "" or "0" off (default); "1" on; anything
+# else raises. Not registered in envs.py: tpu_compiler keys it only when it is
+# on, so the default leaves every compile key unchanged. The QSA half of the
+# same glue (selected-token tail fill as selects) is
+# VLLM_TPU_QSA_SELECTED_SELECTS (kernels/qsa_glue_keys.py).
+ROWS_GLUE_ENV = "VLLM_TPU_DECODE_ROWS_GLUE"
+# Padded row counts traced with the one-concatenate gate operand (log once each).
+_GATE_GLUE_TRACED: set = set()
+
+
+def rows_glue() -> bool:
+    return envs.env_strict_bool(ROWS_GLUE_ENV)()
+
+
+def pack_gate_inputs(b, a, batch_padding_size, num_v_padding_size, padded_batch_size):
+    """Builds GDN's packed gate operand ``[padded_batch_size, 1, 2 * width]``.
+
+    Each row holds b's lanes then a's, both padded to the lane multiple, and
+    rows are padded to ``padded_batch_size``. With VLLM_TPU_DECODE_ROWS_GLUE
+    the same rows come from one concatenate of the padded halves; the stack
+    form lays out [rows, 2, lanes] and needs a relayout copy per GDN layer at
+    large decode steps.
+    """
+    if rows_glue():
+        if padded_batch_size not in _GATE_GLUE_TRACED:
+            _GATE_GLUE_TRACED.add(padded_batch_size)
+            logger.info(
+                "q38 DEC-STEP-3 ROWS_GLUE traced: gdn gate rows %d", padded_batch_size
+            )
+        pads = ((0, batch_padding_size), (0, num_v_padding_size))
+        packed = jnp.concatenate([jnp.pad(b, pads), jnp.pad(a, pads)], axis=1)
+        return packed.reshape(padded_batch_size, 1, -1)
+    return jnp.pad(
+        jnp.stack([b, a], axis=1),
+        ((0, batch_padding_size), (0, 0), (0, num_v_padding_size)),
+    ).reshape(padded_batch_size, 1, -1)
+
 
 def bf16_qkv_2d_eligible(
     *,
@@ -1453,10 +1490,9 @@ def fused_conv1d_gdn(
         # One pad builds both gate inputs, b's lanes then a's (GDN's gate is
         # as wide as b); the kernels slice them out of it.
         assert num_v_padding_size == gate_padding_size
-        b = jnp.pad(
-            jnp.stack([b, a], axis=1),
-            ((0, batch_padding_size), (0, 0), (0, num_v_padding_size)),
-        ).reshape(padded_batch_size, 1, -1)
+        b = pack_gate_inputs(
+            b, a, batch_padding_size, num_v_padding_size, padded_batch_size
+        )
         a = None
     elif not use_raw_ba:
         b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))

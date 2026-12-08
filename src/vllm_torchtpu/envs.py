@@ -274,6 +274,8 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_WINDOW_LOG: bool = False
     VLLM_TPU_GDN_SEED_COPY_PACKED: bool = False
     VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK: int = 0
+    VLLM_TPU_INBUILD: bool = False
+    VLLM_TPU_INBUILD_CHECK: int = 0
     TPU_QWEN4_HC_UP_ROW_MAJOR: bool = False
     VLLM_TPU_MTP_DRAFT_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
@@ -1981,6 +1983,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK": env_nonnegative_int(
         "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK", 0
     ),
+    # Qwen3.8 decode (models/qwen4_exp/experimental/runner/inbuild_seed.py): a
+    # GDN block-edge crossing step builds its seed-copy plan with numpy over the
+    # mamba groups' host block tables; the uploads, shapes and compiled calls
+    # are Qwen38Runner._collect_mamba_state_seed_copies' own. Host-only.
+    "VLLM_TPU_INBUILD": env_bool("VLLM_TPU_INBUILD", default=False),
+    # Every N-th crossing step under VLLM_TPU_INBUILD also runs the collector's
+    # loop up to its upload operands and compares the two call lists exactly (a
+    # mismatch dispatches the collector's list); 0 is off. Host-only.
+    "VLLM_TPU_INBUILD_CHECK": env_nonnegative_int("VLLM_TPU_INBUILD_CHECK", 0),
     # Materialize each hyper-connection's input_mix_weight_up with a row-major
     # ({1,0}) device layout at load (runner/utils.py).
     "TPU_QWEN4_HC_UP_ROW_MAJOR": env_bool("TPU_QWEN4_HC_UP_ROW_MAJOR", default=False),
