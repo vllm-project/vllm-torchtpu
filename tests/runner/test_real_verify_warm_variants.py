@@ -141,6 +141,9 @@ def _runner(rec: _Recorder, run_keyed=None):
     )
     for name in (
         "_spec_verify_bucket_reachable",
+        "_verify_bonus_split",
+        "_verify_split_logits",
+        "_compiled_call",
         "_verify_rows_split",
         "_precompile_split_verify",
         "_precompile_real_verify_keyed",
@@ -178,7 +181,7 @@ def _runner(rec: _Recorder, run_keyed=None):
         "spec_gather_bonus_and_target_logits"
     )
 
-    def split_head(hidden, final_idx, bonus_idx, target_idx):
+    def split_head(hidden, final_idx, bonus_idx, target_idx, split_bonus=False):
         return (
             torch.zeros((bonus_idx.shape[0], VOCAB), dtype=hidden.dtype),
             torch.zeros((target_idx.shape[0] // TP, VOCAB), dtype=hidden.dtype),
@@ -307,6 +310,7 @@ def _md(num_tokens, num_reqs):
         segment_ids=torch.zeros(num_tokens, dtype=torch.int64),
         group_indices=torch.zeros(num_tokens, dtype=torch.int32),
         target_logits_indices=torch.zeros(num_tokens, dtype=torch.int32),
+        bonus_logits_indices=torch.zeros(num_reqs, dtype=torch.int32),
     )
 
 
