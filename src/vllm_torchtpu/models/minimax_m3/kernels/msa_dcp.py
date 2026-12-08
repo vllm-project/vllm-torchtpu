@@ -1254,12 +1254,14 @@ def merge_head_candidates(
     if dcp * topk < _KERNEL_MERGE_MIN_CANDIDATES:
         rows = candidates.reshape(dcp, num_tokens * num_heads, 2 * topk)
         return merge_candidates(rows, topk).reshape(num_tokens, num_heads, topk)
-    # Whole-vreg token blocks, transposed, at every token count: a block of
-    # T rows fills lanes, and each pick reduces on the VPU. Row-major blocks
-    # (`_merge_kernel`, T not a multiple of 128) took 3.4-4.2 us per layer at
-    # the c48 decode buckets 64 / 96 / 192 against 0.6-0.9 us (tpu7x, anvil).
-    # A last block past T reads padding lanes, whose picks are not stored:
-    # the merge reduces within a token's lane only, so no padded copy.
+    # Tokens on lanes in whole 128-lane blocks at every token count, so each
+    # pick reduces on the VPU. Row-major blocks (`_merge_kernel`, T not a
+    # multiple of 128) took 3.4-4.2 us per layer at the c48 decode buckets
+    # 64 / 96 / 192 against 0.6-0.9 us (tpu7x, anvil; twin j-5de781c3).
+    # A last block past T reads lanes whose picks are never stored (the merge
+    # reduces within a token's lane), so the candidates get no padded copy;
+    # the c48 twin ran every bucket (16..384, 8192) this way, as
+    # `merge_partials` already reads its last block.
     block_t = min(
         _MERGE_BLOCK_TOKENS, -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
     )
