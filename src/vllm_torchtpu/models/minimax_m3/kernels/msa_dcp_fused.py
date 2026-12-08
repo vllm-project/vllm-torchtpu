@@ -121,10 +121,7 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int, kv_heads: int) -> bo
         and kv_heads == 1
         and 0 < num_tokens <= min(max_tokens, MAX_TOKENS)
         and num_tokens % _BLOCK_Q == 0
-        and (
-            num_tokens < msa_dcp._DECODE_OPT_MIN_TOKENS
-            or not msa_attention_lse.decode_opt()
-        )
+        and not msa_dcp.decode_opt_for(num_tokens)
     )
 
 

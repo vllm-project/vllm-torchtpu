@@ -3106,7 +3106,11 @@ def decode_opt() -> dict:
     the paired calls keep the page table out of SMEM and copy each group's
     table rows into an SMEM ring, as streamed unpaired calls do
     (`_pair_loop`), instead of scalar-prefetching the whole table (~8.5 us a
-    call at 512 KiB). Empty = off (the defaults)."""
+    call at 512 KiB); ``rows=<n>``: only calls of at most n tokens do (the
+    ring's per-group cost outgrows the prefetch with the tile count: DCP 8,
+    256 KiB table, ~4 us a call at 192 tokens, ~3 us the other way at 32);
+    ``from=<n>``: ``widths`` and ``pps`` apply from n tokens (default
+    `msa_dcp._DECODE_OPT_MIN_TOKENS`). Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -3117,8 +3121,10 @@ def decode_opt() -> dict:
             opt["pages_per_step"] = int(val)
         elif key == "pair" and not val:
             opt["pair"] = True
-        elif key == "rows" and not val:
-            opt["rows"] = True
+        elif key == "rows" and (not val or val.isdigit()):
+            opt["rows"] = int(val) if val else True
+        elif key == "from" and val.isdigit():
+            opt["min_tokens"] = int(val)
         else:
             raise ValueError(f"{DECODE_OPT_ENV}: unknown item {item!r} in {spec!r}")
     if opt:
@@ -3136,9 +3142,14 @@ def decode_pair() -> bool:
     return "pair" in _decode_items()
 
 
-def decode_pair_rows() -> bool:
-    """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``."""
-    return {"pair", "rows"} <= _decode_items()
+def decode_pair_rows(num_tokens: int) -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``, or
+    ``rows=<n>`` with `num_tokens` at most n."""
+    items = _decode_items()
+    if "pair" not in items:
+        return False
+    limits = [x[5:] for x in items if x.startswith("rows=") and x[5:].isdigit()]
+    return "rows" in items or any(num_tokens <= int(n) for n in limits)
 
 
 # 4-bit prefill calls with a page cache pick their tiles per call from the
@@ -3392,7 +3403,7 @@ def _chunked_call(
     if decode:
         call = functools.partial(call, carry_full_width=True)
     if decode and decode_pair():
-        rows = decode_pair_rows()
+        rows = decode_pair_rows(num_tokens)
         _proof(
             DECODE_OPT_ENV,
             "MSA decode tiles run two at a time (pair"

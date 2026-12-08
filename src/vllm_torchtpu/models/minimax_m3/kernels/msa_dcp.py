@@ -96,6 +96,13 @@ DECODE_STEP_WIDTHS = (8, 16)
 _DECODE_OPT_MIN_TOKENS = 129
 
 
+def decode_opt_for(num_tokens: int) -> dict:
+    """`msa_attention_lse.decode_opt` for a decode batch of `num_tokens`
+    tokens: empty below its ``from`` (default `_DECODE_OPT_MIN_TOKENS`)."""
+    opt = msa_attention_lse.decode_opt()
+    return opt if num_tokens >= opt.get("min_tokens", _DECODE_OPT_MIN_TOKENS) else {}
+
+
 def rank_array(rank: int | jax.Array) -> jax.Array:
     """The DCP rank as an ``int32[1]`` array.
 
@@ -1586,11 +1593,7 @@ def _attend_selected(
     decode_opt = {}
     if small:
         block_q = msa_attention.SMALL_BATCH_BLOCK_Q
-        decode_opt = (
-            msa_attention_lse.decode_opt()
-            if num_tokens >= _DECODE_OPT_MIN_TOKENS
-            else {}
-        )
+        decode_opt = decode_opt_for(num_tokens)
         pages_per_step = decode_opt.get("pages_per_step", _SMALL_BATCH_PAGES_PER_STEP)
     elif scale_cache is not None:
         block_q = msa_attention.PREFILL_BLOCK_Q_4BIT

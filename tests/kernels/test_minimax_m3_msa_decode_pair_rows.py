@@ -150,12 +150,32 @@ def test_pair_rows_mutation_detected(served):
 
 def test_pair_rows_parse(monkeypatch):
     monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
-    assert msa_attention_lse.decode_pair() and msa_attention_lse.decode_pair_rows()
+    assert msa_attention_lse.decode_pair() and msa_attention_lse.decode_pair_rows(512)
     assert msa_attention_lse.decode_opt() == {"pair": True, "rows": True}
     monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair")
-    assert msa_attention_lse.decode_pair() and not msa_attention_lse.decode_pair_rows()
+    assert msa_attention_lse.decode_pair() and not msa_attention_lse.decode_pair_rows(8)
     monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "rows")
-    assert not msa_attention_lse.decode_pair_rows()
+    assert not msa_attention_lse.decode_pair_rows(8)
+
+
+def test_pair_rows_limit_parse(monkeypatch):
+    """``rows=<n>`` streams the table rows only up to n tokens; ``from=<n>``
+    moves where widths / pps start (`msa_dcp.decode_opt_for`)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    monkeypatch.setenv(
+        msa_attention_lse.DECODE_OPT_ENV, "pair+rows=96+widths=4/8/16+from=65"
+    )
+    assert msa_attention_lse.decode_pair_rows(96)
+    assert not msa_attention_lse.decode_pair_rows(128)
+    assert msa_attention_lse.decode_opt() == {
+        "pair": True, "rows": 96, "step_widths": (4, 8, 16), "min_tokens": 65,
+    }  # fmt: skip
+    assert msa_dcp.decode_opt_for(64) == {}
+    assert msa_dcp.decode_opt_for(72)["step_widths"] == (4, 8, 16)
+    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+widths=4/8/16")
+    assert msa_dcp.decode_opt_for(128) == {}
+    assert msa_dcp.decode_opt_for(136)["step_widths"] == (4, 8, 16)
 
 
 def test_pair_rows_keeps_table_out_of_smem(served):
