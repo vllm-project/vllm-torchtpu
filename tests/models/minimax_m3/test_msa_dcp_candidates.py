@@ -15,8 +15,8 @@
 (forced blocks first, then score, ties to the lower block), in Pallas
 interpret mode: both score layouts, scan steps of 128 columns, narrower
 sublane steps and one whole-width step, prefill-sized row blocks that pick
-their width, decode-sized ones, live rows, and scores past every row's
-context left as garbage (NaN / inf)."""
+their width (streamed in under live rows), decode-sized ones, live rows,
+and scores past every row's context left as garbage (NaN / inf)."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -92,12 +92,14 @@ def test_local_candidates_matches_reference(num_tokens, num_cols, pretransposed,
         np.testing.assert_array_equal(np.asarray(g), w)
 
 
-def test_live_rows_pick_only_live_blocks():
+@pytest.mark.parametrize("live", [700, 2048])
+def test_live_rows_pick_only_live_blocks(live):
     """With `live_rows` the picks of rows ``[0, live_rows)`` match; the
-    grid stops at their last block."""
+    grid stops at their last block. Each row block streams in only its
+    width's columns (whole chunks and 32-column steps), alternating two
+    buffers, with garbage past the width left in HBM."""
     scores, pos = _inputs(2048, 384, dcp=2, seed=7)
     kw = dict(init_blocks=0, local_blocks=1, rank=0, dcp=2)
-    live = 700
     got = msa_dcp.local_candidates(
         jnp.asarray(scores.T),
         jnp.asarray(pos),
