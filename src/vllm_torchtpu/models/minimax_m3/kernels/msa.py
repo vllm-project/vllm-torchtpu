@@ -215,7 +215,7 @@ def write_fp4(
         k_hm = v_hm = kv_head_major
         cols = (0, k.shape[-1])
     if msa_write.fp4_window_fits(
-        kv_cache, scale_pages, row0, k_hm, v_hm, index_k, *cols
+        kv_cache, scale_pages, row0, k_hm, v_hm, index_k, *cols, head_dim=k.shape[-1]
     ):  # prefill: each run quantizes its own rows in the write kernel
         kv_cache, index_cache, scale_cache = msa_write.write_fp4_window_runs(
             kv_cache,

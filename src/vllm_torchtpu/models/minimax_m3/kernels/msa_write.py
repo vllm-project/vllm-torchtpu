@@ -821,13 +821,22 @@ def _fp4_window_kernel(
 
 
 def fp4_window_fits(
-    kv_cache, scale_pages, row0, k, v, index_k, k_col: int = 0, v_col: int = 0
+    kv_cache,
+    scale_pages,
+    row0,
+    k,
+    v,
+    index_k,
+    k_col: int = 0,
+    v_col: int = 0,
+    *,
+    head_dim: int,
 ) -> bool:
     """Whether `write_fp4_window_runs` takes these writes: head-major bf16
-    ``k`` / ``v`` ``[G, T, C]`` with 128-wide heads at lanes `k_col` /
-    `v_col` (128-aligned), more tokens than `write_fp4_runs` stages (its
-    decode-sized batches keep that kernel), whole row windows, 128-slot pages
-    and the K/V scale rows inside the page."""
+    ``k`` / ``v`` ``[G, T, C]`` with `head_dim` (128) wide heads at lanes
+    `k_col` / `v_col` (128-aligned), more tokens than `write_fp4_runs` stages
+    (its decode-sized batches keep that kernel), whole row windows, 128-slot
+    pages and the K/V scale rows inside the page."""
     num_heads, num_tokens, _ = k.shape
     page_size = kv_cache.shape[1] * 32 // 4
     return (
@@ -835,6 +844,7 @@ def fp4_window_fits(
         and num_tokens % _ROW_ALIGN == 0
         and num_tokens >= _window(page_size)
         and page_size == _LANES
+        and head_dim == _LANES
         and v.shape[:2] == k.shape[:2]
         and all(
             col % _LANES == 0 and col + _LANES <= x.shape[2]
@@ -873,7 +883,9 @@ def write_fp4_window_runs(
     num_heads, num_tokens, _ = k.shape
     num_pages, rows_per_page = kv_cache.shape[:2]
     page_size = rows_per_page * 32 // 4
-    if not fp4_window_fits(kv_cache, scale_pages, row0, k, v, index_k, k_col, v_col):
+    if not fp4_window_fits(
+        kv_cache, scale_pages, row0, k, v, index_k, k_col, v_col, head_dim=_LANES
+    ):
         raise ValueError(
             f"write_fp4_window_runs takes > {_FP4_MAX_TOKENS} tokens (a multiple of "
             f"{_ROW_ALIGN}) of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"

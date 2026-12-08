@@ -81,7 +81,7 @@ def test_window_write_bitwise(heads, q_lens, starts, row0):
     seqs = len(q_lens) + 1
     assert msa_write.fp4_window_fits(
         caches[0], msa_fp4.pages_of(caches[2]), row0,
-        k.transpose(1, 0, 2), v.transpose(1, 0, 2), ik,
+        k.transpose(1, 0, 2), v.transpose(1, 0, 2), ik, head_dim=D,
     )  # fmt: skip
     ref = msa.write_fp4_xla(*caches, k, v, ik, pages, pos, max_num_seqs=seqs,
                             interpret=True)  # fmt: skip
@@ -151,6 +151,13 @@ def test_window_write_from_group_gather():
     iq = jnp.asarray(rng.standard_normal(k.shape), jnp.bfloat16)
     kvq = jnp.concatenate([k, v, iq], axis=-1).transpose(1, 0, 2)
     kw = dict(max_num_seqs=3, interpret=True)
+    pages_of = msa_fp4.pages_of(caches[2])
+    assert msa_write.fp4_window_fits(
+        caches[0], pages_of, 0, kvq, kvq, ik, 0, D, head_dim=D
+    )
+    assert not msa_write.fp4_window_fits(
+        caches[0], pages_of, 0, kvq, kvq, ik, 0, D, head_dim=2 * D
+    )
     ref = msa.write_fp4_xla(*caches, k, v, ik, pages, pos, **kw)
     got = msa.write_fp4(*caches, k, v, ik, pages, pos, kv_head_major=kvq, **kw)
     _assert_same(ref, got)

@@ -1050,6 +1050,8 @@ def _get_msa_dcp_write_op(
         q,
         kv_head_major=None,
     ):
+        """The token-major and head-major write ops' shared body
+        (`kv_head_major` as `msa.write_fp4`)."""
         kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
             k,
             v,
