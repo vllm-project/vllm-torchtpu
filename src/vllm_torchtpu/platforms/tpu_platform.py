@@ -406,6 +406,7 @@ class TpuPlatform(Platform):
         "TPU_KERNEL_ITER_MODE",
         "TPU_KERNEL_RELOAD_MODULES",
         "TPU_MOE_ROUTER_TOPK",
+        "TPU_DEEPSEEK_V41_EP_VOCAB",
         "MOE_FUSED_EP_V2_SHARDED_PLAN",
         "MOE_FUSED_EP_PREPROCESS_BACKEND",
         "TPU_MOE_EPLB_DYNAMIC",

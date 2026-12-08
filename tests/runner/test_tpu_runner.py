@@ -138,9 +138,23 @@ def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft)
     )
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist() == [0] * 10
+        assert tensor.tolist() == [0] * 11
         tensor.copy_(
-            torch.tensor([2048, 2, 1, 0, int(peer_needs_draft), 0, 0, 0, 0, 0])
+            torch.tensor(
+                [
+                    2048,
+                    2,
+                    1,
+                    0,
+                    int(peer_needs_draft),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    int(peer_needs_draft),
+                ]
+            )
         )
 
     with (
@@ -152,6 +166,7 @@ def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft)
             runner, 0, 0, needs_draft_proposals=False
         )
     assert result == (2048, 2)
+    assert runner._vp_step_greedy is (not peer_needs_draft)
     assert runner._draft_proposals_needed is peer_needs_draft
     collective.assert_called_once()
 
@@ -175,8 +190,8 @@ def test_dp_step_carries_the_relayout_fields_and_calls_the_controller():
     )
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist()[5:] == [0x5A5A, -0x5A5A, -3, 0, 0]
-        tensor.copy_(torch.tensor([128, 1, 1, 0, 1, 0x5A5A, -0x5A5A, -2, -128, -1]))
+        assert tensor.tolist()[5:10] == [0x5A5A, -0x5A5A, -3, 0, 0]
+        tensor.copy_(torch.tensor([128, 1, 1, 0, 1, 0x5A5A, -0x5A5A, -2, -128, -1, 0]))
 
     with (
         patch("vllm.distributed.parallel_state.get_dp_group") as group,
@@ -2560,8 +2575,9 @@ class TestInputStagingFence:
             _dp_num_tokens_across_dp=lambda n: None,
             # a0567106's _dummy_run also asks whether DP lockstep is on.
             _dp_lockstep_enabled=lambda: False,
+            _vocab_parallel_rows=lambda: None,
             forward_model=forward_model,
-            compute_selected_logits=lambda out, idx: out,
+            compute_selected_logits=lambda out, idx, padded_rows=None: out,
         )
         for name in (
             "_build_attention_metadata",

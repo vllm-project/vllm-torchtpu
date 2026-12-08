@@ -33,6 +33,7 @@ from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41Mo
 from vllm_torchtpu.layers.core import table_lookup
 from vllm_torchtpu.logger import init_logger
 
+from ..common import vocab_parallel_head
 from ..common.mhc import (
     collapse,
     initialize_delayed_mhc,
@@ -323,6 +324,10 @@ class DSparkDeepseekV41Model(nn.Module):
         return collapse(hidden_states, pre_mix)
 
 
+def _supports_local_markov_gather(w1: torch.Tensor) -> bool:
+    return w1.dtype == torch.bfloat16 and bool(torch.isfinite(w1).all())
+
+
 class DSparkDeepseekV41ForCausalLM(nn.Module):
     """Registry entry for ``architectures=["DSparkV41DraftModel"]`` on TPU."""
 
@@ -395,6 +400,8 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
 
         self._decode_samples = None
         self._decode_logits = None
+        if vocab_parallel_head.is_vocab_parallel(self.lm_head):
+            return self._prepare_vocab_parallel_picks(block_size, sample_from_anchor)
         if not (tp_size == 1 and sample_from_anchor and block_size == 5):
             return None
         assert self.lm_head is not None
@@ -413,6 +420,94 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         if envs.TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS:
             self._decode_logits = initialize_logits_head()
         return self._sample_decode
+
+    def _prepare_vocab_parallel_picks(self, block_size: int, sample_from_anchor: bool):
+        """Greedy picks on this rank's vocab slice; no full-vocab logits."""
+        from vllm_torchtpu.distributed.ep_mesh import ep_device_ids, ep_mesh_index
+
+        assert self.lm_head is not None
+        markov = self.model.markov_head
+        ids = ep_device_ids()
+        # The vocab-parallel head exists only with EP over 2 or more ranks.
+        assert ids is not None
+        world = len(ids)
+        vocab = self.lm_head.vocab_parallel_vocab
+        shard = vocab // world
+        rank = ep_mesh_index()
+        assert rank is not None
+        valid = self.logits_processor.org_vocab_size
+        fp32 = self.logits_processor.head_dtype == torch.float32
+        width = self.lm_head.weight.shape[1]
+        self._vp_draft_logits = vocab_parallel_head.build_head_op(
+            world, vocab, width, valid, fp32, False
+        )
+        w1, w2 = markov.markov_w1.weight, markov.markov_w2.weight
+        if (
+            not sample_from_anchor
+            or block_size != 5
+            or valid != vocab
+            or w1.shape != w2.shape
+            or w1.shape[0] != vocab
+            or w2.dtype != torch.bfloat16
+            or vocab_parallel_head._logits_processor_reason(
+                markov.markov_w2, self.logits_processor
+            )
+            is not None
+        ):
+            logger.info("DSpark vocab picks disabled: unsupported draft head or layout")
+            return None
+        # A corrupt replica must not choose a different collective sequence
+        # from its peers. This CPU-group vote happens once at load, not per K.
+        from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+        group = get_ep_group()
+        assert group is not None
+        eligible = torch.tensor(int(_supports_local_markov_gather(w1)), device="cpu")
+        torch.distributed.all_reduce(
+            eligible, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        if not bool(eligible):
+            logger.info(
+                "DSpark vocab picks disabled: using full draft logits and Markov"
+            )
+            return None
+        # This rank's rows of markov_w2, the slice its picks score.
+        self._vp_markov_w2 = markov.markov_w2.weight[rank * shard : (rank + 1) * shard]
+        # The rank as a per-device input of the op, which cannot use axis_index.
+        self._vp_rank = torch.full(
+            (1,), rank, dtype=torch.int32, device=self._vp_markov_w2.device
+        )
+        self._vp_picks = vocab_parallel_head.build_picks_op(
+            world,
+            vocab,
+            width,
+            block_size,
+            fp32,
+            envs.TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS,
+        )
+        logger.info(
+            "DSpark draft picks: on the vocab slice, rank %d of %d, markov_w2 rows %s",
+            rank,
+            world,
+            tuple(self._vp_markov_w2.shape),
+        )
+        return self._sample_vocab_parallel
+
+    def _sample_vocab_parallel(
+        self, hidden: torch.Tensor, input_ids: torch.Tensor, block_size: int
+    ) -> torch.Tensor | None:
+        rows = hidden.shape[0]
+        assert self.lm_head is not None
+        anchors = input_ids[:rows].view(rows // block_size, block_size)[:, 0]
+        tokens = self._vp_picks(
+            self.model.norm(hidden).to(torch.bfloat16),
+            self.lm_head.weight,
+            self.model.markov_head.markov_w1.weight,
+            self._vp_markov_w2,
+            anchors.to(torch.int32),
+            self._vp_rank,
+        )
+        return tokens.to(torch.int64)
 
     def _sample_decode(
         self, hidden: torch.Tensor, input_ids: torch.Tensor, block_size: int
@@ -446,7 +541,10 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Base logits U_k = lm_head(norm(head_hidden))."""
         assert self.lm_head is not None
-        return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
+        normed = self.model.norm(hidden_states)
+        if vocab_parallel_head.is_vocab_parallel(self.lm_head):
+            return self._vp_draft_logits(normed, self.lm_head.weight)
+        return self.logits_processor(self.lm_head, normed)
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.compute_logits(hidden_states)

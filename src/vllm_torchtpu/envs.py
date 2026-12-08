@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
+    TPU_DEEPSEEK_V41_EP_VOCAB: bool = False
     TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
@@ -531,6 +532,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DSpark decode sampler: compute the drafter's BF16 base logits with the
     # Pallas full-K head (kernels/logits_head.py) instead of the XLA dot.
     # Changes only the draft logits' rounding (FP32 accumulation order).
+    "TPU_DEEPSEEK_V41_EP_VOCAB": env_bool("TPU_DEEPSEEK_V41_EP_VOCAB", default=False),
     "TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS": env_bool(
         "TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS", default=True
     ),

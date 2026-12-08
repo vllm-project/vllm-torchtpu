@@ -791,6 +791,7 @@ class TPUModelRunner(GPUModelRunner):
         # bucket and chunk count.
         self._dp_target_bucket: int | None = None
         self._dp_step_num_chunks: int = 0
+        self._vp_step_greedy = False
         self._dp_step_max_reqs: int = 0
         self._draft_proposals_needed: bool = True
         self._dp_step_has_encoder_inputs = False
@@ -3642,6 +3643,7 @@ class TPUModelRunner(GPUModelRunner):
         local_num_reqs: int = 0,
         has_encoder_inputs: bool = False,
         needs_draft_proposals: bool = True,
+        needs_full_logits: bool = False,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._draft_proposals_needed = needs_draft_proposals
@@ -3674,6 +3676,7 @@ class TPUModelRunner(GPUModelRunner):
                 *(int(v) for v in relayout),
                 -int(local_num_tokens),
                 -int(local_num_reqs),
+                int(needs_full_logits),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -3701,6 +3704,7 @@ class TPUModelRunner(GPUModelRunner):
         # max per-chunk request count (see DFlashProposer), riding this same
         # all-reduce instead of paying the theoretical max bucket or a
         # second collective.
+        self._vp_step_greedy = not bool(t[10].item())
         self._dp_step_max_reqs = int(t[2].item())
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._draft_proposals_needed = bool(t[4].item())
@@ -3850,6 +3854,15 @@ class TPUModelRunner(GPUModelRunner):
             local_num_reqs=local_max_chunk_reqs,
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
             needs_draft_proposals=self._needs_draft_proposals(scheduler_output),
+            needs_full_logits=(
+                self._uses_vocab_parallel_head()
+                and (
+                    not self.input_batch.all_greedy
+                    or scheduler_output.has_structured_output_requests
+                    or self.input_batch.max_num_logprobs is not None
+                    or self._min_tokens.any_in(self.input_batch.req_id_to_index)
+                )
+            ),
         )
         self._dp_step_num_chunks = target_num_chunks
 
@@ -4186,9 +4199,7 @@ class TPUModelRunner(GPUModelRunner):
                             )
                         )
                     else:
-                        logits = self.compute_selected_logits(
-                            hidden_states, logits_indices
-                        )
+                        logits = self._selected_logits(hidden_states, logits_indices)
                 else:
                     if self._can_use_fused_greedy_head(
                         scheduler_output,
@@ -4199,9 +4210,7 @@ class TPUModelRunner(GPUModelRunner):
                             self.compute_greedy_ids(sample_hidden_states)
                         )
                     else:
-                        logits = self.compute_logits_from_hidden_states(
-                            sample_hidden_states
-                        )
+                        logits = self._logits_from_hidden(sample_hidden_states)
 
             logits_list.append(logits)
             num_reqs_list.append(num_reqs)
@@ -4796,7 +4805,15 @@ class TPUModelRunner(GPUModelRunner):
                             )
                         )
                 else:
-                    assert isinstance(logits, torch.Tensor)
+                    direct = isinstance(logits, GreedyTokenIds)
+                    if isinstance(logits, GreedyTokenIds):
+                        assert (
+                            all_greedy
+                            and not needs_logprobs
+                            and not min_toks
+                            and grammar_output is None
+                        )
+                        logits = logits.token_ids[:, None]
                     if grammar_output is not None:
                         _, logits = self.structured_decoding_manager.mask_spec_logits(
                             None,
@@ -4819,7 +4836,7 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     with self._stage_timing.stage("sample"):
                         if all_greedy:
-                            selected = self._greedy_sample(logits)
+                            selected = logits if direct else self._greedy_sample(logits)
                         else:
                             temperatures_tpu, top_k_tpu, top_p_tpu = (
                                 self._build_padded_sampling_params(
@@ -4875,7 +4892,15 @@ class TPUModelRunner(GPUModelRunner):
                 state.logits_list, state.num_reqs_list, mamba_idx_list
             ):
                 cur_end_idx = cur_start_idx + num_reqs
-                assert isinstance(logits, torch.Tensor)
+                direct = isinstance(logits, GreedyTokenIds)
+                if isinstance(logits, GreedyTokenIds):
+                    assert (
+                        all_greedy
+                        and not needs_logprobs
+                        and not min_toks
+                        and grammar_output is None
+                    )
+                    logits = logits.token_ids[:, None]
                 # Non-spec step (prefill / plain decode): reset the mamba
                 # read offsets so the next step resumes from the group base.
                 self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
@@ -4895,7 +4920,9 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 with self._stage_timing.stage("sample"):
                     if all_greedy:
-                        selected_token_ids = self._greedy_sample(logits)
+                        selected_token_ids = (
+                            logits if direct else self._greedy_sample(logits)
+                        )
                     else:
                         temperatures_tpu, top_k_tpu, top_p_tpu = (
                             self._build_padded_sampling_params(
@@ -5783,8 +5810,17 @@ class TPUModelRunner(GPUModelRunner):
             if dp_lockstep:
                 # Idle DP engines must issue the same TP logits collective as
                 # busy engines before the next DP synchronization.
-                _idx = torch.zeros(num_reqs, dtype=torch.int32, device=out.device)
-                _ = self.compute_selected_logits(out, _idx)
+                # The vocab-parallel head pairs its collectives by row count.
+                padded = self._vocab_parallel_rows()
+                _idx = torch.zeros(
+                    padded or num_reqs, dtype=torch.int32, device=out.device
+                )
+                if padded is not None and self._vp_step_greedy:
+                    _ = self.compute_selected_logits(
+                        out, _idx, padded_rows=padded, greedy=True
+                    )
+                else:
+                    _ = self.compute_selected_logits(out, _idx, padded_rows=padded)
             if not dp_lockstep:
                 synchronize_tensors(out)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -6057,12 +6093,28 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
+        logits_shapes = self._vocab_parallel_logits_shapes()
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
+                for rows, padded in logits_shapes:
+                    indices = torch.zeros(rows, dtype=torch.int32).to(self.device)
+                    for greedy in (False, True):
+                        out = self.compute_selected_logits(
+                            dummy_hidden, indices, padded_rows=padded, greedy=greedy
+                        )
+                        synchronize_tensors(out)
+                    logger.info(
+                        "  -- num_tokens: %d, logits rows: %d, padded: %d",
+                        num_tokens,
+                        rows,
+                        padded,
+                    )
+                if logits_shapes:
+                    continue
                 for num_reqs in self.num_reqs_paddings:
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
@@ -6075,15 +6127,21 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
+        shapes = self._vocab_parallel_logits_shapes() or [
+            (num_reqs, None) for num_reqs in self.num_reqs_paddings
+        ]
         with self._precompile_timed("compute_logits_from_hidden_states"):
-            for num_reqs in self.num_reqs_paddings:
+            for rows, padded in shapes:
                 dummy_hidden = torch.zeros(
-                    (num_reqs, hsize),
+                    (rows, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
-                out = self.compute_logits_from_hidden_states(dummy_hidden)
-                synchronize_tensors(out)
-                logger.info("  -- num_seqs: %d", num_reqs)
+                for greedy in (False, True) if padded is not None else (False,):
+                    out = self.compute_logits_from_hidden_states(
+                        dummy_hidden, padded_rows=padded, greedy=greedy
+                    )
+                    synchronize_tensors(out)
+                logger.info("  -- num_seqs: %d, padded: %s", rows, padded)
 
     def _precompile_structured_decoding(self) -> None:
         with self._precompile_timed("structured_decoding"):
@@ -7737,18 +7795,143 @@ class TPUModelRunner(GPUModelRunner):
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_logits(
-        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        indices_do_sample: torch.Tensor,
+        padded_rows: int | None = None,
+        greedy: bool = False,
     ) -> torch.Tensor:
         if self.is_pooling_model:
             return torch.empty((0,), device=hidden_states.device)
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
-        return self.model.compute_logits(selected)
+        return self._compute_padded_logits(selected, padded_rows, greedy)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_logits_from_hidden_states(
-        self, hidden_states: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        padded_rows: int | None = None,
+        greedy: bool = False,
     ) -> torch.Tensor:
-        return self.model.compute_logits(hidden_states)
+        return self._compute_padded_logits(hidden_states, padded_rows, greedy)
+
+    def _compute_padded_logits(
+        self, hidden_states: torch.Tensor, padded_rows: int | None, greedy: bool = False
+    ) -> torch.Tensor:
+        """Logits of ``hidden_states``, computed over ``padded_rows`` rows
+        (zero rows after them) and cut back, inside the compiled graph."""
+        rows = hidden_states.shape[0]
+        if padded_rows is not None and padded_rows != rows:
+            hidden_states = torch.nn.functional.pad(
+                hidden_states, (0, 0, 0, padded_rows - rows)
+            )
+        if greedy:
+            head = self.model.lm_head
+            return head.vocab_greedy_op(hidden_states, head.weight)[:rows].to(
+                torch.int64
+            )
+        return self.model.compute_logits(hidden_states)[:rows]
+
+    def _uses_vocab_parallel_head(self) -> bool:
+        if not envs.TPU_DEEPSEEK_V41_EP_VOCAB:
+            return False
+        from vllm_torchtpu.models.vllm.deepseek_v41.common import (
+            vocab_parallel_head,
+        )
+
+        model = (
+            self.model.get_language_model()
+            if supports_multimodal(self.model)
+            else self.model
+        )
+        return self._dp_lockstep_enabled() and vocab_parallel_head.is_vocab_parallel(
+            getattr(model, "lm_head", None)
+        )
+
+    def _vocab_parallel_rows_for(self, max_reqs: int) -> int:
+        """The logits rows of a step whose DP-wide largest chunk has
+        ``max_reqs`` requests: each request yields at most 1 + K logits rows,
+        padded as the spec-decode rows are, and at least the padded request
+        count."""
+        max_reqs = max(1, max_reqs)
+        spec = self.speculative_config
+        rows_per_req = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+        rows = min(max_reqs * rows_per_req, self.num_tokens_paddings[-1])
+        return max(
+            _get_padded_token_len(self.num_tokens_paddings, rows),
+            _get_padded_num_reqs_with_upper_limit(max_reqs, self.max_num_reqs),
+        )
+
+    def _vocab_parallel_rows(self) -> int | None:
+        """The logits row count every DP rank uses this step when the LM head
+        is vocab-parallel (common/vocab_parallel_head.py), else None.
+
+        The head's collectives pair across ranks, so all ranks score the same
+        number of rows: the bound for the step's DP-wide largest chunk."""
+        if not self._uses_vocab_parallel_head():
+            return None
+        return self._vocab_parallel_rows_for(self._dp_step_max_reqs)
+
+    def _vocab_parallel_logits_shapes(self) -> list[tuple[int, int]]:
+        """Every (logits rows, padded rows) pair a vocab-parallel head is
+        called with, which warmup compiles; empty when the head is whole.
+
+        A chunk of n requests has the padded request count of logits rows, or
+        with speculative decoding a token bucket of n to n * (1 + K) rows, and
+        pads them to the bound of any DP-wide largest chunk max_reqs >= n. An
+        idle rank calls the head with the bound itself."""
+        if not self._uses_vocab_parallel_head():
+            return []
+        spec = self.speculative_config
+        paddings = self.num_tokens_paddings
+        rows: set[int] = set()
+        shapes: set[tuple[int, int]] = set()
+        for max_reqs in range(1, self.max_num_reqs + 1):
+            rows.add(_get_padded_num_reqs_with_upper_limit(max_reqs, self.max_num_reqs))
+            if spec is not None:
+                most = max_reqs * (1 + spec.num_speculative_tokens)
+                low = _get_padded_token_len(paddings, max_reqs)
+                high = _get_padded_token_len(paddings, min(most, paddings[-1]))
+                rows.update(p for p in paddings if low <= p <= high)
+            padded = self._vocab_parallel_rows_for(max_reqs)
+            shapes.update((r, padded) for r in rows)
+            shapes.add((padded, padded))
+        return sorted(shapes)
+
+    def _padded_logits_rows(self, rows: int) -> int | None:
+        padded = self._vocab_parallel_rows()
+        if padded is None:
+            return None
+        if rows > padded:
+            raise RuntimeError(
+                f"Vocab-parallel LM head: {rows} logits rows exceed the DP-wide "
+                f"bound {padded}; the ranks' collectives would not pair"
+            )
+        return padded
+
+    def _selected_logits(
+        self, hidden_states: torch.Tensor, indices: torch.Tensor
+    ) -> torch.Tensor | GreedyTokenIds:
+        padded = self._padded_logits_rows(indices.shape[0])
+        if padded is not None and self._vp_step_greedy:
+            return GreedyTokenIds(
+                self.compute_selected_logits(
+                    hidden_states, indices, padded_rows=padded, greedy=True
+                )
+            )
+        return self.compute_selected_logits(hidden_states, indices, padded_rows=padded)
+
+    def _logits_from_hidden(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor | GreedyTokenIds:
+        padded = self._padded_logits_rows(hidden_states.shape[0])
+        if padded is not None and self._vp_step_greedy:
+            return GreedyTokenIds(
+                self.compute_logits_from_hidden_states(
+                    hidden_states, padded_rows=padded, greedy=True
+                )
+            )
+        return self.compute_logits_from_hidden_states(hidden_states, padded_rows=padded)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def spec_bonus_and_target_token_ids(

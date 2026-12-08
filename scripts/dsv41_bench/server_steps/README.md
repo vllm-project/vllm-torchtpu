@@ -14,6 +14,19 @@ requires a supported model configuration and fails at startup otherwise.
 The startup log records head selection. Historical benchmark results from
 before this default change used logits unless explicitly overridden.
 
+To compare EP vocabulary sharding, set `TPU_GREEDY_HEAD_BACKEND=logits`
+for **both** runs and start fresh workers on every host. Leave
+`TPU_DEEPSEEK_V41_EP_VOCAB` unset for A and set it to `1` for B. This
+compares the same target precision, including at 288 rows: the old fused
+verify head ranks BF16 logits even with an FP32 logits processor. When
+`auto` would select that kernel for an FP32 processor the head stays whole.
+Check `Vocab-parallel LM head: mesh=` on each host for the participating
+logical ranks. Greedy steps exchange winners; any rank requiring full
+logits vetoes this reduction for the entire step. DSpark's startup log
+separately reports whether it uses vocabulary-slice draft picks. The
+experimental layout requires TP1/PP1, EP with lockstep DP and no LoRA;
+restart the workers to reload sharded weights or change the layout.
+
 This harness qualifies `encoder_extend` on one v7x host: four physical chips,
 eight logical devices, TP1/DP8/EP8/PP1. It observes normal serving completion;
 it adds no device synchronization and never calls `get_output()` early.
