@@ -86,11 +86,11 @@ vllm-torchtpu is a **vLLM platform plugin, not a fork**. vLLM installs as a
 plain wheel; this repo injects TPU behavior through vLLM's
 [plugin entry points](https://docs.vllm.ai/en/latest/design/plugin_system/)
 (`vllm.platform_plugins`, `vllm.general_plugins`). Model execution is
-**torch** (`TPUModelRunner` subclasses vLLM's `GPUModelRunner`, running under
+**torch** (`TPUModelRunner` subclasses the V1 `GPUModelRunner` kept in
+`runner/vllm_v1/`, see R-3.1, running under
 `torch.compile(backend="tpu", fullgraph=True)`); kernels are **JAX/Pallas**,
-bridged into torch as custom ops via `torch_tpu._internal.pallas.jax_op`
-(plus the sharded variant, `distributed/sharded_jax_op.py`). This is **one
-example** of the bridge pattern — there are many call sites
+bridged into torch as custom ops via `torch_tpu._internal.pallas.jax_op`.
+This is **one example** of the bridge pattern — there are many call sites
 (`layers/adapter/custom_ops/*_op.py`, `fused_moe.py`, `linear_common.py`, …),
 not a single entry point:
 
@@ -173,6 +173,24 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
             ...  # dispatch to the Pallas kernel
     ```
 
+    **Exception: `src/vllm_torchtpu/runner/vllm_v1/`.** vLLM v0.34.0 removed
+    Model Runner V1 ([vllm#63373](https://github.com/vllm-project/vllm/pull/63373)),
+    which `TPUModelRunner` is built on. This package keeps copies of the V1
+    pieces it still uses, taken from vLLM v0.33.0 with the code TPU never
+    reaches removed. Rules for edits there:
+
+    - Change a copy only to keep it working against the pinned vLLM, to
+      remove code TPU no longer reaches, or to fix a TPU bug, and say which
+      in the PR.
+    - Add new TPU behavior to `TPUModelRunner` and its helpers, not to the
+      copies.
+    - A method vLLM looks up by name (for example, `WorkerBase` calls
+      `getattr(self.model_runner, "reset_mm_cache", None)`) counts as
+      reached; check before removing one.
+
+    Moving `TPUModelRunner` onto Model Runner V2 retires the package
+    ([tracking issue](https://github.com/vllm-project/vllm-torchtpu/issues/3723)).
+
 - **R-3.2** **No per-model forks of shared layers.** New models extend or
   subclass the common attention/MoE/RoPE implementation — never carry private
   copies. If the common path can't express what a model needs, extend the
@@ -190,6 +208,24 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   before use. Resolve backend class paths via the registry, never hard-coded
   module strings. Backend names describe functionality (mla/mha), not
   implementation tech.
+
+- **R-3.6** **Compile a plain TPU function with `tpu_compile`.** A new
+  compiled helper, that is, a plain function or method compiled with
+  `torch.compile(backend="tpu", fullgraph=True, dynamic=False)`, uses
+  `@tpu_compile` (or `tpu_compile(fn)`) from `compilation/decorators.py`.
+  It passes exactly those arguments and lets the `tpu_compile` options of
+  `--additional-config` act on the function
+  ([Compilation cache](../user_guide/compilation_cache.md)). A runner helper
+  whose graphs the helper cache keeps uses `@helper_compile(name)` from
+  `compilation/helper_cache.py`, which calls `tpu_compile` with its caching
+  backend. Exceptions:
+  `kernels/` (R-2.1 keeps it free of `compilation/`), a compile of a bound
+  method or module (the decorator takes plain functions), and a call that
+  needs more arguments, such as backend `options=`; name such a call in
+  `NAMED_EXCEPTIONS` of `tests/compilation/test_tpu_compile_sites.py`, with
+  the reason. A function whose signature takes `*args` or `**kwargs` is never
+  dispatched directly; list it in that test's `THROUGH_DYNAMO`. The test
+  fails on any other `torch.compile` call that passes those three arguments.
 
 ## 4. Derive, don't declare
 
@@ -416,6 +452,16 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   notes. When code needs to cite the reasoning behind a design, inline the
   reasoning in the comment or cite a public source (vLLM source path, HF
   model card, published paper).
+- **R-7.13** **No non-public TPU hardware or compiler internals in code,
+  comments, or PR text.** Do not include unreleased or internal TPU codenames,
+  undocumented TPU ISA, low-level assembly, or microarchitecture claims with no
+  public source (and no `pltpu.get_tpu_info()` or self-measured evidence), or
+  closed-source Mosaic TPU or XLA compiler lowering passes or raw internal
+  compiler error strings that have no public source. Public upstream sources
+  (such as ops and errors in public `openxla/xla` or pinned `jax`, e.g.,
+  `tpu.matmul` in `jax/_src/pallas/mosaic/lowering.py`, and errors observable
+  from pinned public PyPI `libtpu`), executable calls to public OpenXLA ops,
+  and HLO or trace evidence that another rule asks for are allowed.
 
 ## 8. Tests
 
@@ -507,7 +553,8 @@ Background material for the rules above.
 9. **Thresholds** — CI perf thresholds updated in the same PR if performance
    moved. (PR-1, optimization doc)
 10. **Hygiene** — `pre-commit run --all-files` clean; 88 columns; license
-    headers; explicit imports; no internal links. (R-1.x, R-7.12)
+    headers; explicit imports; no internal links or non-public compiler
+    internals. (R-1.x, R-7.12, R-7.13)
 11. **Lifecycle** — WIP as Draft; branch updated by rebase, never merge;
     nothing merges until CI is green on the current head; every changed line
     read and defensible by the human submitter (R-7.7).
