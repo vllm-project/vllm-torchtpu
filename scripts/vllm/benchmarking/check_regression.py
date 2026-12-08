@@ -16,6 +16,7 @@
 
 Usage:
     check_regression.py --mode <perf|eval> --results-dir <dir> --baseline <baseline.json> [--tolerance 0.05]
+    check_regression.py --mode perf --results-dir <dir> --roofline-targets <targets.json> --config-name <config> [--chips <N>] [--min-roofline-ratio 0.04]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
     check_regression.py --mode update [--baseline <new.json>] [--previous-baseline <old.json>]
 """  # noqa: E501
@@ -38,6 +39,8 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import baseline_policy  # noqa: E402
+import roofline_gate  # noqa: E402
+from baseline_policy import COMPLETION_FLOOR_RATIO, FLOAT_EPSILON  # noqa: E402
 
 
 class Metric(NamedTuple):
@@ -63,8 +66,6 @@ GATED_METRICS = [
         ("output_throughput",),
     ),
 ]
-
-COMPLETION_FLOOR_RATIO = 0.95
 
 RESULT_FILENAME_RE = re.compile(r"^isl(\d+)_osl(\d+)_c(\d+)\.json$")
 
@@ -108,10 +109,6 @@ def stderr_key(metric: str) -> str:
 # critical value puts that at 5% by construction.
 Z_ONE_SIDED_95 = 1.645
 
-# Guards the exactly-at-threshold comparison against binary floating-point
-# error (e.g. 0.88 - 0.90 == -0.020000000000000018, not -0.02).
-FLOAT_EPSILON = 1e-9
-
 
 def key_from_filename(name: str) -> str | None:
     m = RESULT_FILENAME_RE.match(name)
@@ -124,8 +121,14 @@ def load_perf_results(results_dir: Path) -> dict[str, dict]:
         key = key_from_filename(f.name)
         if key is None:
             continue
-        with f.open() as fh:
-            out[key] = json.load(fh)
+        try:
+            with f.open() as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise ValueError(f"cannot read {f}: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError(f"cannot read {f}: expected a JSON object")
+        out[key] = data
     return out
 
 
@@ -529,6 +532,105 @@ def _run_update(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
     return 0
 
 
+def _run_perf_check(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, tolerance: float
+) -> int:
+    if args.roofline_targets is None:
+        for flag, value in (
+            ("--config-name", args.config_name),
+            ("--chips", args.chips),
+            ("--min-roofline-ratio", args.min_roofline_ratio),
+        ):
+            if value is not None:
+                parser.error(f"{flag} requires --roofline-targets")
+    elif not args.config_name:
+        parser.error("--config-name is required with --roofline-targets")
+    if args.enforce_unverified_rooflines and args.min_roofline_ratio is None:
+        parser.error("--enforce-unverified-rooflines requires --min-roofline-ratio")
+
+    not_modeled = None
+    resolved_roofline: roofline_gate.ResolvedRoofline | None = None
+    results: dict[str, dict] = {}
+    try:
+        if args.min_roofline_ratio is not None:
+            roofline_gate.positive_number(
+                args.min_roofline_ratio, "--min-roofline-ratio"
+            )
+        if args.roofline_targets is not None:
+            chips = roofline_gate.resolve_physical_chips(args.chips)
+            roofline = roofline_gate.load_roofline_targets(args.roofline_targets)
+            not_modeled, resolved_roofline = roofline_gate.resolve_roofline_config(
+                roofline, args.config_name, chips
+            )
+        # A config that is not modeled only prints a note, which needs no results.
+        if args.baseline is not None or resolved_roofline is not None:
+            results = load_perf_results(args.results_dir[0])
+            if not results:
+                raise ValueError(
+                    f"no isl*_osl*_c*.json files found in {args.results_dir[0]}"
+                )
+        if resolved_roofline is not None:
+            roofline_gate.validate_roofline_matches(
+                results,
+                resolved_roofline.cells,
+                resolved_roofline.config_name,
+                min_ratio=args.min_roofline_ratio,
+            )
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    baseline = None
+    if args.baseline is not None:
+        with args.baseline.open() as fh:
+            baseline = baseline_policy.gated_entries(json.load(fh))
+
+    if resolved_roofline is not None:
+        roofline_gate.warn_if_chip_count_differs(resolved_roofline)
+
+    failures: list[str] = []
+    if baseline is not None:
+        perf_failed = check_perf(results, baseline, tolerance)
+        if perf_failed:
+            failures.append(
+                f"FAILED: {perf_failed} metric(s) regressed beyond "
+                f"{tolerance * 100:.2f}%"
+            )
+
+    roofline_result: roofline_gate.RooflineCheckResult | None = None
+    if not_modeled is not None:
+        roofline_gate.print_not_modeled_note(args.config_name, not_modeled)
+    elif resolved_roofline is not None:
+        roofline_result = roofline_gate.check_roofline(
+            results,
+            resolved_roofline.cells,
+            resolved_roofline.config_name,
+            resolved_roofline.num_chips,
+            min_ratio=args.min_roofline_ratio,
+            enforce_unverified=args.enforce_unverified_rooflines,
+        )
+        if roofline_result:
+            assert args.min_roofline_ratio is not None
+            failures.extend(
+                roofline_gate.format_roofline_failures(
+                    roofline_result, args.min_roofline_ratio
+                )
+            )
+
+    if failures:
+        for line in failures:
+            print(line, file=sys.stderr)
+        return 1
+    roofline_gated = roofline_result is not None and any(
+        r.status.startswith(("PASS", "FAIL")) for r in roofline_result.rows
+    )
+    if baseline is not None or roofline_gated:
+        print("PASS: all gated metrics within tolerance.")
+    else:
+        print("PASS: advisory roofline check complete.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -581,6 +683,7 @@ def main() -> int:
         "entries whose concurrency exceeds this, so TTFT is ungated there. "
         "0 ungates TTFT for every cell.",
     )
+    roofline_gate.add_roofline_args(parser)
     args = parser.parse_args()
 
     if args.mode == "update":
@@ -600,6 +703,19 @@ def main() -> int:
         if args.calibrate:
             selected += " --calibrate"
         parser.error(f"--previous-baseline: not valid with {selected}")
+
+    if args.mode != "perf" or args.calibrate:
+        rejected = sorted(
+            dest
+            for dest in roofline_gate.ROOFLINE_ARG_NAMES
+            if getattr(args, dest) != parser.get_default(dest)
+        )
+        if rejected:
+            flags = ", ".join("--" + dest.replace("_", "-") for dest in rejected)
+            selected = f"--mode {args.mode}"
+            if args.calibrate:
+                selected += " --calibrate"
+            parser.error(f"{flags}: not valid with {selected}")
 
     if not args.results_dir:
         parser.error("--results-dir is required in perf and eval modes")
@@ -629,53 +745,36 @@ def main() -> int:
         sys.stdout.write("\n")
         return 0
 
-    if args.baseline is None:
-        parser.error("--baseline is required unless --calibrate is set")
+    if args.baseline is None and args.roofline_targets is None:
+        either = " or --roofline-targets" if args.mode == "perf" else ""
+        parser.error(f"--baseline{either} is required unless --calibrate is set")
     if len(args.results_dir) != 1:
         parser.error("--results-dir may only be given once in check mode")
 
     if args.mode == "perf":
-        results = load_perf_results(args.results_dir[0])
-        if not results:
-            print(
-                f"ERROR: no isl*_osl*_c*.json files found in {args.results_dir[0]}",
-                file=sys.stderr,
-            )
-            return 2
-    else:
-        results = load_eval_results(args.results_dir[0])
-        if not results:
-            print(
-                f"ERROR: no results_*.json found under {args.results_dir[0]}",
-                file=sys.stderr,
-            )
-            return 2
+        return _run_perf_check(parser, args, tolerance)
+
+    results = load_eval_results(args.results_dir[0])
+    if not results:
+        print(
+            f"ERROR: no results_*.json found under {args.results_dir[0]}",
+            file=sys.stderr,
+        )
+        return 2
 
     with args.baseline.open() as fh:
         baseline = json.load(fh)
     baseline = baseline_policy.gated_entries(baseline)
 
-    if args.mode == "perf":
-        failed = check_perf(results, baseline, tolerance)
-        if failed:
-            print(
-                f"FAILED: {failed} metric(s) regressed beyond {tolerance * 100:.2f}%",
-                file=sys.stderr,
-            )
-            return 1
-        print("PASS: all gated metrics within tolerance.")
-    else:
-        result = check_eval(results, baseline, tolerance)
-        if result:
-            tol_str = format_drop_range(
-                [row.allowed_drop for row in result.failed_rows]
-            )
-            print(
-                f"FAILED: {result.failed_count} task(s) regressed beyond {tol_str}",
-                file=sys.stderr,
-            )
-            return 1
-        print("PASS: all evaluated tasks within tolerance.")
+    result = check_eval(results, baseline, tolerance)
+    if result:
+        tol_str = format_drop_range([row.allowed_drop for row in result.failed_rows])
+        print(
+            f"FAILED: {result.failed_count} task(s) regressed beyond {tol_str}",
+            file=sys.stderr,
+        )
+        return 1
+    print("PASS: all evaluated tasks within tolerance.")
     return 0
 
 
