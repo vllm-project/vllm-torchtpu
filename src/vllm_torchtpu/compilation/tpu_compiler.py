@@ -330,6 +330,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",
+    # Builds the Gemma-4 vision attention Pallas ops with `jax_op`.
+    "vllm_torchtpu/models/vllm/gemma4_vision_attention.py",
     "vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
     # Builds the chip-pair wo_a o-fetch Pallas op.
     "vllm_torchtpu/models/vllm/deepseek_v4/attn_intra_chip.py",
