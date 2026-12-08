@@ -24,6 +24,7 @@ import pytest
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
+    kernel,
     schedule,
     schedule_cp,
     wrapper,
@@ -32,7 +33,7 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 _MULT = configs.RpaConfigs.max_schedule_size_multiplier
 
 
-def _mult(
+def _stand_in(
     mode,
     num_seqs,
     tokens,
@@ -42,6 +43,7 @@ def _mult(
     pages=2050,
     ub=128,
     scope=configs.AttentionScope.FULL,
+    window=None,
 ):
     serve = SimpleNamespace(
         num_seqs=num_seqs,
@@ -51,16 +53,19 @@ def _mult(
         max_schedule_size_multiplier=16,
         attention_scope=scope,
     )
-    cfgs = SimpleNamespace(
+    return SimpleNamespace(
         serve=serve,
-        model=SimpleNamespace(causal=True),
+        model=SimpleNamespace(causal=True, sliding_window=window),
         mode=mode,
         bq_sz=bq,
         bkv_sz=bkv,
         batch_size=batch,
         max_steps_ub=ub,
     )
-    return _MULT.fget(cfgs)
+
+
+def _mult(*args, **kwargs):
+    return _MULT.fget(_stand_in(*args, **kwargs))
 
 
 def test_multiplier_covers_the_worst_case_pairs():
@@ -72,6 +77,99 @@ def test_multiplier_covers_the_worst_case_pairs():
     assert _mult(configs.RpaCase.DECODE, 32, 8192, 4, 4096, 8) == 16
     # Capped; past the cap the kernel drops steps instead of writing OOB.
     assert _mult(configs.RpaCase.MIXED, 1024, 1 << 20, 16, 16, 1) == 128
+
+
+@pytest.mark.parametrize(
+    ("scope", "batch", "chunks"),
+    [
+        # 64 sequences x 65 KV blocks of a 262,400-token block table over 8
+        # lanes: 520 steps, 5 chunks. All 256 sequences would give 17.
+        (configs.AttentionScope.FULL, 8, 5),
+        # 64 sequences x the 2 KV blocks their new tokens can span, 1 lane:
+        # 128 steps, 1 chunk. All 256 sequences would give 4.
+        (configs.AttentionScope.NEW_TOKENS_ONLY, 1, 1),
+    ],
+)
+def test_the_worst_case_counts_no_more_sequences_than_tokens(scope, batch, chunks):
+    """A 64-token DECODE call padded to 256 sequences has at most 64
+    sequences with a token; the others schedule no step."""
+    cfgs = _stand_in(configs.RpaCase.DECODE, 256, 64, 4, 4096, batch, scope=scope)
+    assert configs.worst_case_schedule_chunks(cfgs) == chunks
+
+
+def test_a_sliding_window_bounds_the_kv_blocks_of_every_q_block():
+    """256 DECODE sequences of 131,072 tokens (128-token pages) under a
+    1,024-token window, 512-token KV blocks, 8 lanes and 384 steps per chunk:
+    each 1-token q block visits at most cdiv(1024 + 1 - 2, 512) + 1 = 3 KV
+    blocks, so 96 steps fill 1 chunk; the block table bound gives 22."""
+    args = (configs.RpaCase.DECODE, 256, 256, 1, 512, 8)
+    shape = dict(pages=1024, ub=384)
+    no_window = _stand_in(*args, **shape)
+    assert configs.worst_case_schedule_chunks(no_window) == 22
+    window = _stand_in(*args, **shape, window=1024)
+    assert configs.worst_case_schedule_chunks(window) == 1
+
+
+def test_a_window_bound_q_block_gets_a_schedule_for_all_its_steps(monkeypatch):
+    """Runs the schedule kernel in Pallas TPU interpret mode on TPU7x's chip
+    info: 48 DECODE sequences of 4 new tokens under a 127-token window with
+    128-token KV blocks, each placed so that its q block visits
+    cdiv(127 + 4 - 2, 128) + 1 = 3 KV blocks, the most a window allows. The
+    schedule is sized by the worst case alone, in 128-step chunks: 144 steps
+    take 2 chunks, all scheduled. A window bound one block short gives 1
+    chunk, and the steps past it are dropped."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    num_seqs, q_len, window, blk, page, pages_per_seq = 48, 4, 127, 128, 16, 512
+    serve = configs.ServingConfigs(
+        num_seqs=num_seqs,
+        page_size=page,
+        total_q_tokens=num_seqs * q_len,
+        num_page_indices=num_seqs * pages_per_seq,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.bfloat16),
+        dtype_out=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        decode_query_size=q_len,
+        # Size the schedule by the worst case alone, in chunks of the fewest
+        # steps (one lane group).
+        max_schedule_size_multiplier=1,
+        smem_fraction_limit_for_schedule_generation=1e-3,
+    )
+    cfgs = configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=q_len, bq_c_sz=q_len, bkv_sz=blk, batch_size=1),
+        model=configs.ModelConfigs(
+            num_q_heads=2,
+            num_kv_heads=1,
+            head_dim=128,
+            mask_value=-1e30,
+            sm_scale=1.0,
+            soft_cap=None,
+            sliding_window=window,
+        ),
+        serve=serve,
+        mode=configs.RpaCase.DECODE,
+        vmem_limit_bytes=64 << 20,
+    )
+    assert cfgs.max_steps_ub == 128
+    # Sequence i's new tokens start at 128 * (i + 1) + 125: they end in the
+    # next KV block, and the first one's window starts at the last token of
+    # the block before, so the q block visits 3 KV blocks.
+    cache = blk * np.arange(1, num_seqs + 1) + blk - 3
+    steps = 3 * num_seqs
+    i32 = lambda x: jnp.asarray(x, jnp.int32)  # noqa: E731
+    out = schedule.generate_rpa_metadata(
+        i32(np.arange(num_seqs + 1) * q_len),  # cu_q_lens
+        i32(cache),  # q_offsets: the new tokens follow the cache
+        i32(cache),  # kv_cache_lens
+        i32(np.full(num_seqs, q_len)),  # kv_new_lens
+        i32([num_seqs, num_seqs, num_seqs]),  # distribution: all DECODE
+        jnp.arange(num_seqs * pages_per_seq, dtype=jnp.int32),  # page_indices
+        cfgs,
+        interpret=pltpu.InterpretParams(),
+    )
+    assert int(jax.device_get(out.actual_steps)[0]) == steps
+    assert configs.worst_case_schedule_chunks(cfgs) == 2
 
 
 @pytest.mark.parametrize(
@@ -111,7 +209,7 @@ def test_a_dcp_new_token_pass_gets_a_schedule_for_all_its_steps(monkeypatch):
         dtype_q=jnp.dtype(jnp.bfloat16),
         dtype_kv=jnp.dtype(jnp.bfloat16),
         dtype_out=jnp.dtype(jnp.bfloat16),
-        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
         cp_group_size=cp,
         attention_scope=configs.AttentionScope.NEW_TOKENS_ONLY,
         return_lse=True,
@@ -153,27 +251,43 @@ def test_a_dcp_new_token_pass_gets_a_schedule_for_all_its_steps(monkeypatch):
     assert int(jax.device_get(out.actual_steps)[0]) == steps
 
 
-@pytest.mark.tpu_test
-def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch):
+@pytest.mark.parametrize(
+    "interpret",
+    [
+        pytest.param(True, id="interpret"),
+        pytest.param(False, id="tpu", marks=pytest.mark.tpu_test),
+    ],
+)
+def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch, interpret):
+    """One 16-token q block over 600 KV blocks of 16 tokens schedules 600
+    (q block, KV block) pairs, 300 steps on 2 lanes, while the HBM schedule
+    holds one chunk of 128 steps: the second chunk and the remainder must be
+    dropped, not written past the schedule. In Pallas TPU interpret mode (on
+    TPU7x's chip info) a write past the HBM schedule raises."""
+    if interpret:
+        info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+        monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     # Checked here, not in a skipif, so collection starts no JAX backend.
-    if jax.default_backend() != "tpu":
+    elif jax.default_backend() != "tpu":
         pytest.skip("Mosaic lowering (dynamic DMA sizes)")
     monkeypatch.setattr(
         configs.RpaConfigs, "max_schedule_size_multiplier", property(lambda s: 1)
     )
-    num_seqs, pages = 4, 8192
+    page, kv_blocks = 16, 600
     serve = configs.ServingConfigs(
-        num_seqs=num_seqs,
-        page_size=128,
-        total_q_tokens=128,
-        num_page_indices=num_seqs * pages,
+        num_seqs=1,
+        page_size=page,
+        total_q_tokens=page,
+        num_page_indices=kv_blocks,
         dtype_q=jnp.dtype(jnp.bfloat16),
         dtype_kv=jnp.dtype(jnp.bfloat16),
         dtype_out=jnp.dtype(jnp.bfloat16),
-        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        # Chunks of the fewest steps (one lane group).
+        smem_fraction_limit_for_schedule_generation=1e-3,
     )
     cfgs = configs.RpaConfigs(
-        block=configs.BlockSizes(bq_sz=128, bq_c_sz=128, bkv_sz=128, batch_size=2),
+        block=configs.BlockSizes(bq_sz=page, bq_c_sz=page, bkv_sz=page, batch_size=2),
         model=configs.ModelConfigs(
             num_q_heads=2,
             num_kv_heads=1,
@@ -187,30 +301,89 @@ def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch):
         mode=configs.RpaCase.MIXED,
         vmem_limit_bytes=64 << 20,
     )
-    ctx = pages * 128 - 128  # one 128-token q-block over ~8191 KV blocks
-    capacity = cfgs.max_steps_ub
-    if (ctx // 128 + 1) // 2 <= capacity:
-        pytest.skip("SMEM large enough that this shape does not overflow")
+    capacity, batch = cfgs.max_steps_ub, cfgs.batch_size
+    # The schedule overflows once inside the loop (the second full chunk)
+    # and once at the end (the remainder).
+    assert capacity == 128 and kv_blocks > 2 * capacity * batch
+    ctx = (kv_blocks - 1) * page
     i32 = lambda x: jnp.asarray(x, jnp.int32)  # noqa: E731
     out = schedule.generate_rpa_metadata(
-        i32([0, 128, 128, 128, 128]),
-        i32([ctx, 0, 0, 0]),
-        i32([ctx, 0, 0, 0]),
-        i32([128, 0, 0, 0]),
-        i32([0, 0, 1]),
-        jnp.arange(num_seqs * pages, dtype=jnp.int32),  # page_indices
+        i32([0, page]),  # cu_q_lens
+        i32([ctx]),  # q_offsets: the new tokens follow the cache
+        i32([ctx]),  # kv_cache_lens
+        i32([page]),  # kv_new_lens
+        i32([0, 0, 1]),  # distribution: one MIXED sequence
+        jnp.arange(kv_blocks, dtype=jnp.int32),  # page_indices
         cfgs,
+        interpret=pltpu.InterpretParams() if interpret else False,
     )
     assert int(jax.device_get(out.actual_steps)[0]) == capacity
     # The HBM schedule holds exactly the first `capacity` steps, in order: the
     # overflowing chunks were dropped, not written over (or past) them.
-    batch = cfgs.batch_size
     s_idx = np.asarray(jax.device_get(out.s_idx.data)).reshape(capacity, batch)
     k_idx = np.asarray(jax.device_get(out.k_idx.data)).reshape(capacity, batch)
     assert (s_idx == 0).all()
     np.testing.assert_array_equal(
         k_idx, np.arange(capacity * batch).reshape(capacity, batch)
     )
+
+
+class _UncheckedScalars:
+    """Per-sequence scalars read the way rpa_kernel reads SMEM, without
+    bounds checks: a negative index has no entry, so it raises here instead
+    of wrapping to the last entry as a numpy array would."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def __getitem__(self, idx):
+        if int(idx) < 0:
+            raise IndexError(f"scalar read at index {int(idx)}")
+        return self.values[int(idx)]
+
+
+# One step, two lanes: lane 0 holds sequence 1's KV block 2, lane 1 is padded
+# (s_idx -1). Sequence 1 has 300 cached tokens and 4 new ones.
+_PADDED_STEP = SimpleNamespace(
+    s_idx=np.array([[1, -1]]), q_idx=np.array([[0, 0]]), k_idx=np.array([[2, 0]])
+)
+_LANES = SimpleNamespace(
+    batch_size=2,
+    bq_sz=16,
+    bkv_sz=128,
+    serve=SimpleNamespace(
+        skip_kv_update=False, attention_scope=configs.AttentionScope.CACHE_ONLY
+    ),
+)
+
+
+def test_stitch_metadata_reads_no_scalar_at_a_padded_lane():
+    meta = kernel.fetch_stitch_metadata(
+        0,
+        _PADDED_STEP,
+        _UncheckedScalars([0, 4, 8]),  # cu_q_lens
+        _UncheckedScalars([7, 300]),  # kv_cache_lens
+        _UncheckedScalars([4, 4]),  # kv_new_lens
+        cfgs=_LANES,
+    )
+    # Lane 0: KV tokens 256..303 are 44 cached and 4 new ones; the new ones
+    # start at query 4 of the step. The padded lane gets zeros.
+    assert [int(x) for x in meta.bkv_sz_frm_cache] == [44, 0]
+    assert [int(x) for x in meta.bkv_sz_frm_new] == [4, 0]
+    assert [int(x) for x in meta.new_kv_len_start] == [4, 0]
+
+
+def test_compute_metadata_reads_no_scalar_at_a_padded_lane():
+    meta = kernel.fetch_compute_metadata(
+        0,
+        _PADDED_STEP,
+        _UncheckedScalars([7, 300]),  # q_offsets
+        _UncheckedScalars([7, 300]),  # kv_cache_lens (read by CACHE_ONLY)
+        cfgs=_LANES,
+    )
+    assert [int(x) for x in meta.causal_offset] == [256 - 300, 0]
+    assert meta.local_k_end is not None
+    assert [int(x) for x in meta.local_k_end] == [300 - 256, 0]
 
 
 @pytest.mark.parametrize(("num_seqs", "warns"), [(8, False), (1024, True)])
@@ -224,7 +397,7 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
     monkeypatch.setattr(
         wrapper,
         "logger",
-        SimpleNamespace(warning_once=lambda msg, *args: calls.append(args)),
+        SimpleNamespace(warning_once=lambda msg, *args: calls.append((msg, args))),
     )
     pages_per_seq, page, tokens = 8192, 128, 1024
     kv_shape = wrapper.get_kv_cache_shape(
@@ -247,5 +420,80 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
         spec((3,), jnp.int32),
     )
     assert bool(calls) == warns, calls
-    for _, need, _, cap in calls:
+    for msg, (_, need, _, cap) in calls:
         assert need > cap == configs.MAX_SCHEDULE_CHUNKS
+        assert "the worst-case batch for this shape needs" in msg
+
+
+@pytest.mark.parametrize(
+    ("num_seqs", "decode_query_size"), [(8, 1), (1024, 1), (1024, 4)]
+)
+def test_schedule_capacity_is_the_hbm_schedule_where_a_step_can_overflow(
+    monkeypatch, num_seqs, decode_query_size
+):
+    """The runner bounds a step by schedule_capacity's pairs. For 1,024
+    sequences of 1M-token block tables, a shape past the cap, they are
+    exactly the pairs the traced call's HBM schedule holds, with its tiles,
+    also with 4-token verify windows in the DECODE kernel. For 8 sequences,
+    whose worst case fits, they cover that worst case, so no step that fits
+    is refused."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    traced = []
+    generate = schedule.generate_rpa_metadata
+
+    def spy(*args, cfgs, **kwargs):
+        traced.append(cfgs)
+        return generate(*args, cfgs=cfgs, **kwargs)
+
+    monkeypatch.setattr(schedule, "generate_rpa_metadata", spy)
+    pages_per_seq, page, tokens = 8192, 128, 1024
+    kv_shape = wrapper.get_kv_cache_shape(
+        num_seqs * pages_per_seq, page, 1, 256, jnp.float8_e4m3fn
+    )
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    def call(*args):
+        # A scale of its own, so that jit traces this call afresh.
+        return wrapper.ragged_paged_attention(
+            *args, sm_scale=1 / 8, k_scale=1.0, decode_query_size=decode_query_size
+        )
+
+    jax.make_jaxpr(call)(
+        spec((tokens, 4, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec(kv_shape, jnp.float8_e4m3fn),
+        spec((num_seqs,), jnp.int32),
+        spec((num_seqs * pages_per_seq,), jnp.int32),
+        spec((num_seqs + 1,), jnp.int32),
+        spec((3,), jnp.int32),
+    )
+    assert [cfgs.mode for cfgs in traced] == [
+        configs.RpaCase.DECODE,
+        configs.RpaCase.MIXED,
+    ]
+    for cfgs in traced:
+        pairs, bq, bkv = wrapper.schedule_capacity(
+            mode=cfgs.mode,
+            num_q_heads=4,
+            num_kv_heads=1,
+            head_dim=256,
+            num_seqs=num_seqs,
+            pages_per_seq=pages_per_seq,
+            page_size=page,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            decode_query_size=decode_query_size,
+        )
+        assert (bq, bkv) == (cfgs.bq_sz, cfgs.bkv_sz)
+        lanes = cfgs.max_steps_ub * cfgs.batch_size
+        held = cfgs.max_schedule_size_multiplier * lanes
+        worst = configs.worst_case_schedule_chunks(cfgs) * lanes
+        if num_seqs == 1024:
+            assert worst > held == configs.MAX_SCHEDULE_CHUNKS * lanes
+            assert pairs == held
+        else:
+            assert worst <= held <= pairs
