@@ -2989,3 +2989,177 @@ def test_cli_html_reference_report_untruncated_under_top_k(
     assert json_payload["reference"]["family_in_ordered_top_k"] is False
     html_text = html_path.read_text(encoding="utf-8")
     assert '"family_in_ordered_top_k":true' in html_text
+
+
+def test_cli_inspect_companion_draft_config_and_fail_closed(
+    tmp_path: Path,
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify U-26b wires --draft-config into inspect and rejects invalid configs."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    valid_draft = tmp_path / "valid_dspark.json"
+    valid_draft.write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 2,
+                "dspark_block_size": 4,
+                "dspark_use_dense_ffn": True,
+                "dspark_ffn_hidden_size": 2048,
+                "dspark_target_layer_ids": [10, 30],
+                "layer_types": ["sliding_attention", "sliding_attention"],
+                "sliding_window": 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_ok = cli.main(
+        [
+            "inspect",
+            "--config",
+            str(cfg_path),
+            "--draft-config",
+            str(valid_draft),
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["onboarding_tier"] == "tier0_ready"
+    assert payload["geometry"]["draft"]["kind"] == "dspark"
+    expected_draft_layers = 2
+    assert payload["geometry"]["draft"]["num_layers"] == expected_draft_layers
+    assert payload["param_counts"]["mtp"] > 0.0
+
+    missing_draft = tmp_path / "missing_dspark.json"
+    assert (
+        cli.main(
+            [
+                "inspect",
+                "--config",
+                str(cfg_path),
+                "--draft-config",
+                str(missing_draft),
+                "--json",
+            ]
+        )
+        == cli.EXIT_ERROR
+    )
+    capsys.readouterr()
+
+    invalid_draft = tmp_path / "invalid_dspark.json"
+    invalid_draft.write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 2,
+                "layer_types": ["full_attention"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "inspect",
+                "--config",
+                str(cfg_path),
+                "--draft-config",
+                str(invalid_draft),
+                "--json",
+            ]
+        )
+        == cli.EXIT_ERROR
+    )
+
+
+def test_cli_draft_kv_dtype_flag_and_mxfp8_alias_boundary(
+    tmp_path: Path,
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify U-31 --draft-kv-dtype across subcommands and S5-H2 mxfp8 separation."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    draft_path = tmp_path / "draft_cfg.json"
+    draft_path.write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 2,
+                "dspark_block_size": 4,
+                "dspark_use_dense_ffn": True,
+                "dspark_ffn_hidden_size": 2048,
+                "layer_types": ["sliding_attention", "sliding_attention"],
+                "sliding_window": 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_solve = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--draft-config",
+            str(draft_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "1",
+            "--kv-dtype",
+            "int4_per_token_head",
+            "--draft-kv-dtype",
+            "fp8",
+            "--json",
+        ]
+    )
+    assert rc_solve == 0
+    solve_payload = json.loads(capsys.readouterr().out)
+    supplied = {
+        entry["flag"]: entry for entry in solve_payload["provenance"]["supplied_values"]
+    }
+    assert supplied["--draft-kv-dtype"]["value"] == "fp8"
+    diffs = {
+        diff["field"]: diff for diff in solve_payload["provenance"]["hf_config_diffs"]
+    }
+    assert "draft_kv_dtype" in diffs
+    assert diffs["draft_kv_dtype"]["effective"] == "fp8"
+
+    rc_inspect_text = cli.main(
+        [
+            "inspect",
+            "--config",
+            str(cfg_path),
+            "--draft-config",
+            str(draft_path),
+            "--draft-kv-dtype",
+            "bf16",
+        ]
+    )
+    assert rc_inspect_text == 0
+    assert "draft_kv=bf16" in capsys.readouterr().out
+
+    # S5-H2: mxfp8 (1.03125 B) stays unaliased to fp8 (1.0 B).
+    base_cfg = load_locked_config("qwen3_5_397b_fp8.json")
+    text_cfg = dict(base_cfg["text_config"])
+    text_cfg["quantization_config"] = {"quant_method": "mxfp8"}
+    mxfp8_cfg = {**base_cfg, "text_config": text_cfg}
+    parser = cli.build_parser()
+    ns_mxfp8 = parser.parse_args(
+        ["solve", "--config", str(cfg_path), "--weight-dtype", "mxfp8"]
+    )
+    dt_noop = cli.resolve_dtypes_from_args(ns_mxfp8, mxfp8_cfg)
+    assert dt_noop.w_dense_dtype == "mxfp8"
+    assert dt_noop.w_dense_source == "quantization_config"
+    assert not any(diff.field == "w_dense_dtype" for diff in dt_noop.hf_config_diffs)
+
+    ns_fp8 = parser.parse_args(
+        ["solve", "--config", str(cfg_path), "--weight-dtype", "fp8"]
+    )
+    dt_override = cli.resolve_dtypes_from_args(ns_fp8, mxfp8_cfg)
+    assert dt_override.w_dense_dtype == "fp8"
+    assert dt_override.w_dense == pytest.approx(FP8_BYTES)
+    assert dt_override.w_dense_source == "flag"
+    assert any(diff.field == "w_dense_dtype" for diff in dt_override.hf_config_diffs)

@@ -1973,3 +1973,66 @@ def test_mtp_kv_allocated_when_spec_active() -> None:
     )
     expected_ratio = q35_base_tp8 / (q35_base_tp8 + q35_mtp_tp8)
     assert ratio == pytest.approx(expected_ratio, rel=1e-2)
+
+
+def test_unpacked_sub_byte_weights_skip_subchannel_partial_sum_scaling() -> None:
+    """Verify unpacked FP4 skips block scaling while FP8 dense and native FP4 scale."""
+    base_geometry = from_hf_config(load_locked_config("qwen3_5_397b_nvfp4.json"))
+    geom_blk1 = dc_replace(base_geometry, weight_block_size=(1, 1))
+    geom_blk32 = dc_replace(base_geometry, weight_block_size=(1, 32))
+    parallel = Parallel(tp=8)
+    shape = StepShape(batch=1, rows_per_seq=1, context=1024)
+    tpu_chip = CHIPS["tpu7x"]
+    native_fp4_chip = dc_replace(tpu_chip, fp4_flops=tpu_chip.fp8_flops)
+
+    fp8_dtypes = Dtypes(
+        w_dense=FP8_BYTES,
+        w_dense_dtype="fp8",
+        w_expert=FP8_BYTES,
+        w_expert_dtype="fp8",
+    )
+    gqa_fp8_blk1 = {
+        m.name: m
+        for m in pass_costs(geom_blk1, parallel, shape, fp8_dtypes, chip=tpu_chip)
+    }["gqa"]
+    gqa_fp8_blk32 = {
+        m.name: m
+        for m in pass_costs(geom_blk32, parallel, shape, fp8_dtypes, chip=tpu_chip)
+    }["gqa"]
+    assert gqa_fp8_blk32.vector_flops > gqa_fp8_blk1.vector_flops
+
+    nvfp4_dtypes = Dtypes(
+        w_dense=BF16_BYTES,
+        w_dense_dtype="bfloat16",
+        w_expert=0.5,
+        w_expert_dtype="nvfp4",
+    )
+    moe_shape = StepShape(batch=1, rows_per_seq=1, context=0)
+    moe_tpu_blk1 = {
+        m.name: m
+        for m in pass_costs(geom_blk1, parallel, moe_shape, nvfp4_dtypes, chip=tpu_chip)
+    }["moe"]
+    moe_tpu_blk32 = {
+        m.name: m
+        for m in pass_costs(
+            geom_blk32, parallel, moe_shape, nvfp4_dtypes, chip=tpu_chip
+        )
+    }["moe"]
+    assert moe_tpu_blk32.vector_flops == pytest.approx(moe_tpu_blk1.vector_flops)
+    assert moe_tpu_blk32.strict_vector_flops == pytest.approx(
+        moe_tpu_blk1.strict_vector_flops
+    )
+
+    moe_native_blk1 = {
+        m.name: m
+        for m in pass_costs(
+            geom_blk1, parallel, moe_shape, nvfp4_dtypes, chip=native_fp4_chip
+        )
+    }["moe"]
+    moe_native_blk32 = {
+        m.name: m
+        for m in pass_costs(
+            geom_blk32, parallel, moe_shape, nvfp4_dtypes, chip=native_fp4_chip
+        )
+    }["moe"]
+    assert moe_native_blk32.vector_flops > moe_native_blk1.vector_flops

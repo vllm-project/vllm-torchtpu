@@ -23,7 +23,7 @@ import math
 import re
 import urllib.parse
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Literal
@@ -41,12 +41,15 @@ from .constants import (
     FP4_BYTES,
     FP8_BLOCK_SCALE_BYTES,
     FP8_BYTES,
+    FP32_BYTES,
     HTTP_OK,
     HTTP_TIMEOUT_S,
+    INT4_PER_TOKEN_HEAD_KV_DTYPE,
     INT8_BYTES,
     LAYER_TYPE_MAP,
     MULTIMODAL_KEYS,
     MXFP4_BYTES,
+    MXFP8_BYTES,
     NVFP4_BYTES,
     SIXTEEN_BITS,
     SUPPORTED_MODEL_TYPES,
@@ -62,6 +65,7 @@ from .geometry import (
     _first_non_none,
     _from_hf_config_dry_run,
     _validate_structural_support,
+    config_has_routed_experts,
     count_layer_types,
     from_hf_config,
     resolve_model_identity,
@@ -89,12 +93,15 @@ _KNOWN_QUANT_CFG_KEYS: frozenset[str] = frozenset(
         "quant_method",
         "format",
         "fmt",
+        "scale_fmt",
         "quant_algo",
         "algo",
         "scheme",
         "activation_scheme",
         "dense_dtype",
         "expert_dtype",
+        "moe_quant_algo",
+        "moe_quant_format",
         "bits",
         "group_size",
         "scale_bytes",
@@ -103,6 +110,7 @@ _KNOWN_QUANT_CFG_KEYS: frozenset[str] = frozenset(
         "config_groups",
         "ignore",
         "ignored_layers",
+        "modules_to_convert",
         "modules_to_not_convert",
         "kv_cache_scheme",
         "kv_cache_dtype",
@@ -166,6 +174,10 @@ _KNOWN_MTP_KEYS: frozenset[str] = frozenset(
         "num_nextn_predict_layers",
         "intermediate_size",
         "use_dedicated_embeddings",
+        "hybrid",
+        "layer_types",
+        "mtp_use_hidden_state_from_layer",
+        "rope_theta",
     }
 )
 _KNOWN_SPARSE_ATTN_KEYS: frozenset[str] = frozenset(
@@ -186,6 +198,7 @@ _AUDIT_SUPPORTED_QUANT_METHODS: frozenset[str] = (
         {
             "fp8",
             "fp8_block",
+            "mxfp8",
             "mxfp4",
             "nvfp4",
             "fp4",
@@ -203,6 +216,32 @@ _AUDIT_SUPPORTED_QUANT_METHODS: frozenset[str] = (
         }
     )
     | WEIGHT_ONLY_QUANT_METHODS
+)
+_HIGH_PREC_ALGO_BYTES: dict[str, tuple[float, str]] = {
+    "bf16": (BF16_BYTES, "bfloat16"),
+    "bfloat16": (BF16_BYTES, "bfloat16"),
+    "fp16": (BF16_BYTES, "float16"),
+    "float16": (BF16_BYTES, "float16"),
+    "fp32": (FP32_BYTES, "float32"),
+    "float32": (FP32_BYTES, "float32"),
+}
+_AUDIT_SUPPORTED_MOE_QUANT_ALGOS: frozenset[str] = frozenset(
+    {
+        "fp8",
+        "fp8_e4m3",
+        "fp8_e4m3fn",
+        "fp8_e5m2",
+        "float8",
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "fp8_per_block",
+        "fp8_block_wise",
+        "fp8_dynamic_per_token",
+        "mxfp8",
+        "nvfp4",
+        "mxfp4",
+        *_HIGH_PREC_ALGO_BYTES,
+    }
 )
 _AUDIT_SUPPORTED_QUANT_ALGOS: frozenset[str] = (
     _AUDIT_SUPPORTED_QUANT_METHODS
@@ -431,6 +470,17 @@ def load_hf_config(
         raise FileNotFoundError(msg)
 
     return _fetch_remote_hf_config(remote_url, _get_hf_hub_token())
+
+
+def load_draft_hf_config(
+    draft_config_path: str | Path | Mapping[str, object] | None,
+    *,
+    offline: bool = False,
+) -> dict[str, object] | None:
+    """Load an optional companion draft model config.json when provided."""
+    if draft_config_path is None:
+        return None
+    return load_hf_config(draft_config_path, offline=offline)
 
 
 def apply_hf_overrides(
@@ -692,10 +742,20 @@ def _extract_role_quant_params(
     elif both_groups:
         dense_grp = both_groups[0]
         expert_grp = both_groups[0]
-    return (
-        _merge_top_quant_params(qcfg, dense_grp),
-        _merge_top_quant_params(qcfg, expert_grp),
-    )
+    dense_qp = _merge_top_quant_params(qcfg, dense_grp)
+    expert_qp = _merge_top_quant_params(qcfg, expert_grp)
+    moe_algo = str(qcfg.get("moe_quant_algo") or "").lower()
+    moe_fmt = str(qcfg.get("moe_quant_format") or "").lower()
+    if moe_algo or moe_fmt:
+        expert_qp = replace(
+            expert_qp,
+            q_method="" if moe_algo else expert_qp.q_method,
+            bits=0 if moe_algo else expert_qp.bits,
+            group_size=None if moe_algo else expert_qp.group_size,
+            q_algo=moe_algo or expert_qp.q_algo,
+            q_fmt=moe_fmt or expert_qp.q_fmt,
+        )
+    return dense_qp, expert_qp
 
 
 _MTP_WHOLE_RE = re.compile(r"(?:.*\.)?mtp(?:\.layers(?:\.\d+)?)?\.?\*?$")
@@ -797,6 +857,9 @@ def _extract_ignored_modules(
     )
     aux_tokens = (
         "mtp",
+        "dspark",
+        "markov_head",
+        "confidence_head",
         "gate",
         "ba",
         "router",
@@ -858,21 +921,46 @@ def _derive_four_bit_bytes(
     return 0.5 + eff_scale_bytes / float(group_size)
 
 
+def _is_fp4_format(
+    quant_config: _QuantParams,
+    role_dtype: str,
+    qcfg: Mapping[str, object],
+    *,
+    token: str,
+    role_dtypes: tuple[str, ...],
+    check_qcfg_algo: bool = False,
+) -> bool:
+    """Return True when role quantization config specifies an FP4 format token."""
+    if quant_config.bits > 0 and quant_config.bits != FOUR_BITS:
+        return False
+    has_role_override = bool(quant_config.q_algo or quant_config.q_fmt)
+    q_fmt = "" if has_role_override else str(qcfg.get("format") or "").lower()
+    if (
+        role_dtype in role_dtypes
+        or token in quant_config.q_method
+        or token in quant_config.q_algo
+        or token in quant_config.q_fmt
+        or token in q_fmt
+    ):
+        return True
+    if check_qcfg_algo and not has_role_override:
+        q_algo = str(qcfg.get("quant_algo") or qcfg.get("algo") or "").lower()
+        return token in q_algo
+    return False
+
+
 def _is_mxfp4(
     quant_config: _QuantParams,
     role_dtype: str,
     qcfg: Mapping[str, object],
 ) -> bool:
     """Return True when role quantization config specifies MXFP4."""
-    if quant_config.bits > 0 and quant_config.bits != FOUR_BITS:
-        return False
-    q_fmt = str(qcfg.get("format") or "").lower()
-    return (
-        role_dtype in ("fp4", "mxfp4")
-        or "mxfp4" in quant_config.q_method
-        or "mxfp4" in quant_config.q_algo
-        or "mxfp4" in quant_config.q_fmt
-        or "mxfp4" in q_fmt
+    return _is_fp4_format(
+        quant_config,
+        role_dtype,
+        qcfg,
+        token="mxfp4",
+        role_dtypes=("fp4", "mxfp4"),
     )
 
 
@@ -882,17 +970,13 @@ def _is_nvfp4(
     qcfg: Mapping[str, object],
 ) -> bool:
     """Return True when role quantization config specifies NVFP4."""
-    if quant_config.bits > 0 and quant_config.bits != FOUR_BITS:
-        return False
-    q_fmt = str(qcfg.get("format") or "").lower()
-    q_algo = str(qcfg.get("quant_algo") or qcfg.get("algo") or "").lower()
-    return (
-        role_dtype == "nvfp4"
-        or "nvfp4" in quant_config.q_method
-        or "nvfp4" in quant_config.q_algo
-        or "nvfp4" in quant_config.q_fmt
-        or "nvfp4" in q_fmt
-        or "nvfp4" in q_algo
+    return _is_fp4_format(
+        quant_config,
+        role_dtype,
+        qcfg,
+        token="nvfp4",
+        role_dtypes=("nvfp4",),
+        check_qcfg_algo=True,
     )
 
 
@@ -904,6 +988,8 @@ def _derive_quantized_expert_bytes(
     expert_dtype: str,
 ) -> float:
     """Derive routed MoE expert weight byte footprint."""
+    if quant_config.q_algo in _HIGH_PREC_ALGO_BYTES:
+        return _HIGH_PREC_ALGO_BYTES[quant_config.q_algo][0]
     if _is_mxfp4(quant_config, expert_dtype, qcfg):
         return MXFP4_BYTES
     if _is_nvfp4(quant_config, expert_dtype, qcfg):
@@ -919,11 +1005,15 @@ def _derive_quantized_expert_bytes(
             quant_config.scale_bytes,
             default_scale_bytes=default_scale,
         )
+    if quant_config.q_algo == "mxfp8":
+        return MXFP8_BYTES
     if (
         "fp8" in quant_config.q_method
         or "fp8" in quant_config.q_algo
         or quant_config.bits == EIGHT_BITS
     ):
+        if quant_config.q_algo == "fp8" and not quant_config.q_method:
+            return FP8_BYTES
         return fp8_b
     return base_b
 
@@ -1089,11 +1179,19 @@ def _resolve_role_dtype_label(
 ) -> str:
     """Resolve descriptive dtype label for one weight role."""
     w_bytes, fp8_b = weight_pair
+    if quant_config.q_algo in _HIGH_PREC_ALGO_BYTES:
+        return _HIGH_PREC_ALGO_BYTES[quant_config.q_algo][1]
     label = base_name
     if _is_mxfp4(quant_config, role_dtype, qcfg):
         label = "mxfp4"
     elif _is_nvfp4(quant_config, role_dtype, qcfg):
         label = "nvfp4"
+    elif quant_config.q_algo == "mxfp8":
+        label = "mxfp8"
+    elif quant_config.q_algo == "fp8" and not quant_config.q_method:
+        label = "fp8"
+    elif quant_config.q_method == "mxfp8" and w_bytes == fp8_b:
+        label = "mxfp8"
     elif w_bytes == fp8_b and fp8_b > FP8_BYTES:
         label = "fp8_block"
     elif (
@@ -1159,12 +1257,17 @@ def _fp8_block_bytes(qcfg: Mapping[str, object], quant_config: _QuantParams) -> 
     ):
         block_rows, block_cols = _to_int(block_sz[0]), _to_int(block_sz[1])
         if block_rows > 0 and block_cols > 0:
+            scale_fmt = str(qcfg.get("scale_fmt") or "").lower()
+            if quant_config.q_method == "mxfp8" or scale_fmt == "ue8m0":
+                return FP8_BYTES + FP8_BYTES / float(block_rows * block_cols)
             scale_b = (
                 quant_config.scale_bytes
                 if quant_config.scale_bytes is not None
                 else FP8_BLOCK_SCALE_BYTES
             )
             return FP8_BYTES + scale_b / float(block_rows * block_cols)
+    if quant_config.q_method == "mxfp8":
+        return MXFP8_BYTES
     return FP8_BYTES
 
 
@@ -1181,6 +1284,8 @@ def _parse_mapping_kv_scheme(
         raw_kv.get("type") or raw_kv.get("dtype") or raw_kv.get("quant_algo") or ""
     ).lower()
     kv_bits = _to_int(raw_kv.get("num_bits", 0))
+    if kv_type == INT4_PER_TOKEN_HEAD_KV_DTYPE:
+        return (FP4_BYTES, INT4_PER_TOKEN_HEAD_KV_DTYPE, True)
     if "int4" in kv_type or (kv_type == "int" and kv_bits == FOUR_BITS):
         return (FP4_BYTES, "int4", True)
     if any(tok in kv_type for tok in ("fp4", "nvfp4", "mxfp4")) or kv_bits == FOUR_BITS:
@@ -1218,6 +1323,8 @@ def _parse_kv_cache_scheme(
         return _parse_mapping_kv_scheme(raw_kv, base_b, base_name)
 
     kv_scheme = str(raw_kv).strip().lower()
+    if kv_scheme == INT4_PER_TOKEN_HEAD_KV_DTYPE:
+        return (FP4_BYTES, INT4_PER_TOKEN_HEAD_KV_DTYPE, True)
     if "int4" in kv_scheme:
         return (FP4_BYTES, "int4", True)
     if any(tok in kv_scheme for tok in ("fp4", "nvfp4", "mxfp4")):
@@ -1456,19 +1563,26 @@ def _apply_tpu_serving_bound_policy(
     )
 
 
-def dtypes_from_hf_config(
-    config: Mapping[str, object],
-    *,
-    tracker: KeyTracker | None = None,
-    chip: ChipSpec | None = None,
-    serving_bound: bool = True,
-) -> Dtypes:
-    """Derive Dtypes from HF quantization config and TPU theoretical serving bounds."""
-    tracked_cfg: Mapping[str, object] = tracker if tracker is not None else config
-    text_config = _as_mapping(tracked_cfg.get("text_config")) or tracked_cfg
-    scopes = (
-        (text_config, tracked_cfg) if text_config is not tracked_cfg else (text_config,)
-    )
+_DSPARK_AUX_BYTES_TOL = 1e-9
+_DSPARK_AUX_DTYPE_BYTES: dict[str, tuple[float, str]] = {
+    "bf16": (BF16_BYTES, "bf16"),
+    "bfloat16": (BF16_BYTES, "bfloat16"),
+    "fp16": (BF16_BYTES, "fp16"),
+    "float16": (BF16_BYTES, "fp16"),
+    "fp32": (FP32_BYTES, "float32"),
+    "float32": (FP32_BYTES, "float32"),
+    "fp8": (FP8_BYTES, "fp8"),
+    "float8_e4m3fn": (FP8_BYTES, "fp8"),
+    "float8_e5m2": (FP8_BYTES, "fp8"),
+    "mxfp8": (MXFP8_BYTES, "mxfp8"),
+    "int8": (INT8_BYTES, "int8"),
+}
+
+
+def _extract_qcfg_for_scopes(
+    scopes: Sequence[Mapping[str, object]],
+) -> Mapping[str, object]:
+    """Extract, validate, and normalize quantization_config across config scopes."""
     qcfg_raw = _first_non_none(scopes, "quantization_config")
     if qcfg_raw is not None and not isinstance(qcfg_raw, Mapping):
         msg = (
@@ -1485,6 +1599,119 @@ def dtypes_from_hf_config(
     raw_expert_dt = _first_non_none(scopes, "expert_dtype")
     if raw_expert_dt and len(qcfg) > 0 and "expert_dtype" not in qcfg:
         qcfg = {**qcfg, "expert_dtype": raw_expert_dt}
+    return qcfg
+
+
+def _lookup_dspark_aux_precision(raw: object) -> tuple[float, str] | None:
+    """Validate one DSpark aux precision scalar into (byte_width, dtype_label)."""
+    if raw is None:
+        return None
+    norm = str(raw).strip().lower()
+    if not norm:
+        return None
+    resolved = _DSPARK_AUX_DTYPE_BYTES.get(norm)
+    if resolved is None:
+        msg = f"Unsupported companion DSpark aux precision: {raw!r}"
+        raise ValueError(msg)
+    return resolved
+
+
+def _resolve_dspark_aux_precision(
+    draft_scopes: Sequence[Mapping[str, object]],
+) -> tuple[float, str] | None:
+    """Resolve optional companion DSpark aux GEMM precision declaration."""
+    top = _lookup_dspark_aux_precision(
+        _first_non_none(draft_scopes, "dspark_aux_gemm_precision")
+    )
+    dspark_cfg = _as_mapping(_first_non_none(draft_scopes, "dspark_config"))
+    nested = _lookup_dspark_aux_precision(dspark_cfg.get("aux_gemm_precision"))
+    if (
+        top is not None
+        and nested is not None
+        and abs(top[0] - nested[0]) > _DSPARK_AUX_BYTES_TOL
+    ):
+        msg = (
+            "Conflicting companion DSpark aux precision: "
+            f"dspark_aux_gemm_precision={top[1]!r} vs "
+            f"dspark_config.aux_gemm_precision={nested[1]!r}"
+        )
+        raise ValueError(msg)
+    return top if top is not None else nested
+
+
+def _apply_companion_draft_dtypes(
+    dtypes: Dtypes,
+    *,
+    draft_config: Mapping[str, object] | None,
+) -> Dtypes:
+    """Apply companion draft quantization_config and DSpark aux precision overrides."""
+    if draft_config is None:
+        return dtypes
+    draft_text = _as_mapping(draft_config.get("text_config")) or draft_config
+    draft_scopes = (
+        (draft_text, draft_config) if draft_text is not draft_config else (draft_text,)
+    )
+    draft_qcfg = _extract_qcfg_for_scopes(draft_scopes)
+    raw_dspark_aux = _resolve_dspark_aux_precision(draft_scopes)
+    if not draft_qcfg and raw_dspark_aux is None:
+        return dtypes
+
+    eff_mtp_dense = dtypes.w_mtp_dense
+    eff_mtp_dense_dt = dtypes.w_mtp_dense_dtype
+    eff_mtp_expert = dtypes.w_mtp_expert
+    eff_mtp_expert_dt = dtypes.w_mtp_expert_dtype
+    eff_mtp_aux = dtypes.w_mtp_aux
+    eff_mtp_aux_dt = dtypes.w_mtp_aux_dtype
+    if draft_qcfg:
+        draft_base_b, _, draft_base_name = _extract_base_and_ssm_dtypes(
+            draft_text, draft_config, has_qcfg=True
+        )
+        draft_num_layers = _to_int(
+            _first_non_none(draft_scopes, "num_hidden_layers", "num_layers")
+        )
+        draft_raw = _extract_raw_role_dtypes(
+            draft_qcfg, draft_base_b, draft_base_name, num_layers=draft_num_layers
+        )
+        eff_mtp_dense = draft_raw.w_dense
+        eff_mtp_dense_dt = draft_raw.w_dense_dt
+        if config_has_routed_experts(draft_config):
+            eff_mtp_expert = draft_raw.w_expert
+            eff_mtp_expert_dt = draft_raw.w_expert_dt
+        elif draft_raw.w_dense >= BF16_BYTES:
+            # Dense-only wide drafts must not inherit narrower main expert widths
+            # into resolve_mtp_dtypes activation selection.
+            eff_mtp_expert = draft_raw.w_dense
+            eff_mtp_expert_dt = draft_raw.w_dense_dt
+        eff_mtp_aux = draft_raw.w_aux
+        eff_mtp_aux_dt = draft_raw.w_aux_dt
+    if raw_dspark_aux is not None:
+        eff_mtp_aux, eff_mtp_aux_dt = raw_dspark_aux
+    return replace(
+        dtypes,
+        w_mtp_dense=eff_mtp_dense,
+        w_mtp_dense_dtype=eff_mtp_dense_dt,
+        w_mtp_expert=eff_mtp_expert,
+        w_mtp_expert_dtype=eff_mtp_expert_dt,
+        w_mtp_aux=eff_mtp_aux,
+        w_mtp_aux_dtype=eff_mtp_aux_dt,
+    )
+
+
+def dtypes_from_hf_config(
+    config: Mapping[str, object],
+    *,
+    tracker: KeyTracker | None = None,
+    chip: ChipSpec | None = None,
+    serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
+) -> Dtypes:
+    """Derive Dtypes from HF quantization config and TPU theoretical serving bounds."""
+    tracked_cfg: Mapping[str, object] = tracker if tracker is not None else config
+    text_config = _as_mapping(tracked_cfg.get("text_config")) or tracked_cfg
+    scopes = (
+        (text_config, tracked_cfg) if text_config is not tracked_cfg else (text_config,)
+    )
+    qcfg = _extract_qcfg_for_scopes(scopes)
 
     num_layers = _to_int(_first_non_none(scopes, "num_hidden_layers", "num_layers"))
     base_b, _, base_name = _extract_base_and_ssm_dtypes(
@@ -1508,7 +1735,7 @@ def dtypes_from_hf_config(
         state_b, state_dt, state_src = raw_state
         diffs = ()
 
-    return Dtypes(
+    resolved = Dtypes(
         w_dense=raw_roles.w_dense,
         w_expert=raw_roles.w_expert,
         w_aux=raw_roles.w_aux,
@@ -1533,6 +1760,7 @@ def dtypes_from_hf_config(
         w_mtp_scope=raw_roles.w_mtp_scope,
         tied_to_dense=raw_roles.tied_to_dense,
     )
+    return _apply_companion_draft_dtypes(resolved, draft_config=draft_config)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1658,13 +1886,20 @@ def _resolve_model_type_status(
     return "unlisted_blocked"
 
 
+@dataclass(frozen=True, slots=True)
+class _TrackedExtractionOptions:
+    """Optional configuration overrides for tracked HF config extraction."""
+
+    dry_run: bool = False
+    model_ref: str | None = None
+    chip: ChipSpec | None = None
+    serving_bound: bool = True
+    draft_config: Mapping[str, object] | None = None
+
+
 def _run_tracked_extraction(
     raw_cfg: Mapping[str, object],
-    *,
-    dry_run: bool = False,
-    model_ref: str | None = None,
-    chip: ChipSpec | None = None,
-    serving_bound: bool = True,
+    options: _TrackedExtractionOptions | None = None,
 ) -> tuple[
     ModelGeometry,
     Dtypes,
@@ -1673,17 +1908,21 @@ def _run_tracked_extraction(
     tuple[str, ...],
 ]:
     """Extract geometry, dtypes, counts, params, and unmapped keys under KeyTracker."""
+    opts = options if options is not None else _TrackedExtractionOptions()
     tracker = KeyTracker(raw_cfg)
     geometry = (
-        _from_hf_config_dry_run(tracker)
-        if dry_run
-        else from_hf_config(tracker, model_ref=model_ref)
+        _from_hf_config_dry_run(tracker, draft_config=opts.draft_config)
+        if opts.dry_run
+        else from_hf_config(
+            tracker, model_ref=opts.model_ref, draft_config=opts.draft_config
+        )
     )
     dtypes = dtypes_from_hf_config(
         raw_cfg,
         tracker=tracker,
-        chip=chip,
-        serving_bound=serving_bound,
+        chip=opts.chip,
+        serving_bound=opts.serving_bound,
+        draft_config=opts.draft_config,
     )
     counts = count_layer_types(geometry)
     params = param_counts(geometry)
@@ -1734,6 +1973,7 @@ def _dry_run_blocked_audit(
     *,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ConfigAudit:
     """Run private dry-run key audit on a blocked config without unlocking tier0."""
     raw_cfg, model_type, ignored_non_text = audit_scope
@@ -1744,7 +1984,13 @@ def _dry_run_blocked_audit(
     )
     try:
         _, _, _, _, unmapped = _run_tracked_extraction(
-            raw_cfg, dry_run=True, chip=chip, serving_bound=serving_bound
+            raw_cfg,
+            _TrackedExtractionOptions(
+                dry_run=True,
+                chip=chip,
+                serving_bound=serving_bound,
+                draft_config=draft_config,
+            ),
         )
     except UnsupportedArchitectureError as dry_exc:
         reasons.append(str(dry_exc))
@@ -1763,6 +2009,7 @@ def _finalize_tracked_audit(
     *,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ConfigAudit:
     """Run tracked extraction and require zero unmapped keys for tier0_ready."""
     raw_cfg, model_type, ignored_non_text = audit_scope
@@ -1770,9 +2017,12 @@ def _finalize_tracked_audit(
     try:
         geometry, dtypes, counts, params, unmapped = _run_tracked_extraction(
             raw_cfg,
-            model_ref=model_ref,
-            chip=chip,
-            serving_bound=serving_bound,
+            _TrackedExtractionOptions(
+                model_ref=model_ref,
+                chip=chip,
+                serving_bound=serving_bound,
+                draft_config=draft_config,
+            ),
         )
     except UnsupportedArchitectureError as exc:
         return _blocked_audit(
@@ -1845,15 +2095,18 @@ def _require_positive_scale_bytes(value: object, field_name: str) -> None:
         raise ValueError(msg)
 
 
-def _require_str_sequence(value: object, field_name: str) -> None:
+def _require_str_sequence(value: object, field_name: str) -> tuple[str, ...]:
     """Validate that a JSON field is a non-string sequence of strings."""
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         msg = f"Invalid {field_name}: expected sequence of strings, got {value!r}"
         raise TypeError(msg)
+    items: list[str] = []
     for item in value:
         if not isinstance(item, str):
             msg = f"Invalid {field_name} entry: expected str, got {item!r}"
             raise TypeError(msg)
+        items.append(item)
+    return tuple(items)
 
 
 def _validate_quant_identifier(
@@ -1969,11 +2222,48 @@ def _validate_quant_block_and_bits(qcfg: Mapping[str, object]) -> None:
     )
 
 
+_HOST_TABLE_CONVERT_TOKENS: frozenset[str] = frozenset(
+    {"ple", "ple_embedding", "ngram_embedding", "engram"}
+)
+_DISALLOWED_CONVERT_TOKENS: frozenset[str] = frozenset(
+    {"self_attn", "linear_attn", "attn", "mlp", "experts", "lm_head", "embed_tokens"}
+)
+
+
+def _is_host_table_convert_entry(entry: str) -> bool:
+    """Return True when a modules_to_convert entry names a PLE/host-table module."""
+    parts = [part for part in entry.strip().lower().split(".") if part]
+    if not parts or any(part in _DISALLOWED_CONVERT_TOKENS for part in parts):
+        return False
+    return any(part in _HOST_TABLE_CONVERT_TOKENS for part in parts)
+
+
+def _validate_modules_to_convert(entries: tuple[str, ...]) -> None:
+    """Reject non-host-table modules_to_convert entries during HF config audits."""
+    unsupported = [item for item in entries if not _is_host_table_convert_entry(item)]
+    if unsupported:
+        msg = (
+            "Unsupported quantization_config.modules_to_convert "
+            f"non-host-table entries {unsupported!r}; fails closed"
+        )
+        raise ValueError(msg)
+
+
 def _validate_quant_scalar_fields(qcfg: Mapping[str, object]) -> None:
     """Validate structural types of quantization_config scalar and list fields."""
-    for list_key in ("modules_to_not_convert", "ignore", "ignored_layers"):
-        if qcfg.get(list_key) is not None:
-            _require_str_sequence(qcfg[list_key], f"quantization_config.{list_key}")
+    for list_key in (
+        "modules_to_not_convert",
+        "modules_to_convert",
+        "ignore",
+        "ignored_layers",
+    ):
+        if qcfg.get(list_key) is None:
+            continue
+        entries = _require_str_sequence(
+            qcfg[list_key], f"quantization_config.{list_key}"
+        )
+        if list_key == "modules_to_convert":
+            _validate_modules_to_convert(entries)
     _validate_quant_block_and_bits(qcfg)
     for kv_key in ("kv_cache_scheme", "kv_cache_dtype", "kv_cache_quant_algo"):
         kv_val = qcfg.get(kv_key)
@@ -1983,6 +2273,43 @@ def _validate_quant_scalar_fields(qcfg: Mapping[str, object]) -> None:
                 f"got {type(kv_val).__name__}"
             )
             raise TypeError(msg)
+
+
+def _quant_format_family(token: str) -> str | None:
+    """Classify a quant algo or format token into its precision family."""
+    norm = token.strip().lower()
+    if not norm:
+        return None
+    if norm in _HIGH_PREC_ALGO_BYTES:
+        return "high_prec"
+    if "nvfp4" in norm:
+        return "nvfp4"
+    if "mxfp4" in norm:
+        return "mxfp4"
+    if "mxfp8" in norm:
+        return "mxfp8"
+    if "fp8" in norm or "float8" in norm:
+        return "fp8"
+    if "int4" in norm or "w4" in norm or "fp4" in norm:
+        return "4bit"
+    if "int8" in norm or "w8" in norm:
+        return "8bit"
+    return None
+
+
+def _validate_moe_quant_pair_consistency(
+    moe_algo: str,
+    moe_fmt: str,
+) -> None:
+    """Fail closed when moe_quant_algo and moe_quant_format conflict."""
+    algo_fam = _quant_format_family(moe_algo)
+    fmt_fam = _quant_format_family(moe_fmt)
+    if algo_fam is not None and fmt_fam is not None and algo_fam != fmt_fam:
+        msg = (
+            "Contradictory quantization_config moe_quant_algo="
+            f"{moe_algo!r} and moe_quant_format={moe_fmt!r}"
+        )
+        raise ValueError(msg)
 
 
 def _validate_quant_config_mapping(
@@ -2003,6 +2330,26 @@ def _validate_quant_config_mapping(
             _validate_quant_identifier(
                 qcfg[algo_key], algo_key, _AUDIT_SUPPORTED_QUANT_ALGOS
             )
+    if qcfg.get("moe_quant_algo") is not None:
+        _validate_quant_identifier(
+            qcfg["moe_quant_algo"],
+            "moe_quant_algo",
+            _AUDIT_SUPPORTED_MOE_QUANT_ALGOS,
+        )
+    if qcfg.get("moe_quant_format") is not None:
+        _validate_quant_identifier(
+            qcfg["moe_quant_format"],
+            "moe_quant_format",
+            _AUDIT_SUPPORTED_QUANT_FORMATS,
+        )
+    if (
+        qcfg.get("moe_quant_algo") is not None
+        and qcfg.get("moe_quant_format") is not None
+    ):
+        _validate_moe_quant_pair_consistency(
+            str(qcfg["moe_quant_algo"]),
+            str(qcfg["moe_quant_format"]),
+        )
     if qcfg.get("format") is not None:
         _validate_quant_identifier(
             qcfg["format"], "format", _AUDIT_SUPPORTED_QUANT_FORMATS
@@ -2046,6 +2393,8 @@ def _validate_mtp_mapping(mtp_cfg: Mapping[str, object]) -> None:
             f"got {type(dedicated).__name__}"
         )
         raise TypeError(msg)
+    if mtp_cfg.get("layer_types") is not None:
+        _require_str_sequence(mtp_cfg["layer_types"], "mtp.layer_types")
 
 
 def _validate_scope_structural_types(scope: Mapping[str, object]) -> None:
@@ -2109,6 +2458,7 @@ def audit_hf_config(
     model_ref: str | None = None,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ConfigAudit:
     """Audit HF config onboarding readiness, key coverage, and parameter counts."""
     audit_scope = _extract_audit_scope(config)
@@ -2144,6 +2494,7 @@ def audit_hf_config(
             str(gate_exc),
             chip=chip,
             serving_bound=serving_bound,
+            draft_config=draft_config,
         )
     quant_reason = _audit_validate_quant_config(raw_cfg)
     if quant_reason is not None:
@@ -2158,4 +2509,5 @@ def audit_hf_config(
         model_ref,
         chip=chip,
         serving_bound=serving_bound,
+        draft_config=draft_config,
     )

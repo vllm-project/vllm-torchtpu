@@ -81,6 +81,7 @@ from .hf_loader import (
     apply_hf_overrides,
     audit_hf_config,
     dtypes_from_hf_config,
+    load_draft_hf_config,
     load_hf_config,
     load_hf_config_with_identity,
 )
@@ -124,6 +125,14 @@ _EXIT_EMPTY_FRONTIER: Final[int] = 1
 EXIT_ERROR: Final[int] = 2
 _ASSUMPTIONS_MIN_DESC_WIDTH: Final[int] = 36
 
+__all__ = [
+    "EXIT_ERROR",
+    "build_parser",
+    "main",
+    "resolve_dtypes_from_args",
+    "validate_cli_geometry_flags",
+]
+
 
 @dataclass(frozen=True, slots=True)
 class _CliModelContext:
@@ -134,6 +143,8 @@ class _CliModelContext:
     geometry: ModelGeometry
     chip: ChipSpec
     topologies: dict[str, SliceTopology]
+    draft_config_source: str | None = None
+    draft_config: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +194,15 @@ def _add_model_source(parser: argparse.ArgumentParser) -> None:
         help=(
             "JSON object merged into loaded HF config before validation "
             "(unit: json_obj, scope: model)."
+        ),
+    )
+    parser.add_argument(
+        "--draft-config",
+        type=str,
+        default=None,
+        help=(
+            "Optional path or Hugging Face ID for a companion draft model config.json "
+            "(unit: path, scope: model)."
         ),
     )
 
@@ -317,6 +337,16 @@ def _add_dtype_override_args(
             "Override KV cache dtype. Under the TPU serving bound default, "
             "FP8-capable chips default unset or wider KV schemes to fp8; pass "
             "bf16 to restore raw HF defaults (unit: dtype, scope: core)."
+        ),
+    )
+    parser.add_argument(
+        "--draft-kv-dtype",
+        choices=sorted(KV_DTYPE_BYTES),
+        default=None,
+        help=(
+            "Override draft model KV cache dtype; defaults to draft config "
+            "dtype when declared, else inherits main KV dtype "
+            "(unit: dtype, scope: core)."
         ),
     )
     parser.add_argument(
@@ -589,6 +619,30 @@ def _add_scenario_workload_args(parser: argparse.ArgumentParser) -> None:
             "(unit: tokens, scope: step)."
         ),
     )
+    parser.add_argument(
+        "--execution",
+        choices=("full", "ced"),
+        default="full",
+        help="Prefill execution schedule mode: full or ced (unit: enum, scope: step).",
+    )
+    parser.add_argument(
+        "--host-table-residency",
+        choices=("auto", "hbm", "host", "first"),
+        default="auto",
+        help=(
+            "Host-table weight placement policy: auto, hbm, host, or first "
+            "(unit: enum, scope: core)."
+        ),
+    )
+    parser.add_argument(
+        "--prefill-draft",
+        action="store_true",
+        default=False,
+        help=(
+            "Include draft prefill cost on the prefill path when a draft model "
+            "is configured (unit: flag, scope: step)."
+        ),
+    )
 
 
 def _add_hbm_and_activation_args(
@@ -833,6 +887,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Compute physical lower bounds and uncalibrated serial-phase "
             "layout rankings across TPU parallel configurations."
         ),
+    )
+    parser.set_defaults(
+        execution="full",
+        host_table_residency="auto",
+        prefill_draft=False,
     )
     _add_shared_chip_flags(parser, is_root=True)
     subparsers = parser.add_subparsers(dest="cmd", required=False)
@@ -1105,6 +1164,9 @@ def _build_cli_scenario(
                 ttft_slo_ms=args.ttft_slo_ms,
                 tpot_slo_ms=args.tpot_slo_ms,
                 kv_offload_gb=args.kv_offload_gb,
+                execution=args.execution,
+                host_table_residency=args.host_table_residency,
+                prefill_draft=bool(args.prefill_draft),
             ),
         )
     if (
@@ -1134,6 +1196,9 @@ def _build_cli_scenario(
         ttft_slo_ms=args.ttft_slo_ms,
         tpot_slo_ms=args.tpot_slo_ms,
         kv_offload_gb=args.kv_offload_gb if args.kv_offload_gb is not None else 0.0,
+        execution=args.execution,
+        host_table_residency=args.host_table_residency,
+        prefill_draft=bool(args.prefill_draft),
     )
 
 
@@ -1473,19 +1538,32 @@ def _build_solve_payload_for_cli(
     return payload
 
 
+def _format_dtypes_preamble(dtypes: Dtypes) -> str:
+    """Format the ``# Dtypes:`` summary line for solve and inspect text output."""
+    draft_suffix = ""
+    if dtypes.draft_kv_dtype:
+        draft_b = KV_DTYPE_BYTES[dtypes.draft_kv_dtype]
+        draft_suffix = (
+            f", draft_kv={dtypes.draft_kv_dtype} "
+            f"({draft_b:.6g}B, {dtypes.draft_kv_source})"
+        )
+    return (
+        f"# Dtypes: dense={dtypes.w_dense_dtype} ({dtypes.w_dense:.6g}B, "
+        f"{dtypes.w_dense_source}), expert={dtypes.w_expert_dtype} "
+        f"({dtypes.w_expert:.6g}B, {dtypes.w_expert_source}), "
+        f"kv={dtypes.kv_dtype} ({dtypes.kv:.6g}B, {dtypes.kv_source})"
+        f"{draft_suffix}, "
+        f"state={dtypes.state_dtype} ({dtypes.state:.6g}B, {dtypes.state_source}), "
+        f"act={dtypes.act}\n"
+    )
+
+
 def _write_solve_text_preamble(
     serving_plan: ServingPlan,
     dtypes: Dtypes,
 ) -> None:
     """Write active dtypes, HF config diffs, and ruled-out SLO summary lines."""
-    sys.stdout.write(
-        f"# Dtypes: dense={dtypes.w_dense_dtype} ({dtypes.w_dense:.6g}B, "
-        f"{dtypes.w_dense_source}), expert={dtypes.w_expert_dtype} "
-        f"({dtypes.w_expert:.6g}B, {dtypes.w_expert_source}), "
-        f"kv={dtypes.kv_dtype} ({dtypes.kv:.6g}B, {dtypes.kv_source}), "
-        f"state={dtypes.state_dtype} ({dtypes.state:.6g}B, {dtypes.state_source}), "
-        f"act={dtypes.act}\n"
-    )
+    sys.stdout.write(_format_dtypes_preamble(dtypes))
     if dtypes.hf_config_diffs:
         sys.stdout.write(_format_hf_config_diffs(dtypes))
     sys.stdout.write(_format_solve_settings(serving_plan))
@@ -1782,89 +1860,167 @@ def resolve_dtypes_from_args(
     config: dict[str, object] | None = None,
     *,
     chip: ChipSpec | None = None,
+    geometry: ModelGeometry | None = None,
+    draft_config: Mapping[str, object] | None = None,
 ) -> Dtypes:
     """Apply optional CLI dtype overrides onto HF-derived defaults via replace."""
     dtypes = (
-        dtypes_from_hf_config(config, chip=chip) if config is not None else Dtypes()
+        dtypes_from_hf_config(config, chip=chip, draft_config=draft_config)
+        if config is not None
+        else Dtypes()
     )
     raw_dtypes = (
-        dtypes_from_hf_config(config, chip=chip, serving_bound=False)
+        dtypes_from_hf_config(
+            config, chip=chip, serving_bound=False, draft_config=draft_config
+        )
         if config is not None
         else Dtypes()
     )
     diffs = list(dtypes.hf_config_diffs)
     weights_changed = False
-    if args.weight_dtype is not None and not _flag_matches_role_dtype(
-        args.weight_dtype,
-        WEIGHT_DTYPE_BYTES[args.weight_dtype],
-        dtypes.w_dense_dtype,
-        dtypes.w_dense,
-    ):
-        weights_changed = True
+    if args.weight_dtype is not None:
         weight_dtype = str(args.weight_dtype)
         w_bytes = WEIGHT_DTYPE_BYTES[weight_dtype]
-        dtypes = replace(
-            dtypes,
-            w_dense=w_bytes,
-            w_dense_dtype=weight_dtype,
-            w_dense_source="flag",
-            lm_head=w_bytes if "lm_head" in dtypes.tied_to_dense else dtypes.lm_head,
-            router=w_bytes if "router" in dtypes.tied_to_dense else dtypes.router,
-            conv=w_bytes if "conv" in dtypes.tied_to_dense else dtypes.conv,
-        )
-        if _update_cli_diff_for_role(
-            diffs,
-            "w_dense_dtype",
-            "--weight-dtype",
-            (raw_dtypes.w_dense, raw_dtypes.w_dense_dtype),
-            (w_bytes, weight_dtype),
+        if not _flag_matches_role_dtype(
+            weight_dtype, w_bytes, dtypes.w_dense_dtype, dtypes.w_dense
         ):
-            dtypes = _clear_mtp_role(dtypes, "dense", w_bytes)
-    if args.expert_weight_dtype is not None and not _flag_matches_role_dtype(
-        args.expert_weight_dtype,
-        EXPERT_DTYPE_BYTES[args.expert_weight_dtype],
-        dtypes.w_expert_dtype,
-        dtypes.w_expert,
-    ):
-        weights_changed = True
+            weights_changed = True
+            dtypes = replace(
+                dtypes,
+                w_dense=w_bytes,
+                w_dense_dtype=weight_dtype,
+                w_dense_source="flag",
+                lm_head=w_bytes
+                if "lm_head" in dtypes.tied_to_dense
+                else dtypes.lm_head,
+                router=w_bytes if "router" in dtypes.tied_to_dense else dtypes.router,
+                conv=w_bytes if "conv" in dtypes.tied_to_dense else dtypes.conv,
+            )
+            if _update_cli_diff_for_role(
+                diffs,
+                "w_dense_dtype",
+                "--weight-dtype",
+                (raw_dtypes.w_dense, raw_dtypes.w_dense_dtype),
+                (w_bytes, weight_dtype),
+            ):
+                dtypes = _clear_mtp_role(dtypes, "dense", w_bytes)
+        elif dtypes.w_mtp_dense_dtype is not None and not _flag_matches_role_dtype(
+            weight_dtype,
+            w_bytes,
+            dtypes.w_mtp_dense_dtype,
+            dtypes.w_mtp_dense if dtypes.w_mtp_dense is not None else dtypes.w_dense,
+        ):
+            raw_mtp_b = (
+                raw_dtypes.w_mtp_dense
+                if raw_dtypes.w_mtp_dense is not None
+                else (
+                    dtypes.w_mtp_dense
+                    if dtypes.w_mtp_dense is not None
+                    else dtypes.w_dense
+                )
+            )
+            raw_mtp_lbl = raw_dtypes.w_mtp_dense_dtype or dtypes.w_mtp_dense_dtype
+            _update_cli_diff_for_role(
+                diffs,
+                "w_mtp_dense_dtype",
+                "--weight-dtype",
+                (raw_mtp_b, raw_mtp_lbl),
+                (w_bytes, weight_dtype),
+            )
+            dtypes = replace(
+                _clear_mtp_role(dtypes, "dense", w_bytes), w_dense_source="flag"
+            )
+    if args.expert_weight_dtype is not None:
         expert_dtype = str(args.expert_weight_dtype)
         exp_bytes = EXPERT_DTYPE_BYTES[expert_dtype]
-        dtypes = replace(
-            dtypes,
-            w_expert=exp_bytes,
-            w_expert_dtype=expert_dtype,
-            w_expert_source="flag",
-        )
-        if _update_cli_diff_for_role(
-            diffs,
-            "w_expert_dtype",
-            "--expert-weight-dtype",
-            (raw_dtypes.w_expert, raw_dtypes.w_expert_dtype),
-            (exp_bytes, expert_dtype),
+        if not _flag_matches_role_dtype(
+            expert_dtype, exp_bytes, dtypes.w_expert_dtype, dtypes.w_expert
         ):
-            dtypes = _clear_mtp_role(dtypes, "expert", exp_bytes)
-    if args.aux_dtype is not None and not _flag_matches_role_dtype(
-        args.aux_dtype,
-        WEIGHT_DTYPE_BYTES[args.aux_dtype],
-        dtypes.w_aux_dtype,
-        dtypes.w_aux,
-    ):
+            weights_changed = True
+            dtypes = replace(
+                dtypes,
+                w_expert=exp_bytes,
+                w_expert_dtype=expert_dtype,
+                w_expert_source="flag",
+            )
+            if _update_cli_diff_for_role(
+                diffs,
+                "w_expert_dtype",
+                "--expert-weight-dtype",
+                (raw_dtypes.w_expert, raw_dtypes.w_expert_dtype),
+                (exp_bytes, expert_dtype),
+            ):
+                dtypes = _clear_mtp_role(dtypes, "expert", exp_bytes)
+        elif dtypes.w_mtp_expert_dtype is not None and not _flag_matches_role_dtype(
+            expert_dtype,
+            exp_bytes,
+            dtypes.w_mtp_expert_dtype,
+            dtypes.w_mtp_expert if dtypes.w_mtp_expert is not None else dtypes.w_expert,
+        ):
+            raw_mtp_b = (
+                raw_dtypes.w_mtp_expert
+                if raw_dtypes.w_mtp_expert is not None
+                else (
+                    dtypes.w_mtp_expert
+                    if dtypes.w_mtp_expert is not None
+                    else dtypes.w_expert
+                )
+            )
+            raw_mtp_lbl = raw_dtypes.w_mtp_expert_dtype or dtypes.w_mtp_expert_dtype
+            _update_cli_diff_for_role(
+                diffs,
+                "w_mtp_expert_dtype",
+                "--expert-weight-dtype",
+                (raw_mtp_b, raw_mtp_lbl),
+                (exp_bytes, expert_dtype),
+            )
+            dtypes = replace(
+                _clear_mtp_role(dtypes, "expert", exp_bytes), w_expert_source="flag"
+            )
+    if args.aux_dtype is not None:
         aux_dtype = str(args.aux_dtype)
         aux_bytes = WEIGHT_DTYPE_BYTES[aux_dtype]
-        dtypes = replace(
-            dtypes,
-            w_aux=aux_bytes,
-            w_aux_source="flag",
-            w_aux_dtype=aux_dtype,
-        )
-        if _update_cli_diff_for_role(
-            diffs,
-            "w_aux_dtype",
-            "--aux-dtype",
-            (raw_dtypes.w_aux, raw_dtypes.w_aux_dtype),
-            (aux_bytes, aux_dtype),
+        if not _flag_matches_role_dtype(
+            aux_dtype, aux_bytes, dtypes.w_aux_dtype, dtypes.w_aux
         ):
-            dtypes = _clear_mtp_role(dtypes, "aux", aux_bytes)
+            dtypes = replace(
+                dtypes,
+                w_aux=aux_bytes,
+                w_aux_source="flag",
+                w_aux_dtype=aux_dtype,
+            )
+            if _update_cli_diff_for_role(
+                diffs,
+                "w_aux_dtype",
+                "--aux-dtype",
+                (raw_dtypes.w_aux, raw_dtypes.w_aux_dtype),
+                (aux_bytes, aux_dtype),
+            ):
+                dtypes = _clear_mtp_role(dtypes, "aux", aux_bytes)
+        elif dtypes.w_mtp_aux_dtype is not None and not _flag_matches_role_dtype(
+            aux_dtype,
+            aux_bytes,
+            dtypes.w_mtp_aux_dtype,
+            dtypes.w_mtp_aux if dtypes.w_mtp_aux is not None else dtypes.w_aux,
+        ):
+            raw_mtp_b = (
+                raw_dtypes.w_mtp_aux
+                if raw_dtypes.w_mtp_aux is not None
+                else (
+                    dtypes.w_mtp_aux if dtypes.w_mtp_aux is not None else dtypes.w_aux
+                )
+            )
+            raw_mtp_lbl = raw_dtypes.w_mtp_aux_dtype or dtypes.w_mtp_aux_dtype
+            _update_cli_diff_for_role(
+                diffs,
+                "w_mtp_aux_dtype",
+                "--aux-dtype",
+                (raw_mtp_b, raw_mtp_lbl),
+                (aux_bytes, aux_dtype),
+            )
+            dtypes = replace(
+                _clear_mtp_role(dtypes, "aux", aux_bytes), w_aux_source="flag"
+            )
     if args.kv_dtype is not None:
         kv_dtype = str(args.kv_dtype)
         kv_bytes = KV_DTYPE_BYTES[kv_dtype]
@@ -1897,6 +2053,53 @@ def resolve_dtypes_from_args(
             "--state-dtype",
             (raw_dtypes.state, raw_dtypes.state_dtype),
             (st_bytes, st_label),
+        )
+    raw_draft_kv_dtype = getattr(args, "draft_kv_dtype", None)
+    if raw_draft_kv_dtype is not None:
+        draft_kv_dtype = str(raw_draft_kv_dtype)
+        draft_kv_bytes = KV_DTYPE_BYTES[draft_kv_dtype]
+        dtypes = replace(
+            dtypes,
+            draft_kv_dtype=draft_kv_dtype,
+            draft_kv_source="flag",
+        )
+        cfg_draft_kv = (
+            geometry.draft.draft_kv_dtype
+            if geometry is not None and geometry.draft is not None
+            else ""
+        )
+        raw_draft_pair = (
+            (KV_DTYPE_BYTES[cfg_draft_kv], cfg_draft_kv)
+            if cfg_draft_kv
+            else (raw_dtypes.kv, raw_dtypes.kv_dtype)
+        )
+        _update_cli_diff_for_role(
+            diffs,
+            "draft_kv_dtype",
+            "--draft-kv-dtype",
+            raw_draft_pair,
+            (draft_kv_bytes, draft_kv_dtype),
+        )
+    elif (
+        geometry is not None
+        and geometry.draft is not None
+        and geometry.draft.draft_kv_dtype
+    ):
+        has_explicit = any(
+            isinstance(scope, Mapping) and scope.get("draft_kv_dtype") is not None
+            for root in (draft_config, config)
+            if isinstance(root, Mapping)
+            for scope in (
+                root,
+                root.get("text_config"),
+                root.get("dspark_config"),
+                root.get("dflash_config"),
+            )
+        )
+        dtypes = replace(
+            dtypes,
+            draft_kv_dtype=geometry.draft.draft_kv_dtype,
+            draft_kv_source="draft_config" if has_explicit else "arch_default",
         )
     dtypes = _apply_act_override_or_infer(
         dtypes,
@@ -2088,7 +2291,13 @@ def _dispatch_solve_family(
         _require_positive_int("--max-instances", args.max_instances)
         _require_positive_int("--top-k", args.top_k)
         scenario = _build_cli_scenario(args, parser)
-        dtypes = resolve_dtypes_from_args(args, model_ctx.config, chip=model_ctx.chip)
+        dtypes = resolve_dtypes_from_args(
+            args,
+            model_ctx.config,
+            chip=model_ctx.chip,
+            geometry=model_ctx.geometry,
+            draft_config=model_ctx.draft_config,
+        )
         include_pairs = _include_pairs_for_cli(args)
         hbm_reserve_gb = (
             DEFAULT_HBM_RESERVE_GB
@@ -2110,6 +2319,7 @@ def _dispatch_solve_family(
             decode_topology=args.decode_topology,
             pd_ratio=pd_ratio,
             activation_model=activation_model,
+            draft_config_source=model_ctx.draft_config_source,
         )
         serving_plan = solve_serving_plan(
             model_ctx.geometry,
@@ -2153,6 +2363,8 @@ def _build_plan_parallel_dtypes(
     config: dict[str, object] | None,
     *,
     chip: ChipSpec | None,
+    geometry: ModelGeometry | None = None,
+    draft_config: Mapping[str, object] | None = None,
 ) -> tuple[Parallel, Dtypes, float]:
     """Build Parallel, Dtypes, and latency override from plan/explain flags."""
     _require_non_negative_finite("--collective-latency-us", args.collective_latency_us)
@@ -2171,7 +2383,9 @@ def _build_plan_parallel_dtypes(
         residual=args.residual,
         ar_algo=args.ar_algo,
     )
-    dtypes = resolve_dtypes_from_args(args, config, chip=chip)
+    dtypes = resolve_dtypes_from_args(
+        args, config, chip=chip, geometry=geometry, draft_config=draft_config
+    )
     latency_s = (args.collective_latency_us or 0.0) * UNIT_MICRO
     return (parallel, dtypes, latency_s)
 
@@ -2185,7 +2399,11 @@ def _dispatch_plan_cmd(
     if args.spec_window > 0 and args.accept_len is None:
         parser.error("--accept-len is required when --spec-window > 0")
     parallel, dtypes, _ = _build_plan_parallel_dtypes(
-        args, model_ctx.config, chip=model_ctx.chip
+        args,
+        model_ctx.config,
+        chip=model_ctx.chip,
+        geometry=model_ctx.geometry,
+        draft_config=model_ctx.draft_config,
     )
     concs_list = list(_parse_concurrencies(args.concurrency) or ())
     rows = plan(
@@ -2234,7 +2452,11 @@ def _dispatch_explain_cmd(
     _require_positive_int("--batch", args.batch)
     _require_positive_int("--rows-per-seq", args.rows_per_seq)
     parallel, dtypes, latency_s = _build_plan_parallel_dtypes(
-        args, model_ctx.config, chip=model_ctx.chip
+        args,
+        model_ctx.config,
+        chip=model_ctx.chip,
+        geometry=model_ctx.geometry,
+        draft_config=model_ctx.draft_config,
     )
     if args.spec_window > 0 and args.rows_per_seq != 1:
         msg = (
@@ -2301,10 +2523,12 @@ def _dispatch_explain_cmd(
 
 def _resolve_model_source(args: argparse.Namespace) -> str:
     """Resolve model directory, HF repo ID, or local config path string."""
-    if args.model is not None:
-        return str(args.model)
-    if args.config is not None:
-        return str(args.config)
+    model = getattr(args, "model", None)
+    if model is not None:
+        return str(model)
+    config = getattr(args, "config", None)
+    if config is not None:
+        return str(config)
     return ""
 
 
@@ -2343,14 +2567,7 @@ def _write_inspect_text(
         lines.append(f"blocking_reasons: {reasons}")
     sys.stdout.write("\n".join(lines) + "\n")
     if dtypes is not None:
-        sys.stdout.write(
-            f"# Dtypes: dense={dtypes.w_dense_dtype} ({dtypes.w_dense:.6g}B, "
-            f"{dtypes.w_dense_source}), expert={dtypes.w_expert_dtype} "
-            f"({dtypes.w_expert:.6g}B, {dtypes.w_expert_source}), "
-            f"kv={dtypes.kv_dtype} ({dtypes.kv:.6g}B, {dtypes.kv_source}), "
-            f"state={dtypes.state_dtype} ({dtypes.state:.6g}B, "
-            f"{dtypes.state_source}), act={dtypes.act}\n"
-        )
+        sys.stdout.write(_format_dtypes_preamble(dtypes))
         if dtypes.hf_config_diffs:
             sys.stdout.write(_format_hf_config_diffs(dtypes))
 
@@ -2366,15 +2583,26 @@ def _dispatch_inspect_cmd(
         config = load_hf_config(source)
         if overrides:
             config = apply_hf_overrides(config, overrides)
+        draft_cfg = load_draft_hf_config(args.draft_config)
     except (FileNotFoundError, ValueError, TypeError, RuntimeError, OSError) as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return EXIT_ERROR
     model_ref = None if Path(source).exists() else source
-    audit = audit_hf_config(config, model_ref=model_ref, chip=chip)
+    audit = audit_hf_config(
+        config, model_ref=model_ref, chip=chip, draft_config=draft_cfg
+    )
     resolved_dtypes: Dtypes | None = audit.dtypes
     if audit.dtypes is not None:
         try:
-            resolved_dtypes = resolve_dtypes_from_args(args, config, chip=chip)
+            if audit.geometry is not None:
+                validate_cli_geometry_flags(args, audit.geometry)
+            resolved_dtypes = resolve_dtypes_from_args(
+                args,
+                config,
+                chip=chip,
+                geometry=audit.geometry,
+                draft_config=draft_cfg,
+            )
         except (ValueError, TypeError) as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
             return EXIT_ERROR
@@ -2414,19 +2642,48 @@ def _dispatch_inspect_cmd(
     return 0 if audit.onboarding_tier == "tier0_ready" else EXIT_ERROR
 
 
+def validate_cli_geometry_flags(
+    args: argparse.Namespace,
+    geometry: ModelGeometry,
+) -> ModelGeometry:
+    """Validate execution, host-table, and draft flags against loaded geometry."""
+    if getattr(args, "execution", "full") == "ced" and (
+        geometry.sparse_attn is None or geometry.sparse_attn.ced_boundary <= 0
+    ):
+        msg = "--execution ced requires a model with a CED sparse-attention boundary"
+        raise ValueError(msg)
+    if (
+        getattr(args, "host_table_residency", "auto") != "auto"
+        and not geometry.host_tables
+    ):
+        msg = "--host-table-residency requires a model with host_tables"
+        raise ValueError(msg)
+    if getattr(args, "prefill_draft", False) and geometry.draft is None:
+        msg = "--prefill-draft requires a model with a draft config"
+        raise ValueError(msg)
+    if getattr(args, "draft_kv_dtype", None) is not None and geometry.draft is None:
+        msg = "--draft-kv-dtype requires a model with a draft config"
+        raise ValueError(msg)
+    return geometry
+
+
 def _load_cli_geometry(
     source: str,
     *,
-    hf_overrides: dict[str, object] | None,
-) -> tuple[dict[str, object], ModelGeometry, str | None]:
+    hf_overrides: dict[str, object] | None = None,
+    draft_config_path: str | None = None,
+) -> tuple[dict[str, object], ModelGeometry, str | None, dict[str, object] | None]:
     """Load HF config and parse ModelGeometry with canonical identity validation."""
     resolved_src = str(Path(source).resolve()) if Path(source).exists() else source
     config, identity = load_hf_config_with_identity(
         resolved_src,
         hf_overrides=hf_overrides,
     )
-    geometry = from_hf_config(config, model_ref=identity.hf_repo)
-    return (config, geometry, identity.hf_repo)
+    draft_cfg = load_draft_hf_config(draft_config_path)
+    geometry = from_hf_config(
+        config, model_ref=identity.hf_repo, draft_config=draft_cfg
+    )
+    return (config, geometry, identity.hf_repo, draft_cfg)
 
 
 def _resolve_cli_chip(
@@ -2510,7 +2767,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.assumptions:
         try:
             _validate_solver_override_flags(args)
-        except (ValueError, TypeError) as exc:
+            assump_src = _resolve_model_source(args)
+            if assump_src:
+                overrides = _parse_hf_overrides(args.hf_overrides)
+                _, assump_geom, _, _ = _load_cli_geometry(
+                    assump_src,
+                    hf_overrides=overrides,
+                    draft_config_path=args.draft_config,
+                )
+                validate_cli_geometry_flags(args, assump_geom)
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            UnsupportedArchitectureError,
+        ) as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
             return EXIT_ERROR
         return _render_assumptions_view(chip, as_json=args.json, args=args)
@@ -2522,16 +2793,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _dispatch_inspect_cmd(args, source, chip)
     try:
         overrides = _parse_hf_overrides(args.hf_overrides)
-        config, geometry, _ = _load_cli_geometry(
+        config, geometry, _, draft_cfg = _load_cli_geometry(
             source,
             hf_overrides=overrides,
+            draft_config_path=args.draft_config,
         )
+        geometry = validate_cli_geometry_flags(args, geometry)
         model_ctx = _CliModelContext(
             source=source,
             config=config,
             geometry=geometry,
             chip=chip,
             topologies=chip_topologies,
+            draft_config_source=args.draft_config,
+            draft_config=draft_cfg,
         )
         return _dispatch_loaded_subcommand(args, parser, model_ctx)
     except (

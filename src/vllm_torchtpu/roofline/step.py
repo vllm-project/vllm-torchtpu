@@ -46,14 +46,24 @@ from .constants import (
     VECTOR_MAX_ELEMENTS_PER_WORD,
     VECTOR_TO_BF16_RATIO_BRACKET,
 )
+from .geometry import (
+    ExecutionMode,
+    HostTableResidency,
+    balanced_pp_stage_ranges,
+    draft_layer_geometry,
+    slice_geometry_layers,
+)
 from .modules import (
     Dtypes,
     ModuleCost,
     Parallel,
     StepShape,
+    _ced_replay_shape,
     _MatmulBuckets,
     _route_matmul_flops,
     activation_wire_bytes,
+    draft_kv_dtypes,
+    draft_parallel_for_geometry,
     pass_costs,
     resolve_mtp_dtypes,
     routed_moe_min_unpack_vector_flops,
@@ -61,6 +71,8 @@ from .modules import (
 from .occupancy import ExpertActivationModel
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .chips import ChipSpec, SliceTopology
     from .collectives import Collective
     from .geometry import ModelGeometry
@@ -88,6 +100,8 @@ class UnpaddedFloorOptions:
     topology: SliceTopology | None = None
     spec_k: int = 0
     zero_weights: bool = False
+    include_embed: bool = True
+    include_lm_head: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +112,8 @@ class SpecShape:
     context: int = 0
     spec_k: int = 0
     shared_prefix_tokens: int = 0
+    execution: ExecutionMode = "full"
+    host_table_residency: HostTableResidency = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,15 +136,17 @@ class StepFloor:
     latency_assumed_s: float = 0.0
     envelope_floor_s: float = 0.0
     link_load: LinkCutLoad = field(default_factory=LinkCutLoad)
+    pcie_s: float = 0.0
 
     @property
     def resource_bound_s(self) -> float:
-        """Maximum time across HBM, matmul, vector, and collective cut bounds."""
+        """Maximum time across HBM, matmul, vector, collective, and PCIe bounds."""
         return max(
             self.hbm_bound_s,
             self.matmul_bound_s,
             self.vector_bound_s,
             self.coll_bound_s,
+            self.pcie_s,
         )
 
 
@@ -708,8 +726,8 @@ def module_serial_s(
     *,
     matmul_scale: float = 1.0,
 ) -> float:
-    """Return single-module serial time across HBM, matmul, and vector units."""
-    return max(
+    """Return single-module serial time across HBM, matmul, vector, and PCIe H2D."""
+    return module.pcie_h2d_s + max(
         module.hbm_bytes / chip.hbm_bw,
         _precision_time_raw_s(
             module.fp8_flops,
@@ -880,7 +898,10 @@ def combine_modules(
     )
     chain_s = analytic_chain_s + user_chain_lat_s
 
-    hard_floor_s = max(hbm_bound_s, matmul_bound_s, vector_bound_s, coll_bound_s)
+    tot_pcie_s = sum(module.pcie_h2d_s for module in modules)
+    hard_floor_s = max(
+        hbm_bound_s, matmul_bound_s, vector_bound_s, coll_bound_s, tot_pcie_s
+    )
     serial_estimate_s = mod_serial_s + chain_s
     memory_envelope_s, matmul_envelope_s = _sum_envelope_resources(modules, chip)
     envelope_floor_s = max(
@@ -888,6 +909,7 @@ def combine_modules(
         matmul_envelope_s,
         vector_bound_s,
         coll_bound_s,
+        tot_pcie_s,
     )
     if hard_floor_s == hbm_bound_s:
         binding = "hbm"
@@ -895,6 +917,8 @@ def combine_modules(
         binding = "matmul"
     elif hard_floor_s == vector_bound_s:
         binding = "vector"
+    elif tot_pcie_s > 0.0 and hard_floor_s == tot_pcie_s:
+        binding = "pcie"
     elif use_torus:
         binding = "chain"
     else:
@@ -916,6 +940,7 @@ def combine_modules(
         latency_assumed_s=hop_lat_s + user_chain_lat_s,
         envelope_floor_s=envelope_floor_s,
         link_load=total_link_load,
+        pcie_s=tot_pcie_s,
     )
 
 
@@ -965,21 +990,72 @@ def _scale_draft_module(module: ModuleCost, spec_k: int) -> ModuleCost:
         int8_flops_envelope=_scale_opt(module.int8_flops_envelope, spec_k),
         int4_flops_envelope=_scale_opt(module.int4_flops_envelope, spec_k),
         strict_collectives=scaled_strict,
+        pcie_h2d_s=module.pcie_h2d_s * spec_k,
+    )
+
+
+@lru_cache(maxsize=64)
+def _draft_geom_for_spec(geometry: ModelGeometry) -> ModelGeometry:
+    """Build draft sub-geometry for one speculative MTP or DraftSpec pass."""
+    if geometry.draft is not None:
+        return draft_layer_geometry(
+            geometry, single_layer=(geometry.draft.kind == "mtp")
+        )
+    draft_layer_type = (
+        "dsa"
+        if (geometry.kv_lora_rank > 0 and geometry.index_topk > 0)
+        else ("mla" if geometry.kv_lora_rank > 0 else "full_attention")
+    )
+    use_dense_mtp = geometry.mtp_inter > 0
+    return replace(
+        geometry,
+        num_layers=1,
+        layer_types=(draft_layer_type,),
+        linear_k_heads=0,
+        linear_v_heads=0,
+        linear_k_dim=0,
+        linear_v_dim=0,
+        num_experts=0 if use_dense_mtp else geometry.num_experts,
+        top_k=0 if use_dense_mtp else geometry.top_k,
+        moe_inter=0 if use_dense_mtp else geometry.moe_inter,
+        shared_inter=0 if use_dense_mtp else geometry.shared_inter,
+        dense_inter=geometry.mtp_inter if use_dense_mtp else geometry.dense_inter,
+        first_k_dense_replace=0,
+        ffn_kinds=(
+            ("dense",) if (use_dense_mtp or geometry.num_experts <= 0) else ("moe",)
+        ),
+        n_moe_layers=None,
+        n_dense_layers=None,
+        compress_ratios=(),
+        indexer_types=(
+            ("shared",)
+            if (draft_layer_type == "dsa" and geometry.index_share_for_mtp_iteration)
+            else ()
+        ),
+        mtp_layers=0,
+        ple_dim=0,
+        ple_layer_ids=(),
+        sparse_attn=None,
+        host_tables=(),
     )
 
 
 def _draft_fc_module(
     geometry: ModelGeometry,
     parallel: Parallel,
-    batch_and_spec_k: tuple[int, int],
+    batch_and_spec_k: tuple[float, int],
     dtypes: Dtypes,
     *,
     chip: ChipSpec,
 ) -> ModuleCost:
-    """Construct the physics ModuleCost for spec_k speculative draft projections."""
+    """Construct the physics ModuleCost for speculative draft input projections."""
     batch, spec_k = batch_and_spec_k
-    fc_elems = DRAFT_PROJECTION_HIDDEN_VECTORS * float(
-        geometry.hidden * geometry.hidden // parallel.tp
+    draft = geometry.draft
+    fc_mult = float(draft.fc_in_mult) if draft else DRAFT_PROJECTION_HIDDEN_VECTORS
+    fc_rep = draft.fc_replicated if draft else False
+    step_mult = 1 if (draft and draft.kind == "dspark") else spec_k
+    fc_elems = fc_mult * float(
+        geometry.hidden * geometry.hidden // (1 if fc_rep else max(1, parallel.tp))
     )
     fc_buckets = _route_matmul_flops(
         batch, fc_elems, dtypes.w_aux, dtypes.act, chip=chip
@@ -999,19 +1075,55 @@ def _draft_fc_module(
             parallel.tp,
             coll_cfg,
         )
-        if parallel.tp > 1
+        if (parallel.tp > 1 and not fc_rep)
         else None
     )
     return ModuleCost(
         name="draft_fc",
-        hbm_bytes=fc_elems * dtypes.w_aux * spec_k,
-        fp8_flops=fc_buckets.fp8 * spec_k,
-        bf16_flops=fc_buckets.bf16 * spec_k,
-        fp4_flops=fc_buckets.fp4 * spec_k,
-        int8_flops=fc_buckets.int8 * spec_k,
-        int4_flops=fc_buckets.int4 * spec_k,
-        collectives=(fc_unit,) * spec_k if fc_unit is not None else (),
-        unique_collectives=((fc_unit, spec_k),) if fc_unit is not None else (),
+        hbm_bytes=fc_elems * dtypes.w_aux * step_mult,
+        fp8_flops=fc_buckets.fp8 * step_mult,
+        bf16_flops=fc_buckets.bf16 * step_mult,
+        fp4_flops=fc_buckets.fp4 * step_mult,
+        int8_flops=fc_buckets.int8 * step_mult,
+        int4_flops=fc_buckets.int4 * step_mult,
+        collectives=(fc_unit,) * step_mult if fc_unit is not None else (),
+        unique_collectives=((fc_unit, step_mult),) if fc_unit is not None else (),
+    )
+
+
+def _markov_head_dtypes(opts_dtypes: Dtypes, draft_dtypes: Dtypes) -> Dtypes:
+    """Return effective Dtypes for the DSpark Markov head matmul and weights."""
+    if opts_dtypes.w_mtp_aux is not None or opts_dtypes.w_mtp is not None:
+        return replace(opts_dtypes, lm_head=draft_dtypes.w_aux)
+    return opts_dtypes
+
+
+def _draft_markov_module(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    batch_and_spec_k: tuple[int, int],
+    dtypes: Dtypes,
+    *,
+    chip: ChipSpec,
+) -> ModuleCost | None:
+    """Construct optional low-rank Markov draft head cost when markov_rank > 0."""
+    draft = geometry.draft
+    if draft is None or draft.markov_rank <= 0:
+        return None
+    batch, spec_k = batch_and_spec_k
+    is_dspark = draft.kind == "dspark"
+    rows = batch * max(1, spec_k) if is_dspark else batch
+    steps = 1 if is_dspark else spec_k
+    elems = float(2 * geometry.vocab * draft.markov_rank // max(1, parallel.tp))
+    bkt = _route_matmul_flops(rows, elems, dtypes.lm_head, dtypes.act, chip=chip)
+    return ModuleCost(
+        name="draft_markov",
+        hbm_bytes=elems * dtypes.lm_head * steps,
+        fp8_flops=bkt.fp8 * steps,
+        bf16_flops=bkt.bf16 * steps,
+        fp4_flops=bkt.fp4 * steps,
+        int8_flops=bkt.int8 * steps,
+        int4_flops=bkt.int4 * steps,
     )
 
 
@@ -1023,16 +1135,24 @@ def _strip_moe_routed_unpack(
 ) -> float:
     """Remove per-step routed expert unpack vector FLOPs when stripping weights."""
     geometry, parallel, dtypes, chip, spec_k, active_rows = step_ctx
+    is_dspark = (
+        is_draft and geometry.draft is not None and geometry.draft.kind == "dspark"
+    )
     target_geom = _draft_geom_for_spec(geometry) if is_draft else geometry
-    target_parallel = replace(parallel, pp=1) if is_draft else parallel
-    scale = float(max(1, spec_k)) if is_draft else 1.0
-    target_dtypes = resolve_mtp_dtypes(dtypes) if is_draft else dtypes
+    target_parallel = (
+        draft_parallel_for_geometry(target_geom, parallel) if is_draft else parallel
+    )
+    scale = 1.0 if (not is_draft or is_dspark) else float(max(1, spec_k))
+    target_rows = active_rows * max(1, spec_k) if is_dspark else active_rows
+    target_dtypes = (
+        draft_kv_dtypes(geometry, resolve_mtp_dtypes(dtypes)) if is_draft else dtypes
+    )
     unpack_min = scale * routed_moe_min_unpack_vector_flops(
         target_geom,
         target_parallel,
         target_dtypes,
         chip=chip,
-        active_rows=active_rows,
+        active_rows=target_rows,
     )
     return max(0.0, vector_m - unpack_min)
 
@@ -1056,6 +1176,82 @@ def _zero_weight_strict_hbm_vector(
     elif module.name == "draft_moe":
         vector_m = _strip_moe_routed_unpack(step_ctx, vector_m, is_draft=True)
     return hbm_m, vector_m
+
+
+def _draft_activation_model(
+    geometry: ModelGeometry,
+    draft_geom: ModelGeometry,
+    activation_model: ExpertActivationModel,
+) -> ExpertActivationModel:
+    """Drop mismatched target empirical hull when evaluating draft MoE layers."""
+    if activation_model.regime == "empirical_hull" and (
+        draft_geom.num_experts,
+        draft_geom.top_k,
+    ) != (geometry.num_experts, geometry.top_k):
+        return ExpertActivationModel()
+    return activation_model
+
+
+def _build_prefill_draft_modules(
+    step_ctx: tuple[ModelGeometry, ChipSpec, Parallel, StepShape, Dtypes],
+    run_fn: Callable[
+        [ModelGeometry, Parallel, StepShape, Dtypes], tuple[ModuleCost, ...]
+    ],
+    *,
+    unpadded_strict: bool,
+    zero_shape: StepShape | None = None,
+) -> tuple[list[ModuleCost], dict[str, ModuleCost]]:
+    """Build prefill-time draft modules and optional zero-weight baselines."""
+    geometry, chip, parallel, shape, dtypes = step_ctx
+    has_drafter = geometry.draft is not None or geometry.mtp_layers > 0
+    if not (shape.prefill_draft and shape.prefill_tokens > 0 and has_drafter):
+        return [], {}
+    draft_geom = _draft_geom_for_spec(geometry)
+    draft_parallel = draft_parallel_for_geometry(draft_geom, parallel)
+    draft_dtypes = draft_kv_dtypes(geometry, resolve_mtp_dtypes(dtypes))
+    eff_shape = shape
+    sparse = geometry.sparse_attn
+    if (
+        shape.execution == "ced"
+        and sparse is not None
+        and (sparse.ced_post_only or sparse.ced_boundary > 0)
+        and geometry.sliding_window > 0
+    ):
+        eff_shape = _ced_replay_shape(geometry, shape)
+    draft_shape = replace(
+        eff_shape,
+        batch=0,
+        rows_per_seq=0,
+        prefill_draft=False,
+        execution="full" if unpadded_strict else eff_shape.execution,
+    )
+    draft_modules = [
+        _scale_draft_module(module, 1)
+        for module in run_fn(draft_geom, draft_parallel, draft_shape, draft_dtypes)
+    ]
+    uncached = float(eff_shape.prefill_tokens) * max(
+        0.0, 1.0 - eff_shape.prefix_hit_rate
+    )
+    effective_prefill: float = (
+        uncached / float(max(1, parallel.pcp))
+        if unpadded_strict
+        else float(max(1, math.ceil(uncached / max(1, parallel.pcp))))
+    )
+    draft_modules.append(
+        _draft_fc_module(
+            geometry, parallel, (effective_prefill, 1), draft_dtypes, chip=chip
+        )
+    )
+    zero_entries: dict[str, ModuleCost] = {}
+    if zero_shape is not None:
+        zero_entries = {
+            scaled.name: scaled
+            for module in run_fn(draft_geom, draft_parallel, zero_shape, draft_dtypes)
+            for scaled in (_scale_draft_module(module, 1),)
+        }
+        zero_fc = _draft_fc_module(geometry, parallel, (0, 1), draft_dtypes, chip=chip)
+        zero_entries[zero_fc.name] = zero_fc
+    return draft_modules, zero_entries
 
 
 def _eval_unpadded_modules(
@@ -1088,21 +1284,37 @@ def _eval_unpadded_modules(
             chip=chip,
         )
 
-    mods: list[ModuleCost] = list(_run(geometry, parallel, shape, opts.dtypes))
+    def _keep_stage_boundary(mod_name: str) -> bool:
+        """Keep embed and lm_head only on PP stages that own them."""
+        return (opts.include_embed or mod_name != "embed") and (
+            opts.include_lm_head or mod_name != "lm_head"
+        )
+
+    mods: list[ModuleCost] = [
+        module
+        for module in _run(geometry, parallel, shape, opts.dtypes)
+        if _keep_stage_boundary(module.name)
+    ]
     has_draft = opts.spec_k > 0 and shape.batch > 0 and shape.prefill_tokens == 0
-    draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
+    draft_dtypes = draft_kv_dtypes(geometry, resolve_mtp_dtypes(opts.dtypes))
+    is_dspark = geometry.draft is not None and geometry.draft.kind == "dspark"
+    draft_scale = 1 if is_dspark else opts.spec_k
+    draft_geom: ModelGeometry | None = None
     draft_parallel = replace(parallel, pp=1)
     if has_draft:
         draft_geom = _draft_geom_for_spec(geometry)
+        draft_parallel = draft_parallel_for_geometry(draft_geom, parallel)
         draft_shape = StepShape(
             batch=shape.batch,
-            rows_per_seq=1,
+            rows_per_seq=max(1, opts.spec_k) if is_dspark else 1,
             context=shape.context,
             state_writes=1,
             shared_prefix_tokens=shape.shared_prefix_tokens,
+            execution=shape.execution,
+            host_table_residency=shape.host_table_residency,
         )
         mods.extend(
-            _scale_draft_module(module, opts.spec_k)
+            _scale_draft_module(module, draft_scale)
             for module in _run(draft_geom, draft_parallel, draft_shape, draft_dtypes)
         )
         mods.append(
@@ -1110,42 +1322,76 @@ def _eval_unpadded_modules(
                 geometry, parallel, (shape.batch, opts.spec_k), draft_dtypes, chip=chip
             )
         )
+        markov_dtypes = _markov_head_dtypes(opts.dtypes, draft_dtypes)
+        markov_mod = _draft_markov_module(
+            geometry, parallel, (shape.batch, opts.spec_k), markov_dtypes, chip=chip
+        )
+        if markov_mod is not None:
+            mods.append(markov_mod)
+    zero_shape = (
+        StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            prefill_tokens=0,
+            host_table_residency=shape.host_table_residency,
+        )
+        if opts.zero_weights
+        else None
+    )
     zero_map: dict[str, ModuleCost] = {}
-    if opts.zero_weights:
-        zero_shape = StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0)
+    if zero_shape is not None:
         zero_map = {
             module.name: module
             for module in _run(geometry, parallel, zero_shape, opts.dtypes)
+            if _keep_stage_boundary(module.name)
         }
-        if has_draft:
+        if has_draft and draft_geom is not None:
             zero_map.update(
                 {
                     scaled.name: scaled
                     for module in _run(
-                        _draft_geom_for_spec(geometry),
+                        draft_geom,
                         draft_parallel,
                         zero_shape,
                         draft_dtypes,
                     )
-                    for scaled in (_scale_draft_module(module, opts.spec_k),)
+                    for scaled in (_scale_draft_module(module, draft_scale),)
                 }
             )
             zero_draft_fc = _draft_fc_module(
                 geometry, parallel, (0, opts.spec_k), draft_dtypes, chip=chip
             )
             zero_map[zero_draft_fc.name] = zero_draft_fc
+            zero_draft_markov = _draft_markov_module(
+                geometry,
+                parallel,
+                (0, opts.spec_k),
+                _markov_head_dtypes(opts.dtypes, draft_dtypes),
+                chip=chip,
+            )
+            if zero_draft_markov is not None:
+                zero_map[zero_draft_markov.name] = zero_draft_markov
+    prefill_mods, prefill_zeros = _build_prefill_draft_modules(
+        (geometry, chip, parallel, shape, opts.dtypes),
+        _run,
+        unpadded_strict=True,
+        zero_shape=zero_shape,
+    )
+    mods.extend(prefill_mods)
+    zero_map.update(prefill_zeros)
     return mods, zero_map
 
 
 @lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
-def unpadded_strict_resource_buckets(
+def unpadded_strict_resource_buckets_with_pcie(
     geometry: ModelGeometry,
     chip: ChipSpec,
     parallel: Parallel,
     shape: StepShape,
     options: UnpaddedFloorOptions | None = None,
-) -> tuple[float, float, float, LinkCutLoad]:
-    """Return unpadded-linear (hbm_s, matmul_s, vector_s, LinkCutLoad) buckets."""
+) -> tuple[float, float, float, LinkCutLoad, float]:
+    """Return unpadded-linear (hbm_s, matmul_s, vector_s, LinkCutLoad, pcie_s)."""
     opts = options or UnpaddedFloorOptions()
     mods, zero_map = _eval_unpadded_modules(geometry, chip, parallel, shape, opts)
     tot_hbm_min_b = 0.0
@@ -1196,10 +1442,197 @@ def unpadded_strict_resource_buckets(
             precision="vector",
         ),
         combined_floor.link_load,
+        combined_floor.pcie_s,
     )
 
 
 @lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
+def unpadded_strict_resource_buckets(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    options: UnpaddedFloorOptions | None = None,
+) -> tuple[float, float, float, LinkCutLoad]:
+    """Return unpadded-linear (hbm_s, matmul_s, vector_s, LinkCutLoad) buckets."""
+    hbm_s, mm_s, vec_s, load, _pcie_s = unpadded_strict_resource_buckets_with_pcie(
+        geometry, chip, parallel, shape, options
+    )
+    return (hbm_s, mm_s, vec_s, load)
+
+
+def _chip_pass_costs(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    options: FloorOptions,
+) -> tuple[ModuleCost, ...]:
+    """Evaluate pass_costs with chip tiling, LHS row, and FP8 ratio settings."""
+    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
+    return pass_costs(
+        geometry,
+        parallel,
+        shape,
+        options.dtypes,
+        mxu_m_tile=chip.mxu_m_tile,
+        mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
+        mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
+        activation_model=options.activation_model,
+        fp8_to_bf16_ratio=fp8_ratio,
+        chip=chip,
+    )
+
+
+def prefill_draft_modules(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    options: FloorOptions,
+) -> list[ModuleCost]:
+    """Return optional prefill-time draft modules when shape.prefill_draft is set."""
+
+    def _run_padded(
+        target_geom: ModelGeometry,
+        target_parallel: Parallel,
+        target_shape: StepShape,
+        target_dtypes: Dtypes,
+    ) -> tuple[ModuleCost, ...]:
+        """Evaluate padded draft module costs for prefill-time drafting."""
+        draft_act_model = _draft_activation_model(
+            geometry, target_geom, options.activation_model
+        )
+        return _chip_pass_costs(
+            target_geom,
+            chip,
+            target_parallel,
+            target_shape,
+            replace(options, dtypes=target_dtypes, activation_model=draft_act_model),
+        )
+
+    draft_modules, _ = _build_prefill_draft_modules(
+        (geometry, chip, parallel, shape, options.dtypes),
+        _run_padded,
+        unpadded_strict=False,
+    )
+    return draft_modules
+
+
+@lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
+def _ced_pp_stage_floor(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    opts: FloorOptions,
+) -> StepFloor:
+    """Evaluate balanced PP stages under active CED via combine_modules."""
+    replay = _ced_replay_shape(geometry, shape)
+    stages = balanced_pp_stage_ranges(geometry.num_layers, parallel.pp)
+    par1 = replace(parallel, pp=1)
+    eff_ranks = (
+        parallel.ranks_per_chip
+        if parallel.ranks_per_chip is not None
+        else chip.cores_per_chip
+    )
+    eff_par = (
+        parallel
+        if parallel.ranks_per_chip is not None
+        else replace(parallel, ranks_per_chip=eff_ranks)
+    )
+    extra_draft = prefill_draft_modules(geometry, chip, parallel, shape, opts)
+    stage_floors: list[StepFloor] = []
+    for stage_idx, (start_layer, end_layer) in enumerate(stages):
+        stage_geom = slice_geometry_layers(geometry, start_layer, end_layer)
+        raw_mods = _chip_pass_costs(stage_geom, chip, par1, shape, opts)
+        filtered = tuple(
+            m
+            for m in raw_mods
+            if (m.name != "embed" or stage_idx == 0)
+            and (m.name != "lm_head" or stage_idx == len(stages) - 1)
+        )
+        if stage_idx == len(stages) - 1 and extra_draft:
+            filtered = (*filtered, *extra_draft)
+        if stage_idx < len(stages) - 1:
+            stage_sparse = stage_geom.sparse_attn
+            handoff = (
+                replay
+                if stage_sparse is not None
+                and (
+                    stage_sparse.ced_post_only
+                    or stage_sparse.ced_handoff_at_end
+                    or stage_sparse.ced_boundary > 0
+                )
+                else shape
+            )
+            decode_rows = handoff.batch * handoff.rows_per_seq
+            raw_uncached = (
+                handoff.prefill_tokens
+                * max(0.0, 1.0 - handoff.prefix_hit_rate)
+                / max(1, eff_par.pcp)
+            )
+            eff_prefill = (
+                max(1, math.ceil(raw_uncached)) if handoff.prefill_tokens > 0 else 0
+            )
+            handoff_rows = decode_rows + eff_prefill
+            p2p_bytes = float(
+                handoff_rows * geometry.hidden * geometry.hc_mult
+            ) * activation_wire_bytes("a16")
+            p2p_coll = make(
+                "pp_p2p",
+                "p2p",
+                p2p_bytes,
+                eff_par.pp,
+                CollectiveConfig(eff_par.ar_algo, eff_ranks),
+            )
+            filtered = (
+                *filtered,
+                ModuleCost(
+                    name="pp_p2p",
+                    hbm_bytes=0.0,
+                    fp8_flops=0.0,
+                    bf16_flops=0.0,
+                    collectives=(p2p_coll,),
+                    unique_collectives=((p2p_coll, 1),),
+                ),
+            )
+        stage_floors.append(
+            combine_modules(
+                filtered,
+                chip,
+                collective_latency_s=opts.collective_latency_s,
+                topology=opts.topology,
+                parallel=parallel,
+            )
+        )
+    peak = max(stage_floors, key=lambda fl: (fl.serial_estimate_s, fl.hard_floor_s))
+    peak_floor = max(
+        stage_floors, key=lambda fl: (fl.hard_floor_s, fl.serial_estimate_s)
+    )
+    peak_coll = max(
+        stage_floors, key=lambda fl: (fl.coll_bound_s, fl.ici_s, fl.chain_s)
+    )
+    return replace(
+        peak,
+        binding=peak_floor.binding,
+        hbm_s=max(peak.hbm_s, peak_floor.hbm_s),
+        matmul_s=max(peak.matmul_s, peak_floor.matmul_s),
+        vector_s=max(peak.vector_s, peak_floor.vector_s),
+        ici_s=max(fl.ici_s for fl in stage_floors),
+        chain_s=max(fl.chain_s for fl in stage_floors),
+        latency_assumed_s=max(fl.latency_assumed_s for fl in stage_floors),
+        hbm_bound_s=peak_floor.hbm_bound_s,
+        matmul_bound_s=peak_floor.matmul_bound_s,
+        vector_bound_s=peak_floor.vector_bound_s,
+        coll_bound_s=max(fl.coll_bound_s for fl in stage_floors),
+        hard_floor_s=peak_floor.hard_floor_s,
+        envelope_floor_s=max(fl.envelope_floor_s for fl in stage_floors),
+        link_load=peak_coll.link_load,
+        pcie_s=max(fl.pcie_s for fl in stage_floors),
+    )
+
+
 def step_floor(
     geometry: ModelGeometry,
     chip: ChipSpec,
@@ -1209,64 +1642,31 @@ def step_floor(
 ) -> StepFloor:
     """Compute the floor for one decode, prefill, or mixed forward pass."""
     opts = options or FloorOptions()
-    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
+    sparse = geometry.sparse_attn
+    if (
+        shape.execution == "ced"
+        and sparse is not None
+        and shape.prefill_tokens > 0
+        and geometry.sliding_window > 0
+        and parallel.pp > 1
+        and geometry.num_layers > 0
+    ):
+        replay = _ced_replay_shape(geometry, shape)
+        ced_active = (
+            replay.prefill_tokens != shape.prefill_tokens
+            or abs(replay.prefix_hit_rate - shape.prefix_hit_rate) > 1e-12
+        )
+        if ced_active:
+            return _ced_pp_stage_floor(geometry, chip, parallel, shape, opts)
+        shape = replace(shape, execution="full")
+    mods = _chip_pass_costs(geometry, chip, parallel, shape, opts)
+    extra = prefill_draft_modules(geometry, chip, parallel, shape, opts)
     return combine_modules(
-        pass_costs(
-            geometry,
-            parallel,
-            shape,
-            opts.dtypes,
-            mxu_m_tile=chip.mxu_m_tile,
-            mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
-            mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
-            activation_model=opts.activation_model,
-            fp8_to_bf16_ratio=fp8_ratio,
-            chip=chip,
-        ),
+        (*mods, *extra) if extra else mods,
         chip,
         collective_latency_s=opts.collective_latency_s,
         topology=opts.topology,
         parallel=parallel,
-    )
-
-
-@lru_cache(maxsize=64)
-def _draft_geom_for_spec(geometry: ModelGeometry) -> ModelGeometry:
-    """Build single-layer draft geometry for one speculative MTP pass."""
-    draft_layer_type = (
-        "dsa"
-        if (geometry.kv_lora_rank > 0 and geometry.index_topk > 0)
-        else ("mla" if geometry.kv_lora_rank > 0 else "full_attention")
-    )
-    use_dense_mtp = geometry.mtp_inter > 0
-    return replace(
-        geometry,
-        num_layers=1,
-        layer_types=(draft_layer_type,),
-        linear_k_heads=0,
-        linear_v_heads=0,
-        linear_k_dim=0,
-        linear_v_dim=0,
-        num_experts=0 if use_dense_mtp else geometry.num_experts,
-        top_k=0 if use_dense_mtp else geometry.top_k,
-        moe_inter=0 if use_dense_mtp else geometry.moe_inter,
-        shared_inter=0 if use_dense_mtp else geometry.shared_inter,
-        dense_inter=geometry.mtp_inter if use_dense_mtp else geometry.dense_inter,
-        first_k_dense_replace=0,
-        ffn_kinds=(
-            ("dense",) if (use_dense_mtp or geometry.num_experts <= 0) else ("moe",)
-        ),
-        n_moe_layers=None,
-        n_dense_layers=None,
-        compress_ratios=(),
-        indexer_types=(
-            ("shared",)
-            if (draft_layer_type == "dsa" and geometry.index_share_for_mtp_iteration)
-            else ()
-        ),
-        mtp_layers=0,
-        ple_dim=0,
-        ple_layer_ids=(),
     )
 
 
@@ -1277,39 +1677,52 @@ def build_spec_draft_modules(
     spec: SpecShape,
     options: FloorOptions | None = None,
 ) -> tuple[ModuleCost, ...]:
-    """Build scaled MTP draft-pass and projection modules for ``spec.spec_k`` steps."""
+    """Build scaled MTP or DraftSpec pass and projection modules for ``spec.spec_k``."""
     if spec.spec_k <= 0:
         return ()
     opts = options or FloorOptions()
-    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
+    is_dspark = geometry.draft is not None and geometry.draft.kind == "dspark"
+    draft_scale = 1 if is_dspark else spec.spec_k
+    draft_dtypes = draft_kv_dtypes(geometry, resolve_mtp_dtypes(opts.dtypes))
     draft_geom = _draft_geom_for_spec(geometry)
+    d_opts = replace(
+        opts,
+        dtypes=draft_dtypes,
+        activation_model=_draft_activation_model(
+            geometry, draft_geom, opts.activation_model
+        ),
+    )
     draft_shape = StepShape(
         batch=spec.batch,
-        rows_per_seq=1,
+        rows_per_seq=max(1, spec.spec_k) if is_dspark else 1,
         context=spec.context,
         state_writes=1,
         shared_prefix_tokens=spec.shared_prefix_tokens,
+        execution=spec.execution,
+        host_table_residency=spec.host_table_residency,
     )
-    draft_parallel = replace(parallel, pp=1)
-    draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
-    one_draft = pass_costs(
+    one_draft = _chip_pass_costs(
         draft_geom,
-        draft_parallel,
+        chip,
+        draft_parallel_for_geometry(draft_geom, parallel),
         draft_shape,
-        draft_dtypes,
-        mxu_m_tile=chip.mxu_m_tile,
-        mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
-        mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
-        activation_model=opts.activation_model,
-        fp8_to_bf16_ratio=fp8_ratio,
-        chip=chip,
+        d_opts,
     )
-    draft_mods = [_scale_draft_module(module, spec.spec_k) for module in one_draft]
+    draft_mods = [_scale_draft_module(module, draft_scale) for module in one_draft]
     draft_mods.append(
         _draft_fc_module(
             geometry, parallel, (spec.batch, spec.spec_k), draft_dtypes, chip=chip
         )
     )
+    markov_mod = _draft_markov_module(
+        geometry,
+        parallel,
+        (spec.batch, spec.spec_k),
+        _markov_head_dtypes(opts.dtypes, draft_dtypes),
+        chip=chip,
+    )
+    if markov_mod is not None:
+        draft_mods.append(markov_mod)
     return tuple(draft_mods)
 
 
@@ -1321,30 +1734,18 @@ def spec_cycle_floor(
     spec: SpecShape,
     options: FloorOptions | None = None,
 ) -> StepFloor:
-    """Compute the floor for one speculative cycle (verify + k draft passes)."""
+    """Compute the floor for one speculative cycle (verify + draft passes)."""
     opts = options or FloorOptions()
-    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
     verify_shape = StepShape(
         batch=spec.batch,
         rows_per_seq=spec.spec_k + 1,
         context=spec.context,
         state_writes=1,
         shared_prefix_tokens=spec.shared_prefix_tokens,
+        execution=spec.execution,
+        host_table_residency=spec.host_table_residency,
     )
-    verify_mods = list(
-        pass_costs(
-            geometry,
-            parallel,
-            verify_shape,
-            opts.dtypes,
-            mxu_m_tile=chip.mxu_m_tile,
-            mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
-            mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
-            activation_model=opts.activation_model,
-            fp8_to_bf16_ratio=fp8_ratio,
-            chip=chip,
-        )
-    )
+    verify_mods = list(_chip_pass_costs(geometry, chip, parallel, verify_shape, opts))
     if spec.spec_k <= 0:
         return combine_modules(
             tuple(verify_mods),

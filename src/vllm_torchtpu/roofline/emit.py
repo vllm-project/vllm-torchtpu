@@ -140,11 +140,100 @@ def _supplied_entry(
     return {"name": name, "flag": flag, "kind": kind, "value": value, "unit": unit}
 
 
+def _append_execution_and_draft_provenance(
+    plan: ServingPlan, supplied_values: list[dict[str, object]]
+) -> None:
+    """Append non-default execution, host-table, and draft CLI provenance entries."""
+    scenario = plan.scenario
+    entries: tuple[tuple[bool, str, str, object, str], ...] = (
+        (
+            scenario.execution != "full",
+            "execution",
+            "--execution",
+            scenario.execution,
+            "mode",
+        ),
+        (
+            scenario.host_table_residency != "auto",
+            "host_table_residency",
+            "--host-table-residency",
+            scenario.host_table_residency,
+            "mode",
+        ),
+        (
+            scenario.prefill_draft,
+            "prefill_draft",
+            "--prefill-draft",
+            True,
+            "flag",
+        ),
+        (
+            plan.draft_config_source is not None,
+            "draft_config",
+            "--draft-config",
+            plan.draft_config_source,
+            "path",
+        ),
+    )
+    for active, name, flag, value, unit in entries:
+        if active:
+            supplied_values.append(
+                _supplied_entry(name, flag, "constraint", value, unit)
+            )
+
+
 def _is_hbm_utilization_supplied(plan: ServingPlan) -> bool:
     """Return True when HBM limit came from an explicit --hbm-utilization cap."""
     if plan.hbm_limit_source is not None:
         return plan.hbm_limit_source == "utilization"
     return plan.hbm_utilization < 1.0
+
+
+def _append_dtype_provenance(
+    dtypes: Dtypes | None,
+    supplied_values: list[dict[str, object]],
+) -> None:
+    """Append CLI dtype flag provenance entries when dtypes are supplied."""
+    if dtypes is None:
+        return
+    for source, entry_name, flag_name, dtype_value in (
+        (
+            dtypes.w_dense_source,
+            "weight_dtype",
+            "--weight-dtype",
+            dtypes.w_dense_dtype,
+        ),
+        (
+            dtypes.w_expert_source,
+            "expert_weight_dtype",
+            "--expert-weight-dtype",
+            dtypes.w_expert_dtype,
+        ),
+        (
+            dtypes.w_aux_source,
+            "aux_dtype",
+            "--aux-dtype",
+            dtypes.w_aux_dtype,
+        ),
+        (dtypes.kv_source, "kv_dtype", "--kv-dtype", dtypes.kv_dtype),
+        (
+            dtypes.draft_kv_source,
+            "draft_kv_dtype",
+            "--draft-kv-dtype",
+            dtypes.draft_kv_dtype or dtypes.kv_dtype,
+        ),
+        (dtypes.state_source, "state_dtype", "--state-dtype", dtypes.state_dtype),
+    ):
+        if source == "flag":
+            supplied_values.append(
+                _supplied_entry(
+                    entry_name,
+                    flag_name,
+                    "constraint",
+                    dtype_value,
+                    "dtype",
+                )
+            )
 
 
 def _build_provenance_payload(
@@ -220,39 +309,8 @@ def _build_provenance_payload(
                 "Gbit/s",
             )
         )
-    if dtypes is not None:
-        for source, entry_name, flag_name, dtype_value in (
-            (
-                dtypes.w_dense_source,
-                "weight_dtype",
-                "--weight-dtype",
-                dtypes.w_dense_dtype,
-            ),
-            (
-                dtypes.w_expert_source,
-                "expert_weight_dtype",
-                "--expert-weight-dtype",
-                dtypes.w_expert_dtype,
-            ),
-            (
-                dtypes.w_aux_source,
-                "aux_dtype",
-                "--aux-dtype",
-                dtypes.w_aux_dtype,
-            ),
-            (dtypes.kv_source, "kv_dtype", "--kv-dtype", dtypes.kv_dtype),
-            (dtypes.state_source, "state_dtype", "--state-dtype", dtypes.state_dtype),
-        ):
-            if source == "flag":
-                supplied_values.append(
-                    _supplied_entry(
-                        entry_name,
-                        flag_name,
-                        "constraint",
-                        dtype_value,
-                        "dtype",
-                    )
-                )
+    _append_dtype_provenance(dtypes, supplied_values)
+    _append_execution_and_draft_provenance(plan, supplied_values)
     provenance: ProvenancePayload = {
         "calibrated": bool(active_calibrations),
         "supplied_values": supplied_values,
