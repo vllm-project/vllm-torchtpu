@@ -16,12 +16,14 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
@@ -637,6 +639,193 @@ def test_build_moe_rejects_plan_and_remote_scatter() -> None:
         _build_ep_silu_moe(
             sequence_parallel=True, moe_plan=RoutingMoEPlan(), remote_scatter=True
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeGmmPlan:
+    acc_dtype: jnp.dtype | None = None
+    tile_m: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeMoEPlan:
+    remote_scatter: bool = False
+    gmm_plan: _FakeGmmPlan | None = None
+
+
+def _modern_routing_moe(*, plan: object = None, w_dtype: object = None) -> None:
+    del plan, w_dtype
+
+
+def _legacy_routing_moe(*, moe_plan: object = None) -> None:
+    del moe_plan
+
+
+class _StubCarrierQuantMethod:
+    def __init__(
+        self,
+        *,
+        weight_dtype: str | None = "int4",
+        acc_dtype: str | None = "float32",
+    ) -> None:
+        self.carrier_enabled = False
+        self._weight_dtype = weight_dtype
+        self._acc_dtype = acc_dtype
+
+    def enable_routing_moe_weight_carrier(self) -> None:
+        self.carrier_enabled = True
+
+    @property
+    def routing_moe_weight_dtype(self) -> str | None:
+        return self._weight_dtype if self.carrier_enabled else None
+
+    @property
+    def routing_moe_acc_dtype(self) -> str | None:
+        return self._acc_dtype
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_moe_block_wires_routing_moe_quant_method_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quant_method = _StubCarrierQuantMethod()
+    assert isinstance(quant_method, moe_layer._RoutingMoEQuantMethod)
+    assert moe_layer._resolve_scale_ndim(quant_method) == 4
+
+    _, build_calls = _make_stub_block(monkeypatch, quant_method=quant_method)
+    assert quant_method.carrier_enabled is True
+    assert len(build_calls) == 1
+    assert build_calls[0]["scale_ndim"] == 4
+    assert build_calls[0]["w_dtype"] == "int4"
+    assert build_calls[0]["acc_dtype"] == "float32"
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_parse_dtypes_generic_and_rejects_invalid() -> None:
+    assert moe_adapter._parse_jax_dtype("int4", arg_name="w_dtype") == jnp.dtype(
+        jnp.int4
+    )
+    assert moe_adapter._parse_jax_dtype("uint4", arg_name="w_dtype") == jnp.dtype(
+        jnp.uint4
+    )
+    assert moe_adapter._parse_jax_dtype(
+        "float8_e4m3fn", arg_name="w_dtype"
+    ) == jnp.dtype(jnp.float8_e4m3fn)
+    assert moe_adapter._parse_acc_dtype("float32") == jnp.dtype(jnp.float32)
+    assert moe_adapter._parse_acc_dtype("bfloat16") == jnp.dtype(jnp.bfloat16)
+
+    with pytest.raises(ValueError, match="w_dtype"):
+        moe_adapter._parse_jax_dtype("fp8", arg_name="w_dtype")
+    with pytest.raises(ValueError, match="acc_dtype"):
+        moe_adapter._parse_acc_dtype("int32")
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_resolve_routing_moe_kwargs_passes_w_dtype_and_preserves_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(moe_adapter.modular, "routing_moe", _modern_routing_moe)
+    monkeypatch.setattr(moe_adapter.gmm_plan_lib, "RoutingGmmPlan", _FakeGmmPlan)
+    monkeypatch.setattr(moe_adapter.plan, "RoutingMoEPlan", _FakeMoEPlan)
+
+    base_plan = _FakeMoEPlan(
+        remote_scatter=True,
+        gmm_plan=_FakeGmmPlan(tile_m=64),
+    )
+    call_kwargs, fallback = moe_adapter._resolve_routing_moe_kwargs(
+        moe_plan=cast("RoutingMoEPlan", base_plan),
+        w_dtype=jnp.dtype(jnp.int4),
+        acc_dtype=jnp.dtype(jnp.float32),
+        storage_w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+    )
+    assert fallback is None
+    assert call_kwargs == {
+        "plan": _FakeMoEPlan(
+            remote_scatter=True,
+            gmm_plan=_FakeGmmPlan(acc_dtype=jnp.dtype(jnp.float32), tile_m=64),
+        ),
+        "w_dtype": jnp.dtype(jnp.int4),
+    }
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_resolve_routing_moe_kwargs_supports_generic_8bit_carrier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(moe_adapter.modular, "routing_moe", _modern_routing_moe)
+    monkeypatch.setattr(moe_adapter.gmm_plan_lib, "RoutingGmmPlan", _FakeGmmPlan)
+    monkeypatch.setattr(moe_adapter.plan, "RoutingMoEPlan", _FakeMoEPlan)
+
+    call_kwargs, fallback = moe_adapter._resolve_routing_moe_kwargs(
+        moe_plan=None,
+        w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=None,
+        storage_w_dtype=jnp.dtype(jnp.int8),
+    )
+    assert fallback is None
+    assert call_kwargs == {
+        "plan": None,
+        "w_dtype": jnp.dtype(jnp.float8_e4m3fn),
+    }
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_resolve_routing_moe_kwargs_falls_back_on_legacy_tokamax(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(moe_adapter.modular, "routing_moe", _legacy_routing_moe)
+    monkeypatch.setattr(moe_adapter.gmm_plan_lib, "RoutingGmmPlan", _FakeGmmPlan)
+    monkeypatch.setattr(moe_adapter.plan, "RoutingMoEPlan", _FakeMoEPlan)
+
+    call_kwargs, fallback = moe_adapter._resolve_routing_moe_kwargs(
+        moe_plan=None,
+        w_dtype=jnp.dtype(jnp.int4),
+        acc_dtype=None,
+        storage_w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+    )
+    assert fallback == jnp.dtype(jnp.int4)
+    assert call_kwargs == {
+        "moe_plan": _FakeMoEPlan(
+            gmm_plan=_FakeGmmPlan(acc_dtype=jnp.dtype(jnp.float32))
+        ),
+    }
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_resolve_routing_moe_kwargs_fp8_keeps_defaults_and_rejects_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(moe_adapter.modular, "routing_moe", _modern_routing_moe)
+
+    call_kwargs, fallback = moe_adapter._resolve_routing_moe_kwargs(
+        moe_plan=None,
+        w_dtype=None,
+        acc_dtype=None,
+        storage_w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+    )
+    assert call_kwargs == {"plan": None}
+    assert fallback is None
+
+    with pytest.raises(ValueError, match="same bitwidth"):
+        moe_adapter._resolve_routing_moe_kwargs(
+            moe_plan=None,
+            w_dtype=jnp.dtype(jnp.int4),
+            acc_dtype=None,
+            storage_w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        )
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_build_moe_w_dtype_cache_and_validation() -> None:
+    fn_default, _ = _build_ep_silu_moe(sequence_parallel=False)
+    fn_int4, _ = _build_ep_silu_moe(sequence_parallel=False, w_dtype="int4")
+    fn_int4_again, _ = _build_ep_silu_moe(sequence_parallel=False, w_dtype="int4")
+    assert fn_int4 is not fn_default
+    assert fn_int4 is fn_int4_again
+    with pytest.raises(ValueError, match="w_dtype"):
+        _build_ep_silu_moe(sequence_parallel=False, w_dtype="fp8")
+    with pytest.raises(ValueError, match="acc_dtype"):
+        _build_ep_silu_moe(sequence_parallel=False, acc_dtype="int32")
 
 
 # ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import torch
 import vllm.envs as vllm_envs
@@ -45,11 +45,30 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 
 
+@runtime_checkable
+class _RoutingMoEQuantMethod(Protocol):
+    """Optional quant-method contract exposing routing_moe weight metadata."""
+
+    def enable_routing_moe_weight_carrier(self) -> None:
+        """Pack weights in a carrier dtype supported by routing_moe."""
+        ...
+
+    @property
+    def routing_moe_weight_dtype(self) -> str | None:
+        """Logical weight dtype name when stored in a same-bitwidth carrier."""
+        ...
+
+    @property
+    def routing_moe_acc_dtype(self) -> str | None:
+        """Preferred Tokamax routing_gmm accumulator dtype name, or None."""
+        ...
+
+
 def _resolve_scale_ndim(quant_method: object) -> int | None:
     """Returns the runtime scale rank for supported MoE quant methods."""
     if isinstance(quant_method, UnquantizedFusedMoEMethod):
         return None
-    if isinstance(quant_method, Fp8MoEMethod):
+    if isinstance(quant_method, (Fp8MoEMethod, _RoutingMoEQuantMethod)):
         return 4
     raise NotImplementedError(
         f"qwen4_exp.moe: unsupported quantization method {type(quant_method).__name__}"
@@ -143,6 +162,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         # Want to avoid build pattern but because the kernel relies on mesh and
         # mesh is built during model loading time, the kernel cannot be
         # registered at module level like other local only kernels.
+        quant_method = experts.quant_method
+        w_dtype: str | None = None
+        acc_dtype: str | None = None
+        if isinstance(quant_method, _RoutingMoEQuantMethod):
+            quant_method.enable_routing_moe_weight_carrier()
+            w_dtype = quant_method.routing_moe_weight_dtype
+            acc_dtype = quant_method.routing_moe_acc_dtype
         self._moe, self._moe_output_complete = build_moe(
             mesh=mesh,
             ep_axis=ep_axis,
@@ -151,6 +177,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             sequence_parallel=sequence_parallel,
             scale_ndim=self._scale_ndim,
             remote_scatter=remote_scatter,
+            w_dtype=w_dtype,
+            acc_dtype=acc_dtype,
         )
 
     def _unsupported(self, hidden_size: int) -> str:
