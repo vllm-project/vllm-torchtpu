@@ -97,6 +97,22 @@ def _block_bytes(pool: np.ndarray, block: int) -> bytes:
     return pool[block * split : (block + 1) * split].tobytes()
 
 
+def _word_rows(pool: np.ndarray, block: int) -> bytes:
+    """A page in the staging word-row format, from its definition: entries
+    packed little-endian along the second-minor dim into 32-bit words, the
+    words in row-major order as rows of 128, each row as 4 byte planes."""
+    split = pool.shape[0] // NUM_BLOCKS
+    page = np.ascontiguousarray(pool[block * split : (block + 1) * split])
+    per_word = 4 // page.itemsize
+    raw = page.view(np.uint8).reshape(page.shape + (page.itemsize,))
+    raw = raw.reshape(
+        page.shape[:-2] + (page.shape[-2] // per_word, per_word) + raw.shape[-2:]
+    )
+    raw = np.moveaxis(raw, -3, -2)  # (..., words, lanes, per_word, itemsize)
+    words = np.ascontiguousarray(raw).reshape(-1, 128, 4)  # word rows, LE bytes
+    return np.ascontiguousarray(words.transpose(0, 2, 1)).tobytes()
+
+
 class _LegacyPath:
     """Today's path: one host slot per array per block, raw page copies."""
 
@@ -224,8 +240,15 @@ class TestStagingExactness(unittest.TestCase):
         layout = staged.layout
         self.assertEqual(len(row), layout.row_bytes)
         self.assertEqual(layout.row_bytes % (32 * 128), 0)
-        for pool, off, page in zip(pools, layout.offsets, layout.page_bytes):
-            self.assertEqual(row[off : off + page], _block_bytes(pool, 5))
+        formats = [wr is not None for wr in layout.word_rows]
+        # Every 1-, 2- and 4-byte page packs into words except the drafter's
+        # (one fp8 row per word row), which stays raw bytes.
+        self.assertEqual(formats, [True] * 5 + [False])
+        for pool, off, page, wr in zip(
+            pools, layout.offsets, layout.page_bytes, layout.word_rows
+        ):
+            want = _block_bytes(pool, 5) if wr is None else _word_rows(pool, 5)
+            self.assertEqual(row[off : off + page], want)
         self.assertEqual(
             row[layout.payload_bytes :], bytes(layout.row_bytes - layout.payload_bytes)
         )
@@ -278,6 +301,44 @@ class TestStagingExactness(unittest.TestCase):
         got = bad.load([dst[1], dst[0], *dst[2:]], [0], [5], [1])
         self.assertNotEqual(_block_bytes(got[0], 5), _block_bytes(pools[1], 3))
         self.assertNotEqual(_block_bytes(got[1], 5), _block_bytes(pools[0], 3))
+
+
+class TestStagingKernelsTrace(unittest.TestCase):
+    """The Pallas pack/unpack trace on any host (they run on TPU only;
+    tests/kernels/test_kv_staging.py checks their bytes there)."""
+
+    def test_pack_and_unpack_trace(self):
+        from vllm_torchtpu.kernels import kv_staging
+
+        geoms = [
+            ((NUM_BLOCKS, 16, 4, 1024), jnp.uint8),
+            ((NUM_BLOCKS, 17, 4, 128), jnp.uint8),
+            ((NUM_BLOCKS, 8, 128), jnp.float32),
+            ((NUM_BLOCKS, 128, 2, 4, 128), jnp.float8_e4m3fn),
+        ]
+        layout = rs.StagingLayout(
+            num_blocks=NUM_BLOCKS,
+            rows=8,
+            pools=tuple(
+                rs.PoolGeometry(
+                    shape=s, dtype=jnp.dtype(d).name, itemsize=jnp.dtype(d).itemsize
+                )
+                for s, d in geoms
+            ),
+        )
+        pools = [jax.ShapeDtypeStruct(s, d) for s, d in geoms]
+        staging = jax.ShapeDtypeStruct(layout.staging_shape, jnp.int8)
+        ids = jax.ShapeDtypeStruct((8,), jnp.int32)
+        jax.make_jaxpr(
+            lambda s, p, b, r: kv_staging.pack(
+                s, p, b, r, layout=layout, interpret=True
+            )
+        )(staging, pools, ids, ids)
+        jax.make_jaxpr(
+            lambda p, s, r, b: kv_staging.unpack(
+                p, s, r, b, layout=layout, interpret=True
+            )
+        )(pools, staging, ids, ids)
 
 
 class TestStagingHelpers(unittest.TestCase):

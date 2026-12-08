@@ -81,6 +81,10 @@ STAGING_MAX_CHUNK_PAIRS = 128
 STAGING_MAX_INTERMEDIATE_BYTES = 1 << 30
 _INT32_MAX_BYTES = (1 << 31) - 1
 
+# Version of the staging row's byte format (`WordRows`); pack and unpack
+# sides, and both legs of a P/D transfer, must agree on it.
+ROW_FORMAT = "word_rows_v1"
+
 # Internal ids of the staged parts handed to the manager; above any base job
 # id (vLLM counts those from 0).
 _PART_ID_BASE = 1 << 48
@@ -296,6 +300,40 @@ class PoolGeometry:
     def page_bytes(self, num_blocks: int) -> int:
         return self.split(num_blocks) * math.prod(self.shape[1:]) * self.itemsize
 
+    def word_rows(self, num_blocks: int) -> WordRows | None:
+        """The page as rows of 32-bit words, or None when its entries do not
+        pack into whole words along the second-minor dim or its minor dim is
+        not whole 128-lane rows (such a page is staged as its raw bytes)."""
+        page_shape = (self.split(num_blocks),) + tuple(self.shape[1:])
+        if self.itemsize not in (1, 2, 4) or page_shape[-1] % STAGING_LANES:
+            return None
+        per_word = 4 // self.itemsize
+        if page_shape[-2] % per_word:
+            return None
+        words_shape = page_shape[:-2] + (page_shape[-2] // per_word, page_shape[-1])
+        return WordRows(page_shape, words_shape)
+
+
+@dataclass(frozen=True)
+class WordRows:
+    """A page staged as rows of `STAGING_LANES` 32-bit words.
+
+    `words_shape` is the page with its 1- or 2-byte entries packed
+    little-endian into words along the second-minor dim, which is how the
+    TPU tiles them; its words, in row-major order, fill `num_rows` rows of
+    128. Word row `r` sits at the page's bytes `512 r + 128 j + l` (byte `j`
+    of lane `l`), i.e. it is row `r` of the staging row's `int8 [., 128]`
+    view bitcast to `uint32`. So a page moves to and from its staging row as
+    one DMA of its native buffer, never a byte shuffle.
+    """
+
+    page_shape: tuple[int, ...]
+    words_shape: tuple[int, ...]
+
+    @property
+    def num_rows(self) -> int:
+        return math.prod(self.words_shape) // STAGING_LANES
+
 
 @dataclass(frozen=True)
 class StagingLayout:
@@ -342,10 +380,21 @@ class StagingLayout:
     def staging_shape(self) -> tuple[int, int, int]:
         return (self.rows, self.row_bytes // STAGING_LANES, STAGING_LANES)
 
+    @functools.cached_property
+    def word_rows(self) -> tuple[WordRows | None, ...]:
+        """Per array, its word rows, or None for a raw-bytes page."""
+        return tuple(pool.word_rows(self.num_blocks) for pool in self.pools)
+
     def signature(self) -> str:
-        """Short stable digest of the geometry (op names, logs)."""
+        """Short stable digest of the geometry and row format (op names,
+        logs, the offload namespace)."""
         material = repr(
-            (self.num_blocks, self.rows, [(p.shape, p.dtype) for p in self.pools])
+            (
+                self.num_blocks,
+                self.rows,
+                [(p.shape, p.dtype) for p in self.pools],
+                ROW_FORMAT,
+            )
         )
         return hashlib.sha256(material.encode()).hexdigest()[:12]
 
@@ -385,17 +434,50 @@ def _from_bytes(b, n: int, pool: PoolGeometry, split: int):
     return jax.lax.bitcast_convert_type(b.reshape(shape), dtype)
 
 
+def _to_word_bytes(x, n: int, wr: WordRows):
+    """`(n * split, *page)` -> `(n, page_bytes)` int8 in `WordRows` order."""
+    import jax
+    import jax.numpy as jnp
+
+    x = x.reshape((n,) + wr.page_shape)
+    per_word = wr.page_shape[-2] // wr.words_shape[-2]
+    if per_word > 1:
+        x = x.reshape(x.shape[:-2] + (wr.words_shape[-2], per_word, x.shape[-1]))
+        x = jnp.moveaxis(x, -2, -1)
+    words = jax.lax.bitcast_convert_type(x, jnp.uint32).reshape(n, -1, STAGING_LANES)
+    b = jax.lax.bitcast_convert_type(words, jnp.int8)  # (n, rows, 128, 4)
+    return jnp.swapaxes(b, -1, -2).reshape(n, -1)
+
+
+def _from_word_bytes(b, n: int, pool: PoolGeometry, wr: WordRows):
+    """Inverse of `_to_word_bytes`: -> `(n * split, *page)` in the dtype."""
+    import jax
+    import jax.numpy as jnp
+
+    b = jnp.swapaxes(b.reshape(n, wr.num_rows, 4, STAGING_LANES), -1, -2)
+    words = jax.lax.bitcast_convert_type(b, jnp.uint32).reshape((n,) + wr.words_shape)
+    x = jax.lax.bitcast_convert_type(words, jnp.dtype(pool.dtype))
+    if pool.itemsize < 4:  # (n, *words_shape, entries per word)
+        x = jnp.moveaxis(x, -1, -2)
+    return x.reshape((n * wr.page_shape[0],) + tuple(pool.shape[1:]))
+
+
 def make_pack_fn(layout: StagingLayout) -> Callable:
     """`(staging, pools, blocks, rows) -> staging'`: row `rows[i]` of the
-    staging buffer gets every page of block `blocks[i]`, in layout order."""
+    staging buffer gets every page of block `blocks[i]`, in layout order:
+    a page with `WordRows` as its word rows, any other as its raw bytes."""
     import jax.numpy as jnp
 
     def pack(staging, pools, blocks, rows):
         n = blocks.shape[0]
         parts = []
-        for pool, geom in zip(pools, layout.pools):
+        for pool, geom, wr in zip(pools, layout.pools, layout.word_rows):
             split = geom.split(layout.num_blocks)
-            parts.append(_to_bytes(pool[_expand(blocks, split)], n))
+            pages = pool[_expand(blocks, split)]
+            if wr is None:
+                parts.append(_to_bytes(pages, n))
+            else:
+                parts.append(_to_word_bytes(pages, n, wr))
         pad = layout.row_bytes - layout.payload_bytes
         if pad:
             parts.append(jnp.zeros((n, pad), jnp.int8))
@@ -413,11 +495,14 @@ def make_unpack_fn(layout: StagingLayout) -> Callable:
         n = rows.shape[0]
         data = staging[rows].reshape(n, layout.row_bytes)
         out = []
-        for pool, geom, off, page in zip(
-            pools, layout.pools, layout.offsets, layout.page_bytes
+        for pool, geom, off, page, wr in zip(
+            pools, layout.pools, layout.offsets, layout.page_bytes, layout.word_rows
         ):
             split = geom.split(layout.num_blocks)
-            vals = _from_bytes(data[:, off : off + page], n, geom, split)
+            if wr is None:
+                vals = _from_bytes(data[:, off : off + page], n, geom, split)
+            else:
+                vals = _from_word_bytes(data[:, off : off + page], n, geom, wr)
             out.append(pool.at[_expand(blocks, split)].set(vals))
         return out
 
@@ -456,8 +541,14 @@ def _device_programs(layout: StagingLayout):
     import torch
     from torch_tpu._internal import pallas
 
-    pack_fn = make_pack_fn(layout)
-    unpack_fn = make_unpack_fn(layout)
+    from vllm_torchtpu.kernels import kv_staging
+
+    if kv_staging.supports(layout):
+        pack_fn = functools.partial(kv_staging.pack, layout=layout)
+        unpack_fn = functools.partial(kv_staging.unpack, layout=layout)
+    else:
+        pack_fn = make_pack_fn(layout)
+        unpack_fn = make_unpack_fn(layout)
     tag = layout.signature()
 
     def _pack(
