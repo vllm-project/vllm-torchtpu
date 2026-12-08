@@ -1277,24 +1277,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
 
-        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
-            fused_moe_decode,
-            fused_moe_decode_supported,
-        )
-
-        if fused_moe_decode_supported(self):
-            # Armed layer: the runner no longer runs the shared expert or the
-            # all-reduce, so this returns the reduced shared + routed sum.
-            return fused_moe_decode(self, layer, x, topk_weights, topk_ids)
-
         return fused_moe_gmm(**kwargs)
 
 
 def moe_owns_collectives() -> bool:
     """Whether the FP8 MoE takes its collectives from vLLM (the pipelined
-    collective-and-compute path, or the FP8 all-gather). apply_monolithic then
-    returns pipelined_fused_moe_gmm before the fused MoE decode branch, so the
-    decode kernel must not arm such a layer."""
+    collective-and-compute path, or the FP8 all-gather). Layers taking vLLM's
+    collectives stay on pipelined_fused_moe_gmm, so fused_moe_decode stands
+    down on them."""
     return enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
 
 
@@ -1698,14 +1688,20 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         weight = fresh_buffer(weight)
         weight_scale = fresh_buffer(weight_scale)
 
-        replace_parameter(
-            layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
-        )
+        # Rebind rather than replace_parameter, which copies a new tensor that
+        # fits into the parameter's existing storage: a weight quantized from a
+        # BF16 checkpoint would keep the BF16-sized buffer, and a reshaped
+        # tensor would be left in the old buffer, undoing fresh_buffer above.
+        layer.weight.data = weight
         if not keep_vllm_layout:
             setattr(layer, WEIGHT_FLIPPED_ATTR, True)
         if hasattr(layer, "weight_scale_inv"):
             delattr(layer, "weight_scale_inv")
-        replace_parameter(layer, "weight_scale", weight_scale)
+        if self.quant_config.is_checkpoint_fp8_serialized:
+            # Registered by create_weights.
+            layer.weight_scale.data = weight_scale
+        else:
+            replace_parameter(layer, "weight_scale", weight_scale)
         # Derive weight_block_size explicitly from weight_scale layout when
         # requant_block_size is unspecified.
         # Setting (1, weight.shape[1]) vs (weight.shape[0], 1) guarantees downstream

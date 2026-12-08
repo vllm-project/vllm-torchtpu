@@ -38,6 +38,7 @@ from vllm_torchtpu import (
     patch_registry,
     rope_in_graph_flag,
 )
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -64,6 +65,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -1118,6 +1120,9 @@ class TpuPlatform(Platform):
         _validate_peer_replay_config(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
+        # A malformed tpu_compile section fails here, where the config is first
+        # known, not in each worker that arms the options.
+        compile_options.get(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
@@ -1132,11 +1137,15 @@ class TpuPlatform(Platform):
             )
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for a non-bool in-graph RoPE or dense SP value.
+        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
-        additional_config_flags.additional_config_bool(
-            vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-        )
+        for key in (
+            additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
+            additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+        ):
+            additional_config_flags.additional_config_bool(vllm_config, key)
+        # Likewise for a non-bool CPU pinning value.
+        cpu_pinning.enabled(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
@@ -1329,6 +1338,7 @@ class TpuPlatform(Platform):
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
+        _validate_moe_remote_scatter(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -2041,6 +2051,27 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
             f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
             "which uses no draft model or auxiliary hidden states, is "
             "compatible)."
+        )
+
+
+# Text model types whose MoE block reads `tpu_moe_remote_scatter`.
+_MOE_REMOTE_SCATTER_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+
+
+def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it."""
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
+    ):
+        return
+    if vllm_config.model_config is None:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type not in _MOE_REMOTE_SCATTER_MODEL_TYPES:
+        logger.warning_once(
+            "tpu_moe_remote_scatter has no effect on model_type=%s "
+            "(only Qwen4Exp is supported).",
+            model_type,
         )
 
 

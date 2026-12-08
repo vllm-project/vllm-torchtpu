@@ -85,11 +85,12 @@ def _opted_in_impl(monkeypatch, tiles):
 
 def _config():
     return SimpleNamespace(
+        model_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=8,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=2,
-        )
+        ),
     )
 
 

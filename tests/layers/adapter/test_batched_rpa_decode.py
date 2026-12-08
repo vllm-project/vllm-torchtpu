@@ -279,10 +279,7 @@ def registered(monkeypatch):
         out.append((name, wrapped_fn))
         return _FakeOp()
 
-    real = attention.pallas
-    monkeypatch.setattr(
-        attention, "pallas", SimpleNamespace(jax_op=fake_jax_op, pallas=real.pallas)
-    )
+    monkeypatch.setattr(attention, "pallas", SimpleNamespace(jax_op=fake_jax_op))
     return out
 
 
