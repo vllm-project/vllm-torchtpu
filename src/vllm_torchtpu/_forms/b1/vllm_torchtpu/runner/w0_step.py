@@ -1170,16 +1170,17 @@ class Pending:
 @dataclasses.dataclass
 class ShadowPrep:
     """A shadow step's work before entry (``W0._shadow_prepare``): the GDN
-    fill inputs, the saved GDN span pages (device; ``used`` the host's), gate
-    4's sample and before-checksums, the host operands with their times and
-    upload, and the KV and key spans (host, and device: ``key_dev`` (part,
-    pages, first rows, spans compared, layers) a key part) whose bytes the
-    buffers hold."""
+    fill inputs, the saved GDN span pages (device; ``gdn_pages`` the host's,
+    layer-major over every request slot, -1 where unused), gate 4's sample
+    and before-checksums, the host operands with their times and upload, and
+    the KV and key spans (host, and device: ``key_dev`` (part, pages, first
+    rows, the indices of the spans compared, layers) a key part) whose bytes
+    the buffers hold."""
 
     indices: list
     read: Any
     pages: Any
-    used: np.ndarray
+    gdn_pages: np.ndarray
     rb_pages: Any
     rb_before: Any
     arrays: Any
@@ -2443,7 +2444,7 @@ class W0:
         if not entered:
             return None
         pages, rb_pages, rb_before = sp.pages, sp.rb_pages, sp.rb_before
-        indices, read, used, host_pack = sp.indices, sp.read, sp.used, sp.host_pack
+        indices, read, host_pack = sp.indices, sp.read, sp.host_pack
         kv, keys, key_dev = self.kv, self.keys, sp.key_dev
         kv_pages, kv_pages_d, kv_rows_d = sp.kv_pages, sp.kv_pages_d, sp.kv_rows_d
         if planted == "stale":
@@ -2501,19 +2502,19 @@ class W0:
                 (
                     kv.cls.name,
                     kv_stats,
-                    int((kv_pages >= 0).sum()),
+                    np.nonzero(kv_pages >= 0)[0],
                     [name for name, _, _ in kv.cls.regions],
                     int(kv.buf.shape[1] * kv.buf.shape[2]),
                 )
             )
         key_rows = []
-        for part, pd, rd, used_k, lay in key_dev:
+        for part, pd, rd, at, lay in key_dev:
             key_rows.append(
                 (
                     f"{keys.cls.name}.{part.name}",
                     part.compare(self.pool, part.buf, pd, rd),
                     lay,
-                    used_k,
+                    at,
                     tuple(k for k, _ in part.row_spec),
                 )
             )
@@ -2539,6 +2540,11 @@ class W0:
                 f"{ENV}: the sink compare would read {int(sink_w.shape[0])} rows, past "
                 f"the step's {int(self.binding.rows)}"
             )
+        # Each class's compare stats hold a row per span slot, zeros where the
+        # slot is unused: the GDN spans lie layer-major over every request
+        # slot and the KV spans pair-major over the table's width, so the
+        # used spans are picked by index, not as the first rows.
+        gdn_at = np.nonzero(sp.gdn_pages >= 0)[0]
         verdict = w0_check.shadow_verdict(
             mixed=mixed,
             streams=streams,
@@ -2547,15 +2553,21 @@ class W0:
             written=[
                 (
                     "gdn",
-                    stats.cpu().numpy(),
-                    int(used.size),
+                    stats.cpu().numpy()[gdn_at],
+                    int(gdn_at.size),
                     w0_check.region_bounds(self.gdn_class.regions),
                 )
             ],
             live_rows=live_rows,
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],
-            planes=[(n, st.cpu().numpy(), u, nm, b) for n, st, u, nm, b in planes],
-            row_norms=[(n, st.cpu().numpy(), ly, u, k) for n, st, ly, u, k in key_rows],
+            planes=[
+                (n, st.cpu().numpy()[at], int(at.size), nm, b)
+                for n, st, at, nm, b in planes
+            ],
+            row_norms=[
+                (n, st.cpu().numpy()[at], ly[at], int(at.size), k)
+                for n, st, ly, at, k in key_rows
+            ],
             sink_lens=[c + self.k + 1 for c in d.ctx for _ in range(self.k + 1)],
             sink_ratio=self.binding.ratio,
         )
@@ -2641,7 +2653,7 @@ class W0:
             # The compare reads the live slots' spans; the pad slots' ring
             # spans (layer -1, after them) are saved and restored only, since
             # no request's state is in them (Flash Ruling 208 L961 (ii)).
-            key_dev.append((part, pd, rd, int((lay >= 0).sum()), lay))
+            key_dev.append((part, pd, rd, np.nonzero(lay >= 0)[0], lay))
         t_pack = time.perf_counter_ns()
         host_pack = self._upload(arrays)
         pack_span = (t_pack, time.perf_counter_ns())
@@ -2670,7 +2682,7 @@ class W0:
                 indices=indices,
                 read=read,
                 pages=pages,
-                used=pages_h[pages_h >= 0],
+                gdn_pages=pages_h,
                 rb_pages=rb_pages,
                 rb_before=rb_before,
                 arrays=arrays,
@@ -2885,7 +2897,7 @@ class W0:
             r: np.zeros(rows, bool) for r in ("gdn_pool", "qsa_pool", "qsai_cpool")
         }
         spans = dict.fromkeys(named, 0)
-        gdn = int((sp.used == 0).sum())
+        gdn = int((sp.gdn_pages == 0).sum())
         named["gdn_pool"][:] = gdn > 0
         spans["gdn_pool"] = gdn
         at = sp.kv_pages == 0

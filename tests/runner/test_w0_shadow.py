@@ -408,6 +408,37 @@ def test_a_shadow_step_after_the_plants_passes_again(monkeypatch, cpu):
     assert [v[2] for v in w.verdicts] == [*KINDS, None]
 
 
+def test_written_check_reads_every_used_span_slot(monkeypatch, cpu):
+    """The GDN spans lie layer-major over every request slot, so at 3 live
+    of 4 slots the used spans are slots 0-2 of each layer, not the first six
+    stats rows: the program's state of request 2 at layer g2 (page 13, slot
+    6) twice stock's fails the written check. Control: the first six rows
+    (layer g1's four slots and g2's first two) hold no difference."""
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule())
+    step = f.step
+
+    def doubled(*a, **k):
+        out = step(*a, **k)
+        f.pool[13] = (f.pool[13].view(torch.float32) * 2).view(torch.int32)
+        return out
+
+    w._step = doubled
+    stats = []
+    compare = w.compare_program
+    w.compare_program = lambda *a: stats.append(compare(*a)) or stats[-1]
+    seen = _verdict_spy(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    v = seen["v"]
+    assert not v.passed
+    assert any(r.startswith("written gdn region 0") for r in v.reasons), v.reasons
+    assert torch.equal(f.pool, f.stock_only())
+    (st,) = stats
+    old = w0_step.w0_check.region_errors(st.numpy(), 6, len(REGIONS))
+    assert all(e["max_rel"] == 0.0 for e in old)
+    assert st.numpy()[6, 0] > 0
+
+
 def test_shadow_step_refuses_duplicate_pages(monkeypatch, cpu):
     f = Fixture([[3, 5, 3, 30], [9, 11, 13, 31]])
     w = _w0(f, Schedule())
