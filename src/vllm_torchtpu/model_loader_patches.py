@@ -825,6 +825,9 @@ class ExpertParamStager:
     def flush_all(self) -> None:
         for param, _ in list(self._staged.values()):
             self.flush(param)
+        # The stand-in pool's host buffers are no longer needed once every
+        # parameter is on the device; drop them so the allocator can return them.
+        self._pool.clear()
 
     def __len__(self) -> int:
         return len(self._staged)

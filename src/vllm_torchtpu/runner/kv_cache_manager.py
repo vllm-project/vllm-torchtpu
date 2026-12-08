@@ -228,6 +228,7 @@ class KVCacheManager:
         )
         backend_cls = TpuPlatform._find_non_ssm_backend(self.runner.vllm_config)
         block_size = self.runner.vllm_config.cache_config.block_size
+        self.runner.block_size = block_size
         cache_dtype_str = self.runner.vllm_config.cache_config.cache_dtype
 
         has_attention = any(

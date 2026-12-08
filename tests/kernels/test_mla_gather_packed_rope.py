@@ -225,6 +225,9 @@ CONFIGS = {
     "served_levers_q_rope": dict(
         levers=SERVED_LEVERS + ("q128",), widths=(256, 384), q_rope=True
     ),
+    "served_levers_width_192": dict(
+        levers=SERVED_LEVERS + ("q128",), widths=(192, 256, 384), q_rope=True
+    ),
     "no_levers": dict(levers=(), widths=(), q_rope=False),
 }
 
