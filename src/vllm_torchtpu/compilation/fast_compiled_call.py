@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L4 D98: direct cache-entry dispatch for the per-step compiled helpers.
+"""Direct cache-entry dispatch for per-step compiled TPU helpers.
 
-Every decode step dispatches a dozen ``torch.compile(backend="tpu",
-fullgraph=True, dynamic=False)`` helpers. Each call pays Dynamo's frame:
-``compile_wrapper`` / ``_fn``, the config context, the eval-frame callback,
-the C cache lookup and guard evaluation, then the transformed frame (MM FD-H,
-``mm/reports/lane_host.md``: about 85-105 us of a 294-318 us dispatch). This
-module skips everything above the transformed frame:
+Every decode step dispatches multiple ``torch.compile(backend="tpu",
+fullgraph=True, dynamic=False)`` helpers. Each call pays Dynamo's frame
+overhead: ``compile_wrapper`` / ``_fn``, the config context, the eval-frame
+callback, the C cache lookup and guard evaluation, then the transformed frame.
+This module skips everything above the transformed frame:
 
 * ``VLLM_TPU_FAST_COMPILED_CALL=1``: ``torch.compile`` is hooked so that an
   eligible plain function (backend "tpu", fullgraph, dynamic=False, no
@@ -34,17 +33,13 @@ module skips everything above the transformed frame:
   a ``guard_filter_fn`` that drops only the GLOBAL_STATE guard (grad mode,
   num_threads, autocast, ...), so warm-up entries are reused when the serving
   thread's global state differs. The graphs are unchanged.
-* ``VLLM_TPU_FAST_CALL_LOG_EVERY=N``: with the fast call on, each rank logs a
-  ``D98FAST`` engagement line every N runner steps (``step_tick``).
+* ``VLLM_TPU_FAST_CALL_LOG_EVERY=N``: with the fast call on, each rank logs an
+  engagement line every N runner steps (``step_tick``).
 * ``VLLM_TPU_FAST_CALL_HELPERS=1``: also treat the helper-cache backends
   (``compilation/helper_cache.backend``, which compile like "tpu") as
   eligible, so ``helper_compile`` helpers take both options above too.
 
 All flags are host-only and listed in ``_TPU_COMPILE_ENV_IGNORED``.
-
-Credit: IX ``QX_FAST_COMPILED_CALL``, ``VLLM_TPU_T3_GUARD_MEMO`` and
-``QX_TPU_DROP_GLOBAL_STATE_GUARD`` (ix scratch/l7b/treeA
-src/vllm_torchtpu/_qx_fastcall.py); MM FD-H option D measurements.
 """
 
 from __future__ import annotations
@@ -626,6 +621,11 @@ def install(
             "(VLLM_TPU_FAST_CALL_HELPERS)"
         )
     changed = False
+    # Hook torch.compile globally (opt-in only; make_hook filters strictly to
+    # eligible plain vllm_torchtpu functions) because helpers across runner,
+    # metadata, and spec-decode modules are decorated directly with
+    # @torch.compile(backend="tpu", ...) at import time before patch_registry
+    # stages run, and Dynamo provides no per-module dispatch extension point.
     if not getattr(torch.compile, "_d98_hook", False):
         torch.compile = make_hook(torch.compile, fast, drop_global_state)
         changed = True
