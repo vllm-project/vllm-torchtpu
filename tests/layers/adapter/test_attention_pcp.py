@@ -55,14 +55,14 @@ def _vllm_config(pcp_size=2, interleave_size=4):
     )
 
 
-def _impl(kv_cache_dtype="bfloat16", **kwargs):
+def _impl(kv_cache_dtype="bfloat16", head_size=128, sliding_window=None, **kwargs):
     return PallasAttentionBackendImpl(
         num_heads=2,
-        head_size=128,
+        head_size=head_size,
         scale=1.0,
         num_kv_heads=1,
         alibi_slopes=None,
-        sliding_window=None,
+        sliding_window=sliding_window,
         kv_cache_dtype=kv_cache_dtype,
         **kwargs,
     )
@@ -224,6 +224,7 @@ def test_forward_routes_pcp_decode_metadata_to_streaming_kernel(
         ({"sinks": torch.zeros(2)}, "attention sinks"),
         ({"logits_soft_cap": 30.0}, "logits soft cap"),
         ({"kv_sharing_target_layer_name": "shared"}, "skip_kv_update"),
+        ({"use_causal_mask": False}, "non-causal attention"),
     ],
 )
 def test_forward_rejects_unsupported_pcp_streaming_features(
@@ -239,15 +240,24 @@ def test_forward_rejects_unsupported_pcp_streaming_features(
         _impl(**impl_kwargs).forward(_layer(), query, key, value, kv_cache, metadata)
 
 
-@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("impl_kwargs", "expected_message"),
+    [
+        ({"logits_soft_cap": 30.0}, "logits soft cap"),
+        ({"head_size": 64}, "head_size == 64"),
+        ({"sliding_window": 128}, "sliding window"),
+    ],
+)
 def test_initialize_kernel_rejects_unsupported_pcp_streaming_features(
-    vllm_config_context,
+    impl_kwargs,
+    expected_message,
+    cpu_vllm_config_context,
 ):
     with (
         set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
-        pytest.raises(NotImplementedError, match="logits soft cap"),
+        pytest.raises(NotImplementedError, match=expected_message),
     ):
-        _impl(logits_soft_cap=30.0).initialize_kernel(_layer())
+        _impl(**impl_kwargs).initialize_kernel(_layer())
 
 
 @pytest.mark.tpu_test
@@ -582,6 +592,41 @@ def test_pcp_hnd_layout_requires_custom_backend_and_fp8(hnd_vllm_config_context)
         _batched_impl()._validate_pcp_streaming_support(False)
 
     _batched_impl(kv_cache_dtype="fp8_e4m3")._validate_pcp_streaming_support(False)
+
+
+def test_pcp_streaming_rejects_non_causal_layers():
+    # The streaming kernel takes no causal flag, so a non-causal layer (e.g. a
+    # DFlash draft) would silently run causal attention.
+    impl = PallasAttentionBackendImpl.__new__(PallasAttentionBackendImpl)
+    impl.kv_layout = KVLayout.HEAD_ALONG_SUBLANE
+    impl.head_size = 128
+    impl.sliding_window = None
+    impl.sinks = None
+    impl.logits_soft_cap = None
+    impl.use_causal_mask = False
+    with pytest.raises(NotImplementedError, match="non-causal attention"):
+        impl._validate_pcp_streaming_support(skip_kv_update=False)
+    impl.use_causal_mask = True
+    impl._validate_pcp_streaming_support(skip_kv_update=False)
+
+
+def test_initialize_kernel_rejects_non_causal_layers_under_dcp(
+    cpu_vllm_config_context,
+):
+    # The DCP kernels take no causal flag, so a non-causal layer (e.g. a DFlash
+    # draft) would silently run causal attention.
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=2
+        ),
+    )
+    impl = _impl(use_causal_mask=False)
+    with (
+        set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=vllm_config),
+        pytest.raises(NotImplementedError, match="non-causal layers"),
+    ):
+        impl.initialize_kernel(_layer())
 
 
 def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrapper(
@@ -946,12 +991,14 @@ _BM_LAYOUT = BlockMajorPoolLayout(
 _BM_POOL_INDEX = 1
 
 
-def _reset_kernel_registry(monkeypatch):
+def _reset_kernel_registry(monkeypatch, mesh_selection=None):
+    """Empty the shared registry. Each build gets a new mesh unless
+    `mesh_selection` is given, which every build then shares."""
     monkeypatch.setattr(PallasAttentionBackendImpl, "_kernel_registry", {})
     monkeypatch.setattr(
         PallasAttentionBackendImpl,
         "_select_kernel_mesh",
-        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+        staticmethod(lambda _mesh, _pcp: mesh_selection or (object(), object(), None)),
     )
 
 
@@ -1057,6 +1104,101 @@ def test_build_rpa_kernel_keys_the_registry_on_block_major(
     assert "block_major" not in lm_fn.keywords
     assert bm_fn.keywords["block_major"] is True
     assert bm_fn.func is impl._kernel_entry
+
+
+def _build_capturing_prefill_stage(monkeypatch, impl):
+    """Build the layer's kernel, returning each wrapped entry it registers."""
+    registered = []
+
+    class FakeOp:
+        def register_fake(self, _fake_impl):
+            pass
+
+    def fake_jax_op(_name, wrapped_fn, **_kwargs):
+        registered.append(wrapped_fn)
+        return FakeOp()
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.pallas.jax_op", fake_jax_op
+    )
+    with set_vllm_model_wrapper_context(
+        mesh=_mesh(), vllm_config=_vllm_config(pcp_size=1)
+    ):
+        impl.rpa_kernel = impl._build_rpa_kernel(None, None, None)
+    return registered
+
+
+@pytest.mark.parametrize(
+    "kernel_entry", [None, _pallas_rpa_kernel_local], ids=["v3_sharded", "v3_local"]
+)
+def test_build_rpa_kernel_binds_the_prefill_stage(
+    monkeypatch, cpu_vllm_config_context, kernel_entry
+):
+    # DFlash routes rows to the PREFILL stage when `fixed_length_stage` says
+    # so; the kernel must be bound with that same size, or RPA v3 skips them.
+    impl = _impl()
+    if kernel_entry is not None:
+        impl._kernel_entry = kernel_entry
+    impl.chunk_prefill_size = 16
+    _reset_kernel_registry(monkeypatch)
+
+    (fn,) = _build_capturing_prefill_stage(monkeypatch, impl)
+
+    assert fn.keywords["chunk_prefill_size"] == 16
+    assert impl.fixed_length_stage(16) == "prefill"
+    assert impl.fixed_length_stage(5) is None
+
+
+@pytest.mark.parametrize(
+    "make_impl",
+    [_batched_impl, lambda: _impl(head_size=64)],
+    ids=["batched", "hd64"],
+)
+def test_build_rpa_kernel_binds_no_prefill_stage_without_support(
+    monkeypatch, cpu_vllm_config_context, make_impl
+):
+    impl = make_impl()
+    impl.chunk_prefill_size = 16
+    _reset_kernel_registry(monkeypatch)
+
+    (fn,) = _build_capturing_prefill_stage(monkeypatch, impl)
+
+    assert "chunk_prefill_size" not in fn.keywords
+    assert impl.fixed_length_stage(16) is None
+
+
+def test_build_rpa_kernel_keys_the_registry_on_the_prefill_stage(
+    monkeypatch, cpu_vllm_config_context
+):
+    # The registry is shared by all layers. Build every layer on one mesh, so
+    # only `chunk_prefill_size` tells their registry keys apart.
+    _reset_kernel_registry(monkeypatch, mesh_selection=(object(), object(), None))
+
+    def build(chunk_prefill_size):
+        impl = _impl()
+        impl.chunk_prefill_size = chunk_prefill_size
+        return impl, _build_capturing_prefill_stage(monkeypatch, impl)
+
+    with_stage, (with_stage_fn,) = build(16)
+    without_stage, (without_stage_fn,) = build(None)
+    # A layer without the stage must not reuse the op that has it.
+    assert with_stage_fn.keywords["chunk_prefill_size"] == 16
+    assert "chunk_prefill_size" not in without_stage_fn.keywords
+    assert without_stage.rpa_kernel is not with_stage.rpa_kernel
+    assert len(PallasAttentionBackendImpl._kernel_registry) == 2
+    assert with_stage.fixed_length_stage(16) == "prefill"
+    assert without_stage.fixed_length_stage(16) is None
+
+    # Another layer with the same stage reuses the registered op.
+    again, registered = build(16)
+    assert registered == []
+    assert again.rpa_kernel is with_stage.rpa_kernel
+
+    # A layer whose size changes builds again rather than keeping its cached
+    # kernel, and gets the matching registered op.
+    with_stage.chunk_prefill_size = None
+    assert _build_capturing_prefill_stage(monkeypatch, with_stage) == []
+    assert with_stage.rpa_kernel is without_stage.rpa_kernel
 
 
 @pytest.mark.parametrize("pcp", [4, 16])
