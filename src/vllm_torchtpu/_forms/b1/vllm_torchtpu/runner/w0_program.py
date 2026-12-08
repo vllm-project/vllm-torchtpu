@@ -76,6 +76,7 @@ import torch
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import w0_interface as wi
+from vllm_torchtpu.runner import w0_weights as ww
 
 logger = init_logger(__name__)
 
@@ -827,12 +828,10 @@ class StepServeProgram:
         return {n: to_torch(a, device) for n, a in got.items()}
 
     def check_win(self, got: dict, attn: dict, tensors: Any, folds: dict) -> int:
-        """Each folding QSA kind's packed in-projection, layer by layer,
-        against the engine's rows at Compare's ``qsa_win_columns`` (the
-        other members' gates where the fold reads them). Returns the blocks
-        checked."""
-        from vllm_torchtpu.runner import w0_weights as ww
-
+        """Each folding QSA kind's packed in-projection, layer by layer, read
+        back to its raw columns (``win_reader``) and checked against the
+        engine's rows at Compare's ``qsa_win_columns`` (the other members'
+        gates where the fold reads them). Returns the blocks checked."""
         db = self.serve.db
         hidden = self.spec.binding.hidden
         checked = 0
@@ -840,11 +839,37 @@ class StepServeProgram:
             cfg = db.qcfgs[c]
             p, group = tensors.members(world)
             blocks = self.win_columns(c, p)
+            read, form = self.win_reader(c, hidden)
             win = np.asarray(got[f"win:{c}"])
             for o, li in enumerate(self.serve.layers_by_kind[c]):
                 rows = ww.win_sources(tensors, attn[li], li, group, cfg.heads, cfg.hd)
-                checked += ww.check_win_columns(win[o], blocks, rows, hidden, li)
+                try:
+                    checked += ww.check_raw_columns(read(win[o]), blocks, rows, li)
+                except ww.W0WeightError as e:
+                    raise ww.W0WeightError(f"{e} (win:{c} read {form})") from e
         return checked
+
+    def win_reader(self, c: str, hidden: int):
+        """(read, form): ``read`` takes one layer of QSA kind ``c``'s packed
+        in-projection (``win:<c>`` at one ordinal, ``[blocks, tk, tn]``) to
+        its raw columns ``[hidden, N]``, where Compare's ``qsa_win_columns``
+        names its column blocks; ``form`` names the reading. The operand
+        holds its N-blocks in the build's order: ``StepServe.win_raw`` reads
+        them back where the snapshot has it; else, where DENSE ``in_defer``
+        lays the in-projection in two items, block ``j`` holds the raw
+        columns of ``db.in_slabs``' run ``j`` at ``tn_in_qsa`` (the blocks
+        that hold the index's columns first); else the blocks are in column
+        order (``w0_weights.untile``)."""
+        serve, db = self.serve, self.serve.db
+        if hasattr(serve, "win_raw"):
+            return (lambda op: serve.win_raw(c, op)), "by StepServe.win_raw"
+        if hasattr(db, "in_defer") and db.in_defer(c):
+            runs, _ = db.in_slabs(c, int(db.dense["tn_in_qsa"]))
+            first = [int(r[0]) for r in runs]
+            return (
+                lambda op: ww.raw_columns(op, hidden, runs)
+            ), f"at in_slabs' column runs from {first}"
+        return (lambda op: ww.untile(op, hidden)), "in column order"
 
     def win_columns(self, c: str, p: int) -> list:
         sw = importlib.import_module("bottomup.compose.step_weights")

@@ -200,6 +200,35 @@ def test_untile_inverts_the_tile_order():
         assert np.array_equal(ww.untile(_tile(w, tk, tn), 8), w)
 
 
+def _run_slabs(w, runs, tk, tn):
+    """Compare's DenseC.operand under col_slabs on numpy (its rule, for the
+    test): N-block g holds columns ``runs[g]`` padded to tn, as K-slabs of
+    tk, K-block inner."""
+    k = w.shape[0]
+    return np.concatenate(
+        [
+            np.pad(w[:, c : c + n], ((0, 0), (0, tn - n))).reshape(k // tk, tk, tn)
+            for c, n in runs
+        ]
+    )
+
+
+def test_raw_columns_reads_each_block_at_its_column_run():
+    w = np.arange(8 * 14, dtype=np.float32).reshape(8, 14)
+    runs = ((8, 4), (4, 4), (0, 4), (12, 2))
+    for tk in (8, 4):
+        assert np.array_equal(ww.raw_columns(_run_slabs(w, runs, tk, 4), 8, runs), w)
+    in_order = ((0, 4), (4, 4), (8, 4), (12, 2))
+    t = _run_slabs(w, in_order, 4, 4)
+    assert np.array_equal(ww.raw_columns(t, 8, in_order), ww.untile(t, 8)[:, :14])
+    # Control: the same operand read in column order is another matrix.
+    assert not np.array_equal(ww.untile(_run_slabs(w, runs, 8, 4), 8)[:, :14], w)
+    with pytest.raises(ww.W0WeightError, match="does not hold the column runs"):
+        ww.raw_columns(_run_slabs(w, runs, 8, 4)[:3], 8, runs)
+    with pytest.raises(ww.W0WeightError, match="does not hold the column runs"):
+        ww.raw_columns(_run_slabs(w, runs, 8, 4), 8, ((0, 5), (5, 4), (9, 4), (13, 1)))
+
+
 HEADS, HD, HW = 2, 4, 8
 
 
