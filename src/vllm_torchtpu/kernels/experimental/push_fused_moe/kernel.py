@@ -1871,8 +1871,24 @@ def build_push_moe_kernel(**kwargs):
     return fn
 
 
+def combine_needs_pregather(slots: int, mirror_entries: int, smem_bytes: int) -> bool:
+    """Stage coefficients when the scalar-prefetch operands cannot fit.
+
+    The unguarded kernel keeps position, mirror index and weight per slot,
+    plus the full scale mirror.
+    """
+    return (3 * slots + mirror_entries) * 4 > smem_bytes
+
+
 def _build_combine_fs_kernel(
-    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype
+    *,
+    t_local,
+    topk,
+    hidden,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    pregather=False,
 ):
     """out[i] = sum_k scales[scl[i, k]] * w[i, k] * arrivals[pos[i, k]].
 
@@ -1895,19 +1911,34 @@ def _build_combine_fs_kernel(
     groups = tb // gt
     lanes = HIDDEN_LANE_BLOCK
 
-    def kernel(
-        pos_sm,
-        scl_sm,
-        tw_sm,
-        scales_sm,
-        arr_hbm,
-        out_hbm,
-        rows_vm,
-        tile_vm,
-        out_vm,
-        row_sems,
-        out_sems,
-    ):
+    n_scalar = 1 if pregather else 4
+    # Adapted from sgl-project/sglang-torchtpu 288e51ec: gather before the
+    # call and stage only the current block. Keep epic's row DMA schedule.
+    n_coef = pl.cdiv(tb * topk, lanes) * lanes
+
+    def kernel(*refs):
+        scalars, refs = refs[:n_scalar], refs[n_scalar:]
+        pos_sm = scalars[0]
+        arr_hbm, *refs = refs
+        if pregather:
+            coef_hbm, *refs = refs
+        out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems, *scratch = refs
+        if pregather:
+            coef_sm, coef_sems, *scratch = scratch
+
+        def start_tables(step, parity):
+            if pregather:
+                pltpu.make_async_copy(
+                    coef_hbm.at[pl.ds(step * n_coef, n_coef)],
+                    coef_sm.at[pl.ds(parity * n_coef, n_coef)],
+                    coef_sems.at[parity],
+                ).start()
+
+        def wait_tables(parity):
+            if pregather:
+                ref = coef_sm.at[pl.ds(parity * n_coef, n_coef)]
+                pltpu.make_async_copy(ref, ref, coef_sems.at[parity]).wait()
+
         def start_row(base, parity, i, k):
             # Alternate queues by slot: this kernel is one 4 KiB descriptor per
             # arrival row and an in-order queue retires descriptors at a fixed
@@ -1925,7 +1956,10 @@ def _build_combine_fs_kernel(
             acc = None
             for k in range(topk):
                 idx = (base + i) * topk + k
-                c_val = scales_sm[scl_sm[idx]] * tw_sm[idx]
+                if pregather:
+                    c_val = coef_sm[parity * n_coef + i * topk + k]
+                else:
+                    c_val = scalars[3][scalars[1][idx]] * scalars[2][idx]
                 term = rows_vm[parity, k * tb + i].astype(jnp.float32) * c_val
                 acc = term if acc is None else acc + term
             tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
@@ -1949,6 +1983,9 @@ def _build_combine_fs_kernel(
                     out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
                 ).wait()
 
+            wait_tables(parity)
+            start_tables(nxt // tb, npar)
+
             def one_chunk(chunk, carry):
                 for u in range(COMBINE_CHUNK):
                     i = chunk * COMBINE_CHUNK + u
@@ -1959,9 +1996,8 @@ def _build_combine_fs_kernel(
 
             lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
             for g in range(groups):
-                out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
-                    gt, hidden
-                )
+                value = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
+                out_vm[parity, pl.ds(g * gt, gt)] = value
             pltpu.make_async_copy(
                 out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
             ).start()
@@ -1972,6 +2008,7 @@ def _build_combine_fs_kernel(
             return carry
 
         for p in range(COMBINE_LEAD):
+            start_tables(p, p)
             for i in range(tb):
                 for k in range(topk):
                     start_row(p * tb, p, i, k)
@@ -1979,6 +2016,7 @@ def _build_combine_fs_kernel(
         # The last COMBINE_LEAD steps re-start the final step's rows into the
         # buffers the loop no longer reads; drain them, and the stores.
         for p in range(COMBINE_LEAD):
+            wait_tables(p)
             pltpu.make_async_copy(rows_vm.at[p], rows_vm.at[p], row_sems.at[p]).wait()
         for p in range(COMBINE_PARITIES):
             pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
@@ -1987,8 +2025,8 @@ def _build_combine_fs_kernel(
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=4,
-            in_specs=[hbm],
+            num_scalar_prefetch=n_scalar,
+            in_specs=[hbm] * (1 + pregather),
             out_specs=hbm,
             scratch_shapes=(
                 pltpu.VMEM(
@@ -1998,6 +2036,14 @@ def _build_combine_fs_kernel(
                 pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                *(
+                    (
+                        pltpu.SMEM((COMBINE_PARITIES * n_coef,), jnp.float32),
+                        pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                    )
+                    if pregather
+                    else ()
+                ),
             ),
             grid=(),
         ),
@@ -2005,18 +2051,22 @@ def _build_combine_fs_kernel(
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
-        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}_p{COMBINE_PARITIES}_fs",
+        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}_p{COMBINE_PARITIES}_fs"
+        + ("_pg" if pregather else ""),
     )
 
     def fn(arrivals, arrival_scales, scl, topk_weights, pos):
-        # Every table flattens TOKEN-major, like v2's combine.
-        return call(
-            pos.astype(jnp.int32).reshape(-1),
-            scl.astype(jnp.int32).reshape(-1),
-            topk_weights.astype(jnp.float32).reshape(-1),
-            arrival_scales.astype(jnp.float32).reshape(-1),
-            arrivals,
-        )
+        scales = arrival_scales.astype(jnp.float32).reshape(-1)
+        weights = topk_weights.astype(jnp.float32).reshape(-1)
+        indices = scl.astype(jnp.int32).reshape(-1)
+        scalars = (pos.astype(jnp.int32).reshape(-1),)
+        inputs = (arrivals,)
+        if pregather:
+            coef = (scales[indices] * weights).reshape(steps, tb * topk)
+            inputs += (jnp.pad(coef, ((0, 0), (0, n_coef - tb * topk))).reshape(-1),)
+        else:
+            scalars += (indices, weights, scales)
+        return call(*scalars, *inputs)
 
     return fn
 
