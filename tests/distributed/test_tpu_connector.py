@@ -7794,20 +7794,112 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert "destination" not in worker._failed_recving
 
 
-def test_token_pcp_size_uses_pcp_splits_tokens():
+def test_token_pcp_size_uses_pcp_splits_tokens(monkeypatch):
+    from vllm_torchtpu.distributed import pcp as pcp_mod
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _token_pcp_size
-    from vllm_torchtpu.distributed.pcp import (
-        _WHOLE_STEP_PCP_ARCHS,
-        register_whole_step_pcp_architectures,
-    )
 
+    monkeypatch.setattr(
+        pcp_mod, "_WHOLE_STEP_PCP_ARCHS", set(pcp_mod._WHOLE_STEP_PCP_ARCHS)
+    )
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(architecture="WholeStepPcpTestArch"),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=4),
     )
     assert _token_pcp_size(cfg) == 4
-    register_whole_step_pcp_architectures("WholeStepPcpTestArch")
-    try:
-        assert _token_pcp_size(cfg) == 1
-    finally:
-        _WHOLE_STEP_PCP_ARCHS.discard("WholeStepPcpTestArch")
+    pcp_mod.register_whole_step_pcp_architectures("WholeStepPcpTestArch")
+    assert _token_pcp_size(cfg) == 1
+
+
+def test_whole_step_pcp_max_request_blocks_and_gdn_geometry(monkeypatch):
+    from vllm_torchtpu.distributed import pcp as pcp_mod
+
+    monkeypatch.setattr(
+        pcp_mod, "_WHOLE_STEP_PCP_ARCHS", set(pcp_mod._WHOLE_STEP_PCP_ARCHS)
+    )
+    arch = "WholeStepPcpGeometryArch"
+    pcp_mod.register_whole_step_pcp_architectures(arch)
+
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=2,
+        pcp_size=8,
+        block_size=16,
+        architecture=arch,
+    )
+    worker.vllm_config.parallel_config.decode_context_parallel_size = 1
+    worker.vllm_config.model_config.max_model_len = 256
+    # Whole-step PCP keeps plain max_model_len / block_size pages.
+    assert worker._max_request_blocks() == 16
+
+    worker.vllm_config.model_config.hf_config = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+    )
+    # Whole-step PCP shards GDN heads over TP only (degree=2), not PCP * TP (16).
+    geo = worker._gdn_head_geometry()
+    assert geo.parallel_size == 2
+    assert geo.local_num_v_heads == 16
+
+
+def test_whole_step_pcp_publish_send_and_worker_rejection(monkeypatch):
+    from vllm_torchtpu.distributed import pcp as pcp_mod
+
+    monkeypatch.setattr(
+        pcp_mod, "_WHOLE_STEP_PCP_ARCHS", set(pcp_mod._WHOLE_STEP_PCP_ARCHS)
+    )
+    arch = "WholeStepPcpStage3Arch"
+    pcp_mod.register_whole_step_pcp_architectures(arch)
+
+    sched = _make_raiden_scheduler(
+        is_producer=True,
+        tp_size=2,
+        pcp_size=4,
+        block_size=16,
+        architecture=arch,
+    )
+    req = SimpleNamespace(request_id="req-whole-step", kv_transfer_params=None)
+    monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "127.0.0.1:27000")
+    # 64 tokens at page_tokens=16 needs 4 blocks (plain stride, not 1 block
+    # under PCP=4), while transfer parallelism must still equal PCP * TP = 8.
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "2")
+    with pytest.raises(ValueError, match="PCP \\* TP"):
+        sched._stage3_publish_send(
+            req,
+            block_ids=[10, 11, 12, 13],
+            mamba_block_ids=None,
+            num_tokens=64,
+            computed_tokens=64,
+        )
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+    delay_free, params = sched._stage3_publish_send(
+        req,
+        block_ids=[10, 11, 12, 13],
+        mamba_block_ids=None,
+        num_tokens=64,
+        computed_tokens=64,
+    )
+    assert delay_free is True
+    assert params["src_parallelism"] == 8
+    assert sched.reqs_to_send["req-whole-step"].local_block_ids == [10, 11, 12, 13]
+
+    # Worker-side hybrid admission and block lowering reject whole-step PCP > 1
+    # explicitly until whole-step worker lowering lands.
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=2,
+        pcp_size=4,
+        is_producer=True,
+        block_size=16,
+        architecture=arch,
+    )
+    with (
+        patch.object(worker, "_raiden_hybrid_admission_topology", return_value=None),
+        pytest.raises(NotImplementedError, match="whole-step PCP"),
+    ):
+        worker._admit_raiden_hybrid_kv_cache(SimpleNamespace())
+
+    worker._raiden_controller_facade = object()
+    worker._raiden_controller_address = "127.0.0.1:27000"
+    worker._raiden_work_unit = object()
+    with pytest.raises(NotImplementedError, match="whole-step PCP"):
+        worker._register_stage3_request_blocks(TPUConnectorMetadata())

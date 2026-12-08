@@ -2252,6 +2252,16 @@ class TPURaidenConnectorWorker:
             return
 
         topology = self._raiden_hybrid_admission_topology()
+        if (
+            self.is_producer
+            and not pcp_splits_tokens(self.vllm_config)
+            and int(self.vllm_config.parallel_config.prefill_context_parallel_size or 1)
+            > 1
+        ):
+            raise NotImplementedError(
+                "Stage-3 hybrid producer does not yet support whole-step PCP "
+                "with prefill_context_parallel_size > 1"
+            )
         head_geometry = None if self._stage3_kimi else self._gdn_head_geometry()
         if self.is_producer and head_geometry is not None:
             self._validate_gdn_transfer_geometry(head_geometry)
@@ -3468,6 +3478,15 @@ class TPURaidenConnectorWorker:
         facade, _ = self._require_stage3_controller()
         if self._raiden_work_unit is None:
             raise RuntimeError("Stage-3 producer work unit is not registered")
+        if (
+            not pcp_splits_tokens(self.vllm_config)
+            and int(self.vllm_config.parallel_config.prefill_context_parallel_size or 1)
+            > 1
+        ):
+            raise NotImplementedError(
+                "Stage-3 producer block lowering does not yet support "
+                "whole-step PCP with prefill_context_parallel_size > 1"
+            )
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
         if transfer_rank < 0 or transfer_rank >= parallelism:
