@@ -423,3 +423,70 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
     for msg, (_, need, _, cap) in calls:
         assert need > cap == configs.MAX_SCHEDULE_CHUNKS
         assert "the worst-case batch for this shape needs" in msg
+
+
+@pytest.mark.parametrize("num_seqs", [8, 1024])
+def test_schedule_capacity_is_the_hbm_schedule_where_a_step_can_overflow(
+    monkeypatch, num_seqs
+):
+    """The runner bounds a step by schedule_capacity's pairs. For 1,024
+    sequences of 1M-token block tables, a shape past the cap, they are
+    exactly the pairs the traced call's HBM schedule holds, with its tiles.
+    For 8 sequences, whose worst case fits, they cover that worst case, so
+    no step that fits is refused."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    traced = []
+    generate = schedule.generate_rpa_metadata
+
+    def spy(*args, cfgs, **kwargs):
+        traced.append(cfgs)
+        return generate(*args, cfgs=cfgs, **kwargs)
+
+    monkeypatch.setattr(schedule, "generate_rpa_metadata", spy)
+    pages_per_seq, page, tokens = 8192, 128, 1024
+    kv_shape = wrapper.get_kv_cache_shape(
+        num_seqs * pages_per_seq, page, 1, 256, jnp.float8_e4m3fn
+    )
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    # A scale of its own, so that jit traces this call afresh.
+    jax.make_jaxpr(
+        lambda *a: wrapper.ragged_paged_attention(*a, sm_scale=1 / 8, k_scale=1.0)
+    )(
+        spec((tokens, 4, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec(kv_shape, jnp.float8_e4m3fn),
+        spec((num_seqs,), jnp.int32),
+        spec((num_seqs * pages_per_seq,), jnp.int32),
+        spec((num_seqs + 1,), jnp.int32),
+        spec((3,), jnp.int32),
+    )
+    assert [cfgs.mode for cfgs in traced] == [
+        configs.RpaCase.DECODE,
+        configs.RpaCase.MIXED,
+    ]
+    for cfgs in traced:
+        pairs, bq, bkv = wrapper.schedule_capacity(
+            mode=cfgs.mode,
+            num_q_heads=4,
+            num_kv_heads=1,
+            head_dim=256,
+            num_seqs=num_seqs,
+            pages_per_seq=pages_per_seq,
+            page_size=page,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+        )
+        assert (bq, bkv) == (cfgs.bq_sz, cfgs.bkv_sz)
+        lanes = cfgs.max_steps_ub * cfgs.batch_size
+        held = cfgs.max_schedule_size_multiplier * lanes
+        worst = configs.worst_case_schedule_chunks(cfgs) * lanes
+        if num_seqs == 1024:
+            assert worst > held == configs.MAX_SCHEDULE_CHUNKS * lanes
+            assert pairs == held
+        else:
+            assert worst <= held <= pairs

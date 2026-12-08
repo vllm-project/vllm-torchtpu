@@ -18,6 +18,7 @@ import importlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import jax.experimental.pallas.tpu as pltpu
 import numpy as np
 import pytest
 import torch
@@ -25,7 +26,10 @@ from vllm.config import CacheConfig
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
-from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackendImpl,
+    PallasBatchedRPAAttentionBackendImpl,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 # The CPU runner harness of the PCP integration tests builds a runner whose
@@ -434,7 +438,7 @@ def _capacity_runner():
     """A runner shaped like Qwen3.5-397B-A17B-FP8 served with DP8 (TP1) on
     tpu7x at 262K context with the HND KV layout: 32 query heads, 2 KV
     heads, head_dim 256, fp8 KV, 4224-token blocks paged at 128 tokens.
-    The kernel's sizing needs a TPU, so the tests stub it."""
+    Most tests stub the kernel's sizing."""
     runner = MagicMock(spec=TPUModelRunner)
     runner._attention_capacity = {}
     runner._attention_runs_batched_kernel = None
@@ -500,9 +504,7 @@ def _attention_layers(monkeypatch, batched, capacity=None):
             return capacity[mode.name.lower()]
         return (100 + kwargs["num_seqs"], 256, 256)
 
-    monkeypatch.setattr(
-        rpa_batched, "schedule_capacity", schedule_capacity, raising=False
-    )
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
     return sized
 
 
@@ -562,6 +564,40 @@ def test_check_refuses_a_long_context_step_on_the_batched_kernel(monkeypatch):
     runner.seq_lens_np = np.array([135168 + 4096], dtype=np.int32)
     with pytest.raises(RuntimeError, match="needs 8584 .* holds 8444"):
         TPUModelRunner._check_attention_schedule(runner, 1, step, 0)
+
+
+def test_a_batched_layer_refuses_only_a_step_past_its_hbm_schedule(monkeypatch):
+    """A layer on the batched RPA kernel reports its schedule, and the
+    runner sizes the step from the kernel's own schedule_capacity (on
+    TPU7x's chip info), not a stub: a mixed step that needs exactly the
+    capacity's pairs runs, and the same step with one KV block more is
+    refused."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+    impl._pcp_streaming, impl.dcp_world_size = False, 1
+    impl.rpa_kernel_bundled, impl.head_size = None, 256
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: {"layer.0": SimpleNamespace(impl=impl)},
+    )
+    runner = _capacity_runner()
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    pairs, bq, bkv = runner._attention_schedule_capacity()["mixed"]
+    assert runner._attention_runs_batched_kernel and bq <= bkv
+    # One q block of bq tokens per request, each at the end of a full
+    # context of cdiv(262144, bkv) KV blocks; one shorter request makes up
+    # the rest.
+    full = -(-runner.max_model_len // bkv)
+    blocks = [full] * (pairs // full) + ([pairs % full] if pairs % full else [])
+    q_lens = np.full(len(blocks), bq, dtype=np.int32)
+    runner.seq_lens_np = np.array(blocks, dtype=np.int32) * bkv
+    TPUModelRunner._check_attention_schedule(runner, len(blocks), q_lens, 0)
+    runner.seq_lens_np[-1] += 1
+    with pytest.raises(RuntimeError, match=f"needs {pairs + 1} .* holds {pairs} "):
+        TPUModelRunner._check_attention_schedule(runner, len(blocks), q_lens, 0)
 
 
 def test_check_passes_a_long_context_step_without_the_batched_kernel(monkeypatch):
