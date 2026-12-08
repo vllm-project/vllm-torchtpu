@@ -356,6 +356,26 @@ def data_rows(rows_per_page: int) -> int:
     return rows_per_page - rows_per_page % 2
 
 
+def index_dim_major(cache: jax.Array) -> bool:
+    """Whether `cache` is a 4-bit index cache with folded scales stored
+    dim-major (``TPU_MINIMAX_M3_INDEX_DIM_MAJOR``): word row ``r``, lane
+    ``t`` holds dims ``8r .. 8r + 7`` of slot ``t`` (bits ``4j``: dim
+    ``8r + j``), the last word row the slot scales as before. Read when
+    traced; writers and readers of the index cache all ask it."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_MINIMAX_M3_INDEX_DIM_MAJOR or not scales_in_page(
+        cache.shape[1], cache.dtype
+    ):
+        return False
+    if page_tokens(cache) != cache.shape[3]:
+        raise NotImplementedError(
+            "TPU_MINIMAX_M3_INDEX_DIM_MAJOR needs as many slots per page as "
+            f"index dims, got {cache.shape}"
+        )
+    return True
+
+
 def page_tokens(cache: jax.Array) -> int:
     """Tokens per page of a uint8 ``[pages, S / 8 (+ 1), 4, W]`` 4-bit cache."""
     return data_rows(cache.shape[1]) * TOKENS_PER_WORD
@@ -445,6 +465,17 @@ def unpack_rows(cache: jax.Array) -> jax.Array:
     shifts = jnp.arange(TOKENS_PER_WORD, dtype=jnp.uint32) * 4
     nib = (words[:, :, None, :] >> shifts[None, None, :, None]) & 0xF
     return nib.reshape(pages, rows * TOKENS_PER_WORD, width).astype(jnp.uint8)
+
+
+def pack_rows_dim_major(nibbles: jax.Array, scales: jax.Array) -> jax.Array:
+    """`pack_rows` of a folded index page stored dim-major (`index_dim_major`):
+    ``[pages, S, D]`` nibbles (S == D) and ``[pages, S]`` slot scales."""
+    return pack_rows(nibbles.transpose(0, 2, 1), scales)
+
+
+def unpack_rows_dim_major(cache: jax.Array) -> jax.Array:
+    """Inverse of `pack_rows_dim_major` (nibbles only)."""
+    return unpack_rows(cache).transpose(0, 2, 1)
 
 
 def pack_rows(nibbles: jax.Array, scales: jax.Array | None = None) -> jax.Array:

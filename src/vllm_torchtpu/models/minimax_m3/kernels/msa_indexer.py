@@ -629,7 +629,8 @@ FP8_MXU_KEYS = True
 
 
 def _transposed_keys(buf, p, live, dtype, folded, masked):
-    """Page `p` of `buf` as ``[S, D]`` MXU keys: 4-bit keys unscaled, fp8 keys
+    """Page `p` of `buf` as ``[S, D]`` MXU keys (``[D, S]`` for dim-major
+    folded pages, `msa_fp4.index_dim_major`): 4-bit keys unscaled, fp8 keys
     of a page past the request's end (`masked`) zeroed, as stale VMEM may hold
     NaN, which would reach the paired page's scores through the zero half of
     the paired query."""
@@ -656,12 +657,15 @@ def _chunk_maxima_t(
     reduce=True,
     lanes_acc=None,
     lane_base=0,
+    dim_major=False,
 ) -> jax.Array:
     """``[Bq, chunk]`` block maxima of the pages ``buf[first : first + chunk]``
     with the scores computed transposed, ``[2 Bq, tokens]``: the MXU result
     is ``2 Bq`` rows rather than ``chunk * S / 2``. A folded 4-bit page's
     per-token scales are a lane vector (the page's last word row), applied by
     a sublane broadcast. `issue(j)` runs among the keys of page pair ``j``.
+    `dim_major` pages (`msa_fp4.index_dim_major`) read as ``[D, S]`` keys,
+    which the MXU takes as stored rather than through a transposed push.
     """
     rows = buf.shape[1]
     half = chunk // 2
@@ -686,14 +690,23 @@ def _chunk_maxima_t(
                     scale_rows[side].append(
                         jnp.where(jnp.isfinite(s) & (p < live), s, 0.0)
                     )
-        keys.append(jnp.concatenate(pair, axis=1))
-    page_size = keys[0].shape[0]
-    s = jax.lax.dot_general(
-        q_pair,
-        jnp.concatenate(keys, axis=0),
-        (((1,), (1,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )  # [2 Bq, half * S]
+        keys.append(jnp.concatenate(pair, axis=0 if dim_major else 1))
+    if dim_major:  # [2 D, S] per pair
+        page_size = keys[0].shape[1]
+        s = jax.lax.dot_general(
+            q_pair,
+            jnp.concatenate(keys, axis=1),
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )  # [2 Bq, half * S]
+    else:
+        page_size = keys[0].shape[0]
+        s = jax.lax.dot_general(
+            q_pair,
+            jnp.concatenate(keys, axis=0),
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )  # [2 Bq, half * S]
     if folded:
         left, right = (jnp.concatenate(r, axis=1) for r in scale_rows)
         if lanes_acc is not None:
@@ -841,6 +854,7 @@ def _kernel_v3(
     super_n=0,
     num_seqs=0,
     bsl_probes=(),
+    dim_major=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1088,6 +1102,7 @@ def _kernel_v3(
                 reduce=not deferred,
                 lanes_acc=None if deferred else acc,
                 lane_base=first,
+                dim_major=dim_major,
             )  # [Bq, size]
             if acc is not None and not deferred:
                 return m  # the group's [Bq, pages_per_step] block so far
@@ -1108,7 +1123,7 @@ def _kernel_v3(
             return
         assert size == chunk, "split chunks need transposed scores"
 
-        if folded:
+        if folded and not dim_major:
             # Each page's slot scales as a column of one transpose for the
             # chunk; stale VMEM past the request's end and unwritten slots
             # get scale 0.
@@ -1130,6 +1145,15 @@ def _kernel_v3(
             issue(j)
             if folded:
                 k = pltpu.bitcast(buf[slot, first + j, : rows - 1], jnp.int4)
+                if dim_major:
+                    # [D, S] keys scaled by the page's slot-scale row (a
+                    # sublane broadcast), then transposed: the bf16 keys
+                    # of a token-major page, bit for bit.
+                    srow = buf[slot, first + j, rows - 1 :]
+                    srow = pltpu.bitcast(srow, jnp.float32)
+                    ok = jnp.isfinite(srow) & (first + j < live)
+                    srow = jnp.where(ok, srow, 0.0).astype(jnp.bfloat16)
+                    return (k.astype(jnp.bfloat16) * srow).T
                 if fp8_q or token_scores == 8:  # exact (|k| <= 8); scaled after the dot
                     return k.astype(jnp.float8_e4m3fn)
                 if token_scores:  # exact; scaled after the dot
@@ -1544,6 +1568,9 @@ def _class_scores(
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
     fp4 = scale_row is not None
+    dim_major = msa_fp4.index_dim_major(index_cache)
+    if dim_major and kernel != "v3":
+        raise NotImplementedError(f"dim-major index pages need kernel v3, got {kernel}")
     if fp4 and kernel == "v1":
         raise NotImplementedError("4-bit index caches need kernel v2 or v3")
     max_num_seqs = seq_lens.shape[0]
@@ -1820,6 +1847,11 @@ def _class_scores(
             v3_options.update(
                 super_n=super_n, num_seqs=max_num_seqs, bsl_probes=bsl.probes
             )
+        if dim_major and any(v3_options[k] for k in ("quad", "token_scores", "fp8_q")):
+            raise NotImplementedError(
+                "dim-major index pages: no quad / tm / fp8-query tiles"
+            )
+        v3_options["dim_major"] = dim_major
         if q_heads is not None and not v3_options["lane_maxima"]:
             raise NotImplementedError("q_heads needs the folded decode tiles' lanes")
         if q_heads is not None:

@@ -473,6 +473,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
     TPU_MINIMAX_M3_MSA_MXU_MASK: bool = False
     TPU_MINIMAX_M3_KV4_SHARED_SCALES: bool = False
+    TPU_MINIMAX_M3_INDEX_DIM_MAJOR: bool = False
     TPU_SPEC_VERIFY_COARSE_PAD: bool = False
     TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES: bool = False
     TPU_SKIP_DEVICE_SAMPLING_METADATA: bool = False
@@ -3447,6 +3448,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same page DMA, other rows): bitwise. Default off.
     "TPU_MINIMAX_M3_KV4_SHARED_SCALES": env_bool(
         "TPU_MINIMAX_M3_KV4_SHARED_SCALES", default=False
+    ),
+    # MiniMax M3 4-bit index cache with folded scales (`msa_fp4.
+    # scales_in_page`), dim-major: word row r, lane t of a page holds dims
+    # 8r..8r+7 of slot t's index key (bits 4j: dim 8r+j) instead of slots
+    # 8r..8r+7 of dim t. The decode indexer then pushes each page's keys into
+    # the MXU as stored instead of transposed; prefill tiles transpose them.
+    # Same page shape and scale row, same scores bit for bit. Every server
+    # that shares KV pages (PD pairs, a shared offload store) must set it
+    # alike: the pages carry no layout mark. Default off.
+    "TPU_MINIMAX_M3_INDEX_DIM_MAJOR": env_bool(
+        "TPU_MINIMAX_M3_INDEX_DIM_MAJOR", default=False
     ),
     # Spec decode: pad a verify chunk's logits rows (padded_logits_length,
     # the length of every verify-row tensor) to a coarse ladder (powers of

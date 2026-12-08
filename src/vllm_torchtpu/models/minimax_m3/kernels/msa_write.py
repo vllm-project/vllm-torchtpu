@@ -84,6 +84,29 @@ class _RowsSpec(NamedTuple):
     scale_lane: int | None  # lane of the lane values holding folded scales
 
 
+class _WordsSpec(NamedTuple):
+    """A dim-major 4-bit index page (`msa_fp4.index_dim_major`): a slot's
+    whole lane column, 16 words of packed dims and its scale, comes from
+    lane values ``[lane0, lane0 + rows)`` (`dim_major_words`)."""
+
+    lane0: int
+
+
+# The lane values of a dim-major index page: its 16 packed-dim words, then the
+# slot scale. Above the K/V scale lanes (`_ValuesSpec`, below 16), below the
+# folded-scale lanes counted down from 127; aligned to the 8-row sublane tile.
+_INDEX_WORDS_LANE = 104
+
+
+def dim_major_words(nibbles: jax.Array) -> jax.Array:
+    """``[T, D]`` 4-bit index nibbles -> uint32 ``[T, D / 8]``: word ``r``
+    packs dims ``8r .. 8r + 7`` (bits ``4j``: dim ``8r + j``)."""
+    num_tokens, dims = nibbles.shape
+    nib = nibbles.astype(jnp.uint32).reshape(num_tokens, dims // 8, 8)
+    shifts = jnp.arange(8, dtype=jnp.uint32) * 4
+    return jnp.bitwise_or.reduce(nib << shifts, axis=2)
+
+
 class _ValuesSpec(NamedTuple):
     num_values: int  # lanes [row0, row0 + num_values) of the lane values
     row0: int = 0  # = their first row in the page
@@ -189,6 +212,14 @@ def _kernel(
         staging_left = iter(staging)
         windows_left = iter(windows)
         for spec, in_buf, out_buf in zip(specs, in_bufs, out_bufs):
+            if isinstance(spec, _WordsSpec):
+                words = in_buf.bitcast(jnp.uint32)[slot, :, 0, :]
+                lane = jax.lax.broadcasted_iota(jnp.int32, words.shape, 1)
+                new = by_slot[spec.lane0 : spec.lane0 + words.shape[0]]
+                out_buf.bitcast(jnp.uint32)[slot, :, 0, :] = jnp.where(
+                    (lane >= lo) & (lane < hi), new, words
+                )
+                continue
             if isinstance(spec, _ValuesSpec):
                 page = in_buf[slot]
                 rows, lanes = page.shape
@@ -389,10 +420,24 @@ def write_runs(
         num_runs, run_page, run_lo, run_hi, run_tok0 = token_runs(
             pages, slots, num_pages, max_runs
         )
-    words, specs, scale_lanes = [], [], []
+    words, specs, scale_lanes, word_lanes = [], [], [], []
     lane_values = None
     page_size = None
     for target in targets:
+        if isinstance(target, Rows) and msa_fp4.index_dim_major(target.cache):
+            if target.bits != 4 or target.scales is None:
+                raise ValueError("dim-major index pages take 4-bit rows and scales")
+            scale_bits = jax.lax.bitcast_convert_type(
+                target.scales.astype(jnp.float32), jnp.uint32
+            )
+            words_t = dim_major_words(target.rows)
+            word_lanes.append(jnp.concatenate([words_t, scale_bits[:, None]], axis=1))
+            specs.append(_WordsSpec(_INDEX_WORDS_LANE))
+            size = msa_fp4.page_tokens(target.cache)
+            if page_size not in (None, size):
+                raise ValueError("write_runs targets must share their page size")
+            page_size = size
+            continue
         if isinstance(target, SlotValues):
             if lane_values is not None:
                 raise ValueError("write_runs takes at most one SlotValues target")
@@ -423,7 +468,14 @@ def write_runs(
         if page_size not in (None, size):
             raise ValueError("write_runs targets must share their page size")
         page_size = size
-    has_lanes = lane_values is not None or bool(scale_lanes)
+    if len(word_lanes) > 1:
+        raise ValueError("write_runs takes at most one dim-major index target")
+    if word_lanes and (
+        (lane_values is not None and lane_values.shape[1] > _INDEX_WORDS_LANE)
+        or (scale_lanes and _LANES - len(scale_lanes) < _INDEX_WORDS_LANE + 17)
+    ):
+        raise ValueError("lane values overlap the dim-major index words")
+    has_lanes = lane_values is not None or bool(scale_lanes) or bool(word_lanes)
     if has_lanes and page_size != _LANES:
         raise ValueError(f"per-slot values need {_LANES}-slot pages, got {page_size}")
     padded = max(-(-num_tokens // _ROW_ALIGN) * _ROW_ALIGN, _ROW_ALIGN)
@@ -431,7 +483,7 @@ def write_runs(
     window = min(_window(page_size), padded)
     pad = ((0, padded - num_tokens), (0, 0))
     inputs = [jnp.pad(w, pad) for w in words]
-    if has_lanes:  # one elementwise fusion: no column concatenates
+    if has_lanes:
         if lane_values is None:
             lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
         else:
@@ -439,6 +491,8 @@ def write_runs(
         lane = jnp.arange(_LANES, dtype=jnp.int32)
         for i, bits in scale_lanes:
             lanes = jnp.where(lane == i, bits[:, None], lanes)
+        for block in word_lanes:
+            lanes = jax.lax.dynamic_update_slice(lanes, block, (0, _INDEX_WORDS_LANE))
         inputs.append(jnp.pad(lanes, pad))
     caches = [t.cache for t in targets]
     buffer_rows = 2 * page_size + window + 8
@@ -540,13 +594,16 @@ def _fp4_kernel(
     *refs,
     row0: int,
     max_runs: int,
+    dim_major: bool = False,
     **kw,
 ):
     """`_kernel` over `write_fp4`'s three caches, rotating and quantizing
     the step's keys in the kernel (`stage`) instead of in XLA: K/V nibbles of
     head ``g`` into folds ``2g`` / ``2g + 1``, their scales into lanes
     ``row0 + 2g`` / ``row0 + 2g + 1``, index-key nibbles into the index
-    staging and its scale into lane 127 (`write_fp4`'s targets).
+    staging and its scale into lane 127 (`write_fp4`'s targets). A
+    `dim_major` index page takes its packed-dim words and scale as lane
+    values instead (`_WordsSpec`).
 
     Only the run count is scalar-prefetched. The run tables (``[4 *
     max_runs]``: page, first slot, end slot, first token) are copied into
@@ -591,8 +648,13 @@ def _fp4_kernel(
                 bits = pltpu.bitcast(scale, jnp.uint32)
                 lanes = jnp.where(lane == row0 + 2 * g + j, bits, lanes)
         nib, scale = _quantize(rotated(ik_buf[...]))
-        staging[1][0, rows] = nib
-        lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
+        scale_bits = pltpu.bitcast(scale, jnp.uint32)
+        if dim_major:
+            lanes = jnp.where(lane < _INDEX_WORDS_LANE, lanes, _dim_major_lanes(nib))
+            lanes = jnp.where(lane == _INDEX_WORDS_LANE + 16, scale_bits, lanes)
+        else:
+            staging[1][0, rows] = nib
+            lanes = jnp.where(lane == _LANES - 1, scale_bits, lanes)
         lane_window[0, rows, :] = lanes
 
     run_tables = [_Column(tables, i * max_runs) for i in range(4)]
@@ -606,6 +668,26 @@ def _fp4_kernel(
         first_page=first_page,
         **kw,
     )
+
+
+def _dim_major_lanes(nib: jax.Array) -> jax.Array:
+    """`dim_major_words` of ``[T, 128]`` nibbles (uint32) in the kernel, at
+    lanes ``_INDEX_WORDS_LANE + r`` (others 0): two bf16 matmuls against
+    powers of 16, the low and high 16 bits of each word, exact in f32."""
+    num_tokens, dims = nib.shape
+    d = jax.lax.broadcasted_iota(jnp.int32, (dims, _LANES), 0)
+    col = jax.lax.broadcasted_iota(jnp.int32, (dims, _LANES), 1)
+    on = col == _INDEX_WORDS_LANE + d // 8
+    x = nib.astype(jnp.int32).astype(jnp.float32).astype(jnp.bfloat16)
+
+    def half(h):
+        weight = jnp.left_shift(1, 4 * (d % 4)).astype(jnp.float32)
+        take = on & ((d % 8) // 4 == h)
+        m = jnp.where(take, weight, 0.0).astype(jnp.bfloat16)
+        part = jnp.dot(x, m, preferred_element_type=jnp.float32)
+        return part.astype(jnp.int32).astype(jnp.uint32)
+
+    return half(0) | (half(1) << 16)
 
 
 def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
@@ -643,6 +725,8 @@ def write_fp4_runs(
     from vllm_torchtpu import envs
 
     if envs.TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY:
+        if msa_fp4.index_dim_major(index_cache):
+            raise NotImplementedError("dim-major index pages: no legacy fp4 writer")
         return _write_fp4_runs_legacy(
             kv_cache, index_cache, scale_pages, row0, k, v, index_k, pages, slots,
             max_runs=max_runs, interpret=interpret,
@@ -655,9 +739,17 @@ def write_fp4_runs(
             f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of 16) "
             f"of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
         )
+    dim_major = msa_fp4.index_dim_major(index_cache)
+    if dim_major and row0 + 2 * num_heads > _INDEX_WORDS_LANE:
+        raise ValueError("K/V scale lanes overlap the dim-major index words")
+    index_spec = (
+        _WordsSpec(_INDEX_WORDS_LANE)
+        if dim_major
+        else _RowsSpec(4, 1, msa_fp4.data_rows(index_cache.shape[1]), _LANES - 1)
+    )
     specs = (
         _RowsSpec(4, 2 * num_heads, rows_per_page, None),
-        _RowsSpec(4, 1, msa_fp4.data_rows(index_cache.shape[1]), _LANES - 1),
+        index_spec,
         _ValuesSpec(2 * num_heads, row0),
     )
     caches = [kv_cache, index_cache, scale_pages]
@@ -669,7 +761,7 @@ def write_fp4_runs(
     scratch += [pltpu.SemaphoreType.DMA((2,))]
     scratch += [
         pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
-        pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
+        *([] if dim_major else [pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32)]),
         pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
     ]
     scratch += pages_scratch + pages_scratch
@@ -681,6 +773,7 @@ def write_fp4_runs(
         _fp4_kernel,
         row0=row0,
         max_runs=max_runs,
+        dim_major=dim_major,
         specs=specs,
         page_size=page_size,
         num_tokens=num_tokens,
