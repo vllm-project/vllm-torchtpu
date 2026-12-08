@@ -407,7 +407,9 @@ _NAMED_INPUTS_SHOWN = 8
 def _input_delta(stored: Sequence[_Input], current: Sequence[_Input]) -> str:
     """:func:`_signature_delta` of two traces' inputs, naming the inputs that
     account for it: placeholder, dtype and shape, and the source Dynamo read it
-    from, so the model code that lifts one and not the other can be found."""
+    from, so the model code that lifts one and not the other can be found.
+    When both take the same dtypes and shapes, in another order or under other
+    names, it names the first positions where the two lists differ."""
     stored_entries = _signature(stored)
     current_entries = _signature(current)
     delta = _signature_delta(stored_entries, current_entries)
@@ -443,6 +445,20 @@ def _input_delta(stored: Sequence[_Input], current: Sequence[_Input]) -> str:
     if only_current:
         named = render(only_current, stored, "the earlier trace")
         delta += f". Named, this trace: {named}"
+    if not only_stored and not only_current:
+        pairs = zip(_handover_inputs(stored), _handover_inputs(current))
+        differ = [i for i, (a, b) in enumerate(pairs) if a != b]
+        shown = [
+            f"{i}: {_describe_input(stored[i])} vs {_describe_input(current[i])}"
+            for i in differ[:_NAMED_INPUTS_SHOWN]
+        ]
+        if len(differ) > _NAMED_INPUTS_SHOWN:
+            shown.append(f"... {len(differ) - _NAMED_INPUTS_SHOWN} more")
+        if shown:
+            delta += (
+                ". Same dtypes and shapes, first positions that differ "
+                f"(earlier trace vs this one): {'; '.join(shown)}"
+            )
     return delta
 
 

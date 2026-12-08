@@ -1035,10 +1035,24 @@ def test_handover_of_renamed_inputs_refuses_a_positional_mismatch():
     }
     session = shape_variants.BucketExecutables()
     session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
-    with pytest.raises(
-        shape_variants.ShapeSpecializationError, match="TPU_KERNEL_ITER_MODE"
-    ):
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
         session.get("dir", "key", _stub_graph(list(renamed), renamed))
+
+    message = str(info.value)
+    assert "TPU_KERNEL_ITER_MODE" in message
+    # Both traces take the same dtypes and shapes, so no input is only in
+    # one of them; the refusal names where the two lists part instead.
+    assert "Only in the earlier trace: nothing. Only in this one: nothing" in message
+    assert (
+        "Same dtypes and shapes, first positions that differ "
+        "(earlier trace vs this one): "
+        f"0: hidden_states ('torch.bfloat16', (4, {HIDDEN})) from L['hidden_states'] "
+        f"vs hidden ('torch.bfloat16', (4, {HIDDEN})) from L['hidden']; "
+        f"1: gate_weight ('torch.bfloat16', ({HIDDEN}, 2)) from L['gate_weight'] "
+        "vs meta ('torch.int32', (3,)) from L['meta']; "
+        "2: dp_metadata ('torch.int32', (3,)) from L['dp_metadata'] "
+        f"vs gate ('torch.bfloat16', ({HIDDEN}, 2)) from L['gate']"
+    ) in message
 
 
 def test_handover_refuses_a_positional_call_once_named_inputs_moved():
@@ -1056,10 +1070,13 @@ def test_handover_refuses_a_positional_call_once_named_inputs_moved():
     stored = _stub_graph(["l_self_weight_", "l_self_gate_", "l_self_up_"], metas)
     session.put("dir", "key", stored, lambda *a: a)
     current = _stub_graph(["l_self_alias_", "l_self_up_", "l_self_gate_"], metas)
-    with pytest.raises(
-        shape_variants.ShapeSpecializationError, match="cannot be matched"
-    ):
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
         session.get("dir", "key", current)
+
+    assert (
+        f"1: l_self_gate_ ('torch.bfloat16', (4, {HIDDEN})) from L['l_self_gate_'] "
+        f"vs l_self_up_ ('torch.bfloat16', (4, {HIDDEN})) from L['l_self_up_']"
+    ) in str(info.value)
 
 
 def test_handover_refuses_an_input_whose_shape_changed():
