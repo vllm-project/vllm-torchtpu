@@ -23,7 +23,6 @@ TPU.
 
 import contextlib
 import json
-import logging
 import sys
 import threading
 import time
@@ -372,29 +371,6 @@ def _make_worker(
         patch(f"{_BASE}.zmq.Context"),
     ):
         return TPUConnectorWorker(cfg)
-
-
-class _Records(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__(logging.INFO)
-        self.records: list[logging.LogRecord] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
-
-
-@contextlib.contextmanager
-def _logged(module: str):
-    """The messages ``module``'s logger emits at INFO and above in the block."""
-    log = logging.getLogger(f"vllm.{module}")  # vllm_torchtpu.logger's name
-    handler, level = _Records(), log.level
-    log.setLevel(logging.INFO)
-    log.addHandler(handler)
-    try:
-        yield handler.records
-    finally:
-        log.removeHandler(handler)
-        log.setLevel(level)
 
 
 def _make_raiden_worker(
@@ -3652,18 +3628,16 @@ class TestTPURaidenConnectorWorker:
             )
             facade = _FakeRaidenControllerFacade()
             worker._construct_raiden_transfer_engine = MagicMock(return_value=engine)
+            payload = {
+                "schema": "qwen35-fa-raw-layout-fingerprint-v1",
+                "torch_tpu": "test-torch-tpu",
+                "libtpu": "test-libtpu",
+                "minor_to_major": [4, 3, 2, 1, 0],
+                "tiles": [[4, 128], [4, 1]],
+                "element_size_in_bits": 8,
+            }
             worker._measure_raiden_fa_layout = MagicMock(
-                return_value=(
-                    "layout-fingerprint-golden",
-                    {
-                        "schema": "qwen35-fa-raw-layout-fingerprint-v1",
-                        "torch_tpu": "test-torch-tpu",
-                        "libtpu": "test-libtpu",
-                        "minor_to_major": [4, 3, 2, 1, 0],
-                        "tiles": [[4, 128], [4, 1]],
-                        "element_size_in_bits": 8,
-                    },
-                )
+                return_value=("layout-fingerprint-golden", payload)
             )
             worker._local_raiden_transfer_rank = MagicMock(return_value=transfer_rank)
             worker._new_raiden_controller_facade = MagicMock(return_value=facade)
@@ -3697,7 +3671,7 @@ class TestTPURaidenConnectorWorker:
                 patch(
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True
                 ),
-                _logged(_MOD) as records,
+                patch(f"{_MOD}.logger.info") as log,
             ):
                 worker.register_runner(runner)
 
@@ -3719,20 +3693,16 @@ class TestTPURaidenConnectorWorker:
             assert call["transfer_rank"] == transfer_rank
             # The registration line carries the payload, so after a refused
             # transfer the two legs' lines show which field differs.
+            messages = [c.args[0] % c.args[1:] for c in log.call_args_list]
             (line,) = [
-                r.getMessage()
-                for r in records
-                if r.getMessage().startswith("Raiden work unit registered")
+                m for m in messages if m.startswith("Raiden work unit registered")
             ]
             assert line.endswith(
                 " layout_fingerprint=layout-fingerprint-golden"
                 " layout_fingerprint_payload="
-                + json.dumps(
-                    worker._raiden_layout_fingerprint_payload,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
+                + json.dumps(payload, sort_keys=True, separators=(",", ":"))
             )
+            assert worker._raiden_layout_fingerprint_payload == payload
             assert call["pool_manifest"] == engine.registered_pools
             assert len(call["pool_manifest"]) == 105
             assert [pool["tag"] for pool in call["pool_manifest"]].count("fa") == 15
@@ -5192,7 +5162,7 @@ class TestTPURaidenConnectorWorker:
         log.assert_called_once()
         message = log.call_args.args[0] % log.call_args.args[1:]
         assert "before receiver arming" in message
-        assert "compare layout_fingerprint" in message
+        assert "compare layout_fingerprint_payload" in message
 
     def test_stage3_missing_registration_then_cancelled_does_not_retry(self):
         worker = _make_raiden_worker(

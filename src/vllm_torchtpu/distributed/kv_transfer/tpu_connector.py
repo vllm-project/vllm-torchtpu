@@ -3921,10 +3921,9 @@ class TPURaidenConnectorWorker:
             interleave_tokens,
             fingerprint,
             json.dumps(
-                dict(fingerprint_payload),
+                self._raiden_layout_fingerprint_payload,
                 sort_keys=True,
                 separators=(",", ":"),
-                default=str,
             ),
         )
         return {
@@ -6241,8 +6240,8 @@ class TPURaidenConnectorWorker:
                 )
                 hint = (
                     " (prefill and decode registered different KV layouts; "
-                    "compare layout_fingerprint in each side's 'Raiden work "
-                    "unit registered' log line)"
+                    "compare layout_fingerprint_payload in each side's 'Raiden "
+                    "work unit registered' log line)"
                     if layout_mismatch
                     else ""
                 )
