@@ -2383,6 +2383,14 @@ class TPUModelRunner(GPUModelRunner):
             else None
         )
         sampled_cpu: torch.Tensor | None = None
+        # `req_id_to_index_copy` stores padded positions for bucketed drafters,
+        # whereas `num_draft_per_req` and the trimmed `sampled_cpu` rows are
+        # indexed by the unpadded `request_seq_lens` row index.
+        previous_rows = (
+            {rid: idx for idx, _, _, rid in previous.request_seq_lens}
+            if previous is not None and previous.num_draft_per_req
+            else None
+        )
         for i in range(num_reqs):
             row = start_index + i
             req_id = req_ids[row]
@@ -2390,8 +2398,9 @@ class TPUModelRunner(GPUModelRunner):
             computed = int(num_computed[row])
             scheduled = scheduler_output.num_scheduled_tokens[req_id]
             end_position = computed + scheduled - 1
-            if previous is not None and previous.num_draft_per_req:
-                previous_row = previous.req_id_to_index_copy.get(req_id)
+            if previous_rows is not None:
+                assert previous is not None and previous.num_draft_per_req is not None
+                previous_row = previous_rows.get(req_id)
                 drafts = (
                     previous.num_draft_per_req.get(previous_row, 0)
                     if previous_row is not None
@@ -2401,13 +2410,6 @@ class TPUModelRunner(GPUModelRunner):
                 # Only near a block edge can the correction change the seed
                 # destination; reuse the pending sampling copy in that case.
                 if end_position // col_stride != (end_position - drafts) // col_stride:
-                    # previous_row counts the padded rows of earlier chunks;
-                    # the draft map and the sampled copy agree with it only
-                    # when the previous step ran as one chunk.
-                    assert previous.num_chunks == 1, (
-                        "seed-copy rejection correction needs a single-chunk "
-                        f"previous step, got {previous.num_chunks} chunks"
-                    )
                     if sampled_cpu is None:
                         sampled_cpu = previous.wait_for_copy()
                         assert sampled_cpu is not None
@@ -6582,7 +6584,6 @@ class TPUModelRunner(GPUModelRunner):
                     copy_state=copy_state,
                     spec_decode_num_rejected_tokens=spec_num_rejected,
                     num_draft_per_req=num_draft_per_req,
-                    num_chunks=len(next_tokens_tpu_chunks),
                 )
             else:
                 self._pre_async_results = None

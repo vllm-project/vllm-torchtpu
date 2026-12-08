@@ -277,10 +277,6 @@ class AsyncPreResults:
     # it does not count proposals for the next step. Bootstrap/non-spec: 0 or
     # absent entry (None for an entirely non-spec result).
     num_draft_per_req: dict[int, int] | None = None
-    # Input chunks of this step. `req_id_to_index_copy` positions count the
-    # padded rows of earlier chunks; `num_draft_per_req` keys and the sampled
-    # copy's rows agree with them only for a single chunk.
-    num_chunks: int = 1
 
     def wait_for_copy(self) -> torch.Tensor | None:
         if self.copy_state is None:

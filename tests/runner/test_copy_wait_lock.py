@@ -87,10 +87,11 @@ def test_pinned_copy_handles_more_than_ring_chunks_in_one_step(monkeypatch):
     n_chunks = mod._PINNED_RING + 3
     srcs = [torch.full((6,), i, dtype=torch.int32) for i in range(n_chunks)]
     state = mod.AsyncTPUCopyState.from_device_chunks(srcs, [2] * n_chunks)
+    assert not state.pinned
     state.wait()
     expected = [i for i in range(n_chunks) for _ in range(2)]
     assert state.sampled_token_ids_cpu.tolist() == expected
-    assert len(mod._pinned_free[((6,), torch.int32)]) == mod._PINNED_RING
+    assert mod._pinned_free == {}
 
 
 def test_pinned_copy_overlapping_steps_do_not_clobber_in_flight(monkeypatch):

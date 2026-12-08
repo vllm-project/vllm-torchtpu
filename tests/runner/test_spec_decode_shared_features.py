@@ -511,6 +511,7 @@ def test_pinned_ring_reuse_keeps_waited_tokens(monkeypatch):
     for step in range(steps):
         state = AsyncTPUCopyState.from_device_chunks([torch.full((2, 1), step)], [2])
         assert state.pinned
+        state.wait()
         waited.append(state.sampled_token_ids_cpu)
     assert len(async_output._pinned_free) == 1
     assert [t[:, 0].tolist() for t in waited] == [[s, s] for s in range(steps)]
@@ -531,6 +532,7 @@ def test_pinned_token_copy_from_tpu_chunks(monkeypatch):
         chunk = torch.full((4, K + 1), step, dtype=torch.int32, device=device)
         state = AsyncTPUCopyState.from_device_chunks([chunk], [3])
         assert state.pinned
+        state.wait()
         waited.append(state.sampled_token_ids_cpu)
     assert len(async_output._pinned_free) == 1
     assert [t.tolist() for t in waited] == [
