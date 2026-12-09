@@ -267,6 +267,15 @@ class Eagle3Proposer:
       sharded across the TP group.
     """
 
+    # Read at every propose. A bench arm turns one off to time, on the same
+    # requests, the separate draft programs (`_mtp_fused_draft_on`), the fused
+    # draft program fusing its rows again (`_mtp_fused_rows_on`), or the
+    # drafter's rows padded to the runner's paddings alone, i.e. the decode
+    # megakernel's buckets (`_draft_own_paddings_on`, `_draft_row_paddings`).
+    _mtp_fused_draft_on = True
+    _mtp_fused_rows_on = True
+    _draft_own_paddings_on = True
+
     def __init__(
         self,
         runner: TPUModelRunner,
@@ -366,11 +375,6 @@ class Eagle3Proposer:
         # fused (embedding and eh_proj not run again), and whether it has run.
         self._mtp_fused_draft_rows: torch.nn.Module | None = None
         self._mtp_fused_draft_rows_warm = False
-        # Read at every propose; a bench arm turns them off to time the
-        # separate programs, or the fused program without the fused rows, on
-        # the same requests.
-        self._mtp_fused_draft_on = True
-        self._mtp_fused_rows_on = True
         self._int32_scalar_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         self._loop_attn_inputs_cache: dict[
             tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
@@ -852,13 +856,28 @@ class Eagle3Proposer:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        max_loop_bucket = _get_padded_token_len(
-            runner.num_tokens_paddings, runner.max_num_reqs
-        )
+        paddings = self._draft_row_paddings()
+        max_loop_bucket = _get_padded_token_len(paddings, runner.max_num_reqs)
         return sorted(
             {self._loop_bucket(n) for n in runner.num_reqs_paddings}
-            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+            | {t for t in paddings if t <= max_loop_bucket}
         )
+
+    def _draft_row_paddings(self) -> list[int]:
+        """The token paddings the drafter pads its per-request rows to (the
+        loop bucket p): the runner's, plus those the decode megakernel adapter
+        left out of the runner's (`MkEngine.dropped_paddings`) so the target's
+        step pads to a key bucket. The draft programs are not the megakernel:
+        at the key's 32-row bucket 8 live requests would run every draft
+        program on 32 rows and lose the two-pass step 0 (T = p)."""
+        runner = self.runner
+        paddings = {int(p) for p in runner.num_tokens_paddings}
+        if self._draft_own_paddings_on:
+            # Test runners and the DP dummy carry no adapter; the adapter sets
+            # dropped_paddings only when its op does not pad rows itself.
+            mk = getattr(runner, "_mk_engine", None)
+            paddings.update(int(p) for p in getattr(mk, "dropped_paddings", ()) or ())
+        return sorted(paddings)
 
     def _shared_topk_rows_fit(
         self, rows: torch.Tensor | None, input_ids: torch.Tensor
@@ -1455,7 +1474,7 @@ class Eagle3Proposer:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        return _get_padded_token_len(runner.num_tokens_paddings, runner.max_num_reqs)
+        return _get_padded_token_len(self._draft_row_paddings(), runner.max_num_reqs)
 
     def _draft_model_for_step(self, step_idx: int) -> torch.nn.Module:
         """The compiled program draft step `step_idx` runs.
@@ -3377,7 +3396,7 @@ class Eagle3Proposer:
         runner = self.runner
         if self._dp_lockstep_sharded():
             num_reqs = dp_lockstep_num_reqs(runner._dp_step_max_reqs, num_reqs)
-        return _get_padded_token_len(runner.num_tokens_paddings, num_reqs)
+        return _get_padded_token_len(self._draft_row_paddings(), num_reqs)
 
     def _precompile_combine_hidden_states(self) -> None:
         if self.speculative_config.method == "mtp":
@@ -3416,7 +3435,7 @@ class Eagle3Proposer:
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
-            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+            | {t for t in self._draft_row_paddings() if t <= max_loop_bucket}
         )
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in runner.num_tokens_paddings:
@@ -3493,8 +3512,8 @@ class Eagle3Proposer:
         runner = self.runner
         min_tokens = self._mtp_kv_only_min_tokens
         max_loop_bucket = self._max_loop_bucket()
-        # p is always `_loop_bucket(num_reqs)`, a token padding.
-        idx_sizes = [t for t in runner.num_tokens_paddings if t <= max_loop_bucket]
+        # p is always `_loop_bucket(num_reqs)`, a draft row padding.
+        idx_sizes = [t for t in self._draft_row_paddings() if t <= max_loop_bucket]
         hidden_size = self._draft_hidden_size()
         with runner._precompile_timed("drafter two-pass gather_rows"):
             for num_tokens in runner.num_tokens_paddings:
@@ -3527,7 +3546,7 @@ class Eagle3Proposer:
         # the loop can land on, unlike sampling only at num_reqs_paddings points.
         max_loop_bucket = self._max_loop_bucket()
         all_sizes = set(runner.num_reqs_paddings) | {
-            t for t in runner.num_tokens_paddings if t <= max_loop_bucket
+            t for t in self._draft_row_paddings() if t <= max_loop_bucket
         }
         with (
             set_model_tag("eagle_head"),

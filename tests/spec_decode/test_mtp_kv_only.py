@@ -649,6 +649,8 @@ def _run(
     fused: bool = False,
     fused_draft: bool = False,
     fused_rows: bool = False,
+    mk_trim: bool = False,
+    own_paddings: bool = True,
 ):
     import torch._dynamo
 
@@ -685,7 +687,10 @@ def _run(
         ),
         requests=requests,
         device=torch.device("cpu"),
-        num_tokens_paddings=[4, 8, 16, 32],
+        num_tokens_paddings=[16, 32] if mk_trim else [4, 8, 16, 32],
+        # The decode megakernel adapter's trim (MkEngine.dropped_paddings):
+        # the target pads to its 16-row bucket, the drafter keeps 4 and 8.
+        _mk_engine=SimpleNamespace(dropped_paddings=[4, 8]) if mk_trim else None,
         max_num_reqs=4,
         num_reqs_max_model_len=KNR,
         num_reqs_most_model_len=None,
@@ -719,6 +724,7 @@ def _run(
     kv_only = _ToyKvOnly(world)
     proposer._mtp_kv_only_model = kv_only if two_pass else None
     proposer._mtp_kv_only_min_tokens = GATE if two_pass else 0
+    proposer._draft_own_paddings_on = own_paddings
     fused_draft_program = _ToyFusedDraft(world, proposer, K)
     fused_rows_program = _ToyFusedDraft(world, proposer, K, from_fusion=True)
     if fused_draft:
@@ -920,3 +926,71 @@ def test_fused_rows_control_target_rows_differ(monkeypatch):
     bad = _run(monkeypatch, two_pass=True, fused_draft=True, fused_rows=True, **opts)
     assert bad.fused_rows_calls == 2
     assert bad.drafts != ref.drafts or not torch.equal(bad.world.kv, ref.world.kv)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_draft_rows_keep_the_paddings_the_megakernel_left_out(monkeypatch, mode):
+    """With the target's paddings trimmed to the megakernel's buckets, the
+    drafter still pads its rows to the paddings the adapter left out: chunk 0
+    (3 requests) drafts at p = 4, takes the two-pass step 0 and the fused draft
+    program, and drafts what the untrimmed run drafts."""
+    opts = dict(mode=mode, num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    new = _run(
+        monkeypatch,
+        two_pass=True,
+        fused_draft=True,
+        fused_rows=True,
+        mk_trim=True,
+        **opts,
+    )
+    assert new.kv_only_calls == 1
+    assert new.world.step0_rows_seen == [4, 4]
+    assert new.fused_rows_calls == 2
+    assert new.drafts == ref.drafts
+    assert torch.equal(new.world.kv, ref.world.kv)
+    assert torch.equal(new.world.idx, ref.world.idx)
+
+
+def test_draft_rows_at_the_megakernel_bucket_lose_the_two_pass(monkeypatch):
+    """Control: padding the drafter's rows to the trimmed paddings (p = 16 =
+    T) skips the two-pass step 0 and the fused draft program, and runs step 0
+    on all 16 rows: the served form before `_draft_row_paddings`."""
+    opts = dict(mode="sync", num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    off = _run(
+        monkeypatch,
+        two_pass=True,
+        fused_draft=True,
+        fused_rows=True,
+        mk_trim=True,
+        own_paddings=False,
+        **opts,
+    )
+    assert off.kv_only_calls == 0
+    assert off.fused_rows_calls == 0 and off.fused_draft_calls == 0
+    assert off.world.step0_rows_seen == [16]
+    assert off.drafts == ref.drafts
+
+
+def test_draft_row_paddings():
+    proposer = _make_proposer()
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[32, 64, 128],
+        _mk_engine=SimpleNamespace(dropped_paddings=[8, 16]),
+        max_num_reqs=8,
+        num_reqs_paddings=[8],
+    )
+    proposer._dp_lockstep_sharded = lambda: False
+    assert proposer._draft_row_paddings() == [8, 16, 32, 64, 128]
+    assert proposer._loop_bucket(6) == 8
+    assert proposer._max_loop_bucket() == 8
+    assert proposer._loop_bucket_sizes() == [8]
+    proposer._draft_own_paddings_on = False
+    assert proposer._loop_bucket(6) == 32
+    # No adapter, or an adapter that left nothing out.
+    proposer._draft_own_paddings_on = True
+    proposer.runner._mk_engine = None
+    assert proposer._draft_row_paddings() == [32, 64, 128]
+    proposer.runner._mk_engine = SimpleNamespace()
+    assert proposer._draft_row_paddings() == [32, 64, 128]
