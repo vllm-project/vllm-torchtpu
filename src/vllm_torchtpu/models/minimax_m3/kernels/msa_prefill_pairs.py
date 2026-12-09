@@ -58,11 +58,13 @@ CHUNK_TOKENS = 1024
 # products and pairs.
 _DEPTH = 3
 # Pipeline steps per turn. Each block copies its own page; a turn waits for
-# its blocks' copies and starts the next turn's at its start, so no copy or
-# wait splits its steps (a wait between steps serializes them).
+# its blocks' copies and starts the next turn's ("deep": the turn after
+# next's) at its start, so no copy or wait splits its steps (a wait between
+# steps serializes them).
 _TURN = 12
 # Page slots: this turn's, the next turn's and the stage-2 blocks still
-# reading theirs.
+# reading theirs; "deep" adds a turn. The kernel reads the turns of copies
+# ahead from the ring as ring // _TURN - 2: keep it a multiple of _TURN.
 _RING = 3 * _TURN
 _BASE_BITS = 15  # a block: page << _BASE_BITS | first pair
 # Words per copy of the pair lists into SMEM.
