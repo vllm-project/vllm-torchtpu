@@ -1545,6 +1545,10 @@ def _get_msa_dcp_fp4_op(
     # Under the SparseCore page exchange, each layer's own indexer ops
     # (`prepare_layer`), whose scheduling group ids differ between the
     # layers of a program; the shared ops otherwise (nothing to group).
+    # The ids are fixed when the ops are built (layer id + 1), not drawn from
+    # `streamindex_topk.config.reserve_scheduling_group_ids`: that counter
+    # restarts for every traced program, while these ops are built once at
+    # model init and reused by every bucket's program.
     layer_indexed_ops: dict[int, tuple] = {}
 
     def prepare_layer(layer_id: int) -> None:
