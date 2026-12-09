@@ -15,29 +15,35 @@
 
 The lane runs the release's wheel steps on every CI build. What tells it from a
 release is tested here: the test version, the two script arguments, the shared
-vllm-torchtpu step, and verify_built_wheel on a local version.
+vllm-torchtpu step, verify_built_wheel on a local version, and the smoke test
+of the wheels on a TPU (smoke_test_wheels.sh and wheel_smoke.py).
 """
 
 from __future__ import annotations
 
 import contextlib
+import importlib
 import importlib.util
 import io
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Mapping, Sequence
+from typing import Any
+from unittest import mock
 
 import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BUILDKITE = _REPO_ROOT / ".buildkite"
+_SCRIPTS_DIR = _BUILDKITE / "scripts"
 
 _spec = importlib.util.spec_from_file_location(
-    "wheel_utils", _BUILDKITE / "scripts" / "wheel_utils.py"
+    "wheel_utils", _SCRIPTS_DIR / "wheel_utils.py"
 )
 assert _spec is not None and _spec.loader is not None
 wheel_utils = importlib.util.module_from_spec(_spec)
@@ -74,9 +80,75 @@ resolve_vllm_torchtpu() {
 _FAKE_BUILD = """
 echo "version=$1 vllm=${VLLM_REF_OVERRIDE:-pin}" >> "${STUB_DIR}/build.log"
 """
+# A uv whose `venv` makes a venv with a python3 that sees only the venv's own
+# packages, and whose `pip install` puts there what $STUB_INSTALL names: the two
+# packages and their metadata ("full"), without vllm_torchtpu ("no-core"), with
+# another version of vllm-torchtpu-core ("old-core"), or without the vllm
+# command ("no-cli"). Each call is logged after the UV_TORCH_BACKEND it ran with.
+_UV = """#!/bin/bash
+echo "[${UV_TORCH_BACKEND:-}] $*" >> "${STUB_DIR}/uv.log"
+case "$1" in
+    venv)
+        venv="${!#}"
+        mkdir -p "${venv}/bin" "${venv}/site"
+        printf '#!/bin/bash\\nPYTHONPATH="%s/site" exec "%s" "$@"\\n' \\
+            "${venv}" "${STUB_PYTHON}" > "${venv}/bin/python3"
+        chmod +x "${venv}/bin/python3"
+        ;;
+    pip)
+        while [[ "$1" != "--python" ]]; do shift; done
+        venv="${2%/bin/python}"
+        site="${venv}/site"
+        core_version=1.2.3
+        [[ "${STUB_INSTALL}" == "old-core" ]] && core_version=1.2.2
+        mkdir -p "${site}/vllm" "${site}/vllm_torchtpu-1.2.3.dist-info" \\
+            "${site}/vllm_torchtpu_core-${core_version}.dist-info"
+        touch "${site}/vllm/__init__.py"
+        printf 'Metadata-Version: 2.1\\nName: vllm-torchtpu\\nVersion: 1.2.3\\n' \\
+            > "${site}/vllm_torchtpu-1.2.3.dist-info/METADATA"
+        printf 'Metadata-Version: 2.1\\nName: vllm-torchtpu-core\\nVersion: %s\\n' \\
+            "${core_version}" \\
+            > "${site}/vllm_torchtpu_core-${core_version}.dist-info/METADATA"
+        if [[ "${STUB_INSTALL}" != "no-core" ]]; then
+            mkdir -p "${site}/vllm_torchtpu"
+            touch "${site}/vllm_torchtpu/__init__.py"
+        fi
+        if [[ "${STUB_INSTALL}" != "no-cli" ]]; then
+            printf '#!/bin/bash\\n' > "${venv}/bin/vllm"
+            chmod +x "${venv}/bin/vllm"
+        fi
+        ;;
+esac
+"""
+# run_benchmarks.sh that records how it was called and writes $STUB_RESULT as
+# the one measured result, beside a warmup result with no completed request.
+_FAKE_BENCH = """
+echo "args=$* pythonpath=${PYTHONPATH-unset} vllm=$(command -v vllm) cwd=${PWD}" \\
+    >> "${STUB_DIR}/bench.log"
+results="${!#}"
+cell="${results}/isl1024_osl1024_c8"
+mkdir -p "${results}"
+echo '{"completed": 0, "num_prompts": 320}' > "${cell}.warmup1.json"
+if [[ -n "${STUB_RESULT:-}" ]]; then
+    echo "${STUB_RESULT}" > "${cell}.json"
+fi
+exit "${STUB_BENCH_EXIT:-0}"
+"""
 
 
 class TestWheelLaneScripts(unittest.TestCase):
+    gens: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # As test_tpu_generations.py loads it: taken out of sys.modules
+        # afterwards only if this class put it there.
+        if "tpu_generations" not in sys.modules:
+            cls.addClassCleanup(sys.modules.pop, "tpu_generations", None)
+        with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
+            cls.gens = importlib.import_module("tpu_generations")
+
     def setUp(self) -> None:
         self.tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.stub = self.tmp / "stub"
@@ -279,6 +351,168 @@ class TestWheelLaneScripts(unittest.TestCase):
         # leading zeros, so the wheel's version is no longer the one asked for.
         with self.assertRaisesRegex(SystemExit, r"0\.0\.0\+123456789 != "):
             verify("0.0.0+000123456789", "0.0.0+000123456789")
+
+    def _smoke(self, **env: str) -> subprocess.CompletedProcess[str]:
+        """Run smoke_test_wheels.sh as the CI image does: from a checkout that
+        PYTHONPATH names, with a vllm of the image's own on PATH. uv and
+        run_benchmarks.sh are stubs."""
+        for name, body in (("uv", _UV), ("vllm", "#!/bin/bash\n")):
+            path = self.stub / "bin" / name
+            path.write_text(body, encoding="utf-8")
+            path.chmod(0o755)
+        root = self._tree(
+            ["release/smoke_test_wheels.sh", "release/wheel_smoke.py"],
+            {
+                "release/lib.sh": _FAKE_LIB,
+                "../scripts/vllm/benchmarking/run_benchmarks.sh": _FAKE_BENCH,
+            },
+        )
+        return self._bash(
+            str(root / ".buildkite/release/smoke_test_wheels.sh"),
+            cwd=root,
+            **{
+                "PYTHONPATH": str(root),
+                # Not the install guide's backend, which the script must set.
+                "UV_TORCH_BACKEND": "other",
+                "ARTIFACTS_DIR": "perf_eval_results",
+                "STUB_PYTHON": sys.executable,
+                "STUB_INSTALL": "full",
+                **env,
+            },
+        )
+
+    def test_smoke_test_serves_the_wheels_from_a_new_venv(self) -> None:
+        done = self._smoke(STUB_RESULT='{"completed": 320, "num_prompts": 320}')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(
+            "isl1024_osl1024_c8.json: 320 of 320 requests completed", done.stdout
+        )
+        # The warmup result, with no completed request, is not a measured run.
+        self.assertNotIn("warmup1", done.stdout)
+        # Once the checks pass, the log names the vllm that serves.
+        self.assertRegex(
+            done.stdout,
+            r"(?m)^vllm serve runs from the venv's wheels: \S+/venv/bin/vllm$",
+        )
+
+        # The wheels of the build, installed as the install guide says.
+        self.assertIn("artifact download dist/* .", self._log("agent.log"))
+        venv, install = self._log("uv.log").splitlines()
+        self.assertRegex(venv, r"^\[other\] venv --python 3\.12 \S+/venv$")
+        # torch and torchvision from the PyTorch CPU index.
+        self.assertRegex(
+            install,
+            r"^\[cpu\] pip install --no-config --index-url https://pypi\.org/simple "
+            r"--python \S+/venv/bin/python --find-links \S+/dist "
+            r"vllm-torchtpu==1\.2\.3$",
+        )
+        # The server runs outside the checkout, without the image's PYTHONPATH
+        # and with the venv's vllm, and its results go where the pod uploads.
+        root = (self.tmp / "checkout").resolve()
+        (bench,) = self._log("bench.log").splitlines()
+        self.assertRegex(
+            bench,
+            rf"^args=--config qwen3-0\.6b-tp1 --results-dir "
+            rf"{root}/perf_eval_results/wheel_smoke pythonpath=unset "
+            rf"vllm=\S+/venv/bin/vllm cwd=(?!{root})\S+$",
+        )
+
+    def test_smoke_test_fails_unless_every_request_completes(self) -> None:
+        for env, error in (
+            (
+                {"STUB_RESULT": '{"completed": 319, "num_prompts": 320}'},
+                "isl1024_osl1024_c8.json: not every request completed",
+            ),
+            ({"STUB_RESULT": '{"completed": 320}'}, "not every request completed"),
+            ({}, "no result file"),
+        ):
+            with self.subTest(env=env):
+                failed = self._smoke(**env)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(error, failed.stderr)
+
+        # A failed run_benchmarks.sh fails the step with its exit code, before
+        # any result is read. The message is run_benchmarks.sh's own, which the
+        # stub does not print, so only the exit code is checked.
+        failed = self._smoke(
+            STUB_RESULT='{"completed": 320, "num_prompts": 320}', STUB_BENCH_EXIT="3"
+        )
+        self.assertEqual(failed.returncode, 3)
+        self.assertNotIn("requests completed", failed.stdout)
+
+    def test_smoke_test_serves_nothing_unless_the_venv_has_the_wheels(self) -> None:
+        for install, error in (
+            # The only vllm on PATH is the image's.
+            ("no-cli", f"vllm on PATH is '{self.stub}/bin/vllm', not the venv's"),
+            ("no-core", "vllm_torchtpu is not installed in the venv"),
+            ("old-core", "vllm-torchtpu-core is 1.2.2, not 1.2.3"),
+        ):
+            with self.subTest(install=install):
+                failed = self._smoke(
+                    STUB_INSTALL=install,
+                    STUB_RESULT='{"completed": 320, "num_prompts": 320}',
+                )
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(error, failed.stderr)
+                self.assertNotIn("runs from the venv's wheels", failed.stdout)
+                self.assertEqual(self._log("bench.log"), "")
+
+    def test_wheel_smoke_usage_for_a_wrong_command_or_argument_count(self) -> None:
+        for args in (
+            (),
+            ("nope",),
+            ("check_venv", "venv"),
+            ("check_results", "a", "b"),
+        ):
+            with self.subTest(args=args):
+                wrong = subprocess.run(
+                    [sys.executable, str(_BUILDKITE / "release/wheel_smoke.py"), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(wrong.returncode, 0)
+                self.assertTrue(wrong.stderr.startswith("Usage: wheel_smoke.py "))
+                self.assertNotIn("Traceback", wrong.stderr)
+
+    def test_lane_smoke_tests_the_wheels_on_a_tpu_after_the_check(self) -> None:
+        doc = yaml.safe_load(
+            (_BUILDKITE / "pipeline_build_wheels.yml").read_text(encoding="utf-8")
+        )
+        (group,) = doc["steps"]
+        step = group["steps"][-1]
+        self.assertEqual(step["key"], "smoke_test_wheels")
+        # After the check, and after the image, which the pod runs.
+        self.assertEqual(step["depends_on"], ["check_wheels", "build_docker"])
+        run = ".buildkite/kubernetes/run.sh"
+        self.assertEqual(
+            step["commands"], [f"{run} bash .buildkite/release/smoke_test_wheels.sh"]
+        )
+        # One v7x chip, in a pod of the fleet the TPU lanes run on.
+        self.assertEqual(step["agents"], {"queue": "kube"})
+        self.assertEqual(
+            step["plugins"], [{"kubernetes": {"podTemplate": "tpu-launcher"}}]
+        )
+        v7x = self.gens.TPU_V7X
+        env = step["env"]
+        self.assertEqual(env["SHAPE"], v7x.shape_single)
+        self.assertEqual(env["TPU_ACCELERATOR_TYPE"], v7x.accelerator_type)
+        # The pod uploads the script's results from here.
+        self.assertEqual(env["ARTIFACTS_DIR"], "perf_eval_results")
+        # The launcher stops the run before Buildkite stops the step, whose
+        # timeout also covers the wait for the chip.
+        self.assertLess(
+            int(env["TPU_MAX_RUNTIME_SECONDS"]), step["timeout_in_minutes"] * 60
+        )
+        # Only on a build that runs TPU lanes (test_bootstrap.py has the builds).
+        self.assertEqual(step["if"], '"${BUILD_RUNS_TPU:-1}" == "1"')
+        # The config the script names.
+        script = (_BUILDKITE / "release/smoke_test_wheels.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('CONFIG="qwen3-0.6b-tp1"', script)
+        config = _REPO_ROOT / "scripts/vllm/benchmarking/configs/qwen3-0.6b-tp1.sh"
+        self.assertTrue(config.is_file())
 
 
 if __name__ == "__main__":
