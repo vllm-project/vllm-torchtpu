@@ -342,6 +342,80 @@ def owned_count(
     return (n // cyc) * il + torch.clamp(n % cyc - member * il, 0, il)
 
 
+# The step program's tables are a few hundred words: each torch op on them
+# lowers to an XLA op of about 0.6 us (an HBM round trip) whatever its size,
+# a gather or scatter to an op of its own (past a few thousand words, a
+# SparseCore call the TensorCore waits on), and a stack of scalars to a
+# concatenate of one operand a scalar (~0.2 us each). The helpers below lay
+# short gathers, scatters and prefix sums as compares and sums, which XLA
+# fuses with the ops around them, and scalar tables as one vector each.
+
+
+def take(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """x[idx] of an integer `x` with a short leading axis, for an index of
+    any shape (the result idx.shape + x.shape[1:]): one compare of the index
+    with each position of that axis and one sum over them. An index outside
+    [0, len(x)) reads 0."""
+    n, rest = x.shape[0], tuple(x.shape[1:])
+    k = torch.arange(n, device=x.device, dtype=idx.dtype)
+    hit = idx.unsqueeze(0) == k.reshape((n,) + (1,) * idx.dim())
+    hit = hit.reshape(tuple(hit.shape) + (1,) * len(rest))
+    xs = x.reshape((n,) + (1,) * idx.dim() + rest)
+    return torch.where(hit, xs, torch.zeros_like(xs)).sum(0, dtype=x.dtype)
+
+
+def cumsum_small(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
+    """torch.cumsum(x, dim) of a short integer `x`, as one masked sum over
+    the positions at or before each one."""
+    n = x.shape[dim]
+    i = torch.arange(n, device=x.device, dtype=torch.int32)
+    # [n summed, n out]: k <= i
+    tri = i[:, None] <= i[None, :]
+    xm = x.movedim(dim, -1)[..., :, None]
+    out = torch.where(tri, xm, torch.zeros_like(xm)).sum(-2, dtype=x.dtype)
+    return out.movedim(-1, dim)
+
+
+def word_vector(
+    n: int, words: Sequence[tuple[int, torch.Tensor]], dev: Any
+) -> torch.Tensor:
+    """int32 [n]: word i the last value `words` gives it (a 0-d or one-element
+    tensor), nought where none does; one select a word over an iota."""
+    w = torch.arange(n, device=dev, dtype=torch.int32)
+    out = torch.zeros((n,), dtype=torch.int32, device=dev)
+    for i, v in words:
+        out = torch.where(w == int(i), v.reshape(1).to(torch.int32), out)
+    return out
+
+
+def compact_rows(
+    values: torch.Tensor, keep: torch.Tensor, fills: Sequence[int]
+) -> torch.Tensor:
+    """int32 [m, n]: each row of `values` [m, n] with its kept entries
+    (`keep` [n], alike for every row) moved to the front in order and the
+    row's fill `fills[r]` after them; one compare of each kept entry's place
+    with each slot and one sum over the entries, every row at once."""
+    i32 = torch.int32
+    m, n = values.shape
+    dev = values.device
+    k32 = keep.to(i32)
+    order = cumsum_small(k32) - 1
+    slot = torch.arange(n, device=dev, dtype=i32)
+    # [n entries, n slots]
+    hit = keep[:, None] & (order[:, None] == slot[None, :])
+    v = values.to(i32)[:, :, None]
+    got = torch.where(hit[None], v, torch.zeros_like(v)).sum(1, dtype=i32)
+    fill = word_vector(
+        m,
+        [
+            (r, torch.full((), int(f), dtype=i32, device=dev))
+            for r, f in enumerate(fills)
+        ],
+        dev,
+    )
+    return torch.where(slot[None, :] < k32.sum(dtype=i32), got, fill[:, None])
+
+
 def _first_seen(keys: torch.Tensor, valid: torch.Tensor):
     """Unit index of each valid key in first-seen order, the units' keys and
     their count: `units.index(k)` and `units` of a list built by appending each
@@ -353,29 +427,20 @@ def _first_seen(keys: torch.Tensor, valid: torch.Tensor):
     same = (keys[:, None] == keys[None, :]) & valid[:, None] & valid[None, :]
     earlier = idx[None, :] < idx[:, None]
     first = valid & ~(same & earlier).any(dim=1)
-    order = torch.cumsum(first.to(i32), 0, dtype=i32) - 1
-    # The first occurrence of each valid key: the lowest index holding it.
-    first_at = torch.where(
-        same, idx[None, :].expand(n, n), torch.full_like(same, n, dtype=i32)
-    )
-    first_at = torch.clamp(first_at.amin(dim=1), max=n - 1)
-    unit = torch.where(valid, order[first_at], torch.zeros_like(order))
-    dst = torch.where(first, order, torch.full_like(order, n))
-    units = torch.zeros(n + 1, dtype=i32, device=keys.device)
-    units = units.scatter(
-        0, dst.long(), torch.where(first, keys, torch.zeros_like(keys)).to(i32)
-    )
-    return unit, units[:n], first.to(i32).sum(dtype=i32)
+    order = cumsum_small(first.to(i32)) - 1
+    zero = torch.zeros((n, n), dtype=i32, device=keys.device)
+    # A valid key's unit is the order of its first occurrence: the one entry
+    # holding the same key that is a first. An invalid entry matches none.
+    unit = torch.where(same & first[None, :], order[None, :], zero).sum(1, dtype=i32)
+    # Unit u's key: the first whose order is u; 0 past the count.
+    hit = first[:, None] & (order[:, None] == idx[None, :])
+    units = torch.where(hit, keys.to(i32)[:, None], zero).sum(0, dtype=i32)
+    return unit, units, first.to(i32).sum(dtype=i32)
 
 
 def _compact(values: torch.Tensor, keep: torch.Tensor, fill: int) -> torch.Tensor:
     """The kept entries of `values` moved to the front in order, `fill` after."""
-    n = values.shape[0]
-    order = torch.cumsum(keep.to(torch.int32), 0, dtype=torch.int32) - 1
-    dst = torch.where(keep, order, torch.full_like(order, n))
-    out = torch.full((n + 1,), fill, dtype=values.dtype, device=values.device)
-    kept = torch.where(keep, values, torch.full_like(values, fill))
-    return out.scatter(0, dst.long(), kept)[:n]
+    return compact_rows(values.reshape(1, -1), keep, [fill])[0].to(values.dtype)
 
 
 TABLE_NAMES = (
@@ -447,7 +512,8 @@ def fill_tables(
     dev = seq_lens.device
     i32 = torch.int32
     T = rows
-    R = rows // g.rows_per_req
+    rpr = g.rows_per_req
+    R = rows // rpr
     S = seq_lens.shape[0]
     seq = seq_lens[:R].to(i32)
     qsl = query_start_loc.to(i32)
@@ -457,10 +523,17 @@ def fill_tables(
     total = qsl[S]
 
     t = torch.arange(T, device=dev, dtype=i32)
-    q = t // g.rows_per_req
-    j = t % g.rows_per_req
-    live_row = (t < total) & live_req[q] & (j < qlen[q])
-    row_pos = torch.where(live_row, ctx[q] + j, torch.zeros_like(t))
+    q = t // rpr
+    j = t % rpr
+
+    def per_row(x: torch.Tensor) -> torch.Tensor:
+        # x[q] of a per-request x: each request's value on its rows.
+        if R * rpr == T:
+            return x[:, None].expand(R, rpr).reshape(T)
+        return take(x, q)
+
+    live_row = (t < total) & per_row(live_req.to(i32)).bool() & (j < per_row(qlen))
+    row_pos = torch.where(live_row, per_row(ctx) + j, torch.zeros_like(t))
     row_req = torch.where(live_row, q, torch.full_like(t, -1))
 
     bt = block_tables.to(i32).reshape(S, -1)
@@ -484,8 +557,14 @@ def fill_tables(
     owner = (row_pos % cyc) // g.interleave
     own_idx = (row_pos // cyc) * g.interleave + row_pos % g.interleave
     vpage = torch.clamp(own_idx // g.page, 0, g.width - 1)
-    # One flat index: gathers here take a single int32 index tensor.
-    page = ptab.reshape(-1)[torch.clamp(q, 0, R - 1) * g.width + vpage]
+    # ptab[q, vpage]: the row's request's pages, then the column by compares.
+    if R * rpr == T:
+        ptq = ptab[:, None, :].expand(R, rpr, g.width).reshape(T, g.width)
+    else:
+        ptq = take(ptab.reshape(R, g.width), q)
+    page = torch.where(vp[None, :] == vpage[:, None], ptq, torch.zeros_like(ptq)).sum(
+        1, dtype=i32
+    )
     # Page 0 is the allocator's null block, the pools' zero page (NULL_PAGE): a
     # row on it (a dummy run's request, whose block table is zeros) writes nothing.
     mine = live_row & (owner == mem) & (page != NULL_PAGE)
@@ -497,58 +576,75 @@ def fill_tables(
     iu, ir, n_ir = _first_seen(idx_tile, mine)
     n = mine.to(i32).sum(dtype=i32)
 
-    def packed(v: torch.Tensor, fill: int = 0) -> torch.Tensor:
-        return _compact(v.to(i32), mine, fill)
-
     # The own-token patch. A request's owned rows are consecutive in the
     # staged order, so its first one sits at the count of the requests'
     # before it, and a token's place in the group is the count of its
     # request's owned rows before it.
-    rpr = g.rows_per_req
     m4 = mine.to(i32).reshape(R, rpr)
-    place = (torch.cumsum(m4, 1, dtype=i32) - m4).reshape(-1)
+    place = (cumsum_small(m4, 1) - m4).reshape(-1)
     cnt = m4.sum(1, dtype=i32)
-    k0 = torch.cumsum(cnt, 0, dtype=i32) - cnt
+    k0 = cumsum_small(cnt) - cnt
     has = cnt > 0
     whole = (cnt == 4) & (k0 % 4 == 0)
     other = has & ~whole
-    orank = torch.cumsum(other.to(i32), 0, dtype=i32) - 1
+    orank = cumsum_small(other.to(i32)) - 1
     reqs = torch.arange(R, device=dev, dtype=i32)
     k = torch.arange(T, device=dev, dtype=i32)
 
-    def per_group(v: torch.Tensor) -> torch.Tensor:
-        out = _compact(v.to(i32), has, 0)
-        return torch.cat([out, torch.zeros(T - R, dtype=i32, device=dev)])
+    # Every table packed by `mine` in one compaction, likewise by `has`.
+    nltok, nlrow, nlru, nlrl, nliu, nlil, nlgr = compact_rows(
+        torch.stack([t, row, ru, slot % 8, iu, slot % 128, q * 4 + place]).to(i32),
+        mine,
+        [0, -1, 0, 0, 0, 0, 0],
+    ).unbind(0)
+    grp = compact_rows(
+        torch.stack([reqs, torch.where(whole, k0, T + orank)]).to(i32), has, [0, 0]
+    )
+    nlgq, nlgqs = torch.cat(
+        [grp, torch.zeros((2, T - R), dtype=i32, device=dev)], dim=1
+    ).unbind(0)
 
+    # The other groups' slots: word orank[r] x 4 + b of each other group r is
+    # its token b's staged row (k0[r] + b, -1 past its tokens), -1 elsewhere.
     b4 = torch.arange(4, device=dev, dtype=i32)
     gs_val = torch.where(
         b4[None, :] < cnt[:, None], k0[:, None] + b4[None, :], torch.full_like(m4, -1)
-    )
+    ).reshape(-1)
     gs_dst = torch.where(
         other[:, None], orank[:, None] * 4 + b4[None, :], torch.full_like(m4, 4 * T)
+    ).reshape(-1)
+    wd = torch.arange(4 * T, device=dev, dtype=i32)
+    gs_hit = gs_dst[:, None] == wd[None, :]
+    nlgs = torch.where(
+        gs_hit.any(0),
+        torch.where(gs_hit, gs_val[:, None], torch.zeros_like(gs_val)[:, None]).sum(
+            0, dtype=i32
+        ),
+        torch.full_like(wd, -1),
     )
-    nlgs = torch.full((4 * T + 1,), -1, dtype=i32, device=dev)
-    nlgs = nlgs.scatter(0, gs_dst.reshape(-1).long(), gs_val.reshape(-1))[: 4 * T]
-    nlgn = torch.stack(
-        [has.to(i32).sum(dtype=i32), n, other.to(i32).sum(dtype=i32)]
-    ).to(i32)
-
-    zeros8 = torch.zeros(8, dtype=i32, device=dev)
-    nln = torch.stack([n, n_rr, n_ir]).to(i32)
-    nln = torch.cat([nln, zeros8[:5]])
-    live = torch.stack(
+    nlgn = word_vector(
+        3,
+        [(0, has.to(i32).sum(dtype=i32)), (1, n), (2, other.to(i32).sum(dtype=i32))],
+        dev,
+    )
+    nln = word_vector(8, [(0, n), (1, n_rr), (2, n_ir)], dev)
+    live = word_vector(
+        8,
         [
-            live_row.to(i32).sum(dtype=i32),
-            live_req.to(i32).sum(dtype=i32),
+            (0, live_row.to(i32).sum(dtype=i32)),
+            (1, live_req.to(i32).sum(dtype=i32)),
             # (factory ops: torch_tpu's graph lowering takes a constant lifted
             # into the graph as int64 whatever its dtype)
-            torch.full((), g.member, dtype=i32, device=dev)
-            if member is None
-            else member.reshape(()).to(i32),
-            torch.full((), g.dcp, dtype=i32, device=dev),
-        ]
+            (
+                2,
+                torch.full((), g.member, dtype=i32, device=dev)
+                if member is None
+                else member.reshape(()).to(i32),
+            ),
+            (3, torch.full((), g.dcp, dtype=i32, device=dev)),
+        ],
+        dev,
     )
-    live = torch.cat([live, zeros8[:4]])
     return {
         "ptab": ptab,
         "ctx": ctx,
@@ -556,19 +652,19 @@ def fill_tables(
         "row_req": row_req,
         "live": live,
         "nln": nln,
-        "nltok": packed(t),
-        "nlrow": packed(row, -1),
-        "nlru": packed(ru),
-        "nlrl": packed(slot % 8),
-        "nliu": packed(iu),
-        "nlil": packed(slot % 128),
+        "nltok": nltok,
+        "nlrow": nlrow,
+        "nlru": nlru,
+        "nlrl": nlrl,
+        "nliu": nliu,
+        "nlil": nlil,
         "nlrr": rr,
         "nlir": ir,
         "nlgn": nlgn,
         "nlgj": torch.where(k < n, k, torch.zeros_like(k)),
-        "nlgr": packed(q * 4 + place),
-        "nlgq": per_group(reqs),
-        "nlgqs": per_group(torch.where(whole, k0, T + orank)),
+        "nlgr": nlgr,
+        "nlgq": nlgq,
+        "nlgqs": nlgqs,
         "nlgs": nlgs,
     }
 
@@ -593,19 +689,26 @@ def engine_write_rows(
     qsl = query_start_loc.to(i32)
     tok = torch.arange(rows, device=seq_lens.device, dtype=i32)
     # searchsorted(qsl[1:], tok, side="right") as a count: qsl is sorted.
-    seq_id = (qsl[None, 1:] <= tok[:, None]).to(i32).sum(dim=1, dtype=i32)
+    seq_id = (qsl[1:, None] <= tok[None, :]).to(i32).sum(dim=0, dtype=i32)
     valid = tok < qsl[-1]
     seq_id = torch.clamp(seq_id, max=S - 1)
-    q_len = qsl[seq_id + 1] - qsl[seq_id]
-    pos = seq_lens.to(i32)[seq_id] - q_len + (tok - qsl[seq_id])
+    q0 = take(qsl, seq_id)
+    q_len = take(qsl, seq_id + 1) - q0
+    pos = take(seq_lens.to(i32), seq_id) - q_len + (tok - q0)
     vsize = g.page * g.dcp
     cycle = g.dcp * g.interleave
     offset = pos % vsize
     owner = (offset % cycle) // g.interleave
     slot = (offset // cycle) * g.interleave + offset % g.interleave
     local = torch.remainder(block_tables.to(i32), g.num_pages).reshape(S, -1)
-    vpage = torch.clamp(pos // vsize, 0, local.shape[1] - 1)
-    page = local.reshape(-1)[seq_id * local.shape[1] + vpage]
+    W = local.shape[1]
+    vpage = torch.clamp(pos // vsize, 0, W - 1)
+    # local[seq_id, vpage]: the row's sequence's pages, then the column.
+    lrow = take(local, seq_id)
+    col = torch.arange(W, device=seq_lens.device, dtype=i32)
+    page = torch.where(
+        col[None, :] == vpage[:, None], lrow, torch.zeros_like(lrow)
+    ).sum(1, dtype=i32)
     # (the null block's rows write nothing, as `fill_tables` lays the page write)
     ok = (
         valid
@@ -864,18 +967,31 @@ def check_counts(
     pos_bad = (
         (live & (tables["row_pos"] != positions[:T].to(i32))).to(i32).sum(dtype=i32)
     )
-    mine_rows = torch.full((T + 1,), -1, dtype=i32, device=positions.device)
     tok = tables["nltok"]
-    n = tables["nln"][0]
+    n = tables["nln"][0:1]
     k = torch.arange(T, device=positions.device, dtype=i32)
-    dst = torch.where(k < n, tok, torch.full_like(tok, T))
-    mine_rows = mine_rows.scatter(0, dst.long(), tables["nlrow"])[:T]
+    # The page write's row of each step row: nlrow[k] at row nltok[k] for the
+    # n written tokens, -1 at the rows none writes.
+    hit = (k[:, None] < n) & (tok[:, None] == k[None, :])
+    nlrow = tables["nlrow"][:, None]
+    mine_rows = torch.where(
+        hit.any(0),
+        torch.where(hit, nlrow, torch.zeros_like(nlrow)).sum(0, dtype=i32),
+        torch.full_like(k, -1),
+    )
     row_bad = (mine_rows != engine_rows[:T]).to(i32).sum(dtype=i32)
     any_bad = ((pos_bad + row_bad) > 0).to(i32)
     one = torch.ones((), dtype=i32, device=positions.device)
-    zero = torch.zeros((), dtype=i32, device=positions.device)
-    return torch.stack(
-        [one, live.to(i32).sum(dtype=i32), pos_bad, row_bad, any_bad, zero, zero, zero]
+    return word_vector(
+        8,
+        [
+            (0, one),
+            (1, live.to(i32).sum(dtype=i32)),
+            (2, pos_bad),
+            (3, row_bad),
+            (4, any_bad),
+        ],
+        positions.device,
     )
 
 
@@ -1067,23 +1183,39 @@ def permute_step(
     R = rows // rows_per_req
     S = seq_lens.shape[0]
     src = order[:R].to(i32)
-    row_src = slot_rows(src, rows, rows_per_req)
+    t = torch.arange(rows, device=dev, dtype=i32)
+    if rows == R * rows_per_req:
+        row_src = src[:, None].expand(R, rows_per_req).reshape(rows) * rows_per_req
+        row_src = row_src + t % rows_per_req
+    else:
+        row_src = take(src, t // rows_per_req) * rows_per_req + t % rows_per_req
     if S > R:
         req = torch.cat([src, torch.arange(R, S, device=dev, dtype=i32)])
     else:
         req = src[:S]
     qsl = query_start_loc
-    qlen = qsl[1 : S + 1] - qsl[:S]
-    parts = [qsl[:1], qsl[:1] + torch.cumsum(qlen[req], 0, dtype=qsl.dtype)]
+    qlen_p = take((qsl[1 : S + 1] - qsl[:S]).to(i32), req)
+    # Each start is the first one plus the lengths of the slots before it.
+    k = torch.arange(S, device=dev, dtype=i32)
+    i = torch.arange(S + 1, device=dev, dtype=i32)
+    zl = torch.zeros_like(qlen_p)[:, None]
+    before = torch.where(k[:, None] < i[None, :], qlen_p[:, None], zl).sum(0, dtype=i32)
+    qsl_p = qsl[:1] + before.to(qsl.dtype)
     if qsl.shape[0] > S + 1:
-        parts.append(qsl[S + 1 :])
-    qsl_p = torch.cat(parts)
-    # One flat index: gathers here take a single int32 index tensor.
+        qsl_p = torch.cat([qsl_p, qsl[S + 1 :]])
     W = block_tables.numel() // S
-    cols = torch.arange(W, device=dev, dtype=i32)
-    flat = (req[:, None] * W + cols[None, :]).reshape(-1)
-    bt = block_tables.reshape(-1)[flat].reshape(block_tables.shape)
-    return input_ids[row_src], positions[row_src], seq_lens[req], qsl_p, bt
+    bt = take(block_tables.to(i32).reshape(S, W), req).to(block_tables.dtype)
+
+    def rows_of(x: torch.Tensor) -> torch.Tensor:
+        return take(x.to(i32), row_src).to(x.dtype)
+
+    return (
+        rows_of(input_ids),
+        rows_of(positions),
+        take(seq_lens.to(i32), req).to(seq_lens.dtype),
+        qsl_p,
+        bt.reshape(block_tables.shape),
+    )
 
 
 def restore_rows(
