@@ -1142,6 +1142,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         is_fp4 = fp4_moe_requant.is_fp4(layer.w13_weight.dtype)
         if is_fp4 and self._use_adaptive_fused_moe:
             fp4_moe_requant.refuse_adaptive_fused_moe(requant_dtype_name)
+        if is_fp4 and envs.TPU_USE_ROUTING_MOE:
+            fp4_moe_requant.refuse_routing_moe(requant_dtype_name)
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,

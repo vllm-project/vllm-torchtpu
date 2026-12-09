@@ -190,6 +190,23 @@ def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypa
         layer.quant_method.process_weights_after_loading(layer)
 
 
+@pytest.mark.cpu_test
+def test_fp4_online_experts_refuse_routing_moe(make_fp8_experts, monkeypatch):
+    """TPU_USE_ROUTING_MOE fails a layer it can't run instead of falling back,
+    and its kernel takes FP8 experts only."""
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    _stub_fp4_ops(monkeypatch)
+    _stub_moe_kernel_setup(monkeypatch)
+
+    layer = make_fp8_experts(
+        VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
+    )
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE"):
+        layer.quant_method.process_weights_after_loading(layer)
+
+
 class _FakeMoEConfig:
     """The `moe_config` attributes `_process_fp8_moe_weights` reads."""
 
