@@ -1274,16 +1274,18 @@ def indexer_kv_layout(
 ) -> KVLayout:
     """Returns the single-source `KVLayout` for an indexer K cache of `block_size`.
 
-    `sal` requires `block_size` to be a positive multiple of 128 and is not
-    supported by Raiden GLM Stage-3 admission (`build_glm_mla_pool_manifest` /
-    `lower_glm_row_spans` require packed-row `HEAD_ALONG_SUBLANE` geometry).
-    When `sal` is selected by default and Raiden GLM admission is enabled, or
+    `sal` requires `block_size` to be a positive multiple of 128. Raiden GLM
+    Stage-3 admission ships it only as whole pages (`build_glm_mla_pool_manifest`
+    / `lower_glm_row_spans` otherwise require packed-row `HEAD_ALONG_SUBLANE`
+    geometry). When `sal` is selected by default and Raiden GLM admission is enabled, or
     when `block_size < 128` or `block_size % 128 != 0`, this helper selects
     `KVLayout.HEAD_ALONG_SUBLANE` (logging a one-time warning) so cache
     allocation and op execution always agree on the layout. Explicitly
-    requesting `sal` while Raiden GLM admission is enabled raises `ValueError`.
-    `TPU_RAIDEN_GLM_DCP_IDENTITY` lifts that restriction: its transfers ship
-    whole pages, so they need no packed-row geometry.
+    requesting `sal` under Raiden GLM admission keeps `SEQ_ALONG_LANE`: the
+    connector then accepts it only for whole-page transfers, from a pipeline
+    TP1 prefill to a DCP decode at interleave == block size (on both legs).
+    `TPU_RAIDEN_GLM_DCP_IDENTITY` transfers ship whole pages too, so they need
+    no packed-row geometry either.
     """
     try:
         from vllm_torchtpu import envs
@@ -1311,25 +1313,17 @@ def indexer_kv_layout(
             "expected one of ('xla', 'has', 'sal')."
         )
     if resolved == "sal":
-        if raiden_glm_admission:
-            if explicit_mode:
-                raise ValueError(
-                    "VLLM_TPU_INDEXER_KV_CACHE_MODE='sal' is incompatible with "
-                    "Raiden GLM admission (TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and "
-                    "TPU_RAIDEN_GLM_ADMISSION=1), which requires packed-row "
-                    "HEAD_ALONG_SUBLANE layout for dsa.idx. Set "
-                    "VLLM_TPU_INDEXER_KV_CACHE_MODE=has (or unset it to allow "
-                    "automatic fallback)."
-                )
+        if raiden_glm_admission and not explicit_mode:
             key: tuple[str, int | str] = (resolved, "raiden_glm_admission")
             if key not in _INDEXER_KV_LAYOUT_FALLBACK_LOGGED:
                 _INDEXER_KV_LAYOUT_FALLBACK_LOGGED.add(key)
                 logger.warning(
                     "Default VLLM_TPU_INDEXER_KV_CACHE_MODE='sal' is incompatible "
-                    "with Raiden GLM admission (which requires packed-row "
-                    "HEAD_ALONG_SUBLANE layout for dsa.idx); falling back to "
-                    "HEAD_ALONG_SUBLANE layout with 'has' writer. Set "
-                    "VLLM_TPU_INDEXER_KV_CACHE_MODE=has to silence this warning.",
+                    "with Raiden GLM admission except for whole-page transfers "
+                    "(pipeline prefill -> DCP decode at interleave == block "
+                    "size); falling back to HEAD_ALONG_SUBLANE layout with "
+                    "'has' writer. Set VLLM_TPU_INDEXER_KV_CACHE_MODE=has to "
+                    "silence this warning.",
                 )
             return KVLayout.HEAD_ALONG_SUBLANE
         if block_size < 128 or block_size % 128 != 0:

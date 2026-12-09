@@ -157,6 +157,12 @@ def _xclimb_stage3_reattempt_min_interval_s() -> float:
 # (FA first = H2D order rank 0).
 _STAGE3_STATE_CLASS_TAGS = ("gdn.conv", "gdn.ssm")
 _STAGE3_GLM_TRANSFER_POOL_TAGS = ("mla.nope", "mla.rope", "dsa.idx")
+# A Raiden GLM producer whose indexer K cache is SEQ_ALONG_LANE says so in its
+# kv_transfer_params; absent means packed rows (HEAD_ALONG_SUBLANE), so older
+# and packed-row producers publish the same params as before.
+_GLM_INDEXER_LAYOUT_PARAM = "src_indexer_layout"
+_GLM_INDEXER_LAYOUT_SAL = "seq_along_lane"
+_GLM_INDEXER_LAYOUT_HAS = "head_along_sublane"
 # Concurrent Stage-3 coordination RPCs per worker. The source controller
 # handles concurrent coordinations (plan claims are per request), so a small
 # pool keeps an admission burst from queueing behind one slow peer.
@@ -601,6 +607,10 @@ def _use_per_layer_pool_tags() -> bool:
     return bool(tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER)
 
 
+def _use_per_stage_pool_tags() -> bool:
+    return bool(tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_STAGE)
+
+
 def _pipeline_parallel_size(vllm_config: VllmConfig) -> int:
     parallel_config = vllm_config.parallel_config
     if parallel_config is None:
@@ -715,10 +725,9 @@ def _raiden_glm_dcp_identity() -> bool:
 
 
 def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
-    """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE, which
-    only the DCP identity transfer admits."""
-    if not _raiden_glm_dcp_identity():
-        return False
+    """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE. Raiden GLM
+    admission ships it only as whole pages: between DCP identity peers, or
+    from a pipeline TP1 prefill to a DCP decode at interleave == block size."""
     from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
         KVLayout,
         indexer_kv_layout,
@@ -726,6 +735,39 @@ def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
 
     block_size = int(vllm_config.cache_config.block_size)
     return indexer_kv_layout(block_size) == KVLayout.SEQ_ALONG_LANE
+
+
+def _validate_glm_seq_along_lane_interleave(vllm_config: VllmConfig) -> None:
+    """A SEQ_ALONG_LANE DCP decode fed by a pipeline prefill needs interleave ==
+    block size.
+
+    A pipeline prefill ships each indexer page whole to the one decode rank
+    that owns it, which holds only when the interleave is the block size.
+    Run it on the scheduler side: vLLM raises the worker's interleave to the
+    block size under a KV connector only after the model is built, while the
+    kernels keep the launch value and so does the scheduler, which checks
+    every load against it. Launch the decode with
+    --cp-kv-cache-interleave-size equal to --block-size.
+    """
+    parallel_config = vllm_config.parallel_config
+    if int(parallel_config.decode_context_parallel_size or 1) <= 1:
+        return
+    page_tokens = int(vllm_config.cache_config.block_size)
+    interleave = int(parallel_config.cp_kv_cache_interleave_size)
+    if interleave != page_tokens:
+        raise ValueError(
+            "A SEQ_ALONG_LANE indexer cache on a Raiden GLM DCP decode fed by a "
+            "pipeline prefill needs --cp-kv-cache-interleave-size equal to the "
+            f"block size {page_tokens}, got {interleave}; or set "
+            "VLLM_TPU_INDEXER_KV_CACHE_MODE=has on both legs"
+        )
+
+
+def _glm_indexer_layout_name(vllm_config: VllmConfig) -> str:
+    """The GLM indexer K cache layout as named in kv_transfer_params."""
+    if _glm_indexer_seq_along_lane(vllm_config):
+        return _GLM_INDEXER_LAYOUT_SAL
+    return _GLM_INDEXER_LAYOUT_HAS
 
 
 def _use_raiden_dsv4_admission() -> bool:
@@ -1552,6 +1594,13 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
     def __init__(self, vllm_config: "VllmConfig"):
         super().__init__(vllm_config)
         stage3_consumer = not self.is_producer and _use_raiden_stage3_transport()
+        if (
+            stage3_consumer
+            and _use_raiden_glm_admission()
+            and not _raiden_glm_dcp_identity()
+            and _glm_indexer_seq_along_lane(vllm_config)
+        ):
+            _validate_glm_seq_along_lane_interleave(vllm_config)
         self._stage3_prefix_aware_load_enabled = (
             stage3_consumer and _prefix_aware_load_enabled()
         )
@@ -1776,6 +1825,24 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     f"{params.get('src_interleave_size')!r}; engine "
                     f"dcp={dcp_size}, interleave={interleave_size}, "
                     f"identity={_raiden_glm_dcp_identity()}"
+                )
+        # The pages copy as raw bytes, so both legs' indexer K caches must share
+        # one layout. Per-layer pool tags keep the measured indexer page out of
+        # the compared layout fingerprint, so name the cause here, early. (A DCP
+        # identity pair keeps the indexer in its fingerprint instead.) The
+        # advice changes this engine: matching the producer works whichever
+        # layouts the producer can ship.
+        if _use_raiden_glm_admission() and not _raiden_glm_dcp_identity():
+            src_layout = params.get(_GLM_INDEXER_LAYOUT_PARAM, _GLM_INDEXER_LAYOUT_HAS)
+            layout = _glm_indexer_layout_name(self.vllm_config)
+            if src_layout != layout:
+                return (
+                    "Stage-3 GLM producer and decode indexer K cache layouts "
+                    f"differ: {_GLM_INDEXER_LAYOUT_PARAM}={src_layout!r}, this "
+                    f"engine {layout!r}; set VLLM_TPU_INDEXER_KV_CACHE_MODE on "
+                    "this engine to match the producer: sal for "
+                    f"{_GLM_INDEXER_LAYOUT_SAL!r}, has for "
+                    f"{_GLM_INDEXER_LAYOUT_HAS!r}"
                 )
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
@@ -2661,6 +2728,12 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             params["src_interleave_size"] = int(
                 parallel_config.cp_kv_cache_interleave_size
             )
+        elif _use_raiden_glm_admission() and _glm_indexer_seq_along_lane(
+            self.vllm_config
+        ):
+            # The decode compares it with its own indexer layout; a DCP
+            # identity pair compares the indexer page in its fingerprint.
+            params[_GLM_INDEXER_LAYOUT_PARAM] = _GLM_INDEXER_LAYOUT_SAL
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,
@@ -2731,6 +2804,10 @@ class TPURaidenConnectorWorker:
         self.named_kv_caches: dict[str, Any] | None = None
         self._raiden_admission_summary: dict[str, Any] | None = None
         self._raiden_manifest: Any | None = None
+        # Under TPU_RAIDEN_POOL_TAGS_PER_STAGE, every GLM stage tag's layer
+        # list, as the model config gives it (declared in the layout
+        # fingerprint; admission checked the part this leg holds).
+        self._raiden_pool_tag_layers: dict[str, tuple[int, ...]] | None = None
         self._raiden_layout_fingerprint: str | None = None
         self._raiden_layout_fingerprint_payload: dict[str, Any] | None = None
         self._raiden_controller_facade: Any | None = None
@@ -2925,6 +3002,20 @@ class TPURaidenConnectorWorker:
             )
         if kimi_admission and _use_per_layer_pool_tags():
             raise ValueError("Kimi K3 does not support TPU_RAIDEN_POOL_TAGS_PER_LAYER")
+        if _use_per_stage_pool_tags() and (
+            qwen_admission or kimi_admission or dsv4_admission
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE groups GLM pools only "
+                "(TPU_RAIDEN_GLM_ADMISSION=1)"
+            )
+        if _use_per_stage_pool_tags() and not glm_admission:
+            logger.warning(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 has no effect without Raiden "
+                "GLM admission (TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and "
+                "TPU_RAIDEN_GLM_ADMISSION=1); a GLM peer that groups its pool "
+                "tags by stage will not pair with this leg"
+            )
         if self._stage3_kimi and (qwen_admission or glm_admission or dsv4_admission):
             raise ValueError(
                 "Kimi K3 requires TPU_RAIDEN_KIMIK3_ADMISSION=1; "
@@ -3143,6 +3234,112 @@ class TPURaidenConnectorWorker:
             len(manifest.storages),
         )
 
+    def _raiden_pool_tag_stages(self) -> tuple[tuple[int, ...], int | None] | None:
+        """(stage layer counts, this engine's stage) for per-stage GLM pool
+        tags, or None when TPU_RAIDEN_POOL_TAGS_PER_STAGE is off.
+
+        A pipeline stage derives the partition from the layer split its model
+        is built with (vLLM's get_pp_indices, which honours
+        VLLM_PP_LAYER_PARTITION) and refuses a different
+        TPU_RAIDEN_PRODUCER_STAGE_LAYERS; the manifest then checks that the
+        stage holds exactly its share. An engine that is not a pipeline stage
+        (the decode) holds every layer and groups them by
+        TPU_RAIDEN_PRODUCER_STAGE_LAYERS, which it must be given.
+        """
+        if not _use_per_stage_pool_tags():
+            return None
+        if not _use_per_layer_pool_tags():
+            raise ValueError(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 groups the per-layer pool "
+                "tags by pipeline stage; set TPU_RAIDEN_POOL_TAGS_PER_LAYER=1 "
+                "too, on both peers"
+            )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            parse_stage_layer_counts,
+        )
+
+        text = str(tpu_envs.TPU_RAIDEN_PRODUCER_STAGE_LAYERS or "").strip()
+        declared = parse_stage_layer_counts(text) if text else None
+        num_layers = self._model_config_int("num_hidden_layers", 0)
+        if not _engine_is_pipeline(self.vllm_config):
+            if declared is None:
+                raise ValueError(
+                    "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 on an engine that is not "
+                    "a pipeline stage groups its layers by the producer's "
+                    "stages: set TPU_RAIDEN_PRODUCER_STAGE_LAYERS to the "
+                    "producer's layer count per stage (e.g. "
+                    "9,10,10,10,10,10,10,9)"
+                )
+            if num_layers > 0 and sum(declared) != num_layers:
+                raise ValueError(
+                    f"TPU_RAIDEN_PRODUCER_STAGE_LAYERS={text!r} covers "
+                    f"{sum(declared)} layers, but this model has {num_layers}"
+                )
+            return declared, None
+        if num_layers <= 0:
+            raise ValueError(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 needs the model's "
+                "num_hidden_layers to derive the pipeline's stage partition"
+            )
+        from vllm.distributed.parallel_state import get_pp_group
+        from vllm.distributed.utils import get_pp_indices
+
+        pp_size = _pipeline_parallel_size(self.vllm_config)
+        derived = tuple(
+            end - start
+            for start, end in (
+                get_pp_indices(num_layers, stage, pp_size) for stage in range(pp_size)
+            )
+        )
+        if declared is not None and declared != derived:
+            raise ValueError(
+                f"TPU_RAIDEN_PRODUCER_STAGE_LAYERS={text!r} does not match this "
+                f"pipeline's layer split {','.join(map(str, derived))} "
+                f"({num_layers} layers over {pp_size} stages)"
+            )
+        return derived, int(get_pp_group().rank_in_group)
+
+    def _raiden_glm_draft_layers(self) -> int:
+        """MTP draft layers this deployment caches after the target's layers.
+
+        vLLM's MTP proposer builds the checkpoint's num_nextn_predict_layers
+        draft layers, numbered from num_hidden_layers on. Without a speculative
+        config there are none; a draft of another kind is taken to add no GLM
+        pools. Admission checks the result against the pools it tagged.
+        """
+        spec = self.vllm_config.speculative_config
+        if spec is None or "mtp" not in str(spec.method or ""):
+            return 0
+        return self._model_config_int("num_nextn_predict_layers", 0)
+
+    def _raiden_expected_pool_tag_layers(
+        self, stage_layer_counts: tuple[int, ...]
+    ) -> dict[str, tuple[int, ...]]:
+        """Every per-stage tag's layer list, as the model config gives it.
+
+        Built from the stage partition, vLLM's indexer rule over the model
+        config and the MTP draft layer count, for the stages this leg does not
+        hold too, so every leg can declare the same whole table.
+        """
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+        model_config = self.vllm_config.model_config
+        hf_config = model_config.hf_config
+        if hf_config is None:
+            hf_config = model_config
+        text_config = getattr(hf_config, "text_config", hf_config)
+        num_target = sum(stage_layer_counts)
+        num_draft = self._raiden_glm_draft_layers()
+        return rpm.glm_stage_tag_layers(
+            stage_layer_counts,
+            indexer_layers=rpm.glm_indexer_layers(
+                text_config,
+                num_target_layers=num_target,
+                num_draft_layers=num_draft,
+            ),
+            num_draft_layers=num_draft,
+        )
+
     def _admit_raiden_glm_kv_cache(self, runner: TPUModelRunner) -> None:
         """Constructs Raiden engine over the GLM MLA cache classes
         (MLA latent + DSA indexer)."""
@@ -3172,13 +3369,42 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
+        # A SEQ_ALONG_LANE page holds no packed rows, so it only ships whole:
+        # between DCP identity peers, or from a pipeline TP1 prefill to a DCP
+        # decode that keeps every page on one rank.
+        indexer_seq_along_lane = _glm_indexer_seq_along_lane(self.vllm_config)
+        if indexer_seq_along_lane and not _raiden_glm_dcp_identity():
+            dcp_size = int(
+                self.vllm_config.parallel_config.decode_context_parallel_size
+            )
+            if dcp_size == 1:
+                self._validate_glm_seq_along_lane_producer(topology)
+            # A DCP engine here is a decode; the scheduler checks its interleave
+            # (_validate_glm_seq_along_lane_interleave).
+        # Per-stage tags: the stage partition. Off, the manifest call is
+        # exactly the per-layer one.
+        stages = self._raiden_pool_tag_stages()
+        stage_tag_args: dict[str, Any] = {}
+        if stages is not None:
+            stage_tag_args = {
+                "stage_layer_counts": stages[0],
+                "pipeline_stage": stages[1],
+            }
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
             per_layer_tags=_use_per_layer_pool_tags(),
-            indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+            indexer_seq_along_lane=indexer_seq_along_lane,
+            **stage_tag_args,
         )
+        # Every stage tag's layers as the config gives them, declared whole in
+        # the layout fingerprint; the tags this leg holds must match its pools.
+        self._raiden_pool_tag_layers = None
+        if stages is not None:
+            expected = self._raiden_expected_pool_tag_layers(stages[0])
+            rpm.check_stage_tag_layers(manifest, expected, pipeline_stage=stages[1])
+            self._raiden_pool_tag_layers = expected
         rpm.verify_storage_binding(
             manifest=manifest,
             named_kv_caches=named_kv_caches,
@@ -3206,6 +3432,14 @@ class TPURaidenConnectorWorker:
         # Per-tag (live_bytes_per_block, row_bytes) is fixed by the admitted manifest;
         # cache it here because the producer's span lowering reads it every step.
         self._stage3_row_geometry = self._measure_glm_tag_geometry(manifest)
+        if stages is not None:
+            logger.info(
+                "Raiden GLM per-stage pool tags: stage partition %s, stage %s, "
+                "%d transfer tags",
+                ",".join(str(count) for count in stages[0]),
+                "all" if stages[1] is None else stages[1],
+                len(self._stage3_row_geometry),
+            )
 
         counts = manifest.tag_counts()
         geometry = manifest.geometry_by_tag()
@@ -3238,6 +3472,39 @@ class TPURaidenConnectorWorker:
                 int(geo["num_blocks"]),
                 int(geo["block_stride_bytes"]),
                 int(geo["live_bytes_per_block"]),
+            )
+
+    def _validate_glm_seq_along_lane_producer(self, topology: str) -> None:
+        """Admits a SEQ_ALONG_LANE indexer cache on an engine without DCP.
+
+        Only a pipeline TP1 producer feeding a DCP decode qualifies, and only
+        when the destination interleave is the block size: then every page
+        belongs to one decode rank and ships whole (one unit per page in the
+        manifest, one span per page in lower_glm_dcp_row_spans). A finer
+        interleave would cut each page into strided lane ranges.
+        """
+        if (
+            not self.is_producer
+            or not _engine_is_pipeline(self.vllm_config)
+            or self.tp_size != 1
+            or _raiden_dst_dcp_size(self.vllm_config) == 1
+        ):
+            raise ValueError(
+                "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
+                f"only on a DCP engine, got topology {topology}; a pipeline TP1 "
+                "producer feeding a DCP decode also qualifies. Otherwise set "
+                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
+            )
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        if interleave != page_tokens:
+            raise ValueError(
+                "A pipeline producer ships a SEQ_ALONG_LANE indexer cache to a "
+                "DCP decode only as whole pages, which needs every page on one "
+                "decode rank: set destination_cp_kv_cache_interleave_size (and "
+                "the decode's cp_kv_cache_interleave_size) to the block size "
+                f"{page_tokens}, got {interleave}; or set "
+                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has on both legs"
             )
 
     def _raiden_glm_admission_topology(self) -> str:
@@ -3575,19 +3842,28 @@ class TPURaidenConnectorWorker:
         manifest: Any,
         page_tokens: int,
         indexer_seq_along_lane: bool = False,
+        pool_tag_layers: dict[str, tuple[int, ...]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
         )
 
-        # Pipeline stage may hold no indexer layer, so the indexer class stays out of
-        # the fingerprint on both sides. A DCP identity peer holds every layer, and
-        # its indexer layout (packed rows or SEQ_ALONG_LANE) must match.
+        # Pipeline stage may hold no indexer layer, so under per-layer tags the
+        # measured indexer class stays out of the fingerprint on both sides; a
+        # SEQ_ALONG_LANE indexer is then declared instead, so a packed-row peer
+        # never pairs with it. A DCP identity peer holds every layer, and its
+        # indexer layout (packed rows or SEQ_ALONG_LANE) must match.
+        # Per-stage tags (which refine per-layer tags) also declare every stage
+        # tag's layer list; without them nothing is added.
+        stage_tags: dict[str, Any] = {}
+        if pool_tag_layers is not None:
+            stage_tags["pool_tag_layers"] = pool_tag_layers
         return measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
             hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
             indexer_seq_along_lane=indexer_seq_along_lane,
+            **stage_tags,
         )
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
@@ -3632,6 +3908,7 @@ class TPURaidenConnectorWorker:
                 manifest,
                 page_tokens,
                 indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+                pool_tag_layers=self._raiden_pool_tag_layers,
             )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -4660,8 +4937,8 @@ class TPURaidenConnectorWorker:
                 if tag == "dsa.idx" and _use_per_layer_pool_tags():
                     continue
                 raise RuntimeError(f"Stage-3 GLM manifest is missing tag {tag!r}")
-            # One entry per exact pool tag: the class tag, or one per layer
-            # under per-layer tags.
+            # One entry per exact pool tag: the class tag, one per layer under
+            # per-layer tags, or one per stage under per-stage tags.
             for pool in manifest.pools_of_class(tag):
                 (region,) = pool.regions
                 result.setdefault(
