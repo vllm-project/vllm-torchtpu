@@ -1289,3 +1289,22 @@ def test_synthetic_full_verify_sampler_computes_all_rows(monkeypatch):
         rs._random_rejection_sample_with_segment_impl(**batch)
     assert batch["draft_token_ids"].shape[0] in calls["probs"]
     assert calls["argmax"] >= 1
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_synthetic_full_verify_sampler_with_draft_probs(monkeypatch, seed):
+    """With a probabilistic drafter's q the full verify also gathers q(x)
+    and recovers every row from max(0, p - q); the tokens equal the one-row
+    shortcut's on the same q."""
+    from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
+
+    batch = _synthetic_mixed_batch(seed)
+    g = torch.Generator().manual_seed(100 + seed)
+    q = torch.softmax(torch.randn(batch["target_logits"].shape, generator=g), -1)
+    outs = {}
+    for full in ("0", "1"):
+        monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", full)
+        outs[full] = rs._random_rejection_sample_with_segment_impl(
+            **batch, draft_probs=q
+        )
+    assert torch.equal(outs["0"], outs["1"])

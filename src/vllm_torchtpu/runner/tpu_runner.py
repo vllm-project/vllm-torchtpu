@@ -8605,6 +8605,21 @@ class TPUModelRunner(GPUModelRunner):
                         warm_accept_u,
                     )
                 # --- non-greedy verify path (do_sampling=True) ---
+                if (
+                    isinstance(self.drafter, DSparkProposer)
+                    and self.drafter.probabilistic
+                ):
+                    # The q gather itself (`take_draft_probs`), keyed on the
+                    # draft bucket of this bucket's request counts.
+                    self.drafter.precompile_draft_probs(
+                        num_tokens,
+                        max(
+                            (p for p in self.num_reqs_paddings if p < num_reqs),
+                            default=0,
+                        )
+                        + 1,
+                        num_reqs,
+                    )
                 if envs.TPU_SAMPLER_KEYED_RNG:
                     # For non-synthetic steps, `_sample_spec_verify_chunk`
                     # routes non-greedy verify to `_sample_real_verify_keyed`
