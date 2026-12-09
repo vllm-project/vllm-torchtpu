@@ -73,6 +73,8 @@ SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
 )
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
+# Where test files live; ImportIndex reads them all for imports of a test module.
+_TEST_DIRS = ("tests", "tests_omni")
 
 
 class ConfigError(ValueError):
@@ -194,6 +196,8 @@ def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
     steps = raw.get("selectable_steps")
     if not isinstance(steps, dict):
         raise ConfigError(f"{CONFIG_PATH}: 'selectable_steps' must be a mapping")
+    if unknown := sorted(set(steps) - {"tests", "integration"}):
+        raise ConfigError(f"{CONFIG_PATH}: unknown selectable_steps keys {unknown}")
     test_steps = _str_list(steps, "tests", CONFIG_PATH)
     integration_steps = _str_list(steps, "integration", CONFIG_PATH)
 
@@ -253,7 +257,9 @@ def _imported_names(tree: ast.AST) -> set[str]:
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, (ast.Attribute, ast.Name))
-            and getattr(node.func, "attr", getattr(node.func, "id", None))
+            and (
+                node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+            )
             == "import_module"
             and node.args
             and isinstance(node.args[0], ast.Constant)
@@ -264,10 +270,11 @@ def _imported_names(tree: ast.AST) -> set[str]:
 
 
 class ImportIndex:
-    """Which files under tests/ import a module name, read once when first asked.
+    """Which test files import a module name, read once when first asked.
 
-    One instance serves a whole selection, so tests/ is scanned at most once
-    however many test files a change touches.
+    Covers every file under `_TEST_DIRS`: tests_omni/ imports from the tests
+    package too. One instance serves a whole selection, so they are scanned
+    at most once however many test files a change touches.
     """
 
     def __init__(self, repo_root: pathlib.Path = REPO_ROOT) -> None:
@@ -275,26 +282,27 @@ class ImportIndex:
         self._importers: dict[str, set[str]] | None = None
 
     def importers(self, name: str) -> frozenset[str]:
-        """The files under tests/ that import `name`, as repo-relative paths."""
+        """The test files that import `name`, as repo-relative paths."""
         if self._importers is None:
             self._importers = self._scan()
         return frozenset(self._importers.get(name, ()))
 
     def _scan(self) -> dict[str, set[str]]:
         importers: dict[str, set[str]] = {}
-        tests_dir = self._repo_root / "tests"
-        if not tests_dir.is_dir():
-            return importers
-        for file in tests_dir.rglob("*.py"):
-            rel = file.relative_to(self._repo_root).as_posix()
-            text = file.read_text(encoding="utf-8", errors="replace")
-            try:
-                names = _imported_names(ast.parse(text))
-            except SyntaxError:
-                # Unreadable: count every word in it, so it can only widen.
-                names = set(re.findall(r"\w+", text))
-            for name in names:
-                importers.setdefault(name, set()).add(rel)
+        for test_dir in _TEST_DIRS:
+            root = self._repo_root / test_dir
+            if not root.is_dir():
+                continue
+            for file in root.rglob("*.py"):
+                rel = file.relative_to(self._repo_root).as_posix()
+                text = file.read_text(encoding="utf-8", errors="replace")
+                try:
+                    names = _imported_names(ast.parse(text))
+                except SyntaxError:
+                    # Unreadable: count every word in it, so it can only widen.
+                    names = set(re.findall(r"\w+", text))
+                for name in names:
+                    importers.setdefault(name, set()).add(rel)
         return importers
 
 

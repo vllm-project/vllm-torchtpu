@@ -156,6 +156,14 @@ class SelectPrTestsTest(unittest.TestCase):
                     "import importlib\n"
                     "m = importlib.import_module('tests.foo.test_base3')\n"
                 ),
+                "tests/foo/test_base4.py": "TOL = 1e-3\n",
+                "tests/foo/test_user4.py": "import tests.foo.test_base4 as base\n",
+                # Imported only from tests_omni/.
+                "tests/foo/test_base5.py": "TOL = 1e-3\n",
+                "tests_omni/test_omni_user.py": "from tests.foo.test_base5 import TOL\n",
+                # A file that does not parse is read word by word instead.
+                "tests/foo/test_base6.py": "TOL = 1e-3\n",
+                "tests/foo/test_broken.py": "def (:\n    test_base6\n",
                 # Named only in prose: not an import.
                 "tests/foo/test_named.py": "def test_x(): ...\n",
                 "tests/foo/test_prose.py": (
@@ -214,6 +222,9 @@ class SelectPrTestsTest(unittest.TestCase):
                 "run_a.sh:\n        - unit_tests_general_pr",
             ),
             "unknown top-level key": _TEMP_CONFIG + "    cpu_onl:\n      - x\n",
+            "unknown selectable_steps key": _TEMP_CONFIG.replace(
+                "      integration:\n", "      integraton:\n"
+            ),
             "removed folder rules": _TEMP_CONFIG + "    component_configs: []\n",
         }
         for name, text in bad_cases.items():
@@ -248,6 +259,9 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/test_base.py",
             "tests/foo/test_base2.py",
             "tests/foo/test_base3.py",
+            "tests/foo/test_base4.py",
+            "tests/foo/test_base5.py",
+            "tests/foo/test_base6.py",
             "tests/conftest.py",
             "examples/disagg/launch.sh",
             ".buildkite/ci_paths.yaml",

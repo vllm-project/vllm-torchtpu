@@ -45,8 +45,10 @@ selectable_steps:
     - integration_qwen35_pcp8_2tp4dp_disagg_correctness
     - integration_qwen35_gpc_correctness
 
-# Files no PR TPU step reads: they need only the CPU checks, which always run.
-# An entry ending in `/` matches everything under it.
+# Files no selectable PR TPU step reads, so they need none of those steps; the
+# steps that always run (the CPU checks, and non-selectable steps such as the
+# wheel smoke test, which runs .buildkite/release/smoke_test_wheels.sh) still
+# cover them. An entry ending in `/` matches everything under it.
 cpu_only:
   - mkdocs.yml
   - .github/
