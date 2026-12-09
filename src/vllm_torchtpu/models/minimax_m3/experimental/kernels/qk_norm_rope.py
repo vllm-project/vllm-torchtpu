@@ -23,7 +23,7 @@ rotation in f32 rounded once.
 The kernel's outputs have fixed layouts, so XLA cannot re-lay out the norm
 and rope for the consumers of q: as XLA fusions they emitted q tokens-minor
 and every consumer paid a relayout copy (the DCP query all-gather, ~49 us
-per layer at 8K tokens on the c4 twin, j-db4e365d). With ``q_head_major``
+per layer at 8K tokens on the c4 twin). With ``q_head_major``
 q comes out ``[nq, T, D]``, the layout the DCP attention reads.
 """
 

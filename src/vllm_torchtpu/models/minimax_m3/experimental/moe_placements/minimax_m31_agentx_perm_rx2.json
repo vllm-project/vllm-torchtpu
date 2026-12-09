@@ -1,5 +1,5 @@
 {
-"_source": "fit to the served c32 MiniMax-M3.1-Flash AgentX route trace j-4ccb5e3d-7d97-425f-91e6 (17,920 steps; decode steps of 16-512 tokens), in slot ids under TPU_MOE_EXPERT_PERMUTATION=builtin:minimax_m31_agentx_perm: per layer, copies added one at a time to minimize the mean busiest-rank distinct-expert count under the in-order move rule",
+"_source": "fit to the served c32 MiniMax-M3.1-Flash AgentX route trace (17,920 steps; decode steps of 16-512 tokens), in slot ids under TPU_MOE_EXPERT_PERMUTATION=builtin:minimax_m31_agentx_perm: per layer, copies added one at a time to minimize the mean busiest-rank distinct-expert count under the in-order move rule",
 "_what": "L<layer>: rep[r * 2 + j] = slot held by redundant slot j of EP rank r (EP8, 16 slots per rank)",
 "L3": {"rep": [95, 117, 105, 72, 78, 26, 10, 36, 52, 122, 40, 18, 49, 84, 97, 5]},
 "L4": {"rep": [65, 37, 32, 102, 61, 8, 84, 105, 113, 81, 22, 9, 77, 112, 55, 20]},

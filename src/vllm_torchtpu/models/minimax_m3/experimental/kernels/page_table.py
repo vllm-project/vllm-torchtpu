@@ -23,8 +23,7 @@ table within half of the 1 MiB SMEM). A rank's KV pool has far fewer than
 ids per 32-bit word: with ``H`` words, key ``k < H`` is the low half of word
 ``k`` and key ``k >= H`` the high half of word ``k - H`` (the table's halves
 side by side: packing is one elementwise pass over two contiguous slices; an
-interleaved pair layout cost 37-95 us per pack in lane shuffles,
-j-cfce17b9).
+interleaved pair layout cost 37-95 us per pack in lane shuffles.
 
 A packed table is ``uint32``; an unpacked one ``int32``. The dtype marks the
 format, so the kernels and the code between need no extra argument: `load`
@@ -44,7 +43,7 @@ MAX_PAGES = 1 << 16
 # in the 1 MiB SMEM (deviceless tpu7x compiles at the 1M served shapes; the
 # 2048-token prefill LSE call needs the most besides it, ~140 KiB). Up to it
 # the flag changes nothing (a packed lookup costs a few scalar ops: indexer
-# decode +20-30%, attention +0.2-3% at equal tables, bench j-11320980).
+# decode +20-30%, attention +0.2-3% at equal tables).
 INT32_MAX_BYTES = 768 * 1024
 _HALF_BITS = 16
 _HALF_MASK = (1 << _HALF_BITS) - 1

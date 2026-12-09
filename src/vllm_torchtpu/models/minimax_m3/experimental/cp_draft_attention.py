@@ -197,7 +197,7 @@ def write_kv(
 # Prefill-sized writes take one grid step per run (`write_runs`); a decode
 # batch's many short runs are all issued from one step (`write_runs_batched`),
 # where an XLA scatter cost ~0.12 us per token (65 us per draft layer at 512
-# tokens, c64 twin j-ded092da).
+# tokens, c64 twin).
 _RUN_WRITE_MIN_TOKENS = 1024
 
 

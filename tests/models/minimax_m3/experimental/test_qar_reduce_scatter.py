@@ -17,9 +17,6 @@ placement), the fused Pallas call in interpret mode bit for bit against the
 reference, the op's size routing, and a deviceless tpu7x 2x2x1 compile."""
 
 import dataclasses
-import os
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402

@@ -31,7 +31,10 @@ PAGE = 128
 HEAD_DIM = 128
 HEADS = 4  # query heads per KV head
 MAX_SEQS = 4
-PAGES = 24  # physical pages per rank
+# Physical pages per rank: at least the indexer's pages per step (128 for
+# the small-tile class), as its DMA waits describe that many pages of the
+# cache.
+PAGES = 128
 SCALE = HEAD_DIM**-0.5
 TOPK, CONFIG = 3, dict(init_blocks=0, local_blocks=1)
 # A decode row, a chunk, spec-decode rows and a short request.
@@ -352,9 +355,9 @@ def test_attend_and_merge_selection_programs(path, fp4):
     start-up), permutes (small) and XLA collectives (large): "return" gives
     the default program's output bit for bit and every rank the merged
     selection; "given" over that selection gives the same output."""
-    root = os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    )
+    # The repository root (this file is 4 levels down): the script imports
+    # this module as `tests.models...`.
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[os.pardir] * 4))
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",

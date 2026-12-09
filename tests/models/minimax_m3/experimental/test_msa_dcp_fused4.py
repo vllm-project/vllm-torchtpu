@@ -65,8 +65,14 @@ def _ctx(n, start=1500, step=300):
         ("5000", 0, "control,route"),  # T 8
         ("5000,3000,700", 8, "empty,control,mutate"),  # T 32: a padding tile
         (_ctx(8), 0, "empty,route"),  # T 64
-        (_ctx(15), 8, "empty"),  # T 128 (transposed candidate merge)
-        (_ctx(32, 1500, 250), 0, "empty"),  # T 256: 32-page groups
+        # The two widest steps need more host memory than the CPU CI pod has
+        # (8 interpreted devices); they run on the TPU agent.
+        pytest.param(
+            _ctx(15), 8, "empty", marks=pytest.mark.tpu_test
+        ),  # T 128 (transposed candidate merge)
+        pytest.param(
+            _ctx(32, 1500, 250), 0, "empty", marks=pytest.mark.tpu_test
+        ),  # T 256: 32-page groups
     ],
 )
 def test_fused4_matches_a2a_bitwise(ctx, pad, modes):

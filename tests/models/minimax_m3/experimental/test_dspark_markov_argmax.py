@@ -19,10 +19,6 @@ test checks the kernel's control: per-step exchange, rank order, first-index
 ties, pad columns past the shard width, and the chain of ``prev`` ids.
 """
 
-import os
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
-
 import numpy as np
 import pytest
 
