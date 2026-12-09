@@ -7,7 +7,11 @@ Eight ranks, one thread a rank, each with its own gloo group over one store
 all-reduce stands for the program's collective. A refusal planted on one rank
 keeps every rank out and stock serves the step on all of them; the control
 (each rank deciding alone) splits the ranks, and the ones that entered wait
-in the program's collective for the rank that refused until it times out."""
+in the program's collective for the rank that refused until it times out.
+
+The served steps here are warm-up ones: under serve mode a serving step
+follows the engine core's flag and takes no entry agreement (core/w0_core.py,
+test_w0_serve.py); warm-up and shadow steps keep it."""
 
 import datetime
 import threading
@@ -85,6 +89,15 @@ def _w0(rank, cpu, mode="serve", schedule=None, world=WORLD):
     w.entry_ns = []
     w.sink = "sink"
     w.plant_off = "off"
+    # Gate 4's read-back on a warm-up served step: one sampled page, unchanged.
+    w.pool = None
+    w._readback_before = lambda kw: (
+        torch.tensor([7], dtype=torch.int32),
+        torch.zeros((1, 2), dtype=torch.long),
+    )
+    w.checksum_program = lambda pool, pages: torch.zeros(
+        (len(pages), 2), dtype=torch.long
+    )
     return w
 
 
@@ -104,6 +117,9 @@ def _program(rank, program, entered):
 
 
 def _route(w, phase="serving", reqs=40):
+    if phase == "warmup":
+        # Warm-up alternates shadow and served steps: this one is served.
+        w.eligible["warmup"] = 1
     w.pending = w0_step.Pending("E", None, reqs, phase, [100] * reqs)
     kw = {
         "context_lens": torch.full((64,), 100),
@@ -147,13 +163,13 @@ def test_agree_clean_step_every_rank_enters(lines):
     def body(r, cpu, program):
         w = _w0(r, cpu)
         w._step = _program(r, program, entered)
-        return _route(w), w
+        return _route(w, "warmup"), w
 
     out = _ranks(body)
     assert all(kind == "ok" for kind, _ in out), out
     for _, (got, w) in out:
         assert got == (True, ("mixed", "streams"))
-        assert w.counts["serving"] == {"served": 1}
+        assert w.counts["warmup"] == {"served": 1}
         assert w.entry_agreements == 1 and len(w.entry_ns) == 1
     assert entered == set(range(WORLD))
 
@@ -265,7 +281,7 @@ def test_agree_error_before_entry_on_one_rank_keeps_every_rank_out(agree, lines)
             w._host = host
         if not agree:
             w._agree_entry = _alone(w)
-        return [_route(w), _route(w)], w
+        return [_route(w, "warmup"), _route(w, "warmup")], w
 
     out = _ranks(body)
     assert all(kind == "ok" for kind, _ in out), out
@@ -281,11 +297,11 @@ def test_agree_error_before_entry_on_one_rank_keeps_every_rank_out(agree, lines)
         assert w.entry_off == "refused before entry: rank 5 error"
         assert w.entry_agreements == 1
         if r == 5:
-            assert w.counts["serving"] == {"stock:device_error": 1, "stock:disarmed": 1}
+            assert w.counts["warmup"] == {"stock:device_error": 1, "stock:disarmed": 1}
             assert w.refusals == {"step_error": 1}
             assert "planted host builder refusal" in w.watch.disarmed
         else:
-            assert w.counts["serving"] == {"stock:disarmed": 2}
+            assert w.counts["warmup"] == {"stock:disarmed": 2}
             assert w.refusals == {"other_rank": 1}
             assert w.watch.disarmed == "refused before entry: rank 5 error"
 
@@ -300,14 +316,14 @@ def test_agree_rank_disarmed_alone_keeps_every_rank_out(lines):
         w._step = _program(r, program, entered)
         if r == 2:
             w.watch.disarm_for("a reset flag at its bad value on rank 2")
-        return _route(w), w
+        return _route(w, "warmup"), w
 
     out = _ranks(body)
     assert all(kind == "ok" for kind, _ in out), out
     assert entered == set()
     for r, (_, (got, w)) in enumerate(out):
         assert got == (False, None)
-        assert w.counts["serving"] == {"stock:disarmed": 1}
+        assert w.counts["warmup"] == {"stock:disarmed": 1}
         assert w.refusals == ({} if r == 2 else {"other_rank": 1})
 
 
@@ -325,7 +341,7 @@ def test_agree_watch_on_one_rank_disarms_every_rank_under_its_class(lines):
         meta[0, :2] = torch.tensor([10, 100])
         meta[0, 4] = 3 if r == 6 else 0
         w.watch.push(1, "serving", ("a",), K + 1, meta, None)
-        return _route(w), w
+        return _route(w, "warmup"), w
 
     out = _ranks(body)
     assert all(kind == "ok" for kind, _ in out), out
@@ -347,7 +363,7 @@ def test_agree_ranks_at_different_counts_refuse_as_desync(lines):
         w = _w0(r, cpu)
         w._step = _program(r, program, set())
         w.entry_agreements = 1 if r == 4 else 0
-        return _route(w), w
+        return _route(w, "warmup"), w
 
     out = _ranks(body)
     assert all(kind == "ok" for kind, _ in out), out
@@ -371,7 +387,7 @@ def test_agree_strict_every_rank_raises_together(lines):
                 raise ValueError("planted host builder refusal")
 
             w._host = host
-        return _route(w)
+        return _route(w, "warmup")
 
     out = _ranks(body)
     for r, (kind, e) in enumerate(out):
@@ -429,9 +445,9 @@ def test_agree_page0_changed_on_one_rank_refuses_every_rank(strict, lines):
         w = _w0(r, cpu, schedule=Schedule(first=0, every=0, readback=0, strict=strict))
         _readback_rank(w, r, changed_rank=2)
         w._step = _program(r, program, entered)
-        first = _route(w)
+        first = _route(w, "warmup")
         try:
-            return first, _route(w), w
+            return first, _route(w, "warmup"), w
         except RuntimeError as e:
             return first, e, w
 
@@ -449,12 +465,12 @@ def test_agree_page0_changed_on_one_rank_refuses_every_rank(strict, lines):
         assert w.entry_off == "refused before entry: rank 2 watch"
         if r == 2:
             assert w.refusals == {"page0": 1}
-            assert w.watch.disarmed == "page 0 changed at serving served step 1"
+            assert w.watch.disarmed == "page 0 changed at warmup served step 0"
         else:
             assert w.refusals == {"watch": 1}
             assert w.watch.disarmed == "a refusal read on another rank's drain"
     assert any(
-        m.startswith("q38 W0 PAGE0 CHANGED serving served step 1: gate 4 reads")
+        m.startswith("q38 W0 PAGE0 CHANGED warmup served step 0: gate 4 reads")
         for _, m in lines
     )
 

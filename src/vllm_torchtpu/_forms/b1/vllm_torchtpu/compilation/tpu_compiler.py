@@ -487,6 +487,14 @@ _TPU_COMPILE_ENV_IGNORED = {
     # q38 W0 test switch: the rank whose compile of the W0 program raises in
     # place of the backend; no program is built differently.
     "VLLM_TPU_W0_PLANT_COMPILE_FAILURE",
+    # q38 W0 serve mode: where markers are written, and a planted served-step
+    # fault, run-time data in the plant operand; no program is built
+    # differently.
+    "VLLM_TPU_W0_MARKER_DIR",
+    "VLLM_TPU_W0_PLANT_FAULT",
+    # q38 W0: the fewest live requests of a W0 step, host routing; the step
+    # model runs at 256 rows whatever the live count.
+    "VLLM_TPU_W0_MIN_LIVE",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).

@@ -515,6 +515,9 @@ if TYPE_CHECKING:
     TPU_MK_PROGRAM_ROOT: str = ""
     VLLM_TPU_W0_DRY_BOUND_MS: float = 1000.0
     VLLM_TPU_W0_PLANT_COMPILE_FAILURE: int = -1
+    VLLM_TPU_W0_MARKER_DIR: str = "/tmp/vllm_tpu_w0_markers"
+    VLLM_TPU_W0_PLANT_FAULT: str = ""
+    VLLM_TPU_W0_MIN_LIVE: int = 33
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3389,6 +3392,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_W0_PLANT_COMPILE_FAILURE": env_int(
         "VLLM_TPU_W0_PLANT_COMPILE_FAILURE", -1
     ),
+    # q38 W0 serve mode: the folder of the markers a rank leaves before it
+    # raises on a step it cannot stand down from alone; a process that starts
+    # and finds one of its program does not load W0 until it is removed. A
+    # leg whose restart recreates the pod sets a folder on the share.
+    "VLLM_TPU_W0_MARKER_DIR": lambda: os.getenv(
+        "VLLM_TPU_W0_MARKER_DIR", "/tmp/vllm_tpu_w0_markers"
+    ).strip(),
+    # q38 W0 serve-mode test switch: "<rank>:<class>:<served step>" plants a
+    # fault of that class (runner/w0_step.py FAULT_CLASSES: dropped, timeout, meta,
+    # fill_over, fin, nonfinite, rowfinite) in that rank's summary on that
+    # served step, as run-time data. Unset or empty: off.
+    "VLLM_TPU_W0_PLANT_FAULT": lambda: os.getenv("VLLM_TPU_W0_PLANT_FAULT", "").strip(),
+    # q38 W0: the fewest live requests of a step W0 takes, 1 to 64 (the step is
+    # the 256-row bucket at any live count); unset: 33, more than half the
+    # bucket.
+    "VLLM_TPU_W0_MIN_LIVE": env_int("VLLM_TPU_W0_MIN_LIVE", 33),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

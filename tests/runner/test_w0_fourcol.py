@@ -528,10 +528,17 @@ def test_capacity_of_takes_compares_function_where_the_snapshot_has_it(monkeypat
     assert wp.capacity_of(serve, {}, [])[0] == "none (no QSA kind)"
 
 
-def _route_ctx(w, ctx, phase="serving"):
-    """One eligible step of ``len(ctx)`` requests at contexts ``ctx``."""
+def _route_ctx(w, ctx, phase="serving", flag=None):
+    """One eligible step of ``len(ctx)`` requests at contexts ``ctx``
+    (``flag``: the engine core's, serve mode)."""
     w.pending = w0_step.Pending(
-        "E", None, len(ctx), phase, list(ctx), tuple(f"r{j}" for j in range(len(ctx)))
+        "E",
+        None,
+        len(ctx),
+        phase,
+        list(ctx),
+        tuple(f"r{j}" for j in range(len(ctx))),
+        flag=flag,
     )
     kw = {
         "context_lens": torch.full((64,), 100),
@@ -547,68 +554,58 @@ def _route_ctx(w, ctx, phase="serving"):
     )
 
 
-def _builder_raises_past_gcap(d):
-    """The stored snapshot's host builder: its index part raises on a request
-    past gcap (qsa_fill.index's owned_pages)."""
-    cover = max((c + 4) // 4 + 1 for c in d.ctx)
-    if cover > 65536:
-        raise ValueError(f"request 63: {cover} groups over the kind's 65536")
-
-
 @pytest.mark.parametrize("check", [True, False])
-def test_capacity_refusal_is_agreed_and_the_next_step_enters(check, agree_lines):
+def test_capacity_refusal_is_agreed_and_the_next_step_enters(check):
     """Serve mode, eight ranks: a step of 64 requests, one at ctx 262,140
-    (65,537 groups, gcap 65,536). With the capacity check every rank refuses
-    it as ``capacity`` through the agreement and stock serves that step on
-    all eight; the next step without that request enters on every rank and
-    is served. Control, no capacity check (the path before L986): the host
-    builder raises on that request, the ranks agree on ``error`` and W0
-    stays out for the process, so the next step is stock's too."""
+    (65,537 groups, gcap 65,536), then the step without that request. A
+    serving step's capacity is the engine core's (core/w0_core.py, Flash
+    Ruling 211 L975): with the program's check the core flags the first step
+    None, so every rank leaves it to stock with no rank-local check and no
+    agreement, and flags the next one "serve", which every rank enters.
+    Control, no capacity check: the core flags the step past gcap "serve"
+    and every rank enters it."""
+    from vllm_torchtpu.core import w0_core
+
+    core = w0_core.Core(Schedule(first=0, every=0, readback=0))
+    core.armed = True
+    core.capacity = wp_gcap() if check else (lambda ctx: "")
+    flags = []
+    for ctx in (BATCH, BATCH[:63] + [32_768]):
+        ids = [f"r{j}" for j in range(len(ctx))]
+        so = SimpleNamespace(
+            num_scheduled_tokens=dict.fromkeys(ids, 4),
+            scheduled_spec_decode_tokens={r: [-1] * 3 for r in ids},
+            scheduled_encoder_inputs={},
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=ids, num_computed_tokens=list(ctx)
+            ),
+            scheduled_new_reqs=[],
+        )
+        flags.append(core.decide(so))
+    assert flags == (
+        [None, ("serve", 1, 64)] if check else [("serve", 1, 64), ("serve", 2, 64)]
+    )
 
     def body(r, cpu, program):
         w = agree._w0(r, cpu)
         entered = set()
         w._step = agree._program(r, program, entered)
-        if check:
-            w.capacity_check = wp_gcap()
-        w._host = _builder_raises_past_gcap
-        first = _route_ctx(w, BATCH)
+        w.program = SimpleNamespace(spec=SimpleNamespace(export_key="k"))
+        first = _route_ctx(w, BATCH, flag=flags[0])
         n1 = set(entered)
-        second = _route_ctx(w, BATCH[:63] + [32_768])
+        second = _route_ctx(w, BATCH[:63] + [32_768], flag=flags[1])
         return first, second, n1, set(entered), w
 
     out = agree._ranks(body)
     assert all(kind == "ok" for kind, _ in out), out
-    refused = [m for n, m in agree_lines if m.startswith("q38 W0 ENTRY REFUSED")]
     for r, (_, (first, second, n1, n2, w)) in enumerate(out):
-        assert first == (False, None) and not n1
+        assert second == (True, ("mixed", "streams")) and n2 == {r}
         if check:
-            assert second == (True, ("mixed", "streams"))
-            assert n2 == {r}
-            assert w.counts["serving"] == {"stock:capacity": 1, "served": 1}
-            assert w.entry_off is None and w.watch.disarmed is None
-            assert w.refusals == {}
+            assert first == (False, None) and not n1
+            assert w.counts["serving"] == {"stock:core": 1, "served": 1}
         else:
-            assert second == (False, None) and not n2
-            assert w.entry_off == (
-                "refused before entry: rank 0 error, rank 1 error, rank 2 error, "
-                "rank 3 error, rank 4 error, rank 5 error, rank 6 error, rank 7 error"
-            )
-    if check:
-        assert refused == [
-            "q38 W0 ENTRY REFUSED (serving, agreement 0): "
-            + ", ".join(f"rank {r} capacity" for r in range(agree.WORLD))
-            + "; no rank enters the program; stock serves the step"
-        ]
-        cap = [m for n, m in agree_lines if m.startswith("q38 W0 CAPACITY")]
-        assert len(cap) == agree.WORLD
-        assert cap[0].endswith(
-            "live 64): gcap: 65537 groups a request over 65536 (largest context "
-            "262140, request r63); this rank refuses the step before entry, stock "
-            "runs it"
-        )
-    else:
-        assert refused[0].endswith("stock serves every later step")
+            assert first == (True, ("mixed", "streams")) and n1 == {r}
+        assert w.entry_off is None and w.watch.disarmed is None and w.refusals == {}
 
 
 class _Entered(BaseException):

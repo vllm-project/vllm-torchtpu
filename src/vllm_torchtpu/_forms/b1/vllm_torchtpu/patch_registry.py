@@ -146,6 +146,9 @@ PATCHES = (
     # Remote-KV admissions in the engine core's waits (inert unless
     # VLLM_TPU_ADMIT_OFF): outermost Scheduler schedule / finish / scan wrappers.
     Patch("vllm_torchtpu.core.admit_off:patch_admit_off", ("engine_core",)),
+    # W0 serve mode's engine-core side (inert unless VLLM_TPU_W0 names serve):
+    # outermost Scheduler schedule / update_from_output wrappers.
+    Patch("vllm_torchtpu.core.w0_core:patch_w0_core", ("engine_core",)),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner selection.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
