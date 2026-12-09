@@ -2251,6 +2251,7 @@ def _attention_call(
     pair=False,
     carry_full_width=False,
     pair_rows=False,
+    q_in_hbm=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2500,7 +2501,9 @@ def _attention_call(
         *(() if table_rows else (page_table,)),
         head,
         tile_offset,
-        q,
+        # `q_in_hbm`: the grid's q blocks stream from HBM under the compute,
+        # with no whole-q copy into VMEM ahead of the call.
+        pltpu.with_memory_space_constraint(q, pltpu.HBM) if q_in_hbm else q,
         selected,
         local_page,
         local_limit,
@@ -3410,6 +3413,9 @@ WORK_LIST_KERNEL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL"
 ONE_CALL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL"
 # Decode batches: at most this many tokens per KV head (64 requests x 8).
 _DECODE_MAX_TOKENS = 512
+# Decode calls of at least this many rows read q from HBM (`_attention_call`
+# `q_in_hbm`).
+_Q_IN_HBM_MIN_TOKENS = 128
 
 
 def _chunked_call(
@@ -3516,7 +3522,12 @@ def _chunked_call(
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align)
     decode = num_chunks == 1 and num_tokens <= _DECODE_MAX_TOKENS and not cache_size
     if decode:
-        call = functools.partial(call, carry_full_width=True)
+        # A decode call's q has just crossed the DCP query all-gather: an XLA
+        # copy of it into VMEM would wait on the gather and hold up the call
+        # (measured faster at 128..512 rows; at 16 / 32 rows the copy is cheap
+        # and the VMEM q faster).
+        q_in_hbm = num_tokens >= _Q_IN_HBM_MIN_TOKENS
+        call = functools.partial(call, carry_full_width=True, q_in_hbm=q_in_hbm)
     if decode and decode_pair():
         rows = decode_pair_rows()
         _proof(
