@@ -337,6 +337,21 @@ def test_fill_export_is_read_against_its_module_and_refuses_another(tmp_path):
         ("qsa_fill_over", (1,), torch.int32),
     ]
     assert [o.name for o in fe.laid] == ["qsa_kvrow", "qsa_trq"]
+    # The fill reading its program rank from the rank's static pack takes it
+    # second; any other extra input refuses.
+    static = {"arg": "serve:static", "shape": [16], "dtype": "int32"}
+    calls = [side["inputs"]["call_form"][0], static, side["inputs"]["call_form"][1]]
+    p1 = tmp_path / "static"
+    p1.mkdir()
+    path, side2, record = _export_files(
+        p1,
+        side__inputs={"call_form": calls, "rank_order": [0, 1]},
+        fside__inputs={"call_form": calls},
+    )
+    fe = wp.FillExport.read(path, side2, record, 2, static_pack="serve:static")
+    assert fe.inputs == ("live_rows", "serve:static", "qsa_fill_ctx")
+    with pytest.raises(wp.W0ProgramError, match="the static pack 'other'"):
+        wp.FillExport.read(path, side2, record, 2, static_pack="other")
     for i, (change, why) in enumerate(
         (
             ({"fside__fill_of": "J"}, "made from 'J'"),

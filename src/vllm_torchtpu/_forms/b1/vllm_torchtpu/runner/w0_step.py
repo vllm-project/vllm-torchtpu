@@ -2030,10 +2030,12 @@ class W0:
         step model lays them: the live rows table and the contexts
         (``w0_tables.live_tables``), the QSA owners' block tables from the
         forward context (``OwnerTables.on_device``) and the bind operands.
-        ``fill_check_program`` takes the contexts, the padding mask, the bind
-        operands in ``fill_bound`` order and each owner's (block table, seq
-        lens) in ``owners.names`` order, and returns every output of the
-        export, the overflow word last."""
+        ``fill_check_program`` takes the contexts, the padding mask, the
+        operands bound once that the export takes (the bind operands, and the
+        rank's static pack where the fill reads its rank from it) in
+        ``fill_bound`` order and each owner's (block table, seq lens) in
+        ``owners.names`` order, and returns every output of the export, the
+        overflow word last."""
         fill = self.fill_export
         op, self.fill_op_name = build_fill_op(
             fill, self.mesh, self.axis, int(self.tp.world_size)
@@ -2043,8 +2045,9 @@ class W0:
         widths = {w: s[-1] for _, w, s in self.forward_ops if w != "ctx"}
         shapes = {c["arg"]: c["shape"] for c in fill.side["inputs"]["call_form"]}
         forward = {n: w for n, w, _ in self.forward_ops}
-        bound = [n for n in fill.inputs if n in self.ops.bound]
-        self.fill_bound = [self.ops.bound[n] for n in bound]
+        once = {**self.ops.static, **self.ops.bound}
+        bound = [n for n in fill.inputs if n in once]
+        self.fill_bound = [once[n] for n in bound]
 
         def fill_check_program(context_lens, valid_tokens, *rest):
             held = dict(zip(bound, rest[: len(bound)]))

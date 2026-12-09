@@ -489,7 +489,11 @@ class StepServeProgram:
                     "has no host builder (qsa_host_step) to compare the fill with"
                 )
             self.fill_export = FillExport.read(
-                conf.module, self.side, self.device_fill[1], len(self.ranks)
+                conf.module,
+                self.side,
+                self.device_fill[1],
+                len(self.ranks),
+                static_pack=static_pack,
             )
         self.fill_rules: dict[str, Any] = {}
         self.kernel_shapes: dict[str, tuple[tuple[int, ...], str]] = {}
@@ -1539,13 +1543,16 @@ class FillExport:
         return tuple(o for o in self.outputs if o.name != self.over)
 
     @classmethod
-    def read(cls, sidecar: str, side: dict, record: dict, ranks: int) -> FillExport:
+    def read(
+        cls, sidecar: str, side: dict, record: dict, ranks: int, static_pack: str = ""
+    ) -> FillExport:
         """The export the stored module's sidecar ``side`` names
         (``fill_export``), checked against it: made from this key, taking the
-        live rows table and ``record``'s inputs (the device fill's) at the
-        module's call-form shapes in the module's rank order, returning every
-        operand ``record`` lays and the overflow word, and holding the step's
-        own fill kernels (Compare's verdict "SAME")."""
+        live rows table, the rank's static pack (``static_pack``) where the fill
+        reads its program rank from it, and ``record``'s inputs (the device
+        fill's) at the module's call-form shapes in the module's rank order,
+        returning every operand ``record`` lays and the overflow word, and
+        holding the step's own fill kernels (Compare's verdict "SAME")."""
         fe = side.get("fill_export") or {}
         key = str(fe.get("key") or "")
         if not key:
@@ -1567,8 +1574,11 @@ class FillExport:
         calls = {c["arg"]: c for c in side["inputs"]["call_form"]}
         want = ["live_rows", *record["inputs"]]
         got = [c["arg"] for c in fside["inputs"]["call_form"]]
-        if got != want:
-            bad.append(f"inputs {got}, the fill's {want}")
+        if got not in (want, [want[0], static_pack, *want[1:]]):
+            bad.append(
+                f"inputs {got}, the fill's {want} (the static pack {static_pack!r} "
+                "second where the fill reads its rank from it)"
+            )
         for c in fside["inputs"]["call_form"]:
             m = calls.get(c["arg"])
             if m is None or (list(m["shape"]), str(m["dtype"])) != (
