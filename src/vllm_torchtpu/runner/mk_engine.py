@@ -769,8 +769,9 @@ class MkEngine:
         # declares it (`partial_buckets`). Only then are the runner's paddings
         # under the largest bucket left out, which pads a step up to a bucket
         # it does not fill.
-        self.partial = self.op.pads_rows or (
-            op_name == "cut" and partial_buckets(self.rows)
+        by = partial_buckets(self.rows) if op_name == "cut" else {}
+        self.partial = (
+            True if self.op.pads_rows else (by if any(by.values()) else False)
         )
         if not self.op.pads_rows and self.partial:
             self.dropped_paddings = bucket_paddings(runner, self.rows)
@@ -3085,33 +3086,37 @@ def mk_paddings(paddings: list[int], buckets: list[int]) -> list[int]:
     return [p for p in paddings if p >= top or p in buckets]
 
 
-def partial_buckets(rows: list[int]) -> bool:
-    """Whether every bucket's key is declared to take partial buckets: the
-    declaration beside the bucket's program config (TPU_MK_PROGRAM_CONFIG,
+def partial_buckets(rows: list[int]) -> dict[int, bool | frozenset[int]]:
+    """Each bucket's partial steps its key is declared to take: True for
+    every live request count, the counts its declaration lists, or False.
+    The declaration beside the bucket's program config (TPU_MK_PROGRAM_CONFIG,
     "{rows}" replaced by the bucket, then ".partial.json") lists the key
-    TPU_MK_CUT_EXPECT_KEY names for that bucket. The composed program builds
+    TPU_MK_CUT_EXPECT_KEY names for that bucket under "keys", and under
+    "live" the counts where only those are taken. The composed program builds
     each request slot of its rows live on the MLA layers, so an empty slot's
-    rows run through the step as a request's would; only a key whose
-    read-back at every live count kept its live rows finite and agreeing
-    with stock is declared (written by the key flow, never by hand). The
-    declaration sits beside the config, not in it: the config is part of the
-    export key's inputs."""
+    rows run through the step as a request's would; only counts whose
+    read-back kept the live rows finite and agreeing with stock are declared
+    (written by the key flow, never by hand). The declaration sits beside the
+    config, not in it: the config is part of the export key's inputs."""
     from vllm_torchtpu.runner.mk_program import expected_key
 
+    out: dict[int, bool | frozenset[int]] = {r: False for r in rows}
     path = envs.TPU_MK_PROGRAM_CONFIG
     if not path or not envs.TPU_MK_CUT_EXPECT_KEY.strip():
-        return False
+        return out
     for r in rows:
         decl = path.replace("{rows}", str(r))
         decl = (decl[:-5] if decl.endswith(".json") else decl) + ".partial.json"
         if not os.path.isfile(decl):
-            return False
+            continue
         with open(decl) as f:
             d = json.load(f)
         key = f"{r}:{expected_key(envs.TPU_MK_CUT_EXPECT_KEY, r)}"
         if d.get("partial_buckets") is not True or key not in d.get("keys", []):
-            return False
-    return True
+            continue
+        live = (d.get("live") or {}).get(key)
+        out[r] = True if live is None else frozenset(int(n) for n in live)
+    return out
 
 
 def bucket_paddings(runner: Any, buckets: list[int]) -> list[int]:
