@@ -993,6 +993,29 @@ def test_qwen38_runner_wires_pp_wave_and_ring_handoff():
     assert wave_s.step.call_count == 1
 
 
+def test_qwen38_runner_sample_tokens_traces_inside_the_wave_step():
+    """Qwen38Runner.sample_tokens runs inside PPWave.step(), so the wave's
+    hand-off helper thread issues no launch while it traces device ops."""
+    import threading
+
+    from vllm_torchtpu.distributed.pp_wave import PPWave
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import Qwen38Runner
+
+    # The state PPWave.step() reads and writes (PPWave.__init__).
+    wave = PPWave.__new__(PPWave)
+    wave._async_cv = threading.Condition()
+    wave._async_issuing = False
+    wave._in_step = 0
+    runner = NS(
+        execute_model_state=None,
+        _pp_is_last=False,
+        _pp_wave=wave,
+        _sample_tokens_pp_intermediate_stage=lambda: wave._in_step,
+    )
+    assert Qwen38Runner.sample_tokens(runner, None) == 1
+    assert wave._in_step == 0
+
+
 def test_adapter_dummy_forward_uses_pp_forward_handoff(monkeypatch):
     """Qwen4ExpAdapter._dummy_forward uses _pp_forward_handoff (supporting
     PPRing/PPWave when _pp_handoff is None)."""

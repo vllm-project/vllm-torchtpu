@@ -4468,7 +4468,6 @@ class Qwen38Runner(TPUModelRunner):
         self._reset_read_offsets_for_new_requests(start_index, num_reqs)
         self._record_input_staging_fence()
 
-    @_pp_step
     def _pd_consumer_defer(self) -> bool:
         """VLLM_TPU_PD_CONSUMER_DEFER engaged on this runner
         (runner/consumer_defer.py). Decided once, at the first step that asks,
@@ -4492,6 +4491,8 @@ class Qwen38Runner(TPUModelRunner):
             self._pd_consumer_defer_on = on
         return on
 
+    @torch.no_grad()
+    @_pp_step
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
