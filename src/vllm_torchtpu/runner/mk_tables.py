@@ -1146,6 +1146,26 @@ def union_tiles_bound(
     )
 
 
+# The gathered read's slots at the head of a request's first tile for the step's
+# own positions (serving-roofline mla_core.OWN_GROUP).
+UNION_OWN_GROUP = 4
+
+
+def union_tiles_exact(
+    req_cap: int, T: int, topk: int, context: int, members: int, tile: int = UNION_TILE
+) -> int:
+    """The gathered read's tile cap at its exact worst case (serving-roofline
+    mla_core.gathered_bound, plan gather_bound true): every one of the bucket's
+    `req_cap` requests at its own group and its rows' picks (T x topk, at most
+    the member's share of `context` positions), all on one member, in tiles.
+    No placement of the picks over the members skips a request. 4 x 33 = 132
+    at 16 rows (T 4, top-k 2048, 8 members, a 1M context)."""
+    owned = -(-int(context) // int(members))
+    return int(req_cap) * max(
+        1, -(-(UNION_OWN_GROUP + min(int(T) * int(topk), owned)) // tile)
+    )
+
+
 def union_kind(records: str) -> str:
     """The MLA kind of a records block's write name ("mla_<kind>_rec",
     serving-roofline decode_mla.names)."""

@@ -2224,24 +2224,31 @@ class CutOp(ProgramOp):
         DM = importlib.import_module("bottomup.compose.decode_mla")
         db, spec = sv.db, self.spec
         topk = int(backbone.config.index_topk)
-        caps, bad = {}, []
+        caps, bounds, bad = {}, {}, []
         for c in sv.kinds:
             if not DM.is_mla(db, c) or DM.read_form(db, c) != "gathered":
                 continue
             cfg = DM.cfg_of(db, c)
-            want = MT.union_tiles_bound(
-                cfg.req_cap, cfg.T, topk, spec["ctx_cap"], spec["world"]
-            )
+            args = (cfg.req_cap, cfg.T, topk, spec["ctx_cap"], spec["world"])
+            split, exact = MT.union_tiles_bound(*args), MT.union_tiles_exact(*args)
             caps[c] = int(cfg.tiles_cap)
-            if caps[c] != want:
-                bad.append(f"{c}: {caps[c]}, the bound {want} ({cfg.req_cap} requests)")
+            if caps[c] == exact:
+                bounds[c] = "exact"
+            elif caps[c] == split:
+                bounds[c] = "split"
+            else:
+                bad.append(
+                    f"{c}: {caps[c]}, the bound {split} at an even split or "
+                    f"{exact} exact ({cfg.req_cap} requests)"
+                )
         if bad:
             raise ValueError(
-                f"{self.config_path}: the gathered read's tile cap is not the bound "
+                f"{self.config_path}: the gathered read's tile cap is not a bound "
                 f"(ruling 120.1; top-k {topk}, {spec['world']} members): "
                 + "; ".join(bad)
             )
         self.info["union_caps"] = caps
+        self.info["union_bounds"] = bounds
         if MT.UNION_FLAGS not in sv.outs:
             # (the S1b call lays the bucket from the step's selection and skips
             # a request past the cap; its flag reaches the engine only through
