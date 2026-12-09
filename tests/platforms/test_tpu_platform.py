@@ -22,7 +22,6 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
-from jax.experimental.pallas import tpu as pltpu
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -648,9 +647,10 @@ class TestTpuPlatform:
             monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         else:
             monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        logged = []
         monkeypatch.setattr(
-            "vllm_torchtpu.tpu_info.get_chip_version",
-            lambda *_: pltpu.ChipVersion.TPU_7X,
+            tpu_platform.logger, "info_once", lambda msg, *a, **k: logged.append(msg)
         )
         vllm_config.attention_config.backend = AttentionBackendEnum[backend_name]
         vllm_config.model_config.get_head_size = lambda: 128
@@ -671,18 +671,27 @@ class TestTpuPlatform:
         TpuPlatform.check_and_update_config(vllm_config)
 
         assert vllm_config.cache_config.kv_cache_layout == expected
+        # It logs only when the preference, not the env or a preset, decided.
+        decided = backend_name == "CUSTOM" and method == "mtp" and not env_layout
+        decided = decided and preset is None
+        assert any("verify step" in m for m in logged) is decided
 
     @staticmethod
     def _spec_layout_config(**overrides):
         """Qwen3.5 MTP K=3 at TP8 on hd256 attention."""
 
-        def model(head_size, use_mla=False):
-            arch_config = MagicMock(total_num_hidden_layers=2)
-            arch_config.__getitem__.return_value.head_size = head_size
+        def model(layer_head_sizes, use_mla=False, is_hybrid=False, arch=None):
+            arch_config = MagicMock(total_num_hidden_layers=len(layer_head_sizes))
+            arch_config.__getitem__.side_effect = lambda i: SimpleNamespace(
+                head_size=layer_head_sizes[i]
+            )
             return SimpleNamespace(
                 use_mla=use_mla,
+                is_hybrid=is_hybrid,
+                architecture=arch,
                 model_arch_config=arch_config,
-                get_head_size=lambda: head_size,
+                # ModelConfig collapses differing layers with max().
+                get_head_size=lambda: max(layer_head_sizes),
             )
 
         fields = dict(
@@ -693,17 +702,24 @@ class TestTpuPlatform:
             dcp=1,
             kv_transfer_config=None,
             use_mla=False,
-            head_size=256,
-            draft_head_size=256,
+            head_sizes=(256, 256),
+            draft_head_sizes=(256, 256),
             user_block_size=None,
+            is_hybrid=False,
+            arch="Qwen3MoeForCausalLM",
         )
         fields.update(overrides)
         return SimpleNamespace(
-            model_config=model(fields["head_size"], fields["use_mla"]),
+            model_config=model(
+                fields["head_sizes"],
+                fields["use_mla"],
+                fields["is_hybrid"],
+                fields["arch"],
+            ),
             speculative_config=SimpleNamespace(
                 method=fields["method"],
                 draft_tensor_parallel_size=fields["draft_tp"],
-                draft_model_config=model(fields["draft_head_size"]),
+                draft_model_config=model(fields["draft_head_sizes"]),
             ),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=fields["tp"],
@@ -718,36 +734,58 @@ class TestTpuPlatform:
         )
 
     @pytest.mark.parametrize(
-        "overrides,chip,prefers",
+        "overrides,tpu_type,prefers",
         [
-            ({}, pltpu.ChipVersion.TPU_7X, True),
-            ({"user_block_size": 256}, pltpu.ChipVersion.TPU_7X, True),
-            # Measured on v7x only.
-            ({}, pltpu.ChipVersion.TPU_V6E, False),
+            ({}, "tpu7x-8", True),
+            ({"user_block_size": 256}, "tpu7x-8", True),
+            # Measured on v7x only, and an unidentified host is not assumed v7x.
+            ({}, "v6e-8", False),
+            ({}, None, False),
+            ({}, "unknown-8", False),
             # Unmeasured chain drafters stay on HEAD_ALONG_SUBLANE.
-            ({"method": "eagle3"}, pltpu.ChipVersion.TPU_7X, False),
-            ({"method": "eagle"}, pltpu.ChipVersion.TPU_7X, False),
+            ({"method": "eagle3"}, "tpu7x-8", False),
+            ({"method": "eagle"}, "tpu7x-8", False),
             # Block drafters attend non-causally inside the draft block.
-            ({"method": "dflash"}, pltpu.ChipVersion.TPU_7X, False),
-            ({"method": "dspark"}, pltpu.ChipVersion.TPU_7X, False),
-            ({"method": "ngram"}, pltpu.ChipVersion.TPU_7X, False),
-            ({"use_mla": True}, pltpu.ChipVersion.TPU_7X, False),
+            ({"method": "dflash"}, "tpu7x-8", False),
+            ({"method": "dspark"}, "tpu7x-8", False),
+            ({"method": "ngram"}, "tpu7x-8", False),
+            ({"use_mla": True}, "tpu7x-8", False),
             # A tp=1 draft runs the local kernel, which takes no kv_layout.
-            ({"tp": 8, "draft_tp": 1}, pltpu.ChipVersion.TPU_7X, False),
-            ({"tp": 1, "draft_tp": 1}, pltpu.ChipVersion.TPU_7X, False),
-            ({"pcp": 2}, pltpu.ChipVersion.TPU_7X, False),
-            ({"dcp": 2}, pltpu.ChipVersion.TPU_7X, False),
-            ({"kv_transfer_config": object()}, pltpu.ChipVersion.TPU_7X, False),
-            ({"head_size": 64}, pltpu.ChipVersion.TPU_7X, False),
-            ({"draft_head_size": 64}, pltpu.ChipVersion.TPU_7X, False),
+            ({"tp": 8, "draft_tp": 1}, "tpu7x-8", False),
+            ({"tp": 1, "draft_tp": 1}, "tpu7x-8", False),
+            ({"pcp": 2}, "tpu7x-8", False),
+            ({"dcp": 2}, "tpu7x-8", False),
+            ({"kv_transfer_config": object()}, "tpu7x-8", False),
+            ({"head_sizes": (64, 64)}, "tpu7x-8", False),
+            ({"draft_head_sizes": (64, 64)}, "tpu7x-8", False),
+            # get_head_size() reports 256 here; one hd64 draft layer still counts.
+            ({"draft_head_sizes": (256, 64)}, "tpu7x-8", False),
             # A dense model's page size is a user --block-size as given.
-            ({"user_block_size": 64}, pltpu.ChipVersion.TPU_7X, False),
+            ({"user_block_size": 64}, "tpu7x-8", False),
+            # The unified pool sizes a hybrid model's blocks in multiples of 128.
+            # Off it, vLLM's default block size (64) stands.
+            (
+                {"is_hybrid": True, "arch": "Qwen3_5MoeForConditionalGeneration"},
+                "tpu7x-8",
+                True,
+            ),
+            ({"is_hybrid": True, "arch": "NemotronHForCausalLM"}, "tpu7x-8", False),
+            (
+                {
+                    "is_hybrid": True,
+                    "arch": "NemotronHForCausalLM",
+                    "user_block_size": 256,
+                },
+                "tpu7x-8",
+                True,
+            ),
         ],
     )
     def test_prefers_seq_along_lane_for_spec(
-        self, monkeypatch, overrides, chip, prefers
+        self, monkeypatch, overrides, tpu_type, prefers
     ):
-        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_chip_version", lambda *_: chip)
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
         config = self._spec_layout_config(**overrides)
         assert tpu_platform._prefers_seq_along_lane_for_spec(config) is prefers
 
