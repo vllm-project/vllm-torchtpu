@@ -93,8 +93,12 @@ class DsV4KVCacheAllocator:
         self,
         kv_cache_config: KVCacheConfig,
         per_layer_spec: Callable[[str], KVCacheSpec],
+        ds_v4_layer_names: set[str],
     ) -> tuple[list[str], list[list[str]], list[str]]:
         """Split DSv4's layers by the kernel that reads their array.
+
+        Layers outside `ds_v4_layer_names` (another attention type in the same
+        model, e.g. sparse MLA) are left to the runner's generic allocation.
 
         Iteration is in cache-group order so allocation and overlay
         assignment are deterministic across workers.
@@ -126,7 +130,10 @@ class DsV4KVCacheAllocator:
                 )
             swa_in_group: list[str] = []
             for layer_name in group.layer_names:
-                if layer_name in self.runner.shared_kv_cache_layers:
+                if (
+                    layer_name in self.runner.shared_kv_cache_layers
+                    or layer_name not in ds_v4_layer_names
+                ):
                     continue
                 spec = per_layer_spec(layer_name)
                 if isinstance(spec, MLAAttentionSpec):
@@ -159,6 +166,7 @@ class DsV4KVCacheAllocator:
         per_layer_spec: Callable[[str], KVCacheSpec],
         kv_caches: dict[str, torch.Tensor],
         num_blocks: int,
+        ds_v4_layer_names: set[str],
     ) -> None:
         """Allocate and alias DeepSeek-V4's KV caches.
 
@@ -198,7 +206,9 @@ class DsV4KVCacheAllocator:
         aliasing it afterwards still counts against peak HBM.
         """
         mla_layer_names, swa_layer_groups, state_layer_names = (
-            self._classify_ds_v4_layers(kv_cache_config, per_layer_spec)
+            self._classify_ds_v4_layers(
+                kv_cache_config, per_layer_spec, ds_v4_layer_names
+            )
         )
 
         packing = self._DS_V4_KV_PACKING
@@ -260,12 +270,22 @@ class DsV4KVCacheAllocator:
                 kv_caches[layer_name] = _create_cache(shape, layer_name)
                 hca_layer_names.add(layer_name)
 
-        if not csa_nope_hosts:
-            raise ValueError(
-                "DeepSeek-V4 model has no CSA layer (compress_ratio "
-                f"{self._DS_V4_CSA_COMPRESS_RATIO}) to host the SWA and HCA "
-                f"state caches. MLA layers={mla_layer_names}"
+        # Without CSA layers (HCA-only models) the SWA caches and HCA states
+        # get standalone arrays of a CSA NoPE array's geometry, which their
+        # kernels page by.
+        host_shape = (
+            tuple(csa_nope_hosts[0].shape)
+            if csa_nope_hosts
+            else (
+                num_blocks,
+                compressor_config.physical_page_size(
+                    compressor_config.Mode.CSA,
+                    self.runner.cache_config.block_size,
+                    self._DS_V4_CSA_COMPRESS_RATIO,
+                ),
+                csa_cache_layout.ROW_WORDS,
             )
+        )
 
         def _host_at(hosts: list[torch.Tensor], position: int) -> torch.Tensor:
             """`hosts[position]`, growing the list with standalone arrays.
@@ -277,9 +297,7 @@ class DsV4KVCacheAllocator:
             while position >= len(hosts):
                 hosts.append(
                     _create_cache(
-                        tuple(csa_nope_hosts[0].shape),
-                        f"ds_v4_overflow.{len(hosts)}",
-                        csa_nope_hosts[0].dtype,
+                        host_shape, f"ds_v4_overflow.{len(hosts)}", torch.int32
                     )
                 )
             return hosts[position]

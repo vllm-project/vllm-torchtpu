@@ -2141,10 +2141,15 @@ class KVCacheManager:
         # `_initialize_ds_v4_kv_cache`, so the loop below stays DSv4-free.
         # TODO: replace per-model flags (`_unified_kv_layout`,
         # `_is_ds_v4`) with per-layout allocation dispatch around a shared tail.
-        _is_ds_v4 = any(
-            is_cache_for_ds_v4(module)
-            for module in self.runner.vllm_config.compilation_config.static_forward_context.values()  # noqa: E501
+        static_forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
         )
+        ds_v4_layer_names = {
+            name
+            for name, module in static_forward_context.items()
+            if is_cache_for_ds_v4(module)
+        }
+        _is_ds_v4 = bool(ds_v4_layer_names)
 
         # ---- Block-major KV Cache Initialization (VLLM_TPU_BLOCK_MAJOR_KV) ----
         # Bundles all attention layer fragments into a single contiguous array in HBM:
@@ -2250,13 +2255,19 @@ class KVCacheManager:
 
         if _is_ds_v4:
             self.ds_v4._initialize_ds_v4_kv_cache(
-                kv_cache_config, _per_layer_spec, kv_caches, kv_cache_config.num_blocks
+                kv_cache_config,
+                _per_layer_spec,
+                kv_caches,
+                kv_cache_config.num_blocks,
+                ds_v4_layer_names,
             )
 
         # Pure-attention HMA groups overlay native placement regions. The
         # non-unified Mamba path instead budgets separate typed arrays in
         # _update_mamba_page_size_padded and must keep those allocations.
-        share_attention_regions = not kv_cache_config.has_mamba_layers
+        # DSv4's packed slab is overlaid above; layers beside it (e.g. sparse
+        # MLA) get arrays of their own below.
+        share_attention_regions = not kv_cache_config.has_mamba_layers and not _is_ds_v4
         attention_regions: dict[
             tuple[int, int],
             dict[
@@ -2362,12 +2373,14 @@ class KVCacheManager:
                 )
             device_caches.extend(shared_attention_caches.values())
 
-        for kv_cache_tensor in [] if _is_ds_v4 else kv_cache_config.kv_cache_tensors:
+        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             # Each descriptor names layers within the whole backing allocation;
             # its size is not a per-layer budget. TPU's separate typed caches
             # use the scheduler's block count and the normalized page geometry.
             num_blocks = kv_cache_config.num_blocks
             for layer_index, layer_name in enumerate(kv_cache_tensor.layers):
+                if layer_name in ds_v4_layer_names:
+                    continue
                 kv_cache_spec = _per_layer_spec(layer_name)
                 region = (
                     kv_cache_tensor.offset + layer_index * kv_cache_tensor.layer_stride,
