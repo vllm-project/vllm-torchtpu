@@ -8909,7 +8909,7 @@ class TPUModelRunner(GPUModelRunner):
                         entries, seq_lens, block_size
                     )
                     spec_boundary_state.copy_states(self, plan, read_offsets)
-            for _, raws in self._mamba_copy_plan:
+            for _, raws in spec_boundary_state.copy_plan(self):
                 synchronize_tensors(raws)
 
     def _warmup_spec_decode(self) -> None:
