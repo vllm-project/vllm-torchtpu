@@ -257,6 +257,83 @@ class _PrefixAffinityRouter:
             }
 
 
+class _DirectDecodeModel:
+    """PROXY_DIRECT_D_TOKENS > 0: send a turn straight to its decode server,
+    skipping the prefill hop, when that server already holds all but at most
+    that many (estimated) prompt tokens.
+
+    The decode server prefills such a turn itself against its own prefix
+    cache (it keeps the KV of every prompt it decoded: pulled from the
+    prefill server, or computed locally here). Its residency is modelled per
+    decode server as an LRU of prompt-chunk digests (the same blake2b chain
+    as _PrefixAffinityRouter.hashes), capped at PROXY_DIRECT_D_CAPACITY_CHUNKS
+    chunks. Generated tokens are not added, so the uncached estimate is an
+    upper bound: the previous answer counts as uncached although the decode
+    server holds it.
+    """
+
+    def __init__(
+        self, n: int, max_tokens: int, capacity_chunks: int, chunk: int, align_tokens: int = 0
+    ) -> None:
+        self.max_tokens = max_tokens
+        self.align_tokens = max(0, align_tokens)
+        self.capacity = max(1, capacity_chunks)
+        self.chunk = chunk
+        self._lock = threading.Lock()
+        self.resident: list[OrderedDict[bytes, None]] = [OrderedDict() for _ in range(n)]
+        # Prompt-end chunk digest -> (chunk count, last seen) per decode server.
+        # The decode engine registers a sub-block prefix entry only at a
+        # prompt's end (_cache_partial_tail_block), so a turn that diverges
+        # before the previous prompt's end falls back to the previous whole
+        # block (up to block_size * dcp tokens recomputed). With
+        # PROXY_DIRECT_D_APPEND_ONLY=1 a turn goes straight to decode only when
+        # it contains an earlier prompt end and that prompt was seen at most
+        # PROXY_DIRECT_D_MAX_IDLE_S ago (older ones were likely evicted).
+        self.append_only = False
+        self.max_idle_s = 0.0
+        self.ends: list[OrderedDict[bytes, tuple[int, float]]] = [OrderedDict() for _ in range(n)]
+        self.direct = 0
+        self.via_prefill = 0
+
+    def matched_chunks(self, idx: int, hs: list[bytes]) -> int:
+        with self._lock:
+            res = self.resident[idx]
+            for i in range(len(hs) - 1, -1, -1):
+                if hs[i] in res:
+                    return i + 1
+            return 0
+
+    def append_hit(self, idx: int, hs: list[bytes], now: float) -> tuple[int, float]:
+        """Longest earlier prompt end contained in hs: (its chunk count, idle
+        seconds), or (0, inf)."""
+        with self._lock:
+            ends = self.ends[idx]
+            for i in range(len(hs) - 1, -1, -1):
+                hit = ends.get(hs[i])
+                if hit is not None and hit[0] == i + 1:
+                    return i + 1, now - hit[1]
+            return 0, float("inf")
+
+    def add_end(self, idx: int, hs: list[bytes], now: float) -> None:
+        if not hs:
+            return
+        with self._lock:
+            ends = self.ends[idx]
+            ends[hs[-1]] = (len(hs), now)
+            ends.move_to_end(hs[-1])
+            while len(ends) > self.capacity:
+                ends.popitem(last=False)
+
+    def add(self, idx: int, hs: list[bytes]) -> None:
+        with self._lock:
+            res = self.resident[idx]
+            for h in hs:
+                res[h] = None
+                res.move_to_end(h)
+            while len(res) > self.capacity:
+                res.popitem(last=False)
+
+
 async def _acquire_any_budget(
     budgets: list["_AdmissionBudget"], preferred: int, n_tokens: int
 ) -> tuple[int, float]:
@@ -764,6 +841,25 @@ async def lifespan(app: FastAPI):
     # Prompt bytes per token of the AgentX trace: bytes / 4.0 came out at 0.84x
     # the real prompt_tokens (p10 to p90), bytes / 3.4 matches.
     app.state.bytes_per_token = _env_float("PROXY_TOKEN_BYTES_EST", 3.4)
+    direct_tokens = _env_int("PROXY_DIRECT_D_TOKENS", 0)
+    app.state.direct_d = None
+    if direct_tokens > 0:
+        app.state.direct_d = _DirectDecodeModel(
+            len(app.state.decode_clients),
+            direct_tokens,
+            _env_int("PROXY_DIRECT_D_CAPACITY_CHUNKS", 28000),
+            _env_int("PROXY_PREFIX_HASH_CHUNK", 1024),
+            _env_int("PROXY_DIRECT_D_ALIGN_TOKENS", 16384),
+        )
+        app.state.direct_d.append_only = _env_int("PROXY_DIRECT_D_APPEND_ONLY", 0) == 1
+        app.state.direct_d.max_idle_s = _env_float("PROXY_DIRECT_D_MAX_IDLE_S", 15.0)
+        print(
+            f"PROXY direct-to-decode: turns with <= {direct_tokens} uncached tokens "
+            f"(est.) skip the prefill hop; residency "
+            f"{app.state.direct_d.capacity} chunks x {app.state.direct_d.chunk} B, "
+            f"decode hits aligned to {app.state.direct_d.align_tokens} tokens",
+            flush=True,
+        )
     app.state.output_tokens_est = _env_int("PROXY_DECODE_OUTPUT_TOKENS_EST", 1024)
 
     saturated_inflight = _env_int("PROXY_PREFIX_HASH_SATURATED_INFLIGHT", 0)
@@ -1012,9 +1108,14 @@ async def _handle_completions(api: str, request: Request):
         prefill_sticky = False
         decode_idx: int | None = None
         hs: list[bytes] = []
+        direct_d: _DirectDecodeModel | None = getattr(request.app.state, "direct_d", None)
         if router is not None or decode_router is not None:
             hasher = router if router is not None else decode_router
             hs = hasher.hashes(hasher.extract_text(req_data))
+        elif direct_d is not None:
+            hs = _PrefixAffinityRouter(1, chunk=direct_d.chunk).hashes(
+                _PrefixAffinityRouter.extract_text(req_data)
+            )
         # The decode leg is chosen before the prefill hop so that the
         # admission slot is taken while the request holds no KV. A
         # conversation keeps its decode leg, so a later turn hits that leg's
@@ -1031,6 +1132,39 @@ async def _handle_completions(api: str, request: Request):
             _PrefixAffinityRouter.extract_text(req_data), state.bytes_per_token
         )
         output_est = _expected_output_tokens(req_data, state.output_tokens_est)
+        direct = False
+        if direct_d is not None and hs:
+            now_s = time.time()
+            idle_s = float("inf")
+            if direct_d.append_only:
+                matched, idle_s = direct_d.append_hit(decode_idx, hs, now_s)
+                if idle_s > direct_d.max_idle_s:
+                    matched = 0
+            else:
+                matched = direct_d.matched_chunks(decode_idx, hs)
+            text_bytes = len(
+                _PrefixAffinityRouter.extract_text(req_data).encode("utf-8", errors="ignore")
+            )
+            total_est = text_bytes / state.bytes_per_token
+            hit_est = matched * direct_d.chunk / state.bytes_per_token
+            if direct_d.align_tokens > 0:
+                # The decode engine's prefix hits are block-aligned: under DCP its
+                # scheduler block is block_size * dcp tokens (16384 for 1024 x 16),
+                # and fine-grained hits are off for a KV-connector consumer.
+                hit_est = (hit_est // direct_d.align_tokens) * direct_d.align_tokens
+            uncached_est = max(0.0, total_est - hit_est)
+            direct = matched > 0 and uncached_est <= direct_d.max_tokens
+            direct_d.add(decode_idx, hs)
+            if direct:
+                direct_d.direct += 1
+            else:
+                direct_d.via_prefill += 1
+            print(
+                f"PERF PROXY route req_id={request_id} direct_d={int(direct)} "
+                f"matched_chunks={matched}/{len(hs)} idle_s={idle_s:.1f} uncached_est={uncached_est:.0f} "
+                f"direct_total={direct_d.direct} via_prefill_total={direct_d.via_prefill}",
+                flush=True,
+            )
         # The budget a request holds, in tokens, on each leg; corrected once the
         # prefill response reports the real prompt length.
         decode_tokens = prompt_est + output_est
@@ -1119,87 +1253,95 @@ async def _handle_completions(api: str, request: Request):
             if admit_point == "before_prefill":
                 await admit_decode(admit_point)
 
-            if router is not None:
-                prefill_idx, prefill_sticky = router.route(hs)
-                prefill_client_info = request.app.state.prefill_clients[prefill_idx]
-            else:
-                prefill_client_info = get_next_client(request.app, "prefill")
-                prefill_idx = int(prefill_client_info.get("id", 0))
-            pending_budget = state.prefill_pending[prefill_idx]
-            if pending_budget.enabled:
-                wait_ms = await pending_budget.acquire(pending_tokens)
-                pending_held = True
-                _PROXY_LATENCY.record("prefill_pending_admit", wait_ms)
+            kv_uuid_log = ""
+            prefill_client_info = None
+            if direct:
                 print(
-                    f"PERF PROXY prefill_pending_admit req_id={request_id} "
-                    f"prefill_id={prefill_idx} tokens={pending_tokens} "
-                    f"wait_ms={wait_ms:.2f} ts={time.time():.6f}",
+                    f"PERF PROXY direct_send req_id={request_id} ts={time.time():.6f}",
                     flush=True,
                 )
-
-            try:
-                render_endpoint = _render_endpoint_for_api(api)
-                if render_endpoint is not None:
-                    render_response = await render_completion_prompt(
-                        prefill_client_info,
-                        render_endpoint,
-                        req_data,
-                        request_id,
-                        forwarded,
+            if not direct:
+                if router is not None:
+                    prefill_idx, prefill_sticky = router.route(hs)
+                    prefill_client_info = request.app.state.prefill_clients[prefill_idx]
+                else:
+                    prefill_client_info = get_next_client(request.app, "prefill")
+                    prefill_idx = int(prefill_client_info.get("id", 0))
+                pending_budget = state.prefill_pending[prefill_idx]
+                if pending_budget.enabled:
+                    wait_ms = await pending_budget.acquire(pending_tokens)
+                    pending_held = True
+                    _PROXY_LATENCY.record("prefill_pending_admit", wait_ms)
+                    print(
+                        f"PERF PROXY prefill_pending_admit req_id={request_id} "
+                        f"prefill_id={prefill_idx} tokens={pending_tokens} "
+                        f"wait_ms={wait_ms:.2f} ts={time.time():.6f}",
+                        flush=True,
                     )
-                    req_data = _replace_prompt_with_rendered_token_ids(
-                        req_data, render_response.json()
-                    )
 
-                # Send request to prefill service
-                t_prefill_send = time.time()
-                t_prefill_send_perf = time.perf_counter()
+                try:
+                    render_endpoint = _render_endpoint_for_api(api)
+                    if render_endpoint is not None:
+                        render_response = await render_completion_prompt(
+                            prefill_client_info,
+                            render_endpoint,
+                            req_data,
+                            request_id,
+                            forwarded,
+                        )
+                        req_data = _replace_prompt_with_rendered_token_ids(
+                            req_data, render_response.json()
+                        )
+
+                    # Send request to prefill service
+                    t_prefill_send = time.time()
+                    t_prefill_send_perf = time.perf_counter()
+                    print(
+                        f"PERF PROXY prefill_send req_id={request_id} "
+                        f"prefill_id={prefill_client_info.get('id', 0)} "
+                        f"sticky={int(prefill_sticky)} "
+                        f"ts={t_prefill_send:.6f}",
+                        flush=True,
+                    )
+                    response = await send_request_to_prefill(
+                        prefill_client_info, api, req_data, request_id, forwarded
+                    )
+                finally:
+                    if router is not None and prefill_idx is not None:
+                        router.done(prefill_idx)
+
+                t_prefill_recv = time.time()
+                t_prefill_recv_perf = time.perf_counter()
+                prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
+                _PROXY_LATENCY.record("prefill", prefill_ms)
+                _PROXY_LATENCY.record(
+                    "prefill_from_req", (t_prefill_recv_perf - t_request_recv_perf) * 1000.0
+                )
+
+                # Extract the needed fields
+                response_json = response.json()
+                kv_transfer_params = response_json.get("kv_transfer_params", {})
+                kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
+                kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
+                prompt_tokens = _prompt_tokens_from_prefill(
+                    response_json, kv_transfer_params
+                )
                 print(
-                    f"PERF PROXY prefill_send req_id={request_id} "
-                    f"prefill_id={prefill_client_info.get('id', 0)} "
-                    f"sticky={int(prefill_sticky)} "
-                    f"ts={t_prefill_send:.6f}",
+                    f"PERF PROXY prefill_recv req_id={request_id} ts={t_prefill_recv:.6f} "
+                    f"dur_ms={prefill_ms:.2f} prompt_tokens={prompt_tokens} "
+                    f"prompt_est={prompt_est}{kv_uuid_log}",
                     flush=True,
                 )
-                response = await send_request_to_prefill(
-                    prefill_client_info, api, req_data, request_id, forwarded
-                )
-            finally:
-                if router is not None and prefill_idx is not None:
-                    router.done(prefill_idx)
+                if prompt_tokens is not None:
+                    if pending_held and pending_budget is not None:
+                        await pending_budget.adjust(prompt_tokens - pending_tokens)
+                    pending_tokens = prompt_tokens
+                    if decode_held:
+                        await decode_budget.adjust(prompt_tokens - prompt_est)
+                    decode_tokens = prompt_tokens + output_est
 
-            t_prefill_recv = time.time()
-            t_prefill_recv_perf = time.perf_counter()
-            prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
-            _PROXY_LATENCY.record("prefill", prefill_ms)
-            _PROXY_LATENCY.record(
-                "prefill_from_req", (t_prefill_recv_perf - t_request_recv_perf) * 1000.0
-            )
-
-            # Extract the needed fields
-            response_json = response.json()
-            kv_transfer_params = response_json.get("kv_transfer_params", {})
-            kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
-            kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
-            prompt_tokens = _prompt_tokens_from_prefill(
-                response_json, kv_transfer_params
-            )
-            print(
-                f"PERF PROXY prefill_recv req_id={request_id} ts={t_prefill_recv:.6f} "
-                f"dur_ms={prefill_ms:.2f} prompt_tokens={prompt_tokens} "
-                f"prompt_est={prompt_est}{kv_uuid_log}",
-                flush=True,
-            )
-            if prompt_tokens is not None:
-                if pending_held and pending_budget is not None:
-                    await pending_budget.adjust(prompt_tokens - pending_tokens)
-                pending_tokens = prompt_tokens
-                if decode_held:
-                    await decode_budget.adjust(prompt_tokens - prompt_est)
-                decode_tokens = prompt_tokens + output_est
-
-            if kv_transfer_params:
-                req_data["kv_transfer_params"] = kv_transfer_params
+                if kv_transfer_params:
+                    req_data["kv_transfer_params"] = kv_transfer_params
 
             if admit_point == "after_prefill":
                 await admit_decode(admit_point)
@@ -1246,6 +1388,10 @@ async def _handle_completions(api: str, request: Request):
                 finally:
                     await release_pending("stream_end")
                     await release_decode()
+                    if direct_d is not None and hs:
+                        # Idle for the next turn counts from here: the decode
+                        # engine touched this prompt's KV until the stream ended.
+                        direct_d.add_end(decode_idx, hs, time.time())
 
             # text/event-stream when the caller asked for a stream, which is what
             # the decode instance is actually sending back. Declared as
