@@ -116,7 +116,7 @@ def _run_vendored_batched_rpa(
 
 
 @pytest.mark.parametrize(
-    ("head_dim", "kv_cache_dtype", "torch_kv_dtype", "w8a8"),
+    ("head_dim", "kv_cache_dtype", "torch_kv_dtype", "fp8_attn"),
     [
         (256, "bfloat16", torch.bfloat16, False),
         (128, "bfloat16", torch.bfloat16, False),
@@ -125,9 +125,9 @@ def _run_vendored_batched_rpa(
     ],
 )
 def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
-    head_dim: int, kv_cache_dtype: str, torch_kv_dtype: torch.dtype, w8a8: bool
+    head_dim: int, kv_cache_dtype: str, torch_kv_dtype: torch.dtype, fp8_attn: bool
 ) -> None:
-    if w8a8 and not batched_rpa_supports_quantize_p():
+    if fp8_attn and not batched_rpa_supports_quantize_p():
         pytest.skip("installed tokamax PallasMosaicTpuBatchedRpa lacks quantize_p")
 
     torch.default_generator.manual_seed(0)
@@ -164,7 +164,7 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
     is_fp8 = torch_kv_dtype == torch.float8_e4m3fn
     k_scale = 0.5 if is_fp8 else 1.0
     v_scale = 2.0 if is_fp8 else 1.0
-    q_scale = 0.5 if w8a8 else None
+    q_scale = 0.5 if fp8_attn else None
 
     out_ref, kv_ref = _run_vendored_batched_rpa(
         kv_cache_dtype=kv_cache_dtype,
@@ -195,10 +195,10 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
         q_scale=q_scale,
         k_scale=k_scale if is_fp8 else None,
         v_scale=v_scale if is_fp8 else None,
-        quantize_p=w8a8,
+        quantize_p=fp8_attn,
     ).cpu()
     kv_brpa_cpu = kv_brpa.cpu()
 
-    tol = 5e-2 if w8a8 else 1e-2
+    tol = 5e-2 if fp8_attn else 1e-2
     torch.testing.assert_close(out_brpa.float(), out_ref.float(), atol=tol, rtol=tol)
     torch.testing.assert_close(kv_brpa_cpu.float(), kv_ref.float(), atol=0.0, rtol=0.0)

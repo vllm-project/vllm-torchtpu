@@ -62,7 +62,7 @@ class Qwen4ExpAttention(nn.Module):
         prefix: str,
         reduce_results: bool = True,
         attn_batched_rpa: bool = False,
-        attn_w8a8: bool = False,
+        attn_dtype: torch.dtype | None = None,
         core_attn: CoreAttn | None = None,
     ) -> None:
         super().__init__()
@@ -121,27 +121,43 @@ class Qwen4ExpAttention(nn.Module):
             batched_rpa=attn_batched_rpa,
         )
         self.plan = AttentionPlan.resolve(self.desc, core_attn=core_attn)
-        self.w8a8 = False
-        if attn_w8a8:
+        if attn_batched_rpa and self.plan.core_attn is not CoreAttn.BATCHED_RPA:
+            init_logger(__name__).warning_once(
+                "additional_config['tpu_attn_batched_rpa']=True fell back to "
+                "core_attn=%s (sparse=%s, kv_layout=%s, kv_cache_dtype=%s, "
+                "head_dim=%s, page_size=%s).",
+                self.plan.core_attn,
+                self.desc.sparse,
+                self.desc.kv_layout,
+                self.desc.kv_cache_dtype,
+                self.desc.head_dim,
+                self.desc.page_size,
+            )
+        self.fp8_attn = False
+        if attn_dtype is not None:
             if (
-                self.plan.core_attn is CoreAttn.BATCHED_RPA
+                attn_dtype == torch.float8_e4m3fn
+                and self.plan.core_attn is CoreAttn.BATCHED_RPA
                 and self.desc.kv_cache_dtype == torch.float8_e4m3fn
             ):
                 # Probe tokamax once here, not in forward, so torch.compile never
                 # traces it. Temporary until the tokamax pin has quantize_p.
                 if batched_rpa_supports_quantize_p():
-                    self.w8a8 = True
+                    self.fp8_attn = True
                 else:
                     init_logger(__name__).warning_once(
-                        "additional_config['tpu_attn_w8a8']=True: installed tokamax "
+                        "additional_config['tpu_attn_dtype']=%s: installed tokamax "
                         "PallasMosaicTpuBatchedRpa does not expose quantize_p; "
-                        "running dense batched RPA without w8a8."
+                        "running dense batched RPA with default attention dtype.",
+                        attn_dtype,
                     )
             else:
                 init_logger(__name__).warning_once(
-                    "additional_config['tpu_attn_w8a8']=True is only supported "
+                    "additional_config['tpu_attn_dtype']=%s is only supported "
                     "for dense CoreAttn.BATCHED_RPA with float8_e4m3fn KV cache "
-                    "(got core_attn=%s, kv_cache_dtype=%s); running without w8a8.",
+                    "(got core_attn=%s, kv_cache_dtype=%s); running with default "
+                    "attention dtype.",
+                    attn_dtype,
                     self.plan.core_attn,
                     self.desc.kv_cache_dtype,
                 )
@@ -235,7 +251,7 @@ class Qwen4ExpAttention(nn.Module):
                     k_scale = float(self.attn._k_scale_float)  # noqa: SLF001
                     v_scale = float(self.attn._v_scale_float)  # noqa: SLF001
                 q_scale: float | None = None
-                if self.w8a8:
+                if self.fp8_attn:
                     # Upstream vLLM stores static Q scale on a private float attr.
                     raw_q_scale = self.attn._q_scale_float  # noqa: SLF001 - upstream private attr
                     q_scale = _resolve_q_scale(raw_q_scale)
@@ -252,7 +268,7 @@ class Qwen4ExpAttention(nn.Module):
                     q_scale=q_scale,
                     k_scale=k_scale,
                     v_scale=v_scale,
-                    quantize_p=self.w8a8,
+                    quantize_p=self.fp8_attn,
                 )
             case CoreAttn.QSA:
                 assert self.indexer is not None
@@ -299,7 +315,9 @@ def _resolve_q_scale(raw_q_scale: float | None) -> float:
         return 1.0
     q_scale = float(raw_q_scale)
     if q_scale == 0.0:
-        raise ValueError("q_scale_float must be non-zero when tpu_attn_w8a8=True.")
+        raise ValueError(
+            "q_scale_float must be non-zero when fp8 attention is enabled."
+        )
     return q_scale
 
 

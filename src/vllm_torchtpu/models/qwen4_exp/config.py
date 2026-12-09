@@ -30,6 +30,7 @@ from vllm.transformers_utils.config import _CONFIG_REGISTRY
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.attn_dtype import resolve_attn_dtype
 
 if TYPE_CHECKING:
     from transformers.configuration_utils import SubConfigSpec
@@ -180,8 +181,13 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 "Qwen4Exp on TPU does not support speculative decoding yet."
             )
         additional = vllm_config.additional_config
-        if additional is not None:
-            for key in ("tpu_attn_batched_rpa", "tpu_attn_w8a8"):
-                if key in additional and not isinstance(additional[key], bool):
-                    raise ValueError(f"additional_config[{key!r}] must be a bool.")
+        if (
+            additional is not None
+            and "tpu_attn_batched_rpa" in additional
+            and not isinstance(additional["tpu_attn_batched_rpa"], bool)
+        ):
+            raise ValueError(
+                "additional_config['tpu_attn_batched_rpa'] must be a bool."
+            )
+        resolve_attn_dtype(additional)
         _verify_parallel_config(parallel_config)

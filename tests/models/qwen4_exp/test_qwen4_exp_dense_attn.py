@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for Qwen4Exp dense Batched RPA (tokamax) and w8a8 gating."""
+"""CPU unit tests for Qwen4Exp dense Batched RPA (tokamax) and fp8 attention gating."""
 
 from __future__ import annotations
 
@@ -370,7 +370,7 @@ def _build_qwen4_attn(
     cache_dtype: str = "fp8",
     block_size: int = 16,
     attn_batched_rpa: bool = True,
-    attn_w8a8: bool = False,
+    attn_dtype: torch.dtype | None = None,
     core_attn: CoreAttn | None = None,
     quantize_p_supported: bool = True,
 ) -> tuple[Qwen4ExpAttention, Qwen4ExpTextConfig]:
@@ -424,7 +424,7 @@ def _build_qwen4_attn(
                 quant_config=None,
                 prefix="model.layers.0.self_attn",
                 attn_batched_rpa=attn_batched_rpa,
-                attn_w8a8=attn_w8a8,
+                attn_dtype=attn_dtype,
                 core_attn=core_attn,
             )
         finally:
@@ -440,7 +440,7 @@ def _build_qwen4_attn(
         "block_size",
         "attn_batched_rpa",
         "core_attn",
-        "expect_w8a8",
+        "expect_fp8_attn",
     ),
     [
         (False, "fp8", 16, True, None, True),
@@ -453,14 +453,14 @@ def _build_qwen4_attn(
         (False, "fp8", 16, True, CoreAttn.RPA_V3, False),
     ],
 )
-def test_qwen4_attention_w8a8_gating(
+def test_qwen4_attention_fp8_attn_gating(
     monkeypatch: pytest.MonkeyPatch,
     sparse: bool,
     cache_dtype: str,
     block_size: int,
     attn_batched_rpa: bool,
     core_attn: CoreAttn | None,
-    expect_w8a8: bool,
+    expect_fp8_attn: bool,
 ) -> None:
     warnings: list[tuple[object, ...]] = []
     monkeypatch.setattr(
@@ -474,14 +474,60 @@ def test_qwen4_attention_w8a8_gating(
         cache_dtype=cache_dtype,
         block_size=block_size,
         attn_batched_rpa=attn_batched_rpa,
-        attn_w8a8=True,
+        attn_dtype=torch.float8_e4m3fn,
         core_attn=core_attn,
     )
-    assert layer.w8a8 is expect_w8a8
-    assert len(warnings) == (0 if expect_w8a8 else 1)
+    assert layer.fp8_attn is expect_fp8_attn
+    dtype_warnings = [w for w in warnings if "tpu_attn_dtype" in str(w[0])]
+    assert len(dtype_warnings) == (0 if expect_fp8_attn else 1)
 
 
-def test_qwen4_attention_w8a8_off_when_tokamax_lacks_quantize_p(
+@pytest.mark.parametrize(
+    ("sparse", "cache_dtype", "block_size", "core_attn", "expect_core", "expect_warn"),
+    [
+        (False, "fp8", 16, None, CoreAttn.BATCHED_RPA, False),
+        (False, "fp8", 400, None, CoreAttn.RPA_V3, True),
+        (False, "fp8_e5m2", 16, None, CoreAttn.RPA_V3, True),
+        (True, "fp8", 16, None, CoreAttn.QSA, True),
+        (False, "fp8", 16, CoreAttn.RPA_V3, CoreAttn.RPA_V3, True),
+    ],
+)
+def test_qwen4_attention_batched_rpa_fallback_warns_once(
+    monkeypatch: pytest.MonkeyPatch,
+    sparse: bool,
+    cache_dtype: str,
+    block_size: int,
+    core_attn: CoreAttn | None,
+    expect_core: CoreAttn,
+    expect_warn: bool,
+) -> None:
+    warnings: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        attn_mod,
+        "init_logger",
+        lambda _name: SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
+    )
+    layer, _ = _build_qwen4_attn(
+        monkeypatch,
+        sparse=sparse,
+        cache_dtype=cache_dtype,
+        block_size=block_size,
+        attn_batched_rpa=True,
+        attn_dtype=None,
+        core_attn=core_attn,
+    )
+    assert layer.plan.core_attn is expect_core
+    assert len(warnings) == (1 if expect_warn else 0)
+    if expect_warn:
+        fmt, *fmt_args = warnings[0]
+        msg = str(fmt) % tuple(fmt_args)
+        assert "tpu_attn_batched_rpa" in msg
+        assert f"core_attn={expect_core}" in msg
+        assert f"page_size={block_size}" in msg
+        assert f"sparse={sparse}" in msg
+
+
+def test_qwen4_attention_fp8_attn_off_when_tokamax_lacks_quantize_p(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warnings: list[tuple[object, ...]] = []
@@ -495,12 +541,13 @@ def test_qwen4_attention_w8a8_off_when_tokamax_lacks_quantize_p(
         sparse=False,
         cache_dtype="fp8",
         attn_batched_rpa=True,
-        attn_w8a8=True,
+        attn_dtype=torch.float8_e4m3fn,
         quantize_p_supported=False,
     )
     assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
-    assert layer.w8a8 is False
+    assert layer.fp8_attn is False
     assert len(warnings) == 1
+    assert "tpu_attn_dtype" in str(warnings[0][0])
     assert "quantize_p" in str(warnings[0][0])
 
 
@@ -514,10 +561,10 @@ def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
         sparse=False,
         cache_dtype="fp8",
         attn_batched_rpa=True,
-        attn_w8a8=True,
+        attn_dtype=torch.float8_e4m3fn,
     )
     assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
-    assert layer.w8a8 is True
+    assert layer.fp8_attn is True
 
     captured: list[dict[str, object]] = []
 
@@ -582,7 +629,7 @@ def test_qwen4_attention_batched_rpa_rejects_zero_q_scale(
         sparse=False,
         cache_dtype="fp8",
         attn_batched_rpa=True,
-        attn_w8a8=True,
+        attn_dtype=torch.float8_e4m3fn,
     )
     num_tokens = 4
     kv_cache = torch.zeros((4, 16, 1, 4, 128), dtype=torch.float8_e4m3fn)
@@ -617,11 +664,10 @@ def test_qwen4_attention_batched_rpa_rejects_zero_q_scale(
         )
 
 
-@pytest.mark.parametrize("flag_name", ["tpu_attn_w8a8", "tpu_attn_batched_rpa"])
-def test_config_rejects_non_bool_tpu_attn_flags(
+def _mock_config_verify_vllm_cfg(
     monkeypatch: pytest.MonkeyPatch,
-    flag_name: str,
-) -> None:
+    additional_config: dict[str, object] | None,
+) -> VllmConfig:
     monkeypatch.setattr(
         qwen4_config_mod.Qwen4ExpForCausalLMConfig,
         "verify_and_update_config",
@@ -635,13 +681,12 @@ def test_config_rejects_non_bool_tpu_attn_flags(
     monkeypatch.setattr(
         qwen4_config_mod, "unified_block_major_enabled", lambda _cfg: False
     )
-
     text_cfg = SimpleNamespace(
         ple_layer_ids=[],
         indexer_budget=16,
         layer_types=["indexed_attention"],
     )
-    vllm_cfg = cast(
+    return cast(
         "VllmConfig",
         SimpleNamespace(
             model_config=SimpleNamespace(
@@ -657,8 +702,51 @@ def test_config_rejects_non_bool_tpu_attn_flags(
                 decode_context_parallel_size=1,
             ),
             speculative_config=None,
-            additional_config={flag_name: "yes"},
+            additional_config=additional_config,
         ),
     )
-    with pytest.raises(ValueError, match=flag_name):
+
+
+def test_config_rejects_non_bool_tpu_attn_batched_rpa(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vllm_cfg = _mock_config_verify_vllm_cfg(
+        monkeypatch, {"tpu_attn_batched_rpa": "yes"}
+    )
+    with pytest.raises(ValueError, match="tpu_attn_batched_rpa"):
+        qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+
+
+@pytest.mark.parametrize(
+    ("additional", "expected"),
+    [
+        (None, None),
+        ({}, None),
+        ({"tpu_attn_dtype": "auto"}, None),
+        ({"tpu_attn_dtype": "AUTO"}, None),
+        ({"tpu_attn_dtype": "fp8"}, torch.float8_e4m3fn),
+        ({"tpu_attn_dtype": "fp8_e4m3"}, torch.float8_e4m3fn),
+        ({"tpu_attn_dtype": " FP8 "}, torch.float8_e4m3fn),
+    ],
+)
+def test_config_accepts_valid_tpu_attn_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+    additional: dict[str, object] | None,
+    expected: torch.dtype | None,
+) -> None:
+    assert qwen4_config_mod.resolve_attn_dtype(additional) == expected
+    vllm_cfg = _mock_config_verify_vllm_cfg(monkeypatch, additional)
+    qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [True, 123, None, "yes", "bfloat16", "fp8_e5m2"],
+)
+def test_config_rejects_invalid_tpu_attn_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_value: object,
+) -> None:
+    vllm_cfg = _mock_config_verify_vllm_cfg(monkeypatch, {"tpu_attn_dtype": bad_value})
+    with pytest.raises(ValueError, match="tpu_attn_dtype"):
         qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)

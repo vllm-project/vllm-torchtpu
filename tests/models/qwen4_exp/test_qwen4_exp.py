@@ -477,7 +477,7 @@ def test_model_forwards_additional_config_attn_flags() -> None:
             text_config,
             additional_config={
                 "tpu_attn_batched_rpa": True,
-                "tpu_attn_w8a8": True,
+                "tpu_attn_dtype": "fp8",
             },
         ),
         prefix="model",
@@ -495,10 +495,10 @@ def test_model_forwards_additional_config_attn_flags() -> None:
     assert attn_layers_enabled
     for layer in attn_layers_enabled:
         assert layer.self_attn.kwargs["attn_batched_rpa"] is True
-        assert layer.self_attn.kwargs["attn_w8a8"] is True
+        assert layer.self_attn.kwargs["attn_dtype"] == torch.float8_e4m3fn
     for layer in attn_layers_default:
         assert layer.self_attn.kwargs["attn_batched_rpa"] is False
-        assert layer.self_attn.kwargs["attn_w8a8"] is False
+        assert layer.self_attn.kwargs["attn_dtype"] is None
 
 
 @pytest.mark.usefixtures("fake_sublayers")

@@ -56,6 +56,7 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     HyperConnectionConfig,
 )
 
+from vllm_torchtpu.models.qwen4_exp.attn_dtype import resolve_attn_dtype
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -138,7 +139,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.sequence_parallel,
                 attn_batched_rpa=bool(additional.get("tpu_attn_batched_rpa", False)),
-                attn_w8a8=bool(additional.get("tpu_attn_w8a8", False)),
+                attn_dtype=resolve_attn_dtype(additional),
             )
         else:
             raise ValueError(f"Unsupported Qwen4Exp layer type {self.layer_type!r}")
