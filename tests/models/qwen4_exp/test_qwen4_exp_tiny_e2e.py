@@ -35,6 +35,7 @@ import pytest
 import torch
 from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
 from vllm import LLM, SamplingParams
+from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
 
 if TYPE_CHECKING:
@@ -188,8 +189,12 @@ def reference(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
     )
 
 
-@pytest.fixture(scope="module")
-def llm(reference: SimpleNamespace) -> Iterator[LLM]:
+@pytest.fixture(
+    scope="module",
+    params=[{"tpu_rope_in_graph": True}, {"tpu_rope_in_graph": False}],
+    ids=["rope_in_graph", "rope_table"],
+)
+def llm(request: pytest.FixtureRequest, reference: SimpleNamespace) -> Iterator[LLM]:
     path = reference.path
     llm = LLM(
         model=path,
@@ -201,9 +206,11 @@ def llm(reference: SimpleNamespace) -> Iterator[LLM]:
         enable_prefix_caching=True,
         gpu_memory_utilization=0.5,
         disable_log_stats=False,
+        additional_config=request.param,
     )
     yield weakref.proxy(llm)
     del llm
+    cleanup_dist_env_and_memory()
 
 
 def _prompt_logprobs(llm: LLM, sequences: list[list[int]]) -> list[torch.Tensor]:
