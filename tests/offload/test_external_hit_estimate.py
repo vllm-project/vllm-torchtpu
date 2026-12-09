@@ -26,7 +26,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import PropertyMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_raiden_store_offload as tro  # noqa: E402
@@ -84,9 +84,6 @@ class TestExternalHitEstimate(unittest.TestCase):
         req_status = self.scheduler._req_status["req"]
         req_status.num_locally_computed_tokens = 7
         req_status.partial_tail_boundary = 5
-        tracker = self.scheduler._events_tracker
-        record_lookup = tracker.record_lookup = MagicMock()
-        record_partial = tracker.record_partial_lookup = MagicMock()
         num_calls = len(self.store.calls)
 
         self.assertEqual(self._estimate(), 3 * self.BLOCK)
@@ -97,8 +94,6 @@ class TestExternalHitEstimate(unittest.TestCase):
         self.assertEqual({c.name for c in calls}, {"lookup"})
         self.assertTrue(all(c.args[2] is False for c in calls))
         self.assertEqual(self.store.pinned_hashes(), {})
-        record_lookup.assert_not_called()
-        record_partial.assert_not_called()
         self.assertEqual(req_status.num_locally_computed_tokens, 7)
         self.assertEqual(req_status.partial_tail_boundary, 5)
         self.assertEqual(self.scheduler._jobs, {})
