@@ -356,6 +356,8 @@ if TYPE_CHECKING:
     TPU_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_PREFILL_LATENT_NORMS_LOCAL: bool = False
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
+    TPU_PREFILL_FUSED_QB_ABSORB: bool = False
+    TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_MTP_EH_PROJ_TP: bool = False
@@ -2608,6 +2610,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scales instead of bf16, 1,026 instead of 2,048 bf16 columns. q_b_proj
     # then runs on the gathered quantization: bit for bit today's q.
     "TPU_PREFILL_LATENT_GATHER_FP8": env_bool("TPU_PREFILL_LATENT_GATHER_FP8"),
+    # Fuse per-channel FP8 q_b_proj and absorb_q_head in VMEM per 8-head group,
+    # avoiding materializing [T, H * head_dim] bf16 q in HBM. Requires sparse
+    # MLA with DCP query replication, TPU_MLA_DECODE_PROLOGUE, rope permute,
+    # unquantized W_UK_T_dcp_qrep, and backbone graph. Same fp8 dot + f32 scale
+    # + bf16 absorb arithmetic as xla_prequantized_matmul + absorb_q_head.
+    "TPU_PREFILL_FUSED_QB_ABSORB": env_bool("TPU_PREFILL_FUSED_QB_ABSORB"),
+    # Minimum padded bucket (`T > bucket_gate_edge(this)`) to run VMEM-fused
+    # q_b_proj + absorb_q_head on standalone decode/mixed backbone layers (0:
+    # off), covering both TPU_FUSED_NORM_QKVA prequantized buckets and
+    # non-prequant buckets (e.g. 80..224). Migration/perf-tradeoff selector
+    # (R-6.2) until decode A/B fixes a single cutover constant.
+    "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
+        "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
+    ),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
     # inside the rotated reduce-scatter kernel, each row block computed in the
     # order it is sent and sent while the next is computed, so the matmul

@@ -75,8 +75,16 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
+from vllm_torchtpu.kernels.mla.absorb_q import (
+    HEAD_TAIL_LANES,
+    run_fused_qb_or_fallback,
+)
+from vllm_torchtpu.kernels.mla.absorb_q import (
+    MIN_TOKENS as ABSORB_Q_MIN_TOKENS,
+)
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor as quant_fp8
 from vllm_torchtpu.layers.adapter import dcp_token_split, small_all_reduce_op
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
@@ -124,6 +132,52 @@ def _fake_after(x: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
 # Registered at import: Dynamo cannot trace a lock-guarded registration.
 _after = pallas.jax_op("pallas::after", _after_jax)
 _after.register_fake(_fake_after)
+
+
+def _w_uk_t_for_absorb(mla_attn) -> torch.Tensor | None:
+    """Unquantized DCP-replicated `W_UK_T` tensor, or None."""
+    w = mla_attn.W_UK_T_dcp_qrep
+    return w if (w is not None and mla_attn.W_UK_T_dcp_qrep_scale is None) else None
+
+
+def _standalone_fused_qb_absorb_jax(
+    q_c: jax.Array, w_qb: jax.Array, s_qb: jax.Array, w_uk_t: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    q_q, q_scale = quant_fp8(q_c, w_qb.dtype)
+    return run_fused_qb_or_fallback(q_q, q_scale, w_qb, s_qb, w_uk_t, min_tokens=16)
+
+
+def _standalone_prequant_fused_qb_absorb_jax(
+    q_q: jax.Array,
+    q_scale: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return run_fused_qb_or_fallback(q_q, q_scale, w_qb, s_qb, w_uk_t, min_tokens=16)
+
+
+def _make_standalone_fused_qb_op(name: str, fn):
+    op = pallas.jax_op(name, fn)
+
+    def _fake(q, *rest):
+        t, (h, _, r) = q.shape[0], rest[-1].shape
+        return (
+            rest[-1].new_empty((t, h, r), dtype=torch.bfloat16),
+            rest[-1].new_empty((t, h, HEAD_TAIL_LANES), dtype=torch.bfloat16),
+        )
+
+    op.register_fake(_fake)
+    return op
+
+
+_STANDALONE_FUSED_QB_ABSORB_OP = _make_standalone_fused_qb_op(
+    "pallas::mla_standalone_fused_qb_absorb", _standalone_fused_qb_absorb_jax
+)
+_STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP = _make_standalone_fused_qb_op(
+    "pallas::mla_standalone_prequant_fused_qb_absorb",
+    _standalone_prequant_fused_qb_absorb_jax,
+)
 
 # Skip indexer scoring when every sequence in the batch is shorter than
 # `index_topk`, where the top-k is the identity and the scores decide nothing.
@@ -2326,6 +2380,7 @@ class VllmTPUMLAAttention(MLAAttention):
             q_dcp_replicated=kwargs.get("q_dcp_replicated"),
             token_split=kwargs.get("token_split", False),
             skip_uv=kwargs.get("skip_uv", False),
+            ql_nope_absorbed=kwargs.get("ql_nope_absorbed"),
         )
 
 
@@ -2647,36 +2702,101 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
-    def _norm_and_gather_latents(self, qkv_lora, hidden_states, tokens, token_split):
-        """TPU_PREFILL_LATENT_NORMS_LOCAL: the q and kv latent RMSNorms on this
-        core's rows, before the all-gather (they work on each row alone), then
-        one all-gather of the normed q latent, the normed kv latent, k_pe and
-        the indexer keys. Returns q_c, kv_c_normed, k_pe, the indexer's
-        keyword arguments and q: None, or with TPU_PREFILL_LATENT_GATHER_FP8
-        q_b_proj's output from the gathered fp8 q latent (q_c is then None; a
-        layer with its own indexer also gets the indexer's wq_b output from
-        it, as the `q_index` keyword)."""
+    def _fused_qb_w_uk_t(
+        self, tokens: int, min_tokens: int, llama_4_scaling: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        """`W_UK_T` when fused `q_b_proj + absorb_q_head` is eligible, else None."""
+        if not (
+            self.is_sparse
+            and self.dcp_q_replicate
+            and self.decode_prologue
+            and self._rope_neox_permuted
+            and llama_4_scaling is None
+            and self.qk_head_dim % 128 == 0
+            and vllm_compilation_backends.model_tag == "backbone"
+            and tokens > envs.bucket_gate_edge(min_tokens)
+        ):
+            return None
+        return _w_uk_t_for_absorb(self.mla_attn)
+
+    def _project_q_b_or_fused(
+        self,
+        q_c: torch.Tensor,
+        q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+        llama_4_scaling: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """Run standalone VMEM-fused `q_b_proj + absorb_q_head` when armed and
+        eligible, else plain `q_b_proj`."""
+        assert self.q_b_proj is not None
+        nq_slot = getattr(self, "_nq_qb_slot", None)
+        q_in = q_c_fp8[0] if q_c_fp8 is not None else q_c
+        if (
+            q_in.device.type == "tpu"
+            and q_in.dim() == 2
+            and is_xla_fp8_projection(self.q_b_proj)
+        ):
+            slot = getattr(self.q_b_proj, PREQUANT_ATTR, None)
+            dec = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
+            pre = ABSORB_Q_MIN_TOKENS if envs.TPU_PREFILL_FUSED_QB_ABSORB else 0
+            both = min(dec, pre) if (dec and pre) else (dec or pre)
+            min_tok = (
+                dec if q_c_fp8 is not None else (both if slot in (None, nq_slot) else 0)
+            )
+            w_uk = (
+                self._fused_qb_w_uk_t(q_in.shape[0], min_tok, llama_4_scaling)
+                if min_tok > 0
+                else None
+            )
+            if w_uk is not None:
+                w_qb = cast(torch.Tensor, self.q_b_proj.weight)
+                s_qb = cast(torch.Tensor, self.q_b_proj.weight_scale)
+                if q_c_fp8 is not None:
+                    return _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP(
+                        *q_c_fp8, w_qb, s_qb, w_uk
+                    )
+                return _STANDALONE_FUSED_QB_ABSORB_OP(q_c, w_qb, s_qb, w_uk)
+        if q_c_fp8 is not None and nq_slot is not None:
+            nq_slot.value = q_c_fp8
+        return None, self.q_b_proj(q_c)[0]
+
+    def _norm_and_gather_latents(
+        self, qkv_lora, hidden_states, tokens, token_split, *, llama_4_scaling=None
+    ):
+        """TPU_PREFILL_LATENT_NORMS_LOCAL: norm q and kv latents locally, then
+        all-gather (optionally fusing FP8 q_b_proj or q_b_proj + absorb_q_head).
+        Returns `(q_c, kv_c_normed, k_pe, index_kw, q, ql_nope_absorbed)`; a
+        layer with its own indexer also gets `wq_b`'s output in `q_index`."""
         q_c, kv_c, k_pe = qkv_lora.split(
             [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
         assert self.q_a_layernorm is not None
         parts = [self.q_a_layernorm(q_c), self.kv_a_layernorm(kv_c), k_pe]
         count = getattr(self, "fp8_q_latent_projections", 0)
-        if token_split.quantized_gather and count:
+        w_uk_t = (
+            self._fused_qb_w_uk_t(tokens, ABSORB_Q_MIN_TOKENS, llama_4_scaling)
+            if (token_split.fused_qb_absorb and count)
+            else None
+        )
+        if count and (w_uk_t is not None or token_split.quantized_gather):
             projections = self._q_latent_projection_modules()
-            if count == 1:
-                q, kv_c_normed, k_pe = token_split.gather_quantized_columns(
+            if count == 2:
+                assert self.indexer is not None
+                parts.append(
+                    cast(VllmTPUIndexer, self.indexer).wk_weights_proj(hidden_states)[0]
+                )
+            if w_uk_t is not None:
+                ql_nope, q, *tail = token_split.gather_quantized_absorb_columns(
+                    tokens, projections, w_uk_t, *parts
+                )
+            else:
+                ql_nope = None
+                q, *tail = token_split.gather_quantized_columns(
                     tokens, projections, *parts
                 )
-                return None, kv_c_normed, k_pe, {}, q
-            assert self.indexer is not None
-            parts.append(
-                cast(VllmTPUIndexer, self.indexer).wk_weights_proj(hidden_states)[0]
-            )
-            q, q_index, kv_c_normed, k_pe, kw = token_split.gather_quantized_columns(
-                tokens, projections, *parts
-            )
-            return None, kv_c_normed, k_pe, {"kw": kw, "q_index": q_index}, q
+            if count == 1:
+                return None, tail[0], tail[1], {}, q, ql_nope
+            q_idx, kv_c_normed, k_pe, kw = tail
+            return None, kv_c_normed, k_pe, {"kw": kw, "q_index": q_idx}, q, ql_nope
         if self._reads_indexer_keys():
             assert self.indexer is not None
             parts.append(
@@ -2684,7 +2804,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             )
         gathered = token_split.gather_columns(tokens, *parts)
         index_kw = {"kw": gathered[3]} if len(gathered) > 3 else {}
-        return gathered[0], gathered[1], gathered[2], index_kw, None
+        return gathered[0], gathered[1], gathered[2], index_kw, None, None
 
     def _q_latent_projection_modules(self) -> tuple:
         """The projections that read the normed q latent: q_b_proj, and the
@@ -2752,6 +2872,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         o_proj sum (a reduce-scatter instead of the all-reduce)."""
         q_c = None
         q = None
+        ql_nope_absorbed = None
         kv_lora = None
         kv_c_normed = None
         k_pe = None
@@ -2823,8 +2944,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     and envs.TPU_PREFILL_LATENT_NORMS_LOCAL
                     and not self.gate_is_fused
                 ):
-                    q_c, kv_c_normed, k_pe, index_kw, q = self._norm_and_gather_latents(
-                        qkv_lora, hidden_states, positions.shape[0], token_split
+                    q_c, kv_c_normed, k_pe, index_kw, q, ql_nope_absorbed = (
+                        self._norm_and_gather_latents(
+                            qkv_lora,
+                            hidden_states,
+                            positions.shape[0],
+                            token_split,
+                            llama_4_scaling=llama_4_scaling,
+                        )
                     )
                     qkv_lora = None
                 elif token_split is not None and self._reads_indexer_keys():
@@ -2890,11 +3017,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     if q is None:
                         q = self.q_b_proj(q_c)[0]
                 elif q is None:
-                    qb_slot = getattr(self, "_nq_qb_slot", None)
-                    if q_c_fp8 is not None and qb_slot is not None:
-                        # q_b_proj's XLA matmul takes the norm's fp8 q_c.
-                        qb_slot.value = q_c_fp8
-                    q = self.q_b_proj(q_c)[0]
+                    assert q_c is not None
+                    ql_nope_absorbed, q = self._project_q_b_or_fused(
+                        q_c, q_c_fp8, llama_4_scaling
+                    )
             else:
                 assert self.kv_a_proj_with_mqa is not None, (
                     "kv_a_proj_with_mqa is required when q_lora_rank is None"
@@ -2914,8 +3040,16 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
         # the projection already returned the whole DCP group's heads.
-        q = q.view(-1, self.num_heads * self.dcp_group_size * lanes, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        fused_qb = ql_nope_absorbed is not None and q.dim() == 3
+        if fused_qb:
+            q_nope = q_pe = q
+        else:
+            q = q.view(
+                -1, self.num_heads * self.dcp_group_size * lanes, self.qk_head_dim
+            )
+            q_nope, q_pe = q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
 
         # Add head dim of 1 to k_pe
         assert k_pe is not None
@@ -2932,7 +3066,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             # k_pe exactly as below (the unused q half is dead code to XLA);
             # q_pe is roped in the attention kernel from the raw q head.
             k_pe_dtype = k_pe.dtype
-            _, k_pe = rope_half_split(self.rotary_emb, positions, q_pe, k_pe)
+            _, k_pe = rope_half_split(
+                self.rotary_emb, positions, k_pe if fused_qb else q_pe, k_pe
+            )
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
             q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
@@ -2993,7 +3129,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             elif self.is_sparse:
                 q_dcp_replicated = (q_nope, q_pe)
             q_proj_layer = cast(DCPGroupColumnParallelLinear, self._q_proj_layer())
-            if q_dcp_replicated is not None and topk_indices is not None:
+            if fused_qb:
+                pass  # this rank's shard is dead and never sliced
+            elif q_dcp_replicated is not None and topk_indices is not None:
                 # The sparse DCP path reads only q_dcp_replicated, so this
                 # rank's shard is dead. Slice the same heads on every rank: a
                 # rank-dependent slice makes every rank trace a different graph,
@@ -3026,6 +3164,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q_dcp_replicated=q_dcp_replicated,
             token_split=lane_token_split,
             skip_uv=uv_in_oproj,
+            ql_nope_absorbed=ql_nope_absorbed,
         )
         if getattr(self, "token_split", False) and isinstance(attn_out, torch.Tensor):
             # Each branch also lifts the other's q projection, through the
