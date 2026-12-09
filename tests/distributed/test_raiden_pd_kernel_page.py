@@ -291,8 +291,10 @@ def test_a_page_the_kernel_lacks_is_refused(monkeypatch):
         monkeypatch, kv_role="kv_producer", section={"kernel_page_tokens": 512}
     )
     refused = pytest.raises(ValueError, match=r"supported pages: \[128, 256\]")
-    with engine, refused:
-        BATCHED.get_supported_kernel_block_sizes()
+    with engine as config, refused:
+        attention.check_kv_transfer_page(
+            config, config.cache_config.get_resolved_kv_cache_layout(), BATCHED
+        )
 
 
 @pytest.mark.parametrize(

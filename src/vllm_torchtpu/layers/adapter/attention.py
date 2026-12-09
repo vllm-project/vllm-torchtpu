@@ -299,6 +299,18 @@ def _kv_transfer_page_unused_reason(
     return None
 
 
+def _batched_rpa_kernel_pages(
+    layout: VllmKVCacheLayout, pcp_size: int
+) -> list[int | MultipleOf]:
+    """The kernel pages the batched-RPA kernel runs for a KV cache in
+    ``layout`` on an engine with ``pcp_size`` prefill context parallel ranks:
+    PCP streaming of the seq-along-lane LBHNC cache runs pages up to 4096
+    tokens."""
+    if layout is VllmKVCacheLayout.LBHNC and pcp_size > 1:
+        return [128, 256, 512, 1024, 2048, 4096]
+    return [128, 256]
+
+
 def check_kv_transfer_page(
     vllm_config: VllmConfig,
     layout: VllmKVCacheLayout,
@@ -306,9 +318,11 @@ def check_kv_transfer_page(
 ) -> None:
     """Startup check of the ``tpu_kv_transfer`` section for an engine whose
     KV cache layout resolved to ``layout`` and whose attention backend is
-    ``backend`` (None: not checked): a malformed section raises ValueError,
-    and a page the engine will not apply is logged once. Only the batched-RPA
-    backend (``--attention-backend CUSTOM``) pages by the setting."""
+    ``backend`` (None: not checked). A malformed section raises ValueError,
+    and so does a page the engine applies but its batched-RPA kernel does not
+    run, so the engine stops before its workers load the model; a page the
+    engine will not apply is logged once. Only the batched-RPA backend
+    (``--attention-backend CUSTOM``) pages by the setting."""
     page = kv_transfer_page_option(vllm_config)
     if page is None:
         return
@@ -330,6 +344,16 @@ def check_kv_transfer_page(
             KV_TRANSFER_SECTION,
             page,
             reason,
+        )
+        return
+    supported = _batched_rpa_kernel_pages(
+        layout, vllm_config.parallel_config.prefill_context_parallel_size
+    )
+    if page not in supported:
+        raise ValueError(
+            f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens']"
+            f"={page} is not a batched-RPA kernel page of this engine; "
+            f"supported pages: {supported}."
         )
 
 
@@ -1039,25 +1063,15 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         kv_cache_spec: KVCacheSpec | None = None,
     ) -> list[int | MultipleOf]:
         vllm_config = get_current_vllm_config()
-        supported: list[int | MultipleOf]
-        if (
-            vllm_config.cache_config.get_resolved_kv_cache_layout()
-            is VllmKVCacheLayout.LBHNC
-            and vllm_config.parallel_config.prefill_context_parallel_size > 1
-        ):
-            supported = [128, 256, 512, 1024, 2048, 4096]
-        else:
-            supported = [128, 256]
         page = kv_transfer_kernel_page(vllm_config)
-        if page is None:
-            return supported
-        if page not in supported:
-            raise ValueError(
-                f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens']"
-                f"={page} is not a batched-RPA kernel page of this engine; "
-                f"supported pages: {supported}."
-            )
-        return [page]
+        if page is not None:
+            # check_kv_transfer_page refused at startup a page this engine's
+            # kernel does not run.
+            return [page]
+        return _batched_rpa_kernel_pages(
+            vllm_config.cache_config.get_resolved_kv_cache_layout(),
+            vllm_config.parallel_config.prefill_context_parallel_size,
+        )
 
 
 class PallasAttentionBackendImpl(AttentionImpl):

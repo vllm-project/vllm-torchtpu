@@ -631,6 +631,39 @@ class TestTpuPlatform:
         with pytest.raises(ValueError, match=r"must be int \| NoneType, got str"):
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_kv_transfer_page_outside_the_engines_list_is_refused_at_startup(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """A page the engine's batched-RPA kernel does not list fails in
+        check_and_update_config, before any worker loads the model. The check
+        that follows the page check is stubbed to stop the test if the page
+        check lets the page through."""
+
+        class Checked(Exception):
+            pass
+
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+        vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="TPURaidenConnector", kv_role="kv_producer"
+        )
+        vllm_config.additional_config = {"tpu_kv_transfer": {"kernel_page_tokens": 512}}
+        with (
+            patch.object(
+                tpu_platform.PcpStaticSupportValidator,
+                "validate_platform_config",
+                side_effect=Checked,
+            ),
+            pytest.raises(ValueError, match=r"supported pages: \[128, 256\]"),
+        ):
+            TpuPlatform.check_and_update_config(vllm_config)
+
     @patch("vllm_torchtpu.layers.adapter.attention.logger")
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
