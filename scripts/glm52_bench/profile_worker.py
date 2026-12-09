@@ -25,13 +25,17 @@ from vllm_torchtpu.utils import synchronize_device
 
 class ProfileWorker:
     def arm_glm_profile(self, case: str):
-        settings = {"prefill-c16": (8, 4), "prefill-c32": (8, 4), "decode-c128": (0, 6)}
+        settings = {
+            "prefill-c16": (8, 4),
+            "prefill-c32": (8, 4),
+            "decode-90k-c128": (0, 6),
+        }
         warmup, capture = settings[case]
         if getattr(self, "_glm_armed", False):
             raise RuntimeError("Previous capture still armed")
         self._glm_armed = True
         self._glm_capture_ok = False
-        decode = case == "decode-c128"
+        decode = case == "decode-90k-c128"
         groups = [get_dp_group().cpu_group]
         if decode:
             groups.append(get_tp_group().cpu_group)

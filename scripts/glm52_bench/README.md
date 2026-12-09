@@ -14,65 +14,91 @@ test on every host (verify `vllm_torchtpu.__file__`). For PP4, install
 
 ## Run
 
-On each host set its zero-based host index and the same leader address. Use a
-fresh directory per benchmark run. It can be shared across hosts or collected
-afterward. The recipe enables vLLM's development RPC for profiling; run the
-server on an isolated benchmark network.
+Use the same checkout (pinned to a full commit SHA) and image on all hosts.
+Mount the checkout at `/workspace/vllm-torchtpu` in the reference image. The
+launcher checks which source the interpreter resolves before starting vLLM.
+On prefill hosts install `torch-tpu==0.3.0` with `python -m pip install --no-deps torch-tpu==0.3.0`.
+Use the image's bundled runtime on decode hosts.
+
+### Start the server on every host
+
+Set `CASE=prefill` on the two prefill hosts, or `CASE=decode` on the four
+decode hosts. Set `LEADER_ADDR` to the reachable address of host 0 and
+`HOST_RANK` to the local zero-based index (0–1 or 0–3). The leader listens
+on port 8000. Peers run headless. The profiling RPC requires an isolated
+benchmark network.
 
 ```bash
-cd scripts/glm52_bench
-export LEADER_ADDR=192.0.2.1 HOST_RANK=0  # change HOST_RANK on each peer
-export MODEL_PATH=/models/GLM-5.2-FP8 RESULT_DIR=/results/glm52-prefill
-./serve.sh prefill
+cd /workspace/vllm-torchtpu/scripts/glm52_bench
+export CASE=prefill LEADER_ADDR=192.0.2.1 HOST_RANK=0  # set per allocation
+export MODEL_PATH=/models/GLM-5.2-FP8 RESULT_DIR=/results/glm52-${CASE}
+./serve.sh "$CASE"
 ```
 
-Replace the placeholder with the leader IP. For decode, use `./serve.sh decode`
-and a separate result directory. The leader serves HTTP on port 8000; peers
-run headless. Wait for a successful `/health` before starting the client.
+### Run the benchmark and profile on the leader
 
-Supply pretokenized LongBench code prompt matrices in NumPy format on the
-client. The default SHA-256 checks pin the exact inputs (including row order).
-For a separate workload, pass its digest with `--dataset-sha256` and keep its
-tokenizer, matrix and digest alongside the results.
-
-| Case | Reference input |
-| --- | --- |
-| prefill | `longbench-code-c64-p49152-e12288.npy`; C16 uses rows 32–47 and C32 uses rows 0–31 |
-| decode | `longbench-code-c128-p89984-e16.npy`; 128 rows of 89,984 prefix + 16 extend token IDs |
-
-Run the matching command once from the leader in a second shell:
+Open a second shell on host 0. Set `CASE` and `RESULT_DIR` to match the
+server and wait for `curl -fsS http://127.0.0.1:8000/health` to succeed.
+Use the reference token matrix for the selected case. The client verifies
+its SHA-256. For a different matrix, pass `--dataset-sha256` and record it
+as a separate workload.
 
 ```bash
-python bench.py prefill /data/longbench-code-c64-p49152-e12288.npy /results/glm52-prefill/client.json
-python bench.py decode /data/longbench-code-c128-p89984-e16.npy /results/glm52-decode/client.json
+cd /workspace/vllm-torchtpu/scripts/glm52_bench
+export CASE=prefill RESULT_DIR=/results/glm52-prefill  # or decode and /results/glm52-decode
+case "$CASE" in
+  prefill) DATA=/data/longbench-code-c64-p49152-e12288.npy ;;
+  decode)  DATA=/data/longbench-code-c128-p89984-e16.npy ;;
+esac
+python bench.py "$CASE" "$DATA" "$RESULT_DIR/client.json" --phase all
 ```
 
-The client routes requests explicitly, primes each prefill wave with its own
-cache salt, runs two formal trials per concurrency, then profiles a separate
-wave. Decode warms with 64 output tokens, measures with 1,024 and profiles
-with 512. The client checks cached-token counts and output lengths. Preserve
-the client JSON, per-host launch arguments, server logs, step counters and
-profiles together. Record the checkout SHA and image digest for comparisons.
-
-## Steady throughput
-
-Collect the `host-*` directories under one root and run:
+The default `all` runs the formal benchmark and then a separate XProf wave
+for each workload on the same warm service. To run the two tasks separately
+on that service, use the following pair in place of the command above.
+Each invocation primes its own cache salt. Use a fresh server result directory
+for another full run so rank traces and scheduler logs belong to one run.
 
 ```bash
-python steady.py prefill /results/glm52-prefill
-python steady.py decode /results/glm52-decode
+python bench.py "$CASE" "$DATA" "$RESULT_DIR/benchmark.json" --phase benchmark
+python bench.py "$CASE" "$DATA" "$RESULT_DIR/profile.json" --phase profile
 ```
 
-- **Prefill.** The profiler arms after eight warmup chunks on each DP and
-  captures four consecutive 1,024-token chunks. Use consecutive complete
-  last-stage XLA model completions, take the slowest DP for each interval,
-  then the median interval. New tok/s/chip = 4 × 1,024 / 8 / interval in
-  seconds. The JSON includes the intervals; a short trace yields few samples.
-- **Decode.** On synchronized host clocks, intersect the windows in which all
-  16 DP schedulers emitted tokens for eight requests each. Average the step
-  intervals within each DP and then across DPs. Fixed-acceptance output
-  tok/s/chip = 128 × 3.3 / 16 / step in seconds. The factor 3.3 includes
-  the target token and is a normalization assumption.
+| Case | Formal benchmark (profiler off) | Dedicated XProf wave |
+| --- | --- | --- |
+| Prefill | Prime 49,152 tokens, then send 61,440. Two trials each at C16 (rows 32–47, OSL 1) and C32 (rows 0–31, OSL 16). Formal new tok/s/chip uses client wall time. | Prime again, skip eight full chunks, capture four consecutive 1,024-token chunks per rank. Synchronize DPs within each PP stage. |
+| Decode | Warm with 64 output tokens, measure 1,024 at C128. Verify 88,064 cached tokens. The scheduler records the unprofiled steps. | Request 512 output tokens. Wait for eight requests, 48 scheduled tokens and minimum context 90,044 on all DPs, then capture six steps across 32 ranks. |
+
+### Check the capture and open XProf
+
+Collect all host directories under the same `RESULT_DIR` (two for prefill,
+four for decode). Run these commands in the benchmark environment:
+
+```bash
+python audit_profile.py "$CASE" "$RESULT_DIR" > "$RESULT_DIR/xplane_audit.json"
+python steady.py "$CASE" "$RESULT_DIR" > "$RESULT_DIR/steady.json"
+```
+
+The audit checks per-rank capture metadata, trace coverage, loss counters,
+warnings and errors. Expect 16 rank files per prefill case and 32 for decode.
+Even ranks carry the physical-chip TPU and SparseCore trace. Odd ranks
+contribute host-side traces. In XProf select a host and the capture under
+`host-<rank>/profile/<case>/plugins/profile/<timestamp>/`. For example, with
+TensorBoard and its XProf plugin installed, run the following and select the
+**Profile** tab. Use `prefill-c32` or `decode-90k-c128` for the other cases.
+
+```bash
+tensorboard --logdir "$RESULT_DIR/host-0/profile/prefill-c16"
+```
+
+`steady.py prefill` uses the profile waves. It takes consecutive complete
+last-stage XLA model completions, the slowest DP per interval and then the
+median interval. New tok/s/chip = 4 × 1,024 / 8 / interval in seconds.
+`steady.py decode` uses the formal benchmark on synchronized host clocks.
+It averages the step times per DP within the common C128 full-batch window,
+then across DPs. Fixed-acceptance output tok/s/chip = 128 × 3.3 / 16 / step
+in seconds, including the target token in 3.3. Keep the launch arguments,
+client JSON, logs, profile metadata, traces, full checkout SHA and image digest.
 
 ### Reference readback
 

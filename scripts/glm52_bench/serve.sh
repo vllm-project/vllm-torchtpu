@@ -49,6 +49,18 @@ case "${1:-}" in
   *) echo 'Usage: serve.sh prefill|decode' >&2; exit 2 ;;
 esac
 (( HOST_RANK < hosts )) || exit 2
+# The reference image has an editable install. Verify that every host will
+# import the same checkout as the launcher before loading the checkpoint.
+python3 - "$recipe_dir/../../src/vllm_torchtpu" <<'PYTHON'
+from importlib.util import find_spec
+from pathlib import Path
+import sys
+
+spec = find_spec("vllm_torchtpu")
+expected = Path(sys.argv[1]).resolve()
+if not spec or not spec.origin or Path(spec.origin).resolve().parent != expected:
+    raise SystemExit(f"Mount the checkout at /workspace/vllm-torchtpu or install it editable. Expected {expected}, found {spec}")
+PYTHON
 mkdir -p "$RESULT_DIR"
 mkdir "$host_dir"  # Refuse to mix captures from different server processes.
 mkdir "$host_dir/profile"

@@ -117,15 +117,22 @@ async def run(args):
         raise ValueError(f"Invalid token matrix: {matrix.shape}, {matrix.dtype}")
     run_id = uuid.uuid4().hex
     results = {"dataset_sha256": digest, "run_id": run_id}
+    measure = args.phase in ("all", "benchmark")
+    profile = args.phase in ("all", "profile")
     async with aiohttp.ClientSession(
         args.url,
         connector=aiohttp.TCPConnector(limit=0, force_close=True),
         timeout=aiohttp.ClientTimeout(total=3600),
     ) as session:
         if args.mode == "decode":
-            for phase, length in [("warm", 64), ("measure", 1024), ("profile", 512)]:
+            waves = [("warm", 64)]
+            if measure:
+                waves.append(("measure", 1024))
+            if profile:
+                waves.append(("profile", 512))
+            for phase, length in waves:
                 if phase == "profile":
-                    await rpc(session, "arm_glm_profile", case="decode-c128")
+                    await rpc(session, "arm_glm_profile", case="decode-90k-c128")
                 results[phase] = await wave(
                     session,
                     matrix,
@@ -135,13 +142,17 @@ async def run(args):
                     output_len=length,
                     cached=None if phase == "warm" else 88064,
                 )
-            await rpc(session, "check_glm_profile")
+            if profile:
+                await rpc(session, "check_glm_profile")
             args.output.write_text(json.dumps(results, indent=2) + "\n")
         else:
             for c, offset, length in [(16, 32, 1), (32, 0, 16)]:
                 case = f"prefill-c{c}"
                 inputs = matrix[offset : offset + c, :61440]
-                for trial in ("t0", "t1", "profile"):
+                trials = ["t0", "t1"] if measure else []
+                if profile:
+                    trials.append("profile")
+                for trial in trials:
                     salt = f"{run_id}-{case}-{trial}"
                     await wave(
                         session,
@@ -165,7 +176,8 @@ async def run(args):
                     )
                     if trial == "profile":
                         await rpc(session, "check_glm_profile")
-                    result["new_tok_s_chip"] = c * 12288 / 8 / result["wall_s"]
+                    else:
+                        result["new_tok_s_chip"] = c * 12288 / 8 / result["wall_s"]
                     results[f"{case}-{trial}"] = result
                     args.output.write_text(json.dumps(results, indent=2) + "\n")
 
@@ -178,6 +190,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dataset-sha256",
         help="Use a different token matrix; results are workload-specific",
+    )
+    parser.add_argument(
+        "--phase",
+        choices=("all", "benchmark", "profile"),
+        default="all",
+        help="Run formal measurements, XProf waves, or both on one service",
     )
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     asyncio.run(run(parser.parse_args()))
