@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.dtype_utils import to_torch_dtype
 from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
+    _TPU_LANE_SIZE,
     QKVLayout,
     TensorLayout,
     unfused_o,
@@ -49,19 +50,7 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig
 
-_TPU_LANE_SIZE = 128
-# Tokamax's Batched RPA scheduler uses bit-shift/mask addressing (page_size_log2,
-# page_size_mask) and TuningConfig caps bkv_sz at 4096 with bkv_sz % page_size == 0.
-_MAX_BATCHED_RPA_PAGE_SIZE = 4096
 _BATCHED_RPA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
-
-
-def _is_supported_batched_rpa_page_size(page_size: int | None) -> bool:
-    return (
-        page_size is not None
-        and 0 < page_size <= _MAX_BATCHED_RPA_PAGE_SIZE
-        and (page_size & (page_size - 1)) == 0
-    )
 
 
 def _batched_rpa_supported(desc: AttentionDesc) -> bool:
@@ -69,9 +58,10 @@ def _batched_rpa_supported(desc: AttentionDesc) -> bool:
 
     Tokamax folds 8-bit KV caches with head_dim > 128 across sublanes, whereas
     vLLM allocates an unfolded 5D pool; exclude folded FP8 KV here so planning
-    falls back until the pool allocator matches. Also restrict to power-of-two
-    page sizes <= 4096 (unified-pool non-power-of-two page sizes are rejected)
-    and the tested bf16 / float8_e4m3fn KV dtypes with head_dim % 128 == 0.
+    falls back until the pool allocator matches. Restrict to the tested bf16 /
+    float8_e4m3fn KV dtypes with head_dim % 128 == 0. Physical KV page size is
+    checked against ``kv_cache.shape[1]`` in forward because unified-pool block
+    size adjustment runs after model construction.
     """
     is_folded_fp8_kv = (
         desc.kv_cache_dtype.itemsize == 1 and desc.head_dim > _TPU_LANE_SIZE
@@ -84,7 +74,6 @@ def _batched_rpa_supported(desc: AttentionDesc) -> bool:
         and desc.head_dim > 0
         and desc.head_dim % _TPU_LANE_SIZE == 0
         and not is_folded_fp8_kv
-        and _is_supported_batched_rpa_page_size(desc.page_size)
     )
 
 
@@ -99,7 +88,6 @@ class AttentionDesc:
     kv_cache_dtype: torch.dtype
     kv_layout: KVCacheLayout
     sparse: bool
-    page_size: int | None = None
     batched_rpa: bool = False
 
     @classmethod
@@ -127,7 +115,6 @@ class AttentionDesc:
             if cache_config is not None
             else KVCacheLayout.LBNHC
         )
-        page_size = cache_config.block_size if cache_config is not None else None
         return cls(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
@@ -136,7 +123,6 @@ class AttentionDesc:
             kv_cache_dtype=kv_dtype,
             kv_layout=kv_layout,
             sparse=sparse,
-            page_size=page_size,
             batched_rpa=batched_rpa,
         )
 

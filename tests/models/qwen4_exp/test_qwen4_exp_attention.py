@@ -75,7 +75,6 @@ def _desc(
     kv_layout: KVCacheLayout = KVCacheLayout.LBNHC,
     dtype: torch.dtype = torch.bfloat16,
     kv_cache_dtype: torch.dtype = torch.float8_e4m3fn,
-    page_size: int | None = 128,
     batched_rpa: bool = False,
 ) -> AttentionDesc:
     return AttentionDesc(
@@ -86,7 +85,6 @@ def _desc(
         kv_cache_dtype=kv_cache_dtype,
         kv_layout=kv_layout,
         sparse=sparse,
-        page_size=page_size,
         batched_rpa=batched_rpa,
     )
 
@@ -224,11 +222,13 @@ def test_attention_plan_rejects_unsupported_stage_overrides() -> None:
         AttentionPlan.resolve(_desc(sparse=False), out_proj=OutProj.FUSED)
     with pytest.raises(ValueError, match="No compatible"):
         AttentionPlan.resolve(
-            _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC),
+            _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC, batched_rpa=True),
             core_attn=CoreAttn.BATCHED_RPA,
         )
     with pytest.raises(ValueError, match="No compatible"):
-        AttentionPlan.resolve(_desc(sparse=True), core_attn=CoreAttn.BATCHED_RPA)
+        AttentionPlan.resolve(
+            _desc(sparse=True, batched_rpa=True), core_attn=CoreAttn.BATCHED_RPA
+        )
     with pytest.raises(ValueError, match="No compatible"):
         AttentionPlan.resolve(_desc(sparse=False), core_attn=CoreAttn.QSA)
     with pytest.raises(ValueError, match="No compatible"):
@@ -341,7 +341,6 @@ def test_attention_desc_from_configs_resolves_kv_dtypes() -> None:
         assert desc.dtype == torch.bfloat16
         assert desc.kv_cache_dtype == expected_kv
         assert desc.kv_layout is KVCacheLayout.LBHNC
-        assert desc.page_size == 128
         assert desc.batched_rpa is False
 
 

@@ -470,35 +470,32 @@ def test_model_matches_hyper_connection_reference() -> None:
 
 
 @pytest.mark.usefixtures("fake_sublayers")
-def test_model_forwards_additional_config_attn_flags() -> None:
-    text_config = _text_config()
-    enabled = qwen4_model.Qwen4ExpModel(
+@pytest.mark.parametrize(
+    ("additional_config", "expect_batched_rpa", "expect_attn_dtype"),
+    [
+        ({"tpu_attn_batched_rpa": True}, True, None),
+        ({"tpu_attn_dtype": "fp8"}, False, torch.float8_e4m3fn),
+        ({}, False, None),
+    ],
+)
+def test_model_forwards_additional_config_attn_flags(
+    additional_config: dict[str, object],
+    expect_batched_rpa: bool,
+    expect_attn_dtype: torch.dtype | None,
+) -> None:
+    model = qwen4_model.Qwen4ExpModel(
         vllm_config=_model_vllm_config(
-            text_config,
-            additional_config={
-                "tpu_attn_batched_rpa": True,
-                "tpu_attn_dtype": "fp8",
-            },
+            _text_config(), additional_config=additional_config
         ),
         prefix="model",
     )
-    default = qwen4_model.Qwen4ExpModel(
-        vllm_config=_model_vllm_config(text_config, additional_config={}),
-        prefix="model",
-    )
-    attn_layers_enabled = [
-        layer for layer in enabled.layers if layer.layer_type == "indexed_attention"
+    attn_layers = [
+        layer for layer in model.layers if layer.layer_type == "indexed_attention"
     ]
-    attn_layers_default = [
-        layer for layer in default.layers if layer.layer_type == "indexed_attention"
-    ]
-    assert attn_layers_enabled
-    for layer in attn_layers_enabled:
-        assert layer.self_attn.kwargs["attn_batched_rpa"] is True
-        assert layer.self_attn.kwargs["attn_dtype"] == torch.float8_e4m3fn
-    for layer in attn_layers_default:
-        assert layer.self_attn.kwargs["attn_batched_rpa"] is False
-        assert layer.self_attn.kwargs["attn_dtype"] is None
+    assert attn_layers
+    for layer in attn_layers:
+        assert layer.self_attn.kwargs["attn_batched_rpa"] is expect_batched_rpa
+        assert layer.self_attn.kwargs["attn_dtype"] == expect_attn_dtype
 
 
 @pytest.mark.usefixtures("fake_sublayers")

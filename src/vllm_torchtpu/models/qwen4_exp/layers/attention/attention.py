@@ -48,6 +48,17 @@ if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+# Tokamax's Batched RPA scheduler uses bit-shift/mask addressing (page_size_log2,
+# page_size_mask) and TuningConfig caps bkv_sz at 4096 with bkv_sz % page_size == 0.
+_MAX_BATCHED_RPA_PAGE_SIZE = 4096
+
+
+def _is_supported_batched_rpa_page_size(page_size: int) -> bool:
+    return (
+        0 < page_size <= _MAX_BATCHED_RPA_PAGE_SIZE
+        and (page_size & (page_size - 1)) == 0
+    )
+
 
 class Qwen4ExpAttention(nn.Module):
     """Gated QK-norm attention with optional QSA sparse core."""
@@ -125,13 +136,12 @@ class Qwen4ExpAttention(nn.Module):
             init_logger(__name__).warning_once(
                 "additional_config['tpu_attn_batched_rpa']=True fell back to "
                 "core_attn=%s (sparse=%s, kv_layout=%s, kv_cache_dtype=%s, "
-                "head_dim=%s, page_size=%s).",
+                "head_dim=%s).",
                 self.plan.core_attn,
                 self.desc.sparse,
                 self.desc.kv_layout,
                 self.desc.kv_cache_dtype,
                 self.desc.head_dim,
-                self.desc.page_size,
             )
         self.fp8_attn = False
         if attn_dtype is not None:
@@ -218,6 +228,68 @@ class Qwen4ExpAttention(nn.Module):
             case QKVProj.FUSED:
                 raise NotImplementedError("QKVProj.FUSED is wired in a follow-up PR.")
 
+    def _run_rpa_v3(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        out = self.attn(
+            q.reshape(-1, self.q_size),
+            k.reshape(-1, self.kv_size),
+            v.reshape(-1, self.kv_size),
+        )
+        return out.view(-1, self.num_heads, self.head_dim)
+
+    def _run_batched_rpa(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        kv_cache = self.attn.kv_cache
+        if kv_cache.numel() == 0:
+            return torch.zeros_like(q)
+        page_size = int(kv_cache.shape[1])
+        # The page size is final only once the KV cache is bound (the platform
+        # adjusts cache_config.block_size after model load), so check it here.
+        # kv_cache.shape is static, so this branch is resolved at trace time.
+        if not _is_supported_batched_rpa_page_size(page_size):
+            # Logging inside a torch.compile(fullgraph=True) region breaks the
+            # graph, so this warning only fires when running eagerly.
+            if not torch.compiler.is_compiling():
+                init_logger(__name__).warning_once(
+                    "CoreAttn.BATCHED_RPA requires a power-of-two KV page size "
+                    "<= %d (got kv_cache.shape[1]=%d); falling back to "
+                    "CoreAttn.RPA_V3.",
+                    _MAX_BATCHED_RPA_PAGE_SIZE,
+                    page_size,
+                )
+            return self._run_rpa_v3(q, k, v)
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        metadata = attn_metadata[self.attn.layer_name]
+        k_scale: float | None = None
+        v_scale: float | None = None
+        if kv_cache.dtype != k.dtype:
+            # Upstream vLLM stores static KV scales on private float attrs.
+            k_scale = float(self.attn._k_scale_float)  # noqa: SLF001
+            v_scale = float(self.attn._v_scale_float)  # noqa: SLF001
+        q_scale: float | None = None
+        if self.fp8_attn:
+            # Upstream vLLM stores static Q scale on a private float attr.
+            raw_q_scale = self.attn._q_scale_float  # noqa: SLF001 - upstream private attr
+            q_scale = _resolve_q_scale(raw_q_scale)
+        return batched_rpa_attention(
+            q=q,
+            k=k,
+            v=v,
+            kv_cache=kv_cache,
+            seq_lens=metadata.seq_lens,
+            block_tables=metadata.block_tables,
+            query_start_loc=metadata.query_start_loc,
+            request_distribution=metadata.request_distribution,
+            sm_scale=self.scaling,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            quantize_p=self.fp8_attn,
+        )
+
     def _core_attn(
         self,
         positions: torch.Tensor,
@@ -229,47 +301,11 @@ class Qwen4ExpAttention(nn.Module):
             case CoreAttn.RPA_V3:
                 assert isinstance(kv, tuple)
                 k, v = kv
-                out = self.attn(
-                    q.reshape(-1, self.q_size),
-                    k.reshape(-1, self.kv_size),
-                    v.reshape(-1, self.kv_size),
-                )
-                return out.view(-1, self.num_heads, self.head_dim)
+                return self._run_rpa_v3(q, k, v)
             case CoreAttn.BATCHED_RPA:
                 assert isinstance(kv, tuple)
                 k, v = kv
-                kv_cache = self.attn.kv_cache
-                if kv_cache.numel() == 0:
-                    return torch.zeros_like(q)
-                attn_metadata = get_forward_context().attn_metadata
-                assert isinstance(attn_metadata, dict)
-                metadata = attn_metadata[self.attn.layer_name]
-                k_scale: float | None = None
-                v_scale: float | None = None
-                if kv_cache.dtype != k.dtype:
-                    # Upstream vLLM stores static KV scales on private float attrs.
-                    k_scale = float(self.attn._k_scale_float)  # noqa: SLF001
-                    v_scale = float(self.attn._v_scale_float)  # noqa: SLF001
-                q_scale: float | None = None
-                if self.fp8_attn:
-                    # Upstream vLLM stores static Q scale on a private float attr.
-                    raw_q_scale = self.attn._q_scale_float  # noqa: SLF001 - upstream private attr
-                    q_scale = _resolve_q_scale(raw_q_scale)
-                return batched_rpa_attention(
-                    q=q,
-                    k=k,
-                    v=v,
-                    kv_cache=kv_cache,
-                    seq_lens=metadata.seq_lens,
-                    block_tables=metadata.block_tables,
-                    query_start_loc=metadata.query_start_loc,
-                    request_distribution=metadata.request_distribution,
-                    sm_scale=self.scaling,
-                    q_scale=q_scale,
-                    k_scale=k_scale,
-                    v_scale=v_scale,
-                    quantize_p=self.fp8_attn,
-                )
+                return self._run_batched_rpa(q, k, v)
             case CoreAttn.QSA:
                 assert self.indexer is not None
                 main_pool = self.attn.kv_cache
