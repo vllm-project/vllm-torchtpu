@@ -490,6 +490,7 @@ def _attention_layers(monkeypatch, batched, capacity=None):
         impl = MagicMock(spec=PallasAttentionBackendImpl)
         impl.runs_batched_rpa_schedule.return_value = runs_batched
         impl.decode_query_size = 1
+        impl.num_heads, impl.num_kv_heads, impl.head_size = 32, 2, 256
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -572,19 +573,27 @@ def test_check_refuses_a_long_context_step_on_the_batched_kernel(monkeypatch):
         TPUModelRunner._check_attention_schedule(runner, 1, step, 0)
 
 
-def _batched_layer(monkeypatch, decode_query_size=1):
-    """One attention layer on the batched kernel, whose verify window is
-    ``decode_query_size``, and TPU7x's chip info for the kernel's own
-    schedule_capacity."""
+def _batched_layer(
+    monkeypatch, decode_query_size=1, sliding_windows=(None,), shape=(32, 2, 256)
+):
+    """Attention layers on the batched kernel, one per entry of
+    ``sliding_windows`` (None for full attention), with ``shape`` = (q heads,
+    KV heads, head size), whose verify window is ``decode_query_size``, and
+    TPU7x's chip info for the kernel's own schedule_capacity."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
-    impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
-    impl._pcp_streaming, impl.dcp_world_size = False, 1
-    impl.rpa_kernel_bundled, impl.head_size = None, 256
-    impl.decode_query_size = decode_query_size
+    layers = {}
+    for i, window in enumerate(sliding_windows):
+        impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+        impl._pcp_streaming, impl.dcp_world_size = False, 1
+        impl.rpa_kernel_bundled = None
+        impl.num_heads, impl.num_kv_heads, impl.head_size = shape
+        impl.decode_query_size = decode_query_size
+        impl.sliding_window = window
+        layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
-        lambda _config, _layer_type: {"layer.0": SimpleNamespace(impl=impl)},
+        lambda _config, _layer_type: layers,
     )
 
 
@@ -622,6 +631,40 @@ def test_a_batched_layer_refuses_only_a_step_past_its_hbm_schedule(monkeypatch):
         TPUModelRunner._check_attention_schedule(runner, 2, q_lens, 0)
 
 
+def test_a_sliding_window_layer_does_not_bound_the_step(monkeypatch):
+    """A layer under a 4,096-token sliding window runs the batched kernel,
+    but the window bounds the KV blocks the kernel schedules for each q
+    block, so the runner does not count its steps over the whole block
+    table. A step whose count over the table is past the capacity runs when
+    every layer has the window, and the kernel's worst case for the bucket
+    under the window fits its schedule. With one full-attention layer in the
+    model, that layer bounds the step, and the same step is refused."""
+    window = 4096
+    _batched_layer(monkeypatch, sliding_windows=(window,))
+    runner = _capacity_runner()
+    runner.max_num_tokens = 131072
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    # One request's step of max_num_tokens at the end of a full block table.
+    q_lens = np.array([runner.max_num_tokens], dtype=np.int32)
+    runner.seq_lens_np = np.array([2079 * 128], dtype=np.int32)
+    assert runner._attention_schedule_capacity() is None
+    TPUModelRunner._check_attention_schedule(runner, 1, q_lens, 0)
+
+    _batched_layer(monkeypatch, sliding_windows=(window, None))
+    runner._attention_runs_batched_kernel = None
+    pairs, bq, bkv = runner._attention_schedule_capacity()["mixed"]
+    assert schedule_pairs(q_lens, runner.seq_lens_np, bq, bkv) > pairs
+    # The windowed layer's worst case in this bucket: each of its rows and
+    # bq-token blocks over the most KV blocks a window spans
+    # (worst_case_schedule_chunks).
+    q_blocks = runner.num_reqs_max_model_len + runner.max_num_tokens // bq
+    assert q_blocks * (-(-(window + bq - 2) // bkv) + 1) <= pairs
+    with pytest.raises(RuntimeError, match=f"holds {pairs} "):
+        TPUModelRunner._check_attention_schedule(runner, 1, q_lens, 0)
+
+
 @pytest.mark.parametrize(
     ("q_heads", "kv_heads", "num_seqs", "max_tokens", "decode_query_size"),
     [(16, 1, 28, 2048, 4), (32, 2, 32, 8192, 1)],
@@ -635,12 +678,8 @@ def test_no_step_is_counted_where_none_can_overflow(
     pages: the most pairs any step can need fit the kernel's schedule, so
     the runner counts no step at all. The capacity is still reported, and
     its DECODE query tile is the verify window."""
-    _batched_layer(monkeypatch, decode_query_size)
+    _batched_layer(monkeypatch, decode_query_size, shape=(q_heads, kv_heads, 256))
     runner = _capacity_runner()
-    runner.model_config = SimpleNamespace(
-        dtype=torch.bfloat16, get_num_attention_heads=lambda _config: q_heads
-    )
-    runner.num_kv_heads = kv_heads
     runner.num_reqs_max_model_len = num_seqs
     runner.max_num_tokens = max_tokens
     runner.input_batch = SimpleNamespace(
@@ -669,19 +708,20 @@ def test_the_decode_capacity_is_sized_for_the_verify_window(monkeypatch):
     verify window (decode_query_size 4 for 3 draft tokens), and the runner
     asks for its capacity with it: at the DP4xTP2 decode shape (16 q / 1 KV
     head of 256, 28 sequences, 262,144-token tables of 128-token fp8 HND
-    pages), a step of 28 four-token rows counts one q block per row, as the
-    kernel schedules them, not four."""
-    _batched_layer(monkeypatch, decode_query_size=4)
+    pages), the runner's check counts a step of 28 four-token rows as one q
+    block per row, as the kernel schedules them, not four. Its bucket of
+    131,072-token steps can overflow, so the check does count."""
+    _batched_layer(monkeypatch, decode_query_size=4, shape=(16, 1, 256))
     runner = _capacity_runner()
-    runner.model_config = SimpleNamespace(
-        dtype=torch.bfloat16, get_num_attention_heads=lambda _config: 16
-    )
-    runner.num_kv_heads = 1
     runner.num_reqs_max_model_len = 28
+    runner.max_num_tokens = 131072
     runner.input_batch = SimpleNamespace(
         block_table=[SimpleNamespace(max_num_blocks_per_req=2048)]
     )
-    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    capacity = runner._attention_schedule_capacity()
     _, bq, bkv = capacity["decode"]
     assert capacity["decode"] == rpa_batched.schedule_capacity(
         mode=rpa_batched.configs.RpaCase.DECODE,
@@ -697,9 +737,82 @@ def test_the_decode_capacity_is_sized_for_the_verify_window(monkeypatch):
         decode_query_size=4,
     )
     assert bq == 4
-    q_lens = np.full(28, 4, dtype=np.int32)
-    kv_lens = np.full(28, 262144, dtype=np.int32)
-    assert schedule_pairs(q_lens, kv_lens, bq, bkv) == 28 * -(-262144 // bkv)
+    assert runner._attention_schedule_capacity(binding_only=True) is not None
+    counted = []
+
+    def count(q_lens, kv_lens, q_tile, kv_tile):
+        counted.append(
+            (q_tile, kv_tile, schedule_pairs(q_lens, kv_lens, q_tile, kv_tile))
+        )
+        return counted[-1][2]
+
+    monkeypatch.setattr("vllm_torchtpu.core.pp_chunks.schedule_pairs", count)
+    runner.seq_lens_np = np.full(28, 262144, dtype=np.int32)
+    TPUModelRunner._check_attention_schedule(
+        runner, 28, np.full(28, 4, dtype=np.int32), 28
+    )
+    assert counted == [(4, bkv, 28 * -(-262144 // bkv))]
+
+
+def _shaped_layers(monkeypatch, layers):
+    """Stub the model's attention layers: ``layers`` = [(runs_batched, (q heads,
+    KV heads, head size))]. Returns the shapes the runner asked the kernel
+    to size, per mode; the stub's capacity is (pairs, bq, bkv) =
+    (head size + 10 * KV heads, 512 // KV heads, head size)."""
+    impls = {}
+    for i, (runs_batched, shape) in enumerate(layers):
+        impl = MagicMock(spec=PallasAttentionBackendImpl)
+        impl.runs_batched_rpa_schedule.return_value = runs_batched
+        impl.decode_query_size = 1
+        impl.num_heads, impl.num_kv_heads, impl.head_size = shape
+        impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: impls,
+    )
+    sized = []
+
+    def schedule_capacity(*, mode, num_q_heads, num_kv_heads, head_dim, **kwargs):
+        sized.append((mode.name, num_q_heads, num_kv_heads, head_dim))
+        return (head_dim + 10 * num_kv_heads, 512 // num_kv_heads, head_dim)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    return sized
+
+
+def test_the_capacity_is_sized_from_the_batched_layers_shape(monkeypatch):
+    """A model whose layers differ in shape, like Gemma 4 with its
+    full-attention layers' `global_head_dim`, has the largest head size and
+    KV heads over all its layers as its model-wide values. Here those are 4
+    KV heads of 512, from a sliding-window layer that reports no schedule;
+    the full-attention layer that does has 2 KV heads of 256, and the
+    capacity is sized from it."""
+    sized = _shaped_layers(monkeypatch, [(False, (32, 4, 512)), (True, (32, 2, 256))])
+    runner = _capacity_runner()
+    runner.head_size, runner.num_kv_heads = 512, 4
+    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    assert sized == [("DECODE", 32, 2, 256), ("MIXED", 32, 2, 256)]
+    assert capacity == {"decode": (276, 256, 256), "mixed": (276, 256, 256)}
+
+
+def test_layers_of_two_shapes_take_the_fewest_pairs_and_smallest_tiles(
+    monkeypatch,
+):
+    """Two batched layers of different shapes are each sized; the capacity
+    takes the fewest pairs and the smallest query and KV tiles, each on its
+    own, so its count is at least what either layer schedules and its pairs
+    at most what either holds."""
+    sized = _shaped_layers(monkeypatch, [(True, (32, 4, 512)), (True, (32, 1, 128))])
+    runner = _capacity_runner()
+    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    assert sorted(sized) == [
+        ("DECODE", 32, 1, 128),
+        ("DECODE", 32, 4, 512),
+        ("MIXED", 32, 1, 128),
+        ("MIXED", 32, 4, 512),
+    ]
+    # (138, 512, 128) and (552, 128, 512): no one layer's capacity is it.
+    assert capacity == {"decode": (138, 128, 128), "mixed": (138, 128, 128)}
 
 
 def test_check_passes_a_long_context_step_without_the_batched_kernel(monkeypatch):

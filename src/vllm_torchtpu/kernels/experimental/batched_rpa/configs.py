@@ -278,12 +278,16 @@ class ServingConfigs:
 
 # Most chunks of max_steps_ub steps the HBM schedule holds. A call gets more
 # than the serving value only when its worst case needs them. A chunk is as
-# large as the SMEM schedule, 0.22 to 0.44 MiB at the Qwen3.5-397B-A17B
+# large as the SMEM schedule, at most 0.44 MiB at the Qwen3.5-397B-A17B
 # serving shapes on TPU7x, so the cap keeps one call's schedule under 57 MiB
 # there. Their largest worst case is 29 chunks (the PP8 prefill call: 32
 # sequences, 262,144-token block tables, 8,192 tokens), and 128 still covers
 # that call at 524,288 tokens (61). Past the cap the schedule kernel drops
-# steps, and the runner refuses a step that would need them.
+# steps. The runner refuses a step that would need them only on a layer that
+# runs this kernel in one pass without a sliding window
+# (runs_batched_rpa_schedule); for any other call of the kernel, such as the
+# two DCP passes, the wrapper only warns when it traces a shape whose worst
+# case is past the cap.
 MAX_SCHEDULE_CHUNKS = 128
 
 
@@ -665,7 +669,7 @@ class RpaConfigs:
         value (twice that for a non-causal MIXED pass), raised (up to
         MAX_SCHEDULE_CHUNKS) to this shape's worst case
         (`worst_case_schedule_chunks`). Past it the schedule kernel drops steps
-        rather than write out of bounds (see rpa_metadata_schedule_kernel)."""
+        rather than write out of bounds (see BaseMetadataComputer.advance_carry)."""
         multiplier = self.serve.max_schedule_size_multiplier
         # Without the causal triangle, a prefill visits every KV tile for every
         # Q tile: about twice the steps. DECODE queries end the sequence, so the
