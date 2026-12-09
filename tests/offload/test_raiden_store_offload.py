@@ -1916,8 +1916,12 @@ class TestOffloadConnectorOptions(unittest.TestCase):
             kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),),
             supports_partial_tail=False,
         )
-        # One host-tier load is already in flight.
-        sched._jobs = {9: SimpleNamespace(is_store=False)}
+        # One host-tier load and one store are in flight; only the load
+        # counts toward the cap.
+        sched._jobs = {
+            9: SimpleNamespace(is_store=False),
+            10: SimpleNamespace(is_store=True),
+        }
         req_status = MagicMock(transfer_jobs=set(), partial_tail_boundary=None)
         sched._req_status = {"r1": req_status}
         sched._max_async_loads = cap
