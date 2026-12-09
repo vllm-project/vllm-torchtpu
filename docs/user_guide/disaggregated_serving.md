@@ -122,23 +122,38 @@ To expose each DP rank of the decode instance on its own port (one API server
 per rank, for an external load balancer such as llm-d), add
 `--data-parallel-multi-port-external-lb --data-parallel-size-local 4` and
 `--additional-config '{"tpu_multiport_dp": {"enabled": true}}'`. Rank `r`
-then serves on `--port + r`. All ranks must run on one host: the server refuses
-the option with `--nnodes > 1` or `TPU_MULTIHOST_BACKEND=ray`, and
-`--data-parallel-size-local` must equal `--data-parallel-size`. Each rank sets
+then serves on `--port + r`. The server refuses the option with `--nnodes > 1`
+or `TPU_MULTIHOST_BACKEND=ray`.
+
+Without `multihost`, all ranks must run on one host and
+`--data-parallel-size-local` must equal `--data-parallel-size`: each rank sets
 up the TPU slice of all `--data-parallel-size` ranks, so with a smaller local
 size that slice includes ranks this host never starts; the server cannot check
-this, because vLLM starts every rank with a local size of 1. The ranks also
-use fixed ports on the host, which must be free (`--data-parallel-rpc-port` is
-29550 and `TORCH_TPU_BASE_PORT` 8070 by default):
+this, because vLLM starts every rank with a local size of 1.
+
+To span a single TPU slice across multiple hosts (bring-up only, pending
+end-to-end multi-host TPU validation), set
+`--additional-config '{"tpu_multiport_dp": {"enabled": true, "multihost": true}}'`
+and launch each host with `--data-parallel-size-local`,
+`--data-parallel-start-rank`, and a reachable `--data-parallel-address` for
+rank 0's host. Every host must run the same number of DP ranks; unequal rank
+counts are rejected during rendezvous. If every rank lands on one host, the
+bootstrap falls back to single-host topology setup.
+
+The ranks also use fixed ports on each host, which must be free
+(`--data-parallel-rpc-port` is 29550 and `TORCH_TPU_BASE_PORT` 8070 by default):
 
 * `--data-parallel-rpc-port + 1`: the TorchTPU DP master port, unless
   `TORCH_TPU_DP_MASTER_PORT` is set.
+* `--data-parallel-rpc-port + 2`: the TCPStore rendezvous port used when
+  `multihost` is `true`, unless `TORCH_TPU_MP_RENDEZVOUS_PORT` is set.
 * `--data-parallel-rpc-port + 100` to `+ 104`: vLLM's DP group ports.
-* `TORCH_TPU_BASE_PORT + i` for each device of the slice, that is
+* `TORCH_TPU_BASE_PORT + i` for each device on the host (all
   `--data-parallel-size` × `--tensor-parallel-size` ×
-  `--pipeline-parallel-size` × `--prefill-context-parallel-size` devices: the
-  slicebuilder addresses, unless `TORCH_TPU_SLICEBUILDER_ADDRESSES` lists one
-  address per device.
+  `--pipeline-parallel-size` × `--prefill-context-parallel-size` devices on a
+  single host, or `--data-parallel-size-local` × per-rank world size per host
+  with `multihost`): the slicebuilder addresses, unless
+  `TORCH_TPU_SLICEBUILDER_ADDRESSES` lists one address per device.
 
 To spread requests over the ranks with the proxy below, list each rank in it:
 `--decoder-hosts` once per rank and `--decoder-ports 9400 9401 9402 9403`.

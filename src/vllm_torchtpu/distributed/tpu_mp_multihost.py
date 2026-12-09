@@ -408,6 +408,8 @@ def prepare_mp_multihost_multiport_dp_env(
 ) -> bool:
     """Rendezvous all multi-port external-LB DP ranks across hosts.
 
+    Bring-up only until validated end-to-end on multi-host TPU hardware.
+
     Unlike ``prepare_mp_multihost_dp_env`` (one process per host), each
     ``--data-parallel-multi-port-external-lb`` child owns a single DP rank
     (``data_parallel_size_local == 1``) and multiple children may share each

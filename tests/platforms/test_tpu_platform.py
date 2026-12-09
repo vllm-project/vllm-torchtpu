@@ -593,6 +593,7 @@ class TestTpuPlatform:
             mock_prepare_env.assert_not_called()
             assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
 
+    @pytest.mark.parametrize("num_hosts", [2, 1])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_dp_env")
     @patch(
@@ -607,12 +608,14 @@ class TestTpuPlatform:
         mock_multihost_multiport,
         mock_multihost_dp,
         mock_apply_patches,
+        num_hosts,
         vllm_config,
         monkeypatch,
     ):
-        """With multihost=True across >1 host, check_and_update_config runs the
-        multi-port cross-host rendezvous and skips both prepare_mp_multihost_dp_env
-        and _prepare_singlehost_tpu_env (no single-host PCI topology scan)."""
+        """With multihost=True, check_and_update_config runs the multi-port
+        rendezvous, skips _prepare_singlehost_tpu_env only when >1 host joined,
+        and falls back to _prepare_singlehost_tpu_env when all ranks share one
+        host."""
         for key in (
             "TORCH_TPU_DP_SIZE",
             "TORCH_TPU_DP_MASTER_ADDR",
@@ -626,14 +629,19 @@ class TestTpuPlatform:
             monkeypatch.delenv(key)
         monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
 
+        slots_per_host = 16 // num_hosts
+
         def fake_rendezvous(pc, total_chips, *, rendezvous_port):
             assert total_chips == 16
             assert rendezvous_port == 29552
             os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
-                f"10.0.0.{h + 1}:{8070 + slot}" for h in range(2) for slot in range(8)
+                f"10.0.0.{h + 1}:{8070 + slot}"
+                for h in range(num_hosts)
+                for slot in range(slots_per_host)
             )
-            os.environ["TORCH_TPU_TOPOLOGY"] = "2,2,4"
-            return True
+            if num_hosts > 1:
+                os.environ["TORCH_TPU_TOPOLOGY"] = "2,2,4"
+            return num_hosts > 1
 
         mock_multihost_multiport.side_effect = fake_rendezvous
         vllm_config.additional_config = {
@@ -654,10 +662,14 @@ class TestTpuPlatform:
 
         mock_multihost_multiport.assert_called_once_with(pc, 16, rendezvous_port=29552)
         mock_multihost_dp.assert_not_called()
-        mock_prepare_env.assert_not_called()
         assert os.environ["TORCH_TPU_DP_MASTER_ADDR"] == "10.0.0.1"
         assert os.environ["TORCH_TPU_DP_MASTER_PORT"] == "29551"
-        assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,4"
+        if num_hosts > 1:
+            mock_prepare_env.assert_not_called()
+            assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,4"
+        else:
+            mock_prepare_env.assert_called_once_with(16)
+            assert "TORCH_TPU_TOPOLOGY" not in os.environ
 
     @pytest.mark.parametrize(
         "nnodes,backend,external_lb,error,match",

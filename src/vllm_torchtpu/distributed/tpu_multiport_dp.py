@@ -85,8 +85,9 @@ class MultiportDpOptions:
     # Enable TPU bootstrap for --data-parallel-multi-port-external-lb children.
     # Alone, assumes all --data-parallel-size ranks share one host.
     enabled: bool = False
-    # Rendezvous all --data-parallel-size children across hosts (requiring the
-    # same number of DP ranks per host) to derive per-host slicebuilder ports,
+    # Bring-up only (pending end-to-end multi-host TPU validation): rendezvous
+    # all --data-parallel-size children across hosts (requiring the same number
+    # of DP ranks per host) to derive per-host slicebuilder ports,
     # local_dp_rank, local_dp_size, and TORCH_TPU_TOPOLOGY.
     multihost: bool = False
 
