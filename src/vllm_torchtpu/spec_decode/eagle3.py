@@ -356,6 +356,15 @@ class Eagle3Proposer:
         # The gate it runs under: the flag, raised above the largest loop
         # bucket (see _build_mtp_kv_only_model). 0 while not built.
         self._mtp_kv_only_min_tokens = 0
+        # A two-pass chunk's draft steps 0..K-1 with their LM heads as one
+        # compiled program (`_build_mtp_fused_draft`), whether it has run once,
+        # and its loop buckets. None: step 0 and the loop run apart.
+        self._mtp_fused_draft: torch.nn.Module | None = None
+        self._mtp_fused_draft_warm = False
+        self._mtp_fused_draft_sizes: frozenset[int] | None = None
+        # Read at every propose; a bench arm turns it off to time the
+        # separate programs on the same requests.
+        self._mtp_fused_draft_on = True
         self._int32_scalar_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         self._loop_attn_inputs_cache: dict[
             tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
@@ -459,6 +468,7 @@ class Eagle3Proposer:
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
         self._build_mtp_kv_only_model()
+        self._build_mtp_fused_draft()
 
         # TPU_SAMPLER_VOCAB_PARALLEL: the greedy draft argmax reduces per logit
         # shard and all-gathers (max, id) per row, not [rows, vocab] logits.
@@ -493,6 +503,11 @@ class Eagle3Proposer:
                 self._mtp_fused_loop.vocab_parallel_argmax = with_device_vocab_start(
                     self._vocab_parallel_argmax, self.runner.device
                 )
+                if self._mtp_fused_draft is not None:
+                    # pyrefly: ignore[bad-argument-type]
+                    self._mtp_fused_draft.vocab_parallel_argmax = (
+                        self._mtp_fused_loop.vocab_parallel_argmax
+                    )
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -1055,6 +1070,175 @@ class Eagle3Proposer:
             "over every row, then the full layer on one row per request.",
             min_tokens,
         )
+
+    def _build_mtp_fused_draft(self) -> None:
+        """Compile a two-pass chunk's draft steps 0..K-1 as one program.
+
+        The two-pass step 0's second pass runs the draft on one row per
+        request, the shape of a loop step, so it joins the fused loop's
+        program: step 0's forward and LM head, then steps 1..K-1, in one
+        dispatch. That drops the step-0 head program, the top-k save and
+        restore, the step-1 metadata op and the loop program's own start
+        between step 0 and the last draft token. Under IndexShare the program
+        toggles skip_topk while it traces (`_MtpFusedLoop`), so step 0's
+        indexer writes the rows the later steps read in the same program.
+        Built only where both programs it replaces are: the fused loop and the
+        KV-only pass.
+        """
+        self._mtp_fused_draft = None
+        self._mtp_fused_draft_sizes = None
+        if self._mtp_fused_loop is None or self._mtp_kv_only_model is None:
+            return
+        assert self.draft_model is not None
+        K = self.speculative_config.num_speculative_tokens
+        draft_dims = getattr(self.draft_model, "_dynamic_arg_dims", None)
+        if draft_dims is None:
+            return
+        indexshare = self._mtp_fused_indexshare
+        fused_vllm_config = copy.copy(self.draft_vllm_config)
+        fused_compilation_config = copy.copy(self.draft_vllm_config.compilation_config)
+        loop_sizes = self._loop_bucket_sizes()
+        fused_compilation_config.compile_sizes = list(loop_sizes)
+        fused_vllm_config.compilation_config = fused_compilation_config
+        try:
+            from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
+
+            with (
+                set_model_tag("eagle_head"),
+                set_vllm_model_wrapper_context(
+                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+                set_current_vllm_config(fused_vllm_config),
+            ):
+                self._mtp_fused_draft = build_mtp_fused_loop(
+                    vllm_config=fused_vllm_config,
+                    prefix=(
+                        f"mtp_fused_draft_k{K}_indexshare"
+                        if indexshare
+                        else f"mtp_fused_draft_k{K}"
+                    ),
+                    mtp=self.draft_model,
+                    num_steps=K,
+                    dynamic_arg_dims=draft_dims,
+                    first_step=0,
+                    index_share=indexshare,
+                )
+        except Exception:
+            logger.warning(
+                "Could not build the fused MTP draft program; a two-pass step 0 "
+                "and the loop steps run as separate programs.",
+                exc_info=True,
+            )
+            self._mtp_fused_draft = None
+            return
+        self._mtp_fused_draft_warm = False
+        self._mtp_fused_draft_sizes = frozenset(loop_sizes)
+        logger.info(
+            "Applied TPU patch: MtpFusedDraft - a two-pass chunk's draft steps "
+            "0..%d and their LM heads run as one compiled program.",
+            K - 1,
+        )
+
+    def _fused_draft_fits(
+        self, chunk: DraftChunkInputs, num_rows: int, is_default_layout: bool
+    ) -> bool:
+        """Whether a two-pass chunk drafts all K tokens in the fused draft
+        program. Host-side only, so every rank decides the same way."""
+        if (
+            self._mtp_fused_draft is None
+            or not self._mtp_fused_draft_on
+            or not is_default_layout
+            or self.runner._dp_lockstep_enabled()
+        ):
+            return False
+        sizes = self._mtp_fused_draft_sizes
+        return sizes is None or num_rows in sizes
+
+    def _run_mtp_fused_draft(
+        self,
+        chunk: DraftChunkInputs,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        gather_indices: torch.Tensor,
+        num_rejected: np.ndarray | torch.Tensor,
+        chunk_index: int | None = None,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """A two-pass chunk's K draft tokens: pass 1 (`_mtp_kv_only_model`)
+        over every row, then steps 0..K-1 on the rows at `gather_indices` in
+        the fused draft program.
+
+        The program runs under the pass-2 metadata (`_pass2_attn_metadata`,
+        step 0's seq_lens) and bumps its seq_lens in place before each later
+        step, which gives every step the metadata `_run_mtp_fused_loop` and
+        the per-step loop give it. Returns None, before running anything, when
+        the pass-2 metadata does not hold one seq_lens tensor.
+        """
+        assert self._mtp_kv_only_model is not None
+        assert self._mtp_fused_draft is not None
+        runner = self.runner
+        target_md = self._target_draft_attn_metadata(chunk)
+        assert target_md is not None
+        loop_inputs = self._chunk_loop_inputs(chunk, num_rejected, chunk_index)
+        attn_metadata = self._pass2_attn_metadata(
+            chunk, target_md, num_rejected, loop_inputs
+        )
+        seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
+        if len(seq_lens_set) != 1:
+            return None
+        (seq_lens,) = seq_lens_set.values()
+        num_tokens = input_ids.shape[0]
+        with (
+            set_model_tag("eagle_head"),
+            set_forward_context(
+                target_md,
+                self.draft_vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=runner.mesh, vllm_config=self.draft_vllm_config
+            ),
+        ):
+            self._mtp_kv_only_model(input_ids, positions, target_hidden_states)
+        rows_ids, rows_positions, rows_hidden = self._draft_gather_rows(
+            input_ids, positions, target_hidden_states, gather_indices
+        )
+        num_rows = rows_ids.shape[0]
+        try:
+            with (
+                set_model_tag("eagle_head"),
+                set_forward_context(
+                    attn_metadata,
+                    self.draft_vllm_config,
+                    num_tokens=num_rows,
+                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_rows),
+                ),
+                set_vllm_model_wrapper_context(
+                    mesh=runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+                self._draft_moe_ctx(),
+            ):
+                if not self._mtp_fused_draft_warm:
+                    # The first call traces and compiles; run it again
+                    # compiled, as `_run_mtp_fused_loop` does. The repeat
+                    # writes the same KV entries and top-k rows; seq_lens is
+                    # put back first because the program advanced it.
+                    seq_lens_step0 = seq_lens.clone()
+                    self._mtp_fused_draft(
+                        rows_ids.clone(),
+                        rows_positions.clone(),
+                        rows_hidden.clone(),
+                        seq_lens,
+                    )
+                    seq_lens.copy_(seq_lens_step0)
+                    self._mtp_fused_draft_warm = True
+                return self._mtp_fused_draft(
+                    rows_ids, rows_positions, rows_hidden, seq_lens
+                )
+        finally:
+            # The program leaves skip_topk at its last step's value.
+            self._mtp_set_skip_topk(False)
 
     def _use_kv_only_two_pass(
         self, chunk: DraftChunkInputs, num_tokens: int, num_rows: int
@@ -2041,6 +2225,9 @@ class Eagle3Proposer:
         # Two-pass chunks (TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS): the
         # one-query-per-request inputs pass 2 built, reused by the loop steps.
         pass2_loop_inputs: dict[int, tuple] = {}
+        # Chunks whose K draft tokens the fused draft program made
+        # (`_run_mtp_fused_draft`); the loop below skips them.
+        fused_chunks: set[int] = set()
         for ci, chunk in enumerate(chunks):
             if uses_aux_hidden_state:
                 with set_model_tag("eagle_head"):
@@ -2106,6 +2293,28 @@ class Eagle3Proposer:
                 else:
                     owner_mask = last_token_indices.ge(0)
                     safe_gather_indices = last_token_indices.clamp_min(0)
+                if K > 1 and self._fused_draft_fits(
+                    chunk, safe_gather_indices.shape[0], is_default_layout
+                ):
+                    fused_tokens = self._run_mtp_fused_draft(
+                        chunk=chunk,
+                        input_ids=input_ids,
+                        positions=positions,
+                        target_hidden_states=target_hidden_states,
+                        gather_indices=safe_gather_indices,
+                        num_rejected=num_rejected,
+                        chunk_index=ci,
+                    )
+                    if fused_tokens is not None:
+                        fused_chunks.add(ci)
+                        if self._share_mtp_indices:
+                            # Step 0 and the loop steps shared the table inside
+                            # the program: nothing to restore later.
+                            saved_topk_per_chunk.append([])
+                        hidden_carry_per_chunk.append(None)
+                        positions_carry_per_chunk.append(None)
+                        draft_tokens_per_chunk.append(list(fused_tokens))
+                        continue
                 (
                     last_hidden_carry,
                     hidden_carry,
@@ -2190,18 +2399,20 @@ class Eagle3Proposer:
 
         pad_dp_draft_step(0)
 
-        if K > 1:
+        if K > 1 and len(fused_chunks) < len(chunks):
             # Loop steps: uniform decode shape, one query per request. The
             # carries are already padded to the chunk's bucket p, so the loop
             # draft forward hits a precompiled trace with no per-num_reqs
-            # recompile.
+            # recompile. Fused chunks (None carries) have all K tokens.
             padded_nr_per_chunk = [self._loop_bucket(c.num_reqs) for c in chunks]
             loop_hidden = [
-                _maybe_pad_dim0(h, p)
+                None if h is None else _maybe_pad_dim0(h, p)
                 for h, p in zip(hidden_carry_per_chunk, padded_nr_per_chunk)
             ]
             loop_positions = [
-                _maybe_pad_dim1(pos, p)
+                None
+                if pos is None
+                else _maybe_pad_dim1(pos, p)
                 if (runner.uses_mrope and pos.ndim == 2)
                 else _maybe_pad_dim0(pos, p)
                 for pos, p in zip(positions_carry_per_chunk, padded_nr_per_chunk)
@@ -2209,7 +2420,9 @@ class Eagle3Proposer:
             # Built once per chunk for all K - 1 loop steps; a two-pass chunk
             # reuses the inputs its second pass built.
             loop_inputs_per_chunk = [
-                pass2_loop_inputs[ci]
+                (None, None, None)
+                if ci in fused_chunks
+                else pass2_loop_inputs[ci]
                 if ci in pass2_loop_inputs
                 else self._chunk_loop_inputs(c, nr, ci)
                 for ci, (c, nr) in enumerate(zip(chunks, rejected_per_chunk))
@@ -2222,15 +2435,19 @@ class Eagle3Proposer:
                 """One separate draft step for chunk `ci`: a draft forward
                 and an lm-head + argmax, each its own dispatch."""
                 chunk = chunks[ci]
+                chunk_positions = loop_positions[ci]
+                chunk_hidden = loop_hidden[ci]
+                assert chunk_positions is not None and chunk_hidden is not None
                 if self.advance_draft_positions:
-                    loop_positions[ci] = loop_positions[ci] + 1
+                    chunk_positions = chunk_positions + 1
+                    loop_positions[ci] = chunk_positions
                 # Prev step's [p] tokens feed directly — already bucketed.
                 loop_input_ids = draft_tokens_per_chunk[ci][-1]
                 last_hidden, hidden = self._forward_draft(
                     chunk=chunk,
                     input_ids=loop_input_ids,
-                    positions=loop_positions[ci],
-                    target_hidden_states=loop_hidden[ci],
+                    positions=chunk_positions,
+                    target_hidden_states=chunk_hidden,
                     step_idx=step,
                     seq_lens_delta=(step if self.advance_draft_positions else 0),
                     num_rejected_np=rejected_np_per_chunk[ci],
@@ -2256,11 +2473,16 @@ class Eagle3Proposer:
                 # and _run_mtp_fused_loop restores the chunk's own saved rows
                 # right before its program, which only reads them.
                 for ci, chunk in enumerate(chunks):
+                    chunk_positions = loop_positions[ci]
+                    chunk_hidden = loop_hidden[ci]
+                    if chunk_positions is None or chunk_hidden is None:
+                        # A fused-draft chunk: all K tokens are drafted.
+                        continue
                     fused = self._run_mtp_fused_loop(
                         chunk=chunk,
                         input_ids=draft_tokens_per_chunk[ci][-1].clone(),
-                        positions=(loop_positions[ci] + 1).clone(),
-                        hidden_states=loop_hidden[ci].clone(),
+                        positions=(chunk_positions + 1).clone(),
+                        hidden_states=chunk_hidden.clone(),
                         num_rejected_np=rejected_np_per_chunk[ci],
                         num_rejected_dev=rejected_dev_per_chunk[ci],
                         loop_query_start_loc=loop_qsl_per_chunk[ci],
@@ -2288,6 +2510,8 @@ class Eagle3Proposer:
                 # Separate: one draft forward and one lm-head per step.
                 for step in range(1, K):
                     for ci in range(len(chunks)):
+                        if ci in fused_chunks:
+                            continue
                         if self._share_mtp_indices:
                             # The loop is step-major, so chunks interleave and
                             # each one finds the buffer holding its
