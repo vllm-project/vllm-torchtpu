@@ -73,13 +73,23 @@ def _vllm_config(pc, additional=None):
     )
 
 
-def _child_config(rank, *, dp=4, tp=2, external_lb=True, rpc_port=29550, master_ip=""):
+def _child_config(
+    rank,
+    *,
+    dp=4,
+    tp=2,
+    external_lb=True,
+    enable_ep=False,
+    rpc_port=29550,
+    master_ip="",
+):
     """ParallelConfig fields of one multi-port child (DPSupervisor shape)."""
     return SimpleNamespace(
         data_parallel_size=dp,
         data_parallel_size_local=1,
         data_parallel_rank=rank,
         data_parallel_external_lb=external_lb,
+        enable_expert_parallel=enable_ep,
         data_parallel_rpc_port=rpc_port,
         data_parallel_master_ip=master_ip,
         nnodes=1,
@@ -448,24 +458,37 @@ def _stub_multihost_store(monkeypatch, host_ips, *, sb_hosts=None, session="42")
 
 
 @pytest.mark.parametrize(
-    "additional,master_ip,match",
+    "additional,master_ip,enable_ep,error,match",
     [
         (
             {"tpu_multiport_dp": {"enabled": False, "multihost": True}},
             "10.0.0.1",
+            True,
+            ValueError,
             "requires enabled=true",
         ),
         (
             {"tpu_multiport_dp": {"enabled": True, "multihost": "yes"}},
             "10.0.0.1",
+            True,
+            ValueError,
             "must be a bool",
         ),
-        (ON_MULTIHOST, "", "--data-parallel-address"),
+        (ON_MULTIHOST, "", True, ValueError, "--data-parallel-address"),
+        (
+            ON_MULTIHOST,
+            "10.0.0.1",
+            False,
+            NotImplementedError,
+            "--enable-expert-parallel",
+        ),
     ],
 )
-def test_multihost_validation_rejects_invalid_configs(additional, master_ip, match):
-    pc = _child_config(0, dp=8, tp=4, master_ip=master_ip)
-    with pytest.raises(ValueError, match=match):
+def test_multihost_validation_rejects_invalid_configs(
+    additional, master_ip, enable_ep, error, match
+):
+    pc = _child_config(0, dp=8, tp=4, master_ip=master_ip, enable_ep=enable_ep)
+    with pytest.raises(error, match=match):
         mpdp.validate(_vllm_config(pc, additional))
 
 
@@ -505,7 +528,9 @@ def test_multihost_4x2_dp8_tp4_bootstrap_and_chip_binding(monkeypatch):
         tcp_store = _stub_multihost_store(monkeypatch, host_ips)
         monkeypatch.setattr(tpu_mp_multihost, "get_ip", lambda ip=host_ips[dp_rank]: ip)
 
-        pc = _child_config(dp_rank, dp=8, tp=4, rpc_port=29550, master_ip="10.0.0.1")
+        pc = _child_config(
+            dp_rank, dp=8, tp=4, enable_ep=True, rpc_port=29550, master_ip="10.0.0.1"
+        )
         cfg = _vllm_config(pc, ON_MULTIHOST)
         mpdp.validate(cfg)
         assert mpdp.prepare_multiport_dp_env(cfg) is True

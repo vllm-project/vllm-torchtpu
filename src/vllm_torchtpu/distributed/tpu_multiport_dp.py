@@ -199,6 +199,12 @@ def validate(vllm_config) -> None:
             "TPU_MULTIHOST_BACKEND=ray: multi-port DP on TPU runs each DP rank "
             "as its own multiprocess server."
         )
+    if opts.multihost and not parallel_config.enable_expert_parallel:
+        raise NotImplementedError(
+            f"additional_config[{SECTION!r}].multihost requires "
+            "--enable-expert-parallel: multi-host dense DP is not supported "
+            "with multi-port external LB yet."
+        )
     if opts.multihost and not parallel_config.data_parallel_master_ip:
         raise ValueError(
             f"additional_config[{SECTION!r}].multihost requires "
