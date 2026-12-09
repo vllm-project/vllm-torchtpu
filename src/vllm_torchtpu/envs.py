@@ -1589,7 +1589,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MSA DCP indexer levers of prefill-sized steps (`msa_dcp._class_candidates`),
     # "+"-separated, read at trace time, all bitwise: "f32fold" = fold the
     # index heads by a row gather of f32 queries (the bf16 row gather packs
-    # two rows per sublane and is not offloaded). Empty = off.
+    # two rows per sublane and is not offloaded); "wide" = the large tiles'
+    # candidate pick in 1024-row blocks of 16 fold slots (256 x 32 by
+    # default); "peel" = its first column chunk outside the scan loops.
+    # Empty = off.
     "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE": env_str(
         "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE", ""
     ),

@@ -42,6 +42,7 @@ queries of the group's heads along with the query heads.
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -196,6 +197,8 @@ def _candidates_kernel_t(
     dcp,
     chunk,
     pretransposed,
+    peel=False,
+    fold_slots=None,
 ):
     """`_candidates_kernel` with the row block transposed in VMEM: columns
     on sublanes, rows on lanes (``pos_ref [1, rows]``, outputs ``[topk,
@@ -214,14 +217,18 @@ def _candidates_kernel_t(
 
     The masked scores go to `s_ref` while the first pick folds them; every
     later pick reads them back, drops the previous pick and folds again:
-    one pass per pick."""
+    one pass per pick.
+
+    `peel`: the first chunk (every row block has one) runs outside the
+    loops, so a one-chunk row block runs no loop."""
     rank = rank_ref[0]
     num_chunks = widths_ref[pl.program_id(0)] // chunk
     rows = pos_ref.shape[1]
     num_visible = pos_ref[...] // block_size + 1  # [1, rows]
     # Each fold slot keeps the max of its columns and the first column
     # holding it; the slots of a chunk's sub-slices fold independently.
-    slots = _FOLD_SLOTS if chunk % _FOLD_SLOTS == 0 else chunk
+    slots = fold_slots if fold_slots is not None else _FOLD_SLOTS
+    slots = slots if chunk % slots == 0 else chunk
     iota = jax.lax.broadcasted_iota(jnp.int32, (slots, rows), 0)
     empty = (
         jnp.full((slots, rows), _NEG_INF, jnp.float32),
@@ -253,45 +260,56 @@ def _candidates_kernel_t(
                 s = scores_ref[pl.ds(base + h, slots), :]
             else:
                 s = block[h : h + slots]
-            cols = iota + (base + h)
-            blocks = cols * dcp + rank
-            visible = blocks < num_visible
-            s = jnp.where(visible, s, _NEG_INF)
-            s = jnp.where(
-                visible & (blocks >= num_visible - local_blocks),
-                msa_select._FORCED_LOCAL_SCORE,
-                s,
-            )
-            s = jnp.where(
-                visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
-            )
-            s_ref[pl.ds(base + h, slots), :] = s
-            acc = fold(acc, s, cols)
+            acc = mask_sub(s, base, h, acc)
         return acc
+
+    def mask_sub(s, base, h, acc):
+        cols = iota + (base + h)
+        blocks = cols * dcp + rank
+        visible = blocks < num_visible
+        s = jnp.where(visible, s, _NEG_INF)
+        s = jnp.where(
+            visible & (blocks >= num_visible - local_blocks),
+            msa_select._FORCED_LOCAL_SCORE,
+            s,
+        )
+        s = jnp.where(
+            visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
+        )
+        s_ref[pl.ds(base + h, slots), :] = s
+        return fold(acc, s, cols)
 
     def pick(k, picked):
         picked = jnp.broadcast_to(picked, (slots, rows))
 
+        def drop_sub(base, h, acc):
+            cols = iota + (base + h)
+            s = s_ref[pl.ds(base + h, slots), :]
+            s = jnp.where(cols == picked, _NEG_INF, s)
+            s_ref[pl.ds(base + h, slots), :] = s
+            return fold(acc, s, cols)
+
         def drop_and_fold(j, acc):
             base = pl.multiple_of(j * chunk, chunk)
             for h in range(0, chunk, slots):
-                cols = iota + (base + h)
-                s = s_ref[pl.ds(base + h, slots), :]
-                s = jnp.where(cols == picked, _NEG_INF, s)
-                s_ref[pl.ds(base + h, slots), :] = s
-                acc = fold(acc, s, cols)
+                acc = drop_sub(base, h, acc)
             return acc
 
-        return emit(k, jax.lax.fori_loop(0, num_chunks, drop_and_fold, empty))
+        return emit(k, scan(drop_and_fold))
 
-    picked = emit(0, jax.lax.fori_loop(0, num_chunks, mask, empty))
+    def scan(body):
+        if peel:
+            return jax.lax.fori_loop(1, num_chunks, body, body(0, empty))
+        return jax.lax.fori_loop(0, num_chunks, body, empty)
+
+    picked = emit(0, scan(mask))
     jax.lax.fori_loop(1, topk, pick, picked)
 
 
 # `_candidates_kernel_t` scans in steps of this many columns (AOT: ~51
 # bundles per 128 x 256 step; 64- and 256-column steps measured 7% and 11%
 # slower on a 157k-context 8K-token pick), and folds them into this many
-# slots per row.
+# slots per row by default (`fold_slots`).
 _PICK_CHUNK = 128
 _FOLD_SLOTS = 32
 _NO_COLUMN = 2**30
@@ -321,6 +339,8 @@ def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
         "dcp",
         "block_rows",
         "interpret",
+        "peel",
+        "fold_slots",
     ),
 )
 def local_candidates(
@@ -336,6 +356,8 @@ def local_candidates(
     block_rows: int = msa_select.DEFAULT_BLOCK_ROWS,
     live_rows: jax.Array | None = None,
     interpret: bool = False,
+    peel: bool = False,
+    fold_slots: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
 
@@ -401,13 +423,23 @@ def local_candidates(
         if num_tokens > _MIN_CANDIDATE_TOKENS or (
             num_cols > _K21_CW_MIN_COLS and "cw" in msa_indexer.decode_k21()
         ):
-            last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
+            # Per 128-row group first: XLA lays a 512-row reduce out badly
+            # (46 vs 16 us at 256 rows, 67584 rows, anvil bench).
+            group = math.gcd(block_rows, _TRANSPOSED_ROWS)
+            last_pos = jnp.max(
+                jnp.max(p.reshape(-1, group), axis=1).reshape(num_blocks, -1), axis=1
+            )
             needed = -(-(last_pos // block_size + 1) // dcp)
             row_widths = jnp.minimum(-(-needed // chunk) * chunk, num_cols)
         else:
             row_widths = jnp.full((num_blocks,), num_cols, jnp.int32)
         kernel = functools.partial(
-            _candidates_kernel_t, chunk=chunk, pretransposed=pretransposed, **params
+            _candidates_kernel_t,
+            chunk=chunk,
+            pretransposed=pretransposed,
+            peel=peel and pretransposed,
+            fold_slots=fold_slots if pretransposed else None,
+            **params,
         )
         operands = (rank_array(rank), row_widths, s, p.T)
         widths_spec = [pl.BlockSpec(memory_space=pltpu.SMEM)]
@@ -1069,6 +1101,18 @@ def exchange_merge_candidates(
     return out[:num_tokens].reshape(num_tokens, num_heads, topk)
 
 
+# TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE "wide": the large tiles' candidate pick
+# in row blocks of this many rows folded into this many slots per row: each
+# pick is a serial chain of slot reductions, which wider blocks amortize and
+# fewer slots shorten (anvil bench, 96k context: 149 us at 256 x 32, 114 at
+# 512 x 32, 80 at 1024 x 16, 84 at 2048 x 8).
+_PREFILL_PICK_ROWS = 1024
+_PREFILL_PICK_SLOTS = 16
+# Its VMEM: the masked-score scratch and the double-buffered score block,
+# [columns, rows] f32 each, within msa_select._VMEM_LIMIT_BYTES with margin.
+_PREFILL_PICK_MAX_BYTES = 36 << 20
+
+
 def prefill_glue(lever: str) -> bool:
     """TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE holds `lever` (read at trace time)."""
     return lever in envs.TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE.split("+")
@@ -1126,9 +1170,9 @@ def _class_candidates(
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
     picks, cols = [], []
-    for scored, block_q, transposed in (
-        (plan.small(), plan.small_block_q, not plan.token_major),
-        (plan.large(), plan.large_block_q, True),
+    for scored, block_q, transposed, large in (
+        (plan.small(), plan.small_block_q, not plan.token_major, False),
+        (plan.large(), plan.large_block_q, True, True),
     ):
         # A column's query row sits at offset o of its request's folded rows,
         # token o mod q_len of it: position = len - q_len + o mod q_len.
@@ -1144,6 +1188,15 @@ def _class_candidates(
             scored.scores if transposed else scored.scores[:, None, :],
             col_pos,
             live_rows=scored.num_tiles * block_q,
+            peel=large and prefill_glue("peel"),
+            **(
+                {"block_rows": _PREFILL_PICK_ROWS, "fold_slots": _PREFILL_PICK_SLOTS}
+                if large
+                and prefill_glue("wide")
+                and 3 * 4 * scored.scores.shape[0] * _PREFILL_PICK_ROWS
+                <= _PREFILL_PICK_MAX_BYTES
+                else {}
+            ),
         )
         picks.append(pack_candidates(s, b))
         # Each head's and token's column in this class (`_class_scores`).

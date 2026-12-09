@@ -21,7 +21,7 @@ import pytest
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4
 
 
-@pytest.mark.parametrize("spec", ["f32fold"])
+@pytest.mark.parametrize("spec", ["f32fold", "wide+peel", "f32fold+wide+peel"])
 def test_prefill_glue_keeps_the_candidates(monkeypatch, spec):
     page, d, topk, dcp = 128, 128, 16, 4
     rng = np.random.default_rng(7)
