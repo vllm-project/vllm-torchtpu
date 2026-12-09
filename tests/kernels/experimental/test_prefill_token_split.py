@@ -7,16 +7,19 @@ across the cores of a 16-core mesh.
   gather_rows) leave each core exactly the rows the fused MoE prefill kernel's
   reduce-scatter leaves it, chunk by combine chunk: reduce-scatter then
   all-gather equals the kernel's sum, and gather undoes own_rows.
+- projection_scatter_fn (o_proj and its reduce-scatter per combine chunk)
+  gives each core the rows of the whole projection then scatter_rows.
 - moe_tp_decode's split op body, fed each core's rows, returns bit for bit
   each core's rows of what today's op body returns on every token, with and
   without the norm's fp8 rows, over one and several combine chunks, through
   the slab + combine and the in-kernel sum builds (Pallas interpret mode).
 - Positive controls: rows split in contiguous blocks instead of the MoE's
   chunk blocks, or one core's rows swapped, fail the comparison.
-- prefill_token_split's three ops (token_fn) and both MoE op bodies, lowered
-  for TPU inside an outer jit with SPMD shardings as the model's whole-graph
-  compile sees them, hold no partition-id: XLA's SPMD partitioner refuses it
-  (`lax.axis_index` lowers to one), so a core reads its mesh index as data.
+- prefill_token_split's ops (token_fn, projection_scatter_fn) and both MoE op
+  bodies, lowered for TPU inside an outer jit with SPMD shardings as the
+  model's whole-graph compile sees them, hold no partition-id: XLA's SPMD
+  partitioner refuses it (`lax.axis_index` lowers to one), so a core reads
+  its mesh index as data.
   The ops fed that index give each core exactly the rows above.
 
 Runs on 16 devices; CPU virtual devices are sufficient, e.g.
@@ -42,6 +45,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
 )
 from vllm_torchtpu.kernels.fused_moe.v2 import host as v2_host
 from vllm_torchtpu.kernels.fused_moe.v2 import kernel as v2_kernel
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.layers.adapter import moe_tp_decode, prefill_token_split
 
 pytestmark = pytest.mark.multichip
@@ -373,14 +377,47 @@ def _assert_no_partition_id(text):
     assert "partition_id" not in text and "partition-id" not in text
 
 
-@pytest.mark.parametrize("kind", ["own", "gather", "scatter"])
+@pytest.mark.parametrize("kind", ["own", "gather", "scatter", "projection"])
 def test_token_ops_lower_without_partition_id(mesh, kind):
-    fn, specs, _ = prefill_token_split.token_fn(mesh, kind)
-    args = [S((RANKS * 1024, 128), jnp.bfloat16)]
+    if kind == "projection":
+        fn, specs, _ = prefill_token_split.projection_scatter_fn(mesh)
+        args = [
+            S((RANKS * 4096, 256), jnp.bfloat16),
+            S((RANKS * 256, 128), F8),
+            S((RANKS * 128,), jnp.float32),
+        ]
+    else:
+        fn, specs, _ = prefill_token_split.token_fn(mesh, kind)
+        args = [S((RANKS * 1024, 128), jnp.bfloat16)]
     if kind == "own":
         args.append(S((RANKS, 1), jnp.int32))
     assert len(specs) == len(args)
     _assert_no_partition_id(_tpu_lowering(mesh, fn, specs, *args))
+
+
+@pytest.mark.parametrize(("tokens", "chunks"), [(2048, 1), (4096, 2)])
+def test_projection_scatter_slices_after_a_barrier(mesh, tokens, chunks):
+    """o_proj per combine chunk: with two chunks the quantized rows pass an
+    optimization barrier before they are sliced per chunk, so XLA cannot
+    carry the row split up into the attention output that feeds o_proj; one
+    dot and one reduce-scatter per chunk, all after the barrier. With one
+    chunk the op is the whole projection, no barrier."""
+    fn, specs, _ = prefill_token_split.projection_scatter_fn(mesh)
+    text = _tpu_lowering(
+        mesh,
+        fn,
+        specs,
+        S((RANKS * tokens, 256), jnp.bfloat16),
+        S((RANKS * 256, 128), F8),
+        S((RANKS * 128,), jnp.float32),
+    )
+    assert text.count("stablehlo.optimization_barrier") == (chunks > 1)
+    assert text.count("stablehlo.dot_general") == chunks
+    assert text.count("stablehlo.reduce_scatter") == chunks
+    if chunks > 1:
+        barrier = text.index("stablehlo.optimization_barrier")
+        assert text.index("stablehlo.dot_general") > barrier
+        assert text.index("stablehlo.reduce_scatter") > barrier
 
 
 @pytest.mark.parametrize("split", [False, True], ids=["today", "split"])
@@ -466,3 +503,91 @@ def test_token_ops_give_each_core_its_rows(mesh, tokens):
     # Positive control: a wrong index gives other rows.
     shifted = np.asarray(jax.jit(own)(full, (rank + 1) % RANKS))
     assert not np.array_equal(_bits(shifted), _bits(mine))
+
+
+# 1024 tokens: one combine chunk; 4096: two; 384 in 128-token chunks: three.
+@pytest.mark.parametrize("data", ["integer", "random"])
+@pytest.mark.parametrize(
+    "tokens,chunk_tokens", [(1024, 2048), (4096, 2048), (384, 128)]
+)
+def test_projection_scatter_gives_the_rows_of_the_whole_projection(
+    mesh, monkeypatch, tokens, chunk_tokens, data
+):
+    """projection_scatter_fn, a projection and a reduce-scatter per combine
+    chunk, against the whole projection then scatter_rows, bit for bit.
+    Integer rows and weights keep every f32 dot sum exact, so they check
+    which rows each chunk projects and where its sum lands; random bf16 rows
+    also exercise the per-row activation quantization (its scales and
+    rounding), which must be the same once for the step as per chunk. On CPU,
+    not an MXU's accumulation order."""
+    monkeypatch.setattr(v2, "_COMBINE_CHUNK_TOKENS", chunk_tokens)
+    k, n = 256, 128
+    rng = np.random.default_rng(tokens)
+    if data == "integer":
+        rows = rng.integers(-16, 17, (RANKS * tokens, k))
+    else:
+        rows = rng.standard_normal((RANKS * tokens, k)) * rng.uniform(
+            0.01, 30.0, (RANKS * tokens, 1)
+        )
+    x = jnp.asarray(rows, jnp.bfloat16)
+    w_q = jnp.asarray(rng.integers(-4, 5, (RANKS * k, n)), F8)
+    w_s = jnp.asarray(rng.uniform(0.01, 0.03, (RANKS * n,)), jnp.float32)
+    run, _, _ = prefill_token_split.projection_scatter_fn(mesh)
+
+    chunked = np.asarray(jax.jit(run)(x, w_q, w_s))
+    whole = _per_core(
+        mesh,
+        lambda a, w, s: v2.scatter_rows(xla_quantized_matmul(a, w, s), "d"),
+        x,
+        w_q,
+        w_s,
+    )
+    np.testing.assert_array_equal(_bits(chunked), _bits(whole))
+    assert np.abs(chunked.astype(np.float32)).max() > 0
+
+
+# ---------------------------------------------------------------- TPU
+
+
+def _tpu_devices(n):
+    devices = jax.devices()
+    if devices[0].platform != "tpu" or len(devices) < n:
+        pytest.skip(f"requires {n} TPU cores")
+    return devices[:n]
+
+
+def _projection_operands(tokens, k=2048, n=6144, ranks=1, seed=0):
+    """bf16 rows with per-row scales over four decades, integer fp8 weights
+    and per-channel scales: the shapes of one o_proj chunk test on TPU."""
+    rng = np.random.default_rng(seed + tokens)
+    rows = rng.standard_normal((ranks * tokens, k)) * rng.uniform(
+        0.01, 30.0, (ranks * tokens, 1)
+    )
+    x = jnp.asarray(rows, jnp.bfloat16)
+    w_q = jnp.asarray(rng.integers(-4, 5, (ranks * k, n)), F8)
+    w_s = jnp.asarray(rng.uniform(0.01, 0.03, (ranks * n,)), jnp.float32)
+    return x, w_q, w_s
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_projection_scatter_fn_on_eight_tpu_cores(tokens):
+    """`projection_scatter_fn` over the 8 cores of one 4-chip host, at one and
+    two combine chunks per core: bit for bit each core's whole-step projection
+    then `scatter_rows`, with the reduce-scatters on the chips' links."""
+    devices = _tpu_devices(8)
+    mesh = Mesh(np.asarray(devices), ("d",))
+    x, w_q, w_s = _projection_operands(tokens, ranks=8, seed=1)
+    run, _, _ = prefill_token_split.projection_scatter_fn(mesh)
+
+    got = np.asarray(jax.jit(run)(x, w_q, w_s))
+    want = _per_core(
+        mesh,
+        lambda a, w, s: v2.scatter_rows(xla_quantized_matmul(a, w, s), "d"),
+        x,
+        w_q,
+        w_s,
+    )
+    assert got.shape == np.asarray(want).shape == (tokens, 6144)
+    np.testing.assert_array_equal(_bits(got), _bits(want))
+    assert np.abs(got.astype(np.float32)).max() > 0
