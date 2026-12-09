@@ -4778,3 +4778,43 @@ def test_warmup_logs_one_identity_line_a_rank(monkeypatch, tmp_path):
     mk_engine.MkEngine._log_identity(eng, runner)
     ((kind, line),) = lines
     assert kind == "warning" and "MK_IDENTITY rank 1 not logged" in line
+
+
+@pytest.mark.parametrize(
+    "unbound,fails,want",
+    [
+        (None, False, "ready"),
+        ("rank 3 declined", False, "unbound: rank 3 declined"),
+        (None, True, "raised"),
+    ],
+    ids=["ready", "unbound", "raised"],
+)
+def test_the_compose_logs_its_start_and_end(monkeypatch, unbound, fails, want):
+    """warmup logs an MK_COMPOSE start and end line (UTC, rank, buckets,
+    seconds, outcome) around the compose, the end line also when it raises."""
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.rank, eng.rows = 2, [16, 32]
+
+    def compose(runner, t0):
+        eng.unbound = unbound
+        if fails:
+            raise RuntimeError("bind")
+
+    monkeypatch.setattr(eng, "_compose", compose)
+    lines = []
+    monkeypatch.setattr(
+        mk_engine,
+        "logger",
+        types.SimpleNamespace(info=lambda fmt, *a: lines.append(fmt % a)),
+    )
+    with pytest.raises(RuntimeError) if fails else contextlib.nullcontext():
+        eng.warmup(None)
+    recs = [
+        json.loads(ln.split(" ", 1)[1]) for ln in lines if ln.startswith("MK_COMPOSE ")
+    ]
+    assert [r["at"] for r in recs] == ["start", "end"]
+    assert recs[0]["buckets"] == [16, 32] and recs[1]["outcome"] == want
+    assert all(
+        r["rank"] == 2 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", r["utc"])
+        for r in recs
+    )

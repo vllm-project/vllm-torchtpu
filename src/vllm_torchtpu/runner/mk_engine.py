@@ -1099,8 +1099,43 @@ class MkEngine:
             )
 
     def warmup(self, runner: Any) -> None:
-        """Binds, builds, compiles and replays every bucket's program."""
+        """Composes every bucket's program, logging its start and end on each rank.
+
+        The MK_COMPOSE lines carry wall-clock UTC, so a leg's log shows how
+        long the decode devices sat between the engine's warm-up and the
+        first served step."""
         t0 = time.monotonic()
+        logger.info(
+            "MK_COMPOSE %s",
+            json.dumps(
+                {
+                    "rank": self.rank,
+                    "at": "start",
+                    "utc": _utc_now(),
+                    "buckets": list(self.rows),
+                }
+            ),
+        )
+        outcome = "raised"
+        try:
+            self._compose(runner, t0)
+            outcome = "ready" if self.unbound is None else f"unbound: {self.unbound}"
+        finally:
+            logger.info(
+                "MK_COMPOSE %s",
+                json.dumps(
+                    {
+                        "rank": self.rank,
+                        "at": "end",
+                        "utc": _utc_now(),
+                        "seconds": round(time.monotonic() - t0, 1),
+                        "outcome": outcome,
+                    }
+                ),
+            )
+
+    def _compose(self, runner: Any, t0: float) -> None:
+        """Binds, builds, compiles and replays every bucket's program."""
         why = self._bind(runner)
         # Admission must be alike on every rank: one rank declining a step the
         # others run would leave them waiting in its collectives.
@@ -2468,6 +2503,10 @@ class WarmStep:
             return self.step(input_ids, positions, scratch, *order)
         finally:
             fc.attn_metadata = saved
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def _all_ranks(ok: bool) -> bool:
