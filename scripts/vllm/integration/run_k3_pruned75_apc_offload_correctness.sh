@@ -13,7 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Kimi-K3 prefix caching + host KV offload, one v7x-8, one server boot.
+# Kimi-K3 prefix caching + host/storage KV offload on one v7x-8.
+#
+# Default mode runs Stages 1-5 on one server boot (HBM prefix caching + host
+# DRAM offload). Passing --storage-restart switches to a two-boot storage-tier
+# persistence check: Boot 1 runs smoke_storage_restart_correctness.py record
+# with a POSIX raiden_storage_path, stops the server and workers cleanly, checks
+# that committed *.bin shard files exist on disk, and Boot 2 runs verify to
+# confirm cold-HBM disk recall (--require-disk-source) with identical greedy
+# tokens. Storage-only flags (--storage-dir, --direct-io false|true, --settle-s)
+# require --storage-restart.
 #
 # Model: mgoin/Kimi-K3-pruned75 -- the K3 architecture (93 layers, 24 MLA +
 # 69 KDA) with three quarters of the experts removed, so it fits TP8 on one
@@ -75,6 +84,7 @@ fail() {
 }
 
 STORAGE_RESTART=0
+STORAGE_FLAG_SET=0
 STORAGE_DIR=""
 # Default to buffered POSIX I/O matching Raiden's PosixKVBackend default:
 # direct_io=true has no buffered fallback when per-block slice sizes are not
@@ -88,26 +98,46 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --storage-dir)
-      [[ $# -ge 2 ]] || { echo "K3_APC_OFFLOAD_FAIL: --storage-dir requires a value"; exit 1; }
+      [[ $# -ge 2 && -n "$2" ]] || fail "--storage-dir requires a non-empty value"
       STORAGE_DIR="$2"
+      STORAGE_FLAG_SET=1
       shift 2
       ;;
     --direct-io)
-      [[ $# -ge 2 ]] || { echo "K3_APC_OFFLOAD_FAIL: --direct-io requires auto|true|false"; exit 1; }
+      [[ $# -ge 2 && -n "$2" ]] || fail "--direct-io requires false|true"
       DIRECT_IO_MODE="$2"
+      STORAGE_FLAG_SET=1
       shift 2
       ;;
     --settle-s)
-      [[ $# -ge 2 ]] || { echo "K3_APC_OFFLOAD_FAIL: --settle-s requires a value"; exit 1; }
+      [[ $# -ge 2 && -n "$2" ]] || fail "--settle-s requires a non-empty value"
       STORAGE_SETTLE_S="$2"
+      STORAGE_FLAG_SET=1
       shift 2
       ;;
     *)
-      echo "K3_APC_OFFLOAD_FAIL: unknown argument: $1"
-      exit 1
+      fail "unknown argument: $1"
       ;;
   esac
 done
+
+if [[ "${STORAGE_RESTART}" -eq 0 && "${STORAGE_FLAG_SET}" -eq 1 ]]; then
+  fail "--storage-dir, --direct-io, and --settle-s require --storage-restart"
+fi
+DIRECT_IO_VALUE=""
+if [[ "${STORAGE_RESTART}" -eq 1 ]]; then
+  case "${DIRECT_IO_MODE}" in
+    true|false)
+      DIRECT_IO_VALUE="${DIRECT_IO_MODE}"
+      ;;
+    *)
+      fail "invalid --direct-io ${DIRECT_IO_MODE} (expected false|true)"
+      ;;
+  esac
+  if [[ ! "${STORAGE_SETTLE_S}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    fail "invalid --settle-s ${STORAGE_SETTLE_S} (expected non-negative number)"
+  fi
+fi
 
 # A gs:// MODEL streams through runai (CI agents have no disk for ~443 GiB);
 # a local directory or an HF id goes through the default loader.
@@ -168,30 +198,80 @@ export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-${STARTUP_TIM
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="${VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS:-1800}"
 export RAIDEN_EXPECTED_WORKERS_TIMEOUT_S="${RAIDEN_EXPECTED_WORKERS_TIMEOUT_S:-900}"
 
-probe_direct_io() {
-  local dir="$1"
-  python3 - "$dir" <<'PY'
-import mmap, os, sys
-path = os.path.join(sys.argv[1], ".odirect_probe")
-if not hasattr(os, "O_DIRECT"):
-    sys.exit(1)
-try:
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_DIRECT | os.O_TRUNC, 0o600)
-    try:
-        page = mmap.PAGESIZE
-        buf = mmap.mmap(-1, page)
-        buf.write(b"\0" * page)
-        os.write(fd, buf)
-    finally:
-        os.close(fd)
-finally:
-    if os.path.exists(path):
-        os.unlink(path)
+wait_ports_free() {
+  local timeout_s="${1:-30}"
+  python3 - "${timeout_s}" "${PORT}" "${RAIDEN_CONTROLLER_PORT}" <<'PY'
+import socket, sys, time
+timeout_s = float(sys.argv[1])
+ports = [int(p) for p in sys.argv[2:]]
+deadline = time.monotonic() + timeout_s
+while True:
+    busy = []
+    for port in ports:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", port))
+        except OSError:
+            busy.append(port)
+        finally:
+            sock.close()
+    if not busy:
+        sys.exit(0)
+    if time.monotonic() >= deadline:
+        print(f"ports still in use after {timeout_s:.0f}s: {busy}", file=sys.stderr)
+        sys.exit(1)
+    time.sleep(0.5)
 PY
 }
 
+wait_vllm_workers_exit() {
+  local timeout_s="${1:-15}"
+  local deadline=$((SECONDS + timeout_s))
+  while pgrep '^VLLM' >/dev/null 2>&1; do
+    if [[ "${SECONDS}" -ge "${deadline}" ]]; then
+      return 1
+    fi
+    sleep 1
+  done
+  return 0
+}
+
+SERVER_PID=""
 STORAGE_CLEANUP=0
-DIRECT_IO_VALUE=""
+stop_server() {
+  local grace_s="${STOP_GRACE_TIMEOUT_S:-30}"
+  if [[ -n "${SERVER_PID}" ]]; then
+    kill -TERM "${SERVER_PID}" 2>/dev/null || true
+    local deadline=$((SECONDS + grace_s))
+    while kill -0 "${SERVER_PID}" 2>/dev/null && [[ "${SECONDS}" -lt "${deadline}" ]]; do
+      sleep 1
+    done
+    if kill -0 "${SERVER_PID}" 2>/dev/null; then
+      kill -KILL "${SERVER_PID}" 2>/dev/null || true
+    fi
+    wait "${SERVER_PID}" 2>/dev/null || true
+    SERVER_PID=""
+  fi
+  # Retitled workers outlive the parent and keep /dev/vfio open. Match the
+  # comm name: a -f pattern would also match this script's command line.
+  pkill -TERM '^VLLM' 2>/dev/null || true
+  if ! wait_vllm_workers_exit 15; then
+    pkill -KILL '^VLLM' 2>/dev/null || true
+    wait_vllm_workers_exit 15 || return 1
+  fi
+  wait_ports_free "${PORT_FREE_TIMEOUT_S:-30}"
+}
+
+# shellcheck disable=SC2317  # invoked via the EXIT trap
+cleanup() {
+  stop_server || true
+  if [[ "${STORAGE_CLEANUP}" -eq 1 && -n "${STORAGE_DIR}" ]]; then
+    rm -rf "${STORAGE_DIR:?}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 if [[ "${STORAGE_RESTART}" -eq 1 ]]; then
   if [[ -z "${STORAGE_DIR}" ]]; then
     # Keep temporary shard files outside RUN_ROOT so CI artifact upload stays small.
@@ -205,26 +285,12 @@ if [[ "${STORAGE_RESTART}" -eq 1 ]]; then
       fail "refusing to use filesystem root as --storage-dir"
     fi
   fi
-  # Always isolate shards in a run-scoped subdirectory rather than deleting a
-  # caller-supplied parent directory.
-  STORAGE_DIR="${STORAGE_PARENT}/k3_pruned75_raiden_storage_$$"
-  mkdir -p "${STORAGE_DIR}" || fail "failed to create storage directory ${STORAGE_DIR}"
+  mkdir -p "${STORAGE_PARENT}" || fail "failed to create parent directory ${STORAGE_PARENT}"
+  # Always isolate shards in a fresh run-scoped subdirectory rather than reusing
+  # or deleting a caller-supplied parent directory.
+  STORAGE_DIR="$(mktemp -d "${STORAGE_PARENT}/k3_pruned75_raiden_storage.XXXXXX")" \
+    || fail "failed to create storage directory under ${STORAGE_PARENT}"
   STORAGE_DIR="$(cd "${STORAGE_DIR}" && pwd)" || fail "failed to enter ${STORAGE_DIR}"
-  case "${DIRECT_IO_MODE}" in
-    true|false)
-      DIRECT_IO_VALUE="${DIRECT_IO_MODE}"
-      ;;
-    auto)
-      if probe_direct_io "${STORAGE_DIR}" 2>/dev/null; then
-        DIRECT_IO_VALUE="true"
-      else
-        DIRECT_IO_VALUE="false"
-      fi
-      ;;
-    *)
-      fail "invalid --direct-io ${DIRECT_IO_MODE} (expected false|true|auto)"
-      ;;
-  esac
   echo "storage-restart mode: dir=${STORAGE_DIR} direct_io=${DIRECT_IO_VALUE}"
 fi
 
@@ -283,79 +349,6 @@ serve() {
     --kv-transfer-config "${KVT}" \
     "${extra[@]}"
 }
-
-wait_ports_free() {
-  local timeout_s="${1:-30}"
-  python3 - "${timeout_s}" "${PORT}" "${RAIDEN_CONTROLLER_PORT}" <<'PY'
-import socket, sys, time
-timeout_s = float(sys.argv[1])
-ports = [int(p) for p in sys.argv[2:]]
-deadline = time.monotonic() + timeout_s
-while True:
-    busy = []
-    for port in ports:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("0.0.0.0", port))
-        except OSError:
-            busy.append(port)
-        finally:
-            sock.close()
-    if not busy:
-        sys.exit(0)
-    if time.monotonic() >= deadline:
-        print(f"ports still in use after {timeout_s:.0f}s: {busy}", file=sys.stderr)
-        sys.exit(1)
-    time.sleep(0.5)
-PY
-}
-
-wait_vllm_workers_exit() {
-  local timeout_s="${1:-15}"
-  local deadline=$((SECONDS + timeout_s))
-  while pgrep '^VLLM' >/dev/null 2>&1; do
-    if [[ "${SECONDS}" -ge "${deadline}" ]]; then
-      return 1
-    fi
-    sleep 1
-  done
-  return 0
-}
-
-SERVER_PID=""
-stop_server() {
-  local grace_s="${STOP_GRACE_TIMEOUT_S:-30}"
-  if [[ -n "${SERVER_PID}" ]]; then
-    kill -TERM "${SERVER_PID}" 2>/dev/null || true
-    local deadline=$((SECONDS + grace_s))
-    while kill -0 "${SERVER_PID}" 2>/dev/null && [[ "${SECONDS}" -lt "${deadline}" ]]; do
-      sleep 1
-    done
-    if kill -0 "${SERVER_PID}" 2>/dev/null; then
-      kill -KILL "${SERVER_PID}" 2>/dev/null || true
-    fi
-    wait "${SERVER_PID}" 2>/dev/null || true
-    SERVER_PID=""
-  fi
-  # Retitled workers outlive the parent and keep /dev/vfio open. Match the
-  # comm name: a -f pattern would also match this script's command line.
-  pkill -TERM '^VLLM' 2>/dev/null || true
-  if ! wait_vllm_workers_exit 15; then
-    pkill -KILL '^VLLM' 2>/dev/null || true
-    wait_vllm_workers_exit 15 || return 1
-  fi
-  wait_ports_free "${PORT_FREE_TIMEOUT_S:-30}"
-}
-
-# shellcheck disable=SC2317  # invoked via the EXIT trap
-cleanup() {
-  stop_server || true
-  if [[ "${STORAGE_CLEANUP}" -eq 1 && -n "${STORAGE_DIR}" ]]; then
-    rm -rf "${STORAGE_DIR}" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT
 
 HIT_BLOCK_SIZE_OVERRIDE="${HIT_BLOCK_SIZE:-}"
 HIT_BLOCK_SIZE=""
