@@ -219,6 +219,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
+    VLLM_TPU_DELTA_PROMPT_IDS: bool = False
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_RENDERER_NUM_WORKERS: int = 0
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
@@ -1451,6 +1452,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS": env_int(
         "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS", 0
     ),
+    # Send the engine core a prompt that extends one it holds as the ids past
+    # it (delta_prompt_ids.py). Same prompt rebuilt. Needs the prefix reuse above.
+    "VLLM_TPU_DELTA_PROMPT_IDS": env_bool("VLLM_TPU_DELTA_PROMPT_IDS"),
     # API server: prime each request's decode stream with the shortest prompt
     # suffix of 4 to 23 tokens that decodes to whole characters, instead of
     # the whole prompt (detok_prime_suffix.py). Same text out. A rollout

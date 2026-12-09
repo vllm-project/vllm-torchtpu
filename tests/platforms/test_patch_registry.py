@@ -222,6 +222,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_byte_block_hasher",
         "install_prompt_prepack",
         "install",  # prefix_swa_tail
+        "install",  # delta_prompt_ids
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

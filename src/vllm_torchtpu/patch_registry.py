@@ -157,6 +157,9 @@ PATCHES = (
     ),
     # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
+    # API-server to engine-core prompt ids (VLLM_TPU_DELTA_PROMPT_IDS); the
+    # engine side must be in place before the engine core's input thread starts.
+    Patch("vllm_torchtpu.delta_prompt_ids:install", _ENGINE),
     # API-server first-token detokenization (VLLM_TPU_DETOK_PRIME_SUFFIX).
     Patch("vllm_torchtpu.detok_prime_suffix:patch_detokenizer_prime_suffix", _ACTIVE),
     # Model-specific patches.

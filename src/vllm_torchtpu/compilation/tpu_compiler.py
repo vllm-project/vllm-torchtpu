@@ -138,6 +138,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_CHUNK_SLACK",
     # API-server routing and renderer pool switches: front end only, never the
     # compiled model (renderer_workers.py keeps ModelConfig.compute_hash()).
+    # Same prompt ids, sent as a delta and rebuilt before the engine core
+    # builds the request.
+    "VLLM_TPU_DELTA_PROMPT_IDS",
     "VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD",
     "VLLM_TPU_RENDERER_NUM_WORKERS",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup

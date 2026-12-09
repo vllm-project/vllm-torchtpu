@@ -126,6 +126,9 @@ class TokenizedPrompt:
     token_starts: list[int]
     token_ends: list[int]
     ids_through_token: list[int]
+    # The number the engine-core client gave the prompt when it sent it
+    # (delta_prompt_ids.py), so a later prompt can name it.
+    sent_as: int | None = None
 
 
 @dataclass
@@ -445,21 +448,29 @@ class SegmentTokenizer:
 
     def encode_reusing(self, text: str) -> tuple[list[int], int]:
         """The ids of ``text`` and how many of them came from a recent prompt."""
+        ids, _, prefix = self.encode_prompt(text)
+        return ids, prefix.ids if prefix is not None else 0
+
+    def encode_prompt(
+        self, text: str
+    ) -> tuple[list[int], TokenizedPrompt, SharedPrefix | None]:
+        """The ids of ``text``, the prompt the recent prompts keep for it (the
+        object a later prompt's ``prefix.prompt`` names), and the recent prompt
+        whose ids it starts with."""
         if self._recent is None:
-            return self.encode_pieces(text).ids, 0
+            prompt = self.encode_pieces(text)
+            return prompt.ids, prompt, None
         with self._lock:
             prefix = self._recent.longest_prefix(text)
         if prefix is None:
             prompt = self.encode_pieces(text)
-            reused = 0
         else:
             prompt = prefix.join(self.encode_pieces(text[prefix.end :]), text)
-            reused = prefix.ids
         with self._lock:
             self._recent.add(
                 prompt, replaces=prefix.prompt if prefix and prefix.whole else None
             )
-        return prompt.ids, reused
+        return prompt.ids, prompt, prefix
 
     def encode_pieces(self, text: str) -> TokenizedPrompt:
         pieces: list[tuple[bool, str]] = []  # (is_added_token, text)
@@ -644,6 +655,9 @@ def patch_renderer_segment_tokenize() -> None:
     orig = cls._tokenize_prompt
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
     max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
+    sources = None
+    if envs.VLLM_TPU_DELTA_PROMPT_IDS:
+        from vllm_torchtpu.delta_prompt_ids import PROMPT_SOURCES as sources
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()
@@ -652,7 +666,7 @@ def patch_renderer_segment_tokenize() -> None:
         seg = get_segment_tokenizer(self.get_tokenizer(), max_cached, max_prompts)
         if seg is None:
             return orig(self, prompt, params)
-        ids = seg.encode(prompt["prompt"])
+        ids, kept, prefix = seg.encode_prompt(prompt["prompt"])
         max_length = kwargs.get("max_length")
         if (
             kwargs.get("truncation")
@@ -663,6 +677,15 @@ def patch_renderer_segment_tokenize() -> None:
             return orig(self, prompt, params)
         tokens_prompt = self._build_tokens_prompt(ids, prompt, offset_mapping=None)
         _tokenized_ids(self).add(tokens_prompt["prompt_token_ids"])
+        if sources is not None:
+            # The engine-core client sends this list as the ids past ``prefix``.
+            # It numbers ``kept``, the object a later prompt's prefix names.
+            sources.add(
+                tokens_prompt["prompt_token_ids"],
+                kept,
+                prefix.prompt if prefix is not None else None,
+                prefix.ids if prefix is not None else 0,
+            )
         return tokens_prompt
 
     validate = cls.validate_token_ids
