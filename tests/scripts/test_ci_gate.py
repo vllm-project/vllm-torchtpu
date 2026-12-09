@@ -92,6 +92,12 @@ class TestCiGate(unittest.TestCase):
                 self.assertIn(f"but {missing}", reason)
                 self.assertIn("Run it again with NIGHTLY=1", reason)
 
+    def test_neither_kind_lists_both(self) -> None:
+        statuses = [build(10, "success"), step(10, "unit-tests-cpu-pr", "success")]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"but {ci_gate.UNIT_TESTS} and {ci_gate.HEAVY_PERF}", reason)
+
     def test_failed_nightly_then_green_plain_build_rejected(self) -> None:
         statuses = [
             build(11, "success"),
@@ -295,6 +301,17 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
         url, reason = ci_gate.check(SHA, statuses)
         self.assertIsNone(url)
         self.assertIn(f"no {FUNCTIONAL} build", reason)
+
+    def test_failed_functional_falls_back_to_ci(self) -> None:
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, HEAVY, "success", PERFORMANCE),
+            build(3, "failure", FUNCTIONAL),
+            build(10, "success"),
+            step(10, UNIT, "success"),
+            step(10, HEAVY, "success"),
+        ]
+        self.assertEqual(ci_gate.check(SHA, statuses), (f"{BUILDS}10", None))
 
     def test_nightly_status_ignored_and_legacy_ci_used(self) -> None:
         statuses = [

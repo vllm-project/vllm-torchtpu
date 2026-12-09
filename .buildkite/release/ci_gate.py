@@ -94,7 +94,7 @@ def _newest(all_statuses, context):
     return next((s for s in all_statuses if s["context"] == context), None)
 
 
-def _check_build(sha, all_statuses, context, *, required=()):
+def _check_build(sha, all_statuses, context, *, required):
     """(build URL, None) if the newest `context` build passed with a passed v7x
     step of each kind in `required` (UNIT_TESTS, HEAVY_PERF), else (None, the
     reason it doesn't)."""
@@ -106,8 +106,6 @@ def _check_build(sha, all_statuses, context, *, required=()):
         return None, (
             f"the newest {context} build of {sha} is {build['state']}, not success."
         )
-    if not required:
-        return build["target_url"], None
     # Step statuses link to <build URL>#<job id>. Only the newest build's
     # steps count: a step that passed in another build of the commit (say a
     # failed NIGHTLY=1 one) says nothing about this build.
