@@ -474,6 +474,24 @@ def _zero_non_finite(x: jax.Array) -> jax.Array:
     return jnp.where(jnp.isfinite(x), x, 0)
 
 
+def _revert_onehot_permute(
+    hidden_states: jax.Array, argsort_revert_indices: jax.Array, topk: int
+) -> jax.Array:
+    """Routed rows [T * topk, H] as one dense one-hot matmul built from the
+    counting sort's revert indices (the shapes the bounded kernel refuses)."""
+    num_tokens = hidden_states.shape[0]
+    onehot = (
+        jax.nn.one_hot(
+            argsort_revert_indices.reshape(num_tokens, topk),
+            argsort_revert_indices.size,
+            dtype=hidden_states.dtype,
+        )
+        .sum(axis=1)
+        .T
+    )
+    return onehot @ _zero_non_finite(hidden_states)
+
+
 def _use_bounded_onehot(num_tokens: int, num_slots: int, rows: jax.Array) -> bool:
     return (
         _BOUNDED_ONEHOT
@@ -510,13 +528,13 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     with_valid_count: bool = False,
-    defer_bounded_permute: bool = False,
+    defer_onehot_permute: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Prepare the local-only routing layout using already-local expert ids.
 
-    With `defer_bounded_permute`, the routed rows are None where the bounded
-    one-hot permute would build them (the caller runs it, or folds it into
-    the expert kernel: TPU_MOE_DECODE_STREAM_FOLD_COMBINE).
+    With `defer_onehot_permute`, the routed rows are None where the one-hot
+    permute from the counting sort (bounded or dense) would build them (the
+    caller folds it into the expert kernel: TPU_MOE_DECODE_STREAM_FOLD_COMBINE).
 
     With `with_valid_count`, a seventh value: the number of valid local
     routes as int32 ``[1]`` from the counting sort, or None without it.
@@ -633,7 +651,7 @@ def prepare_routed_gmm_inputs(
             if bucket_counts is not None and _use_bounded_onehot(
                 num_tokens_local, argsort_revert_indices.size, hidden_states_local
             ):
-                x = None if defer_bounded_permute else bounded_onehot_permute(
+                x = None if defer_onehot_permute else bounded_onehot_permute(
                     hidden_states_local,
                     argsort_revert_indices,
                     sorted_valid_count
@@ -641,16 +659,9 @@ def prepare_routed_gmm_inputs(
                     else group_sizes_local.sum(dtype=jnp.int32)[None],
                 )
             elif bucket_counts is not None:
-                onehot = (
-                    jax.nn.one_hot(
-                        argsort_revert_indices.reshape(num_tokens_local, topk),
-                        argsort_revert_indices.size,
-                        dtype=hidden_states_local.dtype,
-                    )
-                    .sum(axis=1)
-                    .T
+                x = None if defer_onehot_permute else _revert_onehot_permute(
+                    hidden_states_local, argsort_revert_indices, topk
                 )
-                x = onehot @ _zero_non_finite(hidden_states_local)
             else:
                 onehot = jax.nn.one_hot(
                     token_indices_sorted,
@@ -1399,7 +1410,7 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         with_valid_count=_VALID_COUNT_FROM_SORT,
-        defer_bounded_permute=fold is not None,
+        defer_onehot_permute=fold is not None,
     )
     if fold is not None and x is not None:
         fold = None  # the bounded permute did not apply; nothing deferred
@@ -1501,9 +1512,10 @@ def _stream_fold_plan(
     onehot_moe_permute_threshold, tc_shared,
 ) -> tuple[int, int, int] | None:
     """(chunk rows, slots, routed-row cap) when TPU_MOE_DECODE_STREAM_FOLD_COMBINE
-    folds this EP one-hot step's bounded permute and combine into the streamed
-    decode MLP kernel, else None. Static: the step must otherwise run the
-    bounded one-hot permute, gmm_decode_stream_mlp and the bounded combine."""
+    folds this EP one-hot step's permute and combine into the streamed decode
+    MLP kernel, else None. Static: the step must otherwise run the one-hot
+    permute from the counting sort (bounded, or dense where the bounded kernel
+    refuses the shape), gmm_decode_stream_mlp and the one-hot combine."""
     max_rcap = _fold_spec()
     if max_rcap is None:
         return None
@@ -1526,7 +1538,6 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not _use_bounded_onehot(num_tokens, rows, hidden_states)
     ):
         return None
     chunk, slots, max_m = stream
@@ -1581,7 +1592,7 @@ def _stream_fold_moe(
     token_indices_sorted, valid_count, *, activation, num_tokens, topk,
     use_ep, use_sparse_core, onehot_moe_permute_threshold, rhs_quant_dtype,
 ) -> jax.Array:
-    """The bounded permute, the streamed expert MLP and the bounded combine as
+    """The one-hot permute, the streamed expert MLP and the one-hot combine as
     one kernel (gmm_decode_stream_fold) when the valid routed rows fit its
     VMEM cap; above it (a 2-branch cond) the three run apart as before."""
     from vllm_torchtpu.kernels.megablox import gmm_decode_stream
@@ -1603,7 +1614,12 @@ def _stream_fold_moe(
         )
 
     def unfolded():
-        x = bounded_onehot_permute(hidden_states, argsort_revert_indices, valid_count)
+        if _use_bounded_onehot(num_tokens, num_tokens * topk, hidden_states):
+            x = bounded_onehot_permute(
+                hidden_states, argsort_revert_indices, valid_count
+            )
+        else:
+            x = _revert_onehot_permute(hidden_states, argsort_revert_indices, topk)
         return moe_gmm(
             x, w1, w1_scale, None, w2, w2_scale, None, group_sizes,
             argsort_revert_indices, topk_weights_flat, valid_mask_flat,
