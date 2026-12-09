@@ -470,6 +470,25 @@ def test_legs_register_one_fingerprint_only_for_one_rope_order(path, producer, d
     assert same == (producer_order == decode_order)
 
 
+@pytest.mark.usefixtures("_fake_layer_classes", "_golden_layouts")
+@pytest.mark.parametrize(
+    ("layers", "declared"),
+    [
+        ({"permuted_mla": True}, {"mla_rope_order": HALF}),
+        ({"permuted_indexer": True}, {"indexer_rope_order": HALF}),
+    ],
+)
+def test_registration_declares_each_cache_under_its_own_key(layers, declared):
+    # A leg whose MLA and indexer caches hold different orders, through the
+    # real admission measure and registration: the half-split one is declared
+    # under its own key, the interleaved one not at all.
+    _, payload = _register(
+        _RecordingController(), is_producer=False, model=_model(**layers), path="tp"
+    )
+    keys = ("mla_rope_order", "indexer_rope_order")
+    assert {key: payload[key] for key in keys if key in payload} == declared
+
+
 def test_rope_order_is_read_from_real_layers(monkeypatch):
     # The real layer classes and their real permute, no stand-ins: before the
     # post-load permute the layers cache the interleaved order, after it
