@@ -343,13 +343,11 @@ class DSparkProposer(DFlashProposer):
                 start : start + n
             ].to(torch.float32)
         temperatures = stage_h2d_upload(runner, temps_cpu.unsqueeze(1))
-        get_generator = getattr(runner, "_get_sampling_generator", None)
-        generator = get_generator() if get_generator is not None else None
         uniform = torch.rand(
             (K, rows, vocab_size),
             dtype=torch.float32,
             device=runner.device,
-            generator=generator,
+            generator=runner._get_sampling_generator(),
         )
         return temperatures, uniform
 

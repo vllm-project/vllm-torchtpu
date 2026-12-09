@@ -6034,11 +6034,14 @@ class TPUModelRunner(GPUModelRunner):
         from, `[padded_logits_length, vocab]`, when the drafter sampled
         probabilistically (DSparkProposer.gather_draft_probs); None for
         greedy drafting, which the sampler verifies as one-hot."""
-        gather = getattr(getattr(self, "drafter", None), "gather_draft_probs", None)
-        if gather is None:
+        if not (
+            isinstance(self.drafter, DSparkProposer) and self.drafter.probabilistic
+        ):
             return None
         req_ids = self.input_batch.req_ids[cur_start_idx:cur_end_idx]
-        return gather(req_ids, md.draft_lengths_cpu, md.segment_ids.shape[0])
+        return self.drafter.gather_draft_probs(
+            req_ids, md.draft_lengths_cpu, md.segment_ids.shape[0]
+        )
 
     @torch.no_grad()
     def sample_tokens(
@@ -8526,7 +8529,10 @@ class TPUModelRunner(GPUModelRunner):
                         apply_topk_topp=apply_topk_topp,
                     )
                     synchronize_tensors(out)
-                if getattr(self.drafter, "probabilistic", False):
+                if (
+                    isinstance(self.drafter, DSparkProposer)
+                    and self.drafter.probabilistic
+                ):
                     # Probabilistic drafting hands the sampler q as well: a
                     # distinct graph per (topk_candidates, apply_topk_topp).
                     warm_draft_probs = torch.zeros(

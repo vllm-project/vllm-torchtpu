@@ -57,6 +57,7 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
             else RejectionSampler(spec_config, torch.device("cpu"))
         ),
         _stage_timing=MagicMock(),
+        drafter=None,
         _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
         _sampler_topk_candidates=lambda *_args: 0,
         _build_padded_sampling_params=lambda _start, _end, logits: (

@@ -194,7 +194,7 @@ def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False):
     # What stage_h2d_upload touches on the runner.
     p.runner._registered_h2d_sources = set()
     p.runner._unfenced_h2d_sources = []
-    del p.runner._get_sampling_generator  # MagicMock: no device generator
+    p.runner._get_sampling_generator = lambda: None  # no device generator
     return p
 
 
