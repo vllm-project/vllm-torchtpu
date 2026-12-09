@@ -524,8 +524,9 @@ def _build_push_moe_kernel(
         # expert: [dest << 24 | local expert << 16 | rows (S), source row in
         # lhs (S), destination slab row (S)], S = ep * g_local.
         dpairs_sm = next(it)
-        # [unused (g_local + 1), receive rows by local expert (g_local),
-        #  remote rows this TensorCore pushes (1), rows sent (1)].
+        # [visit positions (1), unused (g_local), receive rows by local
+        #  expert (g_local), remote rows this TensorCore pushes (1), rows
+        #  sent (1)].
         dmeta_sm = next(it)
 
         def count(row):
@@ -546,6 +547,9 @@ def _build_push_moe_kernel(
         # instead, where they are read, because that is the end of the
         # kernel and their arithmetic has everything before it to hide in.
         n_visit = count(host.COUNT_VISITS)
+        # No destination visits an expert at or past this position, so every
+        # segment there is empty and the dispatch loops stop at it.
+        n_pos = dmeta_sm[0]
         # lhs_hbm is this shard's own rows sorted by global expert, the
         # source of every dispatch push. The wire never ships the topk
         # weight, so it is not an operand.
@@ -1492,7 +1496,10 @@ def _build_push_moe_kernel(
         else:
             _all_pairs_barrier(ep)
         if tc_dispatch:
-            dispatch_issue(sc_prepush, min(sc_prepush + dispatch_ahead, g_local))
+            dispatch_issue(
+                sc_prepush,
+                jnp.minimum(min(sc_prepush + dispatch_ahead, g_local), n_pos),
+            )
 
         def push_expert(e):
             """Push expert e's remote regions and hop its own-dest region."""
@@ -1568,7 +1575,7 @@ def _build_push_moe_kernel(
                 # computes.
                 ahead = visit_i + sc_prepush + dispatch_ahead
 
-                @pl.when(ahead < g_local)
+                @pl.when(ahead < n_pos)
                 def _():
                     dispatch_issue(ahead, ahead + 1)
 
@@ -1646,7 +1653,7 @@ def _build_push_moe_kernel(
             # Whatever visit positions the loop did not reach -- this shard
             # may visit fewer experts than its peers -- then the sends.
             dispatch_issue(
-                jnp.minimum(n_visit + sc_prepush + dispatch_ahead, g_local), g_local
+                jnp.minimum(n_visit + sc_prepush + dispatch_ahead, n_pos), n_pos
             )
             n_remote = dmeta_sm[2 * g_local + 1]
 

@@ -205,6 +205,10 @@ def test_segments_land_on_the_plans_slab_rows(ep, t_local, g_local, topk, skew):
         np.testing.assert_array_equal(meta[g_local + 1 : 2 * g_local + 1], recv)
         assert meta[2 * g_local + 1] == remote
         assert meta[2 * g_local + 2] == sent == counts.sum()
+        # The dispatch loops stop at meta[0]: no segment at or past it has rows.
+        rows_sh = np.asarray(runs[3]).reshape(ep, g_local)
+        assert meta[0] == (rows_sh > 0).sum(axis=1).max()
+        assert not (seg[meta[0] * ep : S] & 65535).any()
 
 
 def test_to_slots_splits_rows_over_replicas():

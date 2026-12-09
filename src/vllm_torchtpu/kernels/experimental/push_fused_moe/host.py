@@ -199,12 +199,14 @@ def push_dispatch_segments(
     run_start_aligned[d * g_local + e, me] onward), so it moves as ONE DMA.
     Segment entry v * ep + d is d's v-th visited expert:
     seg = [dest << 24 | expert << 16 | rows (S), source row (S),
-    destination slab row (S)], S = ep * g_local. meta = [g_local + 1 unused,
-    receive pair count per local expert (g_local), remote rows sent (1),
-    rows sent (1)]. visit [ep, g_local] is every shard's visit list.
+    destination slab row (S)], S = ep * g_local. meta = [visit positions
+    (1): the most experts any destination visits, so every segment at or past
+    it is empty; g_local unused, receive pair count per local expert
+    (g_local), remote rows sent (1), rows sent (1)]. visit [ep, g_local] is
+    every shard's visit list.
     """
     g_local = e_total // ep
-    seg, visit, _, cnt, recv, d_grid = _segment_grids(
+    seg, visit, _, cnt, recv, d_grid, n_pos = _segment_grids(
         expert_rows_aligned,
         run_start_aligned,
         rows_by_dest,
@@ -215,14 +217,14 @@ def push_dispatch_segments(
     )
     n_remote = jnp.sum(jnp.where(d_grid != me, cnt, 0)).astype(jnp.int32).reshape(1)
     n_sent = jnp.sum(cnt).astype(jnp.int32).reshape(1)
-    # Words [0, g_local] are not read by anyone: they are padding that puts
+    # Words [1, g_local] are not read by anyone: they are padding that puts
     # `recv` at g_local + 1 and the two counts at 2 * g_local + 1 / + 2, the
     # fixed offsets the kernel reads its scalar-prefetched `dmeta_sm` at (and
     # layer.py slices). Dropping them would mean shifting those offsets in
     # the kernel, which this table's consumers were compiled and measured
     # with, so the layout stays as is.
     meta = jnp.concatenate(
-        [jnp.zeros((g_local + 1,), jnp.int32), recv, n_remote, n_sent]
+        [n_pos, jnp.zeros((g_local,), jnp.int32), recv, n_remote, n_sent]
     )
     return seg, meta, visit
 
@@ -237,8 +239,9 @@ def _segment_grids(
     e_total,
     ep,
 ):
-    """(seg, visit, hit_v, cnt, recv, d_grid): the segment table and the
-    (visit position, destination) grids it is built from."""
+    """(seg, visit, hit_v, cnt, recv, d_grid, n_pos): the segment table,
+    the (visit position, destination) grids it is built from, and the most
+    experts any destination visits (i32 [1])."""
     g_local = e_total // ep
     rows_sh = expert_rows_aligned.astype(jnp.int32).reshape(ep, g_local)
     visit, n_visit = jax.vmap(lambda r: expert_visit_list(r, g_local))(rows_sh)
@@ -271,7 +274,8 @@ def _segment_grids(
     recv = lax.dynamic_slice(
         rows_by_dest.astype(jnp.int32), (0, me * g_local), (ep, g_local)
     ).sum(axis=0)
-    return seg, visit, hit_v, cnt, recv, d_grid
+    n_pos = jnp.max(n_visit).astype(jnp.int32).reshape(1)
+    return seg, visit, hit_v, cnt, recv, d_grid, n_pos
 
 
 def push_dispatch_tables(
@@ -298,7 +302,7 @@ def push_dispatch_tables(
     c pushes the positions v with v % 2 == c.
     """
     g_local = e_total // ep
-    seg, visit, hit_v, cnt, recv, d_grid = _segment_grids(
+    seg, visit, hit_v, cnt, recv, d_grid, n_pos = _segment_grids(
         expert_rows_aligned,
         run_start_aligned,
         rows_by_dest,
@@ -334,7 +338,9 @@ def push_dispatch_tables(
     ).sum(axis=1, dtype=jnp.int32)
     counts_sc = jnp.concatenate([counts[:4], jnp.zeros((4,), jnp.int32)])
     # meta as push_dispatch_segments lays it out (see there).
-    meta = jnp.concatenate([jnp.zeros((g_local + 1,), jnp.int32), recv, counts[4:6]])
+    meta = jnp.concatenate(
+        [n_pos, jnp.zeros((g_local,), jnp.int32), recv, counts[4:6]]
+    )
     return seg, meta, visit, my_visit, counts_sc
 
 

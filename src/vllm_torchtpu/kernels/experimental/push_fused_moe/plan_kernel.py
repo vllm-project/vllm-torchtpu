@@ -197,10 +197,11 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
     for j, val in enumerate(sc):
         vec = jnp.where(lane1 == j, val, vec)
     counts_sc = vec
-    # meta = [0 x (g + 1), recv (g), n_remote, n_sent], laid out as in
-    # host.push_dispatch_segments.
+    # meta = [visit positions, 0 x g, recv (g), n_remote, n_sent], laid out
+    # as in host.push_dispatch_segments.
     recv_shift = pltpu.roll(recv, g + 1, 1)
     meta = jnp.where((lane1 > g) & (lane1 <= 2 * g), recv_shift, 0)
+    meta = jnp.where(lane1 == 0, jnp.max(n_visit), meta)
     meta = jnp.where(lane1 == 2 * g + 1, n_remote, meta)
     meta = jnp.where(lane1 == 2 * g + 2, n_sent, meta)
 
