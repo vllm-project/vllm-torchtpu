@@ -1521,7 +1521,7 @@ def test_8core_mtp_kv_only_two_pass_step0_turboquant_4bit_nc_bit_exact(
     monkeypatch: pytest.MonkeyPatch,
     prefill_tokens: int,
 ) -> None:
-    """Verify two-pass MTP draft step 0 (`TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS=1024`)
+    """Verify two-pass MTP draft step 0 (pass 1 over the prefill rows)
     under `kv_cache_dtype="turboquant_4bit_nc"` at `P = 1024, 2048, 4096` across
     8 virtual CPU devices (`DCP=8, interleave=4`):
 

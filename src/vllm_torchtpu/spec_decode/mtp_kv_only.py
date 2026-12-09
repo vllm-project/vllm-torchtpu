@@ -5,8 +5,8 @@ Draft step 0 runs the MTP layer on every row of the target's chunk, but a draft
 token is read from one row per request only (the end of its accepted prefix,
 `last_token_indices`). Every other row still has to leave its MTP KV entry and
 its indexer-K entry behind, because later rows and later steps attend to them,
-yet nothing reads its attention output, MoE output or top-k. With
-`TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS` the proposer splits a large step 0 in two:
+yet nothing reads its attention output, MoE output or top-k. So the proposer
+splits a step 0 with more rows than its loop bucket in two:
 
 * pass 1 (`MtpKvOnlyModel`, this module) runs only what produces the two cache
   entries -- embedding, enorm/hnorm, eh_proj, input norm, then kv_a + kv norm +

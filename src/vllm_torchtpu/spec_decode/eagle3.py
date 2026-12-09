@@ -357,13 +357,12 @@ class Eagle3Proposer:
         # Whether that program is the IndexShare variant, which takes each
         # chunk's saved step-0 top-k rows and installs them in-graph.
         self._mtp_fused_indexshare = False
-        # TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: pass 1 of a two-pass draft step 0
-        # (see mtp_kv_only.py), a compiled program that only writes the MTP
-        # layer's KV and indexer-K caches. Built in load_model; None keeps the
-        # single full step-0 pass.
+        # Pass 1 of a two-pass draft step 0 (see mtp_kv_only.py), a compiled
+        # program that only writes the MTP layer's KV and indexer-K caches.
+        # Built in load_model; None keeps the single full step-0 pass.
         self._mtp_kv_only_model: torch.nn.Module | None = None
-        # The gate it runs under: the flag, raised above the largest loop
-        # bucket (see _build_mtp_kv_only_model). 0 while not built.
+        # The smallest step-0 token count it runs at: one above the largest
+        # loop bucket (see _build_mtp_kv_only_model). 0 while not built.
         self._mtp_kv_only_min_tokens = 0
         # A two-pass chunk's draft steps 0..K-1 with their LM heads as one
         # compiled program (`_build_mtp_fused_draft`), whether it has run once,
@@ -1004,20 +1003,19 @@ class Eagle3Proposer:
             self._mtp_set_skip_topk(False)
 
     def _build_mtp_kv_only_model(self) -> None:
-        """Build pass 1 of the two-pass draft step 0, when asked for.
+        """Build pass 1 of the two-pass draft step 0.
 
-        `TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS` > 0 splits a large step 0 into a
-        KV-only pass over every row (`MtpKvOnlyModel`) and the full layer on
-        one row per request (see `_two_pass_step0`). Only a single-layer DSA
-        MTP draft that owns its KV cache qualifies; PCP localizes the gather
+        A chunk whose padded step-0 token count is above the largest loop
+        bucket runs a KV-only pass over every row (`MtpKvOnlyModel`) and the
+        full layer on one row per request (see `_two_pass_step0`): its shape
+        alone decides (`_use_kv_only_two_pass`). Only a single-layer DSA MTP
+        draft that owns its KV cache qualifies; PCP localizes the gather
         indices per rank, which pass 2's row selection does not model. A draft
         that does not qualify, or a program that cannot be built, keeps the
         single full pass.
         """
         self._mtp_kv_only_model = None
         self._mtp_kv_only_min_tokens = 0
-        if envs.TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS <= 0:
-            return
         reason = None
         if self.speculative_config.method != "mtp":
             reason = f"the draft method is {self.speculative_config.method!r}"
@@ -1067,29 +1065,16 @@ class Eagle3Proposer:
                 reason = f"{sorted(missing)} are not draft attention layers"
                 self._mtp_kv_only_model = None
         if reason is not None:
-            logger.warning(
-                "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS=%d is set, but %s; draft "
-                "step 0 keeps the single full pass.",
-                envs.TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS,
+            logger.info(
+                "MTP draft step 0 keeps the single full pass: %s.",
                 reason,
             )
             return
-        min_tokens = envs.TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS
-        max_loop_bucket = self._max_loop_bucket()
-        if min_tokens <= max_loop_bucket:
-            # A step 0 of at most `max_loop_bucket` tokens is also a loop-step
-            # shape: the warmup's single-request specs at those sizes are what
-            # warm the draft at p = T, and two-pass would run it at a smaller
-            # p instead. It would save nearly nothing there anyway (pass 2
-            # runs at p ~ T), so keep those sizes on the single pass.
-            logger.warning(
-                "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS=%d is not above the largest "
-                "draft loop bucket (%d); the two-pass step 0 starts at %d tokens.",
-                min_tokens,
-                max_loop_bucket,
-                max_loop_bucket + 1,
-            )
-            min_tokens = max_loop_bucket + 1
+        # A step 0 of at most `max_loop_bucket` tokens is also a loop-step
+        # shape: the warmup's single-request specs at those sizes are what warm
+        # the draft at p = T, and two-pass would run it at a smaller p instead.
+        # It would save nearly nothing there anyway (pass 2 runs at p ~ T).
+        min_tokens = self._max_loop_bucket() + 1
         self._mtp_kv_only_min_tokens = min_tokens
         logger.info(
             "MTP draft step 0 of chunks with >= %d tokens runs a KV-only pass "
@@ -2278,8 +2263,8 @@ class Eagle3Proposer:
         # IndexShare: each chunk's step-0 top-k rows, saved right after its
         # compaction (see _mtp_compact_and_save).
         saved_topk_per_chunk: list[list[torch.Tensor]] = []
-        # Two-pass chunks (TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS): the
-        # one-query-per-request inputs pass 2 built, reused by the loop steps.
+        # Two-pass chunks: the one-query-per-request inputs pass 2 built,
+        # reused by the loop steps.
         pass2_loop_inputs: dict[int, tuple] = {}
         # Chunks whose K draft tokens the fused draft program made
         # (`_run_mtp_fused_draft`); the loop below skips them.
@@ -2340,9 +2325,9 @@ class Eagle3Proposer:
             if self._use_kv_only_two_pass(
                 chunk, input_ids.shape[0], last_token_indices.shape[0]
             ):
-                # TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: KV-only pass over every
-                # row, then the full layer on the per-request rows only; its
-                # outputs are already the [p] carries.
+                # KV-only pass over every row, then the full layer on the
+                # per-request rows only; its outputs are already the [p]
+                # carries.
                 if is_default_layout:
                     owner_mask = last_token_indices
                     safe_gather_indices = last_token_indices

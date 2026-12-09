@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Two-pass MTP draft step 0 (TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS).
+"""Two-pass MTP draft step 0 (a step 0 with more rows than its loop bucket).
 
 CPU tests of the proposer side: when the two-pass path is taken, the narrowed
 pass-2 metadata, and that a propose with the flag on leaves the same draft
@@ -60,7 +60,6 @@ def _make_proposer(method: str = "mtp") -> Eagle3Proposer:
 
 
 def _gating_proposer(monkeypatch, *, min_tokens=8, lockstep=False, target_md=True):
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", min_tokens)
     proposer = _make_proposer()
     proposer._mtp_kv_only_model = object()
     proposer._mtp_kv_only_min_tokens = min_tokens
@@ -78,7 +77,7 @@ def _gating_proposer(monkeypatch, *, min_tokens=8, lockstep=False, target_md=Tru
         ({}, 8, 4, True),  # exactly the gate
         ({}, 7, 4, False),  # below the gate
         ({"min_tokens": 4}, 4, 4, False),  # nothing to drop: T == p
-        ({"min_tokens": 0}, 4096, 16, False),  # flag off
+        ({"min_tokens": 0}, 4096, 16, False),  # pass 1 not built
         ({"lockstep": True}, 16, 4, False),  # EP-DP dummy replay
         ({"target_md": False}, 16, 4, False),  # dummy chunk / no target md
     ],
@@ -94,8 +93,7 @@ def test_use_kv_only_two_pass_needs_the_program(monkeypatch):
     assert proposer._use_kv_only_two_pass(object(), 4096, 16) is False
 
 
-def _build_proposer(monkeypatch, *, min_tokens=1024, method="mtp"):
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", min_tokens)
+def _build_proposer(monkeypatch, *, method="mtp"):
     proposer = _make_proposer(method)
     proposer.draft_model = object()
     proposer.draft_vllm_config = object()
@@ -146,12 +144,14 @@ def _patch_builder(monkeypatch, reason=None, raises=False):
     return built
 
 
-def test_build_kv_only_model_off_by_default(monkeypatch):
-    proposer = _build_proposer(monkeypatch, min_tokens=0)
+def test_build_kv_only_model_builds_without_a_switch(monkeypatch):
+    """Pass 1 is built for every draft that qualifies; no environment word."""
+    proposer = _build_proposer(monkeypatch)
     built = _patch_builder(monkeypatch)
     proposer._build_mtp_kv_only_model()
-    assert proposer._mtp_kv_only_model is None
-    assert built == []
+    assert proposer._mtp_kv_only_model is not None
+    assert len(built) == 1
+    assert not hasattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS")
 
 
 def test_build_kv_only_model_builds_with_draft_config_and_own_prefix(monkeypatch):
@@ -160,10 +160,10 @@ def test_build_kv_only_model_builds_with_draft_config_and_own_prefix(monkeypatch
     logs = _record_logs(monkeypatch)
     proposer._build_mtp_kv_only_model()
     assert proposer._mtp_kv_only_model is not None
-    # Above every loop bucket: the gate is the flag, as set.
-    assert proposer._mtp_kv_only_min_tokens == 1024
+    # One above the largest loop bucket (32 for max_num_reqs 32).
+    assert proposer._mtp_kv_only_min_tokens == 33
     assert [lvl for lvl, _ in logs] == ["info"]
-    assert ">= 1024 tokens" in logs[0][1]
+    assert ">= 33 tokens" in logs[0][1]
     (kwargs,) = built
     assert kwargs["vllm_config"] is proposer.draft_vllm_config
     assert kwargs["mtp"] is proposer.draft_model
@@ -171,25 +171,18 @@ def test_build_kv_only_model_builds_with_draft_config_and_own_prefix(monkeypatch
     assert kwargs["prefix"] == "mtp_prefill_kv_only"
 
 
-@pytest.mark.parametrize("min_tokens", [1, 16, 32])
-def test_build_kv_only_model_raises_the_gate_above_the_loop_buckets(
-    monkeypatch, min_tokens
-):
-    """A step 0 no larger than the largest loop bucket keeps the single pass:
-    the warmup's single-request specs at those sizes warm the draft at p = T."""
-    proposer = _build_proposer(monkeypatch, min_tokens=min_tokens)
+def test_two_pass_gate_is_the_step_shape(monkeypatch):
+    """A step 0 no larger than the largest loop bucket keeps the single pass
+    (the warmup's single-request specs at those sizes warm the draft at
+    p = T); above it, any step with more rows than its loop bucket splits."""
+    proposer = _build_proposer(monkeypatch)
     _patch_builder(monkeypatch)
-    logs = _record_logs(monkeypatch)
     proposer._build_mtp_kv_only_model()
-    assert proposer._mtp_kv_only_model is not None
-    assert proposer._mtp_kv_only_min_tokens == 33
-    ((lvl, msg), (lvl2, msg2)) = logs
-    assert lvl == "warning" and "largest draft loop bucket (32)" in msg
-    assert lvl2 == "info" and ">= 33 tokens" in msg2
     proposer._dp_lockstep_sharded = lambda: False
     proposer._target_draft_attn_metadata = lambda chunk: {DRAFT_LAYER: object()}
     assert proposer._use_kv_only_two_pass(object(), 32, 1) is False
     assert proposer._use_kv_only_two_pass(object(), 64, 1) is True
+    assert proposer._use_kv_only_two_pass(object(), 64, 64) is False
 
 
 @pytest.mark.parametrize(
@@ -230,8 +223,8 @@ def test_build_kv_only_model_refusals_keep_the_single_pass(monkeypatch, setup):
     if setup != "not_draft_layers":
         assert built == []
     # The log says why, and never claims the two-pass step 0 is active.
-    assert logs[-1][0] == "warning" and "keeps the single full pass" in logs[-1][1]
-    assert not any(lvl == "info" for lvl, _ in logs)
+    assert "keeps the single full pass" in logs[-1][1]
+    assert not any("runs a KV-only pass" in msg for _, msg in logs)
     if setup == "lockstep":
         assert "EP-DP lockstep" in logs[-1][1]
 
@@ -720,7 +713,6 @@ def _run(
         proposer._mtp_fused_loop_sizes = None
         proposer._mtp_fused_loop_warm = False
 
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", GATE)
     kv_only = _ToyKvOnly(world)
     proposer._mtp_kv_only_model = kv_only if two_pass else None
     proposer._mtp_kv_only_min_tokens = GATE if two_pass else 0
@@ -798,7 +790,6 @@ def test_two_pass_step0_matches_the_single_pass(
 
 
 def test_two_pass_step0_is_not_taken_below_the_gate(monkeypatch):
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", 32)
     proposer = _make_proposer()
     proposer._mtp_kv_only_model = object()
     proposer._mtp_kv_only_min_tokens = 32
