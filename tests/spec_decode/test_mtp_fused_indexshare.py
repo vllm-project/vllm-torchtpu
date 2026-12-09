@@ -57,6 +57,7 @@ def _loop(table, num_steps=2):
     loop.vocab_parallel_argmax = None
     loop.first_step = 1
     loop.index_share = False
+    loop.step0_from_fusion = False
     return loop, mtp
 
 
@@ -552,6 +553,7 @@ def _first_step_loop(table, num_steps, index_share):
     loop.vocab_parallel_argmax = None
     loop.first_step = 0
     loop.index_share = index_share
+    loop.step0_from_fusion = False
     return loop, mtp
 
 
@@ -605,4 +607,35 @@ def test_first_step_one_is_the_loop_as_before():
         torch.zeros(2, 16),
         mtp.seq_lens,
     )
+    assert [(s, skip) for s, skip, *_ in mtp.log] == [(1, True), (2, True)]
+
+
+def test_step0_from_fusion_starts_step0_at_the_decoder_layer(monkeypatch):
+    """With step0_from_fusion, step 0 runs mtp_layer_from_fusion on the
+    hidden_states it is given (the KV-only pass's fused rows); steps 1.. run
+    the draft forward on step 0's carry."""
+    import vllm_torchtpu.spec_decode.mtp_kv_only as kv_only
+
+    table = torch.full((8, 4), -1, dtype=torch.int32)
+    loop, mtp = _first_step_loop(table, num_steps=3, index_share=True)
+    loop.step0_from_fusion = True
+    seen = []
+
+    def from_fusion(m, positions, fused):
+        assert m is mtp
+        seen.append((positions.tolist(), fused.clone(), m.skip_topk))
+        return fused * 2, fused * 3
+
+    monkeypatch.setattr(kv_only, "mtp_layer_from_fusion", from_fusion)
+    mtp.seq_lens = torch.ones(2, dtype=torch.int32)
+    fused = torch.arange(32.0).view(2, 16)
+    loop(
+        torch.zeros(2, dtype=torch.int32),
+        torch.tensor([4, 6], dtype=torch.int32),
+        fused,
+        mtp.seq_lens,
+    )
+    assert len(seen) == 1 and seen[0][0] == [4, 6] and seen[0][2] is False
+    assert torch.equal(seen[0][1], fused)
+    # The draft forward ran for steps 1 and 2 only, under skip_topk.
     assert [(s, skip) for s, skip, *_ in mtp.log] == [(1, True), (2, True)]

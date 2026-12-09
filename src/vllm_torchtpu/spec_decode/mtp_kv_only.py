@@ -739,6 +739,27 @@ class _KvOnlyWriteOp:
         return self.mla_layer.layer_name, self.indexer_op.k_cache.prefix
 
 
+def mtp_layer_fusion(
+    mtp: Any,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+) -> tuple[nn.Module, torch.Tensor]:
+    """The MTP decoder layer and its input: the prefix of
+    `DeepSeekMultiTokenPredictor.forward` -> `DeepSeekMultiTokenPredictorLayer
+    .forward` up to the `mtp_block` call (the embedding, its position-0 mask,
+    enorm, hnorm and eh_proj), at draft step 0."""
+    layer = _single_mtp_layer(mtp)
+    assert layer is not None
+    inputs_embeds = mtp.model.embed_tokens(input_ids)
+    # masking inputs at position 0, as not needed by MTP
+    inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+    inputs_embeds = layer.enorm(inputs_embeds)
+    previous_hidden_states = layer.hnorm(hidden_states)
+    hidden = layer.eh_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
+    return layer, hidden
+
+
 def mtp_layer_input(
     mtp: Any,
     input_ids: torch.Tensor,
@@ -749,15 +770,29 @@ def mtp_layer_input(
     `DeepSeekMultiTokenPredictor.forward` -> `DeepSeekMultiTokenPredictorLayer
     .forward` -> `DeepseekV2DecoderLayer.forward` (residual None) up to the
     `self_attn` call, at draft step 0."""
+    layer, hidden = mtp_layer_fusion(mtp, input_ids, positions, hidden_states)
+    return layer, layer.mtp_block.input_layernorm(hidden)
+
+
+def mtp_layer_from_fusion(
+    mtp: Any, positions: torch.Tensor, fused: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`DeepSeekMultiTokenPredictorLayer.forward` from its `mtp_block` call
+    on, given the layer input `mtp_layer_fusion` made: `(hidden, the
+    shared_head of it)`, the draft forward's two outputs. Pass 2 of a two-pass
+    step 0 starts here on rows pass 1 already fused."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
     layer = _single_mtp_layer(mtp)
     assert layer is not None
-    inputs_embeds = mtp.model.embed_tokens(input_ids)
-    # masking inputs at position 0, as not needed by MTP
-    inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
-    inputs_embeds = layer.enorm(inputs_embeds)
-    previous_hidden_states = layer.hnorm(hidden_states)
-    hidden = layer.eh_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
-    return layer, layer.mtp_block.input_layernorm(hidden)
+    hidden_states, residual = layer.mtp_block(
+        positions=positions, hidden_states=fused, residual=None
+    )
+    hidden_states = residual + hidden_states
+    if layer.mtp_block.use_sequence_parallel_moe:
+        hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
+        hidden_states = hidden_states[: positions.shape[0]]
+    return hidden_states, layer.shared_head(hidden_states)
 
 
 @support_torch_compile(dynamic_arg_dims=MTP_KV_ONLY_DYNAMIC_ARG_DIMS)
@@ -793,6 +828,9 @@ class MtpKvOnlyModel(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        _, attn_input = mtp_layer_input(self.mtp, input_ids, positions, hidden_states)
-        return self._write(positions, attn_input)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Writes every row's caches; returns k_pe and the rows' layer input
+        (`mtp_layer_fusion`), which pass 2 starts from."""
+        layer, fused = mtp_layer_fusion(self.mtp, input_ids, positions, hidden_states)
+        attn_input = layer.mtp_block.input_layernorm(fused)
+        return self._write(positions, attn_input), fused

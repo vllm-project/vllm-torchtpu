@@ -439,6 +439,89 @@ def test_mtp_layer_input_matches_the_upstream_prefix():
     assert torch.equal(got, capture.seen)
 
 
+class _AddRmsNorm(_RmsNorm):
+    """The fused add + RMSNorm the decoder layer's post-attention norm is."""
+
+    def forward(self, x, residual):
+        residual = (x.float() + residual.float()).to(x.dtype)
+        return super().forward(residual), residual
+
+
+class _AttnStandIn(torch.nn.Module):
+    def __init__(self, n, gen):
+        super().__init__()
+        self.w = (0.1 * torch.randn(n, n, generator=gen)).bfloat16()
+
+    def forward(self, positions, hidden_states, *_args):
+        return (hidden_states.float() @ self.w.float()).to(hidden_states.dtype) + (
+            positions.unsqueeze(-1).to(hidden_states.dtype) * 0.01
+        )
+
+
+class _MlpStandIn(torch.nn.Module):
+    def forward(self, hidden_states):
+        return torch.tanh(hidden_states.float()).to(hidden_states.dtype) * 2
+
+
+def _upstream_mtp_full(vocab=64, hidden=32, seed=0):
+    """`_upstream_mtp` with the whole layer: upstream forwards for the
+    predictor, the MTP layer and the decoder layer, stand-ins for attention,
+    MLP, norms and the shared head."""
+    from vllm.model_executor.models.deepseek_mtp import (
+        DeepSeekMultiTokenPredictorLayer,
+    )
+
+    mtp, _ = _upstream_mtp(vocab, hidden, seed)
+    gen = torch.Generator().manual_seed(seed + 1)
+    layer = mtp.model.layers["78"]
+    block = layer.mtp_block
+    block.self_attn = _AttnStandIn(hidden, gen)
+    block.post_attention_layernorm = _AddRmsNorm(hidden, gen)
+    block.mlp = _MlpStandIn()
+    block.routed_scaling_factor = 1.0
+    block.layer_idx = 78
+    layer.shared_head = _RmsNorm(hidden, gen)
+    assert type(layer).forward is DeepSeekMultiTokenPredictorLayer.forward
+    return mtp
+
+
+def test_mtp_layer_from_fusion_matches_the_upstream_forward():
+    """Pass 2 started on pass 1's fused rows (mtp_layer_fusion, then
+    mtp_layer_from_fusion) returns what the upstream draft forward returns on
+    those rows, bit for bit."""
+    mtp = _upstream_mtp_full()
+    gen = torch.Generator().manual_seed(5)
+    input_ids = torch.randint(0, 64, (12,), generator=gen)
+    positions = torch.tensor([0, 1, 2, 3, 0, 1, 7, 8, 9, 10, 0, 5])
+    hidden = torch.randn(12, 32, generator=gen).bfloat16()
+    with torch.no_grad():
+        want = mtp.model(input_ids, positions, hidden, None, 0)
+        _, fused = mtp_kv_only.mtp_layer_fusion(mtp, input_ids, positions, hidden)
+        rows = torch.tensor([3, 5, 11])
+        got_rows = mtp_kv_only.mtp_layer_from_fusion(mtp, positions[rows], fused[rows])
+        got = mtp_kv_only.mtp_layer_from_fusion(mtp, positions, fused)
+    for w, g in zip(want, got):
+        assert torch.equal(w, g)
+    # The rows alone (pass 2's form): the layer is row-wise in this stand-in.
+    for w, g in zip(want, got_rows):
+        assert torch.equal(w[rows], g)
+
+
+def test_mtp_layer_from_fusion_control_unfused_rows_differ():
+    """Fault injection: the decoder layer handed the attention input (after
+    input_layernorm) instead of the fused rows gives other outputs."""
+    mtp = _upstream_mtp_full()
+    gen = torch.Generator().manual_seed(5)
+    input_ids = torch.randint(0, 64, (12,), generator=gen)
+    positions = torch.arange(12)
+    hidden = torch.randn(12, 32, generator=gen).bfloat16()
+    with torch.no_grad():
+        want = mtp.model(input_ids, positions, hidden, None, 0)
+        _, normed = mtp_kv_only.mtp_layer_input(mtp, input_ids, positions, hidden)
+        got = mtp_kv_only.mtp_layer_from_fusion(mtp, positions, normed)
+    assert not torch.equal(want[0], got[0])
+
+
 # ---------------------------------------------------------------------------
 # Support check
 # ---------------------------------------------------------------------------
