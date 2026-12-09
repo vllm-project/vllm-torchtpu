@@ -1,0 +1,215 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Pallas pack of KV pages into block-major staging rows.
+
+Computes exactly `staging.at[rows].set(<row-major bytes of every page>)`
+(`offload.raiden_staging.make_pack_fn`), one grid step per pair: the pages of
+block `blocks[i]` are DMA'd into VMEM, laid into the row in VMEM and the row
+is written to `staging[rows[i]]` (aliased in place). XLA's lowering of the
+same program gathers every page, relayouts and concatenates them into an
+`(n, row)` intermediate, retiles it and scatters it with a while loop.
+
+In VMEM a staging row is viewed as int32 `(row_bytes // 512, 128)`: one word
+holds 4 consecutive int8 rows at a lane (Mosaic `ref.bitcast`). Per pool:
+
+- "copy": 8-bit pages `(..., 4, 128)`. The int32 view of the page is already
+  the int32 view of its row-major bytes; copied word for word.
+- "spread": 8-bit pages `(..., 4, 128 * J)`, `J % 4 == 0`. A page word holds
+  the 4 sublane bytes `b` of one lane; the row-major bytes put lane groups
+  `j` of one `b` side by side, so each output word gathers byte `b` of 4
+  page words (shifts and masks).
+- "xla": anything else; XLA builds those pages' row bytes (the reference
+  path) and the kernel copies them in. Consecutive such pools form one span.
+"""
+
+from __future__ import annotations
+
+import functools
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+_LANES = 128
+_WORD_BYTES = 4 * _LANES  # one int32 row of the staging view
+# Two buffers of the pages and two of the row, plus headroom.
+_VMEM_HEADROOM = 8 << 20
+VMEM_LIMIT_BYTES = 56 << 20
+
+
+@dataclass(frozen=True)
+class _Pool:
+    kind: str  # "copy" | "spread" | "xla"
+    block_shape: tuple[int, ...]  # (split, *page dims)
+    word_offset: int  # row offset in the int32 view
+    words: int  # int32 rows of the page
+
+
+@dataclass(frozen=True)
+class _Span:
+    pools: tuple[int, ...]  # consecutive "xla" pools
+    word_offset: int
+    words: int
+
+
+@dataclass(frozen=True)
+class PackPlan:
+    pools: tuple[_Pool, ...]
+    spans: tuple[_Span, ...]
+    row_words: int
+    payload_words: int
+
+
+def _kind(page: tuple[int, ...], itemsize: int) -> str:
+    if itemsize != 1 or len(page) < 2 or page[-2] != 4 or page[-1] % _LANES:
+        return "xla"
+    j = page[-1] // _LANES
+    if j == 1:
+        return "copy"
+    return "spread" if j % 4 == 0 else "xla"
+
+
+def make_plan(layout) -> PackPlan | None:
+    """The kernel's plan for a `StagingLayout`, None when it cannot run it."""
+    if (
+        layout.row_bytes % _WORD_BYTES
+        or 4 * layout.row_bytes + _VMEM_HEADROOM > VMEM_LIMIT_BYTES
+    ):
+        return None
+    pools, spans, run = [], [], []
+    for idx, (geom, off, page) in enumerate(
+        zip(layout.pools, layout.offsets, layout.page_bytes)
+    ):
+        if off % _WORD_BYTES or page % _WORD_BYTES:
+            return None
+        split = geom.split(layout.num_blocks)
+        kind = _kind(tuple(geom.shape[1:]), geom.itemsize)
+        pools.append(
+            _Pool(
+                kind,
+                (split,) + tuple(geom.shape[1:]),
+                off // _WORD_BYTES,
+                page // _WORD_BYTES,
+            )
+        )
+        if kind == "xla":
+            run.append(idx)
+        if run and (kind != "xla" or idx == len(layout.pools) - 1):
+            first, last = pools[run[0]], pools[run[-1]]
+            spans.append(
+                _Span(
+                    tuple(run),
+                    first.word_offset,
+                    last.word_offset + last.words - first.word_offset,
+                )
+            )
+            run = []
+    return PackPlan(
+        tuple(pools),
+        tuple(spans),
+        layout.row_bytes // _WORD_BYTES,
+        layout.payload_bytes // _WORD_BYTES,
+    )
+
+
+def _words(ref):
+    """An 8-bit `(..., 4k, lanes)` VMEM ref as int32 `(rows, lanes)`."""
+    ref = ref.bitcast(jnp.int32)
+    return ref.reshape(-1, ref.shape[-1])
+
+
+def _spread(src, out, base: int, j: int):
+    """`src` int32 `(L, 128 * j)` page words -> `out` rows `base + ...`.
+
+    Row-major byte `a*4C + b*C + c` (C = 128 j) is staging row
+    `a*4j + b*j + c // 128`, so int32 row `a*j + b*(j//4) + k` takes byte `b`
+    of page words `(a, (4k + t)*128 + lane)` as its byte `t`.
+    """
+    rows = src.shape[0]
+    for k in range(j // 4):
+        words = [src[:, pl.ds((4 * k + t) * _LANES, _LANES)] for t in range(4)]
+        for b in range(4):
+            val = None
+            for t, w in enumerate(words):
+                byte = jax.lax.shift_right_logical(w, 8 * b) & 0xFF
+                byte = jax.lax.shift_left(byte, 8 * t) if t else byte
+                val = byte if val is None else val | byte
+            out[pl.ds(base + b * (j // 4) + k, rows, stride=j), :] = val
+
+
+def _kernel(plan: PackPlan, blocks_ref, rows_ref, *refs):
+    n_pools, n_spans = len(plan.pools), len(plan.spans)
+    pool_refs = refs[1 : 1 + n_pools]
+    span_refs = refs[1 + n_pools : 1 + n_pools + n_spans]
+    out = _words(refs[1 + n_pools + n_spans].at[0])
+    i = pl.program_id(0)
+    prev = jnp.maximum(i - 1, 0)
+    # A repeat of the previous pair keeps its row block (same output index).
+    fresh = (i == 0) | (blocks_ref[i] != blocks_ref[prev])
+    fresh |= rows_ref[i] != rows_ref[prev]
+    pl.when(fresh)(functools.partial(_fill, plan, pool_refs, span_refs, out))
+
+
+def _fill(plan: PackPlan, pool_refs, span_refs, out):
+    for pool, ref in zip(plan.pools, pool_refs):
+        if pool.kind == "copy":
+            out[pl.ds(pool.word_offset, pool.words), :] = _words(ref)[...]
+        elif pool.kind == "spread":
+            src = _words(ref)
+            _spread(src, out, pool.word_offset, src.shape[1] // _LANES)
+    for span, ref in zip(plan.spans, span_refs):
+        out[pl.ds(span.word_offset, span.words), :] = _words(ref.at[0])[...]
+    pad = plan.row_words - plan.payload_words
+    if pad:
+        out[pl.ds(plan.payload_words, pad), :] = jnp.zeros((pad, _LANES), jnp.int32)
+
+
+def pack(plan: PackPlan, staging, pools, blocks, rows, span_bytes, interpret=False):
+    """`staging` with row `rows[i]` <- every page of block `blocks[i]`.
+
+    `span_bytes[s]`: `(n, words * 512 // 128, 128)` int8 row bytes of
+    `plan.spans[s]`'s pools (XLA-built). `staging` is aliased to the output.
+    Repeated consecutive pairs are fetched and written once.
+    """
+    n = blocks.shape[0]
+
+    def pool_spec(pool: _Pool):
+        zeros = (0,) * (len(pool.block_shape) - 1)
+        return pl.BlockSpec(pool.block_shape, lambda i, b, r: (b[i],) + zeros)
+
+    in_specs = [pl.BlockSpec(memory_space=pl.ANY)]
+    in_specs += [pool_spec(p) for p in plan.pools]
+    in_specs += [
+        pl.BlockSpec((1,) + s.shape[1:], lambda i, b, r: (i, 0, 0)) for s in span_bytes
+    ]
+    row_shape = (1,) + staging.shape[1:]
+    return pl.pallas_call(
+        functools.partial(_kernel, plan),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(n,),
+            in_specs=in_specs,
+            out_specs=pl.BlockSpec(row_shape, lambda i, b, r: (r[i], 0, 0)),
+        ),
+        out_shape=jax.ShapeDtypeStruct(staging.shape, staging.dtype),
+        input_output_aliases={2: 0},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=VMEM_LIMIT_BYTES,
+        ),
+        name="raiden_staging_pack_rows",
+        interpret=interpret,
+    )(blocks, rows, staging, *pools, *span_bytes)

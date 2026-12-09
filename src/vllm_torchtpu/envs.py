@@ -279,6 +279,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
+    TPU_RAIDEN_STAGING_PACK_KERNEL: bool = False
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
@@ -2182,6 +2183,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # after its finish response (pipeline producers always do).
     "TPU_RAIDEN_STAGE3_REGISTER_AHEAD": env_bool(
         "TPU_RAIDEN_STAGE3_REGISTER_AHEAD", default=True
+    ),
+    # Pack Raiden staging rows with the Pallas kernel (kernels/staging_pack.py)
+    # instead of XLA's gather + scatter; same bytes.
+    "TPU_RAIDEN_STAGING_PACK_KERNEL": env_bool(
+        "TPU_RAIDEN_STAGING_PACK_KERNEL", default=False
     ),
     # Seconds, bounded by TPU_P2P_WAIT_PULL_TIMEOUT downstream.
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S": env_float(

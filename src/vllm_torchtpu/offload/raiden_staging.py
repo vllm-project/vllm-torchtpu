@@ -235,8 +235,11 @@ def bucket_lengths(max_pairs: int) -> list[int]:
     return out
 
 
-def pad_pairs(src: Sequence[int], dst: Sequence[int]) -> tuple[list[int], list[int]]:
-    """Pads index pairs to a bucket by repeating the first pair.
+def pad_pairs(
+    src: Sequence[int], dst: Sequence[int], repeat_last: bool = False
+) -> tuple[list[int], list[int]]:
+    """Pads index pairs to a bucket by repeating the first pair (the last
+    with `repeat_last`: the pack kernel skips a repeat of the previous pair).
 
     A repeated pair writes the same bytes to the same place again, so the
     padded copy has exactly the effect of the unpadded one (no pad target
@@ -245,7 +248,8 @@ def pad_pairs(src: Sequence[int], dst: Sequence[int]) -> tuple[list[int], list[i
     assert len(src) == len(dst) and src, (len(src), len(dst))
     n = bucket_len(len(src))
     pad = n - len(src)
-    return list(src) + [src[0]] * pad, list(dst) + [dst[0]] * pad
+    i = -1 if repeat_last else 0
+    return list(src) + [src[i]] * pad, list(dst) + [dst[i]] * pad
 
 
 def _require_positive_int(name: str, value: Any) -> int:
@@ -385,10 +389,38 @@ def _from_bytes(b, n: int, pool: PoolGeometry, split: int):
     return jax.lax.bitcast_convert_type(b.reshape(shape), dtype)
 
 
-def make_pack_fn(layout: StagingLayout) -> Callable:
+def make_pack_fn(layout: StagingLayout, kernel: bool = False) -> Callable:
     """`(staging, pools, blocks, rows) -> staging'`: row `rows[i]` of the
-    staging buffer gets every page of block `blocks[i]`, in layout order."""
+    staging buffer gets every page of block `blocks[i]`, in layout order.
+
+    `kernel`: the same bytes from the Pallas pack (`kernels.staging_pack`)
+    when it supports the layout."""
     import jax.numpy as jnp
+
+    plan = None
+    if kernel:
+        from vllm_torchtpu.kernels import staging_pack
+
+        plan = staging_pack.make_plan(layout)
+        if plan is None:
+            logger.warning(
+                "Staging pack kernel does not support layout %s; using XLA",
+                layout.signature(),
+            )
+
+    def pack_kernel(staging, pools, blocks, rows):
+        n = blocks.shape[0]
+        spans = []
+        for span in plan.spans:
+            parts = []
+            for idx in span.pools:
+                split = layout.pools[idx].split(layout.num_blocks)
+                parts.append(_to_bytes(pools[idx][_expand(blocks, split)], n))
+            spans.append(jnp.concatenate(parts, axis=1).reshape(n, -1, STAGING_LANES))
+        return staging_pack.pack(plan, staging, pools, blocks, rows, spans)
+
+    if plan is not None:
+        return pack_kernel
 
     def pack(staging, pools, blocks, rows):
         n = blocks.shape[0]
@@ -488,7 +520,9 @@ def _device_programs(layout: StagingLayout):
     import torch
     from torch_tpu._internal import pallas
 
-    pack_fn = make_pack_fn(layout)
+    from vllm_torchtpu import envs
+
+    pack_fn = make_pack_fn(layout, kernel=envs.TPU_RAIDEN_STAGING_PACK_KERNEL)
     unpack_fn = make_unpack_fn(layout)
     tag = layout.signature()
 
@@ -578,12 +612,17 @@ class StagingBuffer:
             raise ValueError("a pack writes each row once")
         import torch
 
+        from vllm_torchtpu import envs
+
         run_pack, _ = self._programs(self.layout)
         chunk = self.max_chunk_pairs
+        repeat_last = envs.TPU_RAIDEN_STAGING_PACK_KERNEL
         with torch.no_grad():
             for start in range(0, len(blocks), chunk):
                 blocks_p, rows_p = pad_pairs(
-                    blocks[start : start + chunk], rows[start : start + chunk]
+                    blocks[start : start + chunk],
+                    rows[start : start + chunk],
+                    repeat_last=repeat_last,
                 )
                 run_pack(
                     self.tensor,
