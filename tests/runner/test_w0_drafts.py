@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: Apache-2.0
+"""q38 W0: the cut key's drafts part (Flash lever (a), runner/w0_drafts.py):
+its call form bound by role, its pairing with part 0, its static packs and
+experts, the drafts call's step inputs and seeds, and the served step's
+drafts in place of the stock drafter (the stock drafter on every other
+step)."""
+
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from torch import nn
+
+from vllm_torchtpu.runner import w0_drafts as wd
+from vllm_torchtpu.runner import w0_interface as wi
+from vllm_torchtpu.runner import w0_step
+
+R, ROWS, W = 4, 16, 6
+
+
+def _call_form():
+    c = [
+        ("out.streams", "carried", [ROWS, 8], "bfloat16"),
+        ("qsa.sink", "carried", [ROWS, W], "int32"),
+        ("dr.tokens", "seed", [ROWS], "int32"),
+        ("dr.last", "seed", [R], "int32"),
+        ("dr.rejected", "seed", [R], "int32"),
+        ("pool", "pool", [3, 512, 1, 4, 256], "float8_e4m3fn"),
+        ("serve:static#p1", "table", [128], "int32"),
+        ("serve:static#p2", "table", [128], "int32"),
+        ("live_rows", "step", [2], "int32"),
+        ("qsa_fill_ctx", "step", [R], "int32"),
+        ("dqsa_fill_pairs", "step", [1, R, 5], "int32"),
+        ("dr.embed", "bind", [16, 8], "bfloat16"),
+        ("dr.fill_scales", "bind", [2], "float32"),
+        ("win:draft", "weight", [8, 8], "bfloat16"),
+        ("w13:draft#0", "expert", [2, 3], "float32"),
+        ("blk.after#p1", "scratch", [4], "int32"),
+        ("plant:draft", "plant", [2], "int32"),
+        ("check:zero", "zero", [1], "uint32"),
+    ]
+    return [
+        {"arg": a, "role": r, "operands": [a], "shape": s, "dtype": d}
+        for a, r, s, d in c
+    ]
+
+
+def _side(**inputs):
+    base = {
+        "call_form": _call_form(),
+        "rev": "abc",
+        "jax": "0.11",
+        "jaxlib": "0.11",
+        "libtpu": "0.0.50",
+        "fori_patch": True,
+        "cmp_target_hardware": "v7x",
+        "part0_key": "K0",
+    }
+    base.update(inputs)
+    return {
+        "key": "K1",
+        "inputs": base,
+        "outputs": ["dr.drafts", "ex.meta"],
+        "out_avals": [[[R, 3], "int32"], [[8, 128], "int32"]],
+        "roles": {"w13:draft#0": ["expert", [6, "w13"]]},
+    }
+
+
+def test_call_form_binds_each_argument_by_role():
+    ops, outs = wd.slots_of(_side())
+    by = {o.name: o for o in ops}
+    assert by["out.streams"].role == "carried" and by["dr.last"].role == "seed"
+    assert by["dqsa_fill_pairs"].what == "draft_kv"
+    assert by["qsa_fill_ctx"].what == "ctx" and by["live_rows"].what == "live_rows"
+    assert by["dr.embed"].what == "embed" and by["dr.fill_scales"].what == "scales"
+    assert by["w13:draft#0"].what == "6:w13"
+    assert by["check:zero"].dtype == torch.int32  # uint32 held as int32
+    assert [(o.name, o.role, o.shape) for o in outs] == [
+        ("dr.drafts", "drafts", (R, 3)),
+        ("ex.meta", "meta", (8, 128)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "arg, role, why",
+    [
+        ("out.other", "carried", "carried rows other"),
+        ("dr.other", "seed", "a seed other"),
+        ("qsa_fill_pairs", "step", "a step input the engine does not lay"),
+        ("dr.other", "bind", "a bind input the engine does not make"),
+        ("other", "table", "a table other"),
+        ("x", "mystery", "role 'mystery'"),
+    ],
+)
+def test_call_form_refuses_what_the_engine_cannot_bind(arg, role, why):
+    side = _side()
+    side["inputs"]["call_form"].append(
+        {"arg": arg, "role": role, "operands": [arg], "shape": [1], "dtype": "int32"}
+    )
+    with pytest.raises(wd.W0DraftsError, match=why):
+        wd.slots_of(side)
+
+
+def test_call_form_refuses_an_expert_without_its_layer():
+    side = _side()
+    side["roles"] = {}
+    with pytest.raises(wd.W0DraftsError, match="without its model layer"):
+        wd.slots_of(side)
+
+
+def test_pairing_with_part_0():
+    part0 = {"inputs": {k: v for k, v in _side()["inputs"].items() if k != "part0_key"}}
+    assert wd.check_pairing(_side(), part0, "K0") == []
+    assert (
+        "pairs with part 0 'K0', not 'K9'" in wd.check_pairing(_side(), part0, "K9")[0]
+    )
+    bad = wd.check_pairing(_side(libtpu="0.0.49"), part0, "K0")
+    assert bad == ["libtpu: '0.0.49', part 0's '0.0.50'"]
+
+
+def _program(tmp_path, packs=True):
+    side = _side()
+    module = tmp_path / "K1.mlirbc"
+    module.write_bytes(b"")
+    if packs:
+        for k in (1, 2):
+            np.save(
+                tmp_path / f"K1.static#p{k}.npy", np.arange(8 * 128).reshape(8, 128) + k
+            )
+    return wd.DraftsProgram(
+        side, str(module), SimpleNamespace(ranks=list(range(8))), None
+    )
+
+
+def test_static_packs_one_row_a_rank(tmp_path):
+    p = _program(tmp_path)
+    got = p.static(3)
+    assert got["serve:static#p1"].tolist() == list(range(3 * 128 + 1, 4 * 128 + 1))
+    assert got["serve:static#p2"][0].item() == 3 * 128 + 2
+    with pytest.raises(wd.W0DraftsError, match="is missing"):
+        _program(_empty(tmp_path), packs=False).static(0)
+
+
+def _empty(tmp_path):
+    d = tmp_path / "empty"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+class _Routed(nn.Module):
+    def __init__(self, shape=(2, 3)):
+        super().__init__()
+        for attr, _ in wi.EXPERT_TENSORS:
+            setattr(self, attr, nn.Parameter(torch.zeros(shape), requires_grad=False))
+
+
+def _layer(shape=(2, 3)):
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.experts = nn.Module()
+    layer.mlp.experts.routed_experts = _Routed(shape)
+    return layer
+
+
+def test_experts_of_the_mtp_layer_read_in_place(tmp_path):
+    p = _program(tmp_path)
+    target = nn.ModuleList([_layer() for _ in range(6)])
+    draft = nn.ModuleList([_layer()])
+    got = p.experts(target, 6, draft)
+    assert got["w13:draft#0"] is draft[0].mlp.experts.routed_experts.w13_weight
+    # A split dimension is reshaped inside the entry; another shape refuses.
+    draft = nn.ModuleList([_layer((2, 1, 3))])
+    p.experts(target, 6, draft)
+    assert p.reshapes == {"w13:draft#0": (2, 3)}
+    draft = nn.ModuleList([_layer((3, 2))])
+    with pytest.raises(wd.W0DraftsError, match="not readable in place"):
+        p.experts(target, 6, draft)
+
+
+def test_bind_arrays_scales_and_a_short_rotary_table(tmp_path):
+    p = _program(tmp_path)
+    assert p.bind_arrays(np.zeros((4, 2)), (0.5, 2.0))["dr.fill_scales"].tolist() == [
+        0.5,
+        2.0,
+    ]
+    side = _side()
+    side["inputs"]["call_form"].append(
+        {
+            "arg": "dr.fill_rope",
+            "role": "bind",
+            "operands": [],
+            "shape": [8, 4],
+            "dtype": "float32",
+        }
+    )
+    p = wd.DraftsProgram(side, p.module, p.part0, None)
+    with pytest.raises(wd.W0DraftsError, match="reads 16 positions of rotary dim 2"):
+        p.bind_arrays(np.zeros((10, 2), np.float32), (1.0, 1.0))
+
+
+def test_fit_slots_pads_with_the_last_or_zeros():
+    t = torch.tensor([5, 6, 7], dtype=torch.int64)
+    assert wd.fit_slots(t, 5, True).tolist() == [5, 6, 7, 7, 7]
+    assert wd.fit_slots(t, 5, False).tolist() == [5, 6, 7, 0, 0]
+    assert wd.fit_slots(t, 2, True).tolist() == [5, 6]
+    assert wd.fit_slots(t, 5, True).dtype == torch.int32
+
+
+def _w0_with_drafts(tmp_path, calls):
+    w = object.__new__(w0_step.W0)
+    p = _program(tmp_path)
+    w.drafts = p
+    w.k = 3
+    w.program = SimpleNamespace(
+        spec=SimpleNamespace(binding=SimpleNamespace(requests=R))
+    )
+    fixed = {
+        o.name: o.name for o in p.operands if o.role not in ("carried", "seed", "step")
+    }
+    w.drafts_ops = wd.DraftOps(fixed=fixed, uploaded=0)
+
+    def op(args):
+        calls.append(args)
+        return [torch.full((R, 3), 9, dtype=torch.int32), torch.zeros(8, 128)]
+
+    w.drafts_op = op
+    return w, p
+
+
+def test_drafts_body_lays_the_step_inputs_and_seeds(tmp_path):
+    calls = []
+    w, p = _w0_with_drafts(tmp_path, calls)
+    body = w._drafts_body()
+    ctx = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
+    valid = torch.zeros(ROWS, dtype=torch.int32)
+    valid[: 2 * 4] = 1
+    # The MTP group's flat block table, 4 rows of 3 entries.
+    table = torch.arange(1, 13, dtype=torch.int32)
+    seq_lens = torch.zeros(4, dtype=torch.int32)
+    drafts, _ = body(
+        "S",
+        "K",
+        torch.arange(ROWS, dtype=torch.int64),
+        torch.tensor([3, 7], dtype=torch.int64),
+        torch.tensor([1, 0, 0, 0, 0, 0], dtype=torch.int32),
+        ctx,
+        valid,
+        table,
+        seq_lens,
+    )
+    assert drafts.shape == (R, 3)
+    (args,) = calls
+    a = dict(zip([o.name for o in p.operands], args))
+    assert a["out.streams"] == "S" and a["qsa.sink"] == "K"
+    assert a["dr.tokens"].dtype == torch.int32
+    assert a["dr.last"].tolist() == [3, 7, 7, 7]
+    assert a["dr.rejected"].tolist() == [1, 0, 0, 0]
+    assert a["live_rows"].tolist() == [8, 0]
+    assert a["qsa_fill_ctx"].tolist() == [10, 20, 0, 0]
+    # Rows past the live count are the null block; entries padded to 5.
+    assert a["dqsa_fill_pairs"].tolist() == [
+        [[1, 2, 3, 0, 0], [4, 5, 6, 0, 0], [0] * 5, [0] * 5]
+    ]
+    assert a["pool"] == "pool" and a["win:draft"] == "win:draft"
+
+
+def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
+    calls = []
+    w, _ = _w0_with_drafts(tmp_path, calls)
+    seen = {}
+
+    def prepare(chunk, sampled, discard, nr, so, next_tokens_device, device_seed):
+        seen["args"] = (chunk, discard, next_tokens_device)
+        return "T", "P", "L", "J"
+
+    drafter = SimpleNamespace(draft_chunks=["C"], _prepare_draft_inputs=prepare)
+    runner = SimpleNamespace(
+        _async_drafter=drafter, input_batch=SimpleNamespace(num_reqs=3)
+    )
+    w.drafts_step = lambda *a: (
+        seen.setdefault("step", a) and torch.arange(12).reshape(R, 3),
+        torch.zeros(8, 128),
+    )
+    # A step it did not serve: the stock drafter drafts.
+    w.served_step = None
+    assert w.propose_drafts(runner, None, ["N"], [], True) is None
+    w.served_step = ("S", "K", "C", "V", "B", "Q")
+    got = w.propose_drafts(runner, "SO", ["N"], [2], True)
+    assert got.tolist() == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+    assert seen["args"] == ("C", [2], "N")
+    assert seen["step"] == ("S", "K", "T", "L", "J", "C", "V", "B", "Q")
+    assert w.served_step is None and w.drafts_calls == 1
+
+
+def test_served_step_drafts_refuse_without_one_chunk(tmp_path, monkeypatch):
+    calls = []
+    w, _ = _w0_with_drafts(tmp_path, calls)
+    marked = []
+    monkeypatch.setattr(
+        w, "write_marker", lambda cls, e: marked.append(cls), raising=False
+    )
+    drafter = SimpleNamespace(draft_chunks=["C", "D"])
+    runner = SimpleNamespace(
+        _async_drafter=drafter, input_batch=SimpleNamespace(num_reqs=3)
+    )
+    w.served_step = ("S", "K", "C", "V", "B", "Q")
+    with pytest.raises(RuntimeError, match="one chunk"):
+        w.propose_drafts(runner, None, ["N"], [], True)
+    assert marked == ["drafts_error"]
+
+
+def test_load_refuses_a_part_not_paired_or_keyed(tmp_path, monkeypatch):
+    side = _side()
+    path = tmp_path / "K1.json"
+    path.write_text(json.dumps(side))
+    (tmp_path / "K1.mlirbc").write_bytes(b"")
+    ss = SimpleNamespace(export_key=lambda inputs: "K1")
+    monkeypatch.setattr(wd.importlib, "import_module", lambda name: ss)
+    from vllm_torchtpu.runner import w0_program as wp
+
+    monkeypatch.setattr(wp, "libtpu_flags", lambda: [])
+    part0 = SimpleNamespace(
+        side={"inputs": {k: v for k, v in side["inputs"].items() if k != "part0_key"}},
+        spec=SimpleNamespace(export_key="K0"),
+    )
+    assert wd.DraftsProgram.load(str(path), part0).key == "K1"
+    part0.spec = SimpleNamespace(export_key="K2")
+    with pytest.raises(wd.W0DraftsError, match="pairs with part 0"):
+        wd.DraftsProgram.load(str(path), part0)
+    ss.export_key = lambda inputs: "other"
+    with pytest.raises(wd.W0DraftsError, match="not export_key"):
+        wd.DraftsProgram.load(str(path), part0)

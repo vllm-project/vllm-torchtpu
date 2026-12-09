@@ -1758,6 +1758,14 @@ class W0:
     token_form: bool = False
     fin_entry: int | None = None
     ple: Any = None
+    # The cut key's drafts part (runner/w0_drafts.py ``DraftsProgram``), its
+    # bound operands and op, None without one; the served step whose drafts
+    # it makes (part 0's streams and sink rows, the step's contexts, padding
+    # mask and the MTP layer's block-table rows), set by a served step and
+    # taken by ``propose_drafts`` in the same step.
+    drafts: Any = None
+    served_step: tuple | None = None
+    drafts_calls: int = 0
 
     @property
     def reports(self) -> bool:
@@ -2150,6 +2158,9 @@ class W0:
                 (free_before - free_after) / 2**30,
             )
         self.weights_info = tensors.info()
+        self._load_phase = "drafts"
+        self._bind_drafts(runner, program, device, tp)
+        self._load_phase = "bind"
         self.other_roles = [
             o.role
             for o in pspec.outputs
@@ -2327,6 +2338,166 @@ class W0:
             self.min_live,
             _MAX_REQS,
         )
+
+    def _bind_drafts(self, runner, program, device, tp) -> None:
+        """Binds the cut key's drafts part where the program file names one
+        (``drafts_module``): loaded paired with part 0, its operands bound
+        once (the MTP layer's KV scales and rotary rows, the embedding share
+        in place, the packed MTP weights, the MTP layer's experts in place),
+        its op built and the drafts call compiled on first use. Absent, the
+        stock drafter drafts every step."""
+        if not envs.VLLM_TPU_W0_PROGRAM:
+            return
+        from vllm_torchtpu.runner import w0_drafts
+        from vllm_torchtpu.runner.w0_program import ProgramFile, program_root
+
+        conf = ProgramFile.read(envs.VLLM_TPU_W0_PROGRAM, program_root())
+        if not conf.drafts_module:
+            return
+        if getattr(program, "side", None) is None:
+            raise RuntimeError(f"{ENV}: a drafts part pairs with a stored part 0 only")
+        drafter = getattr(runner, "_async_drafter", None)
+        model = getattr(drafter, "draft_model", None)
+        if model is None:
+            raise RuntimeError(f"{ENV}: a drafts part and no MTP drafter")
+        prog = w0_drafts.DraftsProgram.load(conf.drafts_module, program)
+        attn = model.model.layers[0].self_attn
+        text = runner.model_config.hf_text_config
+        scales, rope = w0_tables.qsa_constants(
+            [attn], int(attn.head_dim * text.partial_rotary_factor)
+        )
+        self.drafts_ops = w0_drafts.bind(
+            prog,
+            runner=runner,
+            tp=tp,
+            device=device,
+            pool=self.pool,
+            embed=self.engine_tensor("model.embed_tokens.weight"),
+            rope=rope,
+            scales=scales,
+        )
+        self.drafts_op, self.drafts_op_name = w0_drafts.build_op(
+            prog, self.mesh, self.axis
+        )
+        self.drafts_main = attn.main_cache_name
+        self.drafts = prog
+        self.drafts_step = _compile(self._drafts_body(), "q38_w0_drafts")
+        logger.info(
+            "q38 W0 drafts part %s (%s): paired with %s; %d arguments (%s); uploads "
+            "%d; MTP KV group %s; the stock drafter drafts every step it does not "
+            "serve",
+            prog.key,
+            conf.drafts_module,
+            program.spec.export_key,
+            len(prog.operands),
+            {r: len(prog.names(r)) for r in w0_drafts.ROLES},
+            self.drafts_ops.uploaded,
+            self.drafts_main,
+        )
+
+    def _drafts_body(self):
+        """The drafts call of a served step: the step inputs laid from the
+        step's contexts, padding mask and the MTP layer's block-table rows
+        (rows past the live count the null block 0), the seeds at the part's
+        slots, the op over the operand list; returns its outputs."""
+        from vllm_torchtpu.runner import w0_drafts
+
+        prog, ops, op = self.drafts, self.drafts_ops, self.drafts_op
+        window, requests = self.k + 1, self.program.spec.binding.requests
+        shapes = {o.name: o.shape for o in prog.operands}
+
+        def body(streams, sink, tokens, last, rejected, ctx, valid, table, seq_lens):
+            t = w0_tables.live_tables(ctx, valid, window, requests)
+            kv_shape = shapes["dqsa_fill_pairs"]
+            rows = table.reshape(seq_lens.shape[0], -1)[:requests, : kv_shape[-1]]
+            rows = torch.nn.functional.pad(
+                rows.to(torch.int32),
+                (0, kv_shape[-1] - rows.shape[1], 0, requests - rows.shape[0]),
+            )
+            req = torch.arange(requests, dtype=torch.int32, device=rows.device)
+            rows = torch.where((req < t["live"])[:, None], rows, 0)
+            steps = {
+                "live_rows": w0_tables.fit(t["live_rows"], shapes["live_rows"][0]),
+                "qsa_fill_ctx": t["ctx"],
+                "dqsa_fill_pairs": rows.reshape(kv_shape),
+            }
+            seeds = {
+                "dr.tokens": tokens.to(torch.int32),
+                "dr.last": w0_drafts.fit_slots(last, requests, True),
+                "dr.rejected": w0_drafts.fit_slots(rejected, requests, False),
+            }
+            args = w0_drafts.call_args(
+                prog,
+                ops,
+                carried={"out.streams": streams, "qsa.sink": sink},
+                seeds=seeds,
+                steps=steps,
+            )
+            return tuple(op(args))
+
+        return body
+
+    def _stash_served(self, outs, kw) -> None:
+        """A served step's inputs of its drafts (``served_step``): part 0's
+        streams and sink rows, the step's contexts and padding mask, and the
+        MTP layer's block-table rows from the step's forward context."""
+        if self.drafts is None:
+            return
+        from vllm.forward_context import get_forward_context
+
+        md = get_forward_context().attn_metadata[self.drafts_main]
+        self.served_step = (
+            outs[1],
+            outs[3],
+            kw["context_lens"],
+            kw["valid_tokens"],
+            md.block_tables,
+            md.seq_lens,
+        )
+
+    def propose_drafts(
+        self, runner, scheduler_output, next_tokens_per_chunk, discard, return_device
+    ):
+        """The drafts of a W0-served step from the drafts part, in place of
+        the stock drafter: the stock seed program's outputs of this step's
+        verify (``Eagle3Proposer._prepare_draft_inputs``) and part 0's
+        outputs into the part; returns the [num_reqs, K] device drafts, or
+        None (every step it did not serve, and without a drafts part), where
+        the stock drafter drafts. Every rank takes the same branch: a served
+        step is served on every rank."""
+        got, self.served_step = self.served_step, None
+        if got is None or self.drafts is None:
+            return None
+        drafter = runner._async_drafter
+        chunks = drafter.draft_chunks or []
+        if not return_device or next_tokens_per_chunk is None or len(chunks) != 1:
+            e = RuntimeError(
+                f"{ENV}: a served step's drafts need one chunk with its device "
+                f"verify output and the device return ({len(chunks)} chunks, "
+                f"device {return_device})"
+            )
+            self.write_marker("drafts_error", e)
+            raise e
+        try:
+            tokens, _, last, rejected = drafter._prepare_draft_inputs(
+                chunks[0],
+                None,
+                discard,
+                None,
+                scheduler_output,
+                next_tokens_device=next_tokens_per_chunk[0],
+                device_seed=None,
+            )
+            streams, sink, ctx, valid, table, seq_lens = got
+            drafts, meta = self.drafts_step(
+                streams, sink, tokens, last, rejected, ctx, valid, table, seq_lens
+            )
+        except Exception as e:
+            self.write_marker("drafts_error", e)
+            raise
+        self.drafts_calls += 1
+        self.drafts_meta = meta
+        return drafts[: int(runner.input_batch.num_reqs)]
 
     def _token_form(self, backbone, program) -> int:
         """Arms a program from the token ids: it needs its ex.fin entry lane,
@@ -2883,6 +3054,7 @@ class W0:
         bucket to an eligible step."""
         runner._w0_e_step = False
         self.pending = None
+        self.served_step = None
         self.last = (None, False)
         if not self.active:
             return
@@ -3073,6 +3245,7 @@ class W0:
             self.sink,
             host,
         )
+        self._stash_served(outs, model_kwargs)
         self._watch_push(d, outs)
         self._served_inputs(d, outs[2])
         self.served += d.phase == "serving"
@@ -3139,6 +3312,7 @@ class W0:
         outs = self._step(
             input_ids, positions, kw, plant, self.sink, **self._serve_inputs(d, kw)
         )
+        self._stash_served(outs, kw)
         self.served += 1
         self.summary = outs[-1]
         self._count(d.phase, "served")
@@ -5063,6 +5237,14 @@ class W0:
             self.entry_off,
         )
         logger.info("q38 W0 INPUTS (%s): %s", when, self.watch.inputs_line())
+        if self.drafts is not None:
+            logger.info(
+                "q38 W0 DRAFTS (%s): part %s drafted %d served steps; the stock "
+                "drafter drafted every other step",
+                when,
+                self.drafts.key,
+                self.drafts_calls,
+            )
 
 
 def _host(t: torch.Tensor, rows: int) -> np.ndarray:
