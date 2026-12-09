@@ -123,7 +123,7 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 ### Qwen4Exp MoE remote scatter
 
-`--additional-config '{"tpu_moe_remote_scatter": true}'` (default `false`) builds Qwen4Exp's routed MoE with tokamax's `RoutingMoEPlan(remote_scatter=True)`, which sends each routed expert output row straight to the rank that owns its token. Whether that is faster depends on the TPU generation, so it is opt-in. It requires pure expert parallelism with sequence parallelism: `--tensor-parallel-size > 1`, `--enable-expert-parallel`, and `--enable-hc-sp`; other Qwen4Exp parallel layouts fail at model load. A non-bool value fails at startup. Other models log a warning and ignore the setting.
+`--additional-config '{"tpu_moe_remote_scatter": true}'` (default `false`) builds Qwen4Exp's routed MoE with tokamax's `RoutingMoEPlan(remote_scatter=True)`, which sends each routed expert output row straight to the rank that owns its token instead of running a post-MoE reduce-scatter. For FP8 weights when `hidden_size % 512 == 0`, tokamax automatically quantizes the scattered rows to `float8_e4m3fn` before cross-rank transfer, adding one FP8 rounding step compared with the `bfloat16` reduce-scatter default. It requires pure expert parallelism with sequence parallelism: `--tensor-parallel-size > 1`, `--enable-expert-parallel`, and `--enable-hc-sp`; other Qwen4Exp parallel layouts fail at model load. A non-bool value fails at startup, and other models log a warning and ignore the setting. Off by default until per-generation benchmarks are collected; once each TPU generation has numbers, the default will be selected per generation while keeping this key as an override.
 
 ### MoE reference parity
 
