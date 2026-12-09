@@ -206,13 +206,14 @@ class Plan:
 
 def window_rows(delta: np.ndarray, layout: LayerLayout, experts: int) -> np.ndarray:
     """Rows per logical expert from a window's per-slot counts."""
-    rows = np.zeros(experts, dtype=np.float64)
     owner = layout.expert_of_slot()
     n = min(len(owner), len(delta))
-    for s in range(n):
-        if owner[s] != FREE:
-            rows[owner[s]] += float(delta[s])
-    return rows
+    held = owner[:n] != FREE
+    weights = np.asarray(delta[:n], dtype=np.float64)[held]
+    # An empty weighted bincount returns integers. Keep the window dtype.
+    return np.bincount(owner[:n][held], weights=weights, minlength=experts).astype(
+        np.float64, copy=False
+    )
 
 
 def slowest_rank_load(rows: np.ndarray, layout: LayerLayout, experts: int) -> float:

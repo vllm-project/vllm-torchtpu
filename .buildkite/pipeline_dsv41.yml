@@ -225,6 +225,9 @@ steps:
             tests/models/vllm/test_csa2_chunk_cache.py
             tests/models/vllm/test_native_swa_manager.py
             tests/compilation/test_moe_schedule.py
+            tests/test_expert_relayout.py::test_window_rows_handles_free_replicated_and_truncated_slots
+            tests/test_expert_relayout.py::test_window_deltas_wrap_cleanly_across_int32_overflow
+            tests/test_expert_relayout.py::test_direct_staged_next_breaks_single_copy_cycle_and_chains_decode
             tests/kernels/deepseek_v41/test_csa2_prefill.py
             -q --junitxml=perf_eval_results/dsv41-kernel-config.xml
 
