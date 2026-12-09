@@ -236,7 +236,6 @@ def _replay(dcp: int, capacity_tokens: int, unit: int | None, seed: int = 0) -> 
             out,
             ModelRunnerOutput(
                 req_ids=req_ids,
-                req_id_to_index={r: i for i, r in enumerate(req_ids)},
                 sampled_token_ids=sampled,
                 logprobs=None,
                 prompt_logprobs_dict={},

@@ -46,6 +46,7 @@ from vllm_torchtpu.models.minimax_m3.experimental.quant import (
     MiniMaxM3QuantConfig,
     dequantize_mxfp8,
 )
+from vllm_torchtpu.runner import kv_cache_manager
 
 HIDDEN = 64
 HEAD_DIM = 128
@@ -615,6 +616,10 @@ def _initialize_stock_kernel(monkeypatch, dcp: int, kv_replicated: bool) -> dict
     return built
 
 
+@pytest.mark.skipif(
+    not hasattr(kv_cache_manager, "dcp_replicated_page_tokens"),
+    reason="needs replicated DSpark DCP KV from #3130",
+)
 @pytest.mark.parametrize("dcp", [2, 4])
 def test_served_dspark_draft_layers_pass_the_kv_head_span_check(
     kv_head_spanning_registered, monkeypatch, dcp
