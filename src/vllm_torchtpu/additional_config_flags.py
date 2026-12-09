@@ -112,6 +112,14 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Opt-in load-time de-interleave of gated Qwen3NextAttention qkv_proj weights
+# from [num_heads, 2, head_dim] to [2, num_heads, head_dim]. Off by default.
+# TODO(https://github.com/vllm-project/vllm/issues/74757): Enable by default
+# (or remove this key) once prefill, decode, mixed, and multi-TP A/B runs
+# confirm parity/gains, or once upstream vLLM supports a contiguous [q, gate]
+# layout.
+QWEN3_NEXT_DEINTERLEAVE_QGATE_KEY = "tpu_qwen3_next_deinterleave_qgate"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
