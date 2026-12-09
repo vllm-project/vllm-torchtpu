@@ -12,12 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config import CacheConfig
+from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+    ECExampleConnectorMetadata,
+    MMMeta,
+)
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
+from vllm_torchtpu.distributed.ec_transfer.tpu_example_connector import (
+    TPUECConnectorMetadata,
+)
 from vllm_torchtpu.executors.tpu_multiproc_executor import TpuMultiprocExecutor
 
 # Sentinel returned by the parent get_kv_cache_specs; the override plumbing must
@@ -257,3 +265,153 @@ def test_engine_override_is_kept_after_the_profile_run(kind):
 
     executor.collective_rpc.assert_not_called()
     assert executor.vllm_config.cache_config.num_gpu_blocks_override == 1234
+
+
+def _make_ec_executor(
+    *,
+    ec_agg=None,
+    is_mm_encoder_only=False,
+    runner_type="generate",
+    output_rank=0,
+):
+    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        is_mm_encoder_only=is_mm_encoder_only,
+        model_config=SimpleNamespace(runner_type=runner_type),
+    )
+    executor.output_rank = output_rank
+    executor.kv_output_aggregator = None
+    executor.ec_output_aggregator = ec_agg
+    executor.collective_rpc = MagicMock()
+    return executor
+
+
+def _scheduler_output(
+    *,
+    total_tokens=4,
+    ec_meta=None,
+    scheduled_encoder_inputs=None,
+):
+    return SimpleNamespace(
+        total_num_scheduled_tokens=total_tokens,
+        ec_connector_metadata=ec_meta,
+        scheduled_encoder_inputs=scheduled_encoder_inputs or {},
+    )
+
+
+def test_decode_step_skips_ec_aggregation_on_both_execute_and_sample():
+    """Pure decode steps have empty EC metadata and collect only output_rank."""
+    ec_agg = object()
+    executor = _make_ec_executor(ec_agg=ec_agg)
+    so = _scheduler_output(ec_meta=TPUECConnectorMetadata())
+
+    executor.execute_model(so, non_block=True)
+    executor.sample_tokens(None, non_block=True)
+
+    assert executor.collective_rpc.call_count == 2
+    exec_kwargs = executor.collective_rpc.call_args_list[0].kwargs
+    sample_kwargs = executor.collective_rpc.call_args_list[1].kwargs
+    assert exec_kwargs["ec_output_aggregator"] is None
+    assert sample_kwargs["ec_output_aggregator"] is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["mm_datas", "publish_again", "scheduled_encoder_inputs", "unknown_meta"],
+)
+def test_ec_active_step_aggregates_on_sample_tokens_only(case):
+    """Generation steps with EC work skip execute_model aggregation (which
+    always returns None) and keep all-worker aggregation on sample_tokens."""
+    ec_agg = object()
+    executor = _make_ec_executor(ec_agg=ec_agg)
+    scheduled_encoder_inputs = {}
+    if case == "mm_datas":
+        meta = ECExampleConnectorMetadata()
+        meta.add_mm_data(MMMeta.make_meta("img-1", 16))
+    elif case == "publish_again":
+        meta = TPUECConnectorMetadata()
+        meta.publish_again = ["img-2"]
+    elif case == "scheduled_encoder_inputs":
+        meta = TPUECConnectorMetadata()
+        scheduled_encoder_inputs = {"req-0": [0]}
+    else:
+        meta = object()
+
+    so = _scheduler_output(
+        ec_meta=meta, scheduled_encoder_inputs=scheduled_encoder_inputs
+    )
+    executor.execute_model(so, non_block=True)
+    executor.sample_tokens(None, non_block=True)
+
+    exec_kwargs = executor.collective_rpc.call_args_list[0].kwargs
+    sample_kwargs = executor.collective_rpc.call_args_list[1].kwargs
+    assert exec_kwargs["ec_output_aggregator"] is None
+    assert sample_kwargs["ec_output_aggregator"] is ec_agg
+
+
+def test_batched_steps_preserve_fifo_ec_aggregation_flags():
+    """With batch_queue_size > 1, execute_model(N+1) can run before
+    sample_tokens(N) or back-to-back steps interleave active and decode steps."""
+    ec_agg = object()
+    executor = _make_ec_executor(ec_agg=ec_agg)
+    load_meta = TPUECConnectorMetadata()
+    load_meta.add_mm_data(MMMeta.make_meta("img-1", 16))
+    decode_meta = TPUECConnectorMetadata()
+
+    executor.execute_model(_scheduler_output(ec_meta=load_meta), non_block=True)
+    executor.execute_model(_scheduler_output(ec_meta=decode_meta), non_block=True)
+    executor.sample_tokens(None, non_block=True)
+    executor.sample_tokens(None, non_block=True)
+
+    calls = executor.collective_rpc.call_args_list
+    assert calls[0].kwargs["ec_output_aggregator"] is None
+    assert calls[1].kwargs["ec_output_aggregator"] is None
+    assert calls[2].kwargs["ec_output_aggregator"] is ec_agg
+    assert calls[3].kwargs["ec_output_aggregator"] is None
+
+
+@pytest.mark.parametrize(
+    ("is_mm_encoder_only", "runner_type", "total_tokens"),
+    [
+        (True, "generate", 16),
+        (False, "pooling", 16),
+        (False, "generate", 0),
+    ],
+)
+def test_non_sampling_steps_aggregate_on_execute_model_directly(
+    is_mm_encoder_only, runner_type, total_tokens
+):
+    """Steps without a paired sample_tokens call pass the EC aggregator directly
+    to execute_model and do not leave stale entries in the FIFO queue."""
+    ec_agg = object()
+    executor = _make_ec_executor(
+        ec_agg=ec_agg,
+        is_mm_encoder_only=is_mm_encoder_only,
+        runner_type=runner_type,
+    )
+    active_meta = TPUECConnectorMetadata()
+    active_meta.publish_again = ["img-1"]
+    idle_meta = TPUECConnectorMetadata()
+
+    executor.execute_model(
+        _scheduler_output(total_tokens=total_tokens, ec_meta=active_meta),
+        non_block=True,
+    )
+    executor.execute_model(
+        _scheduler_output(total_tokens=total_tokens, ec_meta=idle_meta),
+        non_block=True,
+    )
+
+    calls = executor.collective_rpc.call_args_list
+    assert calls[0].kwargs["ec_output_aggregator"] is ec_agg
+    assert calls[1].kwargs["ec_output_aggregator"] is None
+    assert not getattr(executor, "_pending_sample_ec_agg", ())
+
+
+def test_sample_tokens_defaults_to_safe_aggregation_when_queue_is_empty():
+    ec_agg = object()
+    executor = _make_ec_executor(ec_agg=ec_agg)
+
+    executor.sample_tokens(None)
+
+    assert executor.collective_rpc.call_args.kwargs["ec_output_aggregator"] is ec_agg

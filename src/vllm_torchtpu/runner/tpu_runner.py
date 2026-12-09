@@ -6455,7 +6455,12 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
-                ec_connector_output=state.ec_connector_output,
+                ec_connector_output=(
+                    state.ec_connector_output
+                    if state.ec_connector_output is not None
+                    and not state.ec_connector_output.is_empty()
+                    else None
+                ),
             )
             # Read by SrptPrefillScheduler.update_from_output.
             # pyrefly: ignore[missing-attribute]

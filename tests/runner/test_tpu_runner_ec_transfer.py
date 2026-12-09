@@ -368,6 +368,18 @@ def test_step_without_ec_transfer_has_no_connector_output():
     assert output.ec_connector_output is None
 
 
+def test_consumer_step_omits_empty_ec_connector_output():
+    """Steps with no finished EC transfers omit empty ECConnectorOutput."""
+    steps = []
+    connector = _connector(producer=False, consumer=True)
+    connector.get_finished.return_value = (None, None)
+
+    _, output = _run_step(connector, steps)
+
+    assert output.sampled_token_ids == [[7]]
+    assert output.ec_connector_output is None
+
+
 def test_capture_model_configures_connector_row_handles_and_warms_deepstack():
     """capture_model warms deepstack slices, and passes output_rows and its
     non-blocking upload to EC."""
