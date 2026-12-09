@@ -397,6 +397,7 @@ def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
         "dcp",
         "block_rows",
         "scores_in_hbm",
+        "transposed_out",
         "interpret",
     ),
 )
@@ -413,6 +414,7 @@ def local_candidates(
     block_rows: int = msa_select.DEFAULT_BLOCK_ROWS,
     live_rows: jax.Array | None = None,
     scores_in_hbm: bool = False,
+    transposed_out: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
@@ -421,6 +423,8 @@ def local_candidates(
     ``[0, live_rows)`` are picked; the other rows' results are unset.
     `scores_in_hbm`: the scores stay in HBM, so XLA does not copy a whole
     table that fits VMEM in ahead of a call that reads its live rows only.
+    `transposed_out`: ``[topk, T]`` outputs, the transposing kernel's own
+    layout (row blocks of a multiple of 128 rows only).
 
     ``scores [T, 1, P]`` are this rank's block scores (column ``c`` is global
     block ``c * dcp + rank``), or ``[P, T]`` transposed (the large tiles'
@@ -559,6 +563,10 @@ def local_candidates(
         interpret=interpret,
         name="minimax_m3_msa_dcp_candidates",
     )(*operands)
+    if transposed_out:
+        if not transposed:
+            raise ValueError(f"{block_rows}-row blocks pick row-major")
+        return picked_scores[:, :num_tokens], picked_blocks[:, :num_tokens]
     if transposed:
         picked_scores, picked_blocks = picked_scores.T, picked_blocks.T
     return picked_scores[:num_tokens], picked_blocks[:num_tokens]
@@ -992,6 +1000,77 @@ def pack_candidates(scores: jax.Array, blocks: jax.Array) -> jax.Array:
     return jnp.concatenate([scores, blocks.astype(jnp.float32)], axis=-1)
 
 
+def _pack_rows_t_kernel(s_ref, b_ref, o_ref, y_ref):
+    """``[topk, rows]`` scores and blocks -> `pack_candidates` rows, ``G =
+    128 // (2 * topk)`` consecutive rows per output row: one transpose
+    through the ``[rows, 128]`` scratch (the rows' 2 * topk values, then
+    zeros), then each output lane group takes every G-th scratch row."""
+    topk, rows = s_ref.shape
+    width = 2 * topk
+    g = 128 // width
+    out_rows = rows // g
+    y_ref[...] = jnp.concatenate(
+        [
+            s_ref[...],
+            b_ref[...].astype(jnp.float32),
+            jnp.zeros((128 - width, rows), jnp.float32),
+        ],
+        axis=0,
+    ).T
+    group = jax.lax.broadcasted_iota(jnp.int32, (out_rows, 128), 1) // width
+    acc = y_ref[pl.ds(0, out_rows, stride=g), :]
+    for h in range(1, g):
+        v = pltpu.roll(y_ref[pl.ds(h, out_rows, stride=g), :], width * h, 1)
+        acc = jnp.where(group == h, v, acc)
+    o_ref[...] = acc
+
+
+# Rows per block of `pack_candidates_t` (anvil tpu7x, the 8K-token large
+# class, 67584 rows: 1024 / 2048 / 4096 rows 39.6 / 26.7 / 23.5 us, against
+# 44.9 us for XLA's transpose, concatenate and regroup).
+_PACK_T_ROWS = (4096, 2048, 1024)
+
+
+def pack_candidates_t(
+    scores_t: jax.Array,
+    blocks_t: jax.Array,
+    live_rows: jax.Array,
+    *,
+    tail_rows: int = 0,
+    interpret: bool = False,
+) -> jax.Array | None:
+    """`pack_candidates` of ``[topk, R]`` picks (`local_candidates`'
+    `transposed_out`), ``G = 128 // (2 * topk)`` consecutive rows per row:
+    ``[R / G + tail_rows, 128]``, the bits of ``pack_candidates(s.T,
+    b.T).reshape(-1, 128)`` in its first ``R / G`` rows. Only the row blocks
+    holding rows ``[0, live_rows)`` are written (the `tail_rows` are for
+    the caller to fill in place). None where a row block does not tile
+    ``R``."""
+    topk, num_rows = scores_t.shape
+    width = 2 * topk
+    if 128 % width:
+        return None
+    g = 128 // width
+    rows = next((r for r in _PACK_T_ROWS if num_rows % r == 0), None)
+    if rows is None:
+        return None
+    blocks = num_rows // rows
+    return pl.pallas_call(
+        _pack_rows_t_kernel,
+        grid=(jnp.clip(-(-live_rows // rows), 1, blocks),),
+        in_specs=[
+            pl.BlockSpec((topk, rows), lambda i: (0, i)),
+            pl.BlockSpec((topk, rows), lambda i: (0, i)),
+        ],
+        out_specs=pl.BlockSpec((rows // g, 128), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_rows // g + tail_rows, 128), jnp.float32),
+        scratch_shapes=[pltpu.VMEM((rows, 128), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_pack_rows_t",
+    )(scores_t, blocks_t)
+
+
 def merge_candidates(candidates: jax.Array, topk: int) -> jax.Array:
     """Global selection ``[T, topk]`` (``-1`` padded) from every rank's
     packed candidates ``[dcp, T, 2 * topk]``, in `msa_select.select_blocks`'s
@@ -1289,15 +1368,9 @@ def _class_candidates(
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
-    picks, cols = [], []
-    # The small class's scores (decode-sized requests; a static worst-case
-    # table, 20 MiB at 8K tokens) stay in HBM: XLA otherwise copies the whole
-    # table into VMEM ahead of a pick that reads its live tiles only, none in
-    # most prefill steps.
-    for scored, block_q, transposed, group, in_hbm in (
-        (plan.small(), plan.small_block_q, not plan.token_major, None, True),
-        (plan.large(), plan.large_block_q, True, scheduling_group_id, False),
-    ):
+    def class_picks(scored, block_q, transposed, group, in_hbm, tail_rows=0):
+        """A class's packed picks ``[R / G (+ tail_rows), G * 2 * topk]``
+        (rows past its live tiles unset) and each token's row in them."""
         # A column's query row sits at offset o of its request's folded rows,
         # token o // G of it: position = len - q_len + o // G. Tile rows
         # outside the request (never gathered back) clip to its tokens.
@@ -1317,12 +1390,14 @@ def _class_candidates(
             # lands on the kernel call.
             scores = xla_metadata.set_xla_metadata(scores, _scheduling_group_id=group)
             in_group = xla_metadata.set_xla_metadata(_scheduling_group_id=group)
+        live = scored.num_tiles * block_q
         with in_group:
             s, b = candidates(
                 scores if transposed else scores[:, None, :],
                 col_pos,
-                live_rows=scored.num_tiles * block_q,
+                live_rows=live,
                 scores_in_hbm=in_hbm,
+                transposed_out=transposed,
                 **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
             )
         # A token's G rows are consecutive in every tile (tiles start at
@@ -1331,27 +1406,68 @@ def _class_candidates(
         # instead of G * T lane-padded rows of 2 * topk.
         if block_q % num_heads:
             raise NotImplementedError(f"{block_q}-row tiles of {num_heads} heads")
-        packed_c = pack_candidates(s, b)
-        picks.append(packed_c.reshape(-1, num_heads * packed_c.shape[1]))
+        packed = None
+        if transposed:
+            # The transposed picks go straight to the grouped rows (one
+            # Pallas pass over the live tiles; XLA's transpose, concatenate
+            # and regroup wrote and reread 4x lane-padded [R, 2 * topk]).
+            if num_heads * 2 * s.shape[0] == 128:
+                packed = pack_candidates_t(
+                    s, b, live, tail_rows=tail_rows, interpret=interpret
+                )
+            if packed is None:
+                s, b = s.T, b.T
+        if packed is None:
+            packed_c = pack_candidates(s, b)
+            packed = packed_c.reshape(-1, num_heads * packed_c.shape[1])
+            if tail_rows:
+                packed = jnp.pad(packed, ((0, tail_rows), (0, 0)))
         # Each token's first column in this class (`_class_scores`).
         start = msa_indexer.lookup(scored.tile_start, seq_of_token)
         off = num_heads * jnp.arange(num_tokens, dtype=jnp.int32) - start
         col = (
             msa_indexer.lookup(scored.first_tile, seq_of_token) + off // block_q
         ) * block_q
-        cols.append(
-            jnp.clip((col + off % block_q) // num_heads, 0, picks[-1].shape[0] - 1)
+        num_rows = packed.shape[0] - tail_rows
+        return packed, jnp.clip((col + off % block_q) // num_heads, 0, num_rows - 1)
+
+    # The small class's scores (decode-sized requests; a static worst-case
+    # table, 20 MiB at 8K tokens) stay in HBM: XLA otherwise copies the whole
+    # table into VMEM ahead of a pick that reads its live tiles only, none in
+    # most prefill steps.
+    def small_picks():
+        return class_picks(
+            plan.small(), plan.small_block_q, not plan.token_major, None, True
         )
+
     # A token's picks: its large-class row if its request is large, else its
     # small-class one.
     large = msa_indexer.lookup(plan.is_large, seq_of_token)
-    if len(picks) == 2 and msa_fp4.k29_glue("nocat"):
+    if msa_fp4.k29_glue("nocat"):
         # TPU_MINIMAX_M3_K29_GLUE "nocat": each class's picks gathered from
         # its own array and selected (the concatenate copied every class's
         # padded picks, f32 [93184, 32] at 8K tokens: 23 us a layer).
-        return jnp.where(large[:, None], picks[1][cols[1]], picks[0][cols[0]])
-    col = jnp.where(large, picks[0].shape[0] + cols[1], cols[0])
-    return jnp.concatenate(picks, axis=0)[col]  # [T, G * 2 * topk]
+        small_rows, small_col = small_picks()
+        large_rows, large_col = class_picks(
+            plan.large(), plan.large_block_q, True, scheduling_group_id, False
+        )
+        return jnp.where(large[:, None], large_rows[large_col], small_rows[small_col])
+    small_rows, small_col = small_picks()
+    # The large class's packed picks, with the small class's rows after them
+    # in place: one table for the gather, no concatenate.
+    num_small = small_rows.shape[0]
+    table, large_col = class_picks(
+        plan.large(),
+        plan.large_block_q,
+        True,
+        scheduling_group_id,
+        False,
+        tail_rows=num_small,
+    )
+    num_large = table.shape[0] - num_small
+    table = jax.lax.dynamic_update_slice(table, small_rows, (num_large, 0))
+    col = jnp.where(large, large_col, num_large + small_col)
+    return table[col]  # [T, G * 2 * topk]
 
 
 def _write_tokens(
