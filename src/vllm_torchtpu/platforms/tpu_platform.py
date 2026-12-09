@@ -1365,6 +1365,8 @@ class TpuPlatform(Platform):
             compilation_config.compile_sizes = sorted(compilation_config.compile_sizes)
         if mk_envs.TPU_MK_ENGINE and mk_envs.TPU_MK_ENGINE_BUCKETS:
             _mk_arm_buckets(vllm_config)
+        if mk_envs.TPU_MK_ENGINE and mk_envs.TPU_MK_ENGINE_OP in ("cut", "program"):
+            _mk_moe_form_check(vllm_config)
 
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
@@ -2004,6 +2006,31 @@ def _mk_arm_buckets(vllm_config: VllmConfig) -> None:
         "; ".join(f"{r}: {w}" for r, w in sorted(why.items())),
         seqs,
         sc.max_num_seqs,
+    )
+
+
+def _mk_moe_form_check(vllm_config: VllmConfig) -> None:
+    """Refuses, before the weights load, an engine whose MoE layout is not
+    the expert layout the decode megakernel key's config states
+    (mk_moe_form); the cut op checks again at bind on the layers built."""
+    from vllm_torchtpu.runner import mk_moe_form as MF
+    from vllm_torchtpu.runner.mk_engine import parse_rows
+
+    paths = MF.config_paths(
+        mk_envs.TPU_MK_PROGRAM_CONFIG, parse_rows(mk_envs.TPU_MK_ENGINE_ROWS)
+    )
+    key = MF.keys_form(paths)
+    planned = MF.planned_form(vllm_config.parallel_config)
+    if key is None or planned is None:
+        return
+    why = MF.refusal(key[0], key[1], planned[0], planned[1])
+    if why:
+        raise ValueError(f"Decode megakernel: {why}")
+    logger.info(
+        "Decode megakernel: the engine's MoE is the key's EP %d x TP %d (%s)",
+        key[0][0],
+        key[0][1],
+        planned[1],
     )
 
 
