@@ -20,6 +20,9 @@
   const WORKLOAD_DEFAULTS = DATA.workload_defaults || {};
   const PHASE_DEFAULTS = DATA.phase_defaults || {};
   const WORKLOAD_FIELDS = Array.isArray(DATA.workload_fields) ? DATA.workload_fields : [];
+  const HIDDEN_TABLE_FLAGS = new Set(Array.isArray(DATA.hidden_table_flags) ? DATA.hidden_table_flags : []);
+  const MEGA_ONLY_FLAGS = new Set(Array.isArray(DATA.mega_only_flags) ? DATA.mega_only_flags : []);
+  const CONFIDENCE_PROV_TAG = (DATA.confidence_prov_tags && typeof DATA.confidence_prov_tags === 'object') ? DATA.confidence_prov_tags : {};
   const DEFAULT_VMEM = Number(DATA.vmem_budget_mib);
   const COLORS = { whole_step: '#009E73', layer_group: '#56B4E9', single_layer: '#E69F00', per_op: '#CC79A7' };
   const SCOPE_SHORT_LABELS = { whole_step: 'Whole', layer_group: 'Group', single_layer: 'Layer', per_op: 'Per-Op' };
@@ -78,6 +81,67 @@
     if (!b) return;
     b.textContent = msg || '';
     b.classList.toggle('view-hidden', !msg);
+  }
+  function confidenceBadgeHtml(confidence) {
+    const label = String(confidence || 'prior_only');
+    const provTag = CONFIDENCE_PROV_TAG[label] || 'ASSUMED';
+    return `<span class="prov-tag prov-tag-${provTag}">${esc(label)}</span>`;
+  }
+  function visibleFlags(rep) {
+    if (!rep || !Array.isArray(rep.flags)) return [];
+    const recScope = String(rep.recommended_scope || '');
+    const hbmFits = rep.hbm_fits !== false;
+    const out = [];
+    for (const rawFlag of rep.flags) {
+      const flag = String(rawFlag || '');
+      if (!flag || HIDDEN_TABLE_FLAGS.has(flag)) continue;
+      if (recScope === 'per_op' && MEGA_ONLY_FLAGS.has(flag)) continue;
+      out.push(flag === 'hbm_pool_overflow' && !hbmFits ? 'Physical HBM OOM' : flag);
+    }
+    return out;
+  }
+  function formatEffectiveMeshLabel(w) {
+    const phase = String((w && w.phase) || 'decode');
+    const { effTp, effDcp, effPcp } = effectiveAxes(
+      phase, Math.max(1, Number((w && w.tp) || 1)), Math.max(1, Number((w && w.dcp) || 1)), Math.max(1, Number((w && w.pcp) || 1)),
+    );
+    const axes = [
+      ['TP', effTp], ['DP', Math.max(1, Number((w && w.dp) || 1))], ['EP', Math.max(1, Number((w && w.ep) || 1))],
+      ['PP', Math.max(1, Number((w && w.pp) || 1))], ['PCP', effPcp], ['DCP', effDcp],
+    ].filter(([, val]) => val > 1).map(([k, val]) => `${k}${val}`);
+    return axes.length ? axes.join(' x ') : 'TP1';
+  }
+  function syncCalSourcePreview(w) {
+    const box = el('ctl-cal-stamp-workload');
+    const enabled = !box || box.checked !== false;
+    const cur = w || readPayload();
+    if (!enabled) {
+      setTxt('wb-cal-source-preview', 'Tag off: launch-gap/collective calibration only (step time dropped).');
+      return;
+    }
+    const phase = String((cur && cur.phase) || 'decode');
+    const batch = Math.max(1, Number((cur && cur.batch) || 1));
+    setTxt('wb-cal-source-preview', `Tag raw trace as: ${phase} B=${batch} ${formatEffectiveMeshLabel(cur)}`);
+  }
+  function isPrecalibratedMeasurementsJson(filename, bytes) {
+    if (!String(filename || '').toLowerCase().endsWith('.json')) return false;
+    try {
+      let text = '';
+      if (typeof TextDecoder === 'function') {
+        text = new TextDecoder('utf-8').decode(bytes);
+      } else {
+        const parts = [];
+        for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+          parts.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000)));
+        }
+        text = parts.join('');
+      }
+      if (!text.includes('"advisor.measurements.v1"')) return false;
+      const parsed = JSON.parse(text);
+      return Boolean(parsed && typeof parsed === 'object' && parsed.schema === 'advisor.measurements.v1');
+    } catch (_err) {
+      return false;
+    }
   }
   function readPayload() {
     const base = S.pinnedWorkload || {};
@@ -155,6 +219,7 @@
     for (const [id, v] of [['eta-dense', w.eta_dense], ['eta-moe', w.eta_moe_grouped], ['eta-hbm', w.eta_hbm], ['eta-ici', w.eta_ici]]) {
       setTxt(`lbl-${id}`, Number(v).toFixed(2));
     }
+    syncCalSourcePreview(w);
   }
   function syncFromRegime(idx, overrideWorkload) {
     const reg = (DATA.regimes || [])[idx];
@@ -208,7 +273,7 @@
     const coreBlkHtml = coreBlockers.length
       ? ` &middot; Blocked: <code>${esc(coreBlockers.join(', '))}</code>`
       : '';
-    sumEl.innerHTML = `${calE2eHtml}Device gain: <strong>${save.toFixed(1)} us (${pct.toFixed(1)}% achievable)</strong> &middot; Fastest: <strong>${esc(rep.recommended_scope)}</strong> &middot; Core: <code>${esc(coreSupport)}</code> (ready: <code>${esc(coreReadyScope)}</code>)${coreBlkHtml} &middot; Verdict: <code>${esc(rep.verdict)}</code>`;
+    sumEl.innerHTML = `${calE2eHtml}Device gain: <strong>${save.toFixed(1)} us (${pct.toFixed(1)}% achievable)</strong> &middot; Fastest: <strong>${esc(rep.recommended_scope)}</strong> &middot; Core: <code>${esc(coreSupport)}</code> (ready: <code>${esc(coreReadyScope)}</code>)${coreBlkHtml} &middot; Confidence: ${confidenceBadgeHtml(rep.confidence)} &middot; Verdict: <code>${esc(rep.verdict)}</code>`;
     setTxt('wb-kpi-scope', rep.recommended_scope);
     setTxt('wb-kpi-core', coreSupport);
     const sf = (rep.metrics || {}).step_floor_us;
@@ -226,6 +291,8 @@
       !rep.hbm_fits ? 'FEASIBILITY RED FLAG: PHYSICAL HBM OOM' : '',
     ].filter(Boolean);
     setBanner('wb-invalid-banner', bannerParts.join(' | '));
+    const warnFlags = visibleFlags(rep);
+    setBanner('wb-warn-banner', warnFlags.length ? `Warnings: ${warnFlags.join(' | ')}` : '');
   }
   function renderArena(ev) {
     const rep = ev.report, target = el('wb-vmem-arena-svg');
@@ -356,11 +423,17 @@
     const cal = hasMeasuredMetric
       ? `<span class="prov-tag prov-tag-MEASURED">MEASURED</span> ${esc(calLabel)}`
       : '<span class="prov-tag prov-tag-ASSUMED">ASSUMED</span> Hardware priors';
+    const warnFlags = visibleFlags(rep);
+    const flagsHtml = warnFlags.length
+      ? `<span class="wb-flag-list">${warnFlags.map((f) => `<span class="flag-pill">${esc(f)}</span>`).join('')}</span>`
+      : '<strong>none</strong>';
     target.innerHTML = `<div class="wb-exec-card"><div class="wb-exec-row"><span>Inspecting</span><strong>${esc(sc.scope)} (${sc.step_achievable_us.toFixed(1)} us)</strong></div>`
       + `<div class="wb-exec-row"><span>Scope Support</span><strong>${esc(sc.support)}${blk}</strong></div>`
       + `<div class="wb-exec-row"><span>Core Readiness</span><strong>${esc(coreSupport)} (${esc(coreReadyScope)})${coreBlk}</strong></div>`
       + `<div class="wb-exec-row"><span>Binding</span><strong>${esc(sc.binding_unit || '-')}</strong></div>`
-      + `<div class="wb-exec-row"><span>Calibration</span><span>${cal}</span></div></div>`
+      + `<div class="wb-exec-row"><span>Calibration</span><span>${cal}</span></div>`
+      + `<div class="wb-exec-row"><span>Confidence</span><span>${confidenceBadgeHtml(rep.confidence)}</span></div>`
+      + `<div class="wb-exec-row"><span>Warnings</span>${flagsHtml}</div></div>`
       + `<details class="wb-acc" open><summary>Step-Time Breakdown (Python Server)</summary><div class="wb-acc-body">`
       + `<div class="wb-formula">strict=${sc.step_floor_strict_us.toFixed(2)} | floor=${sc.step_bound_us.toFixed(2)} | upper=${sc.step_upper_us.toFixed(2)} us
 `
@@ -690,7 +763,23 @@
       for (let offset = 0; offset < bytes.length; offset += 0x8000) {
         chunks.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000)));
       }
-      const res = await postApi('/api/calibrate', { filename: file.name, content_base64: btoa(chunks.join('')) });
+      const payload = { filename: file.name, content_base64: btoa(chunks.join('')) };
+      const stampBox = el('ctl-cal-stamp-workload');
+      const shouldStamp = (!stampBox || stampBox.checked !== false)
+        && !isPrecalibratedMeasurementsJson(file.name, bytes);
+      if (shouldStamp) {
+        const active = readPayload();
+        payload.phase = active.phase;
+        payload.batch = active.batch;
+        payload.tp = active.tp;
+        payload.ep = active.ep;
+        payload.dp = active.dp;
+        payload.pp = active.pp;
+        payload.dcp = active.dcp;
+        payload.pcp = active.pcp;
+        payload.scope = 'per_op';
+      }
+      const res = await postApi('/api/calibrate', payload);
       if (res.ok) {
         const hasSource = Boolean(res.data && Object.prototype.hasOwnProperty.call(res.data, 'measurements_source'));
         S.calibratedSource = hasSource ? (res.data.measurements_source || null) : file.name;
@@ -720,6 +809,7 @@
       setTxt('wb-cal-status', `Error: ${err && err.message ? err.message : String(err)}`);
     }
   };
+  window.wbOnCalStampChange = () => { syncCalSourcePreview(readPayload()); };
   window.wbOnPickCalibration = (ev) => { const f = ev.target && ev.target.files && ev.target.files[0]; if (f) window.wbUploadCalibrationFile(f); };
   window.wbOnDropCalibration = (ev) => { ev.preventDefault(); const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0]; if (f) window.wbUploadCalibrationFile(f); };
   window.toggleTheme = () => { document.documentElement.toggleAttribute('data-theme-light'); };

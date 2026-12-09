@@ -36,7 +36,12 @@ from .constants import (
     TP_CANDIDATE_DEGREES,
 )
 from .models import DEPLOYMENT_PRESETS
-from .report import build_bucket_schedule, render_advisor_html
+from .report import (
+    HIDDEN_TABLE_FLAGS,
+    MEGA_ONLY_FLAGS,
+    build_bucket_schedule,
+    render_advisor_html,
+)
 from .specs import (
     ALLOWED_WORKLOAD_MAPPING_KEYS,
     EfficiencySpec,
@@ -92,6 +97,11 @@ __all__ = [
 ]
 
 WorkbenchMode = Literal["live", "static"]
+CONFIDENCE_PROV_TAG: dict[str, str] = {
+    "validated_end_to_end": "MEASURED",
+    "bounded": "DERIVED",
+    "prior_only": "ASSUMED",
+}
 VMEM_SLIDER_STEP_MIB = 0.5
 MIN_MIXED_PHASE_TOKENS = 2
 PHASE_TOKEN_GRID: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
@@ -534,6 +544,9 @@ def build_workbench_seed(
         "default_efficiency": asdict(EfficiencySpec()),
         "workload_defaults": asdict(WorkloadSpec()),
         "workload_fields": sorted(ALLOWED_WORKLOAD_MAPPING_KEYS),
+        "hidden_table_flags": sorted(HIDDEN_TABLE_FLAGS),
+        "mega_only_flags": sorted(MEGA_ONLY_FLAGS),
+        "confidence_prov_tags": dict(CONFIDENCE_PROV_TAG),
         "phase_defaults": WORKBENCH_PHASE_DEFAULTS,
         "phase_layouts": {
             "decode": asdict(parallelism),
@@ -657,8 +670,46 @@ def _render_sidebar_controls(
         'ondragover="event.preventDefault()" ondrop="wbOnDropCalibration(event)">'
         '<input id="cal-file-input" type="file" accept=".json,.gz,.pb" '
         'onchange="wbOnPickCalibration(event)"/>'
+        '<label class="wb-cal-stamp-row">'
+        '<input id="ctl-cal-stamp-workload" type="checkbox" checked '
+        'onchange="wbOnCalStampChange()"/>'
+        "<span>Tag raw trace with active workload</span></label>"
+        '<div id="wb-cal-source-preview" class="wb-sub"></div>'
         f'<div id="wb-cal-status" class="wb-sub">{cal_status_html}</div></div>'
     )
+
+
+def _confidence_badge_html(confidence: str) -> str:
+    """Render a provenance-styled confidence badge matching `report.css`."""
+    label = confidence or "prior_only"
+    prov_tag = CONFIDENCE_PROV_TAG.get(label, "ASSUMED")
+    return f'<span class="prov-tag prov-tag-{prov_tag}">{escape_html(label)}</span>'
+
+
+def _visible_report_flags(init_report: Mapping[str, object] | None) -> list[str]:
+    """Filter diagnostic warning flags using the static report visibility rules."""
+    if init_report is None:
+        return []
+    rec_scope = str(init_report.get("recommended_scope") or "")
+    hbm_fits = init_report.get("hbm_fits") is not False
+    visible: list[str] = []
+    for raw_flag in as_sequence(init_report.get("flags")) or ():
+        flag = str(raw_flag)
+        if not flag or flag in HIDDEN_TABLE_FLAGS:
+            continue
+        if rec_scope == "per_op" and flag in MEGA_ONLY_FLAGS:
+            continue
+        if flag == "hbm_pool_overflow" and not hbm_fits:
+            visible.append("Physical HBM OOM")
+        else:
+            visible.append(flag)
+    return visible
+
+
+def _initial_warn_banner_text(init_report: Mapping[str, object] | None) -> str:
+    """Return initial SSR warning banner text for visible diagnostic report flags."""
+    flags = _visible_report_flags(init_report)
+    return f"Warnings: {' | '.join(flags)}" if flags else ""
 
 
 def _initial_shell_fields(
@@ -738,10 +789,11 @@ def _initial_shell_fields(
         if blocker_items
         else ""
     )
+    confidence = str(init_report.get("confidence") or "prior_only")
     init_summary = (
         f"Core: <code>{escape_html(core_support)}</code> "
         f"(ready: <code>{escape_html(core_ready_scope)}</code>)"
-        f"{blk_html}"
+        f"{blk_html} &middot; Confidence: {_confidence_badge_html(confidence)}"
     )
     init_kpis = {
         "scope": escape_html(rec_scope),
@@ -772,6 +824,10 @@ def _render_workbench_shell(
     if init_report is None and sweep.regimes:
         init_report = sweep.regimes[0].to_dict()
     init_kpis, init_pill, init_summary = _initial_shell_fields(init_report)
+    init_warn_text = _initial_warn_banner_text(init_report)
+    warn_banner_cls = (
+        "wb-warn-banner" if init_warn_text else "wb-warn-banner view-hidden"
+    )
     kpis = "".join(
         f'<div class="wb-pill-kpi">{kpi_label}: '
         f'<strong class="tabular" id="wb-kpi-{kpi_key}">'
@@ -808,6 +864,8 @@ def _render_workbench_shell(
         '<div id="wb-static-banner" class="wb-static-banner view-hidden"></div>'
         '<div id="wb-invalid-banner" class="wb-invalid-banner view-hidden" '
         'role="alert"></div>'
+        f'<div id="wb-warn-banner" class="{warn_banner_cls}" '
+        f'role="status">{escape_html(init_warn_text)}</div>'
         '<main class="wb-grid" id="view-workbench"><aside class="wb-rail">'
         '<div class="wb-sec-title">1. Request Regimes ([A] vs [B])</div>'
         '<div style="display:flex;gap:5px;margin-bottom:4px;">'

@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import webbrowser
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from http import HTTPStatus
@@ -46,6 +46,7 @@ from .models import (
 )
 from .regimes import RegimeSweepOptions, advise_regimes
 from .specs import (
+    VALID_SOURCE_SCOPES,
     MeasurementsData,
     Phase,
     WorkloadSpec,
@@ -56,6 +57,7 @@ from .specs import (
     reject_unknown_keys,
     workload_spec_from_mapping,
 )
+from .vmem import effective_dcp, effective_pcp, effective_tp
 from .workbench import (
     PhaseMapOptions,
     _build_regime_evals,
@@ -96,8 +98,35 @@ MAX_TRACE_UPLOAD_BYTES = MAX_TRACE_BYTES
 MAX_TRACE_UPLOAD_JSON_BODY_BYTES = (MAX_TRACE_UPLOAD_BYTES * 4) // 3 + 65536
 ALLOWED_UPLOAD_SUFFIXES: tuple[str, ...] = (".json", ".json.gz", ".xplane.pb")
 ALLOWED_CALIBRATE_KEYS: frozenset[str] = frozenset(
-    {"filename", "content_base64", "pp", "phase"}
+    {
+        "filename",
+        "content_base64",
+        "pp",
+        "phase",
+        "batch",
+        "tp",
+        "ep",
+        "dp",
+        "dcp",
+        "pcp",
+        "scope",
+    }
 )
+
+
+@dataclass(frozen=True)
+class _CalibrateSourceOverrides:
+    """Optional trace-source workload metadata supplied to `/api/calibrate`."""
+
+    pp: int | None = None
+    phase: Phase | None = None
+    batch: int | None = None
+    tp: int | None = None
+    ep: int | None = None
+    dp: int | None = None
+    dcp: int | None = None
+    pcp: int | None = None
+    scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -262,13 +291,132 @@ def _upload_disk_name(filename: str) -> str:
     return filename
 
 
+def _opt_pos_int(body: Mapping[str, object], key: str) -> int | None:
+    """Parse an optional positive integer field from a JSON payload."""
+    raw = body.get(key)
+    if raw is None:
+        return None
+    if type(raw) is not int or raw < 1:
+        msg = f"{key} must be >= 1, got {raw!r}"
+        raise errors.MegakernelConfigError(msg)
+    return raw
+
+
+def _opt_pow2_int(body: Mapping[str, object], key: str) -> int | None:
+    """Parse an optional power-of-2 integer `>= 1` field from a JSON payload."""
+    val = _opt_pos_int(body, key)
+    if val is not None and (val & (val - 1)) != 0:
+        msg = f"{key} must be a power of 2 >= 1, got {val!r}"
+        raise errors.MegakernelConfigError(msg)
+    return val
+
+
+def _opt_source_scope(body: Mapping[str, object]) -> str | None:
+    """Parse an optional calibration source scope from a JSON payload."""
+    raw = body.get("scope")
+    if raw is None:
+        return None
+    valid_scopes = sorted(VALID_SOURCE_SCOPES - {""})
+    if type(raw) is not str or raw not in valid_scopes:
+        msg = f"scope must be one of {valid_scopes}, got {raw!r}"
+        raise errors.MegakernelConfigError(msg)
+    return raw
+
+
+def _parse_calibrate_source_overrides(
+    body: Mapping[str, object],
+) -> _CalibrateSourceOverrides:
+    """Validate optional trace-source workload metadata in `/api/calibrate`."""
+    raw_phase = body.get("phase")
+    explicit_phase: Phase | None = (
+        cast("Phase", opt_enum_field(body, "phase", DEFAULT_PHASE, get_args(Phase)))
+        if raw_phase is not None
+        else None
+    )
+    return _CalibrateSourceOverrides(
+        pp=_opt_pos_int(body, "pp"),
+        phase=explicit_phase,
+        batch=_opt_pos_int(body, "batch"),
+        tp=_opt_pow2_int(body, "tp"),
+        ep=_opt_pos_int(body, "ep"),
+        dp=_opt_pos_int(body, "dp"),
+        dcp=_opt_pow2_int(body, "dcp"),
+        pcp=_opt_pow2_int(body, "pcp"),
+        scope=_opt_source_scope(body),
+    )
+
+
+def _resolve_effective_trace_axes(
+    overrides: _CalibrateSourceOverrides,
+    trace_phase: Phase,
+) -> tuple[int | None, int | None, int | None]:
+    """Normalize raw trace `(tp, dcp, pcp)` to effective workload-scoping axes."""
+    if overrides.tp is None and overrides.dcp is None and overrides.pcp is None:
+        return None, None, None
+    probe = WorkloadSpec(
+        phase=trace_phase,
+        tp=overrides.tp or 1,
+        dcp=overrides.dcp or 1,
+        pcp=overrides.pcp or 1,
+    )
+    eff_tp = effective_tp(probe) if overrides.tp is not None else None
+    eff_dcp = effective_dcp(probe) if overrides.dcp is not None else None
+    eff_pcp = effective_pcp(probe) if overrides.pcp is not None else None
+    return eff_tp, eff_dcp, eff_pcp
+
+
+def _validate_precalibrated_overrides(
+    filename: str,
+    loaded: MeasurementsData,
+    overrides: _CalibrateSourceOverrides,
+) -> None:
+    """Reject `/api/calibrate` overrides conflicting with recorded metadata."""
+    is_prior = loaded.source_kind == "architectural_prior"
+    if is_prior and overrides.phase is not None:
+        msg = (
+            f"Pre-calibrated measurements upload {filename!r} is an "
+            f"architectural prior, incompatible with requested "
+            f"phase={overrides.phase!r}"
+        )
+        raise errors.MegakernelConfigError(msg)
+    valid_phases = get_args(Phase)
+    source_phase = loaded.source_phase.strip().lower()
+    resolved_phase: Phase = (
+        overrides.phase
+        if overrides.phase is not None
+        else (
+            cast("Phase", source_phase)
+            if source_phase in valid_phases
+            else DEFAULT_PHASE
+        )
+    )
+    eff_tp, eff_dcp, eff_pcp = _resolve_effective_trace_axes(overrides, resolved_phase)
+    checks: tuple[tuple[str, object, object], ...] = (
+        ("pp", overrides.pp, loaded.source_pp),
+        ("batch", overrides.batch, loaded.source_batch),
+        ("tp", eff_tp, loaded.source_tp),
+        ("ep", overrides.ep, loaded.source_ep),
+        ("dp", overrides.dp, loaded.source_dp),
+        ("dcp", eff_dcp, loaded.source_dcp),
+        ("pcp", eff_pcp, loaded.source_pcp),
+        ("scope", overrides.scope, loaded.source_scope or None),
+    )
+    for field_name, requested, recorded in checks:
+        if requested is not None and (is_prior or recorded != requested):
+            msg = (
+                f"Pre-calibrated measurements upload {filename!r} records "
+                f"source_{field_name}={recorded!r}, incompatible with requested "
+                f"{field_name}={requested!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+
+
 def _load_precalibrated_json_upload(
     state: _WorkbenchServerState,
     upload_path: Path,
     parsed_doc: dict[object, object],
     *,
-    explicit_pp: int | None,
-    explicit_phase: Phase | None,
+    overrides: _CalibrateSourceOverrides,
 ) -> tuple[MeasurementsData | None, dict[str, object]]:
     """Validate and load an uploaded `advisor.measurements.v1` JSON document."""
     filename = upload_path.name
@@ -276,17 +424,9 @@ def _load_precalibrated_json_upload(
         upload_path,
         chip_name=state.chip_spec.name,
         model_name=state.profile.name,
-        phase_name=explicit_phase,
+        phase_name=overrides.phase,
     )
-    if explicit_pp is not None and (
-        loaded.source_kind == "architectural_prior" or loaded.source_pp != explicit_pp
-    ):
-        msg = (
-            f"Pre-calibrated measurements upload {filename!r} records "
-            f"source_pp={loaded.source_pp}, incompatible with requested "
-            f"pp={explicit_pp}"
-        )
-        raise errors.MegakernelConfigError(msg)
+    _validate_precalibrated_overrides(filename, loaded, overrides)
     typed_doc: dict[str, object] = {str(key): val for key, val in parsed_doc.items()}
     if loaded.source_kind == "architectural_prior" and not _has_empirical_measurements(
         loaded
@@ -303,12 +443,11 @@ def _calibrate_in_tempdir(
     upload_path: Path,
     raw_bytes: bytes,
     *,
-    explicit_pp: int | None,
-    explicit_phase: Phase | None,
+    overrides: _CalibrateSourceOverrides,
 ) -> tuple[MeasurementsData | None, dict[str, object]]:
     """Validate and calibrate an uploaded file inside `upload_path.parent`."""
     filename = upload_path.name
-    cal_pp = state.pp if explicit_pp is None else explicit_pp
+    cal_pp = state.pp if overrides.pp is None else overrides.pp
     upload_path.write_bytes(raw_bytes)
     if filename.lower().endswith(".json"):
         try:
@@ -321,15 +460,15 @@ def _calibrate_in_tempdir(
                 state,
                 upload_path,
                 parsed_doc,
-                explicit_pp=explicit_pp,
-                explicit_phase=explicit_phase,
+                overrides=overrides,
             )
     out_json = upload_path.parent / "calibrated.json"
     is_preset = state.profile.name in MODEL_PRESETS
     if not is_preset and cal_pp > state.profile.num_layers:
         msg = f"pp ({cal_pp}) exceeds model num_layers ({state.profile.num_layers})"
         raise errors.MegakernelConfigError(msg)
-    trace_phase = DEFAULT_PHASE if explicit_phase is None else explicit_phase
+    trace_phase = DEFAULT_PHASE if overrides.phase is None else overrides.phase
+    eff_tp, eff_dcp, eff_pcp = _resolve_effective_trace_axes(overrides, trace_phase)
     payload = calibrate_trace(
         upload_path,
         out_json,
@@ -337,15 +476,22 @@ def _calibrate_in_tempdir(
             chip=state.chip_spec.name,
             model=state.profile.name if is_preset else None,
             phase=trace_phase,
+            batch=overrides.batch,
+            tp=eff_tp,
+            ep=overrides.ep,
+            dp=overrides.dp,
             num_layers=(None if is_preset else ceil(state.profile.num_layers / cal_pp)),
             pp=cal_pp,
+            dcp=eff_dcp,
+            pcp=eff_pcp,
+            scope=overrides.scope,
         ),
     )
     loaded = load_measurements(
         out_json,
         chip_name=state.chip_spec.name,
         model_name=state.profile.name,
-        phase_name=explicit_phase,
+        phase_name=overrides.phase,
     )
     if not _has_empirical_measurements(loaded):
         msg = f"Calibration trace {filename!r} yielded zero empirical metrics"
@@ -358,10 +504,10 @@ def _calibrate_uploaded_bytes(
     filename: str,
     raw_bytes: bytes,
     *,
-    pp: int | None = None,
-    explicit_phase: Phase | None = None,
+    overrides: _CalibrateSourceOverrides | None = None,
 ) -> tuple[MeasurementsData | None, dict[str, object]]:
     """Validate and calibrate uploaded bytes without mutating live state."""
+    effective_overrides = overrides or _CalibrateSourceOverrides()
     with tempfile.TemporaryDirectory(prefix="mka_wb_upload_") as tmp_dir:
         upload_path = Path(tmp_dir) / _upload_disk_name(filename)
         try:
@@ -369,8 +515,7 @@ def _calibrate_uploaded_bytes(
                 state,
                 upload_path,
                 raw_bytes,
-                explicit_pp=pp,
-                explicit_phase=explicit_phase,
+                overrides=effective_overrides,
             )
         except (errors.MegakernelConfigError, ValueError, OSError) as exc:
             raise errors.MegakernelConfigError(
@@ -596,22 +741,12 @@ def _handle_calibrate_route(
         return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
             "error": f"Decoded trace exceeds {MAX_TRACE_UPLOAD_BYTES} byte limit"
         }
-    raw_pp = body.get("pp")
-    if raw_pp is not None and (type(raw_pp) is not int or raw_pp < 1):
-        msg = f"pp must be >= 1, got {raw_pp!r}"
-        raise errors.MegakernelConfigError(msg)
-    raw_phase = body.get("phase")
-    explicit_phase: Phase | None = (
-        cast("Phase", opt_enum_field(body, "phase", DEFAULT_PHASE, get_args(Phase)))
-        if raw_phase is not None
-        else None
-    )
+    overrides = _parse_calibrate_source_overrides(body)
     new_measurements, calibrated_payload = _calibrate_uploaded_bytes(
         state,
         filename,
         raw_bytes,
-        pp=raw_pp,
-        explicit_phase=explicit_phase,
+        overrides=overrides,
     )
     return HTTPStatus.OK, state.commit_calibration(new_measurements, calibrated_payload)
 
@@ -683,6 +818,26 @@ class _WorkbenchHTTPServer(ThreadingHTTPServer):
         self.allowed_origins: frozenset[str] = frozenset(
             f"http://{authority}" for authority in self.allowed_authorities
         )
+        self._on_ready_lock = threading.Lock()
+        self._on_ready: Callable[[], object] | None = None
+
+    def set_on_ready(self, callback: Callable[[], object] | None) -> None:
+        """Register a one-shot callback run after `serve_forever` starts polling."""
+        with self._on_ready_lock:
+            self._on_ready = callback
+
+    def service_actions(self) -> None:
+        """Invoke base server actions and launch any registered ready callback once."""
+        super().service_actions()
+        with self._on_ready_lock:
+            callback = self._on_ready
+            self._on_ready = None
+        if callback is not None:
+            threading.Thread(
+                target=callback,
+                name="workbench-browser-open",
+                daemon=True,
+            ).start()
 
 
 class _WorkbenchHTTPServerV6(_WorkbenchHTTPServer):
@@ -845,8 +1000,8 @@ def create_workbench_server(
     host: str | None = None,
     port: int | None = None,
     options: WorkbenchServerOptions | None = None,
-) -> ThreadingHTTPServer:
-    """Create a loopback-bound `ThreadingHTTPServer` for the workbench."""
+) -> _WorkbenchHTTPServer:
+    """Create a loopback-bound workbench HTTP server."""
     server_options = options or WorkbenchServerOptions()
     bind_host = server_options.host if host is None else host
     bind_port = server_options.port if port is None else port
@@ -898,7 +1053,7 @@ def run_workbench_server(
     sys.stderr.write(f"Megakernel advisor workbench listening at {url}\n")
     sys.stderr.flush()
     if server_options.open_browser:
-        webbrowser.open(url)
+        server.set_on_ready(lambda: webbrowser.open(url))
     try:
         with suppress(KeyboardInterrupt):
             server.serve_forever()

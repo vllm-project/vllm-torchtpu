@@ -20,10 +20,12 @@ import base64
 import dataclasses
 import gzip
 import http.client
+import itertools
 import json
 import re
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -41,12 +43,16 @@ from tests.megakernel.test_advisor_calibrate import (
 )
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor.regimes import _evaluate_sweep_workloads
+from vllm_torchtpu.megakernel.advisor.report import _render_flags_pills
 from vllm_torchtpu.megakernel.advisor.serve import (
     DEFAULT_SERVE_HOST,
     DEFAULT_SERVE_PORT,
     MAX_TCP_PORT,
+    _CalibrateSourceOverrides,
     _dispatch_post_route,
     _format_server_url,
+    _parse_calibrate_source_overrides,
+    _resolve_effective_trace_axes,
     _select_server_class,
     _WorkbenchHTTPServer,
     _WorkbenchServerState,
@@ -54,12 +60,17 @@ from vllm_torchtpu.megakernel.advisor.serve import (
     validate_loopback_host,
 )
 from vllm_torchtpu.megakernel.advisor.verdict import ROUND_US_DECIMALS
-from vllm_torchtpu.megakernel.advisor.workbench import _initial_shell_fields
+from vllm_torchtpu.megakernel.advisor.workbench import (
+    CONFIDENCE_PROV_TAG,
+    _initial_shell_fields,
+    _initial_warn_banner_text,
+    _visible_report_flags,
+)
 from vllm_torchtpu.megakernel.core import errors
 from vllm_torchtpu.megakernel.core.exec_spec import Tiles
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 SVG_BLOCK_RE = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
 ADVISOR_DATA_RE = re.compile(
@@ -110,6 +121,19 @@ CAL_CUSTOM_BATCH = 64
 PREFILL_MB_LOW = 2
 PREFILL_MB_HIGH = 4
 DEFAULT_RESET_BATCH = 16
+SOURCE_DIM_BATCH_16 = 16
+SOURCE_DIM_BATCH_32 = 32
+SOURCE_DIM_TP_8 = 8
+SOURCE_DIM_EP_8 = 8
+SOURCE_DIM_TP_1 = 1
+SOURCE_DIM_DCP_4 = 4
+SOURCE_DIM_PCP_2 = 2
+SOURCE_DIM_EP_4 = 4
+SOURCE_DIM_BAD_TP_3 = 3
+BROWSER_PROBE_TIMEOUT_S = 1.5
+TEST_POLL_INTERVAL_S = 0.05
+CONFIDENCE_REGIME_COUNT = 3
+AXIS_PARITY_GRID_CELLS = 288
 
 
 async def _exec_script(exe: str, script_path: Path) -> tuple[int, str, str]:
@@ -130,11 +154,48 @@ async def _exec_script(exe: str, script_path: Path) -> tuple[int, str, str]:
     )
 
 
-def _run_gjs(gjs_bin: str, driver_js: Path) -> str:
-    """Run a `gjs` harness file and return stdout, raising on failure."""
-    rc, stdout_text, stderr_text = asyncio.run(_exec_script(gjs_bin, driver_js))
+_JS_RUNTIME_CANDIDATES: tuple[str, ...] = ("node", "nodejs", "gjs")
+_JS_PRINT_SHIM = (
+    'if (typeof globalThis.print !== "function") { '
+    "globalThis.print = (...args) => console.log(...args); "
+    "}\n"
+)
+
+
+def _find_js_runtime() -> str | None:
+    """Return the first installed headless JS runtime (`node`, `nodejs`, or `gjs`)."""
+    for candidate in _JS_RUNTIME_CANDIDATES:
+        resolved = shutil.which(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _require_js_runtime() -> str:
+    """Return an available JS runtime binary or skip when none is installed locally."""
+    js_bin = _find_js_runtime()
+    if js_bin is None:
+        pytest.skip("no JS runtime (node/nodejs/gjs) installed")
+    assert js_bin is not None
+    return js_bin
+
+
+def _wrap_js_driver_for_runtime(driver_js: Path) -> Path:
+    """Prepend a `globalThis.print` shim so drivers run identically on Node and GJS."""
+    wrapped = driver_js.with_name(f"{driver_js.stem}.run{driver_js.suffix}")
+    wrapped.write_text(
+        _JS_PRINT_SHIM + driver_js.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return wrapped
+
+
+def _run_workbench_js(js_bin: str, driver_js: Path) -> str:
+    """Run a workbench JS driver under `node`/`nodejs`/`gjs` and return stdout."""
+    wrapped_js = _wrap_js_driver_for_runtime(driver_js)
+    rc, stdout_text, stderr_text = asyncio.run(_exec_script(js_bin, wrapped_js))
     if rc != 0:
-        msg = f"gjs exited {rc}: {stderr_text or stdout_text}"
+        msg = f"{Path(js_bin).name} exited {rc}: {stderr_text or stdout_text}"
         raise AssertionError(msg)
     return stdout_text
 
@@ -2064,7 +2125,7 @@ def _select_pass_targets(
 
 
 def _verify_pass_pluralization_gjs(
-    gjs_bin: str,
+    js_bin: str,
     tmp_path: Path,
     seed: dict[str, object],
     js_source: str,
@@ -2123,7 +2184,7 @@ def _verify_pass_pluralization_gjs(
         ),
         encoding="utf-8",
     )
-    rendered = json.loads(_run_gjs(gjs_bin, driver_js))
+    rendered = json.loads(_run_workbench_js(js_bin, driver_js))
     assert "1 pass)" in rendered["singleArena"]
     assert "1 pass<" in rendered["singleTimeline"]
     assert "1 passes" not in rendered["singleArena"]
@@ -2177,9 +2238,7 @@ def test_workbench_ui_scratchpad_labels_and_pass_pluralization(
     assert "passTxt(sc.num_vmem_splits)" in js_source
     assert "passTxt(s.num_vmem_splits)" in js_source
 
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
 
     match = ADVISOR_DATA_RE.search(wb_html)
     assert match is not None
@@ -2207,7 +2266,7 @@ def test_workbench_ui_scratchpad_labels_and_pass_pluralization(
     seed["regime_evals"] = eval_list
     seed["regimes"] = regime_list
     _verify_pass_pluralization_gjs(
-        gjs_bin, tmp_path, seed, js_source, _select_pass_targets(eval_list)
+        js_bin, tmp_path, seed, js_source, _select_pass_targets(eval_list)
     )
 
 
@@ -2242,9 +2301,7 @@ def test_workbench_startup_measurements_shows_measured_inspector(
     js_source = advisor.assets.load_workbench_js()
     assert "DATA.measurements_source || null" in js_source
 
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
     driver_js = tmp_path / "gjs_startup_cal.js"
     driver_js.write_text(
         "\n".join(
@@ -2280,7 +2337,7 @@ def test_workbench_startup_measurements_shows_measured_inspector(
         ),
         encoding="utf-8",
     )
-    rendered = json.loads(_run_gjs(gjs_bin, driver_js))
+    rendered = json.loads(_run_workbench_js(js_bin, driver_js))
     drawer_html = rendered["drawerHtml"]
     assert "MEASURED" in drawer_html
     assert "trace:boot.xplane.pb" in drawer_html
@@ -2289,7 +2346,7 @@ def test_workbench_startup_measurements_shows_measured_inspector(
 
 
 def _run_pin_regime_upload_gjs(
-    gjs_bin: str,
+    js_bin: str,
     tmp_path: Path,
     seed: dict[str, object],
     mock_responses: dict[str, object],
@@ -2364,7 +2421,7 @@ def _run_pin_regime_upload_gjs(
         ),
         encoding="utf-8",
     )
-    rendered = json.loads(_run_gjs(gjs_bin, driver_js))
+    rendered = json.loads(_run_workbench_js(js_bin, driver_js))
     cal_out = rendered["calOut"]
     assert meas_source in cal_out["calStatus"]
     assert "MEASURED" in cal_out["drawerHtml"]
@@ -2494,11 +2551,9 @@ def test_workbench_upload_refreshes_regime_evals_for_pin_regime(
         profile, chip_spec, reg0_workload
     )
 
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
     _run_pin_regime_upload_gjs(
-        gjs_bin,
+        js_bin,
         tmp_path,
         seed,
         {
@@ -2565,9 +2620,7 @@ def test_workbench_fmt_ctx_512_and_pp_floor_label_and_export_pp_guard(
     seed["regime_evals"][0] = pp_eval
     seed["default_eval"] = pp_eval
 
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
     driver_js = tmp_path / "gjs_fmt_pp.js"
     driver_js.write_text(
         "\n".join(
@@ -2603,7 +2656,7 @@ def test_workbench_fmt_ctx_512_and_pp_floor_label_and_export_pp_guard(
         ),
         encoding="utf-8",
     )
-    rendered = json.loads(_run_gjs(gjs_bin, driver_js))
+    rendered = json.loads(_run_workbench_js(js_bin, driver_js))
     assert rendered["lblCtx"] == "512"
     assert "(1-stage)" in rendered["kpiFloor"]
 
@@ -2640,9 +2693,7 @@ def test_workbench_stage_floor_uses_typed_step_floor_kind(tmp_path: Path) -> Non
 
     seed["regime_evals"][0] = pp_eval
     seed["default_eval"] = pp_eval
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
     driver_js = tmp_path / "gjs_step_floor_kind.js"
     driver_js.write_text(
         "\n".join(
@@ -2677,7 +2728,7 @@ def test_workbench_stage_floor_uses_typed_step_floor_kind(tmp_path: Path) -> Non
         ),
         encoding="utf-8",
     )
-    rendered = json.loads(_run_gjs(gjs_bin, driver_js))
+    rendered = json.loads(_run_workbench_js(js_bin, driver_js))
     assert "(1-stage)" in rendered["kpiFloor"]
 
 
@@ -2713,6 +2764,7 @@ def _extract_html_control_specs(wb_html: str) -> dict[str, dict[str, object]]:
             "min": min_match.group(1) if min_match else "",
             "max": max_match.group(1) if max_match else "",
             "value": val_match.group(1) if val_match else "",
+            "checked": bool(re.search(r"\bchecked\b", attrs)),
         }
     return specs_by_id
 
@@ -2780,6 +2832,7 @@ def _browser_dom_preamble(
         "    type: (spec && spec.type) || 'text',",
         "    textContent: '', innerHTML: '',",
         "    value: (spec && spec.value) || '',",
+        "    checked: Boolean(spec && spec.checked),",
         "    min: (spec && spec.min) || '',",
         "    max: (spec && spec.max) || '1024',",
         "    style: {}, dataset: {},",
@@ -2893,9 +2946,7 @@ def test_workbench_rejects_unknown_keys_and_preserves_wide_axes_and_ring_plan(
     seed["regime_evals"][0] = wide_eval
     seed["default_eval"] = wide_eval
 
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
     js_source = advisor.assets.load_workbench_js()
     fetch_mock = "\n".join(
         [
@@ -2927,7 +2978,7 @@ def test_workbench_rejects_unknown_keys_and_preserves_wide_axes_and_ring_plan(
         ),
         encoding="utf-8",
     )
-    rendered = json.loads(_run_gjs(gjs_bin, driver_js))
+    rendered = json.loads(_run_workbench_js(js_bin, driver_js))
     assert rendered["epVal"] == "256"
     assert rendered["ctxVal"] == "128"
     posted = _expect_list(rendered["postedPayloads"])
@@ -3366,8 +3417,20 @@ def test_serve_cli_browser_pp_hf_repo_export_and_path_collision(
 
         server_address = ("127.0.0.1", 54321)
 
+        def __init__(self) -> None:
+            """Initialize empty ready callback slot."""
+            self._on_ready: Callable[[], object] | None = None
+
+        def set_on_ready(self, callback: Callable[[], object] | None) -> None:
+            """Store one-shot callback for invocation inside `serve_forever`."""
+            self._on_ready = callback
+
         def serve_forever(self) -> None:
-            """Return immediately for unit test."""
+            """Invoke any registered ready callback and return immediately."""
+            if self._on_ready is not None:
+                cb = self._on_ready
+                self._on_ready = None
+                cb()
 
         def server_close(self) -> None:
             """Return immediately for unit test."""
@@ -3588,7 +3651,7 @@ def _append_waterfall_mismatch_regimes(
 
 
 def _assert_empty_regimes_overflow_gjs(
-    gjs_bin: str,
+    js_bin: str,
     tmp_path: Path,
     empty_seed: dict[str, object],
     wb_html: str,
@@ -3609,7 +3672,7 @@ def _assert_empty_regimes_overflow_gjs(
         ),
         encoding="utf-8",
     )
-    empty_res = json.loads(_run_gjs(gjs_bin, empty_driver))
+    empty_res = json.loads(_run_workbench_js(js_bin, empty_driver))
     assert "#EF4444" in empty_res["arenaSvg"]
     assert "[OVERFLOW]" in empty_res["arenaSvg"]
     assert 'fill="#10B981" font-size="12"' not in empty_res["arenaSvg"]
@@ -3630,9 +3693,7 @@ def test_workbench_js_phase_switch_status_render_and_state_guards(
         profile, chip_spec, seed
     )
 
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
     pp4_idx, pp8_idx, mb4_idx, mb8_idx = _append_waterfall_mismatch_regimes(
         seed_custom, profile, chip_spec
     )
@@ -3755,7 +3816,7 @@ def test_workbench_js_phase_switch_status_render_and_state_guards(
         ),
         encoding="utf-8",
     )
-    res = json.loads(_run_gjs(gjs_bin, driver_js))
+    res = json.loads(_run_workbench_js(js_bin, driver_js))
     assert "ASSUMED" in res["unmeasuredDrawer"]
     assert "MEASURED" not in res["unmeasuredDrawer"]
     assert "(1-microbatch)" in res["mbFloor"]
@@ -3790,7 +3851,7 @@ def test_workbench_js_phase_switch_status_render_and_state_guards(
     assert cast("int", verify_post["spec_tokens"]) >= 1
     mixed_post = next(b for b in advise_bodies if b["phase"] == "mixed")
     assert cast("int", mixed_post["isl"]) >= cast("int", mixed_post["chunk_size"])
-    _assert_empty_regimes_overflow_gjs(gjs_bin, tmp_path, empty_seed, wb_html)
+    _assert_empty_regimes_overflow_gjs(js_bin, tmp_path, empty_seed, wb_html)
 
 
 def _send_raw_http_bytes(
@@ -4204,7 +4265,7 @@ def test_workbench_atomic_calibration_http_headers_scoping_and_parity() -> None:
 
 def _assert_qwen_vmem_headroom_and_mixed_isl_js_roundtrip(
     tmp_path: Path,
-    gjs_bin: str,
+    js_bin: str,
     profile: advisor.ModelProfile,
     chip_spec: advisor.ChipSpec,
     js_source: str,
@@ -4287,7 +4348,7 @@ def _assert_qwen_vmem_headroom_and_mixed_isl_js_roundtrip(
         ),
         encoding="utf-8",
     )
-    qwen_out = _expect_dict(json.loads(_run_gjs(gjs_bin, qwen_driver)))
+    qwen_out = _expect_dict(json.loads(_run_workbench_js(js_bin, qwen_driver)))
     assert qwen_out["untouchedVmem"] is None
     assert qwen_out["untouchedLbl"] == "52.0 MiB"
     assert qwen_out["editedVmem"] == pytest.approx(32.0)
@@ -4316,7 +4377,7 @@ def _assert_qwen_vmem_headroom_and_mixed_isl_js_roundtrip(
 
 
 def _assert_kimi_phase_layout_switch_js_roundtrip(
-    tmp_path: Path, gjs_bin: str, chip_spec: advisor.ChipSpec, js_source: str
+    tmp_path: Path, js_bin: str, chip_spec: advisor.ChipSpec, js_source: str
 ) -> None:
     """Assert kimi-k3 Chunked Prefill -> decode switches to decode phase_layouts."""
     kimi_profile = advisor.resolve_model_profile("kimi-k3")
@@ -4365,7 +4426,7 @@ def _assert_kimi_phase_layout_switch_js_roundtrip(
         ),
         encoding="utf-8",
     )
-    kimi_out = _expect_dict(json.loads(_run_gjs(gjs_bin, kimi_driver)))
+    kimi_out = _expect_dict(json.loads(_run_workbench_js(js_bin, kimi_driver)))
     decode_body = _expect_dict(kimi_out["decodeAfterPrefill"])
     expected_mesh = 32
     assert decode_body["tp"] == expected_mesh
@@ -4383,19 +4444,17 @@ def _assert_kimi_phase_layout_switch_js_roundtrip(
 
 def test_workbench_js_vmem_phase_switch_and_top_bar_via_gjs(tmp_path: Path) -> None:
     """Verify VMEM edits, phase layout switches, and top-bar rendering via gjs."""
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
 
     profile = advisor.resolve_model_profile("qwen3.5-397b")
     chip_spec = advisor.resolve_chip_spec("tpu7x")
     js_source = advisor.assets.load_workbench_js()
 
     hr_seed, hr_html = _assert_qwen_vmem_headroom_and_mixed_isl_js_roundtrip(
-        tmp_path, gjs_bin, profile, chip_spec, js_source
+        tmp_path, js_bin, profile, chip_spec, js_source
     )
     _assert_kimi_phase_layout_switch_js_roundtrip(
-        tmp_path, gjs_bin, chip_spec, js_source
+        tmp_path, js_bin, chip_spec, js_source
     )
 
     # renderTopBar displays rep.metrics.achievable_gain_pct.value on pp=8.
@@ -4434,7 +4493,7 @@ def test_workbench_js_vmem_phase_switch_and_top_bar_via_gjs(tmp_path: Path) -> N
         ),
         encoding="utf-8",
     )
-    pp8_res = _expect_dict(json.loads(_run_gjs(gjs_bin, pp8_driver)))
+    pp8_res = _expect_dict(json.loads(_run_workbench_js(js_bin, pp8_driver)))
     assert f"({expected_ach_pct:.1f}% achievable)" in str(pp8_res["summaryHtml"])
 
 
@@ -4442,9 +4501,7 @@ def test_workbench_arena_infeasible_not_overflow_and_phase_cell_min_reset_gjs(
     tmp_path: Path,
 ) -> None:
     """Verify non-overflow infeasibles label INFEASIBLE and cell select resets min."""
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
 
     profile = advisor.resolve_model_profile("qwen3.5-397b")
     chip_spec = advisor.resolve_chip_spec("tpu7x")
@@ -4525,7 +4582,7 @@ def test_workbench_arena_infeasible_not_overflow_and_phase_cell_min_reset_gjs(
         ),
         encoding="utf-8",
     )
-    res = _expect_dict(json.loads(_run_gjs(gjs_bin, driver)))
+    res = _expect_dict(json.loads(_run_workbench_js(js_bin, driver)))
     layer_group_svg = str(res["layerGroupSvg"])
     assert "#EF4444" in layer_group_svg
     assert "[INFEASIBLE:" in layer_group_svg
@@ -4578,9 +4635,7 @@ def test_workbench_calibration_upload_preserves_custom_compare_gjs(
     tmp_path: Path,
 ) -> None:
     """Verify calibration upload re-evaluates custom B instead of overwriting it."""
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
 
     profile = advisor.resolve_model_profile("qwen3.5-397b")
     chip_spec = advisor.resolve_chip_spec("tpu7x")
@@ -4676,7 +4731,7 @@ def test_workbench_calibration_upload_preserves_custom_compare_gjs(
         ),
         encoding="utf-8",
     )
-    out = _expect_dict(json.loads(_run_gjs(gjs_bin, driver)))
+    out = _expect_dict(json.loads(_run_workbench_js(js_bin, driver)))
     assert out["batchLabel"] == "64"
     assert f"{cal_b64_floor:.1f} us" in str(out["kpiFloor"])
     assert CAL_CUSTOM_BATCH in _expect_list(out["postCalAdviseBatches"])
@@ -4739,9 +4794,7 @@ def test_phase_map_syncs_mesh_and_empty_regimes_reset_sliders_gjs(
     tmp_path: Path,
 ) -> None:
     """Verify phase cell click restores map mesh and empty-regimes reset works."""
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
 
     profile = advisor.resolve_model_profile("qwen3.5-397b")
     chip_spec = advisor.resolve_chip_spec("tpu7x")
@@ -4813,7 +4866,7 @@ def test_phase_map_syncs_mesh_and_empty_regimes_reset_sliders_gjs(
         ),
         encoding="utf-8",
     )
-    res = _expect_dict(json.loads(_run_gjs(gjs_bin, driver)))
+    res = _expect_dict(json.loads(_run_workbench_js(js_bin, driver)))
     assert res["phaseCountAfterPin"] == int(cast("int", res["phaseCountBefore"])) + 1
     assert _expect_dict(res["pinPhaseReq"])["pp"] == QWEN_PREFILL_PP_8
     assert res["tpCtl"] == str(QWEN_TP_EP_8)
@@ -4856,7 +4909,7 @@ def test_phase_map_syncs_mesh_and_empty_regimes_reset_sliders_gjs(
         ),
         encoding="utf-8",
     )
-    empty_res = _expect_dict(json.loads(_run_gjs(gjs_bin, empty_driver)))
+    empty_res = _expect_dict(json.loads(_run_workbench_js(js_bin, empty_driver)))
     assert empty_res["batchVal"] == "16"
     assert empty_res["batchLbl"] == "16"
     assert empty_res["lastAdviseBatch"] == DEFAULT_RESET_BATCH
@@ -5032,9 +5085,7 @@ def test_serve_calibrate_rejects_pp_exceeding_non_preset_num_layers() -> None:
 
 def test_swap_ab_refreshes_phase_map_when_phase_tab_open_gjs(tmp_path: Path) -> None:
     """Verify wbSwapAB re-requests /api/phase_map when the 2D Phase Map tab is open."""
-    gjs_bin = shutil.which("gjs")
-    if gjs_bin is None:
-        pytest.skip("gjs not installed")
+    js_bin = _require_js_runtime()
 
     profile = advisor.resolve_model_profile("qwen3.5-397b")
     chip_spec = advisor.resolve_chip_spec("tpu7x")
@@ -5093,6 +5144,737 @@ def test_swap_ab_refreshes_phase_map_when_phase_tab_open_gjs(tmp_path: Path) -> 
         ),
         encoding="utf-8",
     )
-    res = _expect_dict(json.loads(_run_gjs(gjs_bin, driver)))
+    res = _expect_dict(json.loads(_run_workbench_js(js_bin, driver)))
     assert res["afterSwap"] == int(cast("int", res["beforeSwap"])) + 1
     assert _expect_dict(res["lastPhaseReq"])["pp"] == QWEN_PREFILL_PP_8
+
+
+def _assert_advise_step_measured(
+    host: str,
+    port: int,
+    payload: dict[str, object],
+    *,
+    expected_confidence: str,
+) -> dict[str, object]:
+    """Post `/api/advise` and assert `confidence` matches `expected_confidence`."""
+    status, body = _post_json(host, port, "/api/advise", payload)
+    assert status == HTTP_STATUS_OK
+    report = _expect_dict(body["report"])
+    assert report["confidence"] == expected_confidence
+    return report
+
+
+def test_serve_api_calibrate_with_source_dims_preserves_measured_step_time() -> None:
+    """Verify `/api/calibrate` stamps effective source dims for measured step time."""
+    perfetto_bytes = json.dumps(_build_perfetto_trace(synthetic_default=True)).encode(
+        "utf-8"
+    )
+    encoded_trace = base64.b64encode(perfetto_bytes).decode("ascii")
+
+    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+        bad_tp_status, bad_tp_body = _post_json(
+            host,
+            port,
+            "/api/calibrate",
+            {
+                "filename": "trace.json",
+                "content_base64": encoded_trace,
+                "phase": "decode",
+                "batch": SOURCE_DIM_BATCH_16,
+                "tp": SOURCE_DIM_BAD_TP_3,
+            },
+        )
+        assert bad_tp_status == HTTP_STATUS_BAD_REQUEST
+        assert "power of 2" in str(bad_tp_body.get("error", ""))
+
+        cal_status, cal_body = _post_json(
+            host,
+            port,
+            "/api/calibrate",
+            {
+                "filename": "trace.json",
+                "content_base64": encoded_trace,
+                "phase": "decode",
+                "batch": SOURCE_DIM_BATCH_16,
+                "tp": SOURCE_DIM_TP_8,
+                "ep": SOURCE_DIM_EP_8,
+                "dp": 1,
+                "pp": 1,
+                "dcp": 1,
+                "pcp": 1,
+                "scope": "per_op",
+            },
+        )
+        assert cal_status == HTTP_STATUS_OK
+        cal_source = _expect_dict(_expect_dict(cal_body["measurements"])["source"])
+        assert cal_source["batch"] == SOURCE_DIM_BATCH_16
+        assert cal_source["tp"] == SOURCE_DIM_TP_8
+        assert cal_source["ep"] == SOURCE_DIM_EP_8
+
+        adv_report = _assert_advise_step_measured(
+            host,
+            port,
+            {
+                "phase": "decode",
+                "batch": SOURCE_DIM_BATCH_16,
+                "context": QWEN_CONTEXT_4K,
+                "tp": SOURCE_DIM_TP_8,
+                "ep": SOURCE_DIM_EP_8,
+                "dp": 1,
+                "pp": 1,
+                "dcp": 1,
+                "pcp": 1,
+            },
+            expected_confidence="validated_end_to_end",
+        )
+        assert adv_report["gain_basis"] == "calibrated_whole_server_e2e"
+        adv_metrics = _expect_dict(adv_report["metrics"])
+        assert _expect_dict(adv_metrics["per_op_step_us"])["tag"] == "MEASURED"
+
+        mismatch_report = _assert_advise_step_measured(
+            host,
+            port,
+            {
+                "phase": "decode",
+                "batch": SOURCE_DIM_BATCH_32,
+                "context": QWEN_CONTEXT_4K,
+                "tp": SOURCE_DIM_TP_8,
+                "ep": SOURCE_DIM_EP_8,
+                "dp": 1,
+                "pp": 1,
+            },
+            expected_confidence="bounded",
+        )
+        assert any(
+            str(flag).startswith("workload_measurements_dropped(")
+            for flag in _expect_list(mismatch_report["flags"])
+        )
+
+        # Decode TP1 x DCP4 (inactive PCP2) normalizes to eff_tp=4, eff_dcp=4, pcp=1.
+        dcp_cal_status, dcp_cal_body = _post_json(
+            host,
+            port,
+            "/api/calibrate",
+            {
+                "filename": "trace_dcp.json",
+                "content_base64": encoded_trace,
+                "phase": "decode",
+                "batch": SOURCE_DIM_BATCH_16,
+                "tp": SOURCE_DIM_TP_1,
+                "ep": SOURCE_DIM_EP_4,
+                "dp": 1,
+                "pp": 1,
+                "dcp": SOURCE_DIM_DCP_4,
+                "pcp": SOURCE_DIM_PCP_2,
+                "scope": "per_op",
+            },
+        )
+        assert dcp_cal_status == HTTP_STATUS_OK
+        dcp_source = _expect_dict(_expect_dict(dcp_cal_body["measurements"])["source"])
+        assert dcp_source["tp"] == SOURCE_DIM_DCP_4
+        assert dcp_source["dcp"] == SOURCE_DIM_DCP_4
+        assert dcp_source["pcp"] == 1
+
+        dcp_report = _assert_advise_step_measured(
+            host,
+            port,
+            {
+                "phase": "decode",
+                "batch": SOURCE_DIM_BATCH_16,
+                "context": QWEN_CONTEXT_4K,
+                "tp": SOURCE_DIM_TP_1,
+                "ep": SOURCE_DIM_EP_4,
+                "dp": 1,
+                "pp": 1,
+                "dcp": SOURCE_DIM_DCP_4,
+                "pcp": SOURCE_DIM_PCP_2,
+            },
+            expected_confidence="validated_end_to_end",
+        )
+        dcp_metrics = _expect_dict(dcp_report["metrics"])
+        assert _expect_dict(dcp_metrics["per_op_step_us"])["tag"] == "MEASURED"
+
+
+def test_serve_calibrate_source_override_validation_and_axis_grid() -> None:
+    """Verify calibration override errors and 288-cell effective-axis parity grid."""
+    bad_bodies: tuple[tuple[dict[str, object], str], ...] = (
+        ({"batch": 0}, "batch must be >= 1"),
+        ({"batch": True}, "batch must be >= 1"),
+        ({"ep": 0}, "ep must be >= 1"),
+        ({"dp": 0}, "dp must be >= 1"),
+        ({"pp": 0}, "pp must be >= 1"),
+        ({"tp": SOURCE_DIM_BAD_TP_3}, "tp must be a power of 2"),
+        ({"dcp": SOURCE_DIM_BAD_TP_3}, "dcp must be a power of 2"),
+        ({"pcp": SOURCE_DIM_BAD_TP_3}, "pcp must be a power of 2"),
+        ({"scope": ""}, "scope must be one of"),
+        ({"scope": "bogus"}, "scope must be one of"),
+    )
+    for bad_body, expected_err in bad_bodies:
+        with pytest.raises(errors.MegakernelConfigError, match=expected_err):
+            _parse_calibrate_source_overrides(bad_body)
+
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    phases: tuple[advisor.specs.Phase, ...] = ("decode", "verify", "prefill", "mixed")
+    cells_checked = 0
+    for phase, tp, dcp, pcp, pp in itertools.product(
+        phases,
+        (1, 2, 4, 8),
+        (1, 2, 4),
+        (1, 2, 4),
+        (1, LIVE_PP_STAGE_COUNT),
+    ):
+        overrides = _CalibrateSourceOverrides(
+            phase=phase,
+            batch=SOURCE_DIM_BATCH_16,
+            tp=tp,
+            ep=SOURCE_DIM_EP_8,
+            dp=1,
+            pp=pp,
+            dcp=dcp,
+            pcp=pcp,
+            scope="per_op",
+        )
+        eff_tp, eff_dcp, eff_pcp = _resolve_effective_trace_axes(overrides, phase)
+        meas = advisor.specs.MeasurementsData(
+            source_desc="grid_trace",
+            source_kind="xplane",
+            source_chip="tpu7x",
+            source_model=profile.name,
+            source_phase=phase,
+            source_batch=SOURCE_DIM_BATCH_16,
+            source_tp=eff_tp,
+            source_ep=SOURCE_DIM_EP_8,
+            source_dp=1,
+            source_pp=pp,
+            source_dcp=eff_dcp,
+            source_pcp=eff_pcp,
+            source_scope="per_op",
+            step_unit=("per_stage" if pp > 1 else ""),
+            step_time_us=1200.0,
+        )
+        workload = advisor.WorkloadSpec(
+            phase=phase,
+            batch=SOURCE_DIM_BATCH_16,
+            tp=tp,
+            ep=SOURCE_DIM_EP_8,
+            dp=1,
+            pp=pp,
+            dcp=dcp,
+            pcp=pcp,
+        )
+        scoped = advisor.measurements_for_workload(
+            meas,
+            workload,
+            profile=profile,
+            chip_name="tpu7x",
+            require_source_dims=True,
+        )
+        assert scoped is not None
+        assert scoped.step_time_us == meas.step_time_us
+        cells_checked += 1
+    assert cells_checked == AXIS_PARITY_GRID_CELLS
+
+
+def test_serve_api_calibrate_rejects_conflicting_precalibrated_source_dims() -> None:
+    """Verify pre-calibrated JSON upload validates overrides and rejects conflicts."""
+    precal_doc = {
+        "schema": "advisor.measurements.v1",
+        "source": {
+            "kind": "xplane",
+            "chip": "tpu7x",
+            "model": "qwen3.5-397b",
+            "phase": "decode",
+            "batch": SOURCE_DIM_BATCH_16,
+            "tp": SOURCE_DIM_DCP_4,
+            "ep": SOURCE_DIM_EP_4,
+            "dp": 1,
+            "pp": 1,
+            "dcp": SOURCE_DIM_DCP_4,
+            "pcp": 1,
+            "scope": "per_op",
+        },
+        "launch_gap_us": {"p50": 1.4, "p90": 2.1, "n": 40},
+        "step_time_us": {"p50": 1800.0, "p90": 1950.0, "n": 20},
+    }
+    encoded_json = base64.b64encode(json.dumps(precal_doc).encode("utf-8")).decode(
+        "ascii"
+    )
+    prior_doc = {
+        "schema": "advisor.measurements.v1",
+        "source": {
+            "kind": "architectural_prior",
+            "chip": "tpu7x",
+            "model": "qwen3.5-397b",
+        },
+    }
+    encoded_prior = base64.b64encode(json.dumps(prior_doc).encode("utf-8")).decode(
+        "ascii"
+    )
+
+    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+        # Re-uploading decode TP1 x DCP4 (pcp=2) normalizes to tp=4, dcp=4, pcp=1.
+        ok_status, _ = _post_json(
+            host,
+            port,
+            "/api/calibrate",
+            {
+                "filename": "calibrated.json",
+                "content_base64": encoded_json,
+                "phase": "decode",
+                "batch": SOURCE_DIM_BATCH_16,
+                "tp": SOURCE_DIM_TP_1,
+                "ep": SOURCE_DIM_EP_4,
+                "dp": 1,
+                "dcp": SOURCE_DIM_DCP_4,
+                "pcp": SOURCE_DIM_PCP_2,
+                "scope": "per_op",
+            },
+        )
+        assert ok_status == HTTP_STATUS_OK
+
+        for extra, expected_key in (
+            ({"batch": SOURCE_DIM_BATCH_32}, "source_batch"),
+            ({"tp": SOURCE_DIM_TP_8}, "source_tp"),
+            ({"ep": SOURCE_DIM_EP_8}, "source_ep"),
+            ({"dp": DP_PREFILL_SIZE}, "source_dp"),
+            ({"dcp": 1}, "source_dcp"),
+            ({"scope": "single_layer"}, "source_scope"),
+        ):
+            conflict_status, conflict_body = _post_json(
+                host,
+                port,
+                "/api/calibrate",
+                {
+                    "filename": "calibrated.json",
+                    "content_base64": encoded_json,
+                    **extra,
+                },
+            )
+            assert conflict_status == HTTP_STATUS_BAD_REQUEST
+            assert expected_key in str(conflict_body.get("error", ""))
+
+        # Uppercase source.phase="PREFILL" normalizes dcp=4 -> eff_dcp=1 cleanly.
+        prefill_upper_doc = {
+            **precal_doc,
+            "source": {
+                **precal_doc["source"],
+                "phase": "PREFILL",
+                "tp": SOURCE_DIM_DCP_4,
+                "dcp": 1,
+                "pcp": SOURCE_DIM_TP_8,
+            },
+        }
+        encoded_upper_prefill = base64.b64encode(
+            json.dumps(prefill_upper_doc).encode("utf-8")
+        ).decode("ascii")
+        upper_status, _ = _post_json(
+            host,
+            port,
+            "/api/calibrate",
+            {
+                "filename": "prefill_upper.json",
+                "content_base64": encoded_upper_prefill,
+                "tp": SOURCE_DIM_DCP_4,
+                "dcp": SOURCE_DIM_DCP_4,
+                "pcp": SOURCE_DIM_TP_8,
+            },
+        )
+        assert upper_status == HTTP_STATUS_OK
+
+        for prior_extra, expected_text in (
+            ({"phase": "decode"}, "architectural prior"),
+            ({"batch": SOURCE_DIM_BATCH_16}, "source_batch"),
+        ):
+            prior_status, prior_body = _post_json(
+                host,
+                port,
+                "/api/calibrate",
+                {
+                    "filename": "prior.json",
+                    "content_base64": encoded_prior,
+                    **prior_extra,
+                },
+            )
+            assert prior_status == HTTP_STATUS_BAD_REQUEST
+            assert expected_text in str(prior_body.get("error", ""))
+
+
+def test_run_workbench_server_opens_browser_after_serving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `run_workbench_server` opens browser only after `serve_forever` starts."""
+    serve_entered = threading.Event()
+    entered_before_open: list[bool] = []
+    opened_status: list[int] = []
+    opened_errors: list[Exception] = []
+    active_server: list[_WorkbenchHTTPServer] = []
+
+    orig_create = advisor.serve.create_workbench_server
+    orig_serve_forever = ThreadingHTTPServer.serve_forever
+
+    def _capture_create(
+        *,
+        model: str | advisor.ModelProfile,
+        chip: str | advisor.ChipSpec = advisor.constants.DEFAULT_CHIP,
+        host: str | None = None,
+        port: int | None = None,
+        options: advisor.WorkbenchServerOptions | None = None,
+    ) -> _WorkbenchHTTPServer:
+        """Capture the live server instance so the test callback can shut it down."""
+        server = orig_create(
+            model=model,
+            chip=chip,
+            host=host,
+            port=port,
+            options=options,
+        )
+        active_server.append(server)
+        return server
+
+    def _spy_serve_forever(server: ThreadingHTTPServer) -> None:
+        """Mark accept-loop entry and run with a short poll interval for fast tests."""
+        if opened_errors or (entered_before_open and not entered_before_open[-1]):
+            raise KeyboardInterrupt
+        serve_entered.set()
+        orig_serve_forever(server, poll_interval=TEST_POLL_INTERVAL_S)
+
+    def _probe_browser_open(url: str) -> bool:
+        """Verify the server answers HTTP 200 inside the browser-open callback."""
+        entered = serve_entered.is_set()
+        entered_before_open.append(entered)
+        try:
+            host_port = url.removeprefix("http://").rstrip("/")
+            host_name, port_str = host_port.rsplit(":", 1)
+            conn = http.client.HTTPConnection(
+                host_name, int(port_str), timeout=BROWSER_PROBE_TIMEOUT_S
+            )
+            try:
+                conn.request("GET", "/")
+                resp = conn.getresponse()
+                resp.read()
+                opened_status.append(resp.status)
+            finally:
+                conn.close()
+        except (OSError, http.client.HTTPException) as exc:
+            opened_errors.append(exc)
+        finally:
+            if entered and active_server:
+                active_server[0].shutdown()
+        return True
+
+    monkeypatch.setattr(advisor.serve, "create_workbench_server", _capture_create)
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", _spy_serve_forever)
+    monkeypatch.setattr(advisor.serve.webbrowser, "open", _probe_browser_open)
+
+    exit_code = advisor.serve.run_workbench_server(
+        model="qwen3.5-397b",
+        chip="tpu7x",
+        options=advisor.serve.WorkbenchServerOptions(
+            host="127.0.0.1",
+            port=0,
+            open_browser=True,
+        ),
+    )
+    assert exit_code == 0
+    assert entered_before_open == [True]
+    assert not opened_errors
+    assert opened_status == [HTTP_STATUS_OK]
+
+
+def test_workbench_js_runner_supports_node_and_gjs_shim(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify shared JS runner resolves `node`/`nodejs`/`gjs` and injects `print`."""
+    for target_candidate, target_path in (
+        ("node", "/usr/bin/node"),
+        ("nodejs", "/usr/bin/nodejs"),
+        ("gjs", "/usr/bin/gjs"),
+    ):
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name, cand=target_candidate, path=target_path: (
+                path if name == cand else None
+            ),
+        )
+        assert _find_js_runtime() == target_path
+
+    monkeypatch.setattr(shutil, "which", {}.get)
+    assert _find_js_runtime() is None
+
+    driver = tmp_path / "shim_probe.js"
+    driver.write_text("print(JSON.stringify({ok: true}));\n", encoding="utf-8")
+    wrapped = _wrap_js_driver_for_runtime(driver)
+    wrapped_text = wrapped.read_text(encoding="utf-8")
+    assert "globalThis.print" in wrapped_text
+    assert "print(JSON.stringify({ok: true}));" in wrapped_text
+
+    invoked: list[tuple[str, Path]] = []
+
+    async def _fake_exec_ok(exe: str, script_path: Path) -> tuple[int, str, str]:
+        """Record wrapped script execution and return synthetic JSON output."""
+        invoked.append((exe, script_path))
+        return 0, '{"ok": true}\n', ""
+
+    async def _fake_exec_fail(exe: str, script_path: Path) -> tuple[int, str, str]:
+        """Simulate non-zero JS exit code to verify failure propagation."""
+        invoked.append((exe, script_path))
+        return 1, "", "syntax error"
+
+    monkeypatch.setattr(sys.modules[__name__], "_exec_script", _fake_exec_ok)
+    assert json.loads(_run_workbench_js("/usr/bin/node", driver)) == {"ok": True}
+    assert invoked[-1][0] == "/usr/bin/node"
+    assert "globalThis.print" in invoked[-1][1].read_text(encoding="utf-8")
+
+    monkeypatch.setattr(sys.modules[__name__], "_exec_script", _fake_exec_fail)
+    with pytest.raises(AssertionError, match="node exited 1: syntax error"):
+        _run_workbench_js("/usr/bin/node", driver)
+
+
+def test_workbench_displays_confidence_and_filtered_warning_flags() -> None:
+    """Verify SSR HTML, seed constants, and `_visible_report_flags` parity grid."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(profile, chip_spec)
+    wb_html = advisor.render_workbench_html(profile, chip_spec, sweep, mode="live")
+    match = ADVISOR_DATA_RE.search(wb_html)
+    assert match is not None
+    seed = _expect_dict(json.loads(match.group(1).replace("<\\/", "</")))
+
+    assert seed["hidden_table_flags"] == sorted(advisor.report.HIDDEN_TABLE_FLAGS)
+    assert seed["mega_only_flags"] == sorted(advisor.report.MEGA_ONLY_FLAGS)
+    assert seed["confidence_prov_tags"] == CONFIDENCE_PROV_TAG
+    assert 'id="wb-warn-banner"' in wb_html
+    assert 'id="ctl-cal-stamp-workload"' in wb_html
+    assert 'id="wb-cal-source-preview"' in wb_html
+    assert "Confidence:" in wb_html
+
+    base_eval = _expect_dict(seed["default_eval"])
+    base_rep = dict(_expect_dict(base_eval["report"]))
+    for confidence, expected_tag in CONFIDENCE_PROV_TAG.items():
+        _, _, summary = _initial_shell_fields({**base_rep, "confidence": confidence})
+        assert confidence in summary
+        assert f"prov-tag-{expected_tag}" in summary
+
+    known_flags: tuple[str, ...] = (
+        "core_limits_pinned",
+        "hbm_pool_overflow",
+        "multi_call_unmodeled",
+        "microbatch_rerun",
+        "above_default_buckets",
+        "unquantized_default_dtype",
+        "objective_split",
+        "layout_not_comparable",
+        "workload_measurements_dropped(step_time_us;mismatch=batch)",
+    )
+    for scope, hbm_fits in itertools.product(
+        ("per_op", "single_layer", "layer_group", "whole_step"),
+        (True, False),
+    ):
+        rep_grid: dict[str, object] = {
+            **base_rep,
+            "recommended_scope": scope,
+            "hbm_fits": hbm_fits,
+            "flags": list(known_flags),
+        }
+        visible = _visible_report_flags(rep_grid)
+        pills_html = _render_flags_pills(
+            known_flags, recommended_scope=scope, hbm_fits=hbm_fits
+        )
+        pill_texts = re.findall(r'<span class="flag-pill">([^<]+)</span>', pills_html)
+        assert visible == pill_texts
+        warn_text = _initial_warn_banner_text(rep_grid)
+        assert warn_text == (f"Warnings: {' | '.join(visible)}" if visible else "")
+
+    # `hbm_fits=None` matches JS `rep.hbm_fits !== false` (keeps `hbm_pool_overflow`).
+    assert _visible_report_flags(
+        {
+            "recommended_scope": "per_op",
+            "hbm_fits": None,
+            "flags": ["hbm_pool_overflow"],
+        }
+    ) == ["hbm_pool_overflow"]
+    assert (
+        _initial_warn_banner_text(
+            {
+                "recommended_scope": "per_op",
+                "hbm_fits": True,
+                "flags": ["core_limits_pinned"],
+            }
+        )
+        == ""
+    )
+
+
+def _build_confidence_flags_js_fixture(
+    seed: dict[str, object],
+) -> tuple[dict[str, object], str, str]:
+    """Build 3-regime confidence/flags seed, mock fetch JS, and precal JSON bytes."""
+    base_eval = _expect_dict(seed["default_eval"])
+    base_rep = dict(_expect_dict(base_eval["report"]))
+    rep_cases: list[dict[str, object]] = [
+        {
+            **base_rep,
+            "recommended_scope": "single_layer",
+            "hbm_fits": True,
+            "confidence": "validated_end_to_end",
+            "flags": [
+                "core_limits_pinned",
+                "hbm_pool_overflow",
+                "microbatch_rerun",
+                "workload_measurements_dropped(step_time_us;mismatch=batch)",
+            ],
+        },
+        {
+            **base_rep,
+            "recommended_scope": "per_op",
+            "hbm_fits": False,
+            "confidence": "bounded",
+            "flags": [
+                "core_limits_pinned",
+                "microbatch_rerun",
+                "hbm_pool_overflow",
+            ],
+        },
+        {
+            **base_rep,
+            "recommended_scope": "per_op",
+            "hbm_fits": True,
+            "confidence": "prior_only",
+            "flags": ["core_limits_pinned"],
+        },
+    ]
+    seed_case = dict(seed)
+    seed_case["regime_evals"] = [
+        {"report": rep, "waterfall": base_eval["waterfall"]} for rep in rep_cases
+    ]
+    seed_case["default_eval"] = seed_case["regime_evals"][0]
+    seed_case["regimes"] = list(_expect_list(seed["regimes"]))[:CONFIDENCE_REGIME_COUNT]
+
+    default_eval_json = json.dumps(seed_case["default_eval"])
+    mock_fetch_js = "\n".join(
+        [
+            "const calBodies = [];",
+            "var btoa = (s) => s;",
+            "var fetch = async (route, opts) => {",
+            "  const body = opts && opts.body ? JSON.parse(opts.body) : {};",
+            "  if (route === '/api/calibrate') {",
+            "    calBodies.push(body);",
+            "    return { ok: true, json: async () => ({",
+            "      measurements_source: 'cal.json',",
+            "    }) };",
+            "  }",
+            "  if (route === '/api/phase_map') {",
+            "    return { ok: true, json: async () => ({",
+            "      phase: 'decode', token_grid: [], context_grid: [], cells: [],",
+            "    }) };",
+            "  }",
+            "  return { ok: true, json: async () => (",
+            f"    {default_eval_json}",
+            "  ) };",
+            "};",
+        ]
+    )
+    precal_bytes = list(
+        json.dumps(
+            {"schema": "advisor.measurements.v1", "source": {"batch": 16}}
+        ).encode("utf-8")
+    )
+    return seed_case, mock_fetch_js, json.dumps(precal_bytes)
+
+
+def test_workbench_displays_confidence_flags_and_upload_js(tmp_path: Path) -> None:
+    """Verify workbench JS renders confidence, warning flags, mesh, and trace tags."""
+    js_bin = _require_js_runtime()
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(profile, chip_spec)
+    wb_html = advisor.render_workbench_html(profile, chip_spec, sweep, mode="live")
+    match = ADVISOR_DATA_RE.search(wb_html)
+    assert match is not None
+    seed = _expect_dict(json.loads(match.group(1).replace("<\\/", "</")))
+    seed_case, mock_fetch_js, precal_json = _build_confidence_flags_js_fixture(seed)
+    driver = tmp_path / "js_confidence_flags.js"
+    driver.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(seed_case, wb_html, mock_fetch_js=mock_fetch_js),
+                advisor.assets.load_workbench_js(),
+                "const byId = (id) => document.getElementById(id);",
+                "const snap = () => ({",
+                "  summary: byId('wb-verdict-summary').innerHTML,",
+                "  warn: byId('wb-warn-banner').textContent,",
+                "  drawer: byId('wb-deriv-drawer').innerHTML,",
+                "  preview: byId('wb-cal-source-preview').textContent,",
+                "});",
+                "(async () => {",
+                "  const first = snap();",
+                "  window.wbPinRegime(1, 'A');",
+                "  const second = snap();",
+                "  window.wbPinRegime(2, 'A');",
+                "  const third = snap();",
+                "  byId('ctl-tp').value = '2';",
+                "  byId('ctl-dp').value = '4';",
+                "  byId('ctl-ep').value = '8';",
+                "  window.wbOnCalStampChange();",
+                "  const meshPreview = byId('wb-cal-source-preview').textContent;",
+                "  await window.wbUploadCalibrationFile({",
+                "    name: 'raw.xplane.pb',",
+                "    arrayBuffer: async () => new Uint8Array([1, 2]).buffer,",
+                "  });",
+                "  await window.wbUploadCalibrationFile({",
+                "    name: 'precal.json',",
+                "    arrayBuffer: async () => new Uint8Array(",
+                f"      {precal_json}",
+                "    ).buffer,",
+                "  });",
+                "  byId('ctl-cal-stamp-workload').checked = false;",
+                "  window.wbOnCalStampChange();",
+                "  const offPreview = byId('wb-cal-source-preview').textContent;",
+                "  await window.wbUploadCalibrationFile({",
+                "    name: 'raw_off.xplane.pb',",
+                "    arrayBuffer: async () => new Uint8Array([3, 4]).buffer,",
+                "  });",
+                "  print(JSON.stringify({",
+                "    first, second, third, meshPreview, offPreview, calBodies,",
+                "  }));",
+                "})().catch((err) => { print('ERR:' + err); });",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out = _expect_dict(json.loads(_run_workbench_js(js_bin, driver)))
+    first = _expect_dict(out["first"])
+    assert "validated_end_to_end" in str(first["summary"])
+    assert "prov-tag-MEASURED" in str(first["summary"])
+    assert "hbm_pool_overflow" in str(first["warn"])
+    assert "microbatch_rerun" in str(first["warn"])
+    assert "workload_measurements_dropped" in str(first["warn"])
+    assert "core_limits_pinned" not in str(first["warn"])
+    assert "validated_end_to_end" in str(first["drawer"])
+    assert "flag-pill" in str(first["drawer"])
+    assert "Tag raw trace as:" in str(first["preview"])
+
+    second = _expect_dict(out["second"])
+    assert "bounded" in str(second["summary"])
+    assert "prov-tag-DERIVED" in str(second["summary"])
+    assert "Physical HBM OOM" in str(second["warn"])
+    assert "microbatch_rerun" not in str(second["warn"])
+    assert "core_limits_pinned" not in str(second["warn"])
+
+    third = _expect_dict(out["third"])
+    assert "prior_only" in str(third["summary"])
+    assert "prov-tag-ASSUMED" in str(third["summary"])
+    assert str(third["warn"]) == ""
+    assert "TP2 x DP4 x EP8" in str(out["meshPreview"])
+    assert "launch-gap/collective calibration only" in str(out["offPreview"])
+
+    cal_bodies = [_expect_dict(item) for item in _expect_list(out["calBodies"])]
+    raw_on, precal_body, raw_off = cal_bodies
+    assert raw_on["filename"] == "raw.xplane.pb"
+    assert "batch" in raw_on
+    assert "tp" in raw_on
+    assert raw_on["scope"] == "per_op"
+    assert sorted(precal_body.keys()) == ["content_base64", "filename"]
+    assert sorted(raw_off.keys()) == ["content_base64", "filename"]

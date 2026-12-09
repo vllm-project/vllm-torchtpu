@@ -22,6 +22,7 @@
 .wb-verdict-pill{display:inline-block;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:800;letter-spacing:.03em;color:#FFF;background:#059669}
 .wb-verdict-meta{font-size:11px;color:var(--text);line-height:1.35}
 .wb-invalid-banner{background:#7F1D1D;color:#FEE2E2;padding:7px 16px;font-size:12px;font-weight:600;border-bottom:2px solid #EF4444}
+.wb-warn-banner{background:#78350F;color:#FEF3C7;padding:6px 16px;font-size:11px;font-weight:600;border-bottom:1px solid #F59E0B}
 .wb-static-banner{background:#1E3A5F;color:#DBEAFE;padding:6px 16px;font-size:11px;font-weight:600;border-bottom:1px solid #3B82F6}
 .wb-pill-kpi{font-size:11px;background:var(--card-inner);border-radius:6px;padding:3px 8px;border:1px solid var(--border-subtle)}
 .wb-tab-btn{background:var(--card-inner);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -56,6 +57,8 @@
 .wb-clickable{cursor:pointer}
 .wb-clickable:hover{opacity:.88}
 .wb-exec-card{background:var(--card-inner);border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-bottom:8px;font-size:11px}
+.wb-cal-stamp-row{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text);cursor:pointer}
+.wb-flag-list{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}
 .wb-exec-row{display:flex;justify-content:space-between;gap:6px;padding:2px 0}
 .wb-acc{background:var(--card-inner);border:1px solid var(--border-subtle);border-radius:6px;margin-bottom:7px;font-size:12px}
 .wb-acc summary{display:flex;justify-content:space-between;align-items:center;padding:7px 10px;cursor:pointer;font-weight:700;font-size:11px;list-style:none}
