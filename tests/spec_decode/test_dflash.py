@@ -731,6 +731,58 @@ def test_update_draft_kv_cache_from_target_unit():
     proposer._tpu_precompute_and_update_kv_cache.assert_not_called()
 
 
+@pytest.mark.parametrize("takes_rows", [False, True])
+def test_load_model_shards_aux_for_a_draft_that_takes_rows(takes_rows):
+    proposer = _make_proposer(draft_tp=1)
+    draft, target = _make_vocab_models()
+    if takes_rows:
+        attrs = {"takes_row_sharded_aux": True}
+        draft = type("RowDraft", (SimpleNamespace,), attrs)(**vars(draft))
+    sharded = []
+    target.shard_aux_hidden_states = lambda: sharded.append(True)
+    target.aux_hidden_state_rows = lambda n: n // 8
+
+    def load_draft_model():
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.dflash.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    assert sharded == ([True] if takes_rows else [])
+    assert proposer._aux_rows(64) == (8 if takes_rows else 64)
+
+
+def test_update_draft_kv_cache_takes_row_sharded_aux():
+    """Aux states the target hands over row-sharded (its
+    `aux_hidden_state_rows`) reach the context-KV update with every position
+    of the step, and the dummy update compiles at those rows."""
+    device = torch.device("cpu")
+    proposer = _make_proposer(draft_tp=1)
+    proposer._tpu_precompute_and_update_kv_cache = mock.MagicMock()
+    proposer._build_draft_layer_metadata = mock.MagicMock(return_value=())
+    proposer.runner = SimpleNamespace(mesh=None, device=device)
+    proposer._target_aux_rows = lambda n: n // 4 if n >= 8 else n
+    sharded = [torch.zeros((2, 32), dtype=torch.bfloat16) for _ in range(2)]
+    chunk = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=device,
+        query_start_loc_np=np.array([0, 8]),
+        position_ids=torch.arange(8),
+        aux_hidden_states=sharded,
+    )
+
+    proposer._update_draft_kv_cache_from_target(chunk)
+
+    hidden, positions, _ = proposer._tpu_precompute_and_update_kv_cache.call_args.args
+    assert hidden is sharded
+    torch.testing.assert_close(positions, torch.arange(8))
+    assert proposer._aux_rows(8) == 2 and proposer._aux_rows(4) == 4
+
+
 @pytest.mark.tpu_test
 def test_propose_unit(device):
     proposer = _make_proposer(draft_tp=1)

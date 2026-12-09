@@ -334,13 +334,14 @@ def _layer(idx, rank, tp, fused):
     return layer
 
 
-def _model(rank, tp, sp_mode, aux=()):
+def _model(rank, tp, sp_mode, aux=(), sharded_aux=False):
     model = object.__new__(mm.MiniMaxM3Model)
     nn.Module.__init__(model)
     fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM
     model.layers = nn.ModuleList(_layer(i, rank, tp, fused) for i in range(4))
     model.norm = _Norm(("final",))
     model.aux_hidden_state_layers = tuple(aux)
+    model.aux_rows_sharded = sharded_aux
     model.tp_size = TP
     model.sp_mode = sp_mode
     model.index_reuse = False
@@ -364,14 +365,14 @@ def _input():
     return _randn((T, H), ("x",), 1.0).to(torch.bfloat16)
 
 
-def _forward(tp, monkeypatch, sp_mode, aux=(), sp=True):
+def _forward(tp, monkeypatch, sp_mode, aux=(), sp=True, sharded_aux=False):
     monkeypatch.setattr(mm, "_sp_step", lambda n, size: sp and n >= envs.TPU_MINIMAX_M3_SP_MIN_TOKENS and n % size == 0)
     x = _input()
     positions = torch.arange(T)
     models = [None] * TP
 
     def run(r):
-        models[r] = _model(r, tp, sp_mode, aux)
+        models[r] = _model(r, tp, sp_mode, aux, sharded_aux)
         return mm.MiniMaxM3Model.forward(models[r], None, positions, inputs_embeds=x)
 
     return tp.run(run), models
@@ -446,6 +447,8 @@ def test_sp_matches_plain(tp, monkeypatch, name):
     # Every rank ends with the same full hidden states and aux entries.
     for got in outs[1:]:
         torch.testing.assert_close(got[0], outs[0][0], rtol=0, atol=0)
+        for got_aux, rank0_aux in zip(got[1], outs[0][1]):
+            torch.testing.assert_close(got_aux, rank0_aux, rtol=0, atol=0)
     hidden, aux = outs[0]
     assert hidden.shape == (T, H) and len(aux) == 3
     assert _rel(hidden, want[0]) < tol, _rel(hidden, want[0])
@@ -635,6 +638,40 @@ def test_pallas_reduce_scatter_gate(monkeypatch):
     assert pallas_all_reduce.reduce_scatter([0, 1, 2, 3], x[None]) is None
     assert pallas_all_reduce.reduce_scatter([0, 1, 2, 3], x).shape == (16, 8)
     assert seen == [((64, 8), rank)]
+
+
+def test_sharded_aux_are_the_gathered_rows(tp, monkeypatch):
+    """With aux_rows_sharded a full SP step returns each rank's rows of the
+    aux entries it otherwise all-gathers, bit for bit."""
+    _set_env(monkeypatch, **_TARGET)
+    gathered, _ = _forward(tp, monkeypatch, "full", aux=(0, 2, 4))
+    sharded, _ = _forward(tp, monkeypatch, "full", aux=(0, 2, 4), sharded_aux=True)
+    for want, got in zip(gathered[0][1], zip(*(out[1] for out in sharded))):
+        assert all(rows.shape == (T // TP, H) for rows in got)
+        torch.testing.assert_close(torch.cat(got), want, rtol=0, atol=0)
+    for want, got in zip(gathered, sharded):
+        torch.testing.assert_close(got[0], want[0], rtol=0, atol=0)
+
+
+def test_aux_hidden_state_rows(monkeypatch):
+    """A full SP step hands over this rank's aux rows once sharded; any other
+    step all."""
+    _set_env(monkeypatch, TPU_MINIMAX_M3_SP_MIN_TOKENS=T)
+    model = object.__new__(mm.MiniMaxM3Model)
+    nn.Module.__init__(model)
+    model.tp_size = TP
+    for sharded, sp_mode, tokens, rows in (
+        (True, "full", T, T // TP),
+        (True, "full", 2 * T, 2 * T // TP),
+        (True, "full", T // 2, T // 2),  # below TPU_MINIMAX_M3_SP_MIN_TOKENS
+        (True, "full", T + 2, T + 2),  # not a multiple of TP
+        (True, "attn", T, T),
+        (True, "off", T, T),
+        (False, "full", T, T),
+    ):
+        model.aux_rows_sharded = sharded
+        model.sp_mode = sp_mode
+        assert model.aux_hidden_state_rows(tokens) == rows, (sharded, sp_mode, tokens)
 
 
 def test_sp_step_off_below_min_tokens_or_ragged(tp, monkeypatch):

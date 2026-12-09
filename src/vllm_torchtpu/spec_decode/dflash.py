@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -237,6 +238,9 @@ class DFlashProposer:
         self._max_model_len = vllm_config.model_config.max_model_len
         self.draft_model = None
         self._draft_has_moe_cache: bool | None = None
+        # The target's `aux_hidden_state_rows` when it hands its aux states
+        # over row-sharded (`load_model`).
+        self._target_aux_rows: Callable[[int], int] | None = None
         self._draft_attn_layer_names: set[str] | None = None
         self.draft_chunks: list[DraftChunkInputs] | None = None
         self._static_attn_tensors_cache: dict[
@@ -333,6 +337,14 @@ class DFlashProposer:
         )
 
         self._load_draft_model()
+        # A draft that projects aux states row by row may take them row-sharded
+        # over TP from a target that can hand them over so.
+        shard_aux = getattr(target_model, "shard_aux_hidden_states", None)
+        if shard_aux is not None and getattr(
+            type(self.draft_model), "takes_row_sharded_aux", False
+        ):
+            shard_aux()
+            self._target_aux_rows = target_model.aux_hidden_state_rows
 
         all_attn_layers = get_layers_from_vllm_config(
             self.vllm_config, AttentionLayerBase
@@ -721,6 +733,11 @@ class DFlashProposer:
             draft_md_list.append(md)
         return tuple(draft_md_list)
 
+    def _aux_rows(self, num_tokens: int) -> int:
+        """Rows of each target aux hidden state at a step of ``num_tokens``."""
+        rows_of = self._target_aux_rows
+        return num_tokens if rows_of is None else rows_of(num_tokens)
+
     @staticmethod
     def _require_aux_hidden_states(chunk: DraftChunkInputs) -> None:
         if not chunk.aux_hidden_states:
@@ -742,12 +759,14 @@ class DFlashProposer:
         self._require_aux_hidden_states(chunk)
 
         target_hidden = chunk.aux_hidden_states
-        aux_hidden = target_hidden[0]
-        num_tokens = aux_hidden.shape[0]
+        num_tokens = target_hidden[0].shape[0]
 
         positions = chunk.position_ids
         if positions.dim() > 1:
             positions = positions[0]
+        if self._aux_rows(positions.shape[0]) == num_tokens:
+            # Row-sharded aux states: the step's tokens are the positions'.
+            num_tokens = positions.shape[0]
         positions = positions[:num_tokens]
         draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
 
@@ -991,13 +1010,14 @@ class DFlashProposer:
             return entry
 
         runner = self.runner
-        # One [num_tokens, target_hidden] tensor per tagged target layer,
+        # One [aux rows, target_hidden] tensor per tagged target layer,
         # matching what the runner hands the real update.
         target_hidden = self.vllm_config.model_config.get_hidden_size()
         assert self.draft_model is not None
         dtype = self.draft_model.model.embed_tokens.weight.dtype
+        rows = self._aux_rows(num_tokens)
         dummy_hidden = [
-            torch.zeros((num_tokens, target_hidden), dtype=dtype, device=runner.device)
+            torch.zeros((rows, target_hidden), dtype=dtype, device=runner.device)
             for _ in self._target_layer_ids
         ]
         dummy_positions = torch.zeros(

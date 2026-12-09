@@ -414,8 +414,14 @@ def _sp_step(num_tokens: int, tp_size: int) -> bool:
     return bool(
         torch.compiler.is_compiling()
         and shape_variants.aot_cache_tag()
-        and num_tokens >= envs.TPU_MINIMAX_M3_SP_MIN_TOKENS
-        and num_tokens % tp_size == 0
+        and _sp_tokens(num_tokens, tp_size)
+    )
+
+
+def _sp_tokens(num_tokens: int, tp_size: int) -> bool:
+    """Whether a compiled step of ``num_tokens`` is sequence parallel."""
+    return (
+        num_tokens >= envs.TPU_MINIMAX_M3_SP_MIN_TOKENS and num_tokens % tp_size == 0
     )
 
 
@@ -613,6 +619,8 @@ class MiniMaxM3Model(nn.Module):
         # residual added, before the next norm) are also returned; set by
         # the DSpark drafter before the first trace.
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        # Set by `shard_aux_hidden_states` (a drafter that takes row shards).
+        self.aux_rows_sharded = False
         # MSA index reuse (`index_reuse`): the layers share one dict per step;
         # only when some layer's op runs it (else the calls are unchanged).
         self.index_reuse = any(
@@ -624,6 +632,22 @@ class MiniMaxM3Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def aux_hidden_state_rows(self, num_tokens: int) -> int:
+        """Rows of each aux hidden state a warmup-compiled forward of
+        ``num_tokens`` returns. With `aux_rows_sharded`, a full sequence-
+        parallel step returns this rank's residual rows ([r T/TP, (r + 1) T/TP)
+        on rank r) instead of all-gathering them, for a drafter that projects
+        them row by row (`MiniMaxM3DSparkModel.store_context_kv`) and gathers
+        its one projected state. (An eager forward never takes the SP path:
+        it returns full rows, which such a drafter takes too.)"""
+        if (
+            self.aux_rows_sharded
+            and getattr(self, "sp_mode", "off") == "full"
+            and _sp_tokens(num_tokens, self.tp_size)
+        ):
+            return num_tokens // self.tp_size
+        return num_tokens
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -634,13 +658,25 @@ class MiniMaxM3Model(nn.Module):
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
         aux_hidden_states = []
-        if 0 in self.aux_hidden_state_layers:
-            aux_hidden_states.append(inputs_embeds)
         # Sequence parallelism (TPU_MINIMAX_M3_SP_MODE) only on large steps,
         # MSA index reuse only on decode steps: a step takes at most one.
         sp_mode = getattr(self, "sp_mode", "off")
         sp_step = sp_mode != "off" and _sp_step(inputs_embeds.shape[0], self.tp_size)
-        if sp_step and sp_mode == "full":
+        sp_full = sp_step and sp_mode == "full"
+        # A full SP step returns this rank's rows of the aux states when
+        # `aux_rows_sharded` (`aux_hidden_state_rows`), else gathers them.
+        sharded_aux = sp_full and self.aux_rows_sharded
+        if 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(
+                sp_o_proj.local_rows(inputs_embeds) if sharded_aux else inputs_embeds
+            )
+        if sp_full:
+
+            def aux_of(shard: torch.Tensor) -> torch.Tensor:
+                if sharded_aux:
+                    return shard
+                return tensor_model_parallel_all_gather(shard, 0)
+
             shard, update = None, None
             for idx, layer in enumerate(self.layers):
                 # Layer idx materializes its input residual (entry idx).
@@ -648,12 +684,10 @@ class MiniMaxM3Model(nn.Module):
                     positions, inputs_embeds, shard, update
                 )
                 if idx > 0 and idx in self.aux_hidden_state_layers:
-                    aux_hidden_states.append(
-                        tensor_model_parallel_all_gather(layer_input, 0)
-                    )
+                    aux_hidden_states.append(aux_of(layer_input))
             shard = shard + update
             if len(self.layers) in self.aux_hidden_state_layers:
-                aux_hidden_states.append(tensor_model_parallel_all_gather(shard, 0))
+                aux_hidden_states.append(aux_of(shard))
             hidden_states = tensor_model_parallel_all_gather(self.norm(shard), 0)
         elif getattr(self, "residual_ar_armed", False) and not sp_step:
             # TPU_MINIMAX_M3_FUSED_RESIDUAL_AR (residual_ar.arm).
@@ -831,6 +865,13 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         if invalid:
             raise ValueError(f"Invalid MiniMax M3 aux hidden-state layers: {invalid}")
         self.model.aux_hidden_state_layers = tuple(layers)
+
+    def shard_aux_hidden_states(self) -> None:
+        """Return the aux states of full SP steps row-sharded over TP."""
+        self.model.aux_rows_sharded = True
+
+    def aux_hidden_state_rows(self, num_tokens: int) -> int:
+        return self.model.aux_hidden_state_rows(num_tokens)
 
     def forward(
         self,

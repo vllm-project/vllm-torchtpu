@@ -385,9 +385,19 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         matrices (`_flipped_weight`, the same matmul the layers apply), and run
         through their layers otherwise.
         """
-        # fc's weight is replicated on every TP rank (360 MiB): split its
-        # columns over the ranks rather than read it whole on each.
-        context = self.hidden_norm(_column_parallel(self.fc, target_hidden_states))
+        if target_hidden_states.shape[0] == positions.shape[0]:
+            # fc's weight is replicated on every TP rank (360 MiB): split its
+            # columns over the ranks rather than read it whole on each.
+            context = self.hidden_norm(_column_parallel(self.fc, target_hidden_states))
+        else:
+            # This rank's rows of the aux states (the target's sequence-
+            # parallel steps, `aux_hidden_state_rows`): project and norm them
+            # here and gather the one context state, not the five aux states.
+            rows = target_hidden_states.shape[0]
+            assert rows * get_tensor_model_parallel_world_size() == positions.shape[0]
+            context = tensor_model_parallel_all_gather(
+                self.hidden_norm(self.fc(target_hidden_states)), 0
+            )
         num_tokens = context.shape[0]
         if self._one_kv_write_op is not None and all(
             m is metadata[0] for m in metadata
@@ -426,6 +436,9 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
 
 class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     """Registry entry for ``architectures=DSparkMiniMaxDraftModel``."""
+
+    # `store_context_kv` projects row-sharded aux states (DFlashProposer).
+    takes_row_sharded_aux = True
 
     # Under DCP the draft's sliding-window KV is sharded over the group like
     # the target's (`layers/adapter/cp_draft_attention`), not whole per rank.
