@@ -4910,3 +4910,89 @@ def test_hbm_phases_record_each_compose_phase_and_restart_the_peaks(monkeypatch)
     monkeypatch.setattr(hbm_account, "enabled", lambda: False)
     eng._hbm_phase("compile_warm")
     assert "compile_warm" not in eng.warm["hbm_phases"] and len(resets) == 3
+
+
+def test_release_device_hold_asks_past_free_and_records_both_sides(monkeypatch):
+    from vllm_torchtpu import utils
+
+    limit = 100 << 30
+    state = {"allocated": 90 << 30, "reserved": 5 << 30}
+    asks, syncs = [], []
+
+    def zeros(shape, dtype, device):
+        n = shape[0] * shape[1]
+        asks.append((n, dtype, device))
+        # the runtime's retry: a defragment unloads the loaded programs
+        state["allocated"] -= state["reserved"]
+        state["reserved"] = 0
+        return torch.empty(0)
+
+    monkeypatch.setattr(
+        torch.accelerator,
+        "memory_stats",
+        lambda: {
+            "allocated_bytes.all.current": state["allocated"],
+            "reserved_bytes.all.current": state["reserved"],
+        },
+    )
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, limit))
+    monkeypatch.setattr(mk_engine.torch, "zeros", zeros)
+    monkeypatch.setattr(utils, "synchronize_tensors", lambda t=None: syncs.append(t))
+    rec = mk_engine.release_device_hold("tpu:0")
+    free = limit - (90 << 30)
+    assert rec["before"] == {"allocated": 90 << 30, "reserved": 5 << 30, "free": free}
+    assert rec["ask"] == free + mk_engine.RELEASE_ASK_OVER
+    n, dtype, device = asks[0]
+    assert n >= rec["ask"] and n - rec["ask"] < 1024
+    assert dtype == torch.uint8 and device == "tpu:0"
+    assert rec["landed"] and len(syncs) == 2
+    assert rec["after"] == {
+        "allocated": 85 << 30,
+        "reserved": 0,
+        "free": free + (5 << 30),
+    }
+
+
+def test_release_device_hold_records_an_ask_that_does_not_land(monkeypatch):
+    from vllm_torchtpu import utils
+
+    monkeypatch.setattr(
+        torch.accelerator,
+        "memory_stats",
+        lambda: {"allocated_bytes.all.current": 10, "reserved_bytes.all.current": 0},
+    )
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, 100))
+
+    def zeros(shape, dtype, device):
+        raise RuntimeError("RESOURCE_EXHAUSTED: Attempting to allocate")
+
+    monkeypatch.setattr(mk_engine.torch, "zeros", zeros)
+    monkeypatch.setattr(utils, "synchronize_tensors", lambda t=None: None)
+    rec = mk_engine.release_device_hold("tpu:0")
+    assert not rec["landed"] and "RESOURCE_EXHAUSTED" in rec["why"]
+    assert rec["after"] == rec["before"] == {"allocated": 10, "reserved": 0, "free": 90}
+
+
+def test_compose_releases_the_device_before_the_bind(monkeypatch):
+    order = []
+    eng = object.__new__(mk_engine.MkEngine)
+    eng.rank, eng.warm = 0, {}
+    monkeypatch.setattr(
+        mk_engine,
+        "release_device_hold",
+        lambda device: order.append("hold") or {"landed": True},
+    )
+    monkeypatch.setattr(
+        eng, "_hbm_phase", lambda phase: order.append(phase), raising=False
+    )
+
+    def bind(runner):
+        order.append("bind")
+        raise StopIteration
+
+    monkeypatch.setattr(eng, "_bind", bind, raising=False)
+    runner = type("R", (), {"device": "tpu:0"})()
+    with pytest.raises(StopIteration):
+        eng._compose(runner, 0.0)
+    assert order == ["stock_warm", "hold", "release", "bind"]
+    assert eng.warm["release"] == {"landed": True}

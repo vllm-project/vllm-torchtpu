@@ -559,6 +559,9 @@ class FiniteRead:
 # Calls of the exit reduction (and its host copy) MK_FINITE_CTL times at each
 # bucket's warm-up, with one wait after them.
 FINITE_WARM_CALLS = 50
+# Bytes past the device's free bytes the release asks for, so the ask fails
+# first and the runtime's out-of-memory retry runs (release_device_hold).
+RELEASE_ASK_OVER = 64 << 20
 
 
 @dataclasses.dataclass
@@ -1216,6 +1219,15 @@ class MkEngine:
     def _compose(self, runner: Any, t0: float) -> None:
         """Binds, builds, compiles and replays every bucket's program."""
         self._hbm_phase("stock_warm")
+        # What the runner's warm-ups leave loaded (their programs' data and
+        # reserved regions) goes before the bind lays the copies, so the
+        # bind's low point does not stand on it; those programs load again at
+        # their next run.
+        self.warm["release"] = release_device_hold(runner.device)
+        logger.info(
+            "MK_RELEASE %s", json.dumps({"rank": self.rank, **self.warm["release"]})
+        )
+        self._hbm_phase("release")
         why = self._bind(runner)
         self._hbm_phase("bind")
         # Admission must be alike on every rank: one rank declining a step the
@@ -3004,6 +3016,55 @@ def _account() -> dict:
         **hbm_account.allocator_stats(),
         "executables": pc.get("entries", pc.get("entries_error")),
     }
+
+
+def release_device_hold(device: Any) -> dict:
+    """Has the runtime give back what the device holds besides live buffers.
+
+    The ask is one buffer RELEASE_ASK_OVER past the device's free bytes
+    (limit less buffers and loaded programs' reserved regions), so it fails
+    first; the runtime's out-of-memory retry then defragments the device
+    (TpuClient::DefragmentMemory), which unloads every loaded program (its
+    data and reserved region) and moves the buffers together, and the retried
+    ask lands. The buffer is dropped at once. A program unloaded here loads
+    again at its next run. Returns the allocator's bytes before and after; a
+    retry that still finds no room leaves the device as the defragment left
+    it and is recorded, not raised."""
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    def stats() -> dict:
+        s = torch.accelerator.memory_stats()
+        _free, limit = torch.accelerator.get_memory_info()
+        alloc = int(s.get("allocated_bytes.all.current", 0))
+        return {
+            "allocated": alloc,
+            "reserved": int(s.get("reserved_bytes.all.current", 0)),
+            "free": int(limit) - alloc,
+        }
+
+    try:
+        before = stats()
+    except Exception as e:  # noqa: BLE001
+        return {"error": repr(e)[:200]}
+    ask = before["free"] + RELEASE_ASK_OVER
+    t0 = time.monotonic()
+    out: dict[str, Any] = {"before": before, "ask": ask}
+    try:
+        # (rows of 1 KiB: no dimension past 2**31 however large the ask)
+        probe = torch.zeros((-(-ask // 1024), 1024), dtype=torch.uint8, device=device)
+        synchronize_tensors([probe])
+        del probe
+        synchronize_tensors(None)
+        out["landed"] = True
+    except Exception as e:  # noqa: BLE001
+        out["landed"] = False
+        out["why"] = repr(e)[:300]
+    out["s"] = round(time.monotonic() - t0, 3)
+    try:
+        out["after"] = stats()
+    except Exception as e:  # noqa: BLE001
+        out["after"] = {"error": repr(e)[:200]}
+    return out
 
 
 def _hbm() -> dict:
