@@ -97,7 +97,10 @@ class DraftChunkInputs:
     num_reqs: int
     # Per-layer aux hidden states from the target forward; each is
     # [padded_chunk_tokens, aux_hidden]. Only consumed when the draft
-    # checkpoint wants them.
+    # checkpoint wants them. Under MTP a target returns none, or the one
+    # tensor its draft starts from in place of `hidden_states`. The EP-DP
+    # lockstep replay builds no such tensor, so a target using this handoff
+    # (for example Qwen4Exp in `_verify_mtp_runtime`) rejects lockstep.
     aux_hidden_states: list[torch.Tensor]
     # Production supplies the exact chunk-local plan. Dummy/default consumers
     # share this immutable ALL-layout no-op plan and PCP callers override it.

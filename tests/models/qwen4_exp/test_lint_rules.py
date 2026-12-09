@@ -114,6 +114,7 @@ def test_q4l005_blocks_host_sync_in_forward(tmp_path: Path, method: str) -> None
     )
     assert _lint_src(tmp_path, "layers/a.py", bad) == ["Q4L005"]
     assert _lint_src(tmp_path, "model.py", bad) == ["Q4L005"]
+    assert _lint_src(tmp_path, "mtp.py", bad) == ["Q4L005"]
 
     ok = (
         "class L:\n"
@@ -121,6 +122,7 @@ def test_q4l005_blocks_host_sync_in_forward(tmp_path: Path, method: str) -> None
         f"        return x.{method}()\n"
     )
     assert _lint_src(tmp_path, "layers/b.py", ok) == []
+    assert _lint_src(tmp_path, "mtp.py", ok) == []
 
 
 def test_q4l006_bare_pyrefly_ignore_and_rationale(tmp_path: Path) -> None:
