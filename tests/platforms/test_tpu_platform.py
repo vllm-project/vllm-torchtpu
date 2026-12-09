@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -611,30 +612,36 @@ class TestTpuPlatform:
                 TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
-        "prefers,env_layout,expected",
+        "backend_name,method,env_layout,preset,expected",
         [
-            (True, None, "LBHNC"),
-            (True, "NHD", "LBNHC"),
-            (False, None, "LBNHC"),
-            (False, "HND", "LBHNC"),
+            ("CUSTOM", "mtp", None, None, "LBHNC"),
+            # An explicit env layout and a layout already on CacheConfig win.
+            ("CUSTOM", "mtp", "NHD", None, "LBNHC"),
+            ("CUSTOM", "mtp", None, "LBNHC", "LBNHC"),
+            ("CUSTOM", "ngram", None, None, "LBNHC"),
+            ("CUSTOM", "ngram", "HND", None, "LBHNC"),
+            # FLASH_ATTN allocates only HEAD_ALONG_SUBLANE pages.
+            ("FLASH_ATTN", "mtp", None, None, "LBNHC"),
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
     )
-    def test_custom_backend_kv_layout_follows_spec_preference(
+    def test_kv_layout_follows_spec_preference(
         self,
         mock_prepare_env,
         mock_apply_patches,
         vllm_config,
         monkeypatch,
-        prefers,
+        backend_name,
+        method,
         env_layout,
+        preset,
         expected,
     ):
-        """#2953: CUSTOM puts SEQ_ALONG_LANE first when the speculative config
-        allows it, and an explicit VLLM_KV_CACHE_LAYOUT still wins."""
+        """CUSTOM puts SEQ_ALONG_LANE first for a qualifying speculative
+        config; an explicit layout and other backends are left alone."""
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         if env_layout is None:
@@ -642,10 +649,24 @@ class TestTpuPlatform:
         else:
             monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
         monkeypatch.setattr(
-            tpu_platform, "_prefers_seq_along_lane_for_spec", lambda _: prefers
+            "vllm_torchtpu.tpu_info.get_chip_version",
+            lambda *_: pltpu.ChipVersion.TPU_7X,
         )
-        vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.attention_config.backend = AttentionBackendEnum[backend_name]
         vllm_config.model_config.get_head_size = lambda: 128
+        vllm_config.model_config.use_mla = False
+        vllm_config.parallel_config.tensor_parallel_size = 8
+        vllm_config.speculative_config = SimpleNamespace(
+            method=method,
+            num_speculative_tokens=3,
+            draft_tensor_parallel_size=8,
+            draft_model_config=None,
+            rejection_sample_method="standard",
+            enable_adaptive_verification=False,
+            draft_lm_head_quantization=None,
+            use_eagle=lambda: method == "mtp",
+        )
+        vllm_config.cache_config.kv_cache_layout = preset
 
         TpuPlatform.check_and_update_config(vllm_config)
 
@@ -653,7 +674,7 @@ class TestTpuPlatform:
 
     @staticmethod
     def _spec_layout_config(**overrides):
-        """The #2953 shape: Qwen3.5 MTP K=3 at TP8 on hd256 attention."""
+        """Qwen3.5 MTP K=3 at TP8 on hd256 attention."""
 
         def model(head_size, use_mla=False):
             arch_config = MagicMock(total_num_hidden_layers=2)
@@ -669,10 +690,12 @@ class TestTpuPlatform:
             tp=8,
             draft_tp=8,
             pcp=1,
+            dcp=1,
             kv_transfer_config=None,
             use_mla=False,
             head_size=256,
             draft_head_size=256,
+            user_block_size=None,
         )
         fields.update(overrides)
         return SimpleNamespace(
@@ -685,31 +708,46 @@ class TestTpuPlatform:
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=fields["tp"],
                 prefill_context_parallel_size=fields["pcp"],
+                decode_context_parallel_size=fields["dcp"],
             ),
             kv_transfer_config=fields["kv_transfer_config"],
+            cache_config=SimpleNamespace(
+                user_specified_block_size=fields["user_block_size"] is not None,
+                block_size=fields["user_block_size"],
+            ),
         )
 
     @pytest.mark.parametrize(
-        "overrides,prefers",
+        "overrides,chip,prefers",
         [
-            ({}, True),
-            ({"method": "eagle3"}, True),
-            ({"method": "eagle"}, True),
+            ({}, pltpu.ChipVersion.TPU_7X, True),
+            ({"user_block_size": 256}, pltpu.ChipVersion.TPU_7X, True),
+            # Measured on v7x only.
+            ({}, pltpu.ChipVersion.TPU_V6E, False),
+            # Unmeasured chain drafters stay on HEAD_ALONG_SUBLANE.
+            ({"method": "eagle3"}, pltpu.ChipVersion.TPU_7X, False),
+            ({"method": "eagle"}, pltpu.ChipVersion.TPU_7X, False),
             # Block drafters attend non-causally inside the draft block.
-            ({"method": "dflash"}, False),
-            ({"method": "dspark"}, False),
-            ({"method": "ngram"}, False),
-            ({"use_mla": True}, False),
+            ({"method": "dflash"}, pltpu.ChipVersion.TPU_7X, False),
+            ({"method": "dspark"}, pltpu.ChipVersion.TPU_7X, False),
+            ({"method": "ngram"}, pltpu.ChipVersion.TPU_7X, False),
+            ({"use_mla": True}, pltpu.ChipVersion.TPU_7X, False),
             # A tp=1 draft runs the local kernel, which takes no kv_layout.
-            ({"tp": 8, "draft_tp": 1}, False),
-            ({"tp": 1, "draft_tp": 1}, False),
-            ({"pcp": 2}, False),
-            ({"kv_transfer_config": object()}, False),
-            ({"head_size": 64}, False),
-            ({"draft_head_size": 64}, False),
+            ({"tp": 8, "draft_tp": 1}, pltpu.ChipVersion.TPU_7X, False),
+            ({"tp": 1, "draft_tp": 1}, pltpu.ChipVersion.TPU_7X, False),
+            ({"pcp": 2}, pltpu.ChipVersion.TPU_7X, False),
+            ({"dcp": 2}, pltpu.ChipVersion.TPU_7X, False),
+            ({"kv_transfer_config": object()}, pltpu.ChipVersion.TPU_7X, False),
+            ({"head_size": 64}, pltpu.ChipVersion.TPU_7X, False),
+            ({"draft_head_size": 64}, pltpu.ChipVersion.TPU_7X, False),
+            # A dense model's page size is a user --block-size as given.
+            ({"user_block_size": 64}, pltpu.ChipVersion.TPU_7X, False),
         ],
     )
-    def test_prefers_seq_along_lane_for_spec(self, overrides, prefers):
+    def test_prefers_seq_along_lane_for_spec(
+        self, monkeypatch, overrides, chip, prefers
+    ):
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_chip_version", lambda *_: chip)
         config = self._spec_layout_config(**overrides)
         assert tpu_platform._prefers_seq_along_lane_for_spec(config) is prefers
 

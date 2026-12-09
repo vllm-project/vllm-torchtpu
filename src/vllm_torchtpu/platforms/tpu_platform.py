@@ -717,8 +717,9 @@ def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
     )
 
 
-# Chain drafters whose draft attention is causal and runs the target's kernel.
-_SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp", "eagle", "eagle3"})
+# Speculative methods validated on SEQ_ALONG_LANE pages. EAGLE and EAGLE3 are
+# also chain drafters on the target's kernel; add them once measured.
+_SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
 
 
 def _prefers_seq_along_lane_for_spec(vllm_config: VllmConfig) -> bool:
@@ -726,18 +727,25 @@ def _prefers_seq_along_lane_for_spec(vllm_config: VllmConfig) -> bool:
     pages for this speculative config when VLLM_KV_CACHE_LAYOUT is unset.
 
     The verify forward runs batched RPA's DECODE stage with K+1 query tokens
-    per request. On HEAD_ALONG_SUBLANE pages that call costs ~21x the 1-token
-    call for Qwen3.5-397B MTP K=3 at 128 requests (#2953). SEQ_ALONG_LANE has
-    the triple-buffered KV DMA pipeline.
+    per request. On HEAD_ALONG_SUBLANE pages each of those queries re-reads
+    the request's KV pages; SEQ_ALONG_LANE pages stream them once through the
+    triple-buffered KV DMA pipeline.
 
     Each check below keeps a config off a kernel that reads only
-    HEAD_ALONG_SUBLANE pages, or off a path with its own layout rules.
+    HEAD_ALONG_SUBLANE pages, off a path with its own layout rules, or off a
+    chip or method the preference has not been measured on.
     """
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.tpu_info import get_chip_version
+
     spec = vllm_config.speculative_config
     model_config = vllm_config.model_config
     if spec is None or model_config is None:
         return False
     if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS or model_config.use_mla:
+        return False
+    if get_chip_version() != pltpu.ChipVersion.TPU_7X:
         return False
     parallel = vllm_config.parallel_config
     tp = parallel.tensor_parallel_size
@@ -746,11 +754,20 @@ def _prefers_seq_along_lane_for_spec(vllm_config: VllmConfig) -> bool:
     # binds it to every tp=1 draft.
     if tp == 1 or spec.draft_tensor_parallel_size != tp:
         return False
-    # PCP streaming under HND needs an FP8 KV cache, and both legs of a KV
-    # connector must agree on the layout; leave those to the user.
+    # PCP streaming under HND needs an FP8 KV cache, DCP's draft kernels are
+    # unmeasured on HND, and both legs of a KV connector must agree on the
+    # layout; leave those to the user.
     if parallel.prefill_context_parallel_size > 1:
         return False
+    if parallel.decode_context_parallel_size > 1:
+        return False
     if vllm_config.kv_transfer_config is not None:
+        return False
+    # SEQ_ALONG_LANE pages need page_size % 128 == 0. The platform's own block
+    # sizes are multiples of 128; a user --block-size becomes a dense model's
+    # page size as given.
+    cache_config = vllm_config.cache_config
+    if cache_config.user_specified_block_size and cache_config.block_size % 128:
         return False
     return not any(
         config is not None and _has_head_size_64_layer(config)
@@ -1260,8 +1277,16 @@ class TpuPlatform(Platform):
         elif backend is PallasBatchedRPAAttentionBackend and (
             _prefers_seq_along_lane_for_spec(vllm_config)
         ):
-            # Most preferred first; VLLM_KV_CACHE_LAYOUT=NHD still wins.
+            # Most preferred first; VLLM_KV_CACHE_LAYOUT=NHD and a layout
+            # already on CacheConfig still win.
             supported = ["LBHNC", "LBNHC"]
+            logger.info_once(
+                "Speculative decoding (%s) with --attention-backend CUSTOM: "
+                "preferring SEQ_ALONG_LANE (LBHNC) KV cache pages for the "
+                "verify step. Set VLLM_KV_CACHE_LAYOUT=NHD to keep "
+                "HEAD_ALONG_SUBLANE pages.",
+                getattr(vllm_config.speculative_config, "method", None),
+            )
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         if (
