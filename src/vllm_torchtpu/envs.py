@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
+    TPU_MOE_BF16_SCALES: bool = False
     TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: bool | None = None
     TPU_USE_RAIDEN_KV_CACHE_MANAGER: bool = False
     TPU_RAIDEN_QWEN35_ADMISSION: bool = False
@@ -1534,6 +1535,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_COMBINE": env_str(
         "TPU_MOE_DECODE_STREAM_FOLD_COMBINE", ""
     ),
+    # NVFP4 MoE block scales (block-128 requant on the GMM path) rounded to
+    # bf16 at load, the fp4 codes requantized against the rounded scales, and
+    # stored as packed bf16 pairs (kernels/megablox/packed_scales.py): the
+    # streamed decode kernels read half the scale bytes (2.9% of an expert's
+    # stream at MiniMax M3 shapes). Layers on another MoE path keep f32.
+    "TPU_MOE_BF16_SCALES": env_bool("TPU_MOE_BF16_SCALES", False),
     # Largest decode bucket TPU_MOE_DECODE_STREAM_FOLD_COMBINE folds (256 by
     # default). Buckets above 256 tokens (384, 512) keep at most
     # TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP routed rows in VMEM (default 512;

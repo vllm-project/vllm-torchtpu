@@ -183,20 +183,25 @@ def _requant_moe_w4a8(
     )
 
 
-def _prepare_moe_weights(layer, w13_scale_f, w2_scale_f, requant_block):
-    """Prepare a candidate weight set without replacing checkpoint tensors."""
+def _prepare_moe_weights(
+    layer, w13_scale_f, w2_scale_f, requant_block, bf16_scales=False
+):
+    """Prepare a candidate weight set without replacing checkpoint tensors.
+    ``bf16_scales`` (TPU_MOE_BF16_SCALES) applies to the JAX requant only."""
     w13, w2 = layer.w13_weight.data, layer.w2_weight.data
     if requant_block:
         requant_block = int(requant_block)
         hidden, inter = w13.shape[-1] * 2, w2.shape[-1] * 2
         if hidden % requant_block == 0 and inter % requant_block == 0:
             w13, s13 = requant_load_kmajor_fp4(
-                fresh_buffer(w13), w13_scale_f, requant_block
+                fresh_buffer(w13), w13_scale_f, requant_block, bf16_scales
             )
             w2, s2 = requant_load_kmajor_fp4(
-                fresh_buffer(w2), w2_scale_f, requant_block
+                fresh_buffer(w2), w2_scale_f, requant_block, bf16_scales
             )
-            return (w13, w2, s13, s2), f"FP4 (jax requant block-{requant_block})"
+            mode = f"FP4 (jax requant block-{requant_block}"
+            mode += ", packed bf16 scales)" if bf16_scales else ")"
+            return (w13, w2, s13, s2), mode
         # Pad each gate/up half and w2's contracting dimension together.
         w13, s13, w2, s2 = _requant_moe_w4a8(
             w13, w13_scale_f, w2, w2_scale_f, requant_block
@@ -457,7 +462,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 "VLLM_TPU_MOE_REDUNDANT_EXPERTS with an admitted fused EP MoE layer"
             )
         weights, mode = _prepare_moe_weights(
-            layer, w13_scale_f, w2_scale_f, requant_block
+            layer, w13_scale_f, w2_scale_f, requant_block,
+            bf16_scales=op is None and self._bf16_scales_apply(),
         )
         if op is not None:
             validate_prepared = (
@@ -551,6 +557,20 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             logger.info_once(
                 "NVFP4 GMM W4A16 enabled: block-%d", requant_block or self.group_size
             )
+
+    def _bf16_scales_apply(self) -> bool:
+        """TPU_MOE_BF16_SCALES on a layer whose MoE paths all read packed
+        scales: the GMM path (streamed kernels; others widen them per call),
+        not the fused EP / adaptive kernels or the paths that slice the scale
+        tables themselves (dual layout, TP-dense, mega MoE, pipelined)."""
+        return (
+            envs.TPU_MOE_BF16_SCALES
+            and not self._use_adaptive_fused_moe
+            and not enable_pipelined_collective_and_compute()
+            and envs.TPU_MOE_DUAL_LAYOUT_MAX_TOKENS == 0
+            and envs.TPU_MOE_TP_DENSE_FP4_MAX_TOKENS == 0
+            and envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS == 0
+        )
 
     def apply_monolithic(
         self,

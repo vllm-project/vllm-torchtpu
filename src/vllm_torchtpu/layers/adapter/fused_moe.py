@@ -36,7 +36,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[tuple[int, str, bool, Any, bool], Callable] = {}
 _load_kmajor_fp4_op = None
-_requant_kmajor_fp4_ops: dict[int, Callable] = {}
+_requant_kmajor_fp4_ops: dict[tuple[int, bool], Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
 
 
@@ -104,7 +104,7 @@ def load_kmajor_fp4(w_u8: torch.Tensor) -> torch.Tensor:
 
 
 def requant_load_kmajor_fp4(
-    w_u8: torch.Tensor, scale_f: torch.Tensor, block: int
+    w_u8: torch.Tensor, scale_f: torch.Tensor, block: int, bf16_scales: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """W4A8 requant + K-major load in one JAX op (matches tpu-inference). Takes
     the packed uint8 weight ``[..., N, K//2]`` + its fused fp32 block-16 scale
@@ -112,14 +112,17 @@ def requant_load_kmajor_fp4(
     K, N]`` requantized to ``block`` plus the fp32 kernel scale ``[...,
     K//block, 1, N]``. Doing the dequant+requant in JAX (vs torch) avoids
     materializing the dequantized weight on the host and rounds to fp4 with the
-    same cast the kernel reads."""
-    op = _requant_kmajor_fp4_ops.get(block)
+    same cast the kernel reads. ``bf16_scales``: see requant_unpack_kmajor."""
+    key = (block, bf16_scales)
+    op = _requant_kmajor_fp4_ops.get(key)
     if op is None:
         op = pallas.jax_op(
-            f"pallas::nvfp4_requant_kmajor_b{block}",
-            functools.partial(requant_unpack_kmajor, block=block),
+            f"pallas::nvfp4_requant_kmajor_b{block}{'_bf16s' if bf16_scales else ''}",
+            functools.partial(
+                requant_unpack_kmajor, block=block, bf16_scales=bf16_scales
+            ),
         )
-        _requant_kmajor_fp4_ops[block] = op
+        _requant_kmajor_fp4_ops[key] = op
     return op(w_u8, scale_f)
 
 

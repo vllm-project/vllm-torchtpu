@@ -31,7 +31,8 @@ per output column, the f32 sum over 128-deep quant blocks runs in the same
 order with the same block products (bf16 lhs x fp8(fp4) rhs, f32 result times
 the f32 block scale), carried in VMEM between chunks; the activation and the
 bf16 roundings of h and out are the same. Rows outside the group are masked
-the same way.
+the same way. Scales may come packed (packed_scales: bf16 values, half the
+bytes); they are widened to f32 exactly after their DMA.
 """
 
 import functools
@@ -46,6 +47,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.kernels.megablox import gmm_v2 as _gmm
+from vllm_torchtpu.kernels.megablox import packed_scales
 
 _QB = 128  # quant block rows (NVFP4 requantized to block 128)
 _NCOL = 256  # output columns per matmul (MXU width)
@@ -115,10 +117,16 @@ def eligible(
         return "shapes"
     if k1 % chunk_rows or f % chunk_rows:
         return "chunk rows"
-    if rhs1_scale.shape != (g, k1 // _QB, 1, n1) or rhs2_scale.shape != (
-        g, f // _QB, 1, n2
+    packed = packed_scales.is_packed(rhs1_scale)
+    if packed != packed_scales.is_packed(rhs2_scale):
+        return "scale dtypes"
+    sn1, sn2 = (n1 // 2, n2 // 2) if packed else (n1, n2)
+    if rhs1_scale.shape != (g, k1 // _QB, 1, sn1) or rhs2_scale.shape != (
+        g, f // _QB, 1, sn2
     ):
         return "scale block"
+    if packed and sn1 % _NCOL:
+        return "packed scale lanes"
     if n1 % _NCOL or f % _ACT_COLS:
         return "lanes"
     if not pltpu.get_tpu_info().is_matmul_supported(
@@ -167,9 +175,9 @@ def _stream(
     # In (HBM)
     lhs_hbm,  # [Mp, K1] bf16 (None with fold)
     w1_hbm,  # [G, K1, N] fp4
-    s1_hbm,  # [G, K1 / 128, 1, N] f32
+    s1_hbm,  # [G, K1 / 128, 1, N] f32 (packed: [..., N / 2] int32)
     w2_hbm,  # [G, F, N] fp4
-    s2_hbm,  # [G, F / 128, 1, N] f32
+    s2_hbm,  # [G, F / 128, 1, N] f32 (packed: [..., N / 2] int32)
     # Out (HBM)
     out_hbm,  # [Mp, N] out dtype ([T, N] with fold)
     # Scratch
@@ -178,7 +186,7 @@ def _stream(
     o_ref,  # VMEM [2, MCAP + 16, N] out dtype: output rows of 2 entries (None, fold)
     cs_ref,  # VMEM [16, N] out dtype: the open 16-row output slab (None, fold)
     w_ref,  # VMEM [slots, chunk, N] fp4
-    s_ref,  # VMEM [slots, chunk / 128, N] f32
+    s_ref,  # VMEM [slots, chunk / 128, N] f32 (packed: [..., N / 2] int32)
     ent_ref,  # SMEM [3, max entries] int32: group, first row, rows
     cnt_ref,  # SMEM [3] int32: entries, out DMA rows of entry slot 0 / 1
     wsem,  # DMA [slots, 2]
@@ -204,6 +212,15 @@ def _stream(
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
+    packed = packed_scales.is_packed(s1_hbm)
+
+    def scale_cols(s_slot, rows, c0):
+        """f32 scales of output columns [c0, c0 + _NCOL) (static c0)."""
+        if not packed:
+            return s_slot[rows, pl.ds(c0, _NCOL)]
+        half = n // 2
+        word = s_slot[rows, pl.ds(c0 % half, _NCOL)]
+        return packed_scales.widen(word, high=c0 >= half)
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
     # splits it into tiles of at most mcap rows from the slab start.
@@ -341,7 +358,7 @@ def _stream(
                 # gmm_v2's dequantize-before-matmul: bf16(w) * bf16(scale)
                 # in bf16, one matmul over the slice (f32 sums per slice).
                 w = w_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
-                sc = s_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
+                sc = scale_cols(s_slot, slice(None), c0).astype(x.dtype)
                 w = (w.reshape(kbc, qb, _NCOL) * sc[:, None, :]).reshape(chunk, _NCOL)
                 acc = acc + jnp.matmul(x, w, preferred_element_type=jnp.float32)
             else:
@@ -356,7 +373,7 @@ def _stream(
                         preferred_element_type=jnp.float32,
                     )
                     # [1, 256] row, broadcast over the rows (same products).
-                    acc = acc + blk * s_slot[kb : kb + 1, pl.ds(c0, _NCOL)]
+                    acc = acc + blk * scale_cols(s_slot, slice(kb, kb + 1), c0)
             a_ref[ai, 0:mb, c0 : c0 + _NCOL] = acc
 
         @pl.when(c == c1 - 1)
@@ -690,7 +707,8 @@ def gmm_decode_stream_mlp(
         fuse_act=fuse_act,
         w_load=w_load,
     )
-    w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * n * 4
+    s_cols, s_dtype = rhs1_scale.shape[-1], _kernel_scale_dtype(rhs1_scale)
+    w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * s_cols * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return call(
@@ -707,7 +725,7 @@ def gmm_decode_stream_mlp(
                 pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
                 pltpu.VMEM((_SUB, n), out_dtype),
                 pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
-                pltpu.VMEM((slots, chunk_rows // qb, n), jnp.float32),
+                pltpu.VMEM((slots, chunk_rows // qb, s_cols), s_dtype),
                 pltpu.SMEM((3, max_ent), jnp.int32),
                 pltpu.SMEM((3,), jnp.int32),
                 pltpu.SemaphoreType.DMA((slots, 2)),
@@ -731,10 +749,18 @@ def gmm_decode_stream_mlp(
         group_offset,
         lhs,
         rhs1,
-        rhs1_scale.astype(jnp.float32),
+        _kernel_scale(rhs1_scale),
         rhs2,
-        rhs2_scale.astype(jnp.float32),
+        _kernel_scale(rhs2_scale),
     )
+
+
+def _kernel_scale_dtype(scale):
+    return packed_scales.DTYPE if packed_scales.is_packed(scale) else jnp.float32
+
+
+def _kernel_scale(scale):
+    return scale.astype(_kernel_scale_dtype(scale))
 
 
 def fold_vmem_bytes(num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB) -> int:
@@ -844,7 +870,8 @@ def gmm_decode_stream_fold(
         fuse_act=fuse_act,
         w_load=w_load,
     )
-    w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * n * 4
+    s_cols, s_dtype = rhs1_scale.shape[-1], _kernel_scale_dtype(rhs1_scale)
+    w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * s_cols * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     revert_t = argsort_revert_indices.reshape(num_tokens, topk).T
@@ -863,7 +890,7 @@ def gmm_decode_stream_fold(
                 pltpu.VMEM((num_tokens, rcap), dtype),
                 pltpu.VMEM((2, num_tokens, cols), dtype),
                 pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
-                pltpu.VMEM((slots, chunk_rows // qb, n), jnp.float32),
+                pltpu.VMEM((slots, chunk_rows // qb, s_cols), s_dtype),
                 pltpu.SMEM((3, max_ent), jnp.int32),
                 pltpu.SMEM((3,), jnp.int32),
                 pltpu.SemaphoreType.DMA((slots, 2)),
@@ -891,7 +918,7 @@ def gmm_decode_stream_fold(
         revert_t,
         weights.T.astype(dtype),
         rhs1,
-        rhs1_scale.astype(jnp.float32),
+        _kernel_scale(rhs1_scale),
         rhs2,
-        rhs2_scale.astype(jnp.float32),
+        _kernel_scale(rhs2_scale),
     )

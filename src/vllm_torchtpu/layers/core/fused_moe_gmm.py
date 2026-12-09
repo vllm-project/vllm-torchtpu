@@ -29,7 +29,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
 )
-from vllm_torchtpu.kernels.megablox import pair_combine
+from vllm_torchtpu.kernels.megablox import packed_scales, pair_combine
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     get_packing_factor,
@@ -267,7 +267,7 @@ def tp_slices_from_received(
 
 
 def requant_unpack_kmajor(
-    w_packed: jax.Array, scale_f: jax.Array, block: int
+    w_packed: jax.Array, scale_f: jax.Array, block: int, bf16_scales: bool = False
 ) -> tuple[jax.Array, jax.Array]:
     """W4A8 requantization in JAX: unpack the checkpoint block-16 fp4 weight,
     dequantize with its fused scale, requantize to ``block`` fp4, and lay out
@@ -275,7 +275,11 @@ def requant_unpack_kmajor(
     uint8 with fused fp32 block-16 ``scale_f`` ``[..., N, K/16]``; output is
     native fp4 ``[..., K, N]`` plus the fp32 kernel scale ``[..., K/block, 1,
     N]``. Requantizing in JAX (not torch) keeps the dequantized weight off the
-    host and rounds to fp4 with the cast the kernel expects."""
+    host and rounds to fp4 with the cast the kernel expects.
+
+    ``bf16_scales``: each block scale is rounded to bf16 before the fp4 codes
+    are computed against it (so code * scale is as close as before), and the
+    scale comes back packed (packed_scales, int32 ``[..., K/block, 1, N/2]``)."""
     fp4 = jax.lax.bitcast_convert_type(w_packed, jnp.float4_e2m1fn)
     fp4 = fp4.reshape(*w_packed.shape[:-1], -1)  # [..., N, K]
     size_k = fp4.shape[-1]
@@ -289,14 +293,16 @@ def requant_unpack_kmajor(
     fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
     blocked = dequant.reshape(*dequant.shape[:-1], size_k // block, block)
     scale = jnp.max(jnp.abs(blocked), axis=-1, keepdims=True) * (1.0 / fp4_max)
+    if bf16_scales:
+        scale = scale.astype(jnp.bfloat16).astype(jnp.float32)
     scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
     requant = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(jnp.float4_e2m1fn)
     requant = requant.reshape(*dequant.shape[:-1], size_k)  # [..., N, K]
     scale = scale.squeeze(-1).astype(jnp.float32)  # [..., N, K/block]
-    return (
-        jnp.swapaxes(requant, -1, -2),
-        jnp.expand_dims(jnp.swapaxes(scale, -1, -2), -2),
-    )
+    scale = jnp.expand_dims(jnp.swapaxes(scale, -1, -2), -2)
+    if bf16_scales:
+        scale = packed_scales.pack(scale)
+    return jnp.swapaxes(requant, -1, -2), scale
 
 
 def quantize_to_native_fp4_kmajor(
@@ -798,6 +804,8 @@ def moe_gmm(
             max_group_size=num_tokens,
         )
     else:
+        w1_scale = packed_scales.unpack_if_packed(w1_scale)
+        w2_scale = packed_scales.unpack_if_packed(w2_scale)
         gmm1_res = gmm_wrapper(
             x,
             w1,
@@ -1310,7 +1318,8 @@ def fused_moe_func(
             hidden_states = _zero_non_finite(hidden_states)
         return _with_shared(
             dense_expert_moe(
-                hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
+                hidden_states, w1, w2, packed_scales.unpack_if_packed(w1_scale),
+                packed_scales.unpack_if_packed(w2_scale), topk_weights, topk_ids,
             ),
             shared,
         )

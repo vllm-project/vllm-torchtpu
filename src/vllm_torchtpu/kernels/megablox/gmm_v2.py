@@ -28,6 +28,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import tight_vmem
+from vllm_torchtpu.kernels.megablox import packed_scales
 
 
 # Util.
@@ -2561,6 +2562,9 @@ def gmm_v2_mlp(
                 slots=slots,
                 max_group_size=max_group_size,
             )[:size_m]
+    # Only the streamed kernel reads packed scales (TPU_MOE_BF16_SCALES).
+    rhs1_scale = packed_scales.unpack_if_packed(rhs1_scale)
+    rhs2_scale = packed_scales.unpack_if_packed(rhs2_scale)
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
     common = dict(
