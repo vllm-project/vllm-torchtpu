@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MIB: int = 32
     TPU_SMALL_COLL_HBM_OPERAND: bool = True
+    TPU_SMALL_ALL_GATHER_CHIP_PAIRS: bool = False
     TPU_DCP_MERGE_CHUNKED_SMALL: int = 2
     TPU_DCP_MLA_MERGE_PIECES: int = 2
     TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS: int = 2048
@@ -813,6 +814,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # right before the call, exposed (~0.9-1.1 us per call at decode); the
     # kernels only DMA the operand, so the bytes and the results are the same.
     "TPU_SMALL_COLL_HBM_OPERAND": env_bool("TPU_SMALL_COLL_HBM_OPERAND", default=True),
+    # Run the DCP indexer's small_all_gather in 2-stage chip-paired mode on
+    # meshes of >= 4 even cores (adjacent rank pairs on the same chip), halving
+    # inter-chip ICI bytes with bitwise-identical output.
+    "TPU_SMALL_ALL_GATHER_CHIP_PAIRS": env_bool("TPU_SMALL_ALL_GATHER_CHIP_PAIRS"),
     # The reduce-scatter merge of a backbone bucket of at least
     # TPU_DCP_MERGE_CHUNKED_MIN_TOKENS tokens, split into this many equal token
     # chunks (0/1 = unsplit; a bucket that does not split into multiples of 8

@@ -2288,6 +2288,7 @@ SMALL_AG_MAX_TOKENS = 8
         "overlap_pin_max_tokens",
         "flat_merge",
         "small_all_gather",
+        "small_ag_mode",
         "lane_split",
         "lane_local",
         "chunk_gather",
@@ -2331,6 +2332,7 @@ def streamindex_topk_dcp(
     overlap_pin_max_tokens: int | None = None,
     flat_merge: bool | None = None,
     small_all_gather: bool | None = None,
+    small_ag_mode: str = "oneshot",
     decode_pack: bool = False,
     decode_ring: int = 0,
     shared_meta: bool = False,
@@ -2468,6 +2470,9 @@ def streamindex_topk_dcp(
         a mesh with a lane axis of size > 1 the torch bridge must pass
         `dcp_lane_ids`. None reads `TPU_DCP_INDEXER_SMALL_AG`. Same
         bytes, so the same result.
+      small_ag_mode: `"oneshot"` (default) or `"pairs"` for
+        `small_collectives.all_gather`. `"pairs"` requires even `dcp_size >= 4`
+        and logs a `warning_once` fallback to `"oneshot"` otherwise.
       dcp_lane_ids: optional i32[dcp_size] sharded over `dcp_axis_name`,
         each shard holding its index on the mesh's other (lane) axis
         (`dcp_lane_operand`): the small all-gather's peer addresses under the
@@ -2524,6 +2529,21 @@ def streamindex_topk_dcp(
     small_all_gather = (
         bool(small_all_gather) and flat_merge and q.shape[0] <= SMALL_AG_MAX_TOKENS
     )
+    if small_ag_mode not in ("oneshot", "pairs"):
+        raise ValueError(
+            f"small_ag_mode must be 'oneshot' or 'pairs', got {small_ag_mode!r}"
+        )
+    if (
+        small_all_gather
+        and small_ag_mode == "pairs"
+        and (dcp_size < 4 or dcp_size % 2 != 0)
+    ):
+        getattr(logger, "warning_once", logger.warning)(
+            "streamindex_topk_dcp: small_ag_mode='pairs' requires even "
+            "dcp_size >= 4, got dcp_size=%d; falling back to 'oneshot'.",
+            dcp_size,
+        )
+        small_ag_mode = "oneshot"
     from vllm_torchtpu import envs as _envs
 
     small_ag_hbm = _envs.TPU_SMALL_COLL_HBM_OPERAND
@@ -2719,6 +2739,7 @@ def streamindex_topk_dcp(
                 lane_axis=lane_axis,
                 lane=lane,
                 hbm_operand=small_ag_hbm,
+                mode=small_ag_mode,
             )
         else:
             scores = lax.all_gather(
