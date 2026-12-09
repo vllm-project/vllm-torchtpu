@@ -796,15 +796,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
         The pipeline chunk scheduler's local-hit lookup
         (``TpuPipelineChunkScheduler._get_local_prefix_cache_hit``) asks this
-        when the connector reports divergent local hybrid hits."""
+        when the connector reports divergent local hybrid hits. A request
+        vLLM did not register raises KeyError, as upstream's hook does."""
         if request.skip_reading_prefix_cache:
             return None
-        req_status = self._req_status.get(request.request_id)
-        if req_status is None:
-            self.on_new_request(request)
-            req_status = self._req_status.get(request.request_id)
-        if req_status is None:
-            return None
+        # vLLM's add_request registered the request (on_new_request), as
+        # upstream's get_num_new_matched_tokens relies on.
+        req_status = self._req_status[request.request_id]
         if req_status.transfer_jobs:
             return (num_local // block_size) * block_size
         # The local-hit lookup can run before the step's first connector hook

@@ -6082,6 +6082,30 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                 finally:
                     sched._release_step()
 
+    def test_the_resolver_reads_the_request_vllm_registered(self):
+        """The divergent-hit resolver runs in schedule()'s waiting loop, just
+        before upstream's hook, and reads the request's status directly as
+        that hook does: a request nobody registered raises KeyError and stays
+        unregistered, before and after an earlier request's hook opened the
+        step region, which stays open. Registering it here would run
+        upstream's on_new_request, which releases that region."""
+        for region_open in (False, True):
+            with self.subTest(step_region_open=region_open):
+                sched, _ = self._resolver()
+                if region_open:
+                    sched._acquire_step()
+                region = sched._step_region
+                stray = self._request("stray")
+                try:
+                    with self.assertRaises(KeyError):
+                        sched.resolve_divergent_local_hit_tokens(
+                            stray, 4 * self.BLOCK, self.BLOCK, self.BLOCK
+                        )
+                    self.assertIs(sched._step_region, region)
+                    self.assertNotIn("stray", sched._req_status)
+                finally:
+                    sched._release_step()
+
     def _seed_partial_tail(self, request, boundary):
         from vllm.v1.kv_offload.base import make_offload_key
 
