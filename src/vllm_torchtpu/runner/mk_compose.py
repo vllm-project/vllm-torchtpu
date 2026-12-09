@@ -46,10 +46,12 @@ import contextlib
 import dataclasses
 import datetime
 import hashlib
+import importlib
 import io
 import json
 import os
 import pickle
+import re
 import socket
 import sys
 import time
@@ -86,6 +88,9 @@ ENV_PLACES = frozenset(
         "COMMIT",
         "HOME",
         "TMPDIR",
+        "TEMP",
+        "TMP",
+        "CMP_BANK_PROBE_OUT",
         "XDG_CACHE_HOME",
         "XDG_STATE_HOME",
         "PYTHONPATH",
@@ -243,14 +248,19 @@ def first_difference(a: dict, b: dict, path: str = "") -> str | None:
 class _Reads:
     """Files opened and environment words read while active (one at a time
     in a process): an audit hook for the opens, installed once, and
-    os.environ's item read wrapped for the words."""
+    os.environ's item read wrapped for the words. A file the compose opened
+    to write (its records, its temporary files) is no input of it."""
 
     hooked = False
     active: _Reads | None = None
 
     def __init__(self) -> None:
         self.files: set[str] = set()
+        self.written: set[str] = set()
         self.env: dict[str, str | None] = {}
+
+    def inputs(self) -> list[str]:
+        return sorted(self.files - self.written)
 
     @classmethod
     def _audit(cls, event: str, args: tuple) -> None:
@@ -261,11 +271,12 @@ class _Reads:
         flags = args[2] if len(args) > 2 else 0
         if not isinstance(path, (str, bytes)):
             return
-        if mode is not None and not any(c in str(mode) for c in "r"):
-            return
-        if mode is None and isinstance(flags, int) and flags & 3:
-            return
-        cur.files.add(os.fsdecode(path))
+        p = os.fsdecode(path)
+        if mode is not None:
+            writes = any(c in str(mode) for c in "wax+")
+        else:
+            writes = isinstance(flags, int) and bool(flags & (os.O_WRONLY | os.O_RDWR))
+        (cur.written if writes else cur.files).add(p)
 
     def __enter__(self) -> _Reads:
         if not _Reads.hooked:
@@ -313,7 +324,8 @@ def _outside(path: str, root: str) -> bool:
 
 
 class Dropped:
-    """A function the entry does not keep; calling it raises."""
+    """A function (or an object pickle refuses) the entry does not keep;
+    calling it raises."""
 
     def __init__(self, what: str) -> None:
         self.what = what
@@ -344,27 +356,55 @@ def _named(fn: Any) -> bool:
 
 
 class _Pickler(pickle.Pickler):
-    def __init__(self, f) -> None:
+    """Pickles a module by its name, and as a stub every function (or bound
+    method of one) pickle cannot name and every object of `stub_types`."""
+
+    def __init__(self, f, stub_types: frozenset[str]) -> None:
         super().__init__(f, protocol=5)
+        self.stub_types = stub_types
         self.dropped = 0
 
     def reducer_override(self, obj):
-        if isinstance(obj, types.FunctionType) and not _named(obj):
+        if isinstance(obj, types.ModuleType):
+            return importlib.import_module, (obj.__name__,)
+        fn = obj.__func__ if isinstance(obj, types.MethodType) else obj
+        if isinstance(fn, types.FunctionType) and not _named(fn):
             self.dropped += 1
-            return _dropped, (getattr(obj, "__qualname__", "function"),)
+            return _dropped, (getattr(fn, "__qualname__", "function"),)
+        t = type(obj)
+        if f"{t.__module__}.{t.__qualname__}" in self.stub_types:
+            self.dropped += 1
+            return _dropped, (f"a {t.__qualname__} object",)
         return NotImplemented
 
 
-def dumps(sv: Any) -> tuple[bytes, int]:
-    """(pickle, functions stubbed) of `sv` without `fn` and `prog`."""
+# A type pickle refuses, as its error names it ("cannot pickle 'X' object").
+_REFUSED = re.compile(r"cannot pickle '([\w.]+)' object")
+
+
+def dumps(sv: Any, rounds: int = 6) -> tuple[bytes, int, list[str]]:
+    """(pickle, objects stubbed, types stubbed) of `sv` without `fn` and
+    `prog`; a type pickle refuses is stubbed and the pickle made again."""
     obj = sv.__class__.__new__(sv.__class__)
     obj.__dict__.update({k: v for k, v in vars(sv).items() if k not in ("fn", "prog")})
     obj.fn = None
     obj.prog = None
-    buf = io.BytesIO()
-    p = _Pickler(buf)
-    p.dump(obj)
-    return buf.getvalue(), p.dropped
+    stub: set[str] = set()
+    for _ in range(rounds):
+        buf = io.BytesIO()
+        p = _Pickler(buf, frozenset(stub))
+        try:
+            p.dump(obj)
+            return buf.getvalue(), p.dropped, sorted(stub)
+        except TypeError as e:
+            m = _REFUSED.search(str(e))
+            if not m:
+                raise
+            name = m.group(1) if "." in m.group(1) else f"builtins.{m.group(1)}"
+            if name in stub:
+                raise
+            stub.add(name)
+    raise TypeError(f"compose cache: pickle refuses past {sorted(stub)}")
 
 
 # ---------------------------------------------------------------- entries
@@ -446,7 +486,7 @@ class Composed:
             t = time.monotonic()
             obj = sv.__class__.__new__(sv.__class__)
             obj.__dict__.update(self.attrs)
-            blob, dropped = dumps(obj)
+            blob, dropped, stubbed = dumps(obj)
             pickle_s = time.monotonic() - t
             _create(base + ".pkl", blob)
             rec = {
@@ -459,7 +499,8 @@ class Composed:
                 "compose_s": round(self.seconds, 1),
                 "bytes": len(blob),
                 "sha256": hashlib.sha256(blob).hexdigest(),
-                "functions_stubbed": dropped,
+                "objects_stubbed": dropped,
+                "types_stubbed": stubbed,
                 "created": datetime.datetime.now(datetime.UTC).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
                 ),
@@ -468,7 +509,7 @@ class Composed:
             _create(base + ".json", json.dumps(rec, default=str).encode())
             self.saved = (
                 f"{len(blob)} bytes in {time.monotonic() - t:.1f} s "
-                f"(pickle {pickle_s:.1f} s, {dropped} functions stubbed)"
+                f"(pickle {pickle_s:.1f} s, {dropped} objects stubbed)"
             )
         except Exception as e:  # noqa: BLE001
             self.saved = f"not written: {type(e).__name__}: {str(e)[:200]}"
@@ -598,7 +639,7 @@ def compose(
         sv = builder()
     got.seconds = time.monotonic() - t1
     got.attrs = dict(vars(sv))
-    got.reads = {p: _sha_file(p) for p in sorted(reads.files) if _outside(p, root)}
+    got.reads = {p: _sha_file(p) for p in reads.inputs() if _outside(p, root)}
     got.env_read = {
         k: v
         for k, v in sorted(reads.env.items())

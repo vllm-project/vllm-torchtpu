@@ -30,10 +30,24 @@ class FakeServe:
     """Stands in for mk_serve.CutServe: tables, a closure, the traced step
     and the builder."""
 
-    def __init__(self, scale: int = 1, read: str | None = None) -> None:
+    def __init__(
+        self, scale: int = 1, read: str | None = None, record: str | None = None
+    ) -> None:
         if read is not None:
             with open(read) as f:
                 self.read_back = f.read()
+        if record is not None:
+            # (a record the compose writes and reads back: no input of it)
+            with open(record, "w") as f:
+                f.write("memo")
+            with open(record) as f:
+                self.memo = f.read()
+
+        def payload_of(self_, x):
+            return x
+
+        self.payload = types.MethodType(payload_of, self)
+        self.np = np
         self.tabs = {"t0": np.arange(16, dtype=np.int32) * scale}
         self.order = ["a", "b"]
         self.cfg = {"rows": 16}
@@ -131,6 +145,9 @@ def test_an_entry_loads_to_the_same_answers_without_its_functions(tree):
     assert not hasattr(back, "memo_after_compose")
     with pytest.raises(RuntimeError, match="not kept in the entry"):
         back.closure(1)
+    with pytest.raises(RuntimeError, match="not kept in the entry"):
+        back.payload(1)
+    assert back.np is np
 
 
 def test_an_entry_is_not_taken_without_its_stored_export_or_under_another_key(tree):
@@ -211,3 +228,16 @@ def test_without_a_cache_root_it_composes_and_writes_nothing(tree, monkeypatch):
     assert got.source == "fresh" and "no VLLM_CACHE_ROOT" in got.why
     got.save(sv, "g" * 24)
     assert got.saved == ""
+
+
+def test_a_record_the_compose_wrote_and_read_back_is_no_input(tree, tmp_path):
+    root, store, cfg = tree
+    rec = tmp_path / "records" / "dense-fit.json"
+    rec.parent.mkdir()
+    sv, got = _compose(root, store, cfg, builder=lambda: FakeServe(record=str(rec)))
+    assert str(rec) not in got.reads
+    got.save(sv, "h" * 24)
+    _store(store, "h" * 24)
+    rec.unlink()
+    _sv, hit = _compose(root, store, cfg, builder=lambda: FakeServe(record=str(rec)))
+    assert hit.source == "cached"
