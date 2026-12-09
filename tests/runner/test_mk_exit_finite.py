@@ -57,7 +57,7 @@ def engine(exit_rows, live):
     """An engine with one 16-row bucket, no flags, whose step returns
     `exit_rows` (a float [16, HIDDEN] exit) at `live` requests."""
     eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
-    eng.rank, eng.ops, eng.calls = 0, {}, {}
+    eng.rank, eng.ops = 0, {}
     eng.readback_left, eng.readback_at = 0, set()
     eng._pending_reqs, eng.scratch = live, []
     eng.flag_check, eng._flag_reads = False, []
@@ -104,7 +104,7 @@ def test_a_planted_nan_live_row_stops_the_engine_by_name(caplog):
         cs.release()
     assert isinstance(e.value, MT.StepFlagRaised)
     msg = str(e.value)
-    assert "b16 step at 3 live (12 live rows, call 1)" in msg
+    assert "b16 step at 3 live (12 live rows, step 1)" in msg
     assert "1 live rows" in msg and "rows [5]" in msg and "1 of 32 elements" in msg
     (rec,) = records(caplog, "MK_NONFINITE")
     assert rec["bucket"] == 16 and rec["live"] == 3 and rec["live_rows"] == 12
@@ -214,11 +214,10 @@ def test_warm_up_control_passes_and_prices_the_reduction(monkeypatch, caplog):
 
     monkeypatch.setattr(U, "synchronize_tensors", lambda *a, **k: None)
     eng = engine(exit_with(), live=4)
-    eng.warm = {}
     eng._exit_like = {BUCKET: ((BUCKET, HIDDEN), torch.bfloat16, torch.device("cpu"))}
     with caplog.at_level(logging.INFO, logger=mk_engine.logger.name):
         eng._finite_warm(BUCKET)
-    rec = eng.warm["b16_finite"]
+    rec = eng.finite_ctl[BUCKET]
     assert rec["pass"] and rec["clean_short"] == [] and rec["planted_short"] == [0, 15]
     assert rec["width"] == HIDDEN and rec["calls"] == mk_engine.FINITE_WARM_CALLS
     assert rec["us_a_call"] >= rec["host_us_a_call"] > 0
@@ -240,11 +239,10 @@ def test_a_warm_up_control_that_reads_no_plant_stops_the_start(monkeypatch):
         lambda x: torch.full((x.shape[0],), x[0].numel(), dtype=torch.int32),
     )
     eng = engine(exit_with(), live=4)
-    eng.warm = {}
     eng._exit_like = {BUCKET: ((BUCKET, HIDDEN), torch.bfloat16, torch.device("cpu"))}
     with pytest.raises(MT.NonFiniteExit, match="b16: the exit gate's control failed"):
         eng._finite_warm(BUCKET)
-    assert not eng.warm["b16_finite"]["pass"]
+    assert not eng.finite_ctl[BUCKET]["pass"]
 
 
 def test_finite_counts_counts_each_rows_finite_elements():

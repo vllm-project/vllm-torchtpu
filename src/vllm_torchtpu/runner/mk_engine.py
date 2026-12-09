@@ -544,12 +544,13 @@ def finite_counts(out: torch.Tensor) -> torch.Tensor:
 @dataclasses.dataclass
 class FiniteRead:
     """What an admitted step's exit read keeps: the bucket, the live
-    requests, the bucket's call, the row width, and each row's finite count
-    on the device (held until its copy lands) with its host copy."""
+    requests, the step's ordinal among the admitted steps read, the row
+    width, and each row's finite count on the device (held until its copy
+    lands) with its host copy."""
 
     bucket: int
     live: int
-    call: int
+    step: int
     width: int
     dev: torch.Tensor
     host: torch.Tensor
@@ -648,10 +649,12 @@ class MkEngine:
     _flag_reads: list | None = None
     # The admitted steps' exit reads not yet checked (FiniteRead), each
     # bucket's exit (shape, dtype, device) from its forced warm-up call until
-    # `_finite_warm` takes it, and the exit gate's host time over served steps
-    # with the steps whose padded rows (only) were not finite.
+    # `_finite_warm` takes it, each bucket's MK_FINITE_CTL record, and the
+    # exit gate's host time over served steps with the steps whose padded rows
+    # (only) were not finite.
     _finite_reads: list | None = None
     _exit_like: dict | None = None
+    finite_ctl: dict | None = None
     finite_time: dict | None = None
     # Raised DSA index guard rows of served steps, every rank's (_guard_hits).
     guard_hits: int = 0
@@ -1357,12 +1360,14 @@ class MkEngine:
         the first row and an infinity in the last, those rows and no other
         count short; then FINITE_WARM_CALLS reductions with their host copies
         and one wait after them give the host time and the time a call. Logs
-        MK_FINITE_CTL and keeps it in `warm`; a control that reads otherwise
-        stops the start."""
+        MK_FINITE_CTL and keeps it in `finite_ctl`; a control that reads
+        otherwise stops the start."""
         from vllm_torchtpu.utils import synchronize_tensors
 
         like = (self._exit_like or {}).pop(rows, None)
-        if like is None or f"b{rows}_finite" in self.warm:
+        if self.finite_ctl is None:
+            self.finite_ctl = {}
+        if like is None or rows in self.finite_ctl:
             return
         shape, dtype, device = like
         if not dtype.is_floating_point:
@@ -1401,7 +1406,7 @@ class MkEngine:
             "host_us_a_call": round((t1 - t0) / FINITE_WARM_CALLS / 1e3, 2),
             "us_a_call": round((t2 - t0) / FINITE_WARM_CALLS / 1e3, 2),
         }
-        self.warm[f"b{rows}_finite"] = rec
+        self.finite_ctl[rows] = rec
         (logger.info if rec["pass"] else logger.error)(
             "MK_FINITE_CTL %s", json.dumps(rec)
         )
@@ -2087,20 +2092,6 @@ class MkEngine:
         if not out.is_floating_point():
             return
         t0 = time.perf_counter_ns()
-        n = finite_counts(out)
-        if self._finite_reads is None:
-            self._finite_reads = []
-        self._finite_reads.append(
-            FiniteRead(
-                bucket,
-                live,
-                self.calls.get(bucket, 0) + 1,
-                out.numel() // max(int(out.shape[0]), 1),
-                n,
-                n.to("cpu", non_blocking=True),
-            )
-        )
-        ns = time.perf_counter_ns() - t0
         ft = self.finite_time
         if ft is None:
             ft = self.finite_time = {
@@ -2110,16 +2101,31 @@ class MkEngine:
                 "pad_nonfinite_steps": 0,
             }
         ft["steps"] += 1
+        n = finite_counts(out)
+        if self._finite_reads is None:
+            self._finite_reads = []
+        self._finite_reads.append(
+            FiniteRead(
+                bucket,
+                live,
+                ft["steps"],
+                out.numel() // max(int(out.shape[0]), 1),
+                n,
+                n.to("cpu", non_blocking=True),
+            )
+        )
+        ns = time.perf_counter_ns() - t0
         ft["host_ns"] += ns
         ft["max_ns"] = max(ft["max_ns"], ns)
 
     def _finite_check(self, reads: list) -> None:
         """Raises MT.NonFiniteExit where a live row of an admitted step's
         exit counts short of its width (a NaN or an infinity), after logging
-        MK_NONFINITE: the bucket, the live requests and rows, the bucket's
-        call, each short row with its non-finite element count, the padded
-        rows apart. Short padded rows alone stop nothing: they are counted
-        (`finite_time`) and the first such step is logged."""
+        MK_NONFINITE: the bucket, the live requests and rows, the step's
+        ordinal among the steps read, each short row with its non-finite
+        element count, the padded rows apart. Short padded rows alone stop
+        nothing: they are counted (`finite_time`) and the first such step is
+        logged."""
         import numpy as np
 
         for r in reads:
@@ -2135,7 +2141,7 @@ class MkEngine:
                 "bucket": r.bucket,
                 "live": int(r.live),
                 "live_rows": live_rows,
-                "call": r.call,
+                "step": r.step,
                 "width": r.width,
                 "live_rows_nonfinite": len(live_bad),
                 "pad_rows_nonfinite": len(bad) - len(live_bad),
@@ -2152,7 +2158,7 @@ class MkEngine:
             first = sorted(live_bad)
             raise MT.NonFiniteExit(
                 f"decode megakernel: b{r.bucket} step at {r.live} live "
-                f"({live_rows} live rows, call {r.call}): {len(live_bad)} live "
+                f"({live_rows} live rows, step {r.step}): {len(live_bad)} live "
                 f"rows of the exit hold a NaN or an infinity (rows "
                 f"{first[:16]}{' ...' if len(first) > 16 else ''}, up to "
                 f"{max(live_bad.values())} of {r.width} elements a row; rank "
@@ -2632,6 +2638,10 @@ class MkEngine:
             "guard_hits": self.guard_hits,
             # raised MLA core flags of served steps, a kind a step
             "core_hits": self.core_hits,
+            # the exit gate's warm-up control and time a call by bucket
+            "finite_ctl": {
+                str(r): v for r, v in sorted((self.finite_ctl or {}).items())
+            },
             # the exit gate over served steps: steps read, host time a step,
             # steps whose padded rows alone were not finite
             "finite": None
