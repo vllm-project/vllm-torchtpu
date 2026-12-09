@@ -700,6 +700,10 @@ def _register_tpu_kv_connectors() -> None:
         ),
         ("TPURaidenOffloadingConnector", "vllm_torchtpu.offload.raiden_connector"),
         (
+            "TPUMooncakeConnector",
+            "vllm_torchtpu.distributed.kv_transfer.mooncake_connector",
+        ),
+        (
             "TPUMooncakeOffloadingConnector",
             "vllm_torchtpu.offload.mooncake_connector",
         ),
@@ -1620,6 +1624,7 @@ class TpuPlatform(Platform):
                 "TPURaidenConnector",
                 "TPUMultiConnector",
                 "TPURaidenOffloadingConnector",
+                "TPUMooncakeConnector",
                 "TPUMooncakeOffloadingConnector",
             }
             assert kv_transfer_config.kv_connector in _TPU_SUPPORTED_KV_CONNECTORS, (
