@@ -244,6 +244,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_SMALL_BUCKET_TOKENS: int = 64
     TPU_IDX_TOPK_SCHED_GROUPS: bool = False
     TPU_DCP_INDEXER_A2A_SPLIT: int = 0
+    TPU_PREFILL_QB_ABSORB_UNDER_INDEXER: str = "off"
     TPU_DCP_RANK_OPERAND: bool = False
     TPU_SC_TOPK_COST_BYTES: int = 0
     VLLM_TPU_INDEXER_KV_CACHE_MODE: str = "sal"
@@ -2245,6 +2246,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of all of them after the last call; each piece merged on its own
     # SparseCore call. 0 or 1 = off. Same values.
     "TPU_DCP_INDEXER_A2A_SPLIT": env_nonnegative_int("TPU_DCP_INDEXER_A2A_SPLIT", 0),
+    # TPU_PREFILL_FUSED_QB_ABSORB in a layer with its own DCP indexer: hand the
+    # fused q_b + W_UK absorb's outputs through the indexer op and require them
+    # before its merged top-k ("merge") or before the merge of its last
+    # candidate exchange ("exchange"), so XLA runs the absorb inside the
+    # indexer's waits instead of after it. "off" = no tie. Same values.
+    "TPU_PREFILL_QB_ABSORB_UNDER_INDEXER": env_with_choices(
+        "TPU_PREFILL_QB_ABSORB_UNDER_INDEXER",
+        "off",
+        ["off", "merge", "exchange"],
+    ),
     # DCP Pallas ops (indexer K write + top-k, sparse MLA) take this rank's
     # DCP index as a sharded int32 operand instead of learning it from an
     # all_to_all of an iota once per program (~8 us on 2x2x2 TP16xDCP16,

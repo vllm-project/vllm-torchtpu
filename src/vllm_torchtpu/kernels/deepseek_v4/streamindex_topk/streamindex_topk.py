@@ -2346,15 +2346,22 @@ def _split_bitmask_merge(
     dcp_size: int,
     axis_name: str,
     scheduling_group_id: int | None,
-) -> jax.Array:
+    tie: tuple[jax.Array, ...] = (),
+) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """The bitmask merge (stages 2-4 of the all-to-all merge) run per piece of
     the tokens: each piece's exact top-k bitmasks on its own SparseCore call,
     exchanged back, and all pieces' masks compacted as one buffer of
     `pieces * dcp_size` token blocks, which is token order. Same result as the
-    merge over all tokens: every token's top-k reads only its own row."""
+    merge over all tokens: every token's top-k reads only its own row.
+
+    `tie` is returned through an `optimization_barrier` with the last piece's
+    exchanged scores, so its producers finish before that piece's merge."""
     pieces = len(exchanged) + 1
     tokens_per_block = idxs.shape[0] // (pieces * dcp_size)
     slot_words = align_to(tokens_per_block * (k // 32), 1024)
+    last = _tiled_all_to_all(last_piece_scores, axis_name)
+    if tie:
+        last, tie = lax.optimization_barrier((last, tie))
     masks = [
         _tiled_all_to_all(
             sparsecore_topk_dcp_bitmask(
@@ -2367,15 +2374,16 @@ def _split_bitmask_merge(
             ),
             axis_name,
         )
-        for recv in (*exchanged, _tiled_all_to_all(last_piece_scores, axis_name))
+        for recv in (*exchanged, last)
     ]
-    return dcp_sc_compact.pack_owned_winners_bitmask(
+    packed = dcp_sc_compact.pack_owned_winners_bitmask(
         jnp.concatenate(masks),
         idxs,
         dcp_size=pieces * dcp_size,
         tokens_per_core=tokens_per_block,
         slot_words=slot_words,
     )
+    return packed, tie
 
 
 @functools.partial(
@@ -2412,6 +2420,7 @@ def _split_bitmask_merge(
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "tie_at",
     ),
 )
 def streamindex_topk_dcp(
@@ -2458,6 +2467,8 @@ def streamindex_topk_dcp(
     decode_pack: bool = False,
     decode_ring: int = 0,
     shared_meta: bool = False,
+    tie_args: tuple = (),
+    tie_at: str = "merge",
 ) -> jax.Array | tuple[jax.Array, Any]:
     """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
 
@@ -2601,9 +2612,19 @@ def streamindex_topk_dcp(
         each shard holding its index on the mesh's other (lane) axis
         (`dcp_lane_operand`): the small collectives' peer addresses under the
         torch bridge, where `lax.axis_index` is refused.
+      tie_args: replicated arrays computed outside this op, handed back
+        unchanged through an `optimization_barrier`: with `tie_at="merge"`
+        together with the merged top-k, so their producers must finish before
+        the top-k's consumers and XLA can run them inside the merge's
+        SparseCore wait; with `tie_at="exchange"`, on the bitmask all-to-all
+        merge, together with the last exchanged candidate scores, so they
+        finish before that exchange's merge starts (other paths tie at
+        "merge"). Exclusive with `overlap_fn`. Same values.
+      tie_at: see `tie_args`.
 
     Returns:
-      With `overlap_fn`, a pair `(local_topk, overlap_out)`. Otherwise:
+      With `overlap_fn` or `tie_args`, a pair `(local_topk, overlap_out)` or
+      `(local_topk, tie_out)`. Otherwise:
       i32[padded_num_tokens, k] of this rank's own *local* cache indices for
       every token, packed into a prefix and `-1` padded, sharded over
       `dcp_axis_name` (global leading dim `dcp_size * padded_num_tokens`).
@@ -2639,6 +2660,10 @@ def streamindex_topk_dcp(
 
     if overlap_fn is None and merge_overlap_fn is not None:
         raise ValueError("merge_overlap_fn needs overlap_fn")
+    if tie_args and overlap_fn is not None:
+        raise ValueError("tie_args and overlap_fn are exclusive")
+    if tie_at not in ("merge", "exchange"):
+        raise ValueError(f"tie_at must be 'merge' or 'exchange', got {tie_at!r}")
     if merge_overlap_args and merge_overlap_fn is None:
         raise ValueError("merge_overlap_args needs merge_overlap_fn")
     from vllm_torchtpu import envs as _envs
@@ -2710,6 +2735,7 @@ def streamindex_topk_dcp(
     split_exchange = pieces > 1
     ov_leaves = tuple(overlap_args) if overlap_fn is not None else ()
     mov_leaves = tuple(merge_overlap_args) if merge_overlap_fn is not None else ()
+    tie_leaves = tuple(tie_args)
 
     def _local(
         q,
@@ -2722,14 +2748,19 @@ def streamindex_topk_dcp(
         *extra,
     ):
         # Trailing operands: this shard's rank (TPU_DCP_RANK_OPERAND), lane,
-        # overlap_fn's arguments, then merge_overlap_fn's extra arguments.
+        # overlap_fn's arguments, merge_overlap_fn's extra arguments, then
+        # tie_args.
         n_rank = 0 if dcp_rank_ids is None else 1
         n_lane = 0 if dcp_lane_ids is None else 1
         n_ov = len(ov_leaves)
+        n_tie = len(tie_leaves)
         rank_ids = extra[:n_rank]
         lane_ids = extra[n_rank : n_rank + n_lane]
         ov_args = extra[n_rank + n_lane : n_rank + n_lane + n_ov]
-        mov_args = extra[n_rank + n_lane + n_ov :]
+        mov_args = extra[n_rank + n_lane + n_ov : len(extra) - n_tie]
+        tie = tuple(extra[len(extra) - n_tie :])
+        # Set where tie_at="exchange" ties; else `_ret` ties at the merge.
+        tie_out = None
         if rank_ids:
             dcp_rank = rank_ids[0][0]
         else:
@@ -2824,6 +2855,10 @@ def streamindex_topk_dcp(
                 scores, ov = lax.optimization_barrier((scores, ov))
 
         def _ret(topk, merge_pinned=False):
+            if tie_leaves:
+                if tie_out is not None:
+                    return topk, tie_out
+                return lax.optimization_barrier((topk, tie))
             if overlap_fn is None:
                 return topk
             if merge_overlap_fn is None or merged_early:
@@ -2842,17 +2877,19 @@ def streamindex_topk_dcp(
             rank_1d = jnp.reshape(dcp_rank, (1,))
             merge_pinned = pin and merge_overlap_fn is not None
             if split_exchange:
-                return _ret(
-                    _split_bitmask_merge(
-                        exchanged,
-                        scores[(pieces - 1) * scores.shape[0] // pieces :],
-                        idxs.reshape(q.shape[0], k),
-                        k=k,
-                        dcp_size=dcp_size,
-                        axis_name=dcp_axis_name,
-                        scheduling_group_id=global_scheduling_group_id,
-                    )
+                packed, tied = _split_bitmask_merge(
+                    exchanged,
+                    scores[(pieces - 1) * scores.shape[0] // pieces :],
+                    idxs.reshape(q.shape[0], k),
+                    k=k,
+                    dcp_size=dcp_size,
+                    axis_name=dcp_axis_name,
+                    scheduling_group_id=global_scheduling_group_id,
+                    tie=tie if tie_at == "exchange" else (),
                 )
+                if tie_at == "exchange" and tie:
+                    tie_out = tied
+                return _ret(packed)
             if bitmask_a2a:
                 mask_words = k // 32
                 slot_words = align_to(tokens_per_core * mask_words, 1024)
@@ -2878,6 +2915,8 @@ def streamindex_topk_dcp(
                         concat_axis=0,
                         tiled=True,
                     )
+                if tie and tie_at == "exchange":
+                    scores_1d, tie_out = lax.optimization_barrier((scores_1d, tie))
                 if merge_pinned and not merged_early:
                     _, ov = lax.optimization_barrier((scores_1d[:128], ov))
                 # Stage 2. Exact global top-k emitting 2048-bit lane-packed
@@ -3046,6 +3085,8 @@ def streamindex_topk_dcp(
         else (replicated,) * len(mov_leaves)
     )
     eff_ov_out = replicated if overlap_out_specs is None else overlap_out_specs
+    if tie_leaves:
+        eff_ov_out = (replicated,) * len(tie_leaves)
     return jax.shard_map(
         _local,
         mesh=mesh,
@@ -3061,9 +3102,12 @@ def streamindex_topk_dcp(
             *((P(dcp_axis_name),) if dcp_lane_ids is not None else ()),  # lane ids
             *eff_ov_in,  # overlap_args
             *eff_mov_in,  # merge_overlap_args
+            *((replicated,) * len(tie_leaves)),  # tie_args
         ),
         out_specs=(
-            P(dcp_axis_name) if overlap_fn is None else (P(dcp_axis_name), eff_ov_out)
+            P(dcp_axis_name)
+            if overlap_fn is None and not tie_leaves
+            else (P(dcp_axis_name), eff_ov_out)
         ),
         check_vma=False,
     )(
@@ -3078,4 +3122,5 @@ def streamindex_topk_dcp(
         *((dcp_lane_ids,) if dcp_lane_ids is not None else ()),
         *ov_leaves,
         *mov_leaves,
+        *tie_leaves,
     )

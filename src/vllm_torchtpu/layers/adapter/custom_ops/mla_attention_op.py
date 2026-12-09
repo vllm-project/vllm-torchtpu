@@ -1354,6 +1354,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1)
         dcp_size = dcp_size if isinstance(dcp_size, int) else 1
         self.topk_op_dcp = None
+        self.topk_op_dcp_tie = None
         self.topk_op_dcp_qb = None
         self.topk_op_dcp_qb_absorb: dict[str, Any] = {}
         self.dcp_size = dcp_size
@@ -1368,6 +1369,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             assert parallel_config is not None
             interleave_size = parallel_config.cp_kv_cache_interleave_size
             self.topk_op_dcp = self._build_streamidx_dcp_op(dcp_size, interleave_size)
+            # TPU_PREFILL_QB_ABSORB_UNDER_INDEXER: the same op, also handing the
+            # fused q_b + W_UK absorb's (ql_nope, q) through (see `forward_oot`).
+            tie_at = envs.TPU_PREFILL_QB_ABSORB_UNDER_INDEXER
+            if tie_at != "off":
+                self.topk_op_dcp_tie = self._build_streamidx_dcp_op(
+                    dcp_size, interleave_size, tie_at=tie_at
+                )
             # TPU_INDEXER_QB_OVERLAP: the same op, also running the MLA q_b
             # projection under the SparseCore top-k (see `forward_oot`).
             use_qb_absorb_overlap = (
@@ -1584,7 +1592,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         return op
 
     def _build_streamidx_dcp_op(
-        self, dcp_size: int, interleave_size: int, qb_overlap: bool = False
+        self,
+        dcp_size: int,
+        interleave_size: int,
+        qb_overlap: bool = False,
+        tie_at: str | None = None,
     ):
         """The DCP twin of `_build_streamidx_op`.
 
@@ -1601,7 +1613,15 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         the schedule: `streamindex_topk_dcp(overlap_fn=...)` pins it under the
         local SparseCore top-k, so on decode the TensorCore runs it while the
         top-k it would otherwise idle on is in flight.
+
+        `tie_at` (TPU_PREFILL_QB_ABSORB_UNDER_INDEXER) builds the variant that
+        also takes two replicated arrays, the fused q_b + W_UK absorb's
+        `(ql_nope, q)`, and returns them unchanged after the top-k, tied at
+        `tie_at` (`streamindex_topk_dcp(tie_args=...)`): XLA then runs the
+        absorb inside the indexer's SparseCore and exchange waits.
         """
+        if qb_overlap and tie_at is not None:
+            raise ValueError("qb_overlap and tie_at are exclusive")
         topk = self.topk_tokens
         mesh = get_or_create_dcp_mesh(axis_name=DCP_AXIS_NAME)
         # Chunking cuts the replicated query-token axis, which is orthogonal to
@@ -1671,6 +1691,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             qb_args: tuple[jax.Array, ...],  # (x, w_q, w_s), replicated, or ()
             rank_ids_arg: jax.Array | None,  # TPU_DCP_RANK_OPERAND: i32[dcp]
             lane_ids_arg: jax.Array | None = None,  # small collective lane id
+            tie_args: tuple[jax.Array, ...] = (),  # (ql_nope, q), replicated
         ) -> tuple[jax.Array, ...]:
             writer, kv_layout = _resolve_indexer_kv_cache_mode(
                 cache_kv, k_packed, mode=kv_cache_mode
@@ -1736,6 +1757,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     # Decode buckets only: the skinny kernel's M range.
                     overlap_pin_max_tokens=fp8_skinny.MAX_M,
                 )
+            if tie_at is not None:
+                overlap = dict(tie_args=tuple(tie_args), tie_at=tie_at)
             # The histogram merge, if on, replaces the all-to-all one.
             large = _dcp_indexer_a2a_for_bucket(q.shape[0], True, a2a_min_tokens)
             out = streamindex_topk_dcp(
@@ -1769,7 +1792,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta=shared_meta,
                 **overlap,
             )
-            local_topk, q_out = out if qb_overlap else (out, None)
+            local_topk, q_out = out if (qb_overlap or tie_at) else (out, None)
             local_topk = _verify_share_expand_dcp(
                 verify_share_cfg,
                 share_rows,
@@ -1784,6 +1807,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
             if qb_overlap:
                 return cache_kv, local_topk, q_out
+            if tie_at is not None:
+                return cache_kv, local_topk, *q_out
             return cache_kv, local_topk
 
         # Fixed arity: torch custom-op schemas take no varargs. One signature
@@ -1944,6 +1969,66 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 lane_ids,
             )
 
+        def _streamidx_topk_dcp_tie_rank_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            ql_nope: jax.Array,  # replicated, handed back tied
+            q_absorbed: jax.Array,  # replicated, handed back tied
+            rank_ids: jax.Array,  # i32[dcp], sharded: shard r holds r
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _streamidx_topk_dcp_impl(  # pyrefly: ignore[bad-return]
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (),
+                rank_ids,
+                tie_args=(ql_nope, q_absorbed),
+            )
+
+        def _streamidx_topk_dcp_tie_rank_lane_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            ql_nope: jax.Array,  # replicated, handed back tied
+            q_absorbed: jax.Array,  # replicated, handed back tied
+            rank_ids: jax.Array,  # i32[dcp], sharded: shard r holds r
+            lane_ids: jax.Array,  # i32[dcp], sharded: each shard its lane
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _streamidx_topk_dcp_impl(  # pyrefly: ignore[bad-return]
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (),
+                rank_ids,
+                lane_ids,
+                tie_args=(ql_nope, q_absorbed),
+            )
+
+        if tie_at is not None and not rank_operand:
+            raise NotImplementedError(
+                "TPU_PREFILL_QB_ABSORB_UNDER_INDEXER needs TPU_DCP_RANK_OPERAND"
+            )
         jax_fn = {
             (False, False, False): _streamidx_topk_dcp_jax,
             (False, True, False): _streamidx_topk_dcp_rank_jax,
@@ -1952,12 +2037,20 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             (False, True, True): _streamidx_topk_dcp_rank_lane_jax,
             (True, True, True): _streamidx_topk_dcp_qb_rank_lane_jax,
         }[(bool(qb_overlap), bool(rank_operand), use_lane)]
+        if tie_at is not None:
+            jax_fn = (
+                _streamidx_topk_dcp_tie_rank_lane_jax
+                if use_lane
+                else _streamidx_topk_dcp_tie_rank_jax
+            )
 
         replicated = jax.sharding.PartitionSpec()
         sharded = jax.sharding.PartitionSpec(DCP_AXIS_NAME)
         op_name = f"pallas::streamidx_topk_dcp_{self.k_cache.prefix.replace('.', '_')}"
         if qb_overlap:
             op_name += "_qb"
+        if tie_at is not None:
+            op_name += "_tie"
         # Reuses the PCP export wrapper verbatim: nothing in it is PCP-specific
         # once the mesh and the specs are arguments, and the reason it exists --
         # `jax_placeholders` specializing the dynamic token dim while scaling
@@ -1977,6 +2070,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 replicated,  # cu_q_lens
                 replicated,  # distribution
                 *((replicated,) * 3 if qb_overlap else ()),  # x, w_q, w_s
+                *((replicated,) * 2 if tie_at is not None else ()),  # ql_nope, q
                 *((sharded,) if rank_operand else ()),  # rank ids
                 *((sharded,) if use_lane else ()),  # lane ids
             ),
@@ -1984,6 +2078,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 sharded,  # new cache_kv
                 sharded,  # local_topk: [num_tokens, topk] per rank
                 *((replicated,) if qb_overlap else ()),  # q
+                *((replicated,) * 2 if tie_at is not None else ()),  # ql_nope, q
             ),
         )
 
@@ -2010,6 +2105,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             if qb_overlap:
                 qb_x, qb_w = rest[0], rest[1]
                 outs += (qb_x.new_empty((qb_x.shape[0], qb_w.shape[1])),)
+            if tie_at is not None:
+                outs += (torch.empty_like(rest[0]), torch.empty_like(rest[1]))
             return outs
 
         jax_op.register_fake(_fake_streamidx_topk_dcp)
@@ -2023,6 +2120,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             args[2].copy_(new_cache)
             if qb_overlap:
                 return local_topk, rest[0]
+            if tie_at is not None:
+                return local_topk, tuple(rest)
             return local_topk
 
         return op
@@ -2490,21 +2589,32 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         weights: torch.Tensor,
         qb_overlap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         qb_absorb_overlap: tuple[str, tuple[torch.Tensor, ...]] | None = None,
+        tie: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> (
         torch.Tensor
         | tuple[torch.Tensor, torch.Tensor | None]
         | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]
     ):
-        """`qb_overlap=(x, w_q, w_s)` (TPU_INDEXER_QB_OVERLAP) also returns the
+        """`tie=(ql_nope, q)` (TPU_PREFILL_QB_ABSORB_UNDER_INDEXER) returns
+        `(topk, (ql_nope, q))`, the pair handed back through the DCP top-k op
+        that ties it (as given on the steps that run no top-k op).
+
+        `qb_overlap=(x, w_q, w_s)` (TPU_INDEXER_QB_OVERLAP) also returns the
         MLA q_b projection of `x`, computed under the SparseCore top-k: a pair
         `(topk, q)`, `q` None where the op did not run (the caller then runs
         the projection itself).
 
         `qb_absorb_overlap=(mode, args)` (TPU_INDEXER_OVERLAP_QB_ABSORB) also
         absorbs `W_UK` under the merge wait and returns `(topk, q, ql_nope)`."""
+        if tie is not None and not (qb_overlap is None and qb_absorb_overlap is None):
+            raise ValueError("tie excludes qb_overlap and qb_absorb_overlap")
         rows, q, ql_nope = self._forward_impl(
-            hidden_states, q_values, k, weights, qb_overlap, qb_absorb_overlap
+            hidden_states, q_values, k, weights, qb_overlap, qb_absorb_overlap, tie
         )
+        if tie is not None:
+            # `_forward_impl` hands the (possibly tied) pair back in q's place.
+            return rows, q
         if qb_absorb_overlap is not None:
             return rows, q, ql_nope
         return rows if qb_overlap is None else (rows, q)
@@ -2517,7 +2627,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         weights: torch.Tensor,
         qb_overlap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         qb_absorb_overlap: tuple[str, tuple[torch.Tensor, ...]] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        tie: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, Any, torch.Tensor | None]:
         assert q_values.dtype == torch.float8_e4m3fn, (
             f"streamindex_topk expects fp8 q, got {q_values.dtype}"
         )
@@ -2538,13 +2649,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         if isinstance(attn_metadata, dict):
             metadata = attn_metadata.get(self.k_cache.prefix)
         if not isinstance(metadata, AttentionMetadata):
-            return self.topk_indices_buffer, None, None
+            return self.topk_indices_buffer, tie, None
 
         # uint8 [num_blocks, block_size_per_kv_packing, kv_packing, lkv_dim],
         # lkv_dim = head_dim + 1 padded to a 128 multiple
         kv_cache = self.k_cache.kv_cache
         if kv_cache.numel() == 0:
-            return self.topk_indices_buffer, None, None
+            return self.topk_indices_buffer, tie, None
 
         seq_lens = metadata.seq_lens
         page_indices = metadata.block_tables
@@ -2552,9 +2663,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         rd = metadata.request_distribution
         distribution = torch.stack([rd[0], rd[0], rd[2]])
 
-        q_b_out = None
+        q_b_out = tie
         ql_nope_out = None
         qba_ops = getattr(self, "topk_op_dcp_qb_absorb", None)
+        topk_op_dcp_tie = getattr(self, "topk_op_dcp_tie", None)
         topk_op_dcp_qb = getattr(self, "topk_op_dcp_qb", None)
         if qb_absorb_overlap is not None and qba_ops:
             qb_mode, qba_args = qb_absorb_overlap
@@ -2593,6 +2705,24 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     cu_q_lens,
                     distribution,
                 )
+        elif tie is not None:
+            if topk_op_dcp_tie is None:
+                raise ValueError(
+                    "tie needs the DCP top-k op that "
+                    "TPU_PREFILL_QB_ABSORB_UNDER_INDEXER builds"
+                )
+            # Same op, handing the absorb's (ql_nope, q) back tied to the merge.
+            topk_indices, q_b_out = topk_op_dcp_tie(
+                q_values.view(torch.uint8),
+                weights,
+                kv_cache,
+                k_quant_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                *tie,
+            )
         elif qb_overlap is not None and topk_op_dcp_qb is not None:
             # Same op plus the MLA q_b projection, run under the top-k.
             topk_indices, q_b_out = topk_op_dcp_qb(
@@ -2819,12 +2949,18 @@ class VllmTPUIndexer(Indexer):
         q_index: torch.Tensor | None = None,
         w_uk_t: torch.Tensor | None = None,
         q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        tie: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> (
         torch.Tensor
         | tuple[torch.Tensor, torch.Tensor | None]
         | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]
     ):
-        """`q_b_layer` (TPU_INDEXER_QB_OVERLAP): also return `q_b_layer(qr)`,
+        """`tie=(ql_nope, q)` (TPU_PREFILL_QB_ABSORB_UNDER_INDEXER): the fused
+        q_b + W_UK absorb's outputs, handed through the top-k op and returned
+        as `(topk, (ql_nope, q))` (see `VllmTPUSparseAttnIndexer.forward_oot`).
+
+        `q_b_layer` (TPU_INDEXER_QB_OVERLAP): also return `q_b_layer(qr)`,
         run inside the top-k op, as `(topk, q)`; `q` None where the op could
         not take it (the caller runs `q_b_layer` itself).
 
@@ -2878,6 +3014,7 @@ class VllmTPUIndexer(Indexer):
                 q_b_layer,
                 w_uk_t=w_uk_t,
                 q_c_fp8=q_c_fp8,
+                tie=tie,
             )
         if permuted and rope_half_split_leading_supported(rotary_emb):
             # Half-split columns: rope the whole head in place, no split/cat.
@@ -2926,6 +3063,7 @@ class VllmTPUIndexer(Indexer):
             q_b_layer,
             w_uk_t=w_uk_t,
             q_c_fp8=q_c_fp8,
+            tie=tie,
         )
 
     def _finish_forward(
@@ -2940,6 +3078,7 @@ class VllmTPUIndexer(Indexer):
         *,
         w_uk_t=None,
         q_c_fp8=None,
+        tie=None,
     ):
         # q_scale is fp32, so fold it in and cast back: the kernel expects the
         # weights in the activation dtype.
@@ -2948,6 +3087,11 @@ class VllmTPUIndexer(Indexer):
             weights.unsqueeze(-1) * q_scale * self.softmax_scale * self.n_head**-0.5
         )
         weights = weights.squeeze(-1).to(weights_dtype)
+
+        if tie is not None:
+            if q_b_layer is not None or w_uk_t is not None:
+                raise ValueError("tie excludes q_b_layer and w_uk_t")
+            return self.indexer_op(hidden_states, q_fp8, k, weights, tie=tie)
 
         if w_uk_t is not None:
             if q_b_layer is None:
@@ -4341,9 +4485,26 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if early_topk is not None:
                 topk_index = early_topk
             elif self.indexer is not None and not self.skip_topk:
-                topk_index = self.indexer(
-                    hidden_states, q_c, positions, self.indexer_rope_emb, **index_kw
-                )
+                indexer_op = getattr(self.indexer, "indexer_op", None)
+                tie_op = getattr(indexer_op, "topk_op_dcp_tie", None)
+                if fused_qb and tie_op is not None:
+                    # TPU_PREFILL_QB_ABSORB_UNDER_INDEXER: the absorb's outputs
+                    # come back through the top-k op, which requires them at
+                    # its merge, so XLA runs the absorb in the indexer's waits.
+                    assert ql_nope_absorbed is not None
+                    topk_index, (ql_nope_absorbed, q) = self.indexer(
+                        hidden_states,
+                        q_c,
+                        positions,
+                        self.indexer_rope_emb,
+                        tie=(ql_nope_absorbed, q),
+                        **index_kw,
+                    )
+                    q_nope = q_pe = q
+                else:
+                    topk_index = self.indexer(
+                        hidden_states, q_c, positions, self.indexer_rope_emb, **index_kw
+                    )
             else:
                 # reuse the indices an earlier layer wrote into the shared buffer.
                 topk_index = self.topk_indices_buffer

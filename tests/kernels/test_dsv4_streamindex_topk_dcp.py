@@ -432,6 +432,44 @@ def test_split_exchange_matches_the_whole_bitmask_merge(
 
 
 @pytest.mark.multichip
+@pytest.mark.parametrize("dcp_size", [2, 8])
+@pytest.mark.parametrize("pieces", [0, 2])
+@pytest.mark.parametrize("tie_at", ["merge", "exchange"])
+def test_tie_args_come_back_unchanged(dcp_size, pieces, tie_at, monkeypatch):
+    """Arrays handed through `tie_args` come back bit for bit, the top-k is
+    the untied one, and the barrier joins them where `tie_at` says."""
+    _need_devices(dcp_size)
+    monkeypatch.setenv("TPU_DCP_INDEXER_BITMASK_A2A", "1")
+    jax.clear_caches()
+    _, args, kwargs = _dcp_case(dcp_size, 17)
+    kwargs.update(chunk_tokens=64, a2a_merge=True, exchange_pieces=pieces)
+    ka, kb = jax.random.split(jax.random.key(5))
+    tie = (
+        jax.random.normal(ka, (Q_LEN, 512), jnp.float32).astype(jnp.bfloat16),
+        jax.random.normal(kb, (Q_LEN, 128), jnp.float32).astype(jnp.bfloat16),
+    )
+
+    want = np.asarray(streamindex_topk_dcp(*args, **kwargs))
+    got, tied = streamindex_topk_dcp(*args, **kwargs, tie_args=tie, tie_at=tie_at)
+    np.testing.assert_array_equal(np.asarray(got), want)
+    for t, a in zip(tied, tie):
+        np.testing.assert_array_equal(
+            np.asarray(t).view(np.uint16), np.asarray(a).view(np.uint16)
+        )
+
+    hlo = streamindex_topk_dcp.lower(
+        *args, **kwargs, tie_args=tie, tie_at=tie_at
+    ).as_text()
+    barriers = [line for line in hlo.splitlines() if "optimization_barrier" in line]
+    # The bf16[Q_LEN, 512] tie operand rides with a score buffer (f32 or
+    # i32, flat) at "exchange" and with the i32 top-k at "merge".
+    tied_lines = [b for b in barriers if f"tensor<{Q_LEN}x512xbf16>" in b]
+    assert tied_lines, "tie_args did not pass through a barrier"
+    with_topk = any(f"tensor<{Q_LEN}x{K}xi32>" in b for b in tied_lines)
+    assert with_topk == (tie_at == "merge"), tied_lines
+
+
+@pytest.mark.multichip
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
 def test_all_to_all_round_trip_preserves_token_order(dcp_size):
     """The a2a scatter and the all-gather restore must agree on block order;
