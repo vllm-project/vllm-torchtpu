@@ -407,22 +407,36 @@ def requantize_fp8_colscale(
     block_scale: jax.Array,  # f32 [tile_k // qbs, 1, tile_n]
     qbs: int,
     work_dtype: jnp.dtype,
+    ratio_buf: Any = None,  # f32 VMEM [tile_k // qbs, 1, tile_n]
 ) -> tuple[jax.Array, jax.Array]:
     """Re-expresses per-K-block scaled fp4 as e4m3 with one scale per column.
 
     Returns (w8, col_scale [1, tile_n] f32) with w8 * col_scale ~= w * block_scale,
     so the tile is a single full-depth fp8 matmul scaled once at the end,
     without the per-block f32 accumulate of the per-block fp8 feed.
+
+    With ratio_buf, the per-block ratios go through VMEM and come back as a
+    zero-stride load that already fills a packed work_dtype vreg's rows: the
+    same values as broadcasting the ratio value, which costs sublane permutes
+    per weight vreg instead.
     """
     fp8 = jnp.float8_e4m3fn
     w_max = float(jnp.finfo(w.dtype).max)
     col_max = jnp.max(block_scale, axis=0)  # [1, tile_n]
     col_scale = col_max * (w_max / float(jnp.finfo(fp8).max))
-    ratio = (block_scale / jnp.where(col_scale == 0, 1.0, col_scale)).astype(
-        work_dtype
-    )
+    ratio = block_scale / jnp.where(col_scale == 0, 1.0, col_scale)
     num_blocks, tile_n = block_scale.shape[0], w.shape[1]
-    w_blocks = w.astype(work_dtype).reshape(num_blocks, qbs, tile_n) * ratio
+    w_work = w.astype(work_dtype)
+    if ratio_buf is None:
+        w_blocks = w_work.reshape(num_blocks, qbs, tile_n) * ratio.astype(work_dtype)
+    else:
+        rows = pltpu.get_tpu_info().get_sublane_tiling(work_dtype)
+        assert qbs % rows == 0, (qbs, rows)
+        ratio_buf[...] = ratio
+        ratio_rows = ratio_buf[:, pl.ds(0, rows, 0), :].astype(work_dtype)
+        w_blocks = w_work.reshape(num_blocks, qbs // rows, rows, tile_n) * (
+            ratio_rows[:, None]
+        )
     return w_blocks.reshape(-1, tile_n).astype(fp8), col_scale
 
 
@@ -625,11 +639,12 @@ def inner_kernel(
         acc_ref: Reference to the accumulator.
         metadata_ref: Reference to the metadata.
         scale_buf_ref: f32 buffer the step widens a bf16-pair scale block into
-            (see WidenedScaleRef).
+            (see WidenedScaleRef); fp8 x fp8 buckets then stage their
+            requant ratios in it (requantize_fp8_colscale).
         cfgs: GmmConfigs.
     """
 
-    if scale_buf_ref is not None:
+    if scale_buf_ref is not None and cfgs.rhs_cfgs.packed_scale:
         scale_buf_ref[...] = tiled_rhs_ref.get_scale()
         tiled_rhs_ref = WidenedScaleRef(tiled_rhs_ref, scale_buf_ref)
 
@@ -890,8 +905,13 @@ def inner_kernel(
             rhs_qbs = cfgs.tiles.tile_k
         elif fp8_rhs is None and cfgs.uses_fp8_w8a8(bucket_m):
             # Prefill m: the MXU lhs stream binds; fp8 x fp8 halves it.
+            # The scale block is read before the ratios overwrite it.
             tiled_rhs, col_scale = requantize_fp8_colscale(
-                tiled_rhs, tiled_rhs_ref.get_scale(), rhs_qbs, cfgs.lhs_cfgs.dtype
+                tiled_rhs,
+                tiled_rhs_ref.get_scale(),
+                rhs_qbs,
+                cfgs.lhs_cfgs.dtype,
+                ratio_buf=scale_buf_ref,
             )
             valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
             if is_last_k_step and valid_k != 0:
@@ -1059,11 +1079,13 @@ def inner_kernel(
             # Mask out rows that does not belong to the current group.
             iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
             mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
-            acc_masked = jnp.where(mask, acc, 0)
+            # Masked after the cast: the same values, on half the vregs when the
+            # output is narrower than the accumulator.
+            acc_masked = jnp.where(mask, acc.astype(tiled_out_ref.dtype), 0)
 
             # Write the final output to the output ref.
             tiled_out_2d_ref = tiled_out_ref.reshape(-1, cfgs.tiles.tile_n)
-            tiled_out_2d_ref[:acc_m] = acc_masked.astype(tiled_out_ref.dtype)
+            tiled_out_2d_ref[:acc_m] = acc_masked
 
             # If this is the first tile for grid[n_id, :, :], we initialize the
             # partial out to zeros. Otherwise, partial out from last tile of
@@ -1600,10 +1622,15 @@ def run_gmm_pipeline(
             pl.when(is_last)(last_step_hook)
             inner_body(*refs)
 
-    if cfgs.rhs_cfgs.packed_scale:
-        # kernel_mlp reads f32 scales; unfused calls unpack (gmm_v2).
-        assert rhs_weight_window is None and cfgs.fuse_act is not None
-        rhs_tile_n = 2 * cfgs.tiles.tile_n  # fused gate/up (see gmm_v2)
+    if cfgs.rhs_cfgs.packed_scale or (
+        _w8a8_buckets(cfgs) and rhs_weight_window is None
+    ):
+        # kernel_mlp reads f32 scales; unfused calls unpack (gmm_v2). The
+        # buffer holds the widened scales and/or the fp8 x fp8 requant ratios
+        # (without it, requantize_fp8_colscale broadcasts the ratio value).
+        assert rhs_weight_window is None
+        assert cfgs.fuse_act is not None or not cfgs.rhs_cfgs.packed_scale
+        rhs_tile_n = cfgs.tiles.tile_n * (2 if cfgs.fuse_act is not None else 1)
 
         def with_scale_buf(scale_buf_ref):
             pltpu.emit_pipeline(
