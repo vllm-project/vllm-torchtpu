@@ -25,6 +25,13 @@ from typing import TYPE_CHECKING, ClassVar, get_args
 
 from vllm_torchtpu.megakernel.core import errors
 
+from .calibrate import (
+    CalibrateOptions,
+    calibrate_trace,
+    validate_calibrate_text_arg,
+    validate_out_path,
+    validate_trace_path,
+)
 from .chips import BUILTIN_CHIP_SPECS, ChipSpec, resolve_chip_spec
 from .constants import (
     CHIP_KIND_MAP,
@@ -60,7 +67,14 @@ from .regimes import (
     advise_regimes,
     recommend_parallelism,
 )
-from .specs import DispatchRegime, MoEMode, ObjectiveMode, Phase, WorkloadSpec
+from .specs import (
+    VALID_SOURCE_SCOPES,
+    DispatchRegime,
+    MoEMode,
+    ObjectiveMode,
+    Phase,
+    WorkloadSpec,
+)
 from .text_format import (
     format_advisor_summary,
     format_layer_group_search,
@@ -78,6 +92,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
 
 __all__ = [
+    "build_calibrate_arg_parser",
     "build_parser",
     "derive_decoding_sequences",
     "format_model_listing",
@@ -484,7 +499,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m vllm_torchtpu.megakernel.advisor",
         description="Estimate megakernel fit and fusion gain across TPU scopes.",
-        epilog="Subcommands: estimate (alias for the default single-run or sweep run).",
+        epilog=(
+            "Subcommands: estimate (alias for the default single-run or sweep run); "
+            "calibrate (extract measurement priors from an XPlane or Perfetto trace)."
+        ),
     )
     for add_fn in (
         _add_source_args,
@@ -663,7 +681,64 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
     ),
     "single_mixed": ("--microbatches",),
     "list_models": (),
+    "calibrate": (
+        "--regime-sweep",
+        "--search-layer-groups",
+        "--explain",
+        "--unresolved",
+        "--isl",
+        "--osl",
+        "--context",
+        "--prefix-hit-rate",
+        "--chunk-size",
+        "--microbatches",
+        "--segment-layers",
+        "--spec-tokens",
+        "--layer-groups",
+        "--kv-split",
+        "--dma-buffers",
+        "--moe-mode",
+        "--measurements",
+        "--op-overhead-us",
+        "--dispatch-regime",
+        "--host-head-us",
+        "--per-op-step-us",
+        "--step-coverage",
+        "--max-rows-per-call",
+        "--objective",
+        "--json",
+        "--list-models",
+        "--no-deployment-preset",
+        "--no-vmem-alias",
+        "--vmem-fit-headroom",
+        "--vmem-budget-mib",
+        "--hbm-utilization-cap",
+        "--act-dtype",
+        "--kv-dtype",
+        "--state-dtype",
+        "--config",
+        "--hf-repo",
+        "--decoding-seqs",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+    ),
 }
+CALIBRATE_SUPPORTED_FLAGS: tuple[str, ...] = (
+    "--trace",
+    "--out",
+    "--chip",
+    "--model",
+    "--num-layers",
+    "--pp",
+    "--phase",
+    "--batch",
+    "--tp",
+    "--ep",
+    "--dp",
+    "--dcp",
+    "--pcp",
+    "--scope",
+)
 
 
 def _match_cli_flag(arg: str, known_flags: Collection[str]) -> tuple[str | None, bool]:
@@ -1096,6 +1171,171 @@ def _dispatch(
     return _run_single_command(args, profile, chip_spec, args.measurements)
 
 
+def build_calibrate_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for `advisor calibrate`."""
+    parser = argparse.ArgumentParser(
+        prog="python -m vllm_torchtpu.megakernel.advisor calibrate",
+        description="Calibrate TPU megakernel advisor priors from XPlane/Perfetto.",
+    )
+    parser.add_argument(
+        "--trace",
+        required=True,
+        help="Path to .xplane.pb, profile directory, or Perfetto .json/.json.gz",
+    )
+    parser.add_argument(
+        "--out",
+        required=True,
+        help="Destination path for advisor.measurements.v1 JSON",
+    )
+    parser.add_argument(
+        "--chip",
+        default=DEFAULT_CHIP,
+        help=(
+            "Target TPU chip validated and recorded in source metadata "
+            f"(default: {DEFAULT_CHIP})."
+        ),
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "Model preset, config path, or HuggingFace repo recorded in source "
+            "metadata and providing layer count for launch-gap normalization "
+            "(default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--num-layers",
+        type=_MinIntArg("--num-layers", 1),
+        default=None,
+        help=(
+            "Per-rank decoder layers for conserved boundary normalization "
+            "(overrides --model / --pp when pp > 1)."
+        ),
+    )
+    parser.add_argument(
+        "--pp",
+        type=_MinIntArg("--pp", 1),
+        default=1,
+        help=(
+            "Pipeline-parallel stage count (>= 1) recorded in source metadata "
+            "(sets source.step_unit='per_stage' whenever pp > 1, even when "
+            "--num-layers is set, and divides --model layer count when "
+            "--num-layers is omitted; default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--phase",
+        choices=get_args(Phase),
+        default=DEFAULT_PHASE,
+        help=(
+            "Serving phase selecting steady-state steps to evaluate and recorded "
+            f"in source metadata (default: {DEFAULT_PHASE})."
+        ),
+    )
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=None,
+        help=(
+            "Active sequence batch size (>= 1) recorded in source metadata "
+            "(default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--tp",
+        type=int,
+        default=None,
+        help=(
+            "Power-of-two tensor-parallel degree recorded in source metadata and "
+            "used as fallback collective group size (default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--ep",
+        type=int,
+        default=None,
+        help=(
+            "Expert-parallel degree (>= 1) recorded in source metadata (default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--dp",
+        type=int,
+        default=None,
+        help="Data-parallel degree (>= 1) recorded in source metadata (default: None).",
+    )
+    parser.add_argument(
+        "--dcp",
+        type=int,
+        default=None,
+        help=(
+            "Power-of-two decode context-parallel degree recorded in source metadata "
+            "(default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--pcp",
+        type=int,
+        default=None,
+        help=(
+            "Power-of-two prefill context-parallel degree recorded in source metadata "
+            "(default: None)."
+        ),
+    )
+    valid_scopes = ", ".join(sorted(VALID_SOURCE_SCOPES - {""}))
+    parser.add_argument(
+        "--scope",
+        type=str,
+        default=None,
+        help=(
+            f"Execution scope recorded in source metadata ({valid_scopes}; "
+            "default: None)."
+        ),
+    )
+    return parser
+
+
+def _validate_calibrate_cli_values(
+    args: argparse.Namespace,
+) -> tuple[Path, Path, str, str | None]:
+    """Validate non-empty paths/names and output destination for `calibrate`."""
+    trace_path = validate_trace_path(args.trace, flag_label=True)
+    out_path = validate_out_path(args.out, flag_label=True)
+    if out_path is None:
+        msg = "--out must be a non-empty file path"
+        raise errors.MegakernelConfigError(msg)
+    chip_str = validate_calibrate_text_arg(args.chip, "--chip")
+    model_str = (
+        validate_calibrate_text_arg(args.model, "--model")
+        if args.model is not None
+        else None
+    )
+    return trace_path, out_path, chip_str, model_str
+
+
+def _run_calibrate_cli(argv: Sequence[str]) -> int:
+    """Parse arguments and execute the `calibrate` subcommand."""
+    args = build_calibrate_arg_parser().parse_args(list(argv))
+    trace_path, out_path, chip_str, model_str = _validate_calibrate_cli_values(args)
+    calibrate_options = CalibrateOptions(
+        chip=chip_str,
+        model=model_str,
+        phase=args.phase,
+        batch=args.batch,
+        tp=args.tp,
+        ep=args.ep,
+        dp=args.dp,
+        num_layers=args.num_layers,
+        pp=args.pp,
+        dcp=args.dcp,
+        pcp=args.pcp,
+        scope=args.scope,
+    )
+    calibrate_trace(trace_path, out_path, options=calibrate_options)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the fusion-scope advisor command-line interface.
 
@@ -1103,6 +1343,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         Process exit status code.
     """
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "calibrate":
+        return _run_calibrate_cli(argv_list[1:])
     if argv_list and argv_list[0] == "estimate":
         argv_list = argv_list[1:]
     parsed_args = build_parser().parse_args(argv_list)
