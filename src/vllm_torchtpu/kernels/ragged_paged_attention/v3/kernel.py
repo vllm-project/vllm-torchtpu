@@ -53,6 +53,17 @@ _TPU_PREFILL_TILES: dict[int, tuple[int, int]] = {
     7: (2048, 2),
 }
 
+_LOG2E = 1.4426950408889634
+
+
+def _should_downcast_p_to_bf16(q_dtype: Any, q_scale: float | None) -> bool:
+    """Return True iff FlashAttention-2 P downcast to bfloat16 is safe.
+
+    Downcast strictly for unquantized bfloat16 queries; never downcast for
+    float8 (or q_scale-quantized) or float32 queries.
+    """
+    return jnp.dtype(q_dtype) == jnp.bfloat16 and q_scale is None
+
 
 class RpaCase(Enum):
     """Represents the different cases for Ragged Paged Attention.
@@ -517,12 +528,14 @@ def _ragged_paged_attention_kernel_loop(
                 q = jnp.clip(q, min=minval, max=maxval)
             q = q.astype(k.dtype)
 
-        s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(out_dtype)
-        s *= sm_scale
+        s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32)
+        use_exp2 = soft_cap is None
+        qk_scale = sm_scale * (_LOG2E if use_exp2 else 1.0)
         if k_scale is not None:
-            s *= k_scale
+            qk_scale *= k_scale
         if q_scale is not None:
-            s *= q_scale
+            qk_scale *= q_scale
+        s *= qk_scale
         if soft_cap is not None:
             s = soft_cap * jnp.tanh(s / soft_cap)
 
@@ -558,16 +571,20 @@ def _ragged_paged_attention_kernel_loop(
         if mask is not None:
             s = jnp.where(mask, s, cast(float, mask_value))
 
+        exp_fn = jnp.exp2 if use_exp2 else jnp.exp
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
         m_prev = m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
         m_ref[...] = m_curr
-        p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
+        p = exp_fn(s - broadcast_minor(m_curr, s.shape))
 
-        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
-        exp_m_diff = jnp.exp(m_prev - m_curr)
+        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=jnp.float32)
+        exp_m_diff = exp_fn(m_prev - m_curr)
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
+
+        if _should_downcast_p_to_bf16(q_dtype, q_scale):
+            p = p.astype(jnp.bfloat16)
 
         return p, v, exp_m_diff
 
@@ -584,7 +601,7 @@ def _ragged_paged_attention_kernel_loop(
         assert v.shape == (bkv_csz, head_dim)
         assert exp_m_diff.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert o_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, head_dim)
-        pv = jnp.matmul(p, v, preferred_element_type=jnp.float32).astype(out_dtype)
+        pv = jnp.matmul(p, v, preferred_element_type=jnp.float32)
         if v_scale is not None:
             pv *= v_scale
         o_prev = o_ref[...]
@@ -1110,14 +1127,10 @@ def _ragged_paged_attention_kernel_loop(
                         acc_ref.at[*prev_lm_slice],
                     )
 
-            # Load acc and calculate final output.
+            # Load acc and calculate final output using exact FP32 division (matches FA2).
             acc = acc_ref[...]
             l = broadcast_minor(l_ref[...], acc.shape)  # noqa
-            out = (
-                acc * pl.reciprocal(l, approx=True)
-                if q_dtype != jnp.float32
-                else lax.div(acc, l)
-            ).astype(q_dtype)
+            out = lax.div(acc, l).astype(q_dtype)
 
             # Wait for previous bo to be fully sent before storing new bo.
             bo_sem_idx = sem_ids_ref[2]
