@@ -389,3 +389,15 @@ def test_tables_check_and_permute_take_no_gather_scatter_or_cumsum():
         if op.endswith(GATHERS) or "cumsum" in op or any(s in op for s in SCATTERS)
     ]
     assert not bad, bad
+
+
+def test_the_step_and_share_trig_rows_come_from_one_rotary_gather():
+    """The rows of the DSA kinds' shares are read from the rotary cache in the
+    step's own gather, at their rows' positions, not gathered again from the
+    step's trig (two gathers a kind, each an op of its own)."""
+    rot = [
+        (op, shp)
+        for op, shp, dt, _ins in fill_ops()
+        if op.endswith(GATHERS) and dt in (torch.bfloat16, torch.float32)
+    ]
+    assert len(rot) == 1, rot

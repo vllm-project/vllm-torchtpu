@@ -841,15 +841,40 @@ def fill(
             ),
         )
 
-    # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0.
-    pos = torch.clamp(tables["row_pos"], max=cap - 1).long()
-    cs = rotary_rows(cos_sin, pos, pack).float()
+    # Each DSA kind's share of the step's requests: its first request q0 and
+    # its live requests nq.
+    shares = []
+    for k_dsa, d in enumerate(spec["dsa"].values()):
+        ireq = d["ireq"]
+        share_pos = rank[2 + k_dsa : 3 + k_dsa]
+        if bounds is not None and d["picks"] and ireq < spec["reqs"]:
+            nb = bounds.shape[0]
+            q0 = bounds[torch.clamp(share_pos, 0, nb - 2).long()]
+            nq = torch.clamp(
+                bounds[torch.clamp(share_pos + 1, 1, nb - 1).long()] - q0, 0, ireq
+            )
+        else:
+            q0 = share_pos * ireq
+            nq = torch.clamp(n_live - q0, 0, ireq)
+        shares.append((share_pos, q0, nq))
+
+    # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0. The
+    # rows of each DSA kind's share (rows q0 T onward of the step's) are read
+    # from the cache in the same gather, at those rows' positions.
+    pos = torch.clamp(tables["row_pos"].to(i32), max=cap - 1)
+    rows = pos.shape[0]
+    share_src = []
+    for (_sp, q0, _nq), d in zip(shares, spec["dsa"].values()):
+        src = q0 * T + torch.arange(d["ireq"] * T, device=dev, dtype=i32)
+        share_src.append((src < rows, torch.clamp(src, 0, rows - 1)))
+    pos_all = torch.cat([pos] + [MT.take(pos, src) for _inb, src in share_src])
+    cs = rotary_rows(cos_sin, pos_all.long(), pack).float()
     h = cs.shape[1] // 2
     cos, sin = cs[:, :h], cs[:, h:]
-    rows = pos.shape[0]
-    one = torch.ones((rows, 128 - 2 * h), dtype=torch.float32, device=dev)
-    C = torch.cat([cos, cos, one], dim=1).to(torch.bfloat16)
-    S = torch.cat([-sin, sin, torch.zeros_like(one)], dim=1).to(torch.bfloat16)
+    one = torch.ones((cs.shape[0], 128 - 2 * h), dtype=torch.float32, device=dev)
+    C_all = torch.cat([cos, cos, one], dim=1).to(torch.bfloat16)
+    S_all = torch.cat([-sin, sin, torch.zeros_like(one)], dim=1).to(torch.bfloat16)
+    C, S = C_all[:rows], S_all[:rows]
     # (The kinds' trig at the rows the program declares, `trig_rows`: a bucket
     # under the program's row tile takes nought rows past its own, one C and
     # one S for every kind.)
@@ -871,19 +896,11 @@ def fill(
     for c in spec["trig"]:
         out[f"mla_{c}_gptab"] = gptab
 
+    first_share = rows
     for k_dsa, (c, d) in enumerate(spec["dsa"].items()):
         ireq, ct_cap, cap, kg = d["ireq"], d["ct_cap"], d["itiles_cap"], d["kg"]
         pieces = kg // d["cpage"]
-        share_pos = rank[2 + k_dsa : 3 + k_dsa]
-        if bounds is not None and d["picks"] and ireq < spec["reqs"]:
-            nb = bounds.shape[0]
-            q0 = bounds[torch.clamp(share_pos, 0, nb - 2).long()]
-            nq = torch.clamp(
-                bounds[torch.clamp(share_pos + 1, 1, nb - 1).long()] - q0, 0, ireq
-            )
-        else:
-            q0 = share_pos * ireq
-            nq = torch.clamp(n_live - q0, 0, ireq)
+        share_pos, q0, nq = shares[k_dsa]
         j = torch.arange(ireq, device=dev, dtype=i32)
         q = q0 + j
         valid = j < nq
@@ -991,10 +1008,11 @@ def fill(
                 ),
             )
         # The share's rows of the trig, nought past the step's rows.
-        src = q0 * T + torch.arange(ireq * T, device=dev, dtype=i32)
-        inb = (src < rows)[:, None]
-        src = torch.clamp(src, 0, rows - 1).long()
-        Cp, Sp = C[src], S[src]
+        inb = share_src[k_dsa][0][:, None]
+        n_sh = ireq * T
+        Cp = C_all[first_share : first_share + n_sh]
+        Sp = S_all[first_share : first_share + n_sh]
+        first_share += n_sh
         out[f"{pi_}_trc"] = torch.where(inb, Cp, torch.zeros_like(Cp))
         out[f"{pi_}_trs"] = torch.where(inb, Sp, torch.zeros_like(Sp))
     for d in spec.get("s1b", {}).values():
