@@ -1229,7 +1229,10 @@ def test_boundary_block_guard_and_mark_turn_dropped_avoids_false_routing_loss():
     b4 = tracker.classify_prefill(
         p4, num_cached_tokens=8, session_id="s-guard", turn_id=4
     )
-    assert b4 == TokenBreakdown(cache_hit=8, new_input=len(p4) - 8)
+    assert b4 == TokenBreakdown(
+        cache_hit=8, new_input=len(p4) - 8, attribution_degraded=True
+    )
+    assert b4.to_span_attributes()["vllm.usage.attribution_degraded"] is True
     tracker.record_turn_completion("s-guard", p4, [25, 26, 27, 28], turn_id=4)
 
     p5 = p4 + [25, 26, 27, 28, 29, 30, 31, 32]
@@ -1237,3 +1240,4 @@ def test_boundary_block_guard_and_mark_turn_dropped_avoids_false_routing_loss():
         p5, num_cached_tokens=16, session_id="s-guard", turn_id=5
     )
     assert b5 == TokenBreakdown(cache_hit=16, affinity_honored_eviction=12, new_input=4)
+    assert "vllm.usage.attribution_degraded" not in b5.to_span_attributes()

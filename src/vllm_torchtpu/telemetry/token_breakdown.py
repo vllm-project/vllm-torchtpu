@@ -166,6 +166,7 @@ class TokenBreakdown:
     new_input: int = 0
     mutation_offset_token_idx: int | None = None
     parent_session_id: str | None = None
+    attribution_degraded: bool = False
 
     def __post_init__(self) -> None:
         for name in CATEGORIES:
@@ -198,6 +199,8 @@ class TokenBreakdown:
             )
         if self.parent_session_id:
             attrs["gen_ai.session.parent_id"] = self.parent_session_id
+        if self.attribution_degraded:
+            attrs["vllm.usage.attribution_degraded"] = True
         return attrs
 
 
@@ -615,6 +618,7 @@ class SessionTurnTracker:
                 cache_hit=hit,
                 new_input=total - hit,
                 parent_session_id=parent_session_id,
+                attribution_degraded=True,
             )
 
         t1, t2, used_parent = self._lookup_prior(session_id, parent_session_id)
