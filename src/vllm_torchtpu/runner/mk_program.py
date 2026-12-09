@@ -6324,7 +6324,7 @@ def _bind_compiled_runner(cal: Any, xs) -> Any:
     layouts = []
     for x in xs:
         lay = tc.get_device_layout_if_materialized(x)
-        layouts.append(list(lay) if lay is not None else [])
+        layouts.append(lay if lay is not None else [])
     mode = execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
     with tt_export._fx_to_mlir_lock:
         phs = [tc.placeholder_like(x, tt_compiler.is_pinned_host_tensor(x)) for x in xs]
