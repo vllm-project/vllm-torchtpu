@@ -2509,7 +2509,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # as one Pallas call streaming the weight in vocab tiles
     # (`layers.adapter.lm_head_pallas`): the weight-bound decode logits (verify
     # and draft) read the 307 MB shard nearer the HBM rate than XLA's fusion.
-    # Same precision (bf16 x bf16, f32 accumulation). 0 = off.
+    # Same precision (bf16 x bf16, f32 accumulation). The rows stay in VMEM
+    # beside two 1536-row weight tiles: ~53 MB at 256 rows and hidden 6144, so
+    # larger values or hidden sizes can exceed a 64 MiB VMEM. 0 = off.
     "TPU_LM_HEAD_PALLAS_MAX_ROWS": env_nonnegative_int("TPU_LM_HEAD_PALLAS_MAX_ROWS", 0),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the

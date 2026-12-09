@@ -62,6 +62,7 @@ from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter import cp_draft_attention
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3 import norm_hoist
 from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP
 from vllm_torchtpu.models.minimax_m3.quant import QUANT_METHOD
 from vllm_torchtpu.spec_decode.vocab_parallel_argmax import (
@@ -635,7 +636,8 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         TPU_MINIMAX_M3_NORM_WEIGHT_HOIST the draft's Gemma RMSNorm ``1 + w``
         weights (layer, q/k, hidden and final norms) are computed once, not in
         every draft forward (served j-6036a4c3 b20: ~8 us per decode step)."""
+        parent = getattr(super(), "process_weights_after_loading", None)
+        if parent is not None:
+            parent()
         if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
-            from vllm_torchtpu.models.minimax_m3 import norm_hoist
-
             norm_hoist.hoist(self.model)
