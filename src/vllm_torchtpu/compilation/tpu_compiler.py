@@ -148,6 +148,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS",
     # Same split pieces from a different regex, built in the API server.
     "VLLM_TPU_SEGMENT_TOKENIZE_TRIE_SPLIT",
+    # Same prompt ids, sent as a delta and rebuilt before the engine core
+    # builds the request.
+    "VLLM_TPU_DELTA_PROMPT_IDS",
     "VLLM_TPU_DP_PROMPT_BACKLOG",
     "VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN",
     "VLLM_TPU_DP_PREFIX_AFFINITY",

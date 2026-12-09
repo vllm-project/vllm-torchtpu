@@ -73,7 +73,8 @@ def install() -> None:
     original_encode = MsgpackEncoder.encode
 
     def encode(self, obj):
-        if type(obj) is not EngineCoreRequest or not _sendable(obj):
+        # Subclasses too: delta_prompt_ids.py sends DeltaEngineCoreRequest.
+        if not isinstance(obj, EngineCoreRequest) or not _sendable(obj):
             return original_encode(self, obj)
         # Raises OverflowError for an id outside int32, which no vocabulary has.
         packed = array(TYPECODE, obj.prompt_token_ids)
@@ -97,9 +98,10 @@ def _patch_decoder(decoder_cls, request_cls) -> None:
     def decode(self, bufs):
         request = original_decode(self, bufs)
         # vLLM never sends a request with neither prompt ids nor embeddings,
-        # so other messages pass through unchanged.
+        # so other messages pass through unchanged. With VLLM_TPU_DELTA_PROMPT_IDS
+        # the engine core decodes every request as a subclass.
         if (
-            type(request) is request_cls
+            isinstance(request, request_cls)
             and request.prompt_token_ids is None
             and request.prompt_embeds is None
             and not isinstance(bufs, (bytes, bytearray, memoryview))

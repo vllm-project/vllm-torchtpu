@@ -220,6 +220,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_merge_multimodal_embeddings",
         "install_engine_core",
         "install",  # prefix_swa_tail
+        "install",  # delta_prompt_ids
         "install_if_enabled",
         "install",  # packed_prompt_ids
     ]
