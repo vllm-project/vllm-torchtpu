@@ -458,3 +458,15 @@ class HostScheduleModel:
     ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
     subclasses ``HostScheduleModel``.
     """
+
+
+class TokenLookbackModel:
+    """Mixin requesting per-step host token lookback windows.
+
+    Set ``token_lookback_depth`` to the number of preceding token IDs per
+    request that ``TPUModelRunner`` stages and passes as
+    ``lookback_token_ids``. ``0`` disables lookback staging and omits the
+    kwarg from ``model.forward``.
+    """
+
+    token_lookback_depth: int = 0
