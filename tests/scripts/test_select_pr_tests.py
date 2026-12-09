@@ -160,7 +160,9 @@ class SelectPrTestsTest(unittest.TestCase):
                 "tests/foo/test_user4.py": "import tests.foo.test_base4 as base\n",
                 # Imported only from tests_omni/.
                 "tests/foo/test_base5.py": "TOL = 1e-3\n",
-                "tests_omni/test_omni_user.py": "from tests.foo.test_base5 import TOL\n",
+                "tests_omni/test_omni_user.py": (
+                    "from tests.foo.test_base5 import TOL\n"
+                ),
                 # A file that does not parse is read word by word instead.
                 "tests/foo/test_base6.py": "TOL = 1e-3\n",
                 "tests/foo/test_broken.py": "def (:\n    test_base6\n",
@@ -284,12 +286,18 @@ class SelectPrTestsTest(unittest.TestCase):
             self.addCleanup(sys.modules.pop, "bootstrap", None)
         self.assertEqual(bootstrap._DOCS_ONLY_RE.pattern, sp.DOCS_RE.pattern)
 
-    def test_tests_dir_is_scanned_once_per_selection(self) -> None:
+    def test_tests_dir_is_read_once_and_parsed_only_where_named(self) -> None:
         with mock.patch.object(
-            sp.ImportIndex, "_scan", autospec=True, return_value={}
-        ) as scan:
+            sp.ImportIndex, "_read", autospec=True, return_value={}
+        ) as read:
             self._select(["tests/foo/test_cpu.py", "tests/foo/test_tpu.py"])
-        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(read.call_count, 1)
+        # Only files whose text names the module are parsed, each at most once.
+        with mock.patch.object(sp.ast, "parse", wraps=sp.ast.parse) as parse:
+            self._select(["tests/foo/test_tpu.py"])  # named in no other file
+            self.assertEqual(parse.call_count, 0)
+            self._select(["tests/foo/test_base4.py"])
+        self.assertEqual(parse.call_count, 1)  # test_user4.py alone
 
     def test_select_takes_the_union_and_any_full_build_file_wins(self) -> None:
         sel = self._select(["scripts/vllm/integration/run_a.sh", sp.SPEC_DECODE_E2E])

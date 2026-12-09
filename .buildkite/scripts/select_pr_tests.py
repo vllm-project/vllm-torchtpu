@@ -270,40 +270,49 @@ def _imported_names(tree: ast.AST) -> set[str]:
 
 
 class ImportIndex:
-    """Which test files import a module name, read once when first asked.
+    """Which test files import a module name.
 
     Covers every file under `_TEST_DIRS`: tests_omni/ imports from the tests
-    package too. One instance serves a whole selection, so they are scanned
-    at most once however many test files a change touches.
+    package too. One instance serves a whole selection: it reads the files
+    once, when first asked, and parses only the ones whose text names the
+    module asked about, each at most once.
     """
 
     def __init__(self, repo_root: pathlib.Path = REPO_ROOT) -> None:
         self._repo_root = repo_root
-        self._importers: dict[str, set[str]] | None = None
+        self._texts: dict[str, str] | None = None
+        self._names: dict[str, set[str]] = {}
 
     def importers(self, name: str) -> frozenset[str]:
         """The test files that import `name`, as repo-relative paths."""
-        if self._importers is None:
-            self._importers = self._scan()
-        return frozenset(self._importers.get(name, ()))
+        if self._texts is None:
+            self._texts = self._read()
+        found = set()
+        for rel, text in self._texts.items():
+            # A file that does not contain the name cannot import it.
+            if name in text and name in self._imported(rel, text):
+                found.add(rel)
+        return frozenset(found)
 
-    def _scan(self) -> dict[str, set[str]]:
-        importers: dict[str, set[str]] = {}
+    def _imported(self, rel: str, text: str) -> set[str]:
+        if rel not in self._names:
+            try:
+                self._names[rel] = _imported_names(ast.parse(text))
+            except SyntaxError:
+                # Unreadable: count every word in it, so it can only widen.
+                self._names[rel] = set(re.findall(r"\w+", text))
+        return self._names[rel]
+
+    def _read(self) -> dict[str, str]:
+        texts: dict[str, str] = {}
         for test_dir in _TEST_DIRS:
             root = self._repo_root / test_dir
             if not root.is_dir():
                 continue
             for file in root.rglob("*.py"):
                 rel = file.relative_to(self._repo_root).as_posix()
-                text = file.read_text(encoding="utf-8", errors="replace")
-                try:
-                    names = _imported_names(ast.parse(text))
-                except SyntaxError:
-                    # Unreadable: count every word in it, so it can only widen.
-                    names = set(re.findall(r"\w+", text))
-                for name in names:
-                    importers.setdefault(name, set()).add(rel)
-        return importers
+                texts[rel] = file.read_text(encoding="utf-8", errors="replace")
+        return texts
 
 
 def classify(
