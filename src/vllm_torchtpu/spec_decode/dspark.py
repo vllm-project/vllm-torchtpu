@@ -171,6 +171,29 @@ class DSparkProposer(DFlashProposer):
                     f"DSpark draft model lacks {attr}(); expected a "
                     "Qwen3DSpark/Gemma4DSpark-family model."
                 )
+        # Resolve the draft sampling method first: a reduced-vocab drafter
+        # falls back to greedy, and then keeps adaptive verification.
+        if self.probabilistic:
+            vocab_size = int(self.vllm_config.model_config.get_vocab_size())
+            hf_config = self.speculative_config.draft_model_config.hf_config
+            hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
+            draft_vocab = hf_dict.get("draft_vocab_size")
+            if draft_vocab is not None and int(draft_vocab) != vocab_size:
+                logger.warning(
+                    "DSpark: probabilistic drafting needs a full-vocab drafter "
+                    "(draft_vocab_size=%s != vocab_size=%d); drafting greedily.",
+                    draft_vocab,
+                    vocab_size,
+                )
+                self.probabilistic = False
+            else:
+                logger.info("DSpark: probabilistic drafting enabled.")
+                # Create the sampling generator now, with no upload in flight:
+                # torch_tpu's Generator constructor uploads its state and can
+                # hang behind an in-flight non-blocking upload, such as the
+                # block table a draft forward stages before its first draw.
+                synchronize_device()
+                self.runner._get_sampling_generator()
         if self.speculative_config.enable_adaptive_verification:
             assert self.draft_model is not None
             if self.probabilistic:
@@ -199,27 +222,6 @@ class DSparkProposer(DFlashProposer):
                         "verifying every draft.",
                         type(self.draft_model).__name__,
                     )
-        if self.probabilistic:
-            vocab_size = int(self.vllm_config.model_config.get_vocab_size())
-            hf_config = self.speculative_config.draft_model_config.hf_config
-            hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
-            draft_vocab = hf_dict.get("draft_vocab_size")
-            if draft_vocab is not None and int(draft_vocab) != vocab_size:
-                logger.warning(
-                    "DSpark: probabilistic drafting needs a full-vocab drafter "
-                    "(draft_vocab_size=%s != vocab_size=%d); drafting greedily.",
-                    draft_vocab,
-                    vocab_size,
-                )
-                self.probabilistic = False
-            else:
-                logger.info("DSpark: probabilistic drafting enabled.")
-                # Create the sampling generator now, with no upload in flight:
-                # torch_tpu's Generator constructor uploads its state and can
-                # hang behind an in-flight non-blocking upload, such as the
-                # block table a draft forward stages before its first draw.
-                synchronize_device()
-                self.runner._get_sampling_generator()
 
     # --- Probabilistic drafting -------------------------------------------
 

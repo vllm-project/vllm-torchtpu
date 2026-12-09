@@ -469,6 +469,32 @@ def test_adaptive_verification_disabled_under_probabilistic_drafting(monkeypatch
     assert "adaptive verification" in log.warning.call_args.args[0].lower()
 
 
+def test_reduced_vocab_drafter_keeps_adaptive_verification(monkeypatch):
+    # A reduced-vocab drafter falls back to greedy drafting, so it runs the
+    # greedy graph and keeps its confidence head.
+    with (
+        mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log,
+        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_device"),
+    ):
+        p = _make_proposer(
+            {"dspark_noise_token_id": 7, "draft_vocab_size": 8, **_LAYER_IDS},
+            enable_adaptive_verification=True,
+            draft_sample_method="probabilistic",
+        )
+        p.vllm_config.model_config.get_vocab_size = lambda: 16
+        draft = _FakeDraft(confidence_head=True)
+        monkeypatch.setattr(
+            DFlashProposer,
+            "load_model",
+            lambda self, target_model: setattr(self, "draft_model", draft),
+        )
+        p.load_model(None)
+    assert p.probabilistic is False
+    assert p.use_confidence_head is True
+    log.warning.assert_called_once()
+    assert "full-vocab drafter" in log.warning.call_args.args[0]
+
+
 def test_draft_step_scores_each_slot_from_its_hidden_and_previous_token():
     p = _make_proposer(
         {"dspark_noise_token_id": 7, **_LAYER_IDS},
