@@ -1004,6 +1004,202 @@ def test_decode1_two_bank_partial_drain(tpu, active_reqs):
     _close(actual, expected)
 
 
+_DIRTY_BF16_BITS = (0x7FC0, 0x7F80, 0xFF80, 0x7FA1)  # NaN, +Inf, -Inf, other NaN
+
+
+def _with_min_visible(case, back):
+    """Set the per-request minimum visible position to ``first position - back``."""
+    starts = np.asarray(case["starts"])
+    positions = np.asarray(case["positions"])
+    first = positions[np.minimum(starts[:-1], positions.shape[0] - 1)]
+    live = starts[1:] > starts[:-1]
+    min_vis = np.where(live, np.maximum(first - back, 0), 0).astype(np.int32)
+    out = dict(case)
+    out["metadata"] = case["metadata"].at[:, 1].set(jnp.asarray(min_vis))
+    return out
+
+
+def _dirty_swa(case):
+    """The SWA pool with BF16 NaN/Inf in page 0 and in every row no query reads.
+
+    A row is kept only when some query of the batch has it inside its window
+    [max(0, pos - 127, min_vis), pos]; all other rows (null page 0, unwritten tokens
+    after the last position, positions below min_vis, unreferenced pages) get cycling
+    NaN / +Inf / -Inf bit patterns.
+    """
+    meta = np.asarray(case["metadata"])
+    positions = np.asarray(case["positions"])
+    starts = np.asarray(case["starts"])
+    swa = case["swa"]
+    needed = np.zeros(swa.shape[:2], bool)
+    for r in range(starts.shape[0] - 1):
+        first_page = int(meta[r, 0]) // PAGE
+        for t in range(int(starts[r]), int(starts[r + 1])):
+            pos = int(positions[t])
+            for key in range(max(0, pos - 127, int(meta[r, 1])), pos + 1):
+                page = int(meta[r, 2 + key // PAGE - first_page])
+                needed[page, key % PAGE] = True
+    needed[0] = False
+    table = jnp.asarray(_DIRTY_BF16_BITS, jnp.uint16)
+    index = (np.arange(swa.shape[0] * PAGE) % len(_DIRTY_BF16_BITS)).reshape(
+        swa.shape[:2]
+    )
+    bits = jnp.broadcast_to(table[jnp.asarray(index)][:, :, None], swa.shape)
+    dirty = jax.lax.bitcast_convert_type(bits, jnp.bfloat16)
+    out = jnp.where(jnp.asarray(needed)[:, :, None], swa, dirty)
+    assert not bool(jnp.all(jnp.isfinite(out.astype(jnp.float32))))
+    assert not bool(jnp.any(jnp.isfinite(out[0].astype(jnp.float32))))
+    return out
+
+
+def _dirty_pools(case, words_pool, two_banks):
+    """(kernel pool, clean reference pool) in the requested layout and bank count."""
+    clean = _pack_swa_words(case["swa"]) if words_pool else case["swa"]
+    dirty = _dirty_swa(case)
+    dirty = _pack_swa_words(dirty) if words_pool else dirty
+    if two_banks:
+        banks = _split_swa(dirty)
+        assert banks[0].shape[0] != banks[1].shape[0]
+        return banks, clean
+    return dirty, clean
+
+
+def _dirty_swa_expected(case, clean, tokens, **kwargs):
+    return csa2(
+        case["q"],
+        kwargs.pop("words", None),
+        kwargs.pop("scales", None),
+        clean,
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        _inverse_rope(case["cos_sin"], case["positions"]),
+        swa_metadata=case["metadata"],
+        scale=SCALE,
+        bq=6 if tokens <= 384 else 16,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("two_banks", [False, True], ids=["1-bank", "2-bank"])
+@pytest.mark.parametrize("words_pool", [False, True], ids=["bf16-swa", "int32-swa"])
+@pytest.mark.parametrize("active_reqs", [48, 26, 1])
+def test_decode1_dirty_swa_is_nan_safe(
+    sparsecore_device, active_reqs, words_pool, two_banks
+):
+    lengths = [1] * active_reqs + [0] * (48 - active_reqs)
+    case = _make_case(48, lengths, [200 + 61 * r % 311 for r in range(48)], seed=31)
+    case = _with_min_visible(case, 40)
+    swa, clean = _dirty_pools(case, words_pool, two_banks)
+    assert v8_kernels.can_use_decode1_v8(case["q"], swa, case["metadata"])
+    words, scales_rows128 = v8_kernels.gather_csa2_kv_v8(
+        case["words"],
+        case["scales"],
+        case["selected"],
+        case["main_pages"],
+        PAGE,
+        case["starts"],
+        case["positions"],
+        RATIO,
+    )
+    scales_2d = scales_rows128.reshape(48, 512)
+    counts = jnp.sum(scales_2d >= 0.0, axis=1, dtype=jnp.int32)
+    expected = _dirty_swa_expected(
+        case,
+        clean,
+        48,
+        words=words,
+        scales=jnp.maximum(scales_2d, 0.0),
+        main_lengths=counts,
+        compress_ratio=RATIO,
+    )
+    actual = v8_kernels.attend_decode1_v8(
+        case["q"],
+        words,
+        scales_rows128,
+        swa,
+        case["metadata"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        case["cos_sin"],
+        SCALE,
+        main_lengths=None,
+    )
+    assert bool(jnp.all(jnp.isfinite(actual.astype(jnp.float32))))
+    _close(actual, expected)
+
+
+@pytest.mark.parametrize("two_banks", [False, True], ids=["1-bank", "2-bank"])
+@pytest.mark.parametrize("words_pool", [False, True], ids=["bf16-swa", "int32-swa"])
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [6] * 48,
+        [6] * 40 + [0] * 8,
+        [6] * 30 + [3, 1, 2, 1] + [0] * 14,
+        [5] + [0] * 47,
+    ],
+    ids=["fast-full", "fast-partial", "general-mixed-drain", "general-single-req"],
+)
+def test_swa_verify6_dirty_swa_is_nan_safe(tpu, lengths, words_pool, two_banks):
+    context = [300 + 37 * r % 97 for r in range(48)]
+    case = _with_min_visible(_make_case(288, lengths, context, seed=37), 20)
+    swa, clean = _dirty_pools(case, words_pool, two_banks)
+    assert v8_kernels.can_use_swa_v8(case["q"], swa, case["metadata"])
+    expected = _dirty_swa_expected(case, clean, 288)
+    actual = v8_kernels.attend_swa_v8(
+        case["q"],
+        swa,
+        case["metadata"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        case["cos_sin"],
+        SCALE,
+    )
+    assert bool(jnp.all(jnp.isfinite(actual.astype(jnp.float32))))
+    _close(actual, expected)
+
+
+@pytest.mark.parametrize("two_banks", [False, True], ids=["1-bank", "2-bank"])
+@pytest.mark.parametrize("words_pool", [False, True], ids=["bf16-swa", "int32-swa"])
+@pytest.mark.parametrize(
+    "tokens,lengths,context",
+    [
+        (48, [1] * 48, [200 + 61 * r % 311 for r in range(48)]),
+        (200, [200], [1000]),
+        (2048, [2048], [3000]),
+        (2048, [700, 1, 500, 800, 47], [900, 5000, 130, 2000, 77]),
+        (512, [300, 100, 100], [64, 700, 1001]),
+    ],
+    ids=["bq1-T48", "bq6-T200", "bq8-prefill-2048", "bq8-ragged-2048", "bq8-T512"],
+)
+def test_swa_generic_dirty_swa_is_nan_safe(
+    tpu, tokens, lengths, context, words_pool, two_banks
+):
+    """Tiles of one request share 64-token pages through ``cached_pid``: a mask that
+    modified the cached VMEM page in place would corrupt the later tiles, whose queries
+    read rows that were out of window for the earlier tiles.
+    """
+    case = _make_case(tokens, lengths, context, seed=41)
+    swa, clean = _dirty_pools(case, words_pool, two_banks)
+    assert v8_kernels.can_use_swa_v8(case["q"], swa, case["metadata"])
+    expected = _dirty_swa_expected(case, clean, tokens)
+    actual = v8_kernels.attend_swa_v8(
+        case["q"],
+        swa,
+        case["metadata"],
+        case["starts"],
+        case["positions"],
+        case["sink"],
+        case["cos_sin"],
+        SCALE,
+    )
+    assert bool(jnp.all(jnp.isfinite(actual.astype(jnp.float32))))
+    _close(actual, expected)
+
+
 def test_can_use_v8_swa_bank_tuples(tpu):
     """Two valid, matching banks are accepted; mismatched banks and longer tuples are
     rejected.

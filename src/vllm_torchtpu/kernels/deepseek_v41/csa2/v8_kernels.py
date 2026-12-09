@@ -1146,11 +1146,45 @@ def _swa_dst(slot_ref, p_i: int, swa_is_words: bool):
     return slot_ref.at[pl.ds(p_i * 64, 64), :]
 
 
-def _swa_halves(slot_ref, swa_is_words: bool):
-    """Both 256-column head-dim halves of a 4-page SWA window as bf16 [256, 256]."""
-    if not swa_is_words:
-        return slot_ref[:, pl.ds(0, 256)], slot_ref[:, pl.ds(256, 256)]
-    kv = pltpu.bitcast(slot_ref[...].reshape(128, 512), jnp.bfloat16)  # [256, 512]
+def _swa_pair_mask_128(first_pos, min_vis, poss, actives):
+    """int32 [128] bitmask over the 128 token pairs (2k, 2k + 1) of a 4-page SWA window.
+
+    The low 16 bits are kept when token 2k is inside the window of any active query, the
+    high 16 bits when token 2k + 1 is. Out-of-window rows may hold BF16 NaN/Inf from
+    recycled FP8 blocks, so they are zeroed bitwise before QK and PV.
+    """
+    zero = jnp.int32(0)
+    one = jnp.int32(1)
+    positions = first_pos + jnp.int32(2) * jnp.arange(128, dtype=jnp.int32)
+    low = positions < zero  # all False
+    high = low
+    for pos, active in zip(poss, actives, strict=True):
+        left = jnp.maximum(jnp.maximum(zero, pos - jnp.int32(127)), min_vis)
+        right = pos + one
+        low = low | (active & (positions >= left) & (positions < right))
+        high = high | (active & (positions + one >= left) & (positions + one < right))
+    return jnp.where(low, jnp.int32(0xFFFF), zero) | jnp.where(
+        high, jnp.int32(-65536), zero
+    )
+
+
+def _swa_halves(slot_ref, swa_is_words: bool, pair_mask=None):
+    """Both 256-column head-dim halves of a 4-page SWA window as bf16 [256, 256].
+
+    With pair_mask the out-of-window rows are zeroed in the loaded value. slot_ref is
+    never mutated: the generic kernel caches SWA pages across tiles.
+    """
+    if swa_is_words:
+        words = slot_ref[...].reshape(128, 512)
+        if pair_mask is not None:
+            words = words & pair_mask[:, None]
+        kv = pltpu.bitcast(words, jnp.bfloat16)  # [256, 512]
+    else:
+        kv = slot_ref[...]
+        if pair_mask is not None:
+            kv = pltpu.bitcast(
+                pltpu.bitcast(kv, jnp.int32) & pair_mask[:, None], jnp.bfloat16
+            )
     return kv[:, pl.ds(0, 256)], kv[:, pl.ds(256, 256)]
 
 
@@ -1457,8 +1491,16 @@ def _csa2_decode1_kernel(
             pltpu.matmul_acc_lhs(o0_h1, p1_h1, load_staged_rhs=None)
             pltpu.matmul_acc_lhs(o1_h1, p1_h1, load_staged_rhs=None)
 
-        def do_swa_pv(pv_s8: int, pv_p2: int):
-            sk0, sk1 = _swa_halves(swa_bufs[pv_s8], swa_is_words)
+        def swa_mask_for(r_idx):
+            pos = pos_smem[r_idx]
+            lp0 = _sra6(jnp.maximum(pos - jnp.int32(127), jnp.int32(0)))
+            first_pos = lax.shift_left(lp0, jnp.int32(6))
+            min_vis = swa_smem[req_smem[r_idx] * jnp.int32(swa_cols) + 1]
+            is_active = r_idx < active_limit
+            return _swa_pair_mask_128(first_pos, min_vis, (pos,), (is_active,))
+
+        def do_swa_pv(pv_r, pv_s8: int, pv_p2: int):
+            sk0, sk1 = _swa_halves(swa_bufs[pv_s8], swa_is_words, swa_mask_for(pv_r))
             pltpu.matmul_push_rhs(sk0, 0, 0, transpose=False)
             pltpu.matmul_push_rhs(sk1, 0, 1, transpose=False)
             ps_h0 = p_swa_bufs[pv_p2][pl.ds(0, 32), :]
@@ -1468,9 +1510,9 @@ def _csa2_decode1_kernel(
             pltpu.matmul_acc_lhs(o0_h1, ps_h1, load_staged_rhs=None)
             pltpu.matmul_acc_lhs(o1_h1, ps_h1, load_staged_rhs=None)
 
-        def do_swa_qk(cur8: int, qk_b2: int):
+        def do_swa_qk(r_idx, cur8: int, qk_b2: int):
             _, _, swa0_h0, _, _, swa1_h1 = banks[qk_b2]
-            k0, k1 = _swa_halves(swa_bufs[cur8], swa_is_words)
+            k0, k1 = _swa_halves(swa_bufs[cur8], swa_is_words, swa_mask_for(r_idx))
             pltpu.matmul_push_rhs(k0, 0, 0, transpose=True)
             pltpu.matmul_push_rhs(k0, 0, 1, transpose=True)
             pltpu.matmul_push_rhs(k1, 1, 0, transpose=True)
@@ -1567,14 +1609,14 @@ def _csa2_decode1_kernel(
         start_swa_and_q(3, 3)
         start_main(4, 4)
         do_unpack(0, 0)
-        do_swa_qk(0, 0)
+        do_swa_qk(0, 0, 0)
         do_main_qk(0, 0, 0)
         c_scale.wait()
 
         # Prologue r = 1 (QK(1) -> bank 1; softmax(0) -> p0)
         wait_in(1, 1)
         do_unpack(1, 1)
-        do_swa_qk(1, 1)
+        do_swa_qk(1, 1, 1)
         do_main_qk(1, 1, 1)
         do_softmax_8(0, 0, 0, 0, 0)
         start_swa_and_q(4, 4)
@@ -1608,8 +1650,8 @@ def _csa2_decode1_kernel(
                 make_out_copy(r_idx - 3, os8).start()
             do_main_pv(pv4, cur2)
             do_unpack(cur8, cur4)
-            do_swa_pv(pv8, cur2)
-            do_swa_qk(cur8, cur2)
+            do_swa_pv(r_idx - 2, pv8, cur2)
+            do_swa_qk(r_idx, cur8, cur2)
             do_main_qk(cur8, cur4, cur2)
             do_softmax_8(r_idx - 1, sm2, sm2, sm_g8, sm_u8)
             do_epilogue(r_idx - 2, pv8)
@@ -1676,7 +1718,7 @@ def _csa2_decode1_kernel(
         make_out_copy(38, 6).wait()
         make_out_copy(45, 5).start()
         do_main_pv(2, 0)
-        do_swa_pv(6, 0)
+        do_swa_pv(46, 6, 0)
         do_softmax_8(47, 1, 1, 5, 7)
         do_epilogue(46, 6)
 
@@ -1684,7 +1726,7 @@ def _csa2_decode1_kernel(
         make_out_copy(39, 7).wait()
         make_out_copy(46, 6).start()
         do_main_pv(3, 1)
-        do_swa_pv(7, 1)
+        do_swa_pv(47, 7, 1)
         do_epilogue(47, 7)
         make_out_copy(47, 7).start()
         for r_d in range(40, 48):
@@ -1892,8 +1934,8 @@ def _csa2_swa_verify6_kernel(
         neg_inf = jnp.float32(-jnp.inf)
         scale_log2e_f32 = jnp.float32(scale_log2e_val)
 
-        def do_swa_qk(cur4: int):
-            k0, k1 = _swa_halves(swa_bufs[cur4], swa_is_words)
+        def do_swa_qk(cur4: int, pair_mask):
+            k0, k1 = _swa_halves(swa_bufs[cur4], swa_is_words, pair_mask)
             pltpu.matmul_push_rhs(k0, 0, 0, transpose=True)
             pltpu.matmul_push_rhs(k0, 0, 1, transpose=True)
             pltpu.matmul_push_rhs(k1, 1, 0, transpose=True)
@@ -1925,8 +1967,8 @@ def _csa2_swa_verify6_kernel(
                         load_staged_rhs=lsr,
                     )
 
-        def do_swa_pv(prev4: int, prev2: int):
-            sk0, sk1 = _swa_halves(swa_bufs[prev4], swa_is_words)
+        def do_swa_pv(prev4: int, prev2: int, pair_mask):
+            sk0, sk1 = _swa_halves(swa_bufs[prev4], swa_is_words, pair_mask)
             pltpu.matmul_push_rhs(sk0, 0, 0, transpose=False)
             pltpu.matmul_push_rhs(sk1, 0, 1, transpose=False)
             for t in range(6):
@@ -2014,10 +2056,17 @@ def _csa2_swa_verify6_kernel(
             qsl_smem, pos_smem, lp0_smem, sink_smem, sink_vmem_ref, num_reqs, 6
         )
 
+        def swa_mask_fast(r_idx):
+            first_pos = lax.shift_left(lp0_smem[r_idx], jnp.int32(6))
+            min_vis = swa_smem[r_idx * jnp.int32(swa_cols) + 1]
+            poss = tuple(pos_smem[r_idx * 6 + t] for t in range(6))
+            actives = tuple(r_idx * 6 + t < active_limit for t in range(6))
+            return _swa_pair_mask_128(first_pos, min_vis, poss, actives)
+
         def fast_path():
             wait_in(0, 0)
             start_in(3, 3)
-            do_swa_qk(0)
+            do_swa_qk(0, swa_mask_fast(0))
             do_softmax_swa(0, 0)
 
             def run_one(r_idx, k: int, pf: bool, w_out: bool, s_out: bool):
@@ -2036,8 +2085,8 @@ def _csa2_swa_verify6_kernel(
                     make_out_copy(r_idx - 5, prev4).wait()
                 if s_out:
                     make_out_copy(r_idx - 2, prev2_4).start()
-                do_swa_pv(prev4, prev2)
-                do_swa_qk(cur4)
+                do_swa_pv(prev4, prev2, swa_mask_fast(r_idx - 1))
+                do_swa_qk(cur4, swa_mask_fast(r_idx))
                 do_epilogue(r_idx - 1, prev4)
                 if pf:
                     start_in(r_idx + 3, prev4)
@@ -2064,7 +2113,7 @@ def _csa2_swa_verify6_kernel(
             # Drain r = 47
             make_out_copy(43, 3).wait()
             make_out_copy(46, 2).start()
-            do_swa_pv(3, 1)
+            do_swa_pv(3, 1, swa_mask_fast(47))
             do_epilogue(47, 3)
             make_out_copy(47, 3).start()
             for r_d, s_d in ((44, 0), (45, 1), (46, 2), (47, 3)):
@@ -2132,15 +2181,14 @@ def _csa2_swa_verify6_kernel(
                 key_pos_swa = lax.shift_left(tile_fp0[i], jnp.int32(6)) + k_swa_iota
                 min_vis = swa_smem[tile_req[i] * jnp.int32(swa_cols) + 1]
                 toks = tuple(jnp.minimum(ts + t, T - 1) for t in range(6))
-                do_swa_qk(s)
-                softmax_swa_rows(
-                    0,
-                    key_pos_swa,
-                    min_vis,
-                    tuple(pos_smem[tok] for tok in toks),
-                    tuple(jnp.int32(t) < tl for t in range(6)),
+                poss = tuple(pos_smem[tok] for tok in toks)
+                actives = tuple(jnp.int32(t) < tl for t in range(6))
+                pair_mask = _swa_pair_mask_128(
+                    lax.shift_left(tile_fp0[i], jnp.int32(6)), min_vis, poss, actives
                 )
-                do_swa_pv(s, 0)
+                do_swa_qk(s, pair_mask)
+                softmax_swa_rows(0, key_pos_swa, min_vis, poss, actives)
+                do_swa_pv(s, 0, pair_mask)
                 cos128, sin128 = _rope_cs_8(cos_bufs[s][...])
                 for t in range(6):
                     epilogue_one(
@@ -2406,8 +2454,8 @@ def _csa2_generic_swa_tc_kernel(
         def out_dma(op: str, i, s: int):
             rows(op, i, s, output=True)
 
-        def do_swa_qk(s: int):
-            k0, k1 = _swa_halves(swa_bufs[s], swa_is_words)
+        def do_swa_qk(s: int, pair_mask):
+            k0, k1 = _swa_halves(swa_bufs[s], swa_is_words, pair_mask)
             pltpu.matmul_push_rhs(k0, 0, 0, transpose=True)
             if n_swa1 > 0:
                 pltpu.matmul_push_rhs(k0, 0, 1, transpose=True)
@@ -2434,8 +2482,8 @@ def _csa2_generic_swa_tc_kernel(
                                 load_staged_rhs=lsr,
                             )
 
-        def do_swa_pv(s: int):
-            sk0, sk1 = _swa_halves(swa_bufs[s], swa_is_words)
+        def do_swa_pv(s: int, pair_mask):
+            sk0, sk1 = _swa_halves(swa_bufs[s], swa_is_words, pair_mask)
             pltpu.matmul_push_rhs(sk0, 0, 0, transpose=False)
             pltpu.matmul_push_rhs(sk1, 0, 1, transpose=False)
             for t in range(bq):
@@ -2452,24 +2500,28 @@ def _csa2_generic_swa_tc_kernel(
             key_pos_swa = lax.shift_left(tile_fp0[i], jnp.int32(6)) + k_swa_iota
             min_vis = swa_smem[tile_req[i] * jnp.int32(swa_cols) + 1]
 
-            do_swa_qk(s)
+            toks = tuple(jnp.minimum(ts + jnp.int32(t), max_tok_i32) for t in range(bq))
+            poss = tuple(pos_smem[tok] for tok in toks)
+            actives = tuple(jnp.int32(t) < tl for t in range(bq))
+            pair_mask = _swa_pair_mask_128(
+                lax.shift_left(tile_fp0[i], jnp.int32(6)), min_vis, poss, actives
+            )
+
+            do_swa_qk(s, pair_mask)
             for t in range(bq):
-                tok = jnp.minimum(ts + jnp.int32(t), max_tok_i32)
-                pos = pos_smem[tok]
+                pos = poss[t]
                 left = jnp.maximum(
                     jnp.maximum(jnp.int32(0), pos - jnp.int32(127)), min_vis
                 )
                 right = pos + jnp.int32(1)
-                valid_s8 = (
-                    (key_pos_swa >= left) & (key_pos_swa < right) & (jnp.int32(t) < tl)
-                )
+                valid_s8 = (key_pos_swa >= left) & (key_pos_swa < right) & actives[t]
                 for h in range(2):
                     ss = pltpu.matmul_pop(s_swa_acc[t][h])
                     sink_h = sink_vmem_ref[pl.ds(h * 32, 32), :]
                     p_swa_buf[t, pl.ds(h * 32, 32), :] = _softmax_rows_swa_only(
                         ss, sink_h, valid_s8, scale_log2e_val
                     )
-            do_swa_pv(s)
+            do_swa_pv(s, pair_mask)
             cos128, sin128 = _rope_cs_8(cos_bufs[s][...])
             for t in range(bq):
                 cos_r = jnp.broadcast_to(cos128[t : t + 1, :], (32, 128))
