@@ -628,7 +628,7 @@ class TestTpuPlatform:
         vllm_config.additional_config = {
             "tpu_kv_transfer": {"kernel_page_tokens": "128"}
         }
-        with pytest.raises(ValueError, match="positive int"):
+        with pytest.raises(ValueError, match=r"must be int \| NoneType, got str"):
             TpuPlatform.check_and_update_config(vllm_config)
 
     @patch("vllm_torchtpu.layers.adapter.attention.logger")

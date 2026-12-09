@@ -298,11 +298,11 @@ def test_a_page_the_kernel_lacks_is_refused(monkeypatch):
 @pytest.mark.parametrize(
     "section,match",
     [
-        (128, "must be an object"),
-        ({"page": 128}, "Unknown key"),
-        ({"kernel_page_tokens": True}, "positive int"),
-        ({"kernel_page_tokens": 0}, "positive int"),
-        ({"kernel_page_tokens": "128"}, "positive int"),
+        (128, "must be a JSON object"),
+        ({"page": 128}, r"Unknown KV transfer setting\(s\) \['page'\]"),
+        ({"kernel_page_tokens": True}, r"must be int \| NoneType, got bool"),
+        ({"kernel_page_tokens": 0}, "must be positive, got 0"),
+        ({"kernel_page_tokens": "128"}, r"must be int \| NoneType, got str"),
     ],
 )
 def test_malformed_setting_is_refused(section, match):

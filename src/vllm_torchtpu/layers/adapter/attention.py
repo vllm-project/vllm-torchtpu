@@ -46,6 +46,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_schema import parse_section
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -221,31 +222,33 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
 KV_TRANSFER_SECTION = "tpu_kv_transfer"
 
 
+@dataclasses.dataclass(frozen=True)
+class KvTransferSettings:
+    """The ``tpu_kv_transfer`` section, parsed by
+    ``additional_config_schema.parse_section``."""
+
+    kernel_page_tokens: int | None = None
+    """The batched-RPA kernel page of the engine's seq-along-lane KV cache;
+    None keeps vLLM's choice (see ``kv_transfer_kernel_page``)."""
+
+    def __post_init__(self) -> None:
+        if self.kernel_page_tokens is not None and self.kernel_page_tokens <= 0:
+            raise ValueError(
+                f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens'] "
+                f"must be positive, got {self.kernel_page_tokens}"
+            )
+
+
 def kv_transfer_page_option(vllm_config: VllmConfig) -> int | None:
     """``additional_config["tpu_kv_transfer"]["kernel_page_tokens"]``, or None
     when unset. A malformed section raises ValueError."""
     section = cast("dict[str, Any]", vllm_config.additional_config).get(
         KV_TRANSFER_SECTION
     )
-    if section is None:
-        return None
-    if not isinstance(section, dict):
-        raise ValueError(
-            f"additional_config[{KV_TRANSFER_SECTION!r}] must be an object"
-        )
-    unknown = sorted(str(k) for k in section if k != "kernel_page_tokens")
-    if unknown:
-        raise ValueError(
-            f"Unknown key(s) {unknown} in additional_config[{KV_TRANSFER_SECTION!r}]; "
-            "known keys: ['kernel_page_tokens']"
-        )
-    page = section.get("kernel_page_tokens")
-    if page is not None and (type(page) is not int or page <= 0):
-        raise ValueError(
-            f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens'] "
-            f"must be a positive int, got {page!r}"
-        )
-    return page
+    settings = parse_section(
+        section, KvTransferSettings, section=KV_TRANSFER_SECTION, kind="KV transfer"
+    )
+    return settings.kernel_page_tokens
 
 
 def kv_transfer_kernel_page(vllm_config: VllmConfig) -> int | None:
