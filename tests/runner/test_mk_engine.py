@@ -4822,3 +4822,32 @@ def test_the_compose_logs_its_start_and_end(monkeypatch, unbound, fails, want):
         r["rank"] == 2 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", r["utc"])
         for r in recs
     )
+
+
+@pytest.mark.parametrize(
+    "paddings,buckets,want",
+    [
+        ([8, 16, 32, 64, 128, 256], [16], [16, 32, 64, 128, 256]),
+        ([4, 8, 16, 32, 48, 64, 128], [64], [64, 128]),
+        ([8, 16, 32, 48, 64, 96, 128], [32, 64, 96], [32, 64, 96, 128]),
+        ([16, 32, 64], [16], [16, 32, 64]),
+    ],
+    ids=["c16-key16", "c48-key64", "keys-32-64-96", "unchanged"],
+)
+def test_paddings_under_a_bucket_are_left_out(paddings, buckets, want):
+    """A step whose rows fit a key's bucket pads to that bucket: the runner's
+    paddings under the largest bucket that are no bucket are left out (the
+    fp4ctl presets' 8 and 48 made 2-live and 12-live steps run stock)."""
+    assert mk_engine.mk_paddings(paddings, buckets) == want
+    runner = types.SimpleNamespace(
+        num_tokens_paddings=list(paddings),
+        vllm_config=types.SimpleNamespace(
+            compilation_config=types.SimpleNamespace(compile_sizes=list(paddings))
+        ),
+    )
+    gone = mk_engine.bucket_paddings(runner, buckets)
+    assert runner.num_tokens_paddings == want
+    assert runner.vllm_config.compilation_config.compile_sizes == want
+    assert gone == sorted(set(paddings) - set(want))
+    # A step of 2 live requests (8 rows) now pads to a bucket the op runs at.
+    assert mk_engine.padded_rows(want, 8) in buckets

@@ -55,7 +55,7 @@ import torch
 
 from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import mk_alias
+from vllm_torchtpu.runner import mk_alias, mk_compose
 from vllm_torchtpu.runner import mk_tables as MT
 from vllm_torchtpu.runner import share_order as SO
 
@@ -304,6 +304,26 @@ def expected_key(value: str, rows: int | None) -> str | None:
     if rows not in keys:
         raise ValueError(f"TPU_MK_CUT_EXPECT_KEY={value!r} names no key for b{rows}")
     return keys[rows]
+
+
+def export_folder(root: str) -> str | None:
+    """The folder or gs:// prefix the cut step's lowered module is kept in
+    (TPU_MK_CUT_EXPORT, default <root>/export), None under "off"."""
+    folder = envs.TPU_MK_CUT_EXPORT or os.path.join(root, "export")
+    return None if folder == "off" else folder
+
+
+def writer_form() -> str:
+    """The index page writer the step is built with (TPU_MK_CUT_WRITER), the
+    stock writer with its source's digest."""
+    if envs.TPU_MK_CUT_WRITER != "stock":
+        return envs.TPU_MK_CUT_WRITER
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        kv_cache_append as KA,
+    )
+
+    with open(KA.__file__, "rb") as f:
+        return "stock:" + hashlib.sha256(f.read()).hexdigest()
 
 
 # The group o_proj file's copy to the host's disk: ranges read at once, and
@@ -658,12 +678,16 @@ def fill(
     cos_sin: torch.Tensor,
     pack: int = 1,
     rank: torch.Tensor | None = None,
+    trig_rows: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """One rank's step tables and step operands of the program, as torch ops
     on the device, from the adapter's tables (`mk_tables.fill_tables`: the
     page table, cached lengths, row positions, the page write).
 
     `spec` is `Serve.fill_spec(rank)`; `lens` each table's padded length;
+    `trig_rows` the rows the program declares for the kinds' rotary trig
+    (`ProgramOp.trig_rows`), past the step's rows where the bucket is under
+    the program's row tile;
     `cos_sin` the engine's rotary cache [positions, rot] (cos half, sin half),
     or with `pack` > 1 that cache `pack` positions to a row (`_pack_rotary`);
     `rank` the rank's operand (`rank_operand`), from which the fill takes the
@@ -773,8 +797,15 @@ def fill(
     one = torch.ones((rows, 128 - 2 * h), dtype=torch.float32, device=dev)
     C = torch.cat([cos, cos, one], dim=1).to(torch.bfloat16)
     S = torch.cat([-sin, sin, torch.zeros_like(one)], dim=1).to(torch.bfloat16)
+    # (The kinds' trig at the rows the program declares, `trig_rows`: a bucket
+    # under the program's row tile takes nought rows past its own, one C and
+    # one S for every kind.)
+    Ck, Sk = C, S
+    if trig_rows is not None and trig_rows > rows:
+        z = torch.zeros((trig_rows - rows, 128), dtype=torch.bfloat16, device=dev)
+        Ck, Sk = torch.cat([C, z]), torch.cat([S, z])
     for c in spec["trig"]:
-        out[f"mla_{c}_trc"], out[f"mla_{c}_trs"] = C, S
+        out[f"mla_{c}_trc"], out[f"mla_{c}_trs"] = Ck, Sk
 
     ptab = tables["ptab"].to(i32)
     gpt = spec["grid_pt"]
@@ -970,6 +1001,22 @@ def cut_residual(sv, roles) -> tuple:
     return form, pair_rows, res_pos
 
 
+def trig_rows_of(roles) -> int | None:
+    """The rows the program declares for the kinds' rotary trig operands
+    (`mla_<kind>_trc` / `_trs`, one count for every kind), which `fill` lays
+    its trig at; None where the step takes no kind's trig."""
+    ns = {
+        int(shp[0])
+        for name, role, _d, shp, _t in roles
+        if role == "trig"
+        and name.startswith("mla_")
+        and name.endswith(("_trc", "_trs"))
+    }
+    if len(ns) > 1:
+        raise ValueError(f"the kinds' trig at several row counts {sorted(ns)}")
+    return next(iter(ns), None)
+
+
 class ProgramOp:
     """The composed decode program wrapped as the adapter's op."""
 
@@ -980,6 +1027,9 @@ class ProgramOp:
     # Its warm-up step takes the adapter's verify-shaped metadata
     # (mk_engine.WarmStep).
     reads_tables_only = True
+    # The rows the program declares for the kinds' rotary trig (`trig_rows_of`,
+    # set at bind), which `fill` lays its trig at.
+    trig_rows: int | None = None
     # The union's flags reader and the step's flag reader (CutOp); the
     # composed program has neither.
     union: MT.UnionFlags | None = None
@@ -1168,6 +1218,7 @@ class ProgramOp:
         del wnames
         check_bases([r[0] for r in self.roles], args)
         self.args = args
+        self.trig_rows = trig_rows_of(self.roles)
         self.donate = donate
         self.index_bufs = index_bufs
         self.scratch_bufs = scratch
@@ -1250,6 +1301,21 @@ class ProgramOp:
         with jax.default_device(cpu) if cpu is not None else _null():
             host = sv.weights(rank, get, lambda li: wo[li])
         split["lay_s"] = round(time.monotonic() - t0, 1)
+        # (each laid array's shape, dtype and bytes: the shared lays' key and
+        # the bind's digest, CutOp.bind)
+        t0 = time.monotonic()
+        wd: dict[str, tuple] = {}
+        for n in sorted(host):
+            a = np.ascontiguousarray(host[n])
+            wd[n] = (
+                [int(v) for v in a.shape],
+                str(a.dtype),
+                hashlib.blake2b(
+                    a.reshape(-1).view(np.uint8).data, digest_size=16
+                ).hexdigest(),
+            )
+        self._weights_digest = wd
+        split["bytes_digest_s"] = round(time.monotonic() - t0, 1)
         self.engine_want = None
         if engine_inputs(sv) and envs.TPU_MK_ENGINE_CHECK:
             # (what each engine tensor taken in place must hold: the step's own
@@ -1285,10 +1351,7 @@ class ProgramOp:
             reused = laid = 0
             for n, v in host.items():
                 a = np.ascontiguousarray(v)
-                digest = hashlib.blake2b(
-                    a.reshape(-1).view(np.uint8).data, digest_size=16
-                ).hexdigest()
-                key = (n, tuple(a.shape), str(a.dtype), digest)
+                key = (n, tuple(a.shape), str(a.dtype), wd[n][2])
                 if key in shared:
                     out[n] = shared[key]
                     reused += a.nbytes
@@ -1537,7 +1600,12 @@ class ProgramOp:
         del h_cols, scratch
         sv = self.serve
         dyn = fill(
-            self.spec, tables, self.table_lens, self.cos_sin, rank=self.rank_words
+            self.spec,
+            tables,
+            self.table_lens,
+            self.cos_sin,
+            rank=self.rank_words,
+            trig_rows=self.trig_rows,
         )
         rows = self.spec["rows"]
         n = rows // tp_ranks()
@@ -1792,10 +1860,24 @@ class CutOp(ProgramOp):
         else:
             self._oproj_begin(int(get_tensor_model_parallel_rank()))
         cpu = _cpu_device()
+        rows = self.rows if self.rows is not None else int(cfg.get("rows", 0))
         with jax.default_device(cpu) if cpu is not None else _null():
-            sv = MS.CutServe(cfg, mesh, ranks=tp_ranks(), index_writer=writer)
+            # From this config's entry in the compile cache where one is taken
+            # (mk_compose), else composed here; _build_cut_op writes the entry
+            # once the export key is known.
+            sv, self.composed = mk_compose.compose(
+                lambda: MS.CutServe(cfg, mesh, ranks=tp_ranks(), index_writer=writer),
+                cfg,
+                root=self.root,
+                rows=rows,
+                ranks=tp_ranks(),
+                writer=writer_form(),
+                export_folder=export_folder(self.root),
+                expect=expected_key(envs.TPU_MK_CUT_EXPECT_KEY, rows),
+            )
         self.serve = sv
         self.info["build_s"] = round(time.monotonic() - t0, 1)
+        self.info["compose"] = self.composed.record()
         rank = int(get_tensor_model_parallel_rank())
         self.rank = rank
         dev = runner.device
@@ -1826,6 +1908,14 @@ class CutOp(ProgramOp):
             for k in range(len(sv.builts)):
                 tabs.update(sv.part_tables(k))
         self.table_lens = {n: int(np.asarray(v).size) for n, v in tabs.items()}
+        # What this rank's bind laid from the compose, digested (MK_COMPOSE_CACHE's
+        # bind_digest): the fill spec, the tables, the plan, the row share, the
+        # weights' bytes, the engine tensors' wanted lays, the operand roles
+        # and the export key. A bind from the compose's entry and one that
+        # composed read alike.
+        self._bind_h = hashlib.sha256()
+        feed_digest(self._bind_h, spec)
+        feed_digest(self._bind_h, tabs)
         # (with the tables packed, CutServe.pack_layout: a packed table is laid
         # in its pack alone; the step pack is laid every call, _step_pack)
         lay = getattr(sv, "pack_layout", None)
@@ -1864,9 +1954,11 @@ class CutOp(ProgramOp):
             + ([FLOAT_PACK] if FLOAT_PACK in self.static else []),
             self.static,
         )
+        plan_host = sv.plan_arrays(rank)
+        feed_digest(self._bind_h, plan_host)
         plan = {
             n: torch.from_numpy(np.ascontiguousarray(v)).to(dev)
-            for n, v in sv.plan_arrays(rank).items()
+            for n, v in plan_host.items()
         }
         if plan:
             # Named deviation: the gathered read's plan is the build's, not the
@@ -1884,6 +1976,7 @@ class CutOp(ProgramOp):
             )
         self.rank_words = rank_operand(spec, self.share0, dev)
         self.info["rank_words"] = rank_words(spec, self.share0)
+        feed_digest(self._bind_h, [self.share0, self.info["rank_words"]])
 
         named = dict(runner.model.named_parameters(remove_duplicate=False))
         named.update(dict(runner.model.named_buffers(remove_duplicate=False)))
@@ -1902,7 +1995,11 @@ class CutOp(ProgramOp):
             pools[li] = d
         self.pools = pools
         cpu_t0 = time.monotonic()
+        # (what `_weights` leaves beside the laid weights: the digests before
+        # upload, and each laid array's shape, dtype and bytes digest for the
+        # bind's digest; empty where it lays none)
         self._weights_host: dict[str, int] = {}
+        self._weights_digest: dict[str, tuple] = {}
         weights = self._weights(sv, rank, shared)
         self.info["weights_s"] = round(time.monotonic() - cpu_t0, 1)
         weights_host = self._weights_host
@@ -1993,8 +2090,17 @@ class CutOp(ProgramOp):
         if weights:
             raise ValueError(f"weights laid but not taken: {sorted(weights)[:8]}")
         self.info["reshaped_in_op"] = len(viewed)
+        feed_digest(
+            self._bind_h,
+            [
+                [n, role, det, list(shp), str(tdt)]
+                for n, role, det, shp, tdt in self.roles
+            ],
+        )
+        feed_digest(self._bind_h, [self._weights_digest, self.engine_want])
         check_bases([r[0] for r in self.roles], args)
         self.args = args
+        self.trig_rows = trig_rows_of(self.roles)
         self.engine_pos = tuple(engine_pos)
         if engine_pos:
             self.info["engine_operands"] = len(engine_pos)
@@ -2100,6 +2206,36 @@ class CutOp(ProgramOp):
         self._flags_bind()
         if envs.TPU_MK_RO_DIGEST:
             self.ro_digest_bind()
+        feed_digest(
+            self._bind_h,
+            [
+                self.composed.export_key,
+                self.stage_slabs,
+                self.exit,
+                self.pair,
+                self.res_form,
+                self.pair_rows,
+                self.res_pos,
+                sorted(self.carried_plant),
+                self.carried_cols,
+                self.scale_rows,
+                self.out_pos,
+            ],
+        )
+        self.info["compose"] = dict(
+            self.composed.record(), bind_digest=self._bind_h.hexdigest()[:24]
+        )
+        logger.info(
+            "MK_COMPOSE_CACHE %s",
+            json.dumps(
+                dict(
+                    rank=rank,
+                    rows=int(self.spec["rows"]),
+                    export_key=self.composed.export_key,
+                    **self.info["compose"],
+                )
+            ),
+        )
         logger.info("Decode megakernel cut step bound (rank %d): %s", rank, self.info)
         # Every table and operand is laid: the build goes (see _build_cut_op).
         self.serve = None
@@ -2618,7 +2754,9 @@ class CutOp(ProgramOp):
         from vllm_torchtpu.distributed.sharded_jax_op import _callable_cls_and_kwargs
 
         mesh = get_pallas_mesh(axis_names=(AXIS,), mesh_shape=(tp_ranks(),))
-        step = sv.fn.__wrapped__
+        # (None where the compose came from its entry, which keeps no step
+        # function: that bind takes the stored module, _lowered_step)
+        step = sv.fn.__wrapped__ if sv.fn is not None else None
         n_all = len(sv.order)
         out_specs = tuple(P(AXIS) for _ in sv.outs)
         donate = tuple(self.donate)
@@ -2637,6 +2775,12 @@ class CutOp(ProgramOp):
             # engine's own mesh ops do: the SPMD partitioner torch_tpu compiles
             # the step with takes the kernels' sharding from these. An operand
             # in the engine's shape takes the step's here (a bitcast).
+            if step is None:
+                raise ValueError(
+                    f"cut step: the compose came from its entry "
+                    f"({self.composed.name}), which keeps no step function to "
+                    "trace, and the stored module is not taken"
+                )
             xs = [jax.device_put(x, in_sharding) for x in a]
             return step(
                 *[
@@ -2661,6 +2805,7 @@ class CutOp(ProgramOp):
                 )
             )
         stored = self._lowered_step(sv, jit_fn, avals, donate)
+        self.composed.save(sv, self.info["export_key"])
         self._share_words_bind(self.info.get("share_rule"))
         self.out_meta = [
             ((o.shape[0] // tp_ranks(),) + tuple(o.shape[1:]), torch_dtype(o.dtype))
@@ -3509,9 +3654,7 @@ class CutOp(ProgramOp):
         from vllm_torchtpu.runner import mk_export
 
         side_off = not sv.db.program.side_effects
-        folder = envs.TPU_MK_CUT_EXPORT or os.path.join(self.root, "export")
-        if folder == "off":
-            folder = None
+        folder = export_folder(self.root)
         # (a builder line before the record of its share order has no
         # share_rule; its order is unknown here, so it is refused)
         rule_of = getattr(sv, "share_rule", None)
@@ -3676,6 +3819,7 @@ class CutOp(ProgramOp):
             self.cos_sin,
             self.cos_sin_pack,
             self.rank_words,
+            trig_rows=self.trig_rows,
         )
         if self.step_pack is not None:
             dyn[STEP_PACK] = self._step_pack(dyn)
@@ -4578,8 +4722,14 @@ class CutOp(ProgramOp):
             "differ": len(bad),
             "first": bad[:4],
             "s": round(time.monotonic() - t0, 1),
+            # (the step's lays of the engine tensors, every operand's digest)
+            "want_digest": hashlib.sha256(
+                json.dumps(sorted((n, w[0]) for n, w in want.items())).encode()
+            ).hexdigest()[:16],
         }
-        self.info["engine_content"] = {k: rep[k] for k in ("operands", "differ", "s")}
+        self.info["engine_content"] = {
+            k: rep[k] for k in ("operands", "differ", "s", "want_digest")
+        }
         logger.info("MK_ENGINE_CONTENT %s", json.dumps(rep))
         if bad:
             raise ValueError(
@@ -5157,6 +5307,38 @@ def _host(t: torch.Tensor):
 
 DIGEST_K = 0x9E3779B1
 DIGEST_CHUNK = 1 << 24
+
+
+def feed_digest(h: Any, x: Any) -> None:
+    """Feeds `x` to the hash `h` in a form that does not depend on object
+    identity: an array by its dtype, shape and bytes, a mapping by sorted
+    keys, a sequence in order, a set sorted, anything else by its JSON
+    form."""
+    import numpy as np
+
+    if isinstance(x, torch.Tensor):
+        x = _np(x.detach().to("cpu"))
+    if isinstance(x, np.ndarray):
+        a = np.ascontiguousarray(x)
+        h.update(f"nd:{a.dtype}:{list(a.shape)}:".encode())
+        h.update(a.reshape(-1).view(np.uint8).data)
+    elif isinstance(x, dict):
+        h.update(b"{")
+        for k in sorted(x, key=str):
+            feed_digest(h, str(k))
+            feed_digest(h, x[k])
+        h.update(b"}")
+    elif isinstance(x, (list, tuple)):
+        h.update(b"[")
+        for v in x:
+            feed_digest(h, v)
+        h.update(b"]")
+    elif isinstance(x, (set, frozenset)):
+        feed_digest(h, sorted(x, key=repr))
+    elif hasattr(x, "shape") and hasattr(x, "dtype") and not isinstance(x, type):
+        feed_digest(h, np.asarray(x))
+    else:
+        h.update(json.dumps(x, default=str).encode())
 
 
 def digest_host(a) -> int:

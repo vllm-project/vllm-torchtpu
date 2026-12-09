@@ -718,6 +718,8 @@ class MkEngine:
         # op shares.
         self.ops = make_ops(op_name, self.rows)
         self.op = self.ops[max(self.rows)]
+        if not self.op.pads_rows:
+            self.dropped_paddings = bucket_paddings(runner, self.rows)
         self.enabled = not envs.TPU_MK_ENGINE_OFF
         self.log_every = int(envs.TPU_MK_ENGINE_LOG_EVERY)
         self.rank = int(getattr(runner, "_profiler_rank", 0))
@@ -2748,6 +2750,35 @@ def _hbm() -> dict:
         return {"free": int(free), "total": int(total)}
     except Exception as e:  # noqa: BLE001
         return {"error": repr(e)[:200]}
+
+
+def mk_paddings(paddings: list[int], buckets: list[int]) -> list[int]:
+    """The runner's token paddings with each one under the largest bucket
+    that is no bucket left out, so a decode step whose rows fit a bucket pads
+    to that bucket (the op runs only at a step the runner padded to one of its
+    buckets, MT.classify_step "runner_bucket")."""
+    top = max(buckets)
+    return [p for p in paddings if p >= top or p in buckets]
+
+
+def bucket_paddings(runner: Any, buckets: list[int]) -> list[int]:
+    """Sets the runner's token paddings and compile sizes to mk_paddings of
+    them; returns the paddings left out. Runs at load, before any compile."""
+    have = [int(p) for p in runner.num_tokens_paddings]
+    keep = mk_paddings(have, buckets)
+    gone = sorted(set(have) - set(keep))
+    if gone:
+        runner.num_tokens_paddings = keep
+        cc = runner.vllm_config.compilation_config
+        cc.compile_sizes = [s for s in cc.compile_sizes if int(s) not in gone]
+        logger.info(
+            "Decode megakernel adapter: token paddings %s left out (under bucket "
+            "%d and no bucket); paddings now %s",
+            gone,
+            max(buckets),
+            keep,
+        )
+    return gone
 
 
 def maybe_create(runner: Any) -> MkEngine | None:

@@ -25,3 +25,16 @@ def mk_engine_ranks(request, monkeypatch):
     import vllm.distributed as vd
 
     monkeypatch.setattr(vd, "get_tensor_model_parallel_world_size", lambda: 16)
+
+
+@pytest.fixture(autouse=True)
+def mk_compose_root(request, monkeypatch):
+    """The megakernel program's tests keep the compose cache (mk_compose) in
+    the test's own folder: a bind never reads or writes the host's
+    VLLM_CACHE_ROOT. A test that sets its own root overrides it."""
+    if not request.module.__name__.rsplit(".", 1)[-1].startswith("test_mk_"):
+        return
+    from vllm_torchtpu.runner import mk_compose
+
+    root = str(request.getfixturevalue("tmp_path") / "vllm-cache")
+    monkeypatch.setattr(mk_compose, "cache_root", lambda: root)
