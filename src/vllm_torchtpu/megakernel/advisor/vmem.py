@@ -30,6 +30,7 @@ from .constants import (
     CORE_SUPPORTED_DTYPES,
     CORE_SUPPORTED_KV_DTYPES,
     CORE_SUPPORTED_STATE_DTYPES,
+    DEFAULT_MAX_ICI_SLICE_CORES,
     DEFAULT_USABLE_VMEM_MIB,
     DOUBLE_BUFFER_SLOTS,
     DTYPE_BYTES,
@@ -47,6 +48,7 @@ from .constants import (
 from .models import has_dsa_profile
 from .specs import (
     FusionScope,
+    MoEMode,
     RingPlan,
     SupportStatus,
     WorkloadSpec,
@@ -95,6 +97,7 @@ class _ScopeVmemBudget:
     reason: str
     selected_dense_slots: int
     selected_expert_slots: int
+    dynamic_vmem_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,9 +111,9 @@ class CoreLegalityContext:
 
 
 def effective_tp(workload: WorkloadSpec) -> int:
-    """Return effective TP, promoting `dcp` when `tp == 1` and active PCP is 1."""
+    """Return effective TP, promoting active DCP when `tp == 1` and active PCP is 1."""
     if workload.tp == 1 and effective_pcp(workload) == 1:
-        return max(1, workload.dcp)
+        return effective_dcp(workload)
     return max(1, workload.tp)
 
 
@@ -119,10 +122,139 @@ def effective_pcp(workload: WorkloadSpec) -> int:
     return max(1, workload.pcp) if workload.phase in ("prefill", "mixed") else 1
 
 
+def effective_dcp(workload: WorkloadSpec) -> int:
+    """Return active DCP ranks (`1` in prefill, else `workload.dcp`)."""
+    return 1 if workload.phase == "prefill" else max(1, workload.dcp)
+
+
+def default_ep_degree(
+    profile: ModelProfile,
+    tp_degree: int,
+    dp_degree: int,
+    pcp_degree: int,
+) -> int:
+    """Return default expert-parallel degree from mesh ranks and model experts."""
+    return (
+        gcd(
+            max(1, tp_degree) * max(1, dp_degree) * max(1, pcp_degree),
+            profile.num_experts,
+        )
+        if profile.num_experts > 0
+        else 1
+    )
+
+
 def format_effective_layout_label(workload: WorkloadSpec) -> str:
-    """Format the active priced mesh using `effective_tp` and `effective_pcp`."""
+    """Format the active priced mesh using effective TP, PCP, and DCP ranks."""
     return format_parallel_layout_label(
-        replace(workload, tp=effective_tp(workload), pcp=effective_pcp(workload))
+        replace(
+            workload,
+            tp=effective_tp(workload),
+            pcp=effective_pcp(workload),
+            dcp=effective_dcp(workload),
+        )
+    )
+
+
+def can_group_moe_in_scope(
+    scope: FusionScope,
+    effective_tp_ranks: int,
+    ep_dp: int,
+    max_ici_cores: int | None = None,
+) -> bool:
+    """Return whether `scope` can group routed tokens inside one ICI slice."""
+    ici_limit = DEFAULT_MAX_ICI_SLICE_CORES if max_ici_cores is None else max_ici_cores
+    return (
+        scope not in MULTI_LAYER_FUSED_SCOPES
+        or ep_dp == 1
+        or effective_tp_ranks * ep_dp <= ici_limit
+    )
+
+
+def effective_moe_mode_for_scope(
+    scope: FusionScope,
+    workload: WorkloadSpec,
+    effective_tp_ranks: int,
+    ep_dp: int,
+    max_ici_cores: int | None = None,
+) -> MoEMode:
+    """Return the physically legal MoE dispatch mode priced for `scope`."""
+    if scope == "per_op":
+        return "grouped_in_hbm"
+    if workload.moe_mode in GROUPED_MOE_MODES and can_group_moe_in_scope(
+        scope, effective_tp_ranks, ep_dp, max_ici_cores
+    ):
+        return "grouped_on_chip"
+    return "masked_on_chip"
+
+
+@dataclass(frozen=True)
+class EffectiveMesh:
+    """Normalized active parallelism ranks and single-ICI-slice core ceiling."""
+
+    eff_tp: int
+    eff_pcp: int
+    eff_dcp: int
+    eff_kv_split: int
+    ep: int
+    ep_tp: int
+    ep_dp: int
+    max_ici_cores: int
+
+
+def max_ici_slice_cores(chip_spec: ChipSpec | None = None) -> int:
+    """Return the maximum core count inside one ICI slice for `chip_spec`."""
+    return (
+        max(chip_spec.topologies)
+        if chip_spec is not None and chip_spec.topologies
+        else DEFAULT_MAX_ICI_SLICE_CORES
+    )
+
+
+def resolve_effective_mesh(
+    workload: WorkloadSpec, chip_spec: ChipSpec | None = None
+) -> EffectiveMesh:
+    """Resolve active parallelism ranks, KV split factor, and ICI-slice ceiling."""
+    eff_tp, eff_pcp, eff_dcp = (
+        effective_tp(workload),
+        effective_pcp(workload),
+        effective_dcp(workload),
+    )
+    ep = max(1, workload.ep)
+    ep_tp = gcd(ep, eff_tp)
+    return EffectiveMesh(
+        eff_tp=eff_tp,
+        eff_pcp=eff_pcp,
+        eff_dcp=eff_dcp,
+        eff_kv_split=max(1, workload.kv_split, eff_dcp),
+        ep=ep,
+        ep_tp=ep_tp,
+        ep_dp=ep // ep_tp,
+        max_ici_cores=max_ici_slice_cores(chip_spec),
+    )
+
+
+def scope_per_token_vmem_bytes(
+    scope: FusionScope,
+    scope_context: _ScopeContext,
+    workload: WorkloadSpec,
+) -> int:
+    """Return scope-legal per-token scratchpad bytes matching active MoE dispatch."""
+    active_mode = effective_moe_mode_for_scope(
+        scope,
+        workload,
+        scope_context.eff_tp,
+        scope_context.ep_dp,
+        scope_context.max_ici_cores,
+    )
+    if active_mode in GROUPED_MOE_MODES:
+        return (
+            scope_context.per_token_fused_bytes_grouped
+            or scope_context.per_token_fused_bytes
+        )
+    return (
+        scope_context.per_token_fused_bytes_masked
+        or scope_context.per_token_fused_bytes
     )
 
 
@@ -264,7 +396,12 @@ def _attention_vmem_bytes(
 
 
 def _moe_or_dense_vmem_bytes(
-    profile: ModelProfile, workload: WorkloadSpec, tp_ranks: int, ep: int
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    tp_ranks: int,
+    ep: int,
+    *,
+    moe_mode_override: MoEMode | None = None,
 ) -> int:
     """Return per-token MoE or dense FFN VMEM scratchpad bytes."""
     hidden = profile.hidden_size
@@ -282,7 +419,8 @@ def _moe_or_dense_vmem_bytes(
         else 0
     )
     router_bytes = 4 * profile.num_experts + 8 * profile.top_k
-    if workload.moe_mode in GROUPED_MOE_MODES:
+    active_moe_mode = moe_mode_override or workload.moe_mode
+    if active_moe_mode in GROUPED_MOE_MODES:
         eff_top_k = min(profile.top_k, DOUBLE_BUFFER_SLOTS * ep) if ep > 1 else 1
         tile_bytes = (
             8 * expert_hidden
@@ -297,17 +435,21 @@ def _moe_or_dense_vmem_bytes(
 
 
 def compute_per_token_vmem_bytes(
-    profile: ModelProfile, workload: WorkloadSpec
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    *,
+    moe_mode_override: MoEMode | None = None,
 ) -> dict[str, int]:
     """Compute per-token live VMEM bytes from tensor lifetimes and sharding.
 
     Returns:
         Mapping of VMEM lifetime component byte counts per active token.
     """
-    tp_ranks = effective_tp(workload)
-    ep = max(1, workload.ep)
-    dcp = max(1, workload.dcp)
-    kv_split = max(1, workload.kv_split, workload.dcp)
+    mesh = resolve_effective_mesh(workload)
+    tp_ranks = mesh.eff_tp
+    ep = mesh.ep
+    dcp = mesh.eff_dcp
+    kv_split = mesh.eff_kv_split
     attn_bytes, shared_spine = _attention_vmem_bytes(profile, tp_ranks, dcp, kv_split)
     streams = max(1, profile.residual_streams)
     residual_bytes = (
@@ -324,7 +466,9 @@ def compute_per_token_vmem_bytes(
         ) + 4 * (local_val_heads * profile.linear_value_dim)
     else:
         linear_bytes = 0
-    moe_bytes = _moe_or_dense_vmem_bytes(profile, workload, tp_ranks, ep)
+    moe_bytes = _moe_or_dense_vmem_bytes(
+        profile, workload, tp_ranks, ep, moe_mode_override=moe_mode_override
+    )
     per_op_bytes = (
         max(attn_bytes, linear_bytes, moe_bytes)
         if workload.vmem_alias
@@ -467,6 +611,21 @@ def _coupling_and_layer_issues(
                 "kv_split > 1 is invalid when model has zero KV heads",
             )
         )
+    if workload.dcp > 1 and workload.kv_split > 1 and workload.kv_split != workload.dcp:
+        issues.append(
+            (
+                "dcp_kv_split_mismatch",
+                f"kv_split ({workload.kv_split}) must match dcp ({workload.dcp}) "
+                "when both > 1",
+            )
+        )
+    if workload.moe_mode == "dense_mlp" and profile.num_moe_layers > 0:
+        issues.append(
+            (
+                "dense_mlp_on_moe_model",
+                "moe_mode='dense_mlp' is invalid when model has MoE layers",
+            )
+        )
     if workload.phase == "verify" and workload.spec_tokens < 1:
         issues.append(
             (
@@ -555,11 +714,14 @@ def _head_issue_pairs(
     pairs: list[tuple[str, bool]] = []
     if tp_ranks > 0 and profile.num_attention_heads % tp_ranks != 0:
         pairs.append(("attn_heads_not_divisible_by_tp", False))
-    kv_split = max(1, workload.kv_split)
+    mesh = resolve_effective_mesh(workload)
+    kv_split = mesh.eff_kv_split
     kv_tp = max(1, tp_ranks // kv_split)
-    if tp_ranks % kv_split != 0:
+    if (workload.kv_split > 1 and tp_ranks % workload.kv_split != 0) or (
+        tp_ranks * mesh.eff_pcp
+    ) % kv_split != 0:
         pairs.append(("kv_heads_not_divisible_by_tp", True))
-    elif (profile.num_kv_heads == 0 and kv_split > 1) or (
+    elif (profile.num_kv_heads == 0 and workload.kv_split > 1) or (
         profile.num_kv_heads > 0
         and profile.num_kv_heads % kv_tp != 0
         and kv_tp % profile.num_kv_heads != 0
@@ -746,6 +908,8 @@ def _select_adaptive_ring(
     scope_context: _ScopeContext,
     workload: WorkloadSpec,
     fixed_non_ring_bytes: int,
+    *,
+    per_token_bytes: int | None = None,
 ) -> _AdaptiveRingChoice:
     """Select widest `(dense_slots, expert_slots)` fitting `active_tokens` in VMEM."""
     has_moe = scope_context.local_moe_layers > 0
@@ -780,10 +944,15 @@ def _select_adaptive_ring(
         min_dense_slots * CORE_LIMITS.dense_slot_bytes
         + min_expert_slots * CORE_LIMITS.expert_slot_bytes
     )
+    active_per_token_bytes = (
+        scope_context.per_token_fused_bytes
+        if per_token_bytes is None
+        else per_token_bytes
+    )
     avail = (
         scope_context.vmem_budget
         - fixed_non_ring_bytes
-        - scope_context.per_token_fused_bytes * scope_context.active_tokens
+        - active_per_token_bytes * scope_context.active_tokens
     )
     if avail < min_ring_bytes:
         return _AdaptiveRingChoice(
@@ -828,6 +997,12 @@ def _scope_vmem_and_ops(
         static_vmem_bytes = max(1 << 20, scope_context.single_layer_dense_staging_bytes)
         alpha = FP32_BYTES * profile.hidden_size
         per_op_ok = static_vmem_bytes + alpha <= scope_context.vmem_budget
+        max_vmem_tokens = (
+            (scope_context.vmem_budget - static_vmem_bytes) // alpha if per_op_ok else 0
+        )
+        pass_tokens = (
+            min(scope_context.active_tokens, max_vmem_tokens) if per_op_ok else 0
+        )
         return _ScopeVmemBudget(
             static_vmem_bytes=static_vmem_bytes,
             min_static_vmem_bytes=static_vmem_bytes,
@@ -838,21 +1013,26 @@ def _scope_vmem_and_ops(
                 * scope_context.token_residual_bytes
             ),
             ops_per_step=SUBLAYER_BOUNDARIES_PER_LAYER * scope_context.layers_local,
-            max_vmem_tokens=(
-                (scope_context.vmem_budget - static_vmem_bytes) // alpha
-                if per_op_ok
-                else 0
-            ),
+            max_vmem_tokens=max_vmem_tokens,
             num_vmem_splits=1,
             feasible=per_op_ok,
             reason="ok" if per_op_ok else "per_op_vmem_overflow",
             selected_dense_slots=0,
             selected_expert_slots=0,
+            dynamic_vmem_bytes=alpha * pass_tokens,
         )
 
     feasible, reason = True, "ok"
     preset_groups = scope_context.num_layer_groups
     if (
+        workload.moe_mode_explicit
+        and workload.moe_mode == "grouped_in_hbm"
+        and scope_context.local_moe_layers > 0
+        and scope in MULTI_LAYER_FUSED_SCOPES
+    ):
+        feasible = False
+        reason = "moe_call_boundary"
+    elif (
         scope == "layer_group"
         and preset_groups == 0
         and workload.pp == 1
@@ -880,6 +1060,7 @@ def _scope_vmem_and_ops(
             + scope_context.ffn_scratch
         )
     )
+    per_token_bytes = scope_per_token_vmem_bytes(scope, scope_context, workload)
     is_single_layer = scope == "single_layer"
     if is_single_layer or (scope == "layer_group" and bool(preset_groups)):
         dense_slots = workload.dma_buffers
@@ -898,7 +1079,10 @@ def _scope_vmem_and_ops(
     else:
         arena_reserve = ARENA_ALIGN_RESERVE_BYTES if workload.vmem_fit_headroom else 0
         ring_choice = _select_adaptive_ring(
-            scope_context, workload, scratch_op_bytes + arena_reserve
+            scope_context,
+            workload,
+            scratch_op_bytes + arena_reserve,
+            per_token_bytes=per_token_bytes,
         )
         dense_slots = ring_choice.dense_slots
         expert_slots = ring_choice.expert_slots
@@ -917,7 +1101,6 @@ def _scope_vmem_and_ops(
         ops_per_step = group_count
     else:
         ops_per_step = group_count * (3 if has_collectives else 1)
-    per_token_bytes = scope_context.per_token_fused_bytes
     max_vmem_tokens = (
         0
         if min_static_bytes + per_token_bytes > scope_context.vmem_budget
@@ -932,6 +1115,8 @@ def _scope_vmem_and_ops(
     )
     if max_vmem_tokens <= 0:
         feasible, reason = False, "Weight buffers exceed VMEM"
+    tile_tokens = ceil(scope_context.active_tokens / max(1, num_vmem_splits))
+    pass_tokens = 0 if max_vmem_tokens <= 0 else min(tile_tokens, max_vmem_tokens)
     act_bytes = (
         2.0
         * (scope_context.layers_local if is_single_layer else group_count)
@@ -949,4 +1134,5 @@ def _scope_vmem_and_ops(
         reason=reason,
         selected_dense_slots=dense_slots,
         selected_expert_slots=expert_slots,
+        dynamic_vmem_bytes=per_token_bytes * pass_tokens,
     )

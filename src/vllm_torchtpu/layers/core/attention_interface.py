@@ -438,12 +438,18 @@ def sharded_ragged_paged_attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
+    chunk_prefill_size: int | None = None,
     # Per-token FP4 KV scales and their dtype (None unless fp4_per_token_head).
     dynamic_k_scale: jax.Array | None = None,
     dynamic_v_scale: jax.Array | None = None,
     per_token_scale_dtype: jnp.dtype | None = None,
 ):
-    """Shards along KV heads."""
+    """Shards along KV heads.
+
+    `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
+    requests in [distribution[0], distribution[1]); each must hold exactly that
+    many query tokens. RPA v3 skips those requests when it is None.
+    """
 
     qkv_spec = P(None, "model", None)
     use_hd64 = q.shape[-1] == 64
@@ -468,6 +474,12 @@ def sharded_ragged_paged_attention(
     out_specs = (qkv_spec, kv_cache_spec)
 
     if use_hd64:
+        if chunk_prefill_size is not None:
+            # TODO: ragged_paged_attention_hd64 has a PREFILL stage; pass
+            # chunk_prefill_size through to it.
+            raise NotImplementedError(
+                "chunk_prefill_size is not passed to the hd64 RPA kernel yet"
+            )
         # Batched RPA has no hd64 variant; head_dim==64 always uses default.
         func = functools.partial(
             ragged_paged_attention_hd64, strict_sliding_window=True
@@ -539,8 +551,11 @@ def sharded_ragged_paged_attention(
 
         block_kwargs["d_block_sizes"] = _capped(rpa_default.RpaCase.DECODE)
         block_kwargs["m_block_sizes"] = _capped(rpa_default.RpaCase.MIXED)
-        if attention_chunk_size is not None:
+        # RPA v3 reads p_block_sizes only when chunk_prefill_size is set.
+        if chunk_prefill_size is not None:
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
+    if chunk_prefill_size is not None:
+        block_kwargs["chunk_prefill_size"] = chunk_prefill_size
 
     def _ragged_paged_attention(*args):
         # Peel the per-token scales appended above back off the
@@ -734,6 +749,7 @@ def attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
+    chunk_prefill_size: int | None = None,
     # Per-token FP4 KV scales and their dtype (None unless fp4_per_token_head).
     dynamic_k_scale: jax.Array | None = None,
     dynamic_v_scale: jax.Array | None = None,
@@ -783,6 +799,7 @@ def attention(
         shard=shard,
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
+        chunk_prefill_size=chunk_prefill_size,
         # Per-token FP4 KV scales (None unless fp4_per_token_head).
         dynamic_k_scale=dynamic_k_scale,
         dynamic_v_scale=dynamic_v_scale,

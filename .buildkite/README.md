@@ -69,8 +69,15 @@ priority.
 `pipeline_build_wheels.yml` builds the `vllm-torchtpu-core` and `vllm-torchtpu`
 wheels (and the `vllm-torchtpu` sdist) from the build's commit with the
 release's scripts, on the `cpu_64_core` agents that build the CI image, and
-checks that they resolve together from PyPI (`release/check_wheels.sh`). vLLM
-is built at the ref the CI image is built from: the `pyproject.toml` pin,
+checks that the two wheels resolve together (`release/check_wheels.sh`). Its
+last step (`release/smoke_test_wheels.sh`) then installs them into a new venv
+in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
+completes; the pod runs the CI image, so the step waits for the image build.
+Both steps take the wheels from the build's artifacts. The smoke test is the
+one TPU step of stage 0, kept in this lane so the wheel steps stay one chain.
+It runs only on a build that runs TPU lanes, so `pr+cpu-only` builds still use
+no TPU.
+vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane
 runs beside the image build in every suite but `perf`. No step of another lane
@@ -191,15 +198,27 @@ has how to cut a release. Its nightly step runs
 `scripts/publish_nightly_images.sh` on `main`, pushing the `ci`, `dev` and
 `prod` images to GAR as `nightly-YYYYMMDD` and `latest`, and the `dev` image to
 Docker Hub ([`vllm/vllm-torchtpu`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags))
-as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A `soft_fail` follow-up
-step (`scripts/publish_nightly_experimental_gar.sh`) layers the experimental
-`rvllm` binary onto the nightly `dev` image and pushes
+as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A `soft_fail`
+follow-up step (`scripts/publish_nightly_experimental_gar.sh`) layers the
+experimental `rvllm` binary onto the nightly `dev` image and pushes
 `vllm-torchtpu-dev-experimental` to GAR only (`nightly-YYYYMMDD` and `latest`).
 A release publishes the
 `prod` image as `vX.Y.Z`, and `latest` if the approver chooses (see
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
 the new pipeline's schedule takes over.
+
+Each nightly and release image carries the commit it was built from in the
+`org.opencontainers.image.revision` label, which maps a tag that names no
+commit, such as a GAR `nightly-YYYYMMDD`, to one. An image built before the
+label was added has none: that covers tags pushed earlier, and releases from
+branches cut earlier, since a release branch runs the tooling it was cut with.
+Read the label without pulling the image (an image without it prints nothing):
+
+```bash
+docker buildx imagetools inspect <image>:<tag> \
+  --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
+```
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or
