@@ -6119,6 +6119,24 @@ def _laid(t: torch.Tensor, dev, lay) -> torch.Tensor:
     return out
 
 
+# Values an element of a packed sub-byte dtype holds. torch_tpu lays such a
+# tensor for the device as its unpacked values (a float4_e2m1fn_x2 tensor's
+# last dim doubled as f4, csrc/common/layout_utils.cc), and a device storage
+# holds one byte a value, so a whole one is that many times the tensor's packed
+# bytes; a host storage holds the packed bytes.
+PACKED_VALUES = (
+    {torch.float4_e2m1fn_x2: 2} if hasattr(torch, "float4_e2m1fn_x2") else {}
+)
+
+
+def _whole_storage_bytes(t: torch.Tensor) -> tuple[int, ...]:
+    """The byte counts of a storage that is `t`'s whole base: its packed bytes,
+    and for a packed sub-byte dtype (`PACKED_VALUES`) its device count of one
+    byte a value."""
+    packed = t.numel() * t.element_size()
+    return (packed, packed * PACKED_VALUES.get(t.dtype, 1))
+
+
 def _not_base(t: torch.Tensor) -> str | None:
     """Why torch_tpu would hand tensor `t` to a custom op as a copy rather
     than as its own buffer (its GetBuffer condition: the storage's whole base,
@@ -6126,14 +6144,15 @@ def _not_base(t: torch.Tensor) -> str | None:
     shape view or a slice is caught; a dtype view (`.view(torch.uint32)` of an
     int32 tensor) keeps no `_base` and the whole storage, so it cannot be told
     apart here: the op's own buffers are made in their own dtype (`_zeros`,
-    the weights' host copies)."""
+    the weights' host copies). A packed sub-byte tensor's whole storage is
+    counted as the device holds it (`_whole_storage_bytes`)."""
     if t._base is not None:
         return f"a view of a {t._base.dtype} {tuple(t._base.shape)} tensor"
     if not t.is_contiguous():
         return "not contiguous"
     if t.storage_offset() != 0:
         return f"at storage offset {t.storage_offset()}"
-    if t.untyped_storage().nbytes() != t.numel() * t.element_size():
+    if t.untyped_storage().nbytes() not in _whole_storage_bytes(t):
         return "a part of its storage"
     return None
 
