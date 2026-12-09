@@ -279,11 +279,12 @@ def pack(plan: PackPlan, staging, pools, blocks, rows, span_bytes, interpret=Fal
 
     `span_bytes[s]`: `(n, words * 512 // 128, 128)` int8 row bytes of
     `plan.spans[s]`'s pools (XLA-built). `staging` is aliased to the output.
-    A tail of repeats of the last pair (bucket padding) is skipped.
+    A tail of repeats of the last pair (bucket padding) is skipped; a repeat
+    elsewhere rewrites its row with the same bytes.
     """
     n = blocks.shape[0]
     changed = (blocks[1:] != blocks[:-1]) | (rows[1:] != rows[:-1])
-    n_valid = jnp.max(jnp.where(changed, jnp.arange(1, n), 0)) + 1
+    n_valid = jnp.max(jnp.where(changed, jnp.arange(1, n), 0), initial=0) + 1
     n_valid = n_valid.reshape(1).astype(jnp.int32)
 
     in_specs = [pl.BlockSpec(memory_space=pl.ANY)] * (1 + len(plan.pools))
