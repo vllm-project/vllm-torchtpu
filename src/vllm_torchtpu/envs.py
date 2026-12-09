@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    MC_TENT_CONF: str = ""
 
 
 def env_with_choices(
@@ -1373,6 +1374,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Operator-supplied Mooncake TENT JSON config; preserved when set.
+    "MC_TENT_CONF": env_str("MC_TENT_CONF", ""),
 }
 
 
