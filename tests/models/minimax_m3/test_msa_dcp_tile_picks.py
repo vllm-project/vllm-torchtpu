@@ -100,7 +100,7 @@ def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad):
         np.testing.assert_array_equal(tile.view(np.uint32), gathered.view(np.uint32))
 
 
-@pytest.mark.parametrize("live_rows", [1000, 897])
+@pytest.mark.parametrize("live_rows", [1000, 640])
 def test_live_tail_matches_full(live_rows):
     """`decode_candidates_packed(live_rows=, static_rows=)`: blocks past the
     static ones, picked in the traced loop (whole pairs and a lone block),
