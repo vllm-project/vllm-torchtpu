@@ -31,6 +31,9 @@ ARCHITECTURE = "Ernie5_5_MoeForCausalLM"
 # `--additional-config '{"ernie55_capture": {...}}'` turns on the boundary
 # tensor capture of validation/capture.py.
 CAPTURE_KEY = "ernie55_capture"
+# The TPU quant config of DeepSeek-V4's checkpoint format (block-FP8 linears,
+# MXFP4 or FP8 routed experts by `expert_dtype`), which ERNIE 5.5 shares.
+_DSV4_QUANT_METHOD = "deepseek_v4_fp8"
 # moe_reference_parity.TOPK_WEIGHTS_FLOAT32_KEY; the learnable per-expert
 # scales (2-8x) multiply the routing weights, which the reference keeps fp32.
 _TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
@@ -91,7 +94,23 @@ class TPUErnie55Config(VerifyAndUpdateConfig):
                 "ERNIE 5.5 on TPU needs the BLHNC KV cache layout; got "
                 f"{cache_config.kv_cache_layout}. Unset VLLM_KV_CACHE_LAYOUT."
             )
+        _serve_with_dsv4_quant_config(model_config)
         vllm_config.additional_config.setdefault(_TOPK_WEIGHTS_FLOAT32_KEY, True)
         if CAPTURE_KEY in vllm_config.additional_config:
             # Boundary tensors are read back between ops.
             model_config.enforce_eager = True
+
+
+def _serve_with_dsv4_quant_config(model_config) -> None:
+    """Resolve the checkpoint's `fp8` + `expert_dtype` quantization to
+    DeepSeek-V4's quant config, which dispatches the routed experts by
+    `expert_dtype` (plain `fp8` would build FP8 experts for MXFP4 weights).
+
+    Runs before vLLM builds the quant config from these fields.
+    """
+    hf_config = model_config.hf_config
+    quant = hf_config.quantization_config
+    if model_config.quantization != "fp8" or "expert_dtype" not in quant:
+        return
+    hf_config.quantization_config = {**quant, "quant_method": _DSV4_QUANT_METHOD}
+    model_config.quantization = _DSV4_QUANT_METHOD

@@ -29,10 +29,8 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# DeepSeek-V4's checkpoint format (block-FP8 linears, MXFP4 routed experts),
-# which the TPU serves with its `deepseek_v4_fp8` quant config.
-_DSV4_QUANT_METHOD = "deepseek_v4_fp8"
-_EXPERT_DTYPES = {"mxfp4": "fp4", "fp8": "fp8"}
+# ERNIE's `quantization_config.expert_dtype` -> DeepSeek-V4's `expert_dtype`.
+EXPERT_DTYPES = {"mxfp4": "fp4", "fp8": "fp8"}
 
 
 # transformers' layer-type vocabulary (DeepSeek-V4's names for its layers).
@@ -163,18 +161,15 @@ class Ernie5_5Config(PretrainedConfig):
         self.compress_rates = {HCA_LAYER_TYPE: hca_ratios.pop()} if hca_ratios else {}
 
         quant = kwargs.get("quantization_config")
-        if isinstance(quant, dict) and quant.get("quant_method") == "fp8":
-            expert_dtype = quant.get("expert_dtype", "fp8")
-            if expert_dtype not in _EXPERT_DTYPES:
+        if isinstance(quant, dict) and "expert_dtype" in quant:
+            expert_dtype = quant["expert_dtype"]
+            if expert_dtype not in EXPERT_DTYPES:
                 raise ValueError(
                     f"ERNIE 5.5 expert_dtype {expert_dtype!r} is not supported; "
-                    f"expected one of {sorted(_EXPERT_DTYPES)}."
+                    f"expected one of {sorted(EXPERT_DTYPES)}."
                 )
-            self.expert_dtype = _EXPERT_DTYPES[expert_dtype]
-            kwargs["quantization_config"] = {
-                **quant,
-                "quant_method": _DSV4_QUANT_METHOD,
-            }
+            # Where DeepSeek-V4's quant config reads it.
+            self.expert_dtype = EXPERT_DTYPES[expert_dtype]
         # The trainer computes logits (and multimax) in fp32.
         kwargs.setdefault("head_dtype", "float32")
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)

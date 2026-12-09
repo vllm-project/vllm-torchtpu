@@ -70,9 +70,8 @@ def test_config_describes_layers_for_dsv4_attention():
     assert config.mla_rope_parameters == {"rope_type": "default", "rope_theta": 8e6}
 
 
-def test_config_serves_fp8_mxfp4_checkpoint_with_dsv4_quant_config():
+def test_config_exposes_expert_dtype_for_dsv4_quant_config():
     config = Ernie5_5Config(**json.loads(json.dumps(_CONFIG)))
-    assert config.quantization_config["quant_method"] == "deepseek_v4_fp8"
     assert config.expert_dtype == "fp4"
     bad = json.loads(json.dumps(_CONFIG))
     bad["quantization_config"]["expert_dtype"] = "nvfp4"
@@ -296,3 +295,16 @@ def test_vha_mixes_heads_like_reference(monkeypatch, request):
     o = torch.randn(3, heads, 16)
     mix = torch.eye(heads) + vha.V @ vha.U.t()
     torch.testing.assert_close(vha(o), torch.matmul(mix, o), atol=1e-5, rtol=1e-5)
+
+
+def test_config_hook_serves_fp8_mxfp4_with_dsv4_quant_config():
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.ernie55.config import _serve_with_dsv4_quant_config
+
+    hf_config = Ernie5_5Config(**json.loads(json.dumps(_CONFIG)))
+    model_config = SimpleNamespace(hf_config=hf_config, quantization="fp8")
+    _serve_with_dsv4_quant_config(model_config)
+    assert model_config.quantization == "deepseek_v4_fp8"
+    assert hf_config.quantization_config["quant_method"] == "deepseek_v4_fp8"
+    assert hf_config.quantization_config["weight_block_size"] == [128, 128]
