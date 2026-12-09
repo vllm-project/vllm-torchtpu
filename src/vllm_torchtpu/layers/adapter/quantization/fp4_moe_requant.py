@@ -35,7 +35,6 @@ from typing import Any
 
 import torch
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.fused_moe import (
     quantize_nmajor_to_packed_fp4_kmajor_torch,
 )
@@ -112,15 +111,20 @@ def refuse_routing_moe(requant_dtype_name: str) -> None:
     )
 
 
+def refuse_fused_ep(requant_dtype_name: str) -> None:
+    """Raise: the fused EP kernel's FP4 form is W4A8 and admitted through the
+    NVFP4/MXFP4 methods only, so it does not serve FP4 layers on the FP8
+    method; fail rather than silently run them on GMM."""
+    raise ValueError(
+        "USE_MOE_FUSED_EP_KERNEL (or MOE_FUSED_EP_KERNEL_IMPL) does not support "
+        f"MOE_REQUANTIZE_WEIGHT_DTYPE={requant_dtype_name} on the FP8 MoE method "
+        "(FP8 checkpoints and QUANTIZE_ON_LOAD_PREFIXES experts); unset "
+        "USE_MOE_FUSED_EP_KERNEL and MOE_FUSED_EP_KERNEL_IMPL to run these layers "
+        "W4A16 on GMM."
+    )
+
+
 def log_fp4_gmm(block_size: int | None) -> None:
-    # gmm_v2 keeps bf16 activations for native fp4 weights (W4A16). The fused
-    # EP kernel's FP4 form is W4A8 and admitted through the NVFP4/MXFP4
-    # methods only, so FP4 layers on the FP8 method stay on GMM.
-    if envs.USE_MOE_FUSED_EP_KERNEL:
-        logger.warning_once(
-            "USE_MOE_FUSED_EP_KERNEL is set but does not apply to "
-            "MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 layers on this path; they run "
-            "W4A16 on GMM."
-        )
+    # gmm_v2 keeps bf16 activations for native fp4 weights (W4A16).
     scales = "per-channel" if block_size is None else f"block-{block_size}"
     logger.info_once("MoE FP4 GMM W4A16 enabled: %s scales.", scales)

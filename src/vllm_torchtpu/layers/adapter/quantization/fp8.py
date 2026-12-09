@@ -1082,6 +1082,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 fp4_moe_requant.refuse_adaptive_fused_moe(fp4[0])
             if envs.TPU_USE_ROUTING_MOE:
                 fp4_moe_requant.refuse_routing_moe(fp4[0])
+            if envs.USE_MOE_FUSED_EP_KERNEL:
+                fp4_moe_requant.refuse_fused_ep(fp4[0])
         activation_str = self._set_tpu_activation(layer)
 
         is_fp8_serialized = self.quant_config.is_checkpoint_fp8_serialized

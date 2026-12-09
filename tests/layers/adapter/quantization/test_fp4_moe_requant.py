@@ -215,6 +215,33 @@ def test_fp4_online_experts_refuse_routing_moe(make_fp8_experts, monkeypatch):
     assert layer.w13_weight is w13_before and layer.w13_weight.dtype != FP4
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("env", "value"),
+    [("USE_MOE_FUSED_EP_KERNEL", "1"), ("MOE_FUSED_EP_KERNEL_IMPL", "v2")],
+)
+def test_fp4_online_experts_refuse_fused_ep(make_fp8_experts, monkeypatch, env, value):
+    """The fused EP kernel does not serve FP4 layers on this path: loading
+    fails instead of silently running GMM, and before any requant."""
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    monkeypatch.delenv("TPU_USE_ROUTING_MOE", raising=False)
+    monkeypatch.setenv(env, value)
+    calls = []
+    _stub_fp4_ops(monkeypatch, calls)
+    _stub_moe_kernel_setup(monkeypatch)
+
+    layer = make_fp8_experts(
+        VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
+    )
+    w13_before = layer.w13_weight
+    with pytest.raises(ValueError, match="unset USE_MOE_FUSED_EP_KERNEL"):
+        layer.quant_method.process_weights_after_loading(layer)
+    assert calls == []
+    assert layer.w13_weight is w13_before and layer.w13_weight.dtype != FP4
+
+
 class _FakeMoEConfig:
     """The `moe_config` attributes `_process_fp8_moe_weights` reads."""
 
@@ -352,25 +379,16 @@ def test_fp4_requant_rejects_odd_dims(monkeypatch, name, shape):
 @pytest.mark.parametrize(
     ("block", "scales"), [(None, "per-channel"), (256, "block-256")]
 )
-@pytest.mark.parametrize("fused_ep", [False, True])
-def test_fp4_gmm_log_names_scales_and_fused_ep(monkeypatch, block, scales, fused_ep):
+def test_fp4_gmm_log_names_scales(monkeypatch, block, scales):
     from unittest.mock import MagicMock
 
-    if fused_ep:
-        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
-    else:
-        monkeypatch.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
-        monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
     logger = MagicMock()
     monkeypatch.setattr(fp4_mod, "logger", logger)
 
     fp4_mod.log_fp4_gmm(block)
 
     assert logger.info_once.call_args.args[1] == scales
-    if fused_ep:
-        assert "USE_MOE_FUSED_EP_KERNEL" in logger.warning_once.call_args.args[0]
-    else:
-        logger.warning_once.assert_not_called()
+    logger.warning_once.assert_not_called()
 
 
 @pytest.mark.tpu_test
