@@ -69,6 +69,29 @@ def test_work_list_kernel_matches_xla(calls, tokens, block_q, fill):
         np.testing.assert_array_equal(a[u + 2 * m : u + 2 * m + s], b[offs[3] : offs[3] + s])
 
 
+def test_work_list_kernel_one_call_shape():
+    """The decode one-call path's work list at its largest step: 4 KV heads x
+    512 tokens in one call, tiles per step as `_one_call_heads` sets them."""
+    rng = np.random.default_rng(7)
+    heads, tokens, block_q = 4, 512, 8
+    sel = _keys(rng, 1, heads * tokens, block_q, 64, 0.5)
+    tps = msa_attention_lse._tiles_per_step(tokens // block_q, block_q, 1)
+    ref, _ = msa_attention_lse._packed_work(sel, block_q, PPS, tiles_per_step=tps)
+    got, _, offs = msa_attention_lse._packed_work_kernel(
+        sel, block_q, PPS, tiles_per_step=tps, interpret=True
+    )
+    tiles = heads * tokens // block_q
+    gpt = msa_attention._groups_per_tile(block_q, TOPK, PPS)
+    u, m, s = tiles * gpt * PPS, tiles * gpt, tiles // tps + 1
+    ref, got = np.asarray(ref)[0], np.asarray(got)[0]
+    np.testing.assert_array_equal(ref[:u], got[offs[0] : offs[0] + u])
+    np.testing.assert_array_equal(ref[u : u + m], got[offs[1] : offs[1] + m])
+    np.testing.assert_array_equal(ref[u + m : u + 2 * m], got[offs[2] : offs[2] + m])
+    np.testing.assert_array_equal(
+        ref[u + 2 * m : u + 2 * m + s], got[offs[3] : offs[3] + s]
+    )
+
+
 def _attention_inputs(rng, heads, reqs, fp4):
     tokens = reqs * 8
     pages = reqs * 8 + 4

@@ -2860,10 +2860,13 @@ def _window_page_ids(
     o_ref[:, ok_at : ok_at + 128] = jnp.full((1, 128), ok, i32)
 
 
-# `_packed_work_kernel` serves calls of at most this many tiles (its union
-# stores are unrolled): every KV head of a DCP 8 decode call in one, up to 4
-# heads x 64 8-token tiles (bench: 320-512 tokens -5..-10 us a call against
-# `_packed_work`'s XLA sorts and fusions).
+# `_packed_work_kernel` serves calls of at most this many tiles: a 512-token
+# decode step's one call at DCP 8, 4 KV heads x 64 8-token tiles. Its union
+# stores are unrolled and its group words are [tiles, tiles x groups per
+# tile] compares, so its code grows ~quadratically: 2948 bundles at 128
+# tiles, 7175 at 256 (deviceless tpu7x compile, block_q 8, top-16, 16-page
+# groups). XLA's work list (two sorts, ~10 small fusions) cost ~9.7 us per
+# layer at 192 tiles (decode twin j-7254758b).
 _WORK_KERNEL_MAX_TILES = 256
 
 
