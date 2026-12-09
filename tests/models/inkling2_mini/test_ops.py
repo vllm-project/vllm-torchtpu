@@ -1,0 +1,456 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Inkling2 ops against the float64 oracles in reference.py (CPU)."""
+
+from __future__ import annotations
+
+import functools
+import math
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+from tests.models.inkling2_mini import reference
+from tests.models.inkling2_mini.attention_reference import segment_loop_attention
+from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
+
+_HEAD_DIM = 128
+_D_REL = 4
+_KERNEL = 4
+# bf16 inputs and bf16 attention probabilities (as in HF) against float64.
+_ATTN_TOL = dict(atol=2e-2, rtol=2e-2)
+_CONV_TOL = dict(atol=1e-2, rtol=1e-2)
+
+
+@dataclass(frozen=True)
+class Req:
+    context: int
+    query: int
+
+    @property
+    def seq_len(self) -> int:
+        return self.context + self.query
+
+
+def _metadata(
+    reqs: list[Req], max_num_seqs: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(query_start_loc, seq_lens, request_distribution)`` as the runner pads
+    them: the padded request tail repeats the token total and has length 0."""
+    starts = np.cumsum([0] + [r.query for r in reqs])
+    qsl = np.full(max_num_seqs + 1, starts[-1], np.int32)
+    qsl[: len(starts)] = starts
+    seq_lens = np.zeros(max_num_seqs, np.int32)
+    seq_lens[: len(reqs)] = [r.seq_len for r in reqs]
+    return qsl, seq_lens, np.array([0, 0, len(reqs)], np.int32)
+
+
+def _bf16(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0):
+    return jnp.asarray(rng.standard_normal(shape) * scale, jnp.bfloat16)
+
+
+def _f64(x: jax.Array) -> np.ndarray:
+    return np.asarray(x.astype(jnp.float32), np.float64)
+
+
+@dataclass
+class _AttentionCase:
+    reqs: list[Req]
+    num_q_heads: int
+    num_kv_heads: int
+    page_size: int
+    window: int | None
+    rel_extent: int
+    num_tokens: int
+    max_num_seqs: int = 8
+
+
+def _run_attention(case: _AttentionCase, seed: int = 0) -> None:
+    rng = np.random.default_rng(seed)
+    bs, kv_heads, heads = case.page_size, case.num_kv_heads, case.num_q_heads
+    pages_needed = [math.ceil(r.seq_len / bs) for r in case.reqs]
+    pages_per_seq = max(pages_needed) + 1
+    num_pages = sum(pages_needed) + 2  # page 0 is the null block
+    rows = 2 * kv_heads + (2 * kv_heads) % 2
+    cache = _bf16(rng, (num_pages, bs, rows // 2, 2, _HEAD_DIM))
+    owned = rng.permutation(np.arange(1, num_pages))
+    tables = np.zeros((case.max_num_seqs, pages_per_seq), np.int32)
+    used = 0
+    for i, (req, n) in enumerate(zip(case.reqs, pages_needed, strict=True)):
+        tables[i, :n] = owned[used : used + n]
+        used += n
+        if case.window is not None:
+            # vLLM's sliding-window manager frees pages left of the window.
+            first_live = max(req.context - case.window + 1, 0) // bs
+            tables[i, :first_live] = 0
+    qsl, seq_lens, dist = _metadata(case.reqs, case.max_num_seqs)
+
+    t = case.num_tokens
+    q = _bf16(rng, (t, heads, _HEAD_DIM), 0.6)
+    k = _bf16(rng, (t, kv_heads, _HEAD_DIM), 0.6)
+    v = _bf16(rng, (t, kv_heads, _HEAD_DIM))
+    rel_states = jnp.asarray(rng.standard_normal((t, heads, _D_REL)) * 2, jnp.float32)
+    rel_proj = jnp.asarray(rng.standard_normal((_D_REL, case.rel_extent)), jnp.float32)
+    sink = jnp.asarray(rng.standard_normal((t, heads)) * 2, jnp.float32)
+    scale = _HEAD_DIM**-0.5
+
+    fn = jax.jit(
+        functools.partial(
+            attention.rel_sink_paged_attention,
+            sm_scale=scale,
+            sliding_window=case.window,
+        )
+    )
+    out, new_cache = fn(
+        q, k, v, rel_states, rel_proj, sink, cache,
+        jnp.asarray(tables.reshape(-1)), jnp.asarray(seq_lens), jnp.asarray(qsl),
+        jnp.asarray(dist),
+    )  # fmt: skip
+
+    cache_np = np.asarray(cache).copy()
+    for i, req in enumerate(case.reqs):
+        tok = slice(qsl[i], qsl[i + 1])
+        positions = np.arange(req.context, req.seq_len)
+        pages = tables[i, positions // bs]
+        flat = cache_np[pages, positions % bs].reshape(req.query, -1, _HEAD_DIM)
+        flat[:, 0 : 2 * kv_heads : 2] = np.asarray(k[tok])
+        flat[:, 1 : 2 * kv_heads : 2] = np.asarray(v[tok])
+        cache_np[pages, positions % bs] = flat.reshape(req.query, *cache_np.shape[2:])
+        # Keys of every position, read from the expected cache.
+        all_pos = np.arange(req.seq_len)
+        kv = cache_np[tables[i, all_pos // bs], all_pos % bs].reshape(
+            req.seq_len, -1, _HEAD_DIM
+        )
+        expected = reference.attention(
+            _f64(q[tok]),
+            np.asarray(kv[:, 0 : 2 * kv_heads : 2], np.float64),
+            np.asarray(kv[:, 1 : 2 * kv_heads : 2], np.float64),
+            _f64(rel_states[tok]),
+            _f64(rel_proj),
+            _f64(sink[tok]),
+            positions,
+            scale=scale,
+            window=case.window,
+        )
+        np.testing.assert_allclose(_f64(out[tok]), expected, **_ATTN_TOL)
+    total = qsl[-1]
+    assert not np.any(_f64(out[total:])), "padded tokens must return zeros"
+    np.testing.assert_array_equal(
+        np.asarray(new_cache).view(np.uint16), cache_np.view(np.uint16)
+    )
+
+
+_MIXED = [
+    Req(100, 1),  # decode
+    Req(31, 1),  # decode: key 0 at distance 31 = window - 1
+    Req(32, 1),  # decode: key 0 at distance 32 = window, outside
+    Req(40, 37),  # chunked-prefill continuation
+    Req(0, 45),  # new prefill
+]
+
+
+@pytest.mark.parametrize("window", [32, None], ids=["sliding", "global"])
+@pytest.mark.parametrize("kv_heads,heads", [(2, 6), (1, 3)])
+def test_attention_mixed_batch(window: int | None, kv_heads: int, heads: int) -> None:
+    """Decode, continuation and new prefill in one step; rel_extent < window
+    covers zero bias inside the window and global context > window."""
+    _run_attention(
+        _AttentionCase(
+            _MIXED, heads, kv_heads, page_size=16, window=window, rel_extent=24,
+            num_tokens=96,
+        )
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+def test_attention_model_geometry(window: int | None) -> None:
+    """TP16 shard of the real model: 3 q heads, 1 KV head, 128-token pages,
+    1024-token window and rel extent; distances 1023/1024 at the window edge."""
+    reqs = [Req(1023, 1), Req(1024, 1), Req(1100, 130), Req(2000, 2), Req(0, 60)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
+            num_tokens=256,
+        )
+    )  # fmt: skip
+
+
+def test_attention_decode_only() -> None:
+    """One-token segments (chunk 1) with few requests in a small bucket."""
+    reqs = [Req(5, 1), Req(64, 1), Req(17, 1)]
+    _run_attention(
+        _AttentionCase(reqs, 6, 2, page_size=16, window=32, rel_extent=24, num_tokens=8)
+    )
+
+
+def test_attention_far_key_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Global layers give the same result with one-page far key blocks (the
+    two-pass softmax)."""
+    monkeypatch.setattr(attention, "_FAR_BLOCK_LOGITS_BYTES", 1)
+    _run_attention(
+        _AttentionCase(
+            _MIXED, 6, 2, page_size=16, window=None, rel_extent=24, num_tokens=96
+        ),
+        seed=1,
+    )
+
+
+@pytest.mark.parametrize("window", [64, None], ids=["sliding", "global"])
+def test_attention_matches_segment_loop(window: int | None) -> None:
+    """The vectorized path matches the segment-loop oracle on many requests."""
+    rng = np.random.default_rng(3)
+    page_size, pages_per_seq, max_num_seqs, num_tokens = 16, 24, 12, 512
+    reqs = [Req(int(c), int(n)) for c, n in zip(
+        rng.integers(0, 200, 10), [1, 1, 1, 2, 3, 40, 130, 7, 1, 90], strict=True
+    )]  # fmt: skip
+    num_pages = max_num_seqs * pages_per_seq + 1
+    tables = rng.permutation(np.arange(1, num_pages))[: max_num_seqs * pages_per_seq]
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    args = (
+        _bf16(rng, (num_tokens, 4, _HEAD_DIM), 0.6),
+        _bf16(rng, (num_tokens, 2, _HEAD_DIM), 0.6),
+        _bf16(rng, (num_tokens, 2, _HEAD_DIM)),
+        jnp.asarray(rng.standard_normal((num_tokens, 4, _D_REL)) * 2, jnp.float32),
+        jnp.asarray(rng.standard_normal((_D_REL, 48)), jnp.float32),
+        jnp.asarray(rng.standard_normal((num_tokens, 4)) * 2, jnp.float32),
+        _bf16(rng, (num_pages, page_size, 2, 2, _HEAD_DIM)),
+        jnp.asarray(tables, jnp.int32),
+        jnp.asarray(seq_lens),
+        jnp.asarray(qsl),
+        jnp.asarray(dist),
+    )
+    kwargs = dict(sm_scale=_HEAD_DIM**-0.5, sliding_window=window)
+    out, cache = jax.jit(
+        functools.partial(attention.rel_sink_paged_attention, **kwargs)
+    )(*args)
+    ref_out, ref_cache = jax.jit(functools.partial(segment_loop_attention, **kwargs))(
+        *args
+    )
+    np.testing.assert_array_equal(
+        np.asarray(cache).view(np.uint16), np.asarray(ref_cache).view(np.uint16)
+    )
+    np.testing.assert_allclose(_f64(out), _f64(ref_out), atol=8e-3, rtol=8e-3)
+
+
+def test_segment_table() -> None:
+    """Segments split requests at the chunk grid and at request starts."""
+    qsl = jnp.asarray([0, 3, 3, 10, 11, 11], jnp.int32)
+    seq_ids = jnp.asarray([0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3], jnp.int32)
+    start, length, segment = attention._segment_table(
+        qsl, seq_ids, jnp.int32(11), chunk=4, num_segments=9
+    )
+    np.testing.assert_array_equal(start[:5], [0, 3, 4, 8, 10])
+    np.testing.assert_array_equal(length, [3, 1, 4, 2, 1, 0, 0, 0, 0])
+    np.testing.assert_array_equal(segment[:11], [0, 0, 0, 1, 2, 2, 2, 2, 3, 3, 4])
+
+
+# --- short convolution -------------------------------------------------------
+
+_CONV_REQS = [
+    Req(5, 1),  # decode
+    Req(2, 1),  # decode with a partly zero state
+    Req(0, 1),  # new, one token
+    Req(0, 2),
+    Req(1, 2),
+    Req(7, 3),
+    Req(0, 9),
+    Req(4, 6),
+]
+
+
+def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
+    """The last K-1 inputs, oldest first, zero-padded on the left."""
+    rows = np.zeros((_KERNEL - 1, channels), history.dtype)
+    n = min(len(history), _KERNEL - 1)
+    if n:
+        rows[-n:] = history[-n:]
+    return rows
+
+
+@pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
+def test_short_conv_mixed_batch(heads: int | None) -> None:
+    rng = np.random.default_rng(0)
+    channels, chan_offset, width, num_slots = 16, 8, 40, 12
+    reqs, max_num_seqs, num_tokens = _CONV_REQS, 10, 32
+    slots = rng.permutation(num_slots)[: len(reqs)]
+    state_indices = np.zeros(max_num_seqs, np.int32)  # padded rows alias slot 0
+    state_indices[: len(reqs)] = slots
+    state_indices[-1] = -1
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+
+    pool = np.array(_bf16(rng, (num_slots, _KERNEL - 1, width)))
+    expected_pool = pool.copy()
+    x = np.asarray(_bf16(rng, (num_tokens, channels)))
+    taps = rng.standard_normal((_KERNEL, channels)).astype(np.float32)
+    dyn = None if heads is None else rng.standard_normal((num_tokens, heads, _KERNEL))
+    dyn = None if dyn is None else np.asarray(jnp.asarray(dyn, jnp.bfloat16))
+    expected_y = np.zeros((num_tokens, channels))
+    ch = slice(chan_offset, chan_offset + channels)
+    for i, req in enumerate(reqs):
+        tok = slice(qsl[i], qsl[i + 1])
+        history = np.asarray(_bf16(rng, (req.context, channels)))
+        pool[slots[i], :, ch] = _state_of(history, channels)
+        full = np.concatenate([history, x[tok]])
+        dyn_full = None
+        if dyn is not None:
+            dyn_full = np.concatenate(
+                [np.zeros((req.context, heads, _KERNEL)), dyn[tok]]
+            )
+        expected_y[tok] = reference.short_conv(full, taps, dyn_full)[req.context :]
+        expected_pool[slots[i], :, ch] = _state_of(full, channels)
+    for i, req in enumerate(reqs):
+        if req.context == 0:
+            # A new request ignores the stale state left in its slot.
+            pool[slots[i], :, ch] = np.asarray(_bf16(rng, (_KERNEL - 1, channels)))
+
+    y, new_pool = jax.jit(
+        functools.partial(sconv.ragged_short_conv, chan_offset=chan_offset)
+    )(
+        jnp.asarray(x), jnp.asarray(pool), jnp.asarray(taps),
+        None if dyn is None else jnp.asarray(dyn),
+        jnp.asarray(state_indices), jnp.asarray(qsl), jnp.asarray(dist),
+        jnp.asarray(seq_lens),
+    )  # fmt: skip
+    assert y.dtype == jnp.bfloat16
+    np.testing.assert_allclose(_f64(y), expected_y, **_CONV_TOL)
+    np.testing.assert_array_equal(
+        np.asarray(new_pool).view(np.uint16), expected_pool.view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
+def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
+    """State carried across steps of 1/2/3/>3 tokens reproduces one long step."""
+    rng = np.random.default_rng(1)
+    channels, num_slots = 16, 4
+    splits = [(1, 1), (2, 1), (3, 2), (5, 4)]  # (first, second) query lengths
+    lengths = [a + b for a, b in splits]
+    seqs = [np.asarray(_bf16(rng, (n, channels))) for n in lengths]
+    taps = jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32)
+    dyns = [
+        None if heads is None else np.asarray(_bf16(rng, (n, heads, _KERNEL)))
+        for n in lengths
+    ]
+    slots = jnp.asarray([2, 0, 3, 1], jnp.int32)
+    conv = jax.jit(functools.partial(sconv.ragged_short_conv, chan_offset=0))
+
+    def step(reqs: list[Req], parts: list[slice], pool: jax.Array):
+        qsl, seq_lens, dist = _metadata(reqs, len(reqs))
+        x = np.concatenate([s[p] for s, p in zip(seqs, parts, strict=True)])
+        dyn = None
+        if heads is not None:
+            dyn = jnp.asarray(
+                np.concatenate([d[p] for d, p in zip(dyns, parts, strict=True)])
+            )
+        return conv(
+            jnp.asarray(x), pool, taps, dyn, slots, jnp.asarray(qsl),
+            jnp.asarray(dist), jnp.asarray(seq_lens),
+        )  # fmt: skip
+
+    empty = jnp.zeros((num_slots, _KERNEL - 1, channels), jnp.bfloat16)
+    y_one, pool_one = step(
+        [Req(0, n) for n in lengths], [slice(0, n) for n in lengths], empty
+    )
+    y_a, pool_a = step(
+        [Req(0, a) for a, _ in splits], [slice(0, a) for a, _ in splits], empty
+    )
+    y_b, pool_b = step(
+        [Req(a, b) for a, b in splits], [slice(a, a + b) for a, b in splits], pool_a
+    )
+    starts_one = np.cumsum([0, *lengths])
+    starts_a = np.cumsum([0] + [a for a, _ in splits])
+    starts_b = np.cumsum([0] + [b for _, b in splits])
+    for i, (a, b) in enumerate(splits):
+        joined = np.concatenate(
+            [y_a[starts_a[i] : starts_a[i] + a], y_b[starts_b[i] : starts_b[i] + b]]
+        )
+        np.testing.assert_array_equal(
+            np.asarray(joined).view(np.uint16),
+            np.asarray(y_one[starts_one[i] : starts_one[i + 1]]).view(np.uint16),
+        )
+    np.testing.assert_array_equal(
+        np.asarray(pool_b).view(np.uint16), np.asarray(pool_one).view(np.uint16)
+    )
+
+
+def test_taps_by_lag() -> None:
+    """HF nn.Conv1d weights put the current token last; lag 0 is current."""
+    weight = torch.randn(6, 1, _KERNEL)
+    taps = sconv.taps_by_lag(weight)
+    for lag in range(_KERNEL):
+        torch.testing.assert_close(taps[lag], weight[:, 0, _KERNEL - 1 - lag])
+
+
+# --- block attention residual -------------------------------------------------
+
+
+@pytest.mark.parametrize("num_queries", [1, 3])
+@pytest.mark.parametrize("num_blocks", [1, 8])
+def test_block_attn_res(num_queries: int, num_blocks: int) -> None:
+    gen = torch.Generator().manual_seed(0)
+    hidden = 256
+    blocks = [
+        (torch.randn(5, hidden, generator=gen) * (i + 1)).bfloat16()
+        for i in range(num_blocks)
+    ]
+    partial = torch.randn(5, hidden, generator=gen) * 3
+    queries = torch.randn(num_queries, hidden, generator=gen) * 4
+    outs = attn_res.block_attn_res(blocks, partial, queries)
+    expected = reference.block_attn_res(
+        [b.float().numpy() for b in [*blocks, partial]], queries.numpy()
+    )
+    assert len(outs) == num_queries
+    for out, exp in zip(outs, expected, strict=True):
+        assert out.dtype == torch.float32
+        np.testing.assert_allclose(out.numpy(), exp, atol=1e-5, rtol=1e-5)
+
+
+# --- torch entry points under Dynamo's fake tensors ----------------------------
+
+
+def test_torch_entry_points_trace_under_fake_tensors() -> None:
+    with FakeTensorMode():
+        t, seqs = 16, 4
+        meta = dict(
+            query_start_loc=torch.empty(seqs + 1, dtype=torch.int32),
+            request_distribution=torch.empty(3, dtype=torch.int32),
+            seq_lens=torch.empty(seqs, dtype=torch.int32),
+        )
+        q = torch.empty(t, 3, _HEAD_DIM, dtype=torch.bfloat16)
+        kv = torch.empty(t, 1, _HEAD_DIM, dtype=torch.bfloat16)
+        out = attention.inkling2_attention(
+            q, kv, kv,
+            torch.empty(t, 3, _D_REL), torch.empty(_D_REL, 32), torch.empty(t, 3),
+            torch.empty(9, 16, 1, 2, _HEAD_DIM, dtype=torch.bfloat16),
+            block_tables=torch.empty(seqs * 4, dtype=torch.int32),
+            sm_scale=0.1, sliding_window=None, **meta,
+        )  # fmt: skip
+        assert out.shape == q.shape
+        assert out.dtype == q.dtype
+
+        pool = torch.empty(5, _KERNEL - 1, 64, dtype=torch.bfloat16)
+        x = torch.empty(t, 32, dtype=torch.bfloat16)
+        for dyn in (None, torch.empty(t, 2, _KERNEL)):
+            y = sconv.inkling2_short_conv(
+                x, pool, torch.empty(_KERNEL, 32), dyn_taps=dyn,
+                state_indices=torch.empty(seqs, dtype=torch.int32),
+                chan_offset=32, **meta,
+            )  # fmt: skip
+            assert y.shape == x.shape
+            assert y.dtype == x.dtype
