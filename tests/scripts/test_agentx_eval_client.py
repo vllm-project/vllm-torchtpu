@@ -992,6 +992,27 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
     assert "WARNING: --max-model-len" not in ok_proc.stdout
     assert (results_dir / "gate" / "results_gsm8k.json").exists()
 
+    # Non-gsm8k suites must succeed when /v1/models omits max_model_len and
+    # --max-model-len is not passed (verifies the NEEDS_GSM8K=1 guard).
+    kimi_results_dir = tmp_path / "kimi_no_max_len_results"
+    kimi_proc = _run_client(
+        [
+            "--suites",
+            "kimi_tool_call_schema",
+            "--server-url",
+            endpoint.url,
+            *_REQUIRED_ARGS,
+            *scratch_args,
+            "--results-dir",
+            str(kimi_results_dir),
+        ],
+        env,
+    )
+    assert kimi_proc.returncode == 0, _output(kimi_proc)
+    assert (
+        kimi_results_dir / "gate" / "results_kimi_tool_call_schema.json"
+    ).exists()
+
 
 def test_agentx_eval_client_keeps_server_max_model_len_and_warns_on_mismatch(
     tmp_path, make_gateway
