@@ -62,6 +62,7 @@ from vllm_torchtpu.megakernel.advisor.roofline import (
     ScopeEvalOptions,
     _ScopeContextBuilder,
     _split_residual,
+    _StageEvalTarget,
     build_stage_plan,
     evaluate_pipeline_stage_totals,
     evaluate_scopes_for_context,
@@ -102,7 +103,9 @@ MOE_MODES: dict[str, advisor.MoEMode] = {
     "grouped_on_chip": "grouped_on_chip",
     "grouped_in_hbm": "grouped_in_hbm",
 }
-VALID_BINDING_UNITS = frozenset({"hbm", "matmul", "vector", "comm", "launch"})
+VALID_BINDING_UNITS = frozenset(
+    {"hbm", "pcie", "matmul", "vector", "comm", "launch", "host"}
+)
 VALID_SCOPE_ASSUMPTIONS = frozenset(
     {
         "launch_gap_us",
@@ -2346,7 +2349,6 @@ def test_microbatch_unequal_splits_boundary_sync_matches_roofline_fd() -> None:
         _scope_sync_boundaries(
             default_whole,
             evaluated_default.scope_context,
-            evaluated_default.eval_workload,
         )
         * constants.BOUNDARY_SYNC_HOP_FACTOR
         * (chip.collective_latency_s * 1e6)
@@ -3606,21 +3608,24 @@ def _assert_balanced_stage_plan_splits() -> None:
     """Verify StagePlan spreads residual layers evenly and conserves totals."""
     q35 = advisor.resolve_model_profile("qwen3.5-397b")
     kimi = advisor.resolve_model_profile("kimi-k3")
+    chip = advisor.resolve_chip_spec("tpu7x")
     q35_pp4_expected = [4, 4, 4, 3]
     q35_pp8_expected = [2, 2, 2, 2, 2, 2, 2, 1]
     kimi_pp8_expected = [4, 3, 3, 3, 3, 3, 3, 2]
     pp_four, pp_eight = 4, 8
     assert [
         stage.attn_layers
-        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_four)).stages
+        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_four), chip).stages
     ] == q35_pp4_expected
     assert [
         stage.attn_layers
-        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_eight)).stages
+        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_eight), chip).stages
     ] == q35_pp8_expected
     assert [
         stage.attn_layers
-        for stage in build_stage_plan(kimi, specs.WorkloadSpec(pp=pp_eight)).stages
+        for stage in build_stage_plan(
+            kimi, specs.WorkloadSpec(pp=pp_eight), chip
+        ).stages
     ] == kimi_pp8_expected
     assert _split_residual(11, [15, 15, 15]) == [4, 4, 3]
     for profile in (q35, kimi):
@@ -3628,7 +3633,7 @@ def _assert_balanced_stage_plan_splits() -> None:
             profile.num_indexer_layers if models.has_dsa_profile(profile) else 0
         )
         for pp_degree in (2, 3, 4, 5, 8):
-            plan = build_stage_plan(profile, specs.WorkloadSpec(pp=pp_degree))
+            plan = build_stage_plan(profile, specs.WorkloadSpec(pp=pp_degree), chip)
             assert sum(stage.num_layers for stage in plan.stages) == profile.num_layers
             assert (
                 sum(stage.attn_layers for stage in plan.stages)
@@ -3662,19 +3667,17 @@ def _assert_gpipe_weights_slowest_evaluated_stage() -> None:
         layer_groups=groups,
     )
     eval_res = evaluate_scopes_with_context(q35, wl, chip)
-    plan = build_stage_plan(q35, eval_res.eval_workload)
+    plan = build_stage_plan(q35, eval_res.eval_workload, chip)
     stage_ests: list[tuple[specs.ScopeEstimate, ...]] = []
     for stage_idx, stage in enumerate(plan.stages):
-        if stage == plan.slowest_stage and stage_idx < plan.pp - 1:
-            stage_ests.append(eval_res.estimates)
-            continue
         sub_ctx = dataclasses.replace(
             _ScopeContextBuilder(
                 q35,
                 eval_res.eval_workload,
                 chip,
-                stage_slice=stage,
-                include_pp_handoff=stage_idx < plan.pp - 1,
+                _StageEvalTarget(
+                    stage_slice=stage, include_pp_handoff=stage_idx < plan.pp - 1
+                ),
             ).build("", None),
             launch_gap_upper_us=eval_res.scope_context.launch_gap_upper_us,
         )
@@ -4006,7 +4009,10 @@ def test_microbatched_pp_stages_sum_per_stage_not_slowest() -> None:
     for i, st in enumerate(plan.stages):
         ctx = dataclasses.replace(
             _ScopeContextBuilder(
-                q35, swl, chip, stage_slice=st, include_pp_handoff=i < plan.pp - 1
+                q35,
+                swl,
+                chip,
+                _StageEvalTarget(stage_slice=st, include_pp_handoff=i < plan.pp - 1),
             ).build("", None),
             launch_gap_upper_us=gap,
         )
