@@ -429,18 +429,28 @@ def _ragged_paged_attention_kernel_loop(
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
 
+    def window_start_bkv_idx(first_q_pos, gap, writes_cache=True):
+        """First KV block a bq whose queries start at `first_q_pos` visits:
+        the first its queries attend to or, for the bq that writes this step's
+        new tokens to the cache (the last), the block of the first new token
+        (position `gap`) if that is earlier, so that every new token lands in
+        the cache. A sequence's first bq never starts past `gap`.
+        """
+        assert sliding_window is not None
+        start = first_q_pos - sliding_window
+        start = jnp.where(writes_cache, jnp.minimum(start, gap), start)
+        return jnp.maximum(start, 0) // bkv_sz
+
     if sliding_window is not None:
         # TODO(jevinjiang): can skip by page_size instead of bkv_sz.
-        cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
+        cur_seq_start_bkv_idx = window_start_bkv_idx(kv_q_gap, kv_q_gap)
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
         next_q_start = cu_q_lens_ref[next_seq_idx]
         next_q_end = cu_q_lens_ref[next_seq_idx + 1]
         next_q_len = next_q_end - next_q_start
         next_kv_len = kv_lens_ref[next_seq_idx]
         next_kv_q_gap = next_kv_len - next_q_len
-        next_seq_start_bkv_idx = (
-            jnp.maximum(next_kv_q_gap - sliding_window, 0) // bkv_sz
-        )
+        next_seq_start_bkv_idx = window_start_bkv_idx(next_kv_q_gap, next_kv_q_gap)
 
     def debug_print(msg, *args):
         if debug_mode:
@@ -935,11 +945,10 @@ def _ragged_paged_attention_kernel_loop(
 
             next_bq_start_bkv_idx = 0
             if sliding_window is not None:
-                next_bq_start_bkv_idx = (
-                    jnp.maximum(
-                        kv_q_gap + (bq_idx + 1) * actual_bq_sz - sliding_window, 0
-                    )
-                    // bkv_sz
+                next_bq_start_bkv_idx = window_start_bkv_idx(
+                    kv_q_gap + (bq_idx + 1) * actual_bq_sz,
+                    kv_q_gap,
+                    writes_cache=bq_idx + 1 == num_bq - 1,
                 )
             next_bkv_idx = lax.select(is_last_bkv, next_bq_start_bkv_idx, next_bkv_idx)
             next_bkv_idx = lax.select(is_last_bq, next_seq_start_bkv_idx, next_bkv_idx)
@@ -967,8 +976,8 @@ def _ragged_paged_attention_kernel_loop(
             start_bkv_idx = 0
             if sliding_window is not None:
                 # Recalculate the start_bkv_idx based on the processed_q_len.
-                start_bkv_idx = (
-                    jnp.maximum(processed_q_len - sliding_window, 0) // bkv_sz
+                start_bkv_idx = window_start_bkv_idx(
+                    processed_q_len, kv_q_gap, writes_cache=bq_idx == num_bq - 1
                 )
             if use_causal_mask:
                 effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
@@ -1026,6 +1035,13 @@ def _ragged_paged_attention_kernel_loop(
                     effective_kv_len - bkv_idx * bkv_sz, bkv_sz
                 )
                 effective_bkv_sz = jnp.maximum(effective_bkv_sz, 0)
+                if sliding_window is not None:
+                    # A block visited only to write new tokens to the cache,
+                    # wholly before every query's window: no attention.
+                    before_window = (
+                        bkv_idx + 1
+                    ) * bkv_sz <= processed_q_len - sliding_window + 1
+                    effective_bkv_sz = jnp.where(before_window, 0, effective_bkv_sz)
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
 
