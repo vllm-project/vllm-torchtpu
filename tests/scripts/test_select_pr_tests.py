@@ -224,8 +224,9 @@ class SelectPrTestsTest(unittest.TestCase):
                 "run_a.sh:\n        - unit_tests_general_pr",
             ),
             "unknown top-level key": _TEMP_CONFIG + "    cpu_onl:\n      - x\n",
+            # Misspell tests:, not integration:, so no other check raises.
             "unknown selectable_steps key": _TEMP_CONFIG.replace(
-                "      integration:\n", "      integraton:\n"
+                "      tests:\n", "      testz:\n"
             ),
             "removed folder rules": _TEMP_CONFIG + "    component_configs: []\n",
         }
@@ -559,6 +560,51 @@ class SelectPrTestsTest(unittest.TestCase):
         for key in set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS:
             pattern = steps[key].get("test-file-pattern", "")
             self.assertFalse(pattern.startswith("tests/"), key)
+
+    def test_selectable_integration_steps_run_nothing_under_tests(self) -> None:
+        # classify sends a changed file under tests/ only to the unit-test
+        # steps, so no selectable integration step may run one: not in its
+        # commands, the manifests they submit, or the scripts they call.
+        config = sp.load_config(_REPO_ROOT)
+        tests_path = re.compile(r"(?<![\w.-])tests/")
+
+        def code(text: str) -> str:
+            return re.sub(r"(^|\s)#.*", "", text, flags=re.M)
+
+        steps = {
+            s.get("key"): s
+            for lane in ("tests", "integration", "verify")
+            for s in _pipeline_steps(lane)
+        }
+        for key in config.integration_steps:
+            text = code(_commands(steps[key]))
+            for name in _MANIFEST_RE.findall(text):
+                found = list((_REPO_ROOT / ".buildkite").rglob(name))
+                self.assertTrue(found, f"manifest {name} not found")
+                text += " " + code(found[0].read_text(encoding="utf-8"))
+            seen: set[str] = set()
+            todo = set(_INTEGRATION_SCRIPT_RE.findall(text))
+            while todo:
+                script = todo.pop()
+                path = _REPO_ROOT / script
+                if script in seen or not path.is_file():
+                    continue
+                seen.add(script)
+                body = code(path.read_text(encoding="utf-8"))
+                text += " " + body
+                todo |= set(_INTEGRATION_SCRIPT_RE.findall(body))
+                todo |= {
+                    s
+                    for s in config.integration_scripts
+                    if pathlib.PurePath(s).name in body
+                }
+            match = tests_path.search(text)
+            self.assertIsNone(
+                match,
+                f"{key} runs {text[match.start() : match.start() + 80]!r}"
+                if match
+                else key,
+            )
 
 
 if __name__ == "__main__":
