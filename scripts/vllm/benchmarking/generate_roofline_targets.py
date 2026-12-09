@@ -747,7 +747,9 @@ def _build_config_target(
     hf_config = json.loads(fixture_index[cfg.model].read_text(encoding="utf-8"))
     geometry = from_hf_config(hf_config, model_ref=cfg.model)
     kv_key = _normalize_kv_dtype_name(cfg.kv_cache_dtype)
-    base_dtypes = dtypes_from_hf_config(hf_config)
+    # Model each checked-in config's own dtypes (e.g. FP32 GDN state for Qwen3.5),
+    # not the TPU serving bound's BF16 state, so targets match what the runs use.
+    base_dtypes = dtypes_from_hf_config(hf_config, serving_bound=False)
     dtypes = dataclasses.replace(
         base_dtypes,
         kv=KV_DTYPE_BYTES[kv_key],
