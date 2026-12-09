@@ -462,7 +462,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 "VLLM_TPU_MOE_REDUNDANT_EXPERTS with an admitted fused EP MoE layer"
             )
         weights, mode = _prepare_moe_weights(
-            layer, w13_scale_f, w2_scale_f, requant_block,
+            layer,
+            w13_scale_f,
+            w2_scale_f,
+            requant_block,
             bf16_scales=op is None and self._bf16_scales_apply(),
         )
         if op is not None:

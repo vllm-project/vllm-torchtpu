@@ -189,10 +189,16 @@ def _kernel(
         slot = unit % _NUM_BUFFERS
         sem = sem_ref.at[slot]
         # Packed: the gate copy carries the up scales too (high halves).
-        up_scales = () if packed else (
-            pltpu.make_async_copy(
-                s1_hbm.at[e, :, :, pl.ds(i + col, chunk)], su_ref.at[slot], sem.at[4]
-            ),
+        up_scales = (
+            ()
+            if packed
+            else (
+                pltpu.make_async_copy(
+                    s1_hbm.at[e, :, :, pl.ds(i + col, chunk)],
+                    su_ref.at[slot],
+                    sem.at[4],
+                ),
+            )
         )
         return [
             pltpu.make_async_copy(
@@ -257,14 +263,11 @@ def _kernel(
         down = jnp.zeros((x.shape[0], h), jnp.float32)
         for k in range(0, chunk, _QUANT_BLOCK):
             b = k // _QUANT_BLOCK
-            down += (
-                jnp.matmul(
-                    act[:, k : k + _QUANT_BLOCK],
-                    wd_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
-                    preferred_element_type=jnp.float32,
-                )
-                * down_scales(slot, b)
-            )
+            down += jnp.matmul(
+                act[:, k : k + _QUANT_BLOCK],
+                wd_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
+                preferred_element_type=jnp.float32,
+            ) * down_scales(slot, b)
 
         @pl.when(c == 0)
         def first():
