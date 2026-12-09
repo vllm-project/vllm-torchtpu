@@ -4545,6 +4545,9 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     runner._get_warmup_sampling_generator = spy_get_warmup_sampling_generator.__get__(
         runner
     )
+    runner._new_sampling_generator = TPUModelRunner._new_sampling_generator.__get__(
+        runner
+    )
 
     with pytest.raises(_StopAfterModelLoad):
         TPUModelRunner.load_model(runner)
@@ -4556,11 +4559,13 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     ]
     assert isinstance(runner._sampling_generator, torch.Generator)
     assert runner._sampling_generator.initial_seed() == 42
+    assert runner._sampling_generator.device == runner.device
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
     warmup = runner._warmup_sampling_generator
     assert isinstance(warmup, torch.Generator)
     assert warmup is not runner._sampling_generator
     assert warmup.initial_seed() == 42
+    assert warmup.device == runner.device
     assert TPUModelRunner._get_warmup_sampling_generator(runner) is warmup
 
 

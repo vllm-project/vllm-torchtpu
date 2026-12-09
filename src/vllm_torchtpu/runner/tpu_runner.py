@@ -5273,6 +5273,14 @@ class TPUModelRunner(GPUModelRunner):
             return None
         return self.spec_decode_manager.take_draft_token_ids()
 
+    def _new_sampling_generator(self) -> torch.Generator:
+        """Return a new generator on ``self.device`` seeded with
+        ``model_config.seed``, the same value on every worker. Both sampling
+        generators are built here."""
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed(int(self.model_config.seed or 0))
+        return gen
+
     def _get_sampling_generator(self) -> torch.Generator:
         """Return the dedicated non-greedy sampling generator, seeded once.
 
@@ -5287,9 +5295,7 @@ class TPUModelRunner(GPUModelRunner):
         request streams, so they decorrelate, which is fine.)
         """
         if self._sampling_generator is None:
-            gen = torch.Generator(device=self.device)
-            gen.manual_seed(int(self.model_config.seed or 0))
-            self._sampling_generator = gen
+            self._sampling_generator = self._new_sampling_generator()
         return self._sampling_generator
 
     def _get_warmup_sampling_generator(self) -> torch.Generator:
@@ -5298,14 +5304,12 @@ class TPUModelRunner(GPUModelRunner):
         Serving draws the noise with ``_get_sampling_generator()``, and on TPU
         a draw with a generator is a different program from one without, so
         the precompile draws with a generator too. A separate one, seeded the
-        same way, leaves the serving stream untouched. Initialized eagerly in
-        ``load_model`` next to the serving generator (see the comment there),
-        with a lazy fallback for unit tests.
+        same way (``_new_sampling_generator``), leaves the serving stream
+        untouched. Initialized eagerly in ``load_model`` next to the serving
+        generator (see the comment there), with a lazy fallback for unit tests.
         """
         if self._warmup_sampling_generator is None:
-            gen = torch.Generator(device=self.device)
-            gen.manual_seed(int(self.model_config.seed or 0))
-            self._warmup_sampling_generator = gen
+            self._warmup_sampling_generator = self._new_sampling_generator()
         return self._warmup_sampling_generator
 
     @torch.no_grad()
