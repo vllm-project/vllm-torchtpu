@@ -48,7 +48,7 @@ def _keys(rng, calls, tokens, block_q, keys_per_req, fill):
 
 @pytest.mark.parametrize(
     "calls,tokens,block_q,fill",
-    [(1, 8, 8, 0.7), (1, 48, 8, 0.9), (2, 128, 8, 0.5), (1, 24, 8, 0.0), (1, 160, 16, 0.8), (1, 2048, 16, 0.3)],
+    [(1, 8, 8, 0.7), (1, 48, 8, 0.9), (2, 128, 8, 0.5), (1, 24, 8, 0.0), (1, 160, 16, 0.8), (1, 2048, 16, 0.3), (1, 2048, 8, 0.4)],
 )
 def test_work_list_kernel_matches_xla(calls, tokens, block_q, fill):
     rng = np.random.default_rng(tokens + calls)
