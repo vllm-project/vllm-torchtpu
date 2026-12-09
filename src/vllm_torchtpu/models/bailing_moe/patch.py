@@ -28,4 +28,4 @@ def maybe_patch_bailing_moe_v3(
     ):
         return False
 
-    from vllm_torchtpu.models.bailing_moe_v3 import attention  # noqa: F401
+    from vllm_torchtpu.models.bailing_moe import attention  # noqa: F401
