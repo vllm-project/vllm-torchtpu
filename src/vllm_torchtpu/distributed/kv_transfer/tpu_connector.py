@@ -542,7 +542,7 @@ def _reshard_store_mode() -> bool:
     return str(tpu_envs.TPU_RAIDEN_RESHARD_IMPL).strip().lower() == "store"
 
 
-def _raiden_seq_on_lane_layout(vllm_config: VllmConfig | None = None) -> bool:
+def _raiden_seq_on_lane_layout(vllm_config: VllmConfig) -> bool:
     """Decision D1: the batched-RPA seq-along-lane FA pool (either kernel
     flag) is declared and lowered by the stand-alone ``raiden/seq_on_lane.py``
     module; the token-major path is untouched."""

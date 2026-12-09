@@ -82,7 +82,13 @@ def _vllm_config(
     )
 
 
-def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
+def _qwen35_397b_gdn_attn(
+    prefix: str,
+    *,
+    bias: bool = False,
+    tp_size: int = 1,
+    seq_along_lane_pool: bool = False,
+):
     attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
     attn.prefix = prefix
     attn.num_k_heads = 64
@@ -93,6 +99,7 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
     attn.head_v_dim = 128
     attn.conv_kernel_size = 4
     attn.num_spec = 0
+    attn._seq_along_lane_pool = seq_along_lane_pool
     attn.conv1d = SimpleNamespace(
         bias=torch.randn(64) if bias else None,
     )
@@ -271,7 +278,7 @@ class TestVllmGatedDeltaNetAttention:
     ):
         vllm_envs.disable_envs_cache()
         monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
-        attn = _qwen35_397b_gdn_attn("seq_on_lane_test_layer")
+        attn = _qwen35_397b_gdn_attn("seq_on_lane_test_layer", seq_along_lane_pool=True)
         mock_get_pcp_mesh.return_value = SimpleNamespace(shape={"pcp": 8, "tp": 1})
         vllm_config = _vllm_config(pcp_size=8, block_size=4096)
         captured = {}
@@ -1703,6 +1710,7 @@ def _pooled_forward_attn(kv_cache):
     attn.num_v_heads = 4
     attn.tp_size = 1
     attn.prefix = "test_layer"
+    attn._seq_along_lane_pool = False
     attn._pcp_streaming_configured = False
     attn.conv1d = SimpleNamespace(weight=torch.randn(1), bias=None)
     attn.A_log = torch.randn(1)

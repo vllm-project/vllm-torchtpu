@@ -187,7 +187,7 @@ def resolve_block_major_contract(
     )
     logger.info(
         "Block-major contract: F=%d fragments x %d B kernel rows "
-        "(bundle row %d B, kernel_block_size=%d, factor=1), "
+        "(bundle row %d B, kernel_block_size=%d), "
         "logical_fingerprint=%s",
         contract.fragment_count,
         contract.fragment_row_bytes,

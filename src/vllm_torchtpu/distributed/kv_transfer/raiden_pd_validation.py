@@ -97,7 +97,7 @@ def is_kimi_architecture(vllm_config: Any) -> bool:
     return getattr(model_config, "architecture", None) in KIMI_ARCHITECTURES
 
 
-def _raiden_seq_on_lane_layout(vllm_config: Any | None = None) -> bool:
+def _raiden_seq_on_lane_layout(vllm_config: Any) -> bool:
     from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_config
 
     return is_seq_along_lane_vllm_config(vllm_config)

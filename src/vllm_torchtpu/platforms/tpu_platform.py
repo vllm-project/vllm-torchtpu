@@ -1303,13 +1303,18 @@ class TpuPlatform(Platform):
                         for name in supported
                         if not is_seq_along_lane_vllm_layout(VllmKVCacheLayout[name])
                     ),
-                    "LBNHC",
+                    None,
+                )
+                hint = (
+                    f"Use VLLM_KV_CACHE_LAYOUT=NHD (resolves to {nhd_target}) "
+                    "for this model."
+                    if nhd_target is not None
+                    else "Use an NHD KV cache layout for this model."
                 )
                 raise NotImplementedError(
                     f"KV cache layout {layout.name} selects the SEQ_ALONG_LANE "
                     "KV cache layout, which the head_dim==64 RPA kernel does not "
-                    f"implement. Use VLLM_KV_CACHE_LAYOUT=NHD (resolves to "
-                    f"{nhd_target}) for this model."
+                    f"implement. {hint}"
                 )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(

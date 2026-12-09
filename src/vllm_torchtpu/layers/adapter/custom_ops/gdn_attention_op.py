@@ -361,7 +361,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # `_bm_kernel`, `_bm_region`, `set_block_major_pool` and `_bm_state_ids`
     # come from BlockMajorPoolBindable.
     _checkpoint_alignment: int | None = None
-    _seq_along_lane_pool: bool | None = None
+    _seq_along_lane_pool: bool = False
 
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -724,18 +724,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
 
         return gdn_impl
 
-    def _resolve_seq_along_lane_pool(self, vllm_config: VllmConfig) -> bool:
-        # `__init__` always sets `_seq_along_lane_pool`; this fallback exists
-        # only for unit tests that construct the layer via `__new__`.
-        if self._seq_along_lane_pool is not None:
-            return self._seq_along_lane_pool
-        return is_seq_along_lane_vllm_config(vllm_config)
-
     def _build_pooled_gdn_op(self, *, block_major: bool = False):
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
-        seq_along_lane = self._resolve_seq_along_lane_pool(vllm_config)
+        seq_along_lane = self._seq_along_lane_pool
         mesh = vllm_context.mesh
         n_kq = self.tp_head_geometry.local_num_kq_heads
         d_k = self.head_k_dim
@@ -842,7 +835,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         local_num_kq_heads = self.tp_head_geometry.local_num_kq_heads
         has_conv_bias = self.conv1d.bias is not None
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
-        seq_along_lane = self._resolve_seq_along_lane_pool(vllm_config)
+        seq_along_lane = self._seq_along_lane_pool
         parallel_config = vllm_config.parallel_config
         interleave_size = parallel_config.cp_kv_cache_interleave_size
         if not isinstance(interleave_size, int) or interleave_size <= 0:

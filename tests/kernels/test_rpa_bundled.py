@@ -374,7 +374,7 @@ def test_bundled_matches_layer_major(mode, kv_layout, scenario):
 @pytest.mark.parametrize(("mode", "kv_layout"), _KERNEL_CASES)
 def test_bundled_donation_chain(mode, kv_layout):
     """Verifies that sequentially chaining `block_major=True` attention calls
-    across layers preserves in-place donation and layer-major parity.
+    across layers under `donate_argnums=(0,)` preserves layer-major parity.
     """
     _require_tpu()
     c = _cfg(mode)
@@ -493,7 +493,7 @@ def test_bundled_does_not_touch_other_layers(mode, kv_layout):
 
 
 # ---------------------------------------------------------------------------
-# attention-interface parity: non-default scale / soft-cap / causal mask
+# non-default scale / soft-cap / causal mask parity
 # ---------------------------------------------------------------------------
 
 

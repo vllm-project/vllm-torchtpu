@@ -416,12 +416,13 @@ class KVCacheManager:
                     attn_module.attn_type == AttentionType.DECODER
                     and attn_module.head_size == 64
                     and is_seq_along_lane_vllm_layout(
-                        self.runner.cache_config.get_resolved_kv_cache_layout()
+                        resolved_layout
+                        := self.runner.cache_config.get_resolved_kv_cache_layout()
                     )
                 ):
                     raise NotImplementedError(
                         f"Layer {layer_name} has head_dim==64, which the "
-                        "SEQ_ALONG_LANE (VLLM_KV_CACHE_LAYOUT=HND) RPA kernel "
+                        f"SEQ_ALONG_LANE ({resolved_layout.name}) RPA kernel "
                         "does not implement. Use VLLM_KV_CACHE_LAYOUT=NHD."
                     )
                 if (

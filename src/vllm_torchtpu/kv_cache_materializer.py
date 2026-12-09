@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+import vllm.v1.worker.utils as vllm_worker_utils
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     EncoderOnlyAttentionSpec,
@@ -419,10 +420,10 @@ def attention_backend_page_geometry(
     Callers outside an active vLLM config context must enter
     `set_current_vllm_config` first so the backend resolves the KV cache layout.
     """
-    from vllm.v1.worker.utils import select_common_block_size
-
     block_size = (
-        select_common_block_size(spec.block_size, [attn_backend], [spec])
+        vllm_worker_utils.select_common_block_size(
+            spec.block_size, [attn_backend], [spec]
+        )
         if kernel_block_size is None
         else kernel_block_size
     )

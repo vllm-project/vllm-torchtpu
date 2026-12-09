@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 import os
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import jax.numpy as jnp
@@ -1075,6 +1076,9 @@ def test_seq_along_lane_helpers_recognize_blhnc_and_lbhnc(monkeypatch):
     )
     from vllm_torchtpu.layers.core import gdn_attention
 
+    unset_cfg = cast(
+        Any, SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=None))
+    )
     for val, expected in [
         ("HND", True),
         ("LBHNC", True),
@@ -1086,8 +1090,8 @@ def test_seq_along_lane_helpers_recognize_blhnc_and_lbhnc(monkeypatch):
     ]:
         monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", val)
         assert attn_adapter.is_seq_along_lane_vllm_config(None) is expected
-        assert tpu_connector._raiden_seq_on_lane_layout() is expected
-        assert raiden_pd_validation._raiden_seq_on_lane_layout() is expected
+        assert tpu_connector._raiden_seq_on_lane_layout(unset_cfg) is expected
+        assert raiden_pd_validation._raiden_seq_on_lane_layout(unset_cfg) is expected
 
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BOGUS")
     with pytest.raises(ValueError, match="Unknown VLLM_KV_CACHE_LAYOUT"):
