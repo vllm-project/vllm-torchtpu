@@ -27,7 +27,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 # TODO: Remove this after jax dependency is removed
 import jax
@@ -87,7 +87,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -263,6 +263,8 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_device, synchronize_te
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+    from vllm_torchtpu.distributed.host_allreduce import HostMaxAllReduce
 
 
 @dataclass
@@ -784,6 +786,9 @@ class TPUModelRunner(GPUModelRunner):
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
+    # The DP step reducer, decided on the first step (_dp_step_max): the
+    # shared-memory reducer, or False for the gloo all-reduce.
+    _dp_step_reduce: "HostMaxAllReduce | Literal[False] | None" = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
@@ -4417,6 +4422,40 @@ class TPUModelRunner(GPUModelRunner):
             start_index += len(counts)
         return rows
 
+    def _dp_step_max(
+        self, t: torch.Tensor, cpu_group: torch.distributed.ProcessGroup
+    ) -> torch.Tensor:
+        """Element-wise max of `t` over the DP group, once per step.
+
+        With `dp_step_shared_memory_allreduce` on, a one-host group reduces
+        through shared memory instead of gloo's loopback round trips on every
+        rank's serving thread, on the path to the step's first device program.
+        The group is always the DP group's CPU group, so it is chosen once.
+        """
+        if self._dp_step_reduce is None:
+            reducer: HostMaxAllReduce | Literal[False] = False
+            if model_features.current().dp_step_shared_memory_allreduce:
+                from torch.distributed.constants import default_pg_timeout
+
+                from vllm_torchtpu.distributed import host_allreduce
+
+                if host_allreduce.usable(cpu_group):
+                    reducer = host_allreduce.HostMaxAllReduce(
+                        cpu_group, t.numel(), default_pg_timeout.total_seconds()
+                    )
+                logger.info_once(
+                    "DP step metadata all-reduce over %d ranks: %s",
+                    torch.distributed.get_world_size(cpu_group),
+                    "shared memory" if reducer else "gloo (not one x86 host)",
+                )
+            self._dp_step_reduce = reducer
+        if self._dp_step_reduce is False:
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.MAX, group=cpu_group
+            )
+            return t
+        return self._dp_step_reduce(t)
+
     def _dp_coordinated_step(
         self,
         local_num_tokens: int,
@@ -4454,9 +4493,7 @@ class TPUModelRunner(GPUModelRunner):
             dtype=torch.int64,
             device="cpu",
         )
-        torch.distributed.all_reduce(
-            t, op=torch.distributed.ReduceOp.MAX, group=dp_group.cpu_group
-        )
+        t = self._dp_step_max(t, dp_group.cpu_group)
         bucket = _get_padded_token_len(self.num_tokens_paddings, int(t[0].item()))
         # Spec-decode draft forwards size themselves off the step's DP-wide
         # max per-chunk request count (see DFlashProposer), riding this same
