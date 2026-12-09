@@ -273,9 +273,14 @@ def _o_proj_e4m3_rotated(
     q: jax.Array, r: jax.Array, rank: jax.Array, w: jax.Array, s: jax.Array
 ) -> jax.Array:
     """`_o_proj_e4m3` of the all-to-all's blocks in source-rank order, for a
-    replicated weight (block j rank (rank + j) % TP's): one Pallas pass
-    rotates and rescales the rows (the same bits as `_rotate_blocks` +
-    `_o_proj_e4m3`'s rescale, without XLA's gather and its spill)."""
+    replicated weight (block j is rank (rank + j) % TP's). Where the rows
+    tile, one Pallas pass rotates and rescales them (the same bits as the
+    gather + `_o_proj_e4m3`'s rescale, without XLA's gather and its spill)."""
+    if sp_quant_rows.rescale_rotated_tile(q.shape[1], q.shape[2]) is None:
+        msa_fp4.k29_route("sp_rescale_rotated", False, q.shape, "rows not tileable")
+        blocks = q.shape[0]
+        order = (jnp.arange(blocks, dtype=jnp.int32) + jnp.reshape(rank, ())) % blocks
+        return _o_proj_e4m3(q[order], r[order], w, s)
     msa_fp4.k29_route("sp_rescale_rotated", True, q.shape)
     top = jnp.max(r, axis=0)
     q = sp_quant_rows.rescale_rotated(q, r, rank)
@@ -343,10 +348,8 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
             # The weight is the op's first reader of o_proj's parameters, as in
             # the plain trace (placeholders follow first use; shape_variants
             # compares).
-            tile = sp_quant_rows.rescale_rotated_tile(rows // tp, k)
-            if _replicated(o_proj, tp) and tile is not None:
+            if _replicated(o_proj, tp):
                 return _o_proj_e4m3_rotated_op(q, r, _rank(), w, o_proj.weight_scale)
-            q, r = order(q), order(r)
             return _o_proj_e4m3_op(q, r, w, o_proj.weight_scale)
         # Piece i: row block i of every destination's shard.
         q = q.view(tp, pieces, -1, k)
