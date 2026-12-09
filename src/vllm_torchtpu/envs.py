@@ -2499,6 +2499,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # API server: prime each request's output detokenizer with the prompt's
     # last 4-24 tokens instead of the whole prompt (detokenizer_suffix.py).
     # Exact; a prompt that ends inside a character keeps the full prime.
+    # Takes precedence over VLLM_TPU_DETOK_PRIME_TOKENS.
     "VLLM_TPU_DETOK_SUFFIX_PRIME": env_bool("VLLM_TPU_DETOK_SUFFIX_PRIME"),
     # Recent prompts whose ids a new prompt reuses up to the last added token
     # they share (segment_tokenize.py). 0 keeps no prompts: every prompt is
@@ -2517,6 +2518,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR", ""
     ),
     # API server: prime the detokenizer with this many prompt-tail tokens; 0 = off.
+    # Ignored when VLLM_TPU_DETOK_SUFFIX_PRIME is set (detok_prime.py).
     "VLLM_TPU_DETOK_PRIME_TOKENS": env_int("VLLM_TPU_DETOK_PRIME_TOKENS", 32),
     # Engine core: the number of recent prompts whose block hashes a new prompt
     # reuses for the blocks it shares with them (core/block_hash_reuse.py).
