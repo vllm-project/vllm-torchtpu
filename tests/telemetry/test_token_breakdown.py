@@ -1194,3 +1194,46 @@ def test_inplace_tier1_reuse_and_stale_verified_match_rejection():
         p4_edited + [29, 30, 31, 32], block_size=4
     )
     assert tracker._tier1_total_tokens == len(p4_edited) + 4
+
+
+def test_boundary_block_guard_and_mark_turn_dropped_avoids_false_routing_loss():
+    """Boundary-block check guards reuse; dropped turns avoid false routing_loss."""
+    tracker = SessionTurnTracker(block_size=4, turn_markers=_CHATML_MARKERS)
+    p1 = [1, 2, 3, 4, 5, 6, 7, 8]
+    o1 = [9, 10, 11, 12]
+    tracker.record_turn_completion("s-guard", p1, o1, turn_id=1)
+
+    # Craft a prompt matching the 5-field fingerprint (len, first, mid, last, turn_id)
+    # of a clean Turn 2 prompt, but altering a token in the boundary block [8..12).
+    p2_clean = p1 + o1 + [13, 14, 15, 16]
+    tracker.classify_prefill(
+        p2_clean, num_cached_tokens=8, session_id="s-guard", turn_id=2
+    )
+    p2_colliding = list(p2_clean)
+    p2_colliding[10] = 777  # inside boundary block [8..12), not first/mid/last
+    hashes, reused = tracker.record_turn_completion(
+        "s-guard", p2_colliding, [17, 18, 19, 20], turn_id=2
+    )
+    assert reused == 2
+    assert hashes == compute_rolling_block_hashes(
+        p2_colliding + [17, 18, 19, 20], block_size=4
+    )
+    t1 = tracker.tier1.peek("s-guard")
+    assert t1 is not None
+    assert list(t1.tokens) == p2_colliding + [17, 18, 19, 20]
+
+    # Simulate Turn 3 finish being dropped: Turn 4 must NOT misclassify as routing_loss,
+    # and once Turn 4 completes, Turn 5 resumes normal multi-turn attribution.
+    tracker.mark_turn_dropped("s-guard")
+    p4 = p2_colliding + [17, 18, 19, 20, 21, 22, 23, 24]
+    b4 = tracker.classify_prefill(
+        p4, num_cached_tokens=8, session_id="s-guard", turn_id=4
+    )
+    assert b4 == TokenBreakdown(cache_hit=8, new_input=len(p4) - 8)
+    tracker.record_turn_completion("s-guard", p4, [25, 26, 27, 28], turn_id=4)
+
+    p5 = p4 + [25, 26, 27, 28, 29, 30, 31, 32]
+    b5 = tracker.classify_prefill(
+        p5, num_cached_tokens=16, session_id="s-guard", turn_id=5
+    )
+    assert b5 == TokenBreakdown(cache_hit=16, affinity_honored_eviction=12, new_input=4)

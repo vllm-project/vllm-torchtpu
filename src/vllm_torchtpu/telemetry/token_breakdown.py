@@ -15,9 +15,6 @@
 
 from __future__ import annotations
 
-import itertools
-import operator
-import time
 from array import array
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -235,63 +232,36 @@ class _VerifiedPrefixMatch:
     turn_id: int | None
 
 
-_GIL_YIELD_BLOCK_STRIDE = 256
-_TOKEN_EXTEND_CHUNK = 8192
-
-
-def _extend_token_array(
-    dest: array,
-    src: Sequence[int],
-    *,
-    start: int = 0,
-) -> None:
-    """Append `src[start:]` to `dest` in bounded chunks so long copies yield the GIL."""
-    total = len(src)
-    if start >= total:
-        return
-    remaining = total - start
-    if remaining <= _TOKEN_EXTEND_CHUNK:
-        dest.extend(src if start == 0 else src[start:])
-        return
-    if isinstance(src, array):
-        for pos in range(start, total, _TOKEN_EXTEND_CHUNK):
-            if pos > start:
-                time.sleep(0)
-            dest.extend(src[pos : pos + _TOKEN_EXTEND_CHUNK])
-        return
-    it = iter(src) if start == 0 else itertools.islice(src, start, None)
-    pos = start
-    while pos < total:
-        if pos > start:
-            time.sleep(0)
-        dest.extend(itertools.islice(it, _TOKEN_EXTEND_CHUNK))
-        pos += _TOKEN_EXTEND_CHUNK
-
-
-def _find_first_mismatch_zero_copy(
-    prior_tokens: Sequence[int],
+def _find_first_mismatch_chunked(
+    prior_tokens: array,
     prompt_token_ids: Sequence[int],
     limit: int,
-    chunk_size: int,
+    block_size: int,
 ) -> int | None:
-    """Return first index in `[0, limit)` where sequences differ, without copies."""
+    """Return first mismatch index in `[0, limit)` via chunked array compares."""
     if limit <= 0:
         return None
-    it_a = iter(prior_tokens)
-    it_b = iter(prompt_token_ids)
-    ne = operator.ne
-    islice = itertools.islice
-    pos = 0
-    while pos < limit:
-        if pos > 0:
-            time.sleep(0)
-        step = min(chunk_size, limit - pos)
-        if any(map(ne, islice(it_a, step), islice(it_b, step))):
-            for idx in range(pos, pos + step):
-                if prior_tokens[idx] != prompt_token_ids[idx]:
-                    return idx
+    is_arr = isinstance(prompt_token_ids, array)
+    chunk_size = max(block_size * 64, 4096)
+    for chunk_start in range(0, limit, chunk_size):
+        chunk_end = min(chunk_start + chunk_size, limit)
+        chunk_arr = (
+            prompt_token_ids[chunk_start:chunk_end]
+            if is_arr
+            else array("q", prompt_token_ids[chunk_start:chunk_end])
+        )
+        if chunk_arr != prior_tokens[chunk_start:chunk_end]:
+            for rel in range(0, chunk_end - chunk_start, block_size):
+                rel_end = min(rel + block_size, chunk_end - chunk_start)
+                if (
+                    chunk_arr[rel:rel_end]
+                    != prior_tokens[chunk_start + rel : chunk_start + rel_end]
+                ):
+                    for offset in range(rel, rel_end):
+                        if chunk_arr[offset] != prior_tokens[chunk_start + offset]:
+                            return chunk_start + offset
+                    break
             break
-        pos += step
     return None
 
 
@@ -455,9 +425,7 @@ def _compute_rolling_hashes_array(
     else:
         prev_hash = hash((1, cache_key)) if cache_key is not None else 0
     is_tuple = isinstance(tokens, tuple)
-    for offset, blk_idx in enumerate(range(reuse, num_blocks)):
-        if offset > 0 and (offset & (_GIL_YIELD_BLOCK_STRIDE - 1)) == 0:
-            time.sleep(0)
+    for blk_idx in range(reuse, num_blocks):
         start = blk_idx * block_size
         chunk = (
             tokens[start : start + block_size]
@@ -526,6 +494,7 @@ class SessionTurnTracker:
         self._verified_match_len: BoundedLRU[str, _VerifiedPrefixMatch] = BoundedLRU(
             tier1_maxsize
         )
+        self._dropped_sessions: BoundedLRU[str, bool] = BoundedLRU(tier2_maxsize)
         self._tier1_total_tokens: int = 0
         self._tier2_total_blocks: int = 0
 
@@ -598,6 +567,12 @@ class SessionTurnTracker:
         if session_id:
             self._verified_match_len.pop(session_id)
 
+    def mark_turn_dropped(self, session_id: str | None) -> None:
+        """Record a dropped turn so the next turn is not mislabelled as routing_loss."""
+        if session_id:
+            self._verified_match_len.pop(session_id)
+            self._dropped_sessions.put(session_id, True)
+
     def _lookup_prior(
         self, session_id: str | None, parent_session_id: str | None
     ) -> tuple[_Tier1State | None, _Tier2State | None, str | None]:
@@ -633,6 +608,14 @@ class SessionTurnTracker:
         hit = min(max(int(num_cached_tokens), 0), total)
         if total == 0:
             return TokenBreakdown()
+
+        if session_id and self._dropped_sessions.peek(session_id):
+            self._verified_match_len.pop(session_id)
+            return TokenBreakdown(
+                cache_hit=hit,
+                new_input=total - hit,
+                parent_session_id=parent_session_id,
+            )
 
         t1, t2, used_parent = self._lookup_prior(session_id, parent_session_id)
         prior_turn_id = (
@@ -722,9 +705,8 @@ class SessionTurnTracker:
         if prior.cache_key != cache_key:
             diverge_idx = 0
         else:
-            chunk_size = max(self.block_size * 64, 4096)
-            diverge_idx = _find_first_mismatch_zero_copy(
-                prior.tokens, prompt_token_ids, limit, chunk_size
+            diverge_idx = _find_first_mismatch_chunked(
+                prior.tokens, prompt_token_ids, limit, self.block_size
             )
 
         if session_id:
@@ -787,8 +769,6 @@ class SessionTurnTracker:
             is_tuple = isinstance(prompt_token_ids, tuple)
             prior_hashes = prior.block_hashes
             for blk_idx in range(max_blk):
-                if blk_idx > 0 and (blk_idx & (_GIL_YIELD_BLOCK_STRIDE - 1)) == 0:
-                    time.sleep(0)
                 start = blk_idx * bs
                 chunk = (
                     prompt_token_ids[start : start + bs]
@@ -935,8 +915,6 @@ class SessionTurnTracker:
         is_tuple = isinstance(prompt_token_ids, tuple)
         matched_tokens = 0
         for blk_idx in range(num_blocks):
-            if blk_idx > 0 and (blk_idx & (_GIL_YIELD_BLOCK_STRIDE - 1)) == 0:
-                time.sleep(0)
             start = blk_idx * bs
             chunk = (
                 prompt_token_ids[start : start + bs]
@@ -1030,28 +1008,42 @@ class SessionTurnTracker:
             and prompt_len > 0
             and prompt_token_ids is not prior_t1.tokens
         )
+        prior_t1_popped = False
         if can_reuse_t1 and prior_t1 is not None:
+            if matched_len is not None and matched_len > 0:
+                cand_reuse = min(matched_len, prior_t1_old_len, prompt_len)
+                chk_start = ((cand_reuse - 1) // bs) * bs
+                chk_arr = (
+                    prompt_token_ids[chk_start:cand_reuse]
+                    if isinstance(prompt_token_ids, array)
+                    else array("q", prompt_token_ids[chk_start:cand_reuse])
+                )
+                if chk_arr != prior_t1.tokens[chk_start:cand_reuse]:
+                    matched_len = None
             if matched_len is None:
                 limit_cmp = min(prior_t1_old_len, prompt_len)
-                div = _find_first_mismatch_zero_copy(
-                    prior_t1.tokens,
-                    prompt_token_ids,
-                    limit_cmp,
-                    max(bs * 64, 4096),
+                div = _find_first_mismatch_chunked(
+                    prior_t1.tokens, prompt_token_ids, limit_cmp, bs
                 )
                 matched_len = div if div is not None else limit_cmp
             reuse_len = min(matched_len, prior_t1_old_len, prompt_len)
+            # Detach before mutating arrays in place so mid-update exceptions
+            # never leave partially mutated state inside `self.tier1`.
+            if session_id:
+                self.tier1.pop(session_id)
+            self._tier1_total_tokens -= prior_t1_old_len
+            prior_t1_popped = True
             full_tokens = prior_t1.tokens
             if reuse_len < len(full_tokens):
                 del full_tokens[reuse_len:]
-            _extend_token_array(full_tokens, prompt_token_ids, start=reuse_len)
+            if reuse_len < prompt_len:
+                full_tokens.extend(prompt_token_ids[reuse_len:])
             if output_token_ids:
-                _extend_token_array(full_tokens, output_token_ids)
+                full_tokens.extend(output_token_ids)
         else:
-            full_tokens = array("q")
-            _extend_token_array(full_tokens, prompt_token_ids)
+            full_tokens = array("q", prompt_token_ids)
             if output_token_ids:
-                _extend_token_array(full_tokens, output_token_ids)
+                full_tokens.extend(output_token_ids)
 
         if (
             prior_t1 is not None
@@ -1067,7 +1059,8 @@ class SessionTurnTracker:
                 bs,
                 start_block=reused_blocks,
                 cache_key=cache_key,
-                reuse_hashes=prior_t1.block_hashes,
+                reuse_hashes=prior_t1.block_hashes if prior_t1_popped else None,
+                prefix_hashes=() if prior_t1_popped else prior_t1.block_hashes,
             )
         elif (
             prior_t2 is not None
@@ -1090,14 +1083,14 @@ class SessionTurnTracker:
             )
 
         owner_tag = session_id or "_stateless"
-        for idx, blk_hash in enumerate(full_hashes_arr[reused_blocks:]):
-            if idx > 0 and (idx & 511) == 0:
-                time.sleep(0)
+        for blk_hash in full_hashes_arr[reused_blocks:]:
             self.cross_session.put(blk_hash, owner_tag)
 
         full_hashes = tuple(full_hashes_arr) if return_hashes else ()
         if not session_id:
             return full_hashes, reused_blocks
+
+        self._dropped_sessions.pop(session_id)
 
         reply_start_idx = _detect_reply_start_idx(prompt_token_ids, self.turn_markers)
         verified_prefix = matched_len if matched_len is not None else reused_blocks * bs
@@ -1122,7 +1115,7 @@ class SessionTurnTracker:
         if popped_t2 is not None:
             self._tier2_total_blocks -= len(popped_t2.block_hashes)
 
-        if prior_t1 is not None:
+        if prior_t1 is not None and not prior_t1_popped:
             self._tier1_total_tokens -= prior_t1_old_len
 
         new_state = _Tier1State(
