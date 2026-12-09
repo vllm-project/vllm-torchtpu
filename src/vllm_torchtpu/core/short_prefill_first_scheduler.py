@@ -26,7 +26,13 @@ the same; only the order of prompt chunks changes.
 
 Enable with:
     TPU_SHORT_PREFILL_FIRST_TOKENS=2048
+
+TPU_SHORT_PREFILL_MAX_WAIT_S=<seconds> bounds the starvation of long prompts:
+while a longer prompt (waiting, or a running prefill chunk) has been in the
+system longer than that, no short prompt is promoted and the step is plain
+FCFS, so the old prompt gets the whole budget until it is under the bound.
 """
+import time
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -49,6 +55,7 @@ class ShortPrefillFirstScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.short_prompt_tokens = envs.TPU_SHORT_PREFILL_FIRST_TOKENS
+        self.short_max_wait_s = float(envs.TPU_SHORT_PREFILL_MAX_WAIT_S)
         self.decode_before_prefill = envs.TPU_DECODE_BEFORE_PREFILL
         self._running_prefill_budget: int | None = None
         self._uncached_by_request: dict[str, int | None] = {}
@@ -114,6 +121,8 @@ class ShortPrefillFirstScheduler(AsyncScheduler):
         ):
             return []
         self._forget_requests_that_left_waiting()
+        if self.short_max_wait_s > 0 and self._long_prompt_overdue():
+            return []
         free_slots = (
             self.max_num_running_reqs
             - len(self.running)
@@ -141,6 +150,21 @@ class ShortPrefillFirstScheduler(AsyncScheduler):
         for request in reversed(short):
             waiting.prepend_request(request)
         return short
+
+    def _long_prompt_overdue(self) -> bool:
+        """Whether a prompt longer than the short threshold, waiting or in
+        mid-prefill, has been in the system past TPU_SHORT_PREFILL_MAX_WAIT_S."""
+        deadline = time.time() - self.short_max_wait_s
+        for request in self.running:
+            if request.is_prefill_chunk and request.arrival_time < deadline:
+                return True
+        for request in self.waiting:
+            if request.arrival_time >= deadline:
+                break  # FCFS order: every later request is younger
+            uncached = self._uncached_tokens(request)
+            if uncached is None or uncached > self.short_prompt_tokens:
+                return True
+        return False
 
     def _forget_requests_that_left_waiting(self) -> None:
         waiting = {request.request_id for request in self.waiting}
