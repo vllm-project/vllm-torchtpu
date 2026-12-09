@@ -516,6 +516,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_PLANT_COMPILE_FAILURE: int = -1
     VLLM_TPU_W0_MARKER_DIR: str = "/tmp/vllm_tpu_w0_markers"
     VLLM_TPU_W0_PLANT_FAULT: str = ""
+    VLLM_TPU_W0_MIN_LIVE: int = 33
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3395,6 +3396,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fill_over, fin, nonfinite, rowfinite) in that rank's summary on that
     # served step, as run-time data. Unset or empty: off.
     "VLLM_TPU_W0_PLANT_FAULT": lambda: os.getenv("VLLM_TPU_W0_PLANT_FAULT", "").strip(),
+    # q38 W0: the fewest live requests of a step W0 takes, 1 to 64 (the step is
+    # the 256-row bucket at any live count); unset: 33, more than half the
+    # bucket.
+    "VLLM_TPU_W0_MIN_LIVE": env_int("VLLM_TPU_W0_MIN_LIVE", 33),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

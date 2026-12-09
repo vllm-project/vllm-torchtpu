@@ -401,8 +401,10 @@ def classify(
     context_lens,
     hooks,
     max_tokens: int = _MAX_TOKENS,
+    min_live: int = _MAX_REQS // 2 + 1,
 ) -> tuple[str, str | None]:
-    """("E", None) for a step W0 takes, else ("stock", reason)."""
+    """("E", None) for a step W0 takes, else ("stock", reason). A uniform
+    step of ``min_live`` requests or more runs in the full bucket."""
     if hooks:
         return "stock", "debug_hook"
     kind, reason = w0_standin.classify(
@@ -414,6 +416,8 @@ def classify(
         embeds=embeds,
         max_tokens=max_tokens,
     )
+    if kind in ("E", "Lo"):
+        kind = "E" if len(rows) >= min_live else "Lo"
     if kind == "Lo":
         return "stock", "low_rows"
     if kind == "E" and any(int(c) <= 0 for c in context_lens):
@@ -1426,6 +1430,8 @@ class W0:
     # check, on rank 0's first serving report.
     capacity_desc: tuple | None = None
     capacity_sent: bool = False
+    # The fewest live requests of a step W0 takes (``VLLM_TPU_W0_MIN_LIVE``).
+    min_live: int = _MAX_REQS // 2 + 1
 
     @property
     def reports(self) -> bool:
@@ -1479,6 +1485,12 @@ class W0:
             why.append("DP lockstep (the token bucket hook is the DP bucket)")
         if runner.parallel_config.pipeline_parallel_size != 1:
             why.append("pipeline parallel")
+        from vllm_torchtpu.core.w0_core import min_live_of
+
+        try:
+            self.min_live = min_live_of()
+        except ValueError as e:
+            why.append(str(e))
         if why:
             msg = f"{ENV}={envs.VLLM_TPU_W0!r} set but W0 cannot arm: {'; '.join(why)}"
             if self.schedule.strict:
@@ -1868,7 +1880,8 @@ class W0:
             "engine's pool; outputs %s; limits %s; HBM %s; weights %s; host pack "
             "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
             "pool %s; sink %s; GDN page rows: state %d, conv %d; counters' "
-            "liveness %s; capacity %s (a step it refuses is stock's on every rank)",
+            "liveness %s; capacity %s (a step it refuses is stock's on every rank); "
+            "live %d to %d requests (VLLM_TPU_W0_MIN_LIVE)",
             self.mode,
             dataclasses.asdict(self.schedule),
             type(program).__name__,
@@ -1903,6 +1916,8 @@ class W0:
             else f"marker: meta row 0 lane {program.marker[0]} = {program.marker[1]} "
             "every step, and lanes 0-1 upper bounds",
             program.capacity_form,
+            self.min_live,
+            _MAX_REQS,
         )
 
     def _publish_compile_failures(self) -> None:
@@ -2296,6 +2311,7 @@ class W0:
             context_lens=ctx,
             hooks=debug_hooks_on(),
             max_tokens=int(runner.max_num_tokens),
+            min_live=self.min_live,
         )
         phase = "serving" if runner.__dict__.get("warmup_done", False) else "warmup"
         # Serve mode: the core's flag, set by its schedule() wrapper on the

@@ -582,7 +582,9 @@ def test_capacity_refusal_is_agreed_and_the_next_step_enters(check):
             scheduled_new_reqs=[],
         )
         flags.append(core.decide(so))
-    assert flags == ([None, ("serve", 1)] if check else [("serve", 1), ("serve", 2)])
+    assert flags == (
+        [None, ("serve", 1, 64)] if check else [("serve", 1, 64), ("serve", 2, 64)]
+    )
 
     def body(r, cpu, program):
         w = agree._w0(r, cpu)

@@ -224,7 +224,8 @@ def _run_step(ws, so, entered=None, sticky=None, before=None, rows=None):
 
 
 @pytest.fixture(scope="module")
-def vllm_config():
+def vllm_config(tmp_path_factory):
+    from transformers import LlamaConfig
     from vllm.config import (
         CacheConfig,
         DeviceConfig,
@@ -237,7 +238,16 @@ def vllm_config():
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import init_none_hash
 
-    os.environ["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
+    model = tmp_path_factory.mktemp("tiny-llama")
+    LlamaConfig(
+        vocab_size=128,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        max_position_embeddings=4096,
+    ).save_pretrained(model)
     config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=64,
@@ -245,9 +255,15 @@ def vllm_config():
             max_model_len=4096,
             enable_chunked_prefill=True,
             is_encoder_decoder=False,
+            # The AsyncScheduler class is built directly (_sched_cls).
+            async_scheduling=False,
         ),
         model_config=ModelConfig(
-            model="facebook/opt-125m", dtype="float16", seed=42, max_model_len=4096
+            model=str(model),
+            tokenizer=str(model),
+            dtype="float16",
+            skip_tokenizer_init=True,
+            max_model_len=4096,
         ),
         cache_config=CacheConfig(
             block_size=BS,
@@ -344,13 +360,16 @@ def _mro(so, report=None, accept=None):
         [7] * ((1 + (K if accept is None else accept(i))) if decode else 1)
         for i in range(len(ids))
     ]
+    kw = {}
+    if "req_id_to_index" in {f.name for f in dataclasses.fields(ModelRunnerOutput)}:
+        kw["req_id_to_index"] = {r: i for i, r in enumerate(ids)}
     out = ModelRunnerOutput(
         req_ids=ids,
-        req_id_to_index={r: i for i, r in enumerate(ids)},
         sampled_token_ids=toks,
         logprobs=None,
         prompt_logprobs_dict={},
         pooler_output=[],
+        **kw,
     )
     out.w0 = report
     return out
@@ -426,9 +445,9 @@ def test_t1_planted_fault_on_one_rank_fails_the_step(
     so3 = s.schedule()
     r3 = _run_step(ws, so3, entered[2], sticky)
     assert [so.w0 for so in (so1, so2, so3)] == [
-        ("serve", 1),
-        ("serve", 2),
-        ("serve", 3),
+        ("serve", 1, 64),
+        ("serve", 2, 64),
+        ("serve", 3, 64),
     ]
     assert entered[:3] == [set(range(WORLD))] * 3
     rep2 = _report(r2)
@@ -785,13 +804,13 @@ def test_t5_decision():
     assert c.decide(_so([100] * 65)) is None
     flags = [c.decide(_so([100] * n)) for n in (33, 64, 40, 40, 40, 40, 40)]
     assert flags == [
-        ("shadow", 1),
-        ("shadow", 2),
-        ("serve", 3),
-        ("serve", 4),
-        ("shadow", 5),
-        ("serve", 6),
-        ("serve", 7),
+        ("shadow", 1, 64),
+        ("shadow", 2, 64),
+        ("serve", 3, 64),
+        ("serve", 4, 64),
+        ("shadow", 5, 64),
+        ("serve", 6, 64),
+        ("serve", 7, 64),
     ]
     ids = [f"q{i}" for i in range(40)]
     assert c.decide(_so([100] * 40, rows={ids[3]: 1})) is None
@@ -802,12 +821,48 @@ def test_t5_decision():
     seen.clear()
     so = _so([262136] * 39 + [1000], new=(ids[39],))
     assert (
-        c.decide(so) == ("serve", 8)
+        c.decide(so) == ("serve", 8, 64)
         and sorted(seen[0])[-1] == 262136
         and 1000 in seen[0]
     )
     so.scheduled_encoder_inputs = {ids[0]: [0]}
     assert c.decide(so) is None
+
+
+def test_min_live_knob_core_and_ranks(monkeypatch):
+    """``VLLM_TPU_W0_MIN_LIVE``: at 20 a 24-live step is W0's on the core and on
+    the ranks, a 19-live step stock's; unset (33), a 24-live step is stock's."""
+    monkeypatch.delenv("VLLM_TPU_W0_MIN_LIVE", raising=False)
+    assert w0_core.min_live_of() == 33
+    monkeypatch.setenv("VLLM_TPU_W0_MIN_LIVE", "0")
+    with pytest.raises(ValueError):
+        w0_core.min_live_of()
+    monkeypatch.setenv("VLLM_TPU_W0_MIN_LIVE", "20")
+    assert w0_core.min_live_of() == 20
+    flags = {}
+    for knob in (20, 33):
+        c = w0_core.Core(Schedule(first=0, every=0, readback=0), min_live=knob)
+        c.armed, c.capacity = True, (lambda ctx: "")
+        flags[knob] = [c.decide(_so([100] * n)) for n in (24, 19)]
+    assert flags == {20: [("serve", 1, 64), None], 33: [None, None]}
+    got = {}
+    for knob in (20, 33):
+        w = _w0(0, world=1)
+        w.tp, w.summary_order, w.min_live = None, (0,), knob
+        w._step = lambda *a, **k: ("m", "s", "x", "sel", torch.zeros(1, 16))
+        so = _so([100] * 24)
+        so.w0 = ("serve", 1, 64)
+        so.total_num_scheduled_tokens = 96
+        runner = _runner(so)
+        w.decide(runner, so, 1)
+        rows = 256 if runner._w0_e_step else 96
+        got[knob] = (
+            w.try_forward(runner, torch.zeros(rows), torch.zeros(rows), None, None, {})[
+                0
+            ],
+            dict(w.counts["serving"]),
+        )
+    assert got == {20: (True, {"served": 1}), 33: (False, {"stock:low_rows": 1})}
 
 
 def test_t5b_plant_is_data_and_a_branch_is_not():
@@ -852,7 +907,7 @@ def test_t6_report_missing_or_mismatched_fails_the_step(vllm_config, core, repor
     ws = [_w0(r) for r in range(WORLD)]
     _arm(s, ws, core)
     so = s.schedule()
-    assert so.w0 == ("serve", 1)
+    assert so.w0 == ("serve", 1, 64)
     rep = None if report == "missing" else w0_core.W0Report(seq=7, ran=True, armed=True)
     errs = _errors(s.update_from_output(so, _mro(so, rep)))
     assert len(errs) == LIVE and all(v == [(True, [])] for v in errs.values())
@@ -1012,7 +1067,7 @@ def _shadow_run(ws, plan, cpu_timeout=60):
     flagged), every rank; returns both steps' results by rank."""
     ids = [f"q{i}" for i in range(LIVE)]
     sos = [_so([100] * LIVE) for _ in range(2)]
-    for so, flag in zip(sos, (("shadow", 1), ("serve", 2))):
+    for so, flag in zip(sos, (("shadow", 1, 64), ("serve", 2, 64))):
         so.w0 = flag
         so.total_num_scheduled_tokens = 4 * LIVE
     out = []
