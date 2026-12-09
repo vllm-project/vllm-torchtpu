@@ -449,15 +449,19 @@ class _ToyFusedDraft:
     `_MtpFusedLoop` does while it traces, so step 0's top-k rows are the rows
     the later steps read."""
 
-    def __init__(self, world, proposer, num_steps):
+    def __init__(self, world, proposer, num_steps, from_fusion=False):
         self.world = world
         self.proposer = proposer
         self.num_steps = num_steps
+        # Step 0's hidden_states is the KV-only pass's fused rows.
+        self.from_fusion = from_fusion
         self.calls = 0
 
     def __call__(self, input_ids, positions, hidden_states, seq_lens):
         self.calls += 1
         tokens = []
+        if self.from_fusion:
+            hidden_states = hidden_states / FUSE
         for step in range(self.num_steps):
             if step > 0:
                 positions = positions + 1
@@ -471,6 +475,11 @@ class _ToyFusedDraft:
         return tuple(tokens)
 
 
+# The toy's "fusion" (embedding + eh_proj): a scale the toy layer undoes, so a
+# step 0 handed the target rows in place of the fused rows drafts differently.
+FUSE = 1.5
+
+
 class _ToyKvOnly:
     def __init__(self, world):
         self.world = world
@@ -480,7 +489,7 @@ class _ToyKvOnly:
         self.calls += 1
         placed = self.world.write(input_ids, positions, hidden_states)
         self.world.kv_only_rows_seen.append(len(placed))
-        return hidden_states
+        return hidden_states, hidden_states * FUSE
 
 
 class _Req:
@@ -639,6 +648,7 @@ def _run(
     topk_inplace: bool = True,
     fused: bool = False,
     fused_draft: bool = False,
+    fused_rows: bool = False,
 ):
     import torch._dynamo
 
@@ -710,11 +720,16 @@ def _run(
     proposer._mtp_kv_only_model = kv_only if two_pass else None
     proposer._mtp_kv_only_min_tokens = GATE if two_pass else 0
     fused_draft_program = _ToyFusedDraft(world, proposer, K)
+    fused_rows_program = _ToyFusedDraft(world, proposer, K, from_fusion=True)
     if fused_draft:
         # A two-pass chunk's steps 0..K-1 in one program.
         proposer._mtp_fused_draft = fused_draft_program
         proposer._mtp_fused_draft_sizes = None
         proposer._mtp_fused_draft_warm = False
+        # Step 0 from the KV-only pass's fused rows.
+        proposer._mtp_fused_draft_rows = fused_rows_program
+        proposer._mtp_fused_draft_rows_warm = False
+        proposer._mtp_fused_rows_on = fused_rows
 
     @contextlib.contextmanager
     def fake_forward_context(attn_metadata, *_a, **_k):
@@ -734,6 +749,7 @@ def _run(
         kv_only_calls=kv_only.calls,
         fused_calls=fused_loop.calls,
         fused_draft_calls=fused_draft_program.calls,
+        fused_rows_calls=fused_rows_program.calls,
     )
 
 
@@ -870,3 +886,37 @@ def test_fused_draft_fits(setup, rows, default_layout, expected):
         _dp_lockstep_enabled=lambda: setup.get("lockstep", False)
     )
     assert proposer._fused_draft_fits(object(), rows, default_layout) is expected
+
+
+@pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_fused_rows_match_the_single_pass(monkeypatch, mode, num_chunks):
+    """Step 0 started from the KV-only pass's fused rows (gathered at the
+    drafting rows) drafts and writes what the single full pass does."""
+    opts = dict(mode=mode, num_chunks=num_chunks)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    new = _run(monkeypatch, two_pass=True, fused_draft=True, fused_rows=True, **opts)
+    assert new.fused_rows_calls == 2 and new.fused_draft_calls == 0
+    assert new.drafts == ref.drafts
+    assert torch.equal(new.world.kv, ref.world.kv)
+    assert torch.equal(new.world.idx, ref.world.idx)
+    num_last = len(_CHUNK0 if num_chunks == 1 else _CHUNK1)
+    assert torch.equal(new.world.topk_buf[:num_last], ref.world.topk_buf[:num_last])
+
+
+def test_fused_rows_control_target_rows_differ(monkeypatch):
+    """Fault injection: a program that starts step 0 from the fused rows but
+    is handed the target rows drafts differently, so the equality above rests
+    on the proposer passing pass 1's fused rows."""
+    opts = dict(mode="sync", num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    real_call = _ToyKvOnly.__call__
+
+    def target_rows(self, input_ids, positions, hidden_states):
+        out, _ = real_call(self, input_ids, positions, hidden_states)
+        return out, hidden_states
+
+    monkeypatch.setattr(_ToyKvOnly, "__call__", target_rows)
+    bad = _run(monkeypatch, two_pass=True, fused_draft=True, fused_rows=True, **opts)
+    assert bad.fused_rows_calls == 2
+    assert bad.drafts != ref.drafts or not torch.equal(bad.world.kv, ref.world.kv)

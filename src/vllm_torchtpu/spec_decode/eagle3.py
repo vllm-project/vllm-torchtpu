@@ -362,9 +362,15 @@ class Eagle3Proposer:
         self._mtp_fused_draft: torch.nn.Module | None = None
         self._mtp_fused_draft_warm = False
         self._mtp_fused_draft_sizes: frozenset[int] | None = None
-        # Read at every propose; a bench arm turns it off to time the
-        # separate programs on the same requests.
+        # The same program with step 0 starting from the rows the KV-only pass
+        # fused (embedding and eh_proj not run again), and whether it has run.
+        self._mtp_fused_draft_rows: torch.nn.Module | None = None
+        self._mtp_fused_draft_rows_warm = False
+        # Read at every propose; a bench arm turns them off to time the
+        # separate programs, or the fused program without the fused rows, on
+        # the same requests.
         self._mtp_fused_draft_on = True
+        self._mtp_fused_rows_on = True
         self._int32_scalar_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         self._loop_attn_inputs_cache: dict[
             tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
@@ -503,11 +509,12 @@ class Eagle3Proposer:
                 self._mtp_fused_loop.vocab_parallel_argmax = with_device_vocab_start(
                     self._vocab_parallel_argmax, self.runner.device
                 )
-                if self._mtp_fused_draft is not None:
-                    # pyrefly: ignore[bad-argument-type]
-                    self._mtp_fused_draft.vocab_parallel_argmax = (
-                        self._mtp_fused_loop.vocab_parallel_argmax
-                    )
+                for program in (self._mtp_fused_draft, self._mtp_fused_draft_rows):
+                    if program is not None:
+                        # pyrefly: ignore[bad-argument-type]
+                        program.vocab_parallel_argmax = (
+                            self._mtp_fused_loop.vocab_parallel_argmax
+                        )
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -1083,9 +1090,12 @@ class Eagle3Proposer:
         toggles skip_topk while it traces (`_MtpFusedLoop`), so step 0's
         indexer writes the rows the later steps read in the same program.
         Built only where both programs it replaces are: the fused loop and the
-        KV-only pass.
+        KV-only pass. A second program of the same kind starts step 0 from the
+        rows pass 1 fused (`step0_from_fusion`), so the drafting rows' embedding
+        and eh_proj, with their two all-reduces, run once.
         """
         self._mtp_fused_draft = None
+        self._mtp_fused_draft_rows = None
         self._mtp_fused_draft_sizes = None
         if self._mtp_fused_loop is None or self._mtp_kv_only_model is None:
             return
@@ -1110,18 +1120,27 @@ class Eagle3Proposer:
                 ),
                 set_current_vllm_config(fused_vllm_config),
             ):
+                suffix = f"k{K}_indexshare" if indexshare else f"k{K}"
                 self._mtp_fused_draft = build_mtp_fused_loop(
                     vllm_config=fused_vllm_config,
-                    prefix=(
-                        f"mtp_fused_draft_k{K}_indexshare"
-                        if indexshare
-                        else f"mtp_fused_draft_k{K}"
-                    ),
+                    prefix=f"mtp_fused_draft_{suffix}",
                     mtp=self.draft_model,
                     num_steps=K,
                     dynamic_arg_dims=draft_dims,
                     first_step=0,
                     index_share=indexshare,
+                )
+                # Programs trace lazily: the one a propose never calls is
+                # never compiled.
+                self._mtp_fused_draft_rows = build_mtp_fused_loop(
+                    vllm_config=fused_vllm_config,
+                    prefix=f"mtp_fused_draft_rows_{suffix}",
+                    mtp=self.draft_model,
+                    num_steps=K,
+                    dynamic_arg_dims=draft_dims,
+                    first_step=0,
+                    index_share=indexshare,
+                    step0_from_fusion=True,
                 )
         except Exception:
             logger.warning(
@@ -1130,8 +1149,10 @@ class Eagle3Proposer:
                 exc_info=True,
             )
             self._mtp_fused_draft = None
+            self._mtp_fused_draft_rows = None
             return
         self._mtp_fused_draft_warm = False
+        self._mtp_fused_draft_rows_warm = False
         self._mtp_fused_draft_sizes = frozenset(loop_sizes)
         logger.info(
             "Applied TPU patch: MtpFusedDraft - a two-pass chunk's draft steps "
@@ -1166,7 +1187,10 @@ class Eagle3Proposer:
     ) -> tuple[torch.Tensor, ...] | None:
         """A two-pass chunk's K draft tokens: pass 1 (`_mtp_kv_only_model`)
         over every row, then steps 0..K-1 on the rows at `gather_indices` in
-        the fused draft program.
+        the fused draft program. Step 0 takes pass 1's fused rows as its
+        layer input (`_mtp_fused_draft_rows`), as C's MTP pass fuses the KV
+        rows and the drafting rows once; with `_mtp_fused_rows_on` off it
+        fuses its rows again (`_mtp_fused_draft`).
 
         The program runs under the pass-2 metadata (`_pass2_attn_metadata`,
         step 0's seq_lens) and bumps its seq_lens in place before each later
@@ -1200,9 +1224,19 @@ class Eagle3Proposer:
                 mesh=runner.mesh, vllm_config=self.draft_vllm_config
             ),
         ):
-            self._mtp_kv_only_model(input_ids, positions, target_hidden_states)
+            _, fused = self._mtp_kv_only_model(
+                input_ids, positions, target_hidden_states
+            )
+        # With the fused rows step 0 starts at the decoder layer on the layer
+        # input pass 1 made for its rows; otherwise it fuses them again.
+        program = self._mtp_fused_draft
+        if self._mtp_fused_rows_on and self._mtp_fused_draft_rows is not None:
+            program = self._mtp_fused_draft_rows
+            step0_input = fused
+        else:
+            step0_input = target_hidden_states
         rows_ids, rows_positions, rows_hidden = self._draft_gather_rows(
-            input_ids, positions, target_hidden_states, gather_indices
+            input_ids, positions, step0_input, gather_indices
         )
         num_rows = rows_ids.shape[0]
         try:
@@ -1219,23 +1253,26 @@ class Eagle3Proposer:
                 ),
                 self._draft_moe_ctx(),
             ):
-                if not self._mtp_fused_draft_warm:
+                warm_attr = (
+                    "_mtp_fused_draft_rows_warm"
+                    if program is self._mtp_fused_draft_rows
+                    else "_mtp_fused_draft_warm"
+                )
+                if not getattr(self, warm_attr):
                     # The first call traces and compiles; run it again
                     # compiled, as `_run_mtp_fused_loop` does. The repeat
                     # writes the same KV entries and top-k rows; seq_lens is
                     # put back first because the program advanced it.
                     seq_lens_step0 = seq_lens.clone()
-                    self._mtp_fused_draft(
+                    program(
                         rows_ids.clone(),
                         rows_positions.clone(),
                         rows_hidden.clone(),
                         seq_lens,
                     )
                     seq_lens.copy_(seq_lens_step0)
-                    self._mtp_fused_draft_warm = True
-                return self._mtp_fused_draft(
-                    rows_ids, rows_positions, rows_hidden, seq_lens
-                )
+                    setattr(self, warm_attr, True)
+                return program(rows_ids, rows_positions, rows_hidden, seq_lens)
         finally:
             # The program leaves skip_topk at its last step's value.
             self._mtp_set_skip_topk(False)

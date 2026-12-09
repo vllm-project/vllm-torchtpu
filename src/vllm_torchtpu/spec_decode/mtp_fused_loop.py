@@ -94,6 +94,7 @@ class _MtpFusedLoop(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         first_step: int = 1,
         index_share: bool = False,
+        step0_from_fusion: bool = False,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
@@ -106,6 +107,10 @@ class _MtpFusedLoop(nn.Module):
         # first_step 0 under IndexShare: the program sets the draft's skip_topk
         # before each step it traces (off at step 0, on after it).
         self.index_share = index_share
+        # first_step 0: `hidden_states` is step 0's layer input, which the
+        # KV-only pass fused (mtp_kv_only.mtp_layer_fusion), so step 0 starts
+        # at the decoder layer and skips the embedding and eh_proj.
+        self.step0_from_fusion = step0_from_fusion
         # TPU_SAMPLER_VOCAB_PARALLEL: set (before the first call traces) when
         # the draft's compute_logits returns this rank's logit shard; the
         # step's token is then `vocab_parallel_argmax` of it, as in
@@ -155,15 +160,22 @@ class _MtpFusedLoop(nn.Module):
                 # Read while tracing: step 0 runs the indexer and writes the
                 # table's front rows, the later steps read them.
                 self.mtp.model.set_skip_topk(step > 0)
-            out = type(self.mtp).forward(
-                self.mtp,
-                input_ids,
-                positions,
-                hidden_states,
-                intermediate_tensors,
-                inputs_embeds,
-                spec_step_idx=step,
-            )
+            if step == 0 and self.step0_from_fusion:
+                from vllm_torchtpu.spec_decode.mtp_kv_only import (
+                    mtp_layer_from_fusion,
+                )
+
+                out = mtp_layer_from_fusion(self.mtp, positions, hidden_states)
+            else:
+                out = type(self.mtp).forward(
+                    self.mtp,
+                    input_ids,
+                    positions,
+                    hidden_states,
+                    intermediate_tensors,
+                    inputs_embeds,
+                    spec_step_idx=step,
+                )
             # Same normalisation as EagleProposer._unwrap_model_out.
             if isinstance(out, (list, tuple)) and len(out) == 1:
                 out = out[0]
@@ -194,13 +206,15 @@ def build_mtp_fused_loop(
     topk_indices_buffer: torch.Tensor | None = None,
     first_step: int = 1,
     index_share: bool = False,
+    step0_from_fusion: bool = False,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
     token dimension the same way. With `topk_indices_buffer` (IndexShare) the
     program also takes the chunk's top-k rows, dynamic on the same dim. With
     `first_step` 0 it starts at draft step 0 (`index_share`: the draft's
-    attention toggles skip_topk per step)."""
+    attention toggles skip_topk per step; `step0_from_fusion`: step 0 takes
+    the KV-only pass's fused rows as its layer input)."""
     dims = dict(dynamic_arg_dims)
     if topk_indices_buffer is not None:
         dims.update(SHARED_TOPK_DYNAMIC_ARG_DIMS)
@@ -215,4 +229,5 @@ def build_mtp_fused_loop(
         topk_indices_buffer=topk_indices_buffer,
         first_step=first_step,
         index_share=index_share,
+        step0_from_fusion=step0_from_fusion,
     )
