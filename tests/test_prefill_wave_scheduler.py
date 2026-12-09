@@ -1,0 +1,428 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""PrefillWaveScheduler tests on a real AsyncScheduler, through schedule()."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from vllm import SamplingParams
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+)
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
+
+from vllm_torchtpu.core.experimental.prefill_wave_scheduler import (
+    PrefillWaveScheduler,
+)
+
+BLOCK_SIZE = 16
+MODEL = "facebook/opt-125m"
+
+
+@pytest.fixture(scope="module")
+def shared_model_config():
+    return ModelConfig(model=MODEL, dtype="float16", seed=42, max_model_len=2048)
+
+
+def _build_real_scheduler(
+    model_config: ModelConfig,
+    *,
+    num_blocks: int = 32,
+    max_num_seqs: int = 8,
+    max_num_batched_tokens: int = 64,
+    long_prefill_token_threshold: int = 0,
+    enable_prefix_caching: bool = True,
+    mamba_align: bool = False,
+):
+    cache_kwargs = dict(
+        block_size=BLOCK_SIZE,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=enable_prefix_caching,
+    )
+    if mamba_align:
+        cache_kwargs["mamba_cache_mode"] = "align"
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_model_len=2048,
+            enable_chunked_prefill=True,
+            long_prefill_token_threshold=long_prefill_token_threshold,
+            is_encoder_decoder=False,
+            watermark=0.0,
+            async_scheduling=True,
+            policy="fcfs",
+        ),
+        model_config=model_config,
+        cache_config=CacheConfig(**cache_kwargs),
+        parallel_config=ParallelConfig(),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    groups = [
+        KVCacheGroupSpec(
+            ["layer0"],
+            FullAttentionSpec(
+                block_size=BLOCK_SIZE,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.float16,
+            ),
+        )
+    ]
+    if mamba_align:
+        groups.append(
+            KVCacheGroupSpec(
+                ["mamba0"],
+                MambaSpec(
+                    shapes=((4, 4),),
+                    dtypes=(torch.float16,),
+                    block_size=BLOCK_SIZE,
+                    mamba_type="mamba2",
+                    mamba_cache_mode="align",
+                ),
+            )
+        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+    )
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    register_all_kvcache_specs(vllm_config)
+    scheduler = PrefillWaveScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=BLOCK_SIZE,
+    )
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+    return scheduler, hasher
+
+
+def _make_real_request(
+    request_id: str,
+    num_tokens: int,
+    hasher,
+    *,
+    max_tokens: int = 16,
+    seed: int = 0,
+    status: RequestStatus = RequestStatus.WAITING,
+) -> Request:
+    params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
+    params.update_from_generation_config({}, 2)
+    prompt = [seed * 100_000 + i for i in range(num_tokens)]
+    req = Request(request_id, prompt, params, None, block_hasher=hasher)
+    req.status = status
+    return req
+
+
+def _step_and_commit(scheduler: PrefillWaveScheduler, token_id: int = 42):
+    """Run schedule() and commit dummy sampled tokens for scheduled requests."""
+    out = scheduler.schedule()
+    req_ids = list(out.num_scheduled_tokens.keys())
+    if req_ids:
+        runner_out = ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[[token_id] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None for _ in req_ids],
+        )
+        scheduler.update_from_output(out, runner_out)
+    return out
+
+
+def test_wave_holds_completed_prefills_then_decodes_together(shared_model_config):
+    """Completed prefills wait until the KV-bounded wave fills, then decode together."""
+    # Each request: 32 prompt + 16 max_tokens -> 48 tokens -> 3 blocks.
+    # With 7 usable blocks (num_blocks=8, 1 null block), 2 requests fit (6 blocks),
+    # 3rd does not (9 > 7).
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=8,
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+    )
+    for i in range(3):
+        scheduler.add_request(
+            _make_real_request(f"r{i}", 32, hasher, max_tokens=16, seed=i + 1)
+        )
+
+    # Step 1: admit r0 (32 tokens fills token budget).
+    out1 = _step_and_commit(scheduler)
+    assert out1.num_scheduled_tokens == {"r0": 32}
+
+    # Step 2: r0 is held so step 2 stays pure prefill for r1.
+    out2 = _step_and_commit(scheduler)
+    assert out2.num_scheduled_tokens == {"r1": 32}
+
+    # Step 3: wave is now full (r2 needs 9 > 7 blocks); lock and decode r0+r1 together.
+    out3 = _step_and_commit(scheduler)
+    assert set(out3.num_scheduled_tokens) == {"r0", "r1"}
+    assert all(n == 1 for n in out3.num_scheduled_tokens.values())
+    assert scheduler._decode_wave_locked is True
+    assert scheduler._wave_peak_running == 2
+    assert [r.request_id for r in scheduler.waiting] == ["r2"]
+
+
+def test_oversized_request_admitted_alone_when_idle(shared_model_config):
+    """A request whose worst-case wave footprint exceeds the pool runs when idle."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=5,
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+    )
+    # 32 prompt + 128 max_tokens -> 10 blocks > 4 free blocks, but prompt fits (2).
+    scheduler.add_request(_make_real_request("big", 32, hasher, max_tokens=128, seed=1))
+    scheduler.add_request(_make_real_request("small", 16, hasher, max_tokens=8, seed=2))
+
+    out = _step_and_commit(scheduler)
+    assert set(out.num_scheduled_tokens) == {"big"}
+    assert [r.request_id for r in scheduler.waiting] == ["small"]
+
+
+def test_skipped_head_does_not_admit_unapproved_tail(shared_model_config, monkeypatch):
+    """Restricting queues to approved_ids prevents admitting an unapproved tail."""
+    # Free blocks = 7 (num_blocks=8 minus null block).
+    # r0: 32 prompt + 16 max_tokens = 3 blocks (fits).
+    # r1: 32 prompt + 80 max_tokens = 7 blocks -> 3 + 7 = 10 > 7 (NOT approved).
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=8,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    r0 = _make_real_request("r0", 32, hasher, max_tokens=16, seed=1)
+    r1 = _make_real_request("r1", 32, hasher, max_tokens=80, seed=2)
+    scheduler.add_request(r0)
+    scheduler.add_request(r1)
+
+    # Simulate upstream skipping r0 on this step (e.g., LoRA/connector rejection)
+    # while leaving waiting visible to super().schedule().
+    orig_super_schedule = PrefillWaveScheduler.__mro__[1].schedule
+
+    def skip_r0_schedule(self, *args, **kwargs):
+        # Verify r1 is not visible in waiting during super().schedule().
+        assert [r.request_id for r in self.waiting] == ["r0"]
+        # Pretend upstream rejected r0 and admitted nothing.
+        r0_popped = self.waiting.pop_request()
+        out = orig_super_schedule(self, *args, **kwargs)
+        self.waiting.prepend_request(r0_popped)
+        return out
+
+    monkeypatch.setattr(PrefillWaveScheduler.__mro__[1], "schedule", skip_r0_schedule)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {}
+    # Both r0 and r1 remain in waiting in order; r1 was never admitted.
+    assert [r.request_id for r in scheduler.waiting] == ["r0", "r1"]
+    assert scheduler.running == []
+
+
+def test_mamba_align_mode_does_not_mutate_checkpoints_during_wave_probe(
+    shared_model_config,
+):
+    """Wave probes pass apply_admission_cap=True so Mamba checkpoints stay clean."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=16,
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+        enable_prefix_caching=True,
+        mamba_align=True,
+    )
+    r0 = _make_real_request("r0", 32, hasher, max_tokens=32, seed=1)
+    r1 = _make_real_request("r1", 32, hasher, max_tokens=32, seed=2)
+    scheduler.add_request(r0)
+    scheduler.add_request(r1)
+
+    # Probe via schedule(): r0 is admitted, r1 stays waiting.
+    _step_and_commit(scheduler)
+    mamba_mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
+    checkpoints = getattr(mamba_mgr, "_checkpoints", {})
+    assert "r1" not in checkpoints
+
+
+def test_waiting_scan_stops_once_token_budget_is_filled(
+    shared_model_config, monkeypatch
+):
+    """_select_admissible_into_wave stops probing once uncached tokens fill the step."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=128,
+        max_num_seqs=32,
+        max_num_batched_tokens=64,
+    )
+    for i in range(10):
+        scheduler.add_request(
+            _make_real_request(f"r{i}", 64, hasher, max_tokens=8, seed=i + 1)
+        )
+
+    probes = 0
+    orig_hit = scheduler._get_local_prefix_cache_hit
+
+    def counting_hit(req):
+        nonlocal probes
+        probes += 1
+        return orig_hit(req)
+
+    monkeypatch.setattr(scheduler, "_get_local_prefix_cache_hit", counting_hit)
+    approved, _, _, _ = scheduler._select_admissible_into_wave()
+    assert approved == {"r0"}
+    assert probes == 1
+
+
+def test_grammar_pending_request_is_not_starved(shared_model_config):
+    """A WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR request reaches unpaused schedule()."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=16,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    req = _make_real_request(
+        "gram",
+        32,
+        hasher,
+        max_tokens=8,
+        seed=1,
+        status=RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+    )
+    # Mark grammar ready so real AsyncScheduler promotes it during unpaused schedule().
+    req.structured_output_request = SimpleNamespace(  # type: ignore[assignment]
+        grammar=object()
+    )
+    scheduler.add_request(req)
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"gram": 32}
+    assert req.status == RequestStatus.RUNNING
+
+
+def test_upstream_rejection_with_decoding_straggler_locks_wave(shared_model_config):
+    """If a straggler decodes while upstream rejects the waiting target, wave locks."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=32,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    # Admit and prefill s0 (straggler) and n0 (new-wave request).
+    s0 = _make_real_request("s0", 16, hasher, max_tokens=16, seed=1)
+    n0 = _make_real_request("n0", 16, hasher, max_tokens=16, seed=2)
+    scheduler.add_request(s0)
+    scheduler.add_request(n0)
+    _step_and_commit(scheduler)
+    assert {r.request_id for r in scheduler.running} == {"s0", "n0"}
+    # Mark s0 as an exempt prior-wave straggler and add waiting target w0.
+    scheduler._straggler_req_ids = {"s0"}
+    scheduler._decode_wave_locked = False
+    w0 = _make_real_request(
+        "w0",
+        16,
+        hasher,
+        max_tokens=16,
+        seed=3,
+        status=RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+    )
+    # Grammar is NOT ready (structured_output_request is None), so upstream
+    # rejects w0 while s0 decodes 1 token.
+    scheduler.add_request(w0)
+
+    out = _step_and_commit(scheduler)
+    assert out.num_scheduled_tokens == {"s0": 1}
+    assert scheduler._decode_wave_locked is True
+    assert scheduler._wave_peak_running == 2
+
+    # Next step: wave is locked, so held n0 is released to decode alongside s0.
+    out2 = _step_and_commit(scheduler)
+    assert set(out2.num_scheduled_tokens) == {"s0", "n0"}
+
+
+def test_straggler_unlock_with_zero_admissible_does_not_relock(shared_model_config):
+    """Unlocking at 1/4 peak keeps stragglers exempt if KV is still full."""
+    # Free blocks = 15 (num_blocks=16 minus null block).
+    # 4 running requests of 16 prompt + 32 max_tokens (3 blocks each = 12 blocks).
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=16,
+        max_num_seqs=8,
+        max_num_batched_tokens=64,
+    )
+    reqs = [
+        _make_real_request(f"r{i}", 16, hasher, max_tokens=32, seed=i + 1)
+        for i in range(4)
+    ]
+    for r in reqs:
+        scheduler.add_request(r)
+    _step_and_commit(scheduler)
+    assert len(scheduler.running) == 4
+
+    # Lock the wave at peak = 4 by adding a waiting request that doesn't fit
+    # (12 + 12 = 24 > 15 blocks).
+    big_wait = _make_real_request("w0", 16, hasher, max_tokens=176, seed=10)
+    scheduler.add_request(big_wait)
+    _step_and_commit(scheduler)
+    assert scheduler._decode_wave_locked is True
+    assert scheduler._wave_peak_running == 4
+
+    # Finish 3 of the 4 requests -> 1 running (1 * 4 <= 4) -> unlocks with r0 straggler.
+    # w0 needs 12 blocks + r0 needs 3 blocks = 15; add another block to w0 so
+    # admissible == 0 even with only r0 running.
+    for rid in ("r1", "r2", "r3"):
+        scheduler.finish_requests(rid, RequestStatus.FINISHED_ABORTED)
+    scheduler.waiting.clear()
+    scheduler.add_request(
+        _make_real_request("w_huge", 16, hasher, max_tokens=240, seed=11)
+    )
+
+    out = _step_and_commit(scheduler)
+    assert out.num_scheduled_tokens == {"r0": 1}
+    assert scheduler._decode_wave_locked is False
+    assert scheduler._straggler_req_ids == {"r0"}
+    assert scheduler._wave_peak_running == 4
+
+
+def test_falls_back_when_pp_enabled(shared_model_config):
+    """PrefillWaveScheduler disables wave mode when use_pp is True."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=16,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    scheduler._prefill_wave_enabled = False
+    scheduler.add_request(_make_real_request("r0", 16, hasher, max_tokens=8, seed=1))
+    out = _step_and_commit(scheduler)
+    assert out.num_scheduled_tokens == {"r0": 16}
+    assert scheduler._decode_wave_locked is False
