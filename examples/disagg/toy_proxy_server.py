@@ -21,6 +21,7 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -558,6 +559,39 @@ async def stream_from_decode(
             raise
 
 
+async def _wait_for_disconnect(request: Request) -> None:
+    # The body is already read, so the next ASGI message is the disconnect.
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _first_chunk_or_disconnect(
+    request: Request, stream: AsyncIterator[bytes]
+) -> bytes | None:
+    """The stream's first chunk (b"" if empty), or None if the client left first.
+
+    Waiting here runs before StreamingResponse, whose own disconnect listener
+    is not running yet, so the wait watches for the client itself. Cancelling
+    the read closes the stream's connection, so the backend aborts the request.
+    """
+
+    async def first_chunk() -> bytes:
+        return await anext(stream, b"")
+
+    chunk_task = asyncio.create_task(first_chunk())
+    gone_task = asyncio.create_task(_wait_for_disconnect(request))
+    try:
+        await asyncio.wait({chunk_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        gone_task.cancel()
+        if not chunk_task.done():
+            chunk_task.cancel()
+        await asyncio.gather(chunk_task, gone_task, return_exceptions=True)
+    if chunk_task.cancelled():
+        return None
+    return chunk_task.result()
+
+
 async def _handle_completions(api: str, request: Request):
     try:
         t_request_recv_perf = time.perf_counter()
@@ -656,23 +690,31 @@ async def _handle_completions(api: str, request: Request):
         # request it rejects) must be raised here to reach the client with its
         # own status.
         try:
-            first_chunk = await anext(decode_stream, b"")
+            first_chunk = await _first_chunk_or_disconnect(request, decode_stream)
         except BaseException:
             await finish_decode()
             raise
-        t_first = time.time()
-        t_first_perf = time.perf_counter()
-        decode_first_ms = (t_first_perf - t_decode_send_perf) * 1000.0
-        ttft_ms = (t_first_perf - t_request_recv_perf) * 1000.0
-        _PROXY_LATENCY.record("decode_first", decode_first_ms)
-        _PROXY_LATENCY.record("ttft", ttft_ms)
-        print(
-            f"PERF PROXY first_chunk req_id={request_id} "
-            f"ts={t_first:.6f} "
-            f"dur_from_decode_send_ms={decode_first_ms:.2f} "
-            f"ttft_ms={ttft_ms:.2f}{kv_uuid_log}",
-            flush=True,
-        )
+        if first_chunk is None:
+            await finish_decode()
+            print(
+                f"Client disconnected before decode's first chunk req_id={request_id}",
+                flush=True,
+            )
+            return Response(status_code=499)
+        if first_chunk:
+            t_first = time.time()
+            t_first_perf = time.perf_counter()
+            decode_first_ms = (t_first_perf - t_decode_send_perf) * 1000.0
+            ttft_ms = (t_first_perf - t_request_recv_perf) * 1000.0
+            _PROXY_LATENCY.record("decode_first", decode_first_ms)
+            _PROXY_LATENCY.record("ttft", ttft_ms)
+            print(
+                f"PERF PROXY first_chunk req_id={request_id} "
+                f"ts={t_first:.6f} "
+                f"dur_from_decode_send_ms={decode_first_ms:.2f} "
+                f"ttft_ms={ttft_ms:.2f}{kv_uuid_log}",
+                flush=True,
+            )
 
         # Stream response from decode service
         async def generate_stream():

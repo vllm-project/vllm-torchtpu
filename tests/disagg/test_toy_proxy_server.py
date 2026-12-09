@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import importlib.util
 import itertools
 import json
@@ -19,7 +20,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 
 def _load_toy_proxy_server():
@@ -173,27 +176,106 @@ def test_proxy_streams_decode_response() -> None:
     assert response.json() == {"choices": [{"text": "hi"}]}
 
 
+def test_proxy_relays_every_chunk_of_a_decode_stream() -> None:
+    chunks = [b"data: one\n\n", b"data: two\n\n", b"data: [DONE]\n\n"]
+
+    async def body():
+        for chunk in chunks:
+            yield chunk
+
+    def decode(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body())
+
+    response = _completion(_proxy_client(_prefill_ok, decode))
+
+    assert response.status_code == 200
+    assert response.content == b"".join(chunks)
+    assert _toy_proxy_server.app.state.decode_router.inflight == [0]
+
+
 def test_proxy_passes_prefill_4xx_to_client() -> None:
     response = _completion(_proxy_client(_rejects, _never_called))
 
     assert response.status_code == 400
+    assert response.headers["content-type"] == "application/json"
     assert response.json() == _REJECTED
 
 
-def test_proxy_passes_decode_4xx_to_client() -> None:
+def test_proxy_passes_decode_4xx_to_client(capsys) -> None:
     client = _proxy_client(_prefill_ok, _rejects)
 
     response = _completion(client)
 
     assert response.status_code == 400
+    assert response.headers["content-type"] == "application/json"
     assert response.json() == _REJECTED
     assert _toy_proxy_server.app.state.decode_router.inflight == [0]
+    assert "[UNSAFE-DECODE]" not in capsys.readouterr().out
 
 
-def test_proxy_answers_500_for_backend_5xx() -> None:
-    def fails(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+def _overloaded(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(503, json={"error": {"message": "overloaded"}})
 
-    response = _completion(_proxy_client(fails, _never_called))
+
+@pytest.mark.parametrize("failing_hop", ["prefill", "decode"])
+def test_proxy_answers_500_for_backend_5xx(failing_hop, capsys) -> None:
+    if failing_hop == "prefill":
+        client = _proxy_client(_overloaded, _never_called)
+    else:
+        client = _proxy_client(_prefill_ok, _overloaded)
+
+    response = _completion(client)
 
     assert response.status_code == 500
+    assert _toy_proxy_server.app.state.decode_router.inflight == [0]
+    unsafe_logged = "[UNSAFE-DECODE]" in capsys.readouterr().out
+    assert unsafe_logged == (failing_hop == "decode")
+
+
+def _request(receive) -> Request:
+    return Request({"type": "http"}, receive)
+
+
+def test_first_chunk_wait_closes_decode_when_client_disconnects() -> None:
+    closed = []
+
+    async def never_yields():
+        try:
+            await asyncio.Event().wait()
+            yield b"unreachable"
+        finally:
+            closed.append(True)
+
+    async def client_gone():
+        return {"type": "http.disconnect"}
+
+    # Times out, rather than hangs, if the wait ignores the disconnect.
+    first = asyncio.run(
+        asyncio.wait_for(
+            _toy_proxy_server._first_chunk_or_disconnect(
+                _request(client_gone), never_yields()
+            ),
+            timeout=5,
+        )
+    )
+
+    assert first is None
+    assert closed == [True]
+
+
+def test_first_chunk_wait_returns_chunk_while_client_stays() -> None:
+    async def two_chunks():
+        yield b"a"
+        yield b"b"
+
+    async def client_stays():
+        await asyncio.Event().wait()
+        return {}
+
+    first = asyncio.run(
+        _toy_proxy_server._first_chunk_or_disconnect(
+            _request(client_stays), two_chunks()
+        )
+    )
+
+    assert first == b"a"
