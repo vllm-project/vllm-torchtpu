@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import functools
 import math
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -170,48 +169,16 @@ def test_fp8_donated_write_preserves_untouched_bytes_on_tpu() -> None:
     before = np.asarray(pool).view(np.uint8).reshape(num_blocks, -1).copy()
     assert len(np.unique(before)) >= 254
 
-    rng = np.random.default_rng(1)
-    window = jnp.asarray(rng.standard_normal((3, *_WINDOW)), jnp.bfloat16)
-    context = jnp.asarray([[248044, 0x12345678], [-1, 0], [11, 12]], jnp.int32)
-    blocks = jnp.asarray([[3, 5, 0]], jnp.int32)
-    ends = jnp.zeros((1, 3), jnp.int32)
-    conv_input = jnp.zeros((4, _WINDOW[1]), jnp.bfloat16)
-    token_ids = jnp.zeros((4,), jnp.int32)
-    query_start_loc = jnp.asarray([0, 1, 2, 2], jnp.int32)
-
-    @functools.partial(jax.jit, donate_argnums=(0,))
-    def _run(
-        p: jax.Array,
-        b: jax.Array,
-        e: jax.Array,
-        ci: jax.Array,
-        pw: jax.Array,
-        ti: jax.Array,
-        pc: jax.Array,
-        q: jax.Array,
-    ) -> jax.Array:
-        return write_states(
-            pool=p,
-            block_ids=b,
-            ends=e,
-            conv_input=ci,
-            prev_windows=pw,
-            token_ids=ti,
-            prev_context=pc,
-            query_start_loc=q,
-            pages_per_block=_PAGES_PER_BLOCK,
-        )
-
-    out_pool = _run(
-        pool, blocks, ends, conv_input, window, token_ids, context, query_start_loc
-    )
-    jax.block_until_ready(out_pool)
+    out_pool, blocks, window, context = jax.jit(
+        _write_three_states, donate_argnums=(0,)
+    )(pool)
+    jax.block_until_ready((out_pool, blocks, window, context))
 
     after = np.asarray(out_pool).view(np.uint8).reshape(num_blocks, -1)
     for block in (0, 1, 2, 4):
         np.testing.assert_array_equal(after[block], before[block])
 
-    got_window, got_context = _read(out_pool, blocks[0, :2])
+    got_window, got_context = _read(out_pool, blocks[:2])
     jax.block_until_ready((got_window, got_context))
     np.testing.assert_array_equal(
         np.asarray(got_window).view(np.uint16),
