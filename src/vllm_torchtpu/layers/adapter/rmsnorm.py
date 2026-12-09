@@ -393,7 +393,6 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
     branch."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
-    from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4
     from vllm_torchtpu.layers.adapter.moe_tp_decode import (
         PREQUANT_MOE_ATTR,
         arm_prequant_op,
@@ -405,22 +404,16 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
         mlp = getattr(layer, "mlp", None)
         if not isinstance(ln_post, TpuRMSNorm) or not ln_post._pallas_ok or mlp is None:
             continue
-        if ln_post._prequant_slot is not None or ln_post._prequant_moe_slot is not None:
-            continue  # already paired with a dense linear or MoE op
+        if ln_post._prequant_slot is not None:
+            continue  # already paired with a dense linear (TPU_FUSED_ADD_RMSNORM_QUANT)
         runners = [m for m in mlp.modules() if isinstance(m, MoERunner)]
         if len(runners) != 1:
             continue
         experts = runners[0].routed_experts
         cut_over = arm_prequant_op(experts)
-        if cut_over is None:
-            cut_over = moe_tp_decode_nvfp4.arm_prequant_op(experts)
-        if cut_over is None or (
-            not envs.TPU_PREFILL_SEQ_PARALLEL
-            and envs.bucket_gate_edge(ln_post._min_rows) < cut_over
-        ):
+        if cut_over is None or envs.bucket_gate_edge(ln_post._min_rows) < cut_over:
             continue
         ln_post._op_quant_moe = _get_quant_moe_op(ln_post.variance_epsilon)
-        ln_post._prequant_moe_cut_over = cut_over
         slot = PrequantSlot()
         ln_post._prequant_moe_slot = slot
         setattr(experts, PREQUANT_MOE_ATTR, slot)
@@ -470,32 +463,14 @@ _retain_buffers: Callable[..., torch.Tensor] | None = None
 
 
 def _get_norm_qkva_op(
-    eps: float,
-    q_eps: float,
-    kv_eps: float,
-    q_rank: int,
-    kv_rank: int,
-    emit_q8: bool,
-    emit_y: bool = True,
-    emit_qc: bool = True,
-    q_scale_lanes: bool = False,
+    eps: float, q_eps: float, kv_eps: float, q_rank: int, kv_rank: int, emit_q8: bool
 ):
     """The TPU_FUSED_NORM_QKVA torch op (built at arming): returns
-    ``(y, new_residual, [q_c,] kv_c_normed, k_pe)`` and with ``emit_q8``
+    ``(y, new_residual, q_c, kv_c_normed, k_pe)`` and with ``emit_q8``
     ``(q_c_fp8, q_c_scale)``."""
     from vllm_torchtpu.kernels import fused_norm_qkva
 
-    key = (
-        float(eps),
-        float(q_eps),
-        float(kv_eps),
-        q_rank,
-        kv_rank,
-        emit_q8,
-        emit_y,
-        emit_qc,
-        q_scale_lanes,
-    )
+    key = (float(eps), float(q_eps), float(kv_eps), q_rank, kv_rank, emit_q8)
     op = _norm_qkva_ops.get(key)
     if op is not None:
         return op
@@ -507,7 +482,6 @@ def _get_norm_qkva_op(
             f"{e:.3e}".replace(".", "p").replace("-", "m").replace("+", "")
             for e in key[:3]
         )
-        qs_cols = fused_norm_qkva.Q_SCALE_LANES if (emit_q8 and q_scale_lanes) else 1
 
         def fn(
             x: jax.Array,
@@ -518,7 +492,7 @@ def _get_norm_qkva_op(
             qa_w: jax.Array,
             kva_w: jax.Array,
         ):
-            outs = fused_norm_qkva.fused_norm_qkva(
+            return fused_norm_qkva.fused_norm_qkva(
                 x,
                 residual,
                 ln_w,
@@ -532,27 +506,11 @@ def _get_norm_qkva_op(
                 q_rank=q_rank,
                 kv_rank=kv_rank,
                 emit_q8=emit_q8,
-                emit_y=emit_y,
-                emit_qc=emit_qc,
-                q_scale_lanes=q_scale_lanes,
             )
-            y_slot = outs[0] if emit_y else outs[1]
-            tail = outs[3:] if not emit_qc else outs[2:]
-            return (y_slot, outs[1], *tail)
 
         # jax_op takes a fixed-length tuple return, not tuple[jax.Array, ...].
-        n_ret = 2 + (1 if emit_qc else 0) + 2 + (2 if emit_q8 else 0)
-        fn.__annotations__["return"] = {
-            5: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
-            6: tuple[
-                jax.Array,
-                jax.Array,
-                jax.Array,
-                jax.Array,
-                jax.Array,
-                jax.Array,
-            ],
-            7: tuple[
+        fn.__annotations__["return"] = (
+            tuple[
                 jax.Array,
                 jax.Array,
                 jax.Array,
@@ -560,8 +518,10 @@ def _get_norm_qkva_op(
                 jax.Array,
                 jax.Array,
                 jax.Array,
-            ],
-        }[n_ret]
+            ]
+            if emit_q8
+            else tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+        )
 
         def fake(x, residual, ln_w, w_q, w_s, qa_w, kva_w):
             rows = x.shape[0]
@@ -569,26 +529,21 @@ def _get_norm_qkva_op(
             outs = [
                 torch.empty_like(x),
                 torch.empty_like(residual),
+                x.new_empty((rows, q_rank)),
+                x.new_empty((rows, kv_rank)),
+                x.new_empty((rows, rope)),
             ]
-            if emit_qc:
-                outs.append(x.new_empty((rows, q_rank)))
-            outs.append(x.new_empty((rows, kv_rank)))
-            outs.append(x.new_empty((rows, rope)))
             if emit_q8:
                 outs.append(
                     torch.empty((rows, q_rank), dtype=w_q.dtype, device=x.device)
                 )
                 outs.append(
-                    torch.empty((rows, qs_cols), dtype=torch.float32, device=x.device)
+                    torch.empty((rows, 1), dtype=torch.float32, device=x.device)
                 )
             return tuple(outs)
 
-        y_tag = "" if emit_y else "_noy"
-        qc_tag = "" if emit_qc else "_noqc"
-        qs_tag = f"_qs{qs_cols}" if qs_cols > 1 else ""
         op = pallas.jax_op(
-            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}{y_tag}{qc_tag}{qs_tag}_{tag}",
-            fn,
+            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}_{tag}", fn
         )
         op.register_fake(fake)
         _norm_qkva_ops[key] = op
@@ -653,20 +608,6 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
 
     max_rows = fused_norm_qkva.MAX_ROWS
     _retain_buffers = retain_buffers
-    if (
-        envs.TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS
-        and envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS > 0
-    ):
-        from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
-            arm_decode_qb_absorb_pairs,
-        )
-
-        n_qbp = arm_decode_qb_absorb_pairs(model)
-        logger.info(
-            "TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: %d MLA wrappers run "
-            "2-way intra-chip sharded q_b_proj + absorb_q",
-            n_qbp,
-        )
     n = 0
     for layer in model.modules():
         ln_in = getattr(layer, "input_layernorm", None)
@@ -736,52 +677,17 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
             ln_in.register_buffer(
                 name, t.detach().reshape(1, -1).clone(), persistent=False
             )
-        emit_y = (
-            True
-            if not envs.TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y
-            else (w._reads_indexer_keys() or w.g_proj is not None)
-        )
-        skip_qc_ok = (
-            qb_slot is not None
-            and getattr(w, "_qb_pairs_op_pq", None) is not None
-            and not w._reads_indexer_keys()
-        )
-        setattr(ln_in, "_nq_emit_y", emit_y)  # noqa: B010
-        ln_in._nq_skip_qc_ok = skip_qc_ok
-        ops_map: dict[tuple[bool, bool], Any] = {
-            (False, False): _get_norm_qkva_op(
+        ln_in._nq_ops = {
+            emit: _get_norm_qkva_op(
                 ln_in.variance_epsilon,
                 cast(float, q_norm.variance_epsilon),
                 cast(float, kv_norm.variance_epsilon),
                 q_rank,
                 kv_rank,
-                False,
-                emit_y=emit_y,
+                emit,
             )
+            for emit in ((False, True) if qb_slot is not None else (False,))
         }
-        if qb_slot is not None:
-            ops_map[(True, False)] = _get_norm_qkva_op(
-                ln_in.variance_epsilon,
-                cast(float, q_norm.variance_epsilon),
-                cast(float, kv_norm.variance_epsilon),
-                q_rank,
-                kv_rank,
-                True,
-                emit_y=emit_y,
-            )
-            if skip_qc_ok:
-                ops_map[(True, True)] = _get_norm_qkva_op(
-                    ln_in.variance_epsilon,
-                    cast(float, q_norm.variance_epsilon),
-                    cast(float, kv_norm.variance_epsilon),
-                    q_rank,
-                    kv_rank,
-                    True,
-                    emit_y=emit_y,
-                    emit_qc=False,
-                    q_scale_lanes=True,
-                )
-        ln_in._nq_ops = ops_map
         ln_in._nq_max_rows = max_rows
         slot = PrequantSlot()
         ln_in._nq_slot = slot
@@ -827,14 +733,12 @@ class TpuRMSNorm(RMSNorm):
         self._op_quant = None
         # TPU_FUSED_ADD_RMSNORM_QUANT_MOE: set by arm_prequant_moe.
         self._prequant_moe_slot = None
-        self._prequant_moe_cut_over = 0
         self._op_quant_moe = None
         self._router_slot = None
         # TPU_FUSED_NORM_QKVA: set by arm_norm_qkva.
         self._nq_slot = None
-        self._nq_ops: dict[Any, Any] = {}
+        self._nq_ops: dict[bool, Any] = {}
         self._nq_max_rows = 0
-        self._nq_skip_qc_ok = False
         if self._pallas_ok:
             self._op_res = _get_op(self.variance_epsilon, True)
             self._op_nores = _get_op(self.variance_epsilon, False)
@@ -897,20 +801,8 @@ class TpuRMSNorm(RMSNorm):
             if self._norm_qkva_applies(x, residual):
                 assert residual is not None
                 # q_c's fp8 quant only where q_b_proj runs its XLA matmul.
-                emit_q8 = (True, False) in self._nq_ops and x.shape[
-                    0
-                ] > fp8_skinny.MAX_M
-                decode_qb_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
-                skip_qc = (
-                    emit_q8
-                    and getattr(self, "_nq_skip_qc_ok", False)
-                    and (True, True) in self._nq_ops
-                    and decode_qb_min > 0
-                    and x.shape[0] > envs.bucket_gate_edge(decode_qb_min)
-                    and x.shape[0] <= 128
-                    and x.shape[0] % 16 == 0
-                )
-                outs = self._nq_ops[(emit_q8, skip_qc)](
+                emit_q8 = True in self._nq_ops and x.shape[0] > fp8_skinny.MAX_M
+                outs = self._nq_ops[emit_q8](
                     x,
                     residual,
                     self._nq_lnw,
@@ -919,12 +811,10 @@ class TpuRMSNorm(RMSNorm):
                     self._nq_qa,
                     self._nq_kva,
                 )
-                self._nq_slot.value = (None, *outs[2:]) if skip_qc else tuple(outs[2:])
+                self._nq_slot.value = tuple(outs[2:])
                 # The unfused side reads the norm's own weight; lift it here too.
                 assert _retain_buffers is not None
-                if getattr(self, "_nq_emit_y", True):
-                    return _retain_buffers(outs[0], self.weight), outs[1]
-                return outs[0], _retain_buffers(outs[1], self.weight)
+                return _retain_buffers(outs[0], self.weight), outs[1]
             out = self._forward_unfused(x, residual)
             # The other side of the rows branch reads these; lift them here too.
             assert _retain_buffers is not None
@@ -949,7 +839,6 @@ class TpuRMSNorm(RMSNorm):
             self._prequant_moe_slot is not None
             and residual is not None
             and x.dim() == 2
-            and (_norm_qkva_off or x.shape[0] > self._prequant_moe_cut_over)
         ):
             # Same rows predicate again. The paired MoE op takes (x_q, x_scale)
             # on its stage-A prefill kernel; y still feeds the router, unless

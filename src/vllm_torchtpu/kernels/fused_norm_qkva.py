@@ -55,16 +55,14 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-# Rows of the decode programs this serves (4, 8, 16, 32, 48, 64, 80, 96, 112..256).
-MAX_ROWS = 256
+# Rows of the decode programs this serves (4, 8, 16, 32, 48, 64).
+MAX_ROWS = 64
 # K-slab rows and ring depth: fp8_skinny's measured config for this weight
 # ((6144, 2688) -> ("k", 1024, 3)).
 TILE_K = 1024
 NBUF = 3
-NBUF_FULL = 6
 # Rows per slice of the add + RMSNorm prologue: one bf16 vreg's sublanes.
 NORM_ROWS = 16
-Q_SCALE_LANES = 128
 
 
 def supports(
@@ -98,7 +96,19 @@ def _quant_rows(v, q_max, q_dtype):
 
 
 def _kernel(
-    *all_refs,
+    x_hbm,
+    r_hbm,
+    lnw_ref,
+    ws_ref,
+    qaw_ref,
+    kvaw_ref,
+    w_hbm,
+    y_hbm,
+    ro_hbm,
+    qc_ref,
+    kvc_ref,
+    kpe_ref,
+    *rest,
     eps,
     q_eps,
     kv_eps,
@@ -109,32 +119,11 @@ def _kernel(
     nbuf,
     q_max,
     emit_q8,
-    emit_y=True,
-    emit_qc=True,
-    qs_cols=1,
 ):
-    x_hbm, r_hbm, lnw_ref, ws_ref, qaw_ref, kvaw_ref, w_hbm = all_refs[:7]
-    idx = 7
-    if emit_y:
-        y_hbm = all_refs[idx]
-        idx += 1
-    else:
-        y_hbm = None
-    ro_hbm = all_refs[idx]
-    idx += 1
-    if emit_qc:
-        qc_ref = all_refs[idx]
-        idx += 1
-    else:
-        qc_ref = None
-    kvc_ref, kpe_ref = all_refs[idx : idx + 2]
-    idx += 2
-    if emit_q8:
-        q8_ref, qs_ref = all_refs[idx : idx + 2]
-        idx += 2
-    else:
-        q8_ref, qs_ref = None, None
-    (x_v, r_v, xq_v, xs_v, wbuf, acc_q, acc_kv, acc_pe, io_sem, w_sem) = all_refs[idx:]
+    q8_ref, qs_ref = rest[:2] if emit_q8 else (None, None)
+    (x_v, r_v, xq_v, xs_v, wbuf, acc_q, acc_kv, acc_pe, io_sem, w_sem) = (
+        rest[2:] if emit_q8 else rest
+    )
     rows, hidden = x_v.shape
     n_tiles = hidden // t
     dtype = x_v.dtype
@@ -163,26 +152,20 @@ def _kernel(
     # first weight slabs. y and the new residual overwrite x and r in place
     # (each slice reads its rows before it writes them).
     slice_rows = min(rows, NORM_ROWS)
-    lnw = lnw_ref[...]
     for start in range(0, rows, slice_rows):
         n = min(slice_rows, rows - start)
         sl = pl.ds(start, n)
         s = x_v[sl, :].astype(jnp.float32) + r_v[sl, :].astype(jnp.float32)
         r_v[sl, :] = s.astype(dtype)
-        y = _rms(s, lnw, eps, dtype)
-        if emit_y:
-            x_v[sl, :] = y
+        y = _rms(s, lnw_ref[...], eps, dtype)
+        x_v[sl, :] = y
         x_q, scale = _quant_rows(y.astype(jnp.float32), q_max, wbuf.dtype)
         xs_v[sl, :] = scale
         xq_v[sl, :] = x_q.astype(xq_v.dtype)
 
-    if emit_y:
-        assert y_hbm is not None
-        y_out = pltpu.make_async_copy(x_v, y_hbm, io_sem.at[0])
-        y_out.start()
-    else:
-        y_out = None
+    y_out = pltpu.make_async_copy(x_v, y_hbm, io_sem.at[0])
     r_out = pltpu.make_async_copy(r_v, ro_hbm, io_sem.at[1])
+    y_out.start()
     r_out.start()
 
     # The weight stream: each slab's three column blocks (q, kv, rope) into
@@ -207,35 +190,23 @@ def _kernel(
         if j + nbuf < n_tiles:
             w_copy(j + nbuf).start()
 
-    # Dequant + latent norms in 16-row slices (bit-for-bit identical per row,
-    # eliminates 192-VREG live range / spill at M=64..256).
-    ws_q = ws_ref[:, pl.ds(0, q_rank)]
-    ws_kv = ws_ref[:, pl.ds(q_rank, kv_rank)]
-    ws_pe = ws_ref[:, pl.ds(kv_end, rope)]
-    qaw = qaw_ref[...]
-    kvaw = kvaw_ref[...]
-    for start in range(0, rows, slice_rows):
-        n = min(slice_rows, rows - start)
-        sl = pl.ds(start, n)
-        xs_s = xs_v[sl, :]
-        q = (acc_q[sl, :] * xs_s * ws_q).astype(dtype)
-        kv = (acc_kv[sl, :] * xs_s * ws_kv).astype(dtype)
-        pe = (acc_pe[sl, :] * xs_s * ws_pe).astype(dtype)
-        q_c = _rms(q.astype(jnp.float32), qaw, q_eps, dtype)
-        if qc_ref is not None:
-            qc_ref[sl, :] = q_c
-        if q8_ref is not None:
-            assert qs_ref is not None
-            q8, q_scale = _quant_rows(q_c.astype(jnp.float32), q_max, q8_ref.dtype)
-            q8_ref[sl, :] = q8
-            qs_ref[sl, :] = (
-                jnp.broadcast_to(q_scale, (n, qs_cols)) if qs_cols > 1 else q_scale
-            )
-        kvc_ref[sl, :] = _rms(kv.astype(jnp.float32), kvaw, kv_eps, dtype)
-        kpe_ref[sl, :] = pe
+    # Dequant exactly as xla_quantized_matmul: (acc * x_scale) * w_scale.
+    xs = xs_v[...]
+    q = (acc_q[...] * xs * ws_ref[:, pl.ds(0, q_rank)]).astype(dtype)
+    kv = (acc_kv[...] * xs * ws_ref[:, pl.ds(q_rank, kv_rank)]).astype(dtype)
+    pe = (acc_pe[...] * xs * ws_ref[:, pl.ds(kv_end, rope)]).astype(dtype)
+    q_c = _rms(q.astype(jnp.float32), qaw_ref[...], q_eps, dtype)
+    qc_ref[...] = q_c
+    if q8_ref is not None:
+        # q_b_proj's own activation quant, for its XLA matmul above 16 rows.
+        assert qs_ref is not None  # emit_q8 binds both refs
+        q8, q_scale = _quant_rows(q_c.astype(jnp.float32), q_max, q8_ref.dtype)
+        q8_ref[...] = q8
+        qs_ref[...] = q_scale
+    kvc_ref[...] = _rms(kv.astype(jnp.float32), kvaw_ref[...], kv_eps, dtype)
+    kpe_ref[...] = pe
 
-    if y_out is not None:
-        y_out.wait()
+    y_out.wait()
     r_out.wait()
 
 
@@ -255,9 +226,6 @@ def _build(
     t,
     nbuf,
     emit_q8,
-    emit_y=True,
-    emit_qc=True,
-    qs_cols=1,
     interpret=False,
 ):
     if hidden % t or t % 128:
@@ -288,19 +256,12 @@ def _build(
         nbuf=nbuf,
         q_max=q_max,
         emit_q8=emit_q8,
-        emit_y=emit_y,
-        emit_qc=emit_qc,
-        qs_cols=qs_cols,
     )
-    y_spec = [any_spec] if emit_y else []
-    y_shape = [jax.ShapeDtypeStruct((rows, hidden), dtype)] if emit_y else []
-    qc_spec = [out_block(q_rank)] if emit_qc else []
-    qc_shape = [jax.ShapeDtypeStruct((rows, q_rank), dtype)] if emit_qc else []
-    q8_specs = [out_block(q_rank), out_block(qs_cols)] if emit_q8 else []
+    q8_specs = [out_block(q_rank), out_block(1)] if emit_q8 else []
     q8_shapes = (
         [
             jax.ShapeDtypeStruct((rows, q_rank), w_dtype),
-            jax.ShapeDtypeStruct((rows, qs_cols), jnp.float32),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
         ]
         if emit_q8
         else []
@@ -318,17 +279,17 @@ def _build(
             any_spec,  # fp8 weight [hidden, n_out], streamed
         ],
         out_specs=[
-            *y_spec,  # y (when emit_y)
+            any_spec,  # y
             any_spec,  # new residual
-            *qc_spec,  # q_c (when emit_qc)
+            out_block(q_rank),
             out_block(kv_rank),
             out_block(rope),
             *q8_specs,
         ],
         out_shape=[
-            *y_shape,
             jax.ShapeDtypeStruct((rows, hidden), dtype),
-            *qc_shape,
+            jax.ShapeDtypeStruct((rows, hidden), dtype),
+            jax.ShapeDtypeStruct((rows, q_rank), dtype),
             jax.ShapeDtypeStruct((rows, kv_rank), dtype),
             jax.ShapeDtypeStruct((rows, rope), dtype),
             *q8_shapes,
@@ -350,8 +311,7 @@ def _build(
             vmem_limit_bytes=int(vmem_limit),
         ),
         name=f"fused_norm_qkva_m{rows}_k{hidden}_n{n_out}_t{t}_b{nbuf}"
-        f"{'_q8' if emit_q8 else ''}{'' if emit_y else '_noy'}"
-        f"{'' if emit_qc else '_noqc'}{f'_qs{qs_cols}' if qs_cols > 1 else ''}",
+        f"{'_q8' if emit_q8 else ''}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )
 
@@ -388,16 +348,19 @@ def fused_norm_qkva(
     q_rank: int,
     kv_rank: int,
     emit_q8: bool = False,
-    emit_y: bool = True,
-    emit_qc: bool = True,
-    q_scale_lanes: bool = False,
     hbm_pin: bool = True,
     interpret: bool = False,
 ):
     """Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)``, then with
-    ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1|128])``, bit for
-    bit ``quantize_tensor(q_c, fp8)`` (q_b_proj's prequantized input). When
-    ``emit_qc=False``, ``q_c`` is ``None`` in the returned tuple (no HBM write).
+    ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1])``, bit for
+    bit ``quantize_tensor(q_c, fp8)`` (q_b_proj's prequantized input).
+
+    ``x``/``residual``: ``[rows <= 64, hidden]`` bf16; ``ln_w`` ``[hidden]``;
+    ``w_q``: fp8 ``[hidden, q_rank + kv_rank + rope]`` (K-major, the canonical
+    flipped layout); ``w_s``: f32 ``[n_out]``; ``qa_w`` ``[q_rank]``,
+    ``kva_w`` ``[kv_rank]``. ``q_c`` is ``q_a_layernorm`` of the q columns,
+    ``kv_c_normed`` ``kv_a_layernorm`` of the next ``kv_rank``, ``k_pe`` the
+    raw last ``rope`` columns, all bf16.
     """
     rows, hidden = x.shape
     n_out = w_q.shape[1]
@@ -406,9 +369,6 @@ def fused_norm_qkva(
         raise ValueError(f"{x.shape=} {w_q.shape=} {q_rank=} {kv_rank=}")
     if w_q.shape[0] != hidden or residual.shape != x.shape:
         raise ValueError(f"{x.shape=} {residual.shape=} {w_q.shape=}")
-    tile_k = TILE_K
-    nbuf = min(NBUF_FULL, hidden // tile_k) if rows <= 128 else NBUF
-    qs_cols = Q_SCALE_LANES if (emit_q8 and q_scale_lanes) else 1
     call = _build(
         rows,
         hidden,
@@ -421,12 +381,9 @@ def fused_norm_qkva(
         q_rank,
         kv_rank,
         rope,
-        tile_k,
-        nbuf,
+        TILE_K,
+        NBUF,
         bool(emit_q8),
-        bool(emit_y),
-        bool(emit_qc),
-        qs_cols,
         bool(interpret),
     )
     args = (
@@ -438,21 +395,9 @@ def fused_norm_qkva(
         kva_w.reshape(1, kv_rank),
         _n_major(w_q),
     )
-    raw = tuple(_call_hbm_pinned(call, *args) if hbm_pin else call(*args))
-    pos = 0
-    y_val = raw[pos] if emit_y else None
-    if emit_y:
-        pos += 1
-    ro_val = raw[pos]
-    pos += 1
-    qc_val = raw[pos] if emit_qc else None
-    if emit_qc:
-        pos += 1
-    kvc_val, kpe_val = raw[pos], raw[pos + 1]
-    pos += 2
-    if emit_q8:
-        return (y_val, ro_val, qc_val, kvc_val, kpe_val, raw[pos], raw[pos + 1])
-    return (y_val, ro_val, qc_val, kvc_val, kpe_val)
+    if hbm_pin:
+        return tuple(_call_hbm_pinned(call, *args))
+    return tuple(call(*args))
 
 
 def reference(

@@ -299,14 +299,14 @@ class _SalTiles:
             return
 
         if self.short_run_fast_path:
-            single_tile = (n <= _KV_PACKING) & (src_start + n <= _LANES)
-
-            @pl.when(single_tile)
+            # Fast path for short runs (`n <= 4`) within one 128-lane source
+            # tile: update the target lanes with a single tile roll + lane mask.
+            @pl.when((n <= _KV_PACKING) & (src_start + n <= _LANES))
             def _():
                 a = pltpu.roll(self._src_tile(self.k, tok_aligned), shift=delta, axis=1)
                 _write(a)
 
-            @pl.when(~single_tile)
+            @pl.when((n > _KV_PACKING) | (src_start + n > _LANES))
             def _():
                 a = pltpu.roll(self._src_tile(self.k, tok_aligned), shift=delta, axis=1)
                 b = pltpu.roll(
@@ -404,54 +404,6 @@ def _find_runs(
     return num_runs
 
 
-def _find_runs_nomove(
-    ops: _SalTiles,
-    dst_ref: Any,
-    run_src_ref: Any,
-    run_dst_ref: Any,
-    run_len_ref: Any,
-    *,
-    num_rows: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Walks `dst_rows` once, keeping each run in place when its tokens are
-    already contiguous in `src` (zero `move_token` calls in DCP decode).
-    """
-
-    def _step(tok, carry):
-        num_runs, cur_src_end, next_row, cur_len = carry
-        row = dst_ref[tok]
-        valid = (row >= 0) & (row < num_rows)
-        starts = valid & ((row != next_row) | (row % ops.granule == 0))
-        continues = valid & (~starts)
-        run_src_ref[num_runs] = tok
-        run_dst_ref[num_runs] = row
-        new_len = jnp.where(
-            starts, jnp.int32(1), jnp.where(continues, cur_len + 1, cur_len)
-        )
-        len_slot = jnp.where(continues, jnp.maximum(num_runs - 1, 0), num_runs)
-        run_len_ref[len_slot] = new_len
-
-        @pl.when(continues & (tok != cur_src_end))
-        def _():
-            ops.move_token(tok, cur_src_end)
-
-        new_src_end = jnp.where(
-            starts, tok + 1, jnp.where(continues, cur_src_end + 1, cur_src_end)
-        )
-        return (
-            num_runs + starts.astype(jnp.int32),
-            new_src_end,
-            jnp.where(valid, row + 1, next_row),
-            new_len,
-        )
-
-    zero = jnp.int32(0)
-    num_runs, cur_src_end, _, _ = lax.fori_loop(
-        0, dst_ref.shape[0], _step, (zero, zero, jnp.int32(-1), zero), unroll=8
-    )
-    return num_runs, cur_src_end
-
-
 def _write_runs(
     ops: _HasQuads | _SalTiles,
     num_runs: jax.Array,
@@ -461,8 +413,6 @@ def _write_runs(
     wr_sem: Any,
     *,
     wave: int,
-    run_len_ref: Any = None,
-    before_read_wait: Any = None,
 ) -> None:
     """Writes every run (each inside one granule), `wave` runs at a time.
 
@@ -485,12 +435,7 @@ def _write_runs(
         def _for_each(fn):
             def _body(i, _):
                 src = run_src_ref[first + i]
-                n = (
-                    run_len_ref[first + i]
-                    if run_len_ref is not None
-                    else run_src_ref[first + i + 1] - src
-                )
-                fn(i, src, run_dst_ref[first + i], n)
+                fn(i, src, run_dst_ref[first + i], run_src_ref[first + i + 1] - src)
                 return None
 
             lax.fori_loop(0, count, _body, None)
@@ -514,12 +459,6 @@ def _write_runs(
             ops.granule_copy(row, i, wr_sem, to_hbm=True).wait()
 
         _for_each(_reads(lambda c: c.start()))
-        if before_read_wait is not None:
-
-            @pl.when(w == 0)
-            def _():
-                before_read_wait()
-
         _for_each(_reads(lambda c: c.wait()))
         _for_each(_blend_and_start_write)
         _for_each(_wait_write)
@@ -668,80 +607,6 @@ def _sal_kernel(
         )
 
 
-def _sal_kernel_nomove(
-    dst_ref,
-    k_ref,
-    cache_in_ref,
-    cache_ref,
-    run_src_ref,
-    run_dst_ref,
-    run_len_ref,
-    transposed_ref,
-    k_sal_ref,
-    rmw_ref,
-    sems,
-    *,
-    page_size: int,
-    transpose_groups: int,
-    wave: int,
-    mask_scale_tail: bool = False,
-) -> None:
-    del cache_in_ref
-    sublane_groups = cache_ref.shape[1]
-
-    def _transpose_block0():
-        blk = jnp.swapaxes(k_ref[0], 0, 1).reshape(
-            transpose_groups, _KV_PACKING, _LANES
-        )[:sublane_groups]
-        if mask_scale_tail:
-            grp = lax.broadcasted_iota(jnp.int32, blk.shape, 0)
-            sub = lax.broadcasted_iota(jnp.int32, blk.shape, 1)
-            blk = jnp.where((grp == sublane_groups - 1) & (sub > 0), 0, blk)
-        k_sal_ref[...] = blk
-
-    def _ensure_blocks_transposed(target_blocks):
-        done = transposed_ref[0]
-
-        @pl.when(done < target_blocks)
-        def _():
-            _transpose_block0()
-            transposed_ref[0] = target_blocks
-
-    transposed_ref[0] = 0
-    ops = _SalTiles(
-        k_sal_ref,
-        cache_ref,
-        rmw_ref,
-        page_size,
-        ensure_blocks_transposed=_ensure_blocks_transposed,
-        short_run_fast_path=True,
-    )
-    num_runs, cur_src_end = _find_runs_nomove(
-        ops,
-        dst_ref,
-        run_src_ref,
-        run_dst_ref,
-        run_len_ref,
-        num_rows=cache_ref.shape[0] * page_size,
-    )
-
-    @pl.when(num_runs > 0)
-    def _():
-        _write_runs(
-            ops,
-            num_runs,
-            run_src_ref,
-            run_dst_ref,
-            sems.at[0],
-            sems.at[1],
-            wave=wave,
-            run_len_ref=run_len_ref,
-            before_read_wait=lambda: _ensure_blocks_transposed(
-                (cur_src_end + _LANES - 1) >> 7
-            ),
-        )
-
-
 def _check_vmem(vmem_bytes: int, per_token_bytes: int, fixed_bytes: int, name):
     if vmem_bytes > _MAX_SAFE_VMEM_BYTES:
         max_tokens = (_MAX_SAFE_VMEM_BYTES - fixed_bytes) // per_token_bytes
@@ -820,39 +685,22 @@ def _sal_launch(
             rows[:, : head_dim + 1],
             ((0, row_pad), (0, transpose_width - (head_dim + 1))),
         )
-    use_nomove = short_run_fast_path and num_tokens <= _LANES
     k_in = k_2d.reshape(padded_tokens // _LANES, _LANES, transpose_width)
+    kernel = functools.partial(
+        _sal_kernel,
+        page_size=page_size,
+        transpose_groups=transpose_width // _KV_PACKING,
+        wave=wave,
+        mask_scale_tail=mask_scale_tail,
+        short_run_fast_path=short_run_fast_path,
+    )
     tokens_shape = (sublane_groups, _KV_PACKING, padded_tokens)
-    if use_nomove:
-        kernel = functools.partial(
-            _sal_kernel_nomove,
-            page_size=page_size,
-            transpose_groups=transpose_width // _KV_PACKING,
-            wave=wave,
-            mask_scale_tail=mask_scale_tail,
-        )
-        scratch_shapes = _run_table_shapes(num_tokens) + [
-            pltpu.SMEM((num_tokens + 1,), jnp.int32),  # run_len
-            pltpu.SMEM((1,), jnp.int32),  # transposed block counter
-            pltpu.VMEM(tokens_shape, cache_kv.dtype),  # transposed source
-            pltpu.VMEM((wave, sublane_groups, _KV_PACKING, _LANES), cache_kv.dtype),
-            pltpu.SemaphoreType.DMA((2,)),
-        ]
-    else:
-        kernel = functools.partial(
-            _sal_kernel,
-            page_size=page_size,
-            transpose_groups=transpose_width // _KV_PACKING,
-            wave=wave,
-            mask_scale_tail=mask_scale_tail,
-            short_run_fast_path=short_run_fast_path,
-        )
-        scratch_shapes = _run_table_shapes(num_tokens) + [
-            pltpu.SMEM((1,), jnp.int32),  # transposed block counter
-            pltpu.VMEM(tokens_shape, cache_kv.dtype),  # transposed source
-            pltpu.VMEM((wave, sublane_groups, _KV_PACKING, _LANES), cache_kv.dtype),
-            pltpu.SemaphoreType.DMA((2,)),
-        ]
+    scratch_shapes = _run_table_shapes(num_tokens) + [
+        pltpu.SMEM((1,), jnp.int32),  # transposed block counter
+        pltpu.VMEM(tokens_shape, cache_kv.dtype),  # transposed source
+        pltpu.VMEM((wave, sublane_groups, _KV_PACKING, _LANES), cache_kv.dtype),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
     return k_in, kernel, scratch_shapes
 
 

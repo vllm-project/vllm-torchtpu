@@ -758,7 +758,7 @@ class ExpertParamStager:
             if len(self._staged) >= _MAX_STAGED:
                 oldest = next(iter(self._staged.values()))[0]
                 self.written_early.add(id(oldest))
-                setattr(oldest, "_tpu_written_early", True)  # noqa: B010
+                oldest._tpu_written_early = True
                 self.flush(oldest)
             key = (tuple(param.shape), param.dtype)
             free = self._pool.get(key)
@@ -781,7 +781,7 @@ class ExpertParamStager:
             return False
         self.flush(param)
         if not getattr(param, "_tpu_written_early", False):
-            setattr(param, "_tpu_stager_complete", True)  # noqa: B010
+            param._tpu_stager_complete = True
         return True
 
     def flush(self, param: torch.nn.Parameter) -> None:
@@ -825,9 +825,6 @@ class ExpertParamStager:
     def flush_all(self) -> None:
         for param, _ in list(self._staged.values()):
             self.flush(param)
-        # The stand-in pool's host buffers are no longer needed once every
-        # parameter is on the device; drop them so the allocator can return them.
-        self._pool.clear()
 
     def __len__(self) -> int:
         return len(self._staged)

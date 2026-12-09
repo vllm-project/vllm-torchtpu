@@ -1,9 +1,11 @@
-# FP4-block512 W4A8 Fused TP Decode MoE Kernel
+# FP4-block512 W4A8 Fused TP Decode MoE Kernel (for NVFP4 Checkpoints)
 
-The routed experts of an FP8 checkpoint are requantized once at load to
-unpacked K-major FP4 (e2m1) with one `f32` scale per 512 elements
-(`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4`, `MOE_REQUANTIZE_BLOCK_SIZE=512`, clamped
-per matrix). The kernel computes in that FP4-block512 format.
+The routed experts arrive as NVFP4 (FP4 e2m1, block-16 scales) and are
+requantized once at load to FP4 with one `f32` scale per 512 elements
+(`MOE_REQUANTIZE_BLOCK_SIZE=512`, clamped per matrix). The kernel computes in
+that FP4-block512 format, the same as it would for an offline-converted or
+directly quantized block-512 checkpoint; block 16 is not used (it would force
+W4A16 and does not fit 4-chip HBM).
 
 One Pallas call per rank that runs a MoE layer's router top-k, its
 online-FP8 shared expert, its W4A8 block-scaled routed experts, and the
@@ -69,8 +71,7 @@ def moe_tp_decode_nvfp4(
 ## When it runs and flags
 
 `layers/adapter/moe_tp_decode_nvfp4.py` arms eligible `VllmNvfp4MoEMethod`
-layers and `VllmFp8MoEMethodTPU` layers requantized to `float4_e2m1fn_x2`
-after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
+layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
 `TPU_MOE_SKIP_PADDED_TOKENS=1`:
 
 - **Decode (`n <= 64`):** `n in (16, 32, 64)` calls `moe_tp_decode_nvfp4`
@@ -80,13 +81,9 @@ after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
   (`fused_moe_func` -> `gmm_v2` W4A16 + online-FP8 shared expert + `lax.psum`)
   inside the same custom op on the same K-major FP4 weights and 4D block scales,
   with zero weight duplication.
-- **Drafter / non-FP4 layers:** layers that neither use `VllmNvfp4MoEMethod`
-  nor hold FP4-requantized `VllmFp8MoEMethodTPU` weights are refused by
-  `_admit` and keep their existing execution path. This includes GLM-5.2's
-  MTP drafter layer 78, which `quantization/fp8.py` keeps FP8
-  (`_mtp_moe_keeps_fp8`, unless `VLLM_TPU_MOE_REQUANT_MTP=1`): it runs
-  `moe_tp_decode` when `USE_MOE_TP_DECODE_KERNEL=1` admits it, else its
-  other FP8 paths (`fused_moe_decode` or `fused_moe_gmm`). When `USE_MOE_TP_DECODE_NVFP4_KERNEL=0`
+- **Drafter / non-NVFP4 layers:** layers that do not use `VllmNvfp4MoEMethod`
+  (such as GLM-5.2's BF16 MTP drafter layer 78) are refused by `_admit` and
+  keep their existing execution path. When `USE_MOE_TP_DECODE_NVFP4_KERNEL=0`
   (the default), weight loading, custom-op dispatch, and HLO renders are
   unchanged. Although this kernel quantizes routed-expert decode activations to
   FP8 (W4A8) where `_tp_chain` (`gmm_v2`) keeps BF16 activations (W4A16), 5-shot
@@ -135,10 +132,9 @@ layers):
 
 ## Supported layouts (`TP8` and `EP2xTP4`)
 
-When `USE_MOE_TP_DECODE_NVFP4_KERNEL=1`, the FP8 MoE method's load-time
-requantization (`quantization/fp8.py`) clamps the requantization block size
-per matrix (`b13 = min(block, H)` and
-`b2 = min(block, I_rank)`) without padding
+When `USE_MOE_TP_DECODE_NVFP4_KERNEL=1`, `nvfp4._prepare_moe_weights` clamps
+the requantization block size per matrix (`b13 = min(block, H)` and
+`b2 = min(block, I_rank)`) and uses `requant_load_kmajor_fp4` without padding
 `I_rank` up to `512`. For GLM-5.2 (`H = 6144, E = 256, I_tp8 = 256,
 I_shared_tp8 = 256`, 8 TPU7x ranks):
 

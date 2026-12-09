@@ -10,7 +10,6 @@ output-side ``f32`` block scales).
 
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.experimental.moe_tp_decode_nvfp4.kernel import (
-    EXTENDED_ROW_BUCKETS,
     ROW_BUCKETS,
     can_use_moe_tp_decode_nvfp4,
     exact_in_bf16,
@@ -20,7 +19,6 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode_nvfp4.kernel import (
 )
 
 __all__ = [
-    "EXTENDED_ROW_BUCKETS",
     "ROW_BUCKETS",
     "all_reduce",
     "can_use_moe_tp_decode_nvfp4",

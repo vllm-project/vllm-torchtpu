@@ -51,85 +51,63 @@ from vllm_torchtpu.kernels.fused_moe.v2 import host as v2_host
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import COMBINE_CHUNK, COMBINE_GROUP
 
 CORES = rc.CORES
-SUPPORTED_CORES = rc.SUPPORTED_CORES
 PARTS = len(rc.ROTATIONS)
 LANES = rc.LANES
 # Barrier semaphore group of this kernel; rotated_collectives uses 15 and
 # row_all_gather 17.
 COLLECTIVE_ID = 19
 CHIP_ORDER = (7, 6, 5, 3, 4, 2, 1, 0)
-CHIP_ORDER_8 = (3, 2, 1, 0)
 AXIS_BIT = {"x": 1, "y": 2, "z": 4}
 SLOTS = rc._SLOTS
 BASE = rc._BASE
 
-# Table columns per mesh index (`1 + parts * phases + 2 * chips + chips * parts <= 64`).
+# Table columns per mesh index.
+_MATE = 0
+_PARTNER = 1
+_BLOCK = _PARTNER + PARTS * 3
+_SLOT = _BLOCK + 2 * len(CHIP_ORDER)
 TABLE_WIDTH = 64
 
 
-def _chip_order(cores: int) -> tuple[int, ...]:
-    return CHIP_ORDER if cores == CORES else CHIP_ORDER_8
-
-
-def slot_of(part, offset, *, rotations=rc.ROTATIONS, axes=rc.AXES):
+def slot_of(part, offset):
     """The reduce-scatter slot of part `part` that holds the block of the chip
     `offset` away: bit t set where the offset crosses the part's t-th axis."""
-    order = rotations[part]
-    return sum(
-        1 << t for t in range(len(order)) if offset & (1 << axes.index(order[t]))
-    )
-
-
-def _block_at_offset(layout: rc.Layout, m: int, offset: int, half: int) -> int:
-    _, own_core = layout.places[m]
-    bits = [layout.axes[a] for a in range(len(layout.axes)) if (offset >> a) & 1]
-    target = layout.flipped(m, bits)
-    return target if half == own_core else layout.peer(target, "c")
+    order = rc.ROTATIONS[part]
+    return sum(1 << t for t in range(3) if offset & AXIS_BIT[order[t]])
 
 
 def scatter_table(places):
-    """int32 [cores * TABLE_WIDTH]: per mesh index its chip-mate, its partner per
+    """int32 [CORES * TABLE_WIDTH]: per mesh index its chip-mate, its partner per
     (part, chip phase), the row block it combines at each position (the mate's
-    half then its own, per offset of CHIP_ORDER / CHIP_ORDER_8) and the slot
-    each part of an offset's block takes."""
+    half then its own, per offset of CHIP_ORDER) and the slot each part of an
+    offset's block takes."""
     layout = rc.Layout(places)
-    spec = layout.spec
-    chip_order = _chip_order(spec.cores)
     rows = []
-    for m in range(spec.cores):
-        _, core = layout.places[m]
+    for m in range(CORES):
+        coords, core = layout.places[m]
         mate = layout.peer(m, "c")
         partners = [
-            layout.peer(m, order[k])
-            for order in layout.rotations
-            for k in range(spec.phases)
+            layout.peer(m, order[k]) for order in rc.ROTATIONS for k in range(3)
         ]
-        blocks = [
-            _block_at_offset(layout, m, offset, half)
-            for half in (1 - core, core)
-            for offset in chip_order
-        ]
-        slots = [
-            slot_of(j, offset, rotations=layout.rotations, axes=layout.axes)
-            for offset in chip_order
-            for j in range(spec.nsub)
-        ]
+        blocks = []
+        for half in (1 - core, core):
+            for offset in CHIP_ORDER:
+                chip = tuple(c ^ (offset >> a & 1) for a, c in enumerate(coords))
+                blocks.append(layout.index[(chip, half)])
+        slots = [slot_of(j, offset) for offset in CHIP_ORDER for j in range(PARTS)]
         row = [mate] + partners + blocks + slots
         rows.append(row + [0] * (TABLE_WIDTH - len(row)))
     return np.asarray(rows, dtype=np.int32).reshape(-1)
 
 
-def plan(tokens, hidden, *, cores=CORES):
+def plan(tokens, hidden):
     """(tokens per combine step, row parities, steps of row lead) for a chunk
     of `tokens` tokens, or None where the kernel does not apply: whole 16-row
-    blocks, equal column parts of whole lane tiles, and a block of whole steps
+    blocks, three column parts of whole lane tiles, and a block of whole steps
     that the parities divide."""
-    if cores not in SUPPORTED_CORES:
+    if tokens % (CORES * COMBINE_GROUP) or hidden % (PARTS * LANES):
         return None
-    parts = rc.spec_for(cores).nsub
-    if tokens % (cores * COMBINE_GROUP) or hidden % (parts * LANES):
-        return None
-    rows = tokens // cores
+    rows = tokens // CORES
     for tb in (32, 16):
         if rows % tb or tb % COMBINE_CHUNK:
             continue
@@ -140,64 +118,33 @@ def plan(tokens, hidden, *, cores=CORES):
     return None
 
 
-def supports(tokens, hidden, *, cores=CORES):
-    return plan(tokens, hidden, cores=cores) is not None
+def supports(tokens, hidden):
+    return plan(tokens, hidden) is not None
 
 
 @functools.cache
-def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
+def build(*, tokens, topk, hidden, axis, interpret=False):
     """The kernel for one combine chunk of `tokens` tokens: (slab, coeff [tokens,
-    topk], slab_row [tokens, topk], rank int32 [1], table) -> [tokens / cores,
+    topk], slab_row [tokens, topk], rank int32 [1], table) -> [tokens / 16,
     hidden] bf16, this core's rows of the chunk summed over the cores."""
-    planned = plan(tokens, hidden, cores=cores)
-    assert planned is not None, (tokens, hidden, cores)
-    spec = rc.spec_for(cores)
-    phases, parts, slots, base_map, phase_ks = (
-        spec.phases,
-        spec.nsub,
-        spec.slots,
-        spec.base,
-        spec.phase_ks,
-    )
-    chip_order = _chip_order(cores)
-    send_blocks = spec.chips - 1
-    mate_off = 0
-    partner_off = 1
-    block_off = partner_off + parts * phases
-    slot_off = block_off + 2 * len(chip_order)
-
+    planned = plan(tokens, hidden)
+    assert planned is not None, (tokens, hidden)
     tb, parities, lead = planned
-    r = tokens // cores
-    W = hidden // parts
+    r = tokens // CORES
+    W = hidden // PARTS
     spb = r // tb
-    steps = 2 * len(chip_order) * spb
+    steps = 2 * len(CHIP_ORDER) * spb
     gt = COMBINE_GROUP
-    ch = min(2, COMBINE_CHUNK) if tb % 2 == 0 else 1
+    ch = COMBINE_CHUNK
     lane_blocks = hidden // LANES
     RC = 16
     CC = 512 if W % 512 == 0 else LANES
 
     def slot(buf, j, s):
-        return buf.at[j * slots + s]
+        return buf.at[j * SLOTS + s]
 
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
-        step_r = 32 if r >= 32 and r % 32 == 0 else RC
-        step_c = (
-            W
-            if W <= 2048
-            else next(s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0)
-        )
-        if (r // step_r) * (W // step_c) <= 32:
-            for a in range(0, r, step_r):
-                rs = pl.ds(a, step_r)
-                for b in range(0, W, step_c):
-                    cs = pl.ds(b, step_c)
-                    dst[rs, cs] = (
-                        dst[rs, cs].astype(jnp.float32)
-                        + src[rs, cs].astype(jnp.float32)
-                    ).astype(jnp.bfloat16)
-            return
 
         def rows(a, carry):
             rs = pl.ds(pl.multiple_of(a * RC, RC), RC)
@@ -235,8 +182,8 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
         def at(column):
             return t_ref[base + column]
 
-        mate = at(mate_off)
-        rc._barrier([mate] + [at(partner_off + k) for k in range(phases)], axis, True)
+        mate = at(_MATE)
+        rc._barrier([mate] + [at(_PARTNER + k) for k in range(3)], axis, True)
 
         def remote(src, dst, s, rv, p):
             pltpu.make_async_remote_copy(
@@ -247,7 +194,7 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
             """First token in the chunk of global combine step g."""
             position = g // spb
             return (
-                at(block_off + position % 2 * len(chip_order) + position // 2) * r
+                at(_BLOCK + position % 2 * len(CHIP_ORDER) + position // 2) * r
                 + g % spb * tb
             )
 
@@ -311,40 +258,40 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
                 rc._wait(blk_vm.at[0], msend)
 
             combine_block(2 * t, 0)
-            for j in range(parts):
-                i = at(slot_off + t * parts + j)
+            for j in range(PARTS):
+                i = at(_SLOT + t * PARTS + j)
                 remote(
                     part(blk_vm.at[0], j),
                     slot(buf, j, i),
                     msend,
-                    recv.at[j * slots + i],
+                    recv.at[j * SLOTS + i],
                     mate,
                 )
             combine_block(2 * t + 1, 1)
-            for j in range(parts):
-                i = at(slot_off + t * parts + j)
-                rc._wait(slot(buf, j, i), recv.at[j * slots + i])
+            for j in range(PARTS):
+                i = at(_SLOT + t * PARTS + j)
+                rc._wait(slot(buf, j, i), recv.at[j * SLOTS + i])
                 add_into(slot(buf, j, i), part(blk_vm.at[1], j))
                 alive = jnp.int32(1)
-                for k in phase_ks:
+                for k in (2, 1, 0):
                     bit = (i >> k) & 1
-                    partner = at(partner_off + j * phases + k)
+                    partner = at(_PARTNER + j * 3 + k)
 
                     @pl.when((alive == 1) & (bit == 1))
                     def _(*, i=i, j=j, k=k, partner=partner):
-                        dst = base_map[k] + i - 2**k
+                        dst = BASE[k] + i - 2**k
                         remote(
                             slot(buf, j, i),
                             slot(buf, j, dst),
                             send,
-                            recv.at[j * slots + dst],
+                            recv.at[j * SLOTS + dst],
                             partner,
                         )
 
                     @pl.when((alive == 1) & (bit == 0))
                     def _(*, i=i, j=j, k=k):
-                        s = base_map[k] + i
-                        rc._wait(slot(buf, j, s), recv.at[j * slots + s])
+                        s = BASE[k] + i
+                        rc._wait(slot(buf, j, s), recv.at[j * SLOTS + s])
                         add_into(slot(buf, j, i), slot(buf, j, s))
 
                     alive = alive * (1 - bit)
@@ -355,29 +302,28 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
             for u in range(tb):
                 for k in range(topk):
                     start_row((first + u) * topk + k, p, u, k)
-        lax.fori_loop(0, len(chip_order), one_offset, 0)
+        lax.fori_loop(0, len(CHIP_ORDER), one_offset, 0)
         outs = [
             pltpu.make_async_copy(slot(buf, j, 0), part(o_ref, j), osem)
-            for j in range(parts)
+            for j in range(PARTS)
         ]
         for c in outs:
             c.start()
         for p in range(lead):
             pltpu.make_async_copy(rows_vm.at[p], rows_vm.at[p], row_sems.at[p]).wait()
         rc._wait(blk_vm.at[0], msend)
-        rc._wait(arr_hbm.at[pl.ds(0, send_blocks * r)], send)
+        rc._wait(arr_hbm.at[pl.ds(0, 7 * r)], send)
         for c in outs:
             c.wait()
 
     need = 2 * (
-        parts * slots * r * W
+        PARTS * SLOTS * r * W
         + 2 * r * hidden
         + parities * topk * tb * hidden
         + tb * hidden
     )
     info = pltpu.get_tpu_info() if not interpret else None
     limit = v2_host.vmem_limit(info) if not interpret else 63 << 20
-    core_tag = "" if cores == CORES else f"_c{cores}"
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -388,11 +334,11 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
                 pltpu.VMEM((parities, topk * tb, lane_blocks, LANES), jnp.bfloat16),
                 pltpu.VMEM((tb, lane_blocks, LANES), jnp.bfloat16),
                 pltpu.VMEM((2, r, hidden), jnp.bfloat16),
-                pltpu.VMEM((parts * slots, r, W), jnp.bfloat16),
+                pltpu.VMEM((PARTS * SLOTS, r, W), jnp.bfloat16),
                 pltpu.SemaphoreType.DMA((parities,)),
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA,
-                pltpu.SemaphoreType.DMA((parts * slots,)),
+                pltpu.SemaphoreType.DMA((PARTS * SLOTS,)),
                 pltpu.SemaphoreType.DMA,
             ),
             grid=(),
@@ -403,7 +349,7 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
             vmem_limit_bytes=min(limit, need + (8 << 20)),
             disable_bounds_checks=True,
         ),
-        name=f"moe_combine_scatter{core_tag}_t{tokens}_k{topk}_b{tb}",
+        name=f"moe_combine_scatter_t{tokens}_k{topk}_b{tb}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )
 
@@ -427,12 +373,6 @@ def combine_scatter(slab, coeff, slab_row, rank, table, *, axis, interpret=False
     [tokens, topk], rank int32 [1], table `scatter_table`."""
     tokens, topk = slab_row.shape
     hidden = slab.shape[1] * slab.shape[2]
-    cores = rc.cores_of_table(table)
     return build(
-        tokens=tokens,
-        topk=topk,
-        hidden=hidden,
-        axis=axis,
-        cores=cores,
-        interpret=interpret,
+        tokens=tokens, topk=topk, hidden=hidden, axis=axis, interpret=interpret
     )(slab, coeff, slab_row, rank, table)

@@ -76,7 +76,7 @@ from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
 FP8 = jnp.float8_e4m3fn
 FP8_MAX = float(jnp.finfo(FP8).max)
-ROW_BUCKETS = (16, 32, 64, 80, 96, 112, 128, 160, 192)
+ROW_BUCKETS = (16, 32, 64)
 # router_topk's clamp floor, above the finfo.min that masks a pick.
 ROUTER_NEG = -3.0e38
 # _route_fast: routing keys are positive normal f32 bit patterns from here.
@@ -172,12 +172,6 @@ def kernel_name(
     fast=False,
     pair_rows=0,
     piece_rows=0,
-    rs_pair_rows=0,
-    ar_fast_pairs=False,
-    ar_hop_xor=0,
-    ar_fp_pieces=1,
-    ar_flat_opt=False,
-    ar_small_fold="",
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -190,19 +184,6 @@ def kernel_name(
         name += f"-ne_{num_experts}"
     if fast:
         name += "-fast"
-    if rs_pair_rows:
-        tag = f"-rspairs_{rs_pair_rows}"
-        if ar_fast_pairs:
-            tag += "_fp"
-            if ar_hop_xor:
-                tag += f"h{ar_hop_xor}"
-            if ar_fp_pieces > 1:
-                tag += f"p{ar_fp_pieces}"
-        name += tag
-    elif ar_flat_opt:
-        name += f"-fo{ar_hop_xor}" if ar_hop_xor else "-fo"
-    if ar_small_fold:
-        name += f"-sf_{ar_small_fold}"
     if pair_rows:
         name += f"-pairs_{pair_rows}"
     if piece_rows:
@@ -225,14 +206,6 @@ def can_use_moe_tp_decode(
     *,
     topk: int,
     n_ranks: int,
-    ag_pairs: int = 0,
-    exchange_pieces: int = 0,
-    rs_pairs: int = 0,
-    ar_fast_pairs: bool = False,
-    ar_hop_xor: int = 0,
-    ar_fp_pieces: int = 1,
-    ar_flat_opt: bool = False,
-    ar_small_fold: str = "",
 ) -> bool:
     """Trace-time admission; False means the caller keeps its own path.
 
@@ -277,22 +250,7 @@ def can_use_moe_tp_decode(
         return False
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
-    try:
-        spec = all_reduce.make_spec(
-            n_ranks,
-            m,
-            h,
-            ag_pairs,
-            exchange_pieces,
-            rs_pairs,
-            fast_pairs=ar_fast_pairs,
-            hop_xor=ar_hop_xor,
-            fp_pieces=ar_fp_pieces,
-            flat_opt=ar_flat_opt,
-            small_fold=ar_small_fold,
-        )
-    except ValueError:
-        return False
+    spec = all_reduce.make_spec(n_ranks, m, h)
     plan = _vmem_plan(m, h, _i_chunk(i), num_experts, shared_inter, info, spec)
     return plan is not None
 
@@ -445,7 +403,7 @@ def _shared_expert(xq_ref, xs, sw13_ref, ss13_ref, sw2_ref, ss2_ref, out_ref):
         act.astype(jnp.bfloat16), axis=1, target_dtype=FP8
     )
     y = jnp.dot(act_q, sw2_ref[...], preferred_element_type=jnp.float32)
-    out_ref[...] = (y * act_scale * ss2_ref[...]).astype(out_ref.dtype)
+    out_ref[...] = y * act_scale * ss2_ref[...]
 
 
 def _combine(routed_sum, shared_sum, routed_scale):
@@ -792,12 +750,6 @@ def _kernel(
         "hbm_operands",
         "ag_pairs",
         "exchange_pieces",
-        "rs_pairs",
-        "ar_fast_pairs",
-        "ar_hop_xor",
-        "ar_fp_pieces",
-        "ar_flat_opt",
-        "ar_small_fold",
     ),
 )
 def moe_tp_decode(
@@ -823,12 +775,6 @@ def moe_tp_decode(
     hbm_operands: bool = False,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
-    rs_pairs: int = 0,
-    ar_fast_pairs: bool = False,
-    ar_hop_xor: int = 0,
-    ar_fp_pieces: int = 1,
-    ar_flat_opt: bool = False,
-    ar_small_fold: str = "",
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP ranks.
 
@@ -864,11 +810,6 @@ def moe_tp_decode(
       exchange_pieces: the all-reduce's trim and full paths that exchange at
         least this many rows exchange by lane-group piece, overlapping the
         reduce-scatter and the all-gather (0: none). Same output bits.
-      rs_pairs: the all-reduce's trim and full paths that exchange at least
-        this many rows reduce-scatter by chip pairs in two stages (0: none);
-        needs mesh indices 2i and 2i + 1 on one chip.
-      ar_fast_pairs, ar_hop_xor, ar_fp_pieces, ar_flat_opt, ar_small_fold:
-        all-reduce schedule options (all_reduce.make_spec). Same output bits.
 
     Returns:
       bf16(sum over ranks of each rank's shared + routed_scale * routed),
@@ -885,19 +826,7 @@ def moe_tp_decode(
     num_experts = scores.shape[1]
     shared_inter = shared_w2.shape[0]
     info = pltpu.get_tpu_info()
-    ar_spec = all_reduce.make_spec(
-        n_ranks,
-        m,
-        h,
-        ag_pairs,
-        exchange_pieces,
-        rs_pairs,
-        fast_pairs=ar_fast_pairs,
-        hop_xor=ar_hop_xor,
-        fp_pieces=ar_fp_pieces,
-        flat_opt=ar_flat_opt,
-        small_fold=ar_small_fold,
-    )
+    ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
     ic = _i_chunk(i)
     plan = _vmem_plan(m, h, ic, num_experts, shared_inter, info, ar_spec)
     if plan is None:
@@ -999,12 +928,6 @@ def moe_tp_decode(
             fast,
             ar_spec.pair_rows,
             ar_spec.piece_rows,
-            rs_pair_rows=ar_spec.rs_pair_rows,
-            ar_fast_pairs=ar_spec.fast_pairs,
-            ar_hop_xor=ar_spec.hop_xor,
-            ar_fp_pieces=ar_spec.fp_pieces,
-            ar_flat_opt=ar_spec.flat_opt,
-            ar_small_fold=ar_spec.small_fold,
         ),
     )(
         *metas,

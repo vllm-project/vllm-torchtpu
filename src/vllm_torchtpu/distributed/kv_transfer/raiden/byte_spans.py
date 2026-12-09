@@ -54,81 +54,6 @@ class PoolSpanRegistration:
     dst_space_version: int = 0
 
 
-_LAST_VALID_INT_TUPLE: tuple[int, ...] | None = None
-_GLM_DCP_IDENTITY_PREFIX_CACHE: dict[
-    tuple[int, int | None], tuple[PoolByteSpan, ...]
-] = {}
-_GLM_DCP_IDENTITY_SLICE_CACHE: dict[
-    tuple[int, int, int | None], tuple[PoolByteSpan, ...]
-] = {}
-_GLM_DCP_IDENTITY_PREFIX_CACHE_MAX = 64
-_GLM_DCP_IDENTITY_SLICE_CACHE_MAX = 128
-
-
-def _as_block_ids_tuple(block_ids: Sequence[int]) -> tuple[int, ...]:
-    global _LAST_VALID_INT_TUPLE
-    if block_ids is _LAST_VALID_INT_TUPLE:
-        return block_ids
-    if type(block_ids) is tuple and all(type(b) is int for b in block_ids):
-        _LAST_VALID_INT_TUPLE = block_ids
-        return block_ids
-    res = tuple(int(block_id) for block_id in block_ids)
-    _LAST_VALID_INT_TUPLE = res
-    return res
-
-
-def _cached_glm_dcp_identity_spans(
-    num_pages: int,
-    live_bytes_per_block: int,
-    dst_unit_ord: int | None,
-) -> tuple[PoolByteSpan, ...]:
-    """Return an immutable cached tuple of GLM DCP-identity PoolByteSpans.
-
-    All ~79 layers of each cache class (mla.nope, mla.rope, dsa.idx) share the
-    exact same (live_bytes_per_block, dst_unit_ord) and num_pages per request.
-    Because PoolByteSpan is frozen and tuples are immutable, sharing the exact
-    span tuple across tags and requests eliminates ~237 * num_pages allocations
-    per Prefill registration on every TP rank.
-    """
-    slice_key = (num_pages, live_bytes_per_block, dst_unit_ord)
-    cached_slice = _GLM_DCP_IDENTITY_SLICE_CACHE.get(slice_key)
-    if cached_slice is not None:
-        return cached_slice
-    prefix_key = (live_bytes_per_block, dst_unit_ord)
-    prefix = _GLM_DCP_IDENTITY_PREFIX_CACHE.get(prefix_key)
-    if prefix is None or len(prefix) < num_pages:
-        start = len(prefix) if prefix is not None else 0
-        extra = tuple(
-            PoolByteSpan(
-                page,
-                0,
-                0,
-                page * live_bytes_per_block,
-                live_bytes_per_block,
-                0,
-                0,
-                1,
-                dst_unit_ord,
-            )
-            for page in range(start, num_pages)
-        )
-        prefix = (prefix + extra) if prefix is not None else extra
-        if (
-            prefix_key not in _GLM_DCP_IDENTITY_PREFIX_CACHE
-            and len(_GLM_DCP_IDENTITY_PREFIX_CACHE)
-            >= _GLM_DCP_IDENTITY_PREFIX_CACHE_MAX
-        ):
-            _GLM_DCP_IDENTITY_PREFIX_CACHE.pop(
-                next(iter(_GLM_DCP_IDENTITY_PREFIX_CACHE))
-            )
-        _GLM_DCP_IDENTITY_PREFIX_CACHE[prefix_key] = prefix
-    spans = prefix if len(prefix) == num_pages else prefix[:num_pages]
-    if len(_GLM_DCP_IDENTITY_SLICE_CACHE) >= _GLM_DCP_IDENTITY_SLICE_CACHE_MAX:
-        _GLM_DCP_IDENTITY_SLICE_CACHE.pop(next(iter(_GLM_DCP_IDENTITY_SLICE_CACHE)))
-    _GLM_DCP_IDENTITY_SLICE_CACHE[slice_key] = spans
-    return spans
-
-
 def owned_token_ranges(
     *,
     num_tokens: int,
@@ -697,15 +622,22 @@ def lower_glm_dcp_identity_spans(
             f"got {len(block_ids)}, expected {num_pages} for {num_tokens} "
             f"tokens at {page_tokens} per page and DCP {dcp_size}"
         )
-    dst_unit_ord = (
-        (dcp_rank if dst_unit is None else dst_unit) if dcp_size > 1 else None
-    )
-    spans = _cached_glm_dcp_identity_spans(
-        num_pages, live_bytes_per_block, dst_unit_ord
+    spans = tuple(
+        PoolByteSpan(
+            src_block_ordinal=page,
+            src_offset_bytes=0,
+            dst_block_index=0,
+            dst_offset_bytes=page * live_bytes_per_block,
+            size_bytes=live_bytes_per_block,
+            dst_unit_ordinal=(dcp_rank if dst_unit is None else dst_unit)
+            if dcp_size > 1
+            else None,
+        )
+        for page in range(num_pages)
     )
     return PoolSpanRegistration(
         tag=tag,
-        block_ids=_as_block_ids_tuple(block_ids),
+        block_ids=tuple(int(block_id) for block_id in block_ids),
         spans=spans,
         declared_bytes=num_pages * live_bytes_per_block,
         dst_space_version=1,
