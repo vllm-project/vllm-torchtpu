@@ -70,7 +70,7 @@ def _runner(seen, speculative=False):
         num_reqs_paddings=PADDINGS,
         num_tokens_paddings=VERIFY_PADDINGS,
         device=torch.device("cpu"),
-        model_config=SimpleNamespace(max_logprobs=5),
+        model_config=SimpleNamespace(max_logprobs=5, logprobs_mode="raw_logprobs"),
         _hidden_states_dtype=torch.float32,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _dummy_logits=logits,
@@ -87,7 +87,6 @@ def _runner(seen, speculative=False):
         speculative_config=(
             SimpleNamespace(num_speculative_tokens=3) if speculative else None
         ),
-        model_config=SimpleNamespace(logprobs_mode="raw_logprobs"),
         _mtp_prefill_only=False,
         _greedy_head_owner=None,
         _thinking_budget=ThinkingBudgetTracker(

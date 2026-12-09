@@ -104,6 +104,44 @@ def test_gather_logprobs_for_token_ids_matches_exact_log_softmax():
     assert torch.isneginf(out.logprobs[1, 5:]).all()
 
 
+@pytest.mark.parametrize("include_topk", [False, True])
+def test_gather_logprobs_normalize_false_returns_raw_logits(include_topk):
+    """`normalize=False` (`raw_logits` / `processed_logits` modes) returns the
+    gathered FP32 logits on the custom-ID paths, keeps masked IDs at -inf, and
+    differs from the normalized result only by the FP32 log-normalizer."""
+    torch.manual_seed(11)
+    logits = torch.randn((4, 64), dtype=torch.bfloat16)
+    sampled = torch.topk(logits, 2, dim=-1).indices[:, 1:2]
+    width = 4
+    target_ids = torch.randint(0, 64, (4, width), dtype=torch.int32)
+    valid_mask = torch.ones((4, 1 + width), dtype=torch.bool)
+    valid_mask[0, width] = False
+    kwargs = dict(
+        max_logprobs=5 if include_topk else 0,
+        include_topk=include_topk,
+        target_token_ids=target_ids.reshape(-1),
+        valid_mask=valid_mask.reshape(-1),
+        use_custom=(
+            torch.tensor([True, False, True, False]) if include_topk else None
+        ),
+    )
+    raw = token_id_logprobs.gather_logprobs(logits, sampled, normalize=False, **kwargs)
+    normed = token_id_logprobs.gather_logprobs(logits, sampled, **kwargs)
+
+    assert torch.equal(raw.logprob_token_ids, normed.logprob_token_ids)
+    assert torch.equal(raw.selected_token_ranks, normed.selected_token_ranks)
+    finite = torch.isfinite(raw.logprobs)
+    assert torch.equal(finite, valid_mask)
+    assert torch.equal(
+        raw.logprobs[finite],
+        logits.to(torch.float32).gather(-1, raw.logprob_token_ids.long())[finite],
+    )
+    log_norm = torch.logsumexp(logits.to(torch.float32), dim=-1, keepdim=True)
+    assert torch.allclose(
+        normed.logprobs[finite], (raw.logprobs - log_norm)[finite], atol=1e-6
+    )
+
+
 def test_gather_logprobs_mixed_batch_topk_and_custom():
     torch.manual_seed(7)
     logits = torch.randn((4, 64), dtype=torch.bfloat16)
