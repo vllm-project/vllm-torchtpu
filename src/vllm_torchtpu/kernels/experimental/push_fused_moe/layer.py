@@ -1199,11 +1199,11 @@ def fused_ep_moe_push(
             )
         # The expert kernel takes its five per-(expert, destination) tables
         # [ep, g_local] (kernel.py, where they are unpacked); the table kernel
-        # builds them so, the other plans [g_local, ep].
+        # and prepare_routing build them so, the v2 shard tables [g_local, ep].
         if shard_tables is not None:
             kernel_tables, expert_rows, slab_base, counts, _ = shard_tables
         elif routing_inputs is not None:
-            kernel_tables = tuple(t.T for t in routing_inputs.kernel_tables)
+            kernel_tables = routing_inputs.kernel_tables
             expert_rows = routing_inputs.expert_rows
             slab_base = routing_inputs.slab_base
             counts = routing_inputs.counts

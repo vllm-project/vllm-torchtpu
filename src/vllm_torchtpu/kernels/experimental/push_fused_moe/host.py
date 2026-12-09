@@ -338,9 +338,7 @@ def push_dispatch_tables(
     ).sum(axis=1, dtype=jnp.int32)
     counts_sc = jnp.concatenate([counts[:4], jnp.zeros((4,), jnp.int32)])
     # meta as push_dispatch_segments lays it out (see there).
-    meta = jnp.concatenate(
-        [n_pos, jnp.zeros((g_local,), jnp.int32), recv, counts[4:6]]
-    )
+    meta = jnp.concatenate([n_pos, jnp.zeros((g_local,), jnp.int32), recv, counts[4:6]])
     return seg, meta, visit, my_visit, counts_sc
 
 

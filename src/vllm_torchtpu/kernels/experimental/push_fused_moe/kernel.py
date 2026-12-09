@@ -492,7 +492,8 @@ def _build_push_moe_kernel(
 
     def kernel(*refs):
         it = iter(refs)
-        # Block-unit transport tables, from shard_transport_tables_in_blocks.
+        # Block-unit transport tables, from shard_transport_tables_in_blocks
+        # (transposed, see below).
         # Three of that builder's tables are the same array as another it
         # already ships, so each arrives once and the duplicates are derived
         # here instead of being prefetched again:
@@ -513,7 +514,7 @@ def _build_push_moe_kernel(
         (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm) = (
             next(it) for _ in range(N_TRANSPORT_TABLES)
         )
-        # Row-unit push tables, from shard_push_tables_in_rows.
+        # Row-unit push table, from shard_push_tables_in_rows (transposed).
         (true_rows_sm,) = (next(it) for _ in range(N_PUSH_TABLES))
         # (rows, base) i32 [G] row-unit tables from shard_expert_slabs.
         (expert_rows_sm, expert_base_sm) = (next(it) for _ in range(N_SLAB_TABLES))
