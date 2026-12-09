@@ -708,15 +708,20 @@ def test_the_decode_capacity_is_sized_for_the_verify_window(monkeypatch):
     verify window (decode_query_size 4 for 3 draft tokens), and the runner
     asks for its capacity with it: at the DP4xTP2 decode shape (16 q / 1 KV
     head of 256, 28 sequences, 262,144-token tables of 128-token fp8 HND
-    pages), a step of 28 four-token rows counts one q block per row, as the
-    kernel schedules them, not four."""
+    pages), the runner's check counts a step of 28 four-token rows as one q
+    block per row, as the kernel schedules them, not four. Its bucket of
+    131,072-token steps can overflow, so the check does count."""
     _batched_layer(monkeypatch, decode_query_size=4, shape=(16, 1, 256))
     runner = _capacity_runner()
     runner.num_reqs_max_model_len = 28
+    runner.max_num_tokens = 131072
     runner.input_batch = SimpleNamespace(
         block_table=[SimpleNamespace(max_num_blocks_per_req=2048)]
     )
-    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    capacity = runner._attention_schedule_capacity()
     _, bq, bkv = capacity["decode"]
     assert capacity["decode"] == rpa_batched.schedule_capacity(
         mode=rpa_batched.configs.RpaCase.DECODE,
@@ -732,9 +737,21 @@ def test_the_decode_capacity_is_sized_for_the_verify_window(monkeypatch):
         decode_query_size=4,
     )
     assert bq == 4
-    q_lens = np.full(28, 4, dtype=np.int32)
-    kv_lens = np.full(28, 262144, dtype=np.int32)
-    assert schedule_pairs(q_lens, kv_lens, bq, bkv) == 28 * -(-262144 // bkv)
+    assert runner._attention_schedule_capacity(binding_only=True) is not None
+    counted = []
+
+    def count(q_lens, kv_lens, q_tile, kv_tile):
+        counted.append(
+            (q_tile, kv_tile, schedule_pairs(q_lens, kv_lens, q_tile, kv_tile))
+        )
+        return counted[-1][2]
+
+    monkeypatch.setattr("vllm_torchtpu.core.pp_chunks.schedule_pairs", count)
+    runner.seq_lens_np = np.full(28, 262144, dtype=np.int32)
+    TPUModelRunner._check_attention_schedule(
+        runner, 28, np.full(28, 4, dtype=np.int32), 28
+    )
+    assert counted == [(4, bkv, 28 * -(-262144 // bkv))]
 
 
 def _shaped_layers(monkeypatch, layers):
