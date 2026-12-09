@@ -213,12 +213,21 @@ def _main():
         _worker(args.tp, args.out)
         return
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    from tests.distributed.tpu_test_utils import (
-        clear_tpu_launch_env,
-        prepare_tpu_environment,
-    )
+    from tests.distributed.tpu_test_utils import prepare_tpu_environment
 
-    clear_tpu_launch_env()
+    # Drop single-slice launch variables inherited from the CI step before
+    # bootstrapping the 8-chip workers.
+    for key in (
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TOPOLOGY",
+        "TORCH_TPU_XPROF_SESSION_ID",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "JOB_COMPLETION_INDEX",
+        "TPU_VISIBLE_CHIPS",
+        "TPU_VISIBLE_DEVICES",
+    ):
+        os.environ.pop(key, None)
     prepare_tpu_environment(world_size=8)
     command = [
         sys.executable,
