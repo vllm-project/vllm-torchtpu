@@ -5572,7 +5572,9 @@ class TestDenseDpIndex(unittest.TestCase):
 class TestResolveDivergentLocalHit(unittest.TestCase):
     """resolve_divergent_local_hit_tokens: the block-aligned full-attention
     prefix a producer keeps in HBM when its local hybrid hit diverged, found
-    through the real _quiet_lookup over a recorded _lookup."""
+    through the real _quiet_lookup over a recorded _lookup. The answers per
+    host-tier layout run upstream's lookup on the real scheduler
+    (TestMatchedTokensOnTheRealScheduler)."""
 
     BS = 4
 
@@ -5613,41 +5615,6 @@ class TestResolveDivergentLocalHit(unittest.TestCase):
         return sched.resolve_divergent_local_hit_tokens(
             request, num_local, num_reconciled, self.BS
         )
-
-    def test_resolution_per_hit_layout(self):
-        cases = [
-            # (name, num_local, num_reconciled, hits, expected, lookup starts)
-            # Host tier holds tokens past the aligned FA hit: keep all of it.
-            ("hit_above_fa_aligned", 10, 4, {8: 4}, 8, [8]),
-            ("pending_at_fa_aligned", 10, 4, {8: None}, 8, [8]),
-            # The final block's state is in the host tier: keep one block less
-            # and load the final block.
-            ("one_block_back", 12, 4, {8: 4}, 8, [12, 8]),
-            ("one_block_back_pending", 12, 4, {8: None}, 8, [12, 8]),
-            # A deeper chunk holds the state: the scan stops at the highest.
-            ("chunk_scan", 20, 4, {8: 6}, 12, [20, 16, 12, 8]),
-            ("chunk_scan_pending", 20, 4, {12: None}, 12, [20, 16, 12]),
-            # A host-tier hit that ends at or below the reconciled hit loads
-            # nothing new.
-            ("hit_not_past_reconciled", 16, 9, {8: 1}, None, [16, 12, 8]),
-            # The same in the first two steps: a hit at the aligned FA hit, and
-            # one a block back, that end at the reconciled hit.
-            ("fa_aligned_hit_not_past_reconciled", 10, 9, {8: 1}, None, [8]),
-            ("one_back_hit_not_past_reconciled", 12, 9, {8: 1}, None, [12, 8]),
-            # Nothing in the host tier: the reconciled hit stands.
-            ("none", 12, 4, {}, None, [12, 8, 4]),
-        ]
-        for name, num_local, num_reconciled, hits, expected, starts in cases:
-            with self.subTest(name):
-                sched, seen = self._sched(hits)
-                self.assertEqual(
-                    self._resolve(sched, num_local, num_reconciled), expected
-                )
-                self.assertEqual(seen, starts)
-                self.assertEqual(
-                    sched._events_tracker.record_lookup.call_count, len(starts)
-                )
-                sched._req_status["r"].update_offload_keys.assert_called_once()
 
     def test_the_probes_hold_the_manager_outside_the_step_region(self):
         lock = _RecordingLock()
@@ -6199,6 +6166,212 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                     answer,
                 )
                 sched._release_step()
+
+    def _seed_keys(self, request, groups, *boundaries, pending=False):
+        """Seeds the host-tier keys of ``groups`` at token ``boundaries``: a
+        chunk's end (its attention chunk, or the recurrent state there) or a
+        partial tail. ``pending`` marks them as stores still in flight, which
+        the manager's lookup answers HIT_PENDING."""
+        from vllm.v1.kv_offload.base import make_offload_key
+
+        for boundary in boundaries:
+            block_hash = request.block_hashes[boundary // self.HASH - 1]
+            for group in groups:
+                key = make_offload_key(block_hash, group)
+                seed_host_entries(self.store, key)
+                if pending:
+                    self._manager._inflight_store_keys.add(key)
+
+    def _resolver(self, **options):
+        """The scheduler over an empty host tier, and a registered request,
+        as vLLM's add_request leaves them."""
+        self.store = FakeKVCacheStore()
+        sched = self._scheduler(**options)
+        self._manager = sched.manager
+        request = self._request()
+        sched.on_new_request(request)
+        return sched, request
+
+    def _resolve(self, sched, request, num_local, num_reconciled):
+        """resolve_divergent_local_hit_tokens as the pipeline chunk scheduler
+        calls it (it records the reconciled hit first). Returns the answer
+        and each probe's base, bound and number of manager lookups."""
+        request._tpu_local_hit_tokens = num_reconciled
+        lookup = sched._lookup
+        probes = []
+        with patch.object(
+            sched.manager, "lookup", wraps=sched.manager.lookup
+        ) as manager_lookup:
+
+            def probe(req_status, max_num_new_tokens=None):
+                base = req_status.num_locally_computed_tokens
+                before = manager_lookup.call_count
+                hit = lookup(req_status, max_num_new_tokens)
+                probes.append(
+                    (base, max_num_new_tokens, manager_lookup.call_count - before)
+                )
+                return hit
+
+            with patch.object(sched, "_lookup", probe):
+                answer = sched.resolve_divergent_local_hit_tokens(
+                    request, num_local, num_reconciled, self.BLOCK
+                )
+        return answer, probes
+
+    def test_a_store_in_flight_past_the_block_is_left_to_the_hook(self):
+        """The host tier holds chunk 0 with its state, and chunk 4 with the
+        state at 80; chunk 1's attention store is still in flight, and chunk
+        2 is not there. Unbounded, the probe at 16 looked past its block and
+        answered "wait" for that store, although no state ends chunk 1. The
+        bounded probe looks at chunk 1 only, finds no state at its end, and
+        the resolver keeps the reconciled hit. Upstream's hook, asked there,
+        still waits for the store."""
+        A, M = self.ATTN, self.MAMBA
+        for recency in (False, True):
+            with self.subTest(host_tier_recency=recency):
+                sched, request = self._resolver(host_tier_recency=recency)
+                self._seed_keys(request, (A, M), 16, 80)
+                self._seed_keys(request, (A,), 32, pending=True)
+                answer, probes = self._resolve(sched, request, 32, 16)
+                self.assertIsNone(answer)
+                self.assertEqual([p[:2] for p in probes], [(32, None), (16, 17)])
+                self.assertEqual(
+                    sched.get_num_new_matched_tokens(request, 16), (None, False)
+                )
+                sched._release_step()
+
+    def test_the_resolvers_probes_look_one_block_past_their_base(self):
+        """The host tier holds the attention chunks of the whole local hit
+        (80 tokens) but the recurrent state at most at the end of chunk 1.
+        From the aligned hit down, each probe below the first one looks one
+        block plus one token past its base, so it looks up one key per group
+        and the partial-tail boundaries inside that block, not every chunk
+        up to the first miss. The answer is the highest base whose block the
+        host tier completes, or None without any state."""
+        A, M = self.ATTN, self.MAMBA
+        bound = self.BLOCK + 1
+        per_probe = 2 + self.BLOCK // self.HASH - 1
+        cases = (
+            # (recurrent state at, answer, bases of the bounded probes)
+            ([32], 16, [64, 48, 32, 16]),
+            ([], None, [64, 48, 32, 16, 0]),
+        )
+        for state, answer, bases in cases:
+            with self.subTest(state=state):
+                sched, request = self._resolver()
+                self._seed_keys(request, (A,), 16, 32, 48, 64, 80)
+                self._seed_keys(request, (M,), *state)
+                got, probes = self._resolve(sched, request, 80, 0)
+                self.assertEqual(got, answer)
+                # The first probe, at the aligned hit, is not bounded.
+                self.assertEqual(probes[0][:2], (80, None))
+                self.assertEqual(
+                    [p[:2] for p in probes[1:]], [(b, bound) for b in bases]
+                )
+                for base, _, lookups in probes[1:]:
+                    self.assertLessEqual(lookups, per_probe, base)
+
+    def test_the_hook_loads_at_the_resolvers_answer(self):
+        """Per host-tier layout, the resolver's answer and its probes, then
+        upstream's hook asked at that answer, as vLLM's waiting loop asks it
+        once the pipeline chunk scheduler has cut the local hit there: it
+        loads past the reconciled hit, or waits for a pending store."""
+        A, M, B = self.ATTN, self.MAMBA, self.BLOCK + 1
+        AM = (A, M)
+        deep = [(80, None), (64, B), (48, B), (32, B), (16, B)]
+        cases = (
+            # (case,
+            #  (local hit, reconciled hit, seeded keys [(groups, boundaries)],
+            #   pending keys [(group, boundary)]),
+            #  (answer, probes [(base, bound)], the hook at the answer))
+            (
+                "a partial tail past the aligned hit",
+                (70, 16, [(AM, [72])], []),
+                (64, [(64, None)], (8, True)),
+            ),
+            (
+                "that partial tail pending",
+                (70, 16, [(AM, [72])], [(M, 72)]),
+                (64, [(64, None)], (None, False)),
+            ),
+            (
+                "the last block's state, one block back",
+                (64, 16, [((A,), [32, 48, 64]), ((M,), [64])], []),
+                (48, [(64, None), (48, B)], (16, True)),
+            ),
+            (
+                "that state pending",
+                (64, 16, [((A,), [32, 48, 64]), ((M,), [64])], [(M, 64)]),
+                (48, [(64, None), (48, B)], (None, False)),
+            ),
+            (
+                "a partial tail two blocks back",
+                (80, 16, [(AM, [48, 56])], []),
+                (48, [(80, None), (64, B), (48, B)], (8, True)),
+            ),
+            (
+                "the state in a deeper chunk",
+                (80, 0, [((A,), [16, 32, 48, 64, 80]), ((M,), [32])], []),
+                (16, deep, (16, True)),
+            ),
+            (
+                "the state in a deeper chunk, pending",
+                (80, 0, [((A,), [16, 32, 48, 64, 80]), ((M,), [32])], [(M, 32)]),
+                (16, deep, (None, False)),
+            ),
+            (
+                "a hit past the aligned hit that ends at the reconciled hit",
+                (78, 76, [(AM, [72])], []),
+                (None, [(64, None)], None),
+            ),
+            (
+                "a hit one block back that ends at the reconciled hit",
+                (64, 56, [(AM, [56])], []),
+                (None, [(64, None), (48, B)], None),
+            ),
+            (
+                "attention without any state",
+                (80, 0, [((A,), [16, 32, 48, 64, 80])], []),
+                (None, [*deep, (0, B)], None),
+            ),
+        )
+        for case, (local, reconciled, seeds, pending), expected in cases:
+            answer, probes, hook = expected
+            for recency in (False, True):
+                with self.subTest(case, host_tier_recency=recency):
+                    sched, request = self._resolver(host_tier_recency=recency)
+                    for groups, boundaries in seeds:
+                        self._seed_keys(request, groups, *boundaries)
+                    for group, boundary in pending:
+                        self._seed_keys(request, (group,), boundary, pending=True)
+                    got, seen = self._resolve(sched, request, local, reconciled)
+                    self.assertEqual(got, answer)
+                    self.assertEqual([p[:2] for p in seen], probes)
+                    if answer is None:
+                        continue
+                    self.assertEqual(
+                        sched.get_num_new_matched_tokens(request, answer), hook
+                    )
+                    if hook[0]:
+                        self.assertGreater(answer + hook[0], reconciled)
+                    sched._release_step()
+
+    def test_a_partial_tail_is_found_from_each_base_below_it(self):
+        """The host tier holds chunk 2 and a partial tail at 56 tokens.
+        Upstream's lookup answers 24 from 32 and 8 from 48, so the probe at
+        48 finds the partial tail before the probe at 32 runs: the resolver
+        answers 48, the highest base below the local hit whose block the
+        host tier completes."""
+        sched, request = self._resolver()
+        self._seed_keys(request, (self.ATTN, self.MAMBA), 48, 56)
+        req_status = sched._req_status["req"]
+        req_status.update_offload_keys()
+        with sched._manager_locked():
+            self.assertEqual(sched._quiet_lookup(req_status, 32), 24)
+            self.assertEqual(sched._quiet_lookup(req_status, 48), 8)
+        answer, probes = self._resolve(sched, request, 80, 16)
+        self.assertEqual(answer, 48)
+        self.assertEqual([p[0] for p in probes], [80, 64, 48])
 
 
 if __name__ == "__main__":

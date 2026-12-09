@@ -22,7 +22,9 @@ the registry's prefix-cache epoch and change log), and restores the classes
 afterwards.
 """
 
+import importlib.util
 import inspect
+import pathlib
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -472,6 +474,32 @@ def test_a_divergent_hit_is_cut_by_vllms_own_manager(engine_block_pool):
     assert len(blocks.blocks[0]) == 1
     for kept, found in zip(blocks.blocks, base_blocks.blocks, strict=True):
         assert list(kept) == list(found[: len(kept)])
+
+
+def test_the_host_time_benchmark_times_the_divergent_hit_lookups(engine_block_pool):
+    """scripts/benchmark_pp_chunk_scheduler_host_time.py's divergent
+    configuration times the waiting loop's local-hit lookups through the
+    resolver: on one step over the whole waiting queue, returning requests'
+    hits diverge and are resolved by the Raiden offloading scheduler, whose
+    probes look the host tier up. Without a connector (entries) nothing is
+    resolved, so the timing cannot leave the path out unnoticed."""
+    path = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "benchmark_pp_chunk_scheduler_host_time.py"
+    )
+    spec = importlib.util.spec_from_file_location("pp_host_time_benchmark", path)
+    assert spec is not None and spec.loader is not None
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+    init_none_hash(sha256)
+    divergent = benchmark.run("divergent", waiting=150, steps=1, examined=150)
+    assert divergent["examined"] == 150
+    assert divergent["resolved_per_step"] >= 1
+    # Each resolution probes the host tier at least once.
+    assert divergent["store_lookups_per_step"] >= divergent["resolved_per_step"]
+    entries = benchmark.run("entries", waiting=150, steps=1, examined=150)
+    assert entries["resolved_per_step"] == entries["store_lookups_per_step"] == 0
 
 
 def test_a_prefix_cache_reset_clears_the_memo_with_retention_on(engine_block_pool):

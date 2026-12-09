@@ -67,6 +67,7 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
     _TIER_PREEMPTED,
     PrefixAwareAdmission,
     _is_decoding,
+    emits_reused_block_events,
     memo_local_prefix_cache_hit,
     trim_resend_token_ids,
 )
@@ -681,14 +682,10 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         if (
             hit_diverged
             and self._hit_resolver is not None
-            # get_computed_blocks emits the reused blocks' KV events for a
-            # request in "full" report mode, and vLLM looks the reconciled
-            # hit up only when nothing loads. Such a request keeps vLLM's
+            # vLLM looks the reconciled hit up only when nothing loads. A
+            # request whose events get_computed_blocks emits keeps vLLM's
             # handling, so its events are emitted as vLLM emits them.
-            and not (
-                kvm.enable_kv_cache_events
-                and getattr(request, "kv_cache_report_mode", "incremental") == "full"
-            )
+            and not emits_reused_block_events(kvm, request)
         ):
             reconciled_blocks, num_reconciled, reconciled_boundary = (
                 kvm.get_computed_blocks(request, max_cache_hit_length)

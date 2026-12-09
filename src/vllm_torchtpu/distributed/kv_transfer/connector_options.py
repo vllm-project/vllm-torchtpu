@@ -73,7 +73,9 @@ class MultiConnectorOptions:
     Attributes:
         producer_divergent_hits: On a KV producer, report divergent local
             hybrid hits when any child can complete them, instead of
-            upstream's every-child rule.
+            upstream's every-child rule. Refused at start-up unless the
+            engine runs the pipeline chunk scheduler with
+            tpu_pp_scheduler.prefix_aware, which resolves them.
     """
 
     producer_divergent_hits: bool = False
