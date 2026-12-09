@@ -14,7 +14,7 @@
 2. **Convert weights** on the trainer or orchestrator side from Hugging Face format to the worker's post-PWAL layout using `vllm_torchtpu.weight_sync.from_hf(manifest_json, hf_weights)` (or a trainer-side manifest executor).
 3. **Pause generation and clear the prefix cache** (see [Caller Duties](#caller-duties)).
 4. **Install weights** into the live worker parameters:
-   - **Local / file-based test & debug path:** serialize converted CPU tensors to a `.safetensors` file and invoke `llm.collective_rpc("apply_converted_weights", args=(weights_path, manifest_json))`.
+   - **Local / file-based test & debug path:** serialize converted CPU tensors to a `.safetensors` file and invoke `llm.collective_rpc("apply_converted_weights", args=(weights_path, manifest_json))`. Because `from_hf()` / `execute_manifest()` returns non-contiguous `permute` views for transposed weights and shared tensors for `tied_keys` pairs, callers must remove the `tied_keys` alias entries (the second key of each `[primary_key, alias_key]` pair) and call `.contiguous()` on each tensor before calling `safetensors.torch.save_file`.
 
 ## Worker RPCs
 
@@ -54,7 +54,7 @@ Each rule has:
 `TPUWorker` does **not** pause scheduling or flush KV caches during in-place parameter writes. Callers must enforce both invariants around every weight update:
 
 1. **Pause generation requests** so no forward step executes concurrently while live `nn.Parameter` buffers are overwritten in place.
-2. **Reset the prefix cache** (`llm.reset_prefix_cache()` or pause with `clear_cache=True`) before resuming generation, so cached KV blocks computed with the previous weights are not reused with the updated weights.
+2. **Reset the prefix cache** before resuming generation by calling `llm.reset_prefix_cache(reset_connector=True)` and verifying that it returns `True`, so neither the local prefix cache nor any KV connector store serves stale KV blocks computed with the previous weights (calling `llm.reset_prefix_cache()` with the default `reset_connector=False` leaves KV connector stores populated).
 
 ## Supported Layouts and Limitations
 
@@ -67,3 +67,4 @@ Each rule has:
   - DP vocab parallel.
 - **Quantization & Adapters:** Unquantized dense and MoE layers only. Raises `NotImplementedError` for quantized checkpoints/layers, LoRA modules/configs, speculative decoding, active vision/MTP submodels, or any unclaimed parameter/layer type.
 - **Megakernels:** `apply_converted_weights()` calls `guard_weight_update(self.model_runner)` and raises `MegakernelUnsupported("weight_update")` while a megakernel is actively serving, because megakernel-packed weights would become stale.
+- **KV Connector / Offload Stores:** The Raiden offload store (`TPURaidenOffloadingConnector`) is not supported, because `TPURaidenOffloadingConnector.reset_cache()` returns `False` and cannot clear cached KV blocks computed under previous weights.
