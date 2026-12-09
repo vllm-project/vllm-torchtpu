@@ -91,6 +91,11 @@ DCP_SMALL_BATCH_TOKENS = 1024
 # at widths 4..24: 9.8k). Every KV cache dtype takes them.
 _SMALL_BATCH_PAGES_PER_STEP = 24
 DECODE_STEP_WIDTHS = (8, 16)
+# Paired decode calls (TPU_MINIMAX_M3_MSA_DECODE_OPT "pair"): sets of tiles of
+# similar page counts (`msa_attention_lse._sorted_step_groups`) run at
+# narrower widths. At DCP 8 most 8-token tiles hold 2-7 of a rank's pages
+# (bench: -4..-6.5% a call against (8, 16) at 64..512 tokens, flat at 16).
+DECODE_PAIR_STEP_WIDTHS = (4, 8, 12, 16)
 # TPU_MINIMAX_M3_MSA_DECODE_OPT (`msa_attention_lse.decode_opt`) applies to
 # decode batches of at least this many tokens.
 _DECODE_OPT_MIN_TOKENS = 129
@@ -1677,7 +1682,13 @@ def _attend_selected(
         interpret=interpret,
     )
     if small:
-        common["step_widths"] = decode_opt.get("step_widths", DECODE_STEP_WIDTHS)
+        paired = (
+            msa_attention_lse.decode_pair()
+            and num_tokens <= msa_attention_lse._DECODE_MAX_TOKENS
+        )
+        common["step_widths"] = decode_opt.get(
+            "step_widths", DECODE_PAIR_STEP_WIDTHS if paired else DECODE_STEP_WIDTHS
+        )
     if num_tokens >= _MIN_CANDIDATE_TOKENS:  # prefill-sized steps only
         common["step_widths"] = msa_attention_lse.PREFILL_STEP_WIDTHS
         common["row_split"] = msa_attention_lse.PREFILL_ROW_SPLIT

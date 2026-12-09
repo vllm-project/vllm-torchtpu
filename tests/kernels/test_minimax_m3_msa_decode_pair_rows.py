@@ -89,7 +89,7 @@ def served(monkeypatch):
     return monkeypatch
 
 
-def _run(args, pps, monkeypatch, opt):
+def _run(args, pps, monkeypatch, opt, step_widths=None):
     if opt:
         monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, opt)
     else:
@@ -99,6 +99,7 @@ def _run(args, pps, monkeypatch, opt):
     return msa_attention_lse.msa_sparse_attention_lse_heads(
         q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
         scale_cache=sc, interpret=True, head_major=True, pages_per_step=pps,
+        **({"step_widths": step_widths} if step_widths else {}),
     )  # fmt: skip
 
 
@@ -177,3 +178,33 @@ def test_pair_rows_keeps_table_out_of_smem(served):
     _run(args, 16, served, "pair")
     _run(args, 16, served, "pair+rows")
     assert seen == [4, 3], seen
+
+
+@pytest.mark.parametrize(
+    "reqs,pool,pps",
+    [
+        (8, 12, 16),  # 64 tokens: rows streamed
+        (16, 12, 16),  # 128 tokens: whole table
+        (24, 14, 16),  # 192 tokens: one 24-tile grid step a head
+    ],
+)
+def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
+    """Paired calls order a grid step's one-group tiles by page count
+    (`_sorted_step_groups`) and run at the paired widths
+    (`msa_dcp.DECODE_PAIR_STEP_WIDTHS`): the bits of the unpaired call at
+    `msa_dcp.DECODE_STEP_WIDTHS`."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    args = _inputs(np.random.default_rng(reqs * 7 + pool), 2, 4, reqs, 512, pool)
+    ref = _run(args, pps, served, "", msa_dcp.DECODE_STEP_WIDTHS)
+    calls = []
+    orig = msa_attention_lse._sorted_step_groups
+
+    def spy(*a, **k):
+        calls.append(1)
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_sorted_step_groups", spy)
+    got = _run(args, pps, served, "pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS)
+    assert calls, "the paired work list must sort its sets"
+    _same(ref, got)
