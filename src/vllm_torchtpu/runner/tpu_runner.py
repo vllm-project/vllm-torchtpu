@@ -1290,6 +1290,9 @@ class TPUModelRunner(GPUModelRunner):
         # The DECODE query tile of those layers (their speculative verify
         # window), set with the flag above.
         self._attention_decode_query_size = 1
+        # The (q heads, KV heads, head size) of those layers, set with the
+        # flag above.
+        self._attention_layer_shapes: list[tuple[int, int, int]] = []
         # The page size the attention kernel sees, set with the KV cache.
         self._attention_kernel_block_size: int | None = None
         # The KV cache group of the full-attention layers, set with the KV
@@ -7460,7 +7463,17 @@ class TPUModelRunner(GPUModelRunner):
         page counts the kernel is called with in the context bucket; None
         when no attention layer runs that kernel. With ``binding_only``,
         also None when no step of the bucket can need more pairs than that,
-        so there is nothing to check."""
+        so there is nothing to check.
+
+        It is sized from those layers' own heads and head size. When a
+        model's layers differ in shape (Gemma 4 gives its full-attention
+        layers `global_head_dim`), its model-wide head size and KV heads are
+        the largest over all its layers, which need not be those layers'.
+        Layers of more than one shape are each sized, and the capacity takes
+        the fewest pairs and the smallest query and KV tiles: it counts at
+        least as many pairs as any of them schedules, so it refuses every
+        step one of them would overflow, and may refuse a step near the
+        capacity that all of them run."""
         if self._attention_runs_batched_kernel is None:
             layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
             impls = [getattr(layer, "impl", None) for layer in layers.values()]
@@ -7474,6 +7487,12 @@ class TPUModelRunner(GPUModelRunner):
             self._attention_decode_query_size = max(
                 (impl.decode_query_size for impl in batched), default=1
             )
+            self._attention_layer_shapes = sorted(
+                {
+                    (impl.num_heads, impl.num_kv_heads, impl.head_size)
+                    for impl in batched
+                }
+            )
         if not self._attention_runs_batched_kernel:
             return None
         num_seqs, pages_per_seq, page_size = self._attention_kernel_shapes(
@@ -7485,11 +7504,6 @@ class TPUModelRunner(GPUModelRunner):
                 self.cache_config.get_resolved_kv_cache_layout()
             ]
             shared = dict(
-                num_q_heads=self.model_config.get_num_attention_heads(
-                    self.parallel_config
-                ),
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_size,
                 num_seqs=num_seqs,
                 pages_per_seq=pages_per_seq,
                 page_size=page_size,
@@ -7502,13 +7516,32 @@ class TPUModelRunner(GPUModelRunner):
                 kv_layout=layout,
                 decode_query_size=self._attention_decode_query_size,
             )
+            per_shape = [
+                {
+                    "decode": rpa_batched.schedule_capacity(
+                        mode=rpa_configs.RpaCase.DECODE,
+                        num_q_heads=q_heads,
+                        num_kv_heads=kv_heads,
+                        head_dim=head_dim,
+                        **shared,
+                    ),
+                    "mixed": rpa_batched.schedule_capacity(
+                        mode=rpa_configs.RpaCase.MIXED,
+                        num_q_heads=q_heads,
+                        num_kv_heads=kv_heads,
+                        head_dim=head_dim,
+                        **shared,
+                    ),
+                }
+                for q_heads, kv_heads, head_dim in self._attention_layer_shapes
+            ]
             capacity = {
-                "decode": rpa_batched.schedule_capacity(
-                    mode=rpa_configs.RpaCase.DECODE, **shared
-                ),
-                "mixed": rpa_batched.schedule_capacity(
-                    mode=rpa_configs.RpaCase.MIXED, **shared
-                ),
+                mode: (
+                    min(c[mode][0] for c in per_shape),
+                    min(c[mode][1] for c in per_shape),
+                    min(c[mode][2] for c in per_shape),
+                )
+                for mode in ("decode", "mixed")
             }
             # The most pairs _check_attention_schedule can count for a step of
             # this bucket: at most min(num_seqs, max_num_tokens) rows, each q
@@ -7528,17 +7561,15 @@ class TPUModelRunner(GPUModelRunner):
             logger.info(
                 "Batched attention schedule capacity per step: decode %s, "
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
-                "pages of %d tokens, %d q heads, %d kv heads, head dim %d, "
-                "decode query size %d; a step needs at most decode %d, mixed "
-                "%d pairs, so the per-step count %s",
+                "pages of %d tokens, layers of (q heads, kv heads, head dim) "
+                "%s, decode query size %d; a step needs at most decode %d, "
+                "mixed %d pairs, so the per-step count %s",
                 capacity["decode"],
                 capacity["mixed"],
                 num_seqs,
                 pages_per_seq,
                 page_size,
-                shared["num_q_heads"],
-                shared["num_kv_heads"],
-                shared["head_dim"],
+                self._attention_layer_shapes,
                 self._attention_decode_query_size,
                 most["decode"],
                 most["mixed"],
