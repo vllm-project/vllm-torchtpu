@@ -348,6 +348,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return num_hit_tokens, load_async
         req_status = self._req_status.get(request.request_id)
         if req_status is not None and not req_status.transfer_jobs:
+            if not num_hit_tokens:
+                # Nothing loads, so _touch must not refresh the partial tail
+                # an earlier lookup found. Upstream's _lookup clears it, but a
+                # lookup the hook skips (skip_reading_prefix_cache, or main's
+                # fine-prefix wrapper on a local hit inside a chunk) does not.
+                req_status.partial_tail_boundary = None
             # Upstream leaves cache recency to the manager, and the Raiden
             # store learns it only through touch: refresh this request's keys
             # on every lookup that ran (one deferred for in-flight transfers
@@ -363,6 +369,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return
         req_status = self._req_status.get(request.request_id)
         if req_status is not None:
+            if num_external_tokens == 0:
+                # The request loads nothing, so _touch must not keep
+                # refreshing a partial tail its lookup found; upstream clears
+                # it only in _lookup and after a load.
+                req_status.partial_tail_boundary = None
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
             ):

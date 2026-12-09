@@ -5323,6 +5323,70 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                 finally:
                     sched._release_step()
 
+    def _seed_partial_tail(self, request, boundary):
+        from vllm.v1.kv_offload.base import make_offload_key
+
+        block_hash = request.block_hashes[boundary // self.HASH - 1]
+        for group in (self.ATTN, self.MAMBA):
+            seed_host_entries(self.store, make_offload_key(block_hash, group))
+
+    def test_a_lookup_that_loads_nothing_keeps_no_partial_tail(self):
+        """An earlier lookup found a partial tail at 20 tokens. A lookup that
+        answers 0 without running (a local hit inside a chunk, which main's
+        wrapper answers, or a request that skips the prefix cache) clears
+        that boundary, so the touch refreshes only the local hit's own
+        partial tail. A lookup that finds the partial tail keeps it for the
+        load."""
+        cases = (
+            # (case, local hit, skip_reading_prefix_cache, seeded tail,
+            #  answer, boundary after, partial tails touched)
+            ("mid-chunk local hit", 24, False, False, (0, False), None, [24]),
+            ("skips the prefix cache", 16, True, False, (0, False), None, []),
+            ("partial-tail hit", 16, False, True, (4, True), 20, [20]),
+        )
+        for case, local_hit, skip, seeded, answer, boundary, tails in cases:
+            with self.subTest(case):
+                sched = self._scheduler(host_tier_recency=True)
+                request = self._request()
+                request.skip_reading_prefix_cache = skip
+                sched.on_new_request(request)
+                if seeded:
+                    self._seed_partial_tail(request, 20)
+                req_status = sched._req_status["req"]
+                req_status.partial_tail_boundary = 20
+                with patch.object(
+                    sched, "_touch_partial_tail", wraps=sched._touch_partial_tail
+                ) as touched:
+                    self.assertEqual(
+                        sched.get_num_new_matched_tokens(request, local_hit), answer
+                    )
+                self.assertEqual(req_status.partial_tail_boundary, boundary)
+                self.assertEqual([c.args[2] for c in touched.call_args_list], tails)
+                sched._release_step()
+
+    def test_an_allocation_that_loads_nothing_keeps_no_partial_tail(self):
+        """A lookup found a partial tail at 20 tokens, and the scheduler then
+        allocated the request with no external tokens (another connector's
+        hit, or vLLM keeping a local sub-block tail). Under
+        host_tier_recency the boundary is cleared, so the request's store
+        steps do not keep refreshing that tail; without it upstream's
+        allocation leaves the field as it is."""
+        for recency, boundary in ((True, None), (False, 20)):
+            with self.subTest(host_tier_recency=recency):
+                sched = self._scheduler(host_tier_recency=recency)
+                request = self._request()
+                sched.on_new_request(request)
+                req_status = sched._req_status["req"]
+                req_status.partial_tail_boundary = 20
+                sched.update_state_after_alloc(
+                    request, SimpleNamespace(blocks=([], [])), 0
+                )
+                self.assertEqual(req_status.partial_tail_boundary, boundary)
+                if recency:
+                    with patch.object(sched, "_touch_partial_tail") as touched:
+                        sched._touch(req_status)
+                    touched.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
