@@ -760,5 +760,14 @@ def validate_gdn_window_log(cfg) -> None:
         reasons.append(
             f"prefill context parallel size {p.prefill_context_parallel_size} > 1"
         )
+    c = cfg.cache_config
+    if c.enable_prefix_caching and c.prefix_cache_retention_interval != 0:
+        reasons.append(
+            "prefix caching with "
+            f"prefix_cache_retention_interval={c.prefix_cache_retention_interval!r} "
+            "retains decode-filled GDN boundary states that the window log does "
+            "not write as checkpoints (set --prefix-cache-retention-interval=0 "
+            "or disable prefix caching)"
+        )
     if reasons:
         raise ValueError("VLLM_TPU_GDN_WINDOW_LOG refused: " + "; ".join(reasons))
