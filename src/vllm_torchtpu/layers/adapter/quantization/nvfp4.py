@@ -656,16 +656,26 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         return fused_moe_gmm(**kwargs, native_experts=native, tp_experts=tp_experts)
 
     def _gmm_route(
-        self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+        self,
+        layer: TpuRoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None,
+        picks: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        topk_weights, topk_ids, _ = self._gmm_route_ids(layer, x, router_logits)
+        topk_weights, topk_ids, _ = self._gmm_route_ids(layer, x, router_logits, picks)
         return topk_weights, topk_ids
 
     def _gmm_route_ids(
-        self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+        self,
+        layer: TpuRoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None,
+        picks: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(weights, physical slot ids, logical expert ids); the logical ids
-        feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)."""
+        feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS).
+        ``picks``: `moe_routing.route`'s (weights, ids), made by the caller
+        in place of routing ``router_logits`` here."""
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
@@ -677,7 +687,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # the other three TPU MoE methods already passed it). moe_routing.route
         # passes `layer` uniformly, which fixes that -- flagging separately as
         # it's a behavior change, not just a refactor.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        if picks is None:
+            topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        else:
+            topk_weights, topk_ids = picks
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
@@ -711,18 +724,19 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         self,
         layer: RoutedExperts,
         x: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_act: torch.Tensor,
         shared_w: torch.Tensor,
         shared_scale: torch.Tensor,
+        picks: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
-        (TPU_MINIMAX_M3_SHARED_IN_COMBINE)."""
+        (TPU_MINIMAX_M3_SHARED_IN_COMBINE). ``picks`` as `_gmm_route_ids`."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
-        topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        topk_weights, topk_ids = self._gmm_route(layer, x, router_logits, picks)
         return fused_moe_gmm_shared(
             hidden_states=x,
             w1=layer.w13_weight,

@@ -536,21 +536,33 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         q: torch.Tensor,
         row_scale: torch.Tensor,
         cols: slice | None = None,
+        weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """``apply`` of the rows ``q * row_scale`` (e4m3 [T, K], f32 [T, 1]),
         as an e4m3 x e4m3 matmul when the weight is e4m3 (an SP step's e4m3
         all-gather, TPU_MINIMAX_M3_SP_E4M3_QKV). ``cols`` (e4m3 weights
         only) computes just those output columns, each as in the full
-        product."""
+        product. ``weights``: `e4m3_weights` views taken by the caller."""
         if layer.weight.dtype != torch.float8_e4m3fn:
-            if cols is not None:
-                raise ValueError("output columns need an e4m3 weight")
+            if cols is not None or weights is not None:
+                raise ValueError("output columns and weight views need an e4m3 weight")
             return self.apply(layer, (q.float() * row_scale).to(torch.bfloat16))
-        w8 = sp_o_proj.local_weight(layer)
-        w_scale = layer.weight_scale
+        if weights is None:
+            w8, w_scale = sp_o_proj.local_weight(layer), layer.weight_scale
+        else:
+            w8, w_scale = weights
         if cols is not None:
             w8, w_scale = w8[:, cols], w_scale[cols]
         return _e4m3_matmul(q, row_scale, w8, w_scale)
+
+    @staticmethod
+    def e4m3_weights(layer: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+        """Views of (this rank's e4m3 weight [K, N], per-channel scale [N])
+        that `apply_e4m3_rows` contracts, read in that order: a caller that
+        must read them earlier than that call (graph input order) passes
+        these as its ``weights``."""
+        w8 = sp_o_proj.local_weight(layer)
+        return w8.view(w8.shape), layer.weight_scale.view(layer.weight_scale.shape)
 
 
 class MiniMaxM3Nvfp4MoEMethod(VllmNvfp4MoEMethod):

@@ -16,6 +16,7 @@
 import contextlib
 import functools
 from collections.abc import Callable, Iterable, Iterator
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -56,11 +57,19 @@ from vllm_torchtpu.models.minimax_m3 import (
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
-from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
+from vllm_torchtpu.models.minimax_m3.moe import GatherRoute, MiniMaxM3MLP, MiniMaxM3MoE
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
 from vllm_torchtpu.models.minimax_m3.quant import CT_TO_MODELOPT_EXPERT_SUFFIX
 
 logger = init_logger(__name__)
+
+
+class _RoutedRows(NamedTuple):
+    """An SP step's gathered e4m3 rows and their routing, made before the
+    gather (`MiniMaxM3MoE.route_before_gather`)."""
+
+    rows: tuple[torch.Tensor, torch.Tensor]
+    route: GatherRoute
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
@@ -235,10 +244,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
+        route: Callable[[torch.Tensor, torch.Tensor], GatherRoute | None] | None = (
+            None
+        ),
+    ) -> tuple[torch.Tensor, object]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
-        ``e4m3_out`` returns the gathered e4m3 rows and their scales."""
+        ``e4m3_out`` returns the gathered e4m3 rows and their scales;
+        ``route`` maps this rank's e4m3 rows and scales to their routing (or
+        None), which is gathered with the scales into a `_RoutedRows`."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
@@ -250,6 +264,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if not fp8:
                 return shard, tensor_model_parallel_all_gather(normed, 0)
             q, scale = _quantize_rows(normed)
+        local = route(q, scale) if route is not None and e4m3_out else None
+        if local is not None:
+            q, scale, (weights, ids) = _gather_rows_e4m3_with(
+                q, scale, (local.weights, local.ids)
+            )
+            gathered = local._replace(weights=weights, ids=ids)
+            return shard, _RoutedRows((q, scale), gathered)
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
             return shard, (q, scale)
@@ -314,7 +335,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
             else 1
         )
-        gather = self._norm_gather_pieces if n > 1 else self._norm_gather
+        if n > 1:
+            gather = self._norm_gather_pieces
+        elif self.is_moe_layer:
+            gather = functools.partial(
+                self._norm_gather,
+                route=functools.partial(ffn.route_before_gather, tp_size=tp),
+            )
+        else:
+            gather = self._norm_gather
         shard, gathered = gather(
             self.post_attention_layernorm,
             shard,
@@ -322,6 +351,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
             envs.TPU_MINIMAX_M3_SP_FP8_GATHER,
             envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
         )
+        if isinstance(gathered, _RoutedRows):
+            out = ffn(gathered.rows, route=gathered.route)
+            return shard, _reduce_scatter_rows(out)
         if n == 1:
             return shard, _reduce_scatter_rows(ffn(gathered))
         # The MoE's padding mask is indexed by row: give it piece-major rows.
@@ -480,6 +512,34 @@ def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """e4m3 rows of ``x`` and their per-row f32 scales ``amax / 448``."""
     scale = x.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-12) / _FP8_MAX
     return (x.float() / scale).to(torch.float8_e4m3fn), scale
+
+
+def _gather_rows_e4m3_with(
+    q: torch.Tensor, scale: torch.Tensor, extra: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...]]:
+    """`_gather_rows_e4m3` that also gathers ``extra``, per-row tensors
+    [rows, k] of at most 32 bits an element, as words beside the scales in
+    their gather (bit-exact; dtypes and shapes kept)."""
+    cols = (scale, *extra)
+    words = torch.cat([_row_words(c) for c in cols], dim=1)
+    q, words = _gather_rows_e4m3(q, words)
+    parts = words.split([_row_words(c).shape[1] for c in cols], dim=1)
+    out = tuple(_from_row_words(w, c) for w, c in zip(parts, cols))
+    return q, out[0], out[1:]
+
+
+def _row_words(x: torch.Tensor) -> torch.Tensor:
+    """x [rows, ...] as int32 words [rows, n]; 16-bit floats widen to f32."""
+    if x.element_size() != 4:
+        x = x.float()
+    return x.reshape(x.shape[0], -1).view(torch.int32)
+
+
+def _from_row_words(words: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """`_row_words`' inverse for gathered rows shaped like ``like``'s."""
+    wide = like.dtype if like.element_size() == 4 else torch.float32
+    out = words.contiguous().view(wide).to(like.dtype)
+    return out.reshape(-1, *like.shape[1:])
 
 
 def _gather_rows_e4m3(

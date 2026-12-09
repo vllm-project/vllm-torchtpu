@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_HIER_RS_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_SHARED_IN_COMBINE: bool = False
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
+    TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
@@ -1128,6 +1129,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # -30 at 4096, +6..+15 at 1024-2048).
     "TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS", 4096
+    ),
+    # SP steps on the shared-in-combine path with e4m3 rows: each rank routes
+    # its own rows (router gate, top-k) before the FFN all-gather and sends
+    # the picks with the row scales, in place of every rank routing every
+    # gathered row after it. Row-local math: the same picks.
+    "TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER": env_bool(
+        "TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER", default=True
     ),
     # "full" SP steps of at least TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS
     # tokens norm and all-gather each layer's FFN input per row piece of the
