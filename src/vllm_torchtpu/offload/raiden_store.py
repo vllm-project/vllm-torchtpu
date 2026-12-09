@@ -736,7 +736,12 @@ class RaidenOffloadingManager(OffloadingManager):
         self._pool_dst = None
         self._pool_pending: dict[bytes, OffloadKey] = {}
         self._pool_key_left: dict[OffloadKey, set] = {}
-        self._pool_counts = {"launched": 0, "demoted": 0, "failed": 0, "launch_fail": 0}
+        self._pool_counts = {
+            "launched": 0, "demoted": 0, "failed": 0, "launch_fail": 0,
+            "key_fail": 0, "not_host": 0, "raised": 0,
+        }
+        self._pool_skip: dict[OffloadKey, int] = {}
+        self._pool_tick = 0
         if (
             global_registry_address
             and kv_pool_group
@@ -1428,6 +1433,11 @@ class RaidenOffloadingManager(OffloadingManager):
         if want <= 0:
             return 0
         want = min(want, self._pool_batch)
+        self._pool_tick += 1
+        tick = self._pool_tick
+        skip = self._pool_skip
+        if len(skip) > 4 * self._capacity_keys:
+            skip.clear()
         picked: list[OffloadKey] = []
         with self._eviction_lock:
             for key in self._held:
@@ -1435,20 +1445,42 @@ class RaidenOffloadingManager(OffloadingManager):
                     break
                 if key in self._pool_key_left or key in self._inflight_store_keys:
                     continue
+                until = skip.get(key)
+                if until is not None:
+                    if until > tick:
+                        continue
+                    del skip[key]
                 if key in self._evicted_sub_hashes:
                     continue
                 picked.append(key)
         if not picked:
             return 0
-        sub_hashes = self._expand_keys(picked)
-        try:
-            ok = self._store.save(sub_hashes, self._pool_dst)
-        except Exception as exc:  # noqa: BLE001 - a pool fault must not stop serving
-            logger.warning("TPURaidenOffloadingConnector: pool save raised: %s", exc)
-            ok = False
-        if not ok:
-            self._pool_counts["launch_fail"] += 1
+        # Only keys wholly on the host can be offered; a batch save is all or
+        # nothing, so one bad key would fail every retry of the same oldest
+        # batch. Filter first, then fall back to one save per key and park
+        # the keys Raiden refuses for a while.
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        ready = []
+        for key in picked:
+            subs = self._sub_hashes(key)
+            found = self._probe(subs)
+            if len(found) == len(subs) and all(b.status in host for _, b in found):
+                ready.append(key)
+            else:
+                self._pool_skip[key] = self._pool_tick + 64
+                self._pool_counts["not_host"] += 1
+        if not ready:
             return 0
+        launched = ready if self._pool_save(ready) else []
+        if not launched:
+            self._pool_counts["launch_fail"] += 1
+            for key in ready:
+                if self._pool_save([key]):
+                    launched.append(key)
+                else:
+                    self._pool_skip[key] = self._pool_tick + 64
+                    self._pool_counts["key_fail"] += 1
+        picked = launched
         for key in picked:
             subs = set(self._sub_hashes(key))
             self._pool_key_left[key] = subs
@@ -1456,6 +1488,15 @@ class RaidenOffloadingManager(OffloadingManager):
                 self._pool_pending[h] = key
         self._pool_counts["launched"] += len(picked)
         return len(picked)
+
+    def _pool_save(self, keys: list[OffloadKey]) -> bool:
+        try:
+            return bool(self._store.save(self._expand_keys(keys), self._pool_dst))
+        except Exception as exc:  # noqa: BLE001 - a pool fault must not stop serving
+            if self._pool_counts["raised"] < 5:
+                logger.warning("TPURaidenOffloadingConnector: pool save raised: %s", exc)
+            self._pool_counts["raised"] += 1
+            return False
 
     def _pool_route(self, done, failed) -> tuple[list, list]:
         """Takes the pool demotion hashes out of a save poll; evicts each key
