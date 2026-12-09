@@ -128,6 +128,44 @@ def test_dflash_proposes_only_at_prompt_boundary_or_decode(
     assert TPUModelRunner._needs_draft_proposals(runner, output) is needed
 
 
+@pytest.mark.parametrize("preselected", [False, True])
+@pytest.mark.parametrize(
+    "proposals,greedy,logprobs,structured,skip",
+    [
+        (False, True, None, False, True),
+        (True, True, None, False, False),  # A local or peer request needs a token.
+        (False, False, None, False, False),
+        (False, True, 1, False, False),
+        (False, True, None, True, False),
+    ],
+)
+def test_partial_prefill_head_dispatch(
+    preselected, proposals, greedy, logprobs, structured, skip
+):
+    runner = MagicMock()
+    runner._draft_proposals_needed = proposals
+    runner._is_deepseek_v41 = True
+    runner.parallel_config.tensor_parallel_size = 1
+    runner.input_batch.all_greedy = greedy
+    runner.input_batch.max_num_logprobs = logprobs
+    runner._can_use_fused_greedy_head.return_value = False
+    runner.vocab_size = 32
+    runner._hidden_states_dtype = torch.bfloat16
+    sched = SimpleNamespace(has_structured_output_requests=structured)
+    indices = None if preselected else torch.tensor([0, 3])
+    hidden = torch.ones((2 if preselected else 4, 8))
+    logits = TPUModelRunner._compute_chunk_logits(runner, sched, None, hidden, indices)
+    if skip:
+        torch.testing.assert_close(logits, torch.zeros(2, 32, dtype=torch.bfloat16))
+        runner.compute_selected_logits.assert_not_called()
+        runner.compute_logits_from_hidden_states.assert_not_called()
+        runner._can_use_fused_greedy_head.assert_not_called()
+    elif preselected:
+        runner.compute_logits_from_hidden_states.assert_called_once_with(hidden)
+    else:
+        runner.compute_selected_logits.assert_called_once_with(hidden, indices)
+
+
 @pytest.mark.parametrize("peer_needs_draft", [False, True])
 def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft):
     runner = SimpleNamespace(

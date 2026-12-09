@@ -4172,36 +4172,20 @@ class TPUModelRunner(GPUModelRunner):
                         hidden_states, layout_plan, logits_indices
                     )
                 )
+                sample_indices = None
                 if sample_hidden_states is None:
                     hidden_states = sequence_layout_planner.finalize_hidden_states(
                         hidden_states,
                         layout_plan,
                     )
-                    if self._can_use_fused_greedy_head(
-                        scheduler_output, spec_decode_metadata, logits_indices.shape[0]
-                    ):
-                        logits = GreedyTokenIds(
-                            self.compute_selected_greedy_ids(
-                                hidden_states, logits_indices
-                            )
-                        )
-                    else:
-                        logits = self.compute_selected_logits(
-                            hidden_states, logits_indices
-                        )
-                else:
-                    if self._can_use_fused_greedy_head(
-                        scheduler_output,
-                        spec_decode_metadata,
-                        sample_hidden_states.shape[0],
-                    ):
-                        logits = GreedyTokenIds(
-                            self.compute_greedy_ids(sample_hidden_states)
-                        )
-                    else:
-                        logits = self.compute_logits_from_hidden_states(
-                            sample_hidden_states
-                        )
+                    sample_hidden_states = hidden_states
+                    sample_indices = logits_indices
+                logits = self._compute_chunk_logits(
+                    scheduler_output,
+                    spec_decode_metadata,
+                    sample_hidden_states,
+                    sample_indices,
+                )
 
             logits_list.append(logits)
             num_reqs_list.append(num_reqs)
@@ -7706,6 +7690,42 @@ class TPUModelRunner(GPUModelRunner):
             self.lora_config is not None,
             spec is not None,
         )
+
+    def _compute_chunk_logits(
+        self,
+        scheduler_output: "SchedulerOutput",
+        metadata: SpecDecodeMetadata | None,
+        hidden: torch.Tensor,
+        indices: torch.Tensor | None,
+    ) -> torch.Tensor | GreedyTokenIds:
+        rows = hidden.shape[0] if indices is None else indices.shape[0]
+        # The existing DP-wide proposal decision is false only for partial
+        # prefills with no prompt tail on any rank. sample_tokens discards
+        # every sampled ID and still performs the draft context handoff.
+        if (
+            not self._draft_proposals_needed
+            and metadata is None
+            and self._is_deepseek_v41
+            and self.parallel_config.tensor_parallel_size == 1
+            and self.input_batch.all_greedy
+            and self.input_batch.max_num_logprobs is None
+            and not scheduler_output.has_structured_output_requests
+        ):
+            return torch.zeros(
+                (rows, self.vocab_size),
+                dtype=self._hidden_states_dtype,
+                device=hidden.device,
+            )
+        if self._can_use_fused_greedy_head(scheduler_output, metadata, rows):
+            ids = (
+                self.compute_greedy_ids(hidden)
+                if indices is None
+                else self.compute_selected_greedy_ids(hidden, indices)
+            )
+            return GreedyTokenIds(ids)
+        if indices is None:
+            return self.compute_logits_from_hidden_states(hidden)
+        return self.compute_selected_logits(hidden, indices)
 
     def _can_use_fused_greedy_head(
         self,
