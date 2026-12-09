@@ -692,7 +692,9 @@ def _min_bkv_pages_for_smem(
     return bkv_p
 
 
-def _decode_rows_take_mixed_pass(num_tokens: int) -> bool:
+def _decode_rows_take_mixed_pass(
+    num_tokens: int, small_bucket: tuple, decode_pack: bool
+) -> bool:
     """Whether a small-bucket step scores its q_len-1 rows in the MIXED pass.
 
     Under TPU_STREAMIDX_DECODE_PACK the small bucket's MIXED pass (q block 4)
@@ -701,13 +703,26 @@ def _decode_rows_take_mixed_pass(num_tokens: int) -> bool:
     a rank the DECODE pass takes 65 us a call at 32 kv pages a block, where the
     MIXED pass scores the same requests' 4-row verify batch in 31 us. A q_len-1
     request is a legal MIXED-pass request (its query block carries 3 padding
-    rows) with the same selection. `num_tokens` is static per program.
+    rows) with the same selection. Decided inside the JAX op, where
+    `num_tokens` is the static shape of the compiled bucket.
     """
+    small_bucket_bq, _, small_bucket_tokens = small_bucket
     return (
-        envs.TPU_STREAMIDX_DECODE_PACK
-        and envs.TPU_STREAMIDX_SMALL_BUCKET_BQ is not None
-        and num_tokens <= envs.TPU_STREAMIDX_SMALL_BUCKET_TOKENS
+        decode_pack
+        and small_bucket_bq is not None
+        and num_tokens <= small_bucket_tokens
     )
+
+
+def _score_distribution(
+    distribution: jax.Array, num_tokens: int, small_bucket: tuple, decode_pack: bool
+) -> jax.Array:
+    """The [decode, decode, total] distribution the kernel scores with: every
+    request in the MIXED pass when `_decode_rows_take_mixed_pass`."""
+    if not _decode_rows_take_mixed_pass(num_tokens, small_bucket, decode_pack):
+        return distribution
+    no_decode = jnp.zeros_like(distribution[2])
+    return jnp.stack([no_decode, no_decode, distribution[2]])
 
 
 def _streamidx_block_sizes(
@@ -1545,6 +1560,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                         distribution=distribution,
                     )
                 )
+            score_distribution = _score_distribution(
+                score_distribution, q.shape[0], small_bucket, decode_pack
+            )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
                 cache_kv,
@@ -1769,6 +1787,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 cu_q_lens,
                 distribution,
                 dcp_size,
+            )
+            score_distribution = _score_distribution(
+                score_distribution, q.shape[0], small_bucket, decode_pack
             )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
@@ -2207,6 +2228,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 cu_q_lens,
                 distribution,
                 dcp_size,
+            )
+            score_distribution = _score_distribution(
+                score_distribution, q.shape[0], small_bucket, decode_pack
             )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
@@ -2750,12 +2774,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         page_indices = metadata.block_tables
         cu_q_lens = metadata.query_start_loc
         rd = metadata.request_distribution
-        if _decode_rows_take_mixed_pass(hidden_states.shape[0]):
-            # Every request in the MIXED pass, the q_len-1 ones included.
-            no_decode = torch.zeros_like(rd[2])
-            distribution = torch.stack([no_decode, no_decode, rd[2]])
-        else:
-            distribution = torch.stack([rd[0], rd[0], rd[2]])
+        distribution = torch.stack([rd[0], rd[0], rd[2]])
 
         q_b_out = None
         ql_nope_out = None
