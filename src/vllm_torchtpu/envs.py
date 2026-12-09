@@ -213,6 +213,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_AGENTIC_TELEMETRY: bool = False
+    VLLM_TPU_REPLICA_ID: str = ""
+    VLLM_TPU_AGENTIC_SERVER_TOKEN: str = ""
 
 
 def env_with_choices(
@@ -1372,6 +1375,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Enable opt-in host-side agentic serving telemetry (TPU padding metrics).
+    "VLLM_TPU_AGENTIC_TELEMETRY": env_bool("VLLM_TPU_AGENTIC_TELEMETRY", default=False),
+    # Optional logical replica ID attached to agentic TPU padding metrics.
+    "VLLM_TPU_REPLICA_ID": env_str("VLLM_TPU_REPLICA_ID", default=""),
+    # Per-server IPC token inherited by worker processes to isolate /dev/shm files.
+    "VLLM_TPU_AGENTIC_SERVER_TOKEN": env_str(
+        "VLLM_TPU_AGENTIC_SERVER_TOKEN", default=""
     ),
 }
 

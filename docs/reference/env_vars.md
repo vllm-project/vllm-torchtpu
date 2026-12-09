@@ -192,6 +192,9 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_TRACE_MODE` | `"TRACE_COMPUTE"` | SparseCore trace mode (`"TRACE_COMPUTE"`, `"TRACE_COMPUTE_AND_DMA"`, etc.). |
 | `TPU_NUM_SPARSE_CORES_TO_TRACE` | `1` | Number of SparseCores to trace when SparseCore tracing is active. |
 | `TPU_KERNEL_ITER_MODE` | `False` | Enables fast Pallas kernel hot-reloading without restarting the vLLM server (`TPU_KERNEL_RELOAD_MODULES`). |
+| `VLLM_TPU_AGENTIC_TELEMETRY` | `False` | Enables opt-in host-side TPU bucket padding Prometheus metrics (`vllm:tpu_padding_*`). |
+| `VLLM_TPU_REPLICA_ID` | `""` | Optional logical replica identifier attached to TPU padding metrics (defaults to hostname when unset). |
+| `VLLM_TPU_AGENTIC_SERVER_TOKEN` | `""` | Internal per-server token inherited by child worker processes to scope `/dev/shm` telemetry IPC files (auto-generated when unset). |
 
 ---
 

@@ -261,3 +261,7 @@
 # RL Weight Conversion & Sync
 /src/vllm_torchtpu/weight_sync/ @wenxindongwork @pv97
 /tests/weight_sync/ @wenxindongwork @pv97
+
+# Agentic Serving Telemetry
+/src/vllm_torchtpu/telemetry/ @notabee
+/tests/telemetry/ @notabee

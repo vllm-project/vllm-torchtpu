@@ -203,6 +203,7 @@ def test_capture_model_eager_still_brackets():
         _add_pipeline_chunk_buckets=lambda: hooks.calls.append("buckets"),
         parallel_config=NS(pipeline_parallel_size=1),
         enforce_eager=True,
+        _enable_agentic_padding_telemetry=lambda: None,
     )
     TPUModelRunner.capture_model(runner)
     assert hooks.calls == ["buckets", "before_capture", "after_warmup"]
@@ -243,6 +244,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         _async_drafter=NS(precompile=step("drafter")),
         _adaptive_verification=None,
         _warmup_spec_decode=step("warmup_spec_decode"),
+        _enable_agentic_padding_telemetry=lambda: None,
     )
     for name in (
         "_precompile_backbone",
