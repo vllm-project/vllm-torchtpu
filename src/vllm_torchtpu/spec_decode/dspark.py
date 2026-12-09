@@ -31,7 +31,8 @@ Draft sampling: greedy by default. With
 ``draft_sample_method="probabilistic"``, each Markov step samples at the
 request temperature, and the draft distribution q goes to the rejection
 sampler: accept with min(1, p / q) (synthetic: by its schedule), recover
-from max(0, p - q). Reduced-vocab (d2t) drafters stay greedy.
+from max(0, p - q). Reduced-vocab (d2t) drafters, and replicated drafters
+under TP > 1, stay greedy.
 
 On TPU, sampling runs in its own program after the draft forward
 (``_markov_sample_probs``); the forward stays the greedy graph plus its
@@ -171,8 +172,9 @@ class DSparkProposer(DFlashProposer):
                     f"DSpark draft model lacks {attr}(); expected a "
                     "Qwen3DSpark/Gemma4DSpark-family model."
                 )
-        # Resolve the draft sampling method first: a reduced-vocab drafter
-        # falls back to greedy, and then keeps adaptive verification.
+        # Resolve the draft sampling method first: a reduced-vocab or
+        # replicated drafter falls back to greedy, and then keeps adaptive
+        # verification.
         if self.probabilistic:
             vocab_size = int(self.vllm_config.model_config.get_vocab_size())
             hf_config = self.speculative_config.draft_model_config.hf_config
@@ -184,6 +186,21 @@ class DSparkProposer(DFlashProposer):
                     "(draft_vocab_size=%s != vocab_size=%d); drafting greedily.",
                     draft_vocab,
                     vocab_size,
+                )
+                self.probabilistic = False
+            elif self._draft_replicated and not self._draft_tp_matches_target:
+                # Each TP rank of a replicated drafter keeps its own q, while
+                # the runner pins every rank's draft tokens to rank 0's, so
+                # the ranks would verify with different q and diverge.
+                # TODO: lift this by pinning the verified next_tokens to
+                # rank 0 (_tpu_pin_drafts_to_rank0), or by syncing draft_probs
+                # from rank 0.
+                logger.warning(
+                    "DSpark: probabilistic drafting needs a sharded drafter "
+                    "(draft_tensor_parallel_size=%s < tensor_parallel_size=%s); "
+                    "drafting greedily.",
+                    self.speculative_config.draft_tensor_parallel_size,
+                    self.vllm_config.parallel_config.tensor_parallel_size,
                 )
                 self.probabilistic = False
             else:

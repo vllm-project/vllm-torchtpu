@@ -35,9 +35,12 @@ class _FakeHFConfig:
         return out
 
 
-def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
+def _make_proposer(
+    hf_dict, num_speculative_tokens=4, tensor_parallel_size=1, **spec_fields
+):
     # The vLLM 0.29 drafting fields at their defaults; tests override them.
     fields = dict(
+        draft_tensor_parallel_size=1,
         draft_sample_method="greedy",
         enable_adaptive_verification=False,
         dspark_draft_topk=None,
@@ -45,7 +48,6 @@ def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
     fields.update(spec_fields)
     speculative_config = SimpleNamespace(
         num_speculative_tokens=num_speculative_tokens,
-        draft_tensor_parallel_size=1,
         draft_model_config=SimpleNamespace(hf_config=_FakeHFConfig(hf_dict)),
         **fields,
     )
@@ -60,7 +62,7 @@ def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
         ),
         parallel_config=SimpleNamespace(
             data_parallel_size=1,
-            tensor_parallel_size=1,
+            tensor_parallel_size=tensor_parallel_size,
             is_moe_model=False,
             use_sequence_parallel_moe=False,
         ),
@@ -493,6 +495,44 @@ def test_reduced_vocab_drafter_keeps_adaptive_verification(monkeypatch):
     assert p.use_confidence_head is True
     log.warning.assert_called_once()
     assert "full-vocab drafter" in log.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "draft_tp,target_tp,probabilistic,warning",
+    [
+        (1, 2, False, "sharded drafter"),
+        (2, 2, True, "adaptive verification"),
+    ],
+)
+def test_replicated_drafter_under_tp_drafts_greedily(
+    monkeypatch, draft_tp, target_tp, probabilistic, warning
+):
+    # Each rank of a replicated drafter keeps its own q while the runner pins
+    # the draft tokens to rank 0's, so it drafts greedily (and then keeps
+    # adaptive verification); a sharded drafter samples.
+    with (
+        mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log,
+        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_device"),
+    ):
+        p = _make_proposer(
+            {"dspark_noise_token_id": 7, **_LAYER_IDS},
+            enable_adaptive_verification=True,
+            draft_sample_method="probabilistic",
+            draft_tensor_parallel_size=draft_tp,
+            tensor_parallel_size=target_tp,
+        )
+        p.vllm_config.model_config.get_vocab_size = lambda: 16
+        draft = _FakeDraft(confidence_head=True)
+        monkeypatch.setattr(
+            DFlashProposer,
+            "load_model",
+            lambda self, target_model: setattr(self, "draft_model", draft),
+        )
+        p.load_model(None)
+    assert p.probabilistic is probabilistic
+    assert p.use_confidence_head is not probabilistic
+    log.warning.assert_called_once()
+    assert warning in log.warning.call_args.args[0]
 
 
 def test_draft_step_scores_each_slot_from_its_hidden_and_previous_token():

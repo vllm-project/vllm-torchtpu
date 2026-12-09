@@ -777,7 +777,9 @@ def test_dspark_probabilistic_mixed_batch(
         "method": "dspark",
         "model": "deepseek-ai/dspark_qwen3_4b_block7",
         "num_speculative_tokens": 7,
-        "draft_tensor_parallel_size": 1,
+        # Sharded like the target: under TP > 1 a replicated drafter drafts
+        # greedily (see DSparkProposer.load_model).
+        "draft_tensor_parallel_size": _get_tensor_parallel_size(),
         "draft_sample_method": "probabilistic",
     }
     with monkeypatch.context():
