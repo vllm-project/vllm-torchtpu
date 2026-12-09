@@ -407,8 +407,9 @@ def test_write_semaphore_sets():
 
 
 def test_kv_write_in_gather_max_tokens():
-    """The 64-, 80- and 96-token buckets take the write only under the knob,
-    and no knob value takes a bucket past six write rounds."""
+    """The 64- to 128-token buckets take the write only under the knob, and no
+    knob value takes a bucket past `native_sc_gather.MAX_WRITE_TOKENS`."""
+    from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
     from vllm_torchtpu.layers.core import attention_interface
 
     nope_spec, rope_spec = tcw._specs()
@@ -425,7 +426,12 @@ def test_kv_write_in_gather_max_tokens():
         assert supported(nope_spec, rope_spec, 80, 2048)
         assert supported(nope_spec, rope_spec, 96, 2048)
     with mock.patch.dict(os.environ, {**env, MAX_TOKENS_FLAG: "128"}):
-        assert not supported(nope_spec, rope_spec, 128, 2048)
+        assert supported(nope_spec, rope_spec, 128, 2048)
+        assert not supported(nope_spec, rope_spec, 144, 2048)
+    cap = native_sc_gather.MAX_WRITE_TOKENS
+    with mock.patch.dict(os.environ, {**env, MAX_TOKENS_FLAG: str(4 * cap)}):
+        assert supported(nope_spec, rope_spec, cap, 2048)
+        assert not supported(nope_spec, rope_spec, cap + 16, 2048)
 
 
 def test_one_capped_gather_takes_the_one_chunk_live_group_bucket():
