@@ -112,6 +112,21 @@ def _spec_boundary_pairs(
     return fn(entries, seq_lens, read_offsets, block_size, width)
 
 
+def copy_plan(runner: TPUModelRunner) -> list[tuple[int, list[torch.Tensor]]]:
+    """Select-mode mamba groups whose verify checkpoints populate boundary
+    blocks.
+
+    Window-log groups (``VLLM_TPU_GDN_WINDOW_LOG``) write only checkpoint 0
+    and a compact draft log inside that block; columns ``1..K`` are never
+    written, so copying them into a boundary block would overwrite live or
+    completed states with unwritten pool memory.
+    """
+    log_gids = getattr(runner, "_mamba_window_log_gids", ())
+    if not log_gids:
+        return runner._mamba_copy_plan
+    return [(gid, raws) for gid, raws in runner._mamba_copy_plan if gid not in log_gids]
+
+
 def enabled(runner: TPUModelRunner) -> bool:
     """Whether verify steps write boundary states into the blocks they
     complete: speculative decoding on the unified pool in align mode,
@@ -120,7 +135,7 @@ def enabled(runner: TPUModelRunner) -> bool:
     return (
         runner.mamba_slot_read_offsets is not None
         and runner._mamba_ckpt_window > 1
-        and bool(runner._mamba_copy_plan)
+        and bool(copy_plan(runner))
         and (
             runner.cache_config.enable_prefix_caching
             or runner.vllm_config.kv_transfer_config is not None
@@ -144,7 +159,7 @@ def entries_shape(runner: TPUModelRunner, num_candidates: int) -> tuple[int, int
     rows = min(
         runner._bucket_len(num_candidates), max(num_candidates, runner.max_num_reqs)
     )
-    return rows, 3 + len(runner._mamba_copy_plan) * _blocks_per_group(runner)
+    return rows, 3 + len(copy_plan(runner)) * _blocks_per_group(runner)
 
 
 def plan_copies(
@@ -191,7 +206,7 @@ def plan_copies(
     n = len(candidates)
     host = torch.zeros(entries_shape(runner, n), dtype=torch.int32)
     host[:n, :3] = torch.tensor(candidates, dtype=torch.int32)
-    for g, (gid, _) in enumerate(runner._mamba_copy_plan):
+    for g, (gid, _) in enumerate(copy_plan(runner)):
         bt = runner.input_batch.block_table[gid].get_cpu_tensor()
         row_width = bt.shape[1]
         base = 3 + g * width
@@ -212,7 +227,7 @@ def copy_states(
     read_offsets: torch.Tensor | None,
 ) -> None:
     """Copy each boundary state this verify chunk reached into the block
-    that boundary completes, for every mamba group.
+    that boundary completes, for every select-mode mamba group.
 
     `read_offsets` are the chunk's accepted drafts per batch row, as
     `TPUModelRunner._update_mamba_slot_read_offsets` returns them. Runs right
@@ -234,7 +249,7 @@ def copy_states(
         tuple[int, ...],
         tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
     ] = {}
-    for g, (_, raws) in enumerate(runner._mamba_copy_plan):
+    for g, (_, raws) in enumerate(copy_plan(runner)):
         src_g, dst_g = runner._expand_pool_split(src[g], dst[g])
         entry = per_raw.setdefault(tuple(id(raw) for raw in raws), (raws, [], []))
         entry[1].append(src_g)
