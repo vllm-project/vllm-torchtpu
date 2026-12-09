@@ -678,12 +678,16 @@ def fill(
     cos_sin: torch.Tensor,
     pack: int = 1,
     rank: torch.Tensor | None = None,
+    trig_rows: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """One rank's step tables and step operands of the program, as torch ops
     on the device, from the adapter's tables (`mk_tables.fill_tables`: the
     page table, cached lengths, row positions, the page write).
 
     `spec` is `Serve.fill_spec(rank)`; `lens` each table's padded length;
+    `trig_rows` the rows the program declares for the kinds' rotary trig
+    (`ProgramOp.trig_rows`), past the step's rows where the bucket is under
+    the program's row tile;
     `cos_sin` the engine's rotary cache [positions, rot] (cos half, sin half),
     or with `pack` > 1 that cache `pack` positions to a row (`_pack_rotary`);
     `rank` the rank's operand (`rank_operand`), from which the fill takes the
@@ -793,8 +797,15 @@ def fill(
     one = torch.ones((rows, 128 - 2 * h), dtype=torch.float32, device=dev)
     C = torch.cat([cos, cos, one], dim=1).to(torch.bfloat16)
     S = torch.cat([-sin, sin, torch.zeros_like(one)], dim=1).to(torch.bfloat16)
+    # (The kinds' trig at the rows the program declares, `trig_rows`: a bucket
+    # under the program's row tile takes nought rows past its own, one C and
+    # one S for every kind.)
+    Ck, Sk = C, S
+    if trig_rows is not None and trig_rows > rows:
+        z = torch.zeros((trig_rows - rows, 128), dtype=torch.bfloat16, device=dev)
+        Ck, Sk = torch.cat([C, z]), torch.cat([S, z])
     for c in spec["trig"]:
-        out[f"mla_{c}_trc"], out[f"mla_{c}_trs"] = C, S
+        out[f"mla_{c}_trc"], out[f"mla_{c}_trs"] = Ck, Sk
 
     ptab = tables["ptab"].to(i32)
     gpt = spec["grid_pt"]
@@ -990,6 +1001,22 @@ def cut_residual(sv, roles) -> tuple:
     return form, pair_rows, res_pos
 
 
+def trig_rows_of(roles) -> int | None:
+    """The rows the program declares for the kinds' rotary trig operands
+    (`mla_<kind>_trc` / `_trs`, one count for every kind), which `fill` lays
+    its trig at; None where the step takes no kind's trig."""
+    ns = {
+        int(shp[0])
+        for name, role, _d, shp, _t in roles
+        if role == "trig"
+        and name.startswith("mla_")
+        and name.endswith(("_trc", "_trs"))
+    }
+    if len(ns) > 1:
+        raise ValueError(f"the kinds' trig at several row counts {sorted(ns)}")
+    return next(iter(ns), None)
+
+
 class ProgramOp:
     """The composed decode program wrapped as the adapter's op."""
 
@@ -1000,6 +1027,9 @@ class ProgramOp:
     # Its warm-up step takes the adapter's verify-shaped metadata
     # (mk_engine.WarmStep).
     reads_tables_only = True
+    # The rows the program declares for the kinds' rotary trig (`trig_rows_of`,
+    # set at bind), which `fill` lays its trig at.
+    trig_rows: int | None = None
     # The union's flags reader and the step's flag reader (CutOp); the
     # composed program has neither.
     union: MT.UnionFlags | None = None
@@ -1188,6 +1218,7 @@ class ProgramOp:
         del wnames
         check_bases([r[0] for r in self.roles], args)
         self.args = args
+        self.trig_rows = trig_rows_of(self.roles)
         self.donate = donate
         self.index_bufs = index_bufs
         self.scratch_bufs = scratch
@@ -1569,7 +1600,12 @@ class ProgramOp:
         del h_cols, scratch
         sv = self.serve
         dyn = fill(
-            self.spec, tables, self.table_lens, self.cos_sin, rank=self.rank_words
+            self.spec,
+            tables,
+            self.table_lens,
+            self.cos_sin,
+            rank=self.rank_words,
+            trig_rows=self.trig_rows,
         )
         rows = self.spec["rows"]
         n = rows // tp_ranks()
@@ -2064,6 +2100,7 @@ class CutOp(ProgramOp):
         feed_digest(self._bind_h, [self._weights_digest, self.engine_want])
         check_bases([r[0] for r in self.roles], args)
         self.args = args
+        self.trig_rows = trig_rows_of(self.roles)
         self.engine_pos = tuple(engine_pos)
         if engine_pos:
             self.info["engine_operands"] = len(engine_pos)
@@ -3782,6 +3819,7 @@ class CutOp(ProgramOp):
             self.cos_sin,
             self.cos_sin_pack,
             self.rank_words,
+            trig_rows=self.trig_rows,
         )
         if self.step_pack is not None:
             dyn[STEP_PACK] = self._step_pack(dyn)
