@@ -232,6 +232,10 @@ def _group_kinds(kv_cache_config, block_pool, managers):
     return attn, state
 
 
+# Offload keys of every earlier logged prompt (attention group 0): splits misses into never-computed vs lost.
+_SEEN_KEYS: set = set()
+
+
 def record_hbm(manager, request) -> None:
     """Keeps HBM presence of the request's blocks on the request (first lookup)."""
     if getattr(request, _HBM_ATTR, None) is not None or request.num_computed_tokens:
@@ -372,6 +376,12 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
         }
         line["tier_class"] = class_presence(manager, keys_of, local_tokens // block)
         line["tier_runs"] = class_runs(manager, keys_of)
+    seen_keys = attn_keys[0] if attn_keys else []
+    seen = 0
+    while seen < len(seen_keys) and seen_keys[seen] in _SEEN_KEYS:
+        seen += 1
+    line["seen_blocks"] = seen
+    _SEEN_KEYS.update(seen_keys)
     setattr(request, _LOGGED_ATTR, True)
     logger.info("prefix-lookup %s", json.dumps(line, separators=(",", ":")))
 

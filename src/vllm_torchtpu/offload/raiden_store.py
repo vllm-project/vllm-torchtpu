@@ -491,6 +491,24 @@ class _ReadBatch:
         self.device_ids.extend(other.device_ids)
 
 
+def _wait_for_registry(address: str) -> None:
+    """Block until the global registry accepts TCP (a remote pool's registry may
+    start after this leg); VLLM_TPU_OFFLOAD_POOL_WAIT_S bounds it (default 1800)."""
+    import socket
+    import time
+
+    host, _, port = address.rpartition(":")
+    deadline = time.time() + float(os.environ.get("VLLM_TPU_OFFLOAD_POOL_WAIT_S", "1800"))
+    while True:
+        try:
+            socket.create_connection((host.strip("[]"), int(port)), timeout=5).close()
+            return
+        except OSError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(5)
+
+
 class RaidenOffloadingManager(OffloadingManager):
     """Scheduler-side OffloadingManager backed by raiden's KVCacheStore.
 
@@ -586,6 +604,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 "and cross-instance lookups can never hit."
             )
 
+        if store is None and self._enable_global:
+            _wait_for_registry(global_registry_address)
         if store is None:
             from tpu_sync.api.torch.kv_cache_manager import _torch_impl
 
@@ -3521,6 +3541,28 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # makes per-replica -- set it explicitly whenever another party must
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
+        # VLLM_TPU_OFFLOAD_POOL_REGISTRY=<host or env var naming it>:<port>: join a
+        # remote host-DRAM pool (store nodes on the decode host, say) through the
+        # global registry there. The address cannot be static in the recipe's
+        # JSON, so it comes from the leg's env (IP2 is the decode head on exos).
+        pool = os.environ.get("VLLM_TPU_OFFLOAD_POOL_REGISTRY", "")
+        if pool and not self.global_registry_address:
+            host, _, port = pool.rpartition(":")
+            host = os.environ.get(host, host).strip("[]")
+            self.global_registry_address = (
+                f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            )
+            ip = os.environ.get("VLLM_HOST_IP", "").strip("[]")
+            if ip:
+                self.store_server_ip = f"[{ip}]" if ":" in ip else ip
+            self.kv_pool_group = self.kv_pool_group or "q38pool"
+            logger.info(
+                "TPURaidenOffloadingConnector: remote DRAM pool: registry %s, "
+                "store_server_ip %s, pool group %s",
+                self.global_registry_address,
+                self.store_server_ip,
+                self.kv_pool_group,
+            )
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
@@ -3624,10 +3666,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         hooks = get_offload_hooks(vllm_config)
         refused = []
-        if self.global_registry_address:
-            refused.append("a global registry (global_registry_address)")
-        if self.kv_pool_group:
-            refused.append("a peer store group (kv_pool_group)")
+        # A global registry and pool group are served per class: each class's
+        # store joins its own group (<kv_pool_group>-<class>), whose store nodes
+        # take that class's evictions (build_tier_manager).
         if self.storage_config is not None:
             refused.append("a storage tier (raiden_storage_path / RAIDEN_STORAGE_PATH)")
         if self.block_major_contract is not None:
@@ -3744,10 +3785,20 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     kernel_physical_blocks_capacity=capacity * factor,
                     offload_logical_blocks_capacity=capacity,
                     device_block_size_factor=factor,
-                    world_size=tier_class.num_workers,
+                    world_size=(
+                        tier_class.num_regions
+                        if self.global_registry_address
+                        else tier_class.num_workers
+                    ),
                     raiden_controller_port=self.tier_controller_port(tier_class),
                     raiden_job_name=f"{self.raiden_job_name}-{tier_class.name}",
                     store_server_ip=self.store_server_ip,
+                    global_registry_address=self.global_registry_address,
+                    kv_pool_group=(
+                        f"{self.kv_pool_group or self.raiden_job_name}-{tier_class.name}"
+                        if self.global_registry_address
+                        else ""
+                    ),
                     key_namespace=self.key_namespace,
                     dp_rank=self.dp_rank,
                     device_row_stride=tier_class.rows_per_page,
@@ -3813,6 +3864,25 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if tier_class.rows_per_page > 1 or tier_class.mirror
                 else None
             )
+            if self.global_registry_address:
+                # A pooled class publishes one KVTransferSpec, which needs one
+                # block geometry on every Raiden worker; ranks own 1 or 2
+                # regions, so each region registers as its own worker, node ids
+                # dense over the class's regions in rank order.
+                base = sum(len(r) for r in tier_class.worker_regions[:rank])
+                for j, idx in enumerate(indices):
+                    workers[f"{tier_class.name}#{j}"] = RaidenStoreOffloadingWorker(
+                        class_kv_caches(kv_caches, [idx]),
+                        vllm_config=self.vllm_config,
+                        kv_cache_config=self.kv_cache_config,
+                        host_blocks_to_allocate=plan.capacity(tier_class)
+                        * self.device_block_size_factor,
+                        controller_address=f"{self.store_server_ip or '127.0.0.1'}:{port}",
+                        rank=base + j,
+                        row_bytes=row_bytes,
+                        label=f"{tier_class.name}#{j}",
+                    )
+                continue
             workers[tier_class.name] = RaidenStoreOffloadingWorker(
                 class_caches,
                 vllm_config=self.vllm_config,
