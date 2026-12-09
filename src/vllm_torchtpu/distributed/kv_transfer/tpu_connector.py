@@ -550,6 +550,21 @@ def _raiden_seq_on_lane_layout() -> bool:
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
+def _kernel_page_mismatch_hint(fingerprint_payload: dict[str, Any] | None) -> str:
+    """The layout-mismatch hint's advice for an engine whose fingerprint pins
+    the batched-RPA kernel page of its seq-along-lane attention cache
+    (``fa_kernel_page_tokens``), or "" for any other engine."""
+    page = (fingerprint_payload or {}).get("fa_kernel_page_tokens")
+    if page is None:
+        return ""
+    return (
+        f"; this engine pages its seq-along-lane attention cache at {page} "
+        "tokens (fa_kernel_page_tokens), and a peer that pages differently is "
+        "refused: give both engines the same --additional-config "
+        "tpu_kv_transfer.kernel_page_tokens"
+    )
+
+
 def _raiden_dst_shards() -> int:
     configured = tpu_envs.TPU_RAIDEN_DST_SHARDS
     shards = 1 if configured is None else int(configured)
@@ -5391,7 +5406,11 @@ class TPURaidenConnectorWorker:
                 hint = (
                     " (prefill and decode registered different KV layouts; "
                     "compare layout_fingerprint in each side's 'Raiden work "
-                    "unit registered' log line)"
+                    "unit registered' log line"
+                    + _kernel_page_mismatch_hint(
+                        self._raiden_layout_fingerprint_payload
+                    )
+                    + ")"
                     if layout_mismatch
                     else ""
                 )
