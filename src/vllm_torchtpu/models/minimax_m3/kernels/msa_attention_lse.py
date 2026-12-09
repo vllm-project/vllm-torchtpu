@@ -2047,7 +2047,8 @@ def _pair_loop(
             # One copy per set bit of the row count, largest first.
             copies = []
             for k in reversed(range(table_sems.shape[0])):
-                at = pl.multiple_of((rows >> (k + 1) << (k + 1)) * _TABLE_ROW, _TABLE_ROW)
+                above = rows >> (k + 1) << (k + 1)  # rows of the larger copies
+                at = pl.multiple_of(above * _TABLE_ROW, _TABLE_ROW)
                 n = _TABLE_ROW << k
                 copy = pltpu.make_async_copy(
                     table_ref.at[pl.ds(at, n)],
@@ -3208,7 +3209,8 @@ def decode_opt() -> dict:
     ~4 us a call); ``tiles=<n>``: one-call decode batches
     (`_one_call_heads`) take up to n tiles a grid step (default
     `TILES_PER_STEP`; each step's pipelined query / output blocks cost ~0.15
-    us at 8-token tiles). Empty = off (the defaults)."""
+    us at 8-token tiles; double-buffered, they take ~4 x n x 32 KiB of VMEM
+    at 16 query heads, so n is bounded by VMEM). Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -3544,7 +3546,7 @@ def _chunked_call(
             + (
                 ", table rows streamed)"
                 if rows
-                else ", table front copied)" if tcopy else ")"
+                else ", unpacked tables' front copied)" if tcopy else ")"
             ),
         )
         call = functools.partial(
