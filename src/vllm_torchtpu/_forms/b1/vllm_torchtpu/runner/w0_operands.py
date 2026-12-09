@@ -294,7 +294,9 @@ def check_fills(program: Any) -> None:
     for o in spec.operands:
         if o.role not in ("table", "step"):
             continue
-        if o.fill == FILL_DEVICE and (o.role == "step" or o.name not in FILLED_TABLES):
+        if o.fill == FILL_DEVICE and (
+            o.role == "step" or (o.what or o.name) not in FILLED_TABLES
+        ):
             bad.append(f"{o.name}: no device fill in the engine")
         elif o.fill == FILL_FORWARD and (
             o.role != "step" or o.what not in FORWARD_INPUTS

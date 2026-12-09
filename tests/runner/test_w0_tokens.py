@@ -671,3 +671,31 @@ def test_stock_forward_from_the_ids_equals_the_front_then_the_rest():
     # Every layer from 0 ran once; no looked-up rows were handed in.
     assert [len(layer.calls) for layer in a.layers] == [1, 1, 1, 1]
     assert all(c is None for layer in a.layers for c in layer.calls)
+
+
+def test_a_table_under_an_engine_rule_takes_that_rules_table():
+    """A token-form store's ple_live (rule live_rows) binds the engine's
+    live_rows table: its slot names the source, the fill check takes it and
+    the operand list reads it."""
+    p = object.__new__(wp.StepServeProgram)
+    p.side = {
+        "roles": {},
+        "inputs": {"call_form": [{"arg": "ple_live", "shape": [2], "dtype": "int32"}]},
+    }
+    p.bitcasts, p.fill_rules, p.static_pack = {}, {}, "serve:static"
+    p.fill = {"tables": {"ple_live": {"rule": "live_rows", "words": 1}}}
+    p.inputs, p.fill_inputs = {}, {}
+    o = p._slot(None, "ple_live", "table", ["ple_live"])
+    assert (o.fill, o.what, o.shape) == (wi.FILL_DEVICE, "live_rows", (2,))
+    p.spec = SimpleNamespace(operands=(o,), filled=lambda fill: ())
+    p.host_ready = True
+    wo.check_fills(p)
+    args = w0_step.program_args(
+        p.spec,
+        rows={},
+        tables={"live_rows": torch.tensor([12], dtype=torch.int32)},
+        host={},
+        weights={},
+        ops=None,
+    )
+    assert args[0].tolist() == [12, 0]

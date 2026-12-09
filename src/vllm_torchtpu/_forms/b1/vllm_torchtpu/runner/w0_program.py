@@ -117,6 +117,12 @@ LIVE_RULES = {"live_rows": "live_rows", "live_rows_d": "live_reqs"}
 # the PLE group's read checkpoint and its checkpoint pages a verify position).
 PLE_STEP_TABLES = ("ple_read", "ple_ckpt")
 DEVICE_RULES = ("gdn_fill", *LIVE_RULES.values(), *PLE_STEP_TABLES)
+# The engine's table a device rule fills, for a step table of another name
+# under that rule (a token-form program's ple_live under live_rows).
+RULE_TABLES = {
+    **{r: t for t, r in LIVE_RULES.items()},
+    **{t: t for t in PLE_STEP_TABLES},
+}
 ROW_OUTPUTS = {
     "out.streams": "out_streams",
     "out.mixed": "out_mixed",
@@ -598,7 +604,11 @@ class StepServeProgram:
         self.fin_entry, entry_out = fin_entry_of(
             (self.side or {}).get(COUNTER_CAPS_KEY)
         )
-        self.entry_role = roles[entry_out] if entry_out in roles else "rowfinite"
+        if self.fin_entry is None and "ex.ent" in want:
+            # ex.ent's form (cmp-flashtok, agreed 12-09): every lane of row r
+            # 1 where row r's layer-1 entry streams are non-finite; lane 0 read.
+            self.fin_entry, entry_out = 0, "ex.ent"
+        self.entry_role = roles.get(entry_out, "rowfinite")
         if self.fin_entry is not None and entry_out not in want:
             raise W0ProgramError(
                 f"the sidecar's fin_entry names {entry_out}, which the call does not "
@@ -847,12 +857,17 @@ class StepServeProgram:
                 calls = self.side["inputs"]["call_form"]
                 (c,) = (c for c in calls if c["arg"] == arg)
                 dtype = torch_dtype(str(c["dtype"]))
+            fill = self.fill_of(arg)
+            # A device table of another name under an engine rule is that
+            # rule's table (``RULE_TABLES``).
+            source = RULE_TABLES.get(self.fill_rules.get(arg), arg)
             return wi.OperandSlot(
                 arg,
                 "table",
                 (self.step_table_len(arg),),
                 dtype,
-                self.fill_of(arg),
+                fill,
+                source if fill == wi.FILL_DEVICE and source != arg else "",
             )
         if role in ("step", "bind") and arg in self.fill_inputs:
             # An input of the device fill: a step operand the step model lays
@@ -1868,19 +1883,22 @@ def check_live_tables(program, fake: bool) -> None:
     layout = getattr(program, "layout", None) or ()
     names = {e if isinstance(e, str) else e.name for e in layout}
     step = [
-        o for o in spec.operands if o.role == "table" and o.name in LIVE_STEP_TABLES
+        o
+        for o in spec.operands
+        if o.role == "table" and (o.what or o.name) in LIVE_STEP_TABLES
     ]
     fill = getattr(program, "fill", None) or {}
     bad = []
     for o in step:
+        source = o.what or o.name
         entry = (fill.get("tables") or {}).get(o.name) or {}
         rule = entry.get("rule")
-        want = spec.binding.window if o.name == "live_rows" else 1
-        q = entry.get("q", fill.get("q") if o.name == "live_rows" else 1)
-        if o.fill != wi.FILL_DEVICE or rule not in (None, LIVE_RULES[o.name]):
+        want = spec.binding.window if source == "live_rows" else 1
+        q = entry.get("q", fill.get("q") if source == "live_rows" else 1)
+        if o.fill != wi.FILL_DEVICE or rule not in (None, LIVE_RULES[source]):
             bad.append(
                 f"{o.name}: fill {o.fill!r} under rule {rule!r}, not the engine's "
-                f"device fill (rule {LIVE_RULES[o.name]!r})"
+                f"device fill (rule {LIVE_RULES[source]!r})"
             )
         elif q is not None and int(q) != want:
             bad.append(

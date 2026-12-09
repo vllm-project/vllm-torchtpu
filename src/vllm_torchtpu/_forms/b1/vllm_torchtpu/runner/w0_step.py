@@ -1150,7 +1150,7 @@ def program_args(spec, *, rows, tables, host, weights, ops) -> list[torch.Tensor
         elif o.role == "bind":
             args.append(ops.bound[o.name])
         elif o.role == "table":
-            t = w0_tables.ordered(tables, (o.name,))[0]
+            t = w0_tables.ordered(tables, (o.what or o.name,))[0]
             args.append(w0_tables.fit(t, o.shape[0]) if o.shape else t)
         elif o.role in ("plant", "zero"):
             args.append(ops.fixed[o.name])

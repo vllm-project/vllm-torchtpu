@@ -256,7 +256,9 @@ class OperandSlot:
     dtype: Any  # torch dtype; None when the engine's tensor decides
     fill: str = ""  # FILL_DEVICE, FILL_HOST or FILL_FORWARD (table, step)
     # The device fill input a step or bind operand is (FORWARD_INPUTS,
-    # BIND_INPUTS); "" for every other operand.
+    # BIND_INPUTS), the engine tensor an in-place operand reads, or the engine
+    # table a device-filled table of another name takes (its fill rule's);
+    # "" for every other operand.
     what: str = ""
 
 
