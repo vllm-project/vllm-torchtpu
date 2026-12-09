@@ -669,7 +669,11 @@ def attend_pages(
     ``[keys, 1]`` value mask is one compare per page row instead of the
     per-column position select chain over every key row. ``pf3`` / ``pf4``
     fetch the pages and query rows two / three requests ahead (three / four
-    buffers) instead of one. Options starting
+    buffers) instead of one. ``tail`` (with ``pagemask``) neither fetches nor
+    attends a request's last window page when it holds no cached key (its
+    first block starts at or past the cached length): the window spans one
+    page less than `_window_pages` reserves for most requests, and those keys
+    are all masked. Options starting
     with ``x_`` drop work for microbench attribution only (wrong results).
     """
     num_tokens, num_heads, head_dim = q.shape
@@ -687,6 +691,7 @@ def attend_pages(
     # not bf16-exact, and the kernel is VPU-bound, not MXU-bound).
     mxu_dtype = jnp.bfloat16
     nbuf = 4 if "pf4" in opt else 3 if "pf3" in opt else 2
+    tail = "tail" in opt and "pagemask" in opt and num_cols > 1
     k_mult = sm_scale * (1.0 if k_scale is None else k_scale)
     v_mult = 1.0 if v_scale is None else v_scale
 
@@ -725,7 +730,7 @@ def attend_pages(
             live = cache_ref[req] > 0
             pages = [
                 (
-                    live,
+                    live & tail_live(req) if tail and c == num_cols - 1 else live,
                     pltpu.make_async_copy(
                         kv_hbm.at[pages_ref[req * num_cols + c]],
                         buf.at[dst, c],
@@ -758,6 +763,11 @@ def attend_pages(
                 for j in range(q_block)
             ]
             return pages + rows_in
+
+        def tail_live(req):
+            """Whether request ``req``'s last window page holds a cached key."""
+            last = blocks_ref[req * num_cols + num_cols - 1]
+            return last * page_size < cache_ref[req]
 
         def run(pairs, method):
             for todo, cp in pairs:
@@ -808,21 +818,25 @@ def attend_pages(
         def _():
             run(rows_out(r - 2, slot), "wait")
 
-        def attend():
+        def attend(nc=num_cols):
+            """Attention over the request's first ``nc`` window pages."""
+            keys = nc * page_rows
             cache_len = cache_ref[r]
             col = jax.lax.broadcasted_iota(jnp.int32, (1, keys), 1)
             row_k = jax.lax.broadcasted_iota(jnp.int32, (keys, 1), 0)
             q_tok = jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) // num_heads
             # [L * S * words, width] u32: one word row each, `packing` entries
             # (token-head h's K and V at 2h, 2h + 1), lowest bits first.
-            kv_u32 = buf.at[islot].bitcast(jnp.uint32).reshape(keys, width)[...]
+            kv_u32 = (
+                buf.at[islot, pl.ds(0, nc)].bitcast(jnp.uint32).reshape(keys, width)[...]
+            )
             # [Q, H, D] -> [Q * H, D]: row q * H + h is token q, head h.
             qv = q_buf[islot].reshape(rows, head_dim).astype(mxu_dtype)
 
             def key_positions(index, half):
                 """Global position of half `half` of each word row ``index``."""
                 pos = jnp.zeros(index.shape, jnp.int32)
-                for c in range(num_cols):
+                for c in range(nc):
                     token_head = (index - c * page_rows) * halves + half
                     block = (
                         blocks_ref[r * num_cols + c]
@@ -844,16 +858,16 @@ def attend_pages(
                     (blocks_ref[r * num_cols + c] + token_head // page_size * head_ranks)
                     * page_size
                     + token_head % page_size
-                    for c in range(num_cols)
+                    for c in range(nc)
                 ]
-                return jnp.concatenate(parts, axis=1) if num_cols > 1 else parts[0]
+                return jnp.concatenate(parts, axis=1) if nc > 1 else parts[0]
 
             def page_masked_values(v, half):
                 """``v`` with the rows `key_positions` puts at or past the
                 cached length zeroed, one scalar bound per page."""
                 local = jax.lax.broadcasted_iota(jnp.int32, (page_rows, 1), 0)
                 parts = []
-                for c in range(num_cols):
+                for c in range(nc):
                     bound = _page_valid_rows(
                         blocks_ref[r * num_cols + c], cache_len, half,
                         page_size=page_size, page_blocks=words * halves,
@@ -862,7 +876,7 @@ def attend_pages(
                     parts.append(
                         jnp.where(local < bound, v[c * page_rows:(c + 1) * page_rows], 0.0)
                     )
-                return jnp.concatenate(parts, axis=0) if num_cols > 1 else parts[0]
+                return jnp.concatenate(parts, axis=0) if nc > 1 else parts[0]
 
             scores, values = [], []
             for half in range(halves):
@@ -923,6 +937,12 @@ def attend_pages(
 
         if "x_noattend" in opt:
             pl.when(cache_ref[r] > 0)(lambda: o_buf.__setitem__(slot, jnp.zeros(o_buf.shape[1:], o_buf.dtype)))
+        elif tail:
+            live = cache_ref[r] > 0
+            pl.when(live & tail_live(r))(attend)
+            pl.when(live & jnp.logical_not(tail_live(r)))(
+                functools.partial(attend, num_cols - 1)
+            )
         else:
             pl.when(cache_ref[r] > 0)(attend)
 
@@ -1155,7 +1175,7 @@ def merge(out_a, lse_a, out_b, lse_b):
 # ---------------------------------------------------------------------------
 
 
-ATTEND_OPTS = ("pagemask", "pf3", "pf4")
+ATTEND_OPTS = ("pagemask", "pf3", "pf4", "tail")
 
 
 def attend_opt() -> frozenset:
