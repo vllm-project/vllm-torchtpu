@@ -2611,6 +2611,13 @@ def _load_nvfp4_adapter_for_test(monkeypatch: pytest.MonkeyPatch) -> Any:
         "vllm_torchtpu.layers.adapter.quantization.nvfp4",
         VllmNvfp4MoEMethod=nvfp4_qm_cls,
     )
+    # _admit also accepts FP8 layers requantized to FP4; the real fp8.py
+    # imports vllm.config, which the stubbed vllm package lacks.
+    _put_mod(
+        "vllm_torchtpu.layers.adapter.quantization.fp8",
+        VllmFp8MoEMethodTPU=type("VllmFp8MoEMethodTPU", (), {}),
+        VllmFp8LinearMethodTPU=type("VllmFp8LinearMethodTPU", (), {}),
+    )
 
     fp8_spec = importlib.util.spec_from_file_location(
         "vllm_torchtpu.layers.adapter.moe_tp_decode",
@@ -2753,7 +2760,8 @@ def test_adapter_flag_off_unchanged_and_flag_on_admission(
     monkeypatch: pytest.MonkeyPatch,
     cfg: dict[str, int],
 ):
-    """Flag off leaves prefill_above=None; flag on (w4a8) sets prefill_above to 511."""
+    """Flag off leaves prefill_above=None; flag on (w4a8) sets prefill_above to
+    bucket_gate_edge(512) = 256."""
     _install_mock_tpu7x(monkeypatch)
     monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "0")
     monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
@@ -2784,12 +2792,13 @@ def test_adapter_flag_off_unchanged_and_flag_on_admission(
     assert probe_calls == []
     assert rt.warnings_once == []
 
-    # 2. Flag ON (w4a8 -> min_tokens=512): prefill_above == 511.
+    # 2. Flag ON (w4a8 -> min_tokens=512): prefill_above == bucket_gate_edge(512)
+    #    == 256, the bucket below 512 (T > 256 picks the buckets T >= 512).
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
     adm_on = adapter._admit(runner, N_RANKS)
     assert not isinstance(adm_on, str), adm_on
     assert adm_on.rows == adapter.kernel.ROW_BUCKETS
-    assert adm_on.statics.prefill_above == 511
+    assert adm_on.statics.prefill_above == 256
     assert len(probe_calls) == 1
     assert rt.warnings_once == []
 
@@ -2856,7 +2865,7 @@ def test_adapter_precheck_probes_the_proposed_weights(
     )
     adm = adapter._admit(runner, N_RANKS, proposed_routed=proposed)
     assert not isinstance(adm, str), adm
-    assert adm.statics.prefill_above == 511
+    assert adm.statics.prefill_above == 256
     fp4 = jnp.dtype(jnp.float4_e2m1fn)
     assert probed == [(fp4, fp4)]
     assert rt.warnings_once == []
@@ -2987,7 +2996,7 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
     adm_on_default = adapter._admit(runner, N_RANKS)
     assert not isinstance(adm_on_default, str)
-    assert adm_on_default.statics.prefill_above == 511
+    assert adm_on_default.statics.prefill_above == 256
     # Lower prefill_above on a copy of statics so CPU tests exercise n=128 cleanly.
     statics_on_128 = dataclasses.replace(adm_on_default.statics, prefill_above=127)
 
@@ -3171,7 +3180,7 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
     ).reshape(N_RANKS, n_pre, h)
     np.testing.assert_array_equal(got_off_all, want_off_all)
 
-    # With the w4a8 cutoff=512 (prefill_above=511), n=128 stays on _tp_chain.
+    # With the w4a8 cutoff=512 (prefill_above=256), n=128 stays on _tp_chain.
     got_on_def_all = np.asarray(
         fn_on_default(
             x_pre,
@@ -3314,11 +3323,11 @@ def test_adapter_prefill_act_mode_admission(
     assert adm_def.statics.prefill_act_mode == "w4a16"
     assert probed_modes[-1] == "w4a16"
 
-    # 3. Flag on with ACT_MODE=w4a8 -> cutoff=512 (prefill_above=511), act_mode="w4a8".
+    # 3. Flag on with ACT_MODE=w4a8 -> cutoff=512 (prefill_above=256), act_mode="w4a8".
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a8")
     adm_w4a8 = adapter._admit(runner, N_RANKS)
     assert not isinstance(adm_w4a8, str), adm_w4a8
-    assert adm_w4a8.statics.prefill_above == 511
+    assert adm_w4a8.statics.prefill_above == 256
     assert adm_w4a8.statics.prefill_act_mode == "w4a8"
     assert probed_modes[-1] == "w4a8"
     assert adm_w4a8.statics != adm_def.statics
@@ -3378,7 +3387,7 @@ def test_adapter_op_body_w4a8_min_tokens_512_dispatch_small_shapes(
     runner = _make_stub_runner(rt, cfg)
     adm_w4a8 = adapter._admit(runner, N_RANKS)
     assert not isinstance(adm_w4a8, str), adm_w4a8
-    assert adm_w4a8.statics.prefill_above == 511
+    assert adm_w4a8.statics.prefill_above == 256
     assert adm_w4a8.statics.prefill_act_mode == "w4a8"
 
     monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", raising=False)

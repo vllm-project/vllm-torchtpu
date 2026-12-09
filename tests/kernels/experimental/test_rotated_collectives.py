@@ -187,7 +187,8 @@ WORKER_PARTS = ("collectives", "collectives_8", *COMBINE_PARTS, *COMBINE_8_PARTS
 
 
 def _start_worker(part):
-    devs = 8 if (part == "collectives_8" or part in COMBINE_8_PARTS) else N
+    on_8 = part in ("collectives_8", "export_8c") or part in COMBINE_8_PARTS
+    devs = 8 if on_8 else N
     flags = os.environ.get("XLA_FLAGS", "")
     env = dict(
         os.environ,
@@ -475,25 +476,31 @@ def _worker(part):
     print("RESULT " + json.dumps(result), flush=True)
 
 
-def test_8c_combine_scatter_tpu7x_export_and_axes(monkeypatch):
+def test_8c_combine_scatter_tpu7x_export_and_axes():
     """8-core combine_scatter lowers to TPU_7X for GLM-5.2 chunk shapes and supports
     non-(x,y) 2x2x1 slice orientations in scatter_table."""
-    from jax._src.pallas.mosaic import tpu_info
-    from jax.sharding import Mesh
-    from jax.sharding import PartitionSpec as P
-
     # Verify (x, z) 2x2x1 orientation produces a valid table as well as (x, y).
     xz_places = [(((c >> 1) & 1, 0, (c >> 2) & 1), c & 1) for c in range(8)]
     tbl_xz = combine_scatter.scatter_table(xz_places)
     assert tbl_xz.size == 8 * combine_scatter.TABLE_WIDTH
     assert combine_scatter.supports(2048, 6144, cores=8)
 
-    devices = np.array(sorted(jax.devices("cpu"), key=lambda d: d.id)[:8])
-    mesh = Mesh(devices, (AXIS,))
+    # The export shards over an 8-device mesh: run it where there are 8.
+    assert _result(_start_worker("export_8c"))["exported"]
+
+
+def _export_8c_case():
+    from jax._src.pallas.mosaic import tpu_info
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
+    assert len(devices) == 8, devices
+    mesh = Mesh(np.asarray(devices), (AXIS,))
     table = jnp.asarray(combine_scatter.scatter_table(SHUFFLED_8))
     info_7x = tpu_info.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(tpu_info, "get_tpu_info", lambda: info_7x)
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info_7x)
+    tpu_info.get_tpu_info = lambda: info_7x
+    pltpu.get_tpu_info = lambda: info_7x
 
     def fn(slab, coeff, slab_row, rank):
         return jax.shard_map(
@@ -512,7 +519,8 @@ def test_8c_combine_scatter_tpu7x_export_and_axes(monkeypatch):
         jax.ShapeDtypeStruct((8 * 2048, 9), jnp.int32),
         jax.ShapeDtypeStruct((8,), jnp.int32),
     )
-    assert "moe_combine_scatter_c8_t2048_k9_b32" in exp.mlir_module()
+    exported = "moe_combine_scatter_c8_t2048_k9_b32" in exp.mlir_module()
+    print("RESULT " + json.dumps({"exported": exported}), flush=True)
 
 
 def _wide_8c_cases():
@@ -600,5 +608,7 @@ def test_8c_wide_w3072_bit_for_bit():
 if __name__ == "__main__":
     if sys.argv[1] == "wide_8":
         _wide_8c_cases()
+    elif sys.argv[1] == "export_8c":
+        _export_8c_case()
     else:
         _worker(sys.argv[1])

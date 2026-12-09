@@ -210,7 +210,9 @@ def test_nvfp4_adapter_op_body_routes_112_and_128_only_when_enabled(monkeypatch)
 
 def test_fused_oproj_above_96_gate(monkeypatch):
     assert fp8_oproj_all_reduce.LIMIT_M == 96
-    assert fp8_oproj_all_reduce.EXTENDED_LIMIT_M == 128
+    # The opt-in limit is the kernel's VMEM bound (256 rows); the cap below
+    # comes from TPU_FUSED_OPROJ_AR_MAX_ROWS.
+    assert fp8_oproj_all_reduce.EXTENDED_LIMIT_M == 256
 
     mm_ar = Mock(name="mm_ar")
     uv_mm_ar = Mock(name="uv_mm_ar")

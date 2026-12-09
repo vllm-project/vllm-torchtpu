@@ -4808,6 +4808,8 @@ def test_ep4xtp2_adaptive_nb_ag_pairs_and_fp8_requant_bridge(monkeypatch):
 
 
 def test_concat_fp4_fn_has_jax_array_type_annotations():
+    import __future__
+
     import ast
 
     fp8_path = (
@@ -4825,8 +4827,19 @@ def test_concat_fp4_fn_has_jax_array_type_annotations():
         if isinstance(n, ast.FunctionDef) and n.name == "_build_concat_fp4_fn"
     ]
     assert len(fn_nodes) == 1
-    ns: dict = {}
-    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), str(fp8_path), "exec"), ns)
+    # The function alone, outside fp8.py: give it the module globals it reads
+    # and fp8.py's `from __future__ import annotations` (its `-> Callable`).
+    ns: dict = {"inspect": inspect, "jax": jax, "jnp": jnp}
+    exec(
+        compile(
+            ast.Module(body=fn_nodes, type_ignores=[]),
+            str(fp8_path),
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+            dont_inherit=True,
+        ),
+        ns,
+    )
     fn2 = ns["_build_concat_fp4_fn"](2)
     sig = inspect.signature(fn2)
     assert list(sig.parameters.keys()) == ["x0", "x1"]
@@ -5011,9 +5024,11 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
     assert _run_dispatch(True, "w4a8", 128)[0] == ("tp_chain", 128)
     assert _run_dispatch(True, "w4a8", 256)[0] == ("tp_chain", 256)
     assert _run_dispatch(True, "w4a8", 512)[0] == ("prefill", 512)
+    # The prefill kernel implements only w4a8 (fused_moe_prefill_nvfp4 refuses
+    # w4a16), so w4a16 stays on _tp_chain above prefill_above too.
     assert _run_dispatch(True, "w4a16", 512)[0] == ("tp_chain", 512)
     assert _run_dispatch(True, "w4a16", 1024)[0] == ("tp_chain", 1024)
-    assert _run_dispatch(True, "w4a16", 2048)[0] == ("prefill", 2048)
+    assert _run_dispatch(True, "w4a16", 2048)[0] == ("tp_chain", 2048)
 
     # 2. pad_rows=False: exact buckets (including 80 and 96) use decode, while
     #    intermediate counts 65..79 and 81..95 fall through to _tp_chain.
@@ -5026,7 +5041,7 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
 
 def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
     """Verify arm_token_split_op, forward slot switching, prefill_token_split.arm,
-    and Dynamo dynamic-shape guard compatibility at T=512 (w4a8) and T=2048 (w4a16)."""
+    and Dynamo dynamic-shape guard compatibility at T=512 (w4a8; w4a16 refuses)."""
     import contextlib
 
     h = _build_precedence_harness(monkeypatch)
@@ -5133,10 +5148,12 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
     assert adapter.arm(h.Model(r_no_pre)) == 1
     assert adapter.arm_token_split_op(r_no_pre.routed_experts, _Slot()) is None
 
-    # 2. With FUSED_MOE_PREFILL_NVFP4_KERNEL=1 across (TP8, EP2xTP4) x (w4a16, w4a8),
-    #    arm_token_split_op returns bucket_gate_edge (1024 / 256) so T > edge never
-    #    collides with T <= 512 / T <= 2048 upper gates under Dynamo dynamic shapes.
-    for act_mode, want_above in (("w4a16", 1024), ("w4a8", 256)):
+    # 2. With FUSED_MOE_PREFILL_NVFP4_KERNEL=1 across (TP8, EP2xTP4) x (w4a16, w4a8):
+    #    the prefill kernel implements only w4a8, so w4a16 admits no prefill
+    #    (prefill_above None) and arm_token_split_op returns None; w4a8 returns
+    #    bucket_gate_edge(512) = 256 so T > edge never collides with the T <= 512
+    #    upper gate under Dynamo dynamic shapes.
+    for act_mode, want_above in (("w4a16", None), ("w4a8", 256)):
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
         adapter._OPS.clear()
@@ -5150,6 +5167,10 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
             qm = lyr.quant_method
             slot = _Slot()
             res = adapter.arm_token_split_op(lyr, slot)
+            if want_above is None:
+                assert res is None
+                assert getattr(qm, adapter._OP_SPLIT_ATTR, None) is None
+                continue
             assert res is not None
             mesh_out, above_out, rank_out = res
             assert int(mesh_out.size) == N_RANKS
@@ -5180,7 +5201,7 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
             assert kind2 == "unsplit_out"
 
     # 3. End-to-end prefill_token_split.arm integration on a mock DeepseekV2Model
-    #    whose MoE layers are armed by moe_tp_decode_nvfp4 (EP2xTP4, w4a8 & w4a16).
+    #    whose MoE layers are armed by moe_tp_decode_nvfp4 (EP2xTP4, w4a8).
     src_root = pathlib.Path(envs.__file__).resolve().parent
     has_torch_tpu = _has_real_module("torch_tpu")
     if not has_torch_tpu:
@@ -5317,10 +5338,7 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
         return backbone
 
     token_buckets = [16, 32, 48, 64, 80, 96, 256, 512, 1024, 2048, 4096]
-    for act_mode, want_edge, min_bucket in (
-        ("w4a8", 256, 512),
-        ("w4a16", 1024, 2048),
-    ):
+    for act_mode, want_edge, min_bucket in (("w4a8", 256, 512),):
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
         adapter._OPS.clear()
@@ -5343,16 +5361,21 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
             b for b in token_buckets if b >= min_bucket
         ]
 
-    # Refuses cleanly when FUSED_MOE_PREFILL_NVFP4_KERNEL=0.
-    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "0")
-    adapter._OPS.clear()
-    r_moe_off = h.make_runner(
-        "model.layers.1.mlp", "nvfp4", use_ep=True, ep_size=2, tp_size=4
-    )
-    backbone_off = _build_backbone(r_moe_off)
-    assert adapter.arm(backbone_off) == 1
-    assert pts.arm(backbone_off, token_buckets) is False
-    assert getattr(backbone_off, pts.TOKEN_SPLIT_ATTR, None) is None
+    # Refuses cleanly with w4a16 (the prefill kernel implements only w4a8) and
+    # when FUSED_MOE_PREFILL_NVFP4_KERNEL=0.
+    for env, value in (
+        ("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a16"),
+        ("FUSED_MOE_PREFILL_NVFP4_KERNEL", "0"),
+    ):
+        monkeypatch.setenv(env, value)
+        adapter._OPS.clear()
+        r_moe_off = h.make_runner(
+            "model.layers.1.mlp", "nvfp4", use_ep=True, ep_size=2, tp_size=4
+        )
+        backbone_off = _build_backbone(r_moe_off)
+        assert adapter.arm(backbone_off) == 1
+        assert pts.arm(backbone_off, token_buckets) is False
+        assert getattr(backbone_off, pts.TOKEN_SPLIT_ATTR, None) is None
 
 
 def test_prefill_above_bucket_gate_edge_avoids_dynamo_specialization():

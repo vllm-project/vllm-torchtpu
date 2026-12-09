@@ -75,8 +75,9 @@ BODY_CASE = (16, 7)
 # fast=True (TPU_MOE_TP_DECODE_FAST) on the plain-TP path (one ring item per
 # expert): bitwise against fast=False.
 FAST_CASES = ((16, 0), (16, 16), (32, 12))
-# A token count the kernel does not admit: the op body's psum path.
-CHAIN_ROWS = 128
+# A token count the kernel does not admit (above its largest ROW_BUCKETS
+# size, 192): the op body's psum path.
+CHAIN_ROWS = 256
 # (rows, n_valid) between two kernel sizes, through the op body with
 # TPU_MOE_TP_DECODE_PAD_ROWS: the kernel runs on the next size (32, 64). 48:36
 # is a batch-9 decode step (9 requests x 4 tokens) in a 48-token bucket.
@@ -419,6 +420,7 @@ def test_op_body_runs_the_kernel_with_n_valid_from_the_padding_mask(on_16_device
 def test_op_body_psums_the_usual_path_at_other_token_counts(on_16_devices_b):
     # The usual path is stubbed with ones on real rows: the psum over 16 ranks
     # gives exactly 16 there and 0 on padded rows.
+    assert CHAIN_ROWS not in kernel.ROW_BUCKETS
     assert on_16_devices_b["body_chain_exact"]
 
 
@@ -519,6 +521,7 @@ def test_expert_range_op_body_psums_the_ep_path(ep_on_16_devices):
     # body at 16 rows, against the same path at 16 rows.
     # (Padded rows are not zero on this path: the shared expert runs on them,
     # as in production; only the kernel zeroes them.)
+    assert CHAIN_ROWS not in kernel.ROW_BUCKETS
     case = ep_on_16_devices["body_chain"]
     assert case["ranks_identical"], case
     assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
