@@ -11,14 +11,21 @@ and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major
     all-reduce), and slices ``[:n]``.
   - At ``n in (16, 32, 48, 64, 80, 96)``, runs ``moe_tp_decode_nvfp4`` directly.
   - At ``n > 96`` (mixed / prefill buckets), runs
-    ``fused_moe_prefill_nvfp4_stage_a`` when ``FUSED_MOE_PREFILL_NVFP4_KERNEL``
-    is enabled and admitted above the mode cutoff, else ``moe_tp_decode._tp_chain``
-    plus ``lax.psum`` on the same K-major FP4 weights and 4D block scales.
+    ``fused_moe_prefill_nvfp4_stage_a`` (``FUSED_MOE_PREFILL_NVFP4_ACT_MODE``:
+    W4A16 default or W4A8, Stage-A whole-expert ring + fused online-FP8 shared
+    expert + chunked RS/AG combine) when ``FUSED_MOE_PREFILL_NVFP4_KERNEL`` is
+    enabled, the layer and traced activations admit it, and ``n`` meets the mode
+    cutoff (``n >= 2048`` for ``"w4a16"``, ``n >= 512`` for ``"w4a8"``);
+    otherwise runs ``moe_tp_decode._tp_chain`` (``fused_moe_func`` -> ``gmm_v2``
+    W4A16 + online-FP8 shared expert) plus ``lax.psum`` on the same K-major FP4
+    weights and 4D block scales, with zero weight duplication.
   - With ``TPU_PREFILL_SEQ_PARALLEL=1`` and ``FUSED_MOE_PREFILL_NVFP4_KERNEL=1``,
     ``arm_token_split_op`` builds the ``own_rows`` split variant (``_split_body``),
     routing and quantizing each core's rows locally (``w4a8``), all-gathering
     activations + routes, and returning each core's scattered ``own_rows`` from
-    ``fused_moe_prefill_nvfp4_stage_a(..., scatter=True)``.
+    ``fused_moe_prefill_nvfp4_stage_a(..., scatter=True)``. Only ``"w4a8"`` arms
+    it (and the ``TPU_FUSED_ADD_RMSNORM_QUANT_MOE`` prequant variant); under
+    ``"w4a16"`` those layers keep the unsplit op.
 
 Supports both EP x TP MoE (e.g. ``EP2xTP4`` or ``EP4xTP2`` via
 ``ENABLE_EXPERT_PARALLEL=true`` and ``TPU_MOE_EP_TP_SIZE``, where
@@ -32,16 +39,14 @@ serves it.
 """
 
 import dataclasses
-from typing import Any, cast
+import types
+from typing import TYPE_CHECKING, Any, cast
 
 import jax
 import jax.numpy as jnp
 import torch
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.kernels.experimental import (
-    fused_moe_prefill_nvfp4 as prefill_nvfp4,
-)
 from vllm_torchtpu.kernels.experimental import moe_tp_decode_nvfp4 as kernel
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
     _as_words,
@@ -51,6 +56,11 @@ from vllm_torchtpu.layers.adapter import moe_tp_decode as fp8_decode
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import align_to
 
+if TYPE_CHECKING:
+    from vllm_torchtpu.kernels.experimental import (
+        fused_moe_prefill_nvfp4 as prefill_nvfp4,
+    )
+
 logger = init_logger(__name__)
 
 _ENV_FLAG = "USE_MOE_TP_DECODE_NVFP4_KERNEL"
@@ -59,7 +69,7 @@ _OP_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_prequant"
 _OP_SPLIT_ATTR = "_moe_tp_decode_nvfp4_op_split"
 _OP_SPLIT_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_split_prequant"
 _PREFILL_PROBE_ROWS = 128
-_PREFILL_MIN_TOKENS: dict[prefill_nvfp4.ActMode, int] = {
+_PREFILL_MIN_TOKENS: dict["prefill_nvfp4.ActMode", int] = {
     "w4a16": 2048,
     "w4a8": 512,
 }
@@ -76,9 +86,18 @@ _BUFFERS = (
 _OPS: dict[tuple, Any] = {}
 
 
+def _prefill_kernel() -> types.ModuleType:
+    """The NVFP4 prefill kernel package, imported on first use: only
+    FUSED_MOE_PREFILL_NVFP4_KERNEL=1 admission and the prefill buckets it
+    admits reach it."""
+    from vllm_torchtpu.kernels.experimental import fused_moe_prefill_nvfp4
+
+    return fused_moe_prefill_nvfp4
+
+
 @dataclasses.dataclass(frozen=True)
 class _OpStatics(fp8_decode._OpStatics):
-    prefill_act_mode: prefill_nvfp4.ActMode = "w4a16"
+    prefill_act_mode: "prefill_nvfp4.ActMode" = "w4a16"
     split_meta: bool = True
     w2_n_chunk: int = 2048
     rows_above_64: bool = False
@@ -337,9 +356,9 @@ def _admit(
         prefill_act_mode: prefill_nvfp4.ActMode = "w4a16"
         if envs.FUSED_MOE_PREFILL_NVFP4_KERNEL:
             cand_act_mode = cast(
-                prefill_nvfp4.ActMode, envs.FUSED_MOE_PREFILL_NVFP4_ACT_MODE
+                "prefill_nvfp4.ActMode", envs.FUSED_MOE_PREFILL_NVFP4_ACT_MODE
             )
-            reason = prefill_nvfp4.fused_moe_prefill_nvfp4_unsupported_reason(
+            reason = _prefill_kernel().fused_moe_prefill_nvfp4_unsupported_reason(
                 jax.ShapeDtypeStruct((_PREFILL_PROBE_ROWS, hidden), jnp.bfloat16),
                 fp8_decode._sds(w13_probe),
                 fp8_decode._sds(w2_probe),
@@ -467,7 +486,7 @@ def _prefill_chain(
         if x_q is not None and st.prefill_act_mode == "w4a8"
         else {}
     )
-    return prefill_nvfp4.fused_moe_prefill_nvfp4_stage_a(
+    return _prefill_kernel().fused_moe_prefill_nvfp4_stage_a(
         x,
         w13,
         w2,
@@ -512,7 +531,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         e0,
         prequant,
     ):
-        if not prefill_nvfp4.can_use_fused_moe_prefill_nvfp4(
+        if not _prefill_kernel().can_use_fused_moe_prefill_nvfp4(
             x,
             w13,
             w2,
@@ -761,7 +780,7 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
                 "the split NVFP4 MoE op serves only the prefill kernel's token "
                 f"counts, not {n}"
             )
-        if not prefill_nvfp4.can_use_fused_moe_prefill_nvfp4(
+        if not _prefill_kernel().can_use_fused_moe_prefill_nvfp4(
             jax.ShapeDtypeStruct((n, x.shape[1]), x.dtype),
             w13,
             w2,
@@ -809,7 +828,7 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
                 fp8_decode.gather_rows(a, axis)
                 for a in (x_q, x_scale, w, ids.astype(jnp.int32))
             )
-        return prefill_nvfp4.fused_moe_prefill_nvfp4_stage_a(
+        out = _prefill_kernel().fused_moe_prefill_nvfp4_stage_a(
             None,
             w13,
             w2,
@@ -834,7 +853,8 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
             rank=rot_rank,
             rs_table=rs_table,
             cs_table=cs_table,
-        ).astype(x.dtype)
+        )
+        return out.astype(x.dtype)
 
     return body
 
@@ -911,6 +931,13 @@ def arm_prequant_op(layer: Any) -> int | None:
     if prequant or split or statics.prefill_above is None:
         return None
     if statics.prefill_act_mode != "w4a8":
+        # The prequant op hands the kernel FP8 rows; "w4a16" gathers BF16 rows.
+        logger.warning_once(
+            "moe_tp_decode_nvfp4: TPU_FUSED_ADD_RMSNORM_QUANT_MOE needs "
+            "FUSED_MOE_PREFILL_NVFP4_ACT_MODE=w4a8 (got %s); the MoE layers "
+            "keep their BF16 input",
+            statics.prefill_act_mode,
+        )
         return None
     setattr(layer.quant_method, _OP_PREQUANT_ATTR, _get_op(mesh, statics, True))
     return statics.prefill_above
@@ -933,6 +960,13 @@ def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] |
     if prequant or split or statics.prefill_above is None:
         return None
     if statics.prefill_act_mode != "w4a8":
+        # The split body quantizes each core's rows to FP8 before the gather.
+        logger.warning_once(
+            "moe_tp_decode_nvfp4: TPU_PREFILL_SEQ_PARALLEL needs "
+            "FUSED_MOE_PREFILL_NVFP4_ACT_MODE=w4a8 (got %s); keeping the "
+            "unsplit op",
+            statics.prefill_act_mode,
+        )
         return None
     method = layer.quant_method
     setattr(method, _OP_SPLIT_ATTR, _get_op(mesh, statics, split=True))

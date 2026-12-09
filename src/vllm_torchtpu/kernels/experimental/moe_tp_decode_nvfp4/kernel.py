@@ -2129,11 +2129,45 @@ def moe_tp_decode_nvfp4(
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
-    compact: the compact schedule (module docstring;
-    TPU_MOE_TP_DECODE_NVFP4_COMPACT; one expert per ring slot), the same
-    output bits for finite routed weights and scales.
-    compact_rows: slab height (8, 16 or 32; default 32) for the compact schedule.
-    rs_pairs: 2-stage chip-paired reduce-scatter row threshold.
+    Args:
+      x: [N, D] bf16 hidden states (identical across ranks).
+      scores: [N, E] f32 router scores (sigmoid of logits).
+      bias: [E] f32 e_score_correction_bias.
+      n_valid: int32 scalar, rows [0, n_valid) are real tokens (identical across
+        ranks).
+      rank: int32 scalar, this device's index in the 1-D mesh of n_ranks.
+      w13, w2: [El, D, 2I] / [El, I, D] float4_e2m1fn K-major routed weights for
+        global experts [experts_start, experts_start + El).
+      s13, s2: [El, D // 512, 1, 2I] / [El, B2, 1, D] f32 output-side block
+        scales.
+      shared_w13, shared_w2: [D, 2Fs] / [Fs, D] fp8 shared-expert weights;
+        shared_s13, shared_s2: [2Fs] / [D] f32 per-channel scales.
+      experts_start: int32 scalar, first global expert id on this rank (0 under
+        plain TP).
+      routed_scale: routed_scaling_factor, exact in bf16.
+      topk: experts selected per token.
+      n_ranks: mesh size (TP ranks or EP * TP ranks).
+      fast: hardware-scheduled fast path (packed-key routing, vector compaction,
+        unpredicated ring priming/refill).
+      hbm_operands: constrain the 8 weight/scale operands to HBM.
+      split_meta: pass n_valid, rank, experts_start as three int32[1] scalar
+        prefetch buffers rather than one stacked int32[3].
+      w2_n_chunk: output-column tile width for the w2 down projection.
+      ag_pairs, exchange_pieces, rs_pairs, ar_*: the in-kernel all-reduce
+        schedule (``all_reduce.make_spec``); rs_pairs is the 2-stage
+        chip-paired reduce-scatter row threshold.
+      compact: the compact schedule (module docstring;
+        TPU_MOE_TP_DECODE_NVFP4_COMPACT; one expert per ring slot), the same
+        output bits for finite routed weights and scales.
+      compact_rows: slab height (8, 16 or 32; default 32) for the compact
+        schedule; compact_tab_rows: rows of its routing table.
+      local_wtab, early_prime, fast_route_prime, vpu_opt, dense_staged,
+        wslot_opt, hoist_wtab, fast_tail, fused_x_quant, compact_xq_u32: the
+        TPU_MOE_TP_DECODE_NVFP4_OPT schedule and dequant options.
+
+    Returns:
+      bf16(sum over ranks of shared + routed_scale * routed), rows >= n_valid
+      identically +0.0.
     """
     if not exact_in_bf16(routed_scale):
         raise ValueError(f"routed_scale {routed_scale!r} is not exact in bf16")

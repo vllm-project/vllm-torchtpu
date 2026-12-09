@@ -6,17 +6,17 @@ Covers:
   - Static admission & refusal rules (EP2xTP4, TP8, EP8 VMEM refusal, pre-v7x
     refusal, block sizes, dtypes, w2_n_chunk alignment, input validation).
   - End-to-end 8-rank ``shard_map`` execution on CPU (small shapes < 5 MiB) and
-    on 8-core TPU hardware with ``act_mode="w4a8"`` (the only supported mode):
+    on 8-core TPU hardware across ``act_mode="w4a16"`` (default) and ``"w4a8"``:
       (1a) Partial EP empty tokens: all routes of a subset of tokens go to the
            remote EP group (0 local routes for those tokens).
       (1b) One EP group gets 100% of routes across the entire batch (0 local
            routes / ``routed_visits == 0`` on the other EP group).
       (2)  Shared-expert-once check: zero routed weights (``w1=w2=0`` and
-           ``topk_weights=0``) produce the TP8-sharded shared expert summed once
-           across 8 ranks (never 2x under EP2xTP4), unaffected by
-           ``routed_scale``.
+           ``topk_weights=0``) produce the TP8-sharded ``xla_quantized_matmul``
+           shared expert summed once across 8 ranks (never 2x under EP2xTP4),
+           unaffected by ``routed_scale``.
       (3)  Non-tile-multiple ``T = 1000`` and ``T = 128``, NaN-poisoned padded
-           rows, and ``w2_n_chunk`` invariance.
+           rows, gated & ungated shared expert, and ``w2_n_chunk`` invariance.
   - Real TPU Mosaic + StableHLO compiler lowering (``lowering_platforms=("tpu",)``)
     on CPU for ``SMALL_*`` and abstract ``GLM-5.2`` ``ShapeDtypeStruct``s (zero
     host RAM allocation for ``GLM-5.2`` weights).
@@ -57,7 +57,10 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     _intermediate_rows,
     _tile_row_scales,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    quantize_block,
+    xla_quantized_matmul,
+)
 
 FP4 = jnp.float4_e2m1fn
 FP8 = jnp.float8_e4m3fn
@@ -195,6 +198,7 @@ def _shapes(
     qb1: int | None = None,
     bk2: int | None = None,
     scale_ndim: int = 4,
+    with_gate: bool = False,
 ):
     sds = jax.ShapeDtypeStruct
     h, e, i, i_s, topk, ep = (
@@ -212,6 +216,7 @@ def _shapes(
     b2 = i // q2
     s1_shape = (el, b13, 1, 2 * i) if scale_ndim == 4 else (el, b13, 2 * i)
     s2_shape = (el, b2, 1, h) if scale_ndim == 4 else (el, b2, h)
+    gate = sds((h, 1), BF16) if with_gate else None
     return (
         sds((tokens, h), BF16),
         sds((el, h, 2 * i), w_dtype),
@@ -224,7 +229,7 @@ def _shapes(
         sds((h,), F32),
         sds((tokens, topk), BF16),
         sds((tokens, topk), jnp.int32),
-        None,  # shared_gate_weight (unsupported)
+        gate,
     )
 
 
@@ -414,28 +419,34 @@ def _install_cpu_expert_emulator(monkeypatch: pytest.MonkeyPatch) -> None:
         tokens: int,
         routes: int,
         tile_rows: int,
-        act_mode: mod.ActMode = "w4a8",
+        act_mode: mod.ActMode = "w4a16",
         nb: int = 4,
+        rung_rows: int | None = None,
         w2_n_chunk: int = 2048,
     ):
         del nb
-        assert act_mode == "w4a8", act_mode
-        act_dtype = FP8
+        has_act_scale = act_mode == "w4a8"
+        act_dtype = FP8 if has_act_scale else BF16
         window = tile_rows + _LANES
-        n_rungs = _TILE_RUNGS
+        n_rungs = _TILE_RUNGS if rung_rows is None else tile_rows // rung_rows
         rungs = [tile_rows * (r + 1) // n_rungs for r in range(n_rungs)]
         lane_blocks = h // _LANES
         qb1 = h // b13
         bk2 = i // b2
         n_chunk = min(h, w2_n_chunk)
         slab_rows = routes + tokens + tile_rows
-        scale_rows = _cdiv_py(slab_rows, _LANES) + 1
+        scale_rows = (_cdiv_py(slab_rows, _LANES) + 1) if has_act_scale else 0
         token_rows = _cdiv_py(routes, _LANES) * _LANES + window
 
         def call(*call_args):
             visit_expert, visit_start, visit_rows, num_visits = call_args[:4]
-            x_hbm, row_scale_hbm, row_token_hbm = call_args[4:7]
-            rest = call_args[7:]
+            if has_act_scale:
+                x_hbm, row_scale_hbm, row_token_hbm = call_args[4:7]
+                rest = call_args[7:]
+            else:
+                x_hbm, row_token_hbm = call_args[4:6]
+                row_scale_hbm = None
+                rest = call_args[6:]
             w1_hbm, w2_hbm, w1_scale_hbm, w2_scale_hbm = rest[:4]
             (
                 shared_w1_hbm,
@@ -473,27 +484,45 @@ def _install_cpu_expert_emulator(monkeypatch: pytest.MonkeyPatch) -> None:
                 valid_r = (row_iota < rung_h)[:, None]
                 act = jnp.where(valid_r, act_full, 0)
 
-                scale_win = lax.dynamic_slice_in_dim(
-                    row_scale_hbm, start // _LANES, tile_rows // _LANES + 1, axis=0
-                )
-                act_scale = _tile_row_scales(scale_win, start, tile_rows)
+                if has_act_scale:
+                    assert row_scale_hbm is not None
+                    scale_win = lax.dynamic_slice_in_dim(
+                        row_scale_hbm, start // _LANES, tile_rows // _LANES + 1, axis=0
+                    )
+                    act_scale = _tile_row_scales(scale_win, start, tile_rows)
+                else:
+                    act_scale = None
 
                 def run_shared():
                     sw1 = shared_w1_hbm[0]
                     sw2 = shared_w2_hbm[0]
                     ss1 = shared_w1_scale_hbm[0]
                     ss2 = shared_w2_scale_hbm[0]
-                    gu = lax.dot_general(act, sw1, DN, preferred_element_type=F32)
-                    mid_q, mid_s = _intermediate_rows(
-                        gu,
-                        act_scale,
-                        i_s,
-                        w1s=ss1,
-                        act_fn="silu",
-                        w1b=None,
-                        requantize=True,
-                    )
-                    assert mid_s is not None
+                    if has_act_scale:
+                        gu = lax.dot_general(act, sw1, DN, preferred_element_type=F32)
+                        mid_q, mid_s = _intermediate_rows(
+                            gu,
+                            act_scale,
+                            i_s,
+                            w1s=ss1,
+                            act_fn="silu",
+                            w1b=None,
+                            requantize=True,
+                        )
+                        assert mid_s is not None
+                    else:
+                        sxq, sxs = quantize_block(act, axis=1, target_dtype=FP8)
+                        sxs = sxs.astype(F32)
+                        gu = lax.dot_general(sxq, sw1, DN, preferred_element_type=F32)
+                        gu_bf16 = (gu * sxs * ss1).astype(BF16)
+                        mid_bf16 = (
+                            jax.nn.silu(gu_bf16[:, :i_s].astype(F32)).astype(BF16)
+                            * gu_bf16[:, i_s:]
+                        )
+                        mid_q, mid_s = quantize_block(
+                            mid_bf16, axis=1, target_dtype=FP8
+                        )
+                        mid_s = mid_s.astype(F32)
                     chunks = []
                     for n0 in range(0, h, n_chunk):
                         width = min(n_chunk, h - n0)
@@ -531,7 +560,7 @@ def _install_cpu_expert_emulator(monkeypatch: pytest.MonkeyPatch) -> None:
                         w1s=None,
                         act_fn="silu",
                         w1b=None,
-                        requantize=True,
+                        requantize=has_act_scale,
                     )
                     chunks = []
                     for n0 in range(0, h, n_chunk):
@@ -601,7 +630,7 @@ def _run_oracles(
     e0: jax.Array,
     *,
     routed_scale: float = ROUTED_SCALE,
-    act_mode: mod.ActMode = "w4a8",
+    act_mode: mod.ActMode = "w4a16",
 ) -> tuple[jax.Array, jax.Array]:
     """Return ``(same_mode_oracle, f32_dequant_ref)`` across the 8-rank mesh."""
     h, e, i, i_s, ep = cfg["h"], cfg["e"], cfg["i"], cfg["i_s"], cfg["ep"]
@@ -614,8 +643,10 @@ def _run_oracles(
     def f32_body(x_, w1_, w2_, s1_, s2_, sw1_, ss1_, sw2_, ss2_, tw_, tids_, e0_, gw_):
         hp = lax.Precision.HIGHEST
         tokens = x_.shape[0]
-        row_fin = jnp.all(jnp.isfinite(x_), axis=-1, keepdims=True)
-        xc = jnp.where(row_fin, x_.astype(F32), 0.0)
+        # As the kernel: only padded rows (no routed weight) are cleaned.
+        keep = jnp.any(tw_ != 0, axis=-1, keepdims=True)
+        keep = keep | jnp.all(jnp.isfinite(x_), axis=-1, keepdims=True)
+        xc = jnp.where(keep, x_.astype(F32), 0.0)
 
         sw1_f = sw1_.astype(F32) * ss1_[None, :]
         sw2_f = sw2_.astype(F32) * ss2_[None, :]
@@ -647,28 +678,39 @@ def _run_oracles(
         x_, w1_, w2_, s1_, s2_, sw1_, ss1_, sw2_, ss2_, tw_, tids_, e0_, gw_
     ):
         tokens = x_.shape[0]
-        row_fin = jnp.all(jnp.isfinite(x_), axis=-1, keepdims=True)
-        xc_bf16 = jnp.where(row_fin, x_, jnp.zeros_like(x_))
+        keep = jnp.any(tw_ != 0, axis=-1, keepdims=True)
+        keep = keep | jnp.all(jnp.isfinite(x_), axis=-1, keepdims=True)
+        xc_bf16 = jnp.where(keep, x_, jnp.zeros_like(x_))
         e_start = e0_.reshape(()) if ep > 1 else jnp.int32(0)
 
-        assert act_mode == "w4a8", act_mode
-        xq3, xs1 = prefill_v2._quantize_rows(x_, FP8)
-        act_in = xq3.reshape(tokens, h)
-        x_s = xs1[:, None]
-        sgu = lax.dot_general(act_in, sw1_, DN, preferred_element_type=F32)
-        smid_q, smid_s = _intermediate_rows(
-            sgu,
-            x_s,
-            i_s,
-            w1s=ss1_[None, :],
-            act_fn="silu",
-            w1b=None,
-            requantize=True,
-        )
-        assert smid_s is not None
-        sdn = lax.dot_general(smid_q, sw2_, DN, preferred_element_type=F32)
-        shared_bf16 = (sdn * smid_s * ss2_[None, :]).astype(BF16)
-        dot_dtype = FP8
+        if act_mode == "w4a16":
+            gate_up = xla_quantized_matmul(xc_bf16, sw1_, ss1_)
+            sact = (
+                jax.nn.silu(gate_up[:, :i_s].astype(F32)).astype(BF16)
+                * gate_up[:, i_s:]
+            )
+            shared_bf16 = xla_quantized_matmul(sact, sw2_, ss2_)
+            act_in = xc_bf16
+            x_s = None
+            dot_dtype = BF16
+        else:
+            xq3, xs1 = prefill_v2._quantize_rows(x_, FP8)
+            act_in = xq3.reshape(tokens, h)
+            x_s = xs1[:, None]
+            sgu = lax.dot_general(act_in, sw1_, DN, preferred_element_type=F32)
+            smid_q, smid_s = _intermediate_rows(
+                sgu,
+                x_s,
+                i_s,
+                w1s=ss1_[None, :],
+                act_fn="silu",
+                w1b=None,
+                requantize=True,
+            )
+            assert smid_s is not None
+            sdn = lax.dot_general(smid_q, sw2_, DN, preferred_element_type=F32)
+            shared_bf16 = (sdn * smid_s * ss2_[None, :]).astype(BF16)
+            dot_dtype = FP8
 
         if gw_ is None:
             gate = jnp.ones((tokens, 1), F32)
@@ -702,7 +744,7 @@ def _run_oracles(
                 w1s=None,
                 act_fn="silu",
                 w1b=None,
-                requantize=True,
+                requantize=(act_mode == "w4a8"),
             )
             acc2 = None
             for c in range(b2):
@@ -784,7 +826,7 @@ def _run_kernel(
     e0: jax.Array,
     *,
     routed_scale: float = ROUTED_SCALE,
-    act_mode: mod.ActMode = "w4a8",
+    act_mode: mod.ActMode = "w4a16",
     nb: int = 4,
     w2_n_chunk: int = 512,
     return_per_rank: bool = False,
@@ -846,7 +888,7 @@ def _run_kernel(
     "cfg",
     [SMALL_EP2TP4, SMALL_TP8, GLM52_EP2TP4, GLM52_EP2TP4_B256, GLM52_TP8],
 )
-@pytest.mark.parametrize("act_mode", ["w4a8"])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
 @pytest.mark.parametrize("nb", [3, 4])
 @pytest.mark.parametrize("tokens", [16, 128, 1000, 4096])
 def test_admission_positive(
@@ -857,8 +899,8 @@ def test_admission_positive(
     tokens: int,
 ):
     _install_mock_tpu7x(monkeypatch)
-    x, w1, w2, s1, s2, sw1, ss1, sw2, ss2, tw, tids, _ = _shapes(
-        tokens, cfg, scale_ndim=4
+    x, w1, w2, s1, s2, sw1, ss1, sw2, ss2, tw, tids, gw = _shapes(
+        tokens, cfg, scale_ndim=4, with_gate=True
     )
     assert mod.can_use_fused_moe_prefill_nvfp4(
         x,
@@ -872,6 +914,7 @@ def test_admission_positive(
         ss2,
         tw,
         tids,
+        shared_gate_weight=gw,
         act_mode=act_mode,
         nb=nb,
     )
@@ -887,7 +930,7 @@ def test_admission_refusal(monkeypatch: pytest.MonkeyPatch):
     sds = jax.ShapeDtypeStruct
 
     # EP8 (I=2048) exceeds 64 MiB VMEM at both nb=3 and nb=4 -> cleanly refused.
-    for act_mode in ("w4a8",):
+    for act_mode in ("w4a16", "w4a8"):
         for nb in (3, 4):
             args = _shapes(512, GLM52_EP8)[:11]
             assert not mod.can_use_fused_moe_prefill_nvfp4(
@@ -901,9 +944,6 @@ def test_admission_refusal(monkeypatch: pytest.MonkeyPatch):
 
     # Misaligned w2_n_chunk refused.
     base = _shapes(128, GLM52_EP2TP4)[:11]
-    # Only act_mode="w4a8" is implemented.
-    assert mod.can_use_fused_moe_prefill_nvfp4(*base, act_mode="w4a8")
-    assert not mod.can_use_fused_moe_prefill_nvfp4(*base, act_mode="w4a16")
     assert not mod.can_use_fused_moe_prefill_nvfp4(*base, w2_n_chunk=0)
     assert not mod.can_use_fused_moe_prefill_nvfp4(*base, w2_n_chunk=128)
     assert not mod.can_use_fused_moe_prefill_nvfp4(*base, w2_n_chunk=384)
@@ -967,22 +1007,6 @@ def test_input_validation_errors(_cpu8_worker_run: bool):
             z(tids),
             axis_name="d",
         )
-    with pytest.raises(ValueError, match="shared_gate_weight"):
-        mod.fused_moe_prefill_nvfp4(
-            z(x),
-            z(w1),
-            z(w2),
-            z(s1),
-            z(s2),
-            z(sw1),
-            z(ss1),
-            z(sw2),
-            z(ss2),
-            jnp.zeros((x.shape[1], 1), BF16),
-            z(tw),
-            z(tids),
-            axis_name="d",
-        )
     with pytest.raises(ValueError, match="shared_w1 and shared_w2"):
         mod.fused_moe_prefill_nvfp4(
             z(x),
@@ -1000,13 +1024,47 @@ def test_input_validation_errors(_cpu8_worker_run: bool):
             axis_name="d",
         )
 
+    # Pre-quantized FP8 rows: w4a8 only, x_q and x_scale together, and x for a
+    # shared-expert gate.
+    tokens, h = x.shape
+    x_q = jnp.zeros((tokens, h // _LANES, _LANES), FP8)
+    x_scale = jnp.ones((tokens,), F32)
+    weights = (z(w1), z(w2), z(s1), z(s2), z(sw1), z(ss1), z(sw2), z(ss2))
+    for act_mode, kw, match in (
+        ("w4a16", dict(x_q=x_q, x_scale=x_scale), "only supported for act_mode='w4a8'"),
+        ("w4a8", dict(x_q=x_q), "x_q and x_scale must be provided together"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            mod.fused_moe_prefill_nvfp4(
+                z(x),
+                *weights,
+                None,
+                z(tw),
+                z(tids),
+                axis_name="d",
+                act_mode=act_mode,  # type: ignore[arg-type]
+                **kw,
+            )
+    with pytest.raises(ValueError, match="x is required when shared_gate_weight"):
+        mod.fused_moe_prefill_nvfp4(
+            None,
+            *weights,
+            jnp.zeros((h, 1), BF16),
+            z(tw),
+            z(tids),
+            axis_name="d",
+            act_mode="w4a8",
+            x_q=x_q,
+            x_scale=x_scale,
+        )
+
 
 # ==============================================================================
 # 2. 8-Rank CPU End-to-End Pipeline & Mandatory Edge-Case Tests
 # ==============================================================================
 
 
-@pytest.mark.parametrize("act_mode", ["w4a8"])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
 def test_ep_some_tokens_zero_local_routes(
     _cpu8_worker_run: bool, monkeypatch: pytest.MonkeyPatch, act_mode: mod.ActMode
 ):
@@ -1070,12 +1128,12 @@ def test_ep_some_tokens_zero_local_routes(
     )
     got = ranks_np[0]
     assert _rel_l2(got, ora) <= 2e-3
-    assert _rel_l2(got, ref) <= 0.08
+    assert _rel_l2(got, ref) <= (0.05 if act_mode == "w4a16" else 0.08)
     assert _cos_sim(got, ref) >= 0.998
 
 
 @pytest.mark.parametrize("route_mode", ["ep0_all_routes", "ep1_all_routes"])
-@pytest.mark.parametrize("act_mode", ["w4a8"])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
 def test_ep_one_group_gets_all_routes(
     _cpu8_worker_run: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -1134,15 +1192,16 @@ def test_ep_one_group_gets_all_routes(
     )
     assert np.isfinite(np.asarray(got)).all()
     assert _rel_l2(got, ora) <= 2e-3
-    assert _rel_l2(got, ref) <= 0.08
+    assert _rel_l2(got, ref) <= (0.05 if act_mode == "w4a16" else 0.08)
 
 
-def test_shared_expert_counted_once(
+def test_shared_expert_counted_once_and_matches_tp_chain(
     _cpu8_worker_run: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Mandatory case (2): zero routed weights -> shared expert counted once (not 2x)
-    under EP2xTP4, matching the W4A8 oracle, and invariant to ``routed_scale``."""
+    under EP2xTP4, bit-identical in W4A16 to ``_tp_chain``'s ``xla_quantized_matmul``
+    shared expert, and invariant to ``routed_scale``."""
     if not _cpu8_worker_run:
         return
     _install_cpu_expert_emulator(monkeypatch)
@@ -1158,28 +1217,24 @@ def test_shared_expert_counted_once(
     tw = jax.device_put(jnp.asarray(tw_np, dtype=BF16), rep)
     tids = jax.device_put(jnp.asarray(ids_np, dtype=jnp.int32), rep)
 
-    def run(w1_, w2_, s1_, s2_, tw_, routed_scale):
-        return _run_kernel(
-            mesh,
-            SMALL_EP2TP4,
-            x,
-            w1_,
-            w2_,
-            s1_,
-            s2_,
-            sw1,
-            ss1,
-            sw2,
-            ss2,
-            None,
-            tw_,
-            tids,
-            e0,
-            routed_scale=routed_scale,
-        )
+    def tp_chain_shared_once(x_, sw1_, ss1_, sw2_, ss2_):
+        gu = xla_quantized_matmul(x_, sw1_, ss1_)
+        fs = sw2_.shape[0]
+        act = jax.nn.silu(gu[:, :fs].astype(F32)).astype(BF16) * gu[:, fs:]
+        sh = xla_quantized_matmul(act, sw2_, ss2_)
+        return _psum_rows(sh, "d")
 
-    got_zero_w = run(w1_z, w2_z, s1_z, s2_z, tw, 2.5)
-    shared_once, _ = _run_oracles(
+    expected_shared_once = jax.jit(
+        jax.shard_map(
+            tp_chain_shared_once,
+            mesh=mesh,
+            in_specs=(P(), P("d"), P("d"), P("d"), P("d")),
+            out_specs=P(),
+            check_vma=False,
+        )
+    )(x, sw1, ss1, sw2, ss2)
+
+    got_zero_w = _run_kernel(
         mesh,
         SMALL_EP2TP4,
         x,
@@ -1196,24 +1251,102 @@ def test_shared_expert_counted_once(
         tids,
         e0,
         routed_scale=2.5,
+        act_mode="w4a16",
     )
-    assert float(np.linalg.norm(np.asarray(shared_once, dtype=np.float32))) > 1.0
-    assert _rel_l2(got_zero_w, shared_once) <= 2e-3
+    assert (
+        float(np.linalg.norm(np.asarray(expected_shared_once, dtype=np.float32))) > 1.0
+    )
+    # Bit-exact match to _tp_chain's xla_quantized_matmul shared expert summed once!
+    np.testing.assert_array_equal(
+        np.asarray(got_zero_w), np.asarray(expected_shared_once)
+    )
     # Explicitly verify it is NOT double-counted (2x) across EP2 groups.
-    assert _rel_l2(got_zero_w, 2.0 * shared_once.astype(F32)) > 0.45
+    assert _rel_l2(got_zero_w, 2.0 * expected_shared_once.astype(F32)) > 0.45
 
     # Subcase B: non-zero w1/w2 with topk_weights == 0 and varying routed_scale.
     w1, w2, s1, s2, *_ = _build_small_sharded_weights(mesh, SMALL_EP2TP4, seed=31)
     tw_zero = jax.device_put(jnp.zeros_like(tw), rep)
-    got_rs1 = run(w1, w2, s1, s2, tw_zero, 1.0)
-    got_rs7 = run(w1, w2, s1, s2, tw_zero, 7.0)
-    np.testing.assert_array_equal(np.asarray(got_rs1), np.asarray(got_zero_w))
-    np.testing.assert_array_equal(np.asarray(got_rs7), np.asarray(got_zero_w))
+    got_rs1 = _run_kernel(
+        mesh,
+        SMALL_EP2TP4,
+        x,
+        w1,
+        w2,
+        s1,
+        s2,
+        sw1,
+        ss1,
+        sw2,
+        ss2,
+        None,
+        tw_zero,
+        tids,
+        e0,
+        routed_scale=1.0,
+        act_mode="w4a16",
+    )
+    got_rs7 = _run_kernel(
+        mesh,
+        SMALL_EP2TP4,
+        x,
+        w1,
+        w2,
+        s1,
+        s2,
+        sw1,
+        ss1,
+        sw2,
+        ss2,
+        None,
+        tw_zero,
+        tids,
+        e0,
+        routed_scale=7.0,
+        act_mode="w4a16",
+    )
+    np.testing.assert_array_equal(np.asarray(got_rs1), np.asarray(expected_shared_once))
+    np.testing.assert_array_equal(np.asarray(got_rs7), np.asarray(expected_shared_once))
 
     # Subcase C: routed_scale scales ONLY routed experts (never shared).
-    out_s1 = run(w1, w2, s1, s2, tw, 1.0)
-    out_s25 = run(w1, w2, s1, s2, tw, 2.5)
-    sh_f = np.asarray(got_zero_w, dtype=np.float32)
+    out_s1 = _run_kernel(
+        mesh,
+        SMALL_EP2TP4,
+        x,
+        w1,
+        w2,
+        s1,
+        s2,
+        sw1,
+        ss1,
+        sw2,
+        ss2,
+        None,
+        tw,
+        tids,
+        e0,
+        routed_scale=1.0,
+        act_mode="w4a16",
+    )
+    out_s25 = _run_kernel(
+        mesh,
+        SMALL_EP2TP4,
+        x,
+        w1,
+        w2,
+        s1,
+        s2,
+        sw1,
+        ss1,
+        sw2,
+        ss2,
+        None,
+        tw,
+        tids,
+        e0,
+        routed_scale=2.5,
+        act_mode="w4a16",
+    )
+    sh_f = np.asarray(expected_shared_once, dtype=np.float32)
     routed_1 = np.asarray(out_s1, dtype=np.float32) - sh_f
     routed_25 = np.asarray(out_s25, dtype=np.float32) - sh_f
     assert _rel_l2(routed_25, 2.5 * routed_1) < 0.02
@@ -1221,7 +1354,7 @@ def test_shared_expert_counted_once(
 
 @pytest.mark.parametrize("cfg", [SMALL_EP2TP4, SMALL_TP8])
 @pytest.mark.parametrize("tokens", [128, 1000])
-@pytest.mark.parametrize("act_mode", ["w4a8"])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
 def test_token_counts_128_and_1000(
     _cpu8_worker_run: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -1282,15 +1415,15 @@ def test_token_counts_128_and_1000(
     assert got.shape == (tokens, cfg["h"])
     assert np.isfinite(np.asarray(got)).all()
     assert _rel_l2(got, ora) <= 2e-3
-    assert _rel_l2(got, ref) <= 0.08
+    assert _rel_l2(got, ref) <= (0.05 if act_mode == "w4a16" else 0.08)
     assert _cos_sim(got, ref) >= 0.998
 
 
-@pytest.mark.parametrize("act_mode", ["w4a8"])
-def test_nan_padded_rows(
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
+def test_nan_padded_rows_and_gated_shared_expert(
     _cpu8_worker_run: bool, monkeypatch: pytest.MonkeyPatch, act_mode: mod.ActMode
 ):
-    """NaN-poisoned padded rows stay finite and match the oracle."""
+    """NaN-poisoned padded rows stay finite and gated shared expert matches oracle."""
     if not _cpu8_worker_run:
         return
     _install_cpu_expert_emulator(monkeypatch)
@@ -1319,10 +1452,14 @@ def test_nan_padded_rows(
         poison_pad_nan=True,
     )
 
+    rng = np.random.default_rng(53)
+    gw_np = (rng.standard_normal((SMALL_EP2TP4["h"], 1)) * 0.1).astype(np.float32)
+
     x_clean = jax.device_put(jnp.asarray(x_clean_np, dtype=BF16), rep)
     x_nan = jax.device_put(jnp.asarray(x_nan_np, dtype=BF16), rep)
     tw = jax.device_put(jnp.asarray(tw_np, dtype=BF16), rep)
     tids = jax.device_put(jnp.asarray(ids_np, dtype=jnp.int32), rep)
+    gw = jax.device_put(jnp.asarray(gw_np, dtype=BF16), rep)
 
     got_nan = _run_kernel(
         mesh,
@@ -1336,7 +1473,7 @@ def test_nan_padded_rows(
         ss1,
         sw2,
         ss2,
-        None,
+        gw,
         tw,
         tids,
         e0,
@@ -1354,7 +1491,7 @@ def test_nan_padded_rows(
         ss1,
         sw2,
         ss2,
-        None,
+        gw,
         tw,
         tids,
         e0,
@@ -1372,7 +1509,7 @@ def test_nan_padded_rows(
         ss1,
         sw2,
         ss2,
-        None,
+        gw,
         tw,
         tids,
         e0,
@@ -1383,7 +1520,66 @@ def test_nan_padded_rows(
     np.testing.assert_array_equal(got_np[:valid], np.asarray(got_clean)[:valid])
     np.testing.assert_array_equal(got_np[valid:], np.zeros_like(got_np[valid:]))
     assert _rel_l2(got_nan, ora) <= 2e-3
-    assert _rel_l2(got_nan, ref) <= 0.08
+    assert _rel_l2(got_nan, ref) <= (0.05 if act_mode == "w4a16" else 0.08)
+
+
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
+def test_nan_in_a_real_row_stays_in_that_row(
+    _cpu8_worker_run: bool, monkeypatch: pytest.MonkeyPatch, act_mode: mod.ActMode
+):
+    """A NaN in a routed (real) token's row is not cleaned away: in "w4a16" that
+    token's output row is NaN, as moe_tp_decode's _tp_chain gives, so a NaN
+    canary surfaces. In "w4a8" the FP8 row quantization zeroes the row. Every
+    other row is bit-identical to the run without the NaN."""
+    if not _cpu8_worker_run:
+        return
+    _install_cpu_expert_emulator(monkeypatch)
+    mesh = _cpu_or_any_mesh()
+    rep = NamedSharding(mesh, P())
+    weights = _build_small_sharded_weights(mesh, SMALL_EP2TP4, seed=71)
+    w1, w2, s1, s2, sw1, ss1, sw2, ss2, e0 = weights
+    x_np, tw_np, ids_np = _make_inputs(
+        96, SMALL_EP2TP4, mode="uniform", seed=72, pad_tokens=8, poison_pad_nan=True
+    )
+    bad_row = 5
+    assert (tw_np[bad_row] != 0).any()
+    x_bad_np = x_np.copy()
+    x_bad_np[bad_row, :4] = np.nan
+    tw = jax.device_put(jnp.asarray(tw_np, dtype=BF16), rep)
+    tids = jax.device_put(jnp.asarray(ids_np, dtype=jnp.int32), rep)
+
+    def run(x_host: np.ndarray) -> np.ndarray:
+        x = jax.device_put(jnp.asarray(x_host, dtype=BF16), rep)
+        return np.asarray(
+            _run_kernel(
+                mesh,
+                SMALL_EP2TP4,
+                x,
+                w1,
+                w2,
+                s1,
+                s2,
+                sw1,
+                ss1,
+                sw2,
+                ss2,
+                None,
+                tw,
+                tids,
+                e0,
+                act_mode=act_mode,
+            )
+        )
+
+    got, got_bad = run(x_np), run(x_bad_np)
+    others = np.arange(got.shape[0]) != bad_row
+    np.testing.assert_array_equal(
+        got_bad[others].view(np.uint16), got[others].view(np.uint16)
+    )
+    if act_mode == "w4a16":
+        assert np.isnan(got_bad[bad_row].astype(np.float32)).all()
+    else:
+        np.testing.assert_array_equal(got_bad[bad_row], np.zeros_like(got[bad_row]))
 
 
 def test_w2_n_chunk_invariance(_cpu8_worker_run: bool, monkeypatch: pytest.MonkeyPatch):
@@ -1401,7 +1597,7 @@ def test_w2_n_chunk_invariance(_cpu8_worker_run: bool, monkeypatch: pytest.Monke
     tw = jax.device_put(jnp.asarray(tw_np, dtype=BF16), rep)
     tids = jax.device_put(jnp.asarray(ids_np, dtype=jnp.int32), rep)
 
-    for act_mode in ("w4a8",):
+    for act_mode in ("w4a16", "w4a8"):
         c256 = _run_kernel(
             mesh,
             SMALL_EP2TP4,
@@ -1443,67 +1639,13 @@ def test_w2_n_chunk_invariance(_cpu8_worker_run: bool, monkeypatch: pytest.Monke
         np.testing.assert_array_equal(np.asarray(c256), np.asarray(c512))
 
 
-def test_nan_in_a_real_row_stays_in_that_row(
-    _cpu8_worker_run: bool, monkeypatch: pytest.MonkeyPatch
-):
-    """A NaN in a routed (real) token's row stays in that row: the FP8 row
-    quantization ("w4a8") zeroes the row, and every other row is bit-identical
-    to the run without the NaN."""
-    if not _cpu8_worker_run:
-        return
-    _install_cpu_expert_emulator(monkeypatch)
-    mesh = _cpu_or_any_mesh()
-    rep = NamedSharding(mesh, P())
-    weights = _build_small_sharded_weights(mesh, SMALL_EP2TP4, seed=71)
-    w1, w2, s1, s2, sw1, ss1, sw2, ss2, e0 = weights
-    x_np, tw_np, ids_np = _make_inputs(
-        96, SMALL_EP2TP4, mode="uniform", seed=72, pad_tokens=8, poison_pad_nan=True
-    )
-    bad_row = 5
-    assert (tw_np[bad_row] != 0).any()
-    x_bad_np = x_np.copy()
-    x_bad_np[bad_row, :4] = np.nan
-    tw = jax.device_put(jnp.asarray(tw_np, dtype=BF16), rep)
-    tids = jax.device_put(jnp.asarray(ids_np, dtype=jnp.int32), rep)
-
-    def run(x_host: np.ndarray) -> np.ndarray:
-        x = jax.device_put(jnp.asarray(x_host, dtype=BF16), rep)
-        return np.asarray(
-            _run_kernel(
-                mesh,
-                SMALL_EP2TP4,
-                x,
-                w1,
-                w2,
-                s1,
-                s2,
-                sw1,
-                ss1,
-                sw2,
-                ss2,
-                None,
-                tw,
-                tids,
-                e0,
-                act_mode="w4a8",
-            )
-        )
-
-    got, got_bad = run(x_np), run(x_bad_np)
-    others = np.arange(got.shape[0]) != bad_row
-    np.testing.assert_array_equal(
-        got_bad[others].view(np.uint16), got[others].view(np.uint16)
-    )
-    np.testing.assert_array_equal(got_bad[bad_row], np.zeros_like(got[bad_row]))
-
-
 # ==============================================================================
 # 3. Real TPU Mosaic / StableHLO Lowering Tests on CPU (Zero GLM-5.2 Allocation)
 # ==============================================================================
 
 
 @pytest.mark.parametrize("cfg", [GLM52_EP2TP4, GLM52_TP8])
-@pytest.mark.parametrize("act_mode", ["w4a8"])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
 @pytest.mark.parametrize("tokens", [128, 1000, 4096])
 def test_tpu_mosaic_lowering_glm52_abstract(
     _cpu8_worker_run: bool,
@@ -1639,10 +1781,11 @@ def test_glm52_4k_sweep_tpu_hlo_lowerings(
     tids = sds((tokens, topk), jnp.int32, sharding=rep)
     e0 = sds((N_RANKS, 1), jnp.int32, sharding=shd)
 
-    for tile_min, nb in (
-        (8192, 4),
-        (8192, 2),
-        (4096, 4),
+    for tile_min, nb, tall_r in (
+        (8192, 4, 32),
+        (8192, 2, 32),
+        (4096, 4, None),
+        (4096, 4, 32),
     ):
         assert mod.can_use_fused_moe_prefill_nvfp4(
             sds((tokens, h), BF16),
@@ -1674,6 +1817,7 @@ def test_glm52_4k_sweep_tpu_hlo_lowerings(
             e0_,
             _tm=tile_min,
             _nb=nb,
+            _tr=tall_r,
         ):
             return mod.fused_moe_prefill_nvfp4(
                 x_,
@@ -1694,6 +1838,7 @@ def test_glm52_4k_sweep_tpu_hlo_lowerings(
                 act_mode="w4a8",
                 nb=_nb,
                 tile_min=_tm,
+                tall_rung_rows=_tr,
             )
 
         fn = jax.jit(
@@ -1799,7 +1944,7 @@ def test_scale_4d_no_reshape_in_jaxpr_and_tpu_hlo_and_3d_bitwise(
         s1_3d_mlir = f"tensor<{el}x{b13}x{two_i}xf32>"
         s2_3d_mlir = f"tensor<{el}x{b2}x{h}xf32>"
 
-        for act_mode in ("w4a8",):
+        for act_mode in ("w4a16", "w4a8"):
             for tokens, exp_tile in ((2048, 128), (4096, 256)):
                 need = nvfp4_kernel._vmem_plan(
                     tile_rows=exp_tile,
@@ -1938,7 +2083,7 @@ def test_scale_4d_no_reshape_in_jaxpr_and_tpu_hlo_and_3d_bitwise(
         tw_a = jax.device_put(jnp.asarray(tw_np, dtype=BF16), rep)
         tids_a = jax.device_put(jnp.asarray(ids_np, dtype=jnp.int32), rep)
         ep = cfg["ep"]
-        for act_mode in ("w4a8",):
+        for act_mode in ("w4a16", "w4a8"):
 
             def small_body(
                 x_,
@@ -2015,7 +2160,7 @@ def test_scale_4d_no_reshape_in_jaxpr_and_tpu_hlo_and_3d_bitwise(
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize("cfg", [SMALL_EP2TP4, SMALL_TP8])
-@pytest.mark.parametrize("act_mode", ["w4a8"])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
 @pytest.mark.parametrize(
     "tokens,route_mode",
     [
@@ -2089,14 +2234,17 @@ def test_tpu_hardware_correctness(
     assert np.isfinite(np.asarray(got)).all()
     assert abs(_rel_l2(got, ref) - _rel_l2(ora, ref)) <= 0.005
     assert _rel_l2(got, ora) <= 0.025
-    assert _rel_l2(got, ref) <= 0.08
+    assert _rel_l2(got, ref) <= (0.05 if act_mode == "w4a16" else 0.08)
     assert _cos_sim(got, ref) >= 0.998
 
 
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize("cfg", [PROD16_EP2TP4, PROD16_TP8])
-def test_tpu_hardware_correctness_production_shapes(cfg: dict[str, int]):
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
+def test_tpu_hardware_correctness_production_shapes(
+    cfg: dict[str, int], act_mode: mod.ActMode
+):
     """The kernel on TPU at GLM-5.2 per-rank shapes and T=4096, with the
     Stage-A defaults the adapter runs: 12 w13 K-blocks, w2 in production-width
     N-chunks, the 256-row tile, above both adapter cutoffs. Positive control: a
@@ -2138,7 +2286,7 @@ def test_tpu_hardware_correctness_production_shapes(cfg: dict[str, int]):
             tw,
             tids,
             e0,
-            act_mode="w4a8",
+            act_mode=act_mode,
             **stage_a,
         )
 
@@ -2159,11 +2307,11 @@ def test_tpu_hardware_correctness_production_shapes(cfg: dict[str, int]):
         tw,
         tids,
         e0,
-        act_mode="w4a8",
+        act_mode=act_mode,
     )
     assert np.isfinite(np.asarray(got)).all()
     assert _rel_l2(got, ora) <= 0.025
-    assert _rel_l2(got, ref) <= 0.08
+    assert _rel_l2(got, ref) <= (0.05 if act_mode == "w4a16" else 0.08)
     assert _cos_sim(got, ref) >= 0.998
 
     s1_bad = s1.at[:, 5].multiply(2.0)
@@ -2180,22 +2328,22 @@ def test_tpu_hardware_correctness_production_shapes(cfg: dict[str, int]):
 # ==============================================================================
 
 
-def test_stage_a_defaults():
-    """Stage-A defaults: 4-slot ring, w4a8, default 4 rungs (no override)."""
-    assert mod.STAGE_A_NVFP4["act_mode"] == "w4a8"
-    assert mod.STAGE_A_NVFP4["nb"] == 4
-    assert "tall_rung_rows" not in mod.STAGE_A_NVFP4
+def test_stage_a_default_tall_rung_rows():
+    """Verify Stage-A defaults directly to tall_rung_rows=None (4 rungs)."""
+    assert mod.STAGE_A_NVFP4["tall_rung_rows"] is None
+    assert not hasattr(mod, "tall_rung_rows_for")
+    assert not hasattr(mod, "TallRungRows")
 
 
 @pytest.mark.parametrize("cfg", [GLM52_EP2TP4, GLM52_TP8])
-@pytest.mark.parametrize("act_mode", ["w4a8"])
-def test_default_rung_selection_by_layout(
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
+def test_default_and_override_rung_selection_by_layout_and_act_mode(
     _cpu8_worker_run: bool,
     monkeypatch: pytest.MonkeyPatch,
     cfg: dict[str, int],
     act_mode: mod.ActMode,
 ):
-    """Verify default 4-rung selection at T=4096."""
+    """Verify default 4-rung selection at T=4096 and tall_rung_rows override."""
     if not _cpu8_worker_run:
         return
     _install_mock_tpu7x(monkeypatch)
@@ -2234,21 +2382,9 @@ def test_default_rung_selection_by_layout(
         sds((N_RANKS, 1), jnp.int32, sharding=shd),
     )
 
-    def body(
-        x_,
-        w1_,
-        w2_,
-        s1_,
-        s2_,
-        sw1_,
-        ss1_,
-        sw2_,
-        ss2_,
-        tw_,
-        tids_,
-        e0_,
-    ):
-        return mod.fused_moe_prefill_nvfp4(
+    for tall_r, want_r32 in ((None, False), (32, True)):
+
+        def body(
             x_,
             w1_,
             w2_,
@@ -2258,44 +2394,60 @@ def test_default_rung_selection_by_layout(
             ss1_,
             sw2_,
             ss2_,
-            None,
             tw_,
             tids_,
-            axis_name="d",
-            expert_start=e0_.reshape(()) if ep > 1 else None,
-            routed_scale=ROUTED_SCALE,
-            act_mode=act_mode,
-        )
-
-    hlo = (
-        jax.jit(
-            jax.shard_map(
-                body,
-                mesh=mesh,
-                in_specs=(
-                    P(),
-                    P("d"),
-                    P("d"),
-                    P("d"),
-                    P("d"),
-                    P("d"),
-                    P("d"),
-                    P("d"),
-                    P("d"),
-                    P(),
-                    P(),
-                    P("d"),
-                ),
-                out_specs=P(),
-                check_vma=False,
+            e0_,
+            _tr: int | None = tall_r,
+        ):
+            return mod.fused_moe_prefill_nvfp4(
+                x_,
+                w1_,
+                w2_,
+                s1_,
+                s2_,
+                sw1_,
+                ss1_,
+                sw2_,
+                ss2_,
+                None,
+                tw_,
+                tids_,
+                axis_name="d",
+                expert_start=e0_.reshape(()) if ep > 1 else None,
+                routed_scale=ROUTED_SCALE,
+                act_mode=act_mode,
+                tall_rung_rows=_tr,
             )
+
+        hlo = (
+            jax.jit(
+                jax.shard_map(
+                    body,
+                    mesh=mesh,
+                    in_specs=(
+                        P(),
+                        P("d"),
+                        P("d"),
+                        P("d"),
+                        P("d"),
+                        P("d"),
+                        P("d"),
+                        P("d"),
+                        P("d"),
+                        P(),
+                        P(),
+                        P("d"),
+                    ),
+                    out_specs=P(),
+                    check_vma=False,
+                )
+            )
+            .trace(*s_args)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
         )
-        .trace(*s_args)
-        .lower(lowering_platforms=("tpu",))
-        .as_text()
-    )
-    assert f"-m_256-{act_mode}-nb4-nc2048" in hlo
-    assert "-r32" not in hlo
+        assert f"-m_256-{act_mode}-nb4-nc2048" in hlo
+        assert ("-r32" in hlo) is want_r32
 
 
 def test_fused_moe_prefill_nvfp4_env_flag_parsing(monkeypatch: pytest.MonkeyPatch):
@@ -2341,13 +2493,6 @@ def test_fused_moe_prefill_nvfp4_env_flag_parsing(monkeypatch: pytest.MonkeyPatc
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", bad)
         with pytest.raises(ValueError, match="FUSED_MOE_PREFILL_NVFP4_ACT_MODE"):
             _ = envs_mod.FUSED_MOE_PREFILL_NVFP4_ACT_MODE
-
-
-def _adapter_prefill_kernel(adapter: Any) -> Any:
-    """The NVFP4 adapter's prefill kernel package, whether it imports it on
-    first use (``_prefill_kernel``) or at import (``prefill_nvfp4``)."""
-    get = getattr(adapter, "_prefill_kernel", None)
-    return get() if get is not None else adapter.prefill_nvfp4
 
 
 def _load_nvfp4_adapter_for_test(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -2652,9 +2797,9 @@ def _load_nvfp4_adapter_for_test(monkeypatch: pytest.MonkeyPatch) -> Any:
         sys.modules, "vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4", adapter
     )
     spec.loader.exec_module(adapter)
-    # Import the prefill kernel here, under the stubs, so the cleanup below
-    # covers it too (the adapter may import it on first use).
-    _adapter_prefill_kernel(adapter)
+    # The adapter imports the prefill kernel on first use; import it here, under
+    # the stubs, so the cleanup below covers it too.
+    adapter._prefill_kernel()
     # Modules first imported while the stubs above are installed (e.g.
     # vllm_torchtpu.utils) keep references to the fake torch after monkeypatch
     # restores sys.modules; re-register them so teardown removes them and later
@@ -2760,12 +2905,12 @@ def test_adapter_flag_off_unchanged_and_flag_on_admission(
     monkeypatch: pytest.MonkeyPatch,
     cfg: dict[str, int],
 ):
-    """Flag off leaves prefill_above=None; flag on (w4a8) sets prefill_above to
-    bucket_gate_edge(512) = 256."""
+    """Flag off leaves prefill_above=None; flag on (default w4a16) sets
+    prefill_above to bucket_gate_edge(2048) = 1024."""
     _install_mock_tpu7x(monkeypatch)
     monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "0")
     monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
-    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a8")
+    monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", raising=False)
     rt = _load_nvfp4_adapter_for_test(monkeypatch)
     adapter = rt.adapter
     runner = _make_stub_runner(rt, cfg)
@@ -2773,15 +2918,14 @@ def test_adapter_flag_off_unchanged_and_flag_on_admission(
     # 1. Flag OFF (default): prefill_above is None and prefill admission is not called.
     monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", raising=False)
     probe_calls: list[int] = []
-    prefill_mod = _adapter_prefill_kernel(adapter)
-    orig_reason = prefill_mod.fused_moe_prefill_nvfp4_unsupported_reason
+    orig_reason = adapter._prefill_kernel().fused_moe_prefill_nvfp4_unsupported_reason
 
     def spy_reason(*a: Any, **kw: Any) -> str | None:
         probe_calls.append(1)
         return orig_reason(*a, **kw)
 
     monkeypatch.setattr(
-        prefill_mod,
+        adapter._prefill_kernel(),
         "fused_moe_prefill_nvfp4_unsupported_reason",
         spy_reason,
     )
@@ -2792,20 +2936,20 @@ def test_adapter_flag_off_unchanged_and_flag_on_admission(
     assert probe_calls == []
     assert rt.warnings_once == []
 
-    # 2. Flag ON (w4a8 -> min_tokens=512): prefill_above == bucket_gate_edge(512)
-    #    == 256, the bucket below 512 (T > 256 picks the buckets T >= 512).
+    # 2. Flag ON (default w4a16 -> min_tokens=2048): prefill_above ==
+    #    bucket_gate_edge(2048) == 1024, the bucket below 2048.
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
     adm_on = adapter._admit(runner, N_RANKS)
     assert not isinstance(adm_on, str), adm_on
     assert adm_on.rows == adapter.kernel.ROW_BUCKETS
-    assert adm_on.statics.prefill_above == 256
+    assert adm_on.statics.prefill_above == 1024
     assert len(probe_calls) == 1
     assert rt.warnings_once == []
 
     # 3. Flag ON when prefill admission refuses: decode still arms cleanly,
     #    prefill_above falls back to None, and warning_once logs the refusal.
     monkeypatch.setattr(
-        prefill_mod,
+        adapter._prefill_kernel(),
         "fused_moe_prefill_nvfp4_unsupported_reason",
         lambda *_a, **_k: "synthetic test refusal",
     )
@@ -2826,17 +2970,13 @@ def test_adapter_precheck_probes_the_proposed_weights(
     still holds the checkpoint's packed uint8 tensors. The prefill probe takes
     the proposed (K-major FP4) weights, so a prefill the kernel will serve is
     not logged as refused; a refusal names the probed weights."""
-    import inspect
-
     _install_mock_tpu7x(monkeypatch)
     monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "0")
     monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
-    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a8")
+    monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", raising=False)
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
     rt = _load_nvfp4_adapter_for_test(monkeypatch)
     adapter = rt.adapter
-    if "proposed_routed" not in inspect.signature(adapter._admit).parameters:
-        pytest.skip("the NVFP4 adapter has no load-time (proposed weights) admission")
     runner = _make_stub_runner(rt, cfg)
     layer = runner.routed_experts
     sds = adapter.fp8_decode._sds
@@ -2851,21 +2991,20 @@ def test_adapter_precheck_probes_the_proposed_weights(
     layer.w2_weight = rt.torch.Tensor((el, h, i // 2), dtype=rt.torch.uint8)
 
     probed: list[tuple[Any, Any]] = []
-    prefill_mod = _adapter_prefill_kernel(adapter)
-    orig_reason = prefill_mod.fused_moe_prefill_nvfp4_unsupported_reason
+    orig_reason = adapter._prefill_kernel().fused_moe_prefill_nvfp4_unsupported_reason
 
     def spy_reason(x: Any, w13: Any, w2: Any, *rest: Any, **kw: Any) -> str | None:
         probed.append((w13.dtype, w2.dtype))
         return orig_reason(x, w13, w2, *rest, **kw)
 
     monkeypatch.setattr(
-        prefill_mod,
+        adapter._prefill_kernel(),
         "fused_moe_prefill_nvfp4_unsupported_reason",
         spy_reason,
     )
     adm = adapter._admit(runner, N_RANKS, proposed_routed=proposed)
     assert not isinstance(adm, str), adm
-    assert adm.statics.prefill_above == 256
+    assert adm.statics.prefill_above == 1024
     fp4 = jnp.dtype(jnp.float4_e2m1fn)
     assert probed == [(fp4, fp4)]
     assert rt.warnings_once == []
@@ -2873,7 +3012,7 @@ def test_adapter_precheck_probes_the_proposed_weights(
     # Control: a prefill refusal still warns, naming the probed (proposed)
     # weights rather than the layer's checkpoint tensors.
     monkeypatch.setattr(
-        prefill_mod,
+        adapter._prefill_kernel(),
         "fused_moe_prefill_nvfp4_unsupported_reason",
         lambda *_a, **_k: "synthetic test refusal",
     )
@@ -2895,11 +3034,11 @@ def test_adapter_mode_cutoffs_and_prefill_refusal_warning_once(
     _install_mock_tpu7x(monkeypatch)
     monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "0")
     monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
-    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a8")
+    monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", raising=False)
     rt = _load_nvfp4_adapter_for_test(monkeypatch)
     adapter = rt.adapter
 
-    assert adapter._PREFILL_MIN_TOKENS["w4a8"] == 512
+    assert adapter._PREFILL_MIN_TOKENS == {"w4a16": 2048, "w4a8": 512}
     assert not hasattr(envs, "FUSED_MOE_PREFILL_NVFP4_MIN_TOKENS")
 
     r_a1 = _make_stub_runner(rt, ADAPTER_DECODE_ONLY_A)
@@ -2914,8 +3053,8 @@ def test_adapter_mode_cutoffs_and_prefill_refusal_warning_once(
     assert adm_off.statics.prefill_above is None
     assert rt.warnings_once == []
 
-    # 2. Flag ON (w4a8): repeated layers of the same shape warn only once,
-    #    naming act_mode and weight/scale shapes.
+    # 2. Flag ON (w4a16): repeated layers of the same shape warn only once,
+    #    naming act_mode, weight/scale shapes, and the VMEM refusal reason.
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
     for rnr in (r_a1, r_a2):
         adm = adapter._admit(rnr, N_RANKS)
@@ -2923,18 +3062,25 @@ def test_adapter_mode_cutoffs_and_prefill_refusal_warning_once(
         assert adm.rows == adapter.kernel.ROW_BUCKETS
         assert adm.statics.prefill_above is None
     assert len(rt.warnings_once) == 1
-    msg_a = rt.warnings_once[0]
-    assert "act_mode=w4a8" in msg_a
-    assert "w13=(128, 6144, 768) float4_e2m1fn_x2" in msg_a
-    assert "w2=(128, 768, 3072)" in msg_a
-    assert "s13=(128, 12, 1, 1536)" in msg_a
-    assert "s2=(128, 3, 1, 6144)" in msg_a
-    assert "shared_w13=(6144, 512)" in msg_a
+    msg_a_w4a16 = rt.warnings_once[0]
+    assert "act_mode=w4a16" in msg_a_w4a16
+    assert "w13=(128, 6144, 768) float4_e2m1fn_x2" in msg_a_w4a16
+    assert "w2=(128, 768, 3072)" in msg_a_w4a16
+    assert "s13=(128, 12, 1, 1536)" in msg_a_w4a16
+    assert "s2=(128, 3, 1, 6144)" in msg_a_w4a16
+    assert "shared_w13=(6144, 512)" in msg_a_w4a16
+    assert "exceeds VMEM admission budget" in msg_a_w4a16
 
-    # 3. A different layer shape logs once more.
-    _ = adapter._admit(r_b, N_RANKS)
+    # 3. A different act_mode or a different layer shape logs once more each.
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a8")
+    _ = adapter._admit(r_a1, N_RANKS)
+    _ = adapter._admit(r_a2, N_RANKS)
     assert len(rt.warnings_once) == 2
-    assert "w13=(64, 6144, 768)" in rt.warnings_once[1]
+    assert "act_mode=w4a8" in rt.warnings_once[1]
+
+    _ = adapter._admit(r_b, N_RANKS)
+    assert len(rt.warnings_once) == 3
+    assert "w13=(64, 6144, 768)" in rt.warnings_once[2]
 
 
 @pytest.mark.parametrize("cfg", [ADAPTER_SMALL_EP2TP4, ADAPTER_SMALL_TP8])
@@ -2944,14 +3090,14 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
     cfg: dict[str, int],
 ):
     """Single _op_body dispatches decode at n<=64, _tp_chain when flag off or
-    non-bf16 x, and fused_moe_prefill_nvfp4_stage_a (W4A8) above prefill_above."""
+    non-bf16 x, and fused_moe_prefill_nvfp4_stage_a (W4A16) above prefill_above."""
     if not _cpu8_worker_run:
         return
     _install_mock_tpu7x(monkeypatch)
     _install_cpu_expert_emulator(monkeypatch)
     monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "0")
     monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
-    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a8")
+    monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", raising=False)
     rt = _load_nvfp4_adapter_for_test(monkeypatch)
     adapter = rt.adapter
 
@@ -2973,8 +3119,7 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
         decode_calls.append(int(x_in.shape[0]))
         return jnp.full_like(x_in, 7.0)
 
-    prefill_mod = _adapter_prefill_kernel(adapter)
-    orig_prefill_stage_a = prefill_mod.fused_moe_prefill_nvfp4_stage_a
+    orig_prefill_stage_a = adapter._prefill_kernel().fused_moe_prefill_nvfp4_stage_a
     orig_tp_chain = rt.fp8_decode._tp_chain
 
     def spy_prefill(*a: Any, **kw: Any):
@@ -2986,7 +3131,9 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
         return orig_tp_chain(*a, **kw)
 
     monkeypatch.setattr(adapter.kernel, "moe_tp_decode_nvfp4", fake_decode_kernel)
-    monkeypatch.setattr(prefill_mod, "fused_moe_prefill_nvfp4_stage_a", spy_prefill)
+    monkeypatch.setattr(
+        adapter._prefill_kernel(), "fused_moe_prefill_nvfp4_stage_a", spy_prefill
+    )
     monkeypatch.setattr(rt.fp8_decode, "_tp_chain", spy_tp_chain)
 
     runner = _make_stub_runner(rt, cfg)
@@ -2996,7 +3143,7 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
     adm_on_default = adapter._admit(runner, N_RANKS)
     assert not isinstance(adm_on_default, str)
-    assert adm_on_default.statics.prefill_above == 256
+    assert adm_on_default.statics.prefill_above == 1024
     # Lower prefill_above on a copy of statics so CPU tests exercise n=128 cleanly.
     statics_on_128 = dataclasses.replace(adm_on_default.statics, prefill_above=127)
 
@@ -3180,7 +3327,7 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
     ).reshape(N_RANKS, n_pre, h)
     np.testing.assert_array_equal(got_off_all, want_off_all)
 
-    # With the w4a8 cutoff=512 (prefill_above=256), n=128 stays on _tp_chain.
+    # With default w4a16 cutoff=2048 (prefill_above=1024), n=128 stays on _tp_chain.
     got_on_def_all = np.asarray(
         fn_on_default(
             x_pre,
@@ -3228,8 +3375,8 @@ def test_adapter_op_body_flag_off_vs_flag_on_dispatch_small_shapes(
     assert np.isfinite(got_on_all).all()
     for r in range(1, N_RANKS):
         np.testing.assert_array_equal(got_on_all[0], got_on_all[r])
-    assert _rel_l2(got_on_all[0, :n_valid], got_off_all[0, :n_valid]) <= 0.08
-    assert _cos_sim(got_on_all[0, :n_valid], got_off_all[0, :n_valid]) >= 0.998
+    assert _rel_l2(got_on_all[0, :n_valid], got_off_all[0, :n_valid]) <= 5e-3
+    assert _cos_sim(got_on_all[0, :n_valid], got_off_all[0, :n_valid]) >= 0.9999
 
     # 3. Trace-time x dtype guard: if an armed layer is called with non-bf16 x
     #    (e.g. float32), _above falls back cleanly to _tp_chain + lax.psum.
@@ -3291,15 +3438,14 @@ def test_adapter_prefill_act_mode_admission(
     runner = _make_stub_runner(rt, cfg)
 
     probed_modes: list[str] = []
-    prefill_mod = _adapter_prefill_kernel(adapter)
-    orig_reason = prefill_mod.fused_moe_prefill_nvfp4_unsupported_reason
+    orig_reason = adapter._prefill_kernel().fused_moe_prefill_nvfp4_unsupported_reason
 
     def spy_reason(*a: Any, **kw: Any) -> str | None:
         probed_modes.append(kw.get("act_mode", "w4a16"))
         return orig_reason(*a, **kw)
 
     monkeypatch.setattr(
-        prefill_mod,
+        adapter._prefill_kernel(),
         "fused_moe_prefill_nvfp4_unsupported_reason",
         spy_reason,
     )
@@ -3313,13 +3459,12 @@ def test_adapter_prefill_act_mode_admission(
     assert adm_off.statics.prefill_act_mode == "w4a16"
     assert probed_modes == []
 
-    # 2. Flag on with the default ACT_MODE (w4a16): the kernel refuses w4a16, so
-    #    prefill stays off (prefill_above=None) and decode still arms.
+    # 2. Flag on default -> cutoff=2048 (prefill_above=1024), act_mode="w4a16".
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
     monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", raising=False)
     adm_def = adapter._admit(runner, N_RANKS)
     assert not isinstance(adm_def, str), adm_def
-    assert adm_def.statics.prefill_above is None
+    assert adm_def.statics.prefill_above == 1024
     assert adm_def.statics.prefill_act_mode == "w4a16"
     assert probed_modes[-1] == "w4a16"
 
@@ -3369,8 +3514,7 @@ def test_adapter_op_body_w4a8_min_tokens_512_dispatch_small_shapes(
 
     prefill_calls: list[tuple[int, str]] = []
     tp_chain_calls: list[int] = []
-    prefill_mod = _adapter_prefill_kernel(adapter)
-    orig_prefill_stage_a = prefill_mod.fused_moe_prefill_nvfp4_stage_a
+    orig_prefill_stage_a = adapter._prefill_kernel().fused_moe_prefill_nvfp4_stage_a
     orig_tp_chain = rt.fp8_decode._tp_chain
 
     def spy_prefill(*a: Any, **kw: Any):
@@ -3381,7 +3525,9 @@ def test_adapter_op_body_w4a8_min_tokens_512_dispatch_small_shapes(
         tp_chain_calls.append(int(a[0].shape[0]))
         return orig_tp_chain(*a, **kw)
 
-    monkeypatch.setattr(prefill_mod, "fused_moe_prefill_nvfp4_stage_a", spy_prefill)
+    monkeypatch.setattr(
+        adapter._prefill_kernel(), "fused_moe_prefill_nvfp4_stage_a", spy_prefill
+    )
     monkeypatch.setattr(rt.fp8_decode, "_tp_chain", spy_tp_chain)
 
     runner = _make_stub_runner(rt, cfg)

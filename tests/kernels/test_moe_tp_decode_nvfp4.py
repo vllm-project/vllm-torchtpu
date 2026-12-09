@@ -5024,11 +5024,10 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
     assert _run_dispatch(True, "w4a8", 128)[0] == ("tp_chain", 128)
     assert _run_dispatch(True, "w4a8", 256)[0] == ("tp_chain", 256)
     assert _run_dispatch(True, "w4a8", 512)[0] == ("prefill", 512)
-    # The prefill kernel implements only w4a8 (fused_moe_prefill_nvfp4 refuses
-    # w4a16), so w4a16 stays on _tp_chain above prefill_above too.
+    # w4a16's cutoff is 2048 tokens (prefill_above = bucket_gate_edge(2048)).
     assert _run_dispatch(True, "w4a16", 512)[0] == ("tp_chain", 512)
     assert _run_dispatch(True, "w4a16", 1024)[0] == ("tp_chain", 1024)
-    assert _run_dispatch(True, "w4a16", 2048)[0] == ("tp_chain", 2048)
+    assert _run_dispatch(True, "w4a16", 2048)[0] == ("prefill", 2048)
 
     # 2. pad_rows=False: exact buckets (including 80 and 96) use decode, while
     #    intermediate counts 65..79 and 81..95 fall through to _tp_chain.
@@ -5041,7 +5040,8 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
 
 def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
     """Verify arm_token_split_op, forward slot switching, prefill_token_split.arm,
-    and Dynamo dynamic-shape guard compatibility at T=512 (w4a8; w4a16 refuses)."""
+    and Dynamo dynamic-shape guard compatibility at T=512 (w4a8; the split op
+    refuses w4a16)."""
     import contextlib
 
     h = _build_precedence_harness(monkeypatch)
@@ -5149,10 +5149,11 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
     assert adapter.arm_token_split_op(r_no_pre.routed_experts, _Slot()) is None
 
     # 2. With FUSED_MOE_PREFILL_NVFP4_KERNEL=1 across (TP8, EP2xTP4) x (w4a16, w4a8):
-    #    the prefill kernel implements only w4a8, so w4a16 admits no prefill
-    #    (prefill_above None) and arm_token_split_op returns None; w4a8 returns
-    #    bucket_gate_edge(512) = 256 so T > edge never collides with the T <= 512
-    #    upper gate under Dynamo dynamic shapes.
+    #    the split op quantizes each core's rows to FP8, so under w4a16 (whose
+    #    unsplit prefill is admitted above bucket_gate_edge(2048) = 1024)
+    #    arm_token_split_op returns None; w4a8 returns bucket_gate_edge(512) = 256
+    #    so T > edge never collides with the T <= 512 upper gate under Dynamo
+    #    dynamic shapes.
     for act_mode, want_above in (("w4a16", None), ("w4a8", 256)):
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
@@ -5162,6 +5163,10 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
             "model.layers.2.mlp", "nvfp4", use_ep=True, ep_size=2, tp_size=4
         )
         assert adapter.arm(h.Model(r_tp8, r_ep2)) == 2
+        armed = [key[1] for key in adapter._OPS]
+        assert {(st.prefill_act_mode, st.prefill_above) for st in armed} == {
+            (act_mode, 1024 if act_mode == "w4a16" else 256)
+        }
         for rnr in (r_tp8, r_ep2):
             lyr = rnr.routed_experts
             qm = lyr.quant_method
@@ -5361,8 +5366,8 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
             b for b in token_buckets if b >= min_bucket
         ]
 
-    # Refuses cleanly with w4a16 (the prefill kernel implements only w4a8) and
-    # when FUSED_MOE_PREFILL_NVFP4_KERNEL=0.
+    # Refuses cleanly with w4a16 (the split op needs w4a8's FP8 rows) and when
+    # FUSED_MOE_PREFILL_NVFP4_KERNEL=0.
     for env, value in (
         ("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a16"),
         ("FUSED_MOE_PREFILL_NVFP4_KERNEL", "0"),
