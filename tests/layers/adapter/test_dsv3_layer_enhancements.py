@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.moe_routing import select_experts
 from vllm_torchtpu.layers.adapter.quantization.fp8 import _dequantize_fp8_linear
@@ -118,10 +119,11 @@ def test_pallas_attention_forward_2d_reshape(vllm_config_context):
 # The seam both top-k implementations go through: patching `torch.topk` here
 # would only exercise whichever one TPU_MOE_ROUTER_TOPK happens to select.
 @patch("vllm_torchtpu.layers.adapter.moe_routing._topk")
-def test_moe_routing_select_experts_grouped_topk(mock_topk):
+def test_moe_routing_select_experts_grouped_topk(mock_topk, monkeypatch):
     """Test that select_experts correctly delegates to grouped_topk when
-    use_grouped_topk is True.
+    use_grouped_topk is True under TPU_MOE_ROUTER_TOPK=sort.
     """
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
     hidden_states = torch.ones(2, 1024, dtype=torch.bfloat16)
     router_logits = torch.ones(2, 64, dtype=torch.float32)
 
