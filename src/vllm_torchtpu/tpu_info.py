@@ -261,7 +261,7 @@ _PCI_BDF_RE = re.compile(
 
 
 class ChipScanError(RuntimeError):
-    """A chip's PCI address could not be read, so the chips cannot be ordered."""
+    """The host's chips could not be read well enough to order them."""
 
 
 def _parse_pci_bdf(bdf: str) -> tuple[int, int, int, int]:
@@ -284,11 +284,19 @@ def scan_chips() -> list[dict]:
     entries of the sorted paths, which is the number TPU_VISIBLE_CHIPS takes.
     The chips are the groups get_num_chips() counts on a vfio host
     (tpu_vfio.list_vfio_tpu_compute_functions).
+
+    Raises ChipScanError when a group's sysfs entry cannot be read: the group
+    may be a chip, and leaving it out would move every later chip's index.
     """
+    functions, unreadable = list_vfio_tpu_compute_functions()
+    if unreadable:
+        raise ChipScanError(
+            f"cannot read the PCI devices of {len(unreadable)} VFIO group(s) "
+            f"({', '.join(map(str, unreadable))}); {len(functions)} other "
+            "group(s) are TPU chips"
+        )
     # A string sort, as libtpu's own path match does: group 10 is before 9.
-    functions = sorted(
-        list_vfio_tpu_compute_functions(), key=lambda function: str(function[0])
-    )
+    functions = sorted(functions, key=lambda function: str(function[0]))
     return [
         {"index": index, "group": str(group), "bdf": bdf}
         for index, (group, bdf) in enumerate(functions)
@@ -313,9 +321,10 @@ def pci_order(chips: list[dict]) -> list[int] | None:
 def get_ordered_chip_ids() -> tuple[int, ...] | None:
     """This host's chips in PCI address order, or None to keep the index order.
 
-    None for /dev/accel* devices, a host with several functions per chip, no
-    TPU compute group under /dev/vfio, and a PCI address that cannot be parsed
-    (logged). Read once per process.
+    None for /dev/accel* devices, a host with several functions per chip and
+    no TPU compute group under /dev/vfio. Also None, with a warning, when a
+    VFIO group's sysfs entry cannot be read or a PCI address cannot be parsed.
+    Read once per process.
     """
     if _accel_device_files():
         return None
