@@ -1391,3 +1391,41 @@ def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
     assert impl.use_causal_mask is False
     _, rd = proposer._get_static_attn_tensors(3)
     assert rd.tolist() == draft_dist
+
+
+def test_context_only_prefill_updates_real_and_padding_chunks_without_proposals():
+    """The context-only step of a mid-prompt batch (and of a PD producer)
+    updates the draft KV of every real chunk and pairs the DP padding chunks,
+    and runs no draft forward."""
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: True, _dp_step_num_chunks=3
+    )
+    proposer.draft_chunks = [
+        SimpleNamespace(aux_hidden_states=[torch.ones(1)]),
+        SimpleNamespace(aux_hidden_states=[torch.ones(1)]),
+    ]
+    calls = []
+    proposer._update_draft_kv_cache_from_target = mock.Mock(
+        side_effect=lambda chunk: calls.append("context")
+    )
+    proposer._dp_dummy_kv_update = mock.Mock(
+        side_effect=lambda: calls.append("dummy-kv")
+    )
+    proposer._dflash_forward_and_sample = mock.Mock()
+    proposer._dp_dummy_forward = mock.Mock()
+
+    proposer.prepare_prefill_handoff()
+    assert calls == ["context", "context", "dummy-kv"]
+    proposer._dflash_forward_and_sample.assert_not_called()
+    proposer._dp_dummy_forward.assert_not_called()
+
+
+@pytest.mark.parametrize("chunks", [[], [SimpleNamespace(aux_hidden_states=None)]])
+def test_context_only_prefill_requires_captured_aux_states(chunks):
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.draft_chunks = chunks
+    proposer._update_draft_kv_cache_from_target = mock.Mock()
+    with pytest.raises(RuntimeError, match="requires"):
+        proposer.prepare_prefill_handoff()
+    proposer._update_draft_kv_cache_from_target.assert_not_called()
