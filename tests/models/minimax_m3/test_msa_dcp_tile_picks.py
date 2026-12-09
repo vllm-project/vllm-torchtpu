@@ -98,3 +98,29 @@ def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad):
     assert outs[0].shape == (t, g * 2 * topk)
     for gathered, tile in zip(outs[:2], outs[2:]):
         np.testing.assert_array_equal(tile.view(np.uint32), gathered.view(np.uint32))
+
+
+@pytest.mark.parametrize("live_rows", [1000, 897])
+def test_live_tail_matches_full(live_rows):
+    """`decode_candidates_packed(live_rows=, static_rows=)`: blocks past the
+    static ones, picked in the traced loop (whole pairs and a lone block),
+    equal the all-blocks call on every live row."""
+    rng = np.random.default_rng(live_rows)
+    rows, cols, dcp, rank = 1024, 256, 8, 3
+    scores = jnp.asarray(
+        (np.round(rng.standard_normal((rows, 1, cols)) * 4) / 4).astype(np.float32)
+    )
+    pos = jnp.asarray(rng.integers(0, cols * dcp * 128, rows), jnp.int32)
+    kw = dict(
+        block_size=128, topk=16, init_blocks=1, local_blocks=1, rank=rank, dcp=dcp,
+        depth=6, interpret=True,
+    )  # fmt: skip
+    full = np.asarray(msa_dcp.decode_candidates_packed(scores, pos, **kw))
+    live = np.asarray(
+        msa_dcp.decode_candidates_packed(
+            scores, pos, live_rows=jnp.int32(live_rows), static_rows=128, **kw
+        )
+    )
+    np.testing.assert_array_equal(
+        live[:live_rows].view(np.uint32), full[:live_rows].view(np.uint32)
+    )

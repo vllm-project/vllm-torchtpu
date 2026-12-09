@@ -457,9 +457,22 @@ def local_candidates(
 _SLOT_ROWS = 128
 _SLOT_CHUNK = 128
 _SLOTS = 32
-# Decode steps of at least this many tokens pick in the indexer's tile rows
-# (`_tile_candidates`); smaller ones gather their few score rows first.
+# Decode-sized steps (`msa_indexer.is_prefill_step` false: up to 512 tokens
+# at 64 requests of 8 rows) of at least this many tokens pick in the
+# indexer's tile rows (`_tile_candidates`, with slot candidates on); smaller
+# ones gather their few score rows first.
 _TILE_PICKS_MIN_TOKENS = 128
+# XLA runs a row gather of more indices than this as a SparseCore offload
+# waited inline (f32[1152, 32] picks: 5.0 us + a 1.9 us relayout of its
+# result, twin j-7254758b); up to it, a TensorCore gather fusion.
+_TC_GATHER_MAX_ROWS = 1024
+
+
+def _row_gather(x: jax.Array, idx: jax.Array) -> jax.Array:
+    """``x[idx]`` as TensorCore gathers of at most `_TC_GATHER_MAX_ROWS` rows."""
+    n = _TC_GATHER_MAX_ROWS
+    parts = [x[idx[i : i + n]] for i in range(0, idx.shape[0], n)]
+    return parts[0] if len(parts) == 1 else jnp.concatenate(parts)
 
 
 def _block_row(b):
@@ -1035,6 +1048,44 @@ def merge_head_candidates(
     return out[:num_tokens].reshape(num_tokens, num_heads, topk)
 
 
+def _class_picks(
+    scored: msa_indexer.ClassScores,
+    block_q: int,
+    transposed: bool,
+    candidates,
+    *,
+    folded_cu: jax.Array,
+    q_lens: jax.Array,
+    seq_lens: jax.Array,
+    rows: jax.Array,
+    seq_of_token: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """One tile class's packed picks ``[tiles * block_q, 2 * topk]``, picked
+    in the layout it scored in, and each head's and token's row of them
+    ``[G, T]`` (``rows``: `msa.fold_index_heads`' folded rows)."""
+    lookup = msa_indexer.lookup
+    # A column's query row sits at offset o of its request's folded rows,
+    # token o mod q_len of it: position = len - q_len + o mod q_len.
+    per_tile = functools.partial(lookup, index=scored.tile_seq)
+    row = scored.tile_row0[:, None] + jnp.arange(block_q, dtype=jnp.int32)[None, :]
+    offset = row - per_tile(folded_cu[:-1])[:, None]
+    q_len = jnp.maximum(per_tile(q_lens), 1)[:, None]
+    col_pos = (per_tile(seq_lens)[:, None] - q_len + offset % q_len).reshape(-1)
+    # A class's scores are padded to its worst-case tile count (the large
+    # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in its
+    # live tiles only.
+    s, b = candidates(
+        scored.scores if transposed else scored.scores[:, None, :],
+        col_pos,
+        live_rows=scored.num_tiles * block_q,
+    )
+    picks = pack_candidates(s, b)
+    # Each head's and token's column in this class (`_class_scores`).
+    off = rows - lookup(scored.tile_start, seq_of_token)[None]
+    col = (lookup(scored.first_tile, seq_of_token)[None] + off // block_q) * block_q
+    return picks, jnp.clip(col + off % block_q, 0, picks.shape[0] - 1)
+
+
 def _class_candidates(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -1089,29 +1140,19 @@ def _class_candidates(
         (plan.small(), plan.small_block_q, not plan.token_major),
         (plan.large(), plan.large_block_q, True),
     ):
-        # A column's query row sits at offset o of its request's folded rows,
-        # token o mod q_len of it: position = len - q_len + o mod q_len.
-        per_tile = functools.partial(msa_indexer.lookup, index=scored.tile_seq)
-        row = scored.tile_row0[:, None] + jnp.arange(block_q, dtype=jnp.int32)[None, :]
-        offset = row - per_tile(folded_cu[:-1])[:, None]
-        q_len = jnp.maximum(per_tile(q_lens), 1)[:, None]
-        col_pos = (per_tile(seq_lens)[:, None] - q_len + offset % q_len).reshape(-1)
-        # A class's scores are padded to its worst-case tile count (the large
-        # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in
-        # its live tiles only.
-        s, b = candidates(
-            scored.scores if transposed else scored.scores[:, None, :],
-            col_pos,
-            live_rows=scored.num_tiles * block_q,
+        p, c = _class_picks(
+            scored,
+            block_q,
+            transposed,
+            candidates,
+            folded_cu=folded_cu,
+            q_lens=q_lens,
+            seq_lens=seq_lens,
+            rows=rows,
+            seq_of_token=seq_of_token,
         )
-        picks.append(pack_candidates(s, b))
-        # Each head's and token's column in this class (`_class_scores`).
-        start = msa_indexer.lookup(scored.tile_start, seq_of_token)[None]
-        off = rows - start
-        col = (
-            msa_indexer.lookup(scored.first_tile, seq_of_token)[None] + off // block_q
-        ) * block_q
-        cols.append(jnp.clip(col + off % block_q, 0, picks[-1].shape[0] - 1))
+        picks.append(p)
+        cols.append(c)
     # A head's and token's picks: its large-class column if its request is
     # large, else its small-class one.
     col = jnp.where(
@@ -1571,24 +1612,23 @@ def _tile_candidates(
         rows - lookup(small.tile_start, seq_of_token)[None]
     )
     at = jnp.where((real & ~large_tok)[None], at, pad_row)  # [G, T]
-    packed = picks[at.T.reshape(-1)].reshape(num_tokens, -1)
+    packed = _row_gather(picks, at.T.reshape(-1)).reshape(num_tokens, -1)
     if plan.max_large == 0:
         return packed
 
     def large_picks():
-        large = plan.large()
-        lbq = plan.large_block_q
-        per_tile = functools.partial(lookup, index=large.tile_seq)
-        row = large.tile_row0[:, None] + jnp.arange(lbq, dtype=jnp.int32)[None, :]
-        offset = row - per_tile(folded_cu[:-1])[:, None]
-        lq_len = jnp.maximum(per_tile(cu_q_lens[1:] - cu_q_lens[:-1]), 1)[:, None]
-        col_pos = (per_tile(seq_lens)[:, None] - lq_len + offset % lq_len).reshape(-1)
-        s, b = candidates(large.scores, col_pos, live_rows=large.num_tiles * lbq)
-        lpicks = pack_candidates(s, b)
-        off = rows - lookup(large.tile_start, seq_of_token)[None]
-        col = (lookup(large.first_tile, seq_of_token)[None] + off // lbq) * lbq
-        col = jnp.clip(col + off % lbq, 0, lpicks.shape[0] - 1)
-        return lpicks[col.T.reshape(-1)].reshape(num_tokens, -1)
+        lpicks, col = _class_picks(
+            plan.large(),
+            plan.large_block_q,
+            True,
+            candidates,
+            folded_cu=folded_cu,
+            q_lens=cu_q_lens[1:] - cu_q_lens[:-1],
+            seq_lens=seq_lens,
+            rows=rows,
+            seq_of_token=seq_of_token,
+        )
+        return _row_gather(lpicks, col.T.reshape(-1)).reshape(num_tokens, -1)
 
     large = jax.lax.cond(
         jnp.any(plan.is_large), large_picks, lambda: jnp.zeros_like(packed)
