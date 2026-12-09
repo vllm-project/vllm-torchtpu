@@ -738,7 +738,7 @@ class RaidenOffloadingManager(OffloadingManager):
         self._pool_key_left: dict[OffloadKey, set] = {}
         self._pool_counts = {
             "launched": 0, "demoted": 0, "failed": 0, "launch_fail": 0,
-            "key_fail": 0, "not_host": 0, "raised": 0,
+            "key_fail": 0, "not_host": 0, "raised": 0, "lookup_skip": 0,
         }
         self._pool_skip: dict[OffloadKey, int] = {}
         self._pool_tick = 0
@@ -946,6 +946,20 @@ class RaidenOffloadingManager(OffloadingManager):
             return LookupResult.MISS
         if key in self._inflight_store_keys:
             return LookupResult.HIT_PENDING
+        if self._pool_dst is not None:
+            if key in self._pool_key_left or key in self._pool_landed:
+                # Being written to the pool or about to leave the host: a
+                # local load could race the remote write's pin and fail the
+                # request. Recompute instead.
+                self._pool_counts["lookup_skip"] += 1
+                return LookupResult.MISS
+            # Refresh recency: the oldest held keys are the ones offered to
+            # the pool, so a key that is still being hit must move to the
+            # back (held is store-ordered otherwise).
+            with self._eviction_lock:
+                stamp = self._held.pop(key, None)
+                if stamp is not None:
+                    self._held[key] = stamp
         sub_hashes = self._sub_hashes(key)
         # A probe across all sub-hashes, not a claim: the store pins every
         # local hit it reports, and those pins go straight back below.
