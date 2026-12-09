@@ -42,6 +42,7 @@ import torch
 
 import vllm_torchtpu.runner.tpu_runner as runner_mod
 from vllm_torchtpu.layers.core.attention_metadata import _staged_walk_products
+from vllm_torchtpu.runner import spec_boundary_state
 from vllm_torchtpu.runner.tpu_runner import INVALID_TOKEN_ID, TPUModelRunner
 
 K = 3  # draft positions; window K + 1
@@ -246,8 +247,17 @@ class Req:
 class Engine:
     """Scheduler, runner metadata/copy paths and a kernel model, on CPU."""
 
-    def __init__(self, *, window_log: bool, runner_log: bool, copy, seed: int):
+    def __init__(
+        self,
+        *,
+        window_log: bool,
+        runner_log: bool,
+        copy,
+        seed: int,
+        spec_boundary: bool = False,
+    ):
         self.window_log = window_log  # the kernel model's mode
+        self.spec_boundary = spec_boundary
         self.rng = np.random.default_rng(seed)
         self.pool = torch.zeros((NUM_BLOCKS, ROWS, LANES), dtype=torch.float32)
         self.offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
@@ -280,7 +290,11 @@ class Engine:
             bm_pool_layout=None,
             _mamba_ckpt_window=K + 1,
             _mamba_window_log_gids=frozenset(GDN_GIDS if runner_log else ()),
-            cache_config=SimpleNamespace(block_size=B),
+            cache_config=SimpleNamespace(
+                block_size=B, enable_prefix_caching=spec_boundary
+            ),
+            vllm_config=SimpleNamespace(kv_transfer_config=None),
+            max_num_reqs=16,
             device=torch.device("cpu"),
             mamba_slot_read_offsets=self.offsets,
             _pending_mamba_state_copies=[],
@@ -301,6 +315,8 @@ class Engine:
             "_flush_mamba_state_seed_copies",
             "_copy_mamba_state_blocks",
             "_collect_mamba_state_seed_copies",
+            "_expand_pool_split",
+            "_pad_dev_to_bucket",
             "_mamba_column_stride",
             "_mamba_state_index_groups",
             "_read_offset_reset_scratch",
@@ -443,7 +459,10 @@ class Engine:
             for i, (q, _, _) in enumerate(plan):
                 table[i] = torch.tensor(q.rows[gid], dtype=torch.int32)
         sched = SimpleNamespace(
-            num_scheduled_tokens={q.rid: len(t) for q, _, t in plan}
+            num_scheduled_tokens={q.rid: len(t) for q, _, t in plan},
+            scheduled_spec_decode_tokens={
+                q.rid: [0] * (len(t) - 1) for q, kind, t in plan if kind == "verify"
+            },
         )
         before = dict(r._mamba_state_pos)
         offsets_before = self.offsets.clone()
@@ -501,6 +520,13 @@ class Engine:
             unified_mamba_state_indices=[states[gid] for gid in MAMBA_GIDS],
         )
         r._reset_read_offsets_for_new_requests(0, n)
+        boundary_plan = (
+            spec_boundary_state.plan_copies(r, sched, 0, n, seq_lens.to(torch.int32))
+            if self.spec_boundary
+            else None
+        )
+        if boundary_plan is not None:
+            self.count("spec_boundary_staged")
 
         accepted = []
         for i, (q, kind, toks) in enumerate(plan):
@@ -523,10 +549,12 @@ class Engine:
         next_tokens = torch.full((width, K + 1), INVALID_TOKEN_ID, dtype=torch.int64)
         for i, a in enumerate(accepted):
             next_tokens[i, :a] = 7
-        r._update_mamba_slot_read_offsets(
+        read_offsets = r._update_mamba_slot_read_offsets(
             [states[gid] for gid in MAMBA_GIDS], next_tokens, n
         )
         _assert_changed_within(offsets_before, self.offsets, real_states, "offsets")
+        if boundary_plan is not None:
+            spec_boundary_state.copy_states(r, boundary_plan, read_offsets)
 
         for (q, kind, toks), a in zip(plan, accepted):
             q.held_col = (q.computed + len(toks) - 1) // B
@@ -716,8 +744,14 @@ class Engine:
         self.count("cow")
 
 
-def run_engine(*, window_log, runner_log, copy, seed, steps):
-    engine = Engine(window_log=window_log, runner_log=runner_log, copy=copy, seed=seed)
+def run_engine(*, window_log, runner_log, copy, seed, steps, spec_boundary=False):
+    engine = Engine(
+        window_log=window_log,
+        runner_log=runner_log,
+        copy=copy,
+        seed=seed,
+        spec_boundary=spec_boundary,
+    )
     for _ in range(steps):
         engine.step()
     return engine.stats
@@ -770,6 +804,22 @@ def test_window_log_lifecycle_more_seeds(block_copy, seed):
 def test_select_mode_lifecycle_matches_reference(block_copy):
     """The harness on today's checkpoint selection: the reference holds too."""
     run_engine(window_log=False, runner_log=False, copy=block_copy, seed=1, steps=260)
+
+
+@pytest.mark.parametrize("block_copy", [torch_block_copy], indirect=True)
+def test_window_log_lifecycle_with_spec_boundary_copies(block_copy):
+    """Verify steps crossing mamba block boundaries with prefix caching on
+    must not clobber window-log GDN state blocks with unwritten checkpoints."""
+    stats = run_engine(
+        window_log=True,
+        runner_log=True,
+        copy=block_copy,
+        seed=1,
+        steps=260,
+        spec_boundary=True,
+    )
+    assert stats.get("crossing_align_0", 0) >= 2, stats
+    assert stats.get("spec_boundary_staged", 0) >= 2, stats
 
 
 @pytest.mark.parametrize("block_copy", [torch_block_copy], indirect=True)
