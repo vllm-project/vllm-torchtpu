@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.moe_reference_parity import TOPK_WEIGHTS_FLOAT32_KEY
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -38,9 +39,6 @@ CAPTURE_KEY = "ernie55_capture"
 # The TPU quant config of DeepSeek-V4's checkpoint format (block-FP8 linears,
 # MXFP4 or FP8 routed experts by `expert_dtype`), which ERNIE 5.5 shares.
 _DSV4_QUANT_METHOD = "deepseek_v4_fp8"
-# moe_reference_parity.TOPK_WEIGHTS_FLOAT32_KEY; the learnable per-expert
-# scales (2-8x) multiply the routing weights, which the reference keeps fp32.
-_TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
 
 
 class TPUErnie55Config(VerifyAndUpdateConfig):
@@ -104,7 +102,9 @@ class TPUErnie55Config(VerifyAndUpdateConfig):
                 f"{cache_config.kv_cache_layout}. Unset VLLM_KV_CACHE_LAYOUT."
             )
         _serve_with_dsv4_quant_config(model_config)
-        vllm_config.additional_config.setdefault(_TOPK_WEIGHTS_FLOAT32_KEY, True)
+        # The learnable per-expert scales (2-8x) multiply the routing weights,
+        # which the reference keeps in fp32.
+        vllm_config.additional_config.setdefault(TOPK_WEIGHTS_FLOAT32_KEY, True)
         if CAPTURE_KEY in vllm_config.additional_config:
             # Boundary tensors are read back between ops.
             model_config.enforce_eager = True
