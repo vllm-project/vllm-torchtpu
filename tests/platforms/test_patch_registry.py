@@ -222,6 +222,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_engine_core_deferred_step",
         "patch_disable_eagle_block_drop",
+        "patch_prompt_token_array",
+        "patch_gc_at_waits",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_block_hash_reuse",
         "patch_send_new_prompt_ids",

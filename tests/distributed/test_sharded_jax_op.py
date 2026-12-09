@@ -94,5 +94,9 @@ def test_stock_callable_gets_the_output_specs(monkeypatch):
     (spec,) = sjo.pallas_impl._normalize_output_partition_specs(
         wrapped.output_partition_specs, 1
     )
-    mesh8 = types.SimpleNamespace(axis_names=("d",), devices=np.empty((8,)))
+    # `shape` as on a real Mesh: once the platform is activated (an earlier
+    # test in the session may do it) pallas_shapes' conversion reads it.
+    mesh8 = types.SimpleNamespace(
+        axis_names=("d",), devices=np.empty((8,)), shape={"d": 8}
+    )
     assert sjo.pallas_impl.get_local_shape((8 * 48, 4096), mesh8, spec) == (48, 4096)

@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
-"""NVFP4 fused MoE prefill kernel (W4A16 primary and W4A8 secondary arm).
+"""NVFP4 fused MoE prefill kernel (W4A8).
 
 Ports the Stage-A fused MoE prefill pipeline of
 ``fused_moe_prefill_kernel_v2`` to K-major ``float4_e2m1fn`` routed weights with
@@ -11,19 +11,14 @@ expert weights, matching the exact weight buffers of ``moe_tp_decode_nvfp4``:
      (``float4_e2m1fn``) are bitcast in HBM to ``uint32 [E_local, H // 8, 2*I]``
      and ``uint32 [E_local, I // 8, H]`` (8 K-rows per 32-bit word) and streamed
      whole through an ``nb``-slot VMEM ring (``nb = 4`` in ``STAGE_A_NVFP4``).
-  2. ``act_mode = "w4a16"`` (default): BF16 activations are gathered per row into
-     VMEM, each ``qb1`` / ``bk2`` K-block of ``float4_e2m1fn`` weights is widened
-     in VMEM to ``bfloat16`` for ``BF16 x BF16 -> F32`` MXU dots with ``F32``
-     block-scale accumulation, and the shared-expert visit quantizes tile rows
-     online to ``FP8`` via ``quantize_block`` (matching ``_tp_chain``'s
-     ``xla_quantized_matmul`` numerics).
-  3. ``act_mode = "w4a8"``: token rows are quantized once per call via
-     ``_quantize_rows(x, FP8)`` (one scale per row), gathered as ``FP8``, and
-     contracted against ``FP4 -> FP8`` widened K-blocks on the ``FP8`` MXU.
-  4. Both arms step ``w2`` in ``w2_n_chunk = 2048`` N-chunks so a full
+  2. ``act_mode = "w4a8"`` (the only supported mode): token rows are quantized
+     once per call via ``_quantize_rows(x, FP8)`` (one scale per row), gathered
+     as ``FP8``, and contracted against ``FP4 -> FP8`` widened K-blocks on the
+     ``FP8`` MXU.
+  3. ``w2`` is stepped in ``w2_n_chunk = 2048`` N-chunks so a full
      ``[tile_rows, H] float32`` accumulator never materializes in VMEM, packing
      256-column BF16 pairs directly into ``out_vmem`` via ``pack_elementwise``.
-  5. Supports both ``EP2 x TP4`` (``expert_start = ep_rank * E_local``, filtering
+  4. Supports both ``EP2 x TP4`` (``expert_start = ep_rank * E_local``, filtering
      non-local routes while counting the TP8-sharded ``shared_experts`` once) and
      ``TP8`` (``expert_start = None``) over one 8-rank chunked
      ``reduce-scatter + all-gather`` combine.
@@ -47,7 +42,6 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kern
     _LANES,
     _LOOKAHEAD,
     _TILE_RUNGS,
-    _VISIT_SLACK,
     _WEIGHT_DMA_PRIORITY,
     _byte_transpose4,
     _cdiv,
@@ -64,8 +58,9 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     _intermediate_rows,
     _tile_row_scales,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
+# ``w4a16`` is kept in the type for callers' annotations only; the kernel
+# refuses it (only ``w4a8`` is implemented).
 ActMode = Literal["w4a16", "w4a8"]
 
 FP4 = jnp.float4_e2m1fn
@@ -82,62 +77,15 @@ _VMEM_ADMISSION_FRACTION = 0.875
 _REF_BITCAST_JAX_VERSION = "0.9.1"
 
 # Default Stage-A settings: 4-slot expert ring, 256-row tiles from T >= 4096,
-# and 4 rungs (`tall_rung_rows=None`: [32, 64, 96, 128] at 128-row tiles and
-# [64, 128, 192, 256] at 256-row tiles, where 8 rungs were measured much slower
-# for W4A16 and no faster for W4A8).
+# and 4 rungs ([32, 64, 96, 128] at 128-row tiles and [64, 128, 192, 256] at
+# 256-row tiles).
 STAGE_A_NVFP4: dict[str, Any] = dict(
     nb=4,
     tile_min=4096,
     flat=True,
-    tall_rung_rows=None,
     w2_n_chunk=_DEFAULT_W2_N_CHUNK,
-    act_mode="w4a16",
+    act_mode="w4a8",
 )
-
-
-def _routing_plan_ids(topk_ids, route_valid, experts: int):
-    """Expert-major slab order for ``act_mode="w4a16"`` (no per-row scale array).
-
-    Matches ``fused_moe_prefill_kernel_v2._routing_plan``'s two-sort permutation
-    and visit-table layout while omitting the activation-scale payload.
-    """
-    tokens, topk = topk_ids.shape
-    routes = tokens * topk
-    route_expert = jnp.where(
-        route_valid.reshape(-1), topk_ids.reshape(-1).astype(jnp.int32), experts
-    )
-    iota = jnp.arange(routes, dtype=jnp.int32)
-    if routes < 1 << 20 and experts < 1 << 11:
-        key = (route_expert.astype(jnp.uint32) << 20) | iota.astype(jnp.uint32)
-        order = (lax.sort(key, is_stable=False) & ((1 << 20) - 1)).astype(jnp.int32)
-    else:
-        _, order = lax.sort((route_expert, iota), num_keys=1, is_stable=True)
-    if routes <= 1 << 16:
-        key = (order.astype(jnp.uint32) << 16) | iota.astype(jnp.uint32)
-        slab_row = (lax.sort(key, is_stable=False) & 0xFFFF).astype(jnp.int32)
-    else:
-        _, slab_row = lax.sort((order, iota), num_keys=1, is_stable=False)
-    counts = jnp.sum(
-        route_expert[None, :] == jnp.arange(experts, dtype=jnp.int32)[:, None],
-        axis=1,
-        dtype=jnp.int32,
-    )
-    first = jnp.cumsum(counts) - counts
-    active = counts > 0
-    (visit_expert,) = jnp.nonzero(
-        active, size=experts + _VISIT_SLACK, fill_value=experts
-    )
-    visit_expert = visit_expert.astype(jnp.int32)
-    counts = jnp.concatenate([counts, jnp.zeros((1,), jnp.int32)])
-    first = jnp.concatenate([first, jnp.zeros((1,), jnp.int32)])
-    return (
-        order // topk,
-        slab_row.reshape(tokens, topk),
-        visit_expert,
-        first[visit_expert],
-        counts[visit_expert],
-        jnp.sum(active, dtype=jnp.int32),
-    )
 
 
 def _scale_blocks(scale, experts: int, n_cols: int) -> int | None:
@@ -172,16 +120,15 @@ def _scratch_vmem_bytes(
     info,
 ) -> int:
     """Exact static Pallas VMEM scratch bytes declared in ``grid_spec``."""
+    del act_mode  # w4a8 only
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     n_act = _LOOKAHEAD + 1
     lane_blocks = h // _LANES
     scale_window = tile_rows // _LANES + 1
-    has_act_scale = act_mode == "w4a8"
-    act_dtype = FP8 if has_act_scale else BF16
 
     return (
-        t((n_act, tile_rows, lane_blocks, _LANES), act_dtype)
-        + (t((n_act, scale_window, _LANES), F32) if has_act_scale else 0)
+        t((n_act, tile_rows, lane_blocks, _LANES), FP8)
+        + t((n_act, scale_window, _LANES), F32)
         + t((2, tile_rows, lane_blocks, _LANES), BF16)
         + t((nb, h // _PACK4, 2 * i), jnp.uint32)
         + t((nb, i // _PACK4, h), jnp.uint32)
@@ -209,8 +156,7 @@ def _vmem_plan(
 ) -> int | None:
     """Estimated VMEM bytes (scratch + peak body live values), or ``None``."""
     t = functools.partial(all_reduce.tiled_bytes, info=info)
-    has_act_scale = act_mode == "w4a8"
-    act_dtype = FP8 if has_act_scale else BF16
+    act_dtype = FP8
     scratch_bytes = _scratch_vmem_bytes(
         tile_rows=tile_rows,
         h=h,
@@ -260,8 +206,7 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
     topk_weights,
     topk_ids,
     *,
-    shared_gate_weight=None,
-    act_mode: ActMode = "w4a16",
+    act_mode: ActMode = "w4a8",
     nb: int = 4,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
 ) -> str | None:
@@ -269,8 +214,8 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
     info = pltpu.get_tpu_info()
     if info.num_cores != 1 or not info.is_matmul_supported(FP8, FP8):
         return "needs a single-core TPU with native FP8 x FP8 matmul (TPU v7x+)"
-    if act_mode not in ("w4a16", "w4a8"):
-        return f"unsupported act_mode={act_mode!r}"
+    if act_mode != "w4a8":
+        return f"unsupported act_mode={act_mode!r} (only w4a8 is implemented)"
     if nb < 2:
         return f"nb={nb} < 2"
     if w2_n_chunk <= 0 or w2_n_chunk % _PAIR_COLS != 0:
@@ -325,13 +270,6 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
         return f"incompatible shared_w1_scale shape {tuple(shared_w1_scale.shape)}"
     if not _valid_shared_scale(shared_w2_scale, h):
         return f"incompatible shared_w2_scale shape {tuple(shared_w2_scale.shape)}"
-    if shared_gate_weight is not None and (
-        shared_gate_weight.ndim not in (1, 2)
-        or math.prod(shared_gate_weight.shape) != h
-        or shared_gate_weight.dtype not in (BF16, F32)
-    ):
-        return "incompatible shared_gate_weight shape or dtype"
-
     b13 = _scale_blocks(w1_scale, experts, 2 * i)
     b2 = _scale_blocks(w2_scale, experts, h)
     min_block = max(_LANES, packed_row_tile)
@@ -405,8 +343,7 @@ def can_use_fused_moe_prefill_nvfp4(
     topk_weights,
     topk_ids,
     *,
-    shared_gate_weight=None,
-    act_mode: ActMode = "w4a16",
+    act_mode: ActMode = "w4a8",
     nb: int = 4,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
 ) -> bool:
@@ -424,7 +361,6 @@ def can_use_fused_moe_prefill_nvfp4(
             shared_w2_scale,
             topk_weights,
             topk_ids,
-            shared_gate_weight=shared_gate_weight,
             act_mode=act_mode,
             nb=nb,
             w2_n_chunk=w2_n_chunk,
@@ -445,28 +381,25 @@ def build_expert_kernel_nvfp4(
     tokens: int,
     routes: int,
     tile_rows: int,
-    act_mode: ActMode = "w4a16",
+    act_mode: ActMode = "w4a8",
     nb: int = 4,
-    rung_rows: int | None = None,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
 ):
-    """Build the per-rank NVFP4 routed + online-FP8 shared expert Pallas call."""
-    if act_mode not in ("w4a16", "w4a8"):
-        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected w4a16 or w4a8")
+    """Build the per-rank NVFP4 routed + FP8 shared expert Pallas call."""
+    if act_mode != "w4a8":
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected w4a8")
     if w2_n_chunk <= 0 or w2_n_chunk % _PAIR_COLS != 0:
         raise ValueError(f"w2_n_chunk={w2_n_chunk} must be a positive multiple of 256")
 
-    has_act_scale = act_mode == "w4a8"
-    act_dtype = FP8 if has_act_scale else BF16
+    act_dtype = FP8
     n_act = _LOOKAHEAD + 1
     window = tile_rows + _LANES
     scale_window = tile_rows // _LANES + 1
-    n_rungs = _TILE_RUNGS if rung_rows is None else tile_rows // rung_rows
+    n_rungs = _TILE_RUNGS
     rungs = [tile_rows * (r + 1) // n_rungs for r in range(n_rungs)]
     lane_blocks = h // _LANES
     lhs_from_words = (
-        has_act_scale
-        and lane_blocks % 4 == 0
+        lane_blocks % 4 == 0
         and tile_rows % (4 * n_rungs * 8) == 0
         and math.gcd(lane_blocks, 32) <= 16
     )
@@ -480,20 +413,15 @@ def build_expert_kernel_nvfp4(
 
     shared = experts
     slab_rows = routes + tokens + tile_rows
-    scale_rows = (_cdiv(slab_rows, _LANES) + 1) if has_act_scale else 0
+    scale_rows = _cdiv(slab_rows, _LANES) + 1
     token_rows = _cdiv(routes, _LANES) * _LANES + window
 
     def kernel(*refs):
         refs = list(refs)
         visit_expert, visit_start, visit_rows, num_visits = refs[:4]
         k0 = 4
-        if has_act_scale:
-            x_hbm, row_scale_hbm, row_token_hbm = refs[k0 : k0 + 3]
-            k0 += 3
-        else:
-            x_hbm, row_token_hbm = refs[k0 : k0 + 2]
-            row_scale_hbm = None
-            k0 += 2
+        x_hbm, row_scale_hbm, row_token_hbm = refs[k0 : k0 + 3]
+        k0 += 3
         w1_hbm, w2_hbm, w1_scale_hbm, w2_scale_hbm = refs[k0 : k0 + 4]
         k0 += 4
         (
@@ -505,12 +433,8 @@ def build_expert_kernel_nvfp4(
         k0 += 4
         slab_hbm = refs[k0]
         k0 += 1
-        act_vmem = refs[k0]
-        k0 += 1
-        act_scale_vmem = None
-        if has_act_scale:
-            act_scale_vmem = refs[k0]
-            k0 += 1
+        act_vmem, act_scale_vmem = refs[k0 : k0 + 2]
+        k0 += 2
         (
             out_vmem,
             w1_ring,
@@ -630,7 +554,6 @@ def build_expert_kernel_nvfp4(
                 window_copy(tile_start(v, t), slot).wait()
 
         def scale_copy(start, slot):
-            assert row_scale_hbm is not None and act_scale_vmem is not None
             return pltpu.make_async_copy(
                 row_scale_hbm.at[pl.ds(start // _LANES, scale_window)],
                 act_scale_vmem.at[slot],
@@ -668,8 +591,7 @@ def build_expert_kernel_nvfp4(
             def _():
                 gather_routed()
 
-            if has_act_scale:
-                scale_copy(start, slot).start()
+            scale_copy(start, slot).start()
 
         def wait_tile(v, t, slot):
             routed_n = _cdiv(tile_live(v, t), _GATHER_UNROLL) * _GATHER_UNROLL
@@ -679,8 +601,7 @@ def build_expert_kernel_nvfp4(
                 act_vmem.at[slot, pl.ds(0, n)],
                 act_sems.at[slot],
             ).wait()
-            if has_act_scale:
-                scale_copy(tile_start(v, t), slot).wait()
+            scale_copy(tile_start(v, t), slot).wait()
 
         def out_copy(start, parity, n):
             return pltpu.make_async_copy(
@@ -804,11 +725,7 @@ def build_expert_kernel_nvfp4(
 
             def compute_routed(rows):
                 act = build_lhs(rows)
-                if has_act_scale:
-                    assert act_scale_vmem is not None
-                    act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
-                else:
-                    act_scale = None
+                act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
                 acc1 = None
                 for b in range(b13):
                     wb1 = pltpu.bitcast(
@@ -831,7 +748,7 @@ def build_expert_kernel_nvfp4(
                     w1s=None,
                     act_fn="silu",
                     w1b=None,
-                    requantize=has_act_scale,
+                    requantize=True,
                 )
                 half = lane_blocks // 2
                 for par in range(2):
@@ -876,54 +793,26 @@ def build_expert_kernel_nvfp4(
                             )
 
             def compute_shared(rows):
-                # Shared-expert quantization and rounding contract:
-                # Match the TP-chain FP8 shared-expert path operation-for-operation.
-                # In w4a16, quantize each BF16 activation row dynamically to FP8
-                # via quantize_block(..., axis=1), accumulate the FP8xFP8 matmul in
-                # F32, multiply by the row and channel scales, round to BF16 before
-                # SiLU*up, and dynamically requantize the BF16 intermediate per row
-                # for the down projection. In w4a8, reuse the pre-quantized FP8
-                # input activations and scales directly.
-                if has_act_scale:
-                    assert act_scale_vmem is not None
-                    act_fp8 = build_lhs(rows)
-                    act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
-                    gu = lax.dot_general(
-                        # pyrefly: ignore[bad-argument-type]
-                        act_fp8,
-                        shared_w1_vmem[...],
-                        DN,
-                        preferred_element_type=F32,
-                    )
-                    mid_q, mid_scale = _intermediate_rows(
-                        gu,
-                        act_scale,
-                        i_s,
-                        w1s=shared_w1_scale_vmem[...],
-                        act_fn="silu",
-                        w1b=None,
-                        requantize=True,
-                    )
-                    assert mid_scale is not None
-                else:
-                    act_bf16 = build_lhs(rows)
-                    sxq, sxs = quantize_block(act_bf16, axis=1, target_dtype=FP8)
-                    sxs = sxs.astype(F32)
-                    gu = lax.dot_general(
-                        sxq,
-                        shared_w1_vmem[...],
-                        DN,
-                        preferred_element_type=F32,
-                    )
-                    gu_bf16 = (gu * sxs * shared_w1_scale_vmem[...]).astype(BF16)
-                    mid_bf16 = (
-                        jax.nn.silu(gu_bf16[:, :i_s].astype(F32)).astype(BF16)
-                        * gu_bf16[:, i_s:]
-                    )
-                    mid_q, mid_scale = quantize_block(
-                        mid_bf16, axis=1, target_dtype=FP8
-                    )
-                    mid_scale = mid_scale.astype(F32)
+                # Reuse the pre-quantized FP8 input activations and scales.
+                act_fp8 = build_lhs(rows)
+                act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
+                gu = lax.dot_general(
+                    # pyrefly: ignore[bad-argument-type]
+                    act_fp8,
+                    shared_w1_vmem[...],
+                    DN,
+                    preferred_element_type=F32,
+                )
+                mid_q, mid_scale = _intermediate_rows(
+                    gu,
+                    act_scale,
+                    i_s,
+                    w1s=shared_w1_scale_vmem[...],
+                    act_fn="silu",
+                    w1b=None,
+                    requantize=True,
+                )
+                assert mid_scale is not None
 
                 half = lane_blocks // 2
                 for par in range(2):
@@ -986,13 +875,10 @@ def build_expert_kernel_nvfp4(
                 out_wait(par, n)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
-    n_in = 11 if has_act_scale else 10
+    n_in = 11
     scratch: list[Any] = [
-        pltpu.VMEM((n_act, tile_rows, lane_blocks, _LANES), act_dtype)
-    ]
-    if has_act_scale:
-        scratch.append(pltpu.VMEM((n_act, scale_window, _LANES), F32))
-    scratch += [
+        pltpu.VMEM((n_act, tile_rows, lane_blocks, _LANES), act_dtype),
+        pltpu.VMEM((n_act, scale_window, _LANES), F32),
         pltpu.VMEM((2, tile_rows, lane_blocks, _LANES), BF16),
         pltpu.VMEM((nb, h // _PACK4, 2 * i), jnp.uint32),
         pltpu.VMEM((nb, i // _PACK4, h), jnp.uint32),
@@ -1009,9 +895,7 @@ def build_expert_kernel_nvfp4(
         pltpu.VMEM((1, h), F32),
         pltpu.SemaphoreType.DMA(()),
     ]
-    tag = f"{act_mode}-nb{nb}-nc{n_chunk}" + (
-        "" if rung_rows is None else f"-r{rung_rows}"
-    )
+    tag = f"{act_mode}-nb{nb}-nc{n_chunk}"
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1050,26 +934,62 @@ def fused_moe_prefill_nvfp4(
     axis_name,
     expert_start=None,
     routed_scale: float = 1.0,
-    act_mode: ActMode = "w4a16",
+    act_mode: ActMode = "w4a8",
     nb: int = 4,
     tile_min: int = 4096,
     flat: bool = True,
-    tall_rung_rows: int | None = None,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
+    x_q=None,
+    x_scale=None,
+    scatter: bool = False,
+    core_major: bool = False,
+    rank=None,
+    rs_table=None,
+    cs_table=None,
 ):
-    """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR).
+    """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR/RS).
 
     Call inside ``jax.shard_map(..., mesh=mesh)`` over ``axis_name``. Under
     ``EP2 x TP4``, pass ``expert_start = ep_rank * E_local``: non-local routes
     are filtered out on each rank, every rank computes its ``1 / N_ranks`` TP
     slice of ``shared_experts`` once, ``routed_scale`` scales only routed
     experts, and one ``reduce-scatter + all-gather`` sums everything across
-    ``axis_name``.
+    ``axis_name`` (or drops the trailing ``all-gather`` when ``scatter=True``
+    for ``TPU_PREFILL_SEQ_PARALLEL``). ``shared_gate_weight`` must be ``None``.
     """
-    if act_mode not in ("w4a16", "w4a8"):
-        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected w4a16 or w4a8")
-    if x.dtype != BF16:
-        raise ValueError(f"Expected bfloat16 activations, got {x.dtype}")
+    if core_major and not scatter:
+        raise ValueError(
+            "core-major rows are only reduce-scattered back to their cores"
+        )
+    if rs_table is not None and (not core_major or rank is None):
+        raise ValueError("the rotated reduce-scatter needs core-major rows and a rank")
+    if act_mode != "w4a8":
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected w4a8")
+    if shared_gate_weight is not None:
+        raise ValueError("shared_gate_weight is not supported")
+    if (x_q is None) != (x_scale is None):
+        raise ValueError("x_q and x_scale must be provided together")
+    if x_q is None:
+        if x is None:
+            raise ValueError("x is required when x_q is not provided")
+        if x.dtype != BF16:
+            raise ValueError(f"Expected bfloat16 activations, got {x.dtype}")
+        tokens, h = x.shape
+    else:
+        assert x_scale is not None
+        if x_q.dtype != FP8 or x_q.ndim != 3 or x_q.shape[2] != _LANES:
+            raise ValueError(
+                f"Expected x_q [T, H // {_LANES}, {_LANES}] float8_e4m3fn, "
+                f"got {x_q.shape} {x_q.dtype}"
+            )
+        tokens, h = x_q.shape[0], x_q.shape[1] * x_q.shape[2]
+        if x_scale.shape != (tokens,) or x_scale.dtype != F32:
+            raise ValueError(
+                f"Expected x_scale ({tokens},) float32, "
+                f"got {x_scale.shape} {x_scale.dtype}"
+            )
+        if x is not None and x.dtype != BF16:
+            raise ValueError(f"Expected bfloat16 activations, got {x.dtype}")
     if w1.dtype != FP4 or w2.dtype != FP4:
         raise ValueError(
             f"Expected float4_e2m1fn routed weights, got {w1.dtype}, {w2.dtype}"
@@ -1082,7 +1002,6 @@ def fused_moe_prefill_nvfp4(
             f"{shared_w1.dtype}, {shared_w2.dtype}"
         )
 
-    tokens, h = x.shape
     experts, _, two_i = w1.shape
     i = two_i // 2
     i_s = shared_w2.shape[0]
@@ -1096,7 +1015,6 @@ def fused_moe_prefill_nvfp4(
         )
 
     tile_rows = tile_rows_for(tokens, tile_min)
-    rung_rows = tall_rung_rows if tile_rows > 128 else None
     call, scale_rows, token_rows = build_expert_kernel_nvfp4(
         experts=experts,
         h=h,
@@ -1109,20 +1027,8 @@ def fused_moe_prefill_nvfp4(
         tile_rows=tile_rows,
         act_mode=act_mode,
         nb=nb,
-        rung_rows=rung_rows,
         w2_n_chunk=w2_n_chunk,
     )
-
-    x_clean = None
-    if act_mode == "w4a16" or shared_gate_weight is not None:
-        # A padded row (no routed weight) may hold garbage, and its routes fall
-        # back to the token's shared row with coefficient 0, so a NaN there
-        # would survive as NaN * 0: zero it. A real row keeps its NaN / inf, as
-        # moe_tp_decode's _tp_chain does, so a NaN canary still surfaces (in
-        # "w4a8" the FP8 row quantization zeroes non-finite rows).
-        padded = jnp.all(topk_weights == 0, axis=-1, keepdims=True)
-        row_finite = jnp.all(jnp.isfinite(x), axis=-1, keepdims=True)
-        x_clean = jnp.where(~padded | row_finite, x, jnp.zeros_like(x))
 
     route_valid = topk_weights != 0
     if expert_start is not None:
@@ -1131,34 +1037,23 @@ def fused_moe_prefill_nvfp4(
         route_valid = route_valid & local
         topk_ids = jnp.where(local, topk_ids, 0)
 
-    if act_mode == "w4a8":
+    if x_q is None:
+        assert x is not None
         x_q, x_scale = _quantize_rows(x, FP8)
-        (
-            row_token,
-            slab_row,
-            sorted_scale,
-            visit_expert,
-            visit_start,
-            visit_rows,
-            routed_visits,
-            _,  # per-row routing weight; only returned with route_coeff
-        ) = _routing_plan(topk_ids, route_valid, experts, x_scale)
-        # pyrefly: ignore[bad-argument-type]
-        row_scale = jnp.concatenate([sorted_scale, x_scale])
-        row_scale = jnp.pad(row_scale, (0, scale_rows * _LANES - row_scale.shape[0]))
-        x_in = x_q
-    else:
-        assert x_clean is not None
-        (
-            row_token,
-            slab_row,
-            visit_expert,
-            visit_start,
-            visit_rows,
-            routed_visits,
-        ) = _routing_plan_ids(topk_ids, route_valid, experts)
-        row_scale = None
-        x_in = x_clean.reshape(tokens, h // _LANES, _LANES)
+    assert x_scale is not None
+    (
+        row_token,
+        slab_row,
+        sorted_scale,
+        visit_expert,
+        visit_start,
+        visit_rows,
+        routed_visits,
+        _,  # per-row routing weight; only returned with route_coeff
+    ) = _routing_plan(topk_ids, route_valid, experts, x_scale)
+    # pyrefly: ignore[bad-argument-type]
+    row_scale = jnp.concatenate([sorted_scale, x_scale])
+    row_scale = jnp.pad(row_scale, (0, scale_rows * _LANES - row_scale.shape[0]))
 
     visit_expert = visit_expert.at[routed_visits].set(experts)
     visit_start = visit_start.at[routed_visits].set(routes)
@@ -1171,11 +1066,10 @@ def fused_moe_prefill_nvfp4(
         visit_start,
         visit_rows,
         n_vis,
-        x_in,
+        x_q,
+        row_scale.reshape(-1, _LANES),
+        row_token,
     ]
-    if row_scale is not None:
-        args.append(row_scale.reshape(-1, _LANES))
-    args.append(row_token)
 
     w1_s4d = w1_scale[:, :, None, :] if w1_scale.ndim == 3 else w1_scale
     w2_s4d = w2_scale[:, :, None, :] if w2_scale.ndim == 3 else w2_scale
@@ -1199,25 +1093,25 @@ def fused_moe_prefill_nvfp4(
     if routed_scale != 1.0:
         coeff = coeff * routed_scale
 
-    if shared_gate_weight is None:
-        gate = jnp.ones((tokens, 1), F32)
-    else:
-        assert x_clean is not None
-        gate = jax.nn.sigmoid(
-            jnp.dot(
-                x_clean,
-                shared_gate_weight.reshape(h, 1).astype(x_clean.dtype),
-                preferred_element_type=F32,
-            )
-        )
+    gate = jnp.ones((tokens, 1), F32)
     shared_row = routes + jnp.arange(tokens, dtype=jnp.int32)[:, None]
     slab_row = jnp.where(route_valid, slab_row, shared_row)
+    slab_row = jnp.concatenate([slab_row, shared_row], 1)
+    coeff = jnp.concatenate([coeff, gate], 1)
+    if core_major:
+        ranks = lax.axis_size(axis_name)
+        slab_row = prefill_v2.in_token_order(slab_row, ranks)
+        coeff = prefill_v2.in_token_order(coeff, ranks)
     return prefill_v2.combine(
         slab,
-        jnp.concatenate([slab_row, shared_row], 1),
-        jnp.concatenate([coeff, gate], 1),
+        slab_row,
+        coeff,
         axis_name,
         flat=flat,
+        scatter=scatter,
+        rank=rank,
+        rs_table=rs_table,
+        cs_table=cs_table,
     )
 
 

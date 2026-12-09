@@ -57,9 +57,13 @@ _MARGIN_S = 0.030
 def prefill_tokens(scheduler: Any, scheduler_output: Any) -> int:
     """Tokens of the step that belong to prompts. Read right after the step is
     scheduled, when each request's computed tokens include this step's."""
+    scheduled = scheduler_output.num_scheduled_tokens
+    if not scheduled:
+        return 0
     total = 0
-    for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
-        request = scheduler.requests.get(req_id)
+    requests = scheduler.requests
+    for req_id, num_tokens in scheduled.items():
+        request = requests.get(req_id)
         if request is None:
             continue
         if request.num_computed_tokens - num_tokens < request.num_prompt_tokens:
@@ -72,22 +76,33 @@ class StepTimes:
 
     def __init__(self):
         self._samples: dict[int, deque[float]] = {}
+        self._expected_cache: dict[int, float] = {}
 
     @staticmethod
     def bucket(num_tokens: int) -> int:
         return num_tokens // _BUCKET_TOKENS
 
     def add(self, num_tokens: int, seconds: float) -> None:
-        self._samples.setdefault(
-            self.bucket(num_tokens), deque(maxlen=_SAMPLES_PER_BUCKET)
-        ).append(seconds)
+        b = num_tokens // _BUCKET_TOKENS
+        self._expected_cache.pop(b, None)
+        samples = self._samples.get(b)
+        if samples is None:
+            samples = deque(maxlen=_SAMPLES_PER_BUCKET)
+            self._samples[b] = samples
+        samples.append(seconds)
 
     def expected(self, num_tokens: int) -> float | None:
-        samples = self._samples.get(self.bucket(num_tokens))
+        b = num_tokens // _BUCKET_TOKENS
+        cached = self._expected_cache.get(b)
+        if cached is not None:
+            return cached
+        samples = self._samples.get(b)
         if samples is None or len(samples) < _MIN_SAMPLES:
             return None
         ordered = sorted(samples)
-        return ordered[int(_QUANTILE * (len(ordered) - 1))]
+        val = ordered[int(_QUANTILE * (len(ordered) - 1))]
+        self._expected_cache[b] = val
+        return val
 
 
 @dataclasses.dataclass
