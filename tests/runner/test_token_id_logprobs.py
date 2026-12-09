@@ -284,7 +284,9 @@ def test_sample_tokens_mixed_batch_topk_and_logprob_token_ids():
     runner = _sample_tokens_runner(
         [logits],
         [2],
-        model_config=SimpleNamespace(max_logprobs=model_max_lp),
+        model_config=SimpleNamespace(
+            max_logprobs=model_max_lp, logprobs_mode="raw_logprobs"
+        ),
     )
     runner.input_batch.max_num_logprobs = batch_max_lp
     runner.input_batch.num_logprobs = {"r1": batch_max_lp}
@@ -322,7 +324,9 @@ def test_sample_tokens_max_logprobs_negative_rejects_mixed_topk_request():
     runner = _sample_tokens_runner(
         [logits],
         [2],
-        model_config=SimpleNamespace(max_logprobs=-1),
+        model_config=SimpleNamespace(
+            max_logprobs=-1, logprobs_mode="raw_logprobs"
+        ),
     )
     runner.input_batch.max_num_logprobs = 3
     runner.input_batch.num_logprobs = {"r1": 3}
@@ -337,7 +341,9 @@ def test_sample_tokens_max_logprobs_negative_rejects_mixed_topk_request():
     runner_ok = _sample_tokens_runner(
         [logits],
         [2],
-        model_config=SimpleNamespace(max_logprobs=-1),
+        model_config=SimpleNamespace(
+            max_logprobs=-1, logprobs_mode="raw_logprobs"
+        ),
     )
     runner_ok.input_batch.max_num_logprobs = 0
     runner_ok.input_batch.num_logprobs = {"r1": 0}
@@ -457,7 +463,9 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
         num_tokens_paddings=[16, 32, 64, 128],
         max_num_reqs=16,
         device=torch.device("cpu"),
-        model_config=SimpleNamespace(max_logprobs=max_lp),
+        model_config=SimpleNamespace(
+            max_logprobs=max_lp, logprobs_mode="raw_logprobs"
+        ),
         speculative_config=SimpleNamespace(num_speculative_tokens=2),
         _precompile_timed=lambda _name: contextlib.nullcontext(),
         _dummy_logits=lambda n: torch.zeros((n, 8)),
