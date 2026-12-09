@@ -71,13 +71,13 @@ def _row_positions(
     Without `num_seqs`, requires `query_start_loc` (`shape [max_num_seqs + 1]`)
     to be monotonically non-decreasing across all slots (empty trailing slots
     repeat the last offset, as padded by `TPUModelRunner`) so intervals are
-    disjoint. When `num_seqs` is given, slots `>= num_seqs` are ignored, the
-    same contract as `token_seq_ids`. Uses a `[T, S]` interval membership mask
-    instead of `jnp.searchsorted` (which lowers to an HLO `while` loop). Padded
-    tokens index past the last active interval (`seq_id = 0`, `valid = False`)
-    so gathers stay in bounds and every caller masks them out the same way.
-    Shared by the sharded and unsharded writers so they cannot drift into two
-    different notions of where a row belongs.
+    disjoint. When `num_seqs` is given, slots `>= num_seqs` are ignored. Uses a
+    `[T, S]` interval membership mask instead of `jnp.searchsorted` (which
+    lowers to an HLO `while` loop). Padded tokens index past the last active
+    interval (`seq_id = 0`, `valid = False`) so gathers stay in bounds and
+    every caller masks them out the same way. Shared by the sharded and
+    unsharded writers so they cannot drift into two different notions of where
+    a row belongs.
     """
     if seq_lens.shape[0] != query_start_loc.shape[0] - 1:
         raise ValueError(

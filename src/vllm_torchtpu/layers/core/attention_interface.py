@@ -981,7 +981,7 @@ def sparse_mla_write_kv_shard(
     dcp_size: int = 1,
     interleave_size: int = 1,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
-    num_seqs: jax.Array | None = None,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Write one step's latents into this shard's nope and rope caches.
 

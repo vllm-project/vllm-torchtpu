@@ -616,6 +616,46 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         # Positive control: a different scatter modulus moves the padding rows.
         self.assertFalse(np.array_equal(got(windows, total_pages + 1), want))
 
+    def test_capped_window_indices_ignore_stale_trailing_cu_q_lens(self):
+        """`prepare_capped_window_indices` ignores stale tail slots with `num_seqs`."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("Mosaic kernel requires a TPU")
+        rng = np.random.default_rng(123)
+        page_size, total_pages, pages_per_seq = 256, 2085, 256
+        num_tokens, chunk, topk, cap = 16, 16, 512, 512
+        max_num_seqs, live_seqs = 4, 2
+        page_table = jnp.asarray(
+            rng.integers(0, total_pages, size=max_num_seqs * pages_per_seq), jnp.int32
+        )
+        # Slots 0..1 cover [0, 4) and [4, 10); slots 2..3 hold stale overlapping
+        # intervals [10, 2) and [2, 8) that corrupt tokens 2..7 if not masked.
+        stale_cu = jnp.array([0, 4, 10, 2, 8], jnp.int32)
+        clean_cu = jnp.array([0, 4, 10, 10, 10], jnp.int32)
+        logical = rng.integers(0, pages_per_seq * page_size, size=(num_tokens, topk))
+        topk_idx = jnp.asarray(logical, jnp.int32)
+        got = sparse_mla.prepare_capped_window_indices(
+            topk_idx,
+            page_table,
+            stale_cu,
+            jnp.int32(1),
+            chunk_size=chunk,
+            topk_cap=cap,
+            page_size=page_size,
+            total_num_pages=total_pages,
+            num_seqs=jnp.int32(live_seqs),
+        )
+        ref = sparse_mla.prepare_capped_window_indices(
+            topk_idx,
+            page_table,
+            clean_cu,
+            jnp.int32(1),
+            chunk_size=chunk,
+            topk_cap=cap,
+            page_size=page_size,
+            total_num_pages=total_pages,
+        )
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
     @parameterized.product(
         (
             # Decode buckets (MTP 3: q=4 per request) and a mixed step.

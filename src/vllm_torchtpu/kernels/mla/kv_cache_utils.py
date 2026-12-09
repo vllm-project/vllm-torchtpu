@@ -27,9 +27,7 @@ from torch_tpu._internal.pallas import pallas
 
 from vllm_torchtpu.kernels.mla.ragged_addressing import (
     _row_positions,
-)
-from vllm_torchtpu.kernels.mla.ragged_addressing import (
-    token_seq_ids as token_seq_ids,
+    token_seq_ids,  # noqa: F401
 )
 
 # Both layouts store a token as 32-bit words: the native SparseCore cache holds
