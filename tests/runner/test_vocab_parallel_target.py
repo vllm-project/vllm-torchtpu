@@ -545,22 +545,31 @@ def test_verify_rows_trim_is_exact(tp_group, synthetic, uniform_slice):
         )
 
 
-def test_real_acceptance_runs_one_more_exchange(tp_group):
-    """Collectives of one 160-token-like chunk: the statistics all-gather,
-    ten radix rounds at 3 bits, the draft-probability all-reduce (real
-    acceptance only) and the pair all-gather."""
+def test_verify_exchanges_by_acceptance_mode(tp_group):
+    """Collectives of one 160-token-like chunk. Real acceptance: the
+    statistics all-gather of every row, ten radix rounds at 3 bits, the
+    draft-probability all-reduce and the pair all-gather. Synthetic
+    acceptance: one all-gather of each request's one row (statistics and
+    candidate columns) and one all-reduce of the candidates' masses."""
     vocab = 4 * 64
     logits, md, temps, top_p = _chunk([K] * 9, 1, vocab)
     uniforms = _uniforms(md, vocab, 1)
     rows = md.target_logits_indices.shape[0] + md.bonus_logits_indices.shape[0]
     slots = md.target_logits_indices.shape[0]
+    reqs = md.bonus_logits_indices.shape[0]
+    n = vpv.TOPP_PROB_COLUMNS + vpv.TOPP_RACE_COLUMNS
     for synthetic in (True, False):
         sim = tp_group(4)
         _on_shards(sim, logits, md, temps, top_p, uniforms, synthetic)
-        expected = [("all_gather", (rows, 4))] + [("all_reduce", (7, rows))] * 10
-        if not synthetic:
+        if synthetic:
+            expected = [
+                ("all_gather", (reqs, 4 + 3 * n)),
+                ("all_reduce", (4 * n, reqs)),
+            ]
+        else:
+            expected = [("all_gather", (rows, 4))] + [("all_reduce", (7, rows))] * 10
             expected.append(("all_reduce", (2, slots)))
-        expected.append(("all_gather", (rows, 2)))
+            expected.append(("all_gather", (rows, 2)))
         assert sim.calls == expected
 
 

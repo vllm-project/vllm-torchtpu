@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Non-greedy speculative verify on this rank's vocabulary shard.
 
 With ``TPU_SAMPLER_VOCAB_PARALLEL_TARGET`` the target LM head returns each
@@ -23,6 +35,15 @@ own uniform, the same one on every rank, and the race over the union of the
 shards is the full-vocabulary race. The accept decisions and the output
 assembly are the rejection sampler's (`rejection_sampler.accepted_drafts`,
 `rejection_sampler.assemble_rejection_output`).
+
+Under synthetic acceptance no draft's target probability is read, so the accept
+decisions come first and each request samples one row, its first rejected
+slot's or its bonus row, in two exchanges (`sample_on_shard_exchanges`): one
+all-gather of each rank's statistics and candidate columns, one all-reduce of
+each candidate's mass strictly above its probability. A candidate is in the
+top-p set iff that mass is under top_p, the set the threshold search keeps, so
+the race over the kept candidates picks the token the threshold search and the
+race over every column pick.
 """
 
 from __future__ import annotations
@@ -146,6 +167,168 @@ def race_on_shard(
     return vocab_parallel_max_argmax(residual / (exp_noise + tiny), info)
 
 
+# The columns each rank sends to the two-exchange top-p (sample_on_shard_exchanges):
+# its TOPP_PROB_COLUMNS most probable columns, which hold all of the rank's
+# top-p set whenever the last of them is outside it, and its TOPP_RACE_COLUMNS
+# best race scores, which hold the rank's best kept column whenever one of them
+# is kept.
+TOPP_PROB_COLUMNS = 8
+TOPP_RACE_COLUMNS = 4
+
+
+def _top_columns(x: torch.Tensor, k: int) -> torch.Tensor:
+    """The columns of the k largest entries of each row of ``x``, largest
+    first, ties to the lowest column: k row maxima, each masking its column
+    out of the next (a sort-based top-k over a shard's width is far slower on
+    TPU)."""
+    column = torch.arange(x.shape[-1], device=x.device).unsqueeze(0)
+    picked = []
+    for _ in range(k):
+        index = torch.argmax(x, dim=-1, keepdim=True)
+        picked.append(index)
+        x = torch.where(column == index, float("-inf"), x)
+    return torch.cat(picked, dim=-1)
+
+
+def sample_on_shard_exchanges(
+    logits: torch.Tensor,
+    divisor: torch.Tensor,
+    top_p: torch.Tensor,
+    excluded: torch.Tensor,
+    is_greedy: torch.Tensor,
+    u: torch.Tensor,
+    vocab_start: torch.Tensor,
+    num_org_local: int,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One token a row from this rank's [rows, V/tp] logit shard in two
+    exchanges; the token `sample_on_shard`'s threshold search and race pick on
+    the same uniforms, the same on every rank.
+
+    Exchange 1 (all-gather) carries each rank's softmax statistics, its raw
+    (max, id) pair and, for each of its candidate columns (TOPP_PROB_COLUMNS
+    most probable, TOPP_RACE_COLUMNS best race scores p / E over its columns
+    other than ``excluded``), the scaled logit, the uniform and the global id.
+    Exchange 2 (all-reduce) sums, for each candidate of every rank, the mass of
+    the rank's columns strictly above the candidate's probability. A column is
+    in the top-p set {p >= t*} iff the mass strictly above it is under top_p,
+    so each candidate's membership is the threshold search's, evaluated with
+    the same sums. The token is the best race score among the kept candidates
+    other than ``excluded``, ties to the lowest id; a greedy row, and a row
+    with no such candidate (no mass left), takes the raw argmax.
+
+    That is the race over the whole kept set unless some rank holds kept
+    columns past both of its lists: its last most probable candidate is kept,
+    none of its race candidates is, and its last race score is at least the
+    winner's. Such a row keeps the best kept candidate; the second return
+    value flags it (bool [rows]).
+
+    ``u`` is this rank's [rows, V/tp] uniform columns.
+    """
+    from vllm.distributed import (
+        tensor_model_parallel_all_gather,
+        tensor_model_parallel_all_reduce,
+    )
+
+    f32 = torch.float32
+    tiny = torch.finfo(f32).tiny
+    rows, width = logits.shape
+    device = logits.device
+    n_prob, n_race = TOPP_PROB_COLUMNS, TOPP_RACE_COLUMNS
+    n = n_prob + n_race
+    scaled = logits.to(f32) / divisor.unsqueeze(-1)
+    raw = logits
+    column = torch.arange(width, device=device).unsqueeze(0)
+    real = column < num_org_local
+    if num_org_local < width:
+        scaled = torch.where(real, scaled, float("-inf"))
+        raw = torch.where(real, raw, float("-inf"))
+
+    local_max = scaled.amax(dim=-1)
+    local_e = torch.exp(scaled - local_max.unsqueeze(-1))
+    local_sum = torch.sum(local_e, dim=-1)
+    local_sum = torch.where(local_max == float("-inf"), 0.0, local_sum)
+    raw_idx = torch.argmax(raw, dim=-1, keepdim=True)
+    raw_max = torch.gather(raw, -1, raw_idx).to(f32)
+
+    u = torch.clamp(u, min=tiny, max=1.0 - torch.finfo(f32).eps)
+    open_race = real & (column != (excluded - vocab_start).unsqueeze(-1))
+    # (the race score up to the row's positive factor exp(local max - row max)
+    # / row sum, so each rank orders its columns as the race does)
+    race_local = torch.where(open_race, local_e / (-torch.log(u) + tiny), -1.0)
+    prob_cols = _top_columns(scaled, n_prob)
+    race_cols = _top_columns(race_local, n_race)
+    cols = torch.cat([prob_cols, race_cols], dim=-1)
+    open_cand = torch.cat(
+        [
+            torch.gather(real.expand(rows, width), -1, prob_cols),
+            torch.gather(race_local, -1, race_cols) >= 0.0,
+        ],
+        dim=-1,
+    )
+    cand_z = torch.where(open_cand, torch.gather(scaled, -1, cols), float("-inf"))
+    payload = torch.cat(
+        [
+            local_max.unsqueeze(-1),
+            local_sum.unsqueeze(-1),
+            raw_max,
+            (raw_idx + vocab_start).to(f32),
+            cand_z,
+            torch.gather(u, -1, cols),
+            (cols + vocab_start).to(f32),
+        ],
+        dim=-1,
+    )
+    stats = tensor_model_parallel_all_gather(payload, dim=0).view(
+        tp_size, rows, 4 + 3 * n
+    )
+    row_max = stats[..., 0].amax(dim=0)
+    row_sum = torch.sum(stats[..., 1] * torch.exp(stats[..., 0] - row_max), dim=0)
+    best_rank = torch.argmax(stats[..., 2], dim=0, keepdim=True)
+    raw_argmax = torch.gather(stats[..., 3], 0, best_rank).view(rows).to(torch.int32)
+
+    # [rows, tp, n] candidates: probability, race score, global id.
+    z = stats[..., 4 : 4 + n].transpose(0, 1)
+    cand_u = stats[..., 4 + n : 4 + 2 * n].transpose(0, 1)
+    cand_id = stats[..., 4 + 2 * n :].transpose(0, 1)
+    p = torch.exp(z - row_max.view(rows, 1, 1)) / row_sum.view(rows, 1, 1)
+    score = p / (-torch.log(cand_u) + tiny)
+
+    probs = torch.exp(scaled - row_max.unsqueeze(-1)) / row_sum.unsqueeze(-1)
+    thresholds = p.reshape(rows, tp_size * n).transpose(0, 1)
+    local_mass = torch.sum(
+        torch.where(probs > thresholds.unsqueeze(-1), probs, torch.zeros_like(probs)),
+        dim=-1,
+    )
+    mass_above = tensor_model_parallel_all_reduce(local_mass)
+    every = (top_p >= 1.0).view(rows, 1, 1)
+    kept = (
+        mass_above.transpose(0, 1).view(rows, tp_size, n) < top_p.view(rows, 1, 1)
+    ) | every
+    kept = kept & (z > float("-inf"))
+
+    open_kept = kept & (cand_id != excluded.to(f32).view(rows, 1, 1))
+    value = torch.where(open_kept, score, 0.0).view(rows, tp_size * n)
+    race_max = value.amax(dim=-1)
+    lowest = torch.where(
+        value == race_max.unsqueeze(-1),
+        cand_id.reshape(rows, tp_size * n),
+        float("inf"),
+    ).amin(dim=-1)
+    sampled = torch.where(
+        is_greedy | ~(race_max > 0), raw_argmax, lowest.to(torch.int32)
+    )
+
+    past_lists = (
+        kept[..., n_prob - 1]
+        & ~kept[..., n_prob:].any(dim=-1)
+        & (z[..., n - 1] > float("-inf"))
+        & (score[..., n - 1] >= race_max.unsqueeze(-1))
+    )
+    beyond = past_lists.any(dim=-1) & ~is_greedy & (race_max > 0)
+    return sampled, beyond
+
+
 def sample_on_shard(
     logits: torch.Tensor,
     divisor: torch.Tensor,
@@ -161,7 +344,62 @@ def sample_on_shard(
     uniforms_on_shard: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """One token a row from this rank's [rows, V/tp] logit shard; the same
-    tokens on every rank.
+    tokens on every rank (`sample_on_shard_threshold`'s).
+
+    Without ``draft_rows`` the rows take the two-exchange form
+    (`sample_on_shard_exchanges`); with them, the threshold search, whose
+    threshold also gives each draft's probability renormalised over the kept
+    set."""
+    if draft_rows is not None:
+        return sample_on_shard_threshold(
+            logits,
+            divisor,
+            top_p,
+            excluded,
+            is_greedy,
+            uniforms,
+            vocab_start,
+            num_org_local,
+            tp_size,
+            radix_bits,
+            draft_rows,
+            uniforms_on_shard,
+        )
+    width = logits.shape[-1]
+    if uniforms_on_shard:
+        u = torch.cat(list(uniforms))
+    else:
+        u = torch.cat([shard_columns(x, vocab_start, width, tp_size) for x in uniforms])
+    sampled, _ = sample_on_shard_exchanges(
+        logits,
+        divisor,
+        top_p,
+        excluded,
+        is_greedy,
+        u,
+        vocab_start,
+        num_org_local,
+        tp_size,
+    )
+    return sampled, None
+
+
+def sample_on_shard_threshold(
+    logits: torch.Tensor,
+    divisor: torch.Tensor,
+    top_p: torch.Tensor,
+    excluded: torch.Tensor,
+    is_greedy: torch.Tensor,
+    uniforms: Sequence[torch.Tensor],
+    vocab_start: torch.Tensor,
+    num_org_local: int,
+    tp_size: int,
+    radix_bits: int,
+    draft_rows: int | None = None,
+    uniforms_on_shard: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """One token a row from this rank's [rows, V/tp] logit shard by the top-p
+    threshold search; the same tokens on every rank.
 
     Each row samples p = softmax(logits / divisor) restricted to its top-p set
     with its ``excluded`` id (-1: none) left out, by the exponential race on
@@ -245,6 +483,33 @@ def sample_on_shard(
     )
     sampled = torch.where(is_greedy | ~(race_max > 0), raw_argmax, race_id)
     return sampled, target_token_probs
+
+
+def output_rows(
+    accepted: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each request's row of the verify batch ([draft slots, then one row a
+    request]) whose token `assemble_rejection_output` takes: its first
+    rejected declared slot, else its bonus row; and whether it is a slot."""
+    num_slots = segment_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = segment_ids.device
+    group = group_indices.to(torch.int64)
+    batch = torch.arange(batch_size, device=device).unsqueeze(1)
+    declared = (segment_ids.to(torch.int64).unsqueeze(0) == batch) & (
+        group.unsqueeze(0) < num_draft_tokens.to(torch.int64).unsqueeze(1)
+    )
+    rejected = declared & ~accepted.unsqueeze(0)
+    first = torch.where(rejected, group.unsqueeze(0), num_slots).amin(dim=1)
+    at_slot = first < num_slots
+    slot = torch.argmax(
+        (rejected & (group.unsqueeze(0) == first.unsqueeze(1))).to(torch.int32), dim=1
+    )
+    bonus = num_slots + torch.arange(batch_size, device=device)
+    return torch.where(at_slot, slot, bonus), at_slot
 
 
 def vocab_parallel_spec_verify(
@@ -354,10 +619,69 @@ def vocab_parallel_spec_verify(
             shard_columns(recover_u, vocab_start, width, tp_size, True)[:num_slots],
             shard_columns(bonus_u, vocab_start, width, tp_size, True),
         )
+    row_top_p = torch.cat([req_top_p[safe_segment_ids], req_top_p])
+    if synthetic_mode:
+        # The accept decisions read no target probability, so each request
+        # samples the one row whose token the output takes.
+        accepted = accepted_drafts(
+            draft_token_ids,
+            is_greedy[:num_slots],
+            draft_token_ids,
+            None,
+            accept_u,
+            group_indices,
+            synthetic_conditional_rates,
+            synthetic_mode,
+        )
+        rows, at_slot = output_rows(
+            accepted, num_draft_tokens, segment_ids, group_indices
+        )
+        width = shard_logits.shape[-1]
+        if uniform_slice:
+            u = torch.index_select(torch.cat(list(uniforms)), 0, rows)
+        else:
+            u = shard_columns(
+                torch.index_select(
+                    torch.cat([recover_u[:num_slots], bonus_u]), 0, rows
+                ),
+                vocab_start,
+                width,
+                tp_size,
+            )
+        picked, _ = sample_on_shard_exchanges(
+            torch.index_select(logits, 0, rows),
+            divisor[rows],
+            row_top_p[rows],
+            excluded[rows],
+            is_greedy[rows],
+            u,
+            vocab_start,
+            num_org_local,
+            tp_size,
+        )
+        slot = torch.arange(num_slots, device=rows.device)
+        hit = (rows.unsqueeze(1) == slot.unsqueeze(0)) & at_slot.unsqueeze(1)
+        recovered = torch.sum(
+            torch.where(
+                hit, picked.unsqueeze(1), torch.zeros_like(picked).unsqueeze(1)
+            ),
+            dim=0,
+            dtype=torch.int32,
+        )
+        return assemble_rejection_output(
+            draft_token_ids,
+            accepted,
+            recovered,
+            num_draft_tokens,
+            picked,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+        )
     sampled, target_token_probs = sample_on_shard(
         logits,
         divisor,
-        torch.cat([req_top_p[safe_segment_ids], req_top_p]),
+        row_top_p,
         excluded,
         is_greedy,
         uniforms,
@@ -365,7 +689,7 @@ def vocab_parallel_spec_verify(
         num_org_local,
         tp_size,
         radix_bits,
-        draft_rows=None if synthetic_mode else num_slots,
+        draft_rows=num_slots,
         uniforms_on_shard=uniform_slice,
     )
     # The raw argmax of a greedy draft row is its sampled token.
