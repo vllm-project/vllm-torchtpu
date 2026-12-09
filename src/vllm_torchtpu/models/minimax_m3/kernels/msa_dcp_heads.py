@@ -616,6 +616,17 @@ def _gather_candidates(
     return jax.lax.all_gather(candidates, axis, axis=0)
 
 
+def _exchange_merge_applies(candidates: jax.Array, *, dcp: int, topk: int) -> bool:
+    """TPU_MINIMAX_M3_DCP_EXCHANGE_MERGE_MAX_TOKENS: the candidate merge of
+    this step runs as `msa_dcp.exchange_merge_candidates`."""
+    from vllm_torchtpu import envs
+
+    rows, width = candidates.shape
+    return rows <= envs.TPU_MINIMAX_M3_DCP_EXCHANGE_MERGE_MAX_TOKENS and (
+        msa_dcp.exchange_merge_supported(rows, width, dcp=dcp, topk=topk)
+    )
+
+
 def _dcp_attend(
     q,
     kv_cache,
@@ -644,21 +655,38 @@ def _dcp_attend(
         q_all = msa_fp4.rotate_queries(q)
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    cand_all = _gather_candidates(candidates, axis, rank, dcp)
-    out, lse = msa_dcp.msa_attend_dcp(
-        q_all,
-        kv_cache,
-        cand_all,
-        seq_lens,
-        block_tables,
-        cu,
-        sm_scale=sm_scale,
-        topk=topk,
-        rank=rank,
-        dcp=dcp,
-        scale_cache=scale_cache,
-        interpret=interpret,
-    )
+    if _exchange_merge_applies(candidates, dcp=dcp, topk=topk):
+        selected = msa_dcp.exchange_merge_candidates(
+            candidates, rank, dcp=dcp, topk=topk, axis=axis, interpret=interpret
+        )
+        out, lse = msa_dcp.msa_attend_selected_dcp(
+            q_all,
+            kv_cache,
+            selected,
+            seq_lens,
+            block_tables,
+            cu,
+            sm_scale=sm_scale,
+            rank=rank,
+            dcp=dcp,
+            scale_cache=scale_cache,
+            interpret=interpret,
+        )
+    else:
+        out, lse = msa_dcp.msa_attend_dcp(
+            q_all,
+            kv_cache,
+            _gather_candidates(candidates, axis, rank, dcp),
+            seq_lens,
+            block_tables,
+            cu,
+            sm_scale=sm_scale,
+            topk=topk,
+            rank=rank,
+            dcp=dcp,
+            scale_cache=scale_cache,
+            interpret=interpret,
+        )
     return merge_partials(
         out,
         lse,

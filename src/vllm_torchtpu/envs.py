@@ -384,6 +384,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_EXCHANGE_MERGE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
@@ -2694,6 +2695,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # values. 0 (default) keeps XLA's.
     "TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP decode steps of at most this many tokens merge the
+    # packed candidates by an exchange in one Pallas call
+    # (`msa_dcp.exchange_merge_candidates`): each rank receives every rank's
+    # candidates of its 1 / DCP share of the tokens, merges them and sends
+    # the selection to every rank, in place of the all-gather of every
+    # rank's candidates and a merge of all tokens on every rank. Same
+    # selection. 0 (default) keeps the all-gather.
+    "TPU_MINIMAX_M3_DCP_EXCHANGE_MERGE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_EXCHANGE_MERGE_MAX_TOKENS", 0
     ),
     # MiniMax M3 decode steps of at most this many tokens (DCP 2, one KV head
     # per pair: c4 / c16 with fp8 caches, or 4-bit caches) run the attention

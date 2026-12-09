@@ -867,8 +867,13 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
     and each pick reduces across vregs and sublanes on the VPU instead of
     across lanes on the XLU. ``c_ref [dcp, Bt, G * 2 * topk]``, ``o_ref
     [Bt, G * topk]``."""
-    dcp, block_t, width = c_ref.shape
-    ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
+    o_ref[...] = _merge_transposed([c_ref[r].T for r in range(c_ref.shape[0])], topk)
+
+
+def _merge_transposed(ranks: list[jax.Array], topk: int) -> jax.Array:
+    """`_merge_kernel_t`'s merge of the ranks' transposed blocks ``[width,
+    Bt]`` (tokens on lanes): the selection ``[Bt, G * topk]`` int32."""
+    width = ranks[0].shape[0]
     no_block = jnp.iinfo(jnp.int32).max
     out = []
     for g in range(width // (2 * topk)):
@@ -884,7 +889,7 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
             )
             out.append(jnp.where(best_score > _NEG_INF, best, -1))
             s = jnp.where(b == best, _NEG_INF, s)
-    o_ref[...] = jnp.concatenate(out, axis=0).T
+    return jnp.concatenate(out, axis=0).T
 
 
 # Merges of more than this many candidates per token (DCP 8: 128) run
@@ -934,6 +939,133 @@ def merge_head_candidates(
         interpret=interpret,
         name="minimax_m3_msa_dcp_merge",
     )(c)
+    return out[:num_tokens].reshape(num_tokens, num_heads, topk)
+
+
+# `exchange_merge_candidates`: the barrier semaphore's collective (shared with
+# the other DCP kernels that exchange by remote DMA after a barrier).
+_EXCHANGE_COLLECTIVE_ID = 0
+
+
+def exchange_merge_supported(
+    num_tokens: int, width: int, *, dcp: int, topk: int
+) -> bool:
+    """Shapes `exchange_merge_candidates` takes: a kernel-sized merge
+    (`merge_head_candidates`) whose per-rank token share, padded to whole
+    sublane tiles, fits one transposed block."""
+    share = -(-num_tokens // (8 * dcp)) * 8
+    return (
+        dcp > 1
+        and dcp * topk >= _KERNEL_MERGE_MIN_CANDIDATES
+        and width % (2 * topk) == 0
+        and 0 < share <= _TRANSPOSED_ROWS
+    )
+
+
+def _exchange_merge_kernel(
+    rank_ref, c_ref, o_ref, recv_ref, send_sem, recv_sem, *, axis, topk, interpret
+):
+    """Rank ``me`` owns tokens ``[me * S, (me + 1) * S)``: every rank's
+    candidates of them land in ``recv_ref [dcp, Bt, W]`` (rows past S are
+    unset, their lanes' picks dropped), it merges them as `_merge_kernel_t`
+    and copies the selection rows into every rank's ``o_ref [dcp * S, G *
+    topk]``. ``c_ref [dcp * S, W]``: this rank's packed candidates."""
+    dcp = recv_ref.shape[0]
+    share = c_ref.shape[0] // dcp
+    me = rank_ref[0]
+
+    def rows(r):
+        return pl.ds(pl.multiple_of(r * share, 8), share)
+
+    def peer(k):
+        d = jax.lax.rem(me + k, dcp)
+        return d, (d if interpret else {axis: d})
+
+    def exchange(src_of, dst, phase):
+        for k in range(1, dcp):
+            d, device = peer(k)
+            copy = pltpu.make_async_remote_copy(
+                src_of(d),
+                dst,
+                send_sem.at[phase, k],
+                recv_sem.at[phase, k],
+                device_id=device,
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+
+    def wait_all(ref, sems):
+        # One copy of `ref`'s size per peer offset (a local descriptor: one
+        # form for TPU and the CPU interpreter).
+        for k in range(1, dcp):
+            pltpu.make_async_copy(ref, ref, sems.at[k]).wait()
+
+    if not interpret:  # the CPU interpreter runs the ranks in lockstep
+        barrier = pltpu.get_barrier_semaphore()
+        for k in range(1, dcp):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=peer(k)[1],
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(barrier, dcp - 1)
+    mine = recv_ref.at[me, pl.ds(0, share)]
+    exchange(lambda d: c_ref.at[rows(d)], mine, 0)
+    recv_ref[me, pl.ds(0, share)] = c_ref[rows(me)]
+    wait_all(mine, recv_sem.at[0])
+    selected = _merge_transposed([recv_ref[r].T for r in range(dcp)], topk)
+    o_ref[rows(me)] = selected[:share]
+    exchange(lambda d: o_ref.at[rows(me)], o_ref.at[rows(me)], 1)
+    wait_all(o_ref.at[rows(me)], recv_sem.at[1])
+    wait_all(mine, send_sem.at[0])
+    wait_all(o_ref.at[rows(me)], send_sem.at[1])
+
+
+def exchange_merge_candidates(
+    candidates: jax.Array,
+    rank: jax.Array,
+    *,
+    dcp: int,
+    topk: int,
+    axis: str,
+    interpret: bool = False,
+) -> jax.Array:
+    """`merge_head_candidates` of every rank's packed ``candidates [T, G * 2
+    * topk]`` (this rank's) without gathering them: rank ``r`` merges its
+    1 / ``dcp`` share of the tokens from all ranks' candidates of them and
+    sends the selection to every rank (`exchange_merge_supported` shapes).
+    Selection ``[T, G, topk]``, the same on every rank and the same as the
+    gather + merge. Call under ``shard_map`` over `axis` with ``rank`` this
+    rank's index along it (an input: torch_tpu's SPMD partitioner refuses
+    `lax.axis_index`)."""
+    num_tokens, width = candidates.shape
+    num_heads = width // (2 * topk)
+    share = -(-num_tokens // (8 * dcp)) * 8
+    padded = share * dcp
+    c = candidates.astype(jnp.float32)
+    if padded != num_tokens:
+        c = jnp.pad(c, ((0, padded - num_tokens), (0, 0)))
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = pl.pallas_call(
+        functools.partial(
+            _exchange_merge_kernel, axis=axis, topk=topk, interpret=interpret
+        ),
+        out_shape=jax.ShapeDtypeStruct((padded, num_heads * topk), jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=[
+                pltpu.VMEM((dcp, _TRANSPOSED_ROWS, width), jnp.float32),
+                pltpu.SemaphoreType.DMA((2, dcp)),
+                pltpu.SemaphoreType.DMA((2, dcp)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
+        interpret=True if interpret else False,
+        name="minimax_m3_msa_dcp_exchange_merge",
+    )(rank_array(rank).astype(jnp.int32), c)
     return out[:num_tokens].reshape(num_tokens, num_heads, topk)
 
 
