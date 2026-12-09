@@ -86,6 +86,12 @@ class Ernie5_5Config(PretrainedConfig):
         first_k_dense_replace: int = 1,
         routed_scaling_factor: float = 3.0,
         norm_topk_prob: bool = True,
+        moe_split_feature_routing: bool = True,
+        routed_scaling_factor_learnable: bool = True,
+        n_group: int = 1,
+        topk_group: int = 1,
+        scoring_func: str = "sigmoid",
+        topk_method: str = "noaux_tc",
         hidden_act: str = "situ",
         activation_situ_beta: float = 4.0,
         activation_situ_linear_beta: float = 25.0,
@@ -142,6 +148,12 @@ class Ernie5_5Config(PretrainedConfig):
         self.first_k_dense_replace = first_k_dense_replace
         self.routed_scaling_factor = routed_scaling_factor
         self.norm_topk_prob = norm_topk_prob
+        self.moe_split_feature_routing = moe_split_feature_routing
+        self.routed_scaling_factor_learnable = routed_scaling_factor_learnable
+        self.n_group = n_group
+        self.topk_group = topk_group
+        self.scoring_func = scoring_func
+        self.topk_method = topk_method
         self.hidden_act = hidden_act
         self.activation_situ_beta = activation_situ_beta
         self.activation_situ_linear_beta = activation_situ_linear_beta

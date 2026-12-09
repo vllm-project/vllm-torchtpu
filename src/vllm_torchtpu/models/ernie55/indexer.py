@@ -229,7 +229,5 @@ class Ernie55Indexer(nn.Module):
             metadata.query_start_loc,
             torch.stack([rd[0], rd[0], rd[2]]),
         )
-        rows, selected = merge_window_topk(
-            ids, scores, positions, self.topk, self.window
-        )
+        rows, _ = merge_window_topk(ids, scores, positions, self.topk, self.window)
         return rows

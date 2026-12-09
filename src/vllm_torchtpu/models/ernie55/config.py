@@ -24,8 +24,12 @@ from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_torchtpu.logger import init_logger
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
 
 ARCHITECTURE = "Ernie5_5_MoeForCausalLM"
 # `--additional-config '{"ernie55_capture": {...}}'` turns on the boundary
@@ -83,7 +87,12 @@ class TPUErnie55Config(VerifyAndUpdateConfig):
                 "--kv-cache-dtype fp8."
             )
         if cache_config.enable_prefix_caching:
-            # The DSA indexer and HCA compressor states are not prefix-cached.
+            # The HCA compressor states and the DSA indexer cache are not
+            # prefix-cached on TPU yet.
+            logger.warning(
+                "ERNIE 5.5 on TPU does not support prefix caching yet; turning "
+                "it off. Pass --no-enable-prefix-caching to silence this."
+            )
             cache_config.enable_prefix_caching = False
         # DeepSeek-V4's packed caches (the HCA layers) are block-outermost; the
         # DSA layers' backends declare it too (dsa.py, indexer.py).
