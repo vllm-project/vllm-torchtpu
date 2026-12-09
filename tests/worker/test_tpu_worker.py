@@ -36,6 +36,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+from vllm_torchtpu.runner.dp_shm_reduce import DPShmMaxReducer
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -1357,7 +1358,10 @@ def test_shutdown_writes_the_routing_counts_even_when_that_fails(monkeypatch):
         raise RuntimeError("device lost")
 
     monkeypatch.setattr(tpu_worker.moe_routing_counts, "write", write)
-    runner = SimpleNamespace(close_routed_experts=lambda: events.append("close"))
+    runner = SimpleNamespace(
+        close_routed_experts=lambda: events.append("close"),
+        close_dp_shm_reducer=lambda: None,
+    )
     worker = TPUWorker.__new__(TPUWorker)
     worker.model_runner = cast(Any, runner)
     with (
@@ -1367,6 +1371,19 @@ def test_shutdown_writes_the_routing_counts_even_when_that_fails(monkeypatch):
         worker.shutdown()
 
     assert events == ["close", ("write", True), "base"]
+
+
+def test_shutdown_closes_dp_shm_reducer():
+    """Shutdown closes an active DP shared-memory reducer mapping."""
+    reducer = create_autospec(DPShmMaxReducer, instance=True)
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner._dp_shm_reducer = reducer
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, runner)
+    worker.shutdown()
+
+    reducer.close.assert_called_once_with()
+    assert runner._dp_shm_reducer is None
 
 
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
