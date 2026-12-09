@@ -394,22 +394,25 @@ def _unpack_weight_sums(rows: jax.Array, num_tokens: int) -> jax.Array:
 _FINISH_MAX_TOKENS = 512
 
 
-def _finish_fixed_offset_kernel(m_ref, h_ref, o_ref, *, num_tokens):
-    """``m_ref [Hl, T + R, D]``: each head's merged numerators, then its
-    `_pack_weight_sums` rows; ``o_ref [T, Hl * D]``: the divided,
-    unrotated rows, head ``i`` in lanes ``[D i, D (i + 1))``."""
+def _finish_fixed_offset_kernel(m_hbm, h_ref, o_ref, m_buf, sem, *, num_tokens):
+    """``m [Hl, T + R, D]``: each head's merged numerators, then its
+    `_pack_weight_sums` rows; ``o_ref [T, Hl * D]``: the divided, unrotated
+    rows, head ``i`` in lanes ``[D i, D (i + 1))``."""
+    copy = pltpu.make_async_copy(m_hbm, m_buf, sem.at[0])
+    copy.start()
+    copy.wait()
     n = h_ref.shape[0]
     h = h_ref[...]
     half = _FIXED_OFFSET_ROWS // 2
-    for i in range(m_ref.shape[0]):
-        sums = m_ref[i, num_tokens:].astype(jnp.float32)
+    for i in range(m_buf.shape[0]):
+        sums = m_buf[i, num_tokens:].astype(jnp.float32)
         # [_LANES, half]: token r * _LANES + l's total at [l, r] (exact XLU
         # transpose), so each block of _LANES tokens reads one column.
         total = (sums[:half] + sums[half:]).T
         for r, t0 in enumerate(range(0, num_tokens, _LANES)):
             t1 = min(t0 + _LANES, num_tokens)
             w = jnp.broadcast_to(total[: t1 - t0, r : r + 1], (t1 - t0, n))
-            x = m_ref[i, t0:t1].astype(jnp.float32)
+            x = m_buf[i, t0:t1].astype(jnp.float32)
             x = jnp.where(w > 0, x / jnp.where(w > 0, w, 1.0), 0.0)
             y = jnp.dot(x.astype(o_ref.dtype), h, preferred_element_type=jnp.float32)
             o_ref[t0:t1, i * n : (i + 1) * n] = (y * (1.0 / n)).astype(o_ref.dtype)
@@ -425,18 +428,25 @@ def finish_fixed_offset(
     rounded to `out_dtype` and unrotated, as token-major rows ``[T, Hl * D]``
     (o_proj's input). XLA ran the sums' unpack, the division and the
     Hadamard dot as separate fusions, then relaid the head-major result out
-    token-major. The same expression and rounding steps."""
+    token-major. The same expression and rounding steps. ``merged`` comes in
+    by the kernel's own copy from wherever XLA left it: as a VMEM block operand
+    XLA staged it by a copy the step then waited on (1 us a layer, c64 twin
+    j-7501bcf1)."""
     heads, rows, head_dim = merged.shape
     h = jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16)
     return pl.pallas_call(
         functools.partial(_finish_fixed_offset_kernel, num_tokens=num_tokens),
         grid=(1,),
         in_specs=[
-            pl.BlockSpec((heads, rows, head_dim), lambda i: (0, 0, 0)),
+            pl.BlockSpec(memory_space=pl.ANY),
             pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
         ],
         out_specs=pl.BlockSpec((num_tokens, heads * head_dim), lambda i: (0, 0)),
         out_shape=jax.ShapeDtypeStruct((num_tokens, heads * head_dim), out_dtype),
+        scratch_shapes=[
+            pltpu.VMEM((heads, rows, head_dim), merged.dtype),
+            pltpu.SemaphoreType.DMA((1,)),
+        ],
         interpret=interpret,
         name="minimax_m3_msa_dcp_finish_fixed_offset",
     )(merged, h)
