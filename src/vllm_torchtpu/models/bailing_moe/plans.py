@@ -29,4 +29,16 @@ PLANS = {
         "quantization": "fp8",
         "variant": "ling_32_flash",
     },
+    "tp8_ep8": {
+        "accelerator": "tpu7x",
+        "topology": "2x2x1",
+        "tp": 8,
+        "dp": 1,
+        "ep": 8,
+        "pp": 1,
+        "enable_expert_parallel": True,
+        "kv_cache_dtype": "auto",
+        "quantization": "fp8",
+        "variant": "ling_32_air",
+    },
 }

@@ -18,7 +18,7 @@ the family's checkpoints and parallel plans.
   the shared conv1d/GDN TPU kernels.
 - `patch.py`: the KDA layer install (`platform_activation`, `model_load`) and a
   `plugin_load` backport of vLLM main's M-RoPE section default, without which
-  vLLM 0.34.0 cannot parse Ling-3.2-flash's `config.json`.
+  vLLM 0.34.0 cannot parse the Ling-3.2 `config.json`s.
 - `variants.py`: the supported checkpoints. `plans.py`: their parallel plans,
   each equal to its snapshot under `validation/plan_snapshots/`.
 - `experimental/`: profiles chosen with
@@ -30,7 +30,8 @@ the family's checkpoints and parallel plans.
 | variant | checkpoint | plan | serve |
 | --- | --- | --- | --- |
 | `ling_32_flash` | `inclusionAI/Ling-3.2-flash` (560B, FP8) | `tp16_ep16` (tpu7x 2x2x2) | `--language-model-only`, TP 16, EP |
+| `ling_32_air` | `inclusionAI/Ling-3.2-air` (124B, FP8) | `tp8_ep8` (tpu7x 2x2x1) | `--language-model-only`, TP 8, EP |
 
-A sibling checkpoint of the same architecture (Ling-3.1-flash, Ling-3.2-air)
-adds a `VARIANTS` entry, a plan sized to its weights and that plan's snapshot;
+Another checkpoint of the same architecture (Ling-3.1-flash) adds a `VARIANTS`
+entry, a plan sized to its weights and that plan's snapshot;
 `onboard check-model` must pass.
