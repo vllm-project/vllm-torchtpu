@@ -521,6 +521,7 @@ def sharded_ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                sliding_window=attention_chunk_size,
             )
             bkv = min(bs["bkv_sz"], cap_tokens)
             bkv_csz = min(bs["bkv_csz"], bkv)
