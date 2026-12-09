@@ -262,24 +262,24 @@ class RejectionSampler:
     ) -> tuple[torch.Tensor, int] | tuple[()]:
         """``(rank, tp)`` for `_random_rejection_sample_with_segment` when
         TPU_SPEC_VERIFY_ROW_SPLIT splits this verify's rows over the TP
-        ranks: the rows divide evenly, no draft distribution (its rows would
-        need the same split), and the full verify work runs (not the
-        synthetic one-row recovery). Else no extra arguments."""
+        ranks: the rows divide evenly and the full verify work runs (not the
+        synthetic one-row recovery). A draft distribution q is split with the
+        rows (block and standard verify alike). Else no extra arguments."""
         return self.row_split_for(
             target_logits.shape[0], target_logits.shape[-1], draft_probs is not None
         )
 
     def row_split_for(
-        self, num_rows: int, vocab: int, has_draft_probs: bool
+        self, num_rows: int, vocab: int, has_draft_probs: bool = False
     ) -> tuple[torch.Tensor, int] | tuple[()]:
         """`_row_split_args` for a verify of ``num_rows`` rows of ``vocab``
         logits, before its logits exist."""
+        del has_draft_probs
         from vllm_torchtpu import envs
 
         split = self.verify_row_split
         if (
             split is None
-            or has_draft_probs
             or num_rows % split[1] != 0
             or (self.synthetic_mode and not envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER)
             # TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: small buckets stay unsplit
@@ -718,8 +718,10 @@ def _random_rejection_sample_with_segment_impl(
     # TPU_SPEC_VERIFY_ROW_SPLIT: every row's vocabulary-wide work (argmax,
     # target probabilities, the accept-test gather, recovery) on this rank's
     # block of the rows, then one all-gather of the per-row results.
+    # With draft_probs, q's rows are split the same way (recovery reads them)
+    # and the q(x) gather of the ratio test is a fourth per-row result.
     split_rows = None
-    if row_split_rank is not None and draft_probs is None:
+    if row_split_rank is not None:
         if synthetic_mode and not full_sampler:
             raise ValueError("TPU_SPEC_VERIFY_ROW_SPLIT needs the full verify work")
         split_rows = _split_verify_rows(
@@ -734,10 +736,12 @@ def _random_rejection_sample_with_segment_impl(
             topk_candidates,
             apply_topk_topp,
             apply_top_k,
-            bonus_rows,
+            bonus_rows=bonus_rows,
+            draft_probs=draft_probs,
         )
         if bonus_rows is not None:
-            bonus_token_ids = split_rows[3]
+            assert split_rows[4] is not None
+            bonus_token_ids = split_rows[4]
     elif bonus_rows is not None:
         raise ValueError("bonus_rows needs the row split")
     if synthetic_mode:
@@ -749,9 +753,13 @@ def _random_rejection_sample_with_segment_impl(
         conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
         accepted = accept_u < conditional_rates
         if split_rows is not None:
-            target_logits_argmax, _, target_token_probs = split_rows[:3]
+            target_logits_argmax, _, target_token_probs, draft_token_probs, _ = (
+                split_rows
+            )
             # As below: never true, keeps the rows' work live.
             accepted = accepted | (target_token_probs < 0)
+            if draft_token_probs is not None:
+                accepted = accepted | (draft_token_probs < 0)
         elif full_sampler:
             target_logits_argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
             target_probs = _target_probs(
@@ -778,8 +786,11 @@ def _random_rejection_sample_with_segment_impl(
                 accepted = accepted | (draft_token_probs < 0)
     else:
         is_greedy = temperatures.squeeze(-1) == 0
+        draft_token_probs = None
         if split_rows is not None:
-            target_logits_argmax, _, target_token_probs = split_rows[:3]
+            target_logits_argmax, _, target_token_probs, draft_token_probs, _ = (
+                split_rows
+            )
         else:
             target_logits_argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
             target_probs = _target_probs(
@@ -805,9 +816,10 @@ def _random_rejection_sample_with_segment_impl(
                 -1, safe_draft_token_ids.unsqueeze(-1)
             ).squeeze(-1)
         if draft_probs is not None:
-            draft_token_probs = draft_probs.gather(
-                -1, safe_draft_token_ids.unsqueeze(-1)
-            ).squeeze(-1)
+            if draft_token_probs is None:
+                draft_token_probs = draft_probs.gather(
+                    -1, safe_draft_token_ids.unsqueeze(-1)
+                ).squeeze(-1)
             random_accept = (draft_token_probs > 0) & (
                 accept_u * draft_token_probs < target_token_probs
             )
@@ -1023,17 +1035,26 @@ def _split_verify_rows(
     apply_topk_topp: bool,
     apply_top_k: bool,
     bonus_rows: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, ...]:
+    draft_probs: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
     """Per verify row ``[rows]``: the target argmax (int32), the recovered
-    token (int32) and the target probability of the row's draft (f32), with
-    the rows split over the ``tp`` ranks (TPU_SPEC_VERIFY_ROW_SPLIT). With
-    ``bonus_rows`` (this rank's block of the bonus tokens), ``target_logits``
-    is this rank's block of the rows, and the bonus tokens of every rank
-    (int32 ``[reqs]``) come fourth, gathered in the same all-gather.
+    token (int32), the target probability of the row's draft (f32), optional
+    q of the row's draft (f32; else None) when ``draft_probs`` is given, and
+    optional gathered bonus tokens (int32 ``[reqs]``; else None) when
+    ``bonus_rows`` is given, with rows split over the ``tp`` ranks
+    (TPU_SPEC_VERIFY_ROW_SPLIT). With ``bonus_rows`` (this rank's block of the
+    bonus tokens), ``target_logits`` is this rank's block of the rows, and the
+    bonus tokens ride the same all-gather.
 
     Each rank runs the unsplit path's ops (`_target_probs`, the gather,
     `_recover_tokens`) on its block ``rank`` of the rows, then the ranks
-    all-gather the three results bit for bit (ids and probability bits as
+    all-gather the per-row results bit for bit (ids and probability bits as
     int32 words). Every row's result depends only on that row's inputs,
     which every rank holds, so each rank ends with the unsplit values while
     computing 1/tp of them and holding 1/tp of the ``[rows, vocab]`` f32
@@ -1053,21 +1074,26 @@ def _split_verify_rows(
         apply_topk_topp,
         apply_top_k,
         rows_scoped=bonus_rows is not None,
+        draft_probs=draft_probs,
     )
     if bonus_rows is None:
-        gathered = tp_all_gather(words, dim=0)  # [rows, 3], rows in rank order
-        bonus = ()
+        gathered = tp_all_gather(words, dim=0)  # [rows, 3 or 4], rows in rank order
+        bonus = None
     else:
+        cols = words.shape[1]
         width = words.numel()
         payload = torch.cat([words.view(-1), bonus_rows.to(torch.int32).view(-1)])
         blocks = tp_all_gather(payload, dim=0).view(tp, -1)  # rank order
-        gathered = blocks[:, :width].reshape(-1, 3)
-        bonus = (blocks[:, width:].reshape(-1),)
+        gathered = blocks[:, :width].reshape(-1, cols)
+        bonus = blocks[:, width:].reshape(-1)
     return (
         gathered[:, 0],
         gathered[:, 1],
         gathered[:, 2].contiguous().view(torch.float32),
-        *bonus,
+        None
+        if draft_probs is None
+        else gathered[:, 3].contiguous().view(torch.float32),
+        bonus,
     )
 
 
@@ -1084,12 +1110,15 @@ def _verify_rows_block(
     apply_topk_topp: bool,
     apply_top_k: bool,
     rows_scoped: bool = False,
+    draft_probs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """int32 ``[rows / tp, 3]``: block ``rank``'s per-row (argmax, recovered
     token, draft probability bits), the rank-local half of
     `_split_verify_rows`. ``target_logits`` holds every verify row, or with
     ``rows_scoped`` only block ``rank`` of them
-    (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS)."""
+    (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS). With ``draft_probs`` (q) ``[rows / tp,
+    4]``: the recovery uses q's block and the fourth column holds q(draft)
+    bits."""
     per_rank = draft_token_ids.shape[0] // tp
     if rows_scoped:
         if target_logits.shape[0] != per_rank:
@@ -1108,6 +1137,7 @@ def _verify_rows_block(
         if recover_u.ndim > 1
         else _rank_rows(recover_u, rank, per_rank)
     )
+    q = None if draft_probs is None else _rank_vocab_rows(draft_probs, rank, per_rank)
     argmax = torch.argmax(logits, dim=-1).to(torch.int32)
     probs = _target_probs(
         logits,
@@ -1118,7 +1148,8 @@ def _verify_rows_block(
         apply_topk_topp,
         apply_top_k,
     )
-    draft_probs = probs.gather(-1, draft.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    safe_draft = draft.clamp(min=0).unsqueeze(-1)
+    p_draft = probs.gather(-1, safe_draft).squeeze(-1)
     recovered = _recover_tokens(
         logits,
         draft,
@@ -1128,13 +1159,15 @@ def _verify_rows_block(
         u,
         topk_candidates,
         apply_topk_topp,
-        None,
+        q,
         target_probs=probs,
         target_logits_argmax=argmax,
     )
-    return torch.stack(
-        [argmax, recovered.to(torch.int32), draft_probs.view(torch.int32)], dim=1
-    )
+    cols = [argmax, recovered.to(torch.int32), p_draft.view(torch.int32)]
+    if q is not None:
+        q_draft = q.gather(-1, safe_draft).squeeze(-1).to(torch.float32)
+        cols.append(q_draft.view(torch.int32))
+    return torch.stack(cols, dim=1)
 
 
 _random_rejection_sample_with_segment = helper_compile(

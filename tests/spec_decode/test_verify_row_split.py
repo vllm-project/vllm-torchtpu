@@ -155,6 +155,64 @@ def test_row_split_matches_unsplit(monkeypatch, synthetic, tp, seed):
     assert torch.equal(gathered[:, 2], p.view(torch.int32))
 
 
+def _with_q(batch, seed):
+    """`batch` plus a draft distribution q (probabilistic drafting): each
+    valid row's draft is sampled from its q, so q(x) > 0; one row puts all
+    of q on its draft (residual = p minus that entry)."""
+    g = torch.Generator().manual_seed(100 + seed)
+    rows, vocab = batch["target_logits"].shape
+    q = torch.softmax(torch.randn(rows, vocab, generator=g) * 2, dim=-1)
+    draft = torch.multinomial(q, 1, generator=g).view(-1).to(torch.int32)
+    draft[5] = -1
+    q[2] = 0.0
+    q[2, int(draft[2])] = 1.0
+    return dict(batch, draft_token_ids=draft, draft_probs=q)
+
+
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_row_split_with_q_matches_unsplit(monkeypatch, synthetic, tp, seed):
+    """Probabilistic drafting (q given): q's rows split with the logits, the
+    recovery from max(0, p - q) and the ratio test's q(x) give the unsplit
+    tokens; the fourth per-row word is q(x) bit for bit."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _with_q(_batch(seed, synthetic), seed)
+    expected = rs._random_rejection_sample_with_segment_impl(**batch)
+    outs, words = _split_run(batch, tp)
+    for out in outs:
+        assert torch.equal(out, expected)
+    gathered = torch.cat([words[r] for r in range(tp)], dim=0)
+    assert gathered.shape[1] == 4
+    draft = batch["draft_token_ids"].to(torch.int64).clamp(min=0)
+    q_x = batch["draft_probs"].gather(-1, draft.unsqueeze(-1)).squeeze(-1)
+    assert torch.equal(gathered[:, 3], q_x.view(torch.int32))
+    # Recovery reads q: the one-hot-q (greedy drafting) recovery differs on
+    # some row, so the split is not silently dropping q.
+    probs = rs._target_probs(
+        batch["target_logits"],
+        batch["temperatures"],
+        batch["top_k"],
+        batch["top_p"],
+        0,
+        True,
+        True,
+    )
+    with_q = rs._recover_tokens(
+        batch["target_logits"],
+        batch["draft_token_ids"].to(torch.int64),
+        batch["temperatures"],
+        batch["top_k"],
+        batch["top_p"],
+        batch["recover_u"],
+        0,
+        True,
+        batch["draft_probs"],
+        target_probs=probs,
+    )
+    assert torch.equal(gathered[:, 1], with_q.to(torch.int32))
+
+
 @pytest.mark.parametrize("fault", ["rank", "order"])
 def test_row_split_fault_is_caught(monkeypatch, fault):
     """Positive control: a rank sampling the wrong block, or blocks gathered
@@ -173,8 +231,8 @@ def test_row_split_fault_is_caught(monkeypatch, fault):
 
 def test_row_split_args_gate(monkeypatch):
     """Off (the default): no extra arguments, so the sampler's graph is the
-    one compiled today. On: (rank, tp) only when the rows divide by tp, no
-    draft distribution, and not the synthetic one-row recovery."""
+    one compiled today. On: (rank, tp) only when the rows divide by tp and
+    not the synthetic one-row recovery (with or without a draft q)."""
     from vllm_torchtpu import envs
 
     monkeypatch.delenv("TPU_SPEC_VERIFY_ROW_SPLIT", raising=False)
@@ -186,7 +244,8 @@ def test_row_split_args_gate(monkeypatch):
     sampler.verify_row_split = (rank, 4)
     assert sampler._row_split_args(logits, None) == (rank, 4)
     assert sampler._row_split_args(torch.zeros(10, 8), None) == ()
-    assert sampler._row_split_args(logits, torch.zeros(12, 8)) == ()
+    # A draft distribution q is split with the rows (standard and block).
+    assert sampler._row_split_args(logits, torch.zeros(12, 8)) == (rank, 4)
     sampler.synthetic_mode = True
     monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "0")
     assert sampler._row_split_args(logits, None) == ()
@@ -226,12 +285,15 @@ def test_row_split_forward_passes_split(monkeypatch):
     assert seen["args"][-2] is rank and seen["args"][-1] == 2
 
 
+@pytest.mark.parametrize("with_q", [False, True], ids=["noq", "q"])
 @pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
-def test_row_split_dynamo_fullgraph(monkeypatch, synthetic):
+def test_row_split_dynamo_fullgraph(monkeypatch, synthetic, with_q):
     """The split traces in one Dynamo graph (the sampler is compiled with
     fullgraph=True); the gather stub stands in for the TP collective."""
     monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
     batch = _batch(1, synthetic)
+    if with_q:
+        batch = _with_q(batch, 1)
     expected = rs._random_rejection_sample_with_segment_impl(**batch)
     tp = 2
     rank = torch.tensor([0], dtype=torch.int32)
