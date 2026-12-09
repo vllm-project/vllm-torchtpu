@@ -144,11 +144,12 @@ def test_shared_features_must_return_a_mapping(monkeypatch, returned):
     assert model_features.current() == model_features.SharedFeatures()
 
 
-def test_every_field_says_why_it_is_off_and_what_makes_it_the_default():
-    # The comment block above each field (fields may share one block) has an
-    # "Off by default" reason and a TODO(<owner>) naming the condition.
-    lines = inspect.getsource(_REAL_FEATURES).splitlines()
-    for field in dataclasses.fields(_REAL_FEATURES):
+def _fields_missing_why_off(cls) -> list[str]:
+    """Fields of `cls` whose comment block (fields may share one) lacks an
+    "Off by default" reason or a TODO(<owner>) naming the condition."""
+    lines = inspect.getsource(cls).splitlines()
+    missing = []
+    for field in dataclasses.fields(cls):
         (i,) = [
             n for n, line in enumerate(lines) if line.startswith(f"    {field.name}:")
         ]
@@ -157,7 +158,30 @@ def test_every_field_says_why_it_is_off_and_what_makes_it_the_default():
             i -= 1
             block.append(lines[i].strip())
         comment = " ".join(line for line in block if line.startswith("#"))
-        assert "Off by default" in comment and "TODO(" in comment, field.name
+        if "Off by default" not in comment or "TODO(" not in comment:
+            missing.append(field.name)
+    return missing
+
+
+@dataclasses.dataclass(frozen=True)
+class _CommentedFeatures:
+    # Off by default: changes a graph. TODO(owner): default once measured.
+    shared_a: bool = False
+    shared_b: bool = False
+
+    # Off by default: costs HBM.
+    no_todo: bool = False
+
+    # TODO(owner): default once measured.
+    no_reason: bool = False
+
+
+def test_every_field_says_why_it_is_off_and_what_makes_it_the_default():
+    assert _fields_missing_why_off(_REAL_FEATURES) == []
+
+
+def test_field_comment_check_catches_a_missing_reason_or_todo():
+    assert _fields_missing_why_off(_CommentedFeatures) == ["no_todo", "no_reason"]
 
 
 def test_non_default_lists_only_the_features_turned_on(monkeypatch):
