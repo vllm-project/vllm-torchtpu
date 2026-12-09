@@ -397,30 +397,30 @@ def make_pack_fn(layout: StagingLayout, kernel: bool = False) -> Callable:
     when it supports the layout."""
     import jax.numpy as jnp
 
-    plan = None
     if kernel:
         from vllm_torchtpu.kernels import staging_pack
 
         plan = staging_pack.make_plan(layout)
-        if plan is None:
-            logger.warning(
-                "Staging pack kernel does not support layout %s; using XLA",
-                layout.signature(),
-            )
+        if plan is not None:
 
-    def pack_kernel(staging, pools, blocks, rows):
-        n = blocks.shape[0]
-        spans = []
-        for span in plan.spans:
-            parts = []
-            for idx in span.pools:
-                split = layout.pools[idx].split(layout.num_blocks)
-                parts.append(_to_bytes(pools[idx][_expand(blocks, split)], n))
-            spans.append(jnp.concatenate(parts, axis=1).reshape(n, -1, STAGING_LANES))
-        return staging_pack.pack(plan, staging, pools, blocks, rows, spans)
+            def pack_kernel(staging, pools, blocks, rows):
+                n = blocks.shape[0]
+                spans = []
+                for span in plan.spans:
+                    parts = []
+                    for idx in span.pools:
+                        split = layout.pools[idx].split(layout.num_blocks)
+                        parts.append(_to_bytes(pools[idx][_expand(blocks, split)], n))
+                    spans.append(
+                        jnp.concatenate(parts, axis=1).reshape(n, -1, STAGING_LANES)
+                    )
+                return staging_pack.pack(plan, staging, pools, blocks, rows, spans)
 
-    if plan is not None:
-        return pack_kernel
+            return pack_kernel
+        logger.warning(
+            "Staging pack kernel does not support layout %s; using XLA",
+            layout.signature(),
+        )
 
     def pack(staging, pools, blocks, rows):
         n = blocks.shape[0]

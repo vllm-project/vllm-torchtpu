@@ -187,6 +187,8 @@ def pack(plan: PackPlan, staging, pools, blocks, rows, span_bytes, interpret=Fal
     n = blocks.shape[0]
 
     def pool_spec(pool: _Pool):
+        if pool.kind == "xla":  # its bytes come in through `span_bytes`
+            return pl.BlockSpec(memory_space=pl.ANY)
         zeros = (0,) * (len(pool.block_shape) - 1)
         return pl.BlockSpec(pool.block_shape, lambda i, b, r: (b[i],) + zeros)
 
