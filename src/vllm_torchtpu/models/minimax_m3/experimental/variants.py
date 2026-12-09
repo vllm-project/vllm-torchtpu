@@ -71,8 +71,8 @@ def _speculative(vllm_config: Any) -> bool:
 
 
 def _fp8_kv_cache(vllm_config: Any) -> bool:
-    """--kv-cache-dtype fp8: the other attention caches (the DSpark draft's)
-    store fp8 next to 4-bit MSA caches."""
+    """--kv-cache-dtype fp8 (the `msa_cache` int4 slot's rule; nothing reads
+    the slot)."""
     return vllm_config.cache_config.cache_dtype in ("fp8", "fp8_e4m3")
 
 
@@ -96,10 +96,10 @@ VARIANTS: dict[str, dict[str, Variant]] = {
         "fused": Variant(f"{_PKG}.spec_verify:FusedSpecVerify", eligible=_speculative),
         "unfused": Variant(None),
     },
-    # Storage of the model-owned MSA caches (K/V, index keys):
-    # --kv-cache-dtype's (bf16 or fp8), or 4-bit with per-token-head scales
-    # (`kernels.msa_fp4`; attention.cache_dtype(..., int4=True)). int4 holds
-    # twice the context per HBM byte: served at c32 / c48 / c64 (DCP 4).
+    # Storage of the model-owned MSA caches (K/V, index keys). No model code
+    # reads this slot: attention.cache_dtype follows --kv-cache-dtype, and
+    # 4-bit caches with per-token-head scales (`kernels.msa_fp4`) are
+    # --kv-cache-dtype int4_per_token_head.
     "msa_cache": {
         "kv_cache_dtype": Variant(False),
         "int4": Variant(True, eligible=_fp8_kv_cache),
