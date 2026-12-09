@@ -271,7 +271,12 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
     }
     assert local("distributed/sequence_parallel.py") == set()
     assert local("distributed/mesh.py") == set()
-    assert local("layers/moe.py") <= {"adapter.moe", "distributed.mesh"}
+    assert local("adapter/router.py") <= {"adapter.cache_key"}
+    assert local("layers/moe.py") <= {
+        "adapter.moe",
+        "adapter.router",
+        "distributed.mesh",
+    }
     assert local("layers/attention/__init__.py") <= {"layers.attention.attention"}
     assert local("model.py") <= {
         "layers.attention",

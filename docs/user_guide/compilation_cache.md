@@ -43,15 +43,18 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
     - Clearing Tier-1 evicts all earlier eager (`DEFER_AND_FUSE`) programs in the process. Each evicted eager program reloads from Tier-2 or Tier-3 on its next use — **which can occur on a live serving step** — or recompiles from scratch if both Tier-2 and Tier-3 are disabled.
     - Measured on 8-chip `tpu7x` serving `Qwen/Qwen3.5-397B-A17B-FP8`: steady-state host `Pss_Anon` drops from `224.8 GiB` to `210.8 GiB` (`-14.0 GiB`, `531 s` to `540 s` `KV-ready -> /health`) on `PCP=8` Prefill and from `276.6 GiB` to `262.9 GiB` (`-13.8 GiB`, `421 s` to `425 s`) on `DP=8` Decode with Tier-2 disabled (`-27.8 GiB` combined across 1P1D), and from `55.2 GiB` to `53.2 GiB` (`-2.0 GiB` host, `-1.2 GiB` max worker, `627 s` to `638 s`) at `TP=2, DP=4, EP=8, MTP=3` (`41.5 GiB` to `39.8 GiB`, `-1.7 GiB` host, `-1.6 GiB` max worker without MTP) with Tier-2 enabled.
 
-## Multi-host Expert Parallelism
+## Device Placement (Multi-host EP and Single-rank Pallas)
 
-Programs built over the expert-parallel (EP) mesh, such as the fused EP MoE kernel, have the EP device placement compiled in: which TPU device each EP rank runs on. On a multi-host slice this placement can change between two starts of the same deployment, because the host that runs EP ranks 0-7 does not always hold the lowest device ids. The compile cache key includes the placement, so a program compiled for one placement is never reused under another one.
+Programs built over an expert-parallel (EP) mesh or single-rank Pallas mesh—such as the fused EP MoE kernel and `fused_moe_decode`—have the TPU device placement compiled in (the mesh's `DeviceAssignment`, plus expert relabelling and token replica groups for multi-rank EP). The compile cache key (`ep_device_placement_key`) includes this placement, so a program compiled for one placement is never reused under another one:
+
+- **Multi-host EP**: on a multi-host slice the placement can change between starts of the same deployment, because the host that runs EP ranks 0-7 does not always hold the lowest device ids.
+- **Single-rank Pallas (`TP=1` on TPU v7x)**: independent single-core workers on even TensorCores (`PJRT` device id `0`) and odd TensorCores (`PJRT` device id `1`) embed their local device id in the compiled executable; replaying a device-0 executable on device 1 fails at enqueue (`local device count is 0`).
 
 What this costs an operator:
 
 - **Cold start per new placement**: a start with a placement the cache has not seen compiles from scratch. For DeepSeek-V4-Pro on a 2-host v7x-16 slice, that is about 20 minutes of compilation instead of under 2 minutes.
 - **Disk**: each placement gets its own cache directory, so the cache grows with every placement seen. A slice with H hosts can have up to H! placements: 2 on a 2-host slice, 24 on a 4-host slice.
-- **Single host**: the placement on one host does not change between starts, so it compiles once.
+- **Single host**: for multi-rank EP on one host, the placement does not change between starts, so it compiles once. For independent `TP=1` engines sharing `VLLM_CACHE_ROOT` on TPU v7x with `FUSED_MOE_DECODE_KERNEL=1`, even cores (device id `0`) and odd cores (device id `1`) each get their own cache directory and compile once each (2 cache directories per host).
 
 ## Compiled helper functions and the `tpu_compile` section
 

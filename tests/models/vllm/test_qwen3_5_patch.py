@@ -88,6 +88,20 @@ def test_maybe_patch_rejects_fused_ep(
         qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe)
 
 
+def test_maybe_patch_rejects_routing_moe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ValueError when TPU_USE_ROUTING_MOE=True."""
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP", True)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+    monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", True)
+    cfg_moe = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text")
+    )
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE=False"):
+        qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe)
+
+
 def test_maybe_patch_rejects_sequence_parallel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

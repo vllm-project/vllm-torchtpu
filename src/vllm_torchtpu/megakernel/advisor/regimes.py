@@ -66,10 +66,14 @@ from .specs import (
 from .verdict import advise, search_layer_groups
 from .vmem import (
     _mesh_divisibility_reasons,
+    can_group_moe_in_scope,
     compute_per_token_vmem_bytes,
+    default_ep_degree,
+    effective_moe_mode_for_scope,
     effective_pcp,
     effective_tp,
     is_slice_topology_supported,
+    max_ici_slice_cores,
 )
 
 if TYPE_CHECKING:
@@ -280,18 +284,15 @@ def _resolve_ep(
     """Resolve expert-parallel degree from explicit override or mesh/expert gcd."""
     if explicit_ep is not None:
         return explicit_ep
-    return (
-        gcd(tp_degree * dp_degree * pcp, profile.num_experts)
-        if profile.num_experts > 0
-        else 1
-    )
+    return default_ep_degree(profile, tp_degree, dp_degree, pcp)
 
 
 def _slice_topology(
     chip_spec: ChipSpec, layout: ParallelLayout | WorkloadSpec, pcp_ranks: int
 ) -> str:
     """Return topology description for active slice cores."""
-    total_cores = layout.tp * layout.dp * pcp_ranks * layout.pp
+    tp_ranks = effective_tp(layout) if isinstance(layout, WorkloadSpec) else layout.tp
+    total_cores = tp_ranks * layout.dp * pcp_ranks * layout.pp
     return chip_spec.topologies.get(total_cores, f"{total_cores} cores")
 
 
@@ -321,22 +322,6 @@ def _build_parallelism_recommendation(
     )
 
 
-def _with_layout(
-    workload: WorkloadSpec, layout: ParallelLayout | ParallelismRecommendation
-) -> WorkloadSpec:
-    """Apply the six parallelism axes and optional layer groups onto `workload`."""
-    return replace(
-        workload,
-        tp=layout.tp,
-        ep=layout.ep,
-        dp=layout.dp,
-        pp=layout.pp,
-        dcp=layout.dcp,
-        pcp=layout.pcp,
-        layer_groups=layout.layer_groups or workload.layer_groups,
-    )
-
-
 def _evaluate_parallelism_candidate(
     profile: ModelProfile, chip_spec: ChipSpec, workload: WorkloadSpec
 ) -> tuple[ParallelismRecommendation, bool] | None:
@@ -353,16 +338,23 @@ def _evaluate_parallelism_candidate(
         auto_selected=True,
         source="",
     )
+    high_batch = (
+        1
+        if workload.phase == "prefill"
+        else _round_dp_batch(RECOMMEND_HIGH_BATCH, workload.dp)
+    )
     high_report = advise(
         profile,
         replace(
             workload,
-            batch=_round_dp_batch(RECOMMEND_HIGH_BATCH, workload.dp),
+            batch=high_batch,
             isl=RECOMMEND_HIGH_CTX,
             context=RECOMMEND_HIGH_CTX,
         ),
         chip_spec,
     )
+    if workload.phase == "prefill":
+        return candidate_layout, high_report.hbm_fits
     whole_step = next(
         scope_est
         for scope_est in advisor_report.scopes
@@ -397,45 +389,74 @@ def recommend_parallelism(
     search = options or ParallelismSearchOptions()
     chip_spec = resolve_chip_spec(chip)
     fallback: ParallelismRecommendation | None = None
-    base = search.base_workload or WorkloadSpec(
-        phase=search.phase,
-        batch=_round_dp_batch(RECOMMEND_DEFAULT_BATCH, search.dp),
+    default_batch = (
+        1
+        if search.phase == "prefill"
+        else _round_dp_batch(RECOMMEND_DEFAULT_BATCH, search.dp)
     )
+    base = search.base_workload or WorkloadSpec(phase=search.phase, batch=default_batch)
     spec_tokens = _search_spec_tokens(search, base)
-    eff_pcp = search.pcp if search.phase in ("prefill", "mixed") else 1
+    eff_pcp = effective_pcp(replace(base, phase=search.phase, pcp=search.pcp))
+    if search.tp == 1 and search.dcp > 1 and eff_pcp > 1:
+        msg = "tp=1 shorthand with dcp > 1 is invalid when pcp > 1"
+        raise errors.MegakernelConfigError(msg)
     candidate_batch = (
-        base.batch if base.batch_explicit else _round_dp_batch(base.batch, search.dp)
+        base.batch
+        if base.batch_explicit
+        else (
+            1 if search.phase == "prefill" else _round_dp_batch(base.batch, search.dp)
+        )
     )
     tp_degrees = (search.tp,) if search.tp is not None else TP_CANDIDATE_DEGREES
-    tp_candidates = [
-        candidate_tp
-        for candidate_tp in tp_degrees
-        if is_slice_topology_supported(
-            candidate_tp * search.dp * eff_pcp * search.pp, chip_spec
-        )
-    ]
-    for tp_degree in tp_candidates:
+    for tp_degree in tp_degrees:
         dcp_candidates = (
-            tuple(
-                1 << bit for bit in range(MAX_DCP_POWER_BITS) if (1 << bit) <= tp_degree
+            (1,)
+            if search.phase == "prefill"
+            else (
+                tuple(
+                    1 << bit
+                    for bit in range(MAX_DCP_POWER_BITS)
+                    if (1 << bit) <= tp_degree * eff_pcp
+                )
+                if search.dcp == 0
+                else (search.dcp,)
             )
-            if search.dcp == 0
-            else (search.dcp,)
         )
-        ep_degree = _resolve_ep(profile, tp_degree, search.dp, eff_pcp, search.ep)
         for dcp_degree in dcp_candidates:
+            eff_tp = effective_tp(
+                WorkloadSpec(
+                    phase=search.phase,
+                    tp=tp_degree,
+                    dcp=dcp_degree,
+                    pcp=search.pcp,
+                )
+            )
+            if not is_slice_topology_supported(
+                eff_tp * search.dp * eff_pcp * search.pp, chip_spec
+            ):
+                continue
+            if search.phase != "prefill" and dcp_degree > eff_tp * eff_pcp:
+                continue
+            ep_degree = _resolve_ep(profile, eff_tp, search.dp, eff_pcp, search.ep)
+            kv_split = (
+                1
+                if search.phase == "prefill"
+                else (dcp_degree if dcp_degree > 1 else base.kv_split)
+            )
+            if search.phase == "prefill" and base.kv_split > 1:
+                kv_split = base.kv_split
             workload = replace(
                 base,
                 phase=search.phase,
                 batch=candidate_batch,
                 spec_tokens=spec_tokens,
-                tp=tp_degree,
+                tp=eff_tp,
                 ep=ep_degree,
                 dp=search.dp,
                 pp=search.pp,
                 dcp=dcp_degree,
                 pcp=search.pcp,
-                kv_split=max(base.kv_split, dcp_degree),
+                kv_split=kv_split,
             )
             evaluated = _evaluate_parallelism_candidate(profile, chip_spec, workload)
             if evaluated is None:
@@ -460,22 +481,22 @@ def _layout_recommendation(
     layout: ParallelLayout,
     base: WorkloadSpec,
     source: str = "deployment preset",
+    *,
+    role_phase: Phase = "decode",
 ) -> ParallelismRecommendation:
-    """Evaluate a fixed layout HBM fit at the reference decode workload."""
-    base_report = advise(
-        profile,
-        replace(
-            _with_layout(base, layout),
-            phase="decode",
-            batch=_round_dp_batch(RECOMMEND_DEFAULT_BATCH, layout.dp),
+    """Evaluate a fixed layout HBM fit at the role's reference workload."""
+    eval_workload = replace(
+        base.with_layout(layout),
+        phase=role_phase,
+        batch=_round_dp_batch(
+            1 if role_phase == "prefill" else RECOMMEND_DEFAULT_BATCH, layout.dp
         ),
-        chip_spec,
     )
-    active_pcp = layout.pcp if source else effective_pcp(base)
+    base_report = advise(profile, eval_workload, chip_spec)
     return _build_parallelism_recommendation(
         layout,
         base_report,
-        _slice_topology(chip_spec, layout, active_pcp),
+        _slice_topology(chip_spec, layout, effective_pcp(eval_workload)),
         auto_selected=False,
         source=source,
     )
@@ -503,17 +524,31 @@ def _select_layouts(
         return _SelectedLayouts(
             decode=decode_rec,
             prefill=_layout_recommendation(
-                profile, chip_spec, layout_preset.prefill, base
+                profile,
+                chip_spec,
+                layout_preset.prefill,
+                base,
+                role_phase="prefill",
             ),
             saturation=sat_rec,
         )
     requested = _resolve_requested_layout(sweep_options, base.phase)
     explicit_layout = sweep_options.layout
     if requested.tp is not None:
-        eff_pcp = requested.pcp if requested.phase in ("prefill", "mixed") else 1
-        ep_deg = _resolve_ep(profile, requested.tp, requested.dp, eff_pcp, requested.ep)
-        layout = ParallelLayout(
+        requested_wl = WorkloadSpec(
+            phase=requested.phase,
             tp=requested.tp,
+            dcp=requested.dcp or 1,
+            pcp=requested.pcp,
+        )
+        eff_pcp = effective_pcp(requested_wl)
+        if requested.tp == 1 and (requested.dcp or 1) > 1 and eff_pcp > 1:
+            msg = "tp=1 shorthand with dcp > 1 is invalid when pcp > 1"
+            raise errors.MegakernelConfigError(msg)
+        eff_tp = effective_tp(requested_wl)
+        ep_deg = _resolve_ep(profile, eff_tp, requested.dp, eff_pcp, requested.ep)
+        layout = ParallelLayout(
+            tp=eff_tp,
             ep=ep_deg,
             dp=requested.dp,
             pp=requested.pp,
@@ -527,7 +562,14 @@ def _select_layouts(
             ),
         )
         return _SelectedLayouts(
-            decode=_layout_recommendation(profile, chip_spec, layout, base, source="")
+            decode=_layout_recommendation(
+                profile,
+                chip_spec,
+                layout,
+                base,
+                source="",
+                role_phase=base.phase,
+            )
         )
     return _SelectedLayouts(
         decode=recommend_parallelism(
@@ -616,7 +658,7 @@ def _with_preset_prefill(
     if layout_preset is None:
         return workloads
     prefill_layout, saturation_layout = layout_preset.prefill, layout_preset.saturation
-    decode_base = _with_layout(workloads[0][1], prefill_layout)
+    decode_base = workloads[0][1].with_layout(prefill_layout)
     windows = tuple(
         (
             f"Preset Prefill Window (W={window_tokens})",
@@ -653,7 +695,7 @@ def _with_preset_prefill(
                 (
                     label,
                     replace(
-                        _with_layout(workload, prefill_layout),
+                        workload.with_layout(prefill_layout),
                         batch=_round_dp_batch(workload.batch, prefill_layout.dp),
                         layer_groups=prefill_layout.layer_groups,
                     ),
@@ -673,7 +715,7 @@ def _with_preset_prefill(
                 (
                     entry_label,
                     replace(
-                        _with_layout(workload, saturation_layout),
+                        workload.with_layout(saturation_layout),
                         batch=saturation_batch,
                         layer_groups=saturation_layout.layer_groups,
                     ),
@@ -694,12 +736,16 @@ def _with_preset_prefill(
                 (
                     entry_label,
                     replace(
-                        _with_layout(workload, saturation_layout),
+                        workload.with_layout(saturation_layout),
                         phase="verify",
                         batch=saturation_batch,
                         spec_tokens=saturation_spec_tokens,
                         layer_groups=saturation_layout.layer_groups,
-                        moe_mode="grouped_on_chip",
+                        moe_mode=(
+                            workload.moe_mode
+                            if workload.moe_mode_explicit
+                            else "grouped_on_chip"
+                        ),
                         moe_mode_explicit=True,
                     ),
                 )
@@ -731,10 +777,16 @@ def _build_reference_workloads(
                 if spec.prefix_hit_rate is None
                 else spec.prefix_hit_rate
             ),
-            moe_mode=base.moe_mode if spec.moe_mode is None else spec.moe_mode,
+            moe_mode=(
+                spec.moe_mode
+                if (not base.moe_mode_explicit and spec.moe_mode is not None)
+                else base.moe_mode
+            ),
             batch_explicit=True,
             moe_mode_explicit=(
-                base.moe_mode_explicit if spec.moe_mode is None else True
+                True
+                if (not base.moe_mode_explicit and spec.moe_mode is not None)
+                else base.moe_mode_explicit
             ),
         )
         built.append((label, workload))
@@ -805,6 +857,7 @@ def _evaluate_sweep_workloads(
                 core_blockers=advisor_report.core_blockers,
                 core_ready=advisor_report.core_ready,
                 core_ready_scope=advisor_report.core_ready_scope,
+                step_floor_kind=advisor_report.step_floor_kind,
             )
         )
     return entries, reports
@@ -909,15 +962,27 @@ def _build_tailoring_guide(
         else ""
     )
     if profile.num_experts > 0:
-        ep_per_dp_group = max(1, base.ep // gcd(base.ep, effective_tp(base)))
+        eff_tp_base = effective_tp(base)
+        ep_per_dp_group = max(1, base.ep // gcd(base.ep, eff_tp_base))
         expert_dtype = profile.expert_dtype or profile.weight_dtype
         row_tile_threshold = max(
             1, ceil(chip_spec.matmul_row_tile(expert_dtype) / ep_per_dp_group)
         )
-        low_batch_moe_hint = (
-            f"moe_mode='masked_on_chip' (T < {row_tile_threshold}) or "
-            f"'grouped_on_chip' (T >= {row_tile_threshold})"
-        )
+        if can_group_moe_in_scope(
+            reference_scope.scope,
+            eff_tp_base,
+            ep_per_dp_group,
+            max_ici_slice_cores(chip_spec),
+        ):
+            low_batch_moe_hint = (
+                f"moe_mode='masked_on_chip' (T < {row_tile_threshold}) or "
+                f"'grouped_on_chip' (T >= {row_tile_threshold})"
+            )
+        else:
+            low_batch_moe_hint = (
+                "moe_mode='masked_on_chip' "
+                "(cross-slice EP forbids grouped_on_chip in multi-layer scopes)"
+            )
         saturated_moe_hint = (
             "moe_mode='grouped_in_hbm': tokens are grouped by expert in HBM"
         )
@@ -1023,6 +1088,13 @@ def advise_regimes(
     model_profile = resolve_model_profile(profile)
     chip_spec = resolve_chip_spec(chip)
     requested_layout = _resolve_requested_layout(sweep_options, base_workload.phase)
+    if (
+        requested_layout.tp == 1
+        and requested_layout.dcp > 1
+        and requested_layout.pcp > 1
+    ):
+        msg = "tp=1 shorthand with dcp > 1 cannot be combined with pcp > 1"
+        raise errors.MegakernelConfigError(msg)
     explicit = sweep_options.layout is not None or (
         requested_layout != ParallelismSearchOptions(dcp=0, phase=base_workload.phase)
     )
@@ -1044,7 +1116,7 @@ def advise_regimes(
         else None
     )
     base_workload = replace(
-        _with_layout(base_workload, selected_layouts.decode), batch_explicit=True
+        base_workload.with_layout(selected_layouts.decode), batch_explicit=True
     )
     explicit_spec_tokens = (
         sweep_options.layout.spec_tokens if sweep_options.layout is not None else 0
@@ -1058,10 +1130,32 @@ def advise_regimes(
         model_profile, chip_spec, workloads, measurements_input
     )
     decode_report = reports[DECODE_MED_REF_INDEX]
-    vmem_parts = compute_per_token_vmem_bytes(
-        model_profile, workloads[DECODE_MED_REF_INDEX][1]
-    )
+    ref_workload = workloads[DECODE_MED_REF_INDEX][1]
     reference_scope = _reference_vmem_scope(decode_report)
+    eff_tp_ref = effective_tp(ref_workload)
+    ep_dp_ref = max(1, ref_workload.ep // gcd(ref_workload.ep, eff_tp_ref))
+    if model_profile.num_moe_layers <= 0 or model_profile.num_experts <= 0:
+        ref_moe_mode: MoEMode | None = None
+    elif not ref_workload.moe_mode_explicit and decode_report.recommended_moe_mode in (
+        "grouped_on_chip",
+        "masked_on_chip",
+    ):
+        ref_moe_mode = (
+            "grouped_on_chip"
+            if decode_report.recommended_moe_mode == "grouped_on_chip"
+            else "masked_on_chip"
+        )
+    else:
+        ref_moe_mode = effective_moe_mode_for_scope(
+            reference_scope.scope,
+            ref_workload,
+            eff_tp_ref,
+            ep_dp_ref,
+            max_ici_slice_cores(chip_spec),
+        )
+    vmem_parts = compute_per_token_vmem_bytes(
+        model_profile, ref_workload, moe_mode_override=ref_moe_mode
+    )
     return AdvisorSweepReport(
         model=model_profile.name,
         chip=chip_spec.name,
@@ -1168,7 +1262,7 @@ def _sweep_layer_group_search(
             else DEFAULT_PREFILL_ISL
         )
         search_workload = replace(
-            _with_layout(base_workload, prefill_layout),
+            base_workload.with_layout(prefill_layout),
             phase="prefill",
             batch=_round_dp_batch(1, prefill_layout.dp),
             isl=window_tokens,
@@ -1178,7 +1272,7 @@ def _sweep_layer_group_search(
         )
     else:
         search_workload = replace(
-            _with_layout(base_workload, decode_layout),
+            base_workload.with_layout(decode_layout),
             phase="decode",
             batch=_round_dp_batch(max(1, base_workload.batch), decode_layout.dp),
         )

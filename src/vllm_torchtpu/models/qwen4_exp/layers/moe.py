@@ -30,7 +30,12 @@ from vllm.model_executor.models.qwen3_next import (
     Qwen3NextSparseMoeBlock,
 )
 
+from vllm_torchtpu.additional_config_flags import (
+    MOE_REMOTE_SCATTER_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.models.qwen4_exp.adapter.moe import build_moe
+from vllm_torchtpu.models.qwen4_exp.adapter.router import softmax_topk
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
 
 if TYPE_CHECKING:
@@ -124,6 +129,17 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 f"qwen4_exp.moe: a {axis_name.upper()} group of {expected_size} "
                 f"ranks in a job of {mesh.size} ranks"
             )
+        remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
+        if remote_scatter and (
+            ep_axis is None or tp_axis is not None or not sequence_parallel
+        ):
+            raise NotImplementedError(
+                f"qwen4_exp.moe: additional_config[{MOE_REMOTE_SCATTER_KEY!r}] "
+                "requires pure EP with sequence parallelism (--tensor-parallel-size "
+                "> 1 with --enable-expert-parallel and --enable-hc-sp); got "
+                f"ep_axis={ep_axis!r}, tp_axis={tp_axis!r}, "
+                f"sequence_parallel={sequence_parallel}"
+            )
         # Want to avoid build pattern but because the kernel relies on mesh and
         # mesh is built during model loading time, the kernel cannot be
         # registered at module level like other local only kernels.
@@ -134,7 +150,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             activation=config.hidden_act,
             sequence_parallel=sequence_parallel,
             scale_ndim=self._scale_ndim,
-            moe_plan=None,
+            remote_scatter=remote_scatter,
         )
 
     def _unsupported(self, hidden_size: int) -> str:
@@ -201,14 +217,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
 
         # Keep routing local to stay independent of vllm_torchtpu.envs.
         router_logits, _ = self.gate(x)
-        scores = router_logits.float().softmax(dim=-1)
-        topk_weights, topk_ids = torch.topk(
-            scores, k=experts.moe_config.experts_per_token, dim=-1
+        topk_weights, topk_ids = softmax_topk(
+            router_logits,
+            k=experts.moe_config.experts_per_token,
+            renormalize=experts.renormalize,
         )
-        if experts.renormalize:
-            topk_weights = topk_weights / torch.clamp(
-                topk_weights.sum(dim=-1, keepdim=True), min=1e-20
-            )
         if (capture_fn := self.experts_capture_fn) is not None:
             capture_fn(topk_ids)
 
