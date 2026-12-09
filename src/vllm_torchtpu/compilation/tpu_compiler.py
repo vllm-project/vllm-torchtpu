@@ -214,6 +214,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_ENGINE_ID",
     "TPU_RAIDEN_JOB_NAME",
     "TPU_RAIDEN_TRANSFER_PARALLELISM",
+    # Raiden GLM pool-tag grouping and its stage partition: they only name
+    # pools in the KV-transfer manifest.
+    "TPU_RAIDEN_POOL_TAGS_PER_STAGE",
+    "TPU_RAIDEN_PRODUCER_STAGE_LAYERS",
     "TPU_WORKER_ID",
     "VLLM_USE_RAY_COMPILED_DAG_CHANNEL_TYPE",
     "VLLM_XLA_CHECK_RECOMPILATION",
@@ -242,6 +246,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_P2P_WAIT_PULL_TIMEOUT",
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
+    # Sizes the GLM producer's host staging arena; host memory only.
+    "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
     # Stage-3 load submit after the forward dispatch (same submits).
     "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",

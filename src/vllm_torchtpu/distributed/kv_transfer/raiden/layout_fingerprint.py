@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from vllm_torchtpu import envs as tpu_envs
@@ -47,6 +47,9 @@ ROW_CACHE_MINOR_TO_MAJOR = _row_major_minor_to_major(4)
 EXPECTED_FA_TILES = ((4, 128), (4, 1))
 FA_LAYOUT_FINGERPRINT_SCHEMA = "qwen35-fa-raw-layout-fingerprint-v1"
 GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
+# Declared GLM indexer layout, for payloads that leave the measured indexer
+# page out of the hash (per-layer pool tags).
+GLM_INDEXER_LAYOUT_SEQ_ALONG_LANE = "seq_along_lane"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
 
@@ -271,6 +274,7 @@ def measured_glm_layout_fingerprint(
     package_version: Callable[[str], str] | None = None,
     hash_indexer: bool = True,
     indexer_seq_along_lane: bool = False,
+    pool_tag_layers: Mapping[str, Sequence[int]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Fingerprint of the admitted GLM cache layout, compared across peers.
 
@@ -284,7 +288,20 @@ def measured_glm_layout_fingerprint(
 
     ``indexer_seq_along_lane`` checks the indexer page by its lane width (one
     token per lane). Its page shape differs from the packed-row one, so the
-    two layouts never fingerprint alike.
+    two layouts never fingerprint alike. With ``hash_indexer=False`` that
+    measured shape leaves the hash, so the payload declares
+    ``indexer_layout`` instead, on every peer whether or not it holds an
+    indexer cache; a packed-row payload declares nothing and stays as before.
+
+    ``pool_tag_layers``: the pools carry per-stage tags
+    (TPU_RAIDEN_POOL_TAGS_PER_STAGE), and this is the layer list of every such
+    tag, the stages this leg does not hold included (check_stage_tag_layers
+    has checked the part it holds against its pools). Peers pair pools by
+    position within a tag, which is right only when both list the same layers
+    in every tag, and no measured layout shows them, so the payload declares
+    the whole table: a peer with another partition, another draft or indexer
+    layer set, or no stage tags at all does not pair. Per-layer and class tags
+    declare nothing and keep their fingerprint.
     """
     layouts = _measure_packed_row_layouts(
         manifest,
@@ -303,6 +320,13 @@ def measured_glm_layout_fingerprint(
         "page_tokens": int(page_tokens),
         "layouts": layouts,
     }
+    if indexer_seq_along_lane and not hash_indexer:
+        payload["indexer_layout"] = GLM_INDEXER_LAYOUT_SEQ_ALONG_LANE
+    if pool_tag_layers is not None:
+        payload["pool_tag_layers"] = {
+            str(tag): [int(layer) for layer in layers]
+            for tag, layers in pool_tag_layers.items()
+        }
     return canonical_layout_fingerprint(payload), payload
 
 
