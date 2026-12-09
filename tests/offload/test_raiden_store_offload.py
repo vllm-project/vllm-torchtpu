@@ -1900,7 +1900,9 @@ class TestOffloadConnectorOptions(unittest.TestCase):
     """max_async_loads and host_tier_recency are opt-in
     kv_connector_extra_config options: unset, the connector behaves as before."""
 
-    def _capped(self, cap, manager_lock=None, probe=None):
+    def _capped(
+        self, cap, manager_lock=None, probe=None, skip=False, max_num_new_tokens=None
+    ):
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
             OffloadingConnectorScheduler,
         )
@@ -1921,13 +1923,13 @@ class TestOffloadConnectorOptions(unittest.TestCase):
         sched._max_async_loads = cap
         sched._touch = MagicMock()
         sched._quiet_lookup = probe or MagicMock(return_value=8)
-        req = SimpleNamespace(request_id="r1")
+        req = SimpleNamespace(request_id="r1", skip_reading_prefix_cache=skip)
         with patch.object(
             OffloadingConnectorScheduler,
             "get_num_new_matched_tokens",
             return_value=(8, True),
         ) as base:
-            result = sched.get_num_new_matched_tokens(req, 4)
+            result = sched.get_num_new_matched_tokens(req, 4, max_num_new_tokens)
         return result, base.called
 
     def test_scheduler_reads_its_option_with_the_uncapped_default(self):
@@ -2010,6 +2012,22 @@ class TestOffloadConnectorOptions(unittest.TestCase):
             self._capped(1, probe=MagicMock(return_value=0)), ((8, True), True)
         )
 
+    def test_at_the_cap_a_request_that_skips_the_prefix_cache_is_not_probed(self):
+        """vLLM admits a request with skip_reading_prefix_cache with no
+        external tokens whatever the hook answers. The cap neither probes nor
+        defers it: upstream's hook answers it and resets its lookup state."""
+        probe = MagicMock(return_value=8)
+        self.assertEqual(self._capped(1, probe=probe, skip=True), ((8, True), True))
+        probe.assert_not_called()
+
+    def test_the_cap_probe_gets_the_hooks_max_num_new_tokens(self):
+        probe = MagicMock(return_value=0)
+        self.assertEqual(
+            self._capped(1, probe=probe, max_num_new_tokens=2), ((8, True), True)
+        )
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[1:], (4, 2))
+
     def test_the_cap_probe_runs_in_the_step_region(self):
         """On a step's first request the cap's probe is the hook's first
         manager call: the hook opens schedule()'s step region for it, as
@@ -2018,7 +2036,7 @@ class TestOffloadConnectorOptions(unittest.TestCase):
         lock = _RecordingLock()
         held: list[bool] = []
 
-        def probe(req_status, base_tokens):
+        def probe(req_status, base_tokens, max_num_new_tokens):
             held.append(lock.held)
             return 8
 
@@ -2063,7 +2081,9 @@ class TestOffloadConnectorOptions(unittest.TestCase):
             OffloadingConnectorScheduler, "get_num_new_matched_tokens"
         ) as upstream_hook:
             # A local hit of 4 ends on a chunk and meets the cap.
-            capped = SimpleNamespace(request_id="capped")
+            capped = SimpleNamespace(
+                request_id="capped", skip_reading_prefix_cache=False
+            )
             self.assertEqual(sched.get_num_new_matched_tokens(capped, 4), (None, False))
         upstream_hook.assert_not_called()
         self.assertTrue(lock.held)
@@ -4974,10 +4994,10 @@ class TestQuietLookup(unittest.TestCase):
         return sched, recorded
 
     def test_the_probe_is_quiet_and_restores_the_lookup_state(self):
-        seen: list[int] = []
+        seen: list[tuple[int, int | None]] = []
 
-        def lookup(req_status):
-            seen.append(req_status.num_locally_computed_tokens)
+        def lookup(req_status, max_num_new_tokens=None):
+            seen.append((req_status.num_locally_computed_tokens, max_num_new_tokens))
             sched._events_tracker.record_lookup("k")
             sched._events_tracker.record_partial_lookup("k")
             req_status.partial_tail_boundary = 10
@@ -4988,8 +5008,11 @@ class TestQuietLookup(unittest.TestCase):
             num_locally_computed_tokens=12, partial_tail_boundary=None
         )
         self.assertEqual(sched._quiet_lookup(status, 8), 2)
-        self.assertEqual(seen, [8])
+        self.assertEqual(seen, [(8, None)])
         self.assertEqual(recorded, [])
+        # The bound reaches the lookup.
+        self.assertEqual(sched._quiet_lookup(status, 8, 3), 2)
+        self.assertEqual(seen, [(8, None), (8, 3)])
         self.assertEqual(status.num_locally_computed_tokens, 12)
         self.assertIsNone(status.partial_tail_boundary)
         # The recorders are back: a later lookup records again.
@@ -4997,7 +5020,7 @@ class TestQuietLookup(unittest.TestCase):
         self.assertEqual(recorded, [("lookup", ("k2",))])
 
     def test_a_failing_probe_restores_the_lookup_state(self):
-        def lookup(req_status):
+        def lookup(req_status, max_num_new_tokens=None):
             req_status.num_locally_computed_tokens = 99
             req_status.partial_tail_boundary = 10
             raise RuntimeError("store down")
@@ -5386,6 +5409,27 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                     with patch.object(sched, "_touch_partial_tail") as touched:
                         sched._touch(req_status)
                     touched.assert_not_called()
+
+    def test_the_cap_does_not_defer_a_request_that_can_load_nothing(self):
+        """The host tier holds chunks 1 to 3 past a local hit of 16, and one
+        load is in flight at a cap of one. Unbounded, the cap's probe finds
+        48 tokens and defers the request. With the hook's max_num_new_tokens
+        at 8, less than a chunk, upstream's lookup can load nothing, so the
+        probe answers 0 and the request goes on to upstream's (0, False)."""
+        for bound, answer in ((None, (None, False)), (8, (0, False))):
+            with self.subTest(max_num_new_tokens=bound):
+                sched = self._scheduler(max_async_loads=1)
+                sched._jobs[99] = SimpleNamespace(is_store=False)
+                request = self._request()
+                sched.on_new_request(request)
+                self._seed_chunks(request, 1, 2, 3)
+                self.assertEqual(
+                    sched.get_num_new_matched_tokens(
+                        request, 16, max_num_new_tokens=bound
+                    ),
+                    answer,
+                )
+                sched._release_step()
 
 
 if __name__ == "__main__":

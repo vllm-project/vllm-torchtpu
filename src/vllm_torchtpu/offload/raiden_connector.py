@@ -329,7 +329,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         max_num_new_tokens: int | None = None,
     ) -> tuple[int | None, bool]:
         max_loads = self._max_async_loads
-        if max_loads > 0:
+        # A request that skips the prefix cache loads nothing, and vLLM
+        # admits it with no external tokens whatever this hook answers: the
+        # cap leaves it to upstream's hook, which answers 0 and resets its
+        # lookup state.
+        if max_loads > 0 and not request.skip_reading_prefix_cache:
             active_loads = sum(1 for js in self._jobs.values() if not js.is_store)
             if active_loads >= max_loads:
                 # vLLM's add_request registered the request (on_new_request),
@@ -338,7 +342,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 if not req_status.transfer_jobs:
                     req_status.update_offload_keys()
                     self._acquire_step()
-                    probe_hit = self._quiet_lookup(req_status, num_computed_tokens)
+                    probe_hit = self._quiet_lookup(
+                        req_status, num_computed_tokens, max_num_new_tokens
+                    )
                     if probe_hit is None or probe_hit > 0:
                         return None, False
         num_hit_tokens, load_async = super().get_num_new_matched_tokens(
@@ -505,11 +511,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 )
         super().update_connector_output(connector_output)
 
-    def _quiet_lookup(self, req_status: Any, base_tokens: int) -> int | None:
-        """Probe ``self._lookup(req_status)`` starting from ``base_tokens``
-        without emitting duplicate lookup events. The lookup state the probe
-        moves (the locally computed tokens and the partial-tail boundary) and
-        the tracker's recorders are restored afterwards, also on an error."""
+    def _quiet_lookup(
+        self,
+        req_status: Any,
+        base_tokens: int,
+        max_num_new_tokens: int | None = None,
+    ) -> int | None:
+        """Probe ``self._lookup(req_status, max_num_new_tokens)`` starting
+        from ``base_tokens`` without emitting duplicate lookup events. The
+        cap passes the hook's ``max_num_new_tokens`` (upstream's
+        ``_max_loadable_tokens``), so a request that can load nothing is not
+        deferred. The lookup state the probe moves (the locally computed
+        tokens and the partial-tail boundary) and the tracker's recorders are
+        restored afterwards, also on an error."""
         orig_local = req_status.num_locally_computed_tokens
         orig_boundary = req_status.partial_tail_boundary
         req_status.num_locally_computed_tokens = base_tokens
@@ -520,7 +534,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         tracker.record_lookup = lambda *a, **kw: None
         tracker.record_partial_lookup = lambda *a, **kw: None
         try:
-            return self._lookup(req_status)
+            return self._lookup(req_status, max_num_new_tokens)
         finally:
             tracker.record_lookup = orig_record
             tracker.record_partial_lookup = orig_partial
