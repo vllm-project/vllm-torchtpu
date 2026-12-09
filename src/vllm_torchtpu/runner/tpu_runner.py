@@ -7579,6 +7579,9 @@ class TPUModelRunner(GPUModelRunner):
         pure_temp_width = distributed_sampling_ops.rng_width(
             mode.PURE_TEMP, tp_size, shard_vocab
         )
+        # The noise is drawn as _sample_distributed draws it, with a generator,
+        # so the first sampled step of each bucket finds its program.
+        generator = self._get_warmup_sampling_generator()
         # Iterate unrotated: distributed sampling graphs contain TP all-gathers,
         # so every TP rank must warm buckets in identical order.
         with self._precompile_timed("distributed_sampling"):
@@ -7606,6 +7609,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, topk_topp_width),
                     dtype=torch.float32,
                     device=self.device,
+                    generator=generator,
                 )
                 out_topk = self.sample_distributed_topk_topp(
                     dummy_hidden,
@@ -7619,6 +7623,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, pure_temp_width),
                     dtype=torch.float32,
                     device=self.device,
+                    generator=generator,
                 )
                 out_pure = self.sample_distributed_pure_temp(
                     dummy_hidden, dummy_temperatures, pure_temp_u

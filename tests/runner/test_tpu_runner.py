@@ -4143,34 +4143,10 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     assert seen_u_dtypes == [torch.float32, torch.float32]
 
 
-def test_sampler_precompile_draws_noise_as_serving_does(monkeypatch):
-    """Serving draws the sampler noise with the runner's generator, and on TPU
-    a draw with a generator is a different program from one without, so the
-    precompile draws it the same way, from its own generator: the first
-    sampled step of a bucket finds its program, and the serving generator is
-    left where it starts."""
-    draws = []
-    real_rand_like = torch.rand_like
-
-    def rand_like(input, **kwargs):
-        draws.append((input.shape, input.dtype, kwargs))
-        return real_rand_like(input, **kwargs)
-
-    monkeypatch.setattr(torch, "rand_like", rand_like)
-    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
-    serving = torch.Generator().manual_seed(7)
-    serving_state = serving.get_state()
-    warmup = torch.Generator().manual_seed(7)
-
+def _sample_chunk_noise_runner():
+    """`_precompile_runner` with what `_sample_chunk_logits` reads to sample a
+    chunk of two rows."""
     runner = _precompile_runner(lambda u, variant: None)
-    runner._get_sampling_generator = lambda: serving
-    runner._get_warmup_sampling_generator = lambda: warmup
-    TPUModelRunner._precompile_sample_from_logits(runner)
-    (warm_draw,) = draws
-    assert warm_draw[2].get("generator") is warmup
-    assert torch.equal(serving.get_state(), serving_state)
-
-    draws.clear()
     padded_params = (
         torch.ones((2, 1), dtype=torch.bfloat16),
         torch.zeros((2, 1), dtype=torch.int32),
@@ -4179,6 +4155,10 @@ def test_sampler_precompile_draws_noise_as_serving_does(monkeypatch):
     runner._build_padded_sampling_params = lambda start, end, logits: padded_params
     runner._sampler_topk_candidates = lambda start, end, grammar: 0
     runner._sampler_applies_topk_topp = lambda: True
+    return runner
+
+
+def _sample_chunk_noise(runner, generator):
     TPUModelRunner._sample_chunk_logits(
         runner,
         runner._dummy_logits(2),
@@ -4186,13 +4166,121 @@ def test_sampler_precompile_draws_noise_as_serving_does(monkeypatch):
         cur_end_idx=2,
         all_greedy=False,
         grammar_output=None,
-        sampling_generator=serving,
+        sampling_generator=generator,
     )
-    (serving_draw,) = draws
-    assert serving_draw[2].get("generator") is serving
-    assert warm_draw[:2] == serving_draw[:2]
-    assert warm_draw[2].keys() == serving_draw[2].keys()
-    assert warm_draw[2]["dtype"] == serving_draw[2]["dtype"]
+
+
+def _distributed_noise_runner():
+    """A runner stand-in for `_precompile_distributed_sampling` and
+    `_sample_distributed` with one bucket of two rows. The test stubs
+    `head_tp_and_shard_vocab`, so the owner is a placeholder."""
+    padded_params = (
+        torch.ones((2, 1), dtype=torch.float32),
+        torch.zeros((2, 1), dtype=torch.int32),
+        torch.ones((2, 1), dtype=torch.float32),
+    )
+
+    def tokens(hidden, *args):
+        return torch.zeros((hidden.shape[0], 1), dtype=torch.int64)
+
+    return SimpleNamespace(
+        _distributed_sampling_owner=object(),
+        get_pcp_planner=lambda: SimpleNamespace(
+            uses_selected_logits_hidden_states=True
+        ),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.bfloat16,
+        num_reqs_paddings=[2],
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        _build_padded_sampling_params=lambda start, end, hidden, temp_dtype: (
+            padded_params
+        ),
+        sample_distributed_topk_topp=tokens,
+        sample_distributed_pure_temp=tokens,
+        select_mixed_distributed_tokens=lambda top_k, topk_tokens, pure: topk_tokens,
+    )
+
+
+def _sample_distributed_noise(runner, generator):
+    TPUModelRunner._sample_distributed(
+        runner,
+        torch.zeros((2, 16), dtype=torch.bfloat16),
+        tpu_runner.distributed_sampling_ops.DistributedSamplingMode.MIXED,
+        0,
+        2,
+        generator,
+    )
+
+
+@pytest.mark.parametrize(
+    "make_runner, precompile, serve",
+    [
+        (
+            _sample_chunk_noise_runner,
+            TPUModelRunner._precompile_sample_from_logits,
+            _sample_chunk_noise,
+        ),
+        (
+            _distributed_noise_runner,
+            TPUModelRunner._precompile_distributed_sampling,
+            _sample_distributed_noise,
+        ),
+    ],
+    ids=["sample_from_logits", "vocab_parallel"],
+)
+def test_sampler_precompile_draws_noise_as_serving_does(
+    monkeypatch, make_runner, precompile, serve
+):
+    """Serving draws the sampler noise with the runner's generator, and on TPU
+    a draw with a generator is a different program from one without, so the
+    precompile draws it the same way, from its own generator: the first
+    sampled step of a bucket finds its program, and the serving generator is
+    left where it starts. Holds for the sampler on gathered logits and for the
+    vocab-parallel one, which draws its top-k/top-p and pure-temperature noise
+    separately."""
+    draws = []
+
+    def recording(draw):
+        def recorded(*args, **kwargs):
+            u = draw(*args, **kwargs)
+            draws.append((u.shape, u.dtype, kwargs))
+            return u
+
+        return recorded
+
+    def without_generator(draws):
+        return [
+            (shape, dtype, {k: v for k, v in kwargs.items() if k != "generator"})
+            for shape, dtype, kwargs in draws
+        ]
+
+    monkeypatch.setattr(torch, "rand", recording(torch.rand))
+    monkeypatch.setattr(torch, "rand_like", recording(torch.rand_like))
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tpu_runner.distributed_sampling,
+        "head_tp_and_shard_vocab",
+        lambda _owner: (2, 4096),
+    )
+    serving = torch.Generator().manual_seed(7)
+    serving_state = serving.get_state()
+    warmup = torch.Generator().manual_seed(7)
+
+    runner = make_runner()
+    runner._get_sampling_generator = lambda: serving
+    runner._get_warmup_sampling_generator = lambda: warmup
+    precompile(runner)
+    warm_draws = list(draws)
+    assert warm_draws
+    assert all(kwargs.get("generator") is warmup for _, _, kwargs in warm_draws)
+    assert torch.equal(serving.get_state(), serving_state)
+
+    draws.clear()
+    serve(runner, serving)
+    assert all(kwargs.get("generator") is serving for _, _, kwargs in draws)
+    assert without_generator(draws) == without_generator(warm_draws)
 
 
 def test_decode_metadata_cache_hit_updates_request_distribution_cpu():
