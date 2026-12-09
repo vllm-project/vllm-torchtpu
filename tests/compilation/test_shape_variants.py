@@ -1249,6 +1249,98 @@ def test_handover_pairs_intermediates_in_their_order_around_a_moved_input():
     assert received == [("x", "weight", "meta")]
 
 
+def test_handover_refuses_moved_intermediates_that_cannot_be_told_apart():
+    """The weight moved in front of two intermediates of the same dtype and
+    shape. Their names are renumbered per trace, so nothing says whether they
+    kept their order or swapped; pairing them in order would be a guess that
+    serves wrong results when it is wrong, so the bucket is refused."""
+    metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    session = shape_variants.BucketExecutables()
+    stored = _stub_graph(["getitem_7", "getitem_8", "l_self_weight_"], metas, named)
+    session.put("dir", "key", stored, lambda *a: a)
+    current = _stub_graph(["l_self_weight_", "getitem_7", "getitem_8"], metas, named)
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", current)
+
+    assert (
+        "Named inputs moved, and 2 intermediates share dtype and shape "
+        f"('torch.bfloat16', (4, {HIDDEN})), so they cannot be told apart: "
+        "getitem_7, getitem_8 in the earlier trace"
+    ) in str(info.value)
+
+
+def test_handover_refuses_named_inputs_swapped_around_equal_intermediates():
+    """Two named inputs swapped their slots while two intermediates of the same
+    dtype and shape stayed where they were. They could have swapped in place
+    as well, and nothing in either trace would show it. Main matches by
+    position and refuses this bucket, so a reordered call would be a guess
+    main never makes: refused too, and the message counts what it leaves
+    out."""
+    intermediates = [f"getitem_{k}" for k in range(10)]
+    metas = {
+        "l_self_a_": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_b_": torch.empty(4, 2 * HIDDEN, dtype=torch.bfloat16),
+        **{name: torch.empty(4, HIDDEN, dtype=torch.float32) for name in intermediates},
+    }
+    named = dict.fromkeys(["l_self_a_", "l_self_b_"], GRAPHARG)
+    session = shape_variants.BucketExecutables()
+    stored_order = ["l_self_a_", *intermediates[:5], "l_self_b_", *intermediates[5:]]
+    session.put("dir", "key", _stub_graph(stored_order, metas, named), lambda *a: a)
+    current_order = ["l_self_b_", *intermediates[:5], "l_self_a_", *intermediates[5:]]
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", _stub_graph(current_order, metas, named))
+
+    message = str(info.value)
+    assert (
+        "Named inputs moved, and 10 intermediates share dtype and shape "
+        f"('torch.float32', (4, {HIDDEN}))"
+    ) in message
+    assert "getitem_7 ... 2 more in the earlier trace" in message
+
+
+def test_handover_serves_equal_intermediates_when_nothing_moved():
+    """Intermediates of the same dtype and shape with every named input in its
+    place: the call stands as it is, as on main."""
+    metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    order = ["getitem_7", "l_self_weight_", "getitem_8"]
+    session.put("dir", "key", _stub_graph(order, metas, named), compiled)
+    assert session.get("dir", "key", _stub_graph(order, metas, named)) is compiled
+
+
+def test_handover_refuses_a_named_input_where_the_other_trace_has_an_intermediate():
+    """The weight was renamed, so nothing matches it by name, and it moved past
+    an intermediate of its own dtype and shape. By position the dtypes and
+    shapes agree, but a call by position would hand the executable the
+    intermediate for the weight, so the bucket is refused."""
+    metas = {
+        "getitem_3": torch.empty(3, dtype=torch.int32),
+        "l_self_weight_": torch.empty(3, dtype=torch.int32),
+        "l_self_alias_": torch.empty(3, dtype=torch.int32),
+    }
+    session = shape_variants.BucketExecutables()
+    stored = _stub_graph(
+        ["getitem_3", "l_self_weight_"], metas, {"l_self_weight_": GRAPHARG}
+    )
+    session.put("dir", "key", stored, lambda *a: a)
+    current = _stub_graph(
+        ["l_self_alias_", "getitem_3"], metas, {"l_self_alias_": GRAPHARG}
+    )
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="getitem_3"):
+        session.get("dir", "key", current)
+
+
 def test_handover_reorders_graph_inputs_that_carry_no_grapharg():
     """The graphs vLLM compiles carry no GraphArg: a tensor input is known by
     the tensor_dict Dynamo records on it, an int input by being the size

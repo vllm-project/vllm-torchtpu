@@ -264,6 +264,61 @@ def _handover_inputs(inputs: Sequence[_Input]) -> tuple[tuple[str, Any], ...]:
     return tuple((i.name, _meta_entry(i.value)) for i in inputs)
 
 
+def _named_positions(
+    stored: Sequence[_Input], current: Sequence[_Input]
+) -> dict[int, int]:
+    """Where each stored named graph input sits in the current call, matched
+    by name, dtype and shape; -1 for one no current named input matches."""
+    current_keys = _handover_inputs(current)
+    position = {
+        current_keys[j]: j
+        for j, graph_input in enumerate(current)
+        if graph_input.graph_input
+    }
+    stored_keys = _handover_inputs(stored)
+    return {
+        i: position.get(stored_keys[i], -1)
+        for i, graph_input in enumerate(stored)
+        if graph_input.graph_input
+    }
+
+
+def _intermediate_pairs(
+    stored: Sequence[_Input], current: Sequence[_Input], named: dict[int, int]
+) -> tuple[dict[int, int] | None, list[Any]]:
+    """Which current intermediate each stored one is, by their positions, or
+    None; and the dtype-and-shape classes that leave the pairing ambiguous.
+
+    A split subgraph's intermediates are named after the parent graph's node
+    in creation order (``getitem_7``), so in another trace the same name can
+    stand for a different value, and only dtype, shape and order tell them
+    apart. They are paired in their relative order and must keep their dtype
+    and shape. When nothing around them moved (``named``, the named inputs'
+    positions, is the identity) that is main's positional match. When named
+    inputs moved, two intermediates of the same dtype and shape could have
+    swapped as well without a trace of it, and main, which matches by
+    position, would refuse such a handover or call it as it stands; so a
+    class with more than one member is returned instead of a pairing.
+    """
+    stored_at = [
+        i for i, graph_input in enumerate(stored) if not graph_input.graph_input
+    ]
+    current_at = [
+        j for j, graph_input in enumerate(current) if not graph_input.graph_input
+    ]
+    if len(stored_at) != len(current_at):
+        return None, []
+    if any(j != i for i, j in named.items()):
+        sizes = Counter(_meta_entry(stored[i].value) for i in stored_at)
+        ambiguous = [meta for meta, size in sizes.items() if size > 1]
+        if ambiguous:
+            return None, ambiguous
+    for i, j in zip(stored_at, current_at):
+        if _meta_entry(stored[i].value) != _meta_entry(current[j].value):
+            return None, []
+    return dict(zip(stored_at, current_at)), []
+
+
 def _input_permutation(
     stored: Sequence[_Input], current: Sequence[_Input]
 ) -> list[int] | None:
@@ -274,36 +329,29 @@ def _input_permutation(
     after it (``l_self_..._weight_``) -- are matched by name, dtype and shape,
     wherever they sit: two traces of one model may lift the same buffers in a
     different order, and ``split_module`` orders a subgraph's placeholders by
-    first use, so a lifted input can also move past an intermediate. A split
-    subgraph's intermediates are named after the parent graph's node in
-    creation order (``getitem_7``), so in another trace the same name can
-    stand for a different value; they are paired in their relative order and
-    must keep their dtype and shape. When that leaves an input unmatched,
-    every input is matched by position, dtype and shape, as on main, unless a
-    named input is found by name at another position: the inputs moved, and a
-    call by position would hand the executable the wrong ones.
+    first use, so a lifted input can also move past an intermediate. The
+    intermediates are paired by :func:`_intermediate_pairs`. When an input is
+    left unmatched, every input is matched by position, dtype and shape, as on
+    main, unless that would hand the executable an input that moved: a named
+    input found by name at another position, or a named input where the other
+    trace has an intermediate. A pairing that cannot be told from another is
+    refused rather than guessed: a refusal stops the warmup, a wrong guess
+    serves wrong results.
     """
     if len(stored) != len(current):
         return None
     identity = list(range(len(stored)))
-    stored_keys = _handover_inputs(stored)
-    current_keys = _handover_inputs(current)
     stored_named = [i for i in identity if stored[i].graph_input]
     current_named = [j for j in identity if current[j].graph_input]
     if len(stored_named) == len(current_named):
-        position = {current_keys[j]: j for j in current_named}
-        perm = [-1] * len(stored)
-        for i in stored_named:
-            perm[i] = position.get(stored_keys[i], -1)
-        stored_unnamed = [i for i in identity if not stored[i].graph_input]
-        current_unnamed = [j for j in identity if not current[j].graph_input]
-        for i, j in zip(stored_unnamed, current_unnamed):
-            if stored_keys[i][1] == current_keys[j][1]:
-                perm[i] = j
-        # Names are unique within a graph and the two groups take disjoint
-        # positions, so perm is a permutation once every input is matched.
-        if -1 not in perm:
-            return perm
+        named = _named_positions(stored, current)
+        pairs, _ = _intermediate_pairs(stored, current, named)
+        if pairs is not None and -1 not in named.values():
+            # Names are unique within a graph and the two groups take disjoint
+            # positions, so this is a permutation.
+            return [named[i] if i in named else pairs[i] for i in identity]
+    if stored_named != current_named:
+        return None
     current_position = {current[j].name: j for j in current_named}
     if any(current_position.get(stored[i].name, i) != i for i in stored_named):
         return None
@@ -445,6 +493,23 @@ def _input_delta(stored: Sequence[_Input], current: Sequence[_Input]) -> str:
     if only_current:
         named = render(only_current, stored, "the earlier trace")
         delta += f". Named, this trace: {named}"
+    positions = _named_positions(stored, current)
+    _, ambiguous = (
+        _intermediate_pairs(stored, current, positions)
+        if len(stored) == len(current) and -1 not in positions.values()
+        else (None, [])
+    )
+    for meta in ambiguous:
+        names = [
+            i.name for i in stored if not i.graph_input and _meta_entry(i.value) == meta
+        ]
+        more = len(names) - _NAMED_INPUTS_SHOWN
+        delta += (
+            f". Named inputs moved, and {len(names)} intermediates share dtype "
+            f"and shape {meta}, so they cannot be told apart: "
+            f"{', '.join(names[:_NAMED_INPUTS_SHOWN])}"
+            f"{f' ... {more} more' if more > 0 else ''} in the earlier trace"
+        )
     if not only_stored and not only_current:
         pairs = zip(_handover_inputs(stored), _handover_inputs(current))
         differ = [i for i, (a, b) in enumerate(pairs) if a != b]
@@ -466,8 +531,9 @@ def _handover_error(key: str, delta: str) -> ShapeSpecializationError:
     return ShapeSpecializationError(
         f"{key} was compiled by another trace of this model whose inputs "
         f"cannot be matched to this trace's ({delta}): named graph inputs are "
-        "matched by name and the rest in their order, all by dtype and shape, "
-        "or failing that every input by position unless a named one moved. "
+        "matched by name and intermediates in their order by dtype and shape, "
+        "unless named inputs moved while intermediates share both, and "
+        "failing that every input by position unless an input moved. "
         "Either the graph is split, so its subgraph boundaries move with the "
         "specialization, or the two "
         "sides of a token-count branch lift different buffers; a bucket cannot "
