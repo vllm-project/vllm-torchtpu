@@ -18,7 +18,7 @@ FP32, computed once after loading instead of in every forward.
 call, and `attention.norm_rope_heads` builds its per-head ``[heads, D]``
 FP32 table of the four q/k norms per call. Each is a separate small XLA
 fusion per layer in the decode step (0.6-1.0 us each at c48 T=96, ~150 us per
-step, j-224a8aae). Both depend only on the weights, so they are computed here
+step). Both depend only on the weights, so they are computed here
 once into non-persistent buffers (the same FP32 values: the same expression
 on the same weights) and the forwards read the buffers.
 """

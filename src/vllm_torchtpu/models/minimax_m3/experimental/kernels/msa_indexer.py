@@ -62,7 +62,7 @@ if DEFAULT_PAGES_PER_STEP <= 0 or DEFAULT_PAGES_PER_STEP % 32:
         f"{DEFAULT_PAGES_PER_STEP}"
     )
 # The block_q class (decode, MTP verify) runs the v3 DMA ring; 128 pages per
-# step keep more bytes in flight (j-dba77583: 32 req x 8 tokens at 128K,
+# step keep more bytes in flight (32 req x 8 tokens at 128K,
 # 1.95 -> 1.66 ms). The large prefill class keeps DEFAULT_PAGES_PER_STEP.
 DEFAULT_SMALL_PAGES_PER_STEP = 128
 DEFAULT_KERNEL = "v3"
@@ -76,7 +76,7 @@ _SMALL_TILE_Q_TRANSPOSED = 32
 # Large prefill tiles: v3's DMA ring, as the small class. v2's 32 BlockSpec
 # page inputs cost ~1,900 scalar bundles per 32-page step beside ~2,500 of
 # vector work (AOT); v3 is bit-identical and -17..-24% per indexer call at
-# the c48 / c64 DCP 2 / c4 mixed-step shapes (bench j-5eb4a611).
+# the c48 / c64 DCP 2 / c4 mixed-step shapes.
 DEFAULT_LARGE_KERNEL = "v3"
 _TILE_SHIFT = 16
 # tile_info = query row of the tile << _ROW_SHIFT | request of the tile
@@ -746,8 +746,8 @@ def _kernel_v3(
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
     past the request's end (their scores are never read). A step issues the
     group `_RING_SLOTS - 1` steps ahead: with one group ahead, each step
-    waited out its pages' DMA latency (~1.3 us per step at 64 or 128 pages,
-    bench j-9956cd34).
+    waited out its pages' DMA latency (~1.3 us per step at 64 or 128 pages
+    in a bench).
 
     Each ring slot has straight-line bodies (static buffers, so the
     scheduler sees the ahead group's copies do not touch the pages being
@@ -906,7 +906,7 @@ def _kernel_v3(
     num_chunks = pages_per_step // chunk
     # The ahead group's descriptors, spread over the first chunks' page pairs
     # (in one chunk they crowd its scalar slots, in all chunks they issue
-    # late: both slower, benches j-9956cd34 / j-2e0b290e).
+    # late: both slower).
     issue_chunks = min(_DMA_ISSUE_CHUNKS, num_chunks)
     per_pair = -(-pages_per_step // (issue_chunks * (chunk // 2)))
 
@@ -1264,7 +1264,7 @@ def lookup(table: jax.Array, index: jax.Array) -> jax.Array:
     (an out-of-range one reads 0), by a one-hot over its entries: XLA lowers
     a gather from a small table to a compare chain over one scalar operand
     per entry, ~0.6 us each (a [T] lookup into 64 requests' table: ~72 us,
-    c64 decode twin j-0a66fa2e)."""
+    c64 decode twin)."""
     onehot = index[..., None] == jnp.arange(table.shape[0], dtype=index.dtype)
     if table.dtype == jnp.bool_:
         return jnp.any(onehot & table, axis=-1)
@@ -1352,7 +1352,7 @@ def _class_scores(
     )
     # The kernel reads each tile's query rows straight from the token-ordered
     # queries at an element offset (a gather of [tiles * block_q, D] cost
-    # ~0.5 ms per layer on an 8K prefill, twin j-52e2df18). Rows past a
+    # ~0.5 ms per layer on an 8K prefill). Rows past a
     # request's end read the next request's queries; their columns are never
     # gathered back. f32 so that any row offset is a whole 32-bit row.
     if max_num_seqs > _SEQ_MASK + 1:
@@ -1382,7 +1382,7 @@ def _class_scores(
     )
     # A one-hot lookup: gathers from these max_tiles-entry tables lowered to
     # compare/select chains over max_tiles HBM scalar operands each, ~0.6 us
-    # per operand (20 us for this fusion in the decode twin, j-b312f26a).
+    # per operand (20 us for this fusion in the decode twin).
     in_tile = work_tile[:, None] == jnp.arange(max_tiles, dtype=jnp.int32)[None, :]
     work_group = w - jnp.sum(
         jnp.where(in_tile, (group_ends - groups_per_tile)[None, :], 0), axis=1
@@ -1701,7 +1701,7 @@ def class_plan(
         scale_cache=scale_cache,
         scale_row=scale_row,
         # One padded f32 copy of the queries for both classes (~32 us per
-        # layer each at DCP 8, c64 twin j-0a66fa2e).
+        # layer each at DCP 8, c64 twin).
         q_pad=max(block_q, large_block_q),
     )
     # Large requests have more than block_q tokens each.
@@ -1712,7 +1712,7 @@ def class_plan(
     large_kernel = "v2" if large_kernel == "v3" and unfolded_fp4 else large_kernel
     # Token-major scores make the gather back to token order a row gather; a
     # column gather first relayouts the whole padded [P, tiles * block_q] f32
-    # block (36 us per layer in the c48 decode twin, j-a281ffb0). Needs
+    # block (36 us per layer in the c48 decode twin). Needs
     # lane-aligned [tile, pages_per_step] blocks.
     token_major = small_kernel == "v3" and small_pages_per_step % 128 == 0
     # Token-major tiles of up to _SMALL_TILE_Q rows: decode requests have 8
@@ -1899,7 +1899,7 @@ def block_scores(
         # More rows than a batch of decode requests: a prefill step. A
         # conditional would wait for the gather (offloaded to the SparseCore)
         # and its neighbours' collectives at its end (c4 mixed twin +50 us
-        # per layer, j-08c5e333).
+        # per layer).
         return with_large()[:, None, :]
     # Decode steps have no large request: skip its kernel call and gather.
     return jax.lax.cond(jnp.any(is_large), with_large, small_only)[:, None, :]

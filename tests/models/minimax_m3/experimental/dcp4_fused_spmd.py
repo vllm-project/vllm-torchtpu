@@ -53,7 +53,9 @@ def step(ctx, pad, rng):
     max_seqs = max(reqs, 4)
     seq = np.add(ctx, ROWS)
     logical = -(-seq // (PAGE * DCP))
-    pages = int(logical.sum()) + 2
+    # At least the kernels' pages per step: their DMA waits describe that
+    # many pages of the cache.
+    pages = max(int(logical.sum()) + 2, 128)
     num_real = reqs * ROWS
     sl = np.zeros(max_seqs, np.int32)
     sl[:reqs] = seq

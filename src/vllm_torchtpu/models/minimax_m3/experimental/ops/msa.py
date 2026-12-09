@@ -469,7 +469,7 @@ def gather_query_heads(q: torch.Tensor, group: Any) -> torch.Tensor:
     they leave the rope: any op on `q` before the gather (a head-major
     transpose, a 4-bit rotation of this rank's heads) made XLA re-lay out
     the qkv / rope fusions that produce it (+0.25-0.3 ms per layer at 8K
-    tokens, c48 / c64 twins j-4371707e, j-65bccede, j-c5c4bdfc); the
+    tokens, c48 / c64 twins); the
     attention op rotates the gathered queries itself."""
     return group.all_gather(q.contiguous(), dim=1)
 
@@ -502,7 +502,7 @@ def merge_head_partials(
         return merged.transpose(0, 1)
     # The LSEs cross the all-gather token-major ([T, H], as the MLA merge
     # sends them): gathered head-major they took 2x as long (c48 / c64
-    # twins, j-fe812c28, j-c5c4bdfc).
+    # twins).
     lse = lse.to(torch.float32).transpose(0, 1).contiguous()
     lses = group.all_gather(lse.unsqueeze(0), dim=0)
     weight = torch.exp(lse - torch.logsumexp(lses, dim=0)).transpose(0, 1)
@@ -555,7 +555,7 @@ def gather_group_kv(
     ``h``, as its other replicas do, so it sends only part ``j`` of the
     tokens: a replica-split all-gather moves ``1 / kv_head_replicas`` of the
     bytes of gathering every rank's rows and keeping one replica's (c64
-    decode twin j-c4bfc418: 17.3 us per layer for ``bf16[4096, 3, 128]``)."""
+    decode twin: 17.3 us per layer for ``bf16[4096, 3, 128]``)."""
     return _gather_group_rows((k, v, index_q), group, dcp, kv_head_replicas, dcp_rank)
 
 
@@ -1096,7 +1096,7 @@ def _get_msa_dcp_fp4_op(
         # This rank's queries are rotated here, a 1 / DCP share of the
         # group's heads: inside a JAX op the rotation leaves the rope
         # fusions that produce q alone (a torch matmul on q re-laid them
-        # out, +0.3 ms per layer at 8K tokens, j-c5c4bdfc).
+        # out, +0.3 ms per layer at 8K tokens).
         kv_cache, index_cache, scale_cache, packed = (
             msa_dcp.msa_write_and_candidates_dcp(
                 k,

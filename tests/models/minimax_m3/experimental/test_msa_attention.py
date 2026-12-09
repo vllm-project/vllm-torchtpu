@@ -117,7 +117,7 @@ def test_unseen_cache_bytes_do_not_leak(dtype, kernel, block_q):
     A tile's page union is cut into groups of `pages_per_step`; the slots past
     the union read the null page 0, and a local page's slots past the newest
     token are masked. Masked slots get p = 0, but 0 * NaN is NaN, so a
-    never-written page (j-30e45a15: page 0 held NaN rows on the dummy-weight
+    never-written page (page 0 held NaN rows on the dummy-weight
     twin) turned whole prefill tiles NaN.
     """
     num_tokens = 64

@@ -47,15 +47,15 @@ DEFAULT_BLOCK_Q = 16
 # Batches of at most this many tokens (decode, MTP verify) use 8-token tiles:
 # an 8-token verify group then fills a tile alone instead of sharing a
 # 16-token tile (and its page union) with the next request. Twin, c64 verify
-# (32 req x 8 tokens): 416 -> 350 us per call (j-cae78264 vs j-2c36aed7);
-# non-DCP prefill chunks keep 16 (8 is 7% slower there, j-3eb5e8aa).
+# (32 req x 8 tokens): 416 -> 350 us per call;
+# non-DCP prefill chunks keep 16 (8 is 7% slower there).
 SMALL_BATCH_TOKENS = 1024
 # Prefill / mixed-step tiles of the DCP LSE calls over 8/16-bit caches: a
 # page's fixed per-visit cost (DMA, unpacking) spreads over twice the rows, and
 # neighbouring tokens share most of their pages. Served c4 xprof, every
 # 8192-token call of one capture timed at 8/16/32-token tiles on the same
-# selections (j-4396c8a5): 11.8 / 7.7 / 5.5 ms in total; twin c4 mixed step
-# 332.8 -> 328.0 ms (j-e1f0a4fa). 4-bit caches take `PREFILL_BLOCK_Q_4BIT`.
+# selections: 11.8 / 7.7 / 5.5 ms in total; twin c4 mixed step
+# 332.8 -> 328.0 ms. 4-bit caches take `PREFILL_BLOCK_Q_4BIT`.
 # Outputs change by accumulation order only.
 PREFILL_BLOCK_Q = 32
 SMALL_BATCH_BLOCK_Q = 8
@@ -63,15 +63,14 @@ DEFAULT_PAGES_PER_STEP = 16
 # Prefill / mixed-step tiles of the DCP LSE calls over 4-bit caches: 8-token
 # tiles and 32-page groups. A kernel step costs ~0.7 us besides its score work
 # (unpack, selection compares, loop and scratch traffic: timing-only removal
-# arms, j-aec3278d), so fewer, wider groups win, and an 8-token tile's union is
+# arms), so fewer, wider groups win, and an 8-token tile's union is
 # small enough to fit one. Standalone call, 8192 tokens with served-c48-like
-# dispersion (5.0 us per 16-token tile as served, j-da859161): 2.60 -> 2.00 ms
-# (j-ac9898cc).
+# dispersion (5.0 us per 16-token tile as served): 2.60 -> 2.00 ms.
 PREFILL_BLOCK_Q_4BIT = 8
 PREFILL_PAGES_PER_STEP_4BIT = 32
 # 8/16-bit prefill / mixed-step groups: 32 pages, with the 24-page step width
 # (`msa_attention_lse._STEP_WIDTHS`). Standalone fp8 32-token tiles: 1.62-1.66
-# -> 1.55 ms (moderate dispersion), 0.886 -> 0.870 ms (low; j-492a1bb9).
+# -> 1.55 ms (moderate dispersion), 0.886 -> 0.870 ms (low).
 PREFILL_PAGES_PER_STEP = 32
 DEFAULT_KERNEL = "v2"
 # Tokens per kernel call. The work list lives in SMEM, sized for the worst
@@ -327,7 +326,7 @@ def _kernel_v2(
         limit = jnp.where(page >= 0, limit * is_selected, 0)  # [Bq, 1]
         # Zero what no token of the tile sees: p = 0 there, but 0 * NaN is
         # NaN and an unwritten slot may hold any bytes. Cheapest form per
-        # dtype on v7x (j-3eb5e8aa, j-a9135755): a select on the converted
+        # dtype on v7x: a select on the converted
         # fp8 value rows; an AND on the packed bf16 words.
         seen = jnp.max(limit)
         if fp4:
@@ -385,8 +384,7 @@ _KERNELS = {"v1": _kernel_v1, "v2": _kernel_v2}
 # `_work_list` builds small batches' unions from dense compares when the
 # pairwise array (tiles x union^2) is at most this. Past it two row sorts
 # cost less: 4 heads x 64 decode tiles of 8 tokens (c64 b56, 2^20 elements
-# per call) took 31.5 us per layer dense against 17.6 sorted (twins
-# j-8b8e2662, j-dcfd577a).
+# per call) took 31.5 us per layer dense against 17.6 sorted (twins).
 _DENSE_WORK_LIST_ELEMS = 1 << 18
 
 
@@ -395,7 +393,7 @@ def _dense_unions(per_tile: jax.Array) -> jax.Array:
     compares and one-hot selects only.
 
     A decode batch has one to a few tiles, where sorts are tiny XLA ops of
-    fixed cost each (~14 us per layer in the b1 decode twin, j-b312f26a);
+    fixed cost each (~14 us per layer in the b1 decode twin);
     dense compares of a few vregs each fuse into a handful.
     """
     union_size = per_tile.shape[1]
@@ -415,7 +413,7 @@ def _sorted_unions(per_tile: jax.Array) -> jax.Array:
     """`_dense_unions` by two row sorts: duplicates of the first sort become
     `_NO_PAGE`, which the second sort moves past the distinct pages. No
     scatter or gather (`jnp.unique` compacts with both, SparseCore offloads
-    of ~25 us per call in the c4 prefill twin, j-3c651507)."""
+    of ~25 us per call in the c4 prefill twin)."""
     # Unstable: equal pages are indistinguishable, and a stable sort (jnp.sort)
     # carries an iota operand through both sorts as its tie-breaker.
     sort = functools.partial(jax.lax.sort, dimension=1, is_stable=False)
@@ -433,7 +431,7 @@ def _work_list(selected: jax.Array, block_q: int, pages_per_step: int):
     present slots are the first ones). The kernel reads its group's pages in
     the unions directly, so no [groups, pages_per_step] gather builds a
     per-group list (a SparseCore offload of ~65 us per 2,048-token call in
-    the c4 prefill twin, j-3c651507).
+    the c4 prefill twin).
     """
     num_tokens, topk = selected.shape
     num_tiles = num_tokens // block_q

@@ -18,10 +18,9 @@ padded shard]``).
 XLA runs `rejection_sampler._recover_tokens` (softmax, the 31-step top-p
 bisection, the Gumbel argmax) as ~37 passes over ``[rows, vocab]``, where a
 row fills one of a vreg's 8 sublanes: every pass touches 8x the row's data,
-~89 us at c4 b1 whatever the row count up to 8 (twin j-2e5da13f). Here each
+~89 us at c4 b1 whatever the row count up to 8. Here each
 row is a dense slab and every pass is a whole-slab vector op with the
-threshold kept in a vreg: 18.5 us for one row, 43 us for 8 (kernel bench
-j-87640300).
+threshold kept in a vreg: 18.5 us for one row, 43 us for 8 (kernel bench).
 
 Same steps as the XLA path; the per-row sums run in another order.
 """

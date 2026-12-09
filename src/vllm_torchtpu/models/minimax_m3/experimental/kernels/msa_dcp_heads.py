@@ -55,13 +55,13 @@ from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
 # Steps of at least this many tokens attend their prefill requests
 # head-parallel. Each round moves a static page buffer (~35 MB per rank at
 # max_model_len 256K), which a step's query gather and merge exceed from
-# about 2K tokens (~0.16 us per token at c64 DCP 8, j-0a66fa2e).
+# about 2K tokens (~0.16 us per token at c64 DCP 8).
 HEAD_PARALLEL_MIN_TOKENS = 2048
 # Tiles and pages per kernel step of the head-parallel calls (8 query heads
 # each, every rank's pages): wide groups amortize the kernel's per-step cost
 # (`msa_attention.PREFILL_BLOCK_Q_4BIT`). Standalone 8192-token call, 8 query
 # heads over all pages: 3.91 -> 2.49 ms at served-c48-like dispersion, 2.40 ->
-# 1.90 ms at lower (16-token tiles of 16 pages before; j-f7057d29).
+# 1.90 ms at lower (16-token tiles of 16 pages before).
 _BLOCK_Q = 8
 _PAGES_PER_STEP = 64
 

@@ -644,7 +644,7 @@ def _flat_onehot_combine(
     unpermute, ``sum_k onehot(revert[t, k]) * w[t, k] * valid[t, k]``, without
     reshaping the flat revert indices to ``[T, topk]`` (TPU_MOE_ONEHOT_COMBINE_FLAT):
     that reshape is a lane relayout of a tiny int array (2.3 us per MoE layer
-    at c48 T=96, j-224a8aae). Instead ``W[t, i]`` (route ``i = t * topk + k``'s
+    at c48 T=96). Instead ``W[t, i]`` (route ``i = t * topk + k``'s
     weight, a static one-hot) contracts with ``P[j, i] = (revert[i] == j)``,
     whose revert indices stay on lanes. `revert` is a permutation, so every
     output is one product (or none) accumulated in f32: the same bf16 values

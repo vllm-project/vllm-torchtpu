@@ -48,7 +48,7 @@ def _run(monkeypatch, dcp, g, seed, base_env, env):
     `base_env`, then under `env`."""
     monkeypatch.setattr(t, "Q_LENS", [1100, 1, 3])
     monkeypatch.setattr(t, "CTX_LENS", [900, 40, 300])
-    monkeypatch.setattr(t, "PAGES", 32)
+    monkeypatch.setattr(t, "PAGES", 128)
     monkeypatch.setattr(msa_indexer, "DEFAULT_PAGES_PER_STEP", 4)
     rng, num_tokens, (seq_lens, tables, cu_q) = t._setup(seed, dcp)
     tab = np.asarray(tables).reshape(t.MAX_SEQS, -1).copy()
@@ -74,12 +74,16 @@ def _run(monkeypatch, dcp, g, seed, base_env, env):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
+# The bitwise runs take over the CPU job's 600 s per-test limit in interpret
+# mode; they run on the TPU agent.
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
 def test_one_body_full_bitwise(dcp, g, monkeypatch):
     """ds + fb vs off, 128-row tiles."""
     _run(monkeypatch, dcp, g, 90 + g, {BQ: "128"}, {BQ: "128", ENV: "ds+fb"})
 
 
+@pytest.mark.tpu_test
 def test_one_body_bitwise(monkeypatch):
     """ds alone vs off, 128-row tiles, DCP 4."""
     _run(monkeypatch, 4, 2, 95, {BQ: "128"}, {BQ: "128", ENV: "ds"})

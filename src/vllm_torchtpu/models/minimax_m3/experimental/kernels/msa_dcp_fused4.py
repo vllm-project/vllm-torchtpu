@@ -109,9 +109,9 @@ def _merge_kernel(num_tokens: int):
 # scratch buffer of its own, as in `msa_dcp_fused`. The first version kept the
 # KV heads' work lists as rows of one [G, L] SMEM buffer (filled by DMA, read
 # through row views) and was wrong on TPU past the first 8-row tile at 32-128
-# rows (j-05ec1cd9; T = 8, L = 512, was right; the CPU interpreter is right at
+# rows (T = 8, L = 512, was right; the CPU interpreter is right at
 # every T). The Mosaic probe of that pattern (`scripts/bench_dcp4_fused_decode.py
-# --probe`, j-2db1de7a) reads 256 of 256 words wrong at L = 896, while views of
+# --probe`) reads 256 of 256 words wrong at L = 896, while views of
 # VMEM buffers read and write right.
 
 

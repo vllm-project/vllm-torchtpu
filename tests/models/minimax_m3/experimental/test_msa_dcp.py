@@ -41,7 +41,10 @@ PAGE = 128
 HEAD_DIM = 128
 HEADS = 4
 MAX_SEQS = 4
-PAGES = 24  # physical pages per rank
+# Physical pages per rank: at least the indexer's pages per step (128 for
+# the small-tile class), as its DMA waits describe that many pages of the
+# cache.
+PAGES = 128
 SCALE = HEAD_DIM**-0.5
 
 

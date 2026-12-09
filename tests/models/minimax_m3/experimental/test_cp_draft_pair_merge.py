@@ -16,10 +16,6 @@ dispatch, `arm_pair_merge`'s wiring and refusals, and the torch op's trace
 (one graph for every draft bucket). The exchange kernel itself:
 tests/kernels/collectives/test_pair_lse_merge.py."""
 
-import os
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
-
 from types import SimpleNamespace  # noqa: E402
 
 import numpy as np  # noqa: E402
