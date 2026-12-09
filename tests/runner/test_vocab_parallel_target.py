@@ -970,6 +970,9 @@ def _sweep_runner(trim_rows=(64, 96, 128, 160), graph_rng=False):
         sequence_layout_planner=SimpleNamespace(
             uses_selected_logits_hidden_states=False
         ),
+        get_pcp_planner=lambda: SimpleNamespace(
+            uses_selected_logits_hidden_states=False
+        ),
         compute_selected_shard_logits=shard_head,
         spec_verify_on_shard=verify,
     )
