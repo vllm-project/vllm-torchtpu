@@ -3090,7 +3090,10 @@ def test_bound_family_ranks_are_order_and_sort_by_invariant_and_prefer_pareto() 
     assert _sig(fwd_tput) == _sig(rev_tput)
     assert _sig(fwd_tput) == _sig(fwd_inter)
     assert fwd_tput[0]["members"][0]["is_pareto"] is True
-    assert fwd_tput[0]["members"][0]["binding"] == "hbm"
+    # A and C tie on every metric (rank falls to the solver-dependent family label);
+    # A's Pareto member must still lead its higher-throughput non-Pareto sibling.
+    fam_a = next(entry for entry in fwd_tput if entry["member_count"] == 2)
+    assert fam_a["members"][0]["binding"] == "hbm"
     assert fwd_tput[-1]["binding"] == "vector"
 
     pool_plan = solve_serving_plan(

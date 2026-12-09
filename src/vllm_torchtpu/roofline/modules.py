@@ -523,6 +523,9 @@ class StepShape:
     execution: ExecutionMode = "full"
     host_table_residency: HostTableResidency = "auto"
     prefill_draft: bool = False
+    # execution="ced" only: False marks a non-final prefill chunk, whose decoder
+    # layers skip prefill rows (no tail replay) and run on decode rows only.
+    ced_prefill_final: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1160,11 +1163,30 @@ def _tp_reduction_collectives(
     return colls
 
 
+@lru_cache(maxsize=1024)
+def _expected_ep_remote_peers(num_experts: int, ep_ranks: int, top_k: int) -> float:
+    """Expected distinct remote EP ranks one token reaches under uniform routing.
+
+    A remote rank owning ``E // P`` experts is missed only when all ``k`` picks
+    (without replacement) avoid it. Capped at min(k, P - 1) but never below the
+    pigeonhole count ceil(k / (E // P)) - 1, which can exceed P - 1 if E % P != 0.
+    """
+    if num_experts <= 0 or ep_ranks <= 1 or top_k <= 0:
+        return 0.0
+    e_per = max(1, num_experts // ep_ranks)
+    k = min(top_k, num_experts)
+    # math.comb(n, k) == 0 for k > n, so p_hit == 1.0 when k > E - e_per.
+    p_hit = 1.0 - math.comb(num_experts - e_per, k) / math.comb(num_experts, k)
+    pigeonhole = float(max(0, math.ceil(k / e_per) - 1))
+    expected = min(float(ep_ranks - 1) * p_hit, float(min(k, ep_ranks - 1)))
+    return max(pigeonhole, expected)
+
+
 def _moe_layer_collectives(
     spec: _MoeLayerSpec,
     parallel: Parallel,
 ) -> tuple[Collective, ...]:
-    """Derive physics-minimum collectives forced by MoE or dense MLP sharding."""
+    """Derive MoE/dense MLP collectives; EP push uses expected uniform-routing peers."""
     tp = parallel.tp
     ep_ranks = (parallel.ep if parallel.ep > 1 else tp) if parallel.moe == "ep" else 1
     is_ep = parallel.moe == "ep" and ep_ranks > 1 and spec.num_experts > 0
@@ -1174,8 +1196,9 @@ def _moe_layer_collectives(
         return tuple(_tp_reduction_collectives(spec, tp, parallel))
 
     colls: list[Collective] = []
-    experts_per_rank = max(1, spec.num_experts // ep_ranks)
-    remote_peers = max(0, math.ceil(spec.top_k / experts_per_rank) - 1)
+    # Non-strict (serial/chain) path prices the expected push; the strict
+    # pigeonhole bound lives in _moe_layer_strict_collectives.
+    remote_peers = _expected_ep_remote_peers(spec.num_experts, ep_ranks, spec.top_k)
     if remote_peers > 0:
         global_rows = _moe_ep_global_rows(spec, parallel, ep_ranks)
         local_rows = float(global_rows) / float(ep_ranks)
@@ -4273,6 +4296,38 @@ def _ced_replay_shape(geometry: ModelGeometry, shape: StepShape) -> StepShape:
     )
 
 
+def _ced_decoder_shape(geometry: ModelGeometry, shape: StepShape) -> StepShape:
+    """Return the CED decoder shape: tail replay, or decode rows only if non-final."""
+    if shape.ced_prefill_final:
+        return _ced_replay_shape(geometry, shape)
+    # Non-final chunk: no prompt rows reach the decoder; zero rows when batch == 0.
+    return replace(shape, prefill_tokens=0, prefix_hit_rate=0.0, execution="full")
+
+
+def _ced_loaded_geometry(
+    geometry: ModelGeometry, parallel: Parallel, shape: StepShape
+) -> ModelGeometry:
+    """Return the layers whose weights a pass loads (encoder only if decoder idle).
+
+    Mirrors the pass_costs decoder-idle branch so zero-weight baselines subtract
+    only weights the pass actually reads.
+    """
+    sparse = geometry.sparse_attn
+    if (
+        shape.execution == "ced"
+        and not shape.ced_prefill_final
+        and sparse is not None
+        and not sparse.ced_post_only
+        and 0 < sparse.ced_boundary < geometry.num_layers
+        and shape.prefill_tokens > 0
+        and shape.batch * shape.rows_per_seq <= 0
+        and geometry.sliding_window > 0
+        and parallel.pp <= 1
+    ):
+        return slice_geometry_layers(geometry, 0, sparse.ced_boundary)
+    return geometry
+
+
 def pass_costs(
     geometry: ModelGeometry,
     parallel: Parallel,
@@ -4288,8 +4343,8 @@ def pass_costs(
         and shape.prefill_tokens > 0
         and geometry.sliding_window > 0
     ):
-        replay = _ced_replay_shape(geometry, shape)
-        ced_active = (
+        replay = _ced_decoder_shape(geometry, shape)
+        ced_active = not shape.ced_prefill_final or (
             replay.prefill_tokens != shape.prefill_tokens
             or abs(replay.prefix_hit_rate - shape.prefix_hit_rate) > 1e-12
         )
@@ -4379,7 +4434,13 @@ def pass_costs(
                     best_rank = rank
                     best_mods = stage_mods
             return best_mods
+        # Pure non-final prefill chunk: decoder layers and lm_head do not run.
+        decoder_idle = (
+            replay.prefill_tokens <= 0 and replay.batch * replay.rows_per_seq <= 0
+        )
         if sparse.ced_post_only:
+            if decoder_idle:
+                return ()
             return pass_costs(geometry, parallel, replay, dtypes, **options)
         if 0 < sparse.ced_boundary < geometry.num_layers:
             pre_g = slice_geometry_layers(geometry, 0, sparse.ced_boundary)
@@ -4393,6 +4454,8 @@ def pass_costs(
                 )
                 if m.name != "lm_head"
             )
+            if decoder_idle:
+                return pre_m
             post_m = tuple(
                 m
                 for m in pass_costs(post_g, parallel, replay, dtypes, **options)

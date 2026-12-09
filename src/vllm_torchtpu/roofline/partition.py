@@ -36,7 +36,7 @@ from .memory import (
     hbm_breakdown_per_core_bytes,
     kv_bytes_per_core_parts,
 )
-from .modules import ModuleCost, _ced_replay_shape, pass_costs
+from .modules import ModuleCost, _ced_decoder_shape, pass_costs
 from .step import (
     FloorOptions,
     SpecShape,
@@ -861,7 +861,7 @@ def _stage_handoff_shape(
             sparse.ced_post_only or sparse.ced_handoff_at_end or sparse.ced_boundary > 0
         )
     ):
-        return _ced_replay_shape(stage_geom, shape)
+        return _ced_decoder_shape(stage_geom, shape)
     return shape
 
 
