@@ -495,6 +495,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # q38 W0: the fewest live requests of a W0 step, host routing; the step
     # model runs at 256 rows whatever the live count.
     "VLLM_TPU_W0_MIN_LIVE",
+    # q38 W0: the second program and its fewest live requests; the 32-slot
+    # program enters only its own step model, under its own model tags.
+    "VLLM_TPU_W0_PROGRAM_32",
+    "VLLM_TPU_W0_MIN_LIVE_32",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).

@@ -368,7 +368,7 @@ class SpeculativeDecodingManager:
             self.runner.num_tokens_paddings, logits_indices.shape[0]
         )
         if full_bucket:
-            padded_logits_length = int(self.runner.max_num_tokens)
+            padded_logits_length = int(self.runner._w0_e_bucket[0])
 
         padded_logits_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_logits_indices[: logits_indices.shape[0]] = logits_indices
