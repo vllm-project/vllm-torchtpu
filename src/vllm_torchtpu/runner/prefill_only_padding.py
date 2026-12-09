@@ -14,78 +14,75 @@
 """Prefill-only MTP: the step without the draft-placeholder rows vLLM pads
 onto a request's final prompt token.
 
-On the prefill-only MTP path, vLLM can pad -1 draft placeholders onto a
-request's last prompt token, so the step crosses the end of the prompt (a
-serving crash: computed 126208, scheduled 2, prompt 126209).
-``TPUModelRunner.execute_model`` strips them before it reads the step, and
-vLLM's scheduler counts them as rejected drafts.
+The rows come from the ``pad_spec_decode`` rule in ``Scheduler.schedule()``
+(vLLM 0.34). With speculative decoding on, a waiting request that has one
+token left to compute, as after a full prefix-cache hit, is scheduled as
+``1 + num_spec_tokens`` rows, with a -1 draft placeholder in each extra
+row. The rule also needs a step that schedules no running prefill chunk
+and room for the rows and the sampled token within ``max_model_len``. vLLM
+sends such a request in ``scheduled_new_reqs``, a resumed one too. It never
+pads a running request this way: it schedules a running request's last
+prompt token alone.
+
+On the prefill-only MTP path the padded step crosses the end of the prompt,
+and the runner's guard refuses such a step (a serving crash: computed
+126208, scheduled 2, prompt 126209). ``TPUModelRunner.execute_model``
+strips the placeholder rows before it reads the step, and vLLM's scheduler
+counts them as rejected drafts.
+
+TODO(https://github.com/vllm-project/vllm/pull/72572): remove this module
+and its call in ``execute_model`` once the vLLM pin has
+``SchedulerConfig.spec_decode_padding`` and the platform's config check
+sets it to False for prefill-only MTP engines; vLLM then schedules that
+last token without placeholder rows.
 """
 
-import dataclasses
 from typing import TYPE_CHECKING
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.spec_decode.adaptive_verification import trim_scheduled_drafts
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from vllm.v1.core.sched.output import SchedulerOutput
-
-    from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
 
 logger = init_logger(__name__)
 
 
 def _strip_prefill_only_padding(
     scheduler_output: "SchedulerOutput",
-    requests: "Mapping[str, CachedRequestState]",
 ) -> "SchedulerOutput":
     """The step without the draft-placeholder rows vLLM padded onto a final
     prompt token (prefill-only MTP).
 
-    Drops them only for a request whose drafts are all -1 placeholders and
-    whose step crosses the end of the prompt only because of them. Returns a
-    copy when it drops any, as ``trim_scheduled_drafts`` does: under a
-    uniprocess executor the scheduler holds the same object, and it rolls the
+    Drops them only for a new request whose drafts are all -1 placeholders
+    and whose step crosses the end of the prompt only because of them. A
+    cached request is left as it is, since vLLM pads only a waiting request;
+    the runner's guard refuses a cached step that crosses the prompt. Returns
+    a copy when it drops any (``trim_scheduled_drafts``): under a uniprocess
+    executor the scheduler holds the same object, and it rolls the
     placeholders back as rejected drafts only if it still sees them.
-
-    A cached request's prompt length comes from the runner's ``requests``,
-    which keep every unfinished request. The input batch would not do: this
-    runs before ``_update_states``, and vLLM drops a request it did not
-    schedule in a step from the input batch until it is scheduled again.
     """
     spec = scheduler_output.scheduled_spec_decode_tokens
     if not spec:
         return scheduler_output
-    info: dict[str, tuple[int, int | None]] = {}
-    for nrd in scheduler_output.scheduled_new_reqs:
-        prompt_ids = nrd.prompt_token_ids
-        info[nrd.req_id] = (
-            nrd.num_computed_tokens,
-            len(prompt_ids) if prompt_ids is not None else None,
-        )
-    cached = scheduler_output.scheduled_cached_reqs
-    for req_id, computed in zip(cached.req_ids, cached.num_computed_tokens):
-        state = requests.get(req_id)
-        info[req_id] = (computed, None if state is None else state.num_prompt_tokens)
     num_scheduled_tokens = scheduler_output.num_scheduled_tokens
-    total = scheduler_output.total_num_scheduled_tokens
-    stripped: dict[str, int] = {}
-    for req_id, drafts in spec.items():
+    stripped: list[str] = []
+    for nrd in scheduler_output.scheduled_new_reqs:
+        drafts = spec.get(nrd.req_id)
         if not drafts or any(int(t) != -1 for t in drafts):
             continue
-        n = num_scheduled_tokens.get(req_id)
-        computed, prompt = info.get(req_id, (None, None))
-        if n is None or computed is None or prompt is None:
-            continue
-        if computed + n > prompt and computed + n - len(drafts) <= prompt:
-            stripped[req_id] = len(drafts)
+        computed = nrd.num_computed_tokens
+        end = computed + num_scheduled_tokens[nrd.req_id]
+        # prompt_len also counts a prompt_embeds request's prompt.
+        prompt = nrd.prompt_len
+        if end > prompt and end - len(drafts) <= prompt:
+            stripped.append(nrd.req_id)
             logger.debug(
                 "Prefill-only MTP: dropped %d draft-placeholder row(s) padded "
                 "onto the final prompt token of request %s "
                 "(num_computed_tokens=%d, num_prompt_tokens=%d).",
                 len(drafts),
-                req_id,
+                nrd.req_id,
                 computed,
                 prompt,
             )
@@ -96,15 +93,4 @@ def _strip_prefill_only_padding(
         "request's final prompt token; the scheduler counts them as rejected "
         "drafts. Per-request details are logged at DEBUG."
     )
-    num_scheduled_tokens = dict(num_scheduled_tokens)
-    for req_id, num_drafts in stripped.items():
-        num_scheduled_tokens[req_id] -= num_drafts
-        total -= num_drafts
-    return dataclasses.replace(
-        scheduler_output,
-        num_scheduled_tokens=num_scheduled_tokens,
-        scheduled_spec_decode_tokens={
-            req_id: drafts for req_id, drafts in spec.items() if req_id not in stripped
-        },
-        total_num_scheduled_tokens=total,
-    )
+    return trim_scheduled_drafts(scheduler_output, dict.fromkeys(stripped, 0))
