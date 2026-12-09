@@ -117,6 +117,7 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_config
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter import (
+    batched_rpa_decode,
     dp_vocab_parallel,
     expert_placement,
     moe_skip_policy,
@@ -1289,9 +1290,9 @@ class TPUModelRunner(GPUModelRunner):
         # The DECODE query tile of those layers (their speculative verify
         # window), set with the flag above.
         self._attention_decode_query_size = 1
-        # The (q heads, KV heads, head size) of those layers, set with the
-        # flag above.
-        self._attention_layer_shapes: list[tuple[int, int, int]] = []
+        # The (q heads, KV heads, head size, tuned tiles, decode lanes) of
+        # those layers, set with the flag above.
+        self._attention_layer_shapes: list[tuple[int, int, int, bool, int | None]] = []
         # Whether all of those layers are causal, set with the flag above. A
         # non-causal one pairs every query block with every KV block.
         self._attention_causal = True
@@ -7457,6 +7458,10 @@ class TPUModelRunner(GPUModelRunner):
         model's layers differ in shape (Gemma 4 gives its full-attention
         layers `global_head_dim`), its model-wide head size and KV heads are
         the largest over all its layers, which need not be those layers'.
+        Each layer is also sized with its own tuned tiles and decode lanes,
+        which its kernel runs with (the batched entry's tuned_tiles and
+        decode_batch_size), and with the most tokens a step holds, to which
+        the tuned tiles clamp the MIXED query tile.
         Layers of more than one shape are each sized, and the capacity takes
         the fewest pairs and the smallest query and KV tiles: it counts at
         least as many pairs as any of them schedules, so it refuses every
@@ -7481,11 +7486,19 @@ class TPUModelRunner(GPUModelRunner):
             self._attention_decode_query_size = max(
                 (impl.decode_query_size for impl in batched), default=1
             )
+            # Ordered by their text: the lanes are None for the default.
             self._attention_layer_shapes = sorted(
                 {
-                    (impl.num_heads, impl.num_kv_heads, impl.head_size)
+                    (
+                        impl.num_heads,
+                        impl.num_kv_heads,
+                        impl.head_size,
+                        impl.tuned_tiles,
+                        impl.decode_lanes,
+                    )
                     for impl in batched
-                }
+                },
+                key=repr,
             )
             self._attention_causal = all(impl.use_causal_mask for impl in batched)
         if not self._attention_runs_batched_kernel:
@@ -7510,6 +7523,7 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 kv_layout=layout,
                 decode_query_size=self._attention_decode_query_size,
+                total_q_tokens=self.max_num_tokens,
             )
             per_shape = [
                 {
@@ -7518,6 +7532,8 @@ class TPUModelRunner(GPUModelRunner):
                         num_q_heads=q_heads,
                         num_kv_heads=kv_heads,
                         head_dim=head_dim,
+                        tuned_tiles=tuned_tiles,
+                        **batched_rpa_decode.kernel_kwargs(lanes),
                         **shared,
                     ),
                     "mixed": rpa_batched.schedule_capacity(
@@ -7525,10 +7541,18 @@ class TPUModelRunner(GPUModelRunner):
                         num_q_heads=q_heads,
                         num_kv_heads=kv_heads,
                         head_dim=head_dim,
+                        tuned_tiles=tuned_tiles,
+                        **batched_rpa_decode.kernel_kwargs(lanes),
                         **shared,
                     ),
                 }
-                for q_heads, kv_heads, head_dim in self._attention_layer_shapes
+                for (
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    tuned_tiles,
+                    lanes,
+                ) in self._attention_layer_shapes
             ]
             capacity = {
                 mode: (
@@ -7556,8 +7580,9 @@ class TPUModelRunner(GPUModelRunner):
             logger.info(
                 "Batched attention schedule capacity per step: decode %s, "
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
-                "pages of %d tokens, layers of (q heads, kv heads, head dim) "
-                "%s, decode query size %d, all causal %s; a step needs at "
+                "pages of %d tokens, layers of (q heads, kv heads, head dim, "
+                "tuned tiles, decode lanes) %s, decode query size %d, all "
+                "causal %s; a step needs at "
                 "most decode %d, mixed %d pairs, so the per-step count %s",
                 capacity["decode"],
                 capacity["mixed"],
