@@ -245,8 +245,7 @@
 /tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /scripts/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /scripts/vllm/benchmarking/agentic_benchmark/ @wenxindongwork @pv97 @sierraisland @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
-/scripts/vllm/benchmarking/configs/qwen3.8-2.4t-fp8-dp16-tp2-ep.sh @amithrm139 @anudeepk224 @Caslyn @lxhfirenking @mitalisi @xuefgu
-/scripts/vllm/benchmarking/configs/qwen3.8-2.4t-fp8-tp32-dcp8-ep-agentx.sh @amithrm139 @anudeepk224 @Caslyn @lxhfirenking @mitalisi @xuefgu
+/scripts/vllm/benchmarking/configs/ @Caslyn @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /tests/tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /tests/scripts/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /.pre-commit-config.yaml @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li

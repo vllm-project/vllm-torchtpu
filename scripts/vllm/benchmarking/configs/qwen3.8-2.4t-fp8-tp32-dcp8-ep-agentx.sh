@@ -55,6 +55,8 @@ AGENTX_CONC_LIST="32 64"
 AGENTX_MODEL_PREFIX="qwen38"
 AGENTX_PRECISION="fp8"
 AGENTX_SPEC_METHOD="none"
+# Matches --decode-context-parallel-size 8 so InferenceX labels DCP=8, not 1.
+AGENTX_PREFILL_DCP_SIZE="8"
 
 # Minimal warmup cell for run_benchmarks.sh --keep-alive; AgentX replay ignores it.
 ISL_OSL_CONFIGS="8192:1024"
