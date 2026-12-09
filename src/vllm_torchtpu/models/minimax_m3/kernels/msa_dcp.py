@@ -42,6 +42,7 @@ queries of the group's heads along with the query heads.
 """
 
 import functools
+import typing
 
 import jax
 import jax.numpy as jnp
@@ -2162,12 +2163,17 @@ def _attend_selected(
             common["prefill_precision"] = _fp8_opt()
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
     args = (local_key, pos % block_size + 1, table)
-    tiles = functools.partial(
+    tile_attention = functools.partial(
         _attend_tiles,
         common=common,
         num_heads=num_heads,
         prefill=num_tokens >= _MIN_CANDIDATE_TOKENS,
     )
+
+    def tiles(q, *operands):
+        # A pair's heads as two arrays join here, in the tile branch only.
+        return tile_attention(_joined_heads(q), *operands)
+
     threshold = msa_prefill_pairs.threshold()
     pairs_min = min(
         envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS or _MIN_CANDIDATE_TOKENS,
@@ -2186,6 +2192,12 @@ def _attend_selected(
         "MSA prefill attention page-major in steps whose 16-token tiles hold "
         f"more than {threshold}x the pages their tokens select",
     )
+    if isinstance(q, _PairHeads):
+        msa_attention_lse._proof(
+            "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q",
+            "MSA prefill pairs kernel copies the DCP pair's query heads from "
+            "this rank's and the peer's arrays (no joined query array)",
+        )
     pairs = functools.partial(
         _attend_pairs,
         num_heads=num_heads,
@@ -2216,7 +2228,27 @@ def _attend_pairs(
     q, kv_cache, keys, scale_cache, args, *, num_heads, sm_scale, q_head_major,
     interpret,
 ):
-    """`_attend_selected` page-major (`msa_prefill_pairs`), KV head by KV head."""
+    """`_attend_selected` page-major (`msa_prefill_pairs`), KV head by KV head.
+    A pair's heads as two arrays (`_PairHeads`) go to the kernel as they are
+    for one KV head; more KV heads take them joined."""
+    if isinstance(q, _PairHeads):
+        if num_heads == 1:
+            return msa_prefill_pairs.msa_sparse_attention_lse_pairs(
+                q.own,
+                kv_cache,
+                keys[:, 0],
+                *args,
+                sm_scale=sm_scale,
+                scale_cache=scale_cache,
+                head=0,
+                k_scale_row=0,
+                v_scale_row=1,
+                q_head_major=q_head_major,
+                interpret=interpret,
+                q_peer=q.peer,
+                rank=q.rank,
+            )
+        q = _joined_heads(q)
     q_per_head = q.shape[0 if q_head_major else 1] // num_heads
     outs = []
     for h in range(num_heads):  # KV head h owns query heads [h * Hg, (h + 1) * Hg)
@@ -2529,7 +2561,34 @@ def _exchange_partials_planes(
     )
 
 
-def _gather_heads(q: jax.Array, rank: jax.Array, axis: str, dcp: int) -> jax.Array:
+class _PairHeads(typing.NamedTuple):
+    """A DCP 2 pair's head-major query heads as two arrays
+    (TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q): this rank's ``own [Hl, T, D]``,
+    the other rank's ``peer`` and this ``rank``. The pairs kernel copies them
+    into its query buffer in rank order (`_attend_pairs`); every other
+    consumer takes `_joined_heads`."""
+
+    own: jax.Array
+    peer: jax.Array
+    rank: jax.Array
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        heads, tokens, dim = self.own.shape
+        return (2 * heads, tokens, dim)
+
+
+def _joined_heads(q):
+    """`q` as one head-major array (`_PairHeads` joined in rank order)."""
+    if not isinstance(q, _PairHeads):
+        return q
+    both = jnp.concatenate([q.own, q.peer, q.own])
+    return jax.lax.dynamic_slice_in_dim(both, q.rank * q.own.shape[0], q.shape[0])
+
+
+def _gather_heads(
+    q: jax.Array, rank: jax.Array, axis: str, dcp: int, split: bool = False
+) -> jax.Array | _PairHeads:
     """The group's head-major query heads ``[dcp * Hl, T, D]`` from this
     rank's ``q [Hl, T, D]``. A pair swaps its halves by one collective
     permute: XLA's all-gather of the 16 MB c4 / c16 queries took 158 us per
@@ -2538,6 +2597,8 @@ def _gather_heads(q: jax.Array, rank: jax.Array, axis: str, dcp: int) -> jax.Arr
     if dcp != 2:
         return jax.lax.all_gather(q, axis, axis=0, tiled=True)
     other = jax.lax.ppermute(q, axis, [(0, 1), (1, 0)])
+    if split:  # joined where needed (`_joined_heads`)
+        return _PairHeads(q, other, rank)
     # [q, other, q] from row `rank * Hl` is the pair's heads in rank order.
     both = jnp.concatenate([q, other, q])
     return jax.lax.dynamic_slice_in_dim(both, rank * q.shape[0], 2 * q.shape[0])
@@ -2590,10 +2651,13 @@ def attend_and_merge(
         raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
     num_heads, num_tokens, head_dim = q.shape
     rank = rank_array(rank)[0]
-    q_all = _gather_heads(q, rank, axis, dcp)
     # Decode-sized operands of a pair move by permutes (latency); a prefill
     # step's partials by XLA's all-to-all, which writes them in place.
     small = dcp == 2 and num_tokens <= DCP_SMALL_BATCH_TOKENS
+    split = (
+        dcp == 2 and not small and envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q
+    )
+    q_all = _gather_heads(q, rank, axis, dcp, split=split)
     selected = None
     if selection == "given":
         out, lse = msa_attend_selected_dcp(

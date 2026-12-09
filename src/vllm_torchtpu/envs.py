@@ -423,6 +423,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q: bool = False
     TPU_MINIMAX_M3_SP_A2A_PALLAS: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
@@ -3091,6 +3092,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tolerance (not bitwise). 0 (default) = the 1024-token bound.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS", 0
+    ),
+    # MiniMax M3 DCP 2 prefill attention (`msa_dcp.attend_and_merge`): the
+    # page-major pairs kernel copies this rank's query heads and the peer's
+    # (after the collective permute) into the two halves of its VMEM query
+    # buffer, so the group's 16-head query array is not built in HBM. The
+    # tile branch, and kernel variants the split does not cover, still build
+    # it. Same bits.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q": env_bool(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q", default=False
     ),
     "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT": env_bool(
         "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT", default=False

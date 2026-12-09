@@ -331,7 +331,13 @@ def _kernel(
     turn_blocks: int = _TURN,
     xlu_kt: bool = False,
     sum_acc: bool = False,
+    split_q=None,
 ):
+    """With `split_q` ``(rank_ref, q_peer_hbm)`` (`_split_kernel`), `q_hbm`
+    holds this rank's ``Hl`` heads and `q_peer_hbm` the other rank's of a
+    DCP 2 pair: they copy into heads ``[rank * Hl, (rank + 1) * Hl)`` and
+    ``[(1 - rank) * Hl, (2 - rank) * Hl)`` of `q_heads`, the bytes of the
+    pair's heads in rank order (head-major, default steps only)."""
     extra = list(extra)
     sum_ref = extra.pop(0) if sum_acc else None
     kt_vmem = extra.pop(0) if xlu_kt else None
@@ -354,7 +360,23 @@ def _kernel(
             tile_sems.at[0, i % 2],
         )
 
-    if stream:
+    if split_q is not None:
+        rank_ref, q_peer_hbm = split_q
+        rank = rank_ref[0]
+        own_heads = q_hbm.shape[0]
+        q_copies = [
+            pltpu.make_async_copy(
+                q_hbm.at[:, tokens_at],
+                q_heads.at[pl.ds(rank * own_heads, own_heads)],
+                copy_sems.at[0],
+            ),
+            pltpu.make_async_copy(
+                q_peer_hbm.at[:, tokens_at],
+                q_heads.at[pl.ds((1 - rank) * own_heads, own_heads)],
+                tile_sems.at[0, 0],
+            ),
+        ]
+    elif stream:
         q_copies = [q_tile(0)]
     elif q_head_major:  # head by head; `transpose_queries` makes them token-major
         q_copies = [
@@ -713,6 +735,23 @@ def _kernel(
     pl.when(chunk_id == pl.num_programs(0) - 1)(out_copy.wait)
 
 
+def _split_kernel(table_ref, meta_ref, rank_ref, q_hbm, q_peer_hbm, *refs, **kw):
+    """`_kernel` over a DCP 2 pair's queries as two arrays (`split_q`)."""
+    return _kernel(
+        table_ref, meta_ref, q_hbm, *refs, split_q=(rank_ref, q_peer_hbm), **kw
+    )
+
+
+def _join_heads(q, q_peer, rank, q_head_major: bool):
+    """A DCP 2 pair's query heads in rank order from this rank's `q` and the
+    other's `q_peer` (as `msa_dcp._gather_heads` builds them)."""
+    axis = 0 if q_head_major else 1
+    both = jnp.concatenate([q, q_peer, q], axis=axis)
+    return jax.lax.dynamic_slice_in_dim(
+        both, jnp.asarray(rank, jnp.int32) * q.shape[axis], 2 * q.shape[axis], axis
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -739,13 +778,21 @@ def msa_sparse_attention_lse_pairs(
     v_scale_row: int = 1,
     q_head_major: bool = False,
     interpret: bool = False,
+    q_peer: jax.Array | None = None,
+    rank: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse` of a 4-bit cache with
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
     `q_head_major`) attending cache-row KV head `head`, ``selected [T, K]``
     page keys (``-1`` padded), ``local_page`` / ``local_limit [T]`` ->
     ``(out [H, T, D], lse [H, T] f32)``. Needs the max-free softmax
-    (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
+    (`msa_attention_lse.MAX_FREE_BF16_QUERIES`).
+
+    With `q_peer` (TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q), `q` holds this
+    rank's query heads of a DCP 2 pair, `q_peer` the other rank's and `rank`
+    (int32 scalar) this rank: the heads are those of `_join_heads` (the pair's
+    in rank order), copied into the kernel's query buffer from the two arrays
+    (head-major, default steps), else joined first. Same bits."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
@@ -753,9 +800,23 @@ def msa_sparse_attention_lse_pairs(
         )
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
     msa_attention.check_cache(kv_cache, scale_cache)
+    if q_peer is not None:
+        if rank is None:
+            raise ValueError("q_peer needs this rank's index")
+        heads, tokens = (
+            (2 * q.shape[0], q.shape[1]) if q_head_major else (2 * q.shape[1], q.shape[0])
+        )
+        if (
+            not q_head_major
+            or heads % _HEAD_ALIGN
+            or _wide_chunk(heads, tokens, selected.shape[1], kv_cache.shape[0])
+        ):
+            q, q_peer = _join_heads(q, q_peer, rank, q_head_major), None
     num_heads, num_tokens, head_dim = (
         q.shape if q_head_major else q.shape[1::-1] + q.shape[2:]
     )
+    if q_peer is not None:
+        num_heads *= 2
     if num_heads % _HEAD_ALIGN:  # zero query heads, dropped from the outputs
         extra = -num_heads % _HEAD_ALIGN
         out, lse = msa_sparse_attention_lse_pairs(
@@ -792,6 +853,8 @@ def msa_sparse_attention_lse_pairs(
     q = jnp.pad(
         q, ((0, 0), (0, pad), (0, 0)) if q_head_major else ((0, pad), (0, 0), (0, 0))
     )
+    if q_peer is not None:
+        q_peer = jnp.pad(q_peer, ((0, 0), (0, pad), (0, 0)))
     selected = jnp.pad(selected, ((0, pad), (0, 0)), constant_values=-1)
     local_page = jnp.pad(local_page, (0, pad), constant_values=-1)
     local_limit = jnp.pad(local_limit, (0, pad))
@@ -820,10 +883,11 @@ def msa_sparse_attention_lse_pairs(
     # Wide steps stream their queries and outputs in tiles (two buffers each).
     q_tokens = _STREAM_TILE if wide else chunk
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    split = q_peer is not None
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=2,
+        num_scalar_prefetch=3 if split else 2,
         grid=(num_chunks,),
-        in_specs=[any_spec] * 7,
+        in_specs=[any_spec] * (8 if split else 7),
         out_specs=[
             any_spec,
             pl.BlockSpec((num_heads, chunk), lambda c, *_: (0, c)),
@@ -886,7 +950,7 @@ def msa_sparse_attention_lse_pairs(
     )
     out, lse = pl.pallas_call(
         functools.partial(
-            _kernel,
+            _split_kernel if split else _kernel,
             sm_scale=sm_scale,
             head=head,
             k_row=k_scale_row + row0,
@@ -914,7 +978,9 @@ def msa_sparse_attention_lse_pairs(
     )(
         page_table,
         meta.reshape(-1),
+        *((jnp.asarray(rank, jnp.int32).reshape(1),) if split else ()),
         q,
+        *((q_peer,) if split else ()),
         info,
         starts,
         page_keys,
