@@ -4558,9 +4558,7 @@ class TPUModelRunner(GPUModelRunner):
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
         if self._mtp_prefill_only:
-            scheduler_output = _strip_prefill_only_padding(
-                scheduler_output, self.requests
-            )
+            scheduler_output = _strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
         if self._routed_experts is not None:

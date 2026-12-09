@@ -75,17 +75,13 @@ def _cached(req_ids, computed):
     )
 
 
-def _requests(prompts=()):
-    """The runner's request states: request id -> prompt length."""
-    return {r: types.SimpleNamespace(num_prompt_tokens=p) for r, p in prompts}
-
-
-def _new(rid, computed, prompt_len):
+def _new(rid, computed, prompt_len, embeds=False):
     # vLLM 0.34 sends a fresh request's prompt list as its prefill ids too.
     prompt = [0] * prompt_len
     return NewRequestData(
         req_id=rid,
-        prompt_token_ids=prompt,
+        # A prompt_embeds request carries no prompt token ids.
+        prompt_token_ids=None if embeds else prompt,
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
@@ -93,6 +89,7 @@ def _new(rid, computed, prompt_len):
         num_computed_tokens=computed,
         lora_request=None,
         prefill_token_ids=prompt,
+        prompt_embeds=torch.zeros(prompt_len, 4) if embeds else None,
     )
 
 
@@ -102,7 +99,7 @@ def test_strips_padding_on_new_request():
         {"crash": [-1]},
         new=[_new("crash", 126208, 126209), _new("other", 0, 9000)],
     )
-    out = _strip_prefill_only_padding(so, _requests())
+    out = _strip_prefill_only_padding(so)
     assert out.num_scheduled_tokens == {"crash": 1, "other": 4096}
     assert out.total_num_scheduled_tokens == 4097
     assert "crash" not in out.scheduled_spec_decode_tokens
@@ -113,27 +110,38 @@ def test_the_scheduler_s_step_is_left_untouched():
     """Under a uniprocess executor the scheduler holds this object, and it
     rolls the placeholder back as a rejected draft only if it still sees it."""
     so = _so({"crash": 2}, {"crash": [-1]}, new=[_new("crash", 126208, 126209)])
-    out = _strip_prefill_only_padding(so, _requests())
+    out = _strip_prefill_only_padding(so)
     assert out is not so
     assert so.num_scheduled_tokens == {"crash": 2}
     assert so.total_num_scheduled_tokens == 2
     assert so.scheduled_spec_decode_tokens == {"crash": [-1]}
 
 
-def test_strips_padding_on_resumed_cached_request():
+def test_strips_padding_on_prompt_embeds_request():
+    so = _so({"e": 2}, {"e": [-1]}, new=[_new("e", 32, 33, embeds=True)])
+    out = _strip_prefill_only_padding(so)
+    assert out.num_scheduled_tokens == {"e": 1}
+    assert "e" not in out.scheduled_spec_decode_tokens
+
+
+def test_leaves_cached_requests_alone():
+    """vLLM pads only a waiting request, which it sends in scheduled_new_reqs
+    (a resumed one too), and schedules a running request's last prompt token
+    alone. A cached request whose placeholders cross the end of the prompt is
+    left as it is, and the runner's guard refuses it."""
     so = _so({"r": 2}, {"r": [-1]}, cached=_cached(["r"], [126208]))
-    out = _strip_prefill_only_padding(so, _requests([("r", 126209)]))
-    assert out.num_scheduled_tokens["r"] == 1
+    assert _strip_prefill_only_padding(so) is so
+    assert so.num_scheduled_tokens == {"r": 2}
 
 
 def test_leaves_real_drafts_and_in_prompt_steps_alone():
     # Real draft ids (not placeholders): untouched (the runner's guard still
     # refuses them).
     so = _so({"a": 2}, {"a": [17]}, new=[_new("a", 126208, 126209)])
-    assert _strip_prefill_only_padding(so, _requests()) is so
+    assert _strip_prefill_only_padding(so) is so
     # Placeholders but the step stays inside the prompt: untouched.
     so = _so({"b": 2}, {"b": [-1]}, new=[_new("b", 100, 5000)])
-    assert _strip_prefill_only_padding(so, _requests()) is so
+    assert _strip_prefill_only_padding(so) is so
     assert so.num_scheduled_tokens["b"] == 2
 
 
@@ -143,10 +151,8 @@ def test_leaves_steps_past_the_prompt_alone(computed):
     placeholders. It starts at or past the end of the prompt, so the step
     without them still crosses it: untouched, and the runner's guard refuses
     it."""
-    cached = _so({"r": 2}, {"r": [-1]}, cached=_cached(["r"], [computed]))
-    assert _strip_prefill_only_padding(cached, _requests([("r", 126209)])) is cached
     new = _so({"n": 2}, {"n": [-1]}, new=[_new("n", computed, 126209)])
-    assert _strip_prefill_only_padding(new, _requests()) is new
+    assert _strip_prefill_only_padding(new) is new
     assert new.num_scheduled_tokens == {"n": 2}
 
 
@@ -165,18 +171,17 @@ def _stub_runner(prefill_only, **fields):
 
 def _execute_until_update_states(monkeypatch, prefill_only):
     """Run TPUModelRunner.execute_model on a stub runner up to _update_states,
-    the first step after the strip, and report whether the strip ran first and
-    on the runner's requests."""
+    the first step after the strip, and report whether the strip ran first.
+    The stub has no ``requests``: nothing before _update_states reads them."""
     calls = []
-    requests = {}
     stripped = _so({"r": 1}, {})
 
-    def _strip(so, reqs):
-        calls.append(("strip", so, reqs))
+    def _strip(so):
+        calls.append(("strip", so))
         return stripped
 
     monkeypatch.setattr(tpu_runner, "_strip_prefill_only_padding", _strip)
-    runner = _stub_runner(prefill_only, requests=requests)
+    runner = _stub_runner(prefill_only)
 
     def _update_states(so):
         calls.append(("update", so))
@@ -186,45 +191,18 @@ def _execute_until_update_states(monkeypatch, prefill_only):
     so = _so({"r": 2}, {"r": [-1]})
     with pytest.raises(_Stop):
         TPUModelRunner.execute_model(runner, so)
-    return calls, so, requests, stripped
+    return calls, so, stripped
 
 
 def test_execute_model_strips_before_reading_the_step(monkeypatch):
-    calls, so, requests, stripped = _execute_until_update_states(
-        monkeypatch, prefill_only=True
-    )
+    calls, so, stripped = _execute_until_update_states(monkeypatch, prefill_only=True)
     # The rest of the step runs on the stripped copy.
-    assert calls == [("strip", so, requests), ("update", stripped)]
+    assert calls == [("strip", so), ("update", stripped)]
 
 
 def test_execute_model_does_not_strip_off_the_prefill_only_path(monkeypatch):
-    calls, so, _, _ = _execute_until_update_states(monkeypatch, prefill_only=False)
+    calls, so, _ = _execute_until_update_states(monkeypatch, prefill_only=False)
     assert calls == [("update", so)]
-
-
-def test_a_request_skipped_in_the_last_step_is_stripped():
-    """vLLM's _update_states drops a request it did not schedule from the input
-    batch and adds it back when it is scheduled again; the strip runs before
-    that, so it reads the prompt length from the runner's requests."""
-    seen = []
-
-    def _update_states(so):
-        seen.append(so)
-        raise _Stop
-
-    runner = _stub_runner(
-        True,
-        # An input batch without "r": it was not scheduled in the previous step.
-        input_batch=types.SimpleNamespace(req_id_to_index={}),
-        requests=_requests([("r", 126209)]),
-        _update_states=_update_states,
-    )
-    so = _so({"r": 2}, {"r": [-1]}, cached=_cached(["r"], [126208]))
-    with pytest.raises(_Stop):
-        TPUModelRunner.execute_model(runner, so)
-    (out,) = seen
-    assert out.num_scheduled_tokens == {"r": 1}
-    assert "r" not in out.scheduled_spec_decode_tokens
 
 
 # A 2-layer GLM-4-MoE config with one MTP layer, for vLLM's MTP draft.
@@ -372,7 +350,7 @@ def test_the_scheduler_counts_the_dropped_placeholder_as_rejected(
     assert not step.scheduled_cached_reqs.req_ids
     assert step.num_scheduled_tokens == {"r": 2}
     assert step.scheduled_spec_decode_tokens == {"r": [-1]}
-    ran = _strip_prefill_only_padding(step, {})
+    ran = _strip_prefill_only_padding(step)
     assert ran.num_scheduled_tokens == {"r": 1}
     assert not ran.scheduled_spec_decode_tokens
     scheduler.update_from_output(step, _sampled(ran, [7]))
