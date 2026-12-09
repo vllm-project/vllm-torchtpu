@@ -27,12 +27,8 @@ MAX_NUM_BATCHED_TOKENS=2048
 MAX_NUM_SEQS=64
 # The engine gives up after VLLM_ENGINE_READY_TIMEOUT_S (7200 s) anyway.
 SERVER_READY_WAIT_MIN=120
-# FP8 KV cache, as in vLLM's Beam FP8 recipe. HND layout: at one KV head per
-# device (TP=8) the default layout pads FP8 pages to the BF16 size; HND stores
-# them unpadded, doubling the KV pool.
+# FP8 KV cache, as in vLLM's Beam FP8 recipe.
 KV_CACHE_DTYPE="fp8"
-# TODO(#3854): drop once the platform picks HND for padded FP8 pages.
-export VLLM_KV_CACHE_LAYOUT=HND
 
 # Batched RPA (CUSTOM) at a 256-token block.
 # --dtype bfloat16: what auto picks for Beam; pinned, as fp16/fp32 are rejected.

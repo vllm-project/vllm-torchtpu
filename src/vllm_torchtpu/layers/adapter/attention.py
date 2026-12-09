@@ -847,11 +847,11 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     `--attention-backend CUSTOM`. The Impl subclass sets `use_batched_rpa=True`,
     which plumbs through `_pallas_rpa_kernel` → `attention()` →
     `sharded_ragged_paged_attention()` to pick the batched kernel function.
-    Any multiple of 128 is a valid page size for this kernel;
+    Any multiple of 128 is a valid page size for this kernel, under
+    `VLLM_KV_CACHE_LAYOUT=HND` (SEQ_ALONG_LANE pages) or the default
+    HEAD_ALONG_SUBLANE pages alike (`page_size % 128 == 0`);
     `get_preferred_block_size` is overridden so the auto-selected default (no
-    `--block-size` given) stays at 256. Under `VLLM_KV_CACHE_LAYOUT=HND`, the
-    non-PCP kernel accepts only page size 128; PCP streaming retains support
-    for every multiple of 128 listed below.
+    `--block-size` given) stays at 256.
     """
 
     @staticmethod
