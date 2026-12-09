@@ -13,8 +13,9 @@
 # limitations under the License.
 """Prefill-only MTP: the worker strips draft-placeholder rows vLLM padded onto a
 final prompt token (a serving crash: computed 126208, scheduled 2, prompt
-126209), and vLLM's scheduler counts them as rejected drafts. The last test
-has vLLM's scheduler pad the step itself, after a prefix-cache hit."""
+126209), and vLLM's scheduler counts them as rejected drafts. The last two tests
+run vLLM's own scheduler: it pads the step itself after a prefix-cache hit, and
+never pads a running request's last prompt token."""
 
 import dataclasses
 import json
@@ -47,7 +48,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
 )
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -357,3 +358,34 @@ def test_the_scheduler_counts_the_dropped_placeholder_as_rejected(
     assert request.num_computed_tokens == len(prompt)
     assert request.num_output_placeholders == 0
     assert list(request.output_token_ids) == [7]
+
+
+@pytest.mark.parametrize("flow", ["ahead", "after-output", "after-output-with-drafts"])
+@pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
+def test_a_running_request_s_last_prompt_token_is_scheduled_alone(
+    tmp_path, scheduler_cls, flow
+):
+    """The strip reads only new requests because vLLM never pads a running
+    request's last prompt token: after a prefill chunk that stops one token
+    short of the prompt, that token is scheduled alone, as a cached request
+    with no draft rows. That holds whether the next step is scheduled ahead of
+    the chunk's output (as under async scheduling), after it, or after the
+    drafter has returned drafts for the chunk."""
+    scheduler = _scheduler(tmp_path, scheduler_cls)
+    assert scheduler.num_spec_tokens == 1
+    request = _request(scheduler, "r", range(1, 66), max_tokens=1)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    # The 64-token step budget leaves one prompt token for the next step.
+    assert first.num_scheduled_tokens == {"r": 64}
+    assert not first.scheduled_spec_decode_tokens
+    if flow != "ahead":
+        scheduler.update_from_output(first, _sampled(first, []))
+    if flow == "after-output-with-drafts":
+        scheduler.update_draft_token_ids(DraftTokenIds(["r"], [[5]]))
+    second = scheduler.schedule()
+    assert not second.scheduled_new_reqs
+    assert second.scheduled_cached_reqs.req_ids == ["r"]
+    assert second.scheduled_cached_reqs.num_computed_tokens == [64]
+    assert second.num_scheduled_tokens == {"r": 1}
+    assert not second.scheduled_spec_decode_tokens
