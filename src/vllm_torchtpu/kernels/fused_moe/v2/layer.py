@@ -57,6 +57,9 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     slab_run_copy_runs,
     slab_scatter,
     slab_tables_on_tensorcore,
+    smem_budget,
+    step_tile_rows,
+    taller_tile_applies,
     token_gather_sort_fits,
     token_gather_window_rows,
     weight_form,
@@ -69,7 +72,9 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     build_combine_kernel,
     build_fused_ep_moe_kernel,
     build_slab_run_copy,
+    combine_prefetch_bytes,
     combine_step_tokens,
+    combine_uses_kernel,
     rowquant_fp8,
     scale_slab_fits,
     slab_run_copy_pays,
@@ -135,12 +140,13 @@ def _combine_arrivals(
     kernel stores and returns a sublane as several rows of 128 lanes
     (host.mirror_rows_per_tile), and the shape here is whatever it returned.
 
-    Where the kernel path applies (kernel.combine_step_tokens) the row gather
+    Where the kernel path applies (kernel.combine_uses_kernel) the row gather
     and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
     with a SparseCore gather whose output is in HBM at any size, so the rows
     are written out and read straight back before the sum sees them.
-    Everywhere else the gather is not offloaded and there is no round trip to
-    remove, so the fused XLA epilogue below stays.
+    Everywhere else -- below the minimum token threshold or when the
+    scalar-prefetched `pos` and `coef` tables exceed the SMEM budget -- the
+    fused XLA epilogue below stays.
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
@@ -158,7 +164,7 @@ def _combine_arrivals(
     scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
     row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (scale_lanes - 1)]
     coef = row_scales * topk_weights.astype(jnp.float32)
-    if combine_step_tokens(t_local):
+    if combine_uses_kernel(t_local, topk):
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -168,6 +174,18 @@ def _combine_arrivals(
             out_dtype=out_dtype,
         )
         return combine(arrivals, coef, rows)
+    # TODO(#3893): Stream pos and coef in SMEM windows so large steps stay on
+    # the combine kernel.
+    if combine_step_tokens(t_local):
+        logger.info_once(
+            "fused_ep_moe_v2: combine kernel scalar prefetch (%d bytes for "
+            "t_local=%d, topk=%d) exceeds %d-byte SMEM budget; using XLA "
+            "combine epilogue",
+            combine_prefetch_bytes(t_local, topk),
+            t_local,
+            topk,
+            smem_budget(),
+        )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
@@ -588,7 +606,7 @@ def fused_ep_moe_v2(
     topk,
     renormalize,
     mesh,
-    capacity,
+    capacity=None,
     block=None,
     ragged_stride=None,
     weight_format=WeightFormat.FP8,
@@ -697,6 +715,12 @@ def fused_ep_moe_v2(
     which is what the reference hash router does. Everything downstream of
     selection -- renormalization, the routed scale, the empty-row mask,
     dispatch, the matmuls and the combine -- is the top-k path unchanged.
+
+    capacity is the tile height, the rows of an expert one kernel tile
+    computes. None picks it per step (host.step_tile_rows): the taller tile
+    where this step's routes fill the experts enough and this chip, weight
+    format and expert are ones it is validated and fits on, the default
+    height otherwise.
     """
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -799,6 +823,21 @@ def fused_ep_moe_v2(
     t_wire = replica_wire_rows(T // ep, len(token_layout.groups[0]), U32_SUBLANE_TILE)
     T = ep * t_local
     P = jax.sharding.PartitionSpec
+    if capacity is None:
+        capacity = step_tile_rows(
+            T,
+            topk,
+            e_total,
+            lambda: taller_tile_applies(
+                g_local,
+                hidden,
+                inter,
+                weight_format,
+                rhs_qb,
+                has_w1_bias=w1_bias is not None,
+                has_w2_bias=w2_bias is not None,
+            ),
+        )
     stride_bound = ragged_stride_bound(T, topk, e_total, capacity)
     if ragged_stride is None:
         ragged_stride = stride_bound

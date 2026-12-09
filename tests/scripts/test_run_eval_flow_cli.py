@@ -33,6 +33,7 @@ import threading
 from typing import Any
 
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BENCHMARKING_SRC = _REPO_ROOT / "scripts" / "vllm" / "benchmarking"
@@ -41,8 +42,12 @@ _COPIED_FILES = (
     "run_eval_flow.sh",
     "run_benchmarks.sh",
     "upload_results.py",
+    "agentx_points.py",
+    "bench_metrics.py",
     "bq_utils.py",
     "check_regression.py",
+    "baseline_policy.py",
+    "roofline_gate.py",
     "publish_perf_dashboard.py",
 )
 
@@ -110,14 +115,20 @@ fi
 """
 
 # Stands in for a repo Python script, so a test can read the arguments the flow
-# gave it and the script never reaches a database or the network.
+# gave it and the script never reaches a database or the network. Guarded by
+# __main__ so importing a stubbed script from a sibling (such as
+# upload_results.py importing check_regression) never records the importer's
+# argv into the stub's log.
 _PYTHON_RECORD_ARGV = """import os
 import pathlib
 import sys
 
-log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (pathlib.Path(__file__).stem + ".args")
-with log.open("a") as f:
-    f.writelines(arg + "\\n" for arg in sys.argv[1:])
+if __name__ == "__main__":
+    log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (
+        pathlib.Path(__file__).stem + ".args"
+    )
+    with log.open("a") as f:
+        f.writelines(arg + "\\n" for arg in sys.argv[1:])
 """
 
 # evalscope must leave a report behind, or the flow fails the suite.
@@ -282,8 +293,11 @@ class _Flow:
         (self._bench_dir / f"{name}.py").write_text(_PYTHON_RECORD_ARGV)
 
     def write_perf_baseline(self, config: str = _FIXTURE_CONFIG) -> str:
-        """Writes an empty perf baseline; returns the path the flow passes on."""
-        relative = f"scripts/vllm/benchmarking/baselines/perf/{config}.baseline.json"
+        """Writes an empty v7x perf baseline; returns the path the flow passes on."""
+        relative = (
+            f"scripts/vllm/benchmarking/baselines/perf/v7x/{config}.baseline.json"
+        )
+        (self._repo / relative).parent.mkdir()
         (self._repo / relative).write_text("{}")
         return relative
 
@@ -1647,16 +1661,97 @@ def test_perf_suites_bench_serve_beats_skip_benchmark_for_check_and_publish(flow
     ]
 
 
+def test_perf_baselines_are_filed_under_a_chip():
+    # run_eval_flow.sh reads baselines/perf/<chip>/ alone, so a baseline filed
+    # anywhere else gates nothing.
+    perf_baselines = _BENCHMARKING_SRC / "baselines" / "perf"
+    assert not list(perf_baselines.glob("*.baseline.json"))
+    chips = {"v" + chip.value.removeprefix("v") for chip in pltpu.ChipVersion}
+    assert {path.name for path in perf_baselines.iterdir() if path.is_dir()} <= chips
+
+
+def _run_with_perf_check(
+    flow, accelerator_type: str, *args: str
+) -> subprocess.CompletedProcess[str]:
+    """Runs the flow on an ``accelerator_type`` chip with its perf check on."""
+    flow.stub_python_script("check_regression")
+    flow.stub_python_script("upload_results")
+    return flow.run_unchecked(
+        "--skip-db-upload",
+        *args,
+        env={"TPU_ACCELERATOR_TYPE": accelerator_type},
+        skip_upload_and_perf_check=False,
+    )
+
+
+def test_chip_without_baseline_reports_without_perf_gate(flow):
+    flow.write_perf_baseline()
+
+    proc = _run_with_perf_check(flow, "v6e-8", *flow.host_args)
+
+    assert proc.returncode == 0, proc.stderr
+    missing = (
+        f"scripts/vllm/benchmarking/baselines/perf/v6e/{_FIXTURE_CONFIG}.baseline.json"
+    )
+    # A ::warning:: line, so the run is not mistaken for a gated one.
+    expected = (
+        f"::warning::No perf baseline for v6e at {missing}; "
+        "reporting without the perf gate."
+    )
+    assert any(line.startswith(expected) for line in proc.stdout.splitlines())
+    assert flow.argv("check_regression") == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["--skip-perf-check"], id="skip_perf_check"),
+        pytest.param(["--perf-suites", "none"], id="perf_suites_none"),
+    ],
+)
+def test_run_without_perf_gate_needs_no_chip(flow, args):
+    proc = _run_with_perf_check(flow, "notachip-8", *flow.host_args, *args)
+
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_unknown_chip_stops_before_cleanup_and_benchmark(flow):
+    proc = _run_with_perf_check(flow, "notachip-8")
+
+    assert proc.returncode == 1
+    assert "Unrecognized TPU accelerator type 'notachip-8'" in proc.stderr
+    assert "ERROR: could not read the TPU chip" in proc.stderr
+    assert flow.argv("cleanup_server") == []
+    assert flow.argv("vllm") == []
+
+
 def test_eval_only_local_boot_uses_skip_bench_cells_and_runs_cleanup(flow):
     proc = flow.run("--perf-suites", "none", "--eval-suites", "mmlu_pro")
 
     assert "Skipping vllm bench serve cells (--skip-bench-cells)." in proc.stdout
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
     vllm_argv = flow.argv("vllm")
     assert vllm_argv[:2] == ["serve", _CONFIG_MODEL]
     assert "bench" not in vllm_argv
     assert flow.values("lm_eval", "--tasks") == ["mmlu_pro"]
     # Initial cleanup before booting + EXIT trap cleanup on finish.
     assert flow.argv("cleanup_server") == ["cleanup", "cleanup"]
+
+
+def test_upload_results_runs_cleanly_in_flow_sandbox(flow):
+    proc = flow.run(
+        "--perf-suites",
+        "none",
+        "--eval-suites",
+        "mmmu_pro",
+        env={"BUILDKITE_COMMIT": "deadbeef"},
+    )
+
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
+    assert "SQL for BigQuery (accuracy):" in proc.stdout
+    assert "=== Skipping BigQuery upload ===" in proc.stdout
 
 
 def test_gsm8k_uses_plain_chat_gen_kwargs_without_continue_final_message(flow):

@@ -1,0 +1,636 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Onboarding audit, key-tracker, param-count oracle, and layer-selection tests."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import replace as dc_replace
+
+import pytest
+
+from tests.roofline.conftest import (
+    load_locked_bundle,
+    load_locked_config,
+    override_locked_config,
+)
+from vllm_torchtpu.roofline import (
+    CHIPS,
+    Dtypes,
+    FloorOptions,
+    ModelGeometry,
+    Parallel,
+    SeqKvLayout,
+    SpecShape,
+    count_layer_types,
+    dtypes_from_hf_config,
+    from_hf_config,
+    pass_costs,
+    pp_stage_layer_scale,
+    spec_cycle_floor,
+)
+from vllm_torchtpu.roofline.constants import (
+    BF16_BYTES,
+    FP8_BYTES,
+    GLU_MATMUL_COUNT,
+    NON_GATED_MATMUL_COUNT,
+    NVFP4_BYTES,
+    UNIT_GIGA,
+)
+from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
+from vllm_torchtpu.roofline.hf_loader import _is_mtp_ignored_entry
+from vllm_torchtpu.roofline.memory import (
+    compute_w_attn,
+    compute_w_ffn,
+    compute_w_rec,
+    hbm_breakdown_per_core_bytes,
+)
+from vllm_torchtpu.roofline.modules import (
+    StepShape,
+    kv_bytes_per_token_per_layer,
+    resolve_mtp_dtypes,
+)
+from vllm_torchtpu.roofline.solver import is_valid_gdn_degree
+
+_KDA_EXPECTED_LAYERS = 6
+_KDA_EXPECTED_GQA = 2
+_KDA_VALID_TP = 8
+_KDA_SUB_TP = 4
+_KDA_PAIR_TP = 2
+_KDA_BAD_DIV_TP = 3
+_KDA_OVER_HEADS_TP = 16
+_INVALID_FFN_MATRICES = 4
+_EIGHT_LAYER_COUNT = 8
+_FOUR_LAYER_COUNT = 4
+_THREE_LAYER_COUNT = 3
+_TWO_LAYER_COUNT = 2
+_CONTEXT_1024 = 1024
+_PP_FOUR = 4
+_TP_EIGHT = 8
+
+
+def _mla_dense_8layer_cfg() -> dict[str, object]:
+    """Build an 8-layer MLA+DSA-capable dense config for layer-routing tests."""
+    return {
+        "model_type": "glm_moe_dsa",
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "hidden_size": 1024,
+        "num_hidden_layers": _EIGHT_LAYER_COUNT,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 16,
+        "head_dim": 64,
+        "kv_lora_rank": 512,
+        "q_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "index_n_heads": 8,
+        "index_head_dim": 64,
+        "index_topk": 256,
+        "intermediate_size": 2048,
+        "vocab_size": 32000,
+    }
+
+
+def test_memory_pp_worst_stage_head_mtp_and_replicated_dsa_indexer() -> None:
+    """Verify PP>1 keeps whole head and MTP weights on the worst stage."""
+    q35_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    q35_geom = q35_bundle.geometry
+    q35_dtypes = q35_bundle.dtypes
+    pp1_par = Parallel(tp=1, pp=1)
+    pp4_par = Parallel(tp=1, pp=_PP_FOUR)
+    hbm_pp1 = hbm_breakdown_per_core_bytes(
+        q35_geom, q35_dtypes, pp1_par, SeqKvLayout(0, 0)
+    )
+    hbm_pp4 = hbm_breakdown_per_core_bytes(
+        q35_geom, q35_dtypes, pp4_par, SeqKvLayout(0, 0)
+    )
+    q35_counts = count_layer_types(q35_geom)
+    trunk_pp1 = (
+        compute_w_attn(q35_geom, q35_dtypes, pp1_par, q35_counts)
+        + compute_w_rec(q35_geom, q35_dtypes, pp1_par, q35_counts)
+        + compute_w_ffn(q35_geom, q35_dtypes, pp1_par)[0]
+    )
+    head_plus_mtp_pp1 = hbm_pp1.weights - trunk_pp1
+    emb_bytes = float(q35_geom.vocab * q35_geom.hidden) * q35_dtypes.w_aux
+    last_stage_head_mtp = head_plus_mtp_pp1 - emb_bytes
+    stage_scale = pp_stage_layer_scale(q35_geom.num_layers, _PP_FOUR)
+    expected_pp4_weights = stage_scale * trunk_pp1 + max(emb_bytes, last_stage_head_mtp)
+    assert hbm_pp4.weights == pytest.approx(expected_pp4_weights, rel=1e-9)
+    assert hbm_pp4.weights > hbm_pp1.weights / float(_PP_FOUR)
+
+
+def test_partial_dsa_layers_and_kda_without_kimi_name() -> None:
+    """Verify partial DSA KV/weight accounting and non-substring KDA checks."""
+    base_mla = _mla_dense_8layer_cfg()
+    geom_partial = from_hf_config({**base_mla, "dsa_layers": [0, 1, 2, 3]})
+    geom_indexer = from_hf_config({**base_mla, "indexer_layers": [4, 5, 6, 7]})
+    geom_full_dsa = from_hf_config(base_mla)
+
+    counts_partial = count_layer_types(geom_partial)
+    counts_indexer = count_layer_types(geom_indexer)
+    counts_full = count_layer_types(geom_full_dsa)
+    assert (counts_partial.mla, counts_partial.dsa) == (
+        _EIGHT_LAYER_COUNT,
+        _FOUR_LAYER_COUNT,
+    )
+    assert (counts_indexer.mla, counts_indexer.dsa) == (
+        _EIGHT_LAYER_COUNT,
+        _FOUR_LAYER_COUNT,
+    )
+    assert (counts_full.mla, counts_full.dsa) == (
+        _EIGHT_LAYER_COUNT,
+        _EIGHT_LAYER_COUNT,
+    )
+
+    dtypes = Dtypes(kv=1.0)
+    parallel = Parallel(tp=1)
+    layout = SeqKvLayout(seqs_per_dp=_TWO_LAYER_COUNT, context=_CONTEXT_1024)
+    hbm_partial = hbm_breakdown_per_core_bytes(geom_partial, dtypes, parallel, layout)
+    hbm_full = hbm_breakdown_per_core_bytes(geom_full_dsa, dtypes, parallel, layout)
+    mla_only_b = kv_bytes_per_token_per_layer(
+        geom_partial, dtypes, parallel, "mla", physical=layout.physical_kv_layout
+    )
+    dsa_b = kv_bytes_per_token_per_layer(
+        geom_partial, dtypes, parallel, "dsa", physical=layout.physical_kv_layout
+    )
+    assert hbm_partial.kv < hbm_full.kv
+    assert hbm_full.kv - hbm_partial.kv == pytest.approx(
+        float(_FOUR_LAYER_COUNT * _TWO_LAYER_COUNT * _CONTEXT_1024)
+        * (dsa_b - mla_only_b)
+    )
+
+    attn_costs = {
+        module.name: module.hbm_bytes
+        for module in pass_costs(
+            geom_partial, parallel, StepShape(batch=1, context=0), dtypes
+        )
+        if module.name in ("mla", "dsa")
+    }
+    expected_attn_bytes = compute_w_attn(geom_partial, dtypes, parallel, counts_partial)
+    assert set(attn_costs) == {"mla", "dsa"}
+    assert sum(attn_costs.values()) == pytest.approx(expected_attn_bytes)
+
+    kda_cfg: dict[str, object] = {
+        "architectures": ["CustomHybridCausalLM"],
+        "model_type": "custom_hybrid_kda",
+        "hidden_size": 512,
+        "num_hidden_layers": _EIGHT_LAYER_COUNT,
+        "num_attention_heads": _KDA_VALID_TP,
+        "num_key_value_heads": _KDA_EXPECTED_GQA,
+        "head_dim": 64,
+        "full_attention_interval": 4,
+        "linear_attn_config": {
+            "num_heads": _KDA_VALID_TP,
+            "head_dim": 64,
+            "short_conv_kernel_size": 4,
+        },
+        "intermediate_size": 1024,
+        "vocab_size": 32000,
+    }
+    kda_geom = _from_hf_config_dry_run(kda_cfg)
+    kda_counts = count_layer_types(kda_geom)
+    assert kda_counts.kda == _KDA_EXPECTED_LAYERS
+    assert kda_counts.gqa == _KDA_EXPECTED_GQA
+    assert is_valid_gdn_degree(kda_geom, _KDA_VALID_TP)
+    assert not is_valid_gdn_degree(kda_geom, _KDA_BAD_DIV_TP)
+    assert not is_valid_gdn_degree(kda_geom, _KDA_OVER_HEADS_TP)
+    assert is_valid_gdn_degree(kda_geom, 1)
+    assert is_valid_gdn_degree(kda_geom, _KDA_PAIR_TP)
+    assert is_valid_gdn_degree(kda_geom, _KDA_SUB_TP)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_matrices"),
+    [
+        ({"ffn_num_matrices": NON_GATED_MATMUL_COUNT}, NON_GATED_MATMUL_COUNT),
+        ({"ffn_num_matrices": GLU_MATMUL_COUNT}, GLU_MATMUL_COUNT),
+        ({"is_gated_mlp": False}, NON_GATED_MATMUL_COUNT),
+        ({"is_gated_mlp": True}, GLU_MATMUL_COUNT),
+    ],
+)
+def test_ffn_matrix_count_overrides_and_moe_two_matrix(
+    overrides: dict[str, object],
+    expected_matrices: int,
+) -> None:
+    """Verify explicit ffn_num_matrices and is_gated_mlp overrides on locked config."""
+    geometry = from_hf_config(
+        override_locked_config("qwen3_5_397b_fp8.json", overrides)
+    )
+    assert geometry.ffn_num_matrices == expected_matrices
+
+
+def test_moe_ffn_two_matrix_ratio_and_invalid_matrix_count() -> None:
+    """Verify invalid ffn_num_matrices rejection and exact 2/3 MoE FFN weight ratio."""
+    with pytest.raises(ValueError, match="Unsupported ffn_num_matrices"):
+        from_hf_config(
+            override_locked_config(
+                "qwen3_5_397b_fp8.json", {"ffn_num_matrices": _INVALID_FFN_MATRICES}
+            )
+        )
+
+    moe_gated = from_hf_config(load_locked_config("glm_5_2_fp8.json"))
+    moe_non_gated = from_hf_config(
+        override_locked_config(
+            "glm_5_2_fp8.json", {"ffn_num_matrices": NON_GATED_MATMUL_COUNT}
+        )
+    )
+    unit_no_router = Dtypes(router=0.0)
+    gated_total, gated_dense = compute_w_ffn(moe_gated, unit_no_router, Parallel(tp=1))
+    non_gated_total, non_gated_dense = compute_w_ffn(
+        moe_non_gated, unit_no_router, Parallel(tp=1)
+    )
+    ratio = NON_GATED_MATMUL_COUNT / GLU_MATMUL_COUNT
+    assert non_gated_dense / gated_dense == pytest.approx(ratio, rel=1e-9)
+    assert (non_gated_total - non_gated_dense) / (
+        gated_total - gated_dense
+    ) == pytest.approx(ratio, rel=1e-9)
+
+
+def test_dsa_layer_selection_masks_aliases_and_errors() -> None:
+    """Verify bool masks, MLA/DSA/full-attention aliases, and invalid dsa_layers."""
+    base_mla = _mla_dense_8layer_cfg()
+    bool_mask = [True, False, True, False, False, False, False, False]
+    mask_geom = from_hf_config({**base_mla, "dsa_layers": bool_mask})
+    assert mask_geom.layer_types == (
+        "dsa",
+        "mla",
+        "dsa",
+        "mla",
+        "mla",
+        "mla",
+        "mla",
+        "mla",
+    )
+    mask_counts = count_layer_types(mask_geom)
+    assert (mask_counts.mla, mask_counts.dsa) == (_EIGHT_LAYER_COUNT, _TWO_LAYER_COUNT)
+    conflict_geom = from_hf_config(
+        {
+            **base_mla,
+            "layer_types": ["dsa", "mla", "dsa", "mla", "mla", "mla", "mla", "mla"],
+            "dsa_layers": [1, 3],
+        }
+    )
+    assert conflict_geom.layer_types == (
+        "mla",
+        "dsa",
+        "mla",
+        "dsa",
+        "mla",
+        "mla",
+        "mla",
+        "mla",
+    )
+
+    alias_types = [
+        "mla_attention",
+        "dsa_attention",
+        "sparse_mla",
+        "attention",
+        "mla",
+        "dsa",
+        "full_attention",
+        "mla_attention",
+    ]
+    alias_geom = from_hf_config(
+        {**base_mla, "layer_types": alias_types, "dsa_layers": [1, 2, 5]}
+    )
+    assert alias_geom.layer_types == (
+        "mla",
+        "dsa",
+        "dsa",
+        "mla",
+        "mla",
+        "dsa",
+        "mla",
+        "mla",
+    )
+    alias_counts = count_layer_types(alias_geom)
+    assert (alias_counts.mla, alias_counts.dsa) == (
+        _EIGHT_LAYER_COUNT,
+        _THREE_LAYER_COUNT,
+    )
+
+    for bad_dsa_layers in (
+        [True, False],
+        [True, 1],
+        ["0"],
+        [-1],
+        [_EIGHT_LAYER_COUNT],
+    ):
+        with pytest.raises(ValueError, match="dsa_layers"):
+            from_hf_config({**base_mla, "dsa_layers": bad_dsa_layers})
+
+
+def test_memory_tied_embeddings_replicated_on_pipeline_stages() -> None:
+    """Verify tied embeddings charge an lm_head replica when PP > 1."""
+    tied_cfg = override_locked_config(
+        "qwen3_5_397b_fp8.json", {"tie_word_embeddings": True}
+    )
+    untied_cfg = override_locked_config(
+        "qwen3_5_397b_fp8.json", {"tie_word_embeddings": False}
+    )
+    tied_geom = from_hf_config(tied_cfg)
+    untied_geom = from_hf_config(untied_cfg)
+    dtypes = load_locked_bundle("qwen3_5_397b_fp8.json").dtypes
+    empty_kv = SeqKvLayout(0, 0)
+    pp1_tied = hbm_breakdown_per_core_bytes(
+        tied_geom, dtypes, Parallel(tp=_TP_EIGHT, pp=1), empty_kv
+    )
+    pp1_untied = hbm_breakdown_per_core_bytes(
+        untied_geom, dtypes, Parallel(tp=_TP_EIGHT, pp=1), empty_kv
+    )
+    expected_lm_head_bytes = (
+        float(tied_geom.vocab * tied_geom.hidden) * dtypes.lm_head / float(_TP_EIGHT)
+    )
+    assert (pp1_untied.weights - pp1_tied.weights) == pytest.approx(
+        expected_lm_head_bytes, rel=1e-9
+    )
+
+    pp4_tied = hbm_breakdown_per_core_bytes(
+        tied_geom, dtypes, Parallel(tp=_TP_EIGHT, pp=_PP_FOUR), empty_kv
+    )
+    pp4_untied = hbm_breakdown_per_core_bytes(
+        untied_geom, dtypes, Parallel(tp=_TP_EIGHT, pp=_PP_FOUR), empty_kv
+    )
+    assert pp4_tied.weights == pytest.approx(pp4_untied.weights, rel=1e-9)
+
+
+def _hand_bf16_mtp_weight_bytes(
+    geom: ModelGeometry,
+    router_bytes: float,
+    tp_deg: int,
+    ep_deg: int,
+) -> float:
+    """Compute per-core BF16 MTP layer weight bytes from geometry dimensions."""
+    mtp_fc = 2.0 * float(geom.hidden * geom.hidden) * BF16_BYTES / float(tp_deg)
+    if geom.kv_lora_rank > 0:
+        nope_d = geom.qk_nope_head_dim
+        rope_d = geom.qk_rope_head_dim
+        v_hd = geom.v_head_dim or nope_d
+        q_term = float(geom.hidden * geom.q_lora_rank) + float(
+            geom.q_lora_rank * geom.num_heads * (nope_d + rope_d)
+        ) / float(tp_deg)
+        kv_term = float(geom.hidden * (geom.kv_lora_rank + rope_d)) + float(
+            geom.kv_lora_rank * geom.num_heads * (nope_d + v_hd)
+            + geom.num_heads * v_hd * geom.hidden
+        ) / float(tp_deg)
+        mtp_att = (q_term + kv_term) * BF16_BYTES
+    else:
+        q_mult = 2 if geom.attn_output_gate else 1
+        gqa_hd = geom.global_head_dim if geom.global_head_dim > 0 else geom.head_dim
+        kv_h = max(1, geom.num_kv_heads // tp_deg)
+        q_o_elems = float(
+            geom.hidden * geom.num_heads * gqa_hd * q_mult
+            + geom.num_heads * gqa_hd * geom.hidden
+        ) / float(tp_deg)
+        kv_elems = float(2 * geom.hidden * kv_h * gqa_hd)
+        mtp_att = (q_o_elems + kv_elems) * BF16_BYTES
+    routed_ffn = (
+        float(geom.num_experts // ep_deg)
+        * float(geom.ffn_num_matrices * geom.hidden * geom.moe_inter)
+        * BF16_BYTES
+    )
+    shared_ffn = (
+        float(geom.ffn_num_matrices * geom.hidden * geom.shared_inter)
+        * BF16_BYTES
+        / float(tp_deg)
+    )
+    router_w = float(geom.hidden * geom.num_experts) * router_bytes
+    return float(geom.mtp_layers) * (
+        mtp_fc + mtp_att + routed_ffn + shared_ffn + router_w
+    )
+
+
+def _assert_fp4_isolation_and_layer_only_mtp(
+    fixture_name: str,
+    geom: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
+    expected_fc_ici_bytes: float,
+) -> None:
+    """Verify FP4-capable routing and layer-index-only MTP ignore pricing."""
+    chip = CHIPS["tpu7x"]
+    fp4_chip = dc_replace(chip, fp4_flops=chip.fp8_flops * 2.0)
+    for mtp_width, mtp_label in (
+        (BF16_BYTES, "bfloat16"),
+        (FP8_BYTES, "fp8"),
+        (FP8_BYTES, None),
+    ):
+        fp4_spec = spec_cycle_floor(
+            geom,
+            fp4_chip,
+            parallel,
+            SpecShape(batch=1, context=0, spec_k=1),
+            FloorOptions(
+                dtypes=dc_replace(dtypes, w_mtp=mtp_width, w_mtp_dtype=mtp_label)
+            ),
+        )
+        fp4_draft_mods = {
+            m.name: m for m in fp4_spec.modules if m.name.startswith("draft_")
+        }
+        for draft_mod in fp4_draft_mods.values():
+            assert draft_mod.fp4_flops == 0.0
+        if mtp_width >= BF16_BYTES:
+            assert fp4_draft_mods["draft_fc"].bf16_flops > 0.0
+            assert fp4_draft_mods["draft_moe"].bf16_flops > 0.0
+        else:
+            assert fp4_draft_mods["draft_fc"].fp8_flops > 0.0
+            assert fp4_draft_mods["draft_moe"].fp8_flops > 0.0
+
+    mtp_only_cfg = copy.deepcopy(load_locked_config(fixture_name))
+    qcfg = mtp_only_cfg["quantization_config"]
+    assert isinstance(qcfg, dict)
+    qcfg["ignore"] = [f"model.layers.{geom.num_layers}*"]
+    mtp_only_dtypes = dtypes_from_hf_config(mtp_only_cfg, chip=chip)
+    assert mtp_only_dtypes.w_aux == pytest.approx(NVFP4_BYTES)
+    assert mtp_only_dtypes.w_mtp == pytest.approx(BF16_BYTES)
+    only_with_mtp = hbm_breakdown_per_core_bytes(
+        geom, mtp_only_dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+    ).weights
+    only_without_mtp = hbm_breakdown_per_core_bytes(
+        dc_replace(geom, mtp_layers=0),
+        mtp_only_dtypes,
+        parallel,
+        SeqKvLayout(0, 0),
+        chip=chip,
+    ).weights
+    assert (only_with_mtp - only_without_mtp) == pytest.approx(
+        _hand_bf16_mtp_weight_bytes(geom, mtp_only_dtypes.router, _TP_EIGHT, _TP_EIGHT),
+        rel=1e-4,
+    )
+    only_spec = spec_cycle_floor(
+        geom,
+        fp4_chip,
+        parallel,
+        SpecShape(batch=1, context=0, spec_k=1),
+        FloorOptions(dtypes=mtp_only_dtypes),
+    )
+    only_draft_fc = next(m for m in only_spec.modules if m.name == "draft_fc")
+    expected_fc_bytes = 2.0 * float(geom.hidden * geom.hidden // _TP_EIGHT) * BF16_BYTES
+    assert only_draft_fc.hbm_bytes == pytest.approx(expected_fc_bytes, rel=1e-9)
+    assert only_draft_fc.ici_bytes == pytest.approx(expected_fc_ici_bytes, rel=1e-9)
+    assert only_draft_fc.fp4_flops == 0.0
+    assert only_draft_fc.bf16_flops > 0.0
+
+
+def test_nvfp4_mtp_weights_priced_at_bf16() -> None:
+    """Verify NVFP4 fixtures price ignored MTP layers at BF16 in HBM and spec."""
+    for fp8_fixture in ("qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"):
+        assert load_locked_bundle(fp8_fixture).dtypes.w_mtp is None
+
+    parallel = Parallel(tp=_TP_EIGHT, ep=_TP_EIGHT, moe="ep")
+    chip = CHIPS["tpu7x"]
+    expected_gb = {
+        "qwen3_5_397b_nvfp4.json": 1.655701504,
+        "glm_5_2_nvfp4.json": 2.516844544,
+    }
+    expected_draft_fc_ici = {
+        "qwen3_5_397b_nvfp4.json": 6144.0,
+        "glm_5_2_nvfp4.json": 9216.0,
+    }
+    for fixture_name, expected_mtp_gb in expected_gb.items():
+        bundle = load_locked_bundle(fixture_name)
+        geom = bundle.geometry
+        dtypes = bundle.dtypes
+        assert dtypes.w_mtp == pytest.approx(BF16_BYTES)
+        assert dtypes.w_mtp_dtype == "bfloat16"
+        with_mtp = hbm_breakdown_per_core_bytes(
+            geom, dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+        ).weights
+        without_mtp = hbm_breakdown_per_core_bytes(
+            dc_replace(geom, mtp_layers=0),
+            dtypes,
+            parallel,
+            SeqKvLayout(0, 0),
+            chip=chip,
+        ).weights
+        mtp_delta = with_mtp - without_mtp
+        hand_mtp = _hand_bf16_mtp_weight_bytes(
+            geom, dtypes.router, _TP_EIGHT, _TP_EIGHT
+        )
+        assert mtp_delta == pytest.approx(hand_mtp, rel=1e-4)
+        assert mtp_delta / UNIT_GIGA == pytest.approx(expected_mtp_gb, rel=1e-4)
+
+        spec_nvfp4 = spec_cycle_floor(
+            geom,
+            chip,
+            parallel,
+            SpecShape(batch=1, context=0, spec_k=1),
+            FloorOptions(dtypes=dtypes),
+        )
+        spec_bf16_ref = spec_cycle_floor(
+            geom,
+            chip,
+            parallel,
+            SpecShape(batch=1, context=0, spec_k=1),
+            FloorOptions(
+                dtypes=dc_replace(
+                    dtypes,
+                    w_dense=BF16_BYTES,
+                    w_expert=BF16_BYTES,
+                    w_aux=BF16_BYTES,
+                    w_dense_dtype="bfloat16",
+                    w_expert_dtype="bfloat16",
+                    act="a16",
+                    w_mtp=None,
+                    w_mtp_dtype=None,
+                )
+            ),
+        )
+        draft_mods = {
+            m.name: m for m in spec_nvfp4.modules if m.name.startswith("draft_")
+        }
+        ref_draft_mods = {
+            m.name: m for m in spec_bf16_ref.modules if m.name.startswith("draft_")
+        }
+        assert set(draft_mods) == set(ref_draft_mods)
+        for mod_name, draft_mod in draft_mods.items():
+            ref_mod = ref_draft_mods[mod_name]
+            assert draft_mod.hbm_bytes == pytest.approx(ref_mod.hbm_bytes, rel=1e-9)
+            assert draft_mod.bf16_flops == pytest.approx(ref_mod.bf16_flops, rel=1e-9)
+            assert draft_mod.fp8_flops == 0.0
+            assert draft_mod.fp4_flops == 0.0
+        assert draft_mods["draft_fc"].ici_bytes == pytest.approx(
+            expected_draft_fc_ici[fixture_name], rel=1e-9
+        )
+        assert draft_mods["draft_fc"].ici_bytes == pytest.approx(
+            ref_draft_mods["draft_fc"].ici_bytes, rel=1e-9
+        )
+        _assert_fp4_isolation_and_layer_only_mtp(
+            fixture_name, geom, dtypes, parallel, expected_draft_fc_ici[fixture_name]
+        )
+
+
+def test_is_mtp_ignored_entry_handles_whole_mlp_and_router_gates() -> None:
+    """Verify MTP ignore matching distinguishes routed gate_proj from routers."""
+    glm_layers = 78
+    assert _is_mtp_ignored_entry("mtp.layers.0.mlp.experts.0.gate_proj", glm_layers)
+    assert _is_mtp_ignored_entry("model.layers.78.mlp.experts.gate_up_proj", glm_layers)
+    assert _is_mtp_ignored_entry("mtp.layers.0.mlp*", glm_layers)
+    assert _is_mtp_ignored_entry("model.layers.78.mlp*", glm_layers)
+    assert not _is_mtp_ignored_entry("mtp.layers.0.mlp.gate", glm_layers)
+    assert not _is_mtp_ignored_entry(
+        "model.layers.78.mlp.gate.e_score_correction_bias", glm_layers
+    )
+    assert not _is_mtp_ignored_entry("model.layers.78.mlp.shared_experts*", glm_layers)
+    assert not _is_mtp_ignored_entry("model.layers.10.mlp*", glm_layers)
+
+    cfg_base = {
+        "torch_dtype": "bfloat16",
+        "num_hidden_layers": glm_layers,
+        "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+    }
+    for pat in (
+        "mtp.layers.0.mlp.experts.0.gate_proj",
+        "model.layers.78.mlp.experts.gate_up_proj",
+        "mtp.layers.0.mlp*",
+        "model.layers.78.mlp*",
+    ):
+        cfg = copy.deepcopy(cfg_base)
+        cfg["quantization_config"]["ignore"] = [pat]
+        dt = dtypes_from_hf_config(cfg)
+        assert dt.w_mtp == pytest.approx(BF16_BYTES)
+        assert dt.w_mtp_dtype == "bfloat16"
+
+    cfg_non_mtp = copy.deepcopy(cfg_base)
+    cfg_non_mtp["quantization_config"]["ignore"] = [
+        "mtp.layers.0.mlp.gate",
+        "model.layers.78.mlp.gate.e_score_correction_bias",
+        "model.layers.78.mlp.shared_experts*",
+        "model.layers.10.mlp*",
+    ]
+    dt_non_mtp = dtypes_from_hf_config(cfg_non_mtp)
+    assert dt_non_mtp.w_mtp is None
+    assert dt_non_mtp.w_mtp_dtype is None
+
+
+def test_mtp_ignore_scope_isolates_experts_only_entries() -> None:
+    """Verify experts-only MTP ignore keeps MTP dense/aux quantized and keeps act."""
+    tpu_chip = CHIPS["tpu7x"]
+    config = copy.deepcopy(load_locked_config("qwen3_5_397b_nvfp4.json"))
+    qcfg = config["quantization_config"]
+    assert isinstance(qcfg, dict)
+    qcfg["ignore"] = ["mtp.layers.0.mlp.experts.*"]
+    config["quantization_config"] = qcfg
+
+    parsed_dtypes = dtypes_from_hf_config(config, chip=tpu_chip)
+    resolved_mtp = resolve_mtp_dtypes(parsed_dtypes)
+    assert resolved_mtp.w_expert == pytest.approx(BF16_BYTES)
+    assert resolved_mtp.w_dense == pytest.approx(parsed_dtypes.w_dense)
+    assert resolved_mtp.w_aux == pytest.approx(parsed_dtypes.w_aux)
+
+    w4a8_dtypes = dc_replace(parsed_dtypes, act="a8")
+    w4a8_mtp = resolve_mtp_dtypes(w4a8_dtypes)
+    assert w4a8_mtp.act == "a8"

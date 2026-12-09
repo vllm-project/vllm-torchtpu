@@ -235,11 +235,13 @@ class HbmReserves(NamedTuple):
                        H2D staging pool.
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
+      routed_experts:  what the routed-experts capture tables take.
     """
 
     kv_connector: int
     lora_slot_write: int
     pp_handoff: int
+    routed_experts: int
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -446,3 +448,13 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
         else:
             out = out + 0
     return out
+
+
+class HostScheduleModel:
+    """Mixin for models that read ``AttentionMetadata.host_schedule``.
+
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
+    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
+    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
+    subclasses ``HostScheduleModel``.
+    """

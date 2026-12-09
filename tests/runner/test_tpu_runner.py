@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from runner_input_test_utils import attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -55,7 +56,10 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
-from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackend,
+    PallasMLAttentionBackend,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
     random_sampler_variants,
@@ -112,17 +116,6 @@ def test_idle_dp_rank_encodes_before_decoder_pairing(pp_is_last):
     assert runner._dp_target_bucket == 8
     logits = [("logits", 3)] if pp_is_last else []
     assert order == ["encoder", ("decoder", 8), ("decoder", 8), *logits, ("draft", 2)]
-
-
-def test_spec_warmup_all_token_ids_matches_current_sequence_lengths():
-    all_token_ids = tpu_runner._spec_warmup_all_token_ids(
-        ["request-0", "request-1"], [7, 12]
-    )
-
-    assert all_token_ids == {
-        "request-0": [0] * 8,
-        "request-1": [0] * 13,
-    }
 
 
 @pytest.mark.parametrize("dcp_size,expected_blocks", [(1, 65), (8, 9)])
@@ -213,12 +206,66 @@ class _BlockTables(list):
         return self
 
 
+def test_spec_warmup_request_gives_groups_disjoint_blocks():
+    """In a unified pool a block id is one pool page for every kv-cache group;
+    the warmup request's groups (block sizes 1024, 512, 1024) must not share
+    pages, as serving's block pool never does."""
+    main = FullAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    other = FullAttentionSpec(
+        block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    captured = []
+    runner = SimpleNamespace(
+        max_model_len=262144,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=122418,
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=spec) for spec in (main, other, main)
+            ],
+        ),
+        vllm_config=config,
+        execute_model=lambda so: captured.append(so),
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+    assert TPUModelRunner._warmup_one_spec_request(runner, 4096, idx=0)
+
+    groups = captured[0].scheduled_new_reqs[0].block_ids
+    # 4096 + 5 verify steps of 4 tokens reach position 4120.
+    assert [len(ids) for ids in groups] == [5, 9, 5]
+    flat = [i for ids in groups for i in ids]
+    assert len(set(flat)) == len(flat) and min(flat) == 1
+    assert max(flat) < runner.kv_cache_config.num_blocks
+    # Later decode steps reuse the request's blocks; none adds new ones.
+    assert all(not s.scheduled_new_reqs for s in captured[1:])
+
+
+def test_spec_warmup_block_ids_lay_groups_back_to_back():
+    assert tpu_runner._spec_warmup_block_ids([2, 3, 1], 7) == (
+        [7, 8],
+        [9, 10, 11],
+        [12],
+    )
+
+
 def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
     spec = FullAttentionSpec(
         block_size=384, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size)
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
+        compilation_config=SimpleNamespace(
+            static_forward_context={"attn.0": attention_layer_mock()}
+        ),
     )
     split = 384 // kernel_page_size
     pages = spec.max_num_blocks_per_req(config, 1048576) * split
@@ -238,7 +285,9 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
         most_model_len=most_model_len,
         input_batch=SimpleNamespace(block_table=_BlockTables([table])),
         kv_cache_config=SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=spec, layer_names=["attn.0"])
+            ]
         ),
         vllm_config=config,
         _attention_capacity={"stale": object()},
@@ -305,7 +354,8 @@ def test_smem_caps_follow_widest_attention_group():
     runner.kv_cache_config.kv_cache_groups.extend(
         [
             SimpleNamespace(
-                kv_cache_spec=runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+                kv_cache_spec=runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec,
+                layer_names=["attn.0"],
             ),
             SimpleNamespace(
                 kv_cache_spec=MambaSpec(
@@ -316,6 +366,95 @@ def test_smem_caps_follow_widest_attention_group():
     )
     runner._refresh_smem_request_caps()
     assert runner.num_reqs_max_model_len == 32
+
+
+def test_smem_caps_skip_groups_whose_backend_opts_out(monkeypatch):
+    class _NoRpaSmemBackend:
+        uses_rpa_smem_page_table = False
+
+    assert PallasAttentionBackend.uses_rpa_smem_page_table is True
+    assert PallasMLAttentionBackend.uses_rpa_smem_page_table is True
+
+    logged: list[tuple[object, ...]] = []
+    orig_info_once = tpu_runner.logger.info_once
+
+    def _spy_info_once(msg, *args, **kwargs):
+        orig_info_once(msg, *args, **kwargs)
+        logged.append((msg, *args))
+
+    monkeypatch.setattr(tpu_runner.logger, "info_once", _spy_info_once)
+
+    # 1. All attention groups opt out -> uncapped by SMEM page-table budget.
+    # With kernel_page_size=16, the table width is 4104 (SMEM cap 31 < 64),
+    # whereas the fallback cdiv(65536, 384) is 171, so both all_opted_out
+    # and target_groups are exercised.
+    runner = _smem_runner(dcp_size=1, kernel_page_size=16, most_model_len=65536)
+    runner.kv_cache_config.kv_cache_groups[0].layer_names = ["attn.0"]
+    runner.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={"attn.0": attention_layer_mock(_NoRpaSmemBackend)}
+    )
+    runner._refresh_smem_request_caps()
+    assert runner.num_reqs_max_model_len == 64
+    assert runner.num_reqs_most_model_len == 64
+    assert runner.num_blocks_per_most_len_req == 4104
+    assert runner._attention_capacity == {}
+    assert runner._decode_device_cache_key is None
+    assert len(logged) == 1
+    assert logged[0][1:] == ((0,), 64, 64)
+
+    # 2. Mixed groups (e.g., opt-out target + RPA drafter) -> cap only from RPA group.
+    # Opted-out target uses kernel_page_size=16 (most_model_len width 4104,
+    # SMEM cap 31 < 64), while the RPA drafter uses block_size=384 with split=1
+    # (most_model_len width 171, uncapped at 64) and max_num_blocks_per_req=4096.
+    runner_mixed = _smem_runner(dcp_size=1, kernel_page_size=16, most_model_len=65536)
+    runner_mixed.input_batch.block_table[0] = SimpleNamespace(
+        block_size=384,
+        max_num_blocks_per_req=8192,
+        blocks_per_kv_block=24,
+    )
+    runner_mixed.input_batch.block_table.append(
+        SimpleNamespace(
+            block_size=384,
+            max_num_blocks_per_req=4096,
+            blocks_per_kv_block=1,
+        )
+    )
+    draft_spec = FullAttentionSpec(
+        block_size=384, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    runner_mixed.kv_cache_config.kv_cache_groups[0].layer_names = ["target.0"]
+    runner_mixed.kv_cache_config.kv_cache_groups.append(
+        SimpleNamespace(kv_cache_spec=draft_spec, layer_names=["draft.0"])
+    )
+    runner_mixed.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "target.0": attention_layer_mock(_NoRpaSmemBackend),
+            "draft.0": attention_layer_mock(PallasAttentionBackend),
+        }
+    )
+    runner_mixed._refresh_smem_request_caps()
+    expected_mixed_cap = PallasAttentionBackend.get_max_num_seqs_for_pages(4096)
+    assert runner_mixed.num_reqs_max_model_len == expected_mixed_cap
+    assert runner_mixed.num_reqs_most_model_len == 64
+    assert runner_mixed.num_blocks_per_most_len_req == 171
+    assert len(logged) == 2
+    assert logged[1][1:] == ((0,), expected_mixed_cap, 64)
+
+    # 3. Single group mixing opt-out and RPA layers stays conservatively capped.
+    runner_partial = _smem_runner(dcp_size=1, kernel_page_size=384, most_model_len=None)
+    runner_partial.kv_cache_config.kv_cache_groups[0].layer_names = [
+        "attn.0",
+        "attn.1",
+    ]
+    runner_partial.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "attn.0": attention_layer_mock(_NoRpaSmemBackend),
+            "attn.1": attention_layer_mock(PallasAttentionBackend),
+        }
+    )
+    runner_partial._refresh_smem_request_caps()
+    assert runner_partial.num_reqs_max_model_len == 47
+    assert len(logged) == 2
 
 
 def test_smem_caps_refresh_after_placeholder_table_rebuild(monkeypatch):
@@ -738,6 +877,54 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
     assert max(sizes) == min(R + 2, 4)
 
 
+@pytest.mark.parametrize("R", [1, 2])
+def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
+    """With kv-cache groups of different block sizes, every synthetic request
+    of the batch warmup (decoders and the mixed prefill extras) takes its own
+    block ids for each group: no id repeats across groups or requests, and
+    every id is inside the pool."""
+    main = FullAttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    other = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    new_reqs: list = []
+
+    def execute_model(so):
+        new_reqs.extend(so.scheduled_new_reqs)
+
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096,
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=spec) for spec in (main, other, main)
+            ],
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+    TPUModelRunner._warmup_spec_batch(runner, R, 16, short=True, mixed=True)
+
+    # R decoders plus the mixed extras (one, then two prefill requests).
+    assert len(new_reqs) == R + 3
+    flat = [i for r in new_reqs for ids in r.block_ids for i in ids]
+    assert len(set(flat)) == len(flat)
+    assert min(flat) >= 1 and max(flat) < runner.kv_cache_config.num_blocks
+
+
 def test_spec_warmup_keeps_optimistic_output_placeholders():
     captured = []
     requests = _warmup_requests()
@@ -857,22 +1044,36 @@ def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
     last._async_drafter.run_dp_dummy_draft.assert_called_once_with(3)
 
 
-def test_one_mtp_prefill_warmup_builds_prefill_without_decode():
-    executed = []
-    runner = SimpleNamespace(
+def _attn_spec(block_size):
+    return FullAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+
+
+def _mtp_prefill_runner(num_blocks):
+    return SimpleNamespace(
         max_model_len=64,
         kv_cache_config=SimpleNamespace(
-            num_blocks=100,
+            num_blocks=num_blocks,
             kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-                SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=8)),
+                SimpleNamespace(kv_cache_spec=_attn_spec(16)),
+                SimpleNamespace(kv_cache_spec=_attn_spec(8)),
             ],
         ),
-        execute_model=MagicMock(side_effect=lambda so: executed.append(so)),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=MagicMock(),
         sample_tokens=MagicMock(),
         take_draft_token_ids=MagicMock(),
         _warmup_spec_decode_cleanup=MagicMock(return_value=True),
     )
+
+
+def test_one_mtp_prefill_warmup_builds_prefill_without_decode():
+    executed = []
+    runner = _mtp_prefill_runner(100)
+    runner.execute_model.side_effect = executed.append
 
     assert TPUModelRunner._warmup_one_mtp_prefill(runner, 31) is True
 
@@ -884,11 +1085,78 @@ def test_one_mtp_prefill_warmup_builds_prefill_without_decode():
     request = scheduler_output.scheduled_new_reqs[0]
     assert request.req_id == "__mtp_prefill_warmup__"
     assert len(request.prompt_token_ids) == 31
-    assert request.block_ids == ([98, 99], [96, 97, 98, 99])
+    # One unified pool page per id: the groups' ranges must not overlap.
+    assert request.block_ids == ([94, 95], [96, 97, 98, 99])
     assert scheduler_output.scheduled_cached_reqs.req_ids == []
     runner.sample_tokens.assert_called_once_with(None)
     runner.take_draft_token_ids.assert_called_once_with()
     runner._warmup_spec_decode_cleanup.assert_called_once_with("__mtp_prefill_warmup__")
+
+
+def test_one_mtp_prefill_warmup_needs_every_groups_blocks():
+    """The synthetic request takes 2 + 4 blocks (one disjoint range per
+    group), plus the reserved block 0: a pool of 7 raises before any forward,
+    a pool of 8 runs."""
+    runner = _mtp_prefill_runner(7)
+    with pytest.raises(RuntimeError, match="required>7"):
+        TPUModelRunner._warmup_one_mtp_prefill(runner, 31)
+    runner.execute_model.assert_not_called()
+
+    runner = _mtp_prefill_runner(8)
+    assert TPUModelRunner._warmup_one_mtp_prefill(runner, 31) is True
+    runner.execute_model.assert_called_once()
+
+
+def _spec_warmup_runner(num_blocks, *, max_model_len, block_sizes, k):
+    return SimpleNamespace(
+        max_model_len=max_model_len,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=k),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=num_blocks,
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=_attn_spec(bs)) for bs in block_sizes
+            ],
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=MagicMock(return_value=None),
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+
+def test_one_spec_warmup_request_skips_below_every_groups_blocks():
+    """At 4096 + 5 verify steps the groups need 5 + 9 + 5 blocks, plus the
+    reserved block 0: a pool of 20 skips the bucket with no forward, a pool of
+    21 runs it."""
+    kwargs = dict(max_model_len=262144, block_sizes=(1024, 512, 1024), k=3)
+    runner = _spec_warmup_runner(20, **kwargs)
+    assert TPUModelRunner._warmup_one_spec_request(runner, 4096, idx=0) is False
+    runner.execute_model.assert_not_called()
+
+    runner = _spec_warmup_runner(21, **kwargs)
+    assert TPUModelRunner._warmup_one_spec_request(runner, 4096, idx=0) is True
+    runner.execute_model.assert_called()
+
+
+def test_spec_batch_warmup_skips_below_every_groups_blocks():
+    """One decoder at P=16 and 3 verify steps of 8 tokens reaches position 40:
+    2 + 3 + 2 blocks, plus the reserved block 0. A pool of 8 skips the batch
+    with no forward, a pool of 9 runs it."""
+    kwargs = dict(max_model_len=256, block_sizes=(32, 16, 32), k=7)
+    runner = _spec_warmup_runner(8, **kwargs)
+    TPUModelRunner._warmup_spec_batch(runner, 1, 16, short=True, mixed=False)
+    runner.execute_model.assert_not_called()
+
+    runner = _spec_warmup_runner(9, **kwargs)
+    TPUModelRunner._warmup_spec_batch(runner, 1, 16, short=True, mixed=False)
+    runner.execute_model.assert_called()
 
 
 def _sub_indices(req_id_to_index_copy, req_ids, num_scheduled, spec_k=None):
@@ -1513,7 +1781,15 @@ class TestTPURunner:
         self.runner.supports_mm_inputs = False
         self.runner.vllm_config.compilation_config.compile_sizes = [16, 2048]
         self.runner._make_buffer = GPUModelRunner._make_buffer.__get__(self.runner)
-        self.runner.input_batch = SimpleNamespace(thinking_budget_state_holder=None)
+        self.runner.input_batch = SimpleNamespace()
+        # The spec'd mock stubs methods; run the real buffer allocation.
+        for name in (
+            "_init_token_buckets_and_host_buffers",
+            "_backbone_token_paddings",
+        ):
+            setattr(
+                self.runner, name, getattr(TPUModelRunner, name).__get__(self.runner)
+            )
 
         with (
             patch.object(GPUModelRunner, "__init__", return_value=None),
@@ -2180,9 +2456,21 @@ class TestInitializeAttentionKernelsThreshold:
     `reorder_batch_threshold`. Sharded drafts keep their K+1-wide decode tile;
     replicated (`draft_tensor_parallel_size == 1`) drafts relocated to the
     local RPA kernel are pinned to 1, which pulls the shared threshold down
-    to 1."""
+    to 1. A tp=1 draft under a tp=1 target keeps the target's kernel and its
+    K+1-wide tile on a seq-along-lane or block-major pool, which the local
+    kernel refuses when it is built, and whenever its tile is K+1 wide."""
 
-    def _make_runner(self, widths, draft_names=(), draft_tp=2):
+    def _make_runner(
+        self,
+        widths,
+        draft_names=(),
+        draft_tp=2,
+        target_tp=8,
+        pp=1,
+        block_major=False,
+        seq_along_lane=False,
+        is_eagle=False,
+    ):
         from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 
         runner = MagicMock(spec=TPUModelRunner)
@@ -2190,8 +2478,18 @@ class TestInitializeAttentionKernelsThreshold:
         runner.model = None
         runner.mesh = MagicMock()
         runner.vllm_config = MagicMock()
+        runner.parallel_config = SimpleNamespace(
+            tensor_parallel_size=target_tp, pipeline_parallel_size=pp
+        )
         runner.reorder_batch_threshold = 1
-        runner.drafter = SimpleNamespace(_draft_attn_layer_names=set(draft_names))
+        if is_eagle:
+            from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+            runner.drafter = MagicMock(
+                spec=Eagle3Proposer, _draft_attn_layer_names=set(draft_names)
+            )
+        else:
+            runner.drafter = SimpleNamespace(_draft_attn_layer_names=set(draft_names))
         runner.speculative_config = SimpleNamespace(draft_tensor_parallel_size=draft_tp)
         runner._initialize_attention_kernels = (
             TPUModelRunner._initialize_attention_kernels.__get__(runner)
@@ -2200,6 +2498,9 @@ class TestInitializeAttentionKernelsThreshold:
         for name, width in widths.items():
             impl = MagicMock(spec=PallasAttentionBackendImpl)
             impl.decode_query_size = width
+            # The pool layout the impl resolved at construction.
+            impl._bm_kernel = block_major
+            impl._pool_is_seq_along_lane = seq_along_lane
             layers[name] = SimpleNamespace(impl=impl)
         return runner, layers
 
@@ -2236,6 +2537,90 @@ class TestInitializeAttentionKernelsThreshold:
         # a 1-wide draft must hold the threshold at 1: K+1-token verify windows
         # must not reach its DECODE stage.
         assert runner.reorder_batch_threshold == 1
+
+    @pytest.mark.parametrize("pp", [1, 8])
+    @pytest.mark.parametrize(
+        "width,is_eagle,uses_local",
+        [(1, True, True), (4, True, False), (4, False, True)],
+    )
+    def test_draft_under_a_tp1_target_on_a_flat_pool(
+        self, pp, width, is_eagle, uses_local
+    ):
+        """Under a tp=1 target on a flat pool, only a K+1-wide Eagle/MTP draft
+        keeps the target kernel; 1-wide and non-Eagle (DFlash/DSpark) drafts
+        use the local kernel."""
+        runner, layers = self._make_runner(
+            {"target": width, "draft": width},
+            draft_names=("draft",),
+            draft_tp=1,
+            target_tp=1,
+            pp=pp,
+            is_eagle=is_eagle,
+        )
+        self._run(runner, layers)
+        expected_w = 1 if uses_local else width
+        assert layers["draft"].impl.decode_query_size == expected_w
+        assert ("_kernel_entry" in vars(layers["draft"].impl)) is uses_local
+        assert runner.reorder_batch_threshold == expected_w
+
+    @pytest.mark.parametrize("pp", [1, 8])
+    @pytest.mark.parametrize(
+        "pool", [dict(block_major=True), dict(seq_along_lane=True)]
+    )
+    def test_draft_on_a_pool_the_local_kernel_refuses_keeps_the_target_kernel(
+        self, pool, pp
+    ):
+        """A tp=1 target with a block-major or seq-along-lane (HND) pool: the
+        local kernel takes no block_major or kv_layout and refuses that pool
+        when it is built, so the draft keeps the target's kernel, which reads
+        it. A PP8 x TP1 prefill leg with `--attention-backend CUSTOM` and
+        `VLLM_KV_CACHE_LAYOUT=HND` is the seq-along-lane case at pp=8."""
+        runner, layers = self._make_runner(
+            {"target": 4, "draft": 4},
+            draft_names=("draft",),
+            draft_tp=1,
+            target_tp=1,
+            pp=pp,
+            **pool,
+        )
+        self._run(runner, layers)
+        assert layers["draft"].impl.decode_query_size == 4
+        assert "_kernel_entry" not in vars(layers["draft"].impl)
+        assert runner.reorder_batch_threshold == 4
+
+    @pytest.mark.parametrize("pp", [1, 8])
+    def test_draft_under_a_sharded_target_takes_the_local_kernel(self, pp):
+        """Under a sharded target a tp=1 draft is replicated and moves to the
+        local kernel, as on main, on one stage and on a pipeline stage."""
+        runner, layers = self._make_runner(
+            {"target": 4, "draft": 4},
+            draft_names=("draft",),
+            draft_tp=1,
+            target_tp=2,
+            pp=pp,
+        )
+        self._run(runner, layers)
+        assert layers["draft"].impl.decode_query_size == 1
+        assert "_kernel_entry" in vars(layers["draft"].impl)
+        assert runner.reorder_batch_threshold == 1
+
+    def test_draft_under_a_sharded_target_on_hnd_still_takes_the_local_kernel(
+        self,
+    ):
+        """Only a tp=1 target keeps the draft on its kernel. Under a sharded
+        target a tp=1 draft on a seq-along-lane (HND) pool moves to the local
+        kernel, which then refuses that pool when it is built: such an engine
+        fails at start, as on main."""
+        runner, layers = self._make_runner(
+            {"target": 4, "draft": 4},
+            draft_names=("draft",),
+            draft_tp=1,
+            target_tp=2,
+            seq_along_lane=True,
+        )
+        self._run(runner, layers)
+        assert layers["draft"].impl.decode_query_size == 1
+        assert "_kernel_entry" in vars(layers["draft"].impl)
 
     def test_sharded_draft_keeps_verify_width(self):
         """Regression: pinning a sharded draft to 1 while the threshold stayed
@@ -2828,6 +3213,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
 
     runner = SimpleNamespace(
         device=torch.device("cpu"),
+        model_adapter=None,
         max_model_len=64,
         max_num_tokens=64,
         max_num_reqs=4,
@@ -2857,6 +3243,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
         _token_padding_state=None,
+        _needs_host_schedule=False,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
             prepare_dummy=lambda **kw: SimpleNamespace(
@@ -2874,6 +3261,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         "_record_input_staging_fence",
         "_wait_input_staging_fence",
         "_pp_take_topk_indices",
+        "_prompt_logprob_rows_per_call",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     bt = MagicMock()
@@ -3513,6 +3901,39 @@ def test_relayout_tables_reaches_the_draft_model(monkeypatch):
     assert seen == []
 
 
+def test_patch_rope_in_graph_skips_none_and_counts_shared_tier1_once(
+    monkeypatch, caplog
+):
+    import logging
+
+    from vllm_torchtpu import rope_patch
+
+    seen: list[torch.nn.Module] = []
+
+    def fake_patch(model: torch.nn.Module, *, allow_table_recovery: bool) -> int:
+        # Serving converts only classes with a spec, never recovered tables.
+        assert allow_table_recovery is False
+        seen.append(model)
+        return 1
+
+    monkeypatch.setattr(rope_patch, "patch_in_graph_rotary_embedding", fake_patch)
+    runner = MagicMock(spec=TPUModelRunner)
+    shared_tier1 = torch.nn.Module()
+    shared_tier1._tpu_in_graph_tier1 = True
+    target_model = torch.nn.ModuleDict({"shared": shared_tier1})
+    draft_model = torch.nn.ModuleDict({"shared": shared_tier1})
+
+    with caplog.at_level(logging.INFO, logger="vllm.vllm_torchtpu.runner.tpu_runner"):
+        TPUModelRunner._patch_rope_in_graph(runner, target_model, None, draft_model)
+
+    assert seen == [target_model, draft_model]
+    assert "1 Tier-1 and 2 Tier-2 rotary module(s)" in caplog.text
+
+    seen.clear()
+    TPUModelRunner._patch_rope_in_graph(runner, None)
+    assert seen == []
+
+
 def test_torch_tpu_wrapper_accelerator_aliases(monkeypatch):
     from vllm_torchtpu.runner.tpu_runner import _torch_tpu_wrapper
 
@@ -3544,9 +3965,10 @@ def test_torch_tpu_wrapper_accelerator_aliases(monkeypatch):
     [
         # A partial prefill chunk: nothing committed, nothing to roll back.
         ("req-prefill", "req-prefill", False, {}, [-1], [0, 0, 0, 0]),
-        # The previous request left: unmapped, not rolled back (vLLM rebuilds
-        # its outputs if it returns), and the new request's row is untouched.
-        ("req-done", "req-new", True, {}, [-1], [0, 0, 0, 0]),
+        # The previous request left: unmapped, but its req_state is still rolled
+        # back (vLLM v0.34 does not resend its tokens if it returns), and the
+        # new request's row is untouched.
+        ("req-done", "req-new", True, {}, [7], [0, 0, 0, 0]),
         # Continued: stays mapped and is rolled back, row included.
         ("req-a", "req-a", True, {"req-a": 0}, [7], [7, 0, 0, 0]),
     ],
@@ -3561,8 +3983,8 @@ def test_unmap_keeps_async_results_until_sample_tokens_waits(
     AsyncTPUModelRunnerOutput when the RPC returns, so _pre_async_results is
     the copy's only owner. execute_model() must neither free it before the
     copy is waited on nor block on it ahead of the forward; only a request this
-    step continues stays mapped and keeps its rollback. sample_tokens() waits
-    on the copy in _modify_prev_results() and rolls back what is left.
+    step continues stays mapped. sample_tokens() waits on the copy in
+    _modify_prev_results() and rolls back every committed request.
     """
     events = []
 
@@ -3604,6 +4026,60 @@ def test_unmap_keeps_async_results_until_sample_tokens_waits(
     assert events == ["wait"]
     assert req_state.output_token_ids == output
     assert runner.input_batch.token_ids_cpu[0].tolist() == row
+
+
+@pytest.mark.parametrize("has_kv_transfer", [False, True])
+def test_zero_token_step_settles_async_results(has_kv_transfer):
+    """No sample_tokens() follows a zero-token step, so execute_model() waits
+    on the previous step's copy, settles the requests it committed (all
+    outside the batch now) and drops the results."""
+    events = []
+
+    class FakeCopyState:
+        sampled_token_ids_cpu = torch.tensor([[7]], dtype=torch.int32)
+
+        def wait(self):
+            events.append("wait")
+
+    req_state = SimpleNamespace(output_token_ids=[5, 0])  # 0: the placeholder
+    runner = SimpleNamespace(
+        execute_model_state=None,
+        _adaptive_verification=None,
+        _update_states=lambda _so: None,
+        _routed_experts=None,
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        # The step left every request out of the batch.
+        input_batch=SimpleNamespace(num_reqs=0, req_ids=[], req_id_to_index={}),
+        _pre_async_results=AsyncPreResults(
+            req_ids=["req-a"],
+            next_tokens_tpu=torch.tensor([7], dtype=torch.int32),
+            request_seq_lens=[(0, req_state, 2, "req-a")],
+            discard_sampled_tokens_req_indices=[],
+            req_id_to_index_copy={"req-a": 0},
+            copy_state=FakeCopyState(),
+        ),
+        kv_connector_no_forward=lambda _so, _config: "no-forward",
+        vllm_config=None,
+    )
+    runner._unmap_disjoint_async_results = (
+        lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
+    )
+    runner._modify_prev_results = lambda: TPUModelRunner._modify_prev_results(runner)
+
+    with patch.object(
+        tpu_runner, "has_kv_transfer_group", return_value=has_kv_transfer
+    ):
+        output = TPUModelRunner.execute_model(
+            runner, SimpleNamespace(total_num_scheduled_tokens=0)
+        )
+
+    if has_kv_transfer:
+        assert output == "no-forward"
+    else:
+        assert output is tpu_runner.EMPTY_MODEL_RUNNER_OUTPUT
+    assert events == ["wait"]
+    assert req_state.output_token_ids == [5, 7]
+    assert runner._pre_async_results is None
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -4392,7 +4868,8 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         device_config=SimpleNamespace(device=real_device("cpu")),
         device=real_device("cpu"),
         vllm_config=SimpleNamespace(device_config=None, quant_config=None),
-        model_config=SimpleNamespace(quantization=None, seed=42),
+        model_config=SimpleNamespace(quantization=None, seed=42, architecture=None),
+        kv_cache_manager=SimpleNamespace(),
         is_pooling_model=False,
         _sampling_generator=None,
     )
@@ -4405,6 +4882,62 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert isinstance(runner._sampling_generator, torch.Generator)
     assert runner._sampling_generator.initial_seed() == 42
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
+
+
+def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
+    monkeypatch, caplog
+):
+    """When `tpu_rope_in_graph` removes raw tensor caches, skip the warning."""
+    import logging
+
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+
+    from vllm_torchtpu import rope_in_graph
+
+    rope = _bare_rope(RotaryEmbedding, 128)
+    rope._buffers.pop("cos_sin_cache", None)
+    rope.cos_sin_cache = rope_in_graph.InGraphCosSinCache(
+        [rope_in_graph.CosSinSegment(0, 128, (1.0, 0.5, 0.25, 0.125))],
+        torch.float32,
+        128,
+        8,
+    )
+    model = torch.nn.ModuleDict({"rope": rope})
+
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.model = model
+    runner.speculative_config = None
+    runner.model_config = SimpleNamespace(
+        is_multimodal_model=False, multimodal_config=None, max_model_len=32
+    )
+
+    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": True})
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+    ):
+        runner._truncate_rope_caches(model)
+    assert "no position-indexed rope cache" not in caplog.text
+
+    caplog.clear()
+    runner.vllm_config = SimpleNamespace(additional_config={})
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+    ):
+        runner._truncate_rope_caches(model)
+    assert "no position-indexed rope cache" in caplog.text
+
+
+def test_iter_unique_modules_visits_shared_modules_once():
+    shared = torch.nn.Linear(2, 2, bias=False)
+    a = torch.nn.ModuleDict({"shared": shared, "only_a": torch.nn.Identity()})
+    b = torch.nn.ModuleDict({"shared": shared, "only_b": torch.nn.Identity()})
+
+    visited = list(runner_utils_module.iter_unique_modules(a, b))
+    ids = [id(mod) for _, mod in visited]
+    assert len(ids) == len(set(ids))
+    assert id(shared) in ids
+    assert id(a["only_a"]) in ids
+    assert id(b["only_b"]) in ids
 
 
 class TestLogitsAtDpVocabRows:
@@ -4469,23 +5002,26 @@ class TestLogitsAtDpVocabRows:
         assert runner.seen[0] is indices
         assert got.shape == (8, 1)
 
-    @pytest.mark.parametrize("dp_vocab, rows", [(True, 16), (False, 4)])
+    @pytest.mark.parametrize("dp_vocab, rows", [(True, 32), (False, 16)])
     def test_idle_dummy_chunk_enters_logits_at_the_dp_vocab_rows(
         self, monkeypatch, dp_vocab, rows
     ):
         """An idle DP engine's dummy chunk must enter the logits program at the
         row count busy engines pad to (`_dp_vocab_logits_rows`, the bucket
         checked above), or the lm_head's cross-engine collectives see different
-        shapes and hang. Without the flag it keeps its own request count."""
+        shapes and hang. Without the flag it uses the precompiled request
+        bucket for the token chunk (`_prompt_logprob_rows_per_call`) rather
+        than the raw `num_reqs`."""
         seen = []
         runner = _dummy_run_stand_in(
             monkeypatch, lambda **kw: (torch.zeros((16, 8)), None)
         )
+        runner.max_num_reqs = 32
         runner.compute_selected_logits = lambda out, idx: seen.append(idx.shape[0])
         runner._dp_vocab_logits = dp_vocab
-        runner._dp_vocab_logits_rows = lambda: 16
+        runner._dp_vocab_logits_rows = lambda: 32
         TPUModelRunner._dummy_run(
-            runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+            runner, num_tokens=16, num_reqs=24, num_blocks=4, dp_lockstep=True
         )
         assert seen == [rows]
 
@@ -4495,3 +5031,236 @@ class TestLogitsAtDpVocabRows:
             TPUModelRunner._logits_at_dp_vocab_rows(
                 runner, torch.zeros(9, 2), torch.arange(9)
             )
+
+
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+    """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
+    does not hold the host source of an async copy, so the padded host mask
+    stays registered until the next input-staging fence."""
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner._unfenced_h2d_sources = []
+    seen = {}
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        seen["mask"] = is_multimodal
+        return torch.zeros(input_ids.shape[0], 4)
+
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    mask = torch.tensor([False, True, True, False, False])
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+
+    assert seen["mask"].device.type == "cpu"
+    assert seen["mask"].tolist() == [False, True, True] + [False] * 5
+    [(source, _)] = runner._unfenced_h2d_sources
+    assert source is seen["mask"]
+
+
+# A K=7 drafter at max_num_seqs 48: the served token
+# buckets, a 8192-token budget.
+SERVED_PADDINGS = [4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512]
+SERVED_PADDINGS += [1024, 2048, 3072, 4096, 8192]
+
+
+def _glue_runner(
+    chunk_reqs: int = 48,
+    max_seqs: int = 48,
+    K: int = 7,
+    num_tokens_paddings: list[int] = SERVED_PADDINGS,
+):
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, async_scheduling=True),
+        _is_async_drafter=True,
+        max_num_reqs=max(max_seqs, tpu_runner.MIN_NUM_SEQS),
+        num_reqs_max_model_len=chunk_reqs,
+        num_reqs_most_model_len=None,
+        most_model_len=None,
+        num_tokens_paddings=num_tokens_paddings,
+        uses_mrope=False,
+        device=torch.device("cpu"),
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _mtp_prefill_only=False,
+    )
+    # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
+    # padded to a token bucket.
+    max_target_rows = tpu_runner._get_padded_token_len(
+        num_tokens_paddings,
+        min(runner.max_num_reqs * (1 + K), num_tokens_paddings[-1]),
+    )
+    runner.structured_decoding_manager = SimpleNamespace(
+        target_grammar_bitmask_cpu=torch.zeros((max_target_rows, 1))
+    )
+    for name in (
+        "_chunk_request_capacities",
+        "_async_spec_source_rows",
+        "_async_spec_glue_shapes",
+        "_park_async_spec_source",
+        "_verify_logits_paddings",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    return runner
+
+
+def _shapes(*tensors: torch.Tensor) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
+    """(shape, dtype) of each input: the compiled glue is keyed on both."""
+    return tuple((tuple(t.shape), t.dtype) for t in tensors)
+
+
+def _record_glue(monkeypatch) -> tuple[set, set]:
+    """Record the inputs the precompile hands the compiled glue."""
+    warmed_subtract: set = set()
+    warmed_extract: set = set()
+
+    def record_subtract(*args):
+        warmed_subtract.add(_shapes(*args))
+        return args[0], args[1]
+
+    def record_packed(packed, num_seq, *args):
+        # Non-mrope steps: seq_lens and positions packed in one input.
+        warmed_subtract.add(("packed", *_shapes(packed), num_seq, *_shapes(*args)))
+        return packed[:num_seq], packed[num_seq:]
+
+    def record_extract(*args):
+        warmed_extract.add(_shapes(*args))
+        return args[1]
+
+    monkeypatch.setattr(
+        tpu_runner, "compiled_subtract_num_rejected_tokens", record_subtract
+    )
+    monkeypatch.setattr(tpu_runner, "compiled_subtract_rejected_packed", record_packed)
+    monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", record_extract)
+    return warmed_subtract, warmed_extract
+
+
+def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
+    """Every step a served batch can take -- any verify request count next to
+    a prefill chunk landing in any token bucket -- hands the subtract and
+    extract glue a shape the precompile warmed. The real spec-decode warmup
+    pairs large token buckets with one request only (a serving run compiled
+    tt_jit_sub / tt_jit_index mid-serving)."""
+    runner = _glue_runner()
+    K = runner.speculative_config.num_speculative_tokens
+    pads = runner.num_tokens_paddings
+    warmed_subtract, warmed_extract = _record_glue(monkeypatch)
+    TPUModelRunner._precompile_async_spec_glue(runner)
+
+    manager_runner = MagicMock()
+    manager_runner.device = torch.device("cpu")
+    manager_runner.arange_np = np.arange(pads[-1] + 1, dtype=np.int32)
+    manager_runner.num_tokens_paddings = pads
+    manager_runner.input_ids_cpu = torch.zeros(pads[-1], dtype=torch.int32)
+    manager = SpeculativeDecodingManager(manager_runner)
+
+    rows = runner._async_spec_source_rows()
+    chunk_reqs = runner.num_reqs_max_model_len
+    counts = [11, 15, *range(20, 32), 34, 35, *range(38, 49), 1, 8, 33]
+    for num_verify in counts:
+        verify_tokens = num_verify * (1 + K)
+        # Decode-only, then a prefill chunk filling each larger token bucket.
+        totals = [verify_tokens] + [t for t in pads if t > verify_tokens]
+        for total in totals:
+            num_tokens = tpu_runner._get_padded_token_len(pads, total)
+            num_reqs = num_verify + (total > verify_tokens)
+            if num_reqs > runner.scheduler_config.max_num_seqs:
+                continue
+            # `_prepare_inputs` hands every request of the chunk: a prefill
+            # request has no drafts and adds its own logits row.
+            drafts = [K] * num_verify
+            scheduled = [1 + K] * num_verify
+            if total > verify_tokens:
+                drafts.append(0)
+                scheduled.append(total - verify_tokens)
+            md = manager.get_spec_decode_metadata(
+                num_draft_tokens=np.array(drafts, dtype=np.int32),
+                cu_num_scheduled_tokens=np.cumsum(np.array(scheduled, dtype=np.int32)),
+                padded_num_reqs=tpu_runner._get_padded_num_reqs_with_upper_limit(
+                    num_reqs, runner.max_num_reqs
+                ),
+            )
+            final, target = md.final_logits_indices, md.target_logits_indices
+            assert final.shape == target.shape
+            input_ids = ((num_tokens,), torch.int32)
+            assert (input_ids, *_shapes(final, target)) in warmed_extract, (
+                num_verify,
+                total,
+            )
+            int32 = torch.int32
+            # `_stage_seq_lens_positions`: seq_lens then positions.
+            assert (
+                "packed",
+                ((chunk_reqs + num_tokens,), int32),
+                chunk_reqs,
+                ((rows,), int32),
+                ((chunk_reqs,), int32),
+                ((num_tokens,), int32),
+            ) in warmed_subtract, (num_verify, total)
+
+
+def test_async_spec_glue_precompile_skips_single_logits_row(monkeypatch):
+    """A token bucket of 1 (`compile_sizes` can hold 1) is never a verify
+    logits length: a verify step has at least two logits rows, and the extract
+    reads `target_logits_indices + 1`, past a length-1 input."""
+    runner = _glue_runner(num_tokens_paddings=[1, *SERVED_PADDINGS])
+    _, extract = runner._async_spec_glue_shapes()
+    assert (1, 1) not in extract and all(length >= 2 for _, length in extract)
+    # The logits lengths are the verify logits paddings, nothing else.
+    verify = set(runner._verify_logits_paddings())
+    assert {length for _, length in extract} == verify - {1}
+    assert any(t == 1 for t, _ in runner._async_spec_glue_shapes()[0])
+    _, warmed_extract = _record_glue(monkeypatch)
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    assert all(shapes[1][0][0] >= 2 for shapes in warmed_extract)
+
+
+@pytest.mark.parametrize("chunk_reqs", [48, 33, 20, 9])
+def test_async_spec_source_rows_hold_every_chunk_split(chunk_reqs):
+    """The parked substitution source and rejected counts are padded to one
+    row count; it must hold every chunk split's padded rows, or a split step
+    parks an odd length and the next step compiles the glue mid-serving."""
+    runner = _glue_runner(chunk_reqs=chunk_reqs)
+    rows = runner._async_spec_source_rows()
+    max_seqs = runner.scheduler_config.max_num_seqs
+    for num_reqs in range(1, max_seqs + 1):
+        full, rest = divmod(num_reqs, chunk_reqs)
+        chunks = [chunk_reqs] * full + ([rest] if rest else [])
+        parked = sum(
+            tpu_runner._get_padded_num_reqs_with_upper_limit(n, runner.max_num_reqs)
+            for n in chunks
+        )
+        assert parked <= rows, (num_reqs, chunks)
+
+
+@pytest.mark.parametrize("chunk_reqs", [48, 20, 9])
+def test_park_async_spec_source_has_one_length(chunk_reqs):
+    """`sample_tokens` parks the substitution source and the rejected counts
+    at one length whatever chunks the step had: single chunk, several chunks,
+    and a full single chunk (whose source is a flattened view, copied into a
+    fresh buffer so the next step reads a plain tensor like the precompile's).
+    The real values stay in front; the tail is padding."""
+    runner = _glue_runner(chunk_reqs=chunk_reqs)
+    K = runner.speculative_config.num_speculative_tokens
+    rows = runner._async_spec_source_rows()
+    bound = rows * (1 + K)
+    sources = {"single_chunk": [torch.arange(8 * (1 + K), dtype=torch.int32)]}
+    if chunk_reqs < runner.scheduler_config.max_num_seqs:
+        # A full chunk, then the remaining requests in a second chunk.
+        sources["multi_chunk"] = [
+            torch.arange(n * (1 + K), dtype=torch.int32) for n in (chunk_reqs, 8)
+        ]
+    for name, chunks in sources.items():
+        source = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        num_rejected = torch.ones(sum(c.shape[0] for c in chunks) // (1 + K))
+        parked, parked_rejected = runner._park_async_spec_source(source, num_rejected)
+        assert parked.shape == (bound,), name
+        assert parked_rejected.shape == (rows,), name
+        assert torch.equal(parked[: source.shape[0]], source), name
+        assert torch.equal(parked_rejected[: num_rejected.shape[0]], num_rejected)
+    # A full chunk: already `bound` long, a view of the [rows, 1 + K] source.
+    full = torch.arange(bound, dtype=torch.int32).view(rows, 1 + K).flatten()
+    assert full._base is not None
+    parked, parked_rejected = runner._park_async_spec_source(full, torch.ones(rows))
+    assert parked.shape == (bound,) and parked._base is None
+    assert torch.equal(parked, full)
+    assert parked_rejected.shape == (rows,)
