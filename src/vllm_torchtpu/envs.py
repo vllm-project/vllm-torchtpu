@@ -2942,7 +2942,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step's query heads into the DCP query gather's head-major layout in one
     # Pallas pass (`msa_fp4.rotate_queries_head_major`, <= 512 rows); "unrot"
     # finishes the fixed-offset merge (divide, unrotate, token-major rows for
-    # o_proj) in one Pallas pass (`msa_dcp_heads.finish_fixed_offset`).
+    # o_proj) in one Pallas pass (`msa_dcp_heads.finish_fixed_offset`);
+    # "qrope" (4-bit DCP over several KV heads, steps <= 512 rows): the qk
+    # norm + rope kernel writes the queries rotated and head-major, and the
+    # scoring / write ops pass them on (`attention`, `qk_norm_rope`).
     "TPU_MINIMAX_M3_DECODE_GLUE_K25": lambda: os.getenv(
         "TPU_MINIMAX_M3_DECODE_GLUE_K25", ""
     ),

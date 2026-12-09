@@ -35,6 +35,8 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+
 DEFAULT_BLOCK_TOKENS = 256
 
 
@@ -60,19 +62,17 @@ def _kernel(
     weight_ref,
     partner_ref,
     factors_ref,
-    q_ref,
-    k_ref,
-    v_ref,
-    iq_ref,
-    ik_ref,
-    *,
+    *refs,
     num_heads,
     num_kv_heads,
     head_dim,
     rotary_dim,
     eps,
     q_head_major,
+    rotate_q,
 ):
+    hadamard_ref, refs = (refs[0], refs[1:]) if rotate_q else (None, refs)
+    q_ref, k_ref, v_ref, iq_ref, ik_ref = refs
     dtype = qkv_ref.dtype
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
     cos_sin = cos_sin_ref[...].astype(jnp.bfloat16)
@@ -89,9 +89,16 @@ def _kernel(
         n = n.astype(jnp.float32)
         return jnp.where(lane < rotary_dim, n * cos + partner * sin, n).astype(dtype)
 
+    def rotated(x):
+        # `msa_fp4.rotate_queries`: bf16 products, f32 sum, exact 1 / D.
+        y = dot(x, hadamard_ref[...])
+        return (y * (1.0 / hadamard_ref.shape[0])).astype(dtype)
+
     nq, nkv, d = num_heads, num_kv_heads, head_dim
     for h in range(nq):
-        if q_head_major:
+        if rotate_q:
+            q_ref[h] = rotated(norm_rope(h, h))
+        elif q_head_major:
             q_ref[h] = norm_rope(h, h)
         else:
             q_ref[:, h * d : (h + 1) * d] = norm_rope(h, h)
@@ -112,6 +119,7 @@ def _kernel(
         "head_dim",
         "eps",
         "q_head_major",
+        "rotate_q",
         "block_tokens",
         "interpret",
     ),
@@ -126,6 +134,7 @@ def qk_norm_rope(
     head_dim: int,
     eps: float,
     q_head_major: bool = False,
+    rotate_q: bool = False,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -135,7 +144,10 @@ def qk_norm_rope(
     cache rows of its position, in the activation dtype); ``weight [nq + 2 *
     nkv + 1, D]`` f32 the ``1 + w`` rows of the q, k, index_q and index_k
     heads. q is ``[nq, T, D]`` with `q_head_major`, else ``[T, nq * D]``;
-    k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``.
+    k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``. `rotate_q`
+    (head-major q only): q comes out rotated as `msa_fp4.rotate_queries`
+    rotates it, bit for bit (the 4-bit DCP attention's queries;
+    TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrope").
     """
     num_tokens = qkv.shape[0]
     nq, nkv, d = num_heads, num_kv_heads, head_dim
@@ -147,6 +159,8 @@ def qk_norm_rope(
     if qkv.dtype != jnp.bfloat16:
         # The rope's partner lanes move on the MXU, exact for bf16 values.
         raise NotImplementedError(f"qk_norm_rope takes bf16 qkv, got {qkv.dtype}.")
+    if rotate_q and not q_head_major:
+        raise ValueError("rotate_q writes q head-major (q_head_major=True).")
     rotary_dim = cos_sin.shape[1]
     # Whole-array blocks for small batches (any row count); else multiples
     # of the 16-row bf16 tile, the last block partial.
@@ -169,6 +183,7 @@ def qk_norm_rope(
             rotary_dim=rotary_dim,
             eps=eps,
             q_head_major=q_head_major,
+            rotate_q=rotate_q,
         ),
         grid=(pl.cdiv(num_tokens, block_t),),
         in_specs=[
@@ -177,6 +192,7 @@ def qk_norm_rope(
             pl.BlockSpec(weight.shape, lambda i: (0, 0)),
             pl.BlockSpec((d, d), lambda i: (0, 0)),
             pl.BlockSpec((2, rotary_dim, d), lambda i: (0, 0, 0)),
+            *([pl.BlockSpec((d, d), lambda i: (0, 0))] if rotate_q else []),
         ],
         out_specs=[
             q_spec,
@@ -200,4 +216,5 @@ def qk_norm_rope(
         cos_sin,
         weight.astype(jnp.float32),
         *(jnp.asarray(m, jnp.bfloat16) for m in _rope_matrices(d, rotary_dim)),
+        *([jnp.asarray(msa_fp4.hadamard(d), jnp.bfloat16)] if rotate_q else []),
     )

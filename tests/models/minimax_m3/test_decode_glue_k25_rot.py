@@ -135,3 +135,25 @@ def _assert_rounding_close(got, want):
     got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
     scale = np.abs(want).max(axis=-1, keepdims=True)
     assert (np.abs(got - want) <= 2**-7 * scale).all()
+
+
+@pytest.mark.parametrize("tokens", [16, 48, 192])
+def test_qk_norm_rope_rotate_q(tokens):
+    """K25 "qrope": the rope kernel's rotated head-major q == `rotate_queries`
+    of its unrotated q, the other outputs unchanged (DCP 8: 8 query heads,
+    4 KV heads a rank)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as K
+
+    nq, nkv = 8, 4
+    rng = np.random.default_rng(tokens)
+    qkv = _bf16(rng, (tokens, (nq + 3 * nkv + 1) * 128))
+    cs = jnp.asarray(rng.uniform(-1, 1, (tokens, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (nq + 2 * nkv + 1, 128)), jnp.float32)
+    kw = dict(num_heads=nq, num_kv_heads=nkv, head_dim=128, eps=1e-6, q_head_major=True,
+              interpret=True)
+    ref = K.qk_norm_rope(qkv, cs, w, **kw)
+    got = K.qk_norm_rope(qkv, cs, w, rotate_q=True, **kw)
+    want_q = jax.jit(msa_fp4.rotate_queries)(ref[0].transpose(1, 0, 2)).transpose(1, 0, 2)
+    np.testing.assert_array_equal(_bits(got[0]), _bits(want_q))
+    for a, b in zip(got[1:], ref[1:]):
+        np.testing.assert_array_equal(_bits(a), _bits(b))

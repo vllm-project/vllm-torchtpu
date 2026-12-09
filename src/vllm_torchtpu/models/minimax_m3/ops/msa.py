@@ -983,14 +983,20 @@ def _index_reuse_env() -> str:
 
 
 def _get_msa_dcp_write_op(
-    dcp: int, suffix: str, fp4: bool, scale_row0: int = 0, head_major: bool = False
+    dcp: int,
+    suffix: str,
+    fp4: bool,
+    scale_row0: int = 0,
+    head_major: bool = False,
+    q_rotated: bool = False,
 ) -> Callable[..., Any]:
     """A Shared layer's writes of MSA index reuse (`msa_dcp.msa_write_dcp`:
     the score op's writes alone, the same bytes). With `fp4` it also takes
     and updates the scale cache and rotates this rank's queries, as the
     4-bit score op does. `head_major` (fp4; TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
-    ``k`` and ``v``."""
+    ``k`` and ``v``. `q_rotated` (fp4): the queries come rotated
+    (TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrope") and pass through."""
 
     def _write_jax(
         k: jax.Array,
@@ -1081,6 +1087,35 @@ def _get_msa_dcp_write_op(
             q,
         )
 
+    def _write_fp4_qr_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        # XLA drops the unused rotation.
+        *caches, _ = _write_fp4_jax(
+            k,
+            v,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            q,
+        )
+        return (*caches, q)
+
     if fp4 and head_major:
         op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}",
@@ -1097,8 +1132,9 @@ def _get_msa_dcp_write_op(
         )
     elif fp4:
         op = pallas.jax_op(
-            f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_{suffix}",
-            _write_fp4_jax,
+            f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_{suffix}"
+            + ("_qr" if q_rotated else ""),
+            _write_fp4_qr_jax if q_rotated else _write_fp4_jax,
             donate_argnums=(3, 4, 5),
         )
         op.register_fake(
@@ -1322,6 +1358,55 @@ def _get_msa_dcp_fp4_op(
         )
 
     score_op.register_fake(_score_fake)
+
+    def _score_qr_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        # `q` comes rotated (K25 "qrope"); XLA drops the unused rotation.
+        *rest, _ = _score_jax(
+            k,
+            v,
+            index_q,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+            q,
+        )
+        return (*rest, q)
+
+    score_qr_op = write_qr_op = None
+    if kv_heads > 1 and "qrope" in msa.decode_glue_k25():
+        score_qr_op = pallas.jax_op(
+            f"pallas::minimax_m3_msa_dcp_fp4_score_qr_{suffix}",
+            _score_qr_jax,
+            donate_argnums=(
+                _SHARD_KV_CACHE_ARG,
+                _SHARD_INDEX_CACHE_ARG,
+                _DCP_SCALE_CACHE_ARG,
+            ),
+        )
+        score_qr_op.register_fake(_score_fake)
+        write_qr_op = _get_msa_dcp_write_op(
+            dcp, suffix, True, scale_row0=scale_row0, q_rotated=True
+        )
     score_hm_op = None
     if kv_heads > 1 and envs.TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR:
         score_hm_op = pallas.jax_op(
@@ -1530,9 +1615,20 @@ def _get_msa_dcp_fp4_op(
         index_reuse: dict | None = None,
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
+        q_rotated: bool = False,
     ) -> torch.Tensor:
+        """`q_rotated` (TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrope", several KV
+        heads): ``q`` holds this rank's query heads already rotated
+        (`msa_fp4.rotate_queries`); the scoring and write ops pass it on."""
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
+        if q_rotated and (
+            score_qr_op is None or early_q_op is not None or score_hm_op is not None
+        ):
+            raise ValueError(
+                "rotated queries need K25 \"qrope\" over several KV heads, "
+                "without the early query gather or the head-major KV gather"
+            )
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
             # SPLIT_MIN..SPLIT_MAX rows take it. The warmup's shape-variant
@@ -1599,7 +1695,9 @@ def _get_msa_dcp_fp4_op(
             # Shared layer, several KV heads: the group's K/V only (no index
             # queries), the writes, and the Full layer's local candidates.
             k, v = _gather_group_rows((k, v), group, dcp, kv_head_replicas, dcp_rank)
-            new_kv_cache, new_index_cache, new_scale_cache, q = write_op(
+            new_kv_cache, new_index_cache, new_scale_cache, q = (
+                write_qr_op if q_rotated else write_op
+            )(
                 k,
                 v,
                 index_k,
@@ -1615,6 +1713,7 @@ def _get_msa_dcp_fp4_op(
             candidates = index_reuse["candidates"]
         elif (
             split_score_op is not None
+            and not q_rotated
             and dcp_lane is not None
             and max(1, envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS)
             <= k.shape[0]
@@ -1657,6 +1756,7 @@ def _get_msa_dcp_fp4_op(
             candidates = split_merge_op(parts, dcp_rank, dcp_lane)
         elif (
             indexed_op is not None
+            and not q_rotated
             and index_reuse is None
             and score_hm_op is None
             and q_all is None
@@ -1745,7 +1845,8 @@ def _get_msa_dcp_fp4_op(
                     k, v, index_q = gather_group_kv(
                         k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                     )
-                score, score_in = score_op, (k, v, index_q)
+                score = score_qr_op if q_rotated else score_op
+                score_in = (k, v, index_q)
             new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
                 *score_in,
                 index_k,

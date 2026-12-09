@@ -256,6 +256,9 @@ def rotate_queries(x: jax.Array) -> jax.Array:
 # TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot" (`rotate_queries_head_major`): steps
 # small enough to be one VMEM block.
 _ROT_HM_MAX_ROWS = 512
+# K25 "qrope" (`attention`): steps of at most this many rows take their
+# queries rotated from the qk norm + rope kernel.
+QROPE_MAX_TOKENS = 512
 
 
 def _hadamard_rows_hm_kernel(x_ref, h_ref, o_ref):
