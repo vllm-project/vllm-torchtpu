@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
@@ -32,17 +33,36 @@ from .constants import (
     LINEAR_ATTENTION_LAYER_TOKENS,
     MIN_DISAGG_INSTANCES,
     NO_FEASIBLE_LAYOUT_WARNING,
+    SLO_VERDICT_ESTIMATE_MEETS,
+    SLO_VERDICT_RANK,
+    SLO_VERDICT_RULED_OUT,
     UNIT_GIGA,
     UNIT_MILLIS_PER_SECOND,
+    UNKNOWN_THINK_TIME_WARNING,
 )
 from .memory import (
+    HbmBreakdown,
     KvFitInput,
     SeqKvLayout,
+    hbm_breakdown_per_core_bytes,
     hbm_footprint_per_core_bytes,
     kv_bytes_per_core_parts,
     kv_capacity_and_hit_rate,
 )
 from .modules import Dtypes, Parallel, StepShape
+from .schema import (
+    FloorTimes,
+    ParetoPoint,
+    PoolFloorRecord,
+    PoolMeshPlan,
+    ScenarioOverrides,
+    SearchStats,
+    ServingPlan,
+    SortBy,
+    TrafficScenario,
+    effective_slo_verdict,
+    pool_structural_key,
+)
 from .step import FloorOptions, SpecShape, StepFloor, spec_cycle_floor, step_floor
 
 if TYPE_CHECKING:
@@ -50,7 +70,6 @@ if TYPE_CHECKING:
 
     from .geometry import ModelGeometry
 
-type _SortBy = Literal["throughput", "interactivity"]
 _THINK_FIXED_POINT_MAX_ITERS = 6
 _MIN_MIXED_RESIDENT_BATCH = 2
 # Coarse operating-batch probes per mixed point before the local refinement.
@@ -66,102 +85,7 @@ _PP_CHUNK_LADDER_STOP_RATIO = 1.15
 _PP_CHUNK_CROSS_LEFT_PAD = 4
 _PP_CHUNK_BNB_PRUNE_EPS = 1e-12
 _PP_CHUNK_LB_HIT_EPS = 1e-12
-
-
-@dataclass(frozen=True, slots=True)
-class TrafficScenario:
-    """User-selected workload distribution and optional latency SLO bounds."""
-
-    name: str
-    isl: int
-    osl: int
-    prefix_hit_rate: float
-    accept_len: float
-    think_time_s: float
-    concurrencies: tuple[int, ...]
-    kv_working_set_turns: float
-    prefill_chunk: int = 2048
-    ttft_slo_ms: float | None = None
-    tpot_slo_ms: float | None = None
-    spec_tokens: int | None = None
-    kv_offload_gb: float = 0.0
-
-    def __post_init__(self) -> None:
-        """Validate input sequence lengths, hit rates, and concurrency parameters."""
-        if self.isl <= 0 or self.osl <= 0:
-            msg = f"isl and osl must be > 0, got {self.isl}, {self.osl}"
-            raise ValueError(msg)
-        if (
-            not math.isfinite(self.prefix_hit_rate)
-            or not 0.0 <= self.prefix_hit_rate <= 1.0
-        ):
-            msg = f"prefix_hit_rate must be in [0, 1], got {self.prefix_hit_rate}"
-            raise ValueError(msg)
-        if not math.isfinite(self.accept_len) or self.accept_len < 1.0:
-            msg = f"accept_len must be finite and >= 1.0, got {self.accept_len}"
-            raise ValueError(msg)
-        self._validate_spec_tokens()
-        if not math.isfinite(self.think_time_s) or self.think_time_s < 0.0:
-            msg = f"think_time_s must be finite and >= 0, got {self.think_time_s}"
-            raise ValueError(msg)
-        if (
-            not math.isfinite(self.kv_working_set_turns)
-            or self.kv_working_set_turns < 0.0
-        ):
-            msg = (
-                "kv_working_set_turns must be finite and >= 0, "
-                f"got {self.kv_working_set_turns}"
-            )
-            raise ValueError(msg)
-        if not math.isfinite(self.kv_offload_gb) or self.kv_offload_gb < 0.0:
-            msg = f"kv_offload_gb must be finite and >= 0, got {self.kv_offload_gb}"
-            raise ValueError(msg)
-        if self.ttft_slo_ms is not None and (
-            not math.isfinite(self.ttft_slo_ms) or self.ttft_slo_ms <= 0.0
-        ):
-            msg = f"ttft_slo_ms must be finite and > 0, got {self.ttft_slo_ms}"
-            raise ValueError(msg)
-        if self.tpot_slo_ms is not None and (
-            not math.isfinite(self.tpot_slo_ms) or self.tpot_slo_ms <= 0.0
-        ):
-            msg = f"tpot_slo_ms must be finite and > 0, got {self.tpot_slo_ms}"
-            raise ValueError(msg)
-        if not self.concurrencies or any(
-            concurrency <= 0 for concurrency in self.concurrencies
-        ):
-            msg = f"concurrencies must be positive ints, got {self.concurrencies}"
-            raise ValueError(msg)
-
-    def _validate_spec_tokens(self) -> None:
-        """Validate speculative decoding token count against accept_len."""
-        if self.spec_tokens is None:
-            return
-        if self.spec_tokens < 0:
-            msg = f"spec_tokens must be >= 0, got {self.spec_tokens}"
-            raise ValueError(msg)
-        if self.accept_len > 1.0 + float(self.spec_tokens):
-            msg = (
-                f"accept_len={self.accept_len} exceeds "
-                f"1 + spec_tokens={1 + self.spec_tokens}"
-            )
-            raise ValueError(msg)
-
-
-@dataclass(frozen=True, slots=True)
-class ScenarioOverrides:
-    """Optional field overrides applied when building an example TrafficScenario."""
-
-    isl: int | None = None
-    osl: int | None = None
-    concurrencies: tuple[int, ...] | None = None
-    prefix_hit_rate: float | None = None
-    accept_len: float | None = None
-    think_time_s: float | None = None
-    prefill_chunk: int | None = None
-    ttft_slo_ms: float | None = None
-    tpot_slo_ms: float | None = None
-    kv_working_set_turns: float | None = None
-
+_RESIDUAL_TIE_TOL = 1e-12
 
 EXAMPLE_SCENARIOS: dict[str, TrafficScenario] = {
     "chat-8k1k": TrafficScenario(
@@ -277,101 +201,8 @@ def build_example_scenario(
 
 
 @dataclass(frozen=True, slots=True)
-class PoolMeshPlan:
-    """Homogeneous instance pool for mixed, prefill-only, or decode-only role."""
-
-    role: Literal["mixed", "prefill", "decode"]
-    instances: int
-    topology: str
-    chips_per_instance: int
-    tp: int
-    dp: int
-    ep: int
-    pp: int
-    pcp: int
-    kv_split: int
-    mesh_axes: tuple[int, int, int, int]
-    hbm_used_gb: float
-    hbm_limit_gb: float
-    moe_dispatch: Literal["allreduce", "ag_ep", "a2a_push", "fused_rs"]
-    resident_batch_cap: int | None = None
-    residual: Literal["replicated", "sp"] = "replicated"
-
-
-@dataclass(frozen=True, slots=True)
-class PoolFloorRecord:
-    """Per-concurrency physics evaluation for one prefill or decode pool layout."""
-
-    role: Literal["prefill", "decode"]
-    concurrency: int
-    pool: PoolMeshPlan
-    ttft_ms: float | None
-    ttft_floor_ms: float | None
-    tpot_ms: float | None
-    tpot_floor_ms: float | None
-    interactivity_tok_s: float | None
-    token_throughput_per_chip: float
-    request_rate_per_instance: float
-    binding: str
-    slo_met: bool
-    is_pareto: bool = False
-    kv_cache_capacity_tokens: int | None = None
-    effective_prefix_hit_rate: float | None = None
-    output_throughput_per_chip: float = 0.0
-    output_throughput_per_slice: float = 0.0
-
-
-@dataclass(frozen=True, slots=True)
-class ParetoPoint:
-    """Evaluated serving configuration with latency, throughput, and SLO state."""
-
-    mode: Literal["mixed", "disagg"]
-    concurrency: int
-    total_chips: int
-    prefill_pool: PoolMeshPlan | None
-    decode_pool: PoolMeshPlan
-    est_ttft_ms: float
-    est_tpot_ms: float
-    est_interactivity_tok_s: float
-    output_throughput_per_chip: float
-    token_throughput_per_chip: float
-    p_mixed: float
-    binding: str
-    slo_met: bool
-    kv_cache_capacity_tokens: int | None = None
-    effective_prefix_hit_rate: float | None = None
-    is_pareto: bool = False
-    decode_effective_prefix_hit_rate: float | None = None
-    output_throughput_per_slice: float = 0.0
-    request_rate_qps: float = 0.0
-    operating_batch: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ServingPlan:
-    """Ordered physics-legal layouts, Pareto marks, and per-pool floor tables."""
-
-    model_layers: int
-    chip: str
-    scenario: TrafficScenario
-    mode: str
-    recommended: ParetoPoint | None
-    frontier: tuple[ParetoPoint, ...]
-    warnings: tuple[str, ...]
-    candidates: tuple[ParetoPoint, ...] = ()
-    prefill_pools: tuple[PoolFloorRecord, ...] = ()
-    decode_pools: tuple[PoolFloorRecord, ...] = ()
-    hbm_reserve_gb: float = DEFAULT_HBM_RESERVE_GB
-    collective_latency_s: float = 0.0
-    spec_k: int = 0
-    sort_by: _SortBy = "throughput"
-    model_id: str = ""
-    hbm_utilization: float = 1.0
-
-
-@dataclass(frozen=True, slots=True)
 class SolveOptions:
-    """Search mode, slice budget, HBM reserve, and ordering options."""
+    """Search mode, slice budget, HBM reserve, pin, and ordering options."""
 
     mode: Literal["auto", "mixed", "disagg"] = "auto"
     max_chips: int | None = None
@@ -379,9 +210,11 @@ class SolveOptions:
     hbm_reserve_gb: float = DEFAULT_HBM_RESERVE_GB
     topologies: tuple[SliceTopology, ...] | None = None
     collective_latency_s: float = 0.0
-    sort_by: _SortBy = "throughput"
+    sort_by: SortBy = "throughput"
     include_pairs: bool = False
-    top_k: int | None = None
+    prefill_topology: str | None = None
+    decode_topology: str | None = None
+    pd_ratio: tuple[int, int] | None = None
     hbm_utilization: float = 1.0
 
 
@@ -625,21 +458,11 @@ def _pareto_flags_2d(xs: Sequence[float], ys: Sequence[float]) -> list[bool]:
 
 def _pool_tie_key(pool: PoolMeshPlan | None) -> tuple[object, ...]:
     """Build deterministic structural tie-break key for one PoolMeshPlan."""
-    if pool is None:
-        return ("", 0, 0, 0, 0, 0, 0, 0)
-    return (
-        pool.topology,
-        pool.instances,
-        pool.tp,
-        pool.dp,
-        pool.ep,
-        pool.pp,
-        pool.pcp,
-        pool.kv_split,
-    )
+    key = pool_structural_key(pool, include_residual=True)
+    return ("", 0, 0, 0, 0, 0, 0, 0, "") if key is None else key
 
 
-def _candidate_sort_key(point: ParetoPoint, sort_by: _SortBy) -> tuple[object, ...]:
+def _candidate_sort_key(point: ParetoPoint, sort_by: SortBy) -> tuple[object, ...]:
     """Build deterministic per-concurrency sort key for a candidate point."""
     primary, secondary = (
         (point.est_interactivity_tok_s, point.output_throughput_per_chip)
@@ -659,23 +482,28 @@ def _candidate_sort_key(point: ParetoPoint, sort_by: _SortBy) -> tuple[object, .
 
 def _order_and_mark_candidates(
     points: Sequence[ParetoPoint],
-    sort_by: _SortBy,
-    top_k: int | None,
+    sort_by: SortBy,
 ) -> tuple[tuple[ParetoPoint, ...], tuple[ParetoPoint, ...]]:
-    """Mark Pareto members and order all legal candidates per concurrency."""
+    """Mark Pareto members among SLO-met layouts and order all legal candidates."""
     if not points:
         return (), ()
     by_conc: dict[int, list[ParetoPoint]] = {}
     for point in points:
         by_conc.setdefault(point.concurrency, []).append(point)
     ordered: list[ParetoPoint] = []
-    frontier: list[ParetoPoint] = []
     for concurrency in sorted(by_conc):
         group = by_conc[concurrency]
-        flags = _pareto_flags_2d(
-            [point_item.output_throughput_per_chip for point_item in group],
-            [point_item.est_interactivity_tok_s for point_item in group],
-        )
+        eligible_idx = [
+            idx for idx, point_item in enumerate(group) if point_item.slo_met
+        ]
+        flags = [False] * len(group)
+        if eligible_idx:
+            eligible_flags = _pareto_flags_2d(
+                [group[idx].output_throughput_per_chip for idx in eligible_idx],
+                [group[idx].est_interactivity_tok_s for idx in eligible_idx],
+            )
+            for idx, flag in zip(eligible_idx, eligible_flags, strict=True):
+                flags[idx] = flag
         marked = [
             replace(point_item, is_pareto=flag)
             if flag != point_item.is_pareto
@@ -683,15 +511,39 @@ def _order_and_mark_candidates(
             for point_item, flag in zip(group, flags, strict=True)
         ]
         marked.sort(key=lambda point_item: _candidate_sort_key(point_item, sort_by))
-        frontier.extend(point_item for point_item in marked if point_item.is_pareto)
-        if top_k is not None:
-            marked = marked[:top_k]
         ordered.extend(marked)
-    return tuple(ordered), tuple(frontier)
+    frontier = tuple(point_item for point_item in ordered if point_item.is_pareto)
+    return tuple(ordered), frontier
+
+
+def _pool_verdict_rank(
+    record: PoolFloorRecord, scenario: TrafficScenario | None
+) -> int:
+    """Return 3-valued pool rank: 0 meets SLO, 1 undecided, 2 ruled out."""
+    if record.slo_met:
+        return 0
+    if scenario is None:
+        return 1
+    if record.role == "prefill":
+        ttft_slo = scenario.ttft_slo_ms
+        if ttft_slo is None or record.ttft_floor_ms is None:
+            return 1
+        return 1 if record.ttft_floor_ms <= ttft_slo else 2
+    tpot_slo = scenario.tpot_slo_ms
+    if (
+        tpot_slo is None
+        or scenario.osl <= 1
+        or record.concurrency > 1
+        or record.tpot_floor_ms is None
+    ):
+        return 1
+    return 1 if record.tpot_floor_ms <= tpot_slo else 2
 
 
 def _pool_record_sort_key(
-    record: PoolFloorRecord, sort_by: _SortBy
+    record: PoolFloorRecord,
+    sort_by: SortBy,
+    scenario: TrafficScenario | None = None,
 ) -> tuple[object, ...]:
     """Build deterministic per-concurrency sort key for one PoolFloorRecord."""
     speed_metric = (
@@ -705,7 +557,7 @@ def _pool_record_sort_key(
         else (record.output_throughput_per_chip, speed_metric)
     )
     return (
-        not record.slo_met,
+        _pool_verdict_rank(record, scenario),
         -primary,
         -secondary,
         record.pool.chips_per_instance * record.pool.instances,
@@ -715,8 +567,9 @@ def _pool_record_sort_key(
 
 def _order_and_mark_pool_records(
     records: Sequence[PoolFloorRecord],
-    sort_by: _SortBy,
-    top_k: int | None,
+    sort_by: SortBy,
+    *,
+    scenario: TrafficScenario | None = None,
 ) -> tuple[PoolFloorRecord, ...]:
     """Mark Pareto members and order all legal per-pool records per concurrency."""
     if not records:
@@ -751,9 +604,11 @@ def _order_and_mark_pool_records(
             else record_item
             for record_item, flag in zip(group, flags, strict=True)
         ]
-        marked.sort(key=lambda record_item: _pool_record_sort_key(record_item, sort_by))
-        if top_k is not None:
-            marked = marked[:top_k]
+        marked.sort(
+            key=lambda record_item: _pool_record_sort_key(
+                record_item, sort_by, scenario
+            )
+        )
         ordered.extend(marked)
     return tuple(ordered)
 
@@ -776,7 +631,203 @@ class _PpChunkSearchState:
     certified_h_n: int | None = None
 
 
-@dataclass(frozen=True)
+_ATTN_CORE_PARTITION_AXES = 4
+
+
+def _count_core_valid_layouts(
+    cores: int,
+    *,
+    has_moe: bool,
+    include_residual: bool = True,
+) -> int:
+    """Count core-partitioned (PP, TP, DP, PCP, DCP, EP, residual) tuples."""
+    divisors = _divisors(cores)
+    total = 0
+    for pp_deg, tp_deg, dp_deg, pcp_deg in itertools.product(
+        divisors, repeat=_ATTN_CORE_PARTITION_AXES
+    ):
+        if pp_deg * tp_deg * dp_deg * pcp_deg == cores:
+            sp_legal = include_residual and pp_deg == 1 and tp_deg > 1
+            if has_moe:
+                ep_mult = len(_divisors(tp_deg * dp_deg * pcp_deg))
+                moe_res_mult = 1 + (2 if sp_legal else 1) * (ep_mult - 1)
+            else:
+                moe_res_mult = 2 if sp_legal else 1
+            total += len(_divisors(tp_deg)) * moe_res_mult
+    return total
+
+
+def _pinned_disagg_ratio_pairs(
+    eval_context: _SolveContext,
+    prefill_topology: SliceTopology,
+    decode_topology: SliceTopology,
+    pd_ratio: tuple[int, int],
+) -> list[tuple[int, int, int]]:
+    """Return pinned (xp, yd, total_chips) tuple if within chip/instance budgets."""
+    xp_pin, yd_pin = pd_ratio
+    total_chips = (
+        xp_pin * prefill_topology.num_chips + yd_pin * decode_topology.num_chips
+    )
+    if eval_context.max_chips is not None and total_chips > eval_context.max_chips:
+        return []
+    if (
+        eval_context.max_instances is not None
+        and (xp_pin + yd_pin) > eval_context.max_instances
+    ):
+        return []
+    return [(xp_pin, yd_pin, total_chips)]
+
+
+def _iter_disagg_ratio_pairs(
+    eval_context: _SolveContext,
+    prefill_topology: SliceTopology,
+    decode_topology: SliceTopology,
+    *,
+    max_xp_override: int | None = None,
+    max_yd_override: int | None = None,
+) -> list[tuple[int, int, int]]:
+    """Return valid (prefill_instances, decode_instances, total_chips) tuples."""
+    if eval_context.pd_ratio is not None:
+        return _pinned_disagg_ratio_pairs(
+            eval_context, prefill_topology, decode_topology, eval_context.pd_ratio
+        )
+    effective_max = (
+        eval_context.max_instances
+        if eval_context.max_instances is not None
+        else DEFAULT_MAX_INSTANCES
+    )
+    if effective_max < MIN_DISAGG_INSTANCES:
+        return []
+    max_single = effective_max - 1
+    max_p = min(
+        max_single,
+        eval_context.max_chips // prefill_topology.num_chips
+        if eval_context.max_chips is not None
+        else max_single,
+    )
+    max_d = min(
+        max_single,
+        eval_context.max_chips // decode_topology.num_chips
+        if eval_context.max_chips is not None
+        else max_single,
+    )
+    if max_xp_override is not None:
+        max_p = min(max_p, max_xp_override)
+    if max_yd_override is not None:
+        max_d = min(max_d, max_yd_override)
+    pairs: list[tuple[int, int, int]] = []
+    for prefill_instances in range(1, max_p + 1):
+        for decode_instances in range(
+            1, min(max_d, effective_max - prefill_instances) + 1
+        ):
+            total_chips = (
+                prefill_instances * prefill_topology.num_chips
+                + decode_instances * decode_topology.num_chips
+            )
+            if (
+                eval_context.max_chips is not None
+                and total_chips > eval_context.max_chips
+            ):
+                continue
+            pairs.append((prefill_instances, decode_instances, total_chips))
+    return pairs
+
+
+def _count_disagg_ratio_slots(
+    eval_context: _SolveContext,
+    prefill_topology: SliceTopology,
+    decode_topology: SliceTopology,
+) -> int:
+    """Count valid (prefill, decode) instance ratio slots for one slice pair."""
+    return len(
+        _iter_disagg_ratio_pairs(eval_context, prefill_topology, decode_topology)
+    )
+
+
+def _count_core_grid(
+    eval_context: _SolveContext,
+    topologies: Sequence[SliceTopology],
+    *,
+    include_pairs: bool,
+) -> int:
+    """Count core-partitioned (layout, concurrency) tuples across searched pools."""
+    has_moe = eval_context.geometry.num_experts > 0
+    conc_count = len(eval_context.scenario.concurrencies)
+    total = 0
+    if eval_context.mode in ("auto", "mixed") and (
+        eval_context.max_instances is None or eval_context.max_instances >= 1
+    ):
+        for topology in topologies:
+            if (
+                eval_context.decode_topology is not None
+                and topology.name != eval_context.decode_topology
+            ):
+                continue
+            if (
+                eval_context.max_chips is not None
+                and topology.num_chips > eval_context.max_chips
+            ):
+                continue
+            total += (
+                _count_core_valid_layouts(
+                    topology.num_cores, has_moe=has_moe, include_residual=True
+                )
+                * conc_count
+            )
+    if eval_context.mode in ("auto", "disagg") and include_pairs:
+        for d_topo in topologies:
+            if (
+                eval_context.decode_topology is not None
+                and d_topo.name != eval_context.decode_topology
+            ):
+                continue
+            d_cnt = _count_core_valid_layouts(
+                d_topo.num_cores, has_moe=has_moe, include_residual=True
+            )
+            for p_topo in topologies:
+                if (
+                    eval_context.prefill_topology is not None
+                    and p_topo.name != eval_context.prefill_topology
+                ):
+                    continue
+                p_cnt = _count_core_valid_layouts(
+                    p_topo.num_cores, has_moe=has_moe, include_residual=False
+                )
+                slots = _count_disagg_ratio_slots(eval_context, p_topo, d_topo)
+                total += p_cnt * d_cnt * slots * conc_count
+    return total
+
+
+def _floor_times(floor_result: StepFloor) -> FloorTimes:
+    """Convert StepFloor resource durations (s) into millisecond FloorTimes."""
+    return FloorTimes(
+        hbm_ms=floor_result.hbm_s * UNIT_MILLIS_PER_SECOND,
+        matmul_ms=floor_result.matmul_s * UNIT_MILLIS_PER_SECOND,
+        ici_ms=floor_result.ici_s * UNIT_MILLIS_PER_SECOND,
+        chain_ms=floor_result.chain_s * UNIT_MILLIS_PER_SECOND,
+        hop_latency_ms=floor_result.latency_assumed_s * UNIT_MILLIS_PER_SECOND,
+        hard_floor_ms=floor_result.hard_floor_s * UNIT_MILLIS_PER_SECOND,
+        binding=floor_result.binding,
+        hbm_bound_ms=floor_result.hbm_bound_s * UNIT_MILLIS_PER_SECOND,
+        matmul_bound_ms=floor_result.matmul_bound_s * UNIT_MILLIS_PER_SECOND,
+        vector_bound_ms=floor_result.vector_bound_s * UNIT_MILLIS_PER_SECOND,
+        coll_bound_ms=floor_result.coll_bound_s * UNIT_MILLIS_PER_SECOND,
+    )
+
+
+def _merge_floor_times_min(
+    preferred: FloorTimes | None,
+    other: FloorTimes | None,
+) -> FloorTimes | None:
+    """Return the realizable FloorTimes with the lower hard floor across modes."""
+    if preferred is None:
+        return other
+    if other is None:
+        return preferred
+    return other if other.hard_floor_ms < preferred.hard_floor_ms else preferred
+
+
+@dataclass
 class _SolveContext:
     """Internal solver context capturing model, hardware, and scenario constants."""
 
@@ -799,7 +850,12 @@ class _SolveContext:
     c_max: int
     shared_prefix_tokens: int = 0
     collective_latency_s: float = 0.0
-    sort_by: _SortBy = "throughput"
+    sort_by: SortBy = "throughput"
+    prefill_topology: str | None = None
+    decode_topology: str | None = None
+    pd_ratio: tuple[int, int] | None = None
+    enumerated: int = 0
+    hbm_fit: int = 0
     decode_cache: dict[tuple[object, ...], StepFloor] = field(
         default_factory=dict, compare=False, hash=False
     )
@@ -820,7 +876,7 @@ class _PrefillOption:
     ttft_ms: float
     floor_ttft_ms: float
     rate_p: float
-    hbm_gb: float
+    hbm_bd: HbmBreakdown
     binding: str
     w_base_b: float = 0.0
     kv_bytes_per_tok: float = 0.0
@@ -876,7 +932,9 @@ class _DisaggBatchStats:
 class _DisaggPairCaches:
     """Lossless per-solve lookup caches for disaggregated pair evaluation."""
 
-    clamp: dict[tuple[int, int], tuple[int, float] | None] = field(default_factory=dict)
+    clamp: dict[tuple[int, int], tuple[int, HbmBreakdown] | None] = field(
+        default_factory=dict
+    )
     dec_kv: dict[tuple[int, int, int], tuple[int | None, float]] = field(
         default_factory=dict
     )
@@ -886,6 +944,9 @@ class _DisaggPairCaches:
     dec_cycle: dict[tuple[int, int, int | None], tuple[float, str]] = field(
         default_factory=dict
     )
+    dec_floor_cycle: dict[
+        tuple[int, int, int | None], tuple[float, float, str, FloorTimes]
+    ] = field(default_factory=dict)
     pref_pool: dict[tuple[int, int], PoolMeshPlan] = field(default_factory=dict)
     dec_pool: dict[tuple[int, int, int], PoolMeshPlan] = field(default_factory=dict)
     prefill_ttft: dict[tuple[str, Parallel, float], tuple[float, float, float, str]] = (
@@ -901,7 +962,7 @@ class _PoolPlanInput:
     instances: int
     topology: SliceTopology
     parallel: Parallel
-    hbm_used_gb: float
+    hbm_bd: HbmBreakdown
     hbm_limit_gb: float
     resident_batch_cap: int | None
 
@@ -927,60 +988,158 @@ def _build_pool_mesh_plan(spec: _PoolPlanInput) -> PoolMeshPlan:
         pcp=spec.parallel.pcp,
         kv_split=spec.parallel.kv_split,
         mesh_axes=axes,
-        hbm_used_gb=spec.hbm_used_gb,
+        hbm_used_gb=spec.hbm_bd.total / UNIT_GIGA,
         hbm_limit_gb=spec.hbm_limit_gb,
         moe_dispatch=spec.parallel.moe_dispatch,
+        hbm_weights_gb=spec.hbm_bd.weights / UNIT_GIGA,
+        hbm_kv_gb=spec.hbm_bd.kv / UNIT_GIGA,
+        hbm_state_gb=spec.hbm_bd.state / UNIT_GIGA,
         resident_batch_cap=spec.resident_batch_cap,
         residual=spec.parallel.residual,
     )
 
 
-def _is_strictly_better_point(
-    candidate: ParetoPoint,
-    incumbent: ParetoPoint,
-    sort_by: _SortBy,
-) -> bool:
-    """Return True iff candidate strictly beats incumbent on SLO + primary metric."""
-    if candidate.slo_met != incumbent.slo_met:
-        return candidate.slo_met
-    cand_pri, cand_sec = (
-        (candidate.est_interactivity_tok_s, candidate.output_throughput_per_chip)
-        if sort_by == "interactivity"
-        else (candidate.output_throughput_per_chip, candidate.est_interactivity_tok_s)
+def _residual_dominates(candidate: ParetoPoint, other: ParetoPoint) -> bool:
+    """Return True when candidate 2D-dominates or deterministically ties other.
+
+    Args:
+        candidate: Residual variant tested as dominator.
+        other: Residual variant tested for pruning.
+
+    Returns:
+        True when ``candidate`` strictly beats or ties ``other`` (with
+        ``replicated`` winning ties) on ``(verdict_rank,
+        output_throughput_per_chip, est_interactivity_tok_s)``.
+    """
+    cand_verdict = effective_slo_verdict(candidate)
+    other_verdict = effective_slo_verdict(other)
+    if other_verdict != SLO_VERDICT_RULED_OUT and cand_verdict == SLO_VERDICT_RULED_OUT:
+        return False
+    cand_rank = SLO_VERDICT_RANK[cand_verdict]
+    other_rank = SLO_VERDICT_RANK[other_verdict]
+    if cand_rank < other_rank:
+        return False
+    bound_better = False
+    if candidate.decode_floor is not None and other.decode_floor is not None:
+        cand_hard = candidate.decode_floor.hard_floor_ms
+        other_hard = other.decode_floor.hard_floor_ms
+        hard_tol = _RESIDUAL_TIE_TOL * max(1.0, abs(cand_hard), abs(other_hard))
+        if other_hard < cand_hard - hard_tol:
+            return False
+        if cand_hard < other_hard - hard_tol:
+            bound_better = True
+    cand_tput = candidate.output_throughput_per_chip
+    other_tput = other.output_throughput_per_chip
+    cand_inter = candidate.est_interactivity_tok_s
+    other_inter = other.est_interactivity_tok_s
+    tput_tol = _RESIDUAL_TIE_TOL * max(1.0, abs(cand_tput), abs(other_tput))
+    inter_tol = _RESIDUAL_TIE_TOL * max(1.0, abs(cand_inter), abs(other_inter))
+    if cand_tput < other_tput - tput_tol or cand_inter < other_inter - inter_tol:
+        return False
+    strictly_better = (
+        cand_rank > other_rank
+        or bound_better
+        or cand_tput > other_tput + tput_tol
+        or cand_inter > other_inter + inter_tol
     )
-    inc_pri, inc_sec = (
-        (incumbent.est_interactivity_tok_s, incumbent.output_throughput_per_chip)
-        if sort_by == "interactivity"
-        else (incumbent.output_throughput_per_chip, incumbent.est_interactivity_tok_s)
+    if strictly_better:
+        return True
+    return (
+        candidate.decode_pool.residual == "replicated"
+        and other.decode_pool.residual != "replicated"
     )
-    if abs(cand_pri - inc_pri) > 1e-12 * max(1.0, abs(inc_pri)):
-        return cand_pri > inc_pri
-    return cand_sec > inc_sec + 1e-12 * max(1.0, abs(inc_sec))
 
 
-def _is_strictly_better_decode_record(
+def _select_non_dominated_residual_points(
+    points: Sequence[ParetoPoint],
+) -> list[ParetoPoint]:
+    """Keep non-dominated residual variants independently of sort_by.
+
+    Args:
+        points: Evaluated residual variants for one base layout and concurrency.
+
+    Returns:
+        Non-dominated variants ordered with ``replicated`` before ``sp``.
+    """
+    if len(points) <= 1:
+        return list(points)
+    ordered = sorted(
+        points,
+        key=lambda point: (
+            point.decode_pool.residual != "replicated",
+            point.decode_pool.residual,
+        ),
+    )
+    return [
+        candidate
+        for candidate in ordered
+        if not any(
+            _residual_dominates(other, candidate)
+            for other in ordered
+            if other is not candidate
+        )
+    ]
+
+
+def _decode_record_dominates(
     candidate: PoolFloorRecord,
-    incumbent: PoolFloorRecord,
-    sort_by: _SortBy,
+    other: PoolFloorRecord,
 ) -> bool:
-    """Return True iff candidate decode record strictly beats incumbent."""
-    if candidate.slo_met != incumbent.slo_met:
-        return candidate.slo_met
-    cand_speed = candidate.interactivity_tok_s or 0.0
-    inc_speed = incumbent.interactivity_tok_s or 0.0
-    cand_pri, cand_sec = (
-        (cand_speed, candidate.output_throughput_per_chip)
-        if sort_by == "interactivity"
-        else (candidate.output_throughput_per_chip, cand_speed)
+    """Return True when candidate dominates other on bounds, estimates, and SLO."""
+    if not candidate.slo_met and other.slo_met:
+        return False
+    cand_floor = candidate.tpot_floor_ms
+    other_floor = other.tpot_floor_ms
+    if cand_floor is not None and other_floor is not None:
+        floor_tol = _RESIDUAL_TIE_TOL * max(1.0, abs(cand_floor), abs(other_floor))
+        if other_floor < cand_floor - floor_tol:
+            return False
+    cand_tput = candidate.output_throughput_per_chip
+    other_tput = other.output_throughput_per_chip
+    cand_inter = candidate.interactivity_tok_s or 0.0
+    other_inter = other.interactivity_tok_s or 0.0
+    tput_tol = _RESIDUAL_TIE_TOL * max(1.0, abs(cand_tput), abs(other_tput))
+    inter_tol = _RESIDUAL_TIE_TOL * max(1.0, abs(cand_inter), abs(other_inter))
+    if cand_tput < other_tput - tput_tol or cand_inter < other_inter - inter_tol:
+        return False
+    floor_better = (
+        cand_floor is not None
+        and other_floor is not None
+        and cand_floor
+        < other_floor - _RESIDUAL_TIE_TOL * max(1.0, abs(cand_floor), abs(other_floor))
     )
-    inc_pri, inc_sec = (
-        (inc_speed, incumbent.output_throughput_per_chip)
-        if sort_by == "interactivity"
-        else (incumbent.output_throughput_per_chip, inc_speed)
+    strictly_better = (
+        (candidate.slo_met and not other.slo_met)
+        or floor_better
+        or cand_tput > other_tput + tput_tol
+        or cand_inter > other_inter + inter_tol
     )
-    if abs(cand_pri - inc_pri) > 1e-12 * max(1.0, abs(inc_pri)):
-        return cand_pri > inc_pri
-    return cand_sec > inc_sec + 1e-12 * max(1.0, abs(inc_sec))
+    if strictly_better:
+        return True
+    return (
+        candidate.pool.residual == "replicated" and other.pool.residual != "replicated"
+    )
+
+
+def _select_non_dominated_decode_records(
+    records: Sequence[PoolFloorRecord],
+) -> list[PoolFloorRecord]:
+    """Keep non-dominated single-state decode records independent of sort_by."""
+    if len(records) <= 1:
+        return list(records)
+    ordered = sorted(
+        records,
+        key=lambda rec: (rec.pool.residual != "replicated", rec.pool.residual),
+    )
+    return [
+        candidate
+        for candidate in ordered
+        if not any(
+            _decode_record_dominates(other, candidate)
+            for other in ordered
+            if other is not candidate
+        )
+    ]
 
 
 def _eval_decode_floor(
@@ -1124,68 +1283,174 @@ def _pp_cycle_serial(
     return cycle_s, _binding_of_largest(*terms)
 
 
-def _eval_pp_decode_cycle(
-    eval_context: _SolveContext,
-    topology: SliceTopology,
-    parallel: Parallel,
-    local_batch: int,
-    shared_prefix_tokens: int | None = None,
-) -> tuple[float, str]:
-    """Return (serial_cycle_s, binding) accounting for PP stages."""
-    batch = max(1, local_batch)
-    if parallel.pp <= 1:
-        floor = _eval_decode_floor(
-            eval_context, topology, parallel, batch, shared_prefix_tokens
-        )
-        return floor.serial_estimate_s, floor.binding
-    full_parallel = replace(parallel, pp=1)
-    return _pp_cycle_serial(
-        pp_microbatch_plan(batch, parallel.pp),
-        parallel.pp,
-        lambda rows: _eval_decode_floor(
-            eval_context, topology, parallel, rows, shared_prefix_tokens
-        ),
-        lambda rows: _eval_decode_floor(
-            eval_context, topology, full_parallel, rows, shared_prefix_tokens
-        ),
-    )
+@dataclass(frozen=True, slots=True)
+class _PpDecodeQuery:
+    """Target topology, parallelism, batch size, and prefix count for decode cycle."""
+
+    topology: SliceTopology
+    parallel: Parallel
+    batch: int
+    shared_prefix_tokens: int | None = None
 
 
-def _eval_pp_decode_cycle_with_hard(
+def _eval_pp_decode_stages(
     eval_context: _SolveContext,
-    topology: SliceTopology,
-    parallel: Parallel,
-    local_batch: int,
-    shared_prefix_tokens: int | None = None,
-) -> tuple[float, float, str]:
-    """Return (serial_cycle_s, hard_cycle_s, binding) accounting for PP stages."""
-    batch = max(1, local_batch)
-    pp = parallel.pp
-    serial_cycle_s, binding = _eval_pp_decode_cycle(
-        eval_context, topology, parallel, batch, shared_prefix_tokens
-    )
-    if pp <= 1:
-        floor = _eval_decode_floor(
-            eval_context, topology, parallel, batch, shared_prefix_tokens
+    query: _PpDecodeQuery,
+    *,
+    need_hard_floor: bool,
+) -> tuple[float, StepFloor, StepFloor | None, StepFloor | None]:
+    """Compute PP decode serial cycle and optional pp=1 lower-bound floor stages."""
+    batch = max(1, query.batch)
+    pp = query.parallel.pp
+    par_pp1 = replace(query.parallel, pp=1)
+    plan = pp_microbatch_plan(batch, pp)
+    bucket_floors = tuple(
+        (
+            count,
+            _eval_decode_floor(
+                eval_context,
+                query.topology,
+                query.parallel,
+                rows,
+                query.shared_prefix_tokens,
+            ),
         )
-        return serial_cycle_s, floor.hard_floor_s, binding
-    par_pp1 = replace(parallel, pp=1)
-    floor_mb = pp_microbatch_plan(batch, pp)[0][0]
+        for rows, count in plan
+    )
+    serial_cycle_s = sum(
+        float(count) * floor.serial_estimate_s for count, floor in bucket_floors
+    )
+    stage_floor = max(
+        bucket_floors, key=lambda item: float(item[0]) * item[1].serial_estimate_s
+    )[1]
+    if sum(count for _, count in plan) < pp:
+        traversal = _eval_decode_floor(
+            eval_context,
+            query.topology,
+            par_pp1,
+            max(rows for rows, _ in plan),
+            query.shared_prefix_tokens,
+        )
+        if traversal.serial_estimate_s > serial_cycle_s:
+            serial_cycle_s = traversal.serial_estimate_s
+            stage_floor = traversal
+    if not need_hard_floor:
+        return serial_cycle_s, stage_floor, None, None
+    floor_mb = plan[0][0]
     full_floor_mb = _eval_decode_floor(
-        eval_context, topology, par_pp1, floor_mb, shared_prefix_tokens
+        eval_context,
+        query.topology,
+        par_pp1,
+        floor_mb,
+        query.shared_prefix_tokens,
     )
     full_batch_floor = (
         full_floor_mb
         if floor_mb == batch
         else _eval_decode_floor(
-            eval_context, topology, par_pp1, batch, shared_prefix_tokens
+            eval_context,
+            query.topology,
+            par_pp1,
+            batch,
+            query.shared_prefix_tokens,
         )
     )
+    return serial_cycle_s, stage_floor, full_floor_mb, full_batch_floor
+
+
+def _eval_pp_decode_cycle(
+    eval_context: _SolveContext,
+    query: _PpDecodeQuery,
+    *,
+    need_hard_floor: bool = False,
+) -> tuple[float, float, str]:
+    """Return (serial_cycle_s, hard_cycle_s, binding) accounting for PP stages."""
+    batch = max(1, query.batch)
+    pp = query.parallel.pp
+    if pp <= 1:
+        floor = _eval_decode_floor(
+            eval_context,
+            query.topology,
+            query.parallel,
+            batch,
+            query.shared_prefix_tokens,
+        )
+        return floor.serial_estimate_s, floor.hard_floor_s, floor.binding
+    norm_query = query if batch == query.batch else replace(query, batch=batch)
+    serial_cycle_s, stage_floor, full_floor_mb, full_batch_floor = (
+        _eval_pp_decode_stages(
+            eval_context,
+            norm_query,
+            need_hard_floor=need_hard_floor,
+        )
+    )
+    if full_floor_mb is None or full_batch_floor is None:
+        return serial_cycle_s, 0.0, stage_floor.binding
     hard_cycle_s = max(
         full_floor_mb.hard_floor_s,
         full_batch_floor.hard_floor_s / float(pp),
     )
-    return serial_cycle_s, hard_cycle_s, binding
+    return serial_cycle_s, hard_cycle_s, stage_floor.binding
+
+
+def _eval_pp_decode_floor_times(
+    eval_context: _SolveContext,
+    topology: SliceTopology,
+    parallel: Parallel,
+    local_batch: int,
+    shared_prefix_tokens: int | None = None,
+) -> tuple[float, float, str, FloorTimes]:
+    """Return (serial_cycle_s, hard_cycle_s, binding, FloorTimes) for decode."""
+    batch = max(1, local_batch)
+    pp = parallel.pp
+    if pp <= 1:
+        floor = _eval_decode_floor(
+            eval_context, topology, parallel, batch, shared_prefix_tokens
+        )
+        return (
+            floor.serial_estimate_s,
+            floor.hard_floor_s,
+            floor.binding,
+            _floor_times(floor),
+        )
+    serial_cycle_s, stage_floor, full_floor_mb, full_batch_floor = (
+        _eval_pp_decode_stages(
+            eval_context,
+            _PpDecodeQuery(topology, parallel, batch, shared_prefix_tokens),
+            need_hard_floor=True,
+        )
+    )
+    if full_floor_mb is None or full_batch_floor is None:
+        return (
+            serial_cycle_s,
+            stage_floor.hard_floor_s,
+            stage_floor.binding,
+            _floor_times(stage_floor),
+        )
+    pp_f = float(pp)
+    hbm_b_s = max(full_floor_mb.hbm_bound_s, full_batch_floor.hbm_bound_s / pp_f)
+    matmul_b_s = max(
+        full_floor_mb.matmul_bound_s, full_batch_floor.matmul_bound_s / pp_f
+    )
+    vector_b_s = max(
+        full_floor_mb.vector_bound_s, full_batch_floor.vector_bound_s / pp_f
+    )
+    coll_b_s = max(full_floor_mb.coll_bound_s, full_batch_floor.coll_bound_s / pp_f)
+    hard_cycle_s = max(hbm_b_s, matmul_b_s, vector_b_s, coll_b_s)
+    floor_times = FloorTimes(
+        hbm_ms=stage_floor.hbm_s * UNIT_MILLIS_PER_SECOND,
+        matmul_ms=stage_floor.matmul_s * UNIT_MILLIS_PER_SECOND,
+        ici_ms=stage_floor.ici_s * UNIT_MILLIS_PER_SECOND,
+        chain_ms=stage_floor.chain_s * UNIT_MILLIS_PER_SECOND,
+        hop_latency_ms=stage_floor.latency_assumed_s * UNIT_MILLIS_PER_SECOND,
+        hard_floor_ms=hard_cycle_s * UNIT_MILLIS_PER_SECOND,
+        binding=stage_floor.binding,
+        hbm_bound_ms=hbm_b_s * UNIT_MILLIS_PER_SECOND,
+        matmul_bound_ms=matmul_b_s * UNIT_MILLIS_PER_SECOND,
+        vector_bound_ms=vector_b_s * UNIT_MILLIS_PER_SECOND,
+        coll_bound_ms=coll_b_s * UNIT_MILLIS_PER_SECOND,
+    )
+    return serial_cycle_s, hard_cycle_s, stage_floor.binding, floor_times
 
 
 def _eval_cached_step_floor(
@@ -1290,11 +1555,11 @@ def _clamp_resident_batch(
     eval_context: _SolveContext,
     parallel: Parallel,
     b_start: int,
-) -> tuple[int, float] | None:
+) -> tuple[int, HbmBreakdown] | None:
     """Decrease resident batch until HBM usage fits within hbm_limit_b."""
     resident_batch = b_start
     include_mtp_kv = eval_context.spec_k > 0
-    hbm_b = hbm_footprint_per_core_bytes(
+    hbm_bd = hbm_breakdown_per_core_bytes(
         eval_context.geometry,
         eval_context.dtypes,
         parallel,
@@ -1305,9 +1570,9 @@ def _clamp_resident_batch(
         ),
         chip=eval_context.chip,
     )
-    while resident_batch > 1 and hbm_b > eval_context.hbm_limit_b:
+    while resident_batch > 1 and hbm_bd.total > eval_context.hbm_limit_b:
         resident_batch -= 1
-        hbm_b = hbm_footprint_per_core_bytes(
+        hbm_bd = hbm_breakdown_per_core_bytes(
             eval_context.geometry,
             eval_context.dtypes,
             parallel,
@@ -1318,9 +1583,9 @@ def _clamp_resident_batch(
             ),
             chip=eval_context.chip,
         )
-    if hbm_b > eval_context.hbm_limit_b:
+    if hbm_bd.total > eval_context.hbm_limit_b:
         return None
-    return resident_batch, hbm_b
+    return resident_batch, hbm_bd
 
 
 def _find_prefill_options(
@@ -1332,6 +1597,11 @@ def _find_prefill_options(
     min_req_ttft_ms = math.inf
     include_mtp_kv = eval_context.spec_k > 0
     for topology in topos:
+        if (
+            eval_context.prefill_topology is not None
+            and topology.name != eval_context.prefill_topology
+        ):
+            continue
         offload_b_per_core = (
             float(eval_context.scenario.kv_offload_gb)
             * UNIT_GIGA
@@ -1346,7 +1616,7 @@ def _find_prefill_options(
             for parallel in _candidate_residual_parallels(
                 eval_context.geometry, base_parallel
             ):
-                hbm_b = hbm_footprint_per_core_bytes(
+                hbm_bd = hbm_breakdown_per_core_bytes(
                     eval_context.geometry,
                     eval_context.dtypes,
                     parallel,
@@ -1357,7 +1627,7 @@ def _find_prefill_options(
                     ),
                     chip=eval_context.chip,
                 )
-                if hbm_b > eval_context.hbm_limit_b:
+                if hbm_bd.total > eval_context.hbm_limit_b:
                     continue
                 feasible_parallels.append(parallel)
                 prefill_timing = _prefill_chunk_timing(
@@ -1392,7 +1662,7 @@ def _find_prefill_options(
                     ttft_ms=ttft_ms,
                     floor_ttft_ms=floor_ttft_ms,
                     rate_p=rate_p,
-                    hbm_gb=hbm_b / UNIT_GIGA,
+                    hbm_bd=hbm_bd,
                     binding=prefill_timing.binding,
                     w_base_b=w_base_p,
                     kv_bytes_per_tok=kv_b_p,
@@ -1424,6 +1694,7 @@ class _MixedStepFloors:
     mix_serial_s: float
     mix_binding: str
     pure_chunk_serial_s: float
+    decode_floor: FloorTimes
 
 
 @dataclass(frozen=True, slots=True)
@@ -1437,6 +1708,7 @@ class _MixedCycleTimings:
     eff_decode_step_s: float
     p_mix: float
     binding: str
+    decode_floor: FloorTimes
 
 
 @dataclass(frozen=True, slots=True)
@@ -1450,6 +1722,7 @@ class _MixedBucketAggregate:
     eff_decode_step_s: float
     p_mix: float
     binding: str
+    decode_floor: FloorTimes
 
 
 @dataclass(frozen=True, slots=True)
@@ -1457,7 +1730,7 @@ class _ClampedMixedState:
     """Clamped resident batch, KV hit rate, and mixed-cycle timings at one state."""
 
     resident_batch: int
-    hbm_b: float
+    hbm_bd: HbmBreakdown
     cap_tok_int: int | None
     eff_hit_rate: float
     agg: _MixedBucketAggregate
@@ -2081,8 +2354,10 @@ def _eval_mixed_step_floors(
         eval_context, topology, parallel, eff_hit_rate
     )
     pure_chunk_serial_s = pure_chunk_floor.serial_estimate_s
-    decode_serial_s, decode_binding = _eval_pp_decode_cycle(
-        eval_context, topology, parallel, resident_batch, shared_tok
+    decode_serial_s, _, decode_binding, decode_floor_times = (
+        _eval_pp_decode_floor_times(
+            eval_context, topology, parallel, resident_batch, shared_tok
+        )
     )
     if resident_batch < _MIN_MIXED_RESIDENT_BATCH:
         return _MixedStepFloors(
@@ -2092,10 +2367,13 @@ def _eval_mixed_step_floors(
             mix_serial_s=pure_chunk_serial_s,
             mix_binding=pure_chunk_floor.binding,
             pure_chunk_serial_s=pure_chunk_serial_s,
+            decode_floor=decode_floor_times,
         )
     decode_rows = resident_batch - 1
-    prev_decode_serial_s, prev_decode_binding = _eval_pp_decode_cycle(
-        eval_context, topology, parallel, decode_rows, shared_tok
+    prev_decode_serial_s, _, prev_decode_binding = _eval_pp_decode_cycle(
+        eval_context,
+        _PpDecodeQuery(topology, parallel, decode_rows, shared_tok),
+        need_hard_floor=False,
     )
     if eval_context.spec_k > 0:
         ver_only_serial_s, _ = _eval_pp_step_serial(
@@ -2151,6 +2429,7 @@ def _eval_mixed_step_floors(
         mix_serial_s=mix_serial_s,
         mix_binding=mix_binding,
         pure_chunk_serial_s=pure_chunk_serial_s,
+        decode_floor=decode_floor_times,
     )
 
 
@@ -2222,6 +2501,7 @@ def _solve_mixed_cycle_timings(
         eff_decode_step_s=eff_decode_step_s,
         p_mix=p_mix,
         binding=binding,
+        decode_floor=floors.decode_floor,
     )
 
 
@@ -2264,6 +2544,7 @@ def _solve_mixed_dp_buckets(
             eff_decode_step_s=lo.eff_decode_step_s,
             p_mix=lo.p_mix,
             binding=lo.binding,
+            decode_floor=lo.decode_floor,
         )
     hi = _solve_mixed_cycle_timings(
         eval_context, topology, parallel, b_hi, eff_hit_rate
@@ -2282,6 +2563,7 @@ def _solve_mixed_dp_buckets(
         ),
         p_mix=weight_lo * lo.p_mix + weight_hi * hi.p_mix,
         binding=lo.binding if weight_lo >= weight_hi else hi.binding,
+        decode_floor=lo.decode_floor if weight_lo >= weight_hi else hi.decode_floor,
     )
 
 
@@ -2297,7 +2579,7 @@ def _eval_clamped_mixed_state(
     clamped = _clamp_resident_batch(eval_context, parallel, probe_batch)
     if clamped is None:
         return None
-    resident_batch, hbm_b = clamped
+    resident_batch, hbm_bd = clamped
     working_set_batch = max(1, math.ceil(concurrency / max(1, parallel.dp)))
     offload_b_per_core = (
         float(eval_context.scenario.kv_offload_gb)
@@ -2332,7 +2614,7 @@ def _eval_clamped_mixed_state(
     service_time_s = ttft_in_server_s + agg.decode_req_s
     return _ClampedMixedState(
         resident_batch=resident_batch,
-        hbm_b=hbm_b,
+        hbm_bd=hbm_bd,
         cap_tok_int=cap_tok_int,
         eff_hit_rate=eff_hit_rate,
         agg=agg,
@@ -2351,7 +2633,8 @@ def _solve_mixed_think_batch(
     """Resolve Little's-law active local batch and concurrency under clamped KV hit."""
     dp = max(1, parallel.dp)
     local_batch = max(1, math.ceil(concurrency / dp))
-    if eval_context.scenario.think_time_s <= 0.0:
+    think_s = eval_context.scenario.think_time_s
+    if think_s is None or think_s <= 0.0:
         return local_batch, concurrency
     active_c_int = concurrency
     seen = {active_c_int}
@@ -2369,7 +2652,7 @@ def _solve_mixed_think_batch(
         active_concurrency = (
             float(concurrency)
             * state.service_time_s
-            / max(1e-9, state.service_time_s + eval_context.scenario.think_time_s)
+            / max(1e-9, state.service_time_s + think_s)
         )
         next_c_int = max(1, min(concurrency, math.ceil(active_concurrency)))
         if next_c_int == active_c_int:
@@ -2396,9 +2679,10 @@ def _achieved_mixed_rate(
     Returns:
         The lower of the server cap rate and the closed-loop client rate.
     """
-    client_rate = float(concurrency) / max(
-        1e-9, state.service_time_s + eval_context.scenario.think_time_s
-    )
+    think_s = eval_context.scenario.think_time_s
+    if think_s is None:
+        return state.agg.server_cap_rate
+    client_rate = float(concurrency) / max(1e-9, state.service_time_s + think_s)
     return min(state.agg.server_cap_rate, client_rate)
 
 
@@ -2516,7 +2800,7 @@ def _evaluate_mixed_point(
     # The pool keeps the HBM-clamped resident capacity; the operating batch
     # may be smaller when that serves more requests per second.
     resident_batch = state.resident_batch
-    hbm_b = state.hbm_b
+    hbm_bd = state.hbm_bd
     state, rate_req_s = _rate_maximizing_mixed_state(
         eval_context, (topology, parallel), (concurrency, active_c_int), bounds, state
     )
@@ -2524,11 +2808,12 @@ def _evaluate_mixed_point(
     eff_hit_rate = state.eff_hit_rate
     agg = state.agg
     ttft_in_server_s = state.ttft_in_server_s
+    think_s = eval_context.scenario.think_time_s
     ll_ttft_s = max(
         0.0,
         float(concurrency) / max(1e-9, rate_req_s)
         - agg.decode_req_s
-        - eval_context.scenario.think_time_s,
+        - (think_s or 0.0),
     )
     est_ttft_ms = max(ttft_in_server_s, ll_ttft_s) * UNIT_MILLIS_PER_SECOND
     est_tpot_ms = (
@@ -2554,7 +2839,7 @@ def _evaluate_mixed_point(
             instances=1,
             topology=topology,
             parallel=parallel,
-            hbm_used_gb=hbm_b / UNIT_GIGA,
+            hbm_bd=hbm_bd,
             hbm_limit_gb=eval_context.hbm_limit_gb,
             resident_batch_cap=resident_batch,
         )
@@ -2573,6 +2858,8 @@ def _evaluate_mixed_point(
         p_mixed=agg.p_mix,
         binding=agg.binding,
         slo_met=slo_ok,
+        slo_verdict=(SLO_VERDICT_ESTIMATE_MEETS if slo_ok else SLO_VERDICT_RULED_OUT),
+        decode_floor=agg.decode_floor,
         kv_cache_capacity_tokens=cap_tok_int,
         effective_prefix_hit_rate=eff_hit_rate,
         decode_effective_prefix_hit_rate=eff_hit_rate,
@@ -2638,8 +2925,10 @@ def _evaluate_mixed_base_parallel(
             hbm_c1,
         ) = _decode_capacity_profile(eval_context, parallel)
         if hbm_c1 <= eval_context.hbm_limit_b:
-            _, c1_hard_s, _ = _eval_pp_decode_cycle_with_hard(
-                eval_context, topology, parallel, 1
+            _, c1_hard_s, _ = _eval_pp_decode_cycle(
+                eval_context,
+                _PpDecodeQuery(topology, parallel, 1),
+                need_hard_floor=True,
             )
             min_c1_tpot_ms = min(
                 min_c1_tpot_ms,
@@ -2673,19 +2962,16 @@ def _evaluate_mixed_base_parallel(
         return [], min_c1_tpot_ms, min_req_ttft_ms
     best_by_c: list[ParetoPoint] = []
     for concurrency in eval_context.scenario.concurrencies:
-        best_point: ParetoPoint | None = None
+        mode_points: list[ParetoPoint] = []
         for parallel, bounds in fitting_modes:
             point = _evaluate_mixed_point(
                 eval_context, topology, parallel, concurrency, bounds
             )
-            if point is None:
-                continue
-            if best_point is None or _is_strictly_better_point(
-                point, best_point, eval_context.sort_by
-            ):
-                best_point = point
-        if best_point is not None:
-            best_by_c.append(best_point)
+            if point is not None:
+                mode_points.append(point)
+        kept = _select_non_dominated_residual_points(mode_points)
+        eval_context.hbm_fit += len(kept)
+        best_by_c.extend(kept)
     return best_by_c, min_c1_tpot_ms, min_req_ttft_ms
 
 
@@ -2693,14 +2979,26 @@ def _evaluate_mixed_candidates(
     eval_context: _SolveContext,
     topos: list[SliceTopology],
 ) -> tuple[list[ParetoPoint], float, float]:
-    """Evaluate all single-pool mixed candidate parallelisms, collapsing residual."""
+    """Evaluate all single-pool mixed candidate parallelisms, preserving trade-offs."""
     candidates: list[ParetoPoint] = []
     min_c1_tpot_ms = math.inf
     min_req_ttft_ms = math.inf
     for topology in topos:
+        if (
+            eval_context.decode_topology is not None
+            and topology.name != eval_context.decode_topology
+        ):
+            continue
         for base_parallel in _candidate_decode_parallels(
             eval_context.geometry, topology
         ):
+            if eval_context.mode in ("auto", "mixed"):
+                res_count = len(
+                    _candidate_residual_parallels(eval_context.geometry, base_parallel)
+                )
+                eval_context.enumerated += res_count * len(
+                    eval_context.scenario.concurrencies
+                )
             best_by_c, local_tpot_ms, local_ttft_ms = _evaluate_mixed_base_parallel(
                 eval_context, topology, base_parallel
             )
@@ -2738,7 +3036,7 @@ def _resolve_prefill_pool_record(
         chip=eval_context.chip,
     )
     cap_tok_int = None if math.isinf(cap_tok) else int(cap_tok)
-    ttft_eff_ms, ttft_floor_eff_ms, rate_p_eff, binding_eff = (
+    ttft_eff_ms, _ttft_floor_eff_ms, rate_p_eff, binding_eff = (
         _resolve_effective_prefill(eval_context, opt, eff_hit_rate, cache)
     )
     slo_ok = (
@@ -2754,7 +3052,7 @@ def _resolve_prefill_pool_record(
         concurrency=concurrency,
         pool=pool,
         ttft_ms=ttft_eff_ms,
-        ttft_floor_ms=ttft_floor_eff_ms,
+        ttft_floor_ms=opt.floor_ttft_ms,
         tpot_ms=None,
         tpot_floor_ms=None,
         interactivity_tok_s=None,
@@ -2785,7 +3083,7 @@ def _build_prefill_pool_records(
                 instances=1,
                 topology=opt.topology,
                 parallel=opt.parallel,
-                hbm_used_gb=opt.hbm_gb,
+                hbm_bd=opt.hbm_bd,
                 hbm_limit_gb=eval_context.hbm_limit_gb,
                 resident_batch_cap=None,
             )
@@ -2806,6 +3104,7 @@ class _DecodeBucketAggregate:
     decode_hard_s: float
     binding: str
     c_served_int: int
+    decode_floor: FloorTimes | None = None
 
 
 def _eval_decode_bucket_aggregate(
@@ -2815,6 +3114,7 @@ def _eval_decode_bucket_aggregate(
     *,
     caches: _DisaggPairCaches | None = None,
     with_hard: bool = False,
+    with_floor: bool = False,
 ) -> _DecodeBucketAggregate:
     """Split active decode concurrency across total replicas and rate-weight timings."""
     active_concurrency, resident_batch, total_replicas, shared_tok = bucket_spec
@@ -2823,15 +3123,24 @@ def _eval_decode_bucket_aggregate(
     b_lo, n_lo, b_hi, n_hi = _split_dp_replica_buckets(
         active_concurrency, resident_batch, eff_replicas
     )
-    if with_hard:
-        serial_lo, hard_lo, binding_lo = _eval_pp_decode_cycle_with_hard(
-            eval_context, dec.topology, dec.parallel, b_lo, shared_tok
-        )
+    need_floor = with_hard or with_floor
+    if need_floor:
+        if caches is not None:
+            serial_lo, hard_lo, binding_lo, floor_lo = (
+                _cached_eval_pp_decode_floor_times(
+                    eval_context, dec, b_lo, shared_tok, caches
+                )
+            )
+        else:
+            serial_lo, hard_lo, binding_lo, floor_lo = _eval_pp_decode_floor_times(
+                eval_context, dec.topology, dec.parallel, b_lo, shared_tok
+            )
     else:
         serial_lo, binding_lo = _cached_eval_pp_decode_cycle(
             eval_context, dec, b_lo, shared_tok, caches
         )
         hard_lo = 0.0
+        floor_lo = None
     dec_steps = _decode_steps_per_req(
         eval_context.scenario.osl, eval_context.effective_accept_len
     )
@@ -2847,16 +3156,25 @@ def _eval_decode_bucket_aggregate(
             decode_hard_s=hard_lo,
             binding=binding_lo,
             c_served_int=c_served_int,
+            decode_floor=floor_lo,
         )
-    if with_hard:
-        serial_hi, hard_hi, binding_hi = _eval_pp_decode_cycle_with_hard(
-            eval_context, dec.topology, dec.parallel, b_hi, shared_tok
-        )
+    if need_floor:
+        if caches is not None:
+            serial_hi, hard_hi, binding_hi, floor_hi = (
+                _cached_eval_pp_decode_floor_times(
+                    eval_context, dec, b_hi, shared_tok, caches
+                )
+            )
+        else:
+            serial_hi, hard_hi, binding_hi, floor_hi = _eval_pp_decode_floor_times(
+                eval_context, dec.topology, dec.parallel, b_hi, shared_tok
+            )
     else:
         serial_hi, binding_hi = _cached_eval_pp_decode_cycle(
             eval_context, dec, b_hi, shared_tok, caches
         )
         hard_hi = 0.0
+        floor_hi = None
     if dec_steps <= 0.0:
         weight_lo = float(n_lo * b_lo) / float(c_served_int)
         weight_hi = float(n_hi * b_hi) / float(c_served_int)
@@ -2873,6 +3191,7 @@ def _eval_decode_bucket_aggregate(
         decode_hard_s=weight_lo * hard_lo + weight_hi * hard_hi,
         binding=binding_lo if weight_lo >= weight_hi else binding_hi,
         c_served_int=c_served_int,
+        decode_floor=floor_lo if weight_lo >= weight_hi else floor_hi,
     )
 
 
@@ -2919,7 +3238,7 @@ def _eval_single_decode_pool_record(
     clamped = _clamp_resident_batch(eval_context, dec.parallel, b_start)
     if clamped is None:
         return None
-    resident_batch, hbm_d = clamped
+    resident_batch, hbm_bd = clamped
     cap_tok, eff_hit_rate = kv_capacity_and_hit_rate(
         eval_context.geometry,
         eval_context.dtypes,
@@ -2970,7 +3289,7 @@ def _eval_single_decode_pool_record(
             instances=1,
             topology=dec.topology,
             parallel=dec.parallel,
-            hbm_used_gb=hbm_d / UNIT_GIGA,
+            hbm_bd=hbm_bd,
             hbm_limit_gb=eval_context.hbm_limit_gb,
             resident_batch_cap=resident_batch,
         )
@@ -2995,33 +3314,23 @@ def _eval_single_decode_pool_record(
     )
 
 
-def _eval_decode_pool_record(
+def _eval_decode_pool_records(
     eval_context: _SolveContext,
     dec: _DisaggDecodeState,
     concurrency: int,
-) -> PoolFloorRecord | None:
-    """Evaluate standalone decode pool at c, collapsing legal residual modes."""
+) -> list[PoolFloorRecord]:
+    """Evaluate standalone decode pool at c, keeping non-dominated residual records."""
+    candidates: list[PoolFloorRecord] = []
     rep_record = _eval_single_decode_pool_record(eval_context, dec, concurrency)
-    if dec.alt_sp is None:
-        return rep_record
-    sp_record = _eval_single_decode_pool_record(eval_context, dec.alt_sp, concurrency)
-    if rep_record is None:
-        return sp_record
-    if sp_record is None:
-        return rep_record
-    min_tpot_floor = min(
-        val
-        for val in (rep_record.tpot_floor_ms, sp_record.tpot_floor_ms)
-        if val is not None
-    )
-    winner = (
-        sp_record
-        if _is_strictly_better_decode_record(
-            sp_record, rep_record, eval_context.sort_by
+    if rep_record is not None:
+        candidates.append(rep_record)
+    if dec.alt_sp is not None:
+        sp_record = _eval_single_decode_pool_record(
+            eval_context, dec.alt_sp, concurrency
         )
-        else rep_record
-    )
-    return replace(winner, tpot_floor_ms=min_tpot_floor)
+        if sp_record is not None:
+            candidates.append(sp_record)
+    return _select_non_dominated_decode_records(candidates)
 
 
 def _build_decode_pool_states(
@@ -3031,6 +3340,11 @@ def _build_decode_pool_states(
     """Collect all HBM-feasible decode pool states, bundling legal SP alternative."""
     states: list[_DisaggDecodeState] = []
     for topo_d in topos:
+        if (
+            eval_context.decode_topology is not None
+            and topo_d.name != eval_context.decode_topology
+        ):
+            continue
         offload_b = (
             float(eval_context.scenario.kv_offload_gb)
             * UNIT_GIGA
@@ -3076,9 +3390,7 @@ def _build_decode_pool_records(
     records: list[PoolFloorRecord] = []
     for dec in decode_states:
         for concurrency in eval_context.scenario.concurrencies:
-            record = _eval_decode_pool_record(eval_context, dec, concurrency)
-            if record is not None:
-                records.append(record)
+            records.extend(_eval_decode_pool_records(eval_context, dec, concurrency))
     return records
 
 
@@ -3099,18 +3411,22 @@ def _compute_disagg_metrics(
     )
     interactivity = UNIT_MILLIS_PER_SECOND / max(1e-6, est_tpot_ms)
     prefill_rate = float(target.prefill_instances) * batch_stats.rate_p_eff
-    client_rate = float(target.concurrency) / max(
-        1e-9,
-        batch_stats.ttft_eff_ms / UNIT_MILLIS_PER_SECOND
-        + dec_steps_per_req * decode_serial_s
-        + eval_context.scenario.think_time_s,
-    )
-    coupled_rate = min(prefill_rate, rate_d_cap, client_rate)
+    think_s = eval_context.scenario.think_time_s
+    if think_s is not None:
+        client_rate = float(target.concurrency) / max(
+            1e-9,
+            batch_stats.ttft_eff_ms / UNIT_MILLIS_PER_SECOND
+            + dec_steps_per_req * decode_serial_s
+            + think_s,
+        )
+        coupled_rate = min(prefill_rate, rate_d_cap, client_rate)
+    else:
+        coupled_rate = min(prefill_rate, rate_d_cap)
     ll_ttft_s = max(
         0.0,
         float(target.concurrency) / max(1e-9, coupled_rate)
         - dec_steps_per_req * decode_serial_s
-        - eval_context.scenario.think_time_s,
+        - (think_s or 0.0),
     )
     est_ttft_d_ms = max(
         batch_stats.ttft_eff_ms,
@@ -3144,16 +3460,20 @@ def _cached_eval_pp_decode_cycle(
 ) -> tuple[float, str]:
     """Return cached (serial_cycle_s, binding) keyed by decode state and shape."""
     if caches is None:
-        return _eval_pp_decode_cycle(
-            eval_context, dec.topology, dec.parallel, batch, shared_prefix_tokens
+        serial_s, _, binding = _eval_pp_decode_cycle(
+            eval_context,
+            _PpDecodeQuery(dec.topology, dec.parallel, batch, shared_prefix_tokens),
         )
+        return serial_s, binding
     key = (id(dec), batch, shared_prefix_tokens)
     cached = caches.dec_cycle.get(key)
     if cached is not None:
         return cached
-    result = _eval_pp_decode_cycle(
-        eval_context, dec.topology, dec.parallel, batch, shared_prefix_tokens
+    serial_s, _, binding = _eval_pp_decode_cycle(
+        eval_context,
+        _PpDecodeQuery(dec.topology, dec.parallel, batch, shared_prefix_tokens),
     )
+    result = (serial_s, binding)
     caches.dec_cycle[key] = result
     return result
 
@@ -3181,7 +3501,8 @@ def _solve_decode_think_concurrency(
         Active clients in [1, concurrency]; all clients at zero think time.
     """
     concurrency, total_dec_replicas, working_set_decode = clients
-    if eval_context.scenario.think_time_s <= 0.0:
+    think_s = eval_context.scenario.think_time_s
+    if think_s is None or think_s <= 0.0:
         return concurrency
     dec_steps_per_req = _decode_steps_per_req(
         eval_context.scenario.osl, eval_context.effective_accept_len
@@ -3208,9 +3529,7 @@ def _solve_decode_think_concurrency(
         )
         service_time_s = ttft_s + dec_steps_per_req * decode_agg.decode_serial_s
         active_concurrency = (
-            float(concurrency)
-            * service_time_s
-            / max(1e-9, service_time_s + eval_context.scenario.think_time_s)
+            float(concurrency) * service_time_s / max(1e-9, service_time_s + think_s)
         )
         next_c_int = max(1, min(concurrency, math.ceil(active_concurrency)))
         if next_c_int == active_c_int:
@@ -3221,6 +3540,29 @@ def _solve_decode_think_concurrency(
         seen.add(next_c_int)
         active_c_int = next_c_int
     return active_c_int
+
+
+def _cached_eval_pp_decode_floor_times(
+    eval_context: _SolveContext,
+    dec: _DisaggDecodeState,
+    batch: int,
+    shared_prefix_tokens: int | None,
+    caches: _DisaggPairCaches,
+) -> tuple[float, float, str, FloorTimes]:
+    """Return cached (serial_s, hard_s, binding, FloorTimes) for decode."""
+    key = (id(dec), batch, shared_prefix_tokens)
+    cached = caches.dec_floor_cycle.get(key)
+    if cached is not None:
+        return cached
+    result = _eval_pp_decode_floor_times(
+        eval_context,
+        dec.topology,
+        dec.parallel,
+        batch,
+        shared_prefix_tokens,
+    )
+    caches.dec_floor_cycle[key] = result
+    return result
 
 
 def _solve_disagg_think_batch(
@@ -3244,7 +3586,8 @@ def _solve_disagg_think_batch(
     """
     total_dec_replicas = max(1, target.decode_instances * dec.parallel.dp)
     local_batch = max(1, math.ceil(target.concurrency / total_dec_replicas))
-    if eval_context.scenario.think_time_s <= 0.0:
+    think_s = eval_context.scenario.think_time_s
+    if think_s is None or think_s <= 0.0:
         return local_batch, target.concurrency
     pair_caches = caches if caches is not None else _DisaggPairCaches()
     working_set_decode = max(1, math.ceil(target.concurrency / total_dec_replicas))
@@ -3310,8 +3653,8 @@ def _cached_clamp_resident(
     dec: _DisaggDecodeState,
     b_start: int,
     caches: _DisaggPairCaches,
-) -> tuple[int, float] | None:
-    """Return cached (resident_batch, hbm_bytes) for one decode state and cap."""
+) -> tuple[int, HbmBreakdown] | None:
+    """Return cached (resident_batch, hbm_breakdown) for one decode state and cap."""
     clamp_key = (id(dec), b_start)
     if clamp_key in caches.clamp:
         return caches.clamp[clamp_key]
@@ -3395,13 +3738,13 @@ def _cached_prefill_kv_eval(
 
 def _cached_disagg_pools(
     eval_context: _SolveContext,
-    dec_res_hbm: tuple[_DisaggDecodeState, int, float],
+    dec_res_hbm: tuple[_DisaggDecodeState, int, HbmBreakdown],
     pref: _PrefillOption,
     target: _DisaggRatioTarget,
     caches: _DisaggPairCaches,
 ) -> tuple[PoolMeshPlan, PoolMeshPlan]:
     """Return cached (prefill_pool, decode_pool) plans for a disaggregated ratio."""
-    dec, resident_batch, hbm_d = dec_res_hbm
+    dec, resident_batch, hbm_bd = dec_res_hbm
     p_pool_key = (id(pref), target.prefill_instances)
     p_pool = caches.pref_pool.get(p_pool_key)
     if p_pool is None:
@@ -3411,7 +3754,7 @@ def _cached_disagg_pools(
                 instances=target.prefill_instances,
                 topology=pref.topology,
                 parallel=pref.parallel,
-                hbm_used_gb=pref.hbm_gb,
+                hbm_bd=pref.hbm_bd,
                 hbm_limit_gb=eval_context.hbm_limit_gb,
                 resident_batch_cap=None,
             )
@@ -3426,7 +3769,7 @@ def _cached_disagg_pools(
                 instances=target.decode_instances,
                 topology=dec.topology,
                 parallel=dec.parallel,
-                hbm_used_gb=hbm_d / UNIT_GIGA,
+                hbm_bd=hbm_bd,
                 hbm_limit_gb=eval_context.hbm_limit_gb,
                 resident_batch_cap=resident_batch,
             )
@@ -3457,7 +3800,7 @@ def _evaluate_single_disagg_pair(
     clamped = _cached_clamp_resident(eval_context, dec, b_start, caches)
     if clamped is None:
         return None
-    resident_batch, hbm_d = clamped
+    resident_batch, hbm_bd = clamped
     total_dec_replicas = max(1, target.decode_instances * dec.parallel.dp)
     working_set_decode = max(1, math.ceil(target.concurrency / total_dec_replicas))
     cap_tok_int, eff_hit_decode = _cached_decode_kv_fit(
@@ -3478,6 +3821,7 @@ def _evaluate_single_disagg_pair(
         dec,
         (active_c_int, resident_batch, total_dec_replicas, shared_tok),
         caches=caches,
+        with_floor=True,
     )
     batch_stats = _DisaggBatchStats(resident_batch, ttft_eff_ms, rate_p_eff)
     (
@@ -3510,6 +3854,7 @@ def _evaluate_single_disagg_pair(
                 dec,
                 (c_occ, resident_batch, total_dec_replicas, shared_tok),
                 caches=caches,
+                with_floor=True,
             )
             (
                 est_ttft_d_ms,
@@ -3526,7 +3871,7 @@ def _evaluate_single_disagg_pair(
         or est_ttft_d_ms <= eval_context.scenario.ttft_slo_ms
     ) and _tpot_slo_satisfied(eval_context.scenario, est_tpot_ms)
     p_pool, d_pool = _cached_disagg_pools(
-        eval_context, (dec, resident_batch, hbm_d), pref, target, caches
+        eval_context, (dec, resident_batch, hbm_bd), pref, target, caches
     )
     out_slice = coupled_rate * float(eval_context.scenario.osl)
     return ParetoPoint(
@@ -3543,6 +3888,8 @@ def _evaluate_single_disagg_pair(
         p_mixed=0.0,
         binding=decode_binding,
         slo_met=slo_ok,
+        slo_verdict=(SLO_VERDICT_ESTIMATE_MEETS if slo_ok else SLO_VERDICT_RULED_OUT),
+        decode_floor=decode_agg.decode_floor,
         kv_cache_capacity_tokens=cap_tok_int,
         effective_prefix_hit_rate=eff_hit_prefill,
         decode_effective_prefix_hit_rate=eff_hit_decode,
@@ -3557,21 +3904,19 @@ def _evaluate_disagg_instance_pair(
     pref: _PrefillOption,
     target: _DisaggRatioTarget,
     caches: _DisaggPairCaches,
-) -> ParetoPoint | None:
-    """Evaluate one instance ratio pair (x_p, y_d), collapsing decode residual mode."""
+) -> list[ParetoPoint]:
+    """Evaluate one ratio pair (x_p, y_d), keeping non-dominated residual modes."""
     rep_point = _evaluate_single_disagg_pair(eval_context, dec, pref, target, caches)
-    if dec.alt_sp is None:
-        return rep_point
-    sp_point = _evaluate_single_disagg_pair(
-        eval_context, dec.alt_sp, pref, target, caches
-    )
-    if rep_point is None:
-        return sp_point
-    if sp_point is None:
-        return rep_point
-    if _is_strictly_better_point(sp_point, rep_point, eval_context.sort_by):
-        return sp_point
-    return rep_point
+    raw_points = [rep_point] if rep_point is not None else []
+    if dec.alt_sp is not None:
+        sp_point = _evaluate_single_disagg_pair(
+            eval_context, dec.alt_sp, pref, target, caches
+        )
+        if sp_point is not None:
+            raw_points.append(sp_point)
+    kept = _select_non_dominated_residual_points(raw_points)
+    eval_context.hbm_fit += len(kept)
+    return kept
 
 
 def _search_disagg_instance_ratios(
@@ -3589,38 +3934,15 @@ def _search_disagg_instance_ratios(
         and pref.topology.num_chips + dec.topology.num_chips > eval_context.max_chips
     ):
         return []
-    eff_max_inst = (
-        eval_context.max_instances
-        if eval_context.max_instances is not None
-        else DEFAULT_MAX_INSTANCES
+    ratio_pairs = _iter_disagg_ratio_pairs(
+        eval_context,
+        pref.topology,
+        dec.topology,
     )
-    if eff_max_inst < MIN_DISAGG_INSTANCES:
-        return []
-    max_single_role = eff_max_inst - 1
-    if eval_context.max_chips is None:
-        max_xp = max_single_role
-        max_yd = max_single_role
-    else:
-        max_xp = min(
-            max_single_role, max(1, eval_context.max_chips // pref.topology.num_chips)
-        )
-        max_yd = min(
-            max_single_role, max(1, eval_context.max_chips // dec.topology.num_chips)
-        )
     points: list[ParetoPoint] = []
-    for prefill_instances in range(1, max_xp + 1):
-        max_yd_for_xp = min(max_yd, eff_max_inst - prefill_instances)
-        for decode_instances in range(1, max_yd_for_xp + 1):
-            total_chips = (
-                prefill_instances * pref.topology.num_chips
-                + decode_instances * dec.topology.num_chips
-            )
-            if (
-                eval_context.max_chips is not None
-                and total_chips > eval_context.max_chips
-            ):
-                continue
-            point = _evaluate_disagg_instance_pair(
+    for prefill_instances, decode_instances, total_chips in ratio_pairs:
+        points.extend(
+            _evaluate_disagg_instance_pair(
                 eval_context,
                 dec,
                 pref,
@@ -3632,8 +3954,7 @@ def _search_disagg_instance_ratios(
                 ),
                 caches,
             )
-            if point is not None:
-                points.append(point)
+        )
     return points
 
 
@@ -3686,8 +4007,34 @@ def _resolve_solve_topologies(
     return topologies
 
 
-def _validate_solve_options(opts: SolveOptions) -> None:
-    """Validate SolveOptions numeric and enum invariants."""
+def _validate_topology_pins(
+    opts: SolveOptions,
+    *,
+    chip: ChipSpec | None = None,
+) -> None:
+    """Validate optional prefill/decode topology pins against known topologies."""
+    if opts.prefill_topology is None and opts.decode_topology is None:
+        return
+    known_topos = (
+        {topology_item.name for topology_item in opts.topologies}
+        if opts.topologies is not None
+        else (set(topologies_for_chip(chip)) if chip is not None else set(TOPOLOGIES))
+    )
+    for pin_name, pin_val in (
+        ("prefill_topology", opts.prefill_topology),
+        ("decode_topology", opts.decode_topology),
+    ):
+        if pin_val is not None and pin_val not in known_topos:
+            msg = f"Unknown {pin_name} {pin_val!r}; known: {sorted(known_topos)}"
+            raise ValueError(msg)
+
+
+def _validate_solve_options(
+    opts: SolveOptions,
+    *,
+    chip: ChipSpec | None = None,
+) -> None:
+    """Validate SolveOptions numeric, mode, and topology pin invariants."""
     if not math.isfinite(opts.hbm_reserve_gb) or opts.hbm_reserve_gb < 0.0:
         msg = f"hbm_reserve_gb must be finite and >= 0, got {opts.hbm_reserve_gb}"
         raise ValueError(msg)
@@ -3720,9 +4067,12 @@ def _validate_solve_options(opts: SolveOptions) -> None:
     if opts.max_instances is not None and opts.max_instances < 1:
         msg = f"max_instances must be >= 1, got {opts.max_instances}"
         raise ValueError(msg)
-    if opts.top_k is not None and opts.top_k < 1:
-        msg = f"top_k must be >= 1, got {opts.top_k}"
+    if opts.mode == "mixed" and (
+        opts.prefill_topology is not None or opts.pd_ratio is not None
+    ):
+        msg = "mode='mixed' cannot be combined with prefill_topology or pd_ratio"
         raise ValueError(msg)
+    _validate_topology_pins(opts, chip=chip)
 
 
 def _active_mode_min_ttft(
@@ -3788,12 +4138,34 @@ def _collect_warnings(
             f"INFEASIBLE_SLO: ttft_slo_ms={scenario.ttft_slo_ms:.2f} < "
             f"single-request prefill floor {min_req_ttft_ms:.2f} ms",
         )
+    if scenario.think_time_s is None and (
+        scenario.ttft_slo_ms is not None or _tpot_slo_applies(scenario)
+    ):
+        warnings.append(UNKNOWN_THINK_TIME_WARNING)
     if not ordered_candidates and not ctx.has_any_pool:
         warnings.append(NO_FEASIBLE_LAYOUT_WARNING)
     elif ordered_candidates and not any(point.slo_met for point in ordered_candidates):
-        warnings.append("SLO_UNMET: no feasible topology met both TTFT and TPOT bounds")
+        slo_parts: list[str] = []
+        if scenario.ttft_slo_ms is not None:
+            slo_parts.append("TTFT")
+        if _tpot_slo_applies(scenario):
+            slo_parts.append("TPOT")
+        slo_label = " and ".join(slo_parts) if slo_parts else "active"
+        any_not_ruled = any(
+            effective_slo_verdict(point) != SLO_VERDICT_RULED_OUT
+            for point in ordered_candidates
+        )
+        if any_not_ruled:
+            warnings.append(
+                f"SLO_UNMET: no feasible topology estimate met the {slo_label} SLO "
+                "(physical lower bounds remain feasible)"
+            )
+        else:
+            warnings.append(
+                f"SLO_UNMET: no feasible topology met the {slo_label} SLO bounds"
+            )
     elif not ordered_candidates and ctx.has_any_pool and not ctx.pools_meet_slo:
-        warnings.append("SLO_UNMET: no feasible pool met the active SLO bounds")
+        warnings.append("SLO_UNMET: no feasible pool estimate met the active SLOs")
     if ctx.disagg_pairs_skipped and ctx.has_any_pool:
         warnings.append(
             f"{DISAGG_PAIRS_NOT_EVALUATED_CODE}: disaggregated pool pairs were not "
@@ -3829,10 +4201,130 @@ def _pair_instance_cap_binds(
     """
     if not opts.include_pairs or opts.mode not in ("auto", "disagg"):
         return False
-    if opts.max_instances is not None or opts.max_chips is None or not topologies:
+    if (
+        opts.pd_ratio is not None
+        or opts.max_instances is not None
+        or opts.max_chips is None
+        or not topologies
+    ):
         return False
     min_chips = min(topology.num_chips for topology in topologies)
     return opts.max_chips // max(1, min_chips) > DEFAULT_MAX_INSTANCES
+
+
+def _build_pins(opts: SolveOptions) -> dict[str, object] | None:
+    """Validate and materialize optional prefill/decode topology and P:D pins."""
+    pins: dict[str, object] = {}
+    if opts.prefill_topology is not None:
+        pins["prefill_topology"] = opts.prefill_topology
+    if opts.decode_topology is not None:
+        pins["decode_topology"] = opts.decode_topology
+    if opts.pd_ratio is not None:
+        prefill_instances, decode_instances = opts.pd_ratio
+        if prefill_instances < 1 or decode_instances < 1:
+            msg = f"pd_ratio must contain positive ints, got {opts.pd_ratio}"
+            raise ValueError(msg)
+        pins["pd_ratio"] = f"{prefill_instances}:{decode_instances}"
+    return pins or None
+
+
+def _resolve_budget_max_chips(
+    opts: SolveOptions,
+    *,
+    chip: ChipSpec,
+) -> int | None:
+    """Resolve effective max_chips from explicit budget and complete disagg pins."""
+    if (
+        opts.pd_ratio is None
+        or opts.prefill_topology is None
+        or opts.decode_topology is None
+    ):
+        return opts.max_chips
+    topo_map = (
+        {topology_item.name: topology_item for topology_item in opts.topologies}
+        if opts.topologies is not None
+        else topologies_for_chip(chip)
+    )
+    if opts.prefill_topology not in topo_map or opts.decode_topology not in topo_map:
+        return opts.max_chips
+    prefill_instances, decode_instances = opts.pd_ratio
+    pinned_chips = (
+        prefill_instances * topo_map[opts.prefill_topology].num_chips
+        + decode_instances * topo_map[opts.decode_topology].num_chips
+    )
+    if opts.max_chips is not None and opts.max_chips != pinned_chips:
+        msg = (
+            f"max_chips={opts.max_chips} conflicts with pinned "
+            f"{prefill_instances}x{opts.prefill_topology} + "
+            f"{decode_instances}x{opts.decode_topology} "
+            f"({pinned_chips} chips)"
+        )
+        raise ValueError(msg)
+    return pinned_chips
+
+
+def _count_disagg_pair_grid(
+    eval_context: _SolveContext,
+    topologies: Sequence[SliceTopology],
+    conc_count: int,
+) -> int:
+    """Count legal disaggregated pair tuples before HBM filtering."""
+    total = 0
+    for d_topo in topologies:
+        if (
+            eval_context.decode_topology is not None
+            and d_topo.name != eval_context.decode_topology
+        ):
+            continue
+        d_count = sum(
+            len(_candidate_residual_parallels(eval_context.geometry, par))
+            for par in _candidate_decode_parallels(eval_context.geometry, d_topo)
+        )
+        for p_topo in topologies:
+            if (
+                eval_context.prefill_topology is not None
+                and p_topo.name != eval_context.prefill_topology
+            ):
+                continue
+            p_count = len(_candidate_prefill_parallels(eval_context.geometry, p_topo))
+            slots = _count_disagg_ratio_slots(eval_context, p_topo, d_topo)
+            total += p_count * d_count * slots * conc_count
+    return total
+
+
+def _count_disagg_enumerated(
+    eval_context: _SolveContext,
+    topologies: Sequence[SliceTopology],
+    *,
+    include_pairs: bool,
+) -> int:
+    """Count legal disaggregated (layout, concurrency) tuples before HBM filtering."""
+    if eval_context.mode not in ("auto", "disagg"):
+        return 0
+    conc_count = len(eval_context.scenario.concurrencies)
+    if include_pairs:
+        return _count_disagg_pair_grid(eval_context, topologies, conc_count)
+    if eval_context.mode != "disagg":
+        return 0
+    pool_total = 0
+    for topology in topologies:
+        if (
+            eval_context.prefill_topology is None
+            or topology.name == eval_context.prefill_topology
+        ):
+            pool_total += (
+                len(_candidate_prefill_parallels(eval_context.geometry, topology))
+                * conc_count
+            )
+        if (
+            eval_context.decode_topology is None
+            or topology.name == eval_context.decode_topology
+        ):
+            pool_total += (
+                len(_candidate_decode_parallels(eval_context.geometry, topology))
+                * conc_count
+            )
+    return pool_total
 
 
 def solve_serving_plan(
@@ -3844,20 +4336,37 @@ def solve_serving_plan(
 ) -> ServingPlan:
     """Evaluate all physics-legal layouts, mark Pareto members, and order per pool."""
     opts = options or SolveOptions()
-    _validate_solve_options(opts)
-    topos = _resolve_solve_topologies(opts, chip=chip)
-    if opts.hbm_utilization < 1.0:
-        hbm_limit_b = float(chip.hbm_bytes) * opts.hbm_utilization
+    _validate_solve_options(opts, chip=chip)
+    pins = _build_pins(opts)
+    eff_max_chips = _resolve_budget_max_chips(opts, chip=chip)
+    eff_opts = (
+        replace(opts, max_chips=eff_max_chips)
+        if eff_max_chips != opts.max_chips
+        else opts
+    )
+    topos = _resolve_solve_topologies(eff_opts, chip=chip)
+    if eff_opts.hbm_utilization < 1.0:
+        hbm_limit_b = float(chip.hbm_bytes) * eff_opts.hbm_utilization
         effective_reserve_gb = (
-            float(chip.hbm_bytes) * (1.0 - opts.hbm_utilization) / UNIT_GIGA
+            float(chip.hbm_bytes) * (1.0 - eff_opts.hbm_utilization) / UNIT_GIGA
+        )
+        hbm_limit_source: Literal["default", "reserve_gb", "utilization"] = (
+            "utilization"
         )
     else:
-        hbm_limit_b = max(0.0, float(chip.hbm_bytes) - opts.hbm_reserve_gb * UNIT_GIGA)
-        effective_reserve_gb = opts.hbm_reserve_gb
+        hbm_limit_b = max(
+            0.0, float(chip.hbm_bytes) - eff_opts.hbm_reserve_gb * UNIT_GIGA
+        )
+        effective_reserve_gb = eff_opts.hbm_reserve_gb
+        hbm_limit_source = (
+            "reserve_gb"
+            if eff_opts.hbm_reserve_gb != DEFAULT_HBM_RESERVE_GB
+            else "default"
+        )
     effective_utilization = (
         hbm_limit_b / float(chip.hbm_bytes)
         if chip.hbm_bytes > 0
-        else opts.hbm_utilization
+        else eff_opts.hbm_utilization
     )
     effective_accept_len = max(1.0, scenario.accept_len)
     spec_k = (
@@ -3872,15 +4381,16 @@ def solve_serving_plan(
     ctx_full = scenario.isl + scenario.osl
     eff_isl = max(1, math.ceil((1.0 - scenario.prefix_hit_rate) * scenario.isl))
     n_chunks = max(1, math.ceil(eff_isl / max(1, scenario.prefill_chunk)))
+    should_eval_pairs = eff_opts.include_pairs or eff_opts.pd_ratio is not None
 
     eval_context = _SolveContext(
         geometry=geometry,
         dtypes=dtypes,
         chip=chip,
         scenario=scenario,
-        mode=opts.mode,
-        max_chips=opts.max_chips,
-        max_instances=opts.max_instances,
+        mode=eff_opts.mode,
+        max_chips=eff_opts.max_chips,
+        max_instances=eff_opts.max_instances,
         hbm_reserve_gb=effective_reserve_gb,
         hbm_limit_b=hbm_limit_b,
         hbm_limit_gb=hbm_limit_b / UNIT_GIGA,
@@ -3892,13 +4402,20 @@ def solve_serving_plan(
         n_chunks=n_chunks,
         c_max=max(scenario.concurrencies),
         shared_prefix_tokens=round(scenario.prefix_hit_rate * scenario.isl),
-        collective_latency_s=opts.collective_latency_s,
-        sort_by=opts.sort_by,
+        collective_latency_s=eff_opts.collective_latency_s,
+        sort_by=eff_opts.sort_by,
+        prefill_topology=eff_opts.prefill_topology,
+        decode_topology=eff_opts.decode_topology,
+        pd_ratio=eff_opts.pd_ratio,
+    )
+    core_grid = _count_core_grid(eval_context, topos, include_pairs=should_eval_pairs)
+    eval_context.enumerated += _count_disagg_enumerated(
+        eval_context, topos, include_pairs=should_eval_pairs
     )
 
     prefill_options, min_prefill_ttft_ms = (
         _find_prefill_options(eval_context, topos)
-        if opts.mode in ("auto", "disagg")
+        if eff_opts.mode in ("auto", "disagg")
         else ([], math.inf)
     )
     mixed_candidates, min_c1_tpot_ms, min_mixed_ttft_ms = _evaluate_mixed_candidates(
@@ -3906,28 +4423,28 @@ def solve_serving_plan(
     )
     decode_states = (
         _build_decode_pool_states(eval_context, topos)
-        if opts.mode in ("auto", "disagg")
+        if eff_opts.mode in ("auto", "disagg")
         else []
     )
     prefill_pools = _order_and_mark_pool_records(
         _build_prefill_pool_records(eval_context, prefill_options),
-        opts.sort_by,
-        opts.top_k,
+        eff_opts.sort_by,
+        scenario=eval_context.scenario,
     )
     decode_pools = _order_and_mark_pool_records(
         _build_decode_pool_records(eval_context, decode_states),
-        opts.sort_by,
-        opts.top_k,
+        eff_opts.sort_by,
+        scenario=eval_context.scenario,
     )
     disagg_candidates = (
         _evaluate_disaggregated_candidates(eval_context, decode_states, prefill_options)
-        if opts.include_pairs
+        if should_eval_pairs
         else []
     )
+    all_candidates = mixed_candidates + disagg_candidates
     ordered_candidates, frontier = _order_and_mark_candidates(
-        mixed_candidates + disagg_candidates,
-        opts.sort_by,
-        opts.top_k,
+        all_candidates,
+        eff_opts.sort_by,
     )
     decode_required = scenario.osl > 1
     decode_pools_ok = not decode_required or (
@@ -3944,35 +4461,66 @@ def solve_serving_plan(
         scenario,
         (
             min_c1_tpot_ms,
-            _active_mode_min_ttft(opts.mode, min_prefill_ttft_ms, min_mixed_ttft_ms),
+            _active_mode_min_ttft(
+                eff_opts.mode, min_prefill_ttft_ms, min_mixed_ttft_ms
+            ),
         ),
         ordered_candidates,
         _WarningPoolContext(
             has_any_pool=has_feasible_pools,
             pools_meet_slo=pools_meet_slo,
-            disagg_pairs_skipped=opts.mode in ("auto", "disagg")
-            and not opts.include_pairs,
-            disagg_pairs_budget_empty=opts.mode in ("auto", "disagg")
-            and opts.include_pairs
-            and not disagg_candidates
-            and has_feasible_pools,
-            pair_instances_capped=_pair_instance_cap_binds(opts, topos),
+            disagg_pairs_skipped=(
+                eff_opts.mode in ("auto", "disagg") and not should_eval_pairs
+            ),
+            disagg_pairs_budget_empty=(
+                eff_opts.mode in ("auto", "disagg")
+                and should_eval_pairs
+                and not disagg_candidates
+                and has_feasible_pools
+            ),
+            pair_instances_capped=_pair_instance_cap_binds(eff_opts, topos),
         ),
     )
     slo_met_candidates = [point for point in ordered_candidates if point.slo_met]
     recommended = (
         min(
             slo_met_candidates,
-            key=lambda point: _candidate_sort_key(point, opts.sort_by),
+            key=lambda point: _candidate_sort_key(point, eff_opts.sort_by),
         )
         if slo_met_candidates
         else None
+    )
+    pairs_evaluated = not (eff_opts.mode == "disagg" and not should_eval_pairs)
+    if pairs_evaluated:
+        search_stats = SearchStats(
+            enumerated=eval_context.enumerated,
+            hbm_fit=eval_context.hbm_fit,
+            slo_met=sum(1 for point in all_candidates if point.slo_met),
+            frontier=len(frontier),
+            core_grid=max(core_grid, eval_context.enumerated),
+            pairs_evaluated=True,
+        )
+    else:
+        pool_records = (*prefill_pools, *decode_pools)
+        search_stats = SearchStats(
+            enumerated=eval_context.enumerated,
+            hbm_fit=len(pool_records),
+            slo_met=sum(1 for record in pool_records if record.slo_met),
+            frontier=sum(1 for record in pool_records if record.is_pareto),
+            core_grid=max(core_grid, eval_context.enumerated),
+            pairs_evaluated=False,
+        )
+    budget_val = eff_max_chips if eff_max_chips is not None else 0
+    budget_source = (
+        "flag"
+        if opts.max_chips is not None
+        else ("pins" if eff_max_chips is not None else "max_instances")
     )
     return ServingPlan(
         model_layers=geometry.num_layers,
         chip=chip.name,
         scenario=scenario,
-        mode=opts.mode,
+        mode=eff_opts.mode,
         recommended=recommended,
         frontier=frontier,
         warnings=warnings,
@@ -3980,9 +4528,16 @@ def solve_serving_plan(
         prefill_pools=prefill_pools,
         decode_pools=decode_pools,
         hbm_reserve_gb=effective_reserve_gb,
-        collective_latency_s=opts.collective_latency_s,
+        collective_latency_s=eff_opts.collective_latency_s,
         spec_k=spec_k,
-        sort_by=opts.sort_by,
+        sort_by=eff_opts.sort_by,
         model_id=geometry.model_id,
         hbm_utilization=effective_utilization,
+        hbm_limit_source=hbm_limit_source,
+        search=search_stats,
+        has_moe=geometry.num_experts > 0,
+        budget=budget_val,
+        budget_source=budget_source,
+        max_instances=eff_opts.max_instances,
+        pins=pins,
     )
