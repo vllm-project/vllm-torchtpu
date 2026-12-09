@@ -16,8 +16,8 @@
 Every profile pins every slot of `variants.VARIANTS`. `DEFAULT_PROFILE` is
 the proven-best served recipe (the AgentX curve: TP8, EP, DCP 2 / 4 / 8,
 DSpark); `vllm serve` uses it with no extra flags. Pick another one with
-``--additional-config '{"model_plan": {"profile": "<name>"}}'``; the AgentX
-c32 / c48 / c64 points (DCP 4) serve `agentx-int4` with --kv-cache-dtype fp8.
+``--additional-config '{"model_plan": {"profile": "<name>"}}'``. 4-bit MSA
+caches come from --kv-cache-dtype int4_per_token_head, not from a profile.
 """
 
 DEFAULT_PROFILE = "agentx"
@@ -32,9 +32,6 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "spec_verify": ("fused", "unfused"),
         "msa_cache": ("kv_cache_dtype",),
     },
-    # agentx with 4-bit MSA caches (needs --kv-cache-dtype fp8: the DSpark
-    # draft's KV stays fp8). Served at c32 / c48 / c64 with DCP 4 and KV
-    # offload; c4 / c16 (DCP 2) keep fp8 MSA caches (agentx).
     # The served c4 point (agentx with the c4 settings,
     # `settings.PROFILE_SETTINGS["agentx-c4"]`).
     "agentx-c4": {
@@ -44,6 +41,9 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "spec_verify": ("fused", "unfused"),
         "msa_cache": ("kv_cache_dtype",),
     },
+    # agentx with the `msa_cache` slot at int4. No model code reads that
+    # slot: the MSA caches follow --kv-cache-dtype (int4_per_token_head for
+    # 4-bit), so this profile runs as agentx.
     "agentx-int4": {
         "model": ("msa_sparse",),
         "draft": ("dspark",),

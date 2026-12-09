@@ -51,7 +51,9 @@ configs run it:
   settings are `settings.SERVED`).
 - c4: the same without KV offload and
   `--additional-config '{"model_plan": {"profile": "agentx-c4"}}'`.
-- `agentx-int4` keeps 4-bit MSA caches under `--kv-cache-dtype fp8`.
+- 4-bit MSA caches come from `--kv-cache-dtype int4_per_token_head` (the
+  DSpark draft's KV stays fp8). The `agentx-int4` profile only picks the
+  plan's `msa_cache` slot, which no model code reads.
 
 Tests: `tests/models/minimax_m3/experimental/` (microbenchmarks under
 `benchmarks/`).
