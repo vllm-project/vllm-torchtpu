@@ -127,7 +127,12 @@ def rotated_fn(mesh, kind: str, places):
         if not rotated_collectives.reduce_scatter_supports(chunk, x.shape[1]):
             return scatter_rows(x, axis)
         return rotated_collectives.reduce_scatter_chunks(
-            x, rank, jnp.asarray(table), axis=axis, chunk=chunk
+            x,
+            rank,
+            jnp.asarray(table),
+            axis=axis,
+            chunk=chunk,
+            fast=envs.TPU_PREFILL_ROTATED_RS_FAST,
         )
 
     def gather(x, rank):
@@ -329,7 +334,12 @@ def fused_projection_fn(mesh, places):
             partial = xla_quantized_matmul(x, w_q, w_s)
             if rotated_collectives.reduce_scatter_supports(chunk, partial.shape[1]):
                 return rotated_collectives.reduce_scatter_chunks(
-                    partial, rank, jnp.asarray(table), axis=axis, chunk=chunk
+                    partial,
+                    rank,
+                    jnp.asarray(table),
+                    axis=axis,
+                    chunk=chunk,
+                    fast=envs.TPU_PREFILL_ROTATED_RS_FAST,
                 )
             return scatter_rows(partial, axis)
         x_q, x_scale = quantize_tensor(x, w_q.dtype)

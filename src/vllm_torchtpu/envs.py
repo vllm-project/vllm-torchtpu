@@ -352,6 +352,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_MOE_PREFILL_GATHER_ONCE: bool = False
     TPU_MOE_PREFILL_ROTATED_COLLECTIVES: bool = False
+    TPU_PREFILL_ROTATED_RS_FAST: bool = False
     TPU_MOE_PREFILL_COMBINE_SCATTER: bool = False
     TPU_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_PREFILL_LATENT_NORMS_LOCAL: bool = False
@@ -2597,6 +2598,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # XLA's one ring. The all-gather is bitwise; the reduce-scatter adds the
     # same bf16 terms in another order.
     "TPU_PREFILL_ROTATED_COLLECTIVES": env_bool("TPU_PREFILL_ROTATED_COLLECTIVES"),
+    # With TPU_MOE_PREFILL_ROTATED_COLLECTIVES / TPU_PREFILL_ROTATED_COLLECTIVES:
+    # run rotated_collectives.reduce_scatter with VMEM-staged contiguous [r, H]
+    # HBM loads overlapping the entry barrier and mate ICI transfers, then eager
+    # halving-doubling in fast order (falls back to default when VMEM exceeds
+    # 54 MiB). Bit-identical to the default schedule. Default off.
+    "TPU_PREFILL_ROTATED_RS_FAST": env_bool("TPU_PREFILL_ROTATED_RS_FAST"),
     # With TPU_PREFILL_SEQ_PARALLEL: the q and kv latent RMSNorms run on each
     # core's rows before the latents' all-gather instead of on every row after
     # it (1/16 of the rows per core); the norm works on each row alone.
