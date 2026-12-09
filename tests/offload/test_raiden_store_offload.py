@@ -5595,7 +5595,7 @@ class TestResolveDivergentLocalHit(unittest.TestCase):
         starts: list[int] = []
 
         def lookup(status, max_num_new_tokens=None):
-            # A real lookup records an event; the quiet probe must swallow it.
+            # A real lookup records its hits; the probe leaves that to it.
             sched._events_tracker.record_lookup(status)
             start = status.num_locally_computed_tokens
             starts.append(start)
@@ -5644,7 +5644,9 @@ class TestResolveDivergentLocalHit(unittest.TestCase):
                     self._resolve(sched, num_local, num_reconciled), expected
                 )
                 self.assertEqual(seen, starts)
-                sched._events_tracker.record_lookup.assert_not_called()
+                self.assertEqual(
+                    sched._events_tracker.record_lookup.call_count, len(starts)
+                )
                 sched._req_status["r"].update_offload_keys.assert_called_once()
 
     def test_the_probes_hold_the_manager_outside_the_step_region(self):
