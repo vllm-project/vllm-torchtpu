@@ -46,7 +46,6 @@ graph only), see ``DSparkProposer.load_model``.
 
 from __future__ import annotations
 
-import collections
 from typing import NamedTuple
 
 import numpy as np
@@ -54,6 +53,7 @@ import torch
 from vllm.config import VllmConfig
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs, sample_draft_tokens
@@ -113,12 +113,6 @@ class DSparkProposer(DFlashProposer):
         # (temperatures [rows, 1], uniform [K, rows, vocab]) for the next
         # draft forward, built by `_prepare_draft_sampling`.
         self._pending_sampling_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
-        # Host tensors whose non-blocking uploads may still be in flight: a
-        # `.to(device, non_blocking=True)` keeps reading the host memory until
-        # the transfer completes, so a temporary that dies at function return
-        # uploads garbage once the device queue is deep (async scheduling).
-        # Held for a few steps, like the runner's `_h2d_reuse`.
-        self._host_keepalive: collections.deque = collections.deque(maxlen=8)
         # (draft logits [rows * block, vocab], input_ids) from
         # `_run_draft_forward`, consumed by `_finish_draft_forward`
         # (probabilistic path).
@@ -348,8 +342,7 @@ class DSparkProposer(DFlashProposer):
             temps_cpu[:n] = runner.input_batch.temperature_cpu_tensor[
                 start : start + n
             ].to(torch.float32)
-        temperatures = temps_cpu.unsqueeze(1).to(runner.device, non_blocking=True)
-        self._host_keepalive.append(temps_cpu)
+        temperatures = stage_h2d_upload(runner, temps_cpu.unsqueeze(1))
         get_generator = getattr(runner, "_get_sampling_generator", None)
         generator = get_generator() if get_generator is not None else None
         uniform = torch.rand(
@@ -406,10 +399,7 @@ class DSparkProposer(DFlashProposer):
         else:
             source = torch.cat(self._draft_probs, dim=0)
         source = source.reshape(-1, source.shape[-1])
-        index_host = torch.from_numpy(index)
-        index_device = index_host.to(source.device, non_blocking=True)
-        self._host_keepalive.append(index_host)
-        return source[index_device]
+        return source[stage_h2d_upload(self.runner, torch.from_numpy(index))]
 
     @tpu_compile
     def _dflash_forward_logits(

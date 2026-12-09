@@ -191,6 +191,9 @@ def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False):
         temperature_cpu_tensor=torch.full((num_reqs,), 0.5),
         all_greedy=all_greedy,
     )
+    # What stage_h2d_upload touches on the runner.
+    p.runner._registered_h2d_sources = set()
+    p.runner._unfenced_h2d_sources = []
     del p.runner._get_sampling_generator  # MagicMock: no device generator
     return p
 
@@ -231,8 +234,10 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
         out = p._finish_draft_forward(out, chunk)
         assert out.shape == (rows, K)
         assert p._pending_sampling_inputs is None
-    # The host side of each non-blocking upload stays referenced.
-    assert len(p._host_keepalive) == 2
+    # Each chunk's temperature upload holds its host source until the
+    # runner's next input-staging fence.
+    staged = [host for host, _ in p.runner._unfenced_h2d_sources]
+    assert [h.squeeze(1).tolist() for h in staged] == [[0.5, 0.5, 0.0, 0.0], [0.5, 0.0]]
 
     # Live rows carry the request temperature, padding rows draft greedily;
     # the noise is [K, rows, V] so every Markov step reads a contiguous slice.
@@ -248,6 +253,9 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
     expected = flat[[4 * K + 0, 4 * K + 1, 1 * K + 0, 1 * K + 1, 1 * K + 2]]
     assert torch.equal(q[:5], expected)
     assert q.shape == (8, V)
+    # So does the q index upload.
+    index_host = p.runner._unfenced_h2d_sources[-1][0]
+    assert index_host.tolist()[:5] == [4 * K, 4 * K + 1, K, K + 1, K + 2]
     # A request this proposer did not draft disables q for the chunk.
     assert p.gather_draft_probs(["r9"], np.array([1]), 4) is None
     assert p.gather_draft_probs(["r0"], np.array([0]), 4) is None
