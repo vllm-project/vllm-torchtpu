@@ -63,13 +63,14 @@ def _side(**inputs):
         "key": "K1",
         "inputs": base,
         "outputs": ["dr.drafts", "ex.meta"],
-        "out_avals": [[[R, 3], "int32"], [[8, 128], "int32"]],
+        # Global avals: the 8 ranks' blocks on dim 0.
+        "out_avals": [[[8 * R, 3], "int32"], [[64, 128], "int32"]],
         "roles": {"w13:draft#0": ["expert", [6, "w13"]]},
     }
 
 
 def test_call_form_binds_each_argument_by_role():
-    ops, outs = wd.slots_of(_side())
+    ops, outs = wd.slots_of(_side(), 8)
     by = {o.name: o for o in ops}
     assert by["out.streams"].role == "carried" and by["dr.last"].role == "seed"
     assert by["dqsa_fill_pairs"].what == "draft_kv"
@@ -100,24 +101,62 @@ def test_call_form_refuses_what_the_engine_cannot_bind(arg, role, why):
         {"arg": arg, "role": role, "operands": [arg], "shape": [1], "dtype": "int32"}
     )
     with pytest.raises(wd.W0DraftsError, match=why):
-        wd.slots_of(side)
+        wd.slots_of(side, 8)
 
 
 def test_call_form_refuses_an_expert_without_its_layer():
     side = _side()
     side["roles"] = {}
     with pytest.raises(wd.W0DraftsError, match="without its model layer"):
-        wd.slots_of(side)
+        wd.slots_of(side, 8)
 
 
-def test_pairing_with_part_0():
-    part0 = {"inputs": {k: v for k, v in _side()["inputs"].items() if k != "part0_key"}}
-    assert wd.check_pairing(_side(), part0, "K0") == []
+def test_pairing_with_part_0_at_the_laid_rev():
+    assert wd.check_pairing(_side(), "K0", "abc") == []
+    assert wd.check_pairing(_side(), "K0", None) == []
     assert (
-        "pairs with part 0 'K0', not 'K9'" in wd.check_pairing(_side(), part0, "K9")[0]
+        "pairs with part 0 'K0', not 'K9'" in wd.check_pairing(_side(), "K9", "abc")[0]
     )
-    bad = wd.check_pairing(_side(libtpu="0.0.49"), part0, "K0")
-    assert bad == ["libtpu: '0.0.49', part 0's '0.0.50'"]
+    assert wd.check_pairing(_side(rev="def"), "K0", "abc") == [
+        "stored at rev 'def', the program file lays 'abc'"
+    ]
+
+
+def test_outputs_a_rank_from_the_global_avals():
+    side = _side()
+    side["out_avals"][0] = [[8 * R + 1, 3], "int32"]
+    with pytest.raises(wd.W0DraftsError, match="not 8 blocks"):
+        wd.slots_of(side, 8)
+
+
+def test_snapshot_imports_the_parts_package_and_puts_part_0s_back(tmp_path):
+    import sys
+
+    for rev in ("p0", "p1"):
+        pkg = tmp_path / rev / "bottomup"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text(f"REV = {rev!r}\n")
+    sys.path.insert(0, str(tmp_path / "p0"))
+    held = {n: m for n, m in sys.modules.items() if n.split(".")[0] == "bottomup"}
+    for n in held:
+        del sys.modules[n]
+    try:
+        import bottomup
+
+        assert bottomup.REV == "p0"
+        with wd.snapshot(str(tmp_path / "p1")):
+            import bottomup as b1
+
+            assert b1.REV == "p1"
+        import bottomup as b0
+
+        assert b0.REV == "p0" and b0 is bottomup
+        assert str(tmp_path / "p1") not in sys.path
+    finally:
+        sys.path.remove(str(tmp_path / "p0"))
+        for n in [n for n in sys.modules if n.split(".")[0] == "bottomup"]:
+            del sys.modules[n]
+        sys.modules.update(held)
 
 
 def _program(tmp_path, packs=True):
@@ -322,10 +361,11 @@ def test_load_refuses_a_part_not_paired_or_keyed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wp, "libtpu_flags", lambda: [])
     part0 = SimpleNamespace(
-        side={"inputs": {k: v for k, v in side["inputs"].items() if k != "part0_key"}},
-        spec=SimpleNamespace(export_key="K0"),
+        spec=SimpleNamespace(export_key="K0"), ranks=list(range(8)), rank_order=()
     )
     assert wd.DraftsProgram.load(str(path), part0).key == "K1"
+    with pytest.raises(wd.W0DraftsError, match="lays 'zzz'"):
+        wd.DraftsProgram.load(str(path), part0, rev="zzz")
     part0.spec = SimpleNamespace(export_key="K2")
     with pytest.raises(wd.W0DraftsError, match="pairs with part 0"):
         wd.DraftsProgram.load(str(path), part0)

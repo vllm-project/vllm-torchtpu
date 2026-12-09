@@ -5,8 +5,12 @@ of a W0-served step, in place of the stock drafter
 (``Eagle3Proposer.propose``).
 
 The program file's ``drafts_module`` names the part's sidecar (``<key1>.json``
-beside ``<key1>.mlirbc``, Compare's ``draft_serve.DraftServe`` stored at part
-0's rev, its inputs naming part 0's key). Its call form binds by role:
+beside ``<key1>.mlirbc``, Compare's ``draft_serve.DraftServe``, its inputs
+naming part 0's key) and ``drafts_root`` / ``drafts_rev`` the laid snapshot
+it was stored at, which may be another rev than part 0's: Compare's code of
+the part (its key, its packer, its process settings) is imported from that
+snapshot alone, part 0's package staying in place outside those calls
+(``snapshot``). Its call form binds by role:
 
     carried   part 0's outputs of the same step, as the step model returned
               them: ``out.streams`` (the streams before the last mix) and
@@ -41,10 +45,12 @@ interchange step to step.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib
 import json
 import os
+import sys
 from typing import Any
 
 import numpy as np
@@ -80,8 +86,6 @@ ROLES = (
     "plant",
     "zero",
 )
-# The stored key's process fields the part must share with part 0's.
-SAME_AS_PART0 = ("rev", "jax", "jaxlib", "libtpu", "fori_patch", "cmp_target_hardware")
 PART0_KEY = "part0_key"
 
 
@@ -107,10 +111,34 @@ class DraftOps:
     uploaded: int
 
 
-def slots_of(side: dict) -> tuple[tuple[DraftSlot, ...], tuple[DraftSlot, ...]]:
-    """The call form's arguments and the outputs as slots, each argument's
-    ``what`` by its name (step and bind inputs) or its role detail (an
-    expert's [model layer, prefix] as "layer:prefix")."""
+@contextlib.contextmanager
+def snapshot(root: str | None):
+    """``bottomup`` imported from the laid snapshot ``root`` while inside
+    (None: the package in place); the package in place before is put back
+    on leaving, so part 0's objects keep the code they were made with."""
+    if root is None:
+        yield
+        return
+    held = {n: m for n, m in sys.modules.items() if n.split(".")[0] == "bottomup"}
+    for n in held:
+        del sys.modules[n]
+    sys.path.insert(0, root)
+    try:
+        yield
+    finally:
+        for n in [n for n in sys.modules if n.split(".")[0] == "bottomup"]:
+            del sys.modules[n]
+        sys.modules.update(held)
+        sys.path.remove(root)
+
+
+def slots_of(
+    side: dict, ranks: int
+) -> tuple[tuple[DraftSlot, ...], tuple[DraftSlot, ...]]:
+    """The call form's arguments and the outputs as slots (an output's shape
+    a rank: the sidecar's ``out_avals`` hold the ``ranks`` blocks on dim 0),
+    each argument's ``what`` by its name (step and bind inputs) or its role
+    detail (an expert's [model layer, prefix] as "layer:prefix")."""
     from vllm_torchtpu.runner.w0_program import torch_dtype
 
     roles = side.get("roles") or {}
@@ -150,10 +178,11 @@ def slots_of(side: dict) -> tuple[tuple[DraftSlot, ...], tuple[DraftSlot, ...]]:
     for (shape, dtype), name in zip(side["out_avals"], side["outputs"]):
         if name not in OUTPUTS:
             bad.append(f"output {name}")
+        if int(shape[0]) % ranks:
+            bad.append(f"output {name} {shape} is not {ranks} blocks on dim 0")
+        local = (int(shape[0]) // ranks, *(int(d) for d in shape[1:]))
         outs.append(
-            DraftSlot(
-                str(name), OUTPUTS.get(name, ""), tuple(shape), torch_dtype(str(dtype))
-            )
+            DraftSlot(str(name), OUTPUTS.get(name, ""), local, torch_dtype(str(dtype)))
         )
     if bad:
         raise W0DraftsError(
@@ -162,17 +191,19 @@ def slots_of(side: dict) -> tuple[tuple[DraftSlot, ...], tuple[DraftSlot, ...]]:
     return tuple(args), tuple(outs)
 
 
-def check_pairing(side: dict, part0_side: dict, part0_key: str) -> list[str]:
-    """Why the drafts part is not part 0's pair: its key names another part
-    0, or a process field (rev, versions, fori patch, target) differs from
-    part 0's stored key, which the load checked against this process."""
-    mine, theirs = side["inputs"], part0_side["inputs"]
+def check_pairing(side: dict, part0_key: str, rev: str | None) -> list[str]:
+    """Why the drafts part is not part 0's pair at the snapshot laid for it:
+    its key names another part 0, or it was stored at another rev than the
+    program file's ``drafts_rev`` (None: part 0's snapshot, not checked
+    here)."""
+    mine = side["inputs"]
     bad = []
     if str(mine.get(PART0_KEY)) != str(part0_key):
         bad.append(f"it pairs with part 0 {mine.get(PART0_KEY)!r}, not {part0_key!r}")
-    for f in SAME_AS_PART0:
-        if mine.get(f) != theirs.get(f):
-            bad.append(f"{f}: {mine.get(f)!r}, part 0's {theirs.get(f)!r}")
+    if rev is not None and not (
+        str(mine.get("rev", "")).startswith(rev) or rev.startswith(str(mine.get("rev")))
+    ):
+        bad.append(f"stored at rev {mine.get('rev')!r}, the program file lays {rev!r}")
     return bad
 
 
@@ -180,15 +211,24 @@ class DraftsProgram:
     """The stored drafts part bound by its call form (module docstring)."""
 
     def __init__(
-        self, side: dict, module: str, part0: Any, ss: Any, path: str = ""
+        self,
+        side: dict,
+        module: str,
+        part0: Any,
+        ss: Any,
+        path: str = "",
+        root: str | None = None,
     ) -> None:
         self.side = side
         self.path = path
         self.module = module
         self.part0 = part0
         self.ss = ss
+        self.root = root
+        self.ranks = len(part0.ranks)
         self.key = str(side["key"])
-        self.operands, self.outputs = slots_of(side)
+        self.operands, self.outputs = slots_of(side, self.ranks)
+        self.settings_report: list = []
         self.reshapes: dict[str, tuple[int, ...]] = {}
         self.bitcasts = {
             c["arg"]: str(c["dtype"])
@@ -198,19 +238,58 @@ class DraftsProgram:
         self.meta_caps = side.get("meta_caps")
 
     @classmethod
-    def load(cls, path: str, part0: Any) -> DraftsProgram:
-        """The part from its sidecar ``path``: its key from its own inputs,
-        paired with the bound part 0 (``check_pairing``), its flags the
-        process's, its module and static packs present."""
-        from vllm_torchtpu.runner.w0_program import effective_flags, libtpu_flags
+    def load(
+        cls, path: str, part0: Any, root: str | None = None, rev: str | None = None
+    ) -> DraftsProgram:
+        """The part from its sidecar ``path``, Compare's code from the snapshot
+        ``root`` laid at ``rev`` (None: part 0's): its key from its own
+        inputs, paired with the bound part 0 (``check_pairing``), its flags
+        the process's, its process settings against the process's (a "run"
+        setting that differs refuses, as part 0's), its module present."""
+        from vllm_torchtpu.runner.w0_program import (
+            effective_flags,
+            libtpu_flags,
+            rev_of_root,
+            torch_tpu_version,
+        )
 
         with open(path) as fh:
             side = json.load(fh)
-        ss = importlib.import_module("bottomup.compose.step_serve")
+        bad = []
+        if root is not None:
+            laid = rev_of_root(root)
+            if (
+                laid is not None
+                and rev is not None
+                and not (laid.startswith(rev) or rev.startswith(laid))
+            ):
+                bad.append(f"{root}: REV {laid!r}, the program file names {rev!r}")
         key = side["key"]
-        if ss.export_key(side["inputs"]) != key:
-            raise W0DraftsError(f"{path}: key {key} is not export_key of its inputs")
-        bad = check_pairing(side, part0.side, part0.spec.export_key)
+        with snapshot(root):
+            ss = importlib.import_module("bottomup.compose.step_serve")
+            if ss.export_key(side["inputs"]) != key:
+                raise W0DraftsError(
+                    f"{path}: key {key} is not export_key of its inputs"
+                )
+            report = []
+            if "process" in side["inputs"] and hasattr(ss, "compare_settings"):
+                engine = ss.process_settings(
+                    " ".join(libtpu_flags()),
+                    list(part0.rank_order),
+                    torch_tpu=torch_tpu_version(),
+                )
+                report = ss.compare_settings(side["inputs"]["process"], engine)
+        bad += check_pairing(side, part0.spec.export_key, rev)
+        run = [d for d in report if d["effect"] == "run"]
+        if run:
+            bad.append(
+                "process settings: "
+                + "; ".join(
+                    f"{d['setting']} the process's {d['engine']!r}, the part's "
+                    f"{d['stored']!r}"
+                    for d in run
+                )
+            )
         flags = effective_flags(side["inputs"].get("flags") or [])
         if flags != libtpu_flags():
             bad.append(
@@ -225,7 +304,9 @@ class DraftsProgram:
             raise W0DraftsError(
                 f"the drafts part {key} ({path}) is refused: " + "; ".join(bad)
             )
-        return cls(side, module, part0, ss, path)
+        prog = cls(side, module, part0, ss, path, root)
+        prog.settings_report = report
+        return prog
 
     def names(self, role: str) -> tuple[str, ...]:
         return tuple(o.name for o in self.operands if o.role == role)
@@ -292,23 +373,20 @@ class DraftsProgram:
     def weights(self, rank: int, get: Any) -> dict[str, np.ndarray]:
         """The packed weights from Compare's packer over the engine's tensors
         (``DraftServe.weights``) at the program rank of TP rank ``rank``."""
-        ds_mod = importlib.import_module("bottomup.compose.draft_serve")
-        serve = self.part0.serve
-        cls = ds_mod.DraftServe
-        if not hasattr(cls, "weights"):
-            raise W0DraftsError(
-                "the snapshot's DraftServe packs no weights from the engine's tensors"
-            )
         kw = {}
-        root = os.environ.get("TPU_MK_PROGRAM_ROOT")
-        if root:
-            kw["root"] = root
-        ranks = len(self.part0.ranks)
-        if hasattr(cls, "declared"):
-            ds = cls.declared(serve.cfg, ranks=ranks, stored=self.path, **kw)
-        else:
-            ds = cls(serve.cfg, ranks=ranks, declared=True, **kw)
-        return ds.weights(self.part0.ranks[rank], get)
+        ws = os.environ.get("TPU_MK_PROGRAM_ROOT")
+        if ws:
+            kw["root"] = ws
+        cfg = self.side["inputs"]["config"]
+        with snapshot(self.root):
+            cls = importlib.import_module("bottomup.compose.draft_serve").DraftServe
+            if not hasattr(cls, "weights") or not hasattr(cls, "declared"):
+                raise W0DraftsError(
+                    "the snapshot's DraftServe packs no weights from the engine's "
+                    "tensors"
+                )
+            ds = cls.declared(cfg, ranks=self.ranks, stored=self.path, **kw)
+            return ds.weights(self.part0.ranks[rank], get)
 
     def bind_arrays(
         self, rope: np.ndarray, scales: tuple[float, float]
@@ -331,8 +409,10 @@ class DraftsProgram:
                     f"{o.name}: the engine's rotary rows {r.shape}, the part reads "
                     f"{positions} positions of rotary dim {rot}"
                 )
-            fk = importlib.import_module("bottomup.templates.qsa_fillk")
-            out[o.name] = np.asarray(fk.packed_rope(r[:positions], rot), np.float32)
+            with snapshot(self.root):
+                fk = importlib.import_module("bottomup.templates.qsa_fillk")
+                rows = fk.packed_rope(r[:positions], rot)
+            out[o.name] = np.asarray(rows, np.float32)
         return out
 
     def jax_fn(self, mesh: Any, axis: str):
@@ -343,7 +423,7 @@ class DraftsProgram:
 
         from vllm_torchtpu.runner.w0_program import stored_call
 
-        ranks = len(self.part0.ranks)
+        ranks = self.ranks
         call = stored_call(self.module, self.side, axis, ranks)
         names = [o.name for o in self.operands]
         reshape = {

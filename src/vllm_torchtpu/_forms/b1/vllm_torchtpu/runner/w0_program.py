@@ -214,8 +214,10 @@ class ProgramFile:
     # streams after layer 1's PLE, 0 the token ids.
     start_layer: int = 1
     # The drafts part's stored sidecar (runner/w0_drafts.py), None without
-    # one.
+    # one, and the snapshot it was stored at (root and rev; None: part 0's).
     drafts_module: str | None = None
+    drafts_root: str | None = None
+    drafts_rev: str | None = None
 
     @classmethod
     def read(cls, path: str, root: str | None = None) -> ProgramFile:
@@ -241,6 +243,8 @@ class ProgramFile:
             tuple(int(r) for r in d["walk_order"]) if d.get("walk_order") else None,
             int(d.get("start_layer", 1)),
             at(d.get("drafts_module")),
+            at(d.get("drafts_root")),
+            d.get("drafts_rev"),
         )
 
 
@@ -279,6 +283,15 @@ def absolute_paths(value: Any, name: str = "") -> list[str]:
             p for i, v in enumerate(value) for p in absolute_paths(v, f"{name}[{i}]")
         ]
     return []
+
+
+def rev_of_root(root: str) -> str | None:
+    """The ``REV`` file of a laid snapshot, None where it has none."""
+    rev_file = os.path.join(root, "REV")
+    if not os.path.exists(rev_file):
+        return None
+    with open(rev_file) as fh:
+        return fh.read().strip()
 
 
 def import_snapshot(root: str, rev: str):

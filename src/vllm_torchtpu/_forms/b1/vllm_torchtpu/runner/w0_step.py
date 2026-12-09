@@ -2378,7 +2378,9 @@ class W0:
         model = getattr(drafter, "draft_model", None)
         if model is None:
             raise RuntimeError(f"{ENV}: a drafts part and no MTP drafter")
-        prog = w0_drafts.DraftsProgram.load(conf.drafts_module, program)
+        prog = w0_drafts.DraftsProgram.load(
+            conf.drafts_module, program, conf.drafts_root, conf.drafts_rev
+        )
         attn = model.model.layers[0].self_attn
         text = runner.model_config.hf_text_config
         scales, rope = w0_tables.qsa_constants(
@@ -2401,12 +2403,15 @@ class W0:
         self.drafts = prog
         self.drafts_step = _compile(self._drafts_body(), "q38_w0_drafts")
         logger.info(
-            "q38 W0 drafts part %s (%s): paired with %s; %d arguments (%s); uploads "
-            "%d; MTP KV group %s; the stock drafter drafts every step it does not "
-            "serve",
+            "q38 W0 drafts part %s (%s, snapshot %s at %s): paired with %s; process "
+            "settings apart from the store's %s; %d arguments (%s); uploads %d; MTP "
+            "KV group %s; the stock drafter drafts every step it does not serve",
             prog.key,
             conf.drafts_module,
+            conf.drafts_root or "part 0's",
+            conf.drafts_rev,
             program.spec.export_key,
+            [(d["setting"], d["effect"]) for d in prog.settings_report],
             len(prog.operands),
             {r: len(prog.names(r)) for r in w0_drafts.ROLES},
             self.drafts_ops.uploaded,
