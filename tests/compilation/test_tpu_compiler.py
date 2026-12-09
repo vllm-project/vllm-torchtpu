@@ -541,6 +541,9 @@ class TestTpuCompilerCache:
             "VLLM_TPU_AGENTIC_TELEMETRY",
             "VLLM_TPU_REPLICA_ID",
             "VLLM_TPU_AGENTIC_SERVER_TOKEN",
+            "VLLM_TPU_AGENTIC_SPAN_LOG",
+            "VLLM_TPU_AGENTIC_BLOCK_SIZE",
+            "VLLM_TPU_AGENTIC_MAX_QUEUED_TOKENS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

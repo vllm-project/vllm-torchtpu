@@ -178,6 +178,11 @@ PATCHES = (
         "vllm_torchtpu.telemetry.padding_metrics:install_tpu_padding_metrics",
         _ENGINE,
     ),
+    Patch(
+        "vllm_torchtpu.telemetry.vllm_hooks:install_agentic_telemetry_patches",
+        _ENGINE,
+        refresh="vllm_torchtpu.telemetry.vllm_hooks:install_agentic_telemetry_patches",
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
