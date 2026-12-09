@@ -272,21 +272,22 @@ class DsV4KVCacheAllocator:
                 hca_layer_names.add(layer_name)
 
         # Without CSA layers (HCA-only models) the SWA caches and HCA states
-        # get standalone arrays of a CSA NoPE array's geometry, which their
-        # kernels page by.
-        host_shape = (
-            tuple(csa_nope_hosts[0].shape)
-            if csa_nope_hosts
-            else (
+        # get standalone int32 arrays of a CSA NoPE array's geometry, which
+        # their kernels page by: one 512-byte row per row of their own page.
+        if csa_nope_hosts:
+            host_shape = tuple(csa_nope_hosts[0].shape)
+        else:
+            overlay_page_bytes = max(
+                per_layer_spec(name).page_size_bytes
+                for name in [*state_layer_names, *sum(swa_layer_groups, [])]
+            )
+            row_bytes = csa_cache_layout.ROW_WORDS * 4
+            assert overlay_page_bytes % row_bytes == 0, overlay_page_bytes
+            host_shape = (
                 num_blocks,
-                compressor_config.physical_page_size(
-                    compressor_config.Mode.CSA,
-                    self.runner.cache_config.block_size,
-                    self._DS_V4_CSA_COMPRESS_RATIO,
-                ),
+                overlay_page_bytes // row_bytes,
                 csa_cache_layout.ROW_WORDS,
             )
-        )
 
         def _host_at(hosts: list[torch.Tensor], position: int) -> torch.Tensor:
             """`hosts[position]`, growing the list with standalone arrays.

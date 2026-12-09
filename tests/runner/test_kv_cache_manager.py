@@ -3164,8 +3164,9 @@ def test_dsv4_hca_only_model_hosts_overlays_and_skips_other_layers():
     sparse_mla = MLAAttentionSpec(
         block_size=1024, num_kv_heads=1, head_size=576, dtype=torch.uint8
     )
+    # A 1024-token KV block holds 1024 / 4 / 2 = 128 bf16 SWA tokens.
     swa = SlidingWindowMLASpec(
-        block_size=64,
+        block_size=128,
         num_kv_heads=1,
         head_size=1024,
         dtype=torch.uint8,
@@ -3192,7 +3193,9 @@ def test_dsv4_hca_only_model_hosts_overlays_and_skips_other_layers():
     runner.max_num_reqs = 256
     runner.max_num_tokens = 1024
     runner.most_model_len = None
-    runner.cache_config.block_size = 1024
+    # The engine core may have rewritten the shared block size; the host
+    # geometry comes from the overlaid specs.
+    runner.cache_config.block_size = 4
     runner.input_batch.block_table = [
         SimpleNamespace(max_num_blocks_per_req=pages) for pages in (8, 128, 64, 64)
     ]
@@ -3212,7 +3215,7 @@ def test_dsv4_hca_only_model_hosts_overlays_and_skips_other_layers():
     # two 512-byte rows each.
     assert tuple(kv_caches["m.layers.0.attn"].shape) == (num_blocks, 16, 4, 128)
     # SWA and HCA state are different groups, so they share one host shaped
-    # like a CSA NoPE array (1024 / 4 = 256 rows of 128 words).
+    # like a CSA NoPE array: their 128 KiB page as 256 rows of 128 words.
     host = kv_caches["m.layers.0.attn.swa_cache"]
     assert host.dtype == torch.int32
     assert tuple(host.shape) == (num_blocks, 256, 128)
