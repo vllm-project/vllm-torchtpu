@@ -13,9 +13,11 @@
 # limitations under the License.
 """CPU regression tests for Bailing's TPU KDA adapter, without TPU kernels."""
 
+import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -37,6 +39,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.bailing_moe import attention as bailing
 from vllm_torchtpu.models.bailing_moe.config import TPUBailingMoeV3Config
+from vllm_torchtpu.models.bailing_moe.patch import backport_vl_config_mrope_section
 
 pytestmark = pytest.mark.usefixtures("cpu_model_tests")
 
@@ -675,3 +678,40 @@ def test_config_preserves_swiglu_clamp(field, limit):
     )
     TPUBailingMoeV3Config.verify_and_update_config(config)
     assert getattr(text, field) == [None] * 35 + [limit] * 7
+
+
+@pytest.fixture
+def vl_config_cls(monkeypatch):
+    from vllm.transformers_utils.configs.bailing_moe_v3_vl import BailingMoeV3VLConfig
+
+    # Restores the unpatched constructor after the test.
+    monkeypatch.setattr(BailingMoeV3VLConfig, "__init__", BailingMoeV3VLConfig.__init__)
+    return BailingMoeV3VLConfig
+
+
+def test_vl_config_takes_mrope_section_from_text_config(vl_config_cls):
+    text_config = {"mrope_section": [8, 12, 12]}
+    with pytest.raises(ValueError, match="conflicting M-RoPE sections"):
+        vl_config_cls(text_config=text_config)
+
+    backport_vl_config_mrope_section()
+    backport_vl_config_mrope_section()
+
+    config = vl_config_cls(text_config=text_config)
+    assert config.mrope_section == [8, 12, 12]
+    assert config.text_config.rope_parameters["mrope_section"] == [8, 12, 12]
+    assert vl_config_cls().mrope_section == [12, 10, 10]
+    with pytest.raises(ValueError, match="conflicting M-RoPE sections"):
+        vl_config_cls(text_config=text_config, mrope_section=[12, 10, 10])
+
+
+def test_plans_match_snapshots_and_name_variants():
+    from vllm_torchtpu.models.bailing_moe import plans, variants
+
+    snapshots = Path(plans.__file__).parent / "validation" / "plan_snapshots"
+    for name, plan in plans.PLANS.items():
+        snapshot = json.loads((snapshots / f"{name}.json").read_text())
+        assert snapshot.pop("plan") == name
+        assert snapshot == plan
+        assert plan["variant"] in variants.VARIANTS
+    assert {p.stem for p in snapshots.glob("*.json")} == set(plans.PLANS)
