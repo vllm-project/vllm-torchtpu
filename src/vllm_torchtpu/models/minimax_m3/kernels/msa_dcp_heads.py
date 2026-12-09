@@ -1323,23 +1323,42 @@ def _exchange_pages(
     return recv, recv_sc
 
 
-def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret):
+def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_blocks):
     """The selection ``[T, topk]`` of this rank's KV head, from every rank's
     packed ``candidates [T, G * 2 * topk]``. Each replica of the head merges
     the candidates of a ``1 / replicas`` share of the tokens (an all-to-all
     of that share) and the replicas all-gather the merged selections, which
-    are 1/8 the candidates' bytes."""
+    are 1/8 the candidates' bytes. `max_blocks`: a bound on the block ids
+    (a max-length request's blocks)."""
     num_tokens = candidates.shape[0]
     heads = dcp // replicas
     split = replicas if num_tokens % replicas == 0 else 1
     part = num_tokens // split
-    per_head = candidates.reshape(num_tokens, heads, 2 * topk).transpose(1, 0, 2)
-    # Destination rank d = h * replicas + j gets head h's tokens of share j
-    # (every share, when the tokens do not split).
-    send = per_head.reshape(heads, split, part, 2 * topk)
-    send = jnp.repeat(send, replicas // split, axis=1).reshape(dcp, part, 2 * topk)
-    own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, T / split, 2K]
-    selected = msa_dcp.merge_head_candidates(own, topk, interpret)[:, 0]
+    lists = candidates.reshape(num_tokens, heads, 2 * topk)
+    if topk % 2 == 0 and max_blocks <= msa_dcp.CANDIDATE_WORD_MAX_BLOCKS:
+        # The lists travel as candidate words (3/4 of the bytes), slot-major
+        # with the tokens on lanes, as XLA lays out the all-to-all: the
+        # merge kernel reads the received blocks as they are, where
+        # token-major lists took a relayout on either side of it.
+        # Destination rank d = h * replicas + j gets head h's tokens of
+        # share j (every share, when the tokens do not split).
+        send = None
+        if split == replicas:
+            send = msa_dcp.send_candidate_words(candidates, topk, split, interpret)
+        if send is None:
+            words = msa_dcp.candidate_words(lists, topk).transpose(1, 2, 0)
+            width = words.shape[1]
+            send = words.reshape(heads, width, split, part).transpose(0, 2, 1, 3)
+            send = jnp.repeat(send, replicas // split, axis=1)
+            send = send.reshape(dcp, width, part)
+        own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, W, T / split]
+        selected = msa_dcp.merge_candidate_words(own, topk, interpret)
+    else:
+        # Destination rank d = h * replicas + j as above.
+        send = lists.transpose(1, 0, 2).reshape(heads, split, part, 2 * topk)
+        send = jnp.repeat(send, replicas // split, axis=1).reshape(dcp, part, 2 * topk)
+        own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, T / split, 2K]
+        selected = msa_dcp.merge_head_candidates(own, topk, interpret)[:, 0]
     if split > 1:
         groups = [list(range(h * replicas, (h + 1) * replicas)) for h in range(heads)]
         selected = jax.lax.all_gather(
@@ -1783,6 +1802,7 @@ def _head_parallel_attend(
             topk=topk,
             axis=axis,
             interpret=interpret,
+            max_blocks=width * dcp,
         )
         need = jnp.sum(blocks)
         branch = sum((need > r).astype(jnp.int32) for r in rungs)
@@ -1903,6 +1923,7 @@ def _head_parallel_attend(
         topk=topk,
         axis=axis,
         interpret=interpret,
+        max_blocks=width * dcp,
     )
     acc = attend_round(
         plan,

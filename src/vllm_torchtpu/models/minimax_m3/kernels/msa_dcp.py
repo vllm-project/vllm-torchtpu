@@ -1138,7 +1138,6 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
     [Bt, G * topk]``."""
     dcp, block_t, width = c_ref.shape
     ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
-    no_block = jnp.iinfo(jnp.int32).max
     out = []
     for g in range(width // (2 * topk)):
         base = g * 2 * topk
@@ -1146,14 +1145,127 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
         b = jnp.concatenate(
             [c[base + topk : base + 2 * topk] for c in ranks], axis=0
         ).astype(jnp.int32)
-        for _ in range(topk):
-            best_score = jnp.max(s, axis=0, keepdims=True)  # [1, Bt]
-            best = jnp.min(
-                jnp.where(s == best_score, b, no_block), axis=0, keepdims=True
-            )
-            out.append(jnp.where(best_score > _NEG_INF, best, -1))
-            s = jnp.where(b == best, _NEG_INF, s)
+        out.append(_merge_lists_t(s, b, topk))
     o_ref[...] = jnp.concatenate(out, axis=0).T
+
+
+def _merge_lists_t(s: jax.Array, b: jax.Array, topk: int) -> jax.Array:
+    """The `topk` picks ``[topk, Bt]`` of candidate slots ``s, b [n, Bt]``
+    (scores, block ids; tokens on lanes): best score, lowest block among its
+    ties, then that block dropped."""
+    no_block = jnp.iinfo(jnp.int32).max
+    out = []
+    for _ in range(topk):
+        best_score = jnp.max(s, axis=0, keepdims=True)  # [1, Bt]
+        best = jnp.min(jnp.where(s == best_score, b, no_block), axis=0, keepdims=True)
+        out.append(jnp.where(best_score > _NEG_INF, best, -1))
+        s = jnp.where(b == best, _NEG_INF, s)
+    return jnp.concatenate(out, axis=0)
+
+
+# Candidate words: a list's `topk` scores (their f32 bits), then its block ids
+# two per int32 word (id k in the low half, id k + topk / 2 in the high half):
+# 1.5 * topk words per list where `pack_candidates` sends 2 * topk. Exact for
+# block ids in [-1, CANDIDATE_WORD_MAX_BLOCKS).
+CANDIDATE_WORD_MAX_BLOCKS = 2**15
+
+
+def candidate_words(candidates: jax.Array, topk: int) -> jax.Array:
+    """`pack_candidates` lists ``[..., 2 * topk]`` -> candidate words
+    ``[..., 3 * topk // 2]`` int32."""
+    half = topk // 2
+    scores = jax.lax.bitcast_convert_type(candidates[..., :topk], jnp.int32)
+    ids = candidates[..., topk:].astype(jnp.int32)
+    pairs = (ids[..., :half] & 0xFFFF) | (ids[..., half:] << 16)
+    return jnp.concatenate([scores, pairs], axis=-1)
+
+
+def _send_words_kernel(c_ref, o_ref, *, topk: int):
+    """`candidate_words` of a block of tokens' lists, every head, slot-major:
+    ``c_ref [Bt, G * 2 * topk]`` f32 -> ``o_ref [G, 1, 3 * topk // 2, Bt]``."""
+    half = topk // 2
+    lists = c_ref[...].T  # [G * 2 * topk, Bt]
+    for g in range(o_ref.shape[0]):
+        base = g * 2 * topk
+        scores = jax.lax.bitcast_convert_type(lists[base : base + topk], jnp.int32)
+        ids = lists[base + topk : base + 2 * topk].astype(jnp.int32)
+        pairs = (ids[:half] & 0xFFFF) | (ids[half:] << 16)
+        o_ref[g, 0] = jnp.concatenate([scores, pairs], axis=0)
+
+
+# Tokens per block of `send_candidate_words`.
+_SEND_WORDS_TOKENS = (512, 256, 128)
+
+
+def send_candidate_words(
+    candidates: jax.Array, topk: int, split: int, interpret: bool = False
+) -> jax.Array | None:
+    """Every head's `candidate_words` of the packed lists ``[T, G * 2 * topk]``
+    for an all-to-all to the heads' owners: ``[G * split, 3 * topk // 2, T /
+    split]`` int32, head ``g``'s share ``j`` of the tokens (consecutive) at
+    ``g * split + j``, tokens on lanes. One pass, where XLA transposed the
+    rows and then sliced, converted and regrouped them in five more. None
+    where no token block tiles a share."""
+    num_tokens, lanes = candidates.shape
+    num_heads = lanes // (2 * topk)
+    part = num_tokens // split
+    block_t = next((b for b in _SEND_WORDS_TOKENS if part % b == 0), None)
+    if block_t is None or part * split != num_tokens:
+        return None
+    width = 3 * topk // 2
+    blocks = part // block_t
+    out = pl.pallas_call(
+        functools.partial(_send_words_kernel, topk=topk),
+        grid=(num_tokens // block_t,),
+        in_specs=[pl.BlockSpec((block_t, lanes), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec(
+            (num_heads, 1, width, block_t), lambda i: (0, i // blocks, 0, i % blocks)
+        ),
+        out_shape=jax.ShapeDtypeStruct((num_heads, split, width, part), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_send_words",
+    )(candidates)
+    return out.reshape(num_heads * split, width, part)
+
+
+def _merge_words_kernel(c_ref, o_ref, *, topk: int):
+    """`_merge_kernel_t` of one head's candidate words, slot-major: ``c_ref
+    [dcp, 3 * topk // 2, Bt]`` (tokens on lanes, the candidates all-to-all's
+    own layout, so no block is transposed), ``o_ref [Bt, topk]``."""
+    dcp = c_ref.shape[0]
+    s, b = [], []
+    for r in range(dcp):
+        s.append(jax.lax.bitcast_convert_type(c_ref[r, :topk], jnp.float32))
+        pairs = c_ref[r, topk:]
+        b += [jax.lax.shift_right_arithmetic(pairs << 16, 16)]
+        b += [jax.lax.shift_right_arithmetic(pairs, 16)]
+    s, b = jnp.concatenate(s, axis=0), jnp.concatenate(b, axis=0)
+    o_ref[...] = _merge_lists_t(s, b, topk).T
+
+
+def merge_candidate_words(
+    words: jax.Array, topk: int, interpret: bool = False
+) -> jax.Array:
+    """`merge_candidates` of one head's `candidate_words` from every rank,
+    slot-major ``[dcp, 3 * topk // 2, T]`` -> selection ``[T, topk]``."""
+    dcp, width, num_tokens = words.shape
+    block_t = min(
+        _MERGE_BLOCK_TOKENS, -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
+    )
+    pad = -num_tokens % block_t
+    w = jnp.pad(words, ((0, 0), (0, 0), (0, pad)))
+    out = pl.pallas_call(
+        functools.partial(_merge_words_kernel, topk=topk),
+        grid=((num_tokens + pad) // block_t,),
+        in_specs=[pl.BlockSpec((dcp, width, block_t), lambda i: (0, 0, i))],
+        out_specs=pl.BlockSpec((block_t, topk), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens + pad, topk), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_merge_words",
+    )(w)
+    return out[:num_tokens]
 
 
 def _merge_kernel_rank_t(c_ref, o_ref, *, topk: int):
