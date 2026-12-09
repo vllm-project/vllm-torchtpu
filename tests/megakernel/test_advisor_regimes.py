@@ -52,6 +52,7 @@ from vllm_torchtpu.megakernel.advisor import (
     constants,
     models,
     regimes,
+    roofline,
     specs,
     text_format,
     verdict,
@@ -1078,19 +1079,16 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
     assert KERNEL_NAME_DENYLIST.search(table_text) is None
 
 
-@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
-def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
-    preset_slug: str,
-) -> None:
-    """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
-    p, isl = advisor.resolve_model_profile(preset_slug), constants.DEFAULT_PREFILL_ISL
-    kv_elem = constants.DTYPE_BYTES[constants.canonical_kv_dtype(p.kv_dtype)]
+def _expected_disagg_kv_wire(p: models.ModelProfile, seq_len: int) -> float:
+    """Compute geometry-derived KV, DSA, and sparse wire bytes for `seq_len`."""
+    kv_dt = constants.canonical_kv_dtype(p.kv_dtype)
+    kv_elem, n_l = constants.DTYPE_BYTES[kv_dt], p.num_attention_layers
     kv_geom = (
         (p.kv_lora_rank + p.qk_rope_head_dim)
         if p.kv_lora_rank > 0
         else 2.0 * p.num_kv_heads * p.head_dim
     )
-    exp_kv = p.num_attention_layers * isl * kv_geom * kv_elem * p.kv_compress_factor
+    exp_kv = n_l * seq_len * kv_geom * kv_elem * p.kv_compress_factor
     if p.num_indexer_layers > 0 and p.index_topk > 0:
         raw_i = p.index_head_dim + math.ceil(
             p.index_head_dim / constants.INDEXER_SCALE_BLOCK_SIZE
@@ -1098,7 +1096,33 @@ def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
         al_i = (
             (raw_i + constants.WORD_ALIGN_BYTES - 1) // constants.WORD_ALIGN_BYTES
         ) * constants.WORD_ALIGN_BYTES
-        exp_kv += p.num_indexer_layers * isl * al_i
+        exp_kv += p.num_indexer_layers * seq_len * al_i
+    if (sp := p.sparse_attn) is not None:
+        kv_o, idx_o = vmem.synthesize_homogeneous_owners(sp, p, n_l)
+        w, orb = specs.WorkloadSpec(), roofline.owner_record_bytes
+        c_kv = (kv_dt, kv_elem, 1, p.num_kv_heads, False)
+        c_ix = (kv_dt, kv_elem, 1, p.num_kv_heads, True)
+        ps = [*((o, c_kv) for o in kv_o), *((o, c_ix) for o in idx_o)]
+        sp_kv = sum(
+            seq_len / max(1.0, o.record_tokens) * orb(o, p, w, c) for o, c in ps
+        )
+        win_n = roofline.sparse_window_layer_count(sp, n_l)
+        sp_kv += win_n * min(seq_len, sp.window_tokens) * sp.window_bytes_per_token
+        sp_kv += float(sp.kv_owner_ring_bytes_per_req)
+        return sp_kv if (kv_o or sp.has_separate_window) else (exp_kv + sp_kv)
+    return exp_kv
+
+
+@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
+def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
+    preset_slug: str,
+) -> None:
+    """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
+    p, isl = advisor.resolve_model_profile(preset_slug), constants.DEFAULT_PREFILL_ISL
+    exp_kv, exp_kv_2x = (
+        _expected_disagg_kv_wire(p, isl),
+        _expected_disagg_kv_wire(p, 2 * isl),
+    )
     zd = p.linear_value_heads * p.linear_value_dim
     ql = 2 * p.linear_key_heads * p.linear_key_dim + zd
     exp_st = p.num_linear_layers * (
@@ -1121,7 +1145,7 @@ def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
     sc = _build_disagg_handoff(p, resolve_chip_spec("tpu7x"), None, isl=2 * isl)
     assert sc.isl == 2 * isl
     assert (sc.kv_wire_mb, sc.state_wire_mb, sc.total_wire_mb) == pytest.approx(
-        (2.0 * exp_kv / mb, exp_st / mb, (2.0 * exp_kv + exp_st) / mb), abs=tol
+        (exp_kv_2x / mb, exp_st / mb, (exp_kv_2x + exp_st) / mb), abs=tol
     )
 
 
