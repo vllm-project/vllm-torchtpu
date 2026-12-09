@@ -1957,6 +1957,46 @@ class TestOffloadConnectorOptions(unittest.TestCase):
         self.assertIs(unset._host_tier_recency, False)
         self.assertIs(recency._host_tier_recency, True)
 
+    def test_a_bad_option_fails_before_the_store_is_built(self):
+        """Upstream's __init__ builds the manager (spec.get_manager()), and
+        the Raiden store it builds blocks until every worker registers. An
+        option the reader refuses fails before that."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
+
+        built: list[object] = []
+
+        def fake_init(self, spec, vllm_config, kv_cache_config):
+            built.append(spec)
+            self.manager = object.__new__(RaidenOffloadingManager)
+            self.config = SimpleNamespace(sync_load_budget_bytes=0)
+
+        bad = (
+            {"max_async_loads": -1},
+            {"host_tier_recency": 1},
+            # TPURaidenConnector's option, misplaced on this connector.
+            {"late_poll": True},
+        )
+        with patch.object(OffloadingConnectorScheduler, "__init__", fake_init):
+            for extra_config in bad:
+                with (
+                    self.subTest(extra_config),
+                    self.assertRaises(ValueError),
+                ):
+                    TPURaidenOffloadingScheduler(
+                        SimpleNamespace(extra_config=extra_config), None, None
+                    )
+            self.assertEqual(built, [])
+            # A good option still builds it.
+            TPURaidenOffloadingScheduler(
+                SimpleNamespace(extra_config={"max_async_loads": 2}), None, None
+            )
+        self.assertEqual(len(built), 1)
+
     def test_no_cap_by_default(self):
         self.assertEqual(self._capped(0), ((8, True), True))
 

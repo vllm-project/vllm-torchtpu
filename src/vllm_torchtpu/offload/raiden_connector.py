@@ -217,6 +217,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        # Before super().__init__, whose spec.get_manager() builds the store
+        # and blocks until every worker registers: a bad option fails first.
+        options = read_options(RaidenOffloadingOptions, spec.extra_config)
         super().__init__(spec, vllm_config, kv_cache_config)
         if self.config.sync_load_budget_bytes:
             raise ValueError(
@@ -226,7 +229,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
-        options = read_options(RaidenOffloadingOptions, spec.extra_config)
         self._max_async_loads = options.max_async_loads
         self._host_tier_recency = options.host_tier_recency
 
