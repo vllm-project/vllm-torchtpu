@@ -107,12 +107,16 @@ def _fused_qkv_checkpoint(num_heads, num_kv_heads, head_dim, v_head_dim, ckpt_tp
     return weight, scale, heads
 
 
-@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize(
-    "num_kv_heads", [4, 8], ids=["full_attention", "sliding_window"]
+    "num_heads,num_kv_heads,ckpt_tp",
+    [(64, 4, 4), (64, 8, 4), (128, 8, 8)],
+    ids=["flash_full_attention", "flash_sliding_window", "pro"],
 )
-def test_fused_qkv_dequantizes_to_the_rank_heads(num_kv_heads, tp_size):
-    num_heads, head_dim, v_head_dim, ckpt_tp = 64, 192, 128, 4
+def test_fused_qkv_dequantizes_to_the_rank_heads(
+    num_heads, num_kv_heads, ckpt_tp, tp_size
+):
+    head_dim, v_head_dim = 192, 128
     weight, scale, (q, k, v) = _fused_qkv_checkpoint(
         num_heads, num_kv_heads, head_dim, v_head_dim, ckpt_tp, seed=tp_size
     )

@@ -1,9 +1,12 @@
 # MiMo-V2 (`MiMoV2ForCausalLM`) on vllm-torchtpu
 
 Serves the text backbone of the MiMo-V2.x checkpoints that declare
-`MiMoV2ForCausalLM` (`model_type: mimo_v2`), first
-[XiaomiMiMo/MiMo-V2.6-Flash-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL).
-Every shape comes from the config, so the Pro sibling uses the same package.
+`MiMoV2ForCausalLM` (`model_type: mimo_v2`):
+[XiaomiMiMo/MiMo-V2.6-Flash-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL)
+(48 layers, 256 experts; plan `tp8_ep8` on tpu7x 2x2x1) and
+[XiaomiMiMo/MiMo-V2.6-Pro-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-RL)
+(70 layers, 384 experts; plan `tp16_ep16` on tpu7x 2x2x2). Every shape comes
+from the config, so both use the same code.
 
 Supported: the `default` variant ([variants.py](variants.py)) with the plans in
 [plans.py](plans.py), each pinned by a snapshot under `validation/plan_snapshots/`.
@@ -16,6 +19,9 @@ vllm serve XiaomiMiMo/MiMo-V2.6-Flash-RL \
     --tensor-parallel-size 8 --enable-expert-parallel \
     --max-model-len 131072
 ```
+
+MiMo-V2.6-Pro-RL is the same command with `--tensor-parallel-size 16` on two
+hosts (tpu7x 2x2x2).
 
 - `--trust-remote-code` is required: transformers has no `mimo_v2` config
   class, so the checkpoint's `configuration_mimo_v2.py` provides it.
