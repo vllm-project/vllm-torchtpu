@@ -102,6 +102,7 @@ class TPUECExampleConnector(ECExampleConnector):
     """
 
     supports_row_handles: bool = True
+    supports_tp_sharded_load: bool = True
 
     def __init__(self, vllm_config: VllmConfig, role: ECConnectorRole) -> None:
         super().__init__(vllm_config=vllm_config, role=role)
@@ -277,10 +278,48 @@ class TPUECExampleConnector(ECExampleConnector):
         )
         return restored
 
+    def _upload_bucket_rows(
+        self,
+        ec_cache: torch.Tensor,
+        device: str,
+        tp_group: Any | None,
+    ) -> torch.Tensor:
+        """Uploads a bucket-sized 2D host tensor onto the device.
+
+        When TP > 1 is active and the bucket row count divides evenly by the TP
+        world size, each TP rank uploads only its contiguous `1 / tp_size` row
+        slice and reconstructs the full tensor via `all_gather(dim=0)`. This
+        cuts host-to-TPU PCIe traffic by `tp_size`x while returning a
+        materialized device buffer identical to a full upload.
+        """
+        target = ec_cache.shape[0]
+        if tp_group is not None and target % tp_group.world_size == 0:
+            chunk = target // tp_group.world_size
+            rank = tp_group.rank_in_group
+            local_host = ec_cache[rank * chunk : (rank + 1) * chunk]
+            if not local_host.is_contiguous():
+                local_host = local_host.contiguous()
+            local_dev = (
+                self._upload(local_host)
+                if self._upload is not None
+                else local_host.to(device)
+            )
+            device_source = tp_group.all_gather(local_dev, dim=0)
+            # Materialize as a standalone device buffer so EncoderEmbeds.gather
+            # hits the precompiled merge graph instead of retracing all_gather
+            # fused into the merge.
+            synchronize_tensors([device_source], wait=False)
+            return device_source
+        if self._upload is not None:
+            return self._upload(ec_cache)
+        # Blocking: the host tensor is dropped when this iteration ends.
+        return ec_cache.to(device)
+
     def start_load_caches(self, encoder_cache: dict[str, Any], **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ECExampleConnectorMetadata)
         device = current_platform.device_type
+        tp_group = _tp_shard_group()
         for mm_data in metadata.mm_datas:
             if mm_data.mm_hash in encoder_cache:
                 continue
@@ -306,16 +345,26 @@ class TPUECExampleConnector(ECExampleConnector):
                     padded = ec_cache.new_zeros((target, ec_cache.shape[1]))
                     padded[:num_rows].copy_(ec_cache[:num_rows])
                     ec_cache = padded
-                if self._upload is not None:
-                    device_source = self._upload(ec_cache)
-                else:
-                    # Blocking: the host tensor is dropped when this iteration
-                    # ends.
-                    device_source = ec_cache.to(device)
+                device_source = self._upload_bucket_rows(ec_cache, device, tp_group)
                 encoder_cache[mm_data.mm_hash] = EncoderRows(
                     device_source, np.arange(num_rows, dtype=np.int64)
                 )
             logger.debug("Success load encoder cache for hash %s", mm_data.mm_hash)
+
+
+def _tp_shard_group() -> Any | None:
+    """Returns the TP group when TP > 1 is initialized, else None."""
+    from vllm.distributed.parallel_state import (
+        get_tp_group,
+        model_parallel_is_initialized,
+    )
+
+    if not model_parallel_is_initialized():
+        return None
+    tp_group = get_tp_group()
+    if tp_group.world_size <= 1:
+        return None
+    return tp_group
 
 
 @contextlib.contextmanager

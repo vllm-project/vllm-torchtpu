@@ -4207,9 +4207,53 @@ class TPUModelRunner(GPUModelRunner):
         manager = self.encoder_cudagraph_manager
         if manager is None or not manager.layout_free or not has_ec_transfer():
             return
-        configure = getattr(get_ec_transfer(), "configure_row_handles", None)
+        connector = get_ec_transfer()
+        row_buckets = sorted(set(manager.output_rows.values()))
+        configure = getattr(connector, "configure_row_handles", None)
         if callable(configure):
-            configure(sorted(set(manager.output_rows.values())), upload=upload)
+            configure(row_buckets, upload=upload)
+        if (
+            connector.is_consumer
+            and getattr(connector, "supports_tp_sharded_load", False)
+            and isinstance(manager, MMEncoderManager)
+        ):
+            self._precompile_ec_sharded_all_gather(
+                row_buckets,
+                manager.config.out_hidden_size,
+                manager.dtype,
+                upload,
+            )
+
+    @torch.no_grad()
+    def _precompile_ec_sharded_all_gather(
+        self,
+        row_buckets: Sequence[int],
+        hidden: int,
+        dtype: torch.dtype,
+        upload: Callable[[torch.Tensor], torch.Tensor] | None,
+    ) -> None:
+        """Warm the TP-sharded embedding `all_gather` for divisible buckets."""
+        from vllm.distributed.parallel_state import (
+            get_tp_group,
+            model_parallel_is_initialized,
+        )
+
+        if not model_parallel_is_initialized():
+            return
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        if tp_size <= 1:
+            return
+        for rows in row_buckets:
+            if rows % tp_size != 0:
+                continue
+            self._wait_input_staging_fence()
+            host = torch.zeros((rows // tp_size, hidden), dtype=dtype)
+            local_dev = upload(host) if upload is not None else host.to(self.device)
+            gathered = tp_group.all_gather(local_dev, dim=0)
+            synchronize_tensors([gathered], wait=True)
+            self._record_input_staging_fence()
+        self._wait_input_staging_fence()
 
     @torch.no_grad()
     def _precompile_layout_free_embeds(self) -> None:

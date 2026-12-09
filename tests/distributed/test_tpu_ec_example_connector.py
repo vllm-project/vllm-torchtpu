@@ -523,3 +523,80 @@ def test_conversion_threads_sets_target_from_single_thread_and_restores():
         assert torch.get_num_threads() == 1
     finally:
         torch.set_num_threads(previous)
+
+
+def test_consumer_shards_bucket_upload_across_tp_ranks_and_all_gathers(tmp_path):
+    """Under TP > 1, each rank uploads 1/TP of the rows and all-gathers."""
+    producer = _connector("ec_producer", tmp_path)
+    producer.configure_row_handles([64, 128])
+    batch_output = torch.randn(128, 16).to(torch.bfloat16)
+    (item,) = split_batch_output(batch_output, [72])
+    with patch.object(tpu_example_connector, "synchronize_tensors"):
+        producer.save_caches({"image": item}, "image")
+
+    tp_size = 4
+    uploaded_by_rank: list[torch.Tensor] = []
+
+    def _make_tp_group(rank: int):
+        def all_gather(local_dev: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            assert dim == 0
+            assert local_dev.shape == (128 // tp_size, 16)
+            assert torch.equal(local_dev, batch_output[rank * 32 : (rank + 1) * 32])
+            return batch_output.clone()
+
+        return SimpleNamespace(
+            world_size=tp_size, rank_in_group=rank, all_gather=all_gather
+        )
+
+    for rank in range(tp_size):
+        consumer = _connector("ec_consumer", tmp_path)
+
+        def upload(tensor: torch.Tensor) -> torch.Tensor:
+            assert tensor.is_contiguous()
+            uploaded_by_rank.append(tensor.clone())
+            return tensor
+
+        consumer.configure_row_handles([64, 128], upload=upload)
+        loaded: dict[str, EncoderRows] = {}
+        with (
+            patch.object(
+                tpu_example_connector,
+                "_tp_shard_group",
+                return_value=_make_tp_group(rank),
+            ),
+            patch.object(tpu_example_connector, "synchronize_tensors") as sync,
+        ):
+            _load(consumer, ["image"], loaded, device="tpu")
+
+        assert isinstance(loaded["image"], EncoderRows)
+        assert torch.equal(loaded["image"].source, batch_output)
+        assert loaded["image"].rows.tolist() == list(range(72))
+        sync.assert_called_once_with([loaded["image"].source], wait=False)
+
+    assert len(uploaded_by_rank) == tp_size
+    assert torch.equal(torch.cat(uploaded_by_rank, dim=0), batch_output)
+
+
+def test_consumer_falls_back_to_full_upload_when_bucket_not_divisible_by_tp(tmp_path):
+    producer = _connector("ec_producer", tmp_path)
+    producer.configure_row_handles([12])
+    embedding = torch.randn(10, 8).to(torch.bfloat16)
+    producer.save_caches({"image": embedding}, "image")
+
+    consumer = _connector("ec_consumer", tmp_path)
+    upload = Mock(side_effect=lambda tensor: tensor)
+    consumer.configure_row_handles([12], upload=upload)
+    tp_group = SimpleNamespace(world_size=8, rank_in_group=0, all_gather=Mock())
+    loaded: dict[str, EncoderRows] = {}
+
+    with (
+        patch.object(tpu_example_connector, "_tp_shard_group", return_value=tp_group),
+        patch.object(tpu_example_connector, "synchronize_tensors") as sync,
+    ):
+        _load(consumer, ["image"], loaded, device="tpu")
+
+    (uploaded,) = upload.call_args.args
+    assert uploaded.shape == (12, 8)
+    assert torch.equal(uploaded[:10], embedding)
+    tp_group.all_gather.assert_not_called()
+    sync.assert_not_called()

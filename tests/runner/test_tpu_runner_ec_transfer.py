@@ -445,3 +445,101 @@ def test_precompile_deepstack_slices_materializes_and_compiles_each_bucket():
 
     assert sync.call_count == 3
     assert sync.call_args_list[0].args == (bufs,)
+
+
+def test_configure_ec_row_handles_precompiles_sharded_all_gather_for_consumer():
+    """A consumer supporting TP-sharded loads warms all_gather per divisible bucket."""
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner._wait_input_staging_fence = Mock()
+    runner._record_input_staging_fence = Mock()
+    manager = MagicMock(spec=tpu_runner.MMEncoderManager)
+    manager.layout_free = True
+    manager.output_rows = {12: 12, 64: 64, 128: 128}
+    manager.config = SimpleNamespace(out_hidden_size=32)
+    manager.dtype = torch.bfloat16
+    runner.encoder_cudagraph_manager = manager
+
+    connector = _connector(producer=False, consumer=True)
+    connector.supports_tp_sharded_load = True
+    connector.configure_row_handles = Mock()
+
+    uploaded_shapes = []
+
+    def upload(host: torch.Tensor) -> torch.Tensor:
+        uploaded_shapes.append((tuple(host.shape), host.dtype))
+        return host
+
+    gathered_shapes = []
+
+    def all_gather(local_dev: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        assert dim == 0
+        out = local_dev.repeat(8, 1)
+        gathered_shapes.append(tuple(out.shape))
+        return out
+
+    tp_group = SimpleNamespace(world_size=8, rank_in_group=0, all_gather=all_gather)
+
+    with (
+        _ec_transfer(connector),
+        patch(
+            "vllm.distributed.parallel_state.model_parallel_is_initialized",
+            return_value=True,
+        ),
+        patch(
+            "vllm.distributed.parallel_state.get_tp_group",
+            return_value=tp_group,
+        ),
+        patch.object(tpu_runner, "synchronize_tensors") as sync,
+    ):
+        runner._configure_ec_row_handles(upload=upload)
+
+    connector.configure_row_handles.assert_called_once_with(
+        [12, 64, 128], upload=upload
+    )
+    assert uploaded_shapes == [((8, 32), torch.bfloat16), ((16, 32), torch.bfloat16)]
+    assert gathered_shapes == [(64, 32), (128, 32)]
+    assert sync.call_count == 2
+    assert all(call.kwargs == {"wait": True} for call in sync.call_args_list)
+    assert runner._record_input_staging_fence.call_count == 2
+    assert runner._wait_input_staging_fence.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("producer", "consumer", "tp_size"),
+    [(True, False, 8), (False, True, 1)],
+)
+def test_configure_ec_row_handles_skips_sharded_warmup_when_unused(
+    producer, consumer, tp_size
+):
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner._wait_input_staging_fence = Mock()
+    runner._record_input_staging_fence = Mock()
+    manager = MagicMock(spec=tpu_runner.MMEncoderManager)
+    manager.layout_free = True
+    manager.output_rows = {64: 64}
+    manager.config = SimpleNamespace(out_hidden_size=32)
+    manager.dtype = torch.bfloat16
+    runner.encoder_cudagraph_manager = manager
+
+    connector = _connector(producer=producer, consumer=consumer)
+    connector.supports_tp_sharded_load = True
+    connector.configure_row_handles = Mock()
+    tp_group = SimpleNamespace(world_size=tp_size, rank_in_group=0, all_gather=Mock())
+
+    with (
+        _ec_transfer(connector),
+        patch(
+            "vllm.distributed.parallel_state.model_parallel_is_initialized",
+            return_value=True,
+        ),
+        patch(
+            "vllm.distributed.parallel_state.get_tp_group",
+            return_value=tp_group,
+        ),
+    ):
+        runner._configure_ec_row_handles()
+
+    tp_group.all_gather.assert_not_called()
+    runner._record_input_staging_fence.assert_not_called()
