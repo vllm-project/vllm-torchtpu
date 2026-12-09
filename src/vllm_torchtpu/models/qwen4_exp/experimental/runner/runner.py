@@ -4269,6 +4269,7 @@ class Qwen38Runner(TPUModelRunner):
         self._reset_read_offsets_for_new_requests(start_index, num_reqs)
         self._record_input_staging_fence()
 
+    @torch.no_grad()
     @_pp_step
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
