@@ -480,6 +480,19 @@ def _all_gather_rows(x: torch.Tensor, fp8: bool) -> torch.Tensor:
     return (q.float() * scale).to(x.dtype)
 
 
+def _tie(
+    shard: torch.Tensor, aux: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TPU_MINIMAX_M3_SP_AUX_GATHER_LAG: ``(shard, aux)`` through one XLA
+    optimization barrier, so ``aux``'s all-gather completes before ``shard``'s
+    next use. Identity on the values."""
+    from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+        optimization_barrier_pair,
+    )
+
+    return optimization_barrier_pair(shard, aux)
+
+
 def _fits_sp_norm(shard: torch.Tensor) -> bool:
     """Whether `sp_norm.add_norm_quant` tiles this shard's rows."""
     rows = shard.shape[0]
@@ -592,7 +605,11 @@ class MiniMaxM3Model(nn.Module):
         sp_step = sp_mode != "off" and _sp_step(inputs_embeds.shape[0], self.tp_size)
         if sp_step and sp_mode == "full":
             shard, update = None, None
+            lag = envs.TPU_MINIMAX_M3_SP_AUX_GATHER_LAG
+            due: dict[int, list[int]] = {}
             for idx, layer in enumerate(self.layers):
+                for k in due.pop(idx, ()):
+                    shard, aux_hidden_states[k] = _tie(shard, aux_hidden_states[k])
                 # Layer idx materializes its input residual (entry idx).
                 layer_input, shard, update = layer.forward_sp(
                     positions, inputs_embeds, shard, update
@@ -601,6 +618,8 @@ class MiniMaxM3Model(nn.Module):
                     aux_hidden_states.append(
                         tensor_model_parallel_all_gather(layer_input, 0)
                     )
+                    if lag:
+                        due.setdefault(idx + lag, []).append(len(aux_hidden_states) - 1)
             shard = shard + update
             if len(self.layers) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(tensor_model_parallel_all_gather(shard, 0))

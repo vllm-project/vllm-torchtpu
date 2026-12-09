@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE: bool = False
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
+    TPU_MINIMAX_M3_SP_AUX_GATHER_LAG: int = 0
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
     TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE: bool = False
@@ -1188,6 +1189,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # still apply). Row-local math only: same bits as one piece. 1 = off.
     "TPU_MINIMAX_M3_SP_FFN_PIECES": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_FFN_PIECES", 1
+    ),
+    # "full" SP steps: the all-gather of a DSpark aux hidden state (the
+    # residual entry of an aux layer) must finish before the shard enters the
+    # layer this many layers later (an XLA optimization barrier ties the two),
+    # so XLA starts it right after its layer instead of at the end of the step,
+    # where its wait is exposed. Same data, same bits. 0 = off.
+    "TPU_MINIMAX_M3_SP_AUX_GATHER_LAG": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_AUX_GATHER_LAG", 0
     ),
     "TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS", 4096

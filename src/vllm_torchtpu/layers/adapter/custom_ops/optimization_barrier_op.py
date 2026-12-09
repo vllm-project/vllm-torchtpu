@@ -40,3 +40,26 @@ def optimization_barrier_op() -> Any:
 def optimization_barrier(x: torch.Tensor) -> torch.Tensor:
     """Block XLA fusion passes from fusing across ``x``."""
     return optimization_barrier_op()(x)
+
+
+@run_once
+def optimization_barrier_pair_op() -> Any:
+    """``pallas::optimization_barrier_pair``: one barrier over two tensors, so
+    neither leaves it before both are computed (ties an async collective's
+    result to a value consumed later)."""
+
+    def _optimization_barrier_pair(
+        a: jax.Array, b: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return jax.lax.optimization_barrier((a, b))
+
+    op = pallas.jax_op("pallas::optimization_barrier_pair", _optimization_barrier_pair)
+    op.register_fake(lambda a, b: (torch.empty_like(a), torch.empty_like(b)))
+    return op
+
+
+def optimization_barrier_pair(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(a, b)`` unchanged, through one XLA optimization barrier."""
+    return optimization_barrier_pair_op()(a, b)
