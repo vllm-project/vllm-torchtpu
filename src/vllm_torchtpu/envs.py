@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_PAIR_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_DECODE_COMBINE: bool = True
+    MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -1203,6 +1204,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its arrivals with the one-pass decode kernel instead of XLA's epilogue.
     "MOE_FUSED_EP_PUSH_DECODE_COMBINE": env_bool(
         "MOE_FUSED_EP_PUSH_DECODE_COMBINE", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with a replica expert layout: in a step of
+    # more than 64 tokens a shard, a hot expert a shard routes at least this
+    # many rows to sends its odd rows to the expert's copy, splitting its
+    # tiles over two owners. 0 keeps every pair of those steps on its primary.
+    "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS": env_int(
+        "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS", 64
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: run the layer's FP8 shared expert as one
     # kernel (kernels/quantized_matmul/shared_expert.py) inside the MoE op,

@@ -1053,3 +1053,54 @@ def test_tile_height_ladders():
     for bad in ((64, 16, 128), (16, 64), (16, 16, 128), (15, 128), (0, 128)):
         with pytest.raises(ValueError):
             tile_height_rungs(128, bad)
+
+
+def _large_step_copy_reference(ids, ep, g, replicas, split_rows):
+    """large_step_copy_slots in numpy: the odd rows of a hot expert this
+    shard routes at least split_rows rows to go to the expert's copy."""
+    hot0, rep0 = g - 2 * replicas, g - replicas
+    out = ids.copy()
+    counts = np.bincount(ids[ids < ep * g], minlength=ep * g)
+    for (r, j), slot in np.ndenumerate(ids):
+        d, k = divmod(int(slot), g)
+        k -= hot0
+        if slot >= ep * g or not 0 <= k < replicas or r % 2 == 0:
+            continue
+        if counts[slot] >= split_rows:
+            out[r, j] = ((d + 1 + k) % ep) * g + rep0 + k
+    return out
+
+
+@pytest.mark.parametrize("replicas", [1, 4])
+@pytest.mark.parametrize("split_rows", [1, 64, 10**6])
+def test_large_step_copy_slots_splits_hot_rows(replicas, split_rows):
+    """plan_kernel.large_step_copy_slots moves exactly the reference's pairs,
+    each onto its expert's copy, and leaves unrouted pairs alone."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        large_step_copy_slots,
+    )
+
+    ep, primaries, t_local, topk = 8, 48, 512, 6
+    g = primaries + replicas
+    rng = np.random.default_rng(replicas + split_rows % 97)
+    router = np.stack(
+        [rng.choice(ep * primaries, topk, replace=False) for _ in range(t_local)]
+    )
+    # Every other row's first pick is one of rank 0's hot experts.
+    hot = np.arange(primaries - replicas, primaries)
+    router[::2, 0] = rng.choice(hot, t_local // 2)
+    ids = router + replicas * (router // primaries)
+    ids[-7:] = ep * g
+    got = np.asarray(
+        large_step_copy_slots(
+            jnp.asarray(ids, jnp.int32),
+            ep=ep,
+            g=g,
+            replicas=replicas,
+            split_rows=split_rows,
+        )
+    )
+    np.testing.assert_array_equal(
+        got, _large_step_copy_reference(ids, ep, g, replicas, split_rows)
+    )
+    assert (got != ids).any() == (split_rows <= 64)

@@ -68,6 +68,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_pair_tables,
     build_push_tables,
     chosen_slots,
+    large_step_copy_slots,
     pair_tables_apply,
     wide_pair_tables_apply,
 )
@@ -409,6 +410,7 @@ def fused_ep_moe_push(
     shared_output_scale=None,
     shared_chip_pairs=None,
     replica_slots=0,
+    copy_split_rows=0,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -504,9 +506,12 @@ def fused_ep_moe_push(
     kernel.DECODE_PUSH_TOKENS rows a shard) on the exchange-tables path the
     routing-exchange kernel then picks, from the exchanged counts, which copy
     each replicated expert with rows computes on (plan_kernel._copy_choice),
-    the same choice on every shard. Other steps compute on the primaries.
-    Every copy holds the same weights, so outputs are those of the
-    unreplicated layout.
+    the same choice on every shard. In a larger step each shard picks its
+    pairs' copies from its own rows when `copy_split_rows` > 0
+    (plan_kernel.large_step_copy_slots): the odd rows of a hot expert it
+    routes at least that many rows to go to the copy. With 0 those steps
+    compute on the primaries. Every copy holds the same weights, so outputs
+    are those of the unreplicated layout.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -622,6 +627,9 @@ def fused_ep_moe_push(
         # [the mate's index, this shard's half] per shard.
         mates = {r: (g[1 - h], h) for g in shared_chip_pairs for h, r in enumerate(g)}
         chip_pair_ids = tuple(mates[r] for r in range(ep))
+    copy_split_rows = int(copy_split_rows)
+    if copy_split_rows and not replica_slots:
+        raise ValueError("copy_split_rows places pairs on replica slots")
     g_local = e_total // ep
     if T % ep or gating.shape != (T, e_logical):
         raise ValueError(
@@ -871,6 +879,15 @@ def fused_ep_moe_push(
             topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
         topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
+        if replica_slots and copy_split_rows and t_local > DECODE_PUSH_TOKENS:
+            # After the padding rows route nowhere, so only real rows count.
+            topk_idx = large_step_copy_slots(
+                topk_idx,
+                ep=ep,
+                g=g_local,
+                replicas=replica_slots,
+                split_rows=copy_split_rows,
+            )
         local_blocks = topk_idx.astype(jnp.int32).reshape(
             t_local * topk // block, block
         )
@@ -1539,6 +1556,7 @@ def fused_ep_moe_push(
         bool(decode_combine),
         shared_chip_pairs,
         replica_slots,
+        copy_split_rows,
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (
