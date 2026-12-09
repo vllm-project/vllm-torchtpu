@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 # TODO: derive Stage-3 admission directly from model_config and retire these
 # four flags in a follow-up PR.
@@ -101,6 +105,31 @@ def _raiden_seq_on_lane_layout() -> bool:
     from vllm import envs as vllm_envs
 
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
+
+
+def _prefix_aware_load_requested() -> bool:
+    return bool(tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD)
+
+
+@lru_cache(maxsize=1)
+def _prefix_aware_load_supported() -> bool:
+    """Whether the installed tpu-sync reshard client accepts ``dst_skip_bytes``."""
+    try:
+        from tpu_sync.api.torch import reshard_client as _reshard_client
+
+        return bool(getattr(_reshard_client, "SUPPORTS_DST_SKIP_BYTES", False))
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(
+            "Could not probe tpu-sync dst_skip_bytes support; treating "
+            "prefix-aware loads as unavailable: %s",
+            exc,
+        )
+        return False
+
+
+def _prefix_aware_load_enabled() -> bool:
+    """Whether suffix-only Stage-3 loads are requested and supported."""
+    return _prefix_aware_load_requested() and _prefix_aware_load_supported()
 
 
 def raiden_qwen35_admission_topology(
@@ -302,6 +331,21 @@ def validate_raiden_pd_config(
         raiden_dsv4_admission_topology(
             vllm_config,
             is_producer=bool(vllm_config.kv_transfer_config.is_kv_producer),
+        )
+
+    # Without prefix-aware loads, a load over a decode-local prefix hit pulls
+    # the whole request and writes into the pages the hit adopted.
+    if (
+        admission == "TPU_RAIDEN_DSV4_ADMISSION"
+        and not vllm_config.kv_transfer_config.is_kv_producer
+        and vllm_config.cache_config.enable_prefix_caching
+        and not _prefix_aware_load_enabled()
+    ):
+        raise ValueError(
+            "A DeepSeek-V4 decode replica with prefix caching on requires "
+            "prefix-aware Stage-3 loads: set TPU_RAIDEN_PREFIX_AWARE_LOAD=1 with "
+            "a tpu-sync client that supports dst_skip_bytes, or pass "
+            "--no-enable-prefix-caching"
         )
 
     return admission

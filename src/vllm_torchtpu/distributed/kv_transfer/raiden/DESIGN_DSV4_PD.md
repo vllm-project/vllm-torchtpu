@@ -102,8 +102,8 @@ byte range and a list of integers.
 
 **Each cache group gets its own transfer record.** Stage 3 used to hold a single
 page size for the whole model. It now builds one `_Stage3TransferGroup` per
-group, carrying that group's index, page size and window
-(`_Stage3TransferGroup` in `tpu_connector.py`):
+group, carrying that group's index, page size, window, and whether vLLM's prefix
+cache covers it (`_Stage3TransferGroup` in `tpu_connector.py`):
 
 ```python
 @dataclass(frozen=True)
@@ -111,6 +111,7 @@ class _Stage3TransferGroup:
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    prefix_cacheable: bool = True
 ```
 
 **Every pool tag names its group,** via a `.g<N>` suffix (`dsv4_group_tag` in
@@ -189,7 +190,9 @@ So the connector drops the dead prefix using the allocator's own formula
 (`_stage3_skipped_window_pages` in `tpu_connector.py`, with the trim in
 `_stage3_trim_window_pages`). Producer and consumer both run it on the same
 request length and page geometry, which keeps their page lists paired entry for
-entry. Each group carries its own `window_tokens` in `_Stage3TransferGroup`.
+entry. (Over a decode-local prefix hit the consumer lists fewer pages and tells
+the source which bytes to skip; section 5.) Each group carries its own
+`window_tokens` in `_Stage3TransferGroup`.
 DSv4 wraps its groups in `UniformTypeKVCacheSpecs`, which has no
 `sliding_window`, so `_stage3_transfer_groups` reads the window with vLLM's
 `get_kv_cache_spec_sliding_window`, which looks inside the wrapper.
@@ -251,3 +254,62 @@ without a window never gets a null in its block table. Qwen3.5 and GLM have one
 full-attention group,
 so nothing in section 4 can reach them. Before this PR no windowed model went
 down the Raiden path at all.
+
+## 5. A decode replica that already has the prefix
+
+With prefix caching on, vLLM may find the start of a request in the decode
+replica's own cache. It adopts those pages for the request and asks the
+connector only for the rest: `num_external_tokens = num_tokens - H`, where H is
+the local hit. vLLM rounds H down to its scheduler block size, the least common
+multiple of the group page sizes (`resolve_kv_cache_block_sizes` in
+`kv_cache_utils.py`), so H is a whole number of pages in every group.
+
+The adopted pages are shared with every other request that hits the same
+prefix. With `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` a load does not write to them. A
+one-group model pulls only the pages past H. DSv4 does the same group by group,
+because vLLM's prefix cache does not cover every group:
+
+```
+  group                                    on a local hit of H tokens
+  ---------------------------------------  ----------------------------------
+  prefix-cacheable                         keeps its first H // page pages,
+  (attention, SWA, and CSA/indexer         less the ones its window dropped;
+  compressor state)                        only the pages past them are
+                                           destinations
+  not prefix-cacheable                     pulled whole: every page its
+  (the HCA compressor state,               window still holds
+  `RunLocalStateSpec`)
+```
+
+`_Stage3TransferGroup.prefix_cacheable` records which kind a group is, read
+from the group spec's `prefix_cacheable`. The scheduler half sends H as
+`LoadMeta.skip_tokens` together with every group's whole block table
+(`_update_stage3_state_after_alloc`). The worker half
+(`_stage3_load_wire_args`) drops the kept pages from each tag's destination
+list and sets the tag's `dst_skip_bytes` to the bytes they cover, so the source
+skips the same bytes. A windowed group has already lost the pages behind its
+window (section 4), so only the hit pages that are still live count:
+
+```
+  kept = max(0, H - first_live_token) // page
+```
+
+vLLM allocates fresh blocks for every page a load writes: the pages past the
+hit in a group that keeps it, and all live pages of a group that does not, the
+ones in front of the hit included. So no destination is a cached page or the
+null block. `test_dsv4_local_prefix_hit_pulls_the_suffix_into_unshared_blocks`
+checks that against vLLM's own scheduler and block allocator.
+
+A decode replica that loaded a request holds, for each windowed group, only the
+pages of that request's last window, and a hit needs every prefix-cacheable
+group to have the pages that end at H. So H is a page boundary of the largest
+group that an earlier request ended just past. `smoke_dsv4_pd_prefix_hit.py`
+builds that case on a running pair and compares the warm output with the cold
+one.
+
+**Without prefix-aware loads.** With the flag off, or with a tpu-sync client
+that lacks `dst_skip_bytes`, `skip_tokens` stays 0 and a load pulls the whole
+request into every live page, the adopted pages included. A one-group decode
+replica runs that way. `validate_raiden_pd_config` refuses to start a DSv4
+decode replica that has prefix caching on in that configuration. The platform
+runs the check when the server builds its config, before the model loads.

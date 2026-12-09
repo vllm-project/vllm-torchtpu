@@ -370,3 +370,98 @@ def seq_on_lane_manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
         raw_tensors=(),
         gdn_geometry=gdn_geometry,
     )
+
+
+def make_vllm_config(
+    *,
+    is_producer: bool = True,
+    block_size: int = 16,
+    enable_prefix_caching: bool = False,
+    architecture: str | None = None,
+    dp_rank: int = 0,
+    dp_size: int = 1,
+    tp_size: int = 1,
+    pcp_size: int = 1,
+    interleave_size: int = 1,
+    pp_size: int = 1,
+):
+    """Build a minimal mock VllmConfig for Raiden connector unit tests."""
+    from unittest.mock import MagicMock
+
+    cfg = MagicMock()
+    cfg.speculative_config = None
+    cfg.additional_config = {}
+    cfg.kv_transfer_config.kv_role = "kv_producer" if is_producer else "kv_consumer"
+    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
+    cfg.kv_transfer_config.is_kv_producer = is_producer
+    cfg.kv_transfer_config.kv_connector_extra_config = {}
+    cfg.cache_config.block_size = block_size
+    cfg.cache_config.enable_prefix_caching = enable_prefix_caching
+    cfg.model_config.max_model_len = 64
+    cfg.model_config.architecture = architecture
+    cfg.model_config.hf_config = types.SimpleNamespace(
+        num_key_value_heads=2,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=2,
+        linear_value_head_dim=2,
+    )
+    cfg.model_config.hf_text_config = types.SimpleNamespace(
+        linear_attn_config={"num_heads": 96}
+    )
+    cfg.parallel_config.data_parallel_rank = dp_rank
+    cfg.parallel_config.data_parallel_size = dp_size
+    cfg.parallel_config.tensor_parallel_size = tp_size
+    cfg.parallel_config.prefill_context_parallel_size = pcp_size
+    cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.parallel_config.cp_kv_cache_interleave_size = interleave_size
+    cfg.parallel_config.pipeline_parallel_size = pp_size
+    return cfg
+
+
+def make_raiden_worker(
+    *,
+    tp_rank: int = 1,
+    tp_size: int = 4,
+    is_producer: bool = True,
+    dp_rank: int = 0,
+    dp_size: int = 1,
+    pcp_size: int = 1,
+    interleave_size: int = 1,
+    block_size: int = 16,
+    architecture: str | None = None,
+    pp_size: int = 1,
+    send_completion: bool = False,
+    load_failure_policy: str = "recompute",
+):
+    """Construct a ``TPURaidenConnectorWorker`` without an active TP group."""
+    from unittest.mock import patch
+
+    from vllm_torchtpu.distributed.kv_transfer import tpu_connector
+
+    cfg = make_vllm_config(
+        is_producer=is_producer,
+        block_size=block_size,
+        architecture=architecture,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        pcp_size=pcp_size,
+        interleave_size=interleave_size,
+        pp_size=pp_size,
+    )
+    cfg.additional_config = {"raiden_pd_send_completion": send_completion}
+    cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
+    cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
+    with (
+        patch.object(
+            tpu_connector, "get_tensor_model_parallel_rank", return_value=tp_rank
+        ),
+        patch.object(
+            tpu_connector, "get_tensor_model_parallel_world_size", return_value=tp_size
+        ),
+        patch.object(
+            tpu_connector.dist_utils, "get_kv_transfer_port", return_value=9100
+        ),
+    ):
+        return tpu_connector.TPURaidenConnectorWorker(cfg)

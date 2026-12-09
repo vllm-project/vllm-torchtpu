@@ -29,7 +29,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -84,6 +83,8 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     send_completion_enabled,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    _prefix_aware_load_enabled,
+    _prefix_aware_load_requested,
     is_kimi_architecture,
     raiden_dsv4_admission_topology,
     raiden_qwen35_admission_topology,
@@ -194,6 +195,9 @@ class _Stage3TransferGroup:
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    # Whether vLLM's prefix cache covers the group. A decode-local prefix hit
+    # keeps the leading pages of such a group; any other group is pulled whole.
+    prefix_cacheable: bool = True
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -305,6 +309,7 @@ def _stage3_transfer_groups(
             cache_group_index=index,
             page_tokens=int(group.kv_cache_spec.block_size),
             window_tokens=get_kv_cache_spec_sliding_window(group.kv_cache_spec),
+            prefix_cacheable=group.kv_cache_spec.prefix_cacheable,
         )
         for index, group in enumerate(kv_cache_groups)
         if not any(
@@ -638,35 +643,6 @@ def _uses_tp_stage3_source(vllm_config: VllmConfig) -> bool:
         and bool(tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION)
         and _is_kimi(vllm_config)
     )
-
-
-def _prefix_aware_load_requested() -> bool:
-    return bool(tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD)
-
-
-@lru_cache(maxsize=1)
-def _prefix_aware_load_supported() -> bool:
-    """Whether the installed reshard client can encode suffix clips.
-
-    Capability/version skew is a performance concern, not a serving-fatal
-    condition: callers fall back to decode-local computation on partial hits.
-    """
-    try:
-        from tpu_sync.api.torch import reshard_client as _reshard_client
-
-        return bool(getattr(_reshard_client, "SUPPORTS_DST_SKIP_BYTES", False))
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.warning(
-            "Could not probe tpu-sync dst_skip_bytes support; prefix-aware "
-            "loads will fall back to decode-local computation: %s",
-            exc,
-        )
-        return False
-
-
-def _prefix_aware_load_enabled() -> bool:
-    """Whether suffix-only Stage-3 loads are requested and supported."""
-    return _prefix_aware_load_requested() and _prefix_aware_load_supported()
 
 
 class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
@@ -1319,7 +1295,7 @@ class TPURaidenConnectorScheduler:
                 return None
             return (
                 "Stage-3 FA resharding requires the complete destination "
-                "page set (prefix-suffix pulls are unsupported): "
+                "page set, local prefix pages included: "
                 f"blocks={len(ids)}, expected={want}, "
                 f"num_tokens={num_tokens}, page_tokens={page_tokens}"
             )
@@ -1348,31 +1324,31 @@ class TPURaidenConnectorScheduler:
                 f"external={external_tokens}, num_tokens={num_tokens}",
             )
             return
-        # TODO: turn on prefix-aware loads for DSv4. The current path assumes
-        # an `fa` pool tag, one page size, and one block table, and DSv4 has
-        # none of those.
         skip_tokens = (
             num_tokens - external_tokens
-            if (self._stage3_prefix_aware_load_enabled and not multi_group)
+            if self._stage3_prefix_aware_load_enabled
             else 0
         )
         if skip_tokens:
             # Partial local prefix hit: pull only the suffix, and only into
             # the trailing (newly allocated) pages — the leading adopted
-            # cache pages are shared and must never be transfer targets.
-            prefix_pages = skip_tokens // logical_block_tokens
+            # cache pages are shared and must never be transfer targets. A
+            # multi-group load trims the first group here and sends every
+            # group_block_ids table whole; the worker drops each group's own
+            # leading pages.
+            prefix_pages = skip_tokens // primary_page_tokens
             suffix_pages = (
-                external_tokens + logical_block_tokens - 1
-            ) // logical_block_tokens
+                external_tokens + primary_page_tokens - 1
+            ) // primary_page_tokens
             if (
-                skip_tokens % logical_block_tokens != 0
+                skip_tokens % primary_page_tokens != 0
                 or prefix_pages + suffix_pages != expected_pages
             ):
                 self._fail_load(
                     request,
                     local_block_ids,
                     "Prefix hits must be destination-page aligned: "
-                    f"skip_tokens={skip_tokens}, page_tokens={logical_block_tokens}, "
+                    f"skip_tokens={skip_tokens}, page_tokens={primary_page_tokens}, "
                     f"prefix_pages={prefix_pages}, suffix_pages={suffix_pages}, "
                     f"expected_pages={expected_pages}",
                 )
@@ -5001,6 +4977,8 @@ class TPURaidenConnectorWorker:
         both go through here, so the two cannot disagree on what reaches the
         wire.
         """
+        skip_tokens = int(req_meta.skip_tokens)
+        tag_skip_bytes: list[int] = []
         # ONE transfer carries every replicated cache class; tag order fixes
         # the H2D order ranks executor-side (the first tag = group 0 uploads
         # first). Each tag replays over the same destination pages.
@@ -5013,10 +4991,19 @@ class TPURaidenConnectorWorker:
             dst_blocks: list[int] = []
             dst_counts: list[int] = []
             for pool in self._stage3_dsv4_plan:
-                pages = group_blocks[pool.plan_position].pages
+                group = self._stage3_dsv4_transfer_groups[pool.plan_position]
+                live = group_blocks[pool.plan_position]
+                # A prefix-cacheable group keeps the pages of the local hit
+                # that its window still holds. Any other group is pulled whole.
+                kept = 0
+                if group.prefix_cacheable:
+                    first_live_token = num_tokens - live.num_tokens
+                    kept = max(0, skip_tokens - first_live_token) // group.page_tokens
+                pages = live.pages[kept:]
                 transfer_tags.append(pool.tag)
                 dst_blocks.extend(pages)
                 dst_counts.append(len(pages))
+                tag_skip_bytes.append(kept * pool.live_bytes_per_block)
         else:
             if _use_raiden_glm_admission():
                 transfer_tags = list(self._stage3_row_geometry)
@@ -5041,15 +5028,19 @@ class TPURaidenConnectorWorker:
                 dst_counts.append(1)
         # Prefix-aware suffix pull: clip the FA global destination byte space
         # at the locally-cached prefix; GDN state classes are not
-        # prefix-decomposable and always transfer whole (skip 0). Omit the
-        # kwarg entirely when there is no clip so skip-free requests stay
-        # byte-identical on the wire.
-        skip_tokens = int(req_meta.skip_tokens)
+        # prefix-decomposable and always transfer whole (skip 0). A DSv4 tag
+        # is clipped at the pages its own group keeps, and fa_skip_bytes is
+        # the sum over tags. Omit the kwarg entirely when there is no clip so
+        # skip-free requests stay byte-identical on the wire.
         fa_skip_bytes = 0
         clip_kwargs: dict[str, Any] = {}
         if skip_tokens > 0:
-            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-            clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
+            if _use_raiden_dsv4_admission():
+                fa_skip_bytes = sum(tag_skip_bytes)
+            else:
+                fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
+                tag_skip_bytes = [fa_skip_bytes] * fa_tag_count
+            clip_kwargs["dst_skip_bytes"] = tag_skip_bytes + [0] * (
                 len(transfer_tags) - fa_tag_count
             )
         # Bounded-staging window: a request with more FA pages than one lease

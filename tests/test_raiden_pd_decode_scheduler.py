@@ -36,7 +36,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
@@ -50,6 +54,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+
+from tests.distributed.raiden_test_utils import dsv4_swa_spec, make_raiden_worker
+from vllm_torchtpu.distributed.kv_transfer import raiden_pd_validation, tpu_connector
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
+    RunLocalStateSpec,
+)
 
 BLOCK_SIZE = 16
 
@@ -149,6 +159,9 @@ def _build_decode_scheduler(
     policy: str = "fail",
     hybrid: bool = False,
     num_blocks: int = 16,
+    groups: list[KVCacheGroupSpec] | None = None,
+    enable_prefix_caching: bool = False,
+    real_connector: bool = False,
 ):
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -165,7 +178,7 @@ def _build_decode_scheduler(
             block_size=BLOCK_SIZE,
             gpu_memory_utilization=0.9,
             cache_dtype="auto",
-            enable_prefix_caching=False,
+            enable_prefix_caching=enable_prefix_caching,
         ),
         parallel_config=ParallelConfig(),
         kv_transfer_config=KVTransferConfig(
@@ -175,7 +188,7 @@ def _build_decode_scheduler(
         ),
         device_config=DeviceConfig(device="cpu"),
     )
-    groups = [
+    groups = groups or [
         KVCacheGroupSpec(
             ["layer0"],
             FullAttentionSpec(
@@ -205,6 +218,9 @@ def _build_decode_scheduler(
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     register_all_kvcache_specs(vllm_config)
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
     monkey_init = getattr(Scheduler.__init__, "__wrapped__", Scheduler.__init__)
     # Unwrap only the base init: AsyncScheduler.__init__ must still run, since
     # its decode cadence state is read on every scheduled decode.
@@ -213,11 +229,13 @@ def _build_decode_scheduler(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             structured_output_manager=StructuredOutputManager(vllm_config),
-            block_size=BLOCK_SIZE,
+            block_size=scheduler_block_size,
+            hash_block_size=hash_block_size,
         )
-    scheduler.connector = _FakeConsumerConnector()
+    if not real_connector:
+        scheduler.connector = _FakeConsumerConnector()
     init_none_hash(sha256)
-    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+    hasher = get_request_block_hasher(hash_block_size, sha256)
     return scheduler, hasher
 
 
@@ -348,3 +366,202 @@ def test_cancelled_load_failure_releases_buffers_without_duplicate_error(
     assert outputs == {}
     assert "bad" not in scheduler.requests
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before
+
+
+_DSV4_PAGE_BYTES = 4096
+
+
+def _dsv4_shaped_groups() -> list[KVCacheGroupSpec]:
+    """Three groups paged and cached the way DeepSeek-V4's are, scaled down.
+
+    A full-attention group at the cache block size, a compressor-state window
+    the prefix cache does not cover, and a sliding window it does. Both
+    windows span two of their half-size pages.
+    """
+    return [
+        KVCacheGroupSpec(
+            ["attn"],
+            FullAttentionSpec(
+                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=32, dtype=torch.float16
+            ),
+        ),
+        KVCacheGroupSpec(
+            ["state"],
+            RunLocalStateSpec(
+                block_size=BLOCK_SIZE // 2,
+                num_kv_heads=1,
+                head_size=1024,
+                dtype=torch.uint8,
+                sliding_window=BLOCK_SIZE,
+                alignment=None,
+            ),
+        ),
+        KVCacheGroupSpec(
+            ["swa"],
+            dsv4_swa_spec(block_size=BLOCK_SIZE // 2, sliding_window=BLOCK_SIZE),
+        ),
+    ]
+
+
+def _schedule_stage3_load(scheduler: Scheduler, hasher, req_id: str, prompt: list[int]):
+    """Admits one request the prefill replica computed all but one token of."""
+    request = Request(
+        req_id,
+        prompt,
+        SamplingParams(max_tokens=1, detokenize=False),
+        None,
+        block_hasher=hasher,
+    )
+    request.kv_transfer_params = {
+        "req_id": f"src-{req_id}",
+        "uuid": 7,
+        "num_tokens": len(prompt) - 1,
+        "src_controller_address": "10.0.0.1:8000",
+        "src_job_name": "prefill",
+        "src_engine_id": "p0",
+        "src_data_replica_idx": 0,
+        "src_parallelism": 1,
+        "dst_tp_size": 1,
+        "dst_dcp_size": 1,
+    }
+    scheduler.add_request(request)
+    sched_out = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    return sched_out, sched_out.kv_connector_metadata.reqs_to_load[req_id]
+
+
+def _dsv4_wire_args(connector, meta, num_tokens: int):
+    """The worker half's wire arguments for ``meta``, one pool tag per group."""
+    worker = make_raiden_worker(
+        tp_rank=0, tp_size=1, is_producer=False, block_size=BLOCK_SIZE
+    )
+    worker._stage3_dsv4_transfer_groups = connector._stage3_transfer_groups
+    worker._stage3_dsv4_plan = tuple(
+        tpu_connector._Stage3Dsv4Pool(
+            f"dsv4.test.g{position}", position, group.page_tokens, _DSV4_PAGE_BYTES, 512
+        )
+        for position, group in enumerate(connector._stage3_transfer_groups)
+    )
+    _, dst_blocks, dst_counts, clip_kwargs, _, _ = worker._stage3_load_wire_args(
+        meta, meta.local_block_ids, num_tokens
+    )
+    return dst_blocks, dst_counts, clip_kwargs
+
+
+@pytest.mark.parametrize(
+    ("cold_tokens", "warm_tokens", "local_hit", "kept_window_pages"),
+    [
+        # A longer request extends a shorter one. Its windows have moved past
+        # the hit, so the windowed groups hold null blocks over the hit and
+        # every live page is a destination.
+        (3 * BLOCK_SIZE + 1, 5 * BLOCK_SIZE, 3 * BLOCK_SIZE, 0),
+        # The same request again. The hit ends inside the windows, so the
+        # state group, which the prefix cache does not cover, has live pages
+        # in front of the hit, and the sliding-window group keeps two.
+        (2 * BLOCK_SIZE + 5, 2 * BLOCK_SIZE + 5, 2 * BLOCK_SIZE, 2),
+    ],
+    ids=["hit_behind_window", "hit_inside_window"],
+)
+def test_dsv4_local_prefix_hit_pulls_the_suffix_into_unshared_blocks(
+    shared_model_config,
+    scheduler_cls,
+    raiden_pd_env,
+    cold_tokens,
+    warm_tokens,
+    local_hit,
+    kept_window_pages,
+):
+    """A page-aligned local hit through vLLM's scheduler and block allocator.
+
+    The connector's wire arguments are built from the block tables vLLM
+    allocated, so this checks what the transfer would write over.
+    """
+    raiden_pd_env(
+        TPU_RAIDEN_DSV4_ADMISSION="1",
+        TPU_RAIDEN_TRANSFER_PARALLELISM="1",
+        TPU_RAIDEN_PREFIX_AWARE_LOAD="1",
+    )
+    # Whether the installed tpu-sync client can skip is not under test here.
+    with mock.patch.object(
+        raiden_pd_validation, "_prefix_aware_load_supported", return_value=True
+    ):
+        scheduler, hasher = _build_decode_scheduler(
+            shared_model_config,
+            scheduler_cls,
+            num_blocks=64,
+            groups=_dsv4_shaped_groups(),
+            enable_prefix_caching=True,
+            real_connector=True,
+        )
+    connector = scheduler.connector
+    assert isinstance(connector, tpu_connector.TPURaidenConnector)
+    prompt = list(range(1, warm_tokens + 1))
+    num_tokens = warm_tokens - 1
+    page_tokens = BLOCK_SIZE // 2
+
+    # The cold load skips nothing and sends no clip.
+    cold_out, cold_meta = _schedule_stage3_load(
+        scheduler, hasher, "cold", prompt[:cold_tokens]
+    )
+    assert (cold_meta.fail_only, cold_meta.skip_tokens) == (False, 0)
+    cold_tables = scheduler.kv_cache_manager.get_block_ids("cold")
+    cold_window_dropped = (cold_tokens - 1 - BLOCK_SIZE + 1) // page_tokens
+    _, cold_counts, cold_clip = _dsv4_wire_args(connector, cold_meta, cold_tokens - 1)
+    assert cold_counts == [len(cold_tables[0])] + [
+        len(table) - cold_window_dropped for table in cold_tables[1:]
+    ]
+    assert cold_clip == {}
+
+    # Complete the cold load, run its last prompt token, and end the request.
+    scheduler.update_from_output(
+        cold_out,
+        _no_forward_runner_output(
+            KVConnectorOutput(finished_recving={"cold"}, failed_recving=set())
+        ),
+    )
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"cold": 1}
+    scheduler.update_from_output(
+        step,
+        ModelRunnerOutput(
+            req_ids=["cold"],
+            sampled_token_ids=[[5]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert "cold" not in scheduler.requests
+
+    _, meta = _schedule_stage3_load(scheduler, hasher, "warm", prompt)
+    assert scheduler.requests["warm"].num_computed_tokens == num_tokens
+    assert (meta.fail_only, meta.skip_tokens) == (False, local_hit)
+    tables = [list(ids) for ids in scheduler.kv_cache_manager.get_block_ids("warm")]
+    assert meta.group_block_ids == tables
+    attn_pages = local_hit // BLOCK_SIZE
+    assert meta.local_block_ids == tables[0][attn_pages:]
+
+    dst_blocks, dst_counts, clip_kwargs = _dsv4_wire_args(connector, meta, num_tokens)
+    # Group 0 and group 2 keep the hit and receive only the pages past it.
+    # Group 1 is pulled whole: every page its window still holds.
+    window_dropped = (num_tokens - BLOCK_SIZE + 1) // page_tokens
+    live_window_pages = len(tables[1]) - window_dropped
+    assert tables[2][:window_dropped] == [0] * window_dropped
+    assert dst_counts == [
+        len(tables[0]) - attn_pages,
+        live_window_pages,
+        live_window_pages - kept_window_pages,
+    ]
+    assert clip_kwargs == {
+        "dst_skip_bytes": [
+            attn_pages * _DSV4_PAGE_BYTES,
+            0,
+            kept_window_pages * _DSV4_PAGE_BYTES,
+        ]
+    }
+    # No destination is the null block or a page the prefix cache holds, so
+    # the pull cannot write over another request's cached prefix.
+    blocks = scheduler.kv_cache_manager.block_pool.blocks
+    assert len(set(dst_blocks)) == len(dst_blocks)
+    assert all(blocks[block_id].block_hash is None for block_id in dst_blocks)
+    assert 0 not in dst_blocks

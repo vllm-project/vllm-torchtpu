@@ -342,3 +342,14 @@ steps:
           - *kube_plugin
         commands:
           - .buildkite/kubernetes/run_multihost.sh --manifest dsv4-pd-disagg.yaml
+
+      - label: "Integration: Nightly dsv4-pd-disagg-prefix-cache-correctness"
+        key: "integration_nightly_dsv4_pd_disagg_prefix_cache_correctness"
+        if: *nightly_v7x_only
+        env:
+          ENABLE_PREFIX_CACHING: "1"
+        <<: *integration_step
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run_multihost.sh --manifest dsv4-pd-disagg.yaml

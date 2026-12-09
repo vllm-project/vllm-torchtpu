@@ -39,6 +39,11 @@ For large models such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `
 > (for example `Qwen/Qwen3-0.6B`) and 1-chip-per-role Qwen3.5 pairs are not
 > supported. `kv_connector_extra_config["use_raiden_connector"]` has been removed
 > and is rejected at startup.
+>
+> A DeepSeek-V4 decode replica with prefix caching on is rejected the same way
+> unless `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` is set and the installed tpu-sync
+> client supports `dst_skip_bytes`. Set the flag, or pass
+> `--no-enable-prefix-caching`.
 
 ### Single-Host Disaggregated Serving
 
