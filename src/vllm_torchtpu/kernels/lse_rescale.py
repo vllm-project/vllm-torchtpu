@@ -52,6 +52,7 @@ def lse_rescale_head_major(
     lse: jax.Array,
     merged_lse: jax.Array,
     out_dtype: str,
+    right_size: bool = False,
 ) -> jax.Array:
     """`out[h, t] = output[t, h] * exp(lse[t, h] - merged_lse[t, h])` in
     `out_dtype`, and 0 where that weight is 0.
@@ -61,6 +62,8 @@ def lse_rescale_head_major(
       lse: `[T, H]` f32, its log-sum-exp.
       merged_lse: `[T, H]` f32, the log-sum-exp over every rank.
       out_dtype: dtype name of the result.
+      right_size: size the scoped VMEM limit to the blocks instead of 3/4 of
+        VMEM, if the token count is in LSE_RESCALE_RIGHT_SIZE_TOKENS.
 
     Returns:
       `[H, T, D]` in `out_dtype`.
@@ -85,7 +88,9 @@ def lse_rescale_head_major(
         out_shape=jax.ShapeDtypeStruct((heads, tokens, dim), dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=info.vmem_capacity_bytes * 3 // 4,
+            vmem_limit_bytes=_head_major_vmem_limit(
+                info, block, output, dtype, right_size
+            ),
         ),
     )(lse, merged_lse, output)
 
@@ -172,3 +177,41 @@ def lse_rescale_quantize(
             vmem_limit_bytes=4 * block_bytes + (4 << 20),
         ),
     )(lse, merged_lse, output)
+
+
+# The token counts at which lse_rescale_head_major sizes its scoped VMEM limit to
+# its blocks, as lse_rescale_quantize sizes its own, when the caller passes
+# right_size (TPU_LSE_RESCALE_RIGHT_SIZE, read at the call site). Every other
+# call reserves 3/4 of VMEM. In the compiled 64-token GLM-5.2 DCP decode program
+# measured, XLA did not prefetch o_proj's weight across this kernel with the 3/4
+# reservation and did with the sized one; 64 is the count measured faster against
+# its control. 80 is in the table on weaker evidence: in the same serving A/B,
+# whose on arm also capped the 80-token MLA decode call's scoped VMEM, the
+# 80-token steps were faster too, by less and without a control for that count,
+# so that reading is not this entry's alone.
+LSE_RESCALE_RIGHT_SIZE_TOKENS = (64, 80)
+
+
+def _head_major_vmem_limit(
+    info, block: int, output: jax.Array, dtype, right_size: bool = False
+) -> int:
+    """Scoped VMEM limit of lse_rescale_head_major. Read at trace time."""
+    tokens, heads, dim = output.shape
+    full = info.vmem_capacity_bytes * 3 // 4
+    if not right_size or tokens not in LSE_RESCALE_RIGHT_SIZE_TOKENS:
+        return full
+
+    def padded(rows, cols, itemsize):
+        """Bytes of a [rows, cols] buffer in VMEM, padded to whole tiles: 128
+        lanes by the dtype's sublane tile (get_tpu_info().num_sublanes x 4 /
+        itemsize)."""
+        sublanes = info.num_sublanes * 4 // itemsize
+        return pl.cdiv(rows, sublanes) * sublanes * pl.cdiv(cols, 128) * 128 * itemsize
+
+    # One grid step's partial and result blocks.
+    block_bytes = block * padded(heads, dim, output.dtype.itemsize) + heads * padded(
+        block, dim, dtype.itemsize
+    )
+    # Two buffers of each, the whole-block relayout and as much again (which
+    # also holds the two lane-padded lse blocks), plus 4 MiB of headroom.
+    return min(4 * block_bytes + (4 << 20), full)
