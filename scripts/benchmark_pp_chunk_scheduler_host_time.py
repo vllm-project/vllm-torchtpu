@@ -44,7 +44,10 @@ divergent local hybrid hits, as ``producer_divergent_hits`` does. In
 cached prefix (block pressure can evict the others), so every returning
 request's full-attention hit runs deeper than its recurrent one; the memo
 does not serve these lookups, and each one runs vLLM's connector lookup,
-the reconciled lookup and the Raiden offloading scheduler's resolver. The
+the reconciled lookup and the Raiden offloading scheduler's resolver. Its
+sort, promotion and pending-work estimate also count that scheduler's
+host-tier estimate (``estimate_external_hit_tokens``), as a prefill leg's
+multi-connector offers it; the estimates per step are reported. The
 resolver runs upstream's lookup through ``RaidenOffloadingManager`` over an
 in-memory stand-in for Raiden's store, which holds every cached prefix's
 full-attention chunks and no recurrent state: the worst case, where each
@@ -324,14 +327,26 @@ def _seed_host_tier(host: _HostTier, cached: list[tuple[str, list[int]]]) -> Non
 class _DivergentHitConnector:
     """Stands in for the TPUMultiConnector of a prefill leg that sets
     producer_divergent_hits: it reports divergent local hybrid hits, and the
-    Raiden offloading child's scheduler side resolves them. It counts the
-    resolutions."""
+    Raiden offloading child's scheduler side resolves them. It offers that
+    side's host-tier estimate and poll too, as the multi-connector does, and
+    counts the estimates and the resolutions."""
 
     supports_divergent_local_hybrid_hits = True
 
     def __init__(self, offload: TPURaidenOffloadingScheduler):
         self.offload = offload
+        self.estimates = 0
         self.resolutions = 0
+
+    def estimate_external_hit_tokens(self, request, num_local_tokens: int) -> int:
+        self.estimates += 1
+        return self.offload.estimate_external_hit_tokens(request, num_local_tokens)
+
+    def poll_and_complete_transfers(self, idle: bool):
+        # The pipeline chunk scheduler checks a prefill leg's connector for
+        # this hook when it is built, and polls only in schedule(), which
+        # run() does not call.
+        return self.offload.poll_and_complete_transfers(idle)
 
     def resolve_divergent_local_hit_tokens(
         self, request, num_local: int, num_reconciled: int, block_size: int
@@ -465,8 +480,11 @@ def run(name: str, waiting: int, steps: int, examined: int = 8) -> dict:
         "total": [],
         "lookup": [],
     }
-    # Per step: the examined requests whose local hit diverged and was
-    # resolved, and the host-tier store lookups their resolutions made.
+    # Per step: the host-tier estimates of the sort, the promotion and the
+    # pending-work estimate; the examined requests whose local hit diverged
+    # and was resolved, and the host-tier store lookups their resolutions
+    # made.
+    estimated: list[int] = []
     resolved: list[int] = []
     store_lookups: list[int] = []
     for step in range(steps):
@@ -475,6 +493,7 @@ def run(name: str, waiting: int, steps: int, examined: int = 8) -> dict:
         scheduler._step_wall_time = time.time()
         if scheduler._memo_xstep:
             scheduler._memo_trim_log()
+        estimates = connector.estimates if connector else 0
         t0 = time.perf_counter()
         if scheduler._paw_sort:
             scheduler._sort_waiting_queue()
@@ -484,6 +503,7 @@ def run(name: str, waiting: int, steps: int, examined: int = 8) -> dict:
         t2 = time.perf_counter()
         scheduler._pending_step_limit()
         t3 = time.perf_counter()
+        estimated.append((connector.estimates if connector else 0) - estimates)
         # The local prefix-hit lookup of the first waiting requests; in
         # divergent, with the resolver. vLLM's waiting loop reads
         # kv_holding_waiting first, which the promotion returns when it is
@@ -529,6 +549,7 @@ def run(name: str, waiting: int, steps: int, examined: int = 8) -> dict:
     )
     result.update(
         examined=examined,
+        estimates_per_step=statistics.fmean(estimated),
         resolved_per_step=statistics.fmean(resolved),
         store_lookups_per_step=statistics.fmean(store_lookups),
     )
