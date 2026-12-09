@@ -149,6 +149,38 @@ def _release_free_host_heap() -> None:
         logger.info("Released free host heap via glibc malloc_trim.")
 
 
+def _rss_gib() -> float:
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / (1 << 20)
+    return 0.0
+
+
+def release_compile_host_memory(where: str) -> None:
+    """Frees the host memory the warm-up's compiles hold before a long host-only phase.
+
+    The decode megakernel composes its step programs on the host for up to two
+    hours after the warm-up, inside capture_model, before
+    compile_or_warm_up_model's own release runs. On a tpu7x Exos host a TPU
+    halts with a UserFatal once the host's memory runs low (MemAvailable at
+    33-58 GiB in every such halt). Most of what this returns is the free heap
+    the allocator keeps after the warm-up's compiles: about 11 GiB a worker,
+    eight workers a host, on GLM-5.2's gw4 decode.
+    """
+    before = _rss_gib()
+    CacheArtifactManager.clear()
+    _drop_traced_module_refs()
+    gc.collect()
+    _release_free_host_heap()
+    logger.info(
+        "Released compile-time host memory %s: RSS %.1f GiB -> %.1f GiB.",
+        where,
+        before,
+        _rss_gib(),
+    )
+
+
 # TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
 # _drop_traced_module_refs(), and its call in compile_or_warm_up_model() once
 # torch's aot_module_simplified stops attaching the traced module's zero_grad,
