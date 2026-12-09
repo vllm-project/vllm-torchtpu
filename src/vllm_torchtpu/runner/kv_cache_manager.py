@@ -1497,6 +1497,53 @@ class KVCacheManager:
         self.runner._mamba_num_blocks = sizing.mamba_num_blocks
         self._compact_mamba_sizing = sizing
 
+    def size_mixed_ds_v4_kv_cache(self, avail: int) -> None:
+        """Pin `cache_config.num_gpu_blocks_override` to the blocks that fit in
+        `avail` when DeepSeek-V4 caches share a model with other attention
+        caches (e.g. sparse MLA).
+
+        vLLM budgets the hybrid groups as aliasing one packed block, but the
+        TPU gives every layer beside DSv4's overlays arrays of its own, so a
+        block costs the sum of the layers' pages. DSv4's SWA and state
+        overlays are counted unshared, which only errs on the small side.
+        A no-op for pure DSv4 models or a user-pinned block count.
+        """
+        cache_config = self.runner.cache_config
+        if cache_config.num_gpu_blocks_override is not None:
+            return
+        context = self.runner.vllm_config.compilation_config.static_forward_context
+        specs = self.get_kv_cache_spec()
+        ds_v4 = {name for name in specs if is_cache_for_ds_v4(context[name])}
+        if not ds_v4 or ds_v4 == set(specs):
+            return
+        block_bytes = 0
+        for name, spec in specs.items():
+            if isinstance(context[name], DeepseekV32IndexerCache):
+                assert isinstance(spec, AttentionSpec)
+                shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(
+                    1, spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+                )
+                block_bytes += math.prod(shape) * spec.dtype.itemsize
+            else:
+                block_bytes += spec.page_size_bytes
+        num_blocks = avail // block_bytes
+        if num_blocks <= 0:
+            raise ValueError(
+                f"KV cache budget {avail / 2**30:.2f} GiB holds no block of "
+                f"{block_bytes} bytes across {len(specs)} cache layers; raise "
+                "--gpu-memory-utilization or lower --max-num-batched-tokens."
+            )
+        cache_config.num_gpu_blocks_override = num_blocks
+        logger.info(
+            "DeepSeek-V4 caches beside other attention caches: "
+            "num_gpu_blocks_override=%d (%d bytes per block over %d cache layers, "
+            "%.2f GiB available).",
+            num_blocks,
+            block_bytes,
+            len(specs),
+            avail / 2**30,
+        )
+
     def size_compact_mamba_kv_cache(self, avail: int) -> None:
         """Set `cache_config.num_gpu_blocks_override` to the compact-mamba
         block count that fits in `avail`.
