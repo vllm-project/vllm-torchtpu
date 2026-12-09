@@ -4885,3 +4885,28 @@ def test_partial_buckets_takes_a_declaration_of_each_buckets_key(tmp_path, monke
     assert not mk_engine.partial_buckets([16, 32])
     monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "")
     assert not mk_engine.partial_buckets([16])
+
+
+def test_hbm_phases_record_each_compose_phase_and_restart_the_peaks(monkeypatch):
+    from vllm_torchtpu.worker import hbm_account
+
+    peaks = iter([7, 5, 9])
+    resets = []
+    monkeypatch.setattr(hbm_account, "enabled", lambda: True)
+    monkeypatch.setattr(
+        hbm_account, "allocator_stats", lambda: {"peak_allocated": next(peaks)}
+    )
+    monkeypatch.setattr(hbm_account, "reset_peaks", lambda: resets.append(1))
+    eng = object.__new__(mk_engine.MkEngine)
+    eng.rank, eng.warm = 0, {}
+    for phase in ("stock_warm", "bind", "build"):
+        eng._hbm_phase(phase)
+    assert eng.warm["hbm_phases"] == {
+        "stock_warm": {"peak_allocated": 7},
+        "bind": {"peak_allocated": 5},
+        "build": {"peak_allocated": 9},
+    }
+    assert len(resets) == 3
+    monkeypatch.setattr(hbm_account, "enabled", lambda: False)
+    eng._hbm_phase("compile_warm")
+    assert "compile_warm" not in eng.warm["hbm_phases"] and len(resets) == 3
