@@ -1292,6 +1292,9 @@ class TPUModelRunner(GPUModelRunner):
         # The (q heads, KV heads, head size) of those layers, set with the
         # flag above.
         self._attention_layer_shapes: list[tuple[int, int, int]] = []
+        # Whether all of those layers are causal, set with the flag above. A
+        # non-causal one pairs every query block with every KV block.
+        self._attention_causal = True
         # The page size the attention kernel sees, set with the KV cache.
         self._attention_kernel_block_size: int | None = None
         # The KV cache group of the full-attention layers, set with the KV
@@ -7458,7 +7461,13 @@ class TPUModelRunner(GPUModelRunner):
         the fewest pairs and the smallest query and KV tiles: it counts at
         least as many pairs as any of them schedules, so it refuses every
         step one of them would overflow, and may refuse a step near the
-        capacity that all of them run."""
+        capacity that all of them run.
+
+        A non-causal layer among them (a DFlash or DSpark draft layer, which
+        runs on the target step's metadata) plans the same tiles and holds
+        the same pairs at the cap, but pairs every query block of a step with
+        every KV block of its sequence, so _check_attention_schedule then
+        counts every step that way."""
         if self._attention_runs_batched_kernel is None:
             layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
             impls = [getattr(layer, "impl", None) for layer in layers.values()]
@@ -7478,6 +7487,7 @@ class TPUModelRunner(GPUModelRunner):
                     for impl in batched
                 }
             )
+            self._attention_causal = all(impl.use_causal_mask for impl in batched)
         if not self._attention_runs_batched_kernel:
             return None
         num_seqs, pages_per_seq, page_size = self._attention_kernel_shapes(
@@ -7547,8 +7557,8 @@ class TPUModelRunner(GPUModelRunner):
                 "Batched attention schedule capacity per step: decode %s, "
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
                 "pages of %d tokens, layers of (q heads, kv heads, head dim) "
-                "%s, decode query size %d; a step needs at most decode %d, "
-                "mixed %d pairs, so the per-step count %s",
+                "%s, decode query size %d, all causal %s; a step needs at "
+                "most decode %d, mixed %d pairs, so the per-step count %s",
                 capacity["decode"],
                 capacity["mixed"],
                 num_seqs,
@@ -7556,6 +7566,7 @@ class TPUModelRunner(GPUModelRunner):
                 page_size,
                 self._attention_layer_shapes,
                 self._attention_decode_query_size,
+                self._attention_causal,
                 most["decode"],
                 most["mixed"],
                 "is skipped" if fits else "runs",
@@ -7608,7 +7619,9 @@ class TPUModelRunner(GPUModelRunner):
         batched kernel's schedule, past which the kernel drops steps. The
         first ``num_decode`` requests run in the decode kernel, the rest in
         the mixed kernel; each has its own capacity. Counts nothing when no
-        step of the bucket can overrun it."""
+        step of the bucket can overrun it. With a non-causal layer among the
+        batched ones, every query block counts against every KV block of
+        its sequence, as the kernel schedules that layer."""
         capacity = self._attention_schedule_capacity(
             use_max_model_len, binding_only=True
         )
@@ -7624,7 +7637,9 @@ class TPUModelRunner(GPUModelRunner):
             if hi <= lo:
                 continue
             pairs, bq, bkv = capacity[mode]
-            need = schedule_pairs(q_lens[lo:hi], kv_lens[lo:hi], bq, bkv)
+            need = schedule_pairs(
+                q_lens[lo:hi], kv_lens[lo:hi], bq, bkv, causal=self._attention_causal
+            )
             if need > pairs:
                 raise RuntimeError(
                     f"This step's {mode} attention needs {need} (query "
@@ -7700,7 +7715,10 @@ class TPUModelRunner(GPUModelRunner):
         """The chunk granularity and the batched attention kernel's
         (pairs, bq, bkv) schedule capacity the pipeline chunk scheduler
         sizes chunks with. Refuses a full step from one request that would
-        overrun the kernel's schedule."""
+        overrun the kernel's schedule. Both count causal pairs: a pipeline
+        admits no non-causal draft (pp_validation admits prefill-only MTP
+        alone), and _check_attention_schedule counts a non-causal layer's
+        pairs in full on every step."""
         from vllm_torchtpu.core.pp_chunks import chunk_pairs
 
         capacity = self._attention_schedule_capacity()

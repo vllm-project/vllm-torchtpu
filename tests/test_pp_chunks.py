@@ -97,6 +97,23 @@ def test_schedule_pairs_sums_chunk_pairs_over_sequences():
     assert schedule_pairs([], [], 256, 256) == 0
 
 
+def test_schedule_pairs_counts_every_kv_block_for_a_non_causal_layer():
+    # A non-causal q block attends to every KV block of its sequence: the 64
+    # q blocks of a 16,384-token chunk behind 32,768 tokens each visit all
+    # 192 KV blocks, where the causal count stops at each block's last token.
+    assert schedule_pairs([16384], [49152], 256, 256, causal=False) == 64 * 192
+    assert schedule_pairs([16384], [49152], 256, 256) == chunk_pairs(
+        (0, 256, 256), 16384, 32768
+    )
+    # Sequences add up and empty ones add nothing; a one-block row, such as
+    # a decode row, counts the same either way.
+    assert schedule_pairs([4096, 0, 1], [4096, 100, 8193], 256, 256, causal=False) == (
+        16 * 16 + 33
+    )
+    assert schedule_pairs([1], [8193], 256, 256, causal=False) == 33
+    assert schedule_pairs([1], [8193], 256, 256) == 33
+
+
 def test_profile_points_skip_prefixes_beyond_the_schedule_capacity():
     # 16K behind 32K needs 64 * 128 + 2080 = 10,272 pairs of 256x256 tiles,
     # 16K behind 64K needs 64 * 256 + 2080 = 18,464.

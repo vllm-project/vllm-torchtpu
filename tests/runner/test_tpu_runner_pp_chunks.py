@@ -491,6 +491,7 @@ def _attention_layers(monkeypatch, batched, capacity=None):
         impl.runs_batched_rpa_schedule.return_value = runs_batched
         impl.decode_query_size = 1
         impl.num_heads, impl.num_kv_heads, impl.head_size = 32, 2, 256
+        impl.use_causal_mask = True
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -574,22 +575,30 @@ def test_check_refuses_a_long_context_step_on_the_batched_kernel(monkeypatch):
 
 
 def _batched_layer(
-    monkeypatch, decode_query_size=1, sliding_windows=(None,), shape=(32, 2, 256)
+    monkeypatch,
+    decode_query_size=1,
+    sliding_windows=(None,),
+    shape=(32, 2, 256),
+    causal=None,
 ):
     """Attention layers on the batched kernel, one per entry of
     ``sliding_windows`` (None for full attention), with ``shape`` = (q heads,
     KV heads, head size), whose verify window is ``decode_query_size``, and
-    TPU7x's chip info for the kernel's own schedule_capacity."""
+    TPU7x's chip info for the kernel's own schedule_capacity. ``causal``
+    gives each layer's use_causal_mask (all causal by default)."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    if causal is None:
+        causal = (True,) * len(sliding_windows)
     layers = {}
-    for i, window in enumerate(sliding_windows):
+    for i, (window, is_causal) in enumerate(zip(sliding_windows, causal, strict=True)):
         impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
         impl._pcp_streaming, impl.dcp_world_size = False, 1
         impl.rpa_kernel_bundled = None
         impl.num_heads, impl.num_kv_heads, impl.head_size = shape
         impl.decode_query_size = decode_query_size
         impl.sliding_window = window
+        impl.use_causal_mask = is_causal
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -663,6 +672,40 @@ def test_a_sliding_window_layer_does_not_bound_the_step(monkeypatch):
     assert q_blocks * (-(-(window + bq - 2) // bkv) + 1) <= pairs
     with pytest.raises(RuntimeError, match=f"holds {pairs} "):
         TPUModelRunner._check_attention_schedule(runner, 1, q_lens, 0)
+
+
+def test_a_non_causal_layer_counts_every_kv_block(monkeypatch):
+    """A non-causal batched layer, such as a DFlash draft layer that runs
+    on the target step's metadata, pairs every q block of a step with every
+    KV block of its sequence (the kernel's get_end_k_idx). One request's
+    131,072-token chunk behind a prefix fits the causal count but not that
+    one: with a non-causal layer beside a causal one, the runner counts the
+    kernel's pairs and refuses the step; with both layers causal, it runs."""
+    _batched_layer(monkeypatch, sliding_windows=(None, None), causal=(True, False))
+    runner = _capacity_runner()
+    runner.max_num_tokens = 131072
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    pairs, bq, bkv = runner._attention_schedule_capacity()["mixed"]
+    chunk, table = runner.max_num_tokens, 2079 * 128
+
+    def full(prefix):
+        return -(-chunk // bq) * -(-(prefix + chunk) // bkv)
+
+    # The shortest prefix, in whole KV blocks, past which the full count
+    # exceeds the capacity.
+    prefix = next(p for p in range(0, table - chunk, bkv) if full(p) > pairs)
+    q_lens = np.array([chunk], dtype=np.int32)
+    runner.seq_lens_np = np.array([prefix + chunk], dtype=np.int32)
+    assert schedule_pairs(q_lens, runner.seq_lens_np, bq, bkv) <= pairs
+    with pytest.raises(RuntimeError, match=f"needs {full(prefix)} .* holds {pairs} "):
+        TPUModelRunner._check_attention_schedule(runner, 1, q_lens, 0)
+
+    _batched_layer(monkeypatch, sliding_windows=(None, None))
+    runner._attention_runs_batched_kernel = None
+    assert runner._attention_schedule_capacity()["mixed"] == (pairs, bq, bkv)
+    TPUModelRunner._check_attention_schedule(runner, 1, q_lens, 0)
 
 
 @pytest.mark.parametrize(
@@ -740,18 +783,17 @@ def test_the_decode_capacity_is_sized_for_the_verify_window(monkeypatch):
     assert runner._attention_schedule_capacity(binding_only=True) is not None
     counted = []
 
-    def count(q_lens, kv_lens, q_tile, kv_tile):
-        counted.append(
-            (q_tile, kv_tile, schedule_pairs(q_lens, kv_lens, q_tile, kv_tile))
-        )
-        return counted[-1][2]
+    def count(q_lens, kv_lens, q_tile, kv_tile, causal=True):
+        need = schedule_pairs(q_lens, kv_lens, q_tile, kv_tile, causal=causal)
+        counted.append((q_tile, kv_tile, causal, need))
+        return need
 
     monkeypatch.setattr("vllm_torchtpu.core.pp_chunks.schedule_pairs", count)
     runner.seq_lens_np = np.full(28, 262144, dtype=np.int32)
     TPUModelRunner._check_attention_schedule(
         runner, 28, np.full(28, 4, dtype=np.int32), 28
     )
-    assert counted == [(4, bkv, 28 * -(-262144 // bkv))]
+    assert counted == [(4, bkv, True, 28 * -(-262144 // bkv))]
 
 
 def _shaped_layers(monkeypatch, layers):
@@ -765,6 +807,7 @@ def _shaped_layers(monkeypatch, layers):
         impl.runs_batched_rpa_schedule.return_value = runs_batched
         impl.decode_query_size = 1
         impl.num_heads, impl.num_kv_heads, impl.head_size = shape
+        impl.use_causal_mask = True
         impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",

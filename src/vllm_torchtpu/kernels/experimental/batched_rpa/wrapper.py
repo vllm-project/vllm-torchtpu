@@ -971,12 +971,14 @@ def schedule_capacity(
     vmem_limit_bytes: int | None = None,
     decode_query_size: int = 1,
 ) -> tuple[int, int, int]:
-    """(pairs, bq, bkv): how many (query block, KV block) pairs one causal
-    ``mode`` call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
+    """(pairs, bq, bkv): how many (query block, KV block) pairs one ``mode``
+    call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
     schedule without dropping a step, and the query and KV tiles it plans
     with, as ragged_paged_attention picks them by default (no sliding window)
     for DECODE queries of up to ``decode_query_size`` tokens, a speculative
-    verify window. The runner refuses a step that needs more pairs.
+    verify window. The runner refuses a step that needs more pairs. A
+    non-causal call plans the same tiles and, wherever a step can overflow,
+    holds the same pairs; it only schedules more of them for a step.
 
     The schedule kernel packs one pair per lane of every step, so the HBM
     schedule holds max_schedule_size_multiplier * max_steps_ub * batch_size
