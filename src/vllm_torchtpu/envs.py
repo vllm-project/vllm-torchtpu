@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_AUX_GATHER_LAG: int = 0
+    TPU_MINIMAX_M3_SP_OPROJ_WEIGHT_TIE: bool = False
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
     TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE: bool = False
@@ -1197,6 +1198,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where its wait is exposed. Same data, same bits. 0 = off.
     "TPU_MINIMAX_M3_SP_AUX_GATHER_LAG": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_AUX_GATHER_LAG", 0
+    ),
+    # With TPU_MINIMAX_M3_SP_A2A_OPROJ=gather: an XLA optimization barrier
+    # makes the per-step o_proj weight all-gather finish before the attention
+    # heads enter the o_proj all-to-all. Served c32 8k steps run the two
+    # concurrently (the all-to-all ends when the weight gather does, ~95 us
+    # against a ~37 us link floor). Same bits.
+    "TPU_MINIMAX_M3_SP_OPROJ_WEIGHT_TIE": env_bool(
+        "TPU_MINIMAX_M3_SP_OPROJ_WEIGHT_TIE", default=False
     ),
     "TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS", 4096
