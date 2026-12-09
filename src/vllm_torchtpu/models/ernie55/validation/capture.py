@@ -21,9 +21,9 @@ dict in the served dtype with TP-sharded tensors gathered. Names, per captured
 layer ``i``::
 
     L{i}.in.residual  L{i}.attn.in  L{i}.attn.qr  L{i}.attn.kv  L{i}.attn.o
-    L{i}.attn.out     L{i}.ffn.residual  L{i}.ffn.in  L{i}.ffn.out
+    L{i}.attn.q       L{i}.attn.out     L{i}.ffn.residual  L{i}.ffn.in  L{i}.ffn.out
     L{i}.out.residual
-    DSA:  L{i}.attn.q  L{i}.attn.k_pe  L{i}.idx.topk
+    DSA:  L{i}.attn.k_pe  L{i}.idx.topk
     MoE:  L{i}.moe.scores  L{i}.moe.topk_ids  L{i}.moe.topk_weights
           L{i}.moe.latent_in  L{i}.moe.routed_latent  L{i}.moe.routed_out
           L{i}.moe.shared_out
@@ -189,8 +189,23 @@ def _hook_layer(
     else:
         attn.q_norm.register_forward_hook(put_out(f"{p}.attn.qr"))
         attn.kv_norm.register_forward_hook(put_out(f"{p}.attn.kv"))
+        _wrap_hca_q(rec, attn, p)
     if isinstance(ffn, Ernie55MoE):
         _hook_moe(rec, ffn, p)
+
+
+def _wrap_hca_q(rec: _Recorder, attn: nn.Module, p: str) -> None:
+    """Record the HCA query after its per-head norm and RoPE (a method, not a
+    module, so the instance attribute is wrapped)."""
+    qnorm_rope = attn.qnorm_rope
+
+    @functools.wraps(qnorm_rope)
+    def _qnorm_rope(q: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        out = qnorm_rope(q, positions)
+        rec.put(f"{p}.attn.q", out, 1)
+        return out
+
+    attn.qnorm_rope = _qnorm_rope
 
 
 def _hook_dsa(rec: _Recorder, attn: Ernie55DSAAttention, p: str) -> None:

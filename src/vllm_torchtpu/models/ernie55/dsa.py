@@ -30,6 +30,7 @@ from the sparse kernel's log-sum-exp (``sparse_mla_attention``).
 
 from __future__ import annotations
 
+import copy
 from typing import Any, cast
 
 import torch
@@ -83,6 +84,16 @@ class Ernie55SparseMLAAttention(VllmTPUMLAAttention):
     def process_weights_after_loading(self, *args: Any, **kwargs: Any) -> None:
         super().process_weights_after_loading(*args, **kwargs)
         self.sparse_mla_op = build_sink_sparse_mla_op(self, self.attn_sink)
+
+
+def _fp8_cache_config(vllm_config: VllmConfig) -> Any:
+    """The cache config with the plain fp8 KV dtype the sparse MLA kernel
+    stores; DeepSeek-V4's HCA layers rewrite the shared one to their packed
+    ``fp8_ds_mla`` record format."""
+    cache_config = copy.copy(vllm_config.cache_config)
+    if cache_config.cache_dtype == "fp8_ds_mla":
+        cache_config.cache_dtype = "fp8"
+    return cache_config
 
 
 class Ernie55DSAAttention(nn.Module):
@@ -172,7 +183,7 @@ class Ernie55DSAAttention(nn.Module):
             q_lora_rank=self.q_lora_rank,
             kv_lora_rank=self.kv_lora_rank,
             kv_b_proj=self.kv_b_proj,
-            cache_config=vllm_config.cache_config,
+            cache_config=_fp8_cache_config(vllm_config),
             quant_config=None,
             prefix=f"{prefix}.attn",
             attn_backend=Ernie55SparseMLABackend,

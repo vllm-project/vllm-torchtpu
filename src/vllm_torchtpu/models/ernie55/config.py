@@ -72,6 +72,13 @@ class TPUErnie55Config(VerifyAndUpdateConfig):
                 "--enable-eplb."
             )
         cache_config = vllm_config.cache_config
+        if not cache_config.cache_dtype.startswith("fp8"):
+            # The sparse MLA kernel (DSA layers) and DeepSeek-V4's packed
+            # records (HCA layers) both store fp8.
+            raise NotImplementedError(
+                "ERNIE 5.5 on TPU needs an fp8 KV cache; serve with "
+                "--kv-cache-dtype fp8."
+            )
         if cache_config.enable_prefix_caching:
             # The DSA indexer and HCA compressor states are not prefix-cached.
             cache_config.enable_prefix_caching = False
