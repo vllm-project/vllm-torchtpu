@@ -51,9 +51,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import extract_layer_index, maybe_prefix
 
-from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (  # noqa: E501
-    VllmDeepseekCompressor,
-)
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_mhc_op import (  # noqa: E501
     MHCOps,
     get_mhc_ops,
@@ -352,9 +349,6 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
         finally:
             staged.flush_all()
         dequantize.check_drained()
-        for module in self.modules():
-            if isinstance(module, VllmDeepseekCompressor):
-                module.transpose_wkv_wgate()
         return loaded
 
     def _mapped(

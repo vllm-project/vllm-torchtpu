@@ -94,6 +94,11 @@ class Ernie55HCAAttention(VllmDeepseekV4MLAAttention):
         )
         self.vha = VHAPostMix(self.n_heads, vha_rank)
 
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        # Here rather than in load_weights so dummy-weight loads get it too.
+        self.compressor.transpose_wkv_wgate()
+
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
