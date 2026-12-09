@@ -187,17 +187,73 @@ def _spread(src, out, base: int, j: int):
             out[pl.ds(base + b * (j // 4) + k, rows, stride=j), :] = val
 
 
-def _kernel(plan: PackPlan, blocks_ref, rows_ref, *refs):
+def _kernel(plan: PackPlan, n_ref, blocks_ref, rows_ref, *refs):
+    """Step `i` packs pair `i` from VMEM slot `i % 2` while the pages of pair
+    `i + 1` land in the other slot; the row leaves by DMA."""
     n_pools, n_spans = len(plan.pools), len(plan.spans)
-    pool_refs = refs[1 : 1 + n_pools]
+    pool_hbm = refs[1 : 1 + n_pools]
     span_refs = refs[1 + n_pools : 1 + n_pools + n_spans]
-    out = _words(refs[1 + n_pools + n_spans].at[0])
-    i = pl.program_id(0)
-    prev = jnp.maximum(i - 1, 0)
-    # A repeat of the previous pair keeps its row block (same output index).
-    fresh = (i == 0) | (blocks_ref[i] != blocks_ref[prev])
-    fresh |= rows_ref[i] != rows_ref[prev]
-    pl.when(fresh)(functools.partial(_fill, plan, pool_refs, span_refs, out))
+    out_hbm = refs[1 + n_pools + n_spans]
+    kernel_pools = [k for k, p in enumerate(plan.pools) if p.kind != "xla"]
+    *pages, row_buf, in_sem, out_sem = refs[2 + n_pools + n_spans :]
+    assert len(pages) == len(kernel_pools)
+    i, n = pl.program_id(0), n_ref[0]
+    slot = i % 2
+
+    def page_copies(step, s):
+        block = blocks_ref[step]
+        return [
+            pltpu.make_async_copy(
+                pool_hbm[k].at[
+                    pl.ds(
+                        block * plan.pools[k].block_shape[0],
+                        plan.pools[k].block_shape[0],
+                    )
+                ],
+                pages[m].at[s],
+                in_sem.at[s],
+            )
+            for m, k in enumerate(kernel_pools)
+        ]
+
+    def row_copy(step, s):
+        return pltpu.make_async_copy(
+            row_buf.at[s], out_hbm.at[rows_ref[step]], out_sem.at[s]
+        )
+
+    @pl.when(i < n)
+    def _():
+        @pl.when(i == 0)
+        def _():
+            for c in page_copies(0, 0):
+                c.start()
+
+        @pl.when(i + 1 < n)
+        def _():
+            for c in page_copies(i + 1, 1 - slot):
+                c.start()
+
+        for c in page_copies(i, slot):
+            c.wait()
+
+        @pl.when(i >= 2)
+        def _():
+            row_copy(i - 2, slot).wait()
+
+        page_refs = [None] * n_pools
+        for m, k in enumerate(kernel_pools):
+            page_refs[k] = pages[m].at[slot]
+        out = _words(row_buf.at[slot])
+        _fill(plan, page_refs, span_refs, out)
+        row_copy(i, slot).start()
+
+        @pl.when(i == n - 1)
+        def _():
+            row_copy(i, slot).wait()
+
+            @pl.when(i >= 1)
+            def _():
+                row_copy(i - 1, 1 - slot).wait()
 
 
 def _fill(plan: PackPlan, pool_refs, span_refs, out):
@@ -223,36 +279,43 @@ def pack(plan: PackPlan, staging, pools, blocks, rows, span_bytes, interpret=Fal
 
     `span_bytes[s]`: `(n, words * 512 // 128, 128)` int8 row bytes of
     `plan.spans[s]`'s pools (XLA-built). `staging` is aliased to the output.
-    Repeated consecutive pairs are fetched and written once.
+    A tail of repeats of the last pair (bucket padding) is skipped.
     """
     n = blocks.shape[0]
+    changed = (blocks[1:] != blocks[:-1]) | (rows[1:] != rows[:-1])
+    n_valid = jnp.max(jnp.where(changed, jnp.arange(1, n), 0)) + 1
+    n_valid = n_valid.reshape(1).astype(jnp.int32)
 
-    def pool_spec(pool: _Pool):
-        if pool.kind == "xla":  # its bytes come in through `span_bytes`
-            return pl.BlockSpec(memory_space=pl.ANY)
-        zeros = (0,) * (len(pool.block_shape) - 1)
-        return pl.BlockSpec(pool.block_shape, lambda i, b, r: (b[i],) + zeros)
-
-    in_specs = [pl.BlockSpec(memory_space=pl.ANY)]
-    in_specs += [pool_spec(p) for p in plan.pools]
+    in_specs = [pl.BlockSpec(memory_space=pl.ANY)] * (1 + len(plan.pools))
     in_specs += [
-        pl.BlockSpec((1,) + s.shape[1:], lambda i, b, r: (i, 0, 0)) for s in span_bytes
+        pl.BlockSpec((1,) + s.shape[1:], lambda i, nv, b, r: (i, 0, 0))
+        for s in span_bytes
     ]
-    row_shape = (1,) + staging.shape[1:]
+    scratch = [
+        pltpu.VMEM((2,) + p.block_shape, pools[k].dtype)
+        for k, p in enumerate(plan.pools)
+        if p.kind != "xla"
+    ]
+    scratch += [
+        pltpu.VMEM((2,) + staging.shape[1:], staging.dtype),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
     return pl.pallas_call(
         functools.partial(_kernel, plan),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=3,
             grid=(n,),
             in_specs=in_specs,
-            out_specs=pl.BlockSpec(row_shape, lambda i, b, r: (r[i], 0, 0)),
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(staging.shape, staging.dtype),
-        input_output_aliases={2: 0},
+        input_output_aliases={3: 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=VMEM_LIMIT_BYTES,
         ),
         name="raiden_staging_pack_rows",
         interpret=interpret,
-    )(blocks, rows, staging, *pools, *span_bytes)
+    )(n_valid, blocks, rows, staging, *pools, *span_bytes)
