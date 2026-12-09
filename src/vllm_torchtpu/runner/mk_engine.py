@@ -3001,20 +3001,31 @@ def mk_paddings(paddings: list[int], buckets: list[int]) -> list[int]:
 
 
 def partial_buckets(rows: list[int]) -> bool:
-    """Whether every bucket's program config (TPU_MK_PROGRAM_CONFIG, "{rows}"
-    replaced by the bucket) declares "partial_buckets": true. The composed
-    program builds each request slot of its rows live on the MLA layers, so
-    an empty slot's rows run through the step as a request's would; at 3
-    live requests in the 16-row MoE TP8 FP4 program they turn every live
-    row's output NaN. A config declares it once a read-back at those live
-    counts holds."""
+    """Whether every bucket's key is declared to take partial buckets: the
+    declaration beside the bucket's program config (TPU_MK_PROGRAM_CONFIG,
+    "{rows}" replaced by the bucket, then ".partial.json") lists the key
+    TPU_MK_CUT_EXPECT_KEY names for that bucket. The composed program builds
+    each request slot of its rows live on the MLA layers, so an empty slot's
+    rows run through the step as a request's would; only a key whose
+    read-back at every live count kept its live rows finite and agreeing
+    with stock is declared (written by the key flow, never by hand). The
+    declaration sits beside the config, not in it: the config is part of the
+    export key's inputs."""
+    from vllm_torchtpu.runner.mk_program import expected_key
+
     path = envs.TPU_MK_PROGRAM_CONFIG
-    if not path:
+    if not path or not envs.TPU_MK_CUT_EXPECT_KEY.strip():
         return False
     for r in rows:
-        with open(path.replace("{rows}", str(r))) as f:
-            if json.load(f).get("partial_buckets") is not True:
-                return False
+        decl = path.replace("{rows}", str(r))
+        decl = (decl[:-5] if decl.endswith(".json") else decl) + ".partial.json"
+        if not os.path.isfile(decl):
+            return False
+        with open(decl) as f:
+            d = json.load(f)
+        key = f"{r}:{expected_key(envs.TPU_MK_CUT_EXPECT_KEY, r)}"
+        if d.get("partial_buckets") is not True or key not in d.get("keys", []):
+            return False
     return True
 
 
