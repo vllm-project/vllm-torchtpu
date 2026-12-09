@@ -803,10 +803,16 @@ def fill(
         # as int64).
         return torch.full((), int(x), dtype=i32, device=dev)
 
-    def scal(**kw) -> torch.Tensor:
-        return MT.word_vector(
-            8, [(sl[k] if k in sl else spec[k], x) for k, x in kw.items()], dev
-        )
+    # The step's scalar tables (8 words each) are laid at the end as the rows
+    # of one table, a select a word over one iota: one fused op where a
+    # vector a table is an op of its own.
+    word_rows: list[tuple[str, list[tuple[int, torch.Tensor]]]] = []
+
+    def words(name: str, ws: list[tuple[int, torch.Tensor]]) -> None:
+        word_rows.append((name, ws))
+
+    def scal(name: str, **kw) -> None:
+        words(name, [(sl[k] if k in sl else spec[k], x) for k, x in kw.items()])
 
     laid: dict[tuple, Any] = {}
 
@@ -842,7 +848,7 @@ def fill(
         assert nln_patch is not None
         out[f"{p}n"] = pad(f"{p}n", nln_patch)
     for name in spec["gscal"]:
-        out[name] = pad(name, MT.word_vector(8, [(spec["gscal_nreq"], n_live)], dev))
+        words(name, [(spec["gscal_nreq"], n_live)])
     # The row quarantine's live rows (word 0): the step's live row count over
     # every rank, the same on each, by which the kernel masks its flag bits
     # (bit i of a rank's row counts only while shard_row0 + i < it); word 1:
@@ -856,12 +862,7 @@ def fill(
                 f"step table {name!r}: the row quarantine's table takes the "
                 "call's stamp (tables['stamp']), and this step has none"
             )
-        out[name] = pad(
-            name,
-            MT.word_vector(
-                8, [(0, tables["live"][0:1]), (1, tables["stamp"][0:1])], dev
-            ),
-        )
+        words(name, [(0, tables["live"][0:1]), (1, tables["stamp"][0:1])])
 
     # Each DSA kind's share of the step's requests: its first request q0 and
     # its live requests nq.
@@ -984,16 +985,14 @@ def fill(
         out[f"{pi_}_itile"] = pad(f"{pi_}_itile", itile)
         out[f"{pi_}_pgt"] = pad(f"{pi_}_pgt", pg)
         rows_n = nq * T
-        out[f"{pi_}_scal"] = pad(
+        scal(
             f"{pi_}_scal",
-            scal(
-                S_RANK=mem,
-                S_WORLD=const(world),
-                S_NREQ=nq,
-                S_NITILES=ntiles,
-                S_ROWS=rows_n,
-                share_row0=q0 * T,
-            ),
+            S_RANK=mem,
+            S_WORLD=const(world),
+            S_NREQ=nq,
+            S_NITILES=ntiles,
+            S_ROWS=rows_n,
+            share_row0=q0 * T,
         )
         base = dict(
             S_RANK=mem,
@@ -1003,17 +1002,17 @@ def fill(
         if d["a2a"]:
             L = d["orows"]
             m_rows = torch.clamp(rows_n - mem * L, 0, L)
-        out[f"{pm_}_scal"] = pad(f"{pm_}_scal", scal(S_ROWS=m_rows, **base))
+        scal(f"{pm_}_scal", S_ROWS=m_rows, **base)
         rkw = dict(base, S_ROWS=rows_n)
         if d["picks"]:
             rkw["share_row0"] = share_pos * d["irows"]
-        out[f"{pr_}_scal"] = pad(f"{pr_}_scal", scal(**rkw))
+        scal(f"{pr_}_scal", **rkw)
         # The second round walks the share's rows of the index (its keys in at
         # row i icap, the exchange at row i's slots): the rows item's scalars
         # without the picks segment.
         p2_ = d.get("prefix_2", f"dsa2_{c}")
         if f"{p2_}_scal" in lens:
-            out[f"{p2_}_scal"] = pad(f"{p2_}_scal", scal(**dict(base, S_ROWS=rows_n)))
+            scal(f"{p2_}_scal", **dict(base, S_ROWS=rows_n))
         if "kunit" in d:
             out[f"{pi_}_kunit"] = pad(
                 f"{pi_}_kunit",
@@ -1064,6 +1063,17 @@ def fill(
                 cpage=d["cpage"],
             ),
         )
+    if word_rows:
+        wr = torch.arange(len(word_rows), device=dev, dtype=i32)[:, None]
+        wc = torch.arange(8, device=dev, dtype=i32)[None, :]
+        wt = torch.zeros((len(word_rows), 8), dtype=i32, device=dev)
+        for r, (_name, ws) in enumerate(word_rows):
+            for w, x in ws:
+                wt = torch.where(
+                    (wr == r) & (wc == int(w)), x.reshape(1, 1).to(i32), wt
+                )
+        for r, (name, _ws) in enumerate(word_rows):
+            out[name] = pad(name, wt[r])
     return out
 
 
