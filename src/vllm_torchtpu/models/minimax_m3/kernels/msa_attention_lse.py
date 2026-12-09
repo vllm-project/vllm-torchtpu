@@ -2094,6 +2094,7 @@ def _pair_loop(
     are the same: the same pages into the same slots."""
     ring = sem_ref.shape[0]
     assert ahead >= 2 and ahead % 2 == 0 and ring >= ahead + body, (ahead, body, ring)
+    assert body % 2 == 0, body  # a body's rows fill whole packed output windows
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
 
@@ -3352,9 +3353,11 @@ def decode_opt() -> dict:
     decode batches of 8-token tiles of more than 128 tokens (`msa_dcp`),
     items separated by "," or "+" (inside comma-separated env lists):
     ``widths=<w/w/...>`` the step widths below the full group (default
-    `msa_dcp.DECODE_STEP_WIDTHS`, also with ``pps``); ``pps=<n>`` pages per
-    group; ``pair``: every decode call (`_chunked_call`, any batch) runs its
-    one-group tiles two at a time (`_pair_loop`); ``rows`` (with ``pair``):
+    `msa_dcp.DECODE_STEP_WIDTHS`, `msa_dcp.PAIR_DECODE_STEP_WIDTHS` for
+    paired 4-bit calls; also with ``pps``); ``pps=<n>`` pages per group;
+    ``pair``: every decode call (`_chunked_call`, any batch) runs its
+    one-group tiles several at a time (`_pair_loop`: `_PAIR_BODY` a body
+    with a 4-bit cache, else two); ``rows`` (with ``pair``):
     the paired calls keep the page table out of SMEM and copy each group's
     table rows into an SMEM ring, as streamed unpaired calls do
     (`_pair_loop`), instead of scalar-prefetching the whole table (~8.5 us a
@@ -3647,8 +3650,8 @@ def _chunked_call(
         rows = decode_pair_rows()
         _proof(
             DECODE_OPT_ENV,
-            "MSA decode tiles run two at a time (pair"
-            + (", table rows streamed)" if rows else ")"),
+            "MSA decode tiles run several at a time (pair: four a body with a "
+            "4-bit cache, else two" + (", table rows streamed)" if rows else ")"),
         )
         call = functools.partial(call, pair=True, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):

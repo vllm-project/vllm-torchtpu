@@ -2271,7 +2271,12 @@ def _attend_selected(
         interpret=interpret,
     )
     if small:
-        paired = scale_cache is not None and msa_attention_lse.decode_pair()
+        # Only the calls `_chunked_call` pairs (one decode chunk).
+        paired = (
+            scale_cache is not None
+            and msa_attention_lse.decode_pair()
+            and num_tokens <= msa_attention_lse._DECODE_MAX_TOKENS
+        )
         common["step_widths"] = decode_opt.get(
             "step_widths", PAIR_DECODE_STEP_WIDTHS if paired else DECODE_STEP_WIDTHS
         )
