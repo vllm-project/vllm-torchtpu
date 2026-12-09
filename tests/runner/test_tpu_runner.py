@@ -4328,11 +4328,12 @@ def _sampler_compiles_nothing_after_warmup_on_tpu():
         no_top_p=False,
     )
     runner = _tpu_sampler_runner(input_batch)
+    # Both generators before any host-to-device copy, as load_model makes them.
+    serving = TPUModelRunner._get_sampling_generator(runner)
+    assert serving is not TPUModelRunner._get_warmup_sampling_generator(runner)
     TPUModelRunner._precompile_sample_from_logits(runner)
     compiles = torch.tpu._get_cache_stats().num_compilations
 
-    serving = TPUModelRunner._get_sampling_generator(runner)
-    assert serving is not runner._warmup_sampling_generator
     # (bucket, requests, whether a request sets top-k/top-p)
     steps = [(8, 3, True), (16, 9, True), (16, 16, False), (8, 1, False), (8, 8, True)]
     with torch.no_grad():
