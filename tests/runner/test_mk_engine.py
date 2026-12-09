@@ -5048,7 +5048,7 @@ def test_serving_hbm_reads_the_peak_since_ready_under_the_account(monkeypatch):
     assert mk_engine._serving_hbm() == {}
 
 
-def test_compose_releases_host_memory_after_each_bucket_build_and_compile(
+def test_compose_releases_host_memory_after_each_bucket_compile(
     monkeypatch,
 ):
     from vllm_torchtpu.worker import tpu_worker
@@ -5079,11 +5079,20 @@ def test_compose_releases_host_memory_after_each_bucket_build_and_compile(
         eng._compose(runner, 0.0)
     assert order == [
         "build32",
-        "after the megakernel b32 build",
         "build64",
-        "after the megakernel b64 build",
         "compile32",
         "after the megakernel b32 compile",
         "compile64",
         "after the megakernel b64 compile",
     ]
+
+
+def test_bind_releases_host_memory_after_each_bucket_bind():
+    """Each bucket's bind (its host-only compose) ends with the release."""
+    import inspect
+
+    src = inspect.getsource(mk_engine.MkEngine._bind)
+    loop = src.index("for op in self._unique_ops():\n            op.bind(")
+    release = src.index('"after the megakernel b%s bind"', loop)
+    after = src.index("self.reload_guard(runner.model)", loop)
+    assert loop < release < after

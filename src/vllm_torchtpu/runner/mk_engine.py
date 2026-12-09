@@ -926,9 +926,17 @@ class MkEngine:
             getattr(op, "rows", None) is not None for op in self.ops.values()
         )
         kw: dict[str, Any] = {"shared": {}} if per_bucket else {}
+        # (tpu_worker imports the runner, which imports this module)
+        from vllm_torchtpu.worker.tpu_worker import release_compile_host_memory
+
         for op in self._unique_ops():
             op.bind(
                 bb, caches, runner=runner, geometry=self.geometry, cols=self.cols, **kw
+            )
+            # A bucket's bind composes its program on the host (up to 80 min on
+            # GLM-5.2's gw4 decode) and leaves freed heap the next one adds to.
+            release_compile_host_memory(
+                "after the megakernel b%s bind" % (getattr(op, "rows", None) or "all")
             )
         self.reload_guard(runner.model)
         self.flag_check = any(op.flags is not None for op in self._unique_ops())
@@ -1260,12 +1268,8 @@ class MkEngine:
         # (tpu_worker imports the runner, which imports this module)
         from vllm_torchtpu.worker.tpu_worker import release_compile_host_memory
 
-        # Each bucket's build and compile leave freed heap that the next one adds
-        # to; on a tpu7x Exos host a TPU halts once MemAvailable runs low (GLM-5.2's
-        # gw4 decode reached 51 GiB over four buckets with one release before them).
         for rows in self.rows:
             self.steps[rows] = self._build(runner, rows)
-            release_compile_host_memory(f"after the megakernel b{rows} build")
         self._hbm_phase("build")
         g0 = _xla_entries()
         for rows in self.rows:
@@ -1277,6 +1281,9 @@ class MkEngine:
                 rows,
                 time.monotonic() - t1,
             )
+            # Each bucket's compile leaves freed heap the next one adds to; on a
+            # tpu7x Exos host a TPU halts once MemAvailable runs low (GLM-5.2's gw4
+            # decode reached 51 GiB over four buckets with one release before them).
             release_compile_host_memory(f"after the megakernel b{rows} compile")
         g1 = _xla_entries()
         self._hbm_phase("compile_warm")
