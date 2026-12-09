@@ -844,8 +844,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         #    final block (1 FA block + 1 Mamba block) while keeping the other
         #    (fa_aligned // block_size - 1) FA blocks in HBM.
         one_back = fa_aligned - block_size
+        # Each probe below looks only one block past its base: a ready hit
+        # that ends higher is also a hit from the probe one block up, which
+        # ran first and found none. The bound is one block plus the token
+        # that upstream's _lookup_complete_chunks takes off for the
+        # recurrent groups (one-chunk windows). Without it, each probe
+        # looks up every chunk to the first miss: O(N^2) lookups for N
+        # blocks between the two hits. A store still in flight past a
+        # probe's block no longer makes that probe answer "wait"; the hook,
+        # asked at the answer, still waits for it when it reaches it.
+        probe_bound = block_size + 1
         if one_back >= reconciled_aligned and one_back >= 0:
-            ext_last = self._quiet_lookup(req_status, one_back)
+            ext_last = self._quiet_lookup(req_status, one_back, probe_bound)
             if ext_last is None:
                 return one_back
             if ext_last > 0 and one_back + ext_last > num_reconciled:
@@ -861,7 +871,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         max_chunk = (one_back // block_size) - 1
         for chunk_idx in range(max_chunk, min_chunk - 1, -1):
             base = chunk_idx * block_size
-            ext_hit = self._quiet_lookup(req_status, base)
+            ext_hit = self._quiet_lookup(req_status, base, probe_bound)
             if ext_hit is None:
                 return base
             if ext_hit > 0 and base + ext_hit > num_reconciled:
