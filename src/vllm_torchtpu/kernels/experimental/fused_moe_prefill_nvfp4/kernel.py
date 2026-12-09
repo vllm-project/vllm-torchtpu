@@ -223,6 +223,8 @@ def _scratch_vmem_bytes(
             + t((nb, b13, 1, 2 * i_chunk), F32)
             + t((nb, b2_chunk, 1, h), F32)
             + t((tile_rows, h), F32)
+            + t((tile_rows, h), act_dtype)
+            + (t((tile_rows, 1), F32) if has_act_scale else 0)
         )
     return (
         common
@@ -638,8 +640,12 @@ def build_expert_kernel_nvfp4(
         ) = refs[k0 : k0 + 10]
         k0 += 10
         if chunked:
-            acc_vmem = refs[k0]
-            k0 += 1
+            acc_vmem, lhs_vmem = refs[k0 : k0 + 2]
+            k0 += 2
+            row_scale_vmem = None
+            if has_act_scale:
+                row_scale_vmem = refs[k0]
+                k0 += 1
         else:
             (
                 shared_w1_vmem,
@@ -1007,12 +1013,21 @@ def build_expert_kernel_nvfp4(
                 # Gate/up over ring slot `wslot` ([h, 2 * inter] FP4, block
                 # scales), through SiLU x up and, in W4A8, the per-row FP8
                 # requant of these `inter` columns.
-                act = build_lhs(rows)
-                if has_act_scale:
-                    assert act_scale_vmem is not None
-                    act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
+                if chunked:
+                    # Built once per tile before the chunk loop; reused by all n_steps chunks.
+                    act = lhs_vmem[pl.ds(0, rows)]
+                    act_scale = (
+                        row_scale_vmem[pl.ds(0, rows)] if has_act_scale else None
+                    )
                 else:
-                    act_scale = None
+                    act = build_lhs(rows)
+                    if has_act_scale:
+                        assert act_scale_vmem is not None
+                        act_scale = _tile_row_scales(
+                            act_scale_vmem[aslot], start, rows
+                        )
+                    else:
+                        act_scale = None
                 acc1 = None
                 for b in range(b13):
                     wb1 = pltpu.bitcast(
@@ -1243,6 +1258,17 @@ def build_expert_kernel_nvfp4(
                 )
 
             if chunked:
+                for r, rows in enumerate(rungs):
+                    below = rungs[r - 1] if r else 0
+
+                    @pl.when(jnp.logical_and(live > below, live <= rows))
+                    def _(rows=rows):
+                        lhs_vmem[pl.ds(0, rows)] = build_lhs(rows)
+                        if has_act_scale:
+                            row_scale_vmem[pl.ds(0, rows)] = _tile_row_scales(
+                                act_scale_vmem[aslot], start, rows
+                            )
+
                 cursor = lax.fori_loop(0, n_steps, chunk_step, tuple(cursor))
                 for r, rows in enumerate(rungs):
                     below = rungs[r - 1] if r else 0
@@ -1299,6 +1325,9 @@ def build_expert_kernel_nvfp4(
     ]
     if chunked:
         scratch.append(pltpu.VMEM((tile_rows, h), F32))
+        scratch.append(pltpu.VMEM((tile_rows, h), act_dtype))
+        if has_act_scale:
+            scratch.append(pltpu.VMEM((tile_rows, 1), F32))
     else:
         scratch += [
             pltpu.VMEM((h, 2 * i_s), FP8),
