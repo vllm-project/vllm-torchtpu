@@ -29,7 +29,7 @@ holds 4 consecutive int8 rows at a lane (Mosaic `ref.bitcast`). Per pool:
   the 4 sublane bytes `b` of one lane; the row-major bytes put lane groups
   `j` of one `b` side by side. The page is read as int32 `(L * J, 128)` with
   sublane-strided loads, 4 words at a time byte-transposed (SWAR).
-- "lanes": 32-bit pages `(..., 128)`. Each word gathers its 4 bytes from 4
+- "lanes": 32-bit pages `(..., 8k, 128)`. Each word gathers its 4 bytes from 4
   page words of the same row (an in-vreg lane gather).
 - "xla": anything else; XLA builds those pages' row bytes (the reference
   path) and the kernel copies them in. Consecutive such pools form one span.
@@ -54,7 +54,7 @@ VMEM_LIMIT_BYTES = 56 << 20
 
 @dataclass(frozen=True)
 class _Pool:
-    kind: str  # "copy" | "spread" | "xla"
+    kind: str  # "copy" | "spread" | "lanes" | "xla"
     block_shape: tuple[int, ...]  # (split, *page dims)
     word_offset: int  # row offset in the int32 view
     words: int  # int32 rows of the page
@@ -76,7 +76,7 @@ class PackPlan:
 
 
 def _kind(page: tuple[int, ...], itemsize: int) -> str:
-    if itemsize == 4 and len(page) >= 2 and page[-1] == _LANES:
+    if itemsize == 4 and len(page) >= 2 and page[-2] % 8 == 0 and page[-1] == _LANES:
         return "lanes"
     if itemsize != 1 or len(page) < 2 or page[-2] != 4 or page[-1] % _LANES:
         return "xla"
