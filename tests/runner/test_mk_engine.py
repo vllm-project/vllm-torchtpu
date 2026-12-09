@@ -4851,3 +4851,30 @@ def test_paddings_under_a_bucket_are_left_out(paddings, buckets, want):
     assert gone == sorted(set(paddings) - set(want))
     # A step of 2 live requests (8 rows) now pads to a bucket the op runs at.
     assert mk_engine.padded_rows(want, 8) in buckets
+
+
+@pytest.mark.parametrize(
+    "live, partial, want",
+    [
+        (4, False, (16, "mk")),
+        (3, False, (None, "partial_bucket")),
+        (3, True, (16, "mk")),
+        (1, False, (None, "partial_bucket")),
+    ],
+)
+def test_a_step_that_leaves_slots_empty_runs_stock_unless_partial(live, partial, want):
+    d = classify(verify(live), buckets=[16], runner_rows=16, partial=partial)
+    assert (d.bucket, d.reason) == want
+
+
+def test_partial_buckets_needs_every_bucket_config_to_declare_it(tmp_path, monkeypatch):
+    for rows, decl in ((16, True), (32, False)):
+        cfg = {"rows": rows} | ({"partial_buckets": True} if decl else {})
+        (tmp_path / f"c{rows}.json").write_text(json.dumps(cfg))
+    monkeypatch.setattr(
+        mk_engine.envs, "TPU_MK_PROGRAM_CONFIG", str(tmp_path / "c{rows}.json")
+    )
+    assert mk_engine.partial_buckets([16])
+    assert not mk_engine.partial_buckets([16, 32])
+    monkeypatch.setattr(mk_engine.envs, "TPU_MK_PROGRAM_CONFIG", "")
+    assert not mk_engine.partial_buckets([16])

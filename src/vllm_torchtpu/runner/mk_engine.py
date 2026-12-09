@@ -637,6 +637,8 @@ class MkEngine:
 
     # Alternation probes (`alternate`), armed by a bench between runs.
     probes: Any = None
+    # Whether a step may leave request slots of its bucket empty (`__init__`).
+    partial: bool = True
     _probe_run: bool = False
     # Whether a read-back step has read the cut op's entry and scratch.
     _tapped: bool = False
@@ -759,7 +761,15 @@ class MkEngine:
         # op shares.
         self.ops = make_ops(op_name, self.rows)
         self.op = self.ops[max(self.rows)]
-        if not self.op.pads_rows:
+        # Whether a step may leave request slots of its bucket empty: an op
+        # that pads rows itself, or a cut program whose every bucket's config
+        # declares it (`partial_buckets`). Only then are the runner's paddings
+        # under the largest bucket left out, which pads a step up to a bucket
+        # it does not fill.
+        self.partial = self.op.pads_rows or (
+            op_name == "cut" and partial_buckets(self.rows)
+        )
+        if not self.op.pads_rows and self.partial:
             self.dropped_paddings = bucket_paddings(runner, self.rows)
         self.enabled = not envs.TPU_MK_ENGINE_OFF
         self.log_every = int(envs.TPU_MK_ENGINE_LOG_EVERY)
@@ -1494,6 +1504,7 @@ class MkEngine:
                 runner_rows=padded_rows(runner.num_tokens_paddings, tokens),
                 ctx_cap=self.ctx_cap,
                 pads_rows=self.op.pads_rows,
+                partial=self.partial,
             )
         self.decisions += 1
         if d.bucket is None:
@@ -2987,6 +2998,24 @@ def mk_paddings(paddings: list[int], buckets: list[int]) -> list[int]:
     buckets, MT.classify_step "runner_bucket")."""
     top = max(buckets)
     return [p for p in paddings if p >= top or p in buckets]
+
+
+def partial_buckets(rows: list[int]) -> bool:
+    """Whether every bucket's program config (TPU_MK_PROGRAM_CONFIG, "{rows}"
+    replaced by the bucket) declares "partial_buckets": true. The composed
+    program builds each request slot of its rows live on the MLA layers, so
+    an empty slot's rows run through the step as a request's would; at 3
+    live requests in the 16-row MoE TP8 FP4 program they turn every live
+    row's output NaN. A config declares it once a read-back at those live
+    counts holds."""
+    path = envs.TPU_MK_PROGRAM_CONFIG
+    if not path:
+        return False
+    for r in rows:
+        with open(path.replace("{rows}", str(r))) as f:
+            if json.load(f).get("partial_buckets") is not True:
+                return False
+    return True
 
 
 def bucket_paddings(runner: Any, buckets: list[int]) -> list[int]:
