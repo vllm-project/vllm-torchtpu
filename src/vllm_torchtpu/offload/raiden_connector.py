@@ -846,10 +846,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # that ends higher is also a hit from the probe one block up, which
         # ran first and found none. The bound is one block plus the token
         # that upstream's _lookup_complete_chunks takes off for the
-        # recurrent groups (one-chunk windows). Without it, each probe
-        # looks up every chunk to the first miss: O(N^2) lookups for N
-        # blocks between the two hits. A store still in flight past a
-        # probe's block no longer makes that probe answer "wait"; the hook,
+        # recurrent groups (one-chunk windows). Under EAGLE/MTP it still
+        # covers the block: upstream widens the draft group's query by the
+        # chunk it pops after applying the bound, and bounds a partial
+        # tail's boundary, not its proof key past it. Without the bound,
+        # each probe looks up every chunk to the first miss: O(N^2) lookups
+        # for N blocks between the two hits. A store still in flight past a
+        # probe's block does not make that probe answer "wait"; the hook,
         # asked at the answer, still waits for it when it reaches it.
         # With the bound, a hit a probe finds ends within one block of its
         # base, and the answer is that base: get_num_new_matched_tokens
