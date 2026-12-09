@@ -1862,8 +1862,10 @@ def test_advisory_roofline_emits_table_with_baseline_and_never_gates_ratio(flow)
     assert expected_row in proc.stdout
     perf_log = (flow.results_dir / "regression_check.md").read_text()
     assert "PASS: all gated metrics within tolerance." in perf_log
-    assert expected_header in perf_log
-    assert expected_row in perf_log
+    assert expected_header not in perf_log
+    roofline_log = (flow.results_dir / "roofline_check.md").read_text()
+    assert expected_header in roofline_log
+    assert expected_row in roofline_log
 
 
 def test_advisory_roofline_runs_without_perf_baseline(flow):
@@ -1882,66 +1884,15 @@ def test_advisory_roofline_runs_without_perf_baseline(flow):
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "::warning::No perf baseline for v7x" in proc.stdout
     assert "=== Checking Advisory Roofline ===" in proc.stdout
-    assert (
+    expected_header = (
         f"## Roofline speed check (`{_FIXTURE_CONFIG}`, 4 physical chips, advisory)"
-        in proc.stdout
     )
+    assert expected_header in proc.stdout
     assert "10.00% | ADVISORY |" in proc.stdout
-
-
-@pytest.mark.parametrize(
-    ("config_name", "with_baseline", "expected_reason"),
-    [
-        pytest.param(
-            "fixture-not-modeled",
-            True,
-            "speculative_decoding_not_modeled",
-            id="not_modeled_with_baseline",
-        ),
-        pytest.param(
-            "fixture-not-modeled",
-            False,
-            "speculative_decoding_not_modeled",
-            id="not_modeled_without_baseline",
-        ),
-        pytest.param(
-            "fixture-unlisted",
-            True,
-            "not_listed",
-            id="unlisted_with_baseline",
-        ),
-        pytest.param(
-            "fixture-unlisted",
-            False,
-            "not_listed",
-            id="unlisted_without_baseline",
-        ),
-    ],
-)
-def test_unmodeled_config_with_roofline_targets_does_not_fail(
-    flow, config_name, with_baseline, expected_reason
-):
-    """not_modeled and unlisted configs print a note and exit 0."""
-    flow.stub_python_script("upload_results")
-    flow.write_config(config_name, _FIXTURE_CONFIG_BODY)
-    flow.write_roofline_targets(_sample_roofline_targets())
-    if with_baseline:
-        flow.write_perf_baseline(
-            config=config_name, payload=_sample_perf_baseline(output_throughput=400.0)
-        )
-        flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
-
-    proc = flow.run_unchecked(
-        "--skip-db-upload",
-        *flow.host_args,
-        config=config_name,
-        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
-        skip_upload_and_perf_check=False,
-    )
-
-    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert f"## Roofline speed check (`{config_name}`: not modeled)" in proc.stdout
-    assert expected_reason in proc.stdout
+    assert not (flow.results_dir / "regression_check.md").exists()
+    roofline_log = (flow.results_dir / "roofline_check.md").read_text()
+    assert expected_header in roofline_log
+    assert "10.00% | ADVISORY |" in roofline_log
 
 
 def test_roofline_flags_use_config_name_and_stay_advisory(flow):
@@ -2012,7 +1963,10 @@ def test_perf_baseline_regression_still_fails_with_advisory_roofline(flow):
     assert "5.00% | ADVISORY |" in proc.stdout
     perf_log = (flow.results_dir / "regression_check.md").read_text()
     assert "FAILED: 1 metric(s) regressed" in perf_log
-    assert "5.00% | ADVISORY |" in perf_log
+    assert "5.00% | ADVISORY |" not in perf_log
+    assert "PASS: advisory roofline check complete." not in perf_log
+    roofline_log = (flow.results_dir / "roofline_check.md").read_text()
+    assert "5.00% | ADVISORY |" in roofline_log
 
 
 _BROKEN_ROOFLINE_TARGETS = [

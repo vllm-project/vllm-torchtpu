@@ -225,6 +225,7 @@ mkdir -p "$RESULTS_DIR"
 BASELINE_CONFIG="${BASELINE_CONFIG:-$CONFIG_NAME}"
 
 PERF_LOG="$RESULTS_DIR/regression_check.md"
+ROOFLINE_LOG="$RESULTS_DIR/roofline_check.md"
 
 run_lm_eval() {
     local task="$1"
@@ -730,16 +731,11 @@ fi
 # or missing chip count never skips the baseline gate or fails the step.
 if [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$ROOFLINE_TARGETS" ]; then
     echo "=== Checking Advisory Roofline ==="
-    if [ -f "$PERF_BASELINE" ]; then
-        tee_args=(-a "$PERF_LOG")
-    else
-        tee_args=("$PERF_LOG")
-    fi
     python3 scripts/vllm/benchmarking/check_regression.py \
       --mode perf \
       --results-dir "$RESULTS_DIR" \
       --roofline-targets "$ROOFLINE_TARGETS" \
-      --config-name "$CONFIG_NAME" 2>&1 | tee "${tee_args[@]}" || echo "::warning::Advisory roofline check exited non-zero; not failing the step."
+      --config-name "$CONFIG_NAME" 2>&1 | tee "$ROOFLINE_LOG" || echo "::warning::Advisory roofline check exited non-zero; not failing the step."
 fi
 
 # ========================================================
