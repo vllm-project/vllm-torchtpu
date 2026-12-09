@@ -62,7 +62,8 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
-from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
+from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE
+from vllm_torchtpu.kernels.mla.ragged_addressing import _row_positions
 from vllm_torchtpu.layers.adapter import pcp_kv_gather as kvg
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
@@ -333,6 +334,7 @@ def indexer_k_append(
     *,
     writer: str,
     kv_layout: KVLayout,
+    num_seqs: jax.Array | int | None = None,
 ) -> jax.Array:
     """Append this step's packed K rows to an unsharded indexer cache.
 
@@ -347,7 +349,13 @@ def indexer_k_append(
         )
     if writer == "pallas":
         return coalesced_kv_append(
-            cache_kv, k_packed, seq_lens, page_indices, cu_q_lens, kv_layout=kv_layout
+            cache_kv,
+            k_packed,
+            seq_lens,
+            page_indices,
+            cu_q_lens,
+            kv_layout=kv_layout,
+            num_seqs=num_seqs,
         )
     _, block_size_per_kv_packing, kv_packing, lkv_dim = cache_kv.shape
     block_size = block_size_per_kv_packing * kv_packing
@@ -357,7 +365,9 @@ def indexer_k_append(
 
     # Insert this step's K rows into the KV cache, placing each row by the
     # rule every KV writer shares.
-    _, seq_id, pos, valid = _row_positions(k_packed.shape[0], seq_lens, cu_q_lens)
+    _, seq_id, pos, valid = _row_positions(
+        k_packed.shape[0], seq_lens, cu_q_lens, num_seqs=num_seqs
+    )
     page_table = page_indices.reshape(seq_lens.shape[0], -1)
     # A padded row's `pos` is meaningless; clip so the gather stays in bounds,
     # and `valid` sends the row to the page the scatter drops.
@@ -380,6 +390,7 @@ def _cp_scatter_indexer_k(
     axis_name: str = DCP_AXIS_NAME,
     writer: str = "xla",
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE,
+    num_seqs: jax.Array | int | None = None,
 ) -> jax.Array:
     """Scatter this step's indexer K rows into the DCP-sharded K cache.
 
@@ -403,7 +414,9 @@ def _cp_scatter_indexer_k(
             f"writer='xla' only supports HEAD_ALONG_SUBLANE, got {kv_layout}."
         )
 
-    def _local(cache_kv, k_packed, seq_lens, page_indices, cu_q_lens):
+    def _dispatch(
+        cache_kv, k_packed, seq_lens, page_indices, cu_q_lens, active_num_seqs
+    ):
         rank = cp_rank_as_data(axis_name, cp_size)
         if writer == "pallas":
             return coalesced_kv_append_dcp(
@@ -416,6 +429,7 @@ def _cp_scatter_indexer_k(
                 dcp_size=cp_size,
                 interleave_size=interleave_size,
                 kv_layout=kv_layout,
+                num_seqs=active_num_seqs,
             )
         return scatter_indexer_k_rows(
             cache_kv,
@@ -426,10 +440,32 @@ def _cp_scatter_indexer_k(
             rank,
             cp_size=cp_size,
             interleave_size=interleave_size,
+            num_seqs=active_num_seqs,
         )
 
     replicated = jax.sharding.PartitionSpec()
     sharded = jax.sharding.PartitionSpec(axis_name)
+    if isinstance(num_seqs, jax.Array):
+        return jax.shard_map(
+            _dispatch,
+            mesh=mesh,
+            in_specs=(
+                sharded,
+                replicated,
+                replicated,
+                replicated,
+                replicated,
+                replicated,
+            ),
+            out_specs=sharded,
+            check_vma=False,
+        )(cache_kv, k_packed, seq_lens, page_indices, cu_q_lens, num_seqs)
+
+    def _local(cache_kv, k_packed, seq_lens, page_indices, cu_q_lens):
+        return _dispatch(
+            cache_kv, k_packed, seq_lens, page_indices, cu_q_lens, num_seqs
+        )
+
     return jax.shard_map(
         _local,
         mesh=mesh,
@@ -518,6 +554,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 cu_q_lens,
                 writer=writer,
                 kv_layout=kv_layout,
+                num_seqs=distribution[2],
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
@@ -615,6 +652,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 axis_name=DCP_AXIS_NAME,
                 writer=writer,
                 kv_layout=kv_layout,
+                num_seqs=distribution[2],
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
