@@ -219,6 +219,7 @@ class TestTpuCompilerCache:
             "VLLM_TPU_DELTA_PROMPT_IDS",
             "VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD",
             "VLLM_TPU_RENDERER_NUM_WORKERS",
+            "VLLM_TPU_TRIM_RESUMED_TOKEN_IDS",
             "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
             "VLLM_TPU_STAGE_FAST_CALL",
         }

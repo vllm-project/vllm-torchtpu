@@ -7,7 +7,8 @@ instead of all 14 shapes sharing a single window and timing out.
 
 It also sends new requests' prompts to the workers as one buffer
 (`_pack_new_request_prompts`), packed in the engine core's input thread
-(`install_prompt_prepack`).
+(`install_prompt_prepack`), and cuts resumed requests' token lists to the
+ids the workers read (`_trim_resumed_token_ids`).
 """
 
 import weakref
@@ -21,6 +22,7 @@ from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.sample.logits_processor import LOGITSPROCS_GROUP
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.core import packed_prompt
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 from vllm_torchtpu.logger import init_logger
@@ -121,6 +123,37 @@ def _may_pack_prompts(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _trim_resumed_token_ids(scheduler_output: SchedulerOutput) -> None:
+    """Cut each resumed request's `all_token_ids` list to the ids workers read.
+
+    A running request the previous step did not schedule (e.g. a long prefill
+    held back for a step) arrives with its whole token list, prompt included:
+    ~100k ints pickled one by one and unpickled by every worker before its
+    step starts. The runner's only reader keeps `ids[-num_output_tokens:]`, and
+    reads nothing when the request has no output yet.
+    """
+    cached = scheduler_output.scheduled_cached_reqs
+    if not cached.all_token_ids:
+        return
+    num_output = dict(zip(cached.req_ids, cached.num_output_tokens))
+    for req_id, ids in cached.all_token_ids.items():
+        n = num_output.get(req_id)
+        if n is not None:
+            # ids[-0:] is the whole list, hence the explicit empty case.
+            cached.all_token_ids[req_id] = ids[-n:] if n > 0 else []
+
+
+def _may_trim_resumed_token_ids(vllm_config: VllmConfig) -> bool:
+    """Whether the runner is the only worker-side reader of `all_token_ids`.
+
+    vLLM sends the lists for KV connectors (e.g. LMCache reads them whole on
+    the worker), so a configured connector keeps them whole.
+    """
+    return (
+        envs.VLLM_TPU_TRIM_RESUMED_TOKEN_IDS and vllm_config.kv_transfer_config is None
+    )
+
+
 class TpuMultiprocExecutor(MultiprocExecutor):
     def _init_executor(self) -> None:
         # EngineCore does not run platform patch setup before spawning workers.
@@ -137,10 +170,15 @@ class TpuMultiprocExecutor(MultiprocExecutor):
             "New requests' prompts go to the workers as %s.",
             "array('i')" if self._pack_prompts else "lists",
         )
+        self._trim_resumed_ids = _may_trim_resumed_token_ids(self.vllm_config)
+        if self._trim_resumed_ids:
+            logger.info("Resumed requests' token lists go to the workers trimmed.")
 
     def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
         if self._pack_prompts:
             _pack_new_request_prompts(scheduler_output)
+        if self._trim_resumed_ids:
+            _trim_resumed_token_ids(scheduler_output)
         return super().execute_model(scheduler_output, non_block)
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
