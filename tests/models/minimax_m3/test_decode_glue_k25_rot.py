@@ -137,11 +137,11 @@ def _assert_rounding_close(got, want):
     assert (np.abs(got - want) <= 2**-7 * scale).all()
 
 
-@pytest.mark.parametrize("tokens", [16, 48, 192])
+@pytest.mark.parametrize("tokens", [16, 48, 192, 320])
 def test_qk_norm_rope_rotate_q(tokens):
     """K25 "qrope": the rope kernel's rotated head-major q == `rotate_queries`
     of its unrotated q, the other outputs unchanged (DCP 8: 8 query heads,
-    4 KV heads a rank)."""
+    4 KV heads a rank); 320 rows: 256-row blocks, the last partial."""
     from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as K
 
     nq, nkv = 8, 4

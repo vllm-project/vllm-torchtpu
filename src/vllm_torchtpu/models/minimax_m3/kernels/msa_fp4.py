@@ -257,7 +257,8 @@ def rotate_queries(x: jax.Array) -> jax.Array:
 # small enough to be one VMEM block.
 _ROT_HM_MAX_ROWS = 512
 # K25 "qrope" (`attention`): steps of at most this many rows take their
-# queries rotated from the qk norm + rope kernel.
+# queries rotated from the qk norm + rope kernel: the decode leg's buckets
+# (max-num-batched-tokens 512), so every decode trace takes the same ops.
 QROPE_MAX_TOKENS = 512
 
 

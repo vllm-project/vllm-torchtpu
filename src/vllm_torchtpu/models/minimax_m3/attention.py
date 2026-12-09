@@ -43,7 +43,6 @@ from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
 from vllm_torchtpu.models.minimax_m3 import sp_o_proj
-from vllm_torchtpu.models.minimax_m3.kernels import msa as msa_kernels
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
@@ -500,12 +499,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         # KV heads takes small steps' queries rotated and head-major from the
         # norm + rope kernel (its own rotation and two relayouts dropped).
         self.norm_rope_rot_op = None
-        if (
-            self.fp4
-            and self.dcp_size > 1
-            and self.dcp_kv_heads > 1
-            and "qrope" in msa_kernels.decode_glue_k25()
-        ):
+        if getattr(self.msa_op, "accepts_rotated_q", False):
             self.norm_rope_rot_op = get_qk_norm_rope_op(
                 self.num_heads, self.num_kv_heads, self.head_dim, eps, True, True
             )

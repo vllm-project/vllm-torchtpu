@@ -1971,6 +1971,10 @@ def _get_msa_dcp_fp4_op(
         return merge_head_partials(out, lse, group, hadamard)
 
     op.index_reuse = reuse
+    # Whether `op` takes `q_rotated=True` (K25 "qrope"; checked at its top).
+    op.accepts_rotated_q = (
+        score_qr_op is not None and early_q_op is None and score_hm_op is None
+    )
     return op
 
 
