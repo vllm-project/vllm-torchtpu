@@ -152,10 +152,10 @@ def test_fold_pairs_detects_wrong_scales():
 
 
 def test_stream_eligible_with_pairs_at_c32_shapes():
-    """The served c32 decode MoE shapes (18 slots, K 6144, F 3072, stream
+    """The served c32 decode MoE shapes (18 slots rx2, 19 rx3; K 6144, F 3072, stream
     1536) stay eligible for the stream kernel with packed scales."""
-    fp4, k, f, g = jnp.float4_e2m1fn, 6144, 3072, 18
-    for t in (32, 48, 96, 128, 192):
+    fp4, k, f = jnp.float4_e2m1fn, 6144, 3072
+    for t, g in ((32, 18), (48, 18), (96, 18), (128, 18), (192, 18), (32, 19), (96, 19)):
         lhs = jax.ShapeDtypeStruct((4 * t, k), jnp.bfloat16)
         w1 = jax.ShapeDtypeStruct((g, k, 2 * f), fp4)
         w2 = jax.ShapeDtypeStruct((g, f, k), fp4)
@@ -165,10 +165,37 @@ def test_stream_eligible_with_pairs_at_c32_shapes():
         assert S.eligible(lhs, w1, w2, p1, p2, "swigluoai", 1536, 2048) is None, t
 
 
-@pytest.mark.parametrize("m,row_mask", [(96, True), (384, True), (512, True), (192, False)])
-def test_stream_pairs_compile_for_tpu7x(monkeypatch, m, row_mask):
+# Decode token buckets up to TPU_GMM_V2_DECODE_STREAM=1536:3@4096 (size_m = 4 T).
+_DECODE_T_4096 = (
+    8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 448,
+    480, 512, 640, 768, 896, 1024,
+)
+
+
+def test_stream_vmem_counts_row_mask_and_widen():
+    """vmem_bytes() counts the [size_m, 1] int32 row-mask VMEM output (2 MiB at
+    size_m 4096, in (8, 128) tiles) and the packed scales' f32 / bf16 widen
+    slab, which the 2 MiB margin did not cover at @4096 (CompileTimeScopedVmemOom)."""
+    k, f, n = 6144, 3072, 6144
+    base = S.vmem_bytes(k, f, n, 1536, 3, 128, 2, 128, n // 2)
+    rm = S.vmem_bytes(k, f, n, 1536, 3, 128, 2, 128, n // 2, size_m=4096, row_mask=True)
+    assert rm - base == 4096 * 128 * 4 == 2 << 20
+    assert S.vmem_bytes(k, f, n, 1536, 3, 128, 2, 128, n // 2, size_m=4096) == base
+    f32 = S.vmem_bytes(k, f, n, 1536, 3, 128, 2, 128, n)
+    no_widen = f32 - 3 * 16 * (n // 2) * 4
+    assert base - no_widen == 16 * 256 * 6
+
+
+@pytest.mark.parametrize(
+    "m,row_mask,g",
+    [(96, True, 18), (384, True, 18), (512, True, 18), (192, False, 18),
+     (128, True, 19), (384, True, 19)]
+    + [(4 * t, True, 18) for t in _DECODE_T_4096 if 4 * t > 512]
+    + [(4096, False, 18), (4096, True, 19), (2048, True, 19)],
+)
+def test_stream_pairs_compile_for_tpu7x(monkeypatch, m, row_mask, g):
     """Deviceless tpu7x 2x2x1 compile at the c32 decode shapes with packed
-    scales (18 local slots, K 6144, F 3072, stream 1536:3)."""
+    scales (18 local slots = rx2, 19 = rx3; K 6144, F 3072, stream 1536:3)."""
     from jax.experimental import topologies
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh, NamedSharding
@@ -184,7 +211,7 @@ def test_stream_pairs_compile_for_tpu7x(monkeypatch, m, row_mask):
     )
     mesh = Mesh(np.array(topo.devices), ("x",))
     sh = NamedSharding(mesh, P("x"))
-    n_dev, g, k, f = 8, 18, 6144, 3072
+    n_dev, k, f = 8, 6144, 3072
     fp4 = jnp.float4_e2m1fn
 
     def spec(shape, dtype):

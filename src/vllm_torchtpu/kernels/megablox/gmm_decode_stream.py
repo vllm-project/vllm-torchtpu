@@ -718,14 +718,23 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int) -> None:
 
 
 def vmem_bytes(
-    k1, f, n, chunk, slots, mcap, out_itemsize=2, qb=_QB, scale_cols=None
+    k1, f, n, chunk, slots, mcap, out_itemsize=2, qb=_QB, scale_cols=None,
+    size_m=0, row_mask=False,
 ) -> int:
     x = 3 * mcap * k1 * 2
     acc = 2 * mcap * n * 4
     o = (2 * (mcap + _SUB) + _SUB) * n * out_itemsize
     w = slots * chunk * n  # fp4 takes a byte per element in VMEM
-    s = slots * _gmm.align_to(chunk // qb, 8) * (scale_cols or n) * 4
-    return x + acc + o + w + s
+    s_rows = _gmm.align_to(chunk // qb, 8)
+    s = slots * s_rows * (scale_cols or n) * 4
+    if scale_cols is not None and scale_cols < n:
+        # bf16 pairs: one 256-column slab is widened to f32 per matmul; the
+        # bf16-fed buckets also hold its bf16 copy.
+        s += s_rows * _NCOL * (4 + 2)
+    # The row mask is a VMEM output, [size_m, 1] int32 in (8, 128) tiles:
+    # 2 MiB at size_m 4096, which _VMEM_MARGIN does not cover.
+    m = _gmm.align_to(size_m, 8) * 128 * 4 if row_mask else 0
+    return x + acc + o + w + s + m
 
 
 def gmm_decode_stream_mlp(
@@ -763,7 +772,10 @@ def gmm_decode_stream_mlp(
     rhs1_scale, rhs2_scale = _stream_scale(rhs1_scale), _stream_scale(rhs2_scale)
     qb = k1 // rhs1_scale.shape[1]
     s_cols = rhs1_scale.shape[-1]
-    need = vmem_bytes(k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize, qb, s_cols)
+    need = vmem_bytes(
+        k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize, qb, s_cols,
+        size_m=size_m, row_mask=row_mask,
+    )
     if zero_tail:
         need += _SUB * n * out_dtype.itemsize
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
