@@ -470,12 +470,62 @@ def index_dst(
     t = torch.arange(rows, device=ctx.device, dtype=i32)
     q = t // T
     qc = torch.clamp(q, 0, ctx.shape[0] - 1)
-    p = ctx[qc].to(i32) + t % T
+    p = MT.take(ctx.to(i32), qc) + t % T
     mine = ((p // il) % world == member) & (q < n_live) & (q < ctx.shape[0])
     i = owned_count(p, member, world, il)
     col = torch.clamp(i // cpage, 0, ptab.shape[1] - 1)
-    dst = ptab[qc, col].to(i32) * cpage + i % cpage
-    return torch.where(mine, dst, torch.full_like(t, -1))
+    # ptab[qc, col]: the row's request's pages, then the column.
+    prow = MT.take(ptab.to(i32), qc)
+    w = torch.arange(ptab.shape[1], device=ctx.device, dtype=i32)
+    page = torch.where(w[None, :] == col[:, None], prow, torch.zeros_like(prow)).sum(
+        1, dtype=i32
+    )
+    return torch.where(mine, page * cpage + i % cpage, torch.full_like(t, -1))
+
+
+def take_blocks(blocks: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """blocks[b] of a non-negative int32 table [B, P] for b [N] in [0, B)
+    (a row past the range reads noughts): a one-hot [N, B] times the
+    table's four bytes as bf16, whole numbers under 256 that bf16 holds
+    exactly, each output word one product, so every word comes back exact.
+    One MXU dot, where a gather of N x P words is a SparseCore call the
+    TensorCore waits on (16 us a 4,096-word gather on tpu7x)."""
+    B, P = blocks.shape
+    k = torch.arange(B, device=b.device, dtype=b.dtype)
+    hot = (b[:, None] == k[None, :]).to(torch.bfloat16)
+    v = blocks.to(torch.int32)
+    parts = torch.cat([v // (256**i) % 256 for i in range(4)], dim=1)
+    got = torch.matmul(hot, parts.to(torch.bfloat16)).to(torch.int32)
+    out = got[:, :P]
+    for i in range(1, 4):
+        out = out + got[:, i * P : (i + 1) * P] * (256**i)
+    return out
+
+
+def tile_pages(
+    ptab: torch.Tensor, rowq: torch.Tensor, tk: torch.Tensor, pieces: int
+) -> torch.Tensor:
+    """ptab[rowq[t], clamp(tk[t] x pieces + p, 0, W - 1)] for each tile t and
+    piece p, int32 [tiles, pieces]: the index's page of each piece of a
+    tile, `ptab` [R, W] the step's non-negative page table. With W a whole
+    number of tiles' pieces a tile's pieces are one block of its row
+    (`take_blocks`); a tile before the row's first block reads its first
+    page, one past its last block its last page, as the clamp has it."""
+    R, W = ptab.shape
+    if W % pieces:
+        col = torch.clamp(
+            tk[:, None] * pieces
+            + torch.arange(pieces, device=tk.device, dtype=tk.dtype)[None, :],
+            0,
+            W - 1,
+        )
+        flat = (rowq[:, None] * W + col).reshape(-1)
+        return ptab.reshape(-1)[flat].reshape(-1, pieces)
+    nb = W // pieces
+    blk = torch.clamp(tk, 0, nb - 1)
+    got = take_blocks(ptab.reshape(R * nb, pieces), rowq * nb + blk)
+    got = torch.where((tk < 0)[:, None], got[:, :1], got)
+    return torch.where((tk >= nb)[:, None], got[:, pieces - 1 :], got)
 
 
 def s1b_operands(
@@ -509,7 +559,9 @@ def s1b_operands(
     q = torch.arange(rq, device=dev, dtype=i32)
     live = q < n_live
     cq = torch.where(
-        live, ctx[torch.clamp(q, 0, ctx.shape[0] - 1)].to(i32), torch.zeros_like(q)
+        live,
+        MT.take(ctx.to(i32), torch.clamp(q, 0, ctx.shape[0] - 1)),
+        torch.zeros_like(q),
     )
     p = cq[:, None] + torch.arange(T, device=dev, dtype=i32)[None, :]
     mine = ((p // il) % world == member) & live[:, None]
@@ -528,9 +580,7 @@ def s1b_operands(
         ]
     )
     if "shares" not in d:
-        nreq = torch.zeros((16,), dtype=i32, device=dev)
-        nreq[:1] = n_live.to(i32).reshape(1)
-        return pt, own, nreq
+        return pt, own, MT.word_vector(16, [(0, n_live)], dev)
     S, b0 = int(d["shares"]), int(d["bound0"])
     if bounds is None or bounds.shape[0] != S + 1:
         raise ValueError(
@@ -747,10 +797,9 @@ def fill(
         return torch.full((), int(x), dtype=i32, device=dev)
 
     def scal(**kw) -> torch.Tensor:
-        words = [torch.zeros((), dtype=i32, device=dev)] * 8
-        for k, x in kw.items():
-            words[sl[k] if k in sl else spec[k]] = x.reshape(()).to(i32)
-        return torch.stack(words).to(i32)
+        return MT.word_vector(
+            8, [(sl[k] if k in sl else spec[k], x) for k, x in kw.items()], dev
+        )
 
     for p in spec["nl"]:
         for k in ("n", "tok", "row", "ru", "rl", "rr", "iu", "il", "ir"):
@@ -759,17 +808,19 @@ def fill(
                 out[name] = pad(name, tables[f"nl{k}"])
     # The own-token patch of the kinds whose page write patches the gathered
     # buffer: its tables, and its counts in words 3-5 of the write's counts.
+    nln_patch = None
+    if spec.get("nl_patch"):
+        nln = tables["nln"].to(i32)
+        nw = torch.arange(nln.shape[0], device=dev, dtype=i32)
+        gn = torch.nn.functional.pad(tables["nlgn"].to(i32), (3, nln.shape[0] - 6))
+        nln_patch = torch.where((nw >= 3) & (nw < 6), gn, nln)
     for p in spec.get("nl_patch", ()):
         for k in ("gj", "gr", "gq", "gqs", "gs"):
             out[f"{p}{k}"] = pad(f"{p}{k}", tables[f"nl{k}"])
-        nln = tables["nln"].to(i32)
-        out[f"{p}n"] = pad(
-            f"{p}n", torch.cat([nln[:3], tables["nlgn"].to(i32), nln[6:]])
-        )
+        assert nln_patch is not None
+        out[f"{p}n"] = pad(f"{p}n", nln_patch)
     for name in spec["gscal"]:
-        words = [torch.zeros((), dtype=i32, device=dev)] * 8
-        words[spec["gscal_nreq"]] = n_live.reshape(())
-        out[name] = pad(name, torch.stack(words).to(i32))
+        out[name] = pad(name, MT.word_vector(8, [(spec["gscal_nreq"], n_live)], dev))
     # The row quarantine's live rows (word 0): the step's live row count over
     # every rank, the same on each, by which the kernel masks its flag bits
     # (bit i of a rank's row counts only while shard_row0 + i < it); word 1:
@@ -783,10 +834,12 @@ def fill(
                 f"step table {name!r}: the row quarantine's table takes the "
                 "call's stamp (tables['stamp']), and this step has none"
             )
-        words = [torch.zeros((), dtype=i32, device=dev)] * 8
-        words[0] = tables["live"][0:1].to(i32).reshape(())
-        words[1] = tables["stamp"][0:1].to(i32).reshape(())
-        out[name] = pad(name, torch.stack(words).to(i32))
+        out[name] = pad(
+            name,
+            MT.word_vector(
+                8, [(0, tables["live"][0:1]), (1, tables["stamp"][0:1])], dev
+            ),
+        )
 
     # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0.
     pos = torch.clamp(tables["row_pos"], max=cap - 1).long()
@@ -835,42 +888,46 @@ def fill(
         q = q0 + j
         valid = j < nq
         qc = torch.clamp(q, 0, R - 1)
-        cq = torch.where(valid, ctx[qc], torch.zeros_like(j))
+        cq = torch.where(valid, MT.take(ctx, qc), torch.zeros_like(j))
         # With the index written at the cuts the scan streams cached positions
         # only; the step's own keys come from the staged records.
         owned = owned_count(cq if d.get("own_scan") else cq + T, mem, world, il)
         nt = torch.where(valid, -(-owned // kg), torch.zeros_like(j))
-        t_end = torch.cumsum(nt, 0, dtype=i32)
+        t_end = MT.cumsum_small(nt)
         t0 = t_end - nt
         nraw = t_end[-1:]
         # The tile table in whole trips of the index's tile loop: the tiles past
         # the requests' are copies of the last one (qsa_index.index_pad_tiles).
         trip = int(d.get("itrip", 1))
         ntiles = (nraw + trip - 1) // trip * trip
-        req = torch.zeros((ireq, spec["req_words"]), dtype=i32, device=dev)
         vi = valid.to(i32)
-        req[:, sl["R_ROW0"]] = j * T * vi
-        req[:, sl["R_CTX"]] = cq
-        req[:, sl["R_NEW"]] = T * vi
-        req[:, sl["R_ITILE0"]] = t0 * vi
-        req[:, sl["R_NITILES"]] = nt
-        req[:, sl["R_CTAB"]] = q * ct_cap * vi
+        cw = torch.arange(spec["req_words"], device=dev, dtype=i32)[None, :]
+        req = torch.zeros((ireq, spec["req_words"]), dtype=i32, device=dev)
+        for slot, v in (
+            ("R_ROW0", j * T * vi),
+            ("R_CTX", cq),
+            ("R_NEW", T * vi),
+            ("R_ITILE0", t0 * vi),
+            ("R_NITILES", nt),
+            ("R_CTAB", q * ct_cap * vi),
+        ):
+            req = torch.where(cw == sl[slot], v.to(i32)[:, None], req)
+        # The tile map with the tiles along the lanes: tile t's request (the
+        # requests whose tiles end at or before it) and its tile within it.
         t_all = torch.arange(cap, device=dev, dtype=i32)
         live_t = t_all < ntiles
         t = torch.minimum(t_all, torch.clamp(nraw - 1, min=0))
-        tj = (t_end[None, :] <= t[:, None]).to(i32).sum(1, dtype=i32)
+        tj = (t_end[:, None] <= t[None, :]).to(i32).sum(0, dtype=i32)
         tjc = torch.clamp(tj, 0, ireq - 1)
-        tk = t - t0[tjc]
-        itile = torch.zeros((cap, 4), dtype=i32, device=dev)
-        itile[:, 0] = torch.where(live_t, tjc, torch.zeros_like(t))
-        itile[:, 1] = torch.where(live_t, tk, torch.zeros_like(t))
+        tk = t - MT.take(t0, tjc)
+        zt = torch.zeros_like(t)
+        itile = torch.stack(
+            [torch.where(live_t, tjc, zt), torch.where(live_t, tk, zt), zt, zt], dim=1
+        )
         pidx = torch.arange(pieces, device=dev, dtype=i32)
         col = tk[:, None] * pieces + pidx[None, :]
         rowq = torch.clamp(q0 + tjc, 0, R - 1)
-        flat = (
-            rowq[:, None] * ptab.shape[1] + torch.clamp(col, 0, ptab.shape[1] - 1)
-        ).reshape(-1)
-        pg = ptab.reshape(-1)[flat].reshape(cap, pieces)
+        pg = tile_pages(ptab, rowq, tk, pieces)
         pg = torch.where(live_t[:, None] & (col < ct_cap), pg, torch.zeros_like(pg))
         if d.get("spread"):
             # The tile tables laid by serving-roofline bottomup/templates/qsa_tiles.py
