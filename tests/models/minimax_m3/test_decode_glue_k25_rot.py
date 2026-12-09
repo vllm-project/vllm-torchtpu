@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot" and "unrot" (Pallas interpret on CPU),
-bitwise against the XLA expressions they replace:
+"""TPU_MINIMAX_M3_DECODE_GLUE_K25 "unrot" and "qrope" (Pallas interpret on CPU),
+against the XLA expressions they replace:
 
-- "qrot": `msa_fp4.rotate_queries_head_major` == `msa_fp4.rotate_queries`;
+- "qrope": the qk norm + rope kernel's rotated q == `msa_fp4.rotate_queries`;
 - "unrot": `msa_dcp_heads.finish_fixed_offset` == the fixed-offset merge's
   unpack / divide / unrotate, zero-weight rows included, and
   `_merge_partials_fixed_offset` with the item == without it (bitwise where
@@ -28,25 +28,6 @@ def _bits(x):
 
 def _bf16(rng, shape, scale=1.0):
     return jnp.asarray(rng.standard_normal(shape) * scale, jnp.bfloat16)
-
-
-@pytest.mark.parametrize("rows", [16, 48, 192, 256, 512])
-def test_rotate_queries_head_major_bitwise(rows, monkeypatch):
-    monkeypatch.setattr(msa_fp4, "ROT_INTERPRET", True)
-    q = _bf16(np.random.default_rng(rows), (rows, 8, 128), 3.0)
-    got = jax.jit(msa_fp4.rotate_queries_head_major)(q)
-    want = jax.jit(msa_fp4.rotate_queries)(q)
-    assert got.shape == want.shape == q.shape and got.dtype == jnp.bfloat16
-    np.testing.assert_array_equal(_bits(got), _bits(want))
-
-
-@pytest.mark.parametrize(
-    "shape,dtype",
-    [((520, 8, 128), jnp.bfloat16), ((24, 8, 128), jnp.bfloat16), ((64, 8, 128), jnp.float32),
-     ((64, 8, 64), jnp.bfloat16)],
-)
-def test_rotate_queries_head_major_declines(shape, dtype):
-    assert msa_fp4.rotate_queries_head_major(jnp.zeros(shape, dtype)) is None
 
 
 def _merged(rng, heads, num_tokens, dtype, exact=True):

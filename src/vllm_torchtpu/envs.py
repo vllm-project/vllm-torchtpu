@@ -2938,9 +2938,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "merge" weights the DCP partials for the reduce-scatter merge in one
     # Pallas pass (`msa_dcp_heads.weight_partials`, 64..1024 rows); "fold"
     # folds decode index heads by a one-hot matmul instead of a gather
-    # (`msa.fold_index_heads`, <= 512 folded rows); "qrot" rotates a decode
-    # step's query heads into the DCP query gather's head-major layout in one
-    # Pallas pass (`msa_fp4.rotate_queries_head_major`, <= 512 rows); "unrot"
+    # (`msa.fold_index_heads`, <= 512 folded rows); "unrot"
     # finishes the fixed-offset merge (divide, unrotate, token-major rows for
     # o_proj) in one Pallas pass (`msa_dcp_heads.finish_fixed_offset`);
     # "qrope" (4-bit DCP over several KV heads, steps <= 512 rows): the qk
