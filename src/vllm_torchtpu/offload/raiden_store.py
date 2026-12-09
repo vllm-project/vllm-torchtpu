@@ -742,7 +742,8 @@ class RaidenOffloadingManager(OffloadingManager):
         }
         self._pool_skip: dict[OffloadKey, int] = {}
         self._pool_tick = 0
-        self._pool_serial = os.environ.get("VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL", "1") != "0"
+        self._pool_landed: OrderedDict = OrderedDict()
+        self._pool_serial = os.environ.get("VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL", "0") != "0"
         if (
             global_registry_address
             and kv_pool_group
@@ -1429,6 +1430,8 @@ class RaidenOffloadingManager(OffloadingManager):
         """Launches remote saves of the oldest held keys so the free host
         keys stay above the low-water mark. Keys already being demoted count
         as freed. Returns how many keys were launched."""
+        if self._pool_landed and self._pool_tick % 8 == 0:
+            self._pool_evict_landed()
         if self._pool_key_left and self._pool_serial:
             # One remote write per destination at a time: the destination
             # declines a new offer while an earlier one is still landing.
@@ -1448,7 +1451,11 @@ class RaidenOffloadingManager(OffloadingManager):
             for key in self._held:
                 if len(picked) >= want:
                     break
-                if key in self._pool_key_left or key in self._inflight_store_keys:
+                if (
+                    key in self._pool_key_left
+                    or key in self._pool_landed
+                    or key in self._inflight_store_keys
+                ):
                     continue
                 until = skip.get(key)
                 if until is not None:
@@ -1479,11 +1486,11 @@ class RaidenOffloadingManager(OffloadingManager):
         launched = ready if self._pool_save(ready) else []
         if not launched:
             self._pool_counts["launch_fail"] += 1
-            for key in ready if not self._pool_serial else ready[:1]:
+            # Only the first key: a per-key sweep of the batch costs one
+            # synchronous offer per key and stalls the scheduler.
+            for key in ready[:1]:
                 if self._pool_save([key]):
                     launched.append(key)
-                    if self._pool_serial:
-                        break
                 else:
                     self._pool_skip[key] = self._pool_tick + 64
                     self._pool_counts["key_fail"] += 1
@@ -1534,15 +1541,37 @@ class RaidenOffloadingManager(OffloadingManager):
                 del self._pool_key_left[key]
                 finished.append(key)
         if finished:
-            # Not under _eviction_lock: evict fires the eviction callback.
-            self._store.evict(self._expand_keys(finished))
-            self._pool_counts["demoted"] += len(finished)
+            for key in finished:
+                self._pool_landed[key] = None
+            self._pool_evict_landed()
         return rest_done, rest_failed
+
+    def _pool_evict_landed(self) -> None:
+        """Evicts the keys whose remote copy landed. The source keeps them
+        pinned for RAIDEN_REMOTE_WRITE_HOLD_S after the write, and evict()
+        skips pinned entries, so the ones still held stay parked here (never
+        re-offered: a second offer of a pinned key is refused) and are
+        retried on later ticks."""
+        landed = self._pool_landed
+        if not landed:
+            return
+        keys = list(landed)
+        # Not under _eviction_lock: evict fires the eviction callback.
+        self._store.evict(self._expand_keys(keys))
+        with self._eviction_lock:
+            gone = [key for key in keys if key not in self._held]
+        for key in gone:
+            del landed[key]
+        self._pool_counts["demoted"] += len(gone)
 
     def pool_stats(self) -> dict[str, int]:
         if self._pool_dst is None:
             return {}
-        return dict(self._pool_counts, inflight=len(self._pool_key_left))
+        return dict(
+            self._pool_counts,
+            inflight=len(self._pool_key_left),
+            landed_held=len(self._pool_landed),
+        )
 
     def _demote_before_insert(self, keys: list[OffloadKey]) -> int:
         """Before a store of ``keys``: they leave the queue (stored afresh),
