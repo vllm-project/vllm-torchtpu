@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import textwrap
+import types
 
+import numpy as np
 import pytest
 
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
@@ -50,6 +52,31 @@ def test_parts_for_rows_min_rows(monkeypatch, rows, min_rows, want):
     monkeypatch.setattr(qar, "_PARTS_MIN_ROWS", min_rows)
     assert qar.parts_for_rows(rows) == want
     assert qar.parts_for_rows(rows, 2) == 2
+
+
+def test_qar_table_only_on_four_chips_of_two_cores():
+    """TPU_TP_QAR_MIN_TOKENS arms on a 4 chips x 2 cores mesh and is unused
+    on any other TP mesh, which keeps the other all-reduce paths."""
+    par = pytest.importorskip(
+        "vllm_torchtpu.models.minimax_m3.experimental.collectives.pallas_all_reduce"
+    )
+
+    def mesh(devices):
+        return types.SimpleNamespace(devices=np.array(devices, dtype=object))
+
+    four_by_two = [
+        types.SimpleNamespace(
+            id=i, coords=((i // 2) % 2, i // 4, 0), core_on_chip=i % 2
+        )
+        for i in range(8)
+    ]
+    eight_chips = [
+        types.SimpleNamespace(id=i, coords=(i % 4, i // 4, 0), core_on_chip=0)
+        for i in range(8)
+    ]
+    assert par._qar_table(mesh(four_by_two), 8) is not None
+    assert par._qar_table(mesh(eight_chips), 8) is None
+    assert par._qar_table(mesh(four_by_two[:4]), 4) is None
 
 
 _SCRIPT = textwrap.dedent("""
