@@ -828,13 +828,13 @@ def test_the_capacity_is_sized_from_the_batched_layers_shape(monkeypatch):
     full-attention layers' `global_head_dim`, has the largest head size and
     KV heads over all its layers as its model-wide values. Here those are 4
     KV heads of 512, from a sliding-window layer that reports no schedule;
-    the full-attention layer that does has 2 KV heads of 256, and the
-    capacity is sized from it."""
-    sized = _shaped_layers(monkeypatch, [(False, (32, 4, 512)), (True, (32, 2, 256))])
+    the full-attention layer that does has 16 q heads (the model config
+    says 32) and 2 KV heads of 256, and the capacity is sized from it."""
+    sized = _shaped_layers(monkeypatch, [(False, (32, 4, 512)), (True, (16, 2, 256))])
     runner = _capacity_runner()
     runner.head_size, runner.num_kv_heads = 512, 4
     capacity = TPUModelRunner._attention_schedule_capacity(runner)
-    assert sized == [("DECODE", 32, 2, 256), ("MIXED", 32, 2, 256)]
+    assert sized == [("DECODE", 16, 2, 256), ("MIXED", 16, 2, 256)]
     assert capacity == {"decode": (276, 256, 256), "mixed": (276, 256, 256)}
 
 
