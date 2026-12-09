@@ -469,8 +469,9 @@ def test_get_output_hands_each_requests_sampled_tokens_to_routed_experts():
 
 
 def test_packed_rejected_subtract_matches_unpacked():
-    """seq_lens and positions packed in one tensor give the same corrected
-    values as the two-tensor subtract."""
+    """seq_lens, positions and the input ids packed in one tensor give the
+    two-tensor subtract's corrected values and the input ids as they were,
+    in a buffer of their own."""
     from vllm_torchtpu.runner.tpu_runner_async_output import (
         compiled_subtract_rejected_packed,
         subtract_num_rejected_tokens,
@@ -478,17 +479,20 @@ def test_packed_rejected_subtract_matches_unpacked():
 
     seq_lens = torch.tensor([10, 20, 30, 0], dtype=torch.int32)
     positions = torch.arange(8, dtype=torch.int32) + 5
+    input_ids = torch.arange(8, dtype=torch.int32) * 7 + 1000
     num_rejected = torch.tensor([2, 0, 1, 0, 0, 0], dtype=torch.int32)
     seq_idx = torch.tensor([0, 2, -1, -1], dtype=torch.int32)
     pos_idx = torch.tensor([0, 0, 2, 2, 2, -1, -1, -1], dtype=torch.int32)
     want = subtract_num_rejected_tokens(
         seq_lens, positions, num_rejected, seq_idx, pos_idx
     )
-    got = compiled_subtract_rejected_packed(
-        torch.cat([seq_lens, positions]), 4, num_rejected, seq_idx, pos_idx
-    )
-    assert all(torch.equal(g, w) for g, w in zip(got, want))
-    assert [g.dtype for g in got] == [torch.int32, torch.int32]
+    packed = torch.cat([seq_lens, positions, input_ids])
+    got = compiled_subtract_rejected_packed(packed, 4, num_rejected, seq_idx, pos_idx)
+    assert len(got) == 3
+    assert all(torch.equal(g, w) for g, w in zip(got[:2], want))
+    assert torch.equal(got[2], input_ids)
+    assert got[2].untyped_storage().data_ptr() != packed.untyped_storage().data_ptr()
+    assert [g.dtype for g in got] == [torch.int32] * 3
 
 
 @pytest.mark.tpu_test
@@ -513,15 +517,19 @@ def test_packed_rejected_subtract_on_tpu_matches_cpu():
         seq_lens, positions, num_rejected, seq_idx, pos_idx
     )
 
+    input_ids = torch.arange(8, dtype=torch.int32) * 7 + 1000
     runner = SimpleNamespace(
         max_num_tokens=8,
         positions_cpu=torch.zeros(8, dtype=torch.int32),
         device=tpu,
     )
-    staged = TPUModelRunner._stage_seq_lens_positions(runner, seq_lens, positions)
+    staged = TPUModelRunner._stage_seq_lens_positions(
+        runner, seq_lens, positions, input_ids
+    )
     assert staged.device.type == "tpu"
     got = compiled_subtract_rejected_packed(
         staged, 4, num_rejected.to(tpu), seq_idx.to(tpu), pos_idx.to(tpu)
     )
-    assert all(torch.equal(g.cpu(), w) for g, w in zip(got, want))
-    assert [g.dtype for g in got] == [torch.int32, torch.int32]
+    assert all(torch.equal(g.cpu(), w) for g, w in zip(got[:2], want))
+    assert torch.equal(got[2].cpu(), input_ids)
+    assert [g.dtype for g in got] == [torch.int32] * 3
