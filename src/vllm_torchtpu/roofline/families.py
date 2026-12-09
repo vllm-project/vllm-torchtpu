@@ -76,15 +76,32 @@ def strict_rank(
     return 1 + sum(1 for other in values if other > value)
 
 
-def _point_tpot_floor_ms(point: ParetoPoint, *, accept_len: float = 1.0) -> float:
-    """Return per-token decode TPOT lower bound (ms) available on a candidate point."""
+def _point_tpot_floor_ms(
+    point: ParetoPoint,
+    *,
+    accept_len: float = 1.0,
+    use_envelope: bool = False,
+) -> float:
+    """Return active decode TPOT lower bound (ms) for a candidate point."""
+    if use_envelope and point.envelope_tpot_ms > 0.0:
+        return point.envelope_tpot_ms
+    if point.bound_tpot_ms > 0.0:
+        return point.bound_tpot_ms
     if point.decode_floor is not None:
         return point.decode_floor.hard_floor_ms / max(1.0, accept_len)
     return point.est_tpot_ms
 
 
-def _point_ttft_floor_ms(point: ParetoPoint) -> float:
-    """Return prefill TTFT reference time (ms) available on a candidate point."""
+def _point_ttft_floor_ms(
+    point: ParetoPoint,
+    *,
+    use_envelope: bool = False,
+) -> float:
+    """Return active prefill TTFT lower bound (ms) for a candidate point."""
+    if use_envelope and point.envelope_ttft_ms > 0.0:
+        return point.envelope_ttft_ms
+    if point.bound_ttft_ms > 0.0:
+        return point.bound_ttft_ms
     return point.est_ttft_ms
 
 
@@ -204,12 +221,12 @@ def _summarize_bound_family(
     group: Sequence[ParetoPoint],
     *,
     accept_len: float = 1.0,
+    use_envelope: bool = False,
 ) -> _BoundFamilySummary:
     """Aggregate one structural family into per-metric bound envelopes.
 
     ``min_bound_tpot_ms`` and ``min_bound_ttft_ms`` are independent per-metric
-    minima over active family members (the modeled TTFT estimate serves as the
-    standalone TTFT reference when dedicated prefill bounds are absent).
+    minima over active family members.
     """
     active = [
         point
@@ -221,6 +238,9 @@ def _summarize_bound_family(
     sorted_members = sorted(
         pool,
         key=lambda point: (
+            _point_tpot_floor_ms(
+                point, accept_len=accept_len, use_envelope=use_envelope
+            ),
             _point_tpot_floor_ms(point, accept_len=accept_len),
             _point_ttft_floor_ms(point),
             not point.is_pareto,
@@ -234,7 +254,12 @@ def _summarize_bound_family(
         _point_tpot_floor_ms(point, accept_len=accept_len) for point in pool
     )
     min_bound_ttft = min(_point_ttft_floor_ms(point) for point in pool)
-    active_tpot = min_bound_tpot
+    min_env_tpot = min(
+        _point_tpot_floor_ms(point, accept_len=accept_len, use_envelope=True)
+        for point in pool
+    )
+    min_env_ttft = min(_point_ttft_floor_ms(point, use_envelope=True) for point in pool)
+    active_tpot = min_env_tpot if use_envelope else min_bound_tpot
     leaf_cache: dict[int, dict[str, object]] = {}
     members: list[dict[str, object]] = [
         dataclass_to_dict(point, cache=leaf_cache) for point in sorted_members
@@ -244,6 +269,8 @@ def _summarize_bound_family(
         "family": family_label,
         "min_bound_tpot_ms": min_bound_tpot,
         "min_bound_ttft_ms": min_bound_ttft,
+        "min_envelope_tpot_ms": min_env_tpot,
+        "min_envelope_ttft_ms": min_env_ttft,
         "binding": best_point.binding,
         "any_not_ruled_out": any_not_ruled_out,
         "member_count": len(members),
@@ -453,8 +480,11 @@ def build_bound_families_by_concurrency(
             key = _bound_family_key(point)
             grouped.setdefault(key, []).append(point)
             labels.setdefault(key, _bound_family_label(point))
+        use_env = plan.activation_model.prunes_on_envelope
         summaries = [
-            _summarize_bound_family(labels[key], group, accept_len=accept_len)
+            _summarize_bound_family(
+                labels[key], group, accept_len=accept_len, use_envelope=use_env
+            )
             for key, group in grouped.items()
         ]
         result[str(concurrency)] = _assign_family_ranks(summaries)
@@ -641,9 +671,15 @@ def reference_layout_report(
         normalized_layout = format_parallelism(parsed_layout["decode"])
 
     accept_len = max(1.0, plan.scenario.accept_len)
+    use_envelope = plan.activation_model.prunes_on_envelope
+    all_searched = (
+        (*plan.candidates, *plan.ruled_out_candidates)
+        if plan.ruled_out_candidates
+        else plan.candidates
+    )
     matching_candidates = [
         candidate
-        for candidate in plan.candidates
+        for candidate in all_searched
         if _candidate_matches_layout(candidate, parsed_layout)
     ]
     found = len(matching_candidates) > 0
@@ -657,11 +693,22 @@ def reference_layout_report(
         best_layout_key = _point_axis_layout_key(best_candidate)
         matching_same_concurrency = [
             candidate
-            for candidate in matching_candidates
+            for candidate in plan.candidates
             if candidate.concurrency == best_candidate.concurrency
             and _point_axis_layout_key(candidate) == best_layout_key
             and (ruled_out or effective_slo_verdict(candidate) != SLO_VERDICT_RULED_OUT)
         ]
+        if not matching_same_concurrency:
+            matching_same_concurrency = [
+                candidate
+                for candidate in all_searched
+                if candidate.concurrency == best_candidate.concurrency
+                and _point_axis_layout_key(candidate) == best_layout_key
+                and (
+                    ruled_out
+                    or effective_slo_verdict(candidate) != SLO_VERDICT_RULED_OUT
+                )
+            ]
         matching_ids = {id(candidate) for candidate in matching_same_concurrency}
         non_matching_by_layout: dict[
             tuple[str, _PoolAxisKey | None, _PoolAxisKey | None],
@@ -680,12 +727,16 @@ def reference_layout_report(
                     _point_axis_layout_key(candidate), []
                 ).append(candidate)
         reference_bound = min(
-            _point_tpot_floor_ms(candidate, accept_len=accept_len)
+            _point_tpot_floor_ms(
+                candidate, accept_len=accept_len, use_envelope=use_envelope
+            )
             for candidate in matching_same_concurrency
         )
         other_bounds = [
             min(
-                _point_tpot_floor_ms(candidate, accept_len=accept_len)
+                _point_tpot_floor_ms(
+                    candidate, accept_len=accept_len, use_envelope=use_envelope
+                )
                 for candidate in group
             )
             for group in non_matching_by_layout.values()
