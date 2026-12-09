@@ -97,6 +97,64 @@ def deinterleave_lane(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     return lhs, rhs
 
 
+def _silu_and_mul(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """Compute SiLU(gate) * up."""
+    return jax.nn.silu(gate) * up
+
+
+def _silu_bf16_and_mul(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """Compute BF16-rounded SiLU(gate) * up in the accumulator dtype."""
+    return silu_and_mul_bf16(gate, up).astype(gate.dtype)
+
+
+def _gelu_and_mul(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """Compute exact GELU(gate) * up."""
+    return jax.nn.gelu(gate) * up
+
+
+def _gelu_tanh_and_mul(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """Compute tanh-approximate GELU(gate) * up."""
+    return jax.nn.gelu(gate, approximate=True) * up
+
+
+_NAMED_FUSE_ACT_FNS: dict[str, Callable[[jax.Array, jax.Array], jax.Array]] = {
+    "silu": _silu_and_mul,
+    "silu_bf16": _silu_bf16_and_mul,
+    "gelu": _gelu_and_mul,
+    "gelu_tanh": _gelu_tanh_and_mul,
+    "swigluoai": swigluoai,
+    "silu_and_mul_with_clamp": silu_and_mul_with_clamp,
+}
+_NAMED_FUSE_ACTS: frozenset[str] = frozenset(_NAMED_FUSE_ACT_FNS)
+_SWIGLUSTEP_PARTS: int = 2
+_SITU_PARTS: int = 3
+
+
+def _is_finite_float_str(raw: str) -> bool:
+    """Return whether ``raw`` parses as a finite floating-point literal."""
+    try:
+        return math.isfinite(float(raw))
+    except ValueError:
+        return False
+
+
+def is_valid_fuse_act(fuse_act: str) -> bool:
+    """Return whether ``apply_act_fn`` supports ``fuse_act``."""
+    if fuse_act in _NAMED_FUSE_ACTS:
+        return True
+    if fuse_act.startswith("swiglustep:"):
+        parts = fuse_act.split(":")
+        return len(parts) == _SWIGLUSTEP_PARTS and _is_finite_float_str(parts[1])
+    if fuse_act.startswith("situ:"):
+        parts = fuse_act.split(":")
+        return (
+            len(parts) == _SITU_PARTS
+            and _is_finite_float_str(parts[1])
+            and (parts[2] == "none" or _is_finite_float_str(parts[2]))
+        )
+    return False
+
+
 def apply_act_fn(acc: jax.Array, fuse_act: str | None):
     """Applies a fused activation function to the accumulator.
 
@@ -119,30 +177,20 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
         return acc
 
     acc_gate, acc_up = deinterleave_lane(acc)
-    match fuse_act:
-        case "silu":
-            return jax.nn.silu(acc_gate) * acc_up
-        case "silu_bf16":
-            return silu_and_mul_bf16(acc_gate, acc_up).astype(acc.dtype)
-        case "gelu":
-            return jax.nn.gelu(acc_gate) * acc_up
-        case "gelu_tanh":
-            return jax.nn.gelu(acc_gate, approximate=True) * acc_up
-        case "swigluoai":
-            return swigluoai(acc_gate, acc_up)
-        case "silu_and_mul_with_clamp":
-            return silu_and_mul_with_clamp(acc_gate, acc_up)
-        case str() if fuse_act.startswith("swiglustep:"):
-            limit = float(fuse_act.split(":")[1])
-            # vLLM SwigluStepAndMul clamps after SiLU, unlike DeepSeek-V4.
-            gate = jnp.minimum(jax.nn.silu(acc_gate), limit)
-            return gate * jnp.clip(acc_up, -limit, limit)
-        case str() if fuse_act.startswith("situ:"):
-            _, beta, linear_beta = fuse_act.split(":")
-            linear_beta = None if linear_beta == "none" else float(linear_beta)
-            return situ_and_mul(acc_gate, acc_up, float(beta), linear_beta)
-        case _:
-            raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
+    named_fn = _NAMED_FUSE_ACT_FNS.get(fuse_act)
+    if named_fn is not None:
+        return named_fn(acc_gate, acc_up)
+    if fuse_act.startswith("swiglustep:"):
+        limit = float(fuse_act.split(":")[1])
+        # vLLM SwigluStepAndMul clamps after SiLU, unlike DeepSeek-V4.
+        gate = jnp.minimum(jax.nn.silu(acc_gate), limit)
+        return gate * jnp.clip(acc_up, -limit, limit)
+    if fuse_act.startswith("situ:"):
+        _, beta, linear_beta = fuse_act.split(":")
+        linear_beta = None if linear_beta == "none" else float(linear_beta)
+        return situ_and_mul(acc_gate, acc_up, float(beta), linear_beta)
+    msg = f"Unsupported activation function: {fuse_act}"
+    raise NotImplementedError(msg)
 
 
 def align_to(x, a):
@@ -1376,6 +1424,9 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     return ret
 
 
+DEFAULT_GMM_VMEM_FRACTION: float = 0.9
+
+
 @jax.jit(
     static_argnames=[
         "tile_info",
@@ -1461,7 +1512,9 @@ def gmm_v2(
             group_offset = group_offset[None]
 
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        vmem_limit_bytes = int(
+            pltpu.get_tpu_info().vmem_capacity_bytes * DEFAULT_GMM_VMEM_FRACTION
+        )
 
     cfgs = make_gmm_configs(
         lhs,
