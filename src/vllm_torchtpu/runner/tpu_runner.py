@@ -10703,7 +10703,7 @@ class TPUModelRunner(GPUModelRunner):
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
             include_topk=True,
-            normalize=self._normalize_logprobs,
+            normalize=_normalize_logprobs(self.model_config),
         )
 
     @helper_compile("gather_logprobs_for_token_ids")
@@ -10721,15 +10721,7 @@ class TPUModelRunner(GPUModelRunner):
             include_topk=False,
             target_token_ids=target_token_ids,
             valid_mask=valid_mask,
-            normalize=self._normalize_logprobs,
-        )
-
-    @property
-    def _normalize_logprobs(self) -> bool:
-        """`raw_logits` / `processed_logits` modes return unnormalized logits."""
-        return self.model_config.logprobs_mode not in (
-            "raw_logits",
-            "processed_logits",
+            normalize=_normalize_logprobs(self.model_config),
         )
 
     @helper_compile("gather_logprobs_with_token_ids")
@@ -10750,8 +10742,13 @@ class TPUModelRunner(GPUModelRunner):
             target_token_ids=target_token_ids,
             valid_mask=valid_mask,
             use_custom=use_custom,
-            normalize=self._normalize_logprobs,
+            normalize=_normalize_logprobs(self.model_config),
         )
+
+
+def _normalize_logprobs(model_config: Any) -> bool:
+    """`raw_logits` / `processed_logits` modes return unnormalized logits."""
+    return model_config.logprobs_mode not in ("raw_logits", "processed_logits")
 
 
 def _dummy_sampler_inputs(
