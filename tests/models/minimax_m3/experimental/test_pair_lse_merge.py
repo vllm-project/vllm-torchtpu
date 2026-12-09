@@ -16,10 +16,6 @@ against cp_lse_ag_out_rs's (torch, two ranks), the collective-permute merge
 and the Pallas exchange (interpret mode) against the reference over disjoint
 rank pairs (equal up to a rare one-ulp bf16 rounding), and a deviceless tpu7x compile of the kernel."""
 
-import os
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
-
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 

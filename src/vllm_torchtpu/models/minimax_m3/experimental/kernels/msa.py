@@ -255,7 +255,7 @@ def sparse_attention(
     selected = selected[:, 0]
     # Page keys (seq * pages_per_seq + block): the kernel translates them to
     # physical pages in its page fetch, which saves a [T, topk] gather of the
-    # block table (0.87 ms per layer at T=8192 on the v14 twin, j-30e45a15).
+    # block table (0.87 ms per layer at T=8192 on the v14 twin).
     pages_per_seq = block_tables_2d.shape[1]
     keys = jnp.where(
         (selected >= 0) & valid[:, None], seq_id[:, None] * pages_per_seq + selected, -1
@@ -339,7 +339,7 @@ def block_score_options(index_heads: int = 1) -> dict[str, int]:
     fold `index_heads` heads per token. A transposed (folded 4-bit or fp8)
     decode tile holds one request's rows: its scoring costs per tile row, and 32-row
     tiles for one head's 8 rows ran the c48 / c64 DCP 2 decode indexer 7%
-    slower, bit-identical results (bench j-74f8b992)."""
+    slower, bit-identical results."""
     return dict(
         block_q=msa_indexer.DEFAULT_BLOCK_Q,
         large_block_q=msa_indexer.DEFAULT_LARGE_BLOCK_Q,
@@ -537,7 +537,7 @@ def fold_index_heads(
     # ``lookup``: per-row reads of the small cu table by a one-hot sum. A
     # plain ``cu[idx]`` lowers to a compare/select chain over one scalar
     # operand per table entry: four such fusions cost ~17 us each in the c64
-    # decode indexer (T 256, 33 entries; profile j-e26f1497).
+    # decode indexer (T 256, 33 entries).
     if "lookup" in index_fold_opt():
         cu = functools.partial(msa_indexer.lookup, cu_q_lens)
     else:

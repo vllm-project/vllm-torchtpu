@@ -79,9 +79,11 @@ def test_work_list_kernel_matches_xla(calls, tokens, block_q, fill):
         )
 
 
-def _attention_inputs(rng, heads, reqs, fp4):
+def _attention_inputs(rng, heads, reqs, fp4, min_pages=0):
+    """Decode inputs over a cache of at least `min_pages` pages (a kernel's
+    DMA waits describe up to its pages per step of the cache)."""
     tokens = reqs * 8
-    pages = reqs * 8 + 4
+    pages = max(reqs * 8 + 4, min_pages)
     pps = 8  # page keys per sequence
     table = rng.permutation(pages)[: reqs * pps].astype(np.int32)
     seq = np.arange(tokens) // 8
@@ -178,7 +180,7 @@ def test_decode_opt_parse(monkeypatch):
 def test_decode_finer_widths_same_bits(fp4):
     """Finer step widths only drop masked score columns of a group."""
     q, kv, sel, local, limit, table, sc = _attention_inputs(
-        np.random.default_rng(7), 2, 3, fp4
+        np.random.default_rng(7), 2, 3, fp4, min_pages=32
     )
 
     def run(**kw):

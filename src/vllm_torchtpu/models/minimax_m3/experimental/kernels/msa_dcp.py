@@ -75,19 +75,19 @@ _MIN_CANDIDATE_TOKENS = 1024
 # groups score twice the rows over the same pages (AOT, 4-bit 16-page step:
 # ~1,450 bundles at 8 tokens vs ~2,240 at 16). With the twins' selections
 # dispersed as served (int4 index-scale fill), c48 b37 decode attention was
-# 223 us per layer in 16-token tiles (j-52ca6e4b). Before that fill, the
+# 223 us per layer in 16-token tiles. Before that fill, the
 # twins' tiles were nearly empty and 8-token ones lost on per-tile cost
-# (c48 b39 108.4 -> 116.7 ms per step, j-82660a13 vs j-8a29ceb0).
+# (c48 b39 108.4 -> 116.7 ms per step).
 DCP_SMALL_BATCH_TOKENS = 1024
 # Pages per kernel step of those 8-token tiles in batches of more than
 # `_WIDE_GROUP_MIN_TOKENS` tokens: a tile's 128 query rows keep a 32-page
 # score tile the size of a 16-token tile's 16-page one (AOT: 32 pages ~3,000
 # bundles vs 2 x ~1,700 for two 16-page steps). Batches of up to 128 tokens
 # (c4 / c16 decode) keep 16-page groups: there the 32-page ones saved at most
-# 1.4 us per layer (c16 b6, j-5eda23f9 vs j-c93c225d), and their other
+# 1.4 us per layer (c16 b6), and their other
 # accumulation order re-rolled the twin's dummy-weight expert routing into a
 # reproducibly worse MoE balance at c4 b1 p90-100 (+0.58 ms per step, every
-# core's MSA ops flat, j-eb9a7c1a vs j-fbcd168a).
+# core's MSA ops flat).
 _WIDE_PAGES_PER_STEP = 32
 _WIDE_GROUP_MIN_TOKENS = 129
 # With TPU_MINIMAX_M3_MSA_DECODE_G24: pages per kernel step of those 8-token
@@ -388,9 +388,9 @@ def local_candidates(
         s = jnp.pad(s, ((0, 0), (0, pad)) if pretransposed else ((0, pad), (0, 0)))
     # Without `live_rows` every row block runs, so a last block past the
     # scores always reads past them: in the c48 decode twin (384 tokens, DCP 2,
-    # 4-bit) that halted every chip at warmup (j-433e936a). A class's grid
+    # 4-bit) that halted every chip at warmup. A class's grid
     # stops at its live rows, so its scores keep no padded copy (~17 us per
-    # layer for the c48 mixed step's small tiles, j-c22c589e); its last block
+    # layer for the c48 mixed step's small tiles); its last block
     # reads past them only when the live rows reach it. Padding rows pick from
     # garbage and are dropped, as the kernels reduce within a row only.
     p = jnp.pad(pos, (0, pad))[:, None]
@@ -568,7 +568,7 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
 # Merges of more than this many candidates per token (DCP 8: 128) run
 # `_merge_kernel`: `merge_candidates`' [rows, n, n] ranking and the relayouts
 # of the [dcp, rows, 2 * topk] candidates into rows cost ~3 ms per layer in the
-# c64 mixed step (32768 rows; j-c1444339). Narrower merges (DCP 2, as c4/c16/c48
+# c64 mixed step (32768 rows). Narrower merges (DCP 2, as c4/c16/c48
 # serve) keep the dense ranking, cheap at n = 32.
 _KERNEL_MERGE_MIN_CANDIDATES = envs.TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES
 if _KERNEL_MERGE_MIN_CANDIDATES != 64:
@@ -1517,7 +1517,7 @@ def merge_partials(
     `ops.msa._rotate_heads`). One pass that writes the layout the output
     projection reads: the reduce-scatter merge weighted the whole ``[dcp *
     Hl, T, D]`` partial and XLA relaid it out for the token-major output
-    (~43 + 24 us per layer at 8K tokens, c4 twin j-db4e365d)."""
+    (~43 + 24 us per layer at 8K tokens, c4 twin)."""
     dcp, num_heads, num_tokens, head_dim = parts.shape
     block_t = max(1, min(num_tokens, block_tokens))
     rotated = hadamard is not None
@@ -1546,8 +1546,8 @@ def gather_by_permute(x: jax.Array, rank: jax.Array, axis: str, dcp: int) -> jax
     collective permutes (rank ``r`` gets rank ``r + s``'s `x` from shift
     ``s``). For decode-sized operands of a DCP pair (two cores of one
     chip): each XLA all-gather there blocks the TensorCore for its latency
-    (3.2 us per layer at c4 b3, j-c71e5160). Across chips (DCP 8) the
-    permutes' starts cost more than the all-gather (c64 twin j-f92f5540)."""
+    (3.2 us per layer at c4 b3). Across chips (DCP 8) the
+    permutes' starts cost more than the all-gather."""
     out = jnp.zeros((dcp, *x.shape), x.dtype)
     out = jax.lax.dynamic_update_index_in_dim(out, x, rank, 0)
     for shift in range(1, dcp):
@@ -1566,7 +1566,7 @@ def all_to_all_by_permute(
     ``d`` goes to rank ``d``; block ``s`` of the result came from rank
     ``s``), by `gather_by_permute`'s permutes. For decode-sized blocks: each
     XLA all-to-all costs its latency on the TensorCore (~1.3 us per layer at
-    c4 decode, j-c71e5160)."""
+    c4 decode)."""
     out = jnp.zeros_like(x)
     own = jax.lax.dynamic_index_in_dim(x, rank, 0, False)
     out = jax.lax.dynamic_update_index_in_dim(out, own, rank, 0)
@@ -1586,7 +1586,7 @@ def _exchange_partials(
     """`all_to_all_by_permute` of ``parts [dcp, Hl, T, D]`` and ``lses [dcp,
     T, Hl]`` f32 in one set of permutes: the LSEs' bits ride as one more uint16
     head row (a permute copies bytes; every permute start costs ~1 us on the
-    TensorCore at decode, c4 twin j-6bbe97e2)."""
+    TensorCore at decode, c4 twin)."""
     num_ranks, num_heads, num_tokens, head_dim = parts.shape
     if parts.dtype.itemsize != 2 or 2 * num_heads > head_dim:
         raise ValueError(
@@ -1623,8 +1623,8 @@ def _exchange_partials_planes(
     low and high 16 bits in two lane planes (lanes ``[0, Hl)`` and ``[Hl,
     2 Hl)``) of the extra row, not interleaved: the receiver joins two
     contiguous lane slices with a shift and an or, where the interleaved
-    pairs cost XLA a stride-2 lane slice (~5 us per layer at c48 T=96,
-    j-224a8aae). The same bits arrive."""
+    pairs cost XLA a stride-2 lane slice (~5 us per layer at c48 T=96).
+    The same bits arrive."""
     num_ranks, num_heads, num_tokens, head_dim = words.shape
     u = jax.lax.bitcast_convert_type(lses, jnp.uint32)  # [dcp, T, Hl]
     lo = (u & 0xFFFF).astype(jnp.uint16)
@@ -1647,8 +1647,8 @@ def _gather_heads(q: jax.Array, rank: jax.Array, axis: str, dcp: int) -> jax.Arr
     """The group's head-major query heads ``[dcp * Hl, T, D]`` from this
     rank's ``q [Hl, T, D]``. A pair swaps its halves by one collective
     permute: XLA's all-gather of the 16 MB c4 / c16 queries took 158 us per
-    layer in the twin (j-094494a7), a permute plus the concatenation ~51 us
-    on the same core pair in a standalone bench (j-a7bf7869; all-gather ~90)."""
+    layer in the twin, a permute plus the concatenation ~51 us
+    on the same core pair in a standalone bench (all-gather ~90)."""
     if dcp != 2:
         return jax.lax.all_gather(q, axis, axis=0, tiled=True)
     other = jax.lax.ppermute(q, axis, [(0, 1), (1, 0)])
@@ -1692,8 +1692,7 @@ def attend_and_merge(
     over the group's heads, and each rank's head block of the partial and
     its LSEs go to their owner by all-to-all for `merge_partials`. As XLA
     collectives in one program they move the head-major buffers as laid out;
-    torch's all-to-all of them cost ~890 us per layer at 8K tokens (c4 twin,
-    j-c60806bf).
+    torch's all-to-all of them cost ~890 us per layer at 8K tokens (c4 twin).
 
     MSA index reuse (`index_reuse`, `SELECTIONS`): with ``selection``
     "return" this rank's copy of the merged selection ``[T, 1, topk]`` int32

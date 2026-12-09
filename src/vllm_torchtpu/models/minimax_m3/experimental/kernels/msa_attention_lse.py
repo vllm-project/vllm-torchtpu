@@ -47,7 +47,7 @@ logger = init_logger(__name__)
 # 24 serves 32-page groups (32, 48: 64-page ones): a step costs per score
 # column, filled or not, and a 17-24-page remainder is common there
 # (standalone 4-bit 8-token tiles at served-c48-like dispersion: 2.00 -> 1.83
-# ms, j-492a1bb9).
+# ms).
 _STEP_WIDTHS = (4, 8, 16, 24, 32, 48)
 # With TPU_MINIMAX_M3_MSA_PREFILL_WIDTH12=1, prefill-sized calls
 # (`msa_dcp.msa_attend_dcp`) also run 9-12-page groups at a 12-page width
@@ -158,11 +158,11 @@ elif PREFILL_STEP_WIDTHS != _STEP_WIDTHS:
     )
 # Tiles per grid step: a step runs the groups of this many tiles in a loop.
 # One step per group paid a per-step cost worth ~2-3% of the call (pool48
-# selections, 1-2 groups a tile; bench j-caec1354).
+# selections, 1-2 groups a tile).
 TILES_PER_STEP = 4
 _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
-# (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
+# (a page and a scale page each) gain from 2 (c64 shared
 # 2206 -> 2026, forced 2150 -> 2075 us per call), 8/16-bit ones do not.
 _FP4_PREFETCH = 2
 # Page copies a group's start loop issues per iteration (`_kernel`).
@@ -222,7 +222,7 @@ _PRECISION_LEVERS = ("qk8", "pv8")
 # transposed prefill path (`_kernel.attend_t`), default off, not bitwise:
 # "exp16": p = exp2(s - m) in bf16 (p enters p @ v in bf16 anyway; l sums the
 # rounded p in f32). Standalone fp8 calls on served DCP 2 selections, block_q
-# 32 and 32-page groups: -2.6% (8,192 tokens), out rel-rms 3e-3 (j-662afb0e).
+# 32 and 32-page groups: -2.6% (8,192 tokens), out rel-rms 3e-3.
 FP8_OPT_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT"
 # "bias": the per-score cmp + select page mask becomes a lane-row add (0 or
 # -inf per token, from the page's hit / limit) on fully visible or unseen
@@ -736,7 +736,7 @@ def _kernel(
     into the K scales of the score columns; others into the queries, which
     then round to bf16 once more before the QK dot (an XLA multiply of the
     whole head-major query outside the kernel was not fused, ~40 us per layer
-    in the c4 twin, j-18e7ec75).
+    in the c4 twin).
 
     Each group copies a later group's pages into a free slot of the page
     ring itself, one loop iteration per page it holds: unrolled
@@ -1232,10 +1232,10 @@ def _kernel(
             rows]``: the max and sum over keys are sublane reductions, the
             output accumulates as ``acc^T [D, rows]`` across the p @ v
             contraction, and ``m``, ``l`` are lane vectors over rows (fewer
-            spills and pops: bench j-9081937a, c4 pool48 -5.4%). 4-bit pages
+            spills and pops: c4 pool48 -5.4%). 4-bit pages
             keep `attend`, whose per-key scales are lane vectors there, and
             so do 8-token (decode) tiles: c4 b3 decode +0.4 ms per step
-            transposed (twin j-fa6121d0 vs glue-only j-2abe5011)."""
+            transposed."""
             row_slots = (
                 jax.lax.broadcasted_iota(jnp.int32, (page_size, 1), 0)
                 if packing == 4
@@ -1917,8 +1917,7 @@ def _kernel(
         # Run at the narrowest width holding the group's pages (`_STEP_WIDTHS`;
         # with `carry_full_width`, carried groups at the full width). A step
         # costs per score column, filled or not (~2.3 us at 16 pages, ~1.1 us
-        # at 4, twin standalone j-952e8a64), plus ~0.7 us whatever its width
-        # (j-aec3278d).
+        # at 4, twin standalone), plus ~0.7 us whatever its width.
         def run_widths(count=count, first=first, last=last):
             single = first & last
             if k16_nop:  # timing probe: no attention work, zero outputs
@@ -2224,7 +2223,7 @@ def _merged_store_rows(block_q: int, num_heads: int, dtype) -> int:
     """The packed output window (`_store_unaligned_rows`) a tile's output is
     merged into, or 1 for a plain store: a window is the output dtype's
     sublane tile (16 rows for bf16). Blocks of 16 heads lower their 8-row
-    stores (decode tiles); 8 heads did not (c64 head-parallel, j-d318070b)."""
+    stores (decode tiles); 8 heads did not (c64 head-parallel)."""
     rows = 8 * 4 // jnp.dtype(dtype).itemsize
     # Tiles of fewer than 8 rows (K19 head-parallel block_q 4 / 2) store at
     # run-time offsets that are not sublane aligned: merged too.
@@ -2649,7 +2648,7 @@ def _dense_union_row(x):
 
 
 # Calls of at most this many tiles build unions by `_dense_union_row`, more
-# by `_bitonic_sort_rows` (bench j-2ab6fa8c / j-10aec1e9: dense -2..-4 us at
+# by `_bitonic_sort_rows` (dense -2..-4 us at
 # 1-6 8-token tiles, +3..+5 at 12-16; bitonic ~ XLA at 6-24 tiles).
 _DENSE_UNION_MAX_TILES = 6
 
@@ -2796,7 +2795,7 @@ K19_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K19"
 #   pr: with bq4 (one group a tile), cached calls run tiles two at a time in
 #     one body at the wider tile's width (interleaved dependency chains);
 #     pq: four at a time.
-# "1": bench mb4 (j-8bb8c992): 4096-row call 1739 -> 1425 us (-18%), 8192-row
+# "1": bench mb4: 4096-row call 1739 -> 1425 us (-18%), 8192-row
 # 3068 -> 2445 (-20%), 1 bf16 ulp (rel L2 1.6e-5); "pk" is neutral there.
 _K19_DEFAULT = "bq4+pq"
 
@@ -3352,7 +3351,7 @@ def _chunked_call(
     reads the whole head-major query and writes its head's and chunk's rows
     of one output in place, so no call needs a slice, transpose or stacking
     of its own (~47 us per 2,048-token chunk under the former `lax.map` in
-    the c4 prefill twin, j-3c651507, and ~43 us more per head at DCP 8).
+    the c4 prefill twin, and ~43 us more per head at DCP 8).
     The calls after the first run as one `fori_loop`, so the kernel is
     emitted twice per call site (the first call creates the output) rather
     than once per head and chunk. With `q_head_major`, q comes ``[G * Hg, T,
