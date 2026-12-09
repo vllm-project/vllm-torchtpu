@@ -65,11 +65,11 @@ from .regimes import (
     ParallelismSearchOptions,
     RegimeSweepOptions,
     advise_regimes,
+    build_bucket_schedule,
     recommend_parallelism,
     resolve_ep,
 )
 from .report import (
-    build_bucket_schedule,
     write_advisor_html,
     write_bucket_schedule,
 )
@@ -399,7 +399,7 @@ def _validate_json_dest(dest: str) -> str:
 def _emit_json(payload: dict[str, object], dest: str) -> None:
     """Write formatted JSON to stdout when `dest == '-'`, else to file `dest`."""
     cleaned = _validate_json_dest(dest)
-    blob = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    blob = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if cleaned == "-":
         sys.stdout.write(blob)
     else:
@@ -511,8 +511,34 @@ def _add_workload_args(parser: argparse.ArgumentParser) -> None:
         parser,
         (
             ("--output-tok-s", 0.0, None, "()", None, "Output throughput (tok/s)."),
-            ("--mean-tpot-ms", 0.0, None, "()", None, "Mean TPOT (ms)."),
+            (
+                "--mean-tpot-ms",
+                0.0,
+                None,
+                "()",
+                None,
+                "Mean TPOT (time per output token, ms).",
+            ),
             ("--prefix-hit-rate", 0.0, 1.0, "[)", None, "Prefix hit rate [0, 1)."),
+        ),
+    )
+
+
+def _add_execution_and_host_table_args(parser: argparse.ArgumentParser) -> None:
+    """Register `--execution` and `--host-table-hbm` arguments onto `parser`."""
+    parser.add_argument(
+        "--execution",
+        choices=get_args(ExecutionMode),
+        default=None,
+        help="Step execution mode (`full` or Chunked Encoder-Decoder `ced`).",
+    )
+    parser.add_argument(
+        "--host-table-hbm",
+        action="append",
+        default=None,
+        help=(
+            "Override host-table HBM residency as <table_name>=hbm|cpu; "
+            "pass repeatedly (aliases: true/1/yes, host/false/0/no)."
         ),
     )
 
@@ -526,7 +552,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         (
             ("--tp", "Tensor-parallel degree."),
             ("--ep", "Expert-parallel degree."),
-            ("--dcp", "Decode context parallelism degree."),
+            ("--dcp", "Decode context parallelism (DCP) degree."),
             ("--kv-split", "KV head split factor."),
             ("--kv-page-size", "KV cache page size in tokens (TurboQuant 4-bit)."),
         ),
@@ -538,7 +564,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         (
             ("--dp", "Data-parallel degree."),
             ("--pp", "Pipeline-parallel degree."),
-            ("--pcp", "Prefill context parallelism degree."),
+            ("--pcp", "Prefill context parallelism (PCP) degree."),
         ),
     )
     _add_int_flags(parser, 0, 0, (("--max-rows-per-call", "Max rows per call."),))
@@ -562,23 +588,9 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         ("--moe-mode", get_args(MoEMode), None, "MoE mode."),
         ("--dispatch-regime", get_args(DispatchRegime), "auto", "Dispatch regime."),
         ("--objective", get_args(ObjectiveMode), "step", "Optimization objective."),
-        (
-            "--execution",
-            get_args(ExecutionMode),
-            None,
-            "Step execution mode (`full` or Chunked Encoder-Decoder `ced`).",
-        ),
     ):
         parser.add_argument(flag, choices=choices, default=default, help=help_text)
-    parser.add_argument(
-        "--host-table-hbm",
-        action="append",
-        default=None,
-        help=(
-            "Override host-table HBM residency as <table_name>=hbm|cpu; "
-            "pass repeatedly (aliases: true/1/yes, host/false/0/no)."
-        ),
-    )
+    _add_execution_and_host_table_args(parser)
     parser.add_argument(
         "--no-vmem-alias",
         action="store_false",
@@ -1665,7 +1677,19 @@ def build_serve_arg_parser() -> argparse.ArgumentParser:
             "(default: False, opens browser)."
         ),
     )
+    _add_execution_and_host_table_args(parser)
     return parser
+
+
+def _resolve_serve_base_workload(args: argparse.Namespace) -> WorkloadSpec | None:
+    """Parse optional serve workload overrides from CLI flags."""
+    host_table_hbm_overrides = _parse_host_table_hbm(args.host_table_hbm)
+    if args.execution is None and host_table_hbm_overrides is None:
+        return None
+    return WorkloadSpec(
+        execution=args.execution,
+        host_table_hbm_overrides=host_table_hbm_overrides,
+    )
 
 
 def _resolve_serve_targets(
@@ -1725,10 +1749,14 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
         model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
             args
         )
+        base_workload = _resolve_serve_base_workload(args)
         sweep_report = advise_regimes(
             model_profile,
             chip_specification,
-            options=RegimeSweepOptions(measurements=loaded_measurements),
+            options=RegimeSweepOptions(
+                measurements=loaded_measurements,
+                base_workload=base_workload,
+            ),
         )
         write_workbench_html(
             model_profile,
@@ -1755,6 +1783,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
     model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
         args
     )
+    base_workload = _resolve_serve_base_workload(args)
     return run_workbench_server(
         model=model_profile,
         chip=chip_specification,
@@ -1764,6 +1793,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
             measurements=loaded_measurements,
             open_browser=not args.no_browser,
             pp=serve_pp,
+            base_workload=base_workload,
         ),
     )
 

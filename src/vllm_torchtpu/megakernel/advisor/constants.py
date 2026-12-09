@@ -348,6 +348,8 @@ CORE_SUPPORTED_STATE_DTYPES: frozenset[str] = frozenset(CORE_STATE_DTYPE_ALIASES
 # Match measured all-reduce latency within 1 octave [0.5x, 2.0x] of analytical bytes.
 AR_BYTE_MATCH_MIN_RATIO: float = 0.5
 AR_BYTE_MATCH_MAX_RATIO: float = 2.0
+# Minimum latency delta (us) distinguishing E2E scaled step floors from per-unit bounds.
+E2E_DELTA_THRESHOLD_US: float = 0.01
 # Recurrent step reads and writes state once each (2x resident bytes).
 RECURRENT_STATE_RW_PASSES: float = 2.0
 # XLA per-op collectives stage one HBM read and one HBM write around ICI transfer.
@@ -490,53 +492,8 @@ MOE_MODE_SHORT_HINTS: Mapping[str, str] = MappingProxyType(
         "dense_mlp": "Dense feed-forward; no routed experts",
     }
 )
-SVG_MIN_FONT_PX = 13
-# Width of one glyph as a fraction of font size, a conservative upper bound for
-# the system sans-serif stack on digits, Latin letters, and punctuation.
-SVG_GLYPH_EM = 0.62
-SVG_TICKS: tuple[int, ...] = (1, 8, 64, 512, 4096, 32768)
-# Okabe-Ito colorblind-safe palette; each scope also has its own marker shape.
-SCOPE_MARKS: Mapping[str, tuple[str, str]] = MappingProxyType(
-    {
-        "whole_step": ("#009E73", "circle"),
-        "layer_group": ("#56B4E9", "diamond"),
-        "single_layer": ("#E69F00", "triangle"),
-        "per_op": ("#CC79A7", "square"),
-    }
-)
-PROVENANCE_TAGS: tuple[str, ...] = ("DERIVED", "ASSUMED", "MEASURED")
-MEGAKERNEL_LABELS: Mapping[str, str] = MappingProxyType(
-    {
-        "whole_step": "WHOLE-STEP MEGAKERNEL",
-        "layer_group": "LAYER-GROUP MEGAKERNEL",
-    }
-)
-DECISION_TABLE_COLS = 12
 BYTES_PER_MIB: float = float(1 << 20)
-PHASE_SORT_ORDER: Mapping[str, int] = MappingProxyType(
-    {
-        "decode": 0,
-        "verify": 1,
-        "mixed": 2,
-        "prefill": 3,
-    }
-)
-STEP_FLOOR_UNIT_LABELS: Mapping[str, str] = MappingProxyType(
-    {
-        "pipeline": "1-stage",
-        "microbatch": "1-microbatch",
-    }
-)
-STEP_FLOOR_E2E_LABELS: Mapping[str, str] = MappingProxyType(
-    {
-        "pipeline": "E2E pipeline",
-        "microbatch": "E2E microbatch",
-    }
-)
-INFEASIBLE_DIMMED_COLOR = "#64748B"
-INVALID_STATUS_COLOR = "#EF4444"
-INVALID_STATUS_TEXT_COLOR = "#FCA5A5"
-OVERFLOW_STATUS_COLOR = "#F59E0B"
+VMEM_TOKEN_TICKS: tuple[int, ...] = (4, 8, 16, 64, 128, 256, 512)
 SCOPE_HINTS: Mapping[str, str] = MappingProxyType(
     {
         "whole_step": "one call for the whole step; [T, H] stays in VMEM. Rows past "

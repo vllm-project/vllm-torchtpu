@@ -15,12 +15,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
+import http.client
+import itertools
 import json
+import re
+import shutil
+import socket
+import threading
+from contextlib import contextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
+from xml.parsers import expat
+
+import pytest
 
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import constants, models, roofline, specs, verdict
@@ -31,7 +43,7 @@ from vllm_torchtpu.megakernel.advisor.roofline import (
 )
 
 if TYPE_CHECKING:
-    import pytest
+    from collections.abc import Generator, Mapping, Sequence
 
 DEFAULT_MAX_CORE_RANK = max(constants.CORE_LIMITS.verified_ranks)
 DEFAULT_DECODE_REPLICA_BATCH = 16
@@ -858,3 +870,682 @@ def build_tp_flip_profiles() -> tuple[models.ModelProfile, models.ModelProfile]:
         kv_dtype="turboquant_4bit_nc",
     )
     return table_profile, kv_profile
+
+
+ADVISOR_DATA_SCRIPT_RE = re.compile(
+    r'<script\s+id="advisor-data"\s+type="application/json">(.*?)</script>',
+    re.DOTALL,
+)
+SVG_BLOCK_RE = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
+JS_RUNTIME_CANDIDATES: tuple[str, ...] = ("node", "nodejs", "gjs")
+JS_PRINT_SHIM = (
+    'if (typeof globalThis.print !== "function") { '
+    "globalThis.print = (...args) => console.log(...args); "
+    "}\n"
+)
+JS_TIMEOUT_S = 30.0
+HTTP_CONN_TIMEOUT_S = 15.0
+HTTP_POST_TIMEOUT_S = 30.0
+SERVER_THREAD_JOIN_S = 5.0
+HTTP_STATUS_OK = 200
+FLOAT_TOLERANCE = 1e-6
+SVG_ENDPOINT_ROUNDING_SLACK = 0.25
+SOCKET_RECV_CHUNK_BYTES = 65536
+
+
+def expect_dict(value: object) -> dict[str, object]:
+    """Require an exact `dict` instance and return it narrowed for typing."""
+    assert type(value) is dict
+    return cast("dict[str, object]", value)
+
+
+def expect_list(value: object) -> list[object]:
+    """Require an exact `list` instance and return it narrowed for typing."""
+    assert type(value) is list
+    return cast("list[object]", value)
+
+
+def extract_workbench_seed(wb_html: str) -> dict[str, object]:
+    """Extract and parse the JSON `advisor-data` seed embedded in workbench HTML."""
+    match = ADVISOR_DATA_SCRIPT_RE.search(wb_html)
+    assert match is not None
+    return expect_dict(json.loads(match.group(1).replace("<\\/", "</")))
+
+
+async def exec_js_script(exe: str, script_path: Path) -> tuple[int, str, str]:
+    """Execute `exe script_path` asynchronously with bounded timeout."""
+    proc = await asyncio.create_subprocess_exec(
+        exe,
+        str(script_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_bytes, stderr_bytes = await asyncio.wait_for(
+        proc.communicate(), timeout=JS_TIMEOUT_S
+    )
+    return (
+        int(proc.returncode or 0),
+        stdout_bytes.decode("utf-8"),
+        stderr_bytes.decode("utf-8"),
+    )
+
+
+def find_js_runtime() -> str | None:
+    """Return the first installed headless JS runtime (`node`, `nodejs`, or `gjs`)."""
+    for candidate in JS_RUNTIME_CANDIDATES:
+        resolved = shutil.which(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def require_js_runtime() -> str:
+    """Return an installed JS runtime path or skip when none is installed."""
+    js_bin = find_js_runtime()
+    if js_bin is None:
+        pytest.skip("no JS runtime (node/nodejs/gjs) installed")
+    return js_bin
+
+
+def wrap_js_driver_for_runtime(driver_js: Path) -> Path:
+    """Prepend a `globalThis.print` shim so drivers run identically on Node and GJS."""
+    wrapped = driver_js.with_name(f"{driver_js.stem}.run{driver_js.suffix}")
+    wrapped.write_text(
+        JS_PRINT_SHIM + driver_js.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return wrapped
+
+
+def run_workbench_js(js_bin: str, driver_js: Path) -> str:
+    """Run a standalone workbench JS driver under `node`/`nodejs`/`gjs`."""
+    wrapped_js = wrap_js_driver_for_runtime(driver_js)
+    rc, stdout_text, stderr_text = asyncio.run(exec_js_script(js_bin, wrapped_js))
+    if rc != 0:
+        msg = f"{Path(js_bin).name} exited {rc}: {stderr_text or stdout_text}"
+        raise AssertionError(msg)
+    return stdout_text
+
+
+@contextmanager
+def running_workbench_server(
+    model_slug: str | models.ModelProfile = "qwen3.5-397b",
+    chip_name: str | advisor.ChipSpec = "tpu7x",
+    options: advisor.WorkbenchServerOptions | None = None,
+) -> Generator[tuple[str, int]]:
+    """Start an ephemeral loopback workbench server and yield `(host, port)`."""
+    server = advisor.create_workbench_server(
+        model=model_slug,
+        chip=chip_name,
+        host="127.0.0.1",
+        port=0,
+        options=options,
+    )
+    host = str(server.server_address[0])
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield host, port
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=SERVER_THREAD_JOIN_S)
+
+
+def get_text(
+    host: str,
+    port: int,
+    path: str,
+    headers: Mapping[str, str] | None = None,
+) -> tuple[int, str]:
+    """Send an HTTP GET request over loopback and return `(status, body_text)`."""
+    conn = http.client.HTTPConnection(host, port, timeout=HTTP_CONN_TIMEOUT_S)
+    try:
+        conn.request("GET", path, headers=dict(headers or {}))
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8")
+    finally:
+        conn.close()
+
+
+def post_json(
+    host: str,
+    port: int,
+    path: str,
+    payload: Mapping[str, object],
+    headers: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Send a JSON HTTP POST request and return `(status_code, decoded_json)`."""
+    req_headers = {"Content-Type": "application/json", **(dict(headers or {}))}
+    conn = http.client.HTTPConnection(host, port, timeout=HTTP_POST_TIMEOUT_S)
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=json.dumps(dict(payload)).encode("utf-8"),
+            headers=req_headers,
+        )
+        resp = conn.getresponse()
+        return resp.status, expect_dict(json.loads(resp.read().decode("utf-8")))
+    finally:
+        conn.close()
+
+
+def post_json_ok(
+    host: str,
+    port: int,
+    path: str,
+    payload: Mapping[str, object],
+) -> dict[str, object]:
+    """POST JSON payload, assert HTTP 200 OK, and return the decoded dict."""
+    status, body = post_json(host, port, path, payload)
+    assert status == HTTP_STATUS_OK, f"POST {path} returned {status}: {body}"
+    return body
+
+
+def send_raw_http_bytes(
+    connect_host: str,
+    port: int,
+    raw_bytes: bytes,
+    *,
+    family: socket.AddressFamily = socket.AF_INET,
+) -> tuple[int, str]:
+    """Write raw HTTP bytes to a loopback socket and parse `(status, body)`."""
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(HTTP_CONN_TIMEOUT_S)
+        sock.connect((connect_host, port))
+        sock.sendall(raw_bytes)
+        sock.shutdown(socket.SHUT_WR)
+        chunks: list[bytes] = []
+        while chunk := sock.recv(SOCKET_RECV_CHUNK_BYTES):
+            chunks.append(chunk)
+    raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+    head, _, body = raw_resp.partition("\r\n\r\n")
+    status_line = head.splitlines()[0]
+    return int(status_line.split()[1]), body
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SvgNode:
+    """Parsed SVG element with attributes and accumulated character text."""
+
+    tag: str
+    attrib: dict[str, str]
+    text: str
+
+
+def parse_strict_svg(svg_markup: str) -> list[SvgNode]:
+    """Parse one inline `<svg>` document via strict Expat XML parsing."""
+    nodes: list[SvgNode] = []
+    stack: list[tuple[str, dict[str, str], list[str]]] = []
+
+    def _on_start(name: str, attrs: dict[str, str]) -> None:
+        """Push an opening XML element onto the parser stack."""
+        stack.append(
+            (
+                name.rsplit(":", 1)[-1],
+                {k.lower(): v for k, v in attrs.items()},
+                [],
+            )
+        )
+
+    def _on_data(chunk: str) -> None:
+        """Append character data to the active XML element."""
+        if stack:
+            stack[-1][2].append(chunk)
+
+    def _on_end(_name: str) -> None:
+        """Pop a closed XML element and record its `SvgNode`."""
+        tag, attrib, chunks = stack.pop()
+        nodes.append(SvgNode(tag=tag, attrib=attrib, text="".join(chunks)))
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler = _on_start
+    parser.CharacterDataHandler = _on_data
+    parser.EndElementHandler = _on_end
+    is_final = True
+    parser.Parse(svg_markup, is_final)
+    svg_root = next(node for node in nodes if node.tag == "svg")
+    return [svg_root, *(node for node in nodes if node is not svg_root)]
+
+
+def _svg_text_bbox(node: SvgNode) -> tuple[float, float, float]:
+    """Compute `(left_x, right_x, y_pos)` bounds for one SVG `<text>` element."""
+    x_pos = float(node.attrib.get("x", "0"))
+    y_pos = float(node.attrib.get("y", "0"))
+    font_px = float(node.attrib.get("font-size", "13"))
+    width_px = advisor.report.svg_text_width(node.text.strip(), font_px)
+    anchor = node.attrib.get("text-anchor", "start")
+    if anchor == "middle":
+        return x_pos - width_px / 2.0, x_pos + width_px / 2.0, y_pos
+    if anchor == "end":
+        return x_pos - width_px, x_pos, y_pos
+    return x_pos, x_pos + width_px, y_pos
+
+
+def assert_zero_js_and_valid_svgs(html_doc: str, css_text: str) -> list[list[SvgNode]]:
+    """Assert DOCTYPE, embedded CSS, zero JS, and non-clipped XML-valid SVGs."""
+    assert html_doc.startswith("<!DOCTYPE html>")
+    assert 'data-theme="dark"' not in html_doc
+    assert css_text in html_doc
+    assert "<script" not in html_doc.lower()
+    assert "onclick=" not in html_doc.lower()
+    assert "localStorage" not in html_doc
+    svg_blocks = SVG_BLOCK_RE.findall(html_doc)
+    assert svg_blocks
+    parsed_svgs: list[list[SvgNode]] = []
+    for block in svg_blocks:
+        assert 'viewBox="' in block
+        nodes = parse_strict_svg(block)
+        parsed_svgs.append(nodes)
+        _, _, svg_width, svg_height = (
+            float(p) for p in nodes[0].attrib["viewbox"].split()
+        )
+        for node in nodes:
+            if node.tag != "text":
+                continue
+            left_x, right_x, y_pos = _svg_text_bbox(node)
+            assert left_x >= -FLOAT_TOLERANCE, (
+                f"Clipped left SVG text {node.text!r}: {left_x}"
+            )
+            assert right_x <= svg_width + FLOAT_TOLERANCE, (
+                f"Clipped right SVG text {node.text!r}: {right_x} > {svg_width}"
+            )
+            assert 0.0 <= y_pos <= svg_height
+    return parsed_svgs
+
+
+def assert_no_same_y_text_overlap(svg_markup: str) -> None:
+    """Assert same-y SVG text labels do not horizontally overlap."""
+    by_y: dict[float, list[tuple[float, float, str]]] = {}
+    for node in parse_strict_svg(svg_markup):
+        label = node.text.strip()
+        if node.tag != "text" or not label:
+            continue
+        x_left, x_right, y_val = _svg_text_bbox(node)
+        by_y.setdefault(round(y_val, 1), []).append((x_left, x_right, label))
+    for y_val, boxes in by_y.items():
+        boxes.sort(key=lambda item: item[0])
+        for prev_box, cur_box in itertools.pairwise(boxes):
+            assert prev_box[1] <= cur_box[0] + SVG_ENDPOINT_ROUNDING_SLACK, (
+                f"Overlapping SVG text at y={y_val}: {prev_box} vs {cur_box}"
+            )
+
+
+@dataclasses.dataclass
+class TableParityState:
+    """Mutable column-count tracking state for one parsed HTML table."""
+
+    in_thead: bool = False
+    in_tbody: bool = False
+    thead_cols: int = 0
+    tbody_rows: list[int] = dataclasses.field(default_factory=list)
+    cur_row: int | None = None
+
+
+class HtmlTableParityParser(HTMLParser):
+    """Parse HTML tables and verify every tbody row matches thead column count."""
+
+    def __init__(self) -> None:
+        """Initialize parser state for nested HTML table column parity checks."""
+        super().__init__(convert_charrefs=True)
+        self.tables: list[tuple[int, list[int]]] = []
+        self._stack: list[TableParityState] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Track nested tables, thead/tbody sections, and cell colspans."""
+        attr_map = {k: (v or "") for k, v in attrs}
+        if tag == "table":
+            self._stack.append(TableParityState())
+            return
+        if not self._stack:
+            return
+        top = self._stack[-1]
+        if tag == "thead":
+            top.in_thead = True
+        elif tag == "tbody":
+            top.in_tbody = True
+        elif tag == "tr" and top.in_tbody:
+            top.cur_row = 0
+        elif tag == "th" and top.in_thead:
+            top.thead_cols += int(attr_map.get("colspan") or "1")
+        elif tag in ("td", "th") and top.cur_row is not None:
+            top.cur_row += int(attr_map.get("colspan") or "1")
+
+    def handle_endtag(self, tag: str) -> None:
+        """Finalize rows, sections, and completed tables."""
+        if not self._stack:
+            return
+        top = self._stack[-1]
+        if tag == "thead":
+            top.in_thead = False
+        elif tag == "tbody":
+            top.in_tbody = False
+        elif tag == "tr" and top.cur_row is not None:
+            top.tbody_rows.append(top.cur_row)
+            top.cur_row = None
+        elif tag == "table":
+            done = self._stack.pop()
+            self.tables.append((done.thead_cols, done.tbody_rows))
+
+
+def assert_table_column_parity(html_doc: str) -> list[tuple[int, list[int]]]:
+    """Assert every HTML table thead column count matches each tbody row."""
+    parser = HtmlTableParityParser()
+    parser.feed(html_doc)
+    parser.close()
+    assert parser.tables
+    for thead_cols, tbody_rows in parser.tables:
+        if thead_cols > 0:
+            for row_cols in tbody_rows:
+                assert row_cols == thead_cols, (
+                    f"Table column mismatch: thead={thead_cols} vs tbody row={row_cols}"
+                )
+    return parser.tables
+
+
+def extract_html_control_specs(wb_html: str) -> dict[str, dict[str, object]]:
+    """Extract `<select>`, `<input>`, and dispatch/host-table DOM specs from HTML."""
+    specs_by_id: dict[str, dict[str, object]] = {}
+    for match in re.finditer(r"<select\b([^>]*)>(.*?)</select>", wb_html, re.DOTALL):
+        attrs, inner = match.groups()
+        id_match = re.search(r'\bid="([^"]+)"', attrs)
+        if id_match is None:
+            continue
+        options = re.findall(r'<option\b[^>]*\bvalue="([^"]*)"', inner)
+        ht_match = re.search(r'\bdata-host-table="([^"]+)"', attrs)
+        entry: dict[str, object] = {
+            "tagName": "SELECT",
+            "type": "select-one",
+            "options": options,
+            "value": options[0] if options else "",
+        }
+        if ht_match is not None:
+            entry["dataset"] = {"hostTable": ht_match.group(1)}
+        specs_by_id[id_match.group(1)] = entry
+    for match in re.finditer(r"<input\b([^>]*)/?>", wb_html):
+        attrs = match.group(1)
+        id_match = re.search(r'\bid="([^"]+)"', attrs)
+        if id_match is None:
+            continue
+        type_match = re.search(r'\btype="([^"]+)"', attrs)
+        min_match = re.search(r'\bmin="([^"]+)"', attrs)
+        max_match = re.search(r'\bmax="([^"]+)"', attrs)
+        val_match = re.search(r'\bvalue="([^"]*)"', attrs)
+        ht_match = re.search(r'\bdata-host-table="([^"]+)"', attrs)
+        entry: dict[str, object] = {
+            "tagName": "INPUT",
+            "type": type_match.group(1) if type_match else "text",
+            "min": min_match.group(1) if min_match else "",
+            "max": max_match.group(1) if max_match else "",
+            "value": val_match.group(1) if val_match else "",
+            "checked": bool(re.search(r"\bchecked\b", attrs)),
+        }
+        if ht_match is not None:
+            entry["dataset"] = {"hostTable": ht_match.group(1)}
+        specs_by_id[id_match.group(1)] = entry
+    return specs_by_id
+
+
+def extract_html_dom_metadata(wb_html: str) -> dict[str, object]:
+    """Extract control specs plus `.wb-dr-group` and host-table label DOM metadata."""
+    dr_regimes = re.findall(r'<button\b[^>]*\bdata-regime="([^"]+)"[^>]*>', wb_html)
+    ht_lbls = re.findall(r'\bdata-host-table-lbl="([^"]+)"', wb_html)
+    return {
+        "controls": extract_html_control_specs(wb_html),
+        "drRegimes": dr_regimes,
+        "hostTableLabels": ht_lbls,
+    }
+
+
+BATCH_JS_HARNESS = r"""
+const _B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function _btoa(bin) {
+  let out = '';
+  for (let i = 0; i < bin.length; i += 3) {
+    const a = bin.charCodeAt(i) & 255;
+    const b = i + 1 < bin.length ? (bin.charCodeAt(i + 1) & 255) : 0;
+    const c = i + 2 < bin.length ? (bin.charCodeAt(i + 2) & 255) : 0;
+    const n = (a << 16) | (b << 8) | c;
+    out += _B64[(n >> 18) & 63] + _B64[(n >> 12) & 63]
+      + (i + 1 < bin.length ? _B64[(n >> 6) & 63] : '=')
+      + (i + 2 < bin.length ? _B64[n & 63] : '=');
+  }
+  return out;
+}
+function _atob(b64) {
+  const s = String(b64).replace(/=+$/, '');
+  let out = '';
+  for (let i = 0; i < s.length; i += 4) {
+    const n = (_B64.indexOf(s[i]) << 18) | (_B64.indexOf(s[i + 1]) << 12)
+      | ((i + 2 < s.length ? _B64.indexOf(s[i + 2]) : 0) << 6)
+      | (i + 3 < s.length ? _B64.indexOf(s[i + 3]) : 0);
+    out += String.fromCharCode((n >> 16) & 255);
+    if (i + 2 < s.length) out += String.fromCharCode((n >> 8) & 255);
+    if (i + 3 < s.length) out += String.fromCharCode(n & 255);
+  }
+  return out;
+}
+const _Utf8Decoder = typeof globalThis.TextDecoder === 'function'
+  ? globalThis.TextDecoder
+  : class TextDecoderPolyfill {
+      decode(bytes) {
+        let s = '';
+        for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+        return decodeURIComponent(escape(s));
+      }
+    };
+function _mkClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+    toggle: (c, f) => {
+      const on = f === undefined ? !set.has(c) : Boolean(f);
+      if (on) set.add(c); else set.delete(c);
+      return on;
+    },
+    _classes: () => Array.from(set),
+  };
+}
+function _makeDomEnv(spec) {
+  const meta = spec.domMeta || { controls: {}, drRegimes: [], hostTableLabels: [] };
+  const ctrlSpecs = meta.controls || {};
+  const nodes = new Map();
+  const state = { requests: [], clipboard: [], routes: spec.routes || {} };
+  const seedText = typeof spec.seed === 'string'
+    ? spec.seed : JSON.stringify(spec.seed || {});
+  function mkNode(id) {
+    const cs = ctrlSpecs[id];
+    const baseDs = Object.assign({}, (cs && cs.dataset) || {});
+    if (cs && cs.tagName === 'SELECT') {
+      const opts = (cs.options || []).map((v) => ({
+        tagName: 'OPTION', value: String(v), textContent: String(v),
+      }));
+      let curVal = opts.length ? opts[0].value : '';
+      const sel = {
+        id, tagName: 'SELECT', type: 'select-one', textContent: '', innerHTML: '',
+        style: {}, dataset: baseDs, options: opts, classList: _mkClassList(),
+        appendChild: (o) => { opts.push(o); return o; },
+        add: (o) => { opts.push(o); },
+        get value() { return curVal; },
+        set value(v) {
+          const sv = String(v);
+          curVal = opts.some((o) => String(o.value) === sv) ? sv : '';
+        },
+      };
+      nodes.set(id, sel);
+      return sel;
+    }
+    if (cs && cs.tagName === 'INPUT' && cs.type === 'range') {
+      let curMin = String(cs.min || '0');
+      let curMax = String(cs.max || '100');
+      let curVal = String(cs.value || curMin);
+      const clamp = (raw) => {
+        let num = Number(raw);
+        if (!Number.isFinite(num)) num = Number(curMin);
+        return String(Math.max(Number(curMin), Math.min(Number(curMax), num)));
+      };
+      const rng = {
+        id, tagName: 'INPUT', type: 'range', textContent: '', innerHTML: '',
+        style: {}, dataset: baseDs, classList: _mkClassList(),
+        get min() { return curMin; }, set min(v) { curMin = String(v); },
+        get max() { return curMax; }, set max(v) { curMax = String(v); },
+        get value() { return curVal; }, set value(v) { curVal = clamp(v); },
+      };
+      nodes.set(id, rng);
+      return rng;
+    }
+    const n = {
+      id, tagName: (cs && cs.tagName) || 'DIV', type: (cs && cs.type) || 'text',
+      textContent: id === 'advisor-data' ? seedText : '', innerHTML: '',
+      value: (cs && cs.value) || '', checked: Boolean(cs && cs.checked),
+      min: (cs && cs.min) || '', max: (cs && cs.max) || '1024',
+      style: {}, dataset: baseDs, classList: _mkClassList(),
+    };
+    nodes.set(id, n);
+    return n;
+  }
+  Object.keys(ctrlSpecs).forEach((id) => mkNode(id));
+  const drBtns = (meta.drRegimes || []).map((r) => ({
+    tagName: 'BUTTON', dataset: { regime: r }, classList: _mkClassList(),
+  }));
+  const htLblNodes = (meta.hostTableLabels || []).map((lbl) => ({
+    tagName: 'SPAN', dataset: { hostTableLbl: lbl }, textContent: '',
+    style: {}, classList: _mkClassList(),
+  }));
+  const docAttrs = new Set();
+  const document = {
+    getElementById: (id) => nodes.get(id) || mkNode(id),
+    querySelectorAll: (sel) => {
+      if (spec.querySelectors && spec.querySelectors[sel]) {
+        return spec.querySelectors[sel];
+      }
+      if (sel === '.wb-dr-group button') return drBtns;
+      if (sel === '[data-host-table]') {
+        return Array.from(nodes.values()).filter(
+          (n) => n.dataset && n.dataset.hostTable !== undefined
+        );
+      }
+      if (sel === '[data-host-table-lbl]') return htLblNodes;
+      return [];
+    },
+    createElement: (tag) => ({
+      tagName: String(tag).toUpperCase(), value: '', textContent: '',
+      innerHTML: '', style: {}, dataset: {}, classList: _mkClassList(),
+    }),
+    documentElement: {
+      toggleAttribute: (a, f) => {
+        const on = f === undefined ? !docAttrs.has(a) : Boolean(f);
+        if (on) docAttrs.add(a); else docAttrs.delete(a);
+        return on;
+      },
+      hasAttribute: (a) => docAttrs.has(a),
+    },
+  };
+  const window = {};
+  const navigator = {
+    clipboard: {
+      writeText: (txt) => {
+        state.clipboard.push(String(txt));
+        return Promise.resolve();
+      },
+    },
+  };
+  const customFetch = spec.fetchFnJs
+    ? new Function('route', 'body', 'opts', 'state', 'routes', spec.fetchFnJs)
+    : null;
+  const routeQueues = new Set(spec.routeQueues || []);
+  const fetch = async (route, opts) => {
+    const body = opts && opts.body ? JSON.parse(opts.body) : {};
+    state.requests.push({ route, body });
+    let data = customFetch
+      ? await customFetch(route, body, opts || {}, state, state.routes)
+      : (routeQueues.has(route) ? state.routes[route].shift() : state.routes[route]);
+    const hasStatus = data && typeof data === 'object'
+      && Object.prototype.hasOwnProperty.call(data, '__status');
+    if (hasStatus) {
+      const st = data.__status;
+      const bodyObj = data.__body || data;
+      return { ok: st >= 200 && st < 300, status: st, json: async () => bodyObj };
+    }
+    return { ok: true, status: 200, json: async () => data };
+  };
+  const mkFile = (name, objOrBytes) => {
+    let bytes;
+    if (Array.isArray(objOrBytes)) {
+      bytes = new Uint8Array(objOrBytes);
+    } else {
+      const str = typeof objOrBytes === 'string'
+        ? objOrBytes : JSON.stringify(objOrBytes);
+      bytes = new Uint8Array(str.length);
+      for (let i = 0; i < str.length; i++) bytes[i] = str.charCodeAt(i) & 255;
+    }
+    return { name, arrayBuffer: async () => bytes.buffer };
+  };
+  return {
+    window, document, navigator, fetch, state, mkFile,
+    drBtns, htLblNodes,
+    byId: (id) => document.getElementById(id),
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout: () => {},
+    btoa: _btoa, atob: _atob, TextDecoder: _Utf8Decoder,
+  };
+}
+(async () => {
+  const out = {};
+  for (const c of CASES) {
+    const env = _makeDomEnv(c);
+    try {
+      const fn = new Function(
+        'window', 'document', 'navigator', 'fetch', 'setTimeout', 'clearTimeout',
+        'btoa', 'atob', 'TextDecoder', 'print', 'byId', 'state', 'mkFile',
+        'drBtns', 'htLblNodes', 'args',
+        WB_JS + "\nreturn (async () => {\n" + c.code + "\n})();"
+      );
+      out[c.name] = await fn(
+        env.window, env.document, env.navigator, env.fetch,
+        env.setTimeout, env.clearTimeout, env.btoa, env.atob, env.TextDecoder,
+        print, env.byId, env.state, env.mkFile,
+        env.drBtns, env.htLblNodes, c.args || {}
+      );
+    } catch (err) {
+      const stack = err && err.stack ? '\n' + err.stack : '';
+      const msg = (err && err.message ? err.message : String(err)) + stack;
+      throw new Error('Case ' + c.name + ' failed: ' + msg);
+    }
+  }
+  print(JSON.stringify(out));
+})().catch((err) => {
+  const stack = err && err.stack ? '\n' + err.stack : '';
+  print('ERR:' + (err && err.message ? err.message : String(err)) + stack);
+});
+"""
+
+
+def run_workbench_js_batch(
+    tmp_path: Path,
+    cases: Sequence[Mapping[str, object]],
+    *,
+    driver_name: str = "wb_batch.js",
+) -> dict[str, object]:
+    """Execute many isolated DOM/JS test cases in one headless JS subprocess."""
+    js_bin = require_js_runtime()
+    js_source = advisor.assets.load_workbench_js()
+    driver_js = tmp_path / driver_name
+    driver_js.write_text(
+        "\n".join(
+            [
+                f"const WB_JS = {json.dumps(js_source)};",
+                f"const CASES = {json.dumps(list(cases))};",
+                BATCH_JS_HARNESS,
+            ]
+        ),
+        encoding="utf-8",
+    )
+    raw = run_workbench_js(js_bin, driver_js)
+    if raw.startswith("ERR:"):
+        raise AssertionError(raw)
+    return expect_dict(json.loads(raw))

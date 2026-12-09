@@ -2038,25 +2038,8 @@ ADVISOR_MOD_LAYOUT: MappingProxyType[str, tuple[int, int]] = MappingProxyType(
         "__init__": (3, 7),
     }
 )
-PENDING_L3_DECOUPLING_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        ("report", "roofline", "evaluate_scopes"),
-        ("report", "vmem", "compute_per_token_vmem_bytes"),
-        ("report", "vmem", "effective_moe_mode_for_scope"),
-        ("report", "vmem", "resolve_effective_mesh"),
-        ("workbench", "vmem", "effective_pcp"),
-        ("serve", "workbench", "_build_regime_evals"),
-        ("serve", "workbench", "_calibrated_source_label"),
-    }
-)
-PENDING_L3_MUTABLE_DICTS: frozenset[str] = frozenset(
-    {
-        "report.MOE_MODE_MAP",
-        "report.SCOPE_LABELS_HTML",
-        "report.DISPLAY_SCOPE_HINTS",
-        "workbench.WORKBENCH_PHASE_DEFAULTS",
-    }
-)
+PENDING_L3_DECOUPLING_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset()
+PENDING_L3_MUTABLE_DICTS: frozenset[str] = frozenset()
 
 
 def _resolve_advisor_targets(node: ast.ImportFrom) -> list[tuple[str, tuple[str, ...]]]:
