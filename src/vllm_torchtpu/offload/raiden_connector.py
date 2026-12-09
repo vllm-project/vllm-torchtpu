@@ -853,14 +853,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # blocks between the two hits. A store still in flight past a
         # probe's block no longer makes that probe answer "wait"; the hook,
         # asked at the answer, still waits for it when it reaches it.
+        # With the bound, a hit a probe finds ends within one block of its
+        # base, and the answer is that base: get_num_new_matched_tokens
+        # loads the block from there.
         probe_bound = block_size + 1
         if one_back >= reconciled_aligned and one_back >= 0:
             ext_last = self._quiet_lookup(req_status, one_back, probe_bound)
             if ext_last is None:
                 return one_back
             if ext_last > 0 and one_back + ext_last > num_reconciled:
-                ext_end = one_back + ext_last
-                return min(fa_aligned, ((ext_end - 1) // block_size) * block_size)
+                return one_back
 
         # 3. General case: FullAttention in HBM extends past the latest Mamba
         #    boundary stored in the host tier (e.g. shared prefix from a longer
@@ -875,8 +877,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if ext_hit is None:
                 return base
             if ext_hit > 0 and base + ext_hit > num_reconciled:
-                ext_end = base + ext_hit
-                return min(fa_aligned, ((ext_end - 1) // block_size) * block_size)
+                return base
 
         return None
 
