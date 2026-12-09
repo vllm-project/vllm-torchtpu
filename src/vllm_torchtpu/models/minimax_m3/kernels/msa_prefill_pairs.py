@@ -74,7 +74,11 @@ _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
 # the chunk's other pairs ("lmask" of `levers`).
 _LOCAL_BIT = 30
 PAIRS_OPT_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT"
-_LEVERS = ("lmask", "tsum", "fuse", "lean")
+_LEVERS = ("lmask", "tsum", "fuse", "lean", "pb32")
+# "pb32": blocks of 32 pairs cost this many 16-pair blocks (kernel bench, one
+# TensorCore, 16 heads, 128-token pages: 0.29 vs 0.17 us per block with
+# lmask+tsum+fuse+lean; other lever sets or shapes may differ).
+_PB32_COST = 1.7
 # "tsum": a token's softmax sums sit in one (8, 128) tile of the sum
 # accumulator, lane h for head h.
 _SUM_ROWS = 8
@@ -90,10 +94,11 @@ def levers(spec: str | None = None) -> frozenset:
     a token's head sums as one vector: the same bf16 p summed in f32, in
     another order. "fuse" adds a block's products into the accumulators in
     the step that computes them (no VMEM round trip of the products; same
-    outputs). "lean" trims a pair's scalar work: a padding pair reads the
-    pair list past its page (slack words) and scores a spare query row of
-    the dummy token instead of clamping its index and its token apart (same
-    outputs)."""
+    outputs). "pb32" runs a call in blocks of 32 pairs when its pages' pair
+    counts make that cheaper by `_PB32_COST` (same outputs). "lean" trims a
+    pair's scalar work: a padding pair reads the pair list past its page
+    (slack words) and scores a spare query row of the dummy token instead of
+    clamping its index and its token apart (same outputs)."""
     if spec is None:
         from vllm_torchtpu import envs
 
@@ -133,6 +138,17 @@ def _tsum_fits(num_heads: int, head_dim: int) -> bool:
         and 128 % num_heads == 0
         and PAIR_BLOCK * num_heads % 128 == 0
     )
+
+
+def _wide_blocks_pay(starts: jax.Array, meta: jax.Array) -> jax.Array:
+    """Whether 32-pair blocks cost less than 16-pair ones over the chunks'
+    pages (`_plan`'s ``starts`` / ``meta``), a bool scalar."""
+    count = starts[:, 1:] - starts[:, :-1]
+    page = jnp.arange(count.shape[1], dtype=jnp.int32)[None]
+    count = jnp.where(page < meta[:, 1:2], count, 0)
+    narrow = jnp.sum((count + PAIR_BLOCK - 1) // PAIR_BLOCK)
+    wide = jnp.sum((count + 2 * PAIR_BLOCK - 1) // (2 * PAIR_BLOCK))
+    return _PB32_COST * wide.astype(jnp.float32) < narrow.astype(jnp.float32)
 
 
 def _local_last_fits(key_bound: int, chunk: int) -> bool:
@@ -250,6 +266,7 @@ def _kernel(
 ):
     chunk_id = pl.program_id(0)
     num_heads, chunk, head_dim = out_vmem.shape
+    pair_block = tok_smem.shape[0] // _DEPTH  # PAIR_BLOCK, or "pb32"'s 32
     page_size = msa_fp4.data_rows(kv_ring.shape[2]) * msa_fp4.TOKENS_PER_WORD
     bits = _tok_bits(chunk)
     tok_mask = (1 << bits) - 1
@@ -317,16 +334,16 @@ def _kernel(
             ),
         )
 
-    # The blocks: up to PAIR_BLOCK pairs of one page each.
+    # The blocks: up to pair_block pairs of one page each.
     def list_page(page, count):
         first, end = starts_smem[page], starts_smem[page + 1]
 
         def one(j, count):
-            blocks_smem[count] = page << _BASE_BITS | (first + j * PAIR_BLOCK)
+            blocks_smem[count] = page << _BASE_BITS | (first + j * pair_block)
             return count + 1
 
         return jax.lax.fori_loop(
-            0, (end - first + PAIR_BLOCK - 1) // PAIR_BLOCK, one, count
+            0, (end - first + pair_block - 1) // pair_block, one, count
         )
 
     last = jnp.maximum(num_pages - 1, 0)
@@ -412,7 +429,7 @@ def _kernel(
         page, base = block(j)
         end = starts_smem[page + 1]
         tokens = []
-        for b in range(PAIR_BLOCK):
+        for b in range(pair_block):
             index = base + b
             live = index < end
             entry = pairs_smem[index if lean else jnp.minimum(index, end - 1)]
@@ -420,15 +437,15 @@ def _kernel(
             if lean:  # the dummy token's spare query row
                 token = jnp.where(live, token, dummy)
                 tokens.append(token)
-                tok_smem[ring * PAIR_BLOCK + b] = token
+                tok_smem[ring * pair_block + b] = token
             else:
                 tokens.append(jnp.where(live, token, 0))
-                tok_smem[ring * PAIR_BLOCK + b] = jnp.where(live, token, dummy)
+                tok_smem[ring * pair_block + b] = jnp.where(live, token, dummy)
             if limits:
                 local = ((entry >> bits) & 1) == 1
                 visible = limit_ref[chunk_id * chunk + jnp.minimum(token, chunk - 1)]
                 # Past the page's pairs: no slot (p = 0).
-                lim_smem[ring * PAIR_BLOCK + b] = jnp.where(
+                lim_smem[ring * pair_block + b] = jnp.where(
                     live, jnp.where(local, visible, page_size), 0
                 )
         q = jnp.concatenate([q_vmem[t] for t in tokens], axis=0)
@@ -445,11 +462,11 @@ def _kernel(
             s = jnp.concatenate(
                 [
                     jnp.where(
-                        slot_lane < lim_smem[ring * PAIR_BLOCK + b],
+                        slot_lane < lim_smem[ring * pair_block + b],
                         s[b * num_heads : (b + 1) * num_heads],
                         -jnp.inf,
                     )
-                    for b in range(PAIR_BLOCK)
+                    for b in range(pair_block)
                 ],
                 axis=0,
             )
@@ -483,7 +500,7 @@ def _kernel(
     def add(ring, out=None, sums=None):
         """Stage 3 of the block in `ring`: its rows into the token accumulators
         (`out` / `sums`: the products, else from `o_ring`)."""
-        toks = [tok_smem[ring * PAIR_BLOCK + b] for b in range(PAIR_BLOCK)]
+        toks = [tok_smem[ring * pair_block + b] for b in range(pair_block)]
         rows_at = [
             pl.ds(pl.multiple_of(t * num_heads, num_heads), num_heads) for t in toks
         ]
@@ -691,70 +708,87 @@ def msa_sparse_attention_lse_pairs(
             f"in whole {_COPY_WORDS}-word copies"
         )
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
-    grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3,
-        grid=(num_chunks,),
-        in_specs=[any_spec] * 5,
-        out_specs=[
-            any_spec,
-            pl.BlockSpec((num_heads, chunk), lambda c, *_: (0, c)),
-        ],
-        scratch_shapes=[
-            pltpu.VMEM((chunk + 1, num_heads, head_dim), q.dtype),
-            pltpu.VMEM((num_heads if q_head_major else 1, chunk, head_dim), q.dtype),
-            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
-            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
-            pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
-            pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
-            pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
-            pltpu.VMEM((_DEPTH, PAIR_BLOCK * num_heads, page_size), jnp.float32),
-            pltpu.VMEM((_DEPTH, PAIR_BLOCK * num_heads, 2 * head_dim), jnp.float32),
-            pltpu.SMEM((chunk * topk + PAIR_BLOCK,), jnp.int32),
-            pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
-            # Blocks: at most one per PAIR_BLOCK pairs plus one per page.
-            pltpu.SMEM(
-                (chunk * topk + chunk * topk // PAIR_BLOCK + 4 * _TURN,), jnp.int32
+
+    def call(pair_block):
+        grid_spec = pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            grid=(num_chunks,),
+            in_specs=[any_spec] * 5,
+            out_specs=[
+                any_spec,
+                pl.BlockSpec((num_heads, chunk), lambda c, *_: (0, c)),
+            ],
+            scratch_shapes=[
+                pltpu.VMEM((chunk + 1, num_heads, head_dim), q.dtype),
+                pltpu.VMEM(
+                    (num_heads if q_head_major else 1, chunk, head_dim), q.dtype
+                ),
+                pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
+                pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
+                pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
+                pltpu.VMEM(
+                    (_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype
+                ),
+                pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
+                pltpu.VMEM((_DEPTH, pair_block * num_heads, page_size), jnp.float32),
+                pltpu.VMEM((_DEPTH, pair_block * num_heads, 2 * head_dim), jnp.float32),
+                pltpu.SMEM((chunk * topk + pair_block,), jnp.int32),
+                pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
+                # Blocks: at most one per pair_block pairs plus one per page.
+                pltpu.SMEM(
+                    (chunk * topk + chunk * topk // pair_block + 4 * _TURN,), jnp.int32
+                ),
+                pltpu.SMEM((_DEPTH * pair_block,), jnp.int32),
+                pltpu.SMEM((_DEPTH * pair_block,), jnp.int32),
+                pltpu.SemaphoreType.DMA((2, _RING)),
+                pltpu.SemaphoreType.DMA((3,)),
+            ],
+        )
+        return pl.pallas_call(
+            functools.partial(
+                _kernel,
+                sm_scale=sm_scale,
+                head=head,
+                k_row=k_scale_row + row0,
+                v_row=v_scale_row + row0,
+                q_head_major=q_head_major,
+                interpret=interpret,
+                local_last=local_last,
+                tsum=tsum,
+                fuse=fuse,
+                lean=lean,
             ),
-            pltpu.SMEM((_DEPTH * PAIR_BLOCK,), jnp.int32),
-            pltpu.SMEM((_DEPTH * PAIR_BLOCK,), jnp.int32),
-            pltpu.SemaphoreType.DMA((2, _RING)),
-            pltpu.SemaphoreType.DMA((3,)),
-        ],
-    )
-    out, lse = pl.pallas_call(
-        functools.partial(
-            _kernel,
-            sm_scale=sm_scale,
-            head=head,
-            k_row=k_scale_row + row0,
-            v_row=v_scale_row + row0,
-            q_head_major=q_head_major,
+            grid_spec=grid_spec,
+            out_shape=[
+                jax.ShapeDtypeStruct(
+                    (num_heads, num_chunks * chunk, head_dim), q.dtype
+                ),
+                jax.ShapeDtypeStruct((num_heads, num_chunks * chunk), jnp.float32),
+            ],
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+                disable_bounds_checks=True,
+            ),
             interpret=interpret,
-            local_last=local_last,
-            tsum=tsum,
-            fuse=fuse,
-            lean=lean,
-        ),
-        grid_spec=grid_spec,
-        out_shape=[
-            jax.ShapeDtypeStruct((num_heads, num_chunks * chunk, head_dim), q.dtype),
-            jax.ShapeDtypeStruct((num_heads, num_chunks * chunk), jnp.float32),
-        ],
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
-            disable_bounds_checks=True,
-        ),
-        interpret=interpret,
-        name="minimax_m3_msa_prefill_pairs",
-    )(
-        page_table,
-        meta.reshape(-1),
-        local_limit.astype(jnp.int32),
-        q,
-        pairs,
-        starts,
-        kv_cache,
-        scale_cache,
-    )
+            name="minimax_m3_msa_prefill_pairs",
+        )(
+            page_table,
+            meta.reshape(-1),
+            local_limit.astype(jnp.int32),
+            q,
+            pairs,
+            starts,
+            kv_cache,
+            scale_cache,
+        )
+
+    if "pb32" in lever_set:
+        out, lse = jax.lax.cond(
+            _wide_blocks_pay(starts, meta),
+            lambda: call(2 * PAIR_BLOCK),
+            lambda: call(PAIR_BLOCK),
+        )
+    else:
+        out, lse = call(PAIR_BLOCK)
     return out[:, :num_tokens], lse[:, :num_tokens]

@@ -2807,8 +2807,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # `msa_prefill_pairs.levers`): "lmask" masks only the local pairs' scores,
     # in blocks after the others'; "lean" drops the pairs' index clamps;
     # "tsum" sums the softmax as a lane row (the same bf16 p, summed in another
-    # order); "fuse" adds the products in the step that computes them. Empty:
-    # none.
+    # order); "fuse" adds the products in the step that computes them; "pb32"
+    # picks 32-pair blocks per call when the pages' pair counts make them
+    # cheaper. Empty: none.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT": env_str(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT", ""
     ),

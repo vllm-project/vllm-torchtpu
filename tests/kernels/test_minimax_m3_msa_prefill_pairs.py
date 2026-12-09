@@ -266,9 +266,15 @@ def test_pairs_need_max_free(prefill_config):
         )
 
 
-@pytest.mark.parametrize("opt", ["lmask", "lmask+lean", "lmask+tsum+fuse+lean", "tsum"])
+@pytest.mark.parametrize(
+    "opt", ["lmask", "lmask+lean", "lmask+tsum+fuse+lean", "tsum", "pb32", "all"]
+)
 def test_pairs_levers_keep_the_outputs(prefill_config, opt):
-    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT levers give the incumbent's bits."""
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT levers give the incumbent's bits
+    ("pb32": its 32-pair blocks forced)."""
+    if opt == "all":
+        opt = "+".join(msa_prefill_pairs._LEVERS)
+    prefill_config.setattr(msa_prefill_pairs, "_PB32_COST", 0.0)
     x = _inputs(1, 300, seed=7)
     pos = x["pos"]
     args = (
@@ -295,3 +301,14 @@ def test_pairs_levers_reject_unknown():
     assert msa_prefill_pairs.levers("lmask+tsum") == {"lmask", "tsum"}
     with pytest.raises(ValueError):
         msa_prefill_pairs.levers("lmask+nope")
+
+
+def test_wide_blocks_pay_counts_live_pages():
+    # Chunk 0: pages of 40 and 24 pairs (16-wide: 3 + 2 blocks, 32-wide: 2 + 1);
+    # chunk 1: no pages. Words past a chunk's pages hold its pair count.
+    starts = jnp.asarray([[0, 40, 64, 64, 64], [0, 0, 0, 0, 0]], jnp.int32)
+    meta = jnp.asarray([[64, 2, 2], [0, 0, 0]], jnp.int32)
+    assert not msa_prefill_pairs._wide_blocks_pay(starts, meta)  # 1.7 * 3 > 5
+    full = jnp.asarray([[0, 64, 128, 128, 128], [0, 0, 0, 0, 0]], jnp.int32)
+    meta = jnp.asarray([[128, 2, 2], [0, 0, 0]], jnp.int32)
+    assert msa_prefill_pairs._wide_blocks_pay(full, meta)  # 1.7 * 4 < 8
