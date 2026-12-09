@@ -625,6 +625,7 @@ def fused_ep_moe_v2(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     use_route_kernel=False,
+    route_kernel_gathers_rows=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -704,6 +705,11 @@ def fused_ep_moe_v2(
     plan's small XLA ops and the SparseCore slab scatters. Same tables, bit
     for bit. Only the fused stage reads it, and not where the slab tables
     are built by run copy; elsewhere it is ignored.
+
+    route_kernel_gathers_rows, where the route-plan kernel runs, also has it
+    gather the token rows (the wire rows every shard's fused kernel reads)
+    over its own exchange, in place of the separate XLA all-gather: one
+    all-device ICI round trip per layer instead of two. Same rows.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -933,11 +939,13 @@ def fused_ep_moe_v2(
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
     # The routing exchange and plan as one TensorCore kernel (route_plan.py):
     # the same tables either plan builds, where the kernel's shape conditions
-    # hold. Only the fused stage's body reads it; everything else keeps the
-    # XLA form below. Not under the run copy: its exchange carries
-    # sender-sorted pairs in a per-pair layout the kernel does not read.
+    # hold. Only the fused stage's body reads it, so the other stages report
+    # it off; everything else keeps the XLA form below. Not under the run
+    # copy: its exchange carries sender-sorted pairs in a per-pair layout the
+    # kernel does not read.
     route_kernel = bool(
         use_route_kernel
+        and stage == "fused"
         and not tables_by_run_copy
         and route_plan_supported(
             ep=ep,
@@ -949,11 +957,14 @@ def fused_ep_moe_v2(
             shard_stride=ragged_stride,
         )
     )
+    route_rows = bool(route_kernel and route_kernel_gathers_rows)
     if use_route_kernel:
         logger.info_once(
             "fused_ep_moe_v2: routing exchange and plan by the TensorCore "
-            "route-plan kernel: %s (ep=%d experts=%d t_local=%d topk=%d)",
+            "route-plan kernel: %s, token rows gathered by it: %s "
+            "(ep=%d experts=%d t_local=%d topk=%d)",
             route_kernel,
+            route_rows,
             ep,
             e_total,
             t_local,
@@ -1217,12 +1228,13 @@ def fused_ep_moe_v2(
             scales_gating_biases
         )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
-        q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
+        # With route_rows the route-plan kernel gathers the rows below.
+        q_g = None if route_rows else lax.all_gather(q_l, ax, axis=0, tiled=True)
         topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
             gate_l, hash_l, score_bias_l, row_scale_l, me=rank_l[0, 0]
         )
         if route_kernel:
-            planned = build_route_plan(
+            plan_fn = build_route_plan(
                 ep=ep,
                 e_total=e_total,
                 t_local=t_local,
@@ -1232,7 +1244,14 @@ def fused_ep_moe_v2(
                 shard_stride=ragged_stride,
                 layout=layout,
                 quantized=form.quantized_activations,
-            )(packed, rank_l)
+                rows=(tuple(q_l.shape[1:]), q_l.dtype.name) if route_rows else None,
+            )
+            if route_rows:
+                planned, q_g = cast(
+                    tuple[RoutePlan, jax.Array], plan_fn(packed, rank_l, q_l)
+                )
+            else:
+                planned = cast(RoutePlan, plan_fn(packed, rank_l))
             return expert_ffn_and_combine(
                 q_g,
                 planned,
@@ -1246,6 +1265,7 @@ def fused_ep_moe_v2(
                 bias_it,
                 x_l.dtype,
             )
+        assert q_g is not None  # route_rows implies route_kernel
         exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
             ep, layout[-1]
         )
@@ -1397,6 +1417,7 @@ def fused_ep_moe_v2(
         tables_by_run_copy,
         agq_min_local_tokens,
         route_kernel,
+        route_rows,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

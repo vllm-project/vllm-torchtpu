@@ -20,6 +20,9 @@ token-gather table, the expert rows and slab bases, the activation scale slab,
 the visit list, the count table and the arrival/mirror positions. The XLA plan
 builds the slab tables as scatter-adds.
 
+Built with `rows`, the kernel also gathers each shard's token rows; those
+must equal lax.all_gather's, bit for bit.
+
 On a TPU host with at least `ep` devices this runs the kernel natively over the
 first `ep` of them (the `multichip` marker). Otherwise it runs it in Pallas' TPU
 interpret mode on CPU, which emulates the remote DMAs and semaphores and needs
@@ -147,6 +150,7 @@ def _flat(rp):
 def _reference(
     packed_l,
     rank_l,
+    rows_l=None,
     *,
     ax,
     ep,
@@ -178,12 +182,26 @@ def _reference(
         quantized=True,
         sharded_plan=True,
     )
-    return _flat(rp)
+    if rows_l is None:
+        return _flat(rp)
+    return (*_flat(rp), lax.all_gather(rows_l, ax, axis=0, tiled=True)[None])
 
 
 def _kernel(
-    packed_l, rank_l, *, ep, e_total, t_local, topk, block, cap, stride, layout
+    packed_l,
+    rank_l,
+    rows_l=None,
+    *,
+    ep,
+    e_total,
+    t_local,
+    topk,
+    block,
+    cap,
+    stride,
+    layout,
 ):
+    rows = None if rows_l is None else (tuple(rows_l.shape[1:]), rows_l.dtype.name)
     fn = route_plan.build_route_plan(
         ep=ep,
         e_total=e_total,
@@ -194,8 +212,12 @@ def _kernel(
         shard_stride=stride,
         layout=layout,
         quantized=True,
+        rows=rows,
     )
-    return _flat(fn(packed_l[0], rank_l))
+    if rows_l is None:
+        return _flat(fn(packed_l[0], rank_l))
+    rp, rows_g = fn(packed_l[0], rank_l, rows_l)
+    return (*_flat(rp), rows_g[None])
 
 
 NAMES = (
@@ -218,7 +240,7 @@ NAMES = (
 _DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 
 
-def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed):
+def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, rows=""):
     """Run one case in a child process with `ep` interpreted CPU devices.
 
     The host device count is fixed when JAX starts its CPU backend, and on a
@@ -234,7 +256,7 @@ def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed):
         JAX_PLATFORMS="cpu",
         XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}={ep}"]),
     )
-    args = [ep, g_local, t_local, topk, routing, seed]
+    args = [ep, g_local, t_local, topk, routing, seed, rows]
     proc = subprocess.run(
         [sys.executable, __file__, *map(str, args)],
         env=env,
@@ -245,11 +267,19 @@ def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed):
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-5000:]
 
 
-def _run(ep, g_local, t_local, topk, routing, seed):
+def _token_rows(ep, t_local, dtype, seed):
+    """Every shard's wire rows [ep * t_local, 6, 128], distinct per row."""
+    rng = np.random.default_rng(seed + 1)
+    rows = rng.standard_normal((ep * t_local, 6, 128)).astype(np.float32)
+    return jnp.asarray(rows).astype(jnp.dtype(dtype))
+
+
+def _run(ep, g_local, t_local, topk, routing, seed, rows=""):
+    """`rows`: the token rows' dtype name to gather too, or "" for none."""
     tpu = jax.devices()[0].platform == "tpu"
     devices = jax.devices() if tpu else jax.devices("cpu")
     if len(devices) < ep:
-        _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed)
+        _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, rows)
         return
     mesh = Mesh(np.array(devices[:ep]), ("ep",))
     e_total = ep * g_local
@@ -279,24 +309,34 @@ def _run(ep, g_local, t_local, topk, routing, seed):
     )
     rank = jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1)
 
+    operands = (packed, rank)
+    if rows:
+        operands = (*operands, _token_rows(ep, t_local, rows, seed))
+
     def sm(f, **extra):
         return jax.jit(
             jax.shard_map(
-                lambda p, r: f(p, r, **extra, **kw),
+                lambda *a: f(*a, **extra, **kw),
                 mesh=mesh,
-                in_specs=(P("ep"), P("ep")),
+                in_specs=(P("ep"),) * len(operands),
                 out_specs=P("ep"),
                 check_vma=False,
             )
         )
 
-    want = sm(_reference, ax="ep")(packed, rank)
+    want = sm(_reference, ax="ep")(*operands)
     if tpu:
-        got = sm(_kernel)(packed, rank)
+        got = sm(_kernel)(*operands)
     else:
         with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-            got = sm(_kernel)(packed, rank)
-    for name, w, g in zip(NAMES, want, got):
+            got = sm(_kernel)(*operands)
+    names = NAMES + (("token_rows",) if rows else ())
+    assert len(want) == len(got) == len(names)
+    for name, w, g in zip(names, want, got):
+        if w.dtype != jnp.int32:  # the token rows: compare their bits
+            bits = jnp.uint16 if w.dtype.itemsize == 2 else jnp.uint8
+            w = lax.bitcast_convert_type(w, bits)
+            g = lax.bitcast_convert_type(g, bits)
         w, g = np.asarray(w), np.asarray(g)
         assert w.shape == g.shape, (name, w.shape, g.shape)
         for d in range(ep):
@@ -388,7 +428,32 @@ def test_route_plan_matches_the_xla_tables(ep, g_local, t_local, topk, routing):
     _run(ep, g_local, t_local, topk, routing, seed=7)
 
 
+@pytest.mark.multichip
+@pytest.mark.timeout(CASE_TIMEOUT_S)
+@pytest.mark.parametrize(
+    "ep,g_local,t_local,topk",
+    [
+        # OLMo 3.5 decode at 64 requests over EP16: 4 tokens a shard.
+        pytest.param(16, 16, 4, 8, id="ep16_g16_t4"),
+        pytest.param(8, 24, 16, 10, id="ep8_g24_t16"),
+        pytest.param(8, 24, 1, 10, id="ep8_g24_t1"),
+    ],
+)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])
+def test_route_plan_gathers_the_token_rows(ep, g_local, t_local, topk, dtype):
+    _run(ep, g_local, t_local, topk, "skewed", seed=7, rows=dtype)
+
+
 if __name__ == "__main__":
-    # The child process of _run_in_cpu_child: ep g_local t_local topk routing seed.
-    ep, g_local, t_local, topk, routing, seed = sys.argv[1:]
-    _run(int(ep), int(g_local), int(t_local), int(topk), routing, int(seed))
+    # The child process of _run_in_cpu_child:
+    # ep g_local t_local topk routing seed [rows dtype].
+    ep, g_local, t_local, topk, routing, seed, *rows = sys.argv[1:]
+    _run(
+        int(ep),
+        int(g_local),
+        int(t_local),
+        int(topk),
+        routing,
+        int(seed),
+        rows[0] if rows else "",
+    )

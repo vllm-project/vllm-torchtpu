@@ -118,6 +118,8 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
+    MOE_FUSED_EP_V2_ROUTE_KERNEL: bool = False
+    MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS: bool = False
     MOE_FUSED_EP_SORTED_GATHER: bool = False
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
@@ -928,6 +930,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Build each rank's two consumed routing-plan slices instead of
     # replicating the full T * topk * experts plan arithmetic on every rank.
     "MOE_FUSED_EP_V2_SHARDED_PLAN": env_bool("MOE_FUSED_EP_V2_SHARDED_PLAN"),
+    # Run the routing exchange + plan as one TensorCore Pallas kernel
+    # (kernels/fused_moe/v2/route_plan.py) on decode-size steps, where its
+    # shape limits and SMEM budget hold; XLA elsewhere.
+    "MOE_FUSED_EP_V2_ROUTE_KERNEL": env_bool("MOE_FUSED_EP_V2_ROUTE_KERNEL"),
+    # With the route-plan kernel, have it also gather the token rows over its
+    # own exchange instead of a separate XLA all-gather per MoE layer.
+    # Requires MOE_FUSED_EP_V2_ROUTE_KERNEL.
+    "MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS": env_bool(
+        "MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS"
+    ),
     # Keep the fused EP MoE mesh in EP-rank order and do the activation
     # all-gather outside the kernel's program, over a process group in
     # ascending device-id order, so the SparseCore gather gets its
