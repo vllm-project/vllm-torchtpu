@@ -209,7 +209,7 @@ PATCHES = (
         vllm_config=True,
     ),
     Patch(
-        "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",
+        "vllm_torchtpu.models.bailing_moe.patch:maybe_patch_bailing_moe_v3",
         ("platform_activation", "model_load"),
         model_config=True,
     ),

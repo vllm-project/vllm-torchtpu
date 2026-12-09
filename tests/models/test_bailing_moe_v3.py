@@ -35,8 +35,8 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.models import register_model_directories
-from vllm_torchtpu.models.bailing_moe_v3 import attention as bailing
-from vllm_torchtpu.models.bailing_moe_v3.config import TPUBailingMoeV3Config
+from vllm_torchtpu.models.bailing_moe import attention as bailing
+from vllm_torchtpu.models.bailing_moe.config import TPUBailingMoeV3Config
 
 pytestmark = pytest.mark.usefixtures("cpu_model_tests")
 
@@ -504,11 +504,11 @@ import sys
 from types import SimpleNamespace
 for name in ("torch", "torch_tpu", "jax", "jaxlib", "vllm", "numpy"):
     sys.modules[name] = None
-from vllm_torchtpu.models.bailing_moe_v3.patch import maybe_patch_bailing_moe_v3
+from vllm_torchtpu.models.bailing_moe.patch import maybe_patch_bailing_moe_v3
 assert maybe_patch_bailing_moe_v3() is False
 config = SimpleNamespace(architecture="Qwen3ForCausalLM")
 assert maybe_patch_bailing_moe_v3(config) is False
-assert "vllm_torchtpu.models.bailing_moe_v3.attention" not in sys.modules
+assert "vllm_torchtpu.models.bailing_moe.attention" not in sys.modules
 """)
 
 
@@ -523,16 +523,16 @@ def test_patch_registers_oot_layer_in_fresh_process(architecture, stage):
 import sys
 from types import SimpleNamespace
 from vllm_torchtpu import patch_registry as registry
-target = "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3"
+target = "vllm_torchtpu.models.bailing_moe.patch:maybe_patch_bailing_moe_v3"
 registry.PATCHES = tuple(p for p in registry.PATCHES if p.target == target)
 assert len(registry.PATCHES) == 1
 registry.apply("platform_activation")
-assert "vllm_torchtpu.models.bailing_moe_v3.attention" not in sys.modules
+assert "vllm_torchtpu.models.bailing_moe.attention" not in sys.modules
 config = SimpleNamespace(architecture=sys.argv[1])
 registry.apply(sys.argv[2], model_config=config)
-assert "vllm_torchtpu.models.bailing_moe_v3.attention" in sys.modules
+assert "vllm_torchtpu.models.bailing_moe.attention" in sys.modules
 from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3KimiDeltaAttention
-from vllm_torchtpu.models.bailing_moe_v3.attention import TpuBailingKimiDeltaAttention
+from vllm_torchtpu.models.bailing_moe.attention import TpuBailingKimiDeltaAttention
 layer = BailingMoeV3KimiDeltaAttention.__new__(BailingMoeV3KimiDeltaAttention)
 assert type(layer) is TpuBailingKimiDeltaAttention
 registry.apply("platform_activation", model_config=config)
