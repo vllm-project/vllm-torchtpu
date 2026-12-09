@@ -1031,30 +1031,24 @@ def test_rotary_table_laid_once_for_the_buckets(pack):
     assert all(k[0] == MP.ROTARY_KEY for k in shared)
 
 
-def test_fast_call_reuses_what_the_first_call_resolved(monkeypatch):
-    """_FastCall: the first call goes through the callable; later calls go
-    straight to the registered kernel with the fingerprint, output shapes,
-    donation and devices the callable keyed for the bound operands."""
+def test_fast_call_binds_one_runner_at_the_first_call(monkeypatch):
+    """_FastCall: the first call binds one compiled runner for the operands
+    (the callable keyed in the bind, its donation read then) and runs it;
+    every call goes to that runner, never back through the callable, and the
+    outputs come back in the callable's output tree."""
     from vllm_torchtpu.runner import mk_program as MP
 
-    calls, keys = [], []
+    keys, binds, runs = [], [], []
 
     class Tree:
         def unflatten(self, xs):
             return tuple(xs)
 
-    class Pallas:
-        def call_custom_kernel(self, name, fp, **kw):
-            calls.append((name, fp, kw))
-            return [x + 1 for x in kw["inputs"]]
-
-    pi = types.SimpleNamespace(tpu_torch_pallas=Pallas())
-
     def key(trace, args, kwargs, static):
         keys.append(tuple(tuple(a.shape) for a in args))
         return ("k", trace, keys[-1])
 
-    pi._get_kernel_invocation_key = key
+    pi = types.SimpleNamespace(_get_kernel_invocation_key=key)
 
     class Cal:
         name, trace_key, static_argnums = "glm_mk_cut_b64", "t", ()
@@ -1069,29 +1063,35 @@ def test_fast_call_reuses_what_the_first_call_resolved(monkeypatch):
 
         def __call__(self, *xs):
             self.slow += 1
-            k = key(self.trace_key, xs, {}, ())
-            self.output_shapes[k] = (["shape"], Tree())
-            self.kernel_key_to_mlir_fingerprint[k] = "fp0"
             return tuple(x * 2 for x in xs)
 
+    def bind(cal, xs):
+        # (the compile-mode trace registers the kernel under the operands' key)
+        k = key(cal.trace_key, xs, {}, ())
+        cal.output_shapes[k] = (["shape"], Tree())
+        cal.kernel_key_to_mlir_fingerprint[k] = "fp0"
+        binds.append(list(cal.donate_argnums))
+
+        def run(args):
+            runs.append(len(args))
+            return [x + 1 for x in args]
+
+        return run
+
     cal = Cal()
-    fc = MP._FastCall(cal, pi)
+    fc = MP._FastCall(cal, pi, bind=bind)
     a, b = torch.ones(2), torch.ones(3)
     first = fc(a, b)
-    assert cal.slow == 1 and torch.equal(first[1], b * 2) and not calls
+    assert binds == [[1]] and runs == [2] and cal.slow == 0
+    assert torch.equal(first[0], a + 1) and torch.equal(first[1], b + 1)
     for _ in range(3):
         out = fc(a, b)
-    assert cal.slow == 1 and len(calls) == 3 and len(keys) == 2
-    name, fp, kw = calls[-1]
-    assert (name, fp) == ("glm_mk_cut_b64", "fp0")
-    assert kw["output_shapes"] == ["shape"] and kw["donate_argnums"] == [1]
-    assert kw["device_assignment"] == [3, 1, 2, 0]
-    assert torch.equal(out[0], a + 1) and torch.equal(out[1], b + 1)
-    # (the donation is read at each call: the rebind path sets it on the
-    # callable after the wrapper is made)
-    cal.donate_argnums = [0, 1]
-    fc(a, b)
-    assert calls[-1][2]["donate_argnums"] == [0, 1]
+    assert len(binds) == 1 and runs == [2] * 4 and cal.slow == 0
+    assert torch.equal(out[1], b + 1)
+    assert fc.resolved[0] == "fp0" and fc.resolved[1] == ["shape"]
+    assert fc.resolved[3] == [3, 1, 2, 0]
+    with pytest.raises(ValueError, match="static or None operands"):
+        MP._FastCall(cal, pi, bind=bind)(a, None)
 
 
 SR_ROOT = os.environ.get("MK_SERVING_ROOFLINE") or os.environ.get("TPU_MK_PROGRAM_ROOT")

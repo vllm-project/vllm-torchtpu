@@ -6267,49 +6267,79 @@ def _oploop_profiler(run_dir: str):
 
 
 class _FastCall:
-    """A bound module's torch_tpu kernel called with what its JaxCallable
-    resolved at the first call: the module's fingerprint, its output shapes
-    and tree, the mesh's devices. The callable resolves them again on every
-    call, hashing each operand into its invocation key and validating each
-    (1.6 ms a call over the cut op's 851 operands). One op serves one bucket,
-    so its operands' shapes and dtypes never change; the runtime rejects an
-    operand list the compiled module does not take."""
+    """A bound module's torch_tpu kernel run as one compiled executable bound
+    at the first call. The first call traces the kernel call once on
+    placeholders in torch_tpu's graph-compile mode, compiles it with the
+    operands' device layouts and keeps the executable's pre-bound runner;
+    every call, the first included, goes to that runner on the calling
+    thread. The eager kernel call instead hands torch_tpu's runtime threads a
+    traversal of every operand to key, compile-look-up and execute at each
+    call (about 1.6 ms of runtime work over the cut op's 933 operands), and
+    the step's next compiled launch waits about 1.1 ms of it on the step's
+    thread. One op serves one bucket, so its operands' shapes, dtypes and
+    layouts never change; the runner rejects an operand list the executable
+    does not take. `resolved` keeps what the callable keyed for the bound
+    operands (fingerprint, output shapes and tree, the mesh's devices)."""
 
-    def __init__(self, cal, pallas_impl) -> None:
+    def __init__(self, cal, pallas_impl, bind=None) -> None:
         self.cal = cal
         self.pallas_impl = pallas_impl
+        self.bind = bind if bind is not None else _bind_compiled_runner
         self.resolved: tuple | None = None
+        self.run: Any = None
 
     def __call__(self, *xs: torch.Tensor):
-        r = self.resolved
-        if r is None:
-            out = self.cal(*xs)
+        if self.run is None:
+            if self.cal.static_argnums or any(x is None for x in xs):
+                raise ValueError(
+                    "cut op fast call: static or None operands; the call keys them"
+                )
+            self.run = self.bind(self.cal, xs)
             self.resolved = self._resolve(xs)
-            return out
-        fingerprint, shapes, tree, devices = r
-        cal = self.cal
-        results = self.pallas_impl.tpu_torch_pallas.call_custom_kernel(
-            cal.name,
-            fingerprint,
-            inputs=list(xs),
-            output_shapes=shapes,
-            donate_argnums=cal.donate_argnums,
-            device_assignment=devices,
-        )
-        return tree.unflatten(results)
+        tree = self.resolved[2]
+        return tree.unflatten(list(self.run(list(xs))))
 
     def _resolve(self, xs) -> tuple:
         cal, pi = self.cal, self.pallas_impl
-        if cal.static_argnums or any(x is None for x in xs):
-            raise ValueError(
-                "cut op fast call: static or None operands; the call keys them"
-            )
         key = pi._get_kernel_invocation_key(cal.trace_key, xs, {}, cal.static_argnums)
         shapes, tree = cal.output_shapes[key]
         devices = (
             [int(d.id) for d in cal.mesh.devices.flat] if cal.mesh is not None else []
         )
         return cal.kernel_key_to_mlir_fingerprint[key], shapes, tree, devices
+
+
+def _bind_compiled_runner(cal: Any, xs) -> Any:
+    """The pre-bound runner of one executable holding `cal`'s kernel call on
+    operands shaped and laid out as `xs`: the call traced on placeholders in
+    torch_tpu's graph-compile mode (which also registers the kernel with the
+    callable's key), compiled with the operands' materialized device layouts
+    and the callable's donation, as torch_tpu's own graph compiler does."""
+    import jax
+    from torch_tpu._internal import execution_mode
+    from torch_tpu._internal.compile import compiler as tt_compiler
+    from torch_tpu._internal.export import export as tt_export
+
+    tc = tt_compiler.tpu_torch_compile
+    layouts = []
+    for x in xs:
+        lay = tc.get_device_layout_if_materialized(x)
+        layouts.append(list(lay) if lay is not None else [])
+    mode = execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    with tt_export._fx_to_mlir_lock:
+        phs = [tc.placeholder_like(x, tt_compiler.is_pinned_host_tensor(x)) for x in xs]
+        with execution_mode.set_eager_mode(mode):
+            outs = jax.tree_util.tree_leaves(cal(*phs))
+        with execution_mode.set_eager_mode(mode):
+            result = tc.traverse_and_compile(
+                result_tensors=outs,
+                argument_tensors=phs,
+                build_mlir_module=False,
+                argument_layouts=layouts if any(layouts) else [],
+                donated_inputs=list(cal.donate_argnums or []),
+                module_name=f"{cal.name}_run",
+            )
+    return tc.make_compiled_runner(result.executable)
 
 
 class _SlotFirstCall:
