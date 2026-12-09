@@ -1776,8 +1776,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on sublanes, rows on lanes: VPU reductions instead of cross-lane XLU
     # ones). 0 (default) keeps the row kernel. Same picks bit for bit.
     # MiniMax M3 fused qk norm + rope kernel: token block of calls with at
-    # least this many tokens (0, default: the kernel's 256). Fewer grid
-    # steps on large prefill chunks; same bits.
+    # least this many tokens (0, default: 1024 on calls of more than 6144
+    # tokens, ops/qk_norm_rope.py, else the kernel's 256). Fewer grid steps
+    # on large prefill chunks; same bits.
     "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS": env_int(
         "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS", 0
     ),

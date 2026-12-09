@@ -20,10 +20,42 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4, qk_norm_rope
+
+logger = init_logger(__name__)
 
 
 _logged: list[int] = []
+
+# Calls of more than this many tokens (the 8192-token prefill chunk) take
+# 1024-token blocks: on tpu7x at 8192 tokens 28.8 vs 34.3 us for the query
+# heads and 15.4 vs 24.1 us for the KV heads, same bits. Smaller calls keep
+# the kernel's default block.
+_LARGE_CALL_TOKENS = 6144
+_LARGE_CALL_BLOCK = 1024
+
+
+def _block_tokens(num_tokens: int) -> int | None:
+    """The kernel's token block for a call of ``num_tokens`` rows, or None
+    for its default: TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS when set and
+    the call has at least that many rows, else `_LARGE_CALL_BLOCK` above
+    `_LARGE_CALL_TOKENS`."""
+    from vllm_torchtpu import envs
+
+    block = int(envs.TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS)
+    if block > 0:
+        if num_tokens < block:
+            return None
+        if not _logged:
+            _logged.append(block)
+            logger.info(
+                "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS: qk norm + rope in "
+                "%d-token blocks",
+                block,
+            )
+        return block
+    return _LARGE_CALL_BLOCK if num_tokens > _LARGE_CALL_TOKENS else None
 
 
 _KERNELS = {
@@ -51,21 +83,12 @@ def get_qk_norm_rope_op(
     kernel = _KERNELS[part]
 
     def _norm_rope(qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array):
-        from vllm_torchtpu import envs
-
-        block = int(envs.TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS)
         kw = {}
-        if block > 0 and qkv.shape[0] >= block:
+        block = _block_tokens(qkv.shape[0])
+        if block is not None:
             # Rows are independent (per-row norm, exact 0/+-1 rope products):
             # same bits at any block.
             kw["block_tokens"] = block
-            if not _logged:
-                _logged.append(block)
-                print(
-                    f"TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS=1: qk norm + rope "
-                    f"in {block}-token blocks",
-                    flush=True,
-                )
         num_tokens = qkv.shape[0]
         rotate = msa_fp4.queries_prerotated(rotate_queries, num_tokens)
         # Pre-rotated q feeds the DCP query all-gather, whose operand is laid
