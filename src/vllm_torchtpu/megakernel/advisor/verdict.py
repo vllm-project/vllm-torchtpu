@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from itertools import groupby
-from math import ceil, log2
+from math import ceil, gcd, log2
 from typing import TYPE_CHECKING
 
 from .chips import ChipSpec, resolve_chip_spec
@@ -31,7 +31,6 @@ from .constants import (
     DCP_COLLECTIVES_PER_ATTN_LAYER,
     DECODER_COVERAGE_STATEMENT,
     DEFAULT_CHIP,
-    DEFAULT_LAUNCH_GAP_FLOOR_US,
     DEFAULT_LAUNCH_GAP_UPPER_US,
     DEFAULT_LAUNCH_GAP_VAL_US,
     EQUAL_SPLIT_GROUP_COUNTS,
@@ -53,13 +52,15 @@ from .models import (
     resolve_model_profile,
 )
 from .roofline import (
+    PipelineScopeTotals,
     _ar_call_matches,
     _evaluate_scopes,
     _evaluate_scopes_with_context,
     _EvaluatedScopes,
     _is_calibrated_trace,
+    _per_op_non_overlapped_comm_us,
     _ScopeContext,
-    can_group_moe_in_scope,
+    evaluate_pipeline_stage_totals,
     is_hbm_pool_overflow,
 )
 from .specs import (
@@ -74,16 +75,22 @@ from .specs import (
     ProvenanceMetric,
     ProvenanceTag,
     ScopeEstimate,
+    StepFloorKind,
     WorkloadSpec,
     format_measurements_source,
     load_measurements,
 )
 from .vmem import (
     _mesh_divisibility_reasons,
+    can_group_moe_in_scope,
+    effective_dcp,
+    effective_moe_mode_for_scope,
     effective_pcp,
     effective_tp,
     exceeds_default_buckets,
     format_effective_layout_label,
+    max_ici_slice_cores,
+    scope_per_token_vmem_bytes,
     validate_advise_inputs,
 )
 
@@ -185,9 +192,12 @@ class _ResolvedPerOpBaseline:
     """Resolved `per_op` baseline band, provenance, and un-gapped floor."""
 
     base_per_op_us: float
+    raw_1stg_us: float
+    raw_e2e_us: float
     band: tuple[float, float, float]
     tag: ProvenanceTag
     source: str
+    is_per_stage_trace: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,14 +217,19 @@ class _GainSummary:
     pure_diff_us: float
     fact_diff_us: float
     assumed_diff_us: float
+    per_op_overlap_us: float
     ar_band_extra_us: float
     collectives_measured: bool
+    collectives_settled: bool
+    ar_measured: bool
     device_gain_tag: ProvenanceTag
     boundary_band: tuple[float, float, float]
     boundary_tag: ProvenanceTag
     per_op_band: tuple[float, float, float]
     per_op_tag: ProvenanceTag
     per_op_source: str
+    per_op_is_per_stage: bool
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None
     fusion_gain_band: tuple[float, float, float]
     expected_gain_band: tuple[float, float, float]
     gain_basis: GainBasis
@@ -247,10 +262,15 @@ PROVENANCE_METRIC_META: Mapping[str, tuple[str, str]] = {
         "tok",
         "(vmem_budget - static_vmem_bytes) // per_token_vmem_bytes",
     ),
-    "compute_bound_at": ("tok", "w_step * ridge_flop_per_byte / flop_per_tok"),
+    "compute_bound_at": (
+        "tok",
+        "ceil((full_weight_bytes / bw_hbm) / "
+        "(dense_w_flops / peak_w + moe_w_flops / peak_e))",
+    ),
     "gain_fact_us": (
         "us",
-        "per_op_zero_hop_us - best_zero_hop_us (HBM weight/act/staging save)",
+        "per_op_ref_zero_hop_us - best_zero_hop_us "
+        "(overlapped per_op counterfactual when fastest overlaps; HBM/staging save)",
     ),
     "break_even_host_head_delta_us": (
         "us",
@@ -258,7 +278,7 @@ PROVENANCE_METRIC_META: Mapping[str, tuple[str, str]] = {
     ),
     "throughput_tok_s_per_chip": (
         "tok/s/chip",
-        "step_tokens * devices_per_chip / (eff_tp * pp * pcp) / floor",
+        "real_step_tokens * devices_per_chip / (eff_tp * pp * eff_pcp) / stage_bound",
     ),
     "boundary_cost_us": (
         "us",
@@ -267,7 +287,7 @@ PROVENANCE_METRIC_META: Mapping[str, tuple[str, str]] = {
     ),
     "gain_assumed_us": (
         "us",
-        "compiler_proof_gain_us - gain_fact_us (collective hop & call save)",
+        "compiler_proof_gain_us - gain_fact_us (collective hop, overlap & call save)",
     ),
     "compiler_proof_gain_us": (
         "us",
@@ -342,6 +362,11 @@ ASSUMPTION_META: Mapping[str, tuple[str, str, str]] = {
     "eta_dense": ("ratio", "gain", ETA_SETTLE_HINT),
     "eta_moe_grouped": ("ratio", "gain", ETA_SETTLE_HINT),
     "eta_ici": ("ratio", "gain", ETA_SETTLE_HINT),
+    "per_op_collective_overlap": (
+        "us",
+        "gain",
+        "Measure per_op collective serialization vs overlap in step traces",
+    ),
 }
 
 
@@ -511,10 +536,11 @@ def _resolve_launch_gap_prior(
         )
     return _PriorInterval(
         DEFAULT_LAUNCH_GAP_VAL_US,
-        DEFAULT_LAUNCH_GAP_FLOOR_US,
+        0.0,
         DEFAULT_LAUNCH_GAP_UPPER_US,
         "ASSUMED",
-        "uncalibrated TPU host/device launch gap prior [1.0, 8.0] us",
+        "uncalibrated TPU host/device launch gap prior [0.0, 8.0] us "
+        "(0.0 us applied to floor; 2.0 us nominal dispatch prior)",
     )
 
 
@@ -642,6 +668,7 @@ def _select_scopes(
     inputs: _EvalInputs,
     *,
     measured_per_op_us: float | None = None,
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
 ) -> _ScopeSelection:
     """Select fastest scope beating modeled and measured per_op, plus core-ready."""
     estimates = inputs.estimates
@@ -661,18 +688,53 @@ def _select_scopes(
     )
     mesh_ok = hbm_fits and not divisibility_reasons
     per_op_estimate = estimates[0]
+
+    def _bound_us(estimate: ScopeEstimate) -> float:
+        """Return E2E bound for `pp > 1` or 1-stage bound."""
+        return (
+            pp_totals[estimate.scope].e2e_bound_us
+            if pp_totals is not None
+            else estimate.step_bound_us
+        )
+
+    def _upper_us(estimate: ScopeEstimate) -> float:
+        """Return E2E upper bound for `pp > 1` or 1-stage upper bound."""
+        return (
+            pp_totals[estimate.scope].e2e_upper_us
+            if pp_totals is not None
+            else estimate.step_upper_us
+        )
+
+    def _achievable_us(estimate: ScopeEstimate) -> float:
+        """Return E2E achievable step for `pp > 1` or 1-stage achievable step."""
+        return (
+            pp_totals[estimate.scope].e2e_achievable_us
+            if pp_totals is not None
+            else estimate.step_achievable_us
+        )
+
+    def _ops(estimate: ScopeEstimate) -> int:
+        """Return E2E op count for `pp > 1` or 1-stage op count."""
+        return (
+            pp_totals[estimate.scope].e2e_ops
+            if pp_totals is not None
+            else estimate.ops_per_step
+        )
+
     if mesh_ok:
+        po_bound = _bound_us(per_op_estimate)
+        po_ach = _achievable_us(per_op_estimate)
         candidates = [
             estimate
             for estimate in estimates
             if estimate.scope == "per_op"
             or (
                 estimate.feasible
-                and estimate.step_bound_us <= per_op_estimate.step_bound_us
-                and estimate.step_achievable_us <= per_op_estimate.step_achievable_us
+                and _bound_us(estimate) <= po_bound
+                and _achievable_us(estimate) <= po_ach
                 and (
                     measured_per_op_us is None
-                    or estimate.step_achievable_us <= measured_per_op_us
+                    or _achievable_us(estimate) <= measured_per_op_us
                 )
             )
         ]
@@ -681,17 +743,26 @@ def _select_scopes(
 
     def _rank(estimate: ScopeEstimate) -> tuple[int, float, int, float]:
         """Rank candidate scope estimates by floor, upper bound, ops, and estimate."""
+        if pp_totals is not None:
+            tot = pp_totals[estimate.scope]
+            return (
+                round(tot.e2e_bound_us / FLOOR_TIE_EPSILON_US),
+                tot.e2e_upper_us,
+                tot.e2e_ops,
+                tot.e2e_achievable_us,
+            )
         return _scope_rank_key(estimate, raw_step_map)
 
     fastest = min(candidates, key=_rank) if mesh_ok else per_op_estimate
     candidate_scopes = {estimate.scope for estimate in candidates}
+    fastest_bound = _bound_us(fastest)
     filtered_lower = (
         [
             estimate
             for estimate in estimates
             if estimate.feasible
             and estimate.scope not in candidate_scopes
-            and estimate.step_bound_us < fastest.step_bound_us
+            and _bound_us(estimate) < fastest_bound
         ]
         if mesh_ok
         else []
@@ -718,9 +789,9 @@ def _select_scopes(
         min(
             candidates,
             key=lambda estimate: (
-                estimate.step_upper_us,
-                estimate.step_bound_us,
-                estimate.ops_per_step,
+                _upper_us(estimate),
+                _bound_us(estimate),
+                _ops(estimate),
             ),
         )
         if mesh_ok
@@ -761,77 +832,142 @@ def _select_recommended_moe_mode(
     scope_context = inputs.scope_context
     if scope_context.local_moe_layers == 0:
         return "dense_mlp"
-    if fastest.scope == "per_op":
-        return "grouped_in_hbm"
-    workload = inputs.effective_workload
-    can_group = can_group_moe_in_scope(
-        fastest.scope, scope_context.eff_tp, scope_context.ep_dp, workload.moe_mode
+    return effective_moe_mode_for_scope(
+        fastest.scope,
+        inputs.effective_workload,
+        scope_context.eff_tp,
+        scope_context.ep_dp,
+        scope_context.max_ici_cores,
     )
-    tokens_per_ep_group = (
-        ceil(scope_context.active_tokens / max(1, fastest.num_vmem_splits))
-        * scope_context.ep_dp
+
+
+def _is_per_stage_measurements(measurements_data: MeasurementsData) -> bool:
+    """Return True when calibrated step timing measures a single PP stage."""
+    return measurements_data.step_unit == "per_stage" or (
+        measurements_data.step_unit == "" and measurements_data.source_pp > 1
     )
-    meets_row_tile = tokens_per_ep_group >= inputs.chip_spec.matmul_row_tile(
-        inputs.profile.expert_dtype or inputs.profile.weight_dtype
+
+
+def _is_per_op_source_scope(measurements_data: MeasurementsData) -> bool:
+    """Return True when calibrated step timing measures an unfused `per_op` baseline."""
+    return measurements_data.source_scope in ("", "per_op")
+
+
+def _resolve_pp_totals(
+    inputs: _EvalInputs,
+) -> dict[FusionScope, PipelineScopeTotals] | None:
+    """Return exact `StagePlan` E2E scope totals when `pp > 1`, else `None`."""
+    if inputs.effective_workload.pp <= 1:
+        return None
+    return evaluate_pipeline_stage_totals(
+        inputs.profile,
+        inputs.eval_workload,
+        inputs.chip_spec,
+        inputs.estimates,
+        (inputs.scope_context.launch_gap_upper_us, inputs.measurements_data),
     )
-    if can_group and (workload.moe_mode == "grouped_on_chip" or meets_row_tile):
-        return "grouped_on_chip"
-    return "masked_on_chip"
 
 
 def _resolve_per_op_step(
-    workload: WorkloadSpec,
-    measurements_data: MeasurementsData | None,
-    per_op_estimate: ScopeEstimate,
+    inputs: _EvalInputs,
     base_per_op_us: float,
-    launch_gap_us: float,
-) -> tuple[tuple[float, float, float], ProvenanceTag, str]:
-    """Resolve measured or modeled `per_op` baseline step time and band."""
+    *,
+    lat_mult: int = 1,
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
+) -> tuple[float, float, tuple[float, float, float], ProvenanceTag, str, bool]:
+    """Resolve measured or modeled `per_op` 1-stage step, raw E2E, and display band."""
+    workload = inputs.effective_workload
+    measurements_data = inputs.measurements_data
+    per_op_estimate = inputs.estimates[0]
+    launch_gap_us = inputs.priors.launch_gap.value_us
+    scale = (
+        pp_totals["per_op"].e2e_bound_us
+        / max(STEP_DENOM_FLOOR_US, per_op_estimate.step_bound_us)
+        if pp_totals is not None
+        else float(max(1, lat_mult))
+    )
     if workload.per_op_step_us is not None:
-        step_us = round(workload.per_op_step_us, ROUND_US_DECIMALS)
+        step_e2e_us = round(workload.per_op_step_us, ROUND_US_DECIMALS)
         return (
-            (step_us, step_us, step_us),
+            workload.per_op_step_us / max(1.0, scale),
+            workload.per_op_step_us,
+            (step_e2e_us,) * 3,
             "MEASURED",
             "caller WorkloadSpec.per_op_step_us",
+            False,
         )
-    if measurements_data is not None and _is_calibrated_trace(measurements_data):
+    if (
+        measurements_data is not None
+        and _is_calibrated_trace(measurements_data)
+        and not (
+            _is_per_stage_measurements(measurements_data)
+            and measurements_data.source_pp != workload.pp
+        )
+    ):
         suffix = (
             f" [image={measurements_data.source_image}]"
             if measurements_data.source_image
             else ""
         )
+        per_stage = _is_per_stage_measurements(measurements_data)
+        note = " (scaled from 1-stage trace)" if (per_stage and scale > 1) else ""
+        step_time = measurements_data.step_time_us
         candidates = (
             (
                 measurements_data.per_op_step_us,
-                f"{measurements_data.source_desc} per_op_step_us{suffix}",
+                f"{measurements_data.source_desc} per_op_step_us{suffix}{note}",
             ),
             (
-                measurements_data.step_time_us
-                if measurements_data.step_time_us is not None
-                and measurements_data.step_time_us > 0.0
-                and measurements_data.source_scope in ("", "per_op")
+                step_time
+                if step_time is not None
+                and step_time > 0.0
+                and _is_per_op_source_scope(measurements_data)
                 else None,
-                f"{measurements_data.source_desc} step_time_us{suffix}",
+                f"{measurements_data.source_desc} step_time_us{suffix}{note}",
             ),
         )
         for raw_step, source in candidates:
             if raw_step is not None:
-                step_us = round(raw_step, ROUND_US_DECIMALS)
-                return (step_us, step_us, step_us), "MEASURED", source
-    modeled_us = round(
+                raw_e2e_us = raw_step * scale if per_stage else raw_step
+                e2e_us = round(raw_e2e_us, ROUND_US_DECIMALS)
+                return (
+                    raw_step if per_stage else raw_step / max(1.0, scale),
+                    raw_e2e_us,
+                    (e2e_us,) * 3,
+                    "MEASURED",
+                    source,
+                    per_stage,
+                )
+    raw_modeled_1stg = (
         base_per_op_us
         + per_op_estimate.ops_per_step * launch_gap_us
-        + per_op_estimate.host_head_us,
-        ROUND_US_DECIMALS,
+        + per_op_estimate.host_head_us
     )
+    if pp_totals is not None:
+        po_tot = pp_totals["per_op"]
+        raw_e2e_modeled = po_tot.e2e_bound_us
+        band = (
+            round(po_tot.e2e_bound_us, ROUND_US_DECIMALS),
+            round(po_tot.e2e_bound_us, ROUND_US_DECIMALS),
+            round(po_tot.e2e_upper_us, ROUND_US_DECIMALS),
+        )
+    else:
+        raw_e2e_modeled = raw_modeled_1stg * scale
+        raw_hi = max(per_op_estimate.step_bound_us, per_op_estimate.step_upper_us)
+        band = (
+            round(raw_modeled_1stg * scale, ROUND_US_DECIMALS),
+            round(per_op_estimate.step_bound_us * scale, ROUND_US_DECIMALS)
+            if scale > 1
+            else per_op_estimate.step_bound_us,
+            round(raw_hi * scale, ROUND_US_DECIMALS) if scale > 1 else raw_hi,
+        )
     return (
-        (
-            modeled_us,
-            per_op_estimate.step_bound_us,
-            max(per_op_estimate.step_bound_us, per_op_estimate.step_upper_us),
-        ),
+        raw_modeled_1stg,
+        raw_e2e_modeled,
+        band,
         "ASSUMED",
         "modeled per_op step bound (settle via measured baseline step trace)",
+        False,
     )
 
 
@@ -880,6 +1016,22 @@ def _compute_fusion_gain_band(
     return _clamped_ratio_band(*boundary_band, denom)
 
 
+def _fastest_overlaps_collectives(
+    fastest: ScopeEstimate,
+    scope_context: _ScopeContext,
+) -> bool:
+    """Return whether `fastest` overlaps collectives across all active tokens."""
+    if fastest.scope not in MULTI_LAYER_FUSED_SCOPES:
+        return False
+    single_call_rows = scope_context.single_call_rows
+    summed_calls = (
+        ceil(scope_context.active_tokens / single_call_rows)
+        if 0 < single_call_rows < scope_context.active_tokens
+        else 1
+    )
+    return fastest.num_vmem_splits == summed_calls
+
+
 def _zero_hop_gain_split(
     inputs: _EvalInputs,
     fastest: ScopeEstimate,
@@ -897,7 +1049,6 @@ def _zero_hop_gain_split(
         lat_coll=0.0,
         lat_coll_upper=0.0,
         ar_base_lat_s=0.0,
-        ar_inter_latency_s=0.0,
         pp_stage_time=pp_zero,
         launch_gap_upper_us=0.0,
         measured_ar_xla_s=None,
@@ -912,17 +1063,62 @@ def _zero_hop_gain_split(
     zero_est, _ = _evaluate_scopes(zero_hop_context, inputs.profile, zero_hop_workload)
     zero_by_scope = {estimate.scope: estimate for estimate in zero_est}
     pure_rounded = round(pure_diff_us, ROUND_US_DECIMALS)
+    per_op_zero = zero_by_scope["per_op"]
+    fastest_overlaps = _fastest_overlaps_collectives(fastest, inputs.scope_context)
+    if fastest_overlaps:
+        sync_stage_us = round(
+            _per_op_non_overlapped_comm_us(zero_hop_context), ROUND_US_DECIMALS
+        )
+        ovl_comm_us = round(
+            max(0.0, per_op_zero.comm_us - sync_stage_us), ROUND_US_DECIMALS
+        )
+        if ovl_comm_us <= 0.0:
+            per_op_ref_us = per_op_zero.step_bound_us
+        else:
+            per_op_ref_us = min(
+                per_op_zero.step_bound_us,
+                round(
+                    max(per_op_zero.hbm_us, per_op_zero.chain_us + ovl_comm_us)
+                    + sync_stage_us
+                    + per_op_zero.fill_drain_us,
+                    ROUND_US_DECIMALS,
+                ),
+            )
+    else:
+        per_op_ref_us = per_op_zero.step_bound_us
     zero_diff_us = round(
-        max(
-            0.0,
-            zero_by_scope["per_op"].step_bound_us
-            - zero_by_scope[fastest.scope].step_bound_us,
-        ),
+        max(0.0, per_op_ref_us - zero_by_scope[fastest.scope].step_bound_us),
         ROUND_US_DECIMALS,
     )
     factual_diff_us = min(pure_rounded, zero_diff_us)
     assumed_diff_us = round(max(0.0, pure_rounded - factual_diff_us), ROUND_US_DECIMALS)
     return factual_diff_us, assumed_diff_us
+
+
+def _pp_e2e_factors(workload: WorkloadSpec) -> tuple[int, int]:
+    """Return `(latency_multiplier, token_multiplier)` for pipeline/microbatch E2E.
+
+    Unchunked prefill with `pp > 1` or `microbatches > 1` models GPipe fill/drain
+    (`microbatches + pp - 1` slots, `microbatches` tokens). Other `pp > 1` runs
+    model a single batch in flight across stages (`lat_mult=pp, token_mult=1`).
+    """
+    if (
+        workload.phase == "prefill"
+        and workload.chunk_size == 0
+        and (workload.pp > 1 or workload.microbatches > 1)
+    ):
+        microbatches = max(1, workload.microbatches)
+        return microbatches + workload.pp - 1, microbatches
+    if workload.pp > 1:
+        return workload.pp, 1
+    return 1, 1
+
+
+def _step_floor_kind(workload: WorkloadSpec, lat_mult: int) -> StepFloorKind:
+    """Classify E2E step-floor scaling as single-pass, pipeline, or microbatch."""
+    if lat_mult <= 1:
+        return "single"
+    return "pipeline" if workload.pp > 1 else "microbatch"
 
 
 def _compute_throughput_band(
@@ -931,18 +1127,12 @@ def _compute_throughput_band(
     *,
     hbm_fits: bool,
 ) -> tuple[float, float, float]:
-    """Return `(throughput_low, throughput_high, recommended_upper_us)`."""
+    """Return steady-state `(throughput_low, throughput_high, recommended_upper_us)`."""
     workload = inputs.effective_workload
     scope_context = inputs.scope_context
     eff_pcp = effective_pcp(workload)
-    decode_tokens = scope_context.batch_local * scope_context.verify_tokens
-    step_tokens = (
-        decode_tokens + max(0, scope_context.active_tokens - decode_tokens) * eff_pcp
-        if workload.phase == "mixed"
-        else scope_context.active_tokens * eff_pcp
-    )
     tokens_per_chip = (
-        step_tokens
+        scope_context.real_step_tokens
         * inputs.chip_spec.devices_per_chip
         / max(1, scope_context.eff_tp * workload.pp * eff_pcp)
     )
@@ -951,45 +1141,110 @@ def _compute_throughput_band(
         return 0.0, 0.0, recommended_upper_us
     high = round(
         tokens_per_chip
-        / max(TIME_DENOM_FLOOR_S, recommended.step_bound_us * SECONDS_PER_MICROSECOND),
+        / max(
+            TIME_DENOM_FLOOR_S,
+            recommended.step_bound_us * SECONDS_PER_MICROSECOND,
+        ),
         ROUND_US_DECIMALS,
     )
     low = round(
         tokens_per_chip
-        / max(TIME_DENOM_FLOOR_S, recommended_upper_us * SECONDS_PER_MICROSECOND),
+        / max(
+            TIME_DENOM_FLOOR_S,
+            recommended_upper_us * SECONDS_PER_MICROSECOND,
+        ),
         ROUND_US_DECIMALS,
     )
     return low, high, recommended_upper_us
 
 
-def _resolve_per_op_baseline(inputs: _EvalInputs) -> _ResolvedPerOpBaseline:
+def _resolve_per_op_baseline(
+    inputs: _EvalInputs, pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None
+) -> _ResolvedPerOpBaseline:
     """Resolve the `per_op` baseline once from inputs and launch priors."""
-    per_op_estimate = inputs.estimates[0]
-    gap_floor = inputs.eval_workload.op_overhead_us
+    per_op_est, gap_floor = inputs.estimates[0], inputs.eval_workload.op_overhead_us
     base_per_op_us = (
-        per_op_estimate.step_bound_us
-        - per_op_estimate.ops_per_step * gap_floor
-        - per_op_estimate.host_head_us
+        per_op_est.step_bound_us
+        - per_op_est.ops_per_step * gap_floor
+        - per_op_est.host_head_us
     )
-    band, tag, source = _resolve_per_op_step(
-        inputs.effective_workload,
-        inputs.measurements_data,
-        per_op_estimate,
-        base_per_op_us,
-        inputs.priors.launch_gap.value_us,
+    lat_mult, _ = _pp_e2e_factors(inputs.effective_workload)
+    raw_1stg_us, raw_e2e_us, band, tag, source, is_per_stage = _resolve_per_op_step(
+        inputs, base_per_op_us, lat_mult=lat_mult, pp_totals=pp_totals
     )
     return _ResolvedPerOpBaseline(
         base_per_op_us=base_per_op_us,
+        raw_1stg_us=raw_1stg_us,
+        raw_e2e_us=raw_e2e_us,
         band=band,
         tag=tag,
         source=source,
+        is_per_stage_trace=is_per_stage,
     )
+
+
+def _pp_pure_and_scale(
+    po_tot: PipelineScopeTotals,
+    f_tot: PipelineScopeTotals,
+    fastest: ScopeEstimate,
+    gap_floor: float,
+    pure_diff_us: float,
+) -> tuple[int, float, float, float]:
+    """Return `(delta_ops, base_per_op_us, pure_diff_us, scale)` from StagePlan."""
+    d_ops = max(0, po_tot.e2e_ops - f_tot.e2e_ops)
+    base_po = po_tot.e2e_bound_us - po_tot.e2e_ops * gap_floor - po_tot.host_head_us
+    pure = max(
+        0.0,
+        base_po - (f_tot.e2e_bound_us - f_tot.e2e_ops * gap_floor - f_tot.host_head_us),
+    )
+    scale = (
+        pure / pure_diff_us
+        if pure_diff_us > 0.0
+        else f_tot.e2e_bound_us / max(STEP_DENOM_FLOOR_US, fastest.step_bound_us)
+    )
+    return d_ops, base_po, pure, scale
+
+
+def _pp_boundary_and_fusion(
+    po_tot: PipelineScopeTotals,
+    f_tot: PipelineScopeTotals,
+    fastest: ScopeEstimate,
+    ctx: tuple[float, float, float, ProvenanceTag, float, _PriorInterval],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Compute StagePlan E2E `boundary_band` and `fusion_gain_band` when `pp > 1`."""
+    gap_floor, pure_diff_us, ar_extra_us, po_tag, po_band_val, lp = ctx
+    d_ops, _, pure, scale = _pp_pure_and_scale(
+        po_tot, f_tot, fastest, gap_floor, pure_diff_us
+    )
+    hd_gain = po_tot.host_head_us - f_tot.host_head_us
+    bnd = (
+        _round2(max(0.0, d_ops * lp.value_us + pure + hd_gain)),
+        _round2(max(0.0, d_ops * lp.lo_us + pure + hd_gain)),
+        _round2(max(0.0, d_ops * lp.hi_us + pure + hd_gain + ar_extra_us * scale)),
+    )
+    if po_tag == "MEASURED":
+        if fastest.scope == "per_op":
+            return bnd, (0.0, 0.0, 0.0)
+        f_gap = (
+            f_tot.e2e_bound_us - f_tot.e2e_ops * gap_floor + f_tot.e2e_ops * lp.value_us
+        )
+        return bnd, _clamped_ratio_band(
+            po_band_val - f_gap,
+            po_band_val - f_tot.e2e_upper_us,
+            po_band_val - f_tot.e2e_bound_us,
+            max(STEP_DENOM_FLOOR_US, po_band_val),
+        )
+    po_denom = (
+        po_tot.e2e_bound_us - po_tot.e2e_ops * gap_floor + po_tot.e2e_ops * lp.value_us
+    )
+    return bnd, _clamped_ratio_band(*bnd, max(STEP_DENOM_FLOOR_US, po_denom))
 
 
 def _compute_gains_and_throughput(
     inputs: _EvalInputs,
     selection: _ScopeSelection,
     per_op_baseline: _ResolvedPerOpBaseline,
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
 ) -> _GainSummary:
     """Compute zero-hop device gains, boundary savings, and chip throughput."""
     per_op_estimate, fastest = inputs.estimates[0], selection.fastest
@@ -1005,60 +1260,120 @@ def _compute_gains_and_throughput(
     )
 
     priors = inputs.priors
-    collectives_measured = (
+    ar_measured = (
         priors.xla_all_reduce.tag == "MEASURED"
         and priors.in_kernel_all_reduce.tag == "MEASURED"
     )
+    total_hops, _ = _collective_hop_counts(
+        inputs.scope_context, inputs.effective_workload
+    )
+    ar_total_hops = inputs.scope_context.num_ar * inputs.scope_context.ar_hops
+    non_ar_hops = max(0, total_hops - ar_total_hops)
+    collectives_settled = (total_hops == 0) or (
+        (ar_total_hops == 0 or ar_measured) and non_ar_hops == 0
+    )
+    collectives_measured = total_hops > 0 and collectives_settled
     collective_span_us = max(
         0.0, priors.collective_latency.hi_us - priors.collective_latency.lo_us
     )
     all_reduce_extra_us = (
         0.0
-        if (collectives_measured or fastest.scope == "per_op")
-        else inputs.scope_context.num_ar
-        * inputs.scope_context.ar_hops
-        * collective_span_us
-    )
-    device_gain_tag: ProvenanceTag = (
-        "ASSUMED" if (assumed_diff_us > 0.0 and not collectives_measured) else "DERIVED"
-    )
-    delta_ops = max(0, per_op_estimate.ops_per_step - fastest.ops_per_step)
-    host_head_gain_us = per_op_estimate.host_head_us - fastest.host_head_us
-    launch_prior = priors.launch_gap
-    boundary_band = (
-        _round2(
-            max(
-                0.0, delta_ops * launch_prior.value_us + raw_diff_us + host_head_gain_us
-            )
-        ),
-        _round2(
-            max(0.0, delta_ops * launch_prior.lo_us + raw_diff_us + host_head_gain_us)
-        ),
-        _round2(
-            max(
-                0.0,
-                delta_ops * launch_prior.hi_us
-                + raw_diff_us
-                + host_head_gain_us
-                + all_reduce_extra_us,
-            )
-        ),
-    )
-    boundary_tag: ProvenanceTag = (
-        "MEASURED"
-        if launch_prior.tag == "MEASURED" and collectives_measured
-        else "ASSUMED"
+        if (ar_measured or fastest.scope == "per_op")
+        else ar_total_hops * collective_span_us
     )
     per_op_band = per_op_baseline.band
     per_op_tag = per_op_baseline.tag
     per_op_source = per_op_baseline.source
+    fastest_overlaps = _fastest_overlaps_collectives(fastest, inputs.scope_context)
+    if fastest_overlaps and per_op_tag != "MEASURED" and pure_diff_us > 0.0:
+        sync_stage_us = round(
+            _per_op_non_overlapped_comm_us(inputs.scope_context), ROUND_US_DECIMALS
+        )
+        ovl_comm_us = round(
+            max(0.0, per_op_estimate.comm_us - sync_stage_us), ROUND_US_DECIMALS
+        )
+        if ovl_comm_us <= 0.0:
+            raw_ovl_us = 0.0
+        else:
+            raw_ovl_us = max(
+                0.0,
+                per_op_estimate.step_bound_us
+                - (
+                    max(per_op_estimate.hbm_us, per_op_estimate.chain_us + ovl_comm_us)
+                    + sync_stage_us
+                    + per_op_estimate.fill_drain_us
+                    + per_op_estimate.launch_us
+                    + per_op_estimate.host_head_us
+                ),
+            )
+        per_op_overlap_us = round(min(assumed_diff_us, raw_ovl_us), ROUND_US_DECIMALS)
+    else:
+        per_op_overlap_us = 0.0
+    device_gain_tag: ProvenanceTag = (
+        "ASSUMED"
+        if (
+            (assumed_diff_us > 0.0 and not collectives_settled)
+            or per_op_overlap_us > 0.0
+        )
+        else "DERIVED"
+    )
+    delta_ops = max(0, per_op_estimate.ops_per_step - fastest.ops_per_step)
+    host_head_gain_us = per_op_estimate.host_head_us - fastest.host_head_us
+    launch_prior = priors.launch_gap
+    lat_mult, _ = _pp_e2e_factors(inputs.effective_workload)
+    raw_bnd_val = max(
+        0.0, delta_ops * launch_prior.value_us + raw_diff_us + host_head_gain_us
+    )
+    raw_bnd_lo = max(
+        0.0, delta_ops * launch_prior.lo_us + raw_diff_us + host_head_gain_us
+    )
+    raw_bnd_hi = max(
+        0.0,
+        delta_ops * launch_prior.hi_us
+        + raw_diff_us
+        + host_head_gain_us
+        + all_reduce_extra_us,
+    )
+    boundary_band_1stg = (
+        _round2(raw_bnd_val),
+        _round2(raw_bnd_lo),
+        _round2(raw_bnd_hi),
+    )
+    boundary_band = (
+        (
+            _round2(raw_bnd_val * lat_mult),
+            _round2(raw_bnd_lo * lat_mult),
+            _round2(raw_bnd_hi * lat_mult),
+        )
+        if lat_mult > 1
+        else boundary_band_1stg
+    )
+    boundary_tag: ProvenanceTag = (
+        "MEASURED"
+        if launch_prior.tag == "MEASURED" and collectives_settled
+        else "ASSUMED"
+    )
     fusion_gain_band = _compute_fusion_gain_band(
         per_op_estimate,
         fastest,
-        (per_op_band[0], per_op_tag, base_per_op_us, base_fastest_us),
-        boundary_band,
+        (per_op_baseline.raw_1stg_us, per_op_tag, base_per_op_us, base_fastest_us),
+        boundary_band_1stg,
         launch_prior.value_us,
     )
+    if pp_totals is not None:
+        boundary_band, fusion_gain_band = _pp_boundary_and_fusion(
+            pp_totals["per_op"],
+            pp_totals[fastest.scope],
+            fastest,
+            (
+                gap_floor,
+                pure_diff_us,
+                all_reduce_extra_us,
+                per_op_tag,
+                per_op_band[0],
+                launch_prior,
+            ),
+        )
     step_coverage_prior = priors.step_coverage
     expected_gain_band = (
         round(fusion_gain_band[0] * step_coverage_prior.value, ROUND_RATIO_DECIMALS),
@@ -1067,7 +1382,11 @@ def _compute_gains_and_throughput(
     )
     gain_basis: GainBasis = (
         GAIN_BASIS_CALIBRATED_E2E
-        if (per_op_tag == "MEASURED" and step_coverage_prior.tag == "MEASURED")
+        if (
+            per_op_tag == "MEASURED"
+            and step_coverage_prior.tag == "MEASURED"
+            and not (lat_mult > 1 and per_op_baseline.is_per_stage_trace)
+        )
         else GAIN_BASIS_DEVICE_ONLY
     )
     mesh_ok = selection.hbm_fits and not selection.divisibility_reasons
@@ -1099,14 +1418,19 @@ def _compute_gains_and_throughput(
         pure_diff_us=pure_diff_us,
         fact_diff_us=factual_diff_us,
         assumed_diff_us=assumed_diff_us,
+        per_op_overlap_us=per_op_overlap_us,
         ar_band_extra_us=all_reduce_extra_us,
         collectives_measured=collectives_measured,
+        collectives_settled=collectives_settled,
+        ar_measured=ar_measured,
         device_gain_tag=device_gain_tag,
         boundary_band=boundary_band,
         boundary_tag=boundary_tag,
         per_op_band=per_op_band,
         per_op_tag=per_op_tag,
         per_op_source=per_op_source,
+        per_op_is_per_stage=per_op_baseline.is_per_stage_trace,
+        pp_totals=pp_totals,
         fusion_gain_band=fusion_gain_band,
         expected_gain_band=expected_gain_band,
         gain_basis=gain_basis,
@@ -1132,31 +1456,106 @@ def _build_provenance_metrics(
         priors.step_coverage,
     )
     delta_ops = max(0, per_op_estimate.ops_per_step - fastest.ops_per_step)
-    pure_gain_low_us = round(gains.pure_diff_us, ROUND_US_DECIMALS)
-    pure_gain_high_us = round(
-        gains.pure_diff_us + gains.ar_band_extra_us, ROUND_US_DECIMALS
+    workload = inputs.effective_workload
+    lat_mult, _ = _pp_e2e_factors(workload)
+    pp_totals = gains.pp_totals
+    if pp_totals is not None:
+        po_tot, f_tot = pp_totals["per_op"], pp_totals[fastest.scope]
+        e2e_delta_ops, base_po, e2e_pure_diff, e2e_scale = _pp_pure_and_scale(
+            po_tot,
+            f_tot,
+            fastest,
+            inputs.eval_workload.op_overhead_us,
+            gains.pure_diff_us,
+        )
+        pct_num, pct_extra = e2e_pure_diff, gains.ar_band_extra_us * e2e_scale
+        base_denom, po_ach, f_ach = (
+            max(STEP_DENOM_FLOOR_US, base_po),
+            po_tot.e2e_achievable_us,
+            f_tot.e2e_achievable_us,
+        )
+        e2e_step_floor_us = round(f_tot.e2e_bound_us, ROUND_US_DECIMALS)
+        e2e_step_upper_us = round(f_tot.e2e_upper_us, ROUND_US_DECIMALS)
+        mb = (
+            max(1, workload.microbatches)
+            if workload.phase == "prefill" and workload.chunk_size == 0
+            else 1
+        )
+        extra = f" + {mb - 1} slowest-stage slots" if mb > 1 else ""
+        step_floor_src = (
+            f"end-to-end PP={workload.pp} roofline floor "
+            f"({inputs.profile.num_layers} layers + {workload.pp - 1} handoffs"
+            f"{extra}, scope={fastest.scope})"
+        )
+    else:
+        e2e_delta_ops = delta_ops * lat_mult
+        e2e_pure_diff, e2e_scale = gains.pure_diff_us * lat_mult, float(lat_mult)
+        pct_num, pct_extra = gains.pure_diff_us, gains.ar_band_extra_us
+        base_denom = max(STEP_DENOM_FLOOR_US, gains.base_per_op_us)
+        po_ach, f_ach = per_op_estimate.step_achievable_us, fastest.step_achievable_us
+        e2e_step_floor_us = (
+            round(fastest.step_bound_us * lat_mult, ROUND_US_DECIMALS)
+            if lat_mult > 1
+            else fastest.step_bound_us
+        )
+        e2e_step_upper_us = (
+            round(gains.recommended_upper_us * lat_mult, ROUND_US_DECIMALS)
+            if lat_mult > 1
+            else gains.recommended_upper_us
+        )
+        step_floor_src = (
+            f"end-to-end {lat_mult}-microbatch roofline floor "
+            f"({lat_mult}x 1-microbatch scope={fastest.scope})"
+            if lat_mult > 1
+            else f"roofline floor for scope={fastest.scope}"
+        )
+    e2e_ar_extra = gains.ar_band_extra_us * e2e_scale
+    fact_frac = (
+        gains.fact_diff_us / gains.pure_diff_us if gains.pure_diff_us > 0.0 else 0.0
     )
-    base_denom = max(STEP_DENOM_FLOOR_US, gains.base_per_op_us)
-    proof_pct_low = round(
-        PERCENT_SCALE * gains.pure_diff_us / base_denom, ROUND_US_DECIMALS
+    fact_gain_us = (
+        round(e2e_pure_diff * fact_frac, ROUND_US_DECIMALS)
+        if (pp_totals is not None or lat_mult > 1)
+        else gains.fact_diff_us
     )
+    assumed_gain_us = (
+        round(max(0.0, e2e_pure_diff - fact_gain_us), ROUND_US_DECIMALS)
+        if (pp_totals is not None or lat_mult > 1)
+        else gains.assumed_diff_us
+    )
+    break_even_host_head_us = (
+        round(gains.break_even_host_head_us * e2e_scale, ROUND_US_DECIMALS)
+        if (pp_totals is not None or lat_mult > 1)
+        else gains.break_even_host_head_us
+    )
+    pure_gain_low_us = round(e2e_pure_diff, ROUND_US_DECIMALS)
+    pure_gain_high_us = round(e2e_pure_diff + e2e_ar_extra, ROUND_US_DECIMALS)
+    proof_pct_low = round(PERCENT_SCALE * pct_num / base_denom, ROUND_US_DECIMALS)
     proof_pct_high = round(
-        PERCENT_SCALE * (gains.pure_diff_us + gains.ar_band_extra_us) / base_denom,
-        ROUND_US_DECIMALS,
+        PERCENT_SCALE * (pct_num + pct_extra) / base_denom, ROUND_US_DECIMALS
     )
     achievable_gain_pct = round(
-        PERCENT_SCALE
-        * (per_op_estimate.step_achievable_us - fastest.step_achievable_us)
-        / max(STEP_DENOM_FLOOR_US, per_op_estimate.step_achievable_us),
+        PERCENT_SCALE * (po_ach - f_ach) / max(STEP_DENOM_FLOOR_US, po_ach),
         ROUND_US_DECIMALS,
+    )
+    assumed_gain_high_us = (
+        round(max(0.0, e2e_pure_diff - fact_gain_us + e2e_ar_extra), ROUND_US_DECIMALS)
+        if pp_totals is not None
+        else round(
+            (gains.assumed_diff_us + gains.ar_band_extra_us) * lat_mult,
+            ROUND_US_DECIMALS,
+        )
     )
     assumed_tag: ProvenanceTag = (
         "MEASURED"
-        if gains.collectives_measured
-        else ("ASSUMED" if gains.assumed_diff_us > 0.0 else "DERIVED")
+        if (gains.collectives_measured and gains.per_op_overlap_us == 0.0)
+        else (
+            "ASSUMED"
+            if (gains.assumed_diff_us > 0.0 or gains.per_op_overlap_us > 0.0)
+            else "DERIVED"
+        )
     )
     is_e2e = gains.gain_basis == GAIN_BASIS_CALIBRATED_E2E
-    workload = inputs.effective_workload
     efficiency = workload.efficiency
     out: dict[str, ProvenanceMetric] = {}
     point_vals: tuple[tuple[str, float | bool], ...] = (
@@ -1164,8 +1563,8 @@ def _build_provenance_metrics(
         ("tokens_per_core", inputs.scope_context.active_tokens),
         ("onchip_ceiling", fastest.max_vmem_tokens),
         ("compute_bound_at", ridge_tokens),
-        ("gain_fact_us", gains.fact_diff_us),
-        ("break_even_host_head_delta_us", gains.break_even_host_head_us),
+        ("gain_fact_us", fact_gain_us),
+        ("break_even_host_head_delta_us", break_even_host_head_us),
     )
     for name, val in point_vals:
         unit, src = PROVENANCE_METRIC_META[name]
@@ -1190,16 +1589,31 @@ def _build_provenance_metrics(
     boundary_band = gains.boundary_band
     fusion_gain_band = gains.fusion_gain_band
     expected_gain_band = gains.expected_gain_band
-    assumed_gain_high_us = round(
-        gains.assumed_diff_us + gains.ar_band_extra_us, ROUND_US_DECIMALS
-    )
-    dispatch_low_us = round(delta_ops * launch_prior.lo_us, ROUND_US_DECIMALS)
-    dispatch_high_us = round(delta_ops * launch_prior.hi_us, ROUND_US_DECIMALS)
-    dispatch_value_us = round(delta_ops * launch_prior.value_us, ROUND_US_DECIMALS)
+    dispatch_low_us = round(e2e_delta_ops * launch_prior.lo_us, ROUND_US_DECIMALS)
+    dispatch_high_us = round(e2e_delta_ops * launch_prior.hi_us, ROUND_US_DECIMALS)
+    dispatch_value_us = round(e2e_delta_ops * launch_prior.value_us, ROUND_US_DECIMALS)
     gain_tag, all_reduce_factor, boundary_sync_factor = (
         gains.device_gain_tag,
         float(PER_OP_COLLECTIVE_CALL_FACTOR),
         float(BOUNDARY_SYNC_HOP_FACTOR),
+    )
+    fusion_gain_tag: ProvenanceTag = (
+        "MEASURED"
+        if (gains.boundary_tag == "MEASURED" and gains.per_op_tag == "MEASURED")
+        else (
+            "ASSUMED"
+            if (gains.boundary_tag == "ASSUMED" or gains.per_op_tag == "ASSUMED")
+            else "DERIVED"
+        )
+    )
+    expected_gain_tag: ProvenanceTag = (
+        "MEASURED"
+        if (fusion_gain_tag == "MEASURED" and step_coverage_prior.tag == "MEASURED")
+        else (
+            "ASSUMED"
+            if (fusion_gain_tag == "ASSUMED" or step_coverage_prior.tag == "ASSUMED")
+            else "DERIVED"
+        )
     )
     e2e_tag: ProvenanceTag = "MEASURED" if is_e2e else "ASSUMED"
     e2e_band = (1.0, 1.0) if is_e2e else (0.0, 0.0)
@@ -1221,8 +1635,8 @@ def _build_provenance_metrics(
         (
             "gain_assumed_us",
             assumed_tag,
-            (gains.assumed_diff_us, assumed_gain_high_us),
-            gains.assumed_diff_us,
+            (assumed_gain_us, assumed_gain_high_us),
+            assumed_gain_us,
         ),
         (
             "compiler_proof_gain_us",
@@ -1250,13 +1664,13 @@ def _build_provenance_metrics(
         ),
         (
             "fusion_gain_max",
-            "DERIVED",
+            fusion_gain_tag,
             (fusion_gain_band[1], fusion_gain_band[2]),
             fusion_gain_band[0],
         ),
         (
             "expected_gain_max",
-            "DERIVED",
+            expected_gain_tag,
             (expected_gain_band[1], expected_gain_band[2]),
             expected_gain_band[0],
         ),
@@ -1305,9 +1719,9 @@ def _build_provenance_metrics(
             "step_floor_us",
             "us",
             "DERIVED",
-            f"roofline floor for scope={fastest.scope}",
-            (fastest.step_bound_us, gains.recommended_upper_us),
-            fastest.step_bound_us,
+            step_floor_src,
+            (e2e_step_floor_us, e2e_step_upper_us),
+            e2e_step_floor_us,
         ),
         (
             "step_coverage",
@@ -1382,6 +1796,7 @@ def _scope_sync_boundaries(
     workload: WorkloadSpec,
 ) -> int:
     """Return total boundary/tile sync events matching roofline upper fill/drain."""
+    dcp_ranks = effective_dcp(workload)
     has_any_collectives = (
         (scope_context.num_ar > 0 and scope_context.eff_tp > 1)
         or scope_context.a2a_time > 0
@@ -1390,8 +1805,8 @@ def _scope_sync_boundaries(
         or scope_context.dcp_hops > 0
         or (
             scope_context.local_attn_layers > 0
-            and workload.dcp > 1
-            and (workload.dcp & (workload.dcp - 1)) == 0
+            and dcp_ranks > 1
+            and (dcp_ranks & (dcp_ranks - 1)) == 0
             and workload.phase in FUSED_ELIGIBLE_PHASES
         )
     )
@@ -1432,6 +1847,7 @@ def _collective_hop_counts(
         else 0
     )
     a2a_factor_hops = a2a_hops if scope_context.eff_tp > 1 else 0
+    dcp_ranks = effective_dcp(workload)
     if scope_context.has_dsa:
         dcp_total_hops = (
             scope_context.dcp_post_attn_hops + scope_context.dcp_query_all_gather_hops
@@ -1439,22 +1855,28 @@ def _collective_hop_counts(
         dcp_factor_hops = dcp_total_hops if scope_context.eff_tp > 1 else 0
     elif (
         scope_context.local_attn_layers > 0
-        and workload.dcp > 1
-        and (workload.dcp & (workload.dcp - 1)) == 0
+        and dcp_ranks > 1
+        and (dcp_ranks & (dcp_ranks - 1)) == 0
         and workload.phase in FUSED_ELIGIBLE_PHASES
     ):
         dcp_total_hops = (
             scope_context.local_attn_layers
             * DCP_COLLECTIVES_PER_ATTN_LAYER
-            * round(log2(workload.dcp))
+            * round(log2(dcp_ranks))
         )
         dcp_factor_hops = dcp_total_hops
     else:
         dcp_total_hops = 0
         dcp_factor_hops = 0
+    pcp_total_hops = (
+        (scope_context.eff_pcp - 1) * scope_context.local_attn_layers
+        if scope_context.eff_pcp > 1 and scope_context.local_attn_layers > 0
+        else 0
+    )
+    pcp_factor_hops = pcp_total_hops if scope_context.eff_tp > 1 else 0
     pp_hops = 1 if workload.pp > 1 else 0
-    total_hops = ar_total_hops + a2a_hops + dcp_total_hops + pp_hops
-    factor_hops = ar_intra_hops + a2a_factor_hops + dcp_factor_hops
+    total_hops = ar_total_hops + a2a_hops + dcp_total_hops + pcp_total_hops + pp_hops
+    factor_hops = ar_intra_hops + a2a_factor_hops + dcp_factor_hops + pcp_factor_hops
     return total_hops, factor_hops
 
 
@@ -1495,13 +1917,15 @@ def _build_scope_assumptions(
             )
         )
     total_hops, factor_hops = _collective_hop_counts(scope_context, workload)
+    ar_total_hops = scope_context.num_ar * scope_context.ar_hops
+    unmeasured_hops = max(0, total_hops - (ar_total_hops if gains.ar_measured else 0))
     if (
-        not gains.collectives_measured
+        not gains.collectives_settled
         and collective_prior.tag == "ASSUMED"
-        and total_hops > 0
+        and unmeasured_hops > 0
     ):
         collective_sensitivity_us = round(
-            total_hops * max(0.0, collective_prior.hi_us - collective_prior.lo_us),
+            unmeasured_hops * max(0.0, collective_prior.hi_us - collective_prior.lo_us),
             ROUND_US_DECIMALS,
         )
         entries.append(
@@ -1544,7 +1968,8 @@ def _build_scope_assumptions(
         - _scope_sync_boundaries(fastest, scope_context, workload)
     )
     sync_sensitivity_us = round(
-        sync_delta * boundary_sync_factor * collective_prior.value_us, ROUND_US_DECIMALS
+        sync_delta * boundary_sync_factor * collective_prior.value_us,
+        ROUND_US_DECIMALS,
     )
     entries.append(
         _make_assumption(
@@ -1584,7 +2009,7 @@ def _build_eta_and_context_assumptions(inputs: _EvalInputs) -> list[dict[str, ob
     if (
         scope_context.eff_tp
         * workload.ep
-        * workload.dcp
+        * effective_dcp(workload)
         * workload.pp
         * effective_pcp(workload)
         > 1
@@ -1621,7 +2046,14 @@ def _build_eta_and_context_assumptions(inputs: _EvalInputs) -> list[dict[str, ob
             workload.context == 0,
             "context",
             scope_context.eff_ctx,
-            [float(workload.isl), float(workload.isl + workload.osl)],
+            [
+                float(workload.isl),
+                float(
+                    workload.isl
+                    if workload.phase == "prefill"
+                    else workload.isl + workload.osl
+                ),
+            ],
         ),
         (
             inputs.profile.dtype_source.startswith("default"),
@@ -1652,7 +2084,24 @@ def _build_gain_assumptions(
         inputs.effective_workload,
         inputs.priors.step_coverage,
     )
+    lat_mult, _ = _pp_e2e_factors(workload)
+    e2e_scale = (
+        gains.pp_totals["per_op"].e2e_bound_us
+        / max(STEP_DENOM_FLOOR_US, inputs.estimates[0].step_bound_us)
+        if gains.pp_totals is not None
+        else float(max(1, lat_mult))
+    )
     entries: list[dict[str, object]] = []
+    if gains.per_op_overlap_us > 0.0:
+        ovl_e2e = round(gains.per_op_overlap_us * e2e_scale, ROUND_US_DECIMALS)
+        entries.append(
+            _make_assumption(
+                "per_op_collective_overlap",
+                ovl_e2e,
+                [0.0, ovl_e2e],
+                ovl_e2e,
+            )
+        )
     if step_coverage_prior.tag == "ASSUMED":
         coverage_sensitivity_us = round(gains.boundary_band[0], ROUND_US_DECIMALS)
         entries.append(
@@ -1675,21 +2124,21 @@ def _build_gain_assumptions(
         )
     if not workload.host_head_explicit:
         measurements_data = inputs.measurements_data
+        break_even_e2e = round(
+            gains.break_even_host_head_us * e2e_scale, ROUND_US_DECIMALS
+        )
         head_hi = (
             round(measurements_data.host_head_p90_us, ROUND_US_DECIMALS)
             if measurements_data is not None
             and measurements_data.host_head_p90_us is not None
-            else round(gains.break_even_host_head_us, ROUND_US_DECIMALS)
-        )
-        host_head_sensitivity_us = round(
-            gains.break_even_host_head_us, ROUND_US_DECIMALS
+            else break_even_e2e
         )
         entries.append(
             _make_assumption(
                 "host_head_us",
                 0.0,
                 [0.0, max(0.0, head_hi)],
-                host_head_sensitivity_us,
+                break_even_e2e,
             )
         )
     return entries
@@ -1704,7 +2153,20 @@ def _build_assumptions(
     entries = _build_scope_assumptions(inputs, selection, gains)
     entries.extend(_build_gain_assumptions(inputs, gains))
     entries.extend(_build_eta_and_context_assumptions(inputs))
-    entries.sort(key=lambda item: float(str(item["sensitivity_us"])), reverse=True)
+    lat_mult, _ = _pp_e2e_factors(inputs.effective_workload)
+    scope_e2e_mult = (
+        gains.pp_totals[selection.fastest.scope].e2e_bound_us
+        / max(STEP_DENOM_FLOOR_US, selection.fastest.step_bound_us)
+        if gains.pp_totals is not None
+        else float(max(1, lat_mult))
+    )
+    entries.sort(
+        key=lambda item: (
+            float(str(item["sensitivity_us"]))
+            * (scope_e2e_mult if item.get("affects") == "scope" else 1.0)
+        ),
+        reverse=True,
+    )
     return entries
 
 
@@ -1747,12 +2209,22 @@ def _slower_baseline_clause(
     excluded: ScopeEstimate,
     modeled_us: float,
     measured_us: float | None,
+    *,
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
 ) -> str:
     """Describe which per_op baseline caused `excluded` to be filtered out."""
-    lost_modeled = excluded.step_achievable_us > modeled_us
-    lost_measured = (
-        measured_us is not None and excluded.step_achievable_us > measured_us
+    excluded_floor_us = (
+        pp_totals[excluded.scope].e2e_bound_us
+        if pp_totals is not None
+        else excluded.step_bound_us
     )
+    excluded_ach_us = (
+        pp_totals[excluded.scope].e2e_achievable_us
+        if pp_totals is not None
+        else excluded.step_achievable_us
+    )
+    lost_modeled = excluded_ach_us > modeled_us
+    lost_measured = measured_us is not None and excluded_ach_us > measured_us
     if lost_modeled and lost_measured and measured_us is not None:
         baseline = (
             f"modeled per_op estimate ({modeled_us:.1f} us) and "
@@ -1764,8 +2236,8 @@ def _slower_baseline_clause(
         baseline = f"modeled per_op estimate ({modeled_us:.1f} us)"
     return (
         f"; {excluded.scope} skipped despite lower floor "
-        f"({excluded.step_bound_us:.1f} us) because estimate "
-        f"({excluded.step_achievable_us:.1f} us) is slower than {baseline}"
+        f"({excluded_floor_us:.1f} us) because estimate "
+        f"({excluded_ach_us:.1f} us) is slower than {baseline}"
     )
 
 
@@ -1773,6 +2245,7 @@ def _format_advise_rationale(
     inputs: _EvalInputs,
     selection: _ScopeSelection,
     ridge_tokens: int,
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
 ) -> str:
     """Format concise rationale comparing best scope, runner-up, and upper flip."""
     if selection.divisibility_reasons:
@@ -1782,31 +2255,54 @@ def _format_advise_rationale(
     cap_gb = inputs.chip_spec.hbm_capacity_bytes / BYTES_PER_GB
     if not selection.hbm_fits:
         return f"Model+cache ({used_gb:.2f} GB) > HBM ({cap_gb:.2f} GB)"
+
+    def bound_us(est: ScopeEstimate) -> float:
+        """Return E2E lower bound when PP totals are present, else 1-stage."""
+        return (
+            pp_totals[est.scope].e2e_bound_us
+            if pp_totals is not None
+            else est.step_bound_us
+        )
+
+    def upper_us(est: ScopeEstimate) -> float:
+        """Return E2E upper bound when PP totals are present, else 1-stage."""
+        return (
+            pp_totals[est.scope].e2e_upper_us
+            if pp_totals is not None
+            else est.step_upper_us
+        )
+
     fastest = selection.fastest
-    parts = [f"{fastest.scope} ({fastest.step_bound_us:.1f} us)"]
+    fastest_bound = bound_us(fastest)
+    parts = [f"{fastest.scope} ({fastest_bound:.1f} us)"]
     runner_up = selection.runner_up
     if runner_up is not None:
-        delta_us = runner_up.step_bound_us - fastest.step_bound_us
-        pct = PERCENT_SCALE * delta_us / max(TIME_DENOM_FLOOR_S, fastest.step_bound_us)
+        runner_bound = bound_us(runner_up)
+        delta_us = runner_bound - fastest_bound
+        pct = PERCENT_SCALE * delta_us / max(TIME_DENOM_FLOOR_S, fastest_bound)
         parts.append(
-            f" vs runner-up {runner_up.scope} ({runner_up.step_bound_us:.1f} us, "
+            f" vs runner-up {runner_up.scope} ({runner_bound:.1f} us, "
             f"+{delta_us:.1f} us, {pct:.1f}%)"
         )
         if fastest.scope != "per_op" and runner_up.scope != "per_op":
-            parts.append(f"; per_op {inputs.estimates[0].step_bound_us:.1f} us")
+            parts.append(f"; per_op {bound_us(inputs.estimates[0]):.1f} us")
     if fastest.scope == "per_op":
         parts.append(f"; compute-bound at T={ridge_tokens}")
     if selection.upper_winner.scope != fastest.scope:
         upper = selection.upper_winner
-        parts.append(
-            f"; {upper.scope} wins at upper bound ({upper.step_upper_us:.1f} us)"
-        )
+        parts.append(f"; {upper.scope} wins at upper bound ({upper_us(upper):.1f} us)")
     if selection.filtered_lower_floor is not None:
+        modeled_per_op_ach = (
+            pp_totals["per_op"].e2e_achievable_us
+            if pp_totals is not None
+            else inputs.estimates[0].step_achievable_us
+        )
         parts.append(
             _slower_baseline_clause(
                 selection.filtered_lower_floor,
-                inputs.estimates[0].step_achievable_us,
+                modeled_per_op_ach,
                 selection.measured_per_op_us,
+                pp_totals=pp_totals,
             )
         )
     if fastest.support == "outside_core_limits":
@@ -1832,12 +2328,12 @@ def _apply_saturation_comparison(
     if preset is None or preset.saturation is None or workload.phase != "decode":
         return outcome
     current_layout = ParallelLayout(
-        tp=workload.tp,
+        tp=effective_tp(workload),
         ep=workload.ep,
         dp=workload.dp,
         pp=workload.pp,
-        dcp=workload.dcp,
-        pcp=workload.pcp,
+        dcp=effective_dcp(workload),
+        pcp=effective_pcp(workload),
         layer_groups=workload.layer_groups,
     )
     if current_layout.label() == preset.saturation.label():
@@ -1848,15 +2344,15 @@ def _apply_saturation_comparison(
         chip=inputs.chip_spec,
         base_workload=replace(
             workload,
-            batch=max(1, workload.batch // max(1, workload.dp)),
+            batch=max(1, ceil(workload.batch / max(1, workload.dp))),
             context=inputs.scope_context.eff_ctx,
+            per_op_step_us=None,
         ),
         measurements=inputs.measurements_data,
     )
     comp_verdict = str(comparison["verdict"])
     if workload.objective == "both" and comp_verdict.startswith("tie(objective_split:"):
         flags = (*flags, "objective_split")
-        verdict_str = comp_verdict
         rationale += f"; {comp_verdict}"
     elif workload.objective == "both" and comp_verdict == "not comparable":
         flags = (*flags, "layout_not_comparable")
@@ -1895,17 +2391,24 @@ def _apply_throughput_and_divisibility(
     flags = _resolve_flags(inputs, selection)
     measurements_data = inputs.measurements_data
     is_cal = _is_calibrated_trace(measurements_data)
+    has_measured_e2e_per_op = (
+        gains.per_op_tag == "MEASURED" and not gains.per_op_is_per_stage
+    )
     has_e2e = (
         measurements_data is not None
         and is_cal
         and measurements_data.step_time_us is not None
+        and _is_per_op_source_scope(measurements_data)
+        and not _is_per_stage_measurements(measurements_data)
     )
     confidence = (
         "validated_end_to_end"
-        if gains.per_op_tag == "MEASURED" or has_e2e
+        if has_measured_e2e_per_op or has_e2e
         else ("bounded" if is_cal else "prior_only")
     )
-    rationale = _format_advise_rationale(inputs, selection, ridge_tokens)
+    rationale = _format_advise_rationale(
+        inputs, selection, ridge_tokens, pp_totals=gains.pp_totals
+    )
 
     divisibility_reasons = selection.divisibility_reasons
     if divisibility_reasons:
@@ -2054,18 +2557,71 @@ def advise(
             plan_error=plan_error,
             measurements_data=measurements_data,
         )
-        if _recommended_rank_key(second) < _recommended_rank_key(first):
+        first_key = _recommended_rank_key(first)
+        second_key = _recommended_rank_key(second)
+        if second_key < first_key:
             return second
+        if second_key == first_key:
+            grouped_report = second if other_mode == "grouped_on_chip" else first
+            prefer_grouped = _prefer_grouped_on_report_tie(
+                profile_obj, chip_spec, workload, grouped_report
+            )
+            preferred_mode: MoEMode = (
+                "grouped_on_chip" if prefer_grouped else "masked_on_chip"
+            )
+            if other_mode == preferred_mode:
+                return second
     return first
+
+
+def _prefer_grouped_on_report_tie(
+    profile_obj: ModelProfile,
+    chip_spec: ChipSpec,
+    workload: WorkloadSpec,
+    grouped_report: AdvisorReport,
+) -> bool:
+    """Return whether exact unpinned MoE ties should select `grouped_on_chip`."""
+    eff_tp_ranks = effective_tp(workload)
+    ep_ranks = max(1, workload.ep)
+    ep_dp_ranks = max(1, ep_ranks // gcd(ep_ranks, eff_tp_ranks))
+    tie_scope: FusionScope = (
+        grouped_report.recommended_scope
+        if grouped_report.recommended_scope != "per_op"
+        else "single_layer"
+    )
+    if not can_group_moe_in_scope(
+        tie_scope, eff_tp_ranks, ep_dp_ranks, max_ici_slice_cores(chip_spec)
+    ):
+        return False
+    scope_est = next(
+        (item for item in grouped_report.scopes if item.scope == tie_scope), None
+    )
+    n_splits = scope_est.num_vmem_splits if scope_est is not None else 1
+    tokens_per_ep_group = (
+        ceil(grouped_report.active_tokens / max(1, n_splits)) * ep_dp_ranks
+    )
+    expert_dtype = profile_obj.expert_dtype or profile_obj.weight_dtype
+    return tokens_per_ep_group >= chip_spec.matmul_row_tile(expert_dtype)
 
 
 def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
     """Assemble final `AdvisorReport` from evaluated scope bounds and priors."""
-    per_op_baseline = _resolve_per_op_baseline(inputs)
+    pp_totals = _resolve_pp_totals(inputs)
+    per_op_baseline = _resolve_per_op_baseline(inputs, pp_totals=pp_totals)
     measured_per_op_us = (
-        per_op_baseline.band[0] if per_op_baseline.tag == "MEASURED" else None
+        (
+            per_op_baseline.raw_e2e_us
+            if pp_totals is not None
+            else per_op_baseline.raw_1stg_us
+        )
+        if per_op_baseline.tag == "MEASURED"
+        else None
     )
-    selection = _select_scopes(inputs, measured_per_op_us=measured_per_op_us)
+    selection = _select_scopes(
+        inputs,
+        measured_per_op_us=measured_per_op_us,
+        pp_totals=pp_totals,
+    )
     scope_context = inputs.scope_context
     fastest = selection.fastest
     ridge_flop_per_byte = scope_context.peak_w / scope_context.bw_hbm
@@ -2084,27 +2640,40 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
     asymptotic_intensity = _compute_asymptotic_intensity(
         inputs.effective_workload, scope_context, state_bytes
     )
-    flop_per_token = max(
-        1.0,
-        (scope_context.flops_dense + scope_context.flops_moe)
-        / max(1, scope_context.active_tokens),
+    full_weight_bytes = (
+        scope_context.w_static
+        + scope_context.local_moe_layers
+        * scope_context.experts_local
+        * scope_context.exp_bytes
+    )
+    dense_compute_s_per_tok = (
+        scope_context.weight_dense_flops_per_tok / scope_context.peak_w
+        if scope_context.peak_w > 0
+        else 0.0
+    )
+    moe_compute_s_per_tok = (
+        scope_context.weight_moe_flops_per_tok / scope_context.peak_e
+        if scope_context.peak_e > 0
+        else 0.0
     )
     ridge_tokens = max(
         1,
         ceil(
-            inputs.estimates[0].step_weight_gb
-            * BYTES_PER_GB
-            * ridge_flop_per_byte
-            / flop_per_token
+            (full_weight_bytes / max(1.0, scope_context.bw_hbm))
+            / max(1e-18, dense_compute_s_per_tok + moe_compute_s_per_tok)
         ),
     )
     recommended_moe_mode = _select_recommended_moe_mode(inputs, fastest)
 
-    gains = _compute_gains_and_throughput(inputs, selection, per_op_baseline)
+    gains = _compute_gains_and_throughput(
+        inputs, selection, per_op_baseline, pp_totals=pp_totals
+    )
     bundle = _apply_throughput_and_divisibility(inputs, selection, gains, ridge_tokens)
     core_support = bundle.recommended.support
     core_blockers = bundle.recommended.blockers
     core_ready = core_support == "within_core_limits"
+    lat_mult, _ = _pp_e2e_factors(inputs.effective_workload)
+    step_floor_kind = _step_floor_kind(inputs.effective_workload, lat_mult)
     return AdvisorReport(
         model=inputs.profile.name,
         chip=inputs.chip_spec.name,
@@ -2133,7 +2702,13 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         rationale=bundle.rationale,
         scopes=inputs.estimates,
         layout=format_effective_layout_label(inputs.effective_workload),
-        per_token_vmem_bytes=scope_context.per_token_fused_bytes,
+        per_token_vmem_bytes=scope_per_token_vmem_bytes(
+            "whole_step"
+            if bundle.recommended_scope == "per_op"
+            else bundle.recommended_scope,
+            scope_context,
+            inputs.effective_workload,
+        ),
         ridge_tokens=ridge_tokens,
         recommended_moe_mode=recommended_moe_mode,
         dma_buffers=inputs.effective_workload.dma_buffers,
@@ -2150,6 +2725,7 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         core_blockers=core_blockers,
         core_ready=core_ready,
         core_ready_scope=bundle.core_ready_scope,
+        step_floor_kind=step_floor_kind,
         measurements_source=format_measurements_source(inputs.measurements_data),
     )
 
@@ -2164,16 +2740,9 @@ def _evaluate_layout_row(
     """Evaluate one `ParallelLayout` for `compare_parallelism_candidates`."""
     per_replica_batch = max(1, template.batch)
     workload = replace(
-        template,
+        template.with_layout(layout, override_layer_groups=True),
         batch=per_replica_batch * layout.dp,
         isl=template.isl or template.context or WorkloadSpec().isl,
-        tp=layout.tp,
-        ep=layout.ep,
-        dp=layout.dp,
-        pp=layout.pp,
-        dcp=layout.dcp,
-        pcp=layout.pcp,
-        layer_groups=layout.layer_groups,
         objective="step",
     )
     report = advise(profile_obj, workload, chip_spec, measurements=measurements_data)
@@ -2182,7 +2751,7 @@ def _evaluate_layout_row(
     eff_pcp = effective_pcp(workload)
     mesh_cores = eff_tp * layout.dp * layout.pp * eff_pcp
     return {
-        "layout": layout.label(),
+        "layout": format_effective_layout_label(workload),
         "chips": max(1, ceil(mesh_cores / chip_spec.devices_per_chip)),
         "step_floor_us": float(report.metrics["step_floor_us"]["value"]),
         "throughput_tok_s_per_chip": float(
@@ -2261,8 +2830,18 @@ def compare_parallelism_candidates(
         return _comparison_dict(
             profile_obj.name, chip_spec.name, objective, ("", "", verdict), rows
         )
-    best_step = min(feasible, key=lambda row: row["step_floor_us"])
-    best_tp = max(feasible, key=lambda row: row["throughput_tok_s_per_chip"])
+    best_step = min(
+        feasible,
+        key=lambda row: (row["step_floor_us"], row["chips"], str(row["layout"])),
+    )
+    best_tp = min(
+        feasible,
+        key=lambda row: (
+            -float(row["throughput_tok_s_per_chip"]),
+            row["chips"],
+            str(row["layout"]),
+        ),
+    )
     equal_chips = len({row["chips"] for row in feasible}) == 1
     step_label, tp_label = (
         (best_step["layout"] if equal_chips else ""),
@@ -2331,7 +2910,10 @@ def _candidate_layer_partitions(
             )
         )
 
-    for count in EQUAL_SPLIT_GROUP_COUNTS:
+    candidate_counts = list(EQUAL_SPLIT_GROUP_COUNTS)
+    if workload.pp > 1:
+        candidate_counts.extend(workload.pp * k for k in EQUAL_SPLIT_GROUP_COUNTS)
+    for count in dict.fromkeys(candidate_counts):
         if count <= num_layers:
             base_size, rem = divmod(num_layers, count)
             groups = tuple(base_size + (1 if idx < rem else 0) for idx in range(count))
@@ -2349,6 +2931,120 @@ def _pct_gap(ref: float, candidate: float) -> float:
         if ref <= 0.0
         else round(PERCENT_SCALE * (ref - candidate) / ref, ROUND_US_DECIMALS)
     )
+
+
+def _scale_pp_lg_est(
+    model_profile: ModelProfile,
+    eval_res: _EvaluatedScopes,
+    chip_spec: ChipSpec,
+    scope: FusionScope,
+    measurements_data: MeasurementsData | None,
+) -> ScopeEstimate:
+    """Return `scope` estimate scaled to StagePlan E2E latency when `pp > 1`."""
+    est = next(e for e in eval_res.estimates if e.scope == scope)
+    if eval_res.eval_workload.pp <= 1:
+        return est
+    pp_tot = evaluate_pipeline_stage_totals(
+        model_profile,
+        eval_res.eval_workload,
+        chip_spec,
+        eval_res.estimates,
+        (eval_res.scope_context.launch_gap_upper_us, measurements_data),
+    )[scope]
+    return replace(
+        est,
+        step_bound_us=_round2(pp_tot.e2e_bound_us),
+        step_achievable_us=_round2(pp_tot.e2e_achievable_us),
+        step_upper_us=_round2(pp_tot.e2e_upper_us),
+    )
+
+
+def _evaluate_layer_group_partition(
+    model_profile: ModelProfile,
+    chip_spec: ChipSpec,
+    effective_workload: WorkloadSpec,
+    measurements_data: MeasurementsData | None,
+    part_cfg: tuple[tuple[int, ...], bool, bool],
+) -> tuple[ScopeEstimate, bool, MoEMode]:
+    """Evaluate one layer partition across admissible MoE modes and break exact ties."""
+    groups, mesh_valid, search_modes = part_cfg
+    eff_tp_ranks = effective_tp(effective_workload)
+    ep_ranks = max(1, effective_workload.ep)
+    ep_dp_ranks = max(1, ep_ranks // gcd(ep_ranks, eff_tp_ranks))
+    max_ici_cores = max_ici_slice_cores(chip_spec)
+    has_moe = model_profile.num_moe_layers > 0 and model_profile.num_experts > 0
+    if search_modes:
+        modes_to_try: tuple[MoEMode, ...] = (
+            SEARCHED_MOE_MODES
+            if can_group_moe_in_scope(
+                "layer_group", eff_tp_ranks, ep_dp_ranks, max_ici_cores
+            )
+            else ("masked_on_chip",)
+        )
+    else:
+        modes_to_try = (effective_workload.moe_mode,)
+    best_choice: tuple[ScopeEstimate, bool, MoEMode] | None = None
+    best_rank: tuple[int, float, float] | None = None
+    for idx, cand_mode in enumerate(modes_to_try):
+        cand_workload = replace(
+            effective_workload,
+            layer_groups=groups,
+            objective="step",
+            moe_mode=cand_mode,
+        )
+        cand_eval = _evaluate_scopes_with_context(
+            model_profile,
+            cand_workload,
+            chip_spec,
+            measurements=measurements_data,
+        )
+        layer_group_estimate = _scale_pp_lg_est(
+            model_profile, cand_eval, chip_spec, "layer_group", measurements_data
+        )
+        cand_resolved_mode: MoEMode = (
+            effective_moe_mode_for_scope(
+                "layer_group",
+                cand_workload,
+                eff_tp_ranks,
+                ep_dp_ranks,
+                max_ici_cores,
+            )
+            if has_moe
+            else "dense_mlp"
+        )
+        cand_feasible = (
+            mesh_valid
+            and (cand_eval.scope_context.hbm_used <= chip_spec.hbm_capacity_bytes)
+            and layer_group_estimate.feasible
+        )
+        cand_rank = (
+            0 if cand_feasible else 1,
+            layer_group_estimate.step_bound_us,
+            layer_group_estimate.step_achievable_us,
+        )
+        if idx == 0 or best_rank is None:
+            best_rank = cand_rank
+            best_choice = (layer_group_estimate, cand_feasible, cand_resolved_mode)
+            continue
+        sc = cand_eval.scope_context
+        prefer_grouped = (
+            cand_mode == "grouped_on_chip"
+            and can_group_moe_in_scope(
+                "layer_group", sc.eff_tp, sc.ep_dp, sc.max_ici_cores
+            )
+            and ceil(sc.active_tokens / max(1, layer_group_estimate.num_vmem_splits))
+            * sc.ep_dp
+            >= chip_spec.matmul_row_tile(
+                model_profile.expert_dtype or model_profile.weight_dtype
+            )
+        )
+        if cand_rank < best_rank or (cand_rank == best_rank and prefer_grouped):
+            best_rank = cand_rank
+            best_choice = (layer_group_estimate, cand_feasible, cand_resolved_mode)
+    if best_choice is None:
+        msg = "No layer-group partition evaluated"
+        raise ValueError(msg)
+    return best_choice
 
 
 def search_layer_groups(
@@ -2391,34 +3087,28 @@ def search_layer_groups(
         chip_spec,
         measurements=measurements_data,
     )
-    per_op_estimate = next(
-        estimate for estimate in base_eval.estimates if estimate.scope == "per_op"
+    per_op_estimate = _scale_pp_lg_est(
+        model_profile, base_eval, chip_spec, "per_op", measurements_data
     )
-    layout_label = ParallelLayout(
-        tp=effective_workload.tp,
-        ep=effective_workload.ep,
-        dp=effective_workload.dp,
-        pp=effective_workload.pp,
-        dcp=effective_workload.dcp,
-        pcp=effective_workload.pcp,
-    ).label()
+    layout_label = format_effective_layout_label(effective_workload)
+    search_modes = (
+        not effective_workload.moe_mode_explicit
+        and model_profile.num_moe_layers > 0
+        and model_profile.num_experts > 0
+        and effective_workload.moe_mode in SEARCHED_MOE_MODES
+    )
     candidates: list[LayerGroupCandidate] = []
     for label, groups, is_listed in partitions:
-        cand_eval = _evaluate_scopes_with_context(
+        (
+            layer_group_estimate,
+            cand_feasible,
+            cand_moe_mode,
+        ) = _evaluate_layer_group_partition(
             model_profile,
-            replace(effective_workload, layer_groups=groups, objective="step"),
             chip_spec,
-            measurements=measurements_data,
-        )
-        layer_group_estimate = next(
-            estimate
-            for estimate in cand_eval.estimates
-            if estimate.scope == "layer_group"
-        )
-        cand_feasible = (
-            mesh_valid
-            and (cand_eval.scope_context.hbm_used <= chip_spec.hbm_capacity_bytes)
-            and layer_group_estimate.feasible
+            effective_workload,
+            measurements_data,
+            (groups, mesh_valid, search_modes),
         )
         candidates.append(
             LayerGroupCandidate(
@@ -2432,14 +3122,31 @@ def search_layer_groups(
                 step_achievable_us=layer_group_estimate.step_achievable_us,
                 step_upper_us=layer_group_estimate.step_upper_us,
                 is_listed=is_listed,
+                moe_mode=cand_moe_mode,
             )
         )
     ordered = tuple(
-        sorted(candidates, key=lambda item: (item.num_groups, item.step_bound_us))
+        sorted(
+            candidates,
+            key=lambda item: (
+                item.num_groups,
+                item.step_bound_us,
+                0 if item.is_listed else 1,
+                item.label,
+            ),
+        )
     )
     feasible = [item for item in ordered if item.feasible]
     best = (
-        min(feasible, key=lambda item: (item.step_bound_us, item.num_groups))
+        min(
+            feasible,
+            key=lambda item: (
+                item.step_bound_us,
+                item.num_groups,
+                0 if item.is_listed else 1,
+                item.label,
+            ),
+        )
         if feasible
         else None
     )

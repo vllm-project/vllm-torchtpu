@@ -43,15 +43,35 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
     - Clearing Tier-1 evicts all earlier eager (`DEFER_AND_FUSE`) programs in the process. Each evicted eager program reloads from Tier-2 or Tier-3 on its next use — **which can occur on a live serving step** — or recompiles from scratch if both Tier-2 and Tier-3 are disabled.
     - Measured on 8-chip `tpu7x` serving `Qwen/Qwen3.5-397B-A17B-FP8`: steady-state host `Pss_Anon` drops from `224.8 GiB` to `210.8 GiB` (`-14.0 GiB`, `531 s` to `540 s` `KV-ready -> /health`) on `PCP=8` Prefill and from `276.6 GiB` to `262.9 GiB` (`-13.8 GiB`, `421 s` to `425 s`) on `DP=8` Decode with Tier-2 disabled (`-27.8 GiB` combined across 1P1D), and from `55.2 GiB` to `53.2 GiB` (`-2.0 GiB` host, `-1.2 GiB` max worker, `627 s` to `638 s`) at `TP=2, DP=4, EP=8, MTP=3` (`41.5 GiB` to `39.8 GiB`, `-1.7 GiB` host, `-1.6 GiB` max worker without MTP) with Tier-2 enabled.
 
-## Multi-host Expert Parallelism
+## Device Placement (Multi-host EP and Single-rank Pallas)
 
-Programs built over the expert-parallel (EP) mesh, such as the fused EP MoE kernel, have the EP device placement compiled in: which TPU device each EP rank runs on. On a multi-host slice this placement can change between two starts of the same deployment, because the host that runs EP ranks 0-7 does not always hold the lowest device ids. The compile cache key includes the placement, so a program compiled for one placement is never reused under another one.
+Programs built over an expert-parallel (EP) mesh or single-rank Pallas mesh—such as the fused EP MoE kernel and `fused_moe_decode`—have the TPU device placement compiled in (the mesh's `DeviceAssignment`, plus expert relabelling and token replica groups for multi-rank EP). The compile cache key (`ep_device_placement_key`) includes this placement, so a program compiled for one placement is never reused under another one:
+
+- **Multi-host EP**: on a multi-host slice the placement can change between starts of the same deployment, because the host that runs EP ranks 0-7 does not always hold the lowest device ids.
+- **Single-rank Pallas (`TP=1` on TPU v7x)**: independent single-core workers on even TensorCores (`PJRT` device id `0`) and odd TensorCores (`PJRT` device id `1`) embed their local device id in the compiled executable; replaying a device-0 executable on device 1 fails at enqueue (`local device count is 0`).
 
 What this costs an operator:
 
 - **Cold start per new placement**: a start with a placement the cache has not seen compiles from scratch. For DeepSeek-V4-Pro on a 2-host v7x-16 slice, that is about 20 minutes of compilation instead of under 2 minutes.
 - **Disk**: each placement gets its own cache directory, so the cache grows with every placement seen. A slice with H hosts can have up to H! placements: 2 on a 2-host slice, 24 on a 4-host slice.
-- **Single host**: the placement on one host does not change between starts, so it compiles once.
+- **Single host**: for multi-rank EP on one host, the placement does not change between starts, so it compiles once. For independent `TP=1` engines sharing `VLLM_CACHE_ROOT` on TPU v7x with `FUSED_MOE_DECODE_KERNEL=1`, even cores (device id `0`) and odd cores (device id `1`) each get their own cache directory and compile once each (2 cache directories per host).
+
+## Compiled helper functions and the `tpu_compile` section
+
+Besides the model forward, the runner calls many small compiled programs every step: logits selection, sampling, rejection sampling, the MTP drafter's helpers, state copies. Each is a plain function compiled with `tpu_compile` (`src/vllm_torchtpu/compilation/decorators.py`), which calls `torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)` and wraps the result. The runner's logits, sampling, logprobs, placeholder-substitution and rejection-sampling helpers use `helper_compile(name)` (`src/vllm_torchtpu/compilation/helper_cache.py`), which calls `tpu_compile` with the helper cache's backend (`helper_compile_cache`, above) in place of `"tpu"`. The `tpu_compile` section of `--additional-config` changes how those functions are called:
+
+| Option | Default | Effect when `true` |
+|---|---|---|
+| `fast_compiled_call` | `false` | Once a function has a compiled entry, each call checks the entries' Dynamo guards against its arguments and calls the matching entry's code directly, skipping Dynamo's per-call frame evaluation. A call that no entry accepts goes through Dynamo, which compiles a new entry if needed. The compiled programs and their guards are the same as with the option off. |
+
+```bash
+vllm serve <model> --additional-config '{"tpu_compile": {"fast_compiled_call": true}}'
+```
+
+- **When it applies**: each TPU worker arms the option when it is built, before any compiled function runs. `TpuPlatform.check_and_update_config` refuses a malformed section (an unknown key, or a value that is not a JSON boolean) at startup.
+- **Compile-cache key**: the section is part of `VllmConfig.compile_factors()`, whose hash keys vLLM's AOT compile cache, its piecewise cache directory and the helper cache's `tpu_helper_cache/<hash>` directory under `VLLM_CACHE_ROOT`; only the diagnostics keys in `runner.utils.HASH_IGNORED_ADDITIONAL_CONFIG_KEYS` are left out. A start with the option set the other way does not reuse those artifacts.
+- **Calls that still go through Dynamo**: every call of a function whose signature takes `*args` or `**kwargs`, and any call under a non-default `torch.compiler.set_stance` or inside another compiled function. With `TORCHDYNAMO_DISABLE=1` the decorator returns the plain function, so nothing is compiled or dispatched.
+- **Logs**: with the option on, each worker logs `tpu_compile: fast_compiled_call=True` at startup, `fast_compiled_call: first direct dispatch of <function>` once per function, and `fast_compiled_call: fast=<n> slow=<n>` (direct calls and calls through Dynamo, over the whole process) every 20,000 calls.
 
 ## Compilation Debugging & Telemetry
 

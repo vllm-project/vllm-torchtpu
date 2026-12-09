@@ -19,7 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
@@ -72,6 +72,10 @@ def resolve_silu_bf16(activation: str, enabled: bool) -> str:
 def get_fused_moe_activation(activation, moe_config) -> str:
     """Encode vLLM's activation config for the Pallas GMM kernel."""
     activation = resolve_activation_name(activation)
+    if activation == "swiglustep":
+        limit = moe_config.swiglu_limit
+        assert limit is not None, "swiglustep requires swiglu_limit"
+        return f"swiglustep:{limit}"
     if activation != "situ":
         return activation
 
