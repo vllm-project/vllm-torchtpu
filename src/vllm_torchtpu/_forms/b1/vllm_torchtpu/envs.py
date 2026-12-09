@@ -520,6 +520,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_MIN_LIVE: int = 33
     VLLM_TPU_W0_PROGRAM_32: str = ""
     VLLM_TPU_W0_MIN_LIVE_32: int = 8
+    VLLM_TPU_W0_OPERAND_GUARD: int = 0
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3482,6 +3483,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # q38 W0: the fewest live requests of a 32-slot program step, 1 to 32;
     # unset: 8.
     "VLLM_TPU_W0_MIN_LIVE_32": env_int("VLLM_TPU_W0_MIN_LIVE_32", 8),
+    # q38 W0: before a 32-slot served step of at most this many live requests,
+    # every rank reads back the forward-context tensors the device fill reads,
+    # checks their block-table entries against its host rows and agrees a
+    # digest of them with the other ranks; a mismatch leaves the step to stock
+    # on every rank (counted; W0 stays on). 0: off.
+    "VLLM_TPU_W0_OPERAND_GUARD": env_int("VLLM_TPU_W0_OPERAND_GUARD", 0),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

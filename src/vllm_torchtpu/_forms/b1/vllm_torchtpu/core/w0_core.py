@@ -99,6 +99,9 @@ class W0Report:
     faults: dict = dataclasses.field(default_factory=dict)
     lines: tuple = ()
     capacity: dict | None = None
+    # Why every rank left the flagged step to stock by a check that keeps W0
+    # on (the operand guard), None otherwise.
+    declined: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -337,7 +340,9 @@ class Core:
         elif rep.faults:
             faults = rep.faults
         else:
-            if not rep.ran:
+            if not rep.ran and rep.declined:
+                self._note(self._label(f"declined:{rep.declined}", flag[2]))
+            elif not rep.ran:
                 self.turn_off(
                     f"{kind} step {seq} did not run on the ranks; stock served it"
                 )

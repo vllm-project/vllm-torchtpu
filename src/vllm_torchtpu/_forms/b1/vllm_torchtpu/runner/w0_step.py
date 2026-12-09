@@ -91,7 +91,7 @@ from torch import nn
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import w0_check, w0_ring, w0_standin, w0_tables
+from vllm_torchtpu.runner import w0_check, w0_guard, w0_ring, w0_standin, w0_tables
 from vllm_torchtpu.runner.w0_check import Schedule
 
 logger = init_logger(__name__)
@@ -1414,6 +1414,8 @@ class ReportState:
     # {program request slots: the core's capacity description}.
     capacity: dict | None = None
     summary_cpu: Any = None
+    # Why every rank left the flagged step to stock with W0 kept on.
+    declined: str | None = None
 
     def start_copy(self) -> None:
         if self.summary is not None:
@@ -1432,7 +1434,13 @@ class ReportState:
         for line in lines:
             logger.warning("q38 W0 %s", line)
         return W0Report(
-            self.seq, self.ran, self.armed, faults, tuple(lines), self.capacity
+            self.seq,
+            self.ran,
+            self.armed,
+            faults,
+            tuple(lines),
+            self.capacity,
+            self.declined,
         )
 
 
@@ -1564,6 +1572,10 @@ class W0:
     # The operands of the program bound first in the process: equal packed
     # weights and bind operands are its tensors (``w0_operands.bind``).
     share: Any = None
+    # The operand guard's state (``w0_guard``, made at its first step) and
+    # why every rank left the last flagged step to stock with W0 kept on.
+    guard: Any = None
+    declined: str | None = None
 
     @property
     def reports(self) -> bool:
@@ -2818,9 +2830,25 @@ class W0:
         """A "serve" step: the step model alone, with no rank-local refusal,
         host collective, host table, watch push or read-back (S2); its
         gathered summary goes to rank 0's report (S3)."""
+        ring = w0_ring.RING
+        limit = envs.VLLM_TPU_W0_OPERAND_GUARD
+        if (
+            limit
+            and self.slots is not None
+            and self.slots < _MAX_REQS
+            and d.num_reqs <= limit
+        ):
+            if self.guard is None:
+                self.guard = w0_guard.Guard()
+            why = w0_guard.run(self, d, kw)
+            if why is not None:
+                self.declined = "operands"
+                if ring is not None:
+                    ring.record(self, d, declined=why)
+                self._count(d.phase, "stock:operands")
+                return False, None
         self.program_steps += 1
         plant = self.fault if self.fault_step == self.served + 1 else self.plant_off
-        ring = w0_ring.RING
         if ring is not None:
             ring.record(self, d)
         outs = self._step(
@@ -2891,6 +2919,7 @@ class W0:
         None on every other rank. The capacity constants ride the first."""
         seq, ran = self.last
         summary, self.summary = self.summary, None
+        declined, self.declined = self.declined, None
         self.last = (None, False)
         if _rank(self.tp) > 0 or not runner.__dict__.get("warmup_done", False):
             return None
@@ -2899,7 +2928,9 @@ class W0:
             self.capacity_sent = True
             if self.capacity_desc is not None:
                 cap = {self.slots or _MAX_REQS: self.capacity_desc}
-        return ReportState(self, seq, ran, self.armed_state(), summary, cap)
+        return ReportState(
+            self, seq, ran, self.armed_state(), summary, cap, declined=declined
+        )
 
     def summary_faults(self, seq, rows: np.ndarray) -> tuple[dict, list]:
         """Rank 0's reading of a served step's gathered summary, the watch's

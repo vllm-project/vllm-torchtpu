@@ -107,7 +107,7 @@ class StepRing:
         self.landings: collections.deque = collections.deque(maxlen=LANDING_EVENTS)
         self.dumps = 0
 
-    def record(self, w0: Any, d: Any) -> None:
+    def record(self, w0: Any, d: Any, declined: str | None = None) -> None:
         runner = w0._runner
         flags = {}
         for name, *_ in w0.program.reset_flags or ():
@@ -127,8 +127,14 @@ class StepRing:
                 "ctx": [int(c) for c in d.ctx],
                 "block_tables": block_tables(runner, int(d.num_reqs)),
                 "flags": flags,
+                # The operand guard's reading of this step (w0_guard), and
+                # why it left the step to stock; None where it did not run.
+                "guard": None if w0.guard is None else w0.guard.last,
+                "declined": declined,
             }
         )
+        if w0.guard is not None:
+            w0.guard.last = None
 
     def after_dispatch(self) -> None:
         """Issues the host copies of the last record's flag words (after the
