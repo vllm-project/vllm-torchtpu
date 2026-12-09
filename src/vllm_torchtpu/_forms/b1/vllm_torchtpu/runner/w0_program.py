@@ -124,7 +124,7 @@ ROW_OUTPUTS = {
 }
 # The serving counters a step returns (Compare's rows_io.FIN / EXMETA, from
 # v2-cmp-qsainside c7704f247; Flash Ruling 131 L615, L616): name -> role.
-COUNTER_OUTPUTS = {"ex.fin": "rowfinite", "ex.meta": "meta"}
+COUNTER_OUTPUTS = {"ex.fin": "rowfinite", "ex.meta": "meta", "ex.ent": "entry"}
 TORCH_DTYPES = {
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
@@ -365,6 +365,7 @@ class StepServeProgram:
     rank_order: tuple[int, ...] | None = None
     fill_export: FillExport | None = None
     fin_entry: int | None = None
+    entry_role = "rowfinite"
 
     @classmethod
     def load(
@@ -559,6 +560,9 @@ class StepServeProgram:
             # entries, the most sorted rows a layer took, the over-cap OR.
             "ex.fin": ((b.rows, 128), torch.int32),
             "ex.meta": ((8, 128), torch.int32),
+            # ex.ent: a program from the token ids, the entry flags apart from
+            # ex.fin (counter_caps fin_entry names its lane).
+            "ex.ent": ((b.rows, 128), torch.int32),
         }
         outputs = tuple(
             wi.OutputSlot(n, shapes[n][0], shapes[n][1], roles[n]) for n in want
@@ -578,7 +582,15 @@ class StepServeProgram:
         self.marker = marker_of((self.side or {}).get(META_CAPS_KEY))
         self.fill_over = fill_over_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
-        self.fin_entry = fin_entry_of((self.side or {}).get(COUNTER_CAPS_KEY))
+        self.fin_entry, entry_out = fin_entry_of(
+            (self.side or {}).get(COUNTER_CAPS_KEY)
+        )
+        self.entry_role = roles[entry_out] if entry_out in roles else "rowfinite"
+        if self.fin_entry is not None and entry_out not in want:
+            raise W0ProgramError(
+                f"the sidecar's fin_entry names {entry_out}, which the call does not "
+                f"return ({want})"
+            )
         self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
         if self.side is not None and "ex.fin" in want and self.fin_live is None:
             raise W0ProgramError(
@@ -1348,9 +1360,10 @@ FIN_LIVE_KEY = "fin_live"
 RESET_FLAGS_KEY = "reset_flags"
 FIN_LIVE_FORMS = ("live_mask", "live_count")
 # The sidecar's counter lanes past ex.fin's live form: {"fin_entry": {"form":
-# "entry_rows", "lane": n}}: lane n of row r is 1 where row r's layer-1 entry
-# streams hold a non-finite value, 0 elsewhere (pad rows 0; a program from the
-# token ids, the summary's entry judgement).
+# "entry_rows", "lane": n[, "output": "ex.ent"]}}: lane n of row r of ex.fin
+# (or of the returned output it names) is 1 where row r's layer-1
+# entry streams hold a non-finite value, 0 elsewhere (pad rows 0; a program
+# from the token ids, the summary's entry judgement).
 COUNTER_CAPS_KEY = "counter_caps"
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
@@ -1918,17 +1931,18 @@ def fin_live_of(spec: dict | None):
     return FinLive(lane=int(spec.get("lane", 1)), form=form)
 
 
-def fin_entry_of(caps: dict | None) -> int | None:
-    """The ex.fin lane of the entry flags from the sidecar's
-    ``COUNTER_CAPS_KEY``, None without one; another form refuses."""
+def fin_entry_of(caps: dict | None) -> tuple[int | None, str]:
+    """(the lane of the entry flags, the output holding them: ex.fin unless
+    the sidecar's ``COUNTER_CAPS_KEY`` names another) from its fin_entry;
+    (None, "ex.fin") without one; another form refuses."""
     spec = (caps or {}).get("fin_entry")
     if not spec:
-        return None
+        return None, "ex.fin"
     if spec.get("form") != "entry_rows":
         raise W0ProgramError(
             f"the sidecar's fin_entry form {spec.get('form')!r} is not known"
         )
-    return int(spec["lane"])
+    return int(spec["lane"]), str(spec.get("output") or "ex.fin")
 
 
 def derived_in_place(side: dict | None) -> tuple[tuple[str, str], ...] | None:

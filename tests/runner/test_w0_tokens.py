@@ -415,6 +415,38 @@ def test_summary_judges_rows_by_the_programs_entry_lane():
     assert int(_summary(fin, 12)[w0_step.S_FIN]) == 1
 
 
+def test_summary_reads_entry_flags_returned_apart_from_ex_fin():
+    fin = torch.zeros(16, 128, dtype=torch.int32)
+    ent = torch.zeros(16, 128, dtype=torch.int32)
+    ent[[0, 4, 8], 0] = 1
+    x = w0_step.entry_flags(ent, 0)
+    out = w0_step.serve_summary(
+        None,
+        fin,
+        x,
+        torch.tensor([12], dtype=torch.int32),
+        torch.zeros(4, dtype=torch.int32),
+        None,
+        window=4,
+        fin_entry=0,
+        ent=ent,
+    )
+    assert int(out[w0_step.S_INVALID]) == 1 and int(out[w0_step.S_FIN]) == 0
+    ent[13, 0] = 1
+    out = w0_step.serve_summary(
+        None,
+        fin,
+        w0_step.entry_flags(ent, 0),
+        torch.tensor([12], dtype=torch.int32),
+        torch.zeros(4, dtype=torch.int32),
+        None,
+        window=4,
+        fin_entry=0,
+        ent=ent,
+    )
+    assert int(out[w0_step.S_FIN]) == 1
+
+
 def test_entry_flags_mark_flagged_rows_non_finite():
     fin = torch.zeros(4, 128, dtype=torch.int32)
     fin[2, 2] = 1
@@ -524,8 +556,13 @@ def test_experts_bound_by_their_model_layer():
 
 
 def test_fin_entry_from_the_counter_caps():
-    assert wp.fin_entry_of(None) is None
-    assert wp.fin_entry_of({"fin_entry": {"form": "entry_rows", "lane": 2}}) == 2
+    assert wp.fin_entry_of(None) == (None, "ex.fin")
+    assert wp.fin_entry_of({"fin_entry": {"form": "entry_rows", "lane": 2}}) == (
+        2,
+        "ex.fin",
+    )
+    caps = {"fin_entry": {"form": "entry_rows", "output": "ex.ent", "lane": 0}}
+    assert wp.fin_entry_of(caps) == (0, "ex.ent")
     with pytest.raises(wp.W0ProgramError, match="fin_entry form"):
         wp.fin_entry_of({"fin_entry": {"form": "other", "lane": 2}})
 

@@ -727,14 +727,24 @@ def entry_flags(fin: torch.Tensor, lane: int) -> torch.Tensor:
 
 
 def serve_summary(
-    meta, fin, x, live_rows, plant, fin_live=None, *, window: int, fin_entry=None
+    meta,
+    fin,
+    x,
+    live_rows,
+    plant,
+    fin_live=None,
+    *,
+    window: int,
+    fin_entry=None,
+    ent=None,
 ) -> torch.Tensor:
     """This rank's fault summary of a step (``SUMMARY_LANES``), on the device:
     reductions and elementwise selects only, so the graph is the same on every
     rank and for every plant value. ``live_rows`` is int32[1]; a judged row is
     a live row of a request (``window`` rows) none of whose live rows holds a
     non-finite entry stream (``x``; for a program from the token ids its
-    ex.fin entry lane ``fin_entry`` as ``entry_flags``): a request's later
+    entry lane ``fin_entry`` of ``ent``, ex.fin where None, as
+    ``entry_flags``): a request's later
     rows read its earlier rows' keys and values, so a request holding one is
     left out whole, as on a shadow step (Flash Ruling 210 L968,
     ``w0_check.step_inputs``). An entry lane word other than 0 or 1, or a
@@ -775,8 +785,9 @@ def serve_summary(
             else:
                 bad = bad | (col != lv.to(col.dtype)).any()
         if fin_entry is not None:
-            ent = f[:n, fin_entry]
-            bad = bad | ((ent != 0) & (ent != 1)).any() | ((ent != 0) & ~lv).any()
+            e = f if ent is None else ent.reshape(ent.shape[0], -1)
+            e = e[:n, fin_entry]
+            bad = bad | ((e != 0) & (e != 1)).any() | ((e != 0) & ~lv).any()
         fin_bad = bad.reshape(1).to(i32)
     out = torch.cat(
         [head, fin_bad, nonfinite, flagged_live, zero, zero, (n_judged == 0).to(i32)]
@@ -879,7 +890,8 @@ def _step_model_cls():
                 self, w0, entry, tables, plant, sink, host_pack, update_rows_
             )
             got = dict(zip(w0.other_roles, others))
-            x = entry_flags(got["rowfinite"], w0.fin_entry) if w0.token_form else entry
+            ent = got.get(w0.entry_role) if w0.token_form else None
+            x = entry_flags(ent, w0.fin_entry) if w0.token_form else entry
             summary = serve_summary(
                 got.get("meta"),
                 got.get("rowfinite"),
@@ -889,6 +901,7 @@ def _step_model_cls():
                 w0.watch.fin_live,
                 window=w0.k + 1,
                 fin_entry=w0.fin_entry if w0.token_form else None,
+                ent=ent if w0.entry_role != "rowfinite" else None,
             )
             return (mixed, streams, x, rows, *others, gather_summary(summary))
 
@@ -1428,6 +1441,9 @@ def ple_spans(
     history row w) for a live request's positive page, page -1 elsewhere (a
     page <= 0 is written by nobody)."""
     pages = ckpt[:requests, :window].to(torch.int32)
+    pages = torch.nn.functional.pad(
+        pages, (0, window - pages.shape[1], 0, requests - pages.shape[0])
+    )
     req = torch.arange(requests, dtype=torch.int32, device=pages.device)[:, None]
     pages = torch.where((req < live) & (pages > 0), pages, -1)
     h = first.shape[0]
@@ -1757,6 +1773,7 @@ class W0:
     # lane and the shadow steps' PLE checkpoint save set (``PleSave``).
     token_form: bool = False
     fin_entry: int | None = None
+    entry_role: str = "rowfinite"
     ple: Any = None
     # The cut key's drafts part (runner/w0_drafts.py ``DraftsProgram``), its
     # bound operands and op, None without one; the served step whose drafts
@@ -2304,7 +2321,8 @@ class W0:
             if self.host_pack is None
             else (len(self.host_pack.entries), self.host_pack.words),
             "from the token ids (layers 0-47; emb_tokens, ple_ids, in place "
-            f"{sorted(self.ops.inplace)}, ex.fin entry lane {self.fin_entry}, PLE "
+            f"{sorted(self.ops.inplace)}, entry lane {self.fin_entry} of "
+            f"{self.entry_role}, PLE "
             f"checkpoint spans {self.ple_stream_rows} rows at {self.ple_first})"
             if self.token_form
             else "from layer 1's streams",
@@ -2510,7 +2528,7 @@ class W0:
         ple = backbone.layers[FIRST_LAYER].ple
         why = []
         if program.fin_entry is None:
-            why.append("the program states no ex.fin entry lane (fin_entry)")
+            why.append("the program states no entry lane (fin_entry)")
         if backbone.host_ple_index is not None:
             why.append(f"host PLE on layer {backbone.host_ple_index}")
         if getattr(ple, "_cs", None) is None:
@@ -2537,6 +2555,7 @@ class W0:
             for w in range(int(ple.conv_state_len))
         )
         self.fin_entry = program.fin_entry
+        self.entry_role = program.entry_role
         self.ple_prefix = ple.prefix
         self.schedule = dataclasses.replace(
             self.schedule, kinds=w0_check.TOKEN_PLANT_KINDS

@@ -81,6 +81,10 @@ Output roles:
                  most entries and sorted rows a layer took
     rowfinite    the live rows rowfinite selected out of the step (Compare's
                  ex.fin [rows, 128], lane 0 a flag a row; L616)
+    entry        a program from the token ids: ex.ent [rows, 128], the lane
+                 ``Program.fin_entry`` names 1 on each row whose layer-1
+                 entry streams are non-finite (where the program returns the
+                 flags apart from ex.fin)
     word         any other output (a small word that keeps the call live, a
                  per-span digest)
 
@@ -149,7 +153,7 @@ FILL_FORWARD = "forward"
 # constants: the rotary rows and the KV scales (``Program.bind_arrays``).
 FORWARD_INPUTS = ("ctx", "pairs", "keys", "rings")
 BIND_INPUTS = ("rope", "scales")
-OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "meta", "rowfinite", "word")
+OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "meta", "rowfinite", "entry", "word")
 ROW_OUTPUT_ROLES = ("out_streams", "out_mixed", "sink")
 # The engine's unified KV pool: f8e4m3fn [pages, page tokens, 1, 4, 256].
 POOL_PAGE = (512, 1, 4, 256)
@@ -421,10 +425,12 @@ class Program(Protocol):
     # which shadow steps run and compare with the host builder at the true
     # context; None for a program without one.
     fill_export: Any
-    # The ex.fin lane holding 1 on each row whose layer-1 entry streams are
+    # The lane holding 1 on each row whose layer-1 entry streams are
     # non-finite (a program from the token ids; the summary's entry judgement,
-    # Flash Ruling 210 L968's input), None for a program that takes them.
+    # Flash Ruling 210 L968's input), of the output of role ``entry_role``
+    # (ex.fin's "rowfinite", or "entry"); None for a program that takes them.
     fin_entry: int | None
+    entry_role: str
 
     def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]: ...
 
@@ -714,6 +720,7 @@ class TestDoubleProgram:
     fill_over = None
     fill_export = None
     fin_entry = None
+    entry_role = "rowfinite"
     capacity_form = "none (the test double's tables hold any context)"
 
     def __init__(
