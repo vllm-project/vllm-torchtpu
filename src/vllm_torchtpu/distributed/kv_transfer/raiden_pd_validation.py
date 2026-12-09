@@ -97,7 +97,7 @@ def is_kimi_architecture(vllm_config: Any) -> bool:
     return getattr(model_config, "architecture", None) in KIMI_ARCHITECTURES
 
 
-def _raiden_seq_on_lane_layout(vllm_config: Any) -> bool:
+def raiden_seq_on_lane_layout(vllm_config: Any) -> bool:
     """Decision D1: the batched-RPA seq-along-lane FA pool (either kernel
     flag) is declared and lowered by the stand-alone ``raiden/seq_on_lane.py``
     module; the token-major path is untouched."""
@@ -123,7 +123,7 @@ def raiden_qwen35_admission_topology(
     dp_size = int(parallel_config.data_parallel_size or 1)
     pp_size = int(parallel_config.pipeline_parallel_size or 1)
     use_seq_on_lane = (
-        _raiden_seq_on_lane_layout(vllm_config) if seq_on_lane is None else seq_on_lane
+        raiden_seq_on_lane_layout(vllm_config) if seq_on_lane is None else seq_on_lane
     )
     if use_seq_on_lane and dp_size == pp_size == 1:
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)

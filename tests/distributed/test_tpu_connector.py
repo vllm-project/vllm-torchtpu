@@ -6795,7 +6795,7 @@ def test_seq_on_lane_manifest_rejects_the_block_major_pool(monkeypatch):
     )
     worker, runner = _block_major_admission_worker()
     with (
-        patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
+        patch(f"{_MOD}.raiden_seq_on_lane_layout", return_value=True),
         pytest.raises(NotImplementedError, match="seq-on-lane"),
     ):
         worker._admit_raiden_hybrid_kv_cache(runner)
@@ -6880,7 +6880,7 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
         )
     elif family == "sol":
         with (
-            patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
+            patch(f"{_MOD}.raiden_seq_on_lane_layout", return_value=True),
             patch(
                 f"{sol_mod}.measured_sol_layout_fingerprint",
                 return_value=("fp", payload),
