@@ -102,7 +102,8 @@ PARENT = {
         {"id": "w", "type": "waiter"},
         # Uploaded after a promotion; they don't decide qualification, whatever
         # their state.
-        trigger("torch-tpu canary", "vllm-torchtpu-canary-torchtpu", None),
+        # Started, with a build: still never counted.
+        trigger("torch-tpu canary", "vllm-torchtpu-canary-torchtpu", 9),
         trigger("tpu-sync canary", "vllm-torchtpu-canary-tpu-sync", None),
         trigger("Docker Hub nightly", "vllm-torchtpu-release", None),
     ]
@@ -173,10 +174,10 @@ class TestAnnotateNightlyFailures(unittest.TestCase):
 
     def test_trigger_without_step_key_is_matched_by_pipeline(self) -> None:
         jobs = []
-        for job in PARENT["jobs"]:
-            job = dict(job)
-            job.pop("step_key", None)
-            jobs.append(job)
+        for entry in PARENT["jobs"]:
+            entry = dict(entry)
+            entry.pop("step_key", None)
+            jobs.append(entry)
         build = {"jobs": jobs}
         children = {
             f"{API}/vllm-torchtpu-functional/builds/3": child(

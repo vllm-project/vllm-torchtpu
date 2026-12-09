@@ -23,8 +23,10 @@ the stub's own body, which sees `args` (sys.argv[1:]).
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import stat
+import subprocess
 import sys
 
 STUB_TEMPLATE = """#!{python}
@@ -92,3 +94,29 @@ def agent_calls(
         and isinstance(c["args"], list)
         and c["args"][: len(prefix)] == list(prefix)
     ]
+
+
+def git_env() -> dict[str, str]:
+    """The environment for a test's own git calls: no GIT_* from the caller,
+    no global or system config (say commit.gpgsign), a fixed identity."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {
+        **env,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+
+
+def git(repo: pathlib.Path, *args: str) -> str:
+    """Runs git in `repo` with git_env(); returns its stripped output."""
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=git_env(),
+    ).stdout.strip()

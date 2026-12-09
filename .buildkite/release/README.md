@@ -109,10 +109,7 @@ scratch targets (`NIGHTLY_REGISTRY`, `DOCKERHUB_REPO`) or schedule only one.
 2. Once its nightlies match the old pipeline's, disable the old pipeline's
    `main` schedule. Its `glm-agentx` schedule can stay: that branch has its
    own copy of the nightly script, which pushes to GAR only.
-3. ~~Remove the `approve_release` block and the release arm from
-   `pipeline_nightly_image.yml` and `scripts/publish_nightly_images.sh`.~~
-   Done: a release branch's nightly now stops at GAR.
-4. Delete the Docker Hub token from the CI cluster. `vllm-torchtpu-nightly`
+3. Delete the Docker Hub token from the CI cluster. `vllm-torchtpu-nightly`
    doesn't need it there: it promotes to GAR and triggers this pipeline's
    `nightly_dockerhub` step (`promote_nightly_dockerhub.sh`) on the release
    queue for Docker Hub.
