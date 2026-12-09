@@ -19,8 +19,13 @@ had when the step was dispatched:
   words 0 and 16 (``flags_entry``, the words the cores poll) and every other
   nonzero word up to ``ENTRY_NONZERO`` of them (``flags_entry_nonzero``,
   [word, value]); and the first ``FLAG_WORDS`` copied after its dispatch
-  (``flags``). Each is read at the stall with a timeout: a copy queued behind
-  a step the device never finished stays unread.
+  (``flags``). Each is read at the stall with a timeout. These copies are not
+  ordered after the step on the device: they can land while a call runs.
+- at the stall, the last record's flag buffers copied again (``flags_stall``,
+  ``flags_stall_nonzero``, the same words as at entry): the protocol words
+  of the stalled call as the device holds them then. The copy is issued and
+  read in a thread joined with the timeout, so a copy that never lands does
+  not hold the dump.
 
 Raiden stage-3 landings are taken from the KV connector's log events
 (``raiden_stage3_receiver_complete``, ``Raiden Stage 3 reshard``) with their
@@ -103,6 +108,20 @@ def _nonzero(a: np.ndarray) -> list:
     return [[i, int(a[i])] for i in at[:ENTRY_NONZERO]]
 
 
+def _read_now(t: Any, view) -> Any:
+    """``view`` of a host copy of device tensor ``t`` issued now, or why not,
+    without waiting past ``READ_TIMEOUT_S``."""
+    box: list = []
+
+    def read():
+        box.append(view(np.asarray(t.to("cpu", copy=True)).reshape(-1)))
+
+    th = threading.Thread(target=read, daemon=True)
+    th.start()
+    th.join(READ_TIMEOUT_S)
+    return box[0] if box else f"not read in {READ_TIMEOUT_S} s"
+
+
 def _read(t: Any, view=_first) -> Any:
     """``view`` of ``t``'s words, or why not, without waiting past
     ``READ_TIMEOUT_S`` on a copy the device never finished; a tensor still on
@@ -153,6 +172,7 @@ class StepRing:
                     for n, t in flags.items()
                 },
                 "flags": flags,
+                "flags_dev": dict(flags),
                 # The operand guard's reading of this step (w0_guard), and
                 # why it left the step to stock; None where it did not run.
                 "guard": None if w0.guard is None else w0.guard.last,
@@ -174,8 +194,17 @@ class StepRing:
 
     def snapshot(self) -> dict:
         steps = []
-        for rec in list(self.steps):
+        recs = list(self.steps)
+        for k, rec in enumerate(recs):
             r = dict(rec)
+            dev = r.pop("flags_dev", {})
+            if k == len(recs) - 1:
+                r["flags_stall"] = {
+                    n: _read_now(t, _entry_words) for n, t in dev.items()
+                }
+                r["flags_stall_nonzero"] = {
+                    n: _read_now(t, _nonzero) for n, t in dev.items()
+                }
             r["block_tables"] = {
                 str(g): a.tolist() for g, a in rec["block_tables"].items()
             }

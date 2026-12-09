@@ -56,7 +56,8 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
 ):
     """Served 32-slot steps are recorded with their flag, live count,
     contexts, each group's block table rows cut to the longest row, flag
-    words 0 and 16 copied at the step's entry and the first words after it;
+    words 0 and 16 copied at the step's entry, the first words after it and
+    the last step's words again at the stall;
     a stage-3 landing logged by the connector is kept with its time; the
     stall hook writes the file and logs the tail. Control: a step the
     program left to stock is not recorded."""
@@ -101,6 +102,8 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
     assert hit
     hit, _, _ = _step(d, 24, ("serve", 2, 32), rows=256)  # control: stock:bucket
     assert not hit and len(ring.steps) == 1
+    # The stalled call sets word 16 after the copies above were taken.
+    d.small.ops.scratch["qsai_tcflag"][16] = 1
     with caplog.at_level(logging.WARNING):
         stall_watchdog.run_stall_hooks(75.0)
     (path,) = tmp_path.glob("w0-ring-rank3-*.json")
@@ -123,6 +126,11 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
     assert rec["flags_entry"] == {"qsai_tcflag": [7, 12], "qsai_scflag": [0]}
     # The other nonzero words at entry, [word, value].
     assert rec["flags_entry_nonzero"] == {"qsai_tcflag": [[1, 7]], "qsai_scflag": []}
+    # Read again at the stall: word 16 as the device holds it then. Control:
+    # the copies taken at entry and after the dispatch keep 12.
+    assert rec["flags_stall"] == {"qsai_tcflag": [12, 1], "qsai_scflag": [0]}
+    assert rec["flags_stall_nonzero"] == {"qsai_tcflag": [[1, 7]], "qsai_scflag": []}
+    assert "flags_dev" not in rec
     (landing,) = snap["landings"]
     assert "117444" in landing[1] and snap["idle_s"] == 75.0
     assert "q38 W0 RING (rank 3): stall 75 s; 1 steps recorded" in caplog.text
