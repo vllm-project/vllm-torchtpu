@@ -561,8 +561,9 @@ def test_fin_entry_from_the_counter_caps():
         2,
         "ex.fin",
     )
-    caps = {"fin_entry": {"form": "entry_rows", "output": "ex.ent", "lane": 0}}
-    assert wp.fin_entry_of(caps) == (0, "ex.ent")
+    entry = {"form": "entry_rows", "output": "ex.ent", "lane": 0}
+    assert wp.fin_entry_of({"fin_entry": entry}) == (0, "ex.ent")
+    assert wp.fin_entry_of({"counter_caps": {"fin_entry": entry}}) == (0, "ex.ent")
     with pytest.raises(wp.W0ProgramError, match="fin_entry form"):
         wp.fin_entry_of({"fin_entry": {"form": "other", "lane": 2}})
 

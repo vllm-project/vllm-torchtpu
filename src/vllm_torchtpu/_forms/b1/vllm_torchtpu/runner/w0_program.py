@@ -601,9 +601,7 @@ class StepServeProgram:
         self.marker = marker_of((self.side or {}).get(META_CAPS_KEY))
         self.fill_over = fill_over_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
-        self.fin_entry, entry_out = fin_entry_of(
-            (self.side or {}).get(COUNTER_CAPS_KEY)
-        )
+        self.fin_entry, entry_out = fin_entry_of(self.side)
         if self.fin_entry is None and "ex.ent" in want:
             # ex.ent's form (cmp-flashtok, agreed 12-09): every lane of row r
             # 1 where row r's layer-1 entry streams are non-finite; lane 0 read.
@@ -1387,11 +1385,12 @@ FIN_LIVE_KEY = "fin_live"
 # it neither checks them a call nor saves them on a shadow step.
 RESET_FLAGS_KEY = "reset_flags"
 FIN_LIVE_FORMS = ("live_mask", "live_count")
-# The sidecar's counter lanes past ex.fin's live form: {"fin_entry": {"form":
-# "entry_rows", "lane": n[, "output": "ex.ent"]}}: lane n of row r of ex.fin
-# (or of the returned output it names) is 1 where row r's layer-1
-# entry streams hold a non-finite value, 0 elsewhere (pad rows 0; a program
-# from the token ids, the summary's entry judgement).
+# The sidecar's entry lanes ("fin_entry" at its top level beside fin_live, or
+# under counter_caps): {"form": "entry_rows", "lane": n[, "output":
+# "ex.ent"]}: lane n of row r of ex.fin (or of the returned output it names)
+# is 1 where row r's layer-1 entry streams hold a non-finite value, 0
+# elsewhere (pad rows 0; a program from the token ids, the summary's entry
+# judgement).
 COUNTER_CAPS_KEY = "counter_caps"
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
@@ -1962,11 +1961,13 @@ def fin_live_of(spec: dict | None):
     return FinLive(lane=int(spec.get("lane", 1)), form=form)
 
 
-def fin_entry_of(caps: dict | None) -> tuple[int | None, str]:
+def fin_entry_of(side: dict | None) -> tuple[int | None, str]:
     """(the lane of the entry flags, the output holding them: ex.fin unless
-    the sidecar's ``COUNTER_CAPS_KEY`` names another) from its fin_entry;
-    (None, "ex.fin") without one; another form refuses."""
-    spec = (caps or {}).get("fin_entry")
+    the statement names another) from the sidecar's fin_entry (top level, or
+    under ``COUNTER_CAPS_KEY``); (None, "ex.fin") without one; another form
+    refuses."""
+    side = side or {}
+    spec = side.get("fin_entry") or (side.get(COUNTER_CAPS_KEY) or {}).get("fin_entry")
     if not spec:
         return None, "ex.fin"
     if spec.get("form") != "entry_rows":
