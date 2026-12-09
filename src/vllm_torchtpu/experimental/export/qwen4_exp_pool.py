@@ -175,9 +175,17 @@ class Qwen4ExpPoolLayout:
         return state_indices.to(torch.int32) * self.slot_mb + self.ple_mb0
 
     def mtp_tables(
-        self, block_tables: torch.Tensor
+        self,
+        block_tables: torch.Tensor,
+        state_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``(ring_ids, main_table, comp_table)`` for the MTP draft layer."""
+        """``(ring_ids, main_table, comp_table)`` for the MTP draft layer.
+
+        When ``state_indices`` is provided, each request's ``raw_ring`` is
+        indexed by its private recurrent state slot so concurrent requests
+        sharing a prefix-cached ``block_tables[:, 0]`` never clobber each
+        other's ring buffer.
+        """
         bt = block_tables.to(torch.int32)
         p_cols = bt.shape[1]
         c = torch.arange(p_cols * self.nb, dtype=torch.int32, device=bt.device)
@@ -185,7 +193,10 @@ class Qwen4ExpPoolLayout:
         base = bt[:, c // self.nb] * kpb + (c % self.nb)
         main = base
         comp = base + self.nb
-        ring = (bt[:, 0] * kpb + 2 * self.nb).unsqueeze(1)
+        ring_blocks = (
+            state_indices.to(torch.int32) if state_indices is not None else bt[:, 0]
+        )
+        ring = (ring_blocks * kpb + 2 * self.nb).unsqueeze(1)
         return ring, main, comp
 
 

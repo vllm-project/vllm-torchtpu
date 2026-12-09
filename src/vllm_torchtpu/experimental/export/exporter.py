@@ -774,10 +774,19 @@ def _draft_user_inputs(
 ) -> list[tuple[str, tuple[int, ...]]]:
     """`(name, shape)` of the int32 user inputs of `draft_bucket{B}`."""
     cfg = model.export_config
-    return [
+    inputs: list[tuple[str, tuple[int, ...]]] = [
         *_user_inputs(cfg, bucket_size, _req_dist_len(model)),
         (_LAST_TOKEN_INDICES, (cfg.max_num_seqs,)),
     ]
+    spec = cfg.speculative_config or {}
+    drafter = _DRAFTERS.get(spec.get("method", ""))
+    draft_fn = getattr(model, drafter.draft_fn, None) if drafter is not None else None
+    if callable(draft_fn):
+        params = inspect.signature(draft_fn).parameters
+        for name, shape in _extra_user_inputs(model):
+            if name == "mamba_state_indices" and name in params:
+                inputs.append((name, shape))
+    return inputs
 
 
 @trace("export.draft_params")

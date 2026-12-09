@@ -94,10 +94,27 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MK_DRAFT": "1",
     "VLLM_TPU_MK_DRAFT_FUSED_LOOP": "1",
     "VLLM_TPU_DRAFT_LM_HEAD_FP8": "1",
+    "VLLM_TPU_QSA_DECODE_KV_BLOCK": "3328",
+    "USE_MOE_FUSED_EP_KERNEL": "1",
+    "MOE_FUSED_EP_KERNEL_IMPL": "adaptive",
+    "MOE_FUSED_EP_KERNEL_MIN_TOKENS": "1024",
+    "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER": "1",
+    "QWEN4_EXP_PACK_COMPRESSED_K": "1",
+    "QWEN4_EXP_PACK_MAIN_KV": "1",
+    "VLLM_TPU_QSA_PREFILL_BITSET_RANGED": "1",
+    "VLLM_TPU_QSA_PREFILL_PAGE_COPIES": "1",
+    "VLLM_TPU_QSA_PREFILL_LEAN": "1",
+    "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES": "1",
+    "VLLM_TPU_QSA_PREFILL_VPU": "2",
 }
 
 _WHOLESTEP_MAX_ROWS = 64
 _T_VERIFY = 4
+
+
+def _mtp_loop_initial_seq_lens(cur_pos: torch.Tensor) -> torch.Tensor:
+    """KV length after step 0 at each request's last accepted position."""
+    return cur_pos.to(torch.int32) + 1
 
 
 def is_qwen4_exp_model(model: Any) -> bool:
@@ -981,6 +998,7 @@ class Qwen4ExpExportableLLM:
         req_dist: Any,
         last_token_indices: Any,
         aux_hidden_states: Any,
+        mamba_state_indices: Any = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         """Runs Qwen4Exp's MTP drafter over ``mtp_pool`` for ``k`` steps."""
         from vllm.forward_context import set_forward_context
@@ -1003,7 +1021,9 @@ class Qwen4ExpExportableLLM:
             1, (cfg.max_model_len + cfg.block_size - 1) // cfg.block_size
         )
         bt_2d = block_tables.reshape(cfg.max_num_seqs, pages_per_seq)
-        ring, main, comp = self._layout.mtp_tables(bt_2d)
+        ring, main, comp = self._layout.mtp_tables(
+            bt_2d, state_indices=mamba_state_indices
+        )
 
         mtp_attn = mtp.model.layers[0].self_attn
         mtp_attn.bind_pool(
@@ -1078,7 +1098,7 @@ class Qwen4ExpExportableLLM:
                 tokens.append(tok)
                 cur_h = carry0[idx]
                 cur_pos = positions[idx]
-                cur_seq = step0_seq_lens
+                cur_seq = _mtp_loop_initial_seq_lens(cur_pos)
                 for _ in range(1, k):
                     cur_pos = cur_pos + 1
                     cur_seq = cur_seq + 1
@@ -1099,7 +1119,7 @@ class Qwen4ExpExportableLLM:
                 tokens.append(tok)
                 cur_h = carry_h[idx]
                 cur_pos = positions[idx]
-                cur_seq = step0_seq_lens
+                cur_seq = _mtp_loop_initial_seq_lens(cur_pos)
                 for step_i in range(1, k):
                     cur_pos = cur_pos + 1
                     cur_seq = cur_seq + 1

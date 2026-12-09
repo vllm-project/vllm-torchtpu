@@ -286,3 +286,57 @@ def test_params_read_by_forward_unions_case_branches_and_min_max_buckets(monkeyp
     kept = exporter._params_read_by_forward(_FakeModel(), params)
     assert set(kept) == {"w0", "w1", "w2", "lm_head.weight"}
     assert len(calls) == 3
+
+
+def test_mtp_tables_ring_uses_private_state_indices_not_shared_prefix_block() -> None:
+    lay = Qwen4ExpPoolLayout(block_tokens=512)
+    # Two concurrent requests sharing the same system-prompt prefix block 7.
+    bt = torch.tensor([[7, 10, 11], [7, 12, 13]], dtype=torch.int32)
+    state_indices = torch.tensor([1, 2], dtype=torch.int32)
+    ring, main, comp = lay.mtp_tables(bt, state_indices=state_indices)
+    assert ring.shape == (2, 1)
+    assert int(ring[0, 0]) != int(ring[1, 0])
+    ring_set = set(ring.flatten().tolist())
+    assert ring_set.isdisjoint(set(main.flatten().tolist()))
+    assert ring_set.isdisjoint(set(comp.flatten().tolist()))
+
+
+def test_draft_user_inputs_passes_mamba_state_indices_when_accepted() -> None:
+    from vllm_torchtpu.experimental.export import api, exporter
+
+    class _HybridModel:
+        def __init__(self) -> None:
+            self.export_config = api.TextOnlyLLMExportConfig(
+                model_name="fake",
+                hidden_size=8,
+                vocab_size=16,
+                num_layers=2,
+                block_size=128,
+                num_blocks=64,
+                max_num_seqs=4,
+                max_model_len=256,
+                token_buckets=(4,),
+                req_buckets=(4,),
+                speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+            )
+
+        def extra_user_inputs(self):
+            return [("mamba_state_indices", (4,))]
+
+        def mtp_draft(self, *args, mamba_state_indices=None, **kwargs):
+            del args, mamba_state_indices, kwargs
+
+    names = [n for n, _ in exporter._draft_user_inputs(_HybridModel(), 4)]
+    assert "mamba_state_indices" in names
+
+
+def test_mtp_draft_loop_seq_lens_uses_accepted_position_after_reject() -> None:
+    from vllm_torchtpu.experimental.export.qwen4_exp_adapter import (
+        _mtp_loop_initial_seq_lens,
+    )
+
+    # Req 0: kv_lens=100, verified 4 tokens [100,101,102,103], accepted 1 -> idx=0, cur_pos=100.
+    # Req 1: kv_lens=50, verified 4 tokens [50,51,52,53], accepted all 4 -> idx=7, cur_pos=53.
+    cur_pos = torch.tensor([100, 53], dtype=torch.int32)
+    seq_lens = _mtp_loop_initial_seq_lens(cur_pos)
+    assert seq_lens.tolist() == [101, 54]
