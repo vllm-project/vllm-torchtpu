@@ -103,11 +103,6 @@ def _kernel(
     qaw_ref,
     kvaw_ref,
     w_hbm,
-    y_hbm,
-    ro_hbm,
-    qc_ref,
-    kvc_ref,
-    kpe_ref,
     *rest,
     eps,
     q_eps,
@@ -119,11 +114,18 @@ def _kernel(
     nbuf,
     q_max,
     emit_q8,
+    emit_y,
 ):
-    q8_ref, qs_ref = rest[:2] if emit_q8 else (None, None)
-    (x_v, r_v, xq_v, xs_v, wbuf, acc_q, acc_kv, acc_pe, io_sem, w_sem) = (
-        rest[2:] if emit_q8 else rest
-    )
+    idx = 0
+    y_hbm = rest[idx] if emit_y else None
+    if emit_y:
+        idx += 1
+    ro_hbm, qc_ref, kvc_ref, kpe_ref = rest[idx : idx + 4]
+    idx += 4
+    q8_ref, qs_ref = rest[idx : idx + 2] if emit_q8 else (None, None)
+    if emit_q8:
+        idx += 2
+    (x_v, r_v, xq_v, xs_v, wbuf, acc_q, acc_kv, acc_pe, io_sem, w_sem) = rest[idx:]
     rows, hidden = x_v.shape
     n_tiles = hidden // t
     dtype = x_v.dtype
@@ -158,14 +160,18 @@ def _kernel(
         s = x_v[sl, :].astype(jnp.float32) + r_v[sl, :].astype(jnp.float32)
         r_v[sl, :] = s.astype(dtype)
         y = _rms(s, lnw_ref[...], eps, dtype)
-        x_v[sl, :] = y
+        if emit_y:
+            x_v[sl, :] = y
         x_q, scale = _quant_rows(y.astype(jnp.float32), q_max, wbuf.dtype)
         xs_v[sl, :] = scale
         xq_v[sl, :] = x_q.astype(xq_v.dtype)
 
-    y_out = pltpu.make_async_copy(x_v, y_hbm, io_sem.at[0])
+    y_out = None
+    if emit_y:
+        assert y_hbm is not None
+        y_out = pltpu.make_async_copy(x_v, y_hbm, io_sem.at[0])
+        y_out.start()
     r_out = pltpu.make_async_copy(r_v, ro_hbm, io_sem.at[1])
-    y_out.start()
     r_out.start()
 
     # The weight stream: each slab's three column blocks (q, kv, rope) into
@@ -206,7 +212,8 @@ def _kernel(
     kvc_ref[...] = _rms(kv.astype(jnp.float32), kvaw_ref[...], kv_eps, dtype)
     kpe_ref[...] = pe
 
-    y_out.wait()
+    if y_out is not None:
+        y_out.wait()
     r_out.wait()
 
 
@@ -227,6 +234,7 @@ def _build(
     nbuf,
     emit_q8,
     interpret=False,
+    emit_y=True,
 ):
     if hidden % t or t % 128:
         raise ValueError(f"slab rows {t} must divide hidden {hidden} in lane multiples")
@@ -256,7 +264,10 @@ def _build(
         nbuf=nbuf,
         q_max=q_max,
         emit_q8=emit_q8,
+        emit_y=emit_y,
     )
+    y_specs = [any_spec] if emit_y else []
+    y_shapes = [jax.ShapeDtypeStruct((rows, hidden), dtype)] if emit_y else []
     q8_specs = [out_block(q_rank), out_block(1)] if emit_q8 else []
     q8_shapes = (
         [
@@ -279,7 +290,7 @@ def _build(
             any_spec,  # fp8 weight [hidden, n_out], streamed
         ],
         out_specs=[
-            any_spec,  # y
+            *y_specs,
             any_spec,  # new residual
             out_block(q_rank),
             out_block(kv_rank),
@@ -287,7 +298,7 @@ def _build(
             *q8_specs,
         ],
         out_shape=[
-            jax.ShapeDtypeStruct((rows, hidden), dtype),
+            *y_shapes,
             jax.ShapeDtypeStruct((rows, hidden), dtype),
             jax.ShapeDtypeStruct((rows, q_rank), dtype),
             jax.ShapeDtypeStruct((rows, kv_rank), dtype),
@@ -311,7 +322,7 @@ def _build(
             vmem_limit_bytes=int(vmem_limit),
         ),
         name=f"fused_norm_qkva_m{rows}_k{hidden}_n{n_out}_t{t}_b{nbuf}"
-        f"{'_q8' if emit_q8 else ''}",
+        f"{'_q8' if emit_q8 else ''}{'' if emit_y else '_noy'}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )
 
@@ -348,12 +359,14 @@ def fused_norm_qkva(
     q_rank: int,
     kv_rank: int,
     emit_q8: bool = False,
+    emit_y: bool = True,
     hbm_pin: bool = True,
     interpret: bool = False,
 ):
-    """Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)``, then with
-    ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1])``, bit for
-    bit ``quantize_tensor(q_c, fp8)`` (q_b_proj's prequantized input).
+    """Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)`` (or without ``y``
+    when ``emit_y=False``), then with ``emit_q8`` ``(q_c_fp8 [rows, q_rank],
+    q_c_scale f32 [rows, 1])``, bit for bit ``quantize_tensor(q_c, fp8)``
+    (q_b_proj's prequantized input).
 
     ``x``/``residual``: ``[rows <= 64, hidden]`` bf16; ``ln_w`` ``[hidden]``;
     ``w_q``: fp8 ``[hidden, q_rank + kv_rank + rope]`` (K-major, the canonical
@@ -385,6 +398,7 @@ def fused_norm_qkva(
         NBUF,
         bool(emit_q8),
         bool(interpret),
+        bool(emit_y),
     )
     args = (
         x,
