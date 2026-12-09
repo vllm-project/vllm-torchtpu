@@ -13,14 +13,13 @@
 # limitations under the License.
 """PR-gated tests for fused_ep_moe_v2's 512-row pallas_select block selection."""
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
-jax = pytest.importorskip("jax")
-jnp = jax.numpy
-
-from vllm_torchtpu.kernels.fused_moe.v2 import router_ops  # noqa: E402
-from vllm_torchtpu.kernels.fused_moe.v2.layer import _select_block_rows  # noqa: E402
+from vllm_torchtpu.kernels.fused_moe.v2 import router_ops
+from vllm_torchtpu.kernels.fused_moe.v2.layer import _select_block_rows
 
 TOPK = 8
 
