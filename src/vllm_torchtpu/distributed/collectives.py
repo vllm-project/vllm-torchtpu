@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Collectives over a vLLM group that its GroupCoordinator does not provide."""
+"""Collectives over vLLM groups that their GroupCoordinator does not provide.
+
+Also the eager TP collectives for callers whose ranks do different work before
+them (`isolated_all_gather`, `isolated_all_reduce`).
+"""
 
 from typing import TYPE_CHECKING
 
@@ -59,3 +63,45 @@ def quantized_all_gather(x: torch.Tensor, group: "GroupCoordinator") -> torch.Te
     return dequantize_tensor(
         rows.view(torch.float8_e4m3fn), scales, axis=-1, out_dtype=x.dtype
     )
+
+
+# Under torch_tpu's DEFER_AND_FUSE eager mode, with
+# TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS off as sitecustomize.py sets
+# it, an eager collective is fused with the deferred ops that produced its
+# input. When those ops differ across ranks (data-parallel vision encoders: a
+# rank encodes a different share of the images, or none and only pads), each
+# rank's collective lands in a different device program and the ranks do not
+# pair. The two helpers below copy the input into a buffer of its own shape
+# (`fresh_buffer`), materialize it, run the TP collective, and materialize the
+# output, so the collective runs in a small program of its own, the same on
+# every rank. Eager only: `synchronize_tensors` cannot be traced, so a caller
+# that can run under torch.compile checks `torch.compiler.is_compiling()` first.
+#
+# `vllm.distributed` and `vllm_torchtpu.utils` are imported at call time, not at
+# module level, so tests can monkeypatch the collective and the sync there.
+
+
+def isolated_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """`tensor_model_parallel_all_gather` in a device program of its own."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+    materialized = fresh_buffer(input_)
+    synchronize_tensors(materialized, wait=True)
+    gathered = tensor_model_parallel_all_gather(materialized, dim=dim)
+    synchronize_tensors(gathered, wait=True)
+    return gathered
+
+
+def isolated_all_reduce(input_: torch.Tensor) -> torch.Tensor:
+    """`tensor_model_parallel_all_reduce` in a device program of its own."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+
+    from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+    materialized = fresh_buffer(input_)
+    synchronize_tensors(materialized, wait=True)
+    reduced = tensor_model_parallel_all_reduce(materialized)
+    synchronize_tensors(reduced, wait=True)
+    return reduced

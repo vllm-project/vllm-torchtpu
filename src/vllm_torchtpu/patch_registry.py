@@ -209,6 +209,11 @@ PATCHES = (
         vllm_config=True,
     ),
     Patch(
+        "vllm_torchtpu.models.gemma4.patch:maybe_patch_gemma4_mm_dp_encoder",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
+    Patch(
         "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",
         ("platform_activation", "model_load"),
         model_config=True,
