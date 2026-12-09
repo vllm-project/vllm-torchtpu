@@ -92,11 +92,17 @@ def lane_padded_fp8(
 def pad_fp8_weight_to_lanes(layer: torch.nn.Module) -> None:
     """Re-store a per-channel FP8 linear's weight and scale lane-padded
     (`lane_padded_fp8`), in place of the originals: for a consumer that wants
-    the weight K-major. `apply` keeps returning the real width."""
+    the weight K-major. `apply` keeps returning the real width. Assumes no
+    in-place weight reload after it (a reload expects the checkpoint shape)."""
     from vllm.model_executor.utils import replace_parameter
+
+    from vllm_torchtpu.utils import fresh_buffer
 
     weight = cast(torch.Tensor, layer.weight).data
     w_pad, s_pad = lane_padded_fp8(weight, cast(torch.Tensor, layer.weight_scale).data)
+    # The padded weight is a dtype view of a uint8 buffer: as a parameter it
+    # would be re-materialized by a `tt_jit_as_strided` program every step.
+    w_pad, s_pad = fresh_buffer(w_pad), fresh_buffer(s_pad)
     replace_parameter(layer, "weight", torch.nn.Parameter(w_pad, requires_grad=False))
     replace_parameter(
         layer, "weight_scale", torch.nn.Parameter(s_pad, requires_grad=False)
