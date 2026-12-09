@@ -19,9 +19,11 @@ Workers borrow TP groups without creating an EP group or loading the full model.
 """
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -38,11 +40,6 @@ pytestmark = [
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("tp", [2, 4])
 def test_compiled_ple_transport_preserves_raw_bits(tp, tmp_path):
-    from tests.distributed.tpu_test_utils import (
-        kill_process_group,
-        run_tpu_worker_session,
-    )
-
     def _run_attempt(attempt: int) -> tuple[int, str, Path]:
         attempt_dir = tmp_path / f"attempt_{attempt}"
         attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -66,10 +63,13 @@ def test_compiled_ple_transport_preserves_raw_bits(tp, tmp_path):
             except subprocess.TimeoutExpired:
                 code = 124
             finally:
-                kill_process_group(child)
+                # The workers run in their own session; reap the whole group.
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
         return code, log_path.read_text(errors="replace"), attempt_dir
 
-    code, log_text, attempt_dir = run_tpu_worker_session(_run_attempt)
+    code, log_text, attempt_dir = _run_attempt(0)
     assert code == 0, log_text[-12000:]
     for rank in range(8):
         result = json.loads((attempt_dir / f"rank{rank}.json").read_text())
