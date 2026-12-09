@@ -20,6 +20,7 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
+    _derive_tpu_block_slot_config,
     _hybrid_mamba_state_layout,
     update_tpu_block_size_and_slot_config,
 )
@@ -41,6 +42,20 @@ class FakeBatchedRPAAttentionBackend:
     @staticmethod
     def get_kv_cache_page_size_bytes(block_size, *_args, **_kwargs):
         return block_size * 1024
+
+
+class FakeFp4BatchedRPAAttentionBackend(FakeBatchedRPAAttentionBackend):
+    """The batched RPA backend's real per-token FP4 page geometry."""
+
+    @staticmethod
+    def get_kv_cache_page_size_bytes(block_size, num_kv_heads, head_size, dtype):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        return PallasBatchedRPAAttentionBackend.get_kv_cache_page_size_bytes(
+            block_size, num_kv_heads, head_size, dtype
+        )
 
 
 class FakePlainAttentionBackend(FakeBatchedRPAAttentionBackend):
@@ -466,6 +481,32 @@ def test_unified_slot_rejects_non_compact_fa_pages(vllm_config):
 
     with pytest.raises(ValueError, match="FA page is not token-linear"):
         _update(vllm_config, backend_cls=FakeNonLinearPageBackend)
+
+
+def test_fp4_per_token_head_fits_the_unified_pool(vllm_config):
+    """A per-token FP4 token row (1 KV head of head_dim 256: 2 x 160 B) is
+    narrower than a 512 B granule; the GDN state is sized in 8-token runs."""
+    _configure_hybrid(vllm_config)
+    vllm_config.cache_config.cache_dtype = "fp4_per_token_head"
+
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(FakeQwenMambaModel, None),
+    ):
+        derivation = _derive_tpu_block_slot_config(
+            vllm_config, FakeFp4BatchedRPAAttentionBackend, input_block_size=256
+        )
+    _update(vllm_config, backend_cls=FakeFp4BatchedRPAAttentionBackend)
+
+    assert derivation["fa_physical_bytes_per_pool_row"] == 320
+    # 2 x (128 B of FP4 + 2 B bf16 scale); the rest is row alignment.
+    assert derivation["fa_raw_payload_bytes_per_token"] == 260
+    assert derivation["fa_layout_padding_bytes_per_pool_row"] == 60
+    # SSM 1 MiB -> 410 runs of 8 tokens (3280); fp32 conv 48 KiB -> 32 runs
+    # (256); 3536 tokens aligned to the 256-token kernel block is 3584.
+    assert vllm_config.cache_config.block_size == 3584
+    assert vllm_config.cache_config.mamba_page_size_padded == 3584 * 320
+    assert vllm_config.cache_config.mamba_page_size_padded % 512 == 0
 
 
 def test_spec_ckpt_blocks_keep_block_size_independent_of_num_spec(
