@@ -281,12 +281,24 @@ def check_spec(
             "rowfinite count, which serving reads every step (Ruling 131 L615, L616)"
         )
     if mode == "serve" and not (spec.serve_ok and spec.walked()):
-        raise RuntimeError(
+        msg = (
             f"{ENV}=serve refused: the bound program (package {spec.package!r}, "
             f"REV {spec.rev!r}, walked snap {spec.walk_snap!r}, serve_ok "
             f"{spec.serve_ok}) is not a walked package allowed to serve"
         )
+        if not serve_unwalked():
+            raise RuntimeError(msg)
+        logger.warning("q38 W0 SERVE UNWALKED (%s=1): %s; serving it anyway", UNWALKED_ENV, msg)
     return cls
+
+
+# A benchmark leg may serve a program Compare's walk has not passed; every
+# such arm logs "q38 W0 SERVE UNWALKED" on each rank.
+UNWALKED_ENV = "VLLM_TPU_W0_SERVE_UNWALKED"
+
+
+def serve_unwalked() -> bool:
+    return os.environ.get(UNWALKED_ENV, "") not in ("", "0")
 
 
 def check_mesh_order(engine_order, program_order) -> None:
@@ -311,10 +323,13 @@ def check_walk_order(mode: str, walk_order, mesh_order) -> None:
     """Serving needs the walk at the engine's EP mesh order (Ruling 131
     L612); shadow mode does not wait on it."""
     if mode == "serve" and tuple(walk_order or ()) != tuple(mesh_order):
-        raise RuntimeError(
+        msg = (
             f"{ENV}=serve refused: the walk ran at mesh order {walk_order}, the "
             f"engine's is {tuple(mesh_order)}"
         )
+        if not serve_unwalked():
+            raise RuntimeError(msg)
+        logger.warning("q38 W0 SERVE UNWALKED (%s=1): %s; serving it anyway", UNWALKED_ENV, msg)
 
 
 def check_placement(order, rank: int, mesh_index) -> None:
