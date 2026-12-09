@@ -17,17 +17,17 @@
     ci_gate.py <commit sha>
 
 Reads the commit's GitHub statuses, which Buildkite posts for every build of
-it, so no Buildkite token is needed on the release agent. Any one of these
+it, so no Buildkite token is needed on the release agent. Either of these
 vouches for a release, checked in this order:
 
-1. The newest buildkite/vllm-torchtpu-nightly status is success. That
-   aggregator passes only if its trigger steps, pinned to this commit and
-   waiting for the result, saw the functional and performance builds pass.
-2. The newest buildkite/vllm-torchtpu-functional status is success with a
+1. The newest buildkite/vllm-torchtpu-functional status is success with a
    nightly unit-test step passed on v7x in that build, and the newest
    buildkite/vllm-torchtpu-performance status is success with a heavy perf
-   step passed on v7x in that build.
-3. The newest buildkite/vllm-torchtpu-ci status is success with both a nightly
+   step passed on v7x in that build. The nightly aggregator
+   (vllm-torchtpu-nightly) triggers exactly these two builds, so its runs
+   count through them; its own status is not trusted on its own, since it
+   checks no steps.
+2. The newest buildkite/vllm-torchtpu-ci status is success with both a nightly
    unit-test step and a heavy perf step passed on v7x in that build (the
    pipeline those two split from).
 
@@ -35,8 +35,8 @@ A step is matched on its status context after the build's context + "/": the
 label with bootstrap.py's "v7x " prefix (tpu_generations.py), as GitHub names
 it. A nightly unit-test step starts with V7X_UNIT_TESTS and contains "nightly"
 (pipeline_tests.yml labels them "Unit Tests - ... (Nightly)"); a heavy perf
-step starts with V7X_PERF and contains "nightly" (pipeline_perf.yml labels the
-HEAVY_PERF steps "Perf...: Nightly ..."; the light ones aren't). So a
+step starts with V7X_PERF and contains "nightly" (pipeline_perf.yml labels its
+heavy, nightly-only steps "Perf...: Nightly ..."; the light ones aren't). So a
 performance-only build can't stand in for the unit tests, a functional build
 can't stand in for heavy perf, and a build that ran v6e alone
 (CI_EXTRAS=tpu-v6e) or the CPU checks alone can't vouch at all.
@@ -51,7 +51,6 @@ import urllib.request
 
 REPO = "vllm-project/vllm-torchtpu"
 CONTEXT = "buildkite/vllm-torchtpu-ci"
-NIGHTLY_CONTEXT = "buildkite/vllm-torchtpu-nightly"
 FUNCTIONAL_CONTEXT = "buildkite/vllm-torchtpu-functional"
 PERFORMANCE_CONTEXT = "buildkite/vllm-torchtpu-performance"
 # How a v7x step's status context starts after the build's context + "/": its
@@ -127,7 +126,7 @@ def _check_build(sha, all_statuses, context, *, required=()):
     print(f"{context}: required v7x steps missing: {missing or 'none'}")
     if missing:
         return None, (
-            f"{context} passed on {sha}, but {' or '.join(missing)} didn't pass "
+            f"{context} passed on {sha}, but {' and '.join(missing)} didn't pass "
             "on v7x in that build."
         )
     return build["target_url"], None
@@ -137,12 +136,6 @@ def check(sha, all_statuses):
     """(build URL, None) if the statuses (newest first) vouch for a release,
     else (None, the reason they don't)."""
     reasons = []
-    nightly_url, reason = _check_build(sha, all_statuses, NIGHTLY_CONTEXT)
-    if nightly_url:
-        return nightly_url, None
-    if _newest(all_statuses, NIGHTLY_CONTEXT):
-        reasons.append(reason)
-
     if _newest(all_statuses, FUNCTIONAL_CONTEXT) or _newest(
         all_statuses, PERFORMANCE_CONTEXT
     ):
@@ -164,8 +157,8 @@ def check(sha, all_statuses):
     if reason.startswith(f"no {CONTEXT} build"):
         reason = (
             f"no {CONTEXT} build of {sha}. Run a full build first: "
-            "vllm-torchtpu-nightly, vllm-torchtpu-functional and "
-            "vllm-torchtpu-performance, or vllm-torchtpu-ci with NIGHTLY=1, "
+            "vllm-torchtpu-nightly (or vllm-torchtpu-functional and "
+            "vllm-torchtpu-performance), or vllm-torchtpu-ci with NIGHTLY=1, "
             "on this commit."
         )
     elif "didn't pass on v7x" in reason:

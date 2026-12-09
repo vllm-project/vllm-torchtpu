@@ -17,10 +17,10 @@ branch, or committed to the branch directly for one-off debugging.
 ## Cut a release
 
 1. Get a full CI run of the release commit. It has to pass; the release
-   checks. Any one of these counts: a **vllm-torchtpu-nightly** build; a build
-   on each of the **vllm-torchtpu-functional** and
-   **vllm-torchtpu-performance** pipelines; or a **vllm-torchtpu-ci** build of
-   `releases/vX.Y.Z` with `NIGHTLY=1`.
+   checks. Either counts: a build on each of the
+   **vllm-torchtpu-functional** and **vllm-torchtpu-performance** pipelines
+   (a **vllm-torchtpu-nightly** run triggers both); or a **vllm-torchtpu-ci**
+   build of `releases/vX.Y.Z` with `NIGHTLY=1`.
 2. Start a **New Build** of **vllm-torchtpu-release** on `releases/vX.Y.Z`, at
    that commit. For a pre-release set `RELEASE_VERSION=vX.Y.Zrc1`.
 3. The build then, without anyone's help:

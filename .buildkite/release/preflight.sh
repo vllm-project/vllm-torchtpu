@@ -22,9 +22,9 @@
 #   commit    the checkout's HEAD (image_revision), not BUILDKITE_COMMIT, which
 #             can read "HEAD". It is gated on CI below and stored in meta-data
 #             (release-revision); the image build fails if its checkout differs.
-#   CI        CI passed a full nightly-style run of that commit: a
-#             vllm-torchtpu-nightly build, the vllm-torchtpu-functional and
-#             vllm-torchtpu-performance builds, or a NIGHTLY=1
+#   CI        CI passed a full nightly-style run of that commit: the
+#             vllm-torchtpu-functional and vllm-torchtpu-performance builds
+#             (which vllm-torchtpu-nightly triggers), or a NIGHTLY=1
 #             vllm-torchtpu-ci build (ci_gate.py). RELEASE_SKIP_CI_GATE=1
 #             skips it, with a warning.
 #   PyPI      neither vllm-torchtpu-core nor vllm-torchtpu has this version yet.

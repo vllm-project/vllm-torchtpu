@@ -40,9 +40,13 @@ publishes canonical `torch-tpu` or `tpu-sync` to Buildkite meta-data
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
 `vllm-canary`) and `vllm-torchtpu-torchtpu-nightly` (replaced by
 `vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync`) remain
-supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase, and
-`.buildkite/release/ci_gate.py` continues to gate releases on
-`buildkite/vllm-torchtpu-ci` nightly statuses. `vllm-torchtpu-nightly-image`
+supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase.
+`.buildkite/release/ci_gate.py` gates releases on either a passing
+`vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
+passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
+`vllm-torchtpu-nightly` aggregator triggers), or a `NIGHTLY=1`
+`vllm-torchtpu-ci` build with both; see `.buildkite/release/README.md`. Those
+three pipelines are not created in Buildkite yet. `vllm-torchtpu-nightly-image`
 (`pipeline_nightly_image.yml`) runs alongside `vllm-torchtpu-release` until the
 nightly-image cut-over in `.buildkite/release/README.md` completes.
 
