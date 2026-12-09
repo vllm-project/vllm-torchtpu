@@ -55,10 +55,11 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
     tmp_path, monkeypatch, caplog
 ):
     """Served 32-slot steps are recorded with their flag, live count,
-    contexts, each group's block table rows cut to the longest row, and the
-    flag words copied after the step; a stage-3 landing logged by the
-    connector is kept with its time; the stall hook writes the file and logs
-    the tail. Control: a step the program left to stock is not recorded."""
+    contexts, each group's block table rows cut to the longest row, flag
+    words 0 and 16 copied at the step's entry and the first words after it;
+    a stage-3 landing logged by the connector is kept with its time; the
+    stall hook writes the file and logs the tail. Control: a step the
+    program left to stock is not recorded."""
     monkeypatch.setenv("CDK_OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(stall_watchdog, "_on_stall", [])
     monkeypatch.setattr(stall_watchdog, "_seconds", lambda: 60.0)
@@ -66,7 +67,7 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
     ring = w0_ring.install(3)
     assert ring is w0_ring.RING and stall_watchdog._on_stall == [ring.dump]
     d = _dual()
-    _program(d.small, [7, 7, 0, 0])
+    _program(d.small, [7, 7, 0, 0] + [0] * 12 + [12])
     _program(d.big, [1, 0, 0, 0])
     groups = [[[11, 12, 13]] + [[21]] * 7, [[5]] * 7 + [[6, 7]]]
     orig = w0_step.DualW0.decide
@@ -78,6 +79,16 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
         return orig(self, runner, so, n)
 
     monkeypatch.setattr(w0_step.DualW0, "decide", decide)
+    step = d.small._step
+
+    def call(*a, **k):
+        # The call completes its protocol: word 0 of the 32-slot tcflag reads
+        # 12 after it, 7 before.
+        out = step(*a, **k)
+        d.small.ops.scratch["qsai_tcflag"][0] = 12
+        return out
+
+    d.small._step = call
     # The pod's vLLM logging config holds the vllm logger at INFO.
     caplog.set_level(logging.INFO, logger="vllm")
     conn = logging.getLogger("vllm.vllm_torchtpu.distributed.kv_transfer.tpu_connector")
@@ -102,7 +113,16 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
         "0": [[11, 12, 13]] + [[21, 0, 0]] * 7,
         "1": [[5, 0]] * 7 + [[6, 7]],
     }
-    assert rec["flags"] == {"qsai_tcflag": [7, 7, 0, 0], "qsai_scflag": [0, 0, 0, 0]}
+    assert rec["flags"] == {
+        "qsai_tcflag": [12, 7, 0, 0] + [0] * 12 + [12],
+        "qsai_scflag": [0, 0, 0, 0],
+    }
+    # Words 0 and 16 copied at the step's entry, before the call wrote word 0
+    # (these buffers hold 17 and 4 words). Control: the copy after the call
+    # above reads the call's 12.
+    assert rec["flags_entry"] == {"qsai_tcflag": [7, 12], "qsai_scflag": [0]}
+    # The other nonzero words at entry, [word, value].
+    assert rec["flags_entry_nonzero"] == {"qsai_tcflag": [[1, 7]], "qsai_scflag": []}
     (landing,) = snap["landings"]
     assert "117444" in landing[1] and snap["idle_s"] == 75.0
     assert "q38 W0 RING (rank 3): stall 75 s; 1 steps recorded" in caplog.text

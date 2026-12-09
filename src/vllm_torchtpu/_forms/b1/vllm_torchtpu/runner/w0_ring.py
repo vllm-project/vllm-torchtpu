@@ -13,10 +13,14 @@ had when the step was dispatched:
 - every KV cache group's CPU block table rows of the live requests, each row
   cut to the longest row's block count (``input_batch.block_table``; the
   device fill lays the QSA owners' tables from their upload);
-- the program's reset-flag words (``Program.reset_flags``, its scratch),
-  copied to the host without blocking after the step is dispatched and read
-  at the stall with a timeout (the copy of a step the device never finished
-  stays unread).
+- the program's reset-flag buffers (``Program.reset_flags``, its scratch):
+  each whole buffer copied to the host without blocking at the step's entry
+  (before its dispatch, so the copy follows the previous call), kept as
+  words 0 and 16 (``flags_entry``, the words the cores poll) and every other
+  nonzero word up to ``ENTRY_NONZERO`` of them (``flags_entry_nonzero``,
+  [word, value]); and the first ``FLAG_WORDS`` copied after its dispatch
+  (``flags``). Each is read at the stall with a timeout: a copy queued behind
+  a step the device never finished stays unread.
 
 Raiden stage-3 landings are taken from the KV connector's log events
 (``raiden_stage3_receiver_complete``, ``Raiden Stage 3 reshard``) with their
@@ -49,6 +53,8 @@ LANDING_EVENTS = 1024
 LOG_STEPS = 4
 LOG_LANDING_S = 120.0
 FLAG_WORDS = 64
+ENTRY_WORDS = (0, 16)
+ENTRY_NONZERO = 64
 READ_TIMEOUT_S = 2.0
 LANDING_MARKS = ("raiden_stage3_receiver_complete", "Raiden Stage 3 reshard")
 CONNECTOR_LOGGER = "kv_transfer.tpu_connector"
@@ -84,13 +90,29 @@ def block_tables(runner: Any, n: int) -> dict[int, np.ndarray]:
     return out
 
 
-def _read(t: Any) -> Any:
-    """``t``'s first words, or why not, without waiting past
-    ``READ_TIMEOUT_S`` on a copy the device never finished."""
+def _first(a: np.ndarray) -> list:
+    return a[:FLAG_WORDS].tolist()
+
+
+def _entry_words(a: np.ndarray) -> list:
+    return [int(a[i]) for i in ENTRY_WORDS if i < a.shape[0]]
+
+
+def _nonzero(a: np.ndarray) -> list:
+    at = [int(i) for i in np.flatnonzero(a) if int(i) not in ENTRY_WORDS]
+    return [[i, int(a[i])] for i in at[:ENTRY_NONZERO]]
+
+
+def _read(t: Any, view=_first) -> Any:
+    """``view`` of ``t``'s words, or why not, without waiting past
+    ``READ_TIMEOUT_S`` on a copy the device never finished; a tensor still on
+    the device (no copy issued) is not read."""
+    if getattr(t, "device", None) is not None and t.device.type != "cpu":
+        return "not copied"
     box: list = []
 
     def read():
-        box.append(np.asarray(t).reshape(-1)[:FLAG_WORDS].tolist())
+        box.append(view(np.asarray(t).reshape(-1)))
 
     th = threading.Thread(target=read, daemon=True)
     th.start()
@@ -126,6 +148,10 @@ class StepRing:
                 "req_ids": list(d.req_ids),
                 "ctx": [int(c) for c in d.ctx],
                 "block_tables": block_tables(runner, int(d.num_reqs)),
+                "flags_entry": {
+                    n: t.to("cpu", non_blocking=True, copy=True)
+                    for n, t in flags.items()
+                },
                 "flags": flags,
                 # The operand guard's reading of this step (w0_guard), and
                 # why it left the step to stock; None where it did not run.
@@ -142,7 +168,8 @@ class StepRing:
         if self.steps:
             rec = self.steps[-1]
             rec["flags"] = {
-                n: t.to("cpu", non_blocking=True) for n, t in rec["flags"].items()
+                n: t.to("cpu", non_blocking=True, copy=True)
+                for n, t in rec["flags"].items()
             }
 
     def snapshot(self) -> dict:
@@ -151,6 +178,12 @@ class StepRing:
             r = dict(rec)
             r["block_tables"] = {
                 str(g): a.tolist() for g, a in rec["block_tables"].items()
+            }
+            r["flags_entry"] = {
+                n: _read(t, _entry_words) for n, t in rec["flags_entry"].items()
+            }
+            r["flags_entry_nonzero"] = {
+                n: _read(t, _nonzero) for n, t in rec["flags_entry"].items()
             }
             r["flags"] = {n: _read(t) for n, t in rec["flags"].items()}
             steps.append(r)
