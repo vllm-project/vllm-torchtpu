@@ -142,6 +142,22 @@ def trim_resend_token_ids(cached_reqs) -> int:
     return saved
 
 
+def emits_reused_block_events(kv_cache_manager: Any, request: Request) -> bool:
+    """Whether vLLM's ``get_computed_blocks`` emits the reused blocks' KV
+    events (BlockStored) for ``request``: KV cache events are on and the
+    request asks for the "full" report mode (``kv_cache_report_mode``).
+
+    A lookup that answers such a request without ``get_computed_blocks``,
+    or with it more than once, changes the events vLLM emits; the memo and
+    the pipeline chunk scheduler's divergent-hit resolution leave the
+    request to vLLM's lookup.
+    """
+    return bool(
+        getattr(kv_cache_manager, "enable_kv_cache_events", False)
+        and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+    )
+
+
 def memo_local_prefix_cache_hit(
     scheduler: Any, request: Request, max_cache_hit_length: int | None
 ) -> tuple["KVCacheBlocks", int, int, bool] | None:
@@ -157,10 +173,7 @@ def memo_local_prefix_cache_hit(
         epoch = scheduler._get_prefix_cache_epoch()
         if (
             epoch is not None
-            and not (
-                getattr(kvm, "enable_kv_cache_events", False)
-                and getattr(request, "kv_cache_report_mode", "incremental") == "full"
-            )
+            and not emits_reused_block_events(kvm, request)
             and kvm.prefix_cache_lookup_enabled(request)
         ):
             max_len = (

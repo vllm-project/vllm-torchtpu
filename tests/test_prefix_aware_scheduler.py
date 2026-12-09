@@ -24,7 +24,10 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
-from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    PrefixAwareScheduler,
+    emits_reused_block_events,
+)
 
 
 def _make_request(
@@ -525,6 +528,60 @@ def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
     # ... but a lookup with another bound goes to the base with that bound.
     assert s._get_local_prefix_cache_hit(r, 500)[1] == 7
     assert seen == [500]
+
+
+@pytest.mark.parametrize(
+    ("events", "mode", "emits"),
+    [
+        (True, "full", True),
+        (True, "incremental", False),
+        (False, "full", False),
+        # A request without the attribute is in vLLM's default mode.
+        (True, None, False),
+    ],
+)
+def test_reused_block_events_are_emitted_for_a_full_report(events, mode, emits):
+    """vLLM's get_computed_blocks emits the reused blocks' KV events only
+    with KV cache events on, for a request in "full" report mode; the memo
+    and the pipeline chunk scheduler's divergent-hit resolution read this
+    one test of it."""
+    kvm = SimpleNamespace(enable_kv_cache_events=events)
+    request = SimpleNamespace()
+    if mode is not None:
+        request.kv_cache_report_mode = mode
+    assert emits_reused_block_events(kvm, request) is emits
+    # A manager without the attribute emits no events.
+    assert not emits_reused_block_events(SimpleNamespace(), request)
+
+
+@pytest.mark.parametrize(
+    ("events", "mode", "memo"),
+    [(True, "full", False), (True, "incremental", True), (False, "full", True)],
+)
+def test_the_memo_leaves_a_full_report_to_vllms_lookup(monkeypatch, events, mode, memo):
+    """A request whose reused blocks' events vLLM's lookup emits is not
+    answered from the memo, which would skip them."""
+    seen = []
+
+    def base_hit(self, request, max_cache_hit_length=None):
+        seen.append(max_cache_hit_length)
+        return "blocks", 7, 0, False
+
+    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
+    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
+    r = _make_request("r", num_tokens=1000)
+    r.kv_cache_report_mode = mode
+    s = _make_scheduler([r], {"r": 640})
+    s.connector = None
+    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
+    s.kv_cache_manager.block_pool = pool
+    s.kv_cache_manager.enable_kv_cache_events = events
+    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
+    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
+    # A memo for the default bound exists.
+    assert s._prefix_warmth(r) == 640
+    assert s._get_local_prefix_cache_hit(r)[1] == (640 if memo else 7)
+    assert seen == ([] if memo else [None])
 
 
 def _init_with(monkeypatch, kv_transfer_config, calls=None):
