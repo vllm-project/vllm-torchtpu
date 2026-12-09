@@ -97,7 +97,13 @@ def is_kimi_architecture(vllm_config: Any) -> bool:
     return getattr(model_config, "architecture", None) in KIMI_ARCHITECTURES
 
 
-def _raiden_seq_on_lane_layout(vllm_config: Any | None = None) -> bool:
+def _raiden_seq_on_lane_layout(vllm_config: Any) -> bool:
+    """Decision D1: the batched-RPA seq-along-lane FA pool (either kernel
+    flag) is declared and lowered by the stand-alone ``raiden/seq_on_lane.py``
+    module; the token-major path is untouched."""
+    # Lazy: the platform imports this module while it loads, and importing
+    # vllm_torchtpu.layers then loads the model layers, which need
+    # vllm.platforms while it is still loading (a cycle).
     from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_config
 
     return is_seq_along_lane_vllm_config(vllm_config)

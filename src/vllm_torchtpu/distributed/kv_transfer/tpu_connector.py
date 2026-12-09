@@ -79,6 +79,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     send_completion_enabled,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    _raiden_seq_on_lane_layout,
     is_kimi_architecture,
     raiden_qwen35_admission_topology,
     validate_raiden_pd_config,
@@ -540,15 +541,6 @@ def _reshard_store_mode() -> bool:
     """In-engine hosting: the reshard service lives in each engine's rank-0
     worker (an in-process KVCacheStore), not an external controller."""
     return str(tpu_envs.TPU_RAIDEN_RESHARD_IMPL).strip().lower() == "store"
-
-
-def _raiden_seq_on_lane_layout(vllm_config: VllmConfig | None = None) -> bool:
-    """Decision D1: the batched-RPA seq-along-lane FA pool (either kernel
-    flag) is declared and lowered by the stand-alone ``raiden/seq_on_lane.py``
-    module; the token-major path is untouched."""
-    from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_config
-
-    return is_seq_along_lane_vllm_config(vllm_config)
 
 
 def _raiden_dst_shards() -> int:

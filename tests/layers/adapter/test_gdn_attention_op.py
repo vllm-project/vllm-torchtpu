@@ -78,7 +78,7 @@ def _vllm_config(
             mamba_cache_mode=None,
             use_kda_recoverssm=False,
             use_replayssm=False,
-            kv_cache_layout=kv_cache_layout,
+            kv_cache_layout=kv_cache_layout.name,
             get_resolved_kv_cache_layout=lambda: kv_cache_layout,
         ),
         speculative_config=None,

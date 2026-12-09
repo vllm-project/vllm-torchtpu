@@ -24,6 +24,9 @@ from vllm.v1.request import RequestStatus
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
+from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    raiden_qwen35_admission_topology,
+)
 
 from .raiden_test_utils import FakeTensor
 from .test_tpu_connector import (
@@ -326,14 +329,23 @@ def test_pd_topology_follows_the_resolved_layout(monkeypatch, layout):
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     worker = _make_raiden_worker(is_producer=False, tp_size=8, tp_rank=0, dp_size=1)
     worker.vllm_config.parallel_config.decode_context_parallel_size = 8
-    worker.vllm_config.cache_config.kv_cache_layout = layout
+    worker.vllm_config.cache_config.kv_cache_layout = layout.name
     worker.vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: layout
-    if layout is KVCacheLayout.LBHNC:
-        assert worker._raiden_qwen35_admission_topology() == "tp8dcp8_decode"
-    else:
-        # DCP decode is admitted only on SEQ_ALONG_LANE pages.
-        with pytest.raises(ValueError):
-            worker._raiden_qwen35_admission_topology()
+    # The worker passes its layout check in; the startup checks
+    # (check_and_update_config, TPURaidenConnector) leave it to the validation copy.
+    checks = [
+        worker._raiden_qwen35_admission_topology,
+        lambda: raiden_qwen35_admission_topology(
+            worker.vllm_config, is_producer=False, tp_size_fallback=8
+        ),
+    ]
+    for check in checks:
+        if layout is KVCacheLayout.LBHNC:
+            assert check() == "tp8dcp8_decode"
+        else:
+            # DCP decode is admitted only on SEQ_ALONG_LANE pages.
+            with pytest.raises(ValueError):
+                check()
 
 
 @pytest.mark.parametrize("layout,dcp", [("NHD", 8), ("HND", 3)])
