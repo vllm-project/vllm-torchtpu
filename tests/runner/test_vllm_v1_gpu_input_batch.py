@@ -22,12 +22,12 @@ from collections.abc import Sequence
 import numpy as np
 import pytest
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.sampling_params import SamplingParams
 from vllm.utils.torch_utils import TORCH_DTYPE_TO_NUMPY_DTYPE, make_ndarray_with_pad
 from vllm.v1.pool.metadata import PoolingMetadata
 from vllm.v1.utils import CpuGpuBuffer
 
+from tests.aten_ops_test_utils import RecordAtenOps
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.sample.metadata import SamplingMetadata
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
@@ -746,23 +746,18 @@ def test_pooling_model_releases_prompt_embeds():
     assert req_index not in input_batch.req_prompt_embeds
 
 
-class _DeviceOps(TorchDispatchMode):
+class _DeviceOps(RecordAtenOps):
     """Records the aten ops that touch a tensor on `device`, except views,
     which compute nothing."""
 
     def __init__(self, device: torch.device):
         super().__init__()
         self.device = device
-        self.ops: list[str] = []
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        out = func(*args, **(kwargs or {}))
-        if not func.is_view and any(
-            isinstance(t, torch.Tensor) and t.device == self.device
-            for t in torch.utils._pytree.tree_leaves((args, kwargs, out))
-        ):
-            self.ops.append(str(func.overloadpacket))
-        return out
+    def record(self, func, tensors):
+        if func.is_view or all(t.device != self.device for t in tensors):
+            return None
+        return str(func.overloadpacket)
 
 
 def test_sampling_params_stay_on_the_host():

@@ -19,9 +19,9 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from tests.aten_ops_test_utils import RecordAtenOps
 from vllm_torchtpu.layers.core.sequence_layout import (
     PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
     SequenceLayoutDescriptor,
@@ -586,23 +586,13 @@ def test_prepare_draft_inputs_device_seed_pads_to_loop_bucket(device, discard):
     assert draft_input_ids.cpu().tolist() == expected
 
 
-class _RecordOpShapes(TorchDispatchMode):
+class _RecordOpShapes(RecordAtenOps):
     """Records every aten op dispatched while active, with the shapes and
     dtypes of its tensor inputs and outputs."""
 
-    def __init__(self):
-        super().__init__()
-        self.ops = []
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        out = func(*args, **(kwargs or {}))
-        tensors = [
-            (tuple(t.shape), t.dtype)
-            for t in torch.utils._pytree.tree_leaves((args, kwargs, out))
-            if isinstance(t, torch.Tensor)
-        ]
-        self.ops.append((str(func.overloadpacket), tensors))
-        return out
+    def record(self, func, tensors):
+        shapes = [(tuple(t.shape), t.dtype) for t in tensors]
+        return str(func.overloadpacket), shapes
 
 
 @pytest.mark.parametrize("seed_source", ["device_seed", "next_tokens_device"])
