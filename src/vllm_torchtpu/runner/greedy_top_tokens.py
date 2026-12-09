@@ -222,3 +222,52 @@ def step_eligible(
             )
             return False
     return True
+
+
+# Draft models (MTP / Eagle) whose greedy draft tokens come from the
+# vocabulary-parallel argmax (TPU_SPEC_VOCAB_PARALLEL_SAMPLING), by id: model
+# -> the module holding its lm_head and logits_processor. Filled at load,
+# outside any traced region; looked up in the traced propose.
+_DRAFT_HEAD_OWNERS: dict[int, torch.nn.Module] = {}
+
+
+def register_draft_head_owner(
+    draft_model: torch.nn.Module, device: torch.device
+) -> bool:
+    """Route ``draft_argmax`` for ``draft_model`` through the
+    vocabulary-parallel argmax; returns whether it could."""
+    try:
+        owner = resolve_head_owner(draft_model, dp_lockstep=False)
+    except NotImplementedError as exc:
+        logger.warning(
+            "TPU_SPEC_VOCAB_PARALLEL_SAMPLING: the draft model keeps the "
+            "full-logits argmax: %s",
+            exc,
+        )
+        return False
+    from vllm_torchtpu.layers.adapter.sample import spec_vocab_parallel
+
+    spec_vocab_parallel.register_shard_buffers(owner, device)
+    _DRAFT_HEAD_OWNERS[id(draft_model)] = owner
+    logger.info(
+        "TPU_SPEC_VOCAB_PARALLEL_SAMPLING: draft tokens take the "
+        "vocabulary-parallel argmax (%s).",
+        type(draft_model).__name__,
+    )
+    return True
+
+
+def draft_argmax(
+    draft_model: torch.nn.Module, hidden_states: torch.Tensor
+) -> torch.Tensor:
+    """The greedy draft token of each row, ``[rows]`` int32: the
+    vocabulary-parallel argmax when registered, else the argmax of the full
+    logits (identical tokens, ties to the lowest id either way)."""
+    owner = _DRAFT_HEAD_OWNERS.get(id(draft_model))
+    if owner is None:
+        return draft_model.compute_logits(hidden_states).argmax(dim=-1).to(torch.int32)
+    from vllm_torchtpu.layers.adapter.sample import spec_vocab_parallel
+
+    # Not LogitsProcessor.get_top_tokens: its shard offset is a per-rank
+    # Python constant, so the ranks would trace different programs.
+    return spec_vocab_parallel.top_tokens(owner, hidden_states)
