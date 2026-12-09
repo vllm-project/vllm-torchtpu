@@ -120,9 +120,13 @@ NL_KEYS = ("n", "tok", "row", "ru", "rl", "rr", "iu", "il", "ir")
 PATCH_KEYS = ("gj", "gr", "gq", "gqs", "gs")
 
 
-def refusal(spec: dict, geometry: Any, rows: int) -> str | None:
+def refusal(
+    spec: dict, geometry: Any, rows: int, consumed: frozenset[str] | None = None
+) -> str | None:
     """Why the kernel does not lay this step (a form it does not cover), or
-    None. The step then takes the torch fill."""
+    None. The step then takes the torch fill. `consumed`: the tables and
+    operands the step reads (the step pack's members and the operands); a
+    form whose table nothing reads is no refusal (None: every table is read)."""
     missing = [
         k
         for k in (
@@ -150,7 +154,7 @@ def refusal(spec: dict, geometry: Any, rows: int) -> str | None:
     for c, d in spec["dsa"].items():
         if d.get("spread"):
             return f"DSA kind {c}: the spread tile lay"
-        if "kunit" in d:
+        if "kunit" in d and (consumed is None or f"{d['prefix_i']}_kunit" in consumed):
             return f"DSA kind {c}: the kept form's units table"
         for k in ("kg", "cpage"):
             if _lg(d[k]) is None:

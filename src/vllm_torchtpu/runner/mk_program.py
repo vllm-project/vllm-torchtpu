@@ -2316,7 +2316,10 @@ class CutOp(ProgramOp):
         # The front piece through the fill kernel where it lays this step's
         # forms; mk_fill_kernel.refusal names the form it does not, and the
         # step then takes the torch fill.
-        why = MFK.refusal(self.spec, geometry, rows)
+        consumed = frozenset(r[0] for r in self.roles) | frozenset(
+            n for n, _ln in (self.step_pack or {}).get("members", ())
+        )
+        why = MFK.refusal(self.spec, geometry, rows, consumed)
         self.front = None
         if why is None:
             self.front = MF.FrontOp(

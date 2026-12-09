@@ -136,3 +136,14 @@ def test_forms_the_kernel_does_not_lay_are_refused_by_name(change, why):
     change(spec)
     got = FK.refusal(spec, TF.geometry(0), 32)
     assert got is not None and why in got, got
+
+
+def test_a_units_table_nothing_reads_is_no_refusal():
+    """The kept form's units table refuses the kernel only where the step
+    reads it (a step pack member or an operand)."""
+    spec = TF.spec_for(32, 0, False)
+    spec["dsa"]["t0"]["kunit"] = {}
+    g = TF.geometry(0)
+    assert "units table" in FK.refusal(spec, g, 32)
+    assert FK.refusal(spec, g, 32, frozenset({"dsai_t0_req"})) is None
+    assert "units table" in FK.refusal(spec, g, 32, frozenset({"dsai_t0_kunit"}))
