@@ -476,6 +476,11 @@ SUITES: dict[str, Suite] = {
             stages=(("build", "perf"),),
         ),
         Suite(
+            "v6e-dev",
+            "[DO NOT MERGE] image build, TPU tests, integration, perf (no verify)",
+            stages=(("build", "tests", "integration", "perf"),),
+        ),
+        Suite(
             "vllm-canary",
             "full suite against vLLM HEAD, then LKG promotion",
             # pipeline_promote.yml's own `wait` holds it until the tests finish
