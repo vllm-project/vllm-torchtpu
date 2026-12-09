@@ -13,7 +13,8 @@
 # limitations under the License.
 """Prefill-only MTP: the worker strips draft-placeholder rows vLLM padded onto a
 final prompt token (a serving crash: computed 126208, scheduled 2, prompt
-126209), and vLLM's scheduler counts them as rejected drafts."""
+126209), and vLLM's scheduler counts them as rejected drafts. The last test
+has vLLM's scheduler pad the step itself, after a prefix-cache hit."""
 
 import dataclasses
 import json
@@ -31,6 +32,8 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -224,16 +227,6 @@ def test_a_request_skipped_in_the_last_step_is_stripped():
     assert "r" not in out.scheduled_spec_decode_tokens
 
 
-_OPT = {
-    "architectures": ["OPTForCausalLM"],
-    "model_type": "opt",
-    "hidden_size": 64,
-    "num_attention_heads": 2,
-    "num_hidden_layers": 2,
-    "ffn_dim": 128,
-    "max_position_embeddings": 2048,
-    "vocab_size": 1000,
-}
 # A 2-layer GLM-4-MoE config with one MTP layer, for vLLM's MTP draft.
 _GLM4_MOE_MTP = {
     "architectures": ["Glm4MoeForCausalLM"],
@@ -253,14 +246,17 @@ _GLM4_MOE_MTP = {
     "max_position_embeddings": 2048,
     "vocab_size": 1000,
 }
+_BLOCK_SIZE = 16
 
 
-def _scheduler(tmp_path, scheduler_cls, chunk, mtp=False):
-    """vLLM's scheduler over a 2-layer config and a 16-block cache. With
-    `mtp`, the engine runs vLLM's MTP speculative decoding with one draft
-    token, as the prefill legs do (a GLM-4-MoE config with one MTP layer
-    stands in for the served checkpoint)."""
-    (tmp_path / "config.json").write_text(json.dumps(_GLM4_MOE_MTP if mtp else _OPT))
+def _scheduler(tmp_path, scheduler_cls):
+    """vLLM's scheduler over a 16-block prefix cache, running vLLM's MTP
+    speculative decoding with one draft token, as the prefill legs do (a
+    GLM-4-MoE config with one MTP layer stands in for the served checkpoint).
+    The trailing prefix-cache block drop is off (``disable_eagle_block_drop``,
+    which ``VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP=1`` sets), so a prompt sent again
+    hits the cache up to its last token."""
+    (tmp_path / "config.json").write_text(json.dumps(_GLM4_MOE_MTP))
     model_config = ModelConfig(
         model=str(tmp_path),
         tokenizer=str(tmp_path),
@@ -270,18 +266,10 @@ def _scheduler(tmp_path, scheduler_cls, chunk, mtp=False):
         max_model_len=2048,
     )
     parallel_config = ParallelConfig()
-    speculative_config = None
-    if mtp:
-        speculative_config = SpeculativeConfig(
-            method="mtp",
-            num_speculative_tokens=1,
-            target_model_config=model_config,
-            target_parallel_config=parallel_config,
-        )
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=8,
-            max_num_batched_tokens=chunk,
+            max_num_batched_tokens=64,
             max_model_len=2048,
             enable_chunked_prefill=True,
             is_encoder_decoder=False,
@@ -289,12 +277,18 @@ def _scheduler(tmp_path, scheduler_cls, chunk, mtp=False):
             async_scheduling=scheduler_cls is AsyncScheduler,
         ),
         model_config=model_config,
-        speculative_config=speculative_config,
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=1,
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
+            disable_eagle_block_drop=True,
+        ),
         cache_config=CacheConfig(
-            block_size=16,
+            block_size=_BLOCK_SIZE,
             gpu_memory_utilization=0.9,
             cache_dtype="auto",
-            enable_prefix_caching=False,
+            enable_prefix_caching=True,
         ),
         parallel_config=parallel_config,
         device_config=DeviceConfig(device="cpu"),
@@ -306,18 +300,37 @@ def _scheduler(tmp_path, scheduler_cls, chunk, mtp=False):
             KVCacheGroupSpec(
                 ["layer0"],
                 FullAttentionSpec(
-                    block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
+                    block_size=_BLOCK_SIZE,
+                    num_kv_heads=1,
+                    head_size=32,
+                    dtype=torch.float16,
                 ),
             )
         ],
     )
     vllm_config.cache_config.num_gpu_blocks = 16
     register_all_kvcache_specs(vllm_config)
-    return scheduler_cls(
+    scheduler = scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
-        block_size=16,
+        block_size=_BLOCK_SIZE,
+    )
+    init_none_hash(sha256)
+    return scheduler
+
+
+def _request(scheduler, req_id, prompt, max_tokens):
+    # Block hashes as vLLM's engine core computes them for this config.
+    hasher = get_request_block_hasher(
+        _BLOCK_SIZE, sha256, scheduler.vllm_config.num_hash_lookahead_tokens
+    )
+    return Request(
+        req_id,
+        list(prompt),
+        SamplingParams(max_tokens=max_tokens, detokenize=False),
+        None,
+        block_hasher=hasher,
     )
 
 
@@ -329,41 +342,40 @@ def _sampled(so, tokens):
     )
 
 
-@pytest.mark.parametrize("mtp", [False, True], ids=["no-spec", "mtp"])
 @pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
 def test_the_scheduler_counts_the_dropped_placeholder_as_rejected(
-    tmp_path, scheduler_cls, mtp
+    tmp_path, scheduler_cls
 ):
-    """vLLM's scheduler, reading its own step, rolls the placeholder the worker
-    dropped back as a rejected draft: the request ends the step at its prompt
-    length with no output placeholder left, holding the sampled token. The
-    same holds with MTP configured, as in serving. The placeholder is set by
-    hand: a plain chunked prefill does not leave one on the last prompt token
-    (vLLM schedules that token alone), so the test starts from the state the
-    serving crash logged."""
-    prompt = 33
-    scheduler = _scheduler(tmp_path, scheduler_cls, chunk=prompt - 1, mtp=mtp)
-    assert scheduler.num_spec_tokens == (1 if mtp else 0)
-    request = Request(
-        "r",
-        list(range(1, prompt + 1)),
-        SamplingParams(max_tokens=4, detokenize=False),
-        None,
-    )
-    scheduler.add_request(request)
-    first = scheduler.schedule()
-    assert first.num_scheduled_tokens == {"r": prompt - 1}
-    scheduler.update_from_output(first, _sampled(first, []))
-    # The plain chunked prefill left no placeholder; set the serving crash's
-    # state: one prompt token left and a -1 placeholder.
-    assert not request.spec_token_ids
-    request.spec_token_ids = [-1]
+    """vLLM's scheduler pads the step itself, and rolls the placeholder the
+    worker dropped back as a rejected draft. A first request puts a 33-token
+    prompt in the prefix cache. A second request with the same prompt then
+    waits with one prompt token left, and the pad_spec_decode rule in
+    Scheduler.schedule() gives it 1 + num_spec_tokens rows, as a new request.
+    Reading its own step, the scheduler ends the request at its prompt length
+    with no output placeholder left, holding the sampled token."""
+    prompt = range(1, 34)
+    scheduler = _scheduler(tmp_path, scheduler_cls)
+    assert scheduler.num_spec_tokens == 1
+    first = _request(scheduler, "first", prompt, max_tokens=1)
+    scheduler.add_request(first)
     step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"first": len(prompt)}
+    assert not step.scheduled_spec_decode_tokens
+    scheduler.update_from_output(step, _sampled(step, [7]))
+    assert first.is_finished()
+    request = _request(scheduler, "r", prompt, max_tokens=4)
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    # The hit stops one token short of the prompt, and vLLM pads that token.
+    (new,) = step.scheduled_new_reqs
+    assert (new.req_id, new.num_computed_tokens) == ("r", len(prompt) - 1)
+    assert not step.scheduled_cached_reqs.req_ids
     assert step.num_scheduled_tokens == {"r": 2}
     assert step.scheduled_spec_decode_tokens == {"r": [-1]}
-    ran = _strip_prefill_only_padding(step, _requests([("r", prompt)]))
+    ran = _strip_prefill_only_padding(step, {})
     assert ran.num_scheduled_tokens == {"r": 1}
+    assert not ran.scheduled_spec_decode_tokens
     scheduler.update_from_output(step, _sampled(ran, [7]))
-    assert request.num_computed_tokens == prompt
+    assert request.num_computed_tokens == len(prompt)
     assert request.num_output_placeholders == 0
     assert list(request.output_token_ids) == [7]
