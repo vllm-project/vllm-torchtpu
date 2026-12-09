@@ -1197,14 +1197,6 @@ class TpuPlatform(Platform):
         ):
             supported = ["BLHNC"]
         cache_dtype = vllm_config.cache_config.cache_dtype
-        # Upstream's "nvfp4" KV cache is NVIDIA's layout (an fp8 scale per 16
-        # values); the TPU per-token FP4 KV cache has its own name.
-        if cache_dtype.startswith("nvfp4"):
-            raise NotImplementedError(
-                f"--kv-cache-dtype {cache_dtype} is not supported on TPU. For "
-                f"the per-token FP4 KV cache use --kv-cache-dtype "
-                f"{FP4_PER_TOKEN_HEAD} --attention-backend CUSTOM."
-            )
         # Per-token FP4 (--kv-cache-dtype fp4_per_token_head) only supports the
         # batched RPA kernel's SEQ_ALONG_LANE layout (vLLM's HND / LBHNC)
         # implements. Pin the layout here so users do not also have to set
