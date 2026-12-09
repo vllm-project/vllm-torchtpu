@@ -213,6 +213,8 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    TPU_MOONCAKE_MASTER_SERVER_ADDRESS: str = ""
+    TPU_MOONCAKE_METADATA_SERVER: str = ""
     MC_TENT_CONF: str = ""
 
 
@@ -1374,6 +1376,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Mooncake KV connector cluster endpoints (overridden by kv_connector_extra_config).
+    "TPU_MOONCAKE_MASTER_SERVER_ADDRESS": env_str(
+        "TPU_MOONCAKE_MASTER_SERVER_ADDRESS", ""
+    ),
+    "TPU_MOONCAKE_METADATA_SERVER": env_str("TPU_MOONCAKE_METADATA_SERVER", ""),
     # Operator-supplied Mooncake TENT JSON config; preserved when set.
     "MC_TENT_CONF": env_str("MC_TENT_CONF", ""),
 }
