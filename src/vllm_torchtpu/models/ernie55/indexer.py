@@ -41,7 +41,9 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_torchtpu.layers.adapter.attention import VllmTPUDeepseekV32IndexerBackend
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmTPUIndexerCache,
     VllmTPUSparseAttnIndexer,
@@ -104,6 +106,20 @@ def merge_window_topk(
     return rows.to(torch.int32), selected
 
 
+class Ernie55IndexerBackend(VllmTPUDeepseekV32IndexerBackend):
+    """The TPU indexer backend in DeepSeek-V4's block-outermost layout; see
+    ``dsa.Ernie55SparseMLABackend``."""
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.BLHNC,)
+
+
+class Ernie55IndexerCache(VllmTPUIndexerCache):
+    def get_attn_backend(self) -> type[VllmTPUDeepseekV32IndexerBackend]:
+        return Ernie55IndexerBackend
+
+
 class Ernie55Indexer(nn.Module):
     """Top-k token selection of one DSA layer (``attn.indexer.*``)."""
 
@@ -148,7 +164,7 @@ class Ernie55Indexer(nn.Module):
         )
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
         # fp8 key bytes plus one e8m0 scale byte per token.
-        self.k_cache = VllmTPUIndexerCache(
+        self.k_cache = Ernie55IndexerCache(
             head_dim=self.head_dim + 1,
             dtype=torch.uint8,
             prefix=f"{prefix}.k_cache",

@@ -46,7 +46,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmTPUMLAAttention,
 )
@@ -54,6 +56,19 @@ from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
 from .hca import VHAPostMix
 from .indexer import Ernie55Indexer
 from .ops.sink_sparse_mla import build_sink_sparse_mla_op
+
+
+class Ernie55SparseMLABackend(PallasMLAttentionBackend):
+    """The TPU MLA backend in the block-outermost layout DeepSeek-V4's
+    caches need, so one model can hold both.
+
+    The TPU allocates every sparse MLA cache as arrays of its own, so vLLM's
+    layout choice does not reach them.
+    """
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.BLHNC,)
 
 
 class Ernie55SparseMLAAttention(VllmTPUMLAAttention):
@@ -160,6 +175,7 @@ class Ernie55DSAAttention(nn.Module):
             cache_config=vllm_config.cache_config,
             quant_config=None,
             prefix=f"{prefix}.attn",
+            attn_backend=Ernie55SparseMLABackend,
             use_sparse=True,
         )
         # Not a submodule: the parameter is registered on this layer.
