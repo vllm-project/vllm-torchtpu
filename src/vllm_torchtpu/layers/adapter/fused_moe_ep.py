@@ -58,6 +58,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_rank_order,
     ep_sorted_gather_group,
     ep_token_replica_groups,
+    ep_tp_mesh_layout,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
@@ -184,6 +185,7 @@ def _build_op(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     agq_min_local_tokens=1024,
+    ep_tp_size: int = 1,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -209,6 +211,7 @@ def _build_op(
         w1_scales_expert_second_minor,
         w2_scales_expert_second_minor,
         agq_min_local_tokens,
+        ep_tp_size,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -253,6 +256,7 @@ def _build_op(
             token_replica_groups=token_replica_groups,
             w1_scales_expert_second_minor=w1_scales_expert_second_minor,
             w2_scales_expert_second_minor=w2_scales_expert_second_minor,
+            ep_tp_size=ep_tp_size,
             **bias_kw,
             **routing_kw,
         )
@@ -369,6 +373,7 @@ def _build_op(
             has_hash_ids,
             token_replica_groups,
             sorted_gather,
+            ep_tp_size=ep_tp_size,
         )
     _OPS[key] = op
     return op
@@ -409,6 +414,8 @@ def _build_split_ops(
     has_hash_ids,
     token_replica_groups,
     sorted_gather,
+    *,
+    ep_tp_size: int = 1,
 ):
     """`_SortedGatherOp` for the closure `call` was built for."""
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat
@@ -536,7 +543,9 @@ def _build_split_ops(
     # replica_wire_rows, the padded row count route returns for that reason.
     def _route_fake(x, w1, *_args, **_kwargs):
         t_wire = replica_wire_rows(x.shape[0], replica_width, U32_SUBLANE_TILE)
-        width = _exchange_layout(t_wire, topk, w1.shape[0] * ep, quantized)[-1]
+        width = _exchange_layout(
+            t_wire, topk, w1.shape[0] * (ep // ep_tp_size), quantized
+        )[-1]
         q_dtype = torch.float8_e4m3fn if quantized else torch.bfloat16
         return (
             x.new_empty(
@@ -965,22 +974,98 @@ def prebuild_fused_moe_ep(
         )
         return None
 
+    par = layer.moe_config.moe_parallel_config
+    ep_tp_size = int(par.tp_size)
+    if ep_tp_size < 1 or ep % ep_tp_size:
+        logger.warning_once(
+            "Fused EP MoE not engaged: EP mesh size %d is not divisible by "
+            "MoE tp_size=%d.",
+            ep,
+            ep_tp_size,
+        )
+        return None
+    if ep_tp_size > 1:
+        if ep_tp_size != 2:
+            logger.warning_once(
+                "Fused EP MoE not engaged: TP-pair schedule supports "
+                "ep_tp_size=2 only; got %d.",
+                ep_tp_size,
+            )
+            return None
+        if weight_format != "fp8":
+            logger.warning_once(
+                "Fused EP MoE not engaged: ep_tp_size=2 supports FP8 weights "
+                "only; got %r.",
+                weight_format,
+            )
+            return None
+        if mesh_expert_order is not None:
+            logger.warning_once(
+                "Fused EP MoE not engaged: ep_tp_size=2 requires a "
+                "rank-ordered EP mesh."
+            )
+            return None
+        if getattr(layer.moe_config, "skip_final_all_reduce", False):
+            logger.warning_once(
+                "Fused EP MoE not engaged: ep_tp_size=2 returns an already "
+                "TP-reduced output, incompatible with skip_final_all_reduce=True."
+            )
+            return None
+        if inter < HIDDEN_LANE_BLOCK or inter % HIDDEN_LANE_BLOCK:
+            logger.warning_once(
+                "Fused EP MoE not engaged: ep_tp_size=2 requires local "
+                "inter_slice=%d to be a positive multiple of %d.",
+                inter,
+                HIDDEN_LANE_BLOCK,
+            )
+            return None
+        if int(par.ep_size) != ep // ep_tp_size:
+            logger.warning_once(
+                "Fused EP MoE not engaged: ep_tp_size=%d requires "
+                "moe_parallel_config.ep_size=%d (ep // ep_tp_size); got %d.",
+                ep_tp_size,
+                ep // ep_tp_size,
+                int(par.ep_size),
+            )
+            return None
+        tp_layout = ep_tp_mesh_layout(int(par.ep_rank), int(par.tp_rank))
+        if not _ep_tp_pairs_aligned(tp_layout, ep_tp_size):
+            logger.warning_once(
+                "Fused EP MoE not engaged: ep_tp_size=%d requires mesh pairs "
+                "(2k, 2k+1) to own (ep_rank=k, tp_rank in {0, 1}); got %s.",
+                ep_tp_size,
+                tp_layout,
+            )
+            return None
+        if local_experts % ep_tp_size:
+            logger.warning_once(
+                "Fused EP MoE not engaged: ep_tp_size=%d requires local "
+                "experts=%d to be a multiple of %d (global_num_experts=%d "
+                "must divide evenly across ep=%d).",
+                ep_tp_size,
+                local_experts,
+                ep_tp_size,
+                layer.global_num_experts,
+                ep,
+            )
+            return None
+
     # The kernel reads a token's expert id as `mesh_index * (e_total // ep) +
     # j`, so it assumes every shard owns the same contiguous block. vLLM does
     # not: `determine_expert_map` hands the first `global % ep` ranks one extra
     # expert, and EPLB gives a rank more experts still. The grouped-matmul path
     # copes because it subtracts a per-rank `experts_start`; this one would
     # address the wrong shard for every id past the first uneven boundary,
-    # silently. `local_experts * ep` is exactly the `e_total` the kernel will
-    # derive from the global weight, so requiring the gate width to match it is
-    # the same check the kernel would make if it made one.
-    if layer.global_num_experts != local_experts * ep:
+    # silently. Under ep_tp_size=2, each TP pair shares a block of
+    # `local_experts` experts across `ep // ep_tp_size` pairs.
+    if layer.global_num_experts != local_experts * (ep // ep_tp_size):
         logger.warning_once(
             "Fused EP MoE not engaged: the kernel needs one equal contiguous "
-            "expert block per shard, but %d global experts over ep=%d does "
-            "not divide into this rank's %d.",
+            "expert block per shard, but %d global experts over ep=%d "
+            "(ep_tp_size=%d) does not divide into this rank's %d.",
             layer.global_num_experts,
             ep,
+            ep_tp_size,
             local_experts,
         )
         return None
@@ -996,6 +1081,41 @@ def prebuild_fused_moe_ep(
     if reason is not None:
         logger.warning_once("Fused EP MoE not engaged: %s", reason)
         return None
+
+    info = _tpu_info()
+    if info is not None:
+        from vllm_torchtpu.kernels.fused_moe.v2.host import (
+            MAX_WEIGHT_PREFETCH_DISTANCE,
+            QB4,
+            WeightFormat,
+            fit_weight_slots,
+        )
+
+        slots = fit_weight_slots(
+            local_experts // ep_tp_size,
+            _TILE_M,
+            hidden,
+            inter * ep_tp_size,
+            max_distance=0 if ep_tp_size > 1 else MAX_WEIGHT_PREFETCH_DISTANCE,
+            weight_format=WeightFormat(weight_format),
+            rhs_qb=QB4 if rhs_qb is None else int(rhs_qb),
+            info=info,
+            ep_tp_size=ep_tp_size,
+        )
+        if not slots.fits:
+            logger.warning_once(
+                "Fused EP MoE not engaged: kernel VMEM estimate %d B exceeds "
+                "budget %d B (hidden=%d inter=%d local_experts=%d ep_tp=%d "
+                "format=%s).",
+                slots.vmem_bytes,
+                slots.limit,
+                hidden,
+                inter * ep_tp_size,
+                local_experts,
+                ep_tp_size,
+                weight_format,
+            )
+            return None
 
     sharded_plan = envs.MOE_FUSED_EP_V2_SHARDED_PLAN
     token_replica_groups = ep_token_replica_groups(
@@ -1024,16 +1144,18 @@ def prebuild_fused_moe_ep(
         w2_scales_expert_second_minor=weight_format == "fp4"
         and _scales_expert_second_minor(w2_scale),
         agq_min_local_tokens=envs.MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS,
+        ep_tp_size=ep_tp_size,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
-        "pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s rhs_qb=%s "
-        "act=%s scoring=%s score_bias=%s hash_routing=%s routed_scale=%s "
-        "token_replica_groups=%s",
+        "ep_tp=%d pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s "
+        "rhs_qb=%s act=%s scoring=%s score_bias=%s hash_routing=%s "
+        "routed_scale=%s token_replica_groups=%s",
         hidden,
         inter,
         local_experts,
         ep,
+        ep_tp_size,
         pcp,
         topk,
         _TILE_M,
@@ -1246,6 +1368,30 @@ def _max_node_tokens(ep: int, pcp: int = 1) -> int:
         return 0
     pcp = max(int(pcp), 1)
     return int(cap) * max(ep // pcp, 1)
+
+
+def _ep_tp_pairs_aligned(layout: tuple[tuple[int, int], ...], ep_tp_size: int) -> bool:
+    """Whether mesh pairs (2k, 2k+1) hold (ep_rank=k, unique tp_rank)."""
+    if len(layout) % ep_tp_size:
+        return False
+    want_tp = set(range(ep_tp_size))
+    for grp in range(len(layout) // ep_tp_size):
+        pair = layout[grp * ep_tp_size : (grp + 1) * ep_tp_size]
+        if any(ep_r != grp for ep_r, _ in pair):
+            return False
+        if {tp_r for _, tp_r in pair} != want_tp:
+            return False
+    return True
+
+
+def _tpu_info() -> Any | None:
+    """This chip's Pallas TPU info, or None outside a device process."""
+    try:
+        from jax.experimental.pallas import tpu as pltpu
+
+        return pltpu.get_tpu_info()
+    except Exception:  # noqa: BLE001 - CPU host, or an unknown device kind
+        return None
 
 
 def _smem_capacity_bytes() -> int:
