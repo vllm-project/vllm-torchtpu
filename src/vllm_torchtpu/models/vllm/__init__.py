@@ -77,6 +77,9 @@ def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
+    from vllm_torchtpu.models.minicpm5_15b_a25b.hf_config import (
+        register_minicpm5_config,
+    )
     from vllm_torchtpu.models.olmo35.config import (
         TPUOlmo35Config,
         register_olmo35_config,
@@ -103,6 +106,9 @@ def register_models() -> None:
     # `model_type: olmo35` and Ai2's release format (`model_type: olmo3moe`,
     # `Olmo3MoeForCausalLM`).
     register_olmo35_config()
+    # transformers < 5.25 has no MiniCPM5 MoE config. Registering one imports
+    # transformers, which the model directory's register() must not.
+    register_minicpm5_config()
     ModelRegistry.register_model("Olmo35ForCausalLM", _OLMO35_MODEL)
     ModelRegistry.register_model("Olmo3MoeForCausalLM", _OLMO35_MODEL)
     MODELS_CONFIG_MAP["KimiK3ForConditionalGeneration"] = _TPUKimiK3Config
