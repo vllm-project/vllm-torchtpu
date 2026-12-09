@@ -35,16 +35,13 @@ FP4 = fp4_mod.FP4_TORCH_DTYPE
 
 
 def _fake_fp4_quantizer(calls):
-    """Stands in for `quantize_native_fp4_kmajor`: records its input and
-    returns tensors of the layout the real op produces."""
+    """Stands in for `quantize_nmajor_to_packed_fp4_kmajor_torch`: records its
+    input and returns tensors of the layout the real op produces."""
 
-    def quantize(w, block, pack=True):
-        calls.append((tuple(w.shape), w.dtype, block, pack, w.is_contiguous()))
-        e, k, n = w.shape
-        if pack:
-            weight = torch.zeros((e, k // 2, n), dtype=torch.uint8)
-        else:
-            weight = torch.empty((e, k, n // 2), dtype=FP4)
+    def quantize(w, block):
+        calls.append((tuple(w.shape), w.dtype, block, w.is_contiguous()))
+        e, n, k = w.shape
+        weight = torch.zeros((e, k // 2, n), dtype=torch.uint8)
         scale = torch.ones((e, k // block, 1, n), dtype=torch.float32)
         return weight, scale
 
@@ -66,11 +63,11 @@ def _fake_unpack(unpacked):
 def _stub_fp4_ops(monkeypatch, calls=None, unpacked=None):
     monkeypatch.setattr(
         fp4_mod,
-        "quantize_native_fp4_kmajor",
+        "quantize_nmajor_to_packed_fp4_kmajor_torch",
         _fake_fp4_quantizer([] if calls is None else calls),
     )
     monkeypatch.setattr(
-        fp4_mod,
+        fp8_mod,
         "unpack_packed_fp4_kmajor_torch",
         _fake_unpack([] if unpacked is None else unpacked),
     )
@@ -147,11 +144,12 @@ def test_fp4_online_experts_kmajor_layout(make_fp8_experts, monkeypatch, block):
     k13, k2 = hidden, inter
     b13 = k13 if block is None else block
     b2 = k2 if block is None else block
-    # The quantizer is handed the padded weight already K-major, as float32,
-    # and packs it; one chunk is still unpacked once.
+    # The quantizer is handed the padded float32 weight as is ([E, N, K], no
+    # K-major copy) and returns it packed K-major; one chunk is still unpacked
+    # once.
     assert calls == [
-        ((e, k13, 2 * inter), torch.float32, b13, True, True),
-        ((e, k2, hidden), torch.float32, b2, True, True),
+        ((e, 2 * inter, k13), torch.float32, b13, True),
+        ((e, hidden, k2), torch.float32, b2, True),
     ]
     assert unpacked == [
         ((e, k13 // 2, 2 * inter), torch.uint8),
@@ -264,8 +262,8 @@ def test_fp8_checkpoint_requantizes_to_fp4(monkeypatch):
 
     assert (name, block) == ("float4_e2m1fn", None)
     assert calls == [
-        ((e, hidden, 2 * inter), torch.float32, hidden, True, True),
-        ((e, inter, hidden), torch.float32, inter, True, True),
+        ((e, 2 * inter, hidden), torch.float32, hidden, True),
+        ((e, hidden, inter), torch.float32, inter, True),
     ]
     assert w13.dtype == FP4 and w2.dtype == FP4
     assert tuple(w13.shape) == (e, hidden, inter)
@@ -309,7 +307,7 @@ def test_fp4_requant_joins_packed_chunks(monkeypatch, chunked):
     )
 
     assert name == "float4_e2m1fn"
-    assert all(pack for *_, pack, _ in calls)
+    assert all(contiguous for *_, contiguous in calls)
     assert len(calls) == (5 if chunked else 2)
     assert unpacked == [
         ((e, hidden // 2, 2 * inter), torch.uint8),
@@ -390,7 +388,10 @@ def test_fp4_requant_gmm_matches_dequantized_reference(
     """
     from types import SimpleNamespace
 
-    from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
+    from vllm_torchtpu.layers.adapter.fused_moe import (
+        fused_moe_gmm,
+        unpack_packed_fp4_kmajor_torch,
+    )
     from vllm_torchtpu.layers.core.quantization import (
         fp4_indices_to_float,
         quantize_tensor_to_fp4,
@@ -439,8 +440,8 @@ def test_fp4_requant_gmm_matches_dequantized_reference(
             w2.to(device), name="w2", quant_dtype=FP4, block_size=block
         )
         assert w13_q.dtype == torch.uint8 and w2_q.dtype == torch.uint8
-        w13_q = fp4_mod.unpack_fp4_moe_weight(w13_q)
-        w2_q = fp4_mod.unpack_fp4_moe_weight(w2_q)
+        w13_q = unpack_packed_fp4_kmajor_torch(w13_q)
+        w2_q = unpack_packed_fp4_kmajor_torch(w2_q)
     assert w13_q.dtype == FP4 and w2_q.dtype == FP4
 
     common = dict(
@@ -465,3 +466,33 @@ def test_fp4_requant_gmm_matches_dequantized_reference(
     ).cpu()
 
     torch.testing.assert_close(actual.float(), expected.float(), atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("block", [None, 32, 128, 256])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_fp4_nmajor_quantize_matches_kmajor_bytes(device, block, dtype):
+    """Quantizing N-major and transposing the packed bytes gives the bytes and
+    scales of transposing the float weight and quantizing K-major."""
+    from vllm_torchtpu.layers.adapter.fused_moe import (
+        quantize_native_fp4_kmajor,
+        quantize_nmajor_to_packed_fp4_kmajor_torch,
+    )
+
+    e, n, k = 3, 384, 512
+    gen = torch.Generator().manual_seed(1)
+    w = torch.randn(e, n, k, generator=gen) * torch.rand(e, n, 1, generator=gen)
+    w[0, 5] = 0.0  # an all-zero output channel (zero scale)
+    w[1, 7, :64] = 3.0  # repeated values and exact ties after scaling
+    w = w.to(dtype).to(device)
+    b = k if block is None else block
+
+    q_ref, s_ref = quantize_native_fp4_kmajor(
+        w.transpose(1, 2).contiguous(), block=b, pack=True
+    )
+    q_new, s_new = quantize_nmajor_to_packed_fp4_kmajor_torch(w, block=b)
+
+    assert q_new.dtype == torch.uint8 and tuple(q_new.shape) == (e, k // 2, n)
+    assert tuple(s_new.shape) == (e, k // b, 1, n) and s_new.dtype == torch.float32
+    assert torch.equal(q_new.cpu(), q_ref.cpu())
+    assert torch.equal(s_new.cpu().view(torch.int32), s_ref.cpu().view(torch.int32))

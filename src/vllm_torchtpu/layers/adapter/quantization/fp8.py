@@ -96,6 +96,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
     prebuild_fused_moe_kernel,
+    unpack_packed_fp4_kmajor_torch,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
@@ -500,7 +501,7 @@ def _requantize_expert_chunks(
         w = torch.cat(weights, dim=0)
         w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
     if fp4_moe_requant.is_fp4(format_kwargs["quant_dtype"]):
-        w = fp4_moe_requant.unpack_fp4_moe_weight(w)
+        w = unpack_packed_fp4_kmajor_torch(w)
     return w, w_scale
 
 

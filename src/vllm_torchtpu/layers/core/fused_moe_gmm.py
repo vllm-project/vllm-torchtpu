@@ -197,6 +197,34 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
+def quantize_nmajor_to_packed_fp4_kmajor(
+    w: jax.Array, block: int
+) -> tuple[jax.Array, jax.Array]:
+    """``quantize_to_native_fp4_kmajor(swapaxes(w, -1, -2), block)`` for an
+    N-major float weight ``[..., N, K]``, without transposing the float input.
+
+    Quantizes along K in the input layout, packs pairs along K to uint8
+    ``[..., N, K/2]`` and transposes only the packed bytes to ``[..., K/2, N]``.
+    Returns the same packed weight and fp32 scale ``[..., K/block, 1, N]``,
+    bit for bit: the per-element math and the pair order in each byte match.
+    """
+    size_n, size_k = w.shape[-2], w.shape[-1]
+    num_blocks = size_k // block
+    blocked = w.astype(jnp.float32).reshape(*w.shape[:-1], num_blocks, block)
+    fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
+    abs_max = jnp.max(jnp.abs(blocked), axis=-1, keepdims=True)
+    scale = abs_max / fp4_max
+    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+    quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(
+        jnp.float4_e2m1fn
+    )
+    pairs = quantized.reshape(*w.shape[:-1], size_k // 2, 2)  # [..., N, K/2, 2]
+    packed = jax.lax.bitcast_convert_type(pairs, jnp.uint8)  # [..., N, K/2]
+    packed = jnp.swapaxes(packed, -1, -2)  # [..., K/2, N]
+    scale = jnp.swapaxes(scale.reshape(*w.shape[:-2], size_n, num_blocks), -1, -2)
+    return packed, jnp.expand_dims(scale.astype(jnp.float32), -2)
+
+
 def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:
     """Inverse of the packing in ``quantize_to_native_fp4_kmajor(pack=True)``.
 

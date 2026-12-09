@@ -37,8 +37,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.fused_moe import (
-    quantize_native_fp4_kmajor,
-    unpack_packed_fp4_kmajor_torch,
+    quantize_nmajor_to_packed_fp4_kmajor_torch,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -71,11 +70,14 @@ def quantize_fp4_moe_weight_kmajor(
 
     Returns the weight K-major as packed uint8 [E, K // 2, N] (two E2M1
     values per byte along K) and its fp32 absmax scale [E, K // block, 1, N]:
-    per output channel when `block_size` is None, else per K block. The
-    caller joins its chunks as uint8 and converts once with
-    `unpack_fp4_moe_weight`, so every load builds the runtime weight with the
-    same programs. The quantizer is the JAX op the DeepSeek-V4 MXFP4 path
-    already uses, so the weight rounds to fp4 with the same cast gmm_v2 reads.
+    per output channel when `block_size` is None, else per K block. The op
+    quantizes in the [E, N, K] layout and transposes only the packed bytes,
+    so no K-major float copy of the chunk is made. The caller joins its
+    chunks as uint8 and converts once with `unpack_packed_fp4_kmajor_torch`,
+    so every load builds the runtime weight with the same programs. The
+    quantization math is that of the JAX op the DeepSeek-V4 MXFP4 path uses
+    (`quantize_native_fp4_kmajor`), with the same bytes, so the weight
+    rounds to fp4 with the same cast gmm_v2 reads.
     """
     _, size_n, size_k = w.shape
     block = size_k if block_size is None else block_size
@@ -84,15 +86,7 @@ def quantize_fp4_moe_weight_kmajor(
             f"FP4 MoE requantization needs even {name} dims, got {tuple(w.shape)}."
         )
     # No `fresh_buffer` here: the op's outputs are already fresh buffers.
-    return quantize_native_fp4_kmajor(
-        w.transpose(1, 2).contiguous(), block=block, pack=True
-    )
-
-
-def unpack_fp4_moe_weight(w_u8: torch.Tensor) -> torch.Tensor:
-    """Packed uint8 [E, K // 2, N] -> the runtime `float4_e2m1fn_x2` weight
-    (logical [E, K, N], torch shape [E, K, N // 2])."""
-    return unpack_packed_fp4_kmajor_torch(w_u8)
+    return quantize_nmajor_to_packed_fp4_kmajor_torch(w.contiguous(), block=block)
 
 
 def refuse_adaptive_fused_moe(requant_dtype_name: str) -> None:
