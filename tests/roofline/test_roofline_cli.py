@@ -11,20 +11,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CLI unit tests for plan and explain subcommands."""
+"""CLI unit tests for plan, explain, solve, and ceiling subcommands."""
 
 from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import huggingface_hub.constants as hf_constants
 import pytest
 
-from tests.roofline.conftest import load_locked_bundle, load_locked_config
+from tests.roofline.conftest import load_locked_bundle, load_locked_config, run_cli_json
 from vllm_torchtpu.roofline import (
     CHIPS,
     TOPOLOGIES,
@@ -38,9 +38,17 @@ from vllm_torchtpu.roofline import (
     plan,
     solve_serving_plan,
 )
-from vllm_torchtpu.roofline.constants import BF16_BYTES, FP8_BYTES, UNIT_GIGA
+from vllm_torchtpu.roofline.constants import (
+    BF16_BYTES,
+    CHIP_SPEC_SCHEMA,
+    FP8_BYTES,
+    UNIT_GIGA,
+)
 from vllm_torchtpu.roofline.memory import _compute_w_mtp, compute_w_ffn
 from vllm_torchtpu.roofline.modules import resolve_mtp_dtypes
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _iter_subcommand_options(
@@ -1304,3 +1312,117 @@ def test_disagg_max_instances_one_rejected_and_underbudget_warns(
             candidate.prefill_pool.instances + candidate.decode_pool.instances
         )
         assert total_instances <= max_total_instances
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_substrings"),
+    [
+        (["--help"], ("physical lower bounds", "uncalibrated serial-phase")),
+        (
+            ["solve", "--help"],
+            ("Prune parallel layouts via physical HBM bounds", "uncalibrated"),
+        ),
+        (["ceiling", "--help"], ("uncalibrated", "physics candidate")),
+        (["plan", "--help"], ("hard physical step floors", "uncalibrated")),
+    ],
+    ids=["root", "solve", "ceiling", "plan"],
+)
+def test_cli_help_clarifies_physics_pruning_vs_uncalibrated_rankings(
+    argv: list[str],
+    expected_substrings: tuple[str, ...],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI help distinguishes physical pruning from uncalibrated rankings."""
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(argv)
+    assert exc_info.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "winning" not in help_text.lower()
+    for expected in expected_substrings:
+        assert expected in help_text
+
+
+@pytest.mark.parametrize("mode", ["mixed", "disagg", "auto"])
+def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
+    mode: str,
+    tmp_path: Path,
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify solve and ceiling honor --chip-spec, dtype flags, and 15-field parity."""
+    qwen35_path = locked_config_path("qwen3_5_397b_fp8.json")
+    spec_path = tmp_path / "custom_chip.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "schema_version": CHIP_SPEC_SCHEMA,
+                "provenance": "projected",
+                "base": "tpu7x",
+                "name": "tpu7x_override_test",
+            }
+        ),
+        encoding="utf-8",
+    )
+    common_flags = [
+        "--config",
+        str(qwen35_path),
+        "--chip-spec",
+        str(spec_path),
+        "--kv-dtype",
+        "fp8",
+        "--act",
+        "a16",
+        "--isl",
+        "1024",
+        "--osl",
+        "128",
+        "--prefix-hit-rate",
+        "0.0",
+        "--accept-len",
+        "1.0",
+        "--think-time-s",
+        "0.0",
+        "--concurrency",
+        "4",
+        "--mode",
+        mode,
+        "--max-chips",
+        "8",
+        "--json",
+    ]
+    solve_argv = ["solve", *common_flags]
+    if mode in ("disagg", "auto"):
+        solve_argv.append("--pairs")
+    payload = run_cli_json(capsys, solve_argv)
+    assert isinstance(payload, dict)
+    assert payload["chip"] == "tpu7x_override_test"
+    assert payload["candidates"]
+
+    rc_ceil = cli.main(["ceiling", *common_flags])
+    assert rc_ceil == 0
+    captured = capsys.readouterr()
+    assert "# HF config diffs:" in captured.err
+    rows = json.loads(captured.out)
+    assert len(rows) == len(payload["candidates"])
+    for row, cand in zip(rows, payload["candidates"], strict=True):
+        assert row == {
+            "est_interactivity_tok_s": cand["est_interactivity_tok_s"],
+            "token_throughput_per_chip": cand["token_throughput_per_chip"],
+            "output_throughput_per_chip": cand["output_throughput_per_chip"],
+            "output_throughput_per_slice": cand["output_throughput_per_slice"],
+            "request_rate_qps": cand["request_rate_qps"],
+            "est_ttft_ms": cand["est_ttft_ms"],
+            "est_tpot_ms": cand["est_tpot_ms"],
+            "concurrency": cand["concurrency"],
+            "total_chips": cand["total_chips"],
+            "decode_instances": cand["decode_pool"]["instances"],
+            "prefill_instances": (
+                cand["prefill_pool"]["instances"]
+                if cand["prefill_pool"] is not None
+                else None
+            ),
+            "mode": cand["mode"],
+            "binding_unit": cand["binding"],
+            "slo_met": cand["slo_met"],
+            "is_pareto": cand["is_pareto"],
+        }
