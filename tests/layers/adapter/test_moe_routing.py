@@ -334,6 +334,77 @@ def test_route_grouped_sigmoid_topk_matches_noaux_tc_reference(monkeypatch, scal
     )
 
 
+@pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
+@pytest.mark.parametrize("with_bias", [True, False], ids=["bias", "no_bias"])
+@pytest.mark.parametrize("renormalize", [True, False], ids=["renorm", "no_renorm"])
+@pytest.mark.parametrize(
+    "n_experts,n_group,topk_group,topk",
+    [(512, 8, 4, 8), (256, 8, 4, 8), (64, 4, 2, 6)],
+    ids=["ling", "deepseek", "small"],
+)
+def test_grouped_rowmax_matches_vllm_grouped_topk(
+    monkeypatch,
+    scoring_func,
+    with_bias,
+    renormalize,
+    n_experts,
+    n_group,
+    topk_group,
+    topk,
+):
+    """The sort-free grouped path selects the experts vLLM's grouped_topk does,
+    with the same weights."""
+    import torch
+    from vllm.model_executor.layers.fused_moe.router import grouped_topk_router
+
+    grouped_topk = grouped_topk_router.grouped_topk
+    monkeypatch.setattr(
+        grouped_topk_router,
+        "grouped_topk",
+        getattr(grouped_topk, "__wrapped__", grouped_topk),
+    )
+    torch.manual_seed(n_experts + topk)
+    logits = torch.randn(96, n_experts)
+    layer = _routing_layer(
+        topk=topk,
+        renormalize=renormalize,
+        use_grouped_topk=True,
+        num_expert_group=n_group,
+        topk_group=topk_group,
+        scoring_func=scoring_func,
+        e_score_correction_bias=torch.randn(n_experts) * 0.1 if with_bias else None,
+        routed_scaling_factor=2.5,
+    )
+    hidden = torch.zeros(logits.shape[0], 16, dtype=torch.bfloat16)
+
+    def run(impl):
+        monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
+        weights, ids = moe_routing.route(layer, hidden, logits)
+        ids, order = ids.long().sort(dim=-1)
+        return weights.gather(1, order), ids
+
+    ref_weights, ref_ids = run("sort")
+    weights, ids = run("rowmax")
+    assert weights.dtype == ref_weights.dtype == torch.bfloat16
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0)
+
+
+def test_grouped_rowmax_select_keeps_a_duplicated_group_maximum():
+    """A group whose best score appears twice scores twice that value, as
+    ``topk(2).sum()`` does, rather than the max plus the next distinct value."""
+    import torch
+
+    from vllm_torchtpu.layers.adapter.router_topk import grouped_rowmax_select
+
+    # Group 0: 0.9 twice (top-2 sum 1.8); group 1: 1.0 and 0.1 (sum 1.1).
+    scores = torch.tensor([[0.9, 0.9, 0.0, 0.0, 1.0, 0.1, 0.0, 0.0]])
+    _, ids = grouped_rowmax_select(scores, 2, 1, 2, top2_group_score=True)
+    assert sorted(ids[0].tolist()) == [0, 1]
+    _, ids = grouped_rowmax_select(scores, 2, 1, 2, top2_group_score=False)
+    assert sorted(ids[0].tolist()) == [4, 5]
+
+
 def test_route_hash_table_scales_by_the_layer_factor():
     import torch
 

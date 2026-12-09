@@ -17,7 +17,10 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
+from vllm_torchtpu.layers.adapter.router_topk import (
+    grouped_rowmax_select,
+    rowmax_select,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -282,7 +285,8 @@ def select_experts(
        (test/profiling-only override; replaces the routing output wholesale).
     1. DeepSeek-V4 hash routing (if `layer.hash_indices_table` is present).
     2. Grouped top-k routing (if `layer.use_grouped_topk` is enabled AND the group
-       config actually requires grouped selection).
+       config actually requires grouped selection): sort-free under
+       ``TPU_MOE_ROUTER_TOPK=rowmax``, vLLM's ``grouped_topk`` under ``sort``.
     3. Classic top-k routing with configurable scoring_fn (e.g. `sqrtsoftplus` for
        DeepSeek-V4) and optional `e_score_correction_bias`.
     """
@@ -319,7 +323,7 @@ def select_experts(
         and layer.num_expert_group > 1
         and layer.topk_group < layer.num_expert_group
     )
-    if use_grouped:
+    if use_grouped and _ROUTER_TOPK != "rowmax":
         from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
             grouped_topk,
         )
@@ -345,7 +349,21 @@ def select_experts(
         layer.e_score_correction_bias if layer is not None else None
     )
 
-    if e_score_correction_bias is not None:
+    if use_grouped:
+        # vLLM's grouped_topk selection, without its sorts and scatter.
+        assert layer is not None
+        scores_for_choice = scores
+        if e_score_correction_bias is not None:
+            scores_for_choice = scores + e_score_correction_bias.float().view(1, -1)
+        _, topk_ids = grouped_rowmax_select(
+            scores_for_choice,
+            layer.num_expert_group,
+            layer.topk_group,
+            topk,
+            top2_group_score=e_score_correction_bias is not None,
+        )
+        topk_weights = scores.gather(-1, topk_ids.long())
+    elif e_score_correction_bias is not None:
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias

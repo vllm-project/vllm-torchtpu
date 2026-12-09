@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.nn.functional as F
 
+from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.moe_routing import _hash_moe_select, select_experts
 
 GROUPED_TOPK_PATH = (
@@ -39,8 +40,10 @@ def _grouped_layer(**overrides):
     return layer
 
 
-def test_grouped_softmax_delegates_to_vllm_grouped_topk():
-    """Legacy grouped routing (DSV2/DSV3) must use vLLM's own grouped_topk."""
+def test_grouped_softmax_delegates_to_vllm_grouped_topk(monkeypatch):
+    """Under TPU_MOE_ROUTER_TOPK=sort, legacy grouped routing (DSV2/DSV3) uses
+    vLLM's own grouped_topk."""
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
     hidden = torch.randn(4, 8)
     logits = torch.randn(4, 8)
     expected = (torch.rand(4, 2), torch.randint(0, 8, (4, 2)))

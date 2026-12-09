@@ -48,3 +48,46 @@ def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.
             f"router top-k kernel expects [rows, experts], got {scores.shape}"
         )
     return _op(scores.float(), topk)
+
+
+def _max_pass_group_mask(group_scores: torch.Tensor, k: int) -> torch.Tensor:
+    """Boolean ``[rows, groups]`` mask of each row's ``k`` best groups.
+
+    ``k`` argmax passes over the few groups: XLA's top-k of a short row is a
+    sort, and building the mask from indices a scatter, both slow on TPU.
+    """
+    group_ids = torch.arange(group_scores.shape[-1], device=group_scores.device)
+    keep = torch.zeros_like(group_scores, dtype=torch.bool)
+    for _ in range(k):
+        best = group_ids == group_scores.argmax(dim=-1, keepdim=True)
+        keep = keep | best
+        group_scores = group_scores.masked_fill(best, float("-inf"))
+    return keep
+
+
+def grouped_rowmax_select(
+    scores: torch.Tensor,
+    num_expert_group: int,
+    topk_group: int,
+    topk: int,
+    *,
+    top2_group_score: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sort-free group-limited top-k over ``[rows, experts]`` scores.
+
+    The selection of vLLM's ``grouped_topk``: each group is scored by its best
+    expert, or by the sum of its best two when ``top2_group_score`` (the
+    ``e_score_correction_bias`` case), the ``topk_group`` best groups are kept,
+    and ``rowmax_select`` picks the ``topk`` best experts among them.
+    """
+    rows, experts = scores.shape
+    grouped = scores.view(rows, num_expert_group, experts // num_expert_group)
+    best = grouped.max(dim=-1, keepdim=True)
+    group_scores = best.values.squeeze(-1)
+    if top2_group_score:
+        lanes = torch.arange(grouped.shape[-1], device=scores.device)
+        runner_up = grouped.masked_fill(lanes == best.indices, float("-inf"))
+        group_scores = group_scores + runner_up.amax(dim=-1)
+    keep = _max_pass_group_mask(group_scores, topk_group)
+    keep = keep.repeat_interleave(experts // num_expert_group, dim=1)
+    return rowmax_select(scores.masked_fill(~keep, float("-inf")), topk)
