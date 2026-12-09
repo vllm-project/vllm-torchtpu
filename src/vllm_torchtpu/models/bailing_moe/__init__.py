@@ -11,16 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bailing V3 TPU configuration registration."""
+"""Bailing MoE (Ling 3.x) on TPU; see README.md."""
 
 
 def register() -> None:
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
     from vllm_torchtpu.models.bailing_moe.config import TPUBailingMoeV3Config
+    from vllm_torchtpu.models.bailing_moe.model import ARCHITECTURES
 
-    for architecture in (
-        "BailingMoeV3ForCausalLM",
-        "BailingMoeV3VLForConditionalGeneration",
-    ):
+    for architecture in ARCHITECTURES:
         MODELS_CONFIG_MAP[architecture] = TPUBailingMoeV3Config
