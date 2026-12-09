@@ -73,13 +73,18 @@ class _Recorder:
 
     def begin(self, input_ids: torch.Tensor | None, positions: torch.Tensor) -> None:
         self.tensors = None
-        if self.count >= self.max_captures or positions.shape[0] <= 1:
+        if self.count >= self.max_captures:
             return
-        if input_ids is None or not bool((input_ids != 0).any()):
+        if positions.shape[0] <= 1:
+            logger.info("ERNIE 5.5 capture: skipping a 1-token forward")
+            return
+        if input_ids is not None and not bool((input_ids != 0).any()):
             # Dummy and profiling runs feed zero ids.
+            logger.info("ERNIE 5.5 capture: skipping an all-zero-ids forward")
             return
         self.tensors = {}
-        self.put("input_ids", input_ids)
+        if input_ids is not None:
+            self.put("input_ids", input_ids)
         self.put("positions", positions)
 
     def finish(self) -> None:
@@ -110,12 +115,14 @@ def install(model: nn.Module, settings: dict[str, Any]) -> None:
         int(settings.get("max_captures", 1)),
     )
     backbone = model.model
-    backbone.register_forward_pre_hook(
-        lambda m, args, kwargs: rec.begin(
-            kwargs.get("input_ids", args[0] if args else None),
-            kwargs.get("positions", args[1] if len(args) > 1 else None),
-        ),
-        with_kwargs=True,
+    # The compiled-model wrapper calls the backbone's forward directly, so its
+    # own hooks never fire: the capture opens at the embedding and layer 0.
+    last_ids: list[torch.Tensor] = []
+    backbone.embed_tokens.register_forward_pre_hook(
+        lambda m, args: last_ids.__setitem__(slice(None), [args[0]])
+    )
+    backbone.layers[0].register_forward_pre_hook(
+        lambda m, args: rec.begin(last_ids.pop() if last_ids else None, args[1])
     )
     backbone.norm.register_forward_pre_hook(
         lambda m, args: rec.put("final.hc_head", args[0])
@@ -136,6 +143,12 @@ def install(model: nn.Module, settings: dict[str, Any]) -> None:
         return logits
 
     model.compute_logits = _compute_logits  # type: ignore[method-assign]
+    logger.info(
+        "ERNIE 5.5 capture: hooks installed (dir=%s, layers=%s, max_captures=%d)",
+        rec.directory,
+        sorted(rec.layers),
+        rec.max_captures,
+    )
 
 
 def _hook_layer(
