@@ -5014,3 +5014,44 @@ def test_compose_releases_the_device_before_the_bind(monkeypatch):
         eng._compose(runner, 0.0)
     assert order == ["stock_warm", "hold", "release", "bind"]
     assert eng.warm["release"] == {"landed": True}
+
+
+def test_compose_releases_host_memory_after_each_bucket_build_and_compile(
+    monkeypatch,
+):
+    from vllm_torchtpu.worker import tpu_worker
+
+    order = []
+    eng = object.__new__(mk_engine.MkEngine)
+    eng.rank, eng.warm, eng.rows, eng.steps = 0, {}, (32, 64), {}
+    monkeypatch.setattr(mk_engine, "release_device_hold", lambda device: {})
+    monkeypatch.setattr(mk_engine, "_all_ranks", lambda ok: ok)
+    monkeypatch.setattr(eng, "_hbm_phase", lambda phase: None, raising=False)
+    monkeypatch.setattr(eng, "_bind", lambda runner: None, raising=False)
+    monkeypatch.setattr(
+        eng, "_build", lambda runner, rows: order.append(f"build{rows}"), raising=False
+    )
+    monkeypatch.setattr(
+        eng,
+        "_dummy",
+        lambda runner, rows: order.append(f"compile{rows}"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        tpu_worker, "release_compile_host_memory", lambda where: order.append(where)
+    )
+    entries = iter([0])
+    monkeypatch.setattr(mk_engine, "_xla_entries", lambda: next(entries))
+    runner = type("R", (), {"device": "tpu:0"})()
+    with pytest.raises(StopIteration):
+        eng._compose(runner, 0.0)
+    assert order == [
+        "build32",
+        "after the megakernel b32 build",
+        "build64",
+        "after the megakernel b64 build",
+        "compile32",
+        "after the megakernel b32 compile",
+        "compile64",
+        "after the megakernel b64 compile",
+    ]

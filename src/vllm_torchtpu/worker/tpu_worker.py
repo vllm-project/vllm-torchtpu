@@ -157,6 +157,14 @@ def _rss_gib() -> float:
     return 0.0
 
 
+def _host_mem_available_gib() -> float:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1 << 20)
+    return 0.0
+
+
 def release_compile_host_memory(where: str) -> None:
     """Frees the host memory the warm-up's compiles hold before a long host-only phase.
 
@@ -174,10 +182,12 @@ def release_compile_host_memory(where: str) -> None:
     gc.collect()
     _release_free_host_heap()
     logger.info(
-        "Released compile-time host memory %s: RSS %.1f GiB -> %.1f GiB.",
+        "Released compile-time host memory %s: RSS %.1f GiB -> %.1f GiB, "
+        "host MemAvailable %.1f GiB.",
         where,
         before,
         _rss_gib(),
+        _host_mem_available_gib(),
     )
 
 

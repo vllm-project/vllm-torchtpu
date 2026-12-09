@@ -1241,8 +1241,15 @@ class MkEngine:
                 # start, after every rank has passed the collective above)
                 raise ValueError(self.bound_why)
             return
+        # (tpu_worker imports the runner, which imports this module)
+        from vllm_torchtpu.worker.tpu_worker import release_compile_host_memory
+
+        # Each bucket's build and compile leave freed heap that the next one adds
+        # to; on a tpu7x Exos host a TPU halts once MemAvailable runs low (GLM-5.2's
+        # gw4 decode reached 51 GiB over four buckets with one release before them).
         for rows in self.rows:
             self.steps[rows] = self._build(runner, rows)
+            release_compile_host_memory(f"after the megakernel b{rows} build")
         self._hbm_phase("build")
         g0 = _xla_entries()
         for rows in self.rows:
@@ -1254,6 +1261,7 @@ class MkEngine:
                 rows,
                 time.monotonic() - t1,
             )
+            release_compile_host_memory(f"after the megakernel b{rows} compile")
         g1 = _xla_entries()
         self._hbm_phase("compile_warm")
         for rows in self.rows:
