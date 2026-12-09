@@ -694,3 +694,60 @@ def test_store_ahead_only_holder_is_not_touched():
     _step(s)
     assert s._wb_allowed == {"r": {keys[0], keys[1]}}
     s._touch_on_flush.assert_not_called()
+
+
+def _finished_request(req_id, num_prompt_tokens):
+    from vllm import SamplingParams
+    from vllm.v1.request import Request, RequestStatus
+
+    params = SamplingParams(max_tokens=4, ignore_eos=True)
+    params.update_from_generation_config({}, 2)
+    req = Request(req_id, list(range(num_prompt_tokens)), params, None)
+    req.append_output_token_ids([7, 8])
+    req.num_computed_tokens = num_prompt_tokens + 1
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    return req
+
+
+def test_held_request_drops_the_token_lists():
+    import gc
+    import weakref
+
+    from vllm_torchtpu.offload.raiden_connector import _HeldRequest
+
+    s, pool = _scheduler(window_blocks=1)
+    s._slim_held_requests = True
+    req = _finished_request("r", 1000)
+    gs = SimpleNamespace(next_stored_chunk_idx=0, offload_keys=["k"], block_ids=[3])
+    s._req_status["r"] = SimpleNamespace(
+        req=req, req_context=object(), group_states=[gs], transfer_jobs=set()
+    )
+    assert s._wb_register("r")
+    held = s._req_status["r"].req
+    assert isinstance(held, _HeldRequest)
+    assert held.is_finished()
+    assert (held.request_id, held.status, held.num_prompt_tokens) == (
+        "r",
+        req.status,
+        1000,
+    )
+    assert (held.num_tokens, held.num_computed_tokens) == (1002, 1001)
+    assert held.block_hashes is req.block_hashes
+    assert held.kv_transfer_params is req.kv_transfer_params
+    assert not hasattr(held, "all_token_ids")
+    gone = weakref.ref(req)
+    del req
+    gc.collect()
+    assert gone() is None  # nothing in the connector keeps the request alive
+
+
+def test_held_request_kept_whole_for_self_describing_events():
+    s, pool = _scheduler(window_blocks=1)
+    s._slim_held_requests = False
+    req = _finished_request("r", 100)
+    gs = SimpleNamespace(next_stored_chunk_idx=0, offload_keys=["k"], block_ids=[3])
+    s._req_status["r"] = SimpleNamespace(
+        req=req, req_context=object(), group_states=[gs], transfer_jobs=set()
+    )
+    assert s._wb_register("r")
+    assert s._req_status["r"].req is req

@@ -326,6 +326,48 @@ class WriteBackPolicy:
         return self.granularity == "block"
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldRequest:
+    """What the offloading scheduler reads of a finished request it holds for
+    write-back, without the request's token lists.
+
+    A held request outlives vLLM's own reference for as long as its blocks
+    stay in the free queue, and every full garbage collection of the engine
+    core walks the prompt and all-token id lists of each one (each about the
+    context length). Only self-describing KV events read those lists.
+    """
+
+    request_id: str
+    status: Any
+    num_prompt_tokens: int
+    num_tokens: int
+    num_computed_tokens: int
+    block_hashes: list
+    kv_transfer_params: dict[str, Any] | None
+    kv_hints: Any
+    lora_request: Any
+    shared_prefix_boundary: int
+
+    @classmethod
+    def of(cls, req: Request) -> _HeldRequest:
+        assert req.is_finished(), req.request_id
+        return cls(
+            request_id=req.request_id,
+            status=req.status,
+            num_prompt_tokens=req.num_prompt_tokens,
+            num_tokens=req.num_tokens,
+            num_computed_tokens=req.num_computed_tokens,
+            block_hashes=req.block_hashes,
+            kv_transfer_params=req.kv_transfer_params,
+            kv_hints=req.kv_hints,
+            lora_request=req.lora_request,
+            shared_prefix_boundary=req.shared_prefix_boundary,
+        )
+
+    def is_finished(self) -> bool:
+        return True
+
+
 def _allocated_block_ids(scheduler_output: SchedulerOutput) -> set[int]:
     """Blocks this step allocates, by the rule of `_update_req_states`
     (which computes the same set inside the base build_connector_meta)."""
@@ -381,6 +423,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # Unstaged unless the connector config asks for staging
     # (class default also covers instances built without __init__).
     _staged: StagedTransferScheduler | None = None
+    # Held finished requests keep a `_HeldRequest` in place of the vLLM
+    # request unless self-describing KV events need its token ids.
+    _slim_held_requests = False
 
     def __init__(
         self,
@@ -391,6 +436,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         super().__init__(spec, vllm_config, kv_cache_config)
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
+        self._slim_held_requests = not self._events_tracker.self_describing_enabled
         self._fence_pending: dict[int, _ParkedStore] = {}
         extra_config = getattr(spec, "extra_config", None) or {}
         self._write_back = WriteBackPolicy.from_extra_config(extra_config)
@@ -659,6 +705,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._wb_blocks[req_id] = blocks
         for bid in blocks:
             self._wb_owners.setdefault(bid, set()).add(req_id)
+        if self._slim_held_requests:
+            req_status.req = _HeldRequest.of(req_status.req)
         return True
 
     def _wb_near_eviction(self) -> list[str]:
