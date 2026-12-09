@@ -647,8 +647,13 @@ class Inkling2LoopModel(nn.Module):
         self.norm = Inkling2RMSNorm(hidden, self.eps)
         self.output_query = _parameter((1, hidden), torch.float32, _load_query)
         # The (q, k, v, mlp) message queries of each core layer.
-        self.message_queries = _parameter(
-            (len(config.loop_core_layers), len(MESSAGE_KINDS), hidden), torch.float32
+        self.message_queries = (
+            _parameter(
+                (len(config.loop_core_layers), len(MESSAGE_KINDS), hidden),
+                torch.float32,
+            )
+            if config.loop_core_layers
+            else None
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -684,6 +689,7 @@ class Inkling2LoopModel(nn.Module):
             for i in layer_ids:
                 messages = None
                 if message_source is not None:
+                    assert self.message_queries is not None
                     messages = attn_res.block_attn_res(
                         *message_source, self.message_queries[i - core.start], self.eps
                     )
@@ -820,13 +826,15 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     def checkpoint_name_to_param(self, name: str) -> str | None:
         """The parameter a text-model checkpoint tensor loads into; None for
         tensors the model does not serve (vision tower; MTP draft tensors,
-        which have no ``model.llm.`` prefix)."""
+        which have no ``model.llm.`` prefix; layers past
+        ``num_hidden_layers``)."""
         if not name.startswith("model.llm."):
             return None
         for old, new in self._renames:
             name = name.replace(old, new)
         if name in self._message_queries:
-            return "model.message_queries"
+            # A plain stack (no loop_config) serves no messages.
+            return "model.message_queries" if self.config.loop_core_layers else None
         if (match := self._attn_res_query.match(name)) is not None:
             kind, index = match.group(1), int(match.group(2))
             # attn_queries.j mixes the input of layer j + 1 (layer 0 has none).

@@ -192,7 +192,9 @@ def _check_loop_config(
 
 class Inkling2LoopMMConfig(PreTrainedConfig):
     """The checkpoint's top-level config; the TPU model reads only
-    ``text_config`` (``get_text_config``)."""
+    ``text_config`` (``get_text_config``). A ``text_config`` without a
+    ``loop_config`` is a plain stack (each layer visited once), as the
+    one-layer and prelude-only test models are."""
 
     model_type = "inkling2_loop"
     keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
@@ -214,8 +216,6 @@ class Inkling2LoopMMConfig(PreTrainedConfig):
             if isinstance(text_config, Inkling2LoopTextConfig)
             else Inkling2LoopTextConfig(**(text_config or {}))
         )
-        if self.text_config.loop_config is None:
-            raise ValueError("model_type inkling2_loop checkpoints need a loop_config")
         architectures = kwargs.get("architectures")
         if architectures is not None and architectures != [INKLING2_LOOP_ARCHITECTURE]:
             raise ValueError(
