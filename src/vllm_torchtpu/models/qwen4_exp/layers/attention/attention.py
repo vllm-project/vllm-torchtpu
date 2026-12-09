@@ -30,6 +30,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
     batched_rpa_attention,
     batched_rpa_supports_quantize_p,
+    load_batched_rpa_op,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
@@ -47,17 +48,6 @@ if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CacheConfig, ModelConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-
-# Tokamax's Batched RPA scheduler uses bit-shift/mask addressing (page_size_log2,
-# page_size_mask) and TuningConfig caps bkv_sz at 4096 with bkv_sz % page_size == 0.
-_MAX_BATCHED_RPA_PAGE_SIZE = 4096
-
-
-def _is_supported_batched_rpa_page_size(page_size: int) -> bool:
-    return (
-        0 < page_size <= _MAX_BATCHED_RPA_PAGE_SIZE
-        and (page_size & (page_size - 1)) == 0
-    )
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -132,6 +122,9 @@ class Qwen4ExpAttention(nn.Module):
             batched_rpa=attn_batched_rpa,
         )
         self.plan = AttentionPlan.resolve(self.desc, core_attn=core_attn)
+        if self.plan.core_attn is CoreAttn.BATCHED_RPA:
+            # Register the tokamax custom op outside torch.compile tracing.
+            load_batched_rpa_op()
         if attn_batched_rpa and self.plan.core_attn is not CoreAttn.BATCHED_RPA:
             init_logger(__name__).warning_once(
                 "additional_config['tpu_attn_batched_rpa']=True fell back to "
@@ -244,22 +237,6 @@ class Qwen4ExpAttention(nn.Module):
         kv_cache = self.attn.kv_cache
         if kv_cache.numel() == 0:
             return torch.zeros_like(q)
-        page_size = int(kv_cache.shape[1])
-        # The page size is final only once the KV cache is bound (the platform
-        # adjusts cache_config.block_size after model load), so check it here.
-        # kv_cache.shape is static, so this branch is resolved at trace time.
-        if not _is_supported_batched_rpa_page_size(page_size):
-            # Logging inside a torch.compile(fullgraph=True) region breaks the
-            # graph, so this warning only fires when running eagerly.
-            if not torch.compiler.is_compiling():
-                init_logger(__name__).warning_once(
-                    "CoreAttn.BATCHED_RPA requires a power-of-two KV page size "
-                    "<= %d (got kv_cache.shape[1]=%d); falling back to "
-                    "CoreAttn.RPA_V3.",
-                    _MAX_BATCHED_RPA_PAGE_SIZE,
-                    page_size,
-                )
-            return self._run_rpa_v3(q, k, v)
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.attn.layer_name]
@@ -273,7 +250,7 @@ class Qwen4ExpAttention(nn.Module):
         if self.fp8_attn:
             # Upstream vLLM stores static Q scale on a private float attr.
             raw_q_scale = self.attn._q_scale_float  # noqa: SLF001 - upstream private attr
-            q_scale = _resolve_q_scale(raw_q_scale)
+            q_scale = 1.0 if raw_q_scale is None else float(raw_q_scale)
         return batched_rpa_attention(
             q=q,
             k=k,
@@ -344,17 +321,6 @@ class Qwen4ExpAttention(nn.Module):
                 return out
             case OutProj.FUSED:
                 raise NotImplementedError("OutProj.FUSED is wired in a follow-up PR.")
-
-
-def _resolve_q_scale(raw_q_scale: float | None) -> float:
-    if raw_q_scale is None:
-        return 1.0
-    q_scale = float(raw_q_scale)
-    if q_scale == 0.0:
-        raise ValueError(
-            "q_scale_float must be non-zero when fp8 attention is enabled."
-        )
-    return q_scale
 
 
 def _tp_head_counts(config: Qwen4ExpTextConfig) -> tuple[int, int]:

@@ -24,11 +24,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _KV_CACHE_NDIM = 5
+# Tokamax's Batched RPA scheduler uses bit-shift/mask addressing (page_size_log2,
+# page_size_mask) and TuningConfig caps bkv_sz at 4096 with bkv_sz % page_size == 0.
+_MAX_BATCHED_RPA_PAGE_SIZE = 4096
 
 
-def _load_batched_rpa_op() -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+def load_batched_rpa_op() -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
     """Lazily imports tokamax's PallasMosaicTpuBatchedRpa PyTorch op singleton."""
-    # Lazy import avoids TPU custom-op registration at module import time on CPU.
+    # Lazy import avoids TPU custom-op registration at module import time on CPU;
+    # callers invoke it once at layer init so torch.compile never traces a cold import.
     from tokamax.experimental.torch_tpu.ops.batched_rpa.torch_pallas_mosaic_tpu import (  # noqa: PLC0415
         PallasMosaicTpuBatchedRpa,
     )
@@ -48,6 +52,38 @@ def _quantize_kv_tensor(
     )
 
 
+def _validate_batched_rpa_inputs(
+    *,
+    kv_cache: torch.Tensor,
+    k_dtype: torch.dtype,
+    q_scale: float | None,
+    k_scale: float | None,
+    v_scale: float | None,
+    quantize_p: bool,
+) -> None:
+    """Validates runtime KV pool geometry and quantization scales for tokamax."""
+    page_size = int(kv_cache.shape[1]) if kv_cache.ndim == _KV_CACHE_NDIM else -1
+    is_valid_page = (
+        0 < page_size <= _MAX_BATCHED_RPA_PAGE_SIZE
+        and (page_size & (page_size - 1)) == 0
+    )
+    if kv_cache.ndim != _KV_CACHE_NDIM or not is_valid_page:
+        raise NotImplementedError(
+            "additional_config['tpu_attn_batched_rpa']=True needs a 5D KV cache "
+            f"with a power-of-two page size <= {_MAX_BATCHED_RPA_PAGE_SIZE}, "
+            f"got {kv_cache.ndim}D shape {tuple(kv_cache.shape)} (e.g. a unified "
+            "hybrid pool page size or a block-major pool). Unset "
+            "tpu_attn_batched_rpa for this configuration."
+        )
+    if kv_cache.dtype != k_dtype and (k_scale is None or v_scale is None):
+        raise ValueError(
+            "k_scale and v_scale are required when kv_cache dtype "
+            f"({kv_cache.dtype}) differs from K/V dtype ({k_dtype})."
+        )
+    if quantize_p and q_scale == 0.0:
+        raise ValueError("q_scale must be non-zero when fp8 attention is enabled.")
+
+
 def batched_rpa_supports_quantize_p() -> bool:
     """Whether the installed tokamax PallasMosaicTpuBatchedRpa accepts quantize_p.
 
@@ -55,7 +91,7 @@ def batched_rpa_supports_quantize_p() -> bool:
     out of torch.compile tracing. Temporary until the pinned tokamax release
     exposes quantize_p on the PyTorch op.
     """
-    return "quantize_p" in inspect.signature(_load_batched_rpa_op()).parameters
+    return "quantize_p" in inspect.signature(load_batched_rpa_op()).parameters
 
 
 def batched_rpa_attention(
@@ -80,22 +116,21 @@ def batched_rpa_attention(
     the trailing ``kv_cache.copy_(new_kv_cache)`` back onto the donated pool
     without an extra HBM copy under ``torch.compile``.
     """
-    if kv_cache.ndim != _KV_CACHE_NDIM:
-        raise NotImplementedError(
-            "Qwen4Exp dense batched RPA requires a 5D KV cache, "
-            f"got {kv_cache.ndim}D shape {tuple(kv_cache.shape)}."
-        )
+    _validate_batched_rpa_inputs(
+        kv_cache=kv_cache,
+        k_dtype=k.dtype,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        quantize_p=quantize_p,
+    )
 
     if kv_cache.dtype != k.dtype:
-        if k_scale is None or v_scale is None:
-            raise ValueError(
-                "k_scale and v_scale are required when kv_cache dtype "
-                f"({kv_cache.dtype}) differs from K/V dtype ({k.dtype})."
-            )
+        assert k_scale is not None and v_scale is not None
         k = _quantize_kv_tensor(k, kv_cache.dtype, k_scale)
         v = _quantize_kv_tensor(v, kv_cache.dtype, v_scale)
 
-    op = _load_batched_rpa_op()
+    op = load_batched_rpa_op()
     # Pass quantize_p only when set: tokamax releases without it reject the kwarg.
     # Callers gate quantize_p on batched_rpa_supports_quantize_p() at init.
     extra_kwargs: dict[str, bool] = {"quantize_p": True} if quantize_p else {}

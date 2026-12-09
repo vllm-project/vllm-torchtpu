@@ -60,8 +60,8 @@ def _batched_rpa_supported(desc: AttentionDesc) -> bool:
     vLLM allocates an unfolded 5D pool; exclude folded FP8 KV here so planning
     falls back until the pool allocator matches. Restrict to the tested bf16 /
     float8_e4m3fn KV dtypes with head_dim % 128 == 0. Physical KV page size is
-    checked against ``kv_cache.shape[1]`` in forward because unified-pool block
-    size adjustment runs after model construction.
+    validated against the bound KV cache in ``adapter/dense_attn.py`` because
+    unified-pool block size adjustment runs after model construction.
     """
     is_folded_fp8_kv = (
         desc.kv_cache_dtype.itemsize == 1 and desc.head_dim > _TPU_LANE_SIZE

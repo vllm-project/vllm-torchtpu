@@ -266,7 +266,7 @@ def test_adapter_forwards_args_quantizes_fp8_kv_and_writes_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_op, calls = _make_fake_tokamax_op(with_quantize_p=True)
-    monkeypatch.setattr(dense_attn_mod, "_load_batched_rpa_op", lambda: fake_op)
+    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
 
     inputs = _sample_inputs(torch.float8_e4m3fn)
     out = dense_attn_mod.batched_rpa_attention(
@@ -313,7 +313,7 @@ def test_supports_quantize_p_probes_installed_op(
     monkeypatch: pytest.MonkeyPatch, with_quantize_p: bool
 ) -> None:
     fake_op, calls = _make_fake_tokamax_op(with_quantize_p=with_quantize_p)
-    monkeypatch.setattr(dense_attn_mod, "_load_batched_rpa_op", lambda: fake_op)
+    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
     assert dense_attn_mod.batched_rpa_supports_quantize_p() is with_quantize_p
     assert calls == []
 
@@ -323,7 +323,7 @@ def test_adapter_omits_quantize_p_kwarg_when_off(
 ) -> None:
     # A tokamax op without quantize_p would raise TypeError if it were passed.
     fake_op, calls = _make_fake_tokamax_op(with_quantize_p=False)
-    monkeypatch.setattr(dense_attn_mod, "_load_batched_rpa_op", lambda: fake_op)
+    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
 
     inputs = _sample_inputs(torch.float8_e4m3fn)
     dense_attn_mod.batched_rpa_attention(
@@ -338,7 +338,7 @@ def test_adapter_guards_invalid_kv_shapes_and_missing_scales(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_op, _ = _make_fake_tokamax_op(bad_kv_shape=True)
-    monkeypatch.setattr(dense_attn_mod, "_load_batched_rpa_op", lambda: fake_op)
+    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
 
     inputs = _sample_inputs(torch.bfloat16)
     with pytest.raises(RuntimeError, match="incompatible KV cache shape"):
@@ -367,6 +367,9 @@ def _build_qwen4_attn(
 ) -> tuple[Qwen4ExpAttention, Qwen4ExpTextConfig]:
     monkeypatch.setattr(
         attn_mod, "batched_rpa_supports_quantize_p", lambda: quantize_p_supported
+    )
+    monkeypatch.setattr(
+        attn_mod, "load_batched_rpa_op", lambda: (lambda *_a, **_kw: None)
     )
     for mod in (parallel_state, vllm_linear, vllm_parameter, attn_mod):
         if hasattr(mod, "get_tensor_model_parallel_rank"):
@@ -478,7 +481,7 @@ def test_qwen4_attention_fp8_attn_gating(
         (False, "fp8", CoreAttn.RPA_V3, CoreAttn.RPA_V3, True),
     ],
 )
-def test_qwen4_attention_batched_rpa_fallback_warns_once(
+def test_qwen4_attention_batched_rpa_fallback_warns(
     monkeypatch: pytest.MonkeyPatch,
     sparse: bool,
     cache_dtype: str,
@@ -658,16 +661,21 @@ def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
 
 
 @pytest.mark.parametrize(
-    ("physical_page_size", "expect_batched_rpa"),
+    ("kv_shape", "expect_batched_rpa"),
     [
-        (400, False),
-        (1600, False),
-        (128, True),
+        ((2, 16, 1, 4, 128), True),
+        ((2, 128, 1, 4, 128), True),
+        ((2, 4096, 1, 4, 128), True),
+        ((2, 400, 1, 4, 128), False),
+        ((2, 1600, 1, 4, 128), False),
+        ((2, 8192, 1, 4, 128), False),
+        # Block-major pool: (num_blocks, num_pools * split, page_size, ...).
+        ((2, 4, 16, 1, 4, 128), False),
     ],
 )
-def test_qwen4_attention_batched_rpa_runtime_page_size_fallback(
+def test_qwen4_attention_batched_rpa_runtime_kv_geometry(
     monkeypatch: pytest.MonkeyPatch,
-    physical_page_size: int,
+    kv_shape: tuple[int, ...],
     expect_batched_rpa: bool,
 ) -> None:
     # Layer is built with block_size=16 (pre-adjustment), so init admits BATCHED_RPA.
@@ -681,49 +689,29 @@ def test_qwen4_attention_batched_rpa_runtime_page_size_fallback(
     )
     assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
 
-    warnings: list[tuple[object, ...]] = []
-    monkeypatch.setattr(
-        attn_mod,
-        "init_logger",
-        lambda _name: SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
-    )
-    batched_calls: list[dict[str, object]] = []
-
-    def fake_batched_rpa(**kwargs: object) -> torch.Tensor:
-        batched_calls.append(kwargs)
-        q = kwargs["q"]
-        assert isinstance(q, torch.Tensor)
-        return torch.zeros_like(q)
-
-    monkeypatch.setattr(attn_mod, "batched_rpa_attention", fake_batched_rpa)
+    fake_op, batched_calls = _make_fake_tokamax_op(with_quantize_p=False)
+    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
 
     num_tokens = 4
-    kv_cache = torch.zeros(
-        (2, physical_page_size, 1, 4, 128), dtype=torch.float8_e4m3fn
-    )
+    kv_cache = torch.zeros(kv_shape, dtype=torch.float8_e4m3fn)
     _, rpa_v3_calls = _attach_fake_attn_and_metadata(
         monkeypatch, layer, kv_cache=kv_cache, num_tokens=num_tokens
     )
 
-    out = layer(
-        torch.arange(num_tokens, dtype=torch.int64),
-        torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
-    )
-    assert out.shape == (num_tokens, 256)
+    def run() -> torch.Tensor:
+        return layer(
+            torch.arange(num_tokens, dtype=torch.int64),
+            torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
+        )
+
     if expect_batched_rpa:
+        assert run().shape == (num_tokens, 256)
         assert len(batched_calls) == 1
-        assert rpa_v3_calls == []
-        assert warnings == []
     else:
+        with pytest.raises(NotImplementedError, match="tpu_attn_batched_rpa"):
+            run()
         assert batched_calls == []
-        assert rpa_v3_calls == [
-            ((num_tokens, 512), (num_tokens, 256), (num_tokens, 256))
-        ]
-        assert len(warnings) == 1
-        fmt, *fmt_args = warnings[0]
-        msg = str(fmt) % tuple(fmt_args)
-        assert f"kv_cache.shape[1]={physical_page_size}" in msg
-        assert "RPA_V3" in msg
+    assert rpa_v3_calls == []
 
 
 def test_qwen4_attention_batched_rpa_rejects_zero_q_scale(
@@ -742,7 +730,7 @@ def test_qwen4_attention_batched_rpa_rejects_zero_q_scale(
         monkeypatch, layer, kv_cache=kv_cache, num_tokens=num_tokens, raw_q_scale=0.0
     )
 
-    with pytest.raises(ValueError, match="q_scale_float must be non-zero"):
+    with pytest.raises(ValueError, match="q_scale must be non-zero"):
         layer(
             torch.arange(num_tokens, dtype=torch.int64),
             torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
@@ -803,25 +791,33 @@ def test_config_rejects_non_bool_tpu_attn_batched_rpa(
 
 
 @pytest.mark.parametrize(
-    ("additional", "expected"),
+    ("additional", "expected_name"),
     [
-        (None, None),
-        ({}, None),
-        ({"tpu_attn_dtype": "auto"}, None),
-        ({"tpu_attn_dtype": "AUTO"}, None),
-        ({"tpu_attn_dtype": "fp8"}, torch.float8_e4m3fn),
-        ({"tpu_attn_dtype": "fp8_e4m3"}, torch.float8_e4m3fn),
-        ({"tpu_attn_dtype": " FP8 "}, torch.float8_e4m3fn),
+        (None, "auto"),
+        ({}, "auto"),
+        ({"tpu_attn_dtype": "auto"}, "auto"),
+        ({"tpu_attn_dtype": "AUTO"}, "auto"),
+        ({"tpu_attn_dtype": "fp8"}, "fp8"),
+        ({"tpu_attn_dtype": "fp8_e4m3"}, "fp8_e4m3"),
+        ({"tpu_attn_dtype": " FP8 "}, "fp8"),
     ],
 )
 def test_config_accepts_valid_tpu_attn_dtype(
     monkeypatch: pytest.MonkeyPatch,
     additional: dict[str, object] | None,
-    expected: torch.dtype | None,
+    expected_name: str,
 ) -> None:
-    assert qwen4_config_mod.resolve_attn_dtype(additional) == expected
     vllm_cfg = _mock_config_verify_vllm_cfg(monkeypatch, additional)
     qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+    assert (
+        qwen4_config_mod.additional_config_choice(
+            vllm_cfg,
+            qwen4_config_mod.ATTN_DTYPE_KEY,
+            qwen4_config_mod.SUPPORTED_ATTN_DTYPE_NAMES,
+            default="auto",
+        )
+        == expected_name
+    )
 
 
 @pytest.mark.parametrize(

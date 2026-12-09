@@ -303,7 +303,6 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
     assert local("layers/moe.py") <= {"adapter.moe", "distributed.mesh"}
     assert local("layers/attention/__init__.py") <= {"layers.attention.attention"}
     assert local("model.py") <= {
-        "attn_dtype",
         "layers.attention",
         "layers.moe",
         "layers.ple",
@@ -326,7 +325,6 @@ def test_attention_desc_from_configs_resolves_kv_dtypes() -> None:
             "CacheConfig",
             SimpleNamespace(
                 cache_dtype=cache_dtype_str,
-                block_size=128,
                 get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
             ),
         )
