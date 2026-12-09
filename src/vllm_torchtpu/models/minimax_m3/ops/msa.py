@@ -2507,8 +2507,27 @@ def _get_msa_dcp_heads_indexed_op(
     if head_major:
 
         def fn(rank, q, kv_cache, scale_cache, kvq, *args, **kwargs):
+            # The index queries rotated straight from their head-major lanes
+            # into the token-major rows the indexer folds (no relayout copy
+            # of the transposed view), where that kernel applies.
+            head_dim = kvq.shape[2] // 3
+            index_q = (
+                msa_fp4.rotate_head_major_queries(kvq, lane_block=2)
+                if head_dim == 128
+                else None
+            )
+            rotated = index_q is not None
+            if not rotated:
+                index_q = split_head_major_kv(kvq)[2]
             return msa_dcp_heads.attend_and_merge_indexed(
-                rank, q, kv_cache, scale_cache, split_head_major_kv(kvq)[2], *args, **kwargs
+                rank,
+                q,
+                kv_cache,
+                scale_cache,
+                index_q,
+                *args,
+                index_q_rotated=rotated,
+                **kwargs,
             )
 
     body = jax.shard_map(

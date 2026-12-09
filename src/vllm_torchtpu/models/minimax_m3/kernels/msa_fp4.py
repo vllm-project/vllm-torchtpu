@@ -46,6 +46,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 TOKENS_PER_WORD = 8
 INT4_MAX = 7
@@ -125,6 +126,57 @@ def _hadamard_t2d_kernel(x_ref, h_ref, o_ref):
     for i in range(x_ref.shape[0]):
         y = jnp.dot(x_ref[i], h, preferred_element_type=jnp.float32)
         o_ref[:, i * n : (i + 1) * n] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+
+def _hadamard_fold_kernel(x_ref, h_ref, o_ref, y_ref):
+    """Head-major ``x [Hl, rows, 128]`` -> token-major rows ``o [rows * Hl,
+    128]`` (token ``t``'s head ``i`` at row ``Hl * t + i``), each row ``(x @
+    H) / 128``. The rows interleave through an f32 scratch (32-bit strided
+    stores); the bf16 rounding happens first, so the bits are
+    `_hadamard_kernel`'s."""
+    n = h_ref.shape[0]
+    heads, rows, _ = x_ref.shape
+    h = h_ref[...]
+    for i in range(heads):
+        y = jnp.dot(x_ref[i], h, preferred_element_type=jnp.float32)
+        y = (y * (1.0 / n)).astype(o_ref.dtype).astype(jnp.float32)
+        y_ref[pl.ds(i, rows, stride=heads), :] = y
+    o_ref[...] = y_ref[...].astype(o_ref.dtype)
+
+
+def rotate_head_major_queries(x: jax.Array, lane_block: int = 0) -> jax.Array | None:
+    """`rotate_queries` of the head-major queries in lanes ``[128 lane_block,
+    128 (lane_block + 1))`` of ``x [Hl, T, k * 128]``, token-major out ``[T,
+    Hl, 128]`` (as ``[T * Hl, 128]`` rows, the bitcast `_pallas_hadamard`
+    returns): one Pallas pass that reads the lanes in place, where the
+    transpose, slice and rotation of the token-major view cost a relayout
+    copy of the whole array. None where `rotate_queries` would not take the
+    Pallas kernel (whose bits this matches)."""
+    heads, rows, width = x.shape
+    n = 128
+    if not (
+        _k23_rot()
+        and width % n == 0
+        and 0 <= lane_block < width // n
+        and _rot_rows_ok(jax.ShapeDtypeStruct((heads, rows, n), x.dtype), rows)
+    ):
+        return None
+    k29_route("kvhm-iqrot", True, x.shape)
+    h = jnp.asarray(hadamard(n), jnp.bfloat16)
+    out = pl.pallas_call(
+        _hadamard_fold_kernel,
+        grid=(rows // _ROT_BLOCK,),
+        in_specs=[
+            pl.BlockSpec((heads, _ROT_BLOCK, n), lambda i: (0, i, lane_block)),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((_ROT_BLOCK * heads, n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows * heads, n), x.dtype),
+        scratch_shapes=[pltpu.VMEM((_ROT_BLOCK * heads, n), jnp.float32)],
+        name="minimax_m3_hadamard_rows_fold",
+        interpret=ROT_INTERPRET,
+    )(x, h)
+    return out.reshape(rows, heads, n)
 
 
 def k29_glue(lever: str) -> bool:

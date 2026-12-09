@@ -74,11 +74,13 @@ _SCRIPT = textwrap.dedent(
             jnp.arange(dcp, dtype=jnp.int32), q_r, cat(0, caches), cat(2, caches),
             jnp.concatenate(list(cands)), *meta, dist)
 
-    def indexed(row0):
+    def indexed(row0, rotated=False):
         f = lambda rank, q, kv, sc, iq, ic, *m: H.attend_and_merge_indexed(
             rank, q, kv, msa_fp4.with_row0(sc, row0), iq, ic, *m, **common,
-            **t.CONFIG)
+            index_q_rotated=rotated, **t.CONFIG)
         iq = jnp.concatenate([layer["iq"]] * dcp)
+        if rotated:  # the caller rotated the index queries already
+            iq = msa_fp4.rotate_queries(iq)
         return jax.shard_map(f, mesh=mesh, in_specs=(sh,) * 6 + (rep,) * 4,
                              out_specs=sh, check_vma=False)(
             jnp.arange(dcp, dtype=jnp.int32), q_r, cat(0, writes), cat(2, writes),
@@ -91,6 +93,8 @@ _SCRIPT = textwrap.dedent(
         assert calls[-2:] == [False, True], calls
         assert np.all(np.isfinite(a[: sum(t.Q_LENS)])) and np.abs(a).sum() > 0
         assert np.array_equal(a, b), (scales, float(np.abs(a - b).max()))
+        c = np.asarray(indexed(0, rotated=True).astype(jnp.float32))
+        assert np.array_equal(a, c), (scales, float(np.abs(a - c).max()))
     print("OK")
     """
 )

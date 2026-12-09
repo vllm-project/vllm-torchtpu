@@ -1801,10 +1801,12 @@ def candidates_dcp(
     return_scores: bool = False,
     decode_rows: int | None = None,
     scheduling_group_id: int | None = None,
+    queries_rotated: bool = False,
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
-    2 * topk]`` (unrotated ``index_q [T, G, D]``). `tokens`: the step's
+    2 * topk]`` (``index_q [T, G, D]``, unrotated unless `queries_rotated`:
+    `msa_fp4.rotate_queries` already applied, 4-bit caches only). `tokens`: the step's
     `msa.token_positions`, when the caller has them. `block_size`: tokens
     per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
     rows of a decode request (1 + speculative tokens); a step with more tokens
@@ -1820,7 +1822,9 @@ def candidates_dcp(
     seq_id, pos, _ = tokens
     fp4 = scale_cache is not None
     scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
-    if fp4:
+    if queries_rotated and not fp4:
+        raise ValueError("rotated index queries need a 4-bit index cache")
+    if fp4 and not queries_rotated:
         index_q = msa_fp4.rotate_queries(index_q)
     local_lens = local_seq_lens(seq_lens, block_size=block_size, rank=rank, dcp=dcp)
     candidates = functools.partial(
