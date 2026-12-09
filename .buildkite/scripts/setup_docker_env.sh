@@ -106,6 +106,13 @@ is_true_main_build() {
   is_canonical_ci_image_build || return 1
   [[ "${BUILDKITE_BRANCH:-}" == "main" ]] || return 1
   [[ -z "${BUILDKITE_PULL_REQUEST:-}" || "${BUILDKITE_PULL_REQUEST}" == "false" ]] || return 1
+  if command -v git >/dev/null 2>&1 \
+      && git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+    if ! git merge-base --is-ancestor -- "${COMMIT_HASH}" origin/main >/dev/null 2>&1; then
+      echo "WARNING: Commit ${COMMIT_HASH} is not an ancestor of origin/main; skipping main marker tag." >&2
+      return 1
+    fi
+  fi
   return 0
 }
 
@@ -117,11 +124,17 @@ is_opt_in_pr_eval_build() {
 
   # Fail closed on missing or fork PR repositories.
   local pr_repo="${BUILDKITE_PULL_REQUEST_REPO:-}"
-  pr_repo="${pr_repo#https://github.com/}"
-  pr_repo="${pr_repo#http://github.com/}"
-  pr_repo="${pr_repo#git@github.com:}"
-  pr_repo="${pr_repo%.git}"
+  pr_repo="$(printf '%s' "${pr_repo}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  case "${pr_repo}" in
+    https://github.com/*) pr_repo="${pr_repo#https://github.com/}" ;;
+    http://github.com/*) pr_repo="${pr_repo#http://github.com/}" ;;
+    git://github.com/*) pr_repo="${pr_repo#git://github.com/}" ;;
+    ssh://git@github.com/*) pr_repo="${pr_repo#ssh://git@github.com/}" ;;
+    git@github.com:*) pr_repo="${pr_repo#git@github.com:}" ;;
+    *) return 1 ;;
+  esac
   pr_repo="${pr_repo%/}"
+  pr_repo="${pr_repo%.git}"
   [[ "${pr_repo}" == "vllm-project/vllm-torchtpu" ]] || return 1
 
   local raw_labels="${BUILDKITE_PULL_REQUEST_LABELS:-}"
@@ -146,6 +159,10 @@ publish_ci_marker_tag() {
   else
     return 0
   fi
+  if docker buildx imagetools inspect "${marker_tag}" >/dev/null 2>&1; then
+    echo "--- Immutable CI marker tag ${marker_tag} already exists; skipping re-tag"
+    return 0
+  fi
   echo "--- Publishing immutable CI marker tag: ${marker_tag}"
   # --prefer-index=false copies the manifest as-is so the marker tag resolves
   # to the exact same digest as BASE_IMAGE_TAG without wrapping a new index.
@@ -154,6 +171,13 @@ publish_ci_marker_tag() {
       -t "${marker_tag}" \
       "${BASE_IMAGE_TAG}"; then
     echo "WARNING: Failed to publish CI marker tag ${marker_tag}; continuing build." >&2
+    if command -v buildkite-agent >/dev/null 2>&1; then
+      buildkite-agent annotate \
+        --style warning \
+        --context "ubench-marker-tag" \
+        "Failed to publish CI marker tag \`${marker_tag}\` from \`${BASE_IMAGE_TAG}\`; continuing build." \
+        || true
+    fi
   fi
 }
 
