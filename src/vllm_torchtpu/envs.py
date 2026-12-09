@@ -395,6 +395,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT: str = ""
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
@@ -2801,6 +2802,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Needs TPU_MINIMAX_M3_MSA_MAX_FREE. 0: off.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": env_nonnegative_float(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", 0.0
+    ),
+    # MiniMax M3 page-major MSA prefill kernel levers ("+"-joined,
+    # `msa_prefill_pairs.levers`): "lmask" masks only the local pairs' scores,
+    # in blocks after the others'; "lean" drops the pairs' index clamps;
+    # "tsum" sums the softmax as a lane row (the same bf16 p, summed in another
+    # order); "fuse" adds the products in the step that computes them. Empty:
+    # none.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT": env_str(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT", ""
     ),
     # MiniMax M3 DCP candidate merge (`msa_dcp.merge_candidates`, the dense
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each

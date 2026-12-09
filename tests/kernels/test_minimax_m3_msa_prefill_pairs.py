@@ -264,3 +264,34 @@ def test_pairs_need_max_free(prefill_config):
             scale_cache=x["sc"],
             interpret=True,
         )
+
+
+@pytest.mark.parametrize("opt", ["lmask", "lmask+lean", "lmask+tsum+fuse+lean", "tsum"])
+def test_pairs_levers_keep_the_outputs(prefill_config, opt):
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT levers give the incumbent's bits."""
+    x = _inputs(1, 300, seed=7)
+    pos = x["pos"]
+    args = (
+        x["q"],
+        x["kv"],
+        x["sel"][:, 0],
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        jnp.asarray(x["table"]),
+    )
+    run = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        *args,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    want, got = run(opt=""), run(opt=opt)
+    for w, g in zip(want, got):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
+
+
+def test_pairs_levers_reject_unknown():
+    assert msa_prefill_pairs.levers("lmask+tsum") == {"lmask", "tsum"}
+    with pytest.raises(ValueError):
+        msa_prefill_pairs.levers("lmask+nope")
