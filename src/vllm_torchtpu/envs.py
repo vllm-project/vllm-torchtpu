@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
+    TPU_MINIMAX_M3_INDEXER_SMALL_ONLY_ROWS: int = 0
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
@@ -1136,6 +1137,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (3-6 us per scoring layer at c48/c64). Same indices.
     "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP": env_bool(
         "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP", default=False
+    ),
+    # MSA indexer decode steps of at most this many (folded) query rows score
+    # every request in the small tile class, so the step has no large/small
+    # conditional. A request that would be large takes several small tiles
+    # (other rounding: small tiles scale f32 scores, large ones bf16 keys).
+    # 0 (default) off. At c48 (TP8 DCP4, 2 heads per rank) 384 covers the
+    # 96- and 192-token buckets.
+    "TPU_MINIMAX_M3_INDEXER_SMALL_ONLY_ROWS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_INDEXER_SMALL_ONLY_ROWS", 0
     ),
     # MiniMax-M3 sequence parallelism on steps of at least
     # TPU_MINIMAX_M3_SP_MIN_TOKENS tokens (and a multiple of TP; 0 = never)

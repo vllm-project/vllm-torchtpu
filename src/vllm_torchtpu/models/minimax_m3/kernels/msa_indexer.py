@@ -2041,8 +2041,11 @@ def class_plan(
     transposed_tile_q: int = _SMALL_TILE_Q_TRANSPOSED,
     interpret: bool = False,
     fp8_q: bool = False,
+    small_only: bool = False,
 ) -> _ClassPlan:
-    """`block_scores`' tile classes, unscored (arguments as `block_scores`)."""
+    """`block_scores`' tile classes, unscored (arguments as `block_scores`).
+    `small_only`: every request in the small class, however many rows it
+    has (no large class)."""
     num_tokens, num_heads, _ = index_q.shape
     if num_heads != 1:
         raise NotImplementedError(
@@ -2067,7 +2070,7 @@ def class_plan(
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     active = seq_ids < num_seqs
-    is_large = active & (q_lens > block_q)
+    is_large = jnp.zeros_like(active) if small_only else active & (q_lens > block_q)
     score = functools.partial(
         _class_scores,
         index_q,
@@ -2083,7 +2086,7 @@ def class_plan(
         q_pad=max(block_q, large_block_q * max(_bsl_super_n(), 1)),
     )
     # Large requests have more than block_q tokens each.
-    max_large = min(max_num_seqs, num_tokens // (block_q + 1))
+    max_large = 0 if small_only else min(max_num_seqs, num_tokens // (block_q + 1))
     # Kernel v3 reads 4-bit pages with folded scales only.
     unfolded_fp4 = scale_row is not None
     small_kernel = "v2" if kernel == "v3" and unfolded_fp4 else kernel
@@ -2122,7 +2125,9 @@ def class_plan(
         elif wide:
             _log_pages_fallback(wide, pages_per_seq, small_pages_per_step)
     # Aligned tile starts add up to _ROW_ALIGN - 1 rows per request.
-    tiles_per_request = -(-(block_q + _ROW_ALIGN - 1) // tile)
+    # The most rows of a small request.
+    small_rows = num_tokens if small_only else block_q
+    tiles_per_request = -(-(small_rows + _ROW_ALIGN - 1) // tile)
     small = functools.partial(
         score,
         active & ~is_large,
@@ -2211,7 +2216,8 @@ def block_scores(
     Requests of at most `block_q` query tokens (decode, short chunks) are
     scored in `block_q`-row tiles; longer prefill chunks in `large_block_q`-row
     tiles, so a request's index keys are read once per large tile rather than
-    once per `block_q` rows.
+    once per `block_q` rows (decode steps of at most
+    TPU_MINIMAX_M3_INDEXER_SMALL_ONLY_ROWS rows: in small tiles too).
 
     Args:
       index_q: ``[T, 1, D]`` index queries (one index head per rank).
@@ -2239,6 +2245,16 @@ def block_scores(
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
+    from vllm_torchtpu import envs
+
+    num_tokens = index_q.shape[0]
+    max_num_seqs = seq_lens.shape[0]
+    prefill = is_prefill_step(num_tokens, max_num_seqs)
+    # No large class, so no conditional: its boundary cost the c48 60-layer
+    # decode program ~5 us per layer at 96 tokens.
+    no_large = (
+        not prefill and num_tokens <= envs.TPU_MINIMAX_M3_INDEXER_SMALL_ONLY_ROWS
+    )
     plan = class_plan(
         index_q,
         index_cache,
@@ -2257,9 +2273,8 @@ def block_scores(
         transposed_tile_q=transposed_tile_q,
         interpret=interpret,
         fp8_q=fp8_queries_enabled() if fp8_q is None else fp8_q,
+        small_only=no_large,
     )
-    num_tokens = index_q.shape[0]
-    max_num_seqs = seq_lens.shape[0]
     max_large, is_large, token_major = plan.max_large, plan.is_large, plan.token_major
     if q_heads is not None:
         small = plan.small(q_heads=q_heads).scores  # [H, T, P]
@@ -2269,7 +2284,6 @@ def block_scores(
     # The classes may pad pages to different group multiples; pad to the wider.
     pages = max(small.shape[1 if token_major else 0], plan.large_pages)
 
-    prefill = is_prefill_step(num_tokens, max_num_seqs)
     small_col_rows = None
     if (
         col_lookup
