@@ -1049,10 +1049,23 @@ def dcp_mla_topk_cap(dcp_size: int) -> int:
 
 
 def merge_pieces_min_tokens(num_tokens: int) -> int:
-    """TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS: the smallest bucket whose output
-    is split into the merge's chunks."""
-    del num_tokens
-    return envs.TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS
+    """TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS, lowered to the W_UV-before-merge
+    gate on buckets that take the V-space merge (`vspace_fused_applies`): a
+    sliced chunk is a slow T(16,128) copy. TPU_DCP_MLA_MERGE_PIECES_VSPACE=0
+    keeps the latent gate on every bucket."""
+    min_tokens = envs.TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS
+    if (
+        envs.TPU_DCP_MLA_MERGE_PIECES_VSPACE
+        and envs.TPU_DCP_MERGE_VSPACE_FUSED
+        and envs.TPU_DCP_MLA_UV_BEFORE_MERGE
+        and envs.TPU_DCP_MERGE_RS_BF16 != 2
+        and not (
+            envs.TPU_DCP_LSE_MERGE_A2A
+            and num_tokens <= envs.TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS
+        )
+    ):
+        min_tokens = min(min_tokens, envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS)
+    return min_tokens
 
 
 def dcp_small_chunk_gather_atoms(num_tokens: int) -> int:
