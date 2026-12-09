@@ -105,8 +105,8 @@ def test_supported(t, topk, ok):
 
 def _fold_reference(ids, w, start, skip_padded):
     """fused_moe_gmm's inputs to the folded decode kernel: the counting sort's
-    revert indices (transposed to [K, T]), the masked weights, group sizes and
-    valid route count."""
+    revert indices (transposed to [K, Tp], tokens past T as -1), the masked
+    weights, group sizes and valid route count."""
     t, topk = ids.shape
     w = np.where(np.isfinite(w), w, 0.0)
     local = ids - start
@@ -118,10 +118,12 @@ def _fold_reference(ids, w, start, skip_padded):
     pos = np.empty(t * topk, np.int64)
     pos[np.argsort(keys, kind="stable")] = np.arange(t * topk)
     sizes = np.bincount(keys, minlength=SLOTS + 1)[:SLOTS]
-    return sizes, pos.reshape(t, topk).T, np.where(valid, w, 0.0), [valid.sum()]
+    revert_t = np.full((topk, -(-t // 128) * 128), -1, np.int64)
+    revert_t[:, :t] = pos.reshape(t, topk).T
+    return sizes, revert_t, np.where(valid, w, 0.0), [valid.sum()]
 
 
-@pytest.mark.parametrize("t", [128, 256, 512])
+@pytest.mark.parametrize("t", [128, 192, 256, 288, 480, 512])
 @pytest.mark.parametrize("skip_padded", [True, False])
 @pytest.mark.parametrize("rank", [0, 5])
 def test_fold_plan_matches_reference(t, skip_padded, rank):
@@ -149,7 +151,8 @@ def test_fold_plan_fault_is_caught():
 
 @pytest.mark.parametrize(
     "t,ok",
-    [(128, True), (256, True), (512, True), (96, False), (384, True), (1024, False)],
+    [(128, True), (256, True), (512, True), (96, True), (192, True), (384, True),
+     (40, False), (1024, False)],
 )
 def test_fold_supported(t, ok):
     assert mrp.fold_supported(t, TOPK, SLOTS) is ok

@@ -94,6 +94,9 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (256, 4, 0.15, 3, 512, 2, None),  # one hot expert: bf16 128-row tiles
         (128, 4, 0.0, 3, 256, None, None),  # no local route: zeros
         (384, 4, 0.12, 3, 256, None, 300),  # 3 token blocks, cap < routed rows
+        (192, 4, 0.12, 3, 512, None, 150),  # T % 128 != 0: a 64-token last block
+        (288, 4, 0.1, 3, 256, 3, None),  # 32-token last block, a hot expert
+        (480, 4, 0.06, 2, 256, None, 470),  # 96-token last block
     ],
 )
 @pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
@@ -129,31 +132,41 @@ def test_fold_rcap():
     # All routed rows when they fit, else a power-of-two cap of 128 rows.
     assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3) == 512
     assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3, max_rcap=256) == 256
-    assert S.fold_rcap(96, 4, K, F, K, CHUNK, 3) is None  # T % 128 tiles
+    assert S.fold_rcap(96, 4, K, F, K, CHUNK, 3) == 384  # any T in 16-row tiles
+    assert S.fold_rcap(24, 4, K, F, K, CHUNK, 3) is None  # T % 16
     # Served shape (MiniMax M3 EP8 decode, T=256): fits with 3 and 4 slots.
     r3 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 3)
     r4 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 4)
     assert r3 is not None and r4 is not None and r4 <= r3
 
 
-def test_fused_moe_func_fold_wiring(monkeypatch):
+@pytest.mark.parametrize("num_tokens", [128, 192])
+def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens):
     """fused_moe_func with TPU_MOE_DECODE_STREAM_FOLD_COMBINE on an EP one-hot
     step routes through the folded kernel (CPU: interpret, TPU-only gates
-    patched) and returns each token's weighted local expert outputs."""
+    patched) and returns each token's weighted local expert outputs. T=192
+    (off whole 128-token tiles) folds through moe_route_plan.fold_plan."""
     import functools
 
+    from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
     from vllm_torchtpu.layers.core import fused_moe_gmm as M
 
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "1")
     monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
     monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
     monkeypatch.setattr(S, "eligible", lambda *a: None)
+    interpret = jax.default_backend() != "tpu"
+    if num_tokens % 128:
+        monkeypatch.setattr(M, "_ROUTE_PLAN_KERNEL", True)
+        plan = functools.partial(mrp.fold_plan, interpret=interpret)
+        monkeypatch.setattr(mrp, "fold_plan", plan)
+    M.fused_moe_func.clear_cache()  # the flags are read at trace time
     calls = []
-    fold = functools.partial(S.gmm_decode_stream_fold, interpret=True)
+    fold = functools.partial(S.gmm_decode_stream_fold, interpret=interpret)
     monkeypatch.setattr(
         S, "gmm_decode_stream_fold", lambda *a, **k: calls.append(1) or fold(*a, **k)
     )
-    num_tokens, topk, ep = 128, 4, 4
+    topk, ep = 4, 4
     w1, w2, s1, s2 = _weights()
     rng = np.random.default_rng(5)
     ids = np.stack([rng.choice(G * ep, topk, replace=False) for _ in range(num_tokens)])
@@ -271,14 +284,18 @@ def test_fold_plan_token_gate(monkeypatch):
         )
 
     assert plan(128) == (1536, 3, 512)
+    assert plan(192) == (1536, 3, 768)  # T % 128 != 0 buckets fold too
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) is None and plan(512) is None
+    assert plan(96) is None and plan(64) is None  # below _FOLD_MIN_TOKENS
     # Opt-in larger buckets keep a 512-row cap (2-branch cond above it);
     # the default buckets are unchanged.
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
     assert plan(128) == (1536, 3, 512)
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) == (1536, 3, 512) and plan(512) == (1536, 3, 512)
+    assert plan(288) == (1536, 3, 512) and plan(352) == (1536, 3, 512)
+    assert plan(448) is None and plan(480) is None  # off 128-token tiles, > 384
     assert plan(640) is None
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", "256")
     assert plan(384) == (1536, 3, 256) and plan(256) == (1536, 3, 1024)

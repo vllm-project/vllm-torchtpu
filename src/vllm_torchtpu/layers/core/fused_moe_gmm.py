@@ -1409,12 +1409,18 @@ def fused_moe_func(
         topk_ids = ids_flat.reshape(num_tokens, topk)
         topk_weights = weights_flat.reshape(num_tokens, topk)
 
+    route_plan_fold = (
+        _ROUTE_PLAN_KERNEL
+        and experts_start is not None
+        and moe_route_plan.fold_supported(num_tokens, topk, w1.shape[0])
+    )
     fold = (
         _stream_fold_plan(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights,
             topk=topk, activation=activation, rhs_quant_dtype=rhs_quant_dtype,
             padded_hidden_size=padded_hidden_size,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            route_plan_fold=route_plan_fold,
             tc_shared=shared is not None and _tc_shared_applies(
                 num_tokens, padded_hidden_size, topk, w1.shape[0],
                 hidden_states.dtype, shared[0].shape[1], use_ep=use_ep,
@@ -1427,12 +1433,7 @@ def fused_moe_func(
     )
     # One-hot steps never combine on the TensorCore (_tc_shared_applies), so
     # the shared expert is added after the combine, as on moe_gmm's path.
-    if (
-        _ROUTE_PLAN_KERNEL
-        and fold is not None
-        and experts_start is not None
-        and moe_route_plan.fold_supported(num_tokens, topk, w1.shape[0])
-    ):
+    if route_plan_fold and fold is not None:
         out = _route_plan_fold_moe(
             fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids,
             routed_weights, experts_start, topk_ids, topk_weights,
@@ -1680,6 +1681,12 @@ _fold_logged: set[tuple[int, int]] = set()
 # run unfolded (same values) unless TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS
 # raises the bucket; those then keep at most _large_fold_rcap() rows in VMEM.
 _FOLD_MAX_TOKENS = 256
+# Decode buckets the fold serves: from _FOLD_MIN_TOKENS (smaller buckets
+# keep the unfolded path), and off whole 128-token tiles only up to
+# _FOLD_UNTILED_MAX_TOKENS (one TensorCore, 18 local experts: faster at
+# T=192..352, slower at 448 and 480).
+_FOLD_MIN_TOKENS = 128
+_FOLD_UNTILED_MAX_TOKENS = 384
 
 
 def _fold_max_tokens() -> int:
@@ -1693,12 +1700,15 @@ def _large_fold_rcap() -> int:
 def _stream_fold_plan(
     hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, *, topk,
     activation, rhs_quant_dtype, padded_hidden_size,
-    onehot_moe_permute_threshold, tc_shared,
+    onehot_moe_permute_threshold, tc_shared, route_plan_fold=False,
 ) -> tuple[int, int, int] | None:
     """(chunk rows, slots, routed-row cap) when TPU_MOE_DECODE_STREAM_FOLD_COMBINE
     folds this EP one-hot step's bounded permute and combine into the streamed
     decode MLP kernel, else None. Static: the step must otherwise run the
-    bounded one-hot permute, gmm_decode_stream_mlp and the bounded combine."""
+    bounded one-hot permute, gmm_decode_stream_mlp and the bounded combine,
+    or (``route_plan_fold``) take moe_route_plan.fold_plan's metadata, whose
+    folded kernel needs no bounded permute (buckets the bounded kernels do
+    not lay out, such as T=192, then fold too)."""
     max_rcap = _fold_spec()
     if max_rcap is None:
         return None
@@ -1710,7 +1720,8 @@ def _stream_fold_plan(
     rows = num_tokens * topk
     if (
         stream is None
-        or num_tokens > _fold_max_tokens()
+        or not _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
+        or (num_tokens % 128 and num_tokens > _FOLD_UNTILED_MAX_TOKENS)
         or tc_shared
         or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
@@ -1721,7 +1732,7 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not _use_bounded_onehot(num_tokens, rows, hidden_states)
+        or not (route_plan_fold or _use_bounded_onehot(num_tokens, rows, hidden_states))
     ):
         return None
     chunk, slots, max_m = stream
