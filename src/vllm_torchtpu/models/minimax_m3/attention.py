@@ -429,6 +429,11 @@ class MiniMaxM3SparseAttention(nn.Module):
                 msa_index_reuse.ENV,
             )
             plan = None
+        # 4-bit DCP over several KV heads: the qk norm + rope kernel rotates q
+        # and index_q of decode-sized steps (`msa_fp4.queries_prerotated`).
+        self.queries_prerotated = (
+            self.fp4 and self.dcp_size > 1 and self.dcp_kv_heads > 1
+        )
         spec = vllm_config.speculative_config
         # The most query rows of a decode request (`index_reuse.is_decode_step`).
         self.decode_rows = 1 + (spec.num_speculative_tokens if spec else 0)
@@ -444,6 +449,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             reuse_kwargs = {"index_reuse": True} if plan is not None else {}
             if self.scale_row0:
                 reuse_kwargs["scale_row0"] = self.scale_row0
+            if self.queries_prerotated:
+                reuse_kwargs["queries_prerotated"] = True
             self.msa_op = get_msa_dcp_op(
                 *msa_config,
                 self.dcp_size,
@@ -494,6 +501,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.head_dim,
             eps,
             self.q_head_major,
+            self.queries_prerotated,
         )
 
     def _scale_page_share(self, layer_id: int | None) -> int:

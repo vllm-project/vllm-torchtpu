@@ -253,6 +253,26 @@ def rotate_queries(x: jax.Array) -> jax.Array:
     return (rotate_keys(x) * (1.0 / n)).astype(x.dtype)
 
 
+# Steps of at most this many rows (the decode leg's batches; the 4-bit write
+# kernel's `msa_write._FP4_MAX_TOKENS` limit too) of a DCP group over several
+# KV heads take q and index_q rotated by the qk norm + rope kernel
+# (`qk_norm_rope(rotate=True)`) instead of by XLA rotations in the MSA op:
+# the same bits, without the rotation fusions and the relayout copies of
+# their outputs. Larger (prefill) steps keep the XLA / K23 rotations.
+PREROTATED_MAX_TOKENS = 512
+
+
+def queries_prerotated(enabled: bool, num_tokens: int) -> bool:
+    """Whether a step of `num_tokens` rows of a layer built with pre-rotated
+    queries (`enabled`) gets q and index_q already rotated."""
+    return enabled and 0 < num_tokens <= PREROTATED_MAX_TOKENS
+
+
+def rotate_queries_unless(x: jax.Array, rotated: bool) -> jax.Array:
+    """`rotate_queries` of queries not already rotated (`queries_prerotated`)."""
+    return x if rotated else rotate_queries(x)
+
+
 def unrotate_output(x: jax.Array) -> jax.Array:
     """``x @ H^T / n``: undoes `rotate_keys` on an attention output over rotated values."""
     n = x.shape[-1]

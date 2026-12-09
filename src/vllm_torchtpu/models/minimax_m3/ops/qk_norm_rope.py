@@ -20,7 +20,7 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope
+from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4, qk_norm_rope
 
 
 _logged: list[int] = []
@@ -28,10 +28,16 @@ _logged: list[int] = []
 
 @functools.cache
 def get_qk_norm_rope_op(
-    num_heads: int, num_kv_heads: int, head_dim: int, eps: float, q_head_major: bool
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    eps: float,
+    q_head_major: bool,
+    rotate_queries: bool = False,
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """`qk_norm_rope.qk_norm_rope` as a torch op, built once per config from
-    module ``__init__`` (as `ops.msa.get_msa_op`)."""
+    module ``__init__`` (as `ops.msa.get_msa_op`). `rotate_queries`: q and
+    index_q come out rotated on steps that `msa_fp4.queries_prerotated`."""
 
     def _norm_rope_jax(
         qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
@@ -60,12 +66,15 @@ def get_qk_norm_rope_op(
             head_dim=head_dim,
             eps=eps,
             q_head_major=q_head_major,
+            rotate=msa_fp4.queries_prerotated(rotate_queries, qkv.shape[0]),
             **kw,
         )
 
     op = pallas.jax_op(
         f"pallas::minimax_m3_qk_norm_rope_q{num_heads}_kv{num_kv_heads}_d{head_dim}"
-        f"_e{eps!r}_hm{int(q_head_major)}".replace(".", "p").replace("-", "m"),
+        f"_e{eps!r}_hm{int(q_head_major)}{'_qr' if rotate_queries else ''}".replace(
+            ".", "p"
+        ).replace("-", "m"),
         _norm_rope_jax,
     )
 

@@ -643,6 +643,7 @@ def get_msa_dcp_op(
     decode_rows: int = 1,
     index_reuse: bool = False,
     scale_row0: int = 0,
+    queries_prerotated: bool = False,
 ) -> Callable[..., torch.Tensor]:
     """`get_msa_op` for a KV head's context split over ``dcp`` ranks
     (`kernels.msa_dcp`).
@@ -663,7 +664,10 @@ def get_msa_dcp_op(
     With `fp4` (4-bit caches, one KV head per rank) the op also takes and
     updates the layer's ``scale_cache``; ``scale_row0`` > 0: the layer's K/V
     scale rows start there in a scale page it shares with other layers
-    (TPU_MINIMAX_M3_KV4_SHARED_SCALES).
+    (TPU_MINIMAX_M3_KV4_SHARED_SCALES). ``queries_prerotated`` (`fp4`): the
+    caller's q and index_q come rotated on steps that
+    `msa_fp4.queries_prerotated` (`qk_norm_rope(rotate=True)`), so the op
+    does not rotate them again.
 
     The returned op takes this rank's DCP rank as an ``int32[1]`` device
     tensor (``dcp_rank``, a module buffer of the caller), not a Python int:
@@ -702,9 +706,12 @@ def get_msa_dcp_op(
             decode_rows,
             index_reuse,
             scale_row0,
+            queries_prerotated,
         )
-    if scale_row0:
-        raise ValueError("shared scale pages need 4-bit caches")
+    if scale_row0 or queries_prerotated:
+        raise ValueError(
+            "shared scale pages and pre-rotated queries need 4-bit caches"
+        )
 
     def _score_jax(
         k: jax.Array,
@@ -972,14 +979,19 @@ def _index_reuse_env() -> str:
 
 
 def _get_msa_dcp_write_op(
-    dcp: int, suffix: str, fp4: bool, scale_row0: int = 0, head_major: bool = False
+    dcp: int,
+    suffix: str,
+    fp4: bool,
+    scale_row0: int = 0,
+    head_major: bool = False,
+    queries_prerotated: bool = False,
 ) -> Callable[..., Any]:
     """A Shared layer's writes of MSA index reuse (`msa_dcp.msa_write_dcp`:
     the score op's writes alone, the same bytes). With `fp4` it also takes
     and updates the scale cache and rotates this rank's queries, as the
     4-bit score op does. `head_major` (fp4; TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
-    ``k`` and ``v``."""
+    ``k`` and ``v``. `queries_prerotated`: as `get_msa_dcp_op`'s."""
 
     def _write_jax(
         k: jax.Array,
@@ -1035,11 +1047,12 @@ def _get_msa_dcp_write_op(
             dcp=dcp,
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
         )
+        rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         return (
             kv_cache,
             index_cache,
             msa_fp4.pages_of(scale_cache),
-            msa_fp4.rotate_queries(q),
+            msa_fp4.rotate_queries_unless(q, rotated),
         )
 
     def _write_fp4_hm_jax(
@@ -1123,6 +1136,7 @@ def _get_msa_dcp_fp4_op(
     decode_rows: int,
     index_reuse: bool = False,
     scale_row0: int = 0,
+    queries_prerotated: bool = False,
 ) -> Callable[..., torch.Tensor]:
     """`get_msa_dcp_op` for 4-bit caches."""
     kv_heads = max(1, dcp // kv_head_replicas)
@@ -1146,7 +1160,9 @@ def _get_msa_dcp_fp4_op(
         # This rank's queries are rotated here, a 1 / DCP share of the
         # group's heads: inside a JAX op the rotation leaves the rope
         # fusions that produce q alone (a torch matmul on q re-laid them
-        # out, +0.3 ms per layer at 8K tokens, j-c5c4bdfc).
+        # out, +0.3 ms per layer at 8K tokens, j-c5c4bdfc). Pre-rotated
+        # queries (`msa_fp4.queries_prerotated`) pass through.
+        rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         kv_cache, index_cache, scale_cache, packed = (
             msa_dcp.msa_write_and_candidates_dcp(
                 k,
@@ -1166,6 +1182,7 @@ def _get_msa_dcp_fp4_op(
                 dcp=dcp,
                 scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
                 decode_rows=decode_rows,
+                index_q_rotated=rotated,
             )
         )
         return (
@@ -1173,7 +1190,7 @@ def _get_msa_dcp_fp4_op(
             index_cache,
             msa_fp4.pages_of(scale_cache),
             packed,
-            msa_fp4.rotate_queries(q),
+            msa_fp4.rotate_queries_unless(q, rotated),
         )
 
     def _score_hm_jax(
@@ -1243,8 +1260,9 @@ def _get_msa_dcp_fp4_op(
         dcp_rank: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         # `q`: the group's unrotated heads (early gather); per-row rotation.
+        rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         return _attend_jax(
-            msa_fp4.rotate_queries(q),
+            msa_fp4.rotate_queries_unless(q, rotated),
             kv_cache,
             scale_cache,
             candidates,
@@ -1270,6 +1288,14 @@ def _get_msa_dcp_fp4_op(
     ).replace(".", "p")
     if scale_row0:  # one op set per row of a shared scale page
         suffix += f"_sr{scale_row0}"
+    qr = {}
+    if queries_prerotated:
+        if kv_heads == 1:
+            raise ValueError(
+                "pre-rotated queries need a DCP group over several KV heads"
+            )
+        suffix += "_qr"
+        qr = {"queries_prerotated": True}
     early = msa_dcp_heads.early_q_gather_enabled()
     attend_rot_op = None
     if early and kv_heads == 1:
@@ -1370,6 +1396,7 @@ def _get_msa_dcp_fp4_op(
             decode_rows,
             suffix,
             scale_row0=scale_row0,
+            **qr,
         )
         if kv_heads > 1
         else None
@@ -1385,6 +1412,7 @@ def _get_msa_dcp_fp4_op(
             suffix,
             q_gathered=True,
             scale_row0=scale_row0,
+            **qr,
         )
         early_dec_op = _get_msa_dcp_heads_op(
             sm_scale,
@@ -1395,6 +1423,7 @@ def _get_msa_dcp_fp4_op(
             suffix,
             q_dec=True,
             scale_row0=scale_row0,
+            **qr,
         )
     # MSA index reuse. One KV head (DCP 2): attend+merge, whose Full program
     # also returns the merged selection and whose Shared program takes it.
@@ -1427,6 +1456,7 @@ def _get_msa_dcp_fp4_op(
             decode_rows,
             suffix,
             scale_row0=scale_row0,
+            **qr,
         )
         logger.info_once(
             "MiniMax M3 DCP: head-parallel steps run the indexer under the "
@@ -1435,7 +1465,11 @@ def _get_msa_dcp_fp4_op(
         )
     if reuse or indexed_op is not None:
         write_op = _get_msa_dcp_write_op(
-            dcp, suffix, True, **({"scale_row0": scale_row0} if scale_row0 else {})
+            dcp,
+            suffix,
+            True,
+            **({"scale_row0": scale_row0} if scale_row0 else {}),
+            **qr,
         )
     # TPU_MINIMAX_M3_K29_GLUE "kvhm": that path's group K/V and index
     # queries cross one lane-dense head-major all-gather
@@ -1444,7 +1478,7 @@ def _get_msa_dcp_fp4_op(
     write_hm_op = indexed_hm_op = None
     if indexed_op is not None and msa_fp4.k29_glue("kvhm"):
         write_hm_op = _get_msa_dcp_write_op(
-            dcp, suffix, True, scale_row0=scale_row0, head_major=True
+            dcp, suffix, True, scale_row0=scale_row0, head_major=True, **qr
         )
         indexed_hm_op = _get_msa_dcp_heads_indexed_op(
             sm_scale,
@@ -1457,12 +1491,20 @@ def _get_msa_dcp_fp4_op(
             suffix,
             scale_row0=scale_row0,
             head_major=True,
+            **qr,
         )
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
     if split_max:
         split_score_op, split_merge_op, split_merge_mine_op = _get_msa_dcp_split_ops(
-            topk, init_blocks, local_blocks, dcp, kv_heads, suffix, scale_row0=scale_row0
+            topk,
+            init_blocks,
+            local_blocks,
+            dcp,
+            kv_heads,
+            suffix,
+            scale_row0=scale_row0,
+            **qr,
         )
         logger.info_once(
             "MiniMax M3 DCP decode: steps of <= %d tokens score the index keys "
@@ -1923,6 +1965,7 @@ def _get_msa_dcp_split_ops(
     kv_heads: int,
     suffix: str,
     scale_row0: int = 0,
+    queries_prerotated: bool = False,
 ) -> tuple[Callable[..., Any], Callable[..., Any]]:
     """TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS (`msa_dcp.split_candidates`):
     ``(score_op, merge_op)``. The score op writes this rank's tokens (4-bit
@@ -1947,6 +1990,7 @@ def _get_msa_dcp_split_ops(
         dcp_lane: jax.Array,
         q: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
             k,
             v,
@@ -1976,13 +2020,14 @@ def _get_msa_dcp_split_ops(
             dcp=dcp,
             cache_heads=kv_heads,
             scale_cache=scale_cache,
+            index_q_rotated=rotated,
         )
         return (
             kv_cache,
             index_cache,
             msa_fp4.pages_of(scale_cache),
             parts,
-            msa_fp4.rotate_queries(q),
+            msa_fp4.rotate_queries_unless(q, rotated),
         )
 
     def _merge_jax(
@@ -2321,6 +2366,7 @@ def _get_msa_dcp_heads_op(
     q_gathered: bool = False,
     q_dec: bool = False,
     scale_row0: int = 0,
+    queries_prerotated: bool = False,
 ) -> Callable[..., torch.Tensor]:
     """The attention half of the 4-bit DCP op over several KV heads, as one
     SPMD op over the DCP mesh (`msa_dcp_heads.attend_and_merge`): its
@@ -2353,6 +2399,7 @@ def _get_msa_dcp_heads_op(
             decode_rows=decode_rows,
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
             q_gathered=q_gathered,
+            queries_prerotated=queries_prerotated,
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2451,6 +2498,7 @@ def _get_msa_dcp_heads_indexed_op(
     suffix: str,
     scale_row0: int = 0,
     head_major: bool = False,
+    queries_prerotated: bool = False,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
@@ -2486,6 +2534,7 @@ def _get_msa_dcp_heads_indexed_op(
             local_blocks=local_blocks,
             decode_rows=decode_rows,
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
+            queries_prerotated=queries_prerotated,
         ),
         mesh=mesh,
         in_specs=specs,

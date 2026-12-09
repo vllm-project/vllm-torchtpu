@@ -533,13 +533,14 @@ def _dcp_attend(
     q_gathered=False,
     merge_a2a=False,
     fold=False,
+    q_rotated=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
-    unrotated."""
+    unrotated unless `q_rotated`."""
     if q_gathered:
-        q_all = msa_fp4.rotate_queries(q)
+        q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
     cand_all = jax.lax.all_gather(candidates, axis, axis=0)
@@ -1922,6 +1923,7 @@ def attend_and_merge(
     q_gathered: bool = False,
     q_dec: jax.Array | None = None,
     indexer=None,
+    queries_prerotated: bool = False,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -1935,8 +1937,12 @@ def attend_and_merge(
 
     `indexer` (``(fn, args)``, `attend_and_merge_indexed`): ``candidates``
     is None and is ``fn(*args)``; on a head-parallel step it runs under the
-    page exchange."""
+    page exchange.
+
+    `queries_prerotated`: the layer's queries come rotated on steps that
+    `msa_fp4.queries_prerotated` (`q_gathered` heads included)."""
     num_tokens = q.shape[0]
+    q_rotated = msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
     # partition-id that `lax.axis_index` lowers to.
     rank = msa_dcp.rank_array(rank)[0]
@@ -1978,6 +1984,7 @@ def attend_and_merge(
             topk=topk,
             q_gathered=q_gathered,
             interpret=interpret,
+            q_rotated=q_rotated,
         )
     if small:
         for lever in ("unrot2d", "rs8"):
@@ -1994,6 +2001,7 @@ def attend_and_merge(
             rs_out_precision=rs_out_precision,
             q_gathered=q_gathered,
             fold=fold,
+            q_rotated=q_rotated,
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.
@@ -2019,6 +2027,7 @@ def attend_and_merge(
                     cu_d,
                     rs_out_precision=rs_out_precision,
                     q_gathered=q_dec is not None,
+                    q_rotated=q_rotated,
                     merge_a2a=hp_decode_merge_a2a(),
                     **common,
                 )
@@ -2144,6 +2153,9 @@ def attend_and_merge_indexed(
             scale_cache=scale_cache,
             interpret=kwargs.get("interpret", False),
             decode_rows=kwargs["decode_rows"],
+            index_q_rotated=msa_fp4.queries_prerotated(
+                kwargs.get("queries_prerotated", False), index_q.shape[0]
+            ),
         )
 
     return attend_and_merge(

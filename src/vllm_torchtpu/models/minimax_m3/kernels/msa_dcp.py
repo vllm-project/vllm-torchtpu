@@ -1178,6 +1178,7 @@ def msa_write_and_candidates_dcp(
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
     decode_rows: int | None = None,
+    index_q_rotated: bool = False,
 ) -> tuple[jax.Array, ...]:
     """First half of the DCP forward: write this rank's tokens, score its
     blocks and pick its candidates.
@@ -1238,6 +1239,7 @@ def msa_write_and_candidates_dcp(
         interpret=interpret,
         tokens=(seq_id, pos, valid),
         decode_rows=decode_rows,
+        index_q_rotated=index_q_rotated,
     )
     if fp4:
         return kv_cache, index_cache, scale_cache, packed
@@ -1262,6 +1264,7 @@ def candidates_dcp(
     interpret: bool = False,
     tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     decode_rows: int | None = None,
+    index_q_rotated: bool = False,
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
@@ -1270,7 +1273,8 @@ def candidates_dcp(
     per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
     rows of a decode request (1 + speculative tokens); a step with more tokens
     than ``max_num_seqs`` such requests scores per tile class, with no
-    conditional (`msa_indexer.is_prefill_step`)."""
+    conditional (`msa_indexer.is_prefill_step`). `index_q_rotated`: a 4-bit
+    cache's ``index_q`` is already rotated (`msa_fp4.queries_prerotated`)."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -1280,7 +1284,7 @@ def candidates_dcp(
     fp4 = scale_cache is not None
     scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
     if fp4:
-        index_q = msa_fp4.rotate_queries(index_q)
+        index_q = msa_fp4.rotate_queries_unless(index_q, index_q_rotated)
     local_lens = local_seq_lens(seq_lens, block_size=block_size, rank=rank, dcp=dcp)
     candidates = functools.partial(
         local_candidates,
@@ -1413,13 +1417,15 @@ def split_candidates(
     cache_heads: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    index_q_rotated: bool = False,
 ) -> jax.Array:
     """Part `part` of `parts` of a decode step's local candidates, for every
     index head: ``index_q [T, H, D]`` (all ``H = parts * G`` index heads,
     unrotated) -> packed ``[H, T, 2 * topk]`` (`pack_candidates`) over this
     rank's columns ``c % parts == part``. `cache_heads` is ``G`` (the KV
     heads this rank's caches hold; it sets the 4-bit index scale row).
-    Decode-sized steps only (the transposed indexer tiles)."""
+    Decode-sized steps only (the transposed indexer tiles). `index_q_rotated`
+    as `candidates_dcp`'s."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     part = rank_array(part)[0]
@@ -1429,7 +1435,7 @@ def split_candidates(
     vrank, vdcp = part * dcp + rank, parts * dcp
     fp4 = scale_cache is not None
     if fp4:
-        index_q = msa_fp4.rotate_queries(index_q)
+        index_q = msa_fp4.rotate_queries_unless(index_q, index_q_rotated)
     lens = local_seq_lens(seq_lens, block_size=block_size, rank=vrank, dcp=vdcp)
     tables = split_part_tables(block_tables, max_num_seqs, part, parts)
     scores = msa.partial_block_scores(

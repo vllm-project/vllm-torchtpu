@@ -446,13 +446,15 @@ def fused_attend_and_merge(
     topk: int,
     q_gathered: bool = False,
     interpret: bool = False,
+    q_rotated: bool = False,
 ) -> jax.Array:
     """`msa_dcp_heads._dcp_attend(..., merge_a2a=True)` in one Pallas call:
     the same arguments inside a ``shard_map`` over `axis` (DCP 4, 4-bit
     caches), this rank's rotated query heads ``q [T, Hl, D]`` (with
     `q_gathered`, the group's unrotated ``[T, dcp * Hl, D]``) and packed
     ``candidates [T, G * 2 * topk]`` -> its heads' merged, unrotated output
-    ``[T, Hl, D]``, bitwise equal to the unfused program's."""
+    ``[T, Hl, D]``, bitwise equal to the unfused program's. `q_rotated`:
+    gathered heads already rotated (`msa_fp4.queries_prerotated`)."""
     if dcp != DCP or dcp & (dcp - 1):
         raise ValueError(f"the fused DCP-4 attention takes dcp={DCP}, got {dcp}")
     if scale_cache is None:
@@ -460,7 +462,7 @@ def fused_attend_and_merge(
     num_tokens, q_heads, head_dim = q.shape
     if q_gathered:
         num_heads = q_heads // dcp
-        q_in = msa_fp4.rotate_queries(q).transpose(1, 0, 2)  # [dcp Hl, T, D]
+        q_in = msa_fp4.rotate_queries_unless(q, q_rotated).transpose(1, 0, 2)
     else:
         num_heads = q_heads
         q_in = q.transpose(1, 0, 2)  # [Hl, T, D]
