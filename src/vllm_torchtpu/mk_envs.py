@@ -450,3 +450,17 @@ def armed() -> bool:
     return bool(environment_variables["TPU_MK_ENGINE"]()) or bool(
         environment_variables["TPU_MK_CAPTURE"]()
     )
+
+
+def builder_words(prefixes: tuple[str, ...]) -> dict[str, str]:
+    """Every environment word under `prefixes` that is set: the program
+    builder's own words (serving-roofline bottomup and parasim), which the
+    compose cache names its entries by (runner/mk_compose.py)."""
+    return {k: v for k, v in sorted(os.environ.items()) if k.startswith(prefixes)}
+
+
+def word_values(names: list[str]) -> dict[str, str | None]:
+    """The values of environment words (None where unset): those a compose
+    read, which the compose cache compares before it takes an entry
+    (runner/mk_compose.py)."""
+    return {n: os.environ.get(n) for n in names}
