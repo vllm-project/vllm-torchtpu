@@ -608,6 +608,10 @@ def _pallas_rpa_kernel_batched(
 
 @register_backend(AttentionBackendEnum.FLASH_ATTN)
 class PallasAttentionBackend(AttentionBackend):
+    # Backends whose kernels do not stage full block tables into TPU RPA SMEM
+    # (for example, custom compressed/paged-window kernels) may set this to
+    # False so TPUModelRunner._refresh_smem_request_caps skips their KV groups.
+    uses_rpa_smem_page_table: bool = True
     supported_kv_cache_dtypes = [
         "auto",
         "bfloat16",
@@ -1781,6 +1785,10 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
 class PallasMLAttentionBackend(AttentionBackend):
     """TPU attention backend utilizing customized Pallas kernels for DeepSeek MLA."""
 
+    # Backends whose kernels do not stage full block tables into TPU RPA SMEM
+    # may set this to False so TPUModelRunner._refresh_smem_request_caps skips
+    # their KV groups.
+    uses_rpa_smem_page_table: bool = True
     supported_kv_cache_dtypes = [
         "auto",
         "bfloat16",
