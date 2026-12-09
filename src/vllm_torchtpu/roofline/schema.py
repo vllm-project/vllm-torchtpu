@@ -19,17 +19,24 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
+from .chips import count_hosts
 from .constants import (
+    DEFAULT_CHIPS_PER_HOST,
+    DEFAULT_CORES_PER_CHIP,
     DEFAULT_HBM_RESERVE_GB,
     DEFAULT_PREFILL_CHUNK,
     SLO_VERDICT_ESTIMATE_MEETS,
     SLO_VERDICT_RULED_OUT,
+    SLO_VERDICT_UNDECIDED,
+    TOPOLOGY_AXES,
     SloVerdict,
 )
 from .modules import LayoutAxes, format_layout_label
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from .chips import ChipSpec, SliceTopology
 
 type SortBy = Literal["throughput", "interactivity"]
 
@@ -411,6 +418,40 @@ def format_parallelism(pool: Mapping[str, object]) -> str:
     )
 
 
+def format_host_count(hosts: int) -> str:
+    """Format host count with singular or plural noun."""
+    return "1 host" if hosts == 1 else f"{hosts} hosts"
+
+
+def _pool_slice_counts(
+    pool: Mapping[str, object],
+    *,
+    topologies: Mapping[str, SliceTopology] | None = None,
+) -> tuple[int, str, int]:
+    """Return (instance_count, topology_name, total_chips) for a pool mapping."""
+    instance_count = _pool_int(pool.get("instances"))
+    topology_name = str(pool.get("topology", ""))
+    chips_per_instance = _pool_int(pool.get("chips_per_instance"), default=0)
+    if chips_per_instance <= 0:
+        if topologies is not None and topology_name in topologies:
+            chips_per_instance = topologies[topology_name].num_chips
+        elif topology_name in TOPOLOGY_AXES:
+            dim_x, dim_y, dim_z = TOPOLOGY_AXES[topology_name]
+            chips_per_instance = dim_x * dim_y * dim_z
+    total_chips = chips_per_instance * max(1, instance_count)
+    return instance_count, topology_name, total_chips
+
+
+def _format_slice_hw(total_chips: int, chip: ChipSpec | None) -> tuple[str, int]:
+    """Return host description and TensorCore count for a slice chip total."""
+    chips_per_host = chip.chips_per_host if chip is not None else DEFAULT_CHIPS_PER_HOST
+    cores_per_chip = chip.cores_per_chip if chip is not None else DEFAULT_CORES_PER_CHIP
+    host_description = format_host_count(
+        count_hosts(total_chips, chips_per_host=chips_per_host)
+    )
+    return host_description, total_chips * cores_per_chip
+
+
 def format_submodule_parallelism(
     pool: Mapping[str, object],
     *,
@@ -526,9 +567,46 @@ def decode_tokens(osl: int) -> int:
     return max(0, osl - 1)
 
 
+@dataclass(frozen=True, slots=True)
+class PoolVerdictQuery:
+    """Inputs needed to compute the 3-valued verdict of an isolated pool record."""
+
+    role: str
+    concurrency: int
+    slo_met: bool
+    ttft_floor_ms: float | None
+    tpot_floor_ms: float | None
+    ttft_slo_ms: float | None
+    tpot_slo_ms: float | None
+    osl: int
+
+
 def tpot_slo_applies(osl: int, tpot_slo_ms: float | None) -> bool:
     """Return whether TPOT SLO applies (requires at least one decode token)."""
     return tpot_slo_ms is not None and decode_tokens(osl) > 0
+
+
+def pool_record_verdict(query: PoolVerdictQuery) -> SloVerdict:
+    """Return consistent 3-valued SLO verdict shared by solver stats and HTML."""
+    if query.slo_met:
+        return SLO_VERDICT_ESTIMATE_MEETS
+    # Decode pools at c > 1 evaluate tpot_floor_ms at b_local(c), which is not a
+    # single-request lower bound when occupancy falls below c.
+    tpot_ruled = (
+        tpot_slo_applies(query.osl, query.tpot_slo_ms)
+        and query.tpot_slo_ms is not None
+        and query.tpot_floor_ms is not None
+        and query.tpot_floor_ms > query.tpot_slo_ms
+        and (query.role != "decode" or query.concurrency <= 1)
+    )
+    ttft_ruled = (
+        query.ttft_slo_ms is not None
+        and query.ttft_floor_ms is not None
+        and query.ttft_floor_ms > query.ttft_slo_ms
+    )
+    return (
+        SLO_VERDICT_RULED_OUT if (tpot_ruled or ttft_ruled) else SLO_VERDICT_UNDECIDED
+    )
 
 
 def pool_structural_key(
@@ -555,6 +633,44 @@ def pool_structural_key(
     if include_dispatch:
         parts.append(pool.moe_dispatch)
     return tuple(parts)
+
+
+def pool_slice_summary(
+    pool: Mapping[str, object],
+    *,
+    chip: ChipSpec | None = None,
+    topologies: Mapping[str, SliceTopology] | None = None,
+) -> str:
+    """Format compact instance and slice hardware counts without parallelism axes."""
+    instance_count, topology_name, total_chips = _pool_slice_counts(
+        pool, topologies=topologies
+    )
+    if total_chips <= 0:
+        return f"{instance_count}x {topology_name}"
+    host_description, cores = _format_slice_hw(total_chips, chip)
+    return (
+        f"{instance_count}x {topology_name} · "
+        f"{total_chips} chips ({host_description}, {cores} cores)"
+    )
+
+
+def pool_label(
+    pool: Mapping[str, object],
+    *,
+    chip: ChipSpec | None = None,
+    topologies: Mapping[str, SliceTopology] | None = None,
+) -> str:
+    """Return a concise pool label summarizing topology, hardware, and axes."""
+    instance_count, topology_name, total_chips = _pool_slice_counts(
+        pool, topologies=topologies
+    )
+    instance_prefix = f"{instance_count}x "
+    layout_text = format_parallelism(pool)
+    if total_chips <= 0:
+        return f"{instance_prefix}{topology_name}: {layout_text}"
+    host_description, cores = _format_slice_hw(total_chips, chip)
+    pool_description = f" ({total_chips} chips, {host_description}, {cores} cores)"
+    return f"{instance_prefix}{topology_name}{pool_description}: {layout_text}"
 
 
 def _pool_key(pool: PoolMeshPlan | None) -> PoolStructKey | None:

@@ -20,6 +20,7 @@ import json
 import math
 import sys
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from .chips import (
@@ -67,6 +68,7 @@ from .modules import (
     raise_activation_mode,
     required_activation_mode,
 )
+from .report import write_html
 from .serving import ServingRequest, plan
 from .solver import (
     DISAGG_PAIRS_NOT_EVALUATED_CODE,
@@ -462,6 +464,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_scenario_args(solve_parser)
+    solve_parser.add_argument(
+        "--html",
+        type=Path,
+        default=None,
+        help="Write an offline HTML report to PATH.",
+    )
 
     ceiling_parser = sub.add_parser(
         "ceiling",
@@ -920,15 +928,22 @@ def _dispatch_solve(
     )
     if args.cmd == "ceiling":
         return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
-    if args.json:
-        payload = build_solve_payload(
+    model_source = args.model if args.model is not None else (model_ref or args.config)
+    payload = (
+        build_solve_payload(
             serving_plan,
             chip=chip,
             dtypes=resolved_dtypes,
-            model=args.model if args.model is not None else (model_ref or args.config),
+            model=model_source,
             top_k=args.top_k,
             topologies=custom_topos,
         )
+        if (args.html is not None or args.json)
+        else None
+    )
+    if args.html is not None and payload is not None:
+        write_html(payload, args.html)
+    if args.json and payload is not None:
         sys.stdout.write(format_solve_json(payload) + "\n")
         return 0
     return _write_solve_text_output(

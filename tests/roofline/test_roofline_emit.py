@@ -41,6 +41,7 @@ from vllm_torchtpu.roofline import (
     format_parallelism,
     format_solve_json,
     format_submodule_parallelism,
+    pool_label,
     solve_serving_plan,
     top_layout_roles,
     top_layouts,
@@ -963,7 +964,7 @@ def test_format_submodule_parallelism(
 
 
 @pytest.mark.parametrize(
-    ("pool", "expected_par"),
+    ("pool", "expected_par", "expected_label"),
     [
         (
             {
@@ -977,6 +978,7 @@ def test_format_submodule_parallelism(
                 "kv_split": 1,
             },
             "TP8 x EP8",
+            "1x 2x2x1 (4 chips, 1 host, 8 cores): TP8 x EP8",
         ),
         (
             {
@@ -990,16 +992,21 @@ def test_format_submodule_parallelism(
                 "kv_split": 1,
             },
             "TP4 x DP2",
+            "2x 2x2x1 (8 chips, 2 hosts, 16 cores): TP4 x DP2",
         ),
     ],
     ids=["single_2x2x1_tp8_ep8", "two_2x2x1_tp4_dp2"],
 )
-def test_format_parallelism(
+def test_format_parallelism_and_pool_label(
     pool: dict[str, object],
     expected_par: str,
+    expected_label: str,
 ) -> None:
-    """Verify format_parallelism joins active parallelism axes with ' x '."""
+    """Verify format_parallelism and pool_label format slice hardware and axes."""
     assert format_parallelism(pool) == expected_par
+    assert (
+        pool_label(pool, chip=CHIPS["tpu7x"], topologies=TOPOLOGIES) == expected_label
+    )
 
 
 def test_cli_num_chips_alias_and_json_hf_config_diffs(
@@ -1243,6 +1250,61 @@ def test_build_solve_payload_includes_hbm_utilization_and_provenance() -> None:
     payload_cap = build_solve_payload(plan_cap, chip=chip, model="qwen3_5")
     assert payload_cap["hbm_utilization"] == pytest.approx(target_util)
     assert payload_cap["provenance"]["hbm_utilization"] == pytest.approx(target_util)
+
+
+def test_pool_label_joins_axes_with_x_and_omits_ones() -> None:
+    """Verify format_parallelism and pool_label omit size-1 axes and join with x."""
+    sample_pool = {
+        "instances": 1,
+        "topology": "2x2x1",
+        "chips_per_instance": 4,
+        "tp": 8,
+        "dp": 1,
+        "ep": 8,
+        "pp": 1,
+        "pcp": 1,
+        "kv_split": 4,
+    }
+    assert rf_pkg.format_parallelism(sample_pool) == "TP8 x EP8 x DCP4"
+    label = rf_pkg.pool_label(sample_pool)
+    assert label.endswith(": TP8 x EP8 x DCP4")
+
+    all_one_pool = {
+        "instances": 1,
+        "topology": "1x1x1",
+        "chips_per_instance": 1,
+        "tp": 1,
+        "dp": 1,
+        "ep": 1,
+        "pp": 1,
+        "pcp": 1,
+        "kv_split": 1,
+    }
+    assert rf_pkg.format_parallelism(all_one_pool) == "TP1"
+
+
+def test_format_submodule_parallelism_splits_attn_and_moe() -> None:
+    """format_submodule_parallelism separates Attention, PP, and MoE sharding."""
+    pcp_ep_pool = {"tp": 1, "dp": 1, "ep": 8, "pp": 1, "pcp": 8, "kv_split": 1}
+    assert (
+        rf_pkg.format_submodule_parallelism(pcp_ep_pool, has_moe=True)
+        == "Attn: PCP8 · MoE: EP8"
+    )
+
+    tp_sliced_pool = {"tp": 8, "dp": 1, "ep": 1, "pp": 1, "pcp": 1, "kv_split": 4}
+    assert (
+        rf_pkg.format_submodule_parallelism(tp_sliced_pool, has_moe=True)
+        == "Attn: TP8 x DCP4 · MoE: TP8"
+    )
+
+    pp_pcp_ep_pool = {"tp": 1, "dp": 1, "ep": 2, "pp": 4, "pcp": 2, "kv_split": 1}
+    assert (
+        rf_pkg.format_submodule_parallelism(pp_pcp_ep_pool, has_moe=True)
+        == "PP4 · Attn: PCP2 · MoE: EP2"
+    )
+
+    dense_tp_pool = {"tp": 8, "dp": 1, "ep": 1, "pp": 1, "pcp": 1, "kv_split": 1}
+    assert rf_pkg.format_submodule_parallelism(dense_tp_pool, has_moe=False) == "TP8"
 
 
 def test_ceiling_cli_disagg_allows_max_instances_without_pairs(
