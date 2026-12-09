@@ -89,6 +89,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     DCP_ROWS_ATTR,
+    FP8_OUT_COLS_ATTR,
     FP8_PALLAS_HBM_PIN_ATTR,
     FP8_PALLAS_N_ATTR,
     FP8_PALLAS_SCALE,
@@ -97,6 +98,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
     get_fp8_linear_pallas_op,
+    lane_padded_fp8,
     prequantized_matmul,
     quantized_matmul,
     quantized_matmul_pallas,
@@ -1626,21 +1628,17 @@ def _fp8_pallas_sched_group(prefix: str) -> int | None:
 
 
 def _set_fp8_pallas_copy(layer: torch.nn.Module) -> None:
-    """(Re)build the kernel's zero-padded K-major copy of a flipped `[n_in, n_out]`
-    weight whose width is not a lane multiple (q_a + kv_a: 2624 -> 2688), moving raw
-    bytes so no fp8-specific pad support is needed on the device. The original
-    weight stays for the M > 16 XLA path, which is fast only on its own layout
-    (fp8-gemm probe 05: +14% / +78% at M=4096 on the padded N- / K-major forms)."""
-    weight = cast(torch.Tensor, layer.weight).data
-    scale = cast(torch.Tensor, layer.weight_scale).data
-    n_in, n_out = weight.shape
-    n_pad = padded_n(n_out)
-    raw = torch.zeros(n_in, n_pad, dtype=torch.uint8, device=weight.device)
-    raw[:, :n_out].copy_(weight.contiguous().view(torch.uint8))
-    pad_scale = torch.ones(n_pad, dtype=scale.dtype, device=scale.device)
-    pad_scale[:n_out].copy_(scale)
+    """(Re)build the kernel's `lane_padded_fp8` copy of a flipped `[n_in, n_out]`
+    weight whose width is not a lane multiple (q_a + kv_a: 2624 -> 2688). The
+    original weight stays for the M > 16 XLA path, which is fast only on its own
+    layout (fp8-gemm probe 05: +14% / +78% at M=4096 on the padded N- / K-major
+    forms)."""
+    w_pad, pad_scale = lane_padded_fp8(
+        cast(torch.Tensor, layer.weight).data,
+        cast(torch.Tensor, layer.weight_scale).data,
+    )
     for name, t in (
-        (FP8_PALLAS_WEIGHT, raw.view(weight.dtype)),
+        (FP8_PALLAS_WEIGHT, w_pad),
         (FP8_PALLAS_SCALE, pad_scale),
     ):
         if hasattr(layer, name):
@@ -2041,6 +2039,9 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             )
         else:
             out = quantized_matmul(x, weight, layer.weight_scale)
+        out_cols = getattr(layer, FP8_OUT_COLS_ATTR, None)
+        if out_cols is not None:
+            out = out[..., :out_cols]
         if bias is not None:
             out = out + bias
         return out

@@ -44,6 +44,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     PREQUANT_ATTR,
     PrequantSlot,
+    pad_fp8_weight_to_lanes,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -484,6 +485,7 @@ def _get_norm_qkva_op(
     emit_y: bool = True,
     emit_qc: bool = True,
     q_scale_lanes: bool = False,
+    out_cols: int | None = None,
 ):
     """The TPU_FUSED_NORM_QKVA torch op (built at arming): returns
     ``(y, new_residual, [q_c,] kv_c_normed, k_pe)`` and with ``emit_q8``
@@ -500,6 +502,7 @@ def _get_norm_qkva_op(
         emit_y,
         emit_qc,
         q_scale_lanes,
+        out_cols,
     )
     op = _norm_qkva_ops.get(key)
     if op is not None:
@@ -540,6 +543,7 @@ def _get_norm_qkva_op(
                 emit_y=emit_y,
                 emit_qc=emit_qc,
                 q_scale_lanes=q_scale_lanes,
+                out_cols=out_cols,
             )
             y_slot = outs[0] if emit_y else outs[1]
             tail = outs[3:] if not emit_qc else outs[2:]
@@ -570,7 +574,7 @@ def _get_norm_qkva_op(
 
         def fake(x, residual, ln_w, w_q, w_s, qa_w, kva_w):
             rows = x.shape[0]
-            rope = w_q.shape[1] - q_rank - kv_rank
+            rope = (w_q.shape[1] if out_cols is None else out_cols) - q_rank - kv_rank
             outs = [
                 torch.empty_like(x),
                 torch.empty_like(residual),
@@ -591,8 +595,9 @@ def _get_norm_qkva_op(
         y_tag = "" if emit_y else "_noy"
         qc_tag = "" if emit_qc else "_noqc"
         qs_tag = f"_qs{qs_cols}" if qs_cols > 1 else ""
+        pad_tag = "" if out_cols is None else f"_n{out_cols}"
         op = pallas.jax_op(
-            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}{y_tag}{qc_tag}{qs_tag}_{tag}",
+            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}{y_tag}{qc_tag}{qs_tag}{pad_tag}_{tag}",
             fn,
         )
         op.register_fake(fake)
@@ -623,7 +628,7 @@ def _plain_fp8_weight(linear, prequant_ok: bool) -> bool:
     )
 
 
-def arm_norm_qkva(model: torch.nn.Module) -> int:
+def arm_norm_qkva(model: torch.nn.Module, max_tokens: int) -> int:
     """TPU_FUSED_NORM_QKVA: pair each decoder layer's ``input_layernorm`` with
     its MLA wrapper, so at decode buckets (at most ``fused_norm_qkva.MAX_ROWS``
     rows) the norm runs ``kernels/fused_norm_qkva`` -- the add + RMSNorm,
@@ -641,6 +646,14 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
     norm also emits q_c's fp8 quant above 16 rows (where ``fp8_skinny`` stops
     and q_b runs ``xla_quantized_matmul``), handed to ``q_b_proj`` through its
     PREQUANT slot: the q_b amax and convert passes go away, bit for bit.
+
+    When every step fits the kernel (``max_tokens``, the largest token bucket,
+    at most ``MAX_ROWS``), a projection weight whose width is not a lane
+    multiple is re-stored lane-padded (``pad_fp8_weight_to_lanes``), so XLA
+    keeps it K-major and the kernel streams row slabs into plain dots: at 64
+    rows 9.7 -> 8.1 us a call, bit for bit (tpu7x). The unfused side of the
+    rows branch is then never taken; a server with larger steps keeps the
+    original weight, on which the prefill-sized XLA dot is fast.
 
     Call on the target model only (the drafter is traced once for every
     bucket and cannot branch on rows), after the post-load hooks (the rope
@@ -717,6 +730,14 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
             max_rows, hidden, weight.shape[1], q_rank, kv_rank, rope
         ):
             continue
+        out_cols = None
+        if (
+            max_tokens <= max_rows
+            and fp8_skinny.padded_n(weight.shape[1]) != weight.shape[1]
+        ):
+            out_cols = weight.shape[1]
+            pad_fp8_weight_to_lanes(qkv)
+            weight = cast(torch.Tensor, qkv.weight)
         # The layers whose wrapper runs q_b_proj itself (the forward's
         # non-overlap branch).
         direct_qb = not w.qb_overlap or bool(
@@ -762,6 +783,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
                 kv_rank,
                 False,
                 emit_y=emit_y,
+                out_cols=out_cols,
             )
         }
         if qb_slot is not None:
@@ -773,6 +795,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
                 kv_rank,
                 True,
                 emit_y=emit_y,
+                out_cols=out_cols,
             )
             if skip_qc_ok:
                 ops_map[(True, True)] = _get_norm_qkva_op(
@@ -785,6 +808,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
                     emit_y=emit_y,
                     emit_qc=False,
                     q_scale_lanes=True,
+                    out_cols=out_cols,
                 )
         ln_in._nq_ops = ops_map
         ln_in._nq_max_rows = max_rows
@@ -902,7 +926,9 @@ class TpuRMSNorm(RMSNorm):
             if self._norm_qkva_applies(x, residual):
                 assert residual is not None
                 # q_c's fp8 quant only where q_b_proj runs its XLA matmul.
-                emit_q8 = (True, False) in self._nq_ops and x.shape[0] > fp8_skinny.MAX_M
+                emit_q8 = (True, False) in self._nq_ops and x.shape[
+                    0
+                ] > fp8_skinny.MAX_M
                 decode_qb_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
                 skip_qc = (
                     emit_q8
@@ -922,9 +948,7 @@ class TpuRMSNorm(RMSNorm):
                     self._nq_qa,
                     self._nq_kva,
                 )
-                self._nq_slot.value = (
-                    (None, *outs[2:]) if skip_qc else tuple(outs[2:])
-                )
+                self._nq_slot.value = (None, *outs[2:]) if skip_qc else tuple(outs[2:])
                 # The unfused side reads the norm's own weight; lift it here too.
                 assert _retain_buffers is not None
                 if getattr(self, "_nq_emit_y", True):

@@ -6381,7 +6381,7 @@ class TPUModelRunner(GPUModelRunner):
         if envs.TPU_FUSED_ADD_RMSNORM and envs.TPU_FUSED_NORM_QKVA:
             from vllm_torchtpu.layers.adapter.rmsnorm import arm_norm_qkva
 
-            n_nq = arm_norm_qkva(self.model)
+            n_nq = arm_norm_qkva(self.model, self.max_num_tokens)
             logger.info(
                 "TPU_FUSED_NORM_QKVA: %d input norms run the MLA decode prologue",
                 n_nq,
