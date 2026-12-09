@@ -253,8 +253,8 @@ def rotate_queries(x: jax.Array) -> jax.Array:
     return (rotate_keys(x) * (1.0 / n)).astype(x.dtype)
 
 
-# TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot" (`rotate_queries_head_major`): decode
-# steps only; the whole step is one VMEM block.
+# TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot" (`rotate_queries_head_major`): steps
+# small enough to be one VMEM block.
 _ROT_HM_MAX_ROWS = 512
 
 

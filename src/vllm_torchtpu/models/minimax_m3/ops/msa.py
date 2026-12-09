@@ -452,9 +452,10 @@ def _rotate_heads(x: torch.Tensor, hadamard: torch.Tensor) -> torch.Tensor:
 
 def _rotate_step_queries(q: jax.Array) -> jax.Array:
     """`msa_fp4.rotate_queries` of this rank's query heads, which the DCP
-    attention op gathers: with TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot", decode
-    steps rotate them straight into the gather's head-major layout
-    (`msa_fp4.rotate_queries_head_major`; same bits)."""
+    attention op gathers: with TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot", steps of
+    at most 512 rows (decode-sized; any step that small) rotate them straight
+    into the gather's head-major layout (`msa_fp4.rotate_queries_head_major`;
+    same bits)."""
     if "qrot" in msa.decode_glue_k25():
         rotated = msa_fp4.rotate_queries_head_major(q)
         if rotated is not None:
