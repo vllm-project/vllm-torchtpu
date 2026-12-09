@@ -1,0 +1,208 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Stats and Prometheus metrics for the TPU KV connector."""
+
+import copy
+from dataclasses import dataclass
+from typing import Any, cast
+
+import numpy as np
+from prometheus_client import Gauge
+from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    KVConnectorPromMetrics,
+    KVConnectorStats,
+    PromMetric,
+    PromMetricT,
+)
+from vllm.v1.metrics.utils import create_metric_per_engine
+
+from vllm_torchtpu.distributed import utils as dist_utils
+from vllm_torchtpu.distributed.kv_transfer.raiden.telemetry_utils import (
+    RaidenDynamicPromMetrics,
+)
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+RUNNER_TIMING_BUCKETS_SECONDS = (
+    0.00001,
+    0.000025,
+    0.00005,
+    0.0001,
+    0.00025,
+    0.0005,
+    0.001,
+    0.0025,
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+)
+
+
+@dataclass
+class TpuKVConnectorStats(KVConnectorStats):
+    """Container for transfer performance metrics"""
+
+    def __post_init__(self):
+        if not self.data:
+            # Empty container init, no data is passed in.
+            self.reset()
+
+    def record_prefill_queue_length(self, prefill_queue_length: int):
+        """Record the prefill (send) queue length."""
+        self.data["prefill_queue_length"].append(prefill_queue_length)
+
+    def record_decode_queue_length(self, decode_queue_length: int):
+        """Record the decode (load) queue length."""
+        self.data["decode_queue_length"].append(decode_queue_length)
+
+    def record_runner_timings(
+        self,
+        cpu_samples: list[tuple[str, str, float]],
+        device_samples: list[tuple[str, str, float]],
+    ) -> None:
+        self.data["runner_cpu_issue_seconds"].extend(cpu_samples)
+        self.data["runner_device_elapsed_seconds"].extend(device_samples)
+
+    def reset(self):
+        # Must be serializable
+        self.data: dict[str, list[float | int | tuple[str, str, float]]] = {
+            "prefill_queue_length": [],
+            "decode_queue_length": [],
+            "runner_cpu_issue_seconds": [],
+            "runner_device_elapsed_seconds": [],
+        }
+
+    def clone_and_reset(self) -> "TpuKVConnectorStats":
+        old = copy.copy(self)
+        self.reset()
+        return old
+
+    def aggregate(self, other: "KVConnectorStats") -> "KVConnectorStats":
+        if not other.is_empty():
+            for k, v in other.data.items():
+                if k not in self.data:
+                    self.data[k] = []
+                accumulator = self.data[k]
+                assert isinstance(accumulator, list)
+                accumulator.extend(v)
+        return self
+
+    def reduce(self) -> dict[str, int | float]:
+        prefill_queue_length = np.asarray(self.data.get("prefill_queue_length", []))
+        decode_queue_length = np.asarray(self.data.get("decode_queue_length", []))
+        return {
+            "Prefill queue length": int(prefill_queue_length.max())
+            if prefill_queue_length.size > 0
+            else 0,
+            "Decode queue length": int(decode_queue_length.max())
+            if decode_queue_length.size > 0
+            else 0,
+        }
+
+    def is_empty(self) -> bool:
+        if not self.data:
+            return True
+        return not any(self.data.values())
+
+
+class TpuKVConnectorPromMetrics(KVConnectorPromMetrics):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ):
+        super().__init__(vllm_config, metric_types, labelnames, per_engine_labelvalues)
+
+        runner_labels = [*labelnames, "rank", "stage"]
+        self.runner_cpu_issue = self._histogram_cls(
+            name="vllm:tpu_runner_cpu_issue_seconds",
+            documentation=(
+                "Host time spent issuing a TPU runner stage, including Python work."
+            ),
+            buckets=RUNNER_TIMING_BUCKETS_SECONDS,
+            labelnames=runner_labels,
+        )
+        self.runner_device_elapsed = self._histogram_cls(
+            name="vllm:tpu_runner_device_elapsed_seconds",
+            documentation="Host-observed time between TPU stage Event completions.",
+            buckets=RUNNER_TIMING_BUCKETS_SECONDS,
+            labelnames=runner_labels,
+        )
+        gauge_tpu_prefill_queue_length = self._gauge_cls(
+            name="vllm:tpu_prefill_kv_queue_length",
+            documentation="Current length of the TPU KV transfer prefill queue.",
+            labelnames=labelnames,
+        )
+        self.gauge_tpu_prefill_queue_length = create_metric_per_engine(
+            gauge_tpu_prefill_queue_length, self.per_engine_labelvalues
+        )
+
+        gauge_tpu_decode_queue_length = self._gauge_cls(
+            name="vllm:tpu_decode_kv_queue_length",
+            documentation="Current length of the TPU KV transfer decode queue.",
+            labelnames=labelnames,
+        )
+        self.gauge_tpu_decode_queue_length = create_metric_per_engine(
+            gauge_tpu_decode_queue_length, self.per_engine_labelvalues
+        )
+
+        self._raiden_metrics = RaidenDynamicPromMetrics(
+            metric_types=metric_types,
+            labelnames=labelnames,
+            per_engine_labelvalues=self.per_engine_labelvalues,
+            backends=dist_utils.get_raiden_telemetry_backends(vllm_config),
+        )
+
+    @property
+    def dynamic_metrics(self) -> dict[str, tuple[str, Any, list[str]]]:
+        return self._raiden_metrics.dynamic_metrics
+
+    def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
+        engine_labels = self.per_engine_labelvalues[engine_idx]
+        for rank, stage, seconds in transfer_stats_data.get(
+            "runner_cpu_issue_seconds", []
+        ):
+            self.runner_cpu_issue.labels(*engine_labels, rank, stage).observe(seconds)
+        for rank, stage, seconds in transfer_stats_data.get(
+            "runner_device_elapsed_seconds", []
+        ):
+            self.runner_device_elapsed.labels(*engine_labels, rank, stage).observe(
+                seconds
+            )
+
+        for gauge_obj, gauge_item_key in zip(
+            [
+                self.gauge_tpu_prefill_queue_length,
+                self.gauge_tpu_decode_queue_length,
+            ],
+            [
+                "prefill_queue_length",
+                "decode_queue_length",
+            ],
+        ):
+            for list_item in transfer_stats_data.get(gauge_item_key, []):
+                cast(Gauge, gauge_obj[engine_idx]).set(list_item)
+
+        self._raiden_metrics.observe(transfer_stats_data, engine_idx=engine_idx)
