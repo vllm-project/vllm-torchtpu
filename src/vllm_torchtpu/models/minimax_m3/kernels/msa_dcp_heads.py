@@ -2012,15 +2012,17 @@ def attend_and_merge_indexed(
     init_blocks: int,
     local_blocks: int,
     scheduling_group_id: int | None = None,
+    index_q_rotated: bool = False,
     **kwargs,
 ) -> jax.Array:
     """`attend_and_merge` that also runs the indexer
-    (`msa_dcp.candidates_dcp` over ``index_q [T, G, D]``, unrotated, and
-    the caches already written; OVERLAP_INDEXER_ENV): the same candidates,
-    so the same output bits, with the head-parallel page exchange in flight
-    under the indexer. `scheduling_group_id`: an XLA scheduling group id
-    unique in the program (one per layer) for the SparseCore exchange and
-    the indexer work it overlaps (`_head_parallel_attend`)."""
+    (`msa_dcp.candidates_dcp` over ``index_q [T, G, D]``, unrotated unless
+    `index_q_rotated`, and the caches already written;
+    OVERLAP_INDEXER_ENV): the same candidates, so the same output bits, with
+    the head-parallel page exchange in flight under the indexer.
+    `scheduling_group_id`: an XLA scheduling group id unique in the program
+    (one per layer) for the SparseCore exchange and the indexer work it
+    overlaps (`_head_parallel_attend`)."""
 
     def fn(index_q, index_cache, scheduling_group_id):
         return msa_dcp.candidates_dcp(
@@ -2040,6 +2042,7 @@ def attend_and_merge_indexed(
             interpret=kwargs.get("interpret", False),
             decode_rows=kwargs["decode_rows"],
             scheduling_group_id=scheduling_group_id,
+            queries_rotated=index_q_rotated,
         )
 
     return attend_and_merge(
