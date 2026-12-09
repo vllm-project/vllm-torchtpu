@@ -394,7 +394,7 @@ class DSparkProposer(DFlashProposer):
         self._host_keepalive.append(index_host)
         return source[index_device]
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _dflash_forward_logits(
         self,
         input_ids: torch.Tensor,
@@ -434,7 +434,7 @@ class DSparkProposer(DFlashProposer):
         draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
         return draft_tokens_chunk, hidden, logits + 0
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _markov_sample_probs(
         self,
         logits: torch.Tensor,
