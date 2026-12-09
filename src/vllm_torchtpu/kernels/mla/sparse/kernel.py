@@ -83,19 +83,30 @@ def _largest_divisor(x: int, cap: int) -> int:
 _GATHER_PAGE_CHUNK = 128
 
 
-def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
+def _gather_page_ids_kernel(
+    block_chunks_ref, windows_ref, logical_ref, out_ref, *, num_chunks
+):
+    # block_chunks_ref (SMEM, scalar prefetch): per token block, the number of
+    # 128-page chunks that hold any of its logical pages. Chunks past it hold
+    # none (every `local` there is negative), so skipping them leaves `out`
+    # unchanged; the loop no longer walks the whole max-model-len page row.
+    del num_chunks
     logical = logical_ref[...]  # i32[block_tokens, topk]
-    out = jnp.zeros_like(logical)
-    for c in range(num_chunks):
+
+    def body(c, out):
+        start = pl.multiple_of(c * _GATHER_PAGE_CHUNK, _GATHER_PAGE_CHUNK)
         window_chunk = windows_ref[
-            :, c * _GATHER_PAGE_CHUNK : (c + 1) * _GATHER_PAGE_CHUNK
+            :, pl.ds(start, _GATHER_PAGE_CHUNK)
         ]  # i32[block_tokens, 128]
         local = logical - c * _GATHER_PAGE_CHUNK
         gathered = jnp.take_along_axis(
             window_chunk, jnp.clip(local, 0, _GATHER_PAGE_CHUNK - 1), axis=1
         )
-        out = jnp.where((local >= 0) & (local < _GATHER_PAGE_CHUNK), gathered, out)
-    out_ref[...] = out
+        return jnp.where((local >= 0) & (local < _GATHER_PAGE_CHUNK), gathered, out)
+
+    out_ref[...] = jax.lax.fori_loop(
+        0, block_chunks_ref[pl.program_id(0)], body, jnp.zeros_like(logical)
+    )
 
 
 def gather_page_ids(
@@ -125,15 +136,26 @@ def gather_page_ids(
         windows = jnp.pad(windows, ((0, pad), (0, 0)))
         logical = jnp.pad(logical, ((0, pad), (0, 0)))
 
+    # Chunks each token block needs: up to the one holding its highest logical
+    # page (at least 1, at most num_chunks). Real contexts span a few chunks of
+    # the max-model-len row (e.g. ~5 of 32 at 150k tokens of a 1M row).
+    block_chunks = jnp.clip(
+        jnp.max(logical.reshape(padded_tokens // block_tokens, -1), axis=1)
+        // _GATHER_PAGE_CHUNK
+        + 1,
+        1,
+        num_chunks,
+    ).astype(jnp.int32)
+
     out = pl.pallas_call(
         functools.partial(_gather_page_ids_kernel, num_chunks=num_chunks),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
+            num_scalar_prefetch=1,
             in_specs=[
-                pl.BlockSpec((block_tokens, padded_pps), lambda t: (t, 0)),
-                pl.BlockSpec((block_tokens, topk), lambda t: (t, 0)),
+                pl.BlockSpec((block_tokens, padded_pps), lambda t, bc: (t, 0)),
+                pl.BlockSpec((block_tokens, topk), lambda t, bc: (t, 0)),
             ],
-            out_specs=pl.BlockSpec((block_tokens, topk), lambda t: (t, 0)),
+            out_specs=pl.BlockSpec((block_tokens, topk), lambda t, bc: (t, 0)),
             grid=(padded_tokens // block_tokens,),
         ),
         out_shape=jax.ShapeDtypeStruct((padded_tokens, topk), jnp.int32),
@@ -142,7 +164,7 @@ def gather_page_ids(
             disable_bounds_checks=True,
         ),
         name="gather_page_ids",
-    )(windows, logical)
+    )(block_chunks, windows, logical)
     return out[:num_tokens]
 
 
