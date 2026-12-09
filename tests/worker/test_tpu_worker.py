@@ -34,6 +34,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu.runner.dp_shm_reduce import DPShmMaxReducer
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -895,6 +896,19 @@ def test_shutdown_stops_the_routed_experts_connector():
         worker.shutdown()
 
     capture.close.assert_called_once_with()
+
+
+def test_shutdown_closes_dp_shm_reducer():
+    """Shutdown closes an active DP shared-memory reducer mapping."""
+    reducer = create_autospec(DPShmMaxReducer, instance=True)
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner._dp_shm_reducer = reducer
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, runner)
+    worker.shutdown()
+
+    reducer.close.assert_called_once_with()
+    assert runner._dp_shm_reducer is None
 
 
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
