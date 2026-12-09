@@ -57,7 +57,13 @@ def get_qk_norm_rope_op(
                     f"in {block}-token blocks",
                     flush=True,
                 )
-        return qk_norm_rope.qk_norm_rope(
+        num_tokens = qkv.shape[0]
+        rotate = msa_fp4.queries_prerotated(rotate_queries, num_tokens)
+        # Pre-rotated q feeds the DCP query all-gather, whose operand is laid
+        # out head-major: the kernel writes it so, and the token-major view
+        # returned is a transpose of it (no relayout copy of q).
+        head_major = q_head_major or rotate
+        q, *rest = qk_norm_rope.qk_norm_rope(
             qkv,
             cos_sin,
             weight,
@@ -65,10 +71,13 @@ def get_qk_norm_rope_op(
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             eps=eps,
-            q_head_major=q_head_major,
-            rotate=msa_fp4.queries_prerotated(rotate_queries, qkv.shape[0]),
+            q_head_major=head_major,
+            rotate=rotate,
             **kw,
         )
+        if head_major and not q_head_major:
+            q = q.transpose(1, 0, 2).reshape(num_tokens, num_heads * head_dim)
+        return (q, *rest)
 
     op = pallas.jax_op(
         f"pallas::minimax_m3_qk_norm_rope_q{num_heads}_kv{num_kv_heads}_d{head_dim}"
