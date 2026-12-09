@@ -325,6 +325,24 @@ def _min_bkv_pages_for_smem(
     return bkv_p
 
 
+def _decode_rows_take_mixed_pass(num_tokens: int) -> bool:
+    """Whether a small-bucket step scores its q_len-1 rows in the MIXED pass.
+
+    Under TPU_STREAMIDX_DECODE_PACK the small bucket's MIXED pass (q block 4)
+    runs the packed, page-major body, while the DECODE pass (q block 1) keeps
+    the plain one. On the GLM-5.2 DCP8 draft's 8 one-row requests at ~27k keys
+    a rank the DECODE pass takes 65 us a call at 32 kv pages a block, where the
+    MIXED pass scores the same requests' 4-row verify batch in 31 us. A q_len-1
+    request is a legal MIXED-pass request (its query block carries 3 padding
+    rows) with the same selection. `num_tokens` is static per program.
+    """
+    return (
+        envs.TPU_STREAMIDX_DECODE_PACK
+        and envs.TPU_STREAMIDX_SMALL_BUCKET_BQ is not None
+        and num_tokens <= envs.TPU_STREAMIDX_SMALL_BUCKET_TOKENS
+    )
+
+
 def _streamidx_block_sizes(
     num_tokens: int,
     small_bucket_bq: int | None,
@@ -2363,7 +2381,12 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         page_indices = metadata.block_tables
         cu_q_lens = metadata.query_start_loc
         rd = metadata.request_distribution
-        distribution = torch.stack([rd[0], rd[0], rd[2]])
+        if _decode_rows_take_mixed_pass(hidden_states.shape[0]):
+            # Every request in the MIXED pass, the q_len-1 ones included.
+            no_decode = torch.zeros_like(rd[2])
+            distribution = torch.stack([no_decode, no_decode, rd[2]])
+        else:
+            distribution = torch.stack([rd[0], rd[0], rd[2]])
 
         q_b_out = None
         ql_nope_out = None

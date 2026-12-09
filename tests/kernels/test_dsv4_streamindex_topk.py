@@ -1865,3 +1865,45 @@ def test_static_verify_segment_matches_mixed_pass(
     ):
         np.testing.assert_array_equal(si, mi, err_msg=f"row {row}: positions differ")
         np.testing.assert_array_equal(ss, ms, err_msg=f"row {row}: scores differ")
+
+
+# fmt: off
+@pytest.mark.parametrize(
+    "S_list,cp_size,cp_rank,bkv_p",
+    [
+        pytest.param((9001, 2052, 260, 5000), 1, 0, 32, id="b4_bkvp32"),
+        pytest.param(
+            (8 * 9000 + 3, 8 * 2047 + 1, 8 * 300, 8 * 5000), 8, 3, 32,
+            id="dcp8_rank3_bkvp32",
+        ),
+        pytest.param((9, 8 * 4000), 8, 5, 16, id="dcp8_rank5_empty_seq"),
+    ],
+)
+# fmt: on
+def test_decode_rows_in_the_packed_mixed_pass_select_as_the_decode_pass(
+    S_list, cp_size, cp_rank, bkv_p
+):
+    """q_len-1 requests scored by the small bucket's packed MIXED pass
+    (distribution [0, 0, B], what the indexer hands the kernel for a draft
+    step under TPU_STREAMIDX_DECODE_PACK) select what the DECODE pass selects
+    (distribution [B, B, B]). The packed kernel's name in the HLO is the
+    positive control."""
+    T_list = (1,) * len(S_list)
+    B = len(T_list)
+    page_size, H_I, D = 256, 32, 128
+    inputs = _chunk_inputs(T_list, _fragmented_pages(B, 40), page_size, H_I, D)
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, (1, 4, 4), (bkv_p, 2, bkv_p), _SAL, None
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["skip_empty_decode"] = True
+    kwargs["decode_pack"] = True
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    as_decode = dict(kwargs, distribution=jnp.array([B, B, B], jnp.int32))
+    as_mixed = dict(kwargs, distribution=jnp.array([0, 0, B], jnp.int32))
+    assert "-pk-pm" in streamindex_topk.lower(**as_mixed).as_text()
+    _ee_assert_same_selection(
+        np.asarray(streamindex_topk(**as_mixed)),
+        np.asarray(streamindex_topk(**as_decode)),
+    )
