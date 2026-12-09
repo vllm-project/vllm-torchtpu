@@ -656,8 +656,20 @@ class _KvOnlyWriteOp:
             )
         self.jax_op.register_fake(_fake)
 
-    def __call__(self, positions: torch.Tensor, hidden_states: torch.Tensor):
-        """Write this step's rows; returns k_pe (the program needs an output)."""
+    def __call__(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        rows_metadata: tuple[torch.Tensor, ...] | None = None,
+    ):
+        """Write this step's rows; returns k_pe (the program needs an output).
+
+        `rows_metadata` is `(seq_lens, query_start_loc, idx_seq_lens,
+        idx_query_start_loc)` of the rows written, for a program whose forward
+        context holds another step's metadata (`_MtpFusedLoop` with
+        `kv_rows`); the block tables still come from the forward context.
+        None: all of it comes from the forward context.
+        """
         from vllm.model_executor.layers.attention.attention import (
             get_attention_context,
         )
@@ -714,6 +726,14 @@ class _KvOnlyWriteOp:
             k_pe_q = k_pe
         nope, rope = kv_cache
         rank = () if self.rank_tensor is None else (self.rank_tensor,)
+        if rows_metadata is None:
+            rows_metadata = (
+                md.seq_lens,
+                md.query_start_loc,
+                idx_md.seq_lens,
+                idx_md.query_start_loc,
+            )
+        seq_lens, query_start_loc, idx_seq_lens, idx_query_start_loc = rows_metadata
         new_nope, new_rope, new_idx = self.jax_op(
             nope,
             rope,
@@ -721,12 +741,12 @@ class _KvOnlyWriteOp:
             kv_c_normed.view(-1, layer.kv_lora_rank),
             k_pe_q.view(-1, layer.qk_rope_head_dim),
             k_packed,
-            md.seq_lens,
+            seq_lens,
             md.block_tables,
-            md.query_start_loc,
-            idx_md.seq_lens,
+            query_start_loc,
+            idx_seq_lens,
             idx_md.block_tables,
-            idx_md.query_start_loc,
+            idx_query_start_loc,
             *rank,
         )
         nope.copy_(new_nope)

@@ -58,6 +58,7 @@ def _loop(table, num_steps=2):
     loop.first_step = 1
     loop.index_share = False
     loop.step0_from_fusion = False
+    loop.kv_rows = None
     return loop, mtp
 
 
@@ -554,6 +555,7 @@ def _first_step_loop(table, num_steps, index_share):
     loop.first_step = 0
     loop.index_share = index_share
     loop.step0_from_fusion = False
+    loop.kv_rows = None
     return loop, mtp
 
 
@@ -639,3 +641,75 @@ def test_step0_from_fusion_starts_step0_at_the_decoder_layer(monkeypatch):
     assert torch.equal(seen[0][1], fused)
     # The draft forward ran for steps 1 and 2 only, under skip_topk.
     assert [(s, skip) for s, skip, *_ in mtp.log] == [(1, True), (2, True)]
+
+
+def test_kv_rows_writes_every_row_then_drafts_from_the_gathered_fused_rows(
+    monkeypatch,
+):
+    """With kv_rows the program fuses all T rows, writes them with the rows
+    metadata it is handed (before step 0 reads the caches), and starts step 0
+    from the fused rows at gather_indices; steps 1.. run the draft forward."""
+    import vllm_torchtpu.spec_decode.mtp_kv_only as kv_only
+
+    table = torch.full((8, 4), -1, dtype=torch.int32)
+    loop, mtp = _first_step_loop(table, num_steps=3, index_share=True)
+    events = []
+
+    class _Layer:
+        class mtp_block:
+            @staticmethod
+            def input_layernorm(x):
+                return x + 0.5
+
+    def fusion(m, input_ids, positions, hidden):
+        assert m is mtp
+        events.append(("fusion", input_ids.tolist(), positions.tolist()))
+        return _Layer, hidden * 10
+
+    def write(positions, attn_input, rows_metadata):
+        events.append(("write", positions.tolist(), attn_input.clone()))
+        events.append(("rows_md", [t.tolist() for t in rows_metadata]))
+
+    def from_fusion(m, positions, fused):
+        events.append(("step0", positions.tolist(), fused.clone(), m.skip_topk))
+        return fused * 2, fused * 3
+
+    monkeypatch.setattr(kv_only, "mtp_layer_fusion", fusion)
+    monkeypatch.setattr(kv_only, "mtp_layer_from_fusion", from_fusion)
+    loop.kv_rows = write
+    loop.step0_from_fusion = True
+    T = 6
+    input_ids = torch.arange(T, dtype=torch.int32) + 20
+    positions = torch.tensor([3, 4, 5, 7, 8, 9], dtype=torch.int32)
+    hidden = torch.arange(T * 16, dtype=torch.float32).view(T, 16)
+    gather = torch.tensor([2, 5], dtype=torch.int64)
+    mtp.seq_lens = torch.tensor([6, 10], dtype=torch.int32)
+    rows_md = tuple(torch.tensor([v]) for v in (11, 12, 13, 14))
+    toks = loop(
+        input_ids,
+        positions,
+        hidden,
+        mtp.seq_lens,
+        gather_indices=gather,
+        rows_seq_lens=rows_md[0],
+        rows_query_start_loc=rows_md[1],
+        rows_idx_seq_lens=rows_md[2],
+        rows_idx_query_start_loc=rows_md[3],
+    )
+    assert len(toks) == 3 and toks[0].shape == (2,)
+    kinds = [e[0] for e in events]
+    assert kinds == ["fusion", "write", "rows_md", "step0"]
+    assert events[0][1:] == (input_ids.tolist(), positions.tolist())
+    # Every row is written, from the layer input of the fused rows.
+    assert events[1][1] == positions.tolist()
+    assert torch.equal(events[1][2], hidden * 10 + 0.5)
+    assert events[2][1] == [[11], [12], [13], [14]]
+    # Step 0 runs on the drafting rows of the fused rows, indexer on.
+    assert events[3][1] == [5, 9]
+    assert torch.equal(events[3][2], (hidden * 10)[gather])
+    assert events[3][3] is False
+    # Steps 1 and 2: the draft forward on the drafting rows' positions.
+    assert [(s, skip, pos) for s, skip, pos, *_ in mtp.log] == [
+        (1, True, [6, 10]),
+        (2, True, [7, 11]),
+    ]
