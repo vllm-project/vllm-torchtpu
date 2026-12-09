@@ -443,6 +443,9 @@ class Composed:
     attrs: dict | None = None
     side_off: bool | None = None
     saved: str = ""
+    # The export key the bind's build computed for this compose (`save`);
+    # None until the build hands it over.
+    export_key: str | None = None
 
     def record(self) -> dict:
         """The bind's line: the source, the entry, why it composed and the
@@ -461,10 +464,14 @@ class Composed:
         return out
 
     def save(self, sv: Any, export_key: str) -> None:
-        """Writes the entry of a composed bind, once a host: the CutServe as
-        the compose left it (attributes the bind set after are left out), and
-        its record with the export key. A rank that finds another writing or
-        the entry written leaves it; a failure is logged, never raised."""
+        """Keeps the export key the bind's build computed (the bind's
+        MK_COMPOSE_CACHE line and digest read it, whether the compose was
+        loaded or composed) and writes the entry of a composed bind, once a
+        host: the CutServe as the compose left it (attributes the bind set
+        after are left out), and its record with the export key. A rank that
+        finds another writing or the entry written leaves it; a failure is
+        logged, never raised."""
+        self.export_key = export_key
         if self.source != "fresh" or self.attrs is None or not self.folder:
             return
         os.makedirs(self.folder, exist_ok=True)
