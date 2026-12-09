@@ -583,6 +583,16 @@ class MiniMaxM3Model(nn.Module):
         )
         # Set by residual_ar.arm: layers fuse their TP all-reduces.
         self.residual_ar_armed = False
+        if (
+            envs.TPU_MINIMAX_M3_SP_AUX_GATHER_LAG
+            or envs.TPU_MINIMAX_M3_SP_OPROJ_WEIGHT_TIE
+        ):
+            # The barrier op of `_tie` / sp_o_proj, built outside the trace.
+            from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+                build_optimization_barrier_pair,
+            )
+
+            build_optimization_barrier_pair()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

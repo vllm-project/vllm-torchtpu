@@ -42,24 +42,39 @@ def optimization_barrier(x: torch.Tensor) -> torch.Tensor:
     return optimization_barrier_op()(x)
 
 
-@run_once
-def optimization_barrier_pair_op() -> Any:
-    """``pallas::optimization_barrier_pair``: one barrier over two tensors, so
-    neither leaves it before both are computed (ties an async collective's
-    result to a value consumed later)."""
 
-    def _optimization_barrier_pair(
-        a: jax.Array, b: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
-        return jax.lax.optimization_barrier((a, b))
+# The pair op, built eagerly (`build_optimization_barrier_pair`, outside any
+# traced forward: building a jax_op under Dynamo fails on its signature
+# inspection) and called from the traced code through this holder.
+_PAIR: list[Any] = [None]
 
-    op = pallas.jax_op("pallas::optimization_barrier_pair", _optimization_barrier_pair)
-    op.register_fake(lambda a, b: (torch.empty_like(a), torch.empty_like(b)))
-    return op
+
+def build_optimization_barrier_pair() -> Any:
+    """Build ``pallas::optimization_barrier_pair`` once (call outside the
+    traced forward): one barrier over two tensors, so neither leaves it
+    before both are computed (ties an async collective's result to a value
+    consumed later)."""
+    if _PAIR[0] is None:
+
+        def _optimization_barrier_pair(
+            a: jax.Array, b: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return jax.lax.optimization_barrier((a, b))
+
+        op = pallas.jax_op(
+            "pallas::optimization_barrier_pair", _optimization_barrier_pair
+        )
+        op.register_fake(lambda a, b: (torch.empty_like(a), torch.empty_like(b)))
+        _PAIR[0] = op
+    return _PAIR[0]
 
 
 def optimization_barrier_pair(
     a: torch.Tensor, b: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(a, b)`` unchanged, through one XLA optimization barrier."""
-    return optimization_barrier_pair_op()(a, b)
+    """``(a, b)`` unchanged, through one XLA optimization barrier (the op
+    must have been built by `build_optimization_barrier_pair`)."""
+    op = _PAIR[0]
+    if op is None:
+        raise RuntimeError("optimization_barrier_pair: op not built before the trace")
+    return op(a, b)
