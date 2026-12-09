@@ -78,8 +78,12 @@ def test_native_qk_rejects_a_static_q_scale(name):
     _serve(jnp.float8_e4m3fn, **{name: configs.NativeFp8(pv=_ROW)}, scale_q=2.0)
 
 
-def test_split_operands_are_decode_only():
-    split = configs.NativeFp8(qk=_SPLIT)
+@pytest.mark.parametrize(
+    "split",
+    [configs.NativeFp8(qk=_SPLIT), configs.NativeFp8(pv=_SPLIT)],
+    ids=["qk", "pv"],
+)
+def test_split_operands_are_decode_only(split):
     assert _serve(jnp.float8_e4m3fn, split).native_fp8 == split
     with pytest.raises(ValueError, match="DECODE only"):
         _serve(jnp.float8_e4m3fn, native_fp8_prefill=split)

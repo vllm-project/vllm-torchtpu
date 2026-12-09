@@ -253,8 +253,8 @@ def test_tpu_info_falls_back_to_tpu7x_only_without_a_tpu(
     monkeypatch, backend, falls_back
 ):
     """An unrecognized chip on a TPU backend raises instead of silently taking
-    TPU7x's SMEM and VMEM sizes; off TPU the configs use TPU7x's, and say so
-    once."""
+    TPU7x's SMEM and VMEM sizes; off TPU the configs use TPU7x's, with a
+    warning."""
     warnings = []
     monkeypatch.setattr(
         configs,
