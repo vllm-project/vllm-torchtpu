@@ -118,6 +118,9 @@ from vllm_torchtpu.runner import share_order as SO
 logger = init_logger(__name__)
 
 N_SCRATCH = 4
+# Column segments of the exit's hidden the read-back's cosine against stock
+# is taken over (_exit_rows).
+EXIT_SEGMENTS = 8
 # A bucket's op facts in `status` (mk_program.CutOp.info).
 OP_STATUS_KEYS = (
     "op_name",
@@ -641,7 +644,7 @@ class MkEngine:
     # Alternation probes (`alternate`), armed by a bench between runs.
     probes: Any = None
     # Whether a step may leave request slots of its bucket empty (`__init__`).
-    partial: bool = True
+    partial: bool | dict[int, bool | frozenset[int]] = True
     _probe_run: bool = False
     # Whether a read-back step has read the cut op's entry and scratch.
     _tapped: bool = False
@@ -769,7 +772,9 @@ class MkEngine:
         # declares it (`partial_buckets`). Only then are the runner's paddings
         # under the largest bucket left out, which pads a step up to a bucket
         # it does not fill.
-        by = partial_buckets(self.rows) if op_name == "cut" else {}
+        by: dict[int, bool | frozenset[int]] = (
+            partial_buckets(self.rows) if op_name == "cut" else {}
+        )
         self.partial = (
             True if self.op.pads_rows else (by if any(by.values()) else False)
         )
@@ -1934,10 +1939,33 @@ class MkEngine:
         ta, tb = ta.cpu().numpy(), tb.cpu().numpy()
         margin, gap = margin.cpu().numpy(), gap.cpu().numpy()
         differ = np.nonzero(ta != tb)[0]
+        # (cosine against stock over the live rows by column segment: the
+        # hidden's EXIT_SEGMENTS equal column slices, one TP8 rank's share
+        # each; a wrong exit reads low on every segment while the live rows'
+        # next tokens can still mostly agree)
+        h = int(a.shape[-1])
+        nseg = EXIT_SEGMENTS if h % EXIT_SEGMENTS == 0 else 1
+        if live:
+            sa = a[:live].reshape(live, nseg, h // nseg)
+            sb = b[:live].reshape(live, nseg, h // nseg)
+            cos = (
+                (
+                    (sa * sb).sum(dim=(0, 2))
+                    / (
+                        torch.linalg.vector_norm(sa, dim=(0, 2))
+                        * torch.linalg.vector_norm(sb, dim=(0, 2))
+                    ).clamp_min(1e-30)
+                )
+                .cpu()
+                .numpy()
+            )
+        else:
+            cos = []
         return {
             "rows": n,
             "live_rows": live,
             "rel_l2": [round(float(x), 4) for x in rel],
+            "seg_cos": [round(float(x), 4) for x in cos],
             "live_over_0_3": int((rel[:live] > 0.3).sum()),
             "top1_agree": int(live - differ.size),
             "stock_margin_median": round(float(np.median(margin)), 4) if live else None,
