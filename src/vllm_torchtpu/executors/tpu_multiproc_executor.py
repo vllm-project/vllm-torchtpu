@@ -29,6 +29,8 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+_TRIM_LOG_EVERY = 100
+
 # Request id -> its prompt packed by `install_prompt_prepack`. The vLLM Request
 # holds the array, so an entry lives no longer than its request. Written by the
 # engine core's input thread, read by its busy loop. None while prompts are sent
@@ -123,24 +125,30 @@ def _may_pack_prompts(vllm_config: VllmConfig) -> bool:
     )
 
 
-def _trim_resumed_token_ids(scheduler_output: SchedulerOutput) -> None:
+def _trim_resumed_token_ids(scheduler_output: SchedulerOutput) -> tuple[int, int]:
     """Cut each resumed request's `all_token_ids` list to the ids workers read.
 
     A running request the previous step did not schedule (e.g. a long prefill
     held back for a step) arrives with its whole token list, prompt included:
     ~100k ints pickled one by one and unpickled by every worker before its
     step starts. The runner's only reader keeps `ids[-num_output_tokens:]`, and
-    reads nothing when the request has no output yet.
+    reads nothing when the request has no output yet. Returns the number of
+    lists cut and of ids left out.
     """
     cached = scheduler_output.scheduled_cached_reqs
     if not cached.all_token_ids:
-        return
+        return 0, 0
     num_output = dict(zip(cached.req_ids, cached.num_output_tokens))
+    lists = dropped = 0
     for req_id, ids in cached.all_token_ids.items():
         n = num_output.get(req_id)
         if n is not None:
             # ids[-0:] is the whole list, hence the explicit empty case.
-            cached.all_token_ids[req_id] = ids[-n:] if n > 0 else []
+            kept = ids[-n:] if n > 0 else []
+            cached.all_token_ids[req_id] = kept
+            lists += 1
+            dropped += len(ids) - len(kept)
+    return lists, dropped
 
 
 def _may_trim_resumed_token_ids(vllm_config: VllmConfig) -> bool:
@@ -173,13 +181,28 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         self._trim_resumed_ids = _may_trim_resumed_token_ids(self.vllm_config)
         if self._trim_resumed_ids:
             logger.info("Resumed requests' token lists go to the workers trimmed.")
+        self._trimmed_lists = self._trimmed_ids = 0
 
     def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
         if self._pack_prompts:
             _pack_new_request_prompts(scheduler_output)
         if self._trim_resumed_ids:
-            _trim_resumed_token_ids(scheduler_output)
+            self._count_trimmed(*_trim_resumed_token_ids(scheduler_output))
         return super().execute_model(scheduler_output, non_block)
+
+    def _count_trimmed(self, lists: int, ids: int) -> None:
+        if not lists:
+            return
+        before = self._trimmed_lists
+        self._trimmed_lists += lists
+        self._trimmed_ids += ids
+        if before // _TRIM_LOG_EVERY != self._trimmed_lists // _TRIM_LOG_EVERY:
+            logger.info(
+                "Trimmed %d resumed requests' token lists so far; %d ids not sent "
+                "to the workers.",
+                self._trimmed_lists,
+                self._trimmed_ids,
+            )
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         specs = super().get_kv_cache_specs()

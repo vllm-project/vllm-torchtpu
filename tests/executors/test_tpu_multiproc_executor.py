@@ -494,7 +494,7 @@ def test_trim_keeps_exactly_what_the_runner_reads():
     )
     scheduler_output = MagicMock(scheduled_cached_reqs=trimmed)
 
-    _trim_resumed_token_ids(scheduler_output)
+    assert _trim_resumed_token_ids(scheduler_output) == (3, 120_000 + 120_000)
 
     assert _runner_reads(trimmed) == _runner_reads(whole)
     assert trimmed.all_token_ids == {
@@ -537,6 +537,7 @@ def test_execute_model_trims_before_the_broadcast(trim):
     executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
     executor._pack_prompts = False
     executor._trim_resumed_ids = trim
+    executor._trimmed_lists = executor._trimmed_ids = 0
     cached = _cached_reqs({"held-prefill": [1, 2, 3]}, {"held-prefill": 0})
     scheduler_output = MagicMock(scheduled_cached_reqs=cached)
     broadcast = []  # the lists as the parent's execute_model sends them
@@ -550,3 +551,6 @@ def test_execute_model_trims_before_the_broadcast(trim):
 
     mock.assert_called_once_with(scheduler_output, False)
     assert broadcast == [{"held-prefill": [] if trim else [1, 2, 3]}]
+    assert (executor._trimmed_lists, executor._trimmed_ids) == (
+        (1, 3) if trim else (0, 0)
+    )
