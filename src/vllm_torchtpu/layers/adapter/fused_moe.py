@@ -366,6 +366,7 @@ def _get_fused_moe_shared_custom_op(
     tp_dense: bool = False,
     native_experts: int | None = None,
     stacked: bool = False,
+    e4m3_rows: bool = False,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -377,13 +378,21 @@ def _get_fused_moe_shared_custom_op(
         skip_padded_tokens,
         tp_dense,
         native_experts,
-    ) + (("stacked",) if stacked else ())
+    ) + (("stacked",) if stacked else ()) + (("e4m3_rows",) if e4m3_rows else ())
     op = _fused_moe_shared_kernel_cache.get(cache_key)
     if op is not None:
         return op
     kernel_instance_id = _allocate_kernel_instance_id()
+    if stacked and e4m3_rows:
+        raise NotImplementedError("stacked experts (MKB) take bf16 rows, not e4m3 rows")
     if stacked:
         fn = _fused_moe_shared_tp_dense_stacked_func if tp_dense else _fused_moe_shared_stacked_func
+    elif e4m3_rows:
+        fn = (
+            _fused_moe_shared_e4m3_tp_dense_func
+            if tp_dense
+            else _fused_moe_shared_e4m3_func
+        )
     else:
         fn = _fused_moe_shared_tp_dense_func if tp_dense else _fused_moe_shared_func
     wrapped_fn = functools.partial(
@@ -402,7 +411,10 @@ def _get_fused_moe_shared_custom_op(
     def _fake(hidden_states, *args, **kwargs):
         return torch.empty_like(hidden_states)
 
-    op.register_fake(_fake)
+    def _fake_e4m3(hidden_q8, *args, **kwargs):
+        return hidden_q8.new_empty(hidden_q8.shape, dtype=torch.bfloat16)
+
+    op.register_fake(_fake_e4m3 if e4m3_rows else _fake)
     _fused_moe_shared_kernel_cache[cache_key] = op
     return op
 
@@ -737,9 +749,137 @@ def _fused_moe_shared_tp_dense_func(
     )
 
 
+def _fused_moe_shared_e4m3_func(
+    hidden_q8: jax.Array,
+    hidden_row_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    shared_act: jax.Array,
+    shared_w: jax.Array,
+    shared_scale: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_shared_func` on e4m3 hidden rows [T, H] with per-row f32
+    scales [T, 1] (TPU_MOE_SP_E4M3_LHS): bf16 [T, H] out."""
+    return fused_moe_func(
+        hidden_q8,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        shared_act=shared_act,
+        shared_w=shared_w,
+        shared_scale=shared_scale,
+        native_experts=native_experts,
+        hidden_row_scale=hidden_row_scale,
+    )
+
+
+def _fused_moe_shared_e4m3_tp_dense_func(
+    hidden_q8: jax.Array,
+    hidden_row_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    shared_act: jax.Array,
+    shared_w: jax.Array,
+    shared_scale: jax.Array,
+    tp_dense_w: jax.Array,
+    tp_dense_s: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_shared_e4m3_func` taking (and not reading) the TP-dense
+    decode copy, as `_fused_moe_shared_tp_dense_func` does."""
+    del tp_dense_w, tp_dense_s
+    return _fused_moe_shared_e4m3_func(
+        hidden_q8,
+        hidden_row_scale,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        shared_act,
+        shared_w,
+        shared_scale,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+    )
+
+
 def prebuild_fused_moe_shared_kernel(**kwargs) -> None:
     """Build the shared-in-combine op outside a traced forward."""
     _get_fused_moe_shared_custom_op(**kwargs)
+
+
+def fused_moe_shared_e4m3_ready(
+    *,
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    rhs_quant_dtype=None,
+    skip_padded_tokens: bool | None = None,
+    tp_dense: bool = False,
+    native_experts: int | None = None,
+) -> bool:
+    """Whether the e4m3-rows shared-in-combine op (TPU_MOE_SP_E4M3_LHS) was
+    prebuilt: a traced forward must not build a jax_op on first use."""
+    if skip_padded_tokens is None:
+        skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
+    key = (
+        topk,
+        activation,
+        use_ep,
+        rhs_quant_dtype,
+        skip_padded_tokens,
+        tp_dense,
+        native_experts,
+        "e4m3_rows",
+    )
+    return key in _fused_moe_shared_kernel_cache
 
 
 def fused_moe_gmm_shared(
@@ -761,14 +901,18 @@ def fused_moe_gmm_shared(
     tp_dense: tuple[torch.Tensor, torch.Tensor] | None = None,
     native_experts: int | None = None,
     layer: torch.Tensor | None = None,
+    hidden_row_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
     roundings of the separate add (the routed scale is applied to the routing
     weights, so the routed output enters the sum unscaled). ``tp_dense``: the
     layer's TP-dense decode copy (packed weights, scales), passed through
-    unread (`_fused_moe_shared_tp_dense_func`)."""
+    unread (`_fused_moe_shared_tp_dense_func`). ``hidden_row_scale`` (f32
+    [T, 1], TPU_MOE_SP_E4M3_LHS): ``hidden_states`` is e4m3 rows with these
+    per-row scales (the op prebuilt with ``e4m3_rows=True``); bf16 out."""
     use_ep = experts_start is not None
+    e4m3_rows = hidden_row_scale is not None
     op = _get_fused_moe_shared_custom_op(
         topk=topk,
         activation=activation,
@@ -778,11 +922,13 @@ def fused_moe_gmm_shared(
         tp_dense=tp_dense is not None,
         native_experts=native_experts,
         stacked=layer is not None,
+        **({"e4m3_rows": True} if e4m3_rows else {}),
     )
     if experts_start is None:
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
     return op(
         hidden_states,
+        *((hidden_row_scale,) if e4m3_rows else ()),
         w1,
         w2,
         w1_scale,

@@ -34,6 +34,7 @@ from vllm_torchtpu.kernels.megablox import pair_combine
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     decode_stream_applies,
+    dequantize_rows_fp8,
     get_packing_factor,
     gmm_v2,
     gmm_v2_mlp,
@@ -525,8 +526,15 @@ def prepare_routed_gmm_inputs(
     skip_padded_tokens: bool = False,
     with_valid_count: bool = False,
     defer_bounded_permute: bool = False,
+    hidden_row_scale: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    With `hidden_row_scale` (f32 ``[T, 1]``, TPU_MOE_SP_E4M3_LHS) the hidden
+    states are e4m3 rows: they are gathered as they are (the SparseCore
+    gather moves them as int8) and a last value holds the routed rows' scales
+    ``[T * topk, 1]``. The one-hot permute does not take them (the caller
+    dequantizes for it).
 
     With `defer_bounded_permute`, the routed rows are None where the bounded
     one-hot permute would build them (the caller runs it, or folds it into
@@ -636,6 +644,7 @@ def prepare_routed_gmm_inputs(
 
     if use_ep and use_sparse_core:
         if token_indices_sorted.shape[0] <= onehot_moe_permute_threshold:
+            assert hidden_row_scale is None, "one-hot permute takes bf16 rows"
             # Use one-hot matmul for permutation, which can be faster for small
             # batch size. Non-finite hidden states are zeroed first (every
             # branch, the bounded kernel in VMEM): the matmul would spread them
@@ -681,12 +690,24 @@ def prepare_routed_gmm_inputs(
                 if _VALID_COUNT_FROM_SORT and sorted_valid_count is not None
                 else group_sizes_local.sum(dtype=jnp.int32)[None]
             )
-            x = ragged_gather_v2(
-                hidden_states_local,
-                token_indices_sorted,
-                jnp.array([0], dtype=jnp.int32),
-                valid_count,
-            )
+            if hidden_row_scale is not None:
+                # The SparseCore gather takes int8, not float8: same bytes.
+                x = jax.lax.bitcast_convert_type(
+                    ragged_gather_v2(
+                        jax.lax.bitcast_convert_type(hidden_states_local, jnp.int8),
+                        token_indices_sorted,
+                        jnp.array([0], dtype=jnp.int32),
+                        valid_count,
+                    ),
+                    hidden_states_local.dtype,
+                )
+            else:
+                x = ragged_gather_v2(
+                    hidden_states_local,
+                    token_indices_sorted,
+                    jnp.array([0], dtype=jnp.int32),
+                    valid_count,
+                )
     else:
         x = hidden_states_local[token_indices_sorted]
     out = (
@@ -698,7 +719,11 @@ def prepare_routed_gmm_inputs(
         token_indices_sorted,
     )
     if with_valid_count:
-        return out + (sorted_valid_count,)
+        out = out + (sorted_valid_count,)
+    if hidden_row_scale is not None:
+        # One f32 per routed row: an XLA take (the SparseCore gather needs
+        # lane-wide rows). Rows past the valid prefix are never computed.
+        out = out + (hidden_row_scale[token_indices_sorted],)
     return out
 
 
@@ -756,11 +781,16 @@ def moe_gmm(
     combine_experts: int | None = None,
     combine_matrix: jax.Array | None = None,
     layer: jax.Array | None = None,
+    lhs_row_scale: jax.Array | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
     ``layer`` (TPU_MINIMAX_M3_MK_BACKBONE): w1/w2 and scales are [L, ...]
     stacks read at this row (fp4 gmm_v2_mlp path only).
+
+    ``lhs_row_scale`` (f32 [M, 1], TPU_MOE_SP_E4M3_LHS): ``x`` is e4m3 rows
+    with these per-row scales; the fp4 expert MLP's gate_up contracts them as
+    its pre-quantized lhs (gmm_v2), and the result is bf16.
 
     ``combine_matrix`` (bf16 [T, M], TPU_MOE_ROUTE_PREP): the dense one-hot
     combine's matrix, already built (`moe_route_prep`); the revert indices,
@@ -781,6 +811,19 @@ def moe_gmm(
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
+    fp4_mlp = (
+        _is_fp4_weight(w1)
+        and _is_fp4_weight(w2)
+        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
+        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
+        and w1_bias is None
+        and w2_bias is None
+    )
+    if lhs_row_scale is not None and not fp4_mlp:
+        x = dequantize_rows_fp8(x, lhs_row_scale)
+        lhs_row_scale = None
+    # The routed rows' logical dtype (bf16 for e4m3 rows).
+    x_dtype = jnp.dtype(jnp.bfloat16) if lhs_row_scale is not None else x.dtype
 
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
@@ -791,15 +834,11 @@ def moe_gmm(
     # combine's row mask (int32 [M, 1] in VMEM).
     row_mask = None
 
-    if (
-        _is_fp4_weight(w1)
-        and _is_fp4_weight(w2)
-        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
-        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
-        and w1_bias is None
-        and w2_bias is None
-    ):
-        if layer is None:
+    if fp4_mlp:
+        # e4m3 rows run as two gmm_v2 calls (gmm_v2_mlp), never streamed.
+        if lhs_row_scale is not None:
+            stream = False
+        elif layer is None:
             stream = decode_stream_applies(x, w1, w2, w1_scale, w2_scale, activation)
         else:
             from vllm_torchtpu.kernels.stacked import layer_view
@@ -822,12 +861,13 @@ def moe_gmm(
             rhs2_scale=w2_scale,
             group_offset=group_offset,
             fuse_act=activation,
-            preferred_element_type=x.dtype,
+            preferred_element_type=x_dtype,
             maybe_quantize_lhs=False,
             max_group_size=num_tokens,
             zero_tail=zero_tail,
             row_mask=want_mask,
             layer=layer,
+            **({} if lhs_row_scale is None else {"lhs_row_scale": lhs_row_scale}),
         )
         if want_mask:
             gmm2_res, row_mask = gmm2_res
@@ -856,7 +896,7 @@ def moe_gmm(
             group_sizes,
             group_offset,
             zero_initialize=False,
-            preferred_element_type=x.dtype,
+            preferred_element_type=x_dtype,
             rhs_quant_dtype=rhs_quant_dtype,
         )
     if (
@@ -901,7 +941,7 @@ def moe_gmm(
                 topk=topk,
             )
             # Per piece, so a piece's consumer need not wait for the rest.
-            out.append(routed.astype(x.dtype))
+            out.append(routed.astype(x_dtype))
         return out[0] if pieces == 1 else jnp.concatenate(out)
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -946,7 +986,7 @@ def moe_gmm(
                     topk_weights_flat,
                     valid_mask_flat,
                     reduce_group_size=topk,
-                ).astype(x.dtype)
+                ).astype(x_dtype)
     if use_ep and use_sparse_core:
         if num_tokens * topk <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
@@ -961,7 +1001,7 @@ def moe_gmm(
                         jnp.arange(gmm2_res.shape[0], dtype=jnp.int32) < valid_count[0]
                     )
                     gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
-                return (combine_matrix @ gmm2_res).astype(x.dtype)
+                return (combine_matrix @ gmm2_res).astype(x_dtype)
             # `argsort_revert_indices` is the inverse of the sort, so scattering
             # through it is the gather by the (unmaterialised) forward one.
             topk_weights_sorted = (
@@ -992,7 +1032,7 @@ def moe_gmm(
                     topk_weights_sorted,
                     valid_count,
                     num_tokens=num_tokens,
-                ).astype(x.dtype)
+                ).astype(x_dtype)
             # The dense combine one-hot takes the weights' dtype; the kernel
             # multiplies in the routed rows' dtype.
             if topk_weights.dtype == gmm2_res.dtype and _use_bounded_onehot(
@@ -1003,7 +1043,7 @@ def moe_gmm(
                     argsort_revert_indices,
                     jnp.where(valid_mask, topk_weights, 0),
                     valid_count,
-                ).astype(x.dtype)
+                ).astype(x_dtype)
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them
             # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
@@ -1031,7 +1071,7 @@ def moe_gmm(
                 combine = _flat_onehot_combine(
                     argsort_revert_indices, topk_weights, valid_mask
                 )
-                return (combine @ gmm2_res).astype(x.dtype)
+                return (combine @ gmm2_res).astype(x_dtype)
             revert_indices = argsort_revert_indices.reshape(num_tokens, topk)
             onehot = jax.nn.one_hot(
                 revert_indices, argsort_revert_indices.size, dtype=gmm2_res.dtype
@@ -1039,7 +1079,7 @@ def moe_gmm(
             combine = (onehot * topk_weights[..., None] * valid_mask[..., None]).sum(
                 axis=1
             )
-            return (combine @ gmm2_res).astype(x.dtype)
+            return (combine @ gmm2_res).astype(x_dtype)
         combine_sizes = group_sizes[:combine_experts]
         tc_args = (gmm2_res.shape[-1], topk, combine_sizes.shape[0], gmm2_res.dtype)
         if shared is not None or (
@@ -1079,7 +1119,7 @@ def moe_gmm(
                         fallback=False,
                         layer=row[0] if row else None,
                     )
-                out.append(routed.astype(x.dtype))
+                out.append(routed.astype(x_dtype))
             return out[0] if pieces == 1 else jnp.concatenate(out)
 
         def sc_combine():
@@ -1089,7 +1129,7 @@ def moe_gmm(
                 topk_weights_flat,
                 valid_mask_flat,
                 reduce_group_size=topk,
-            ).astype(x.dtype)
+            ).astype(x_dtype)
 
         if (
             _TC_COMBINE_MIN_TOKENS
@@ -1112,7 +1152,7 @@ def moe_gmm(
             # A token block whose routes need more slabs or extra routes than
             # the kernel stages (far above the EP mean) takes the SparseCore
             # combine.
-            return jax.lax.cond(overflow, sc_combine, lambda: out.astype(x.dtype))
+            return jax.lax.cond(overflow, sc_combine, lambda: out.astype(x_dtype))
         return sc_combine()
 
     token_hidden = gmm2_res[argsort_revert_indices]
@@ -1120,7 +1160,7 @@ def moe_gmm(
     token_topk_hidden = token_topk_hidden * jnp.expand_dims(topk_weights, axis=-1)
     token_topk_hidden = jnp.where(valid_mask[:, :, None], token_topk_hidden, 0)
     # FP32 top-k weights can promote BF16 outputs; keep the custom-op dtype.
-    return token_topk_hidden.sum(axis=1).astype(x.dtype)
+    return token_topk_hidden.sum(axis=1).astype(x_dtype)
 
 
 # Mixed / prefill-sized steps only: decode and drafter buckets keep one
@@ -1228,6 +1268,7 @@ def fused_moe_func(
     native_experts: int | None = None,
     tp_experts: "TpSlicedExperts | None" = None,
     layer: jax.Array | None = None,
+    hidden_row_scale: jax.Array | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -1236,6 +1277,11 @@ def fused_moe_func(
     this row by the routed GMM kernels; shape checks use the per-layer view.
     Only the routed-GMM paths take stacks (no dense-expert, fold or dual
     layout kernels), and the scales must already be 4-D per layer.
+
+    ``hidden_row_scale`` (f32 [T, 1], TPU_MOE_SP_E4M3_LHS): ``hidden_states``
+    is e4m3 rows with these per-row scales. The SparseCore-gathered fp4
+    expert path (`_e4m3_lhs_applies`) moves and contracts them as they are;
+    every other path takes them dequantized to bf16. The result is bf16.
 
     ``tp_experts`` is the dual layout of EP weights (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS,
     layers/adapter/dense_fp4_dual.py): this rank's TP slice of every routed
@@ -1301,6 +1347,19 @@ def fused_moe_func(
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
+    if hidden_row_scale is not None and (stacked or not _e4m3_lhs_applies(
+        hidden_states, w1, w2, w1_bias, w2_bias,
+        topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype, dual=tp_experts is not None,
+    )):
+        # Stacked experts (MKB) take bf16 rows.
+        hidden_states = dequantize_rows_fp8(hidden_states, hidden_row_scale)
+        hidden_row_scale = None
+    # The hidden rows' logical dtype (bf16 for e4m3 rows).
+    act_dtype = (
+        jnp.dtype(jnp.bfloat16) if hidden_row_scale is not None else hidden_states.dtype
+    )
     shared = None
     if shared_act is not None and shared_w.ndim == 3:
         # TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: shared_w [L, Ks, H] / shared_scale [L, H] f32 are the
@@ -1333,7 +1392,7 @@ def fused_moe_func(
     # Pin topk_weights to hidden_states.dtype (or float32 if
     # TPU_MOE_TOPK_WEIGHTS_FLOAT32 is enabled) so the EP mask, GMM reduce,
     # and `where` propagate appropriately.
-    topk_weights = topk_weights.astype(_get_topk_weights_dtype(hidden_states.dtype))
+    topk_weights = topk_weights.astype(_get_topk_weights_dtype(act_dtype))
 
     if (
         tp_experts is not None
@@ -1512,7 +1571,7 @@ def fused_moe_func(
         topk_weights_flat,
         valid_mask,
         token_indices_sorted,
-        *sorted_valid_count,
+        *rest,
     ) = prepare_routed_gmm_inputs(
         hidden_states,
         topk_ids,
@@ -1525,7 +1584,12 @@ def fused_moe_func(
         skip_padded_tokens=skip_padded_tokens,
         with_valid_count=_VALID_COUNT_FROM_SORT,
         defer_bounded_permute=fold is not None,
+        **({} if hidden_row_scale is None else {"hidden_row_scale": hidden_row_scale}),
     )
+    x_row_scale = None
+    if hidden_row_scale is not None:
+        *rest, x_row_scale = rest
+    sorted_valid_count = rest
     if fold is not None and x is not None:
         fold = None  # the bounded permute did not apply; nothing deferred
     if fold is not None:
@@ -1557,7 +1621,7 @@ def fused_moe_func(
         padded_hidden_size,
         topk,
         combine_experts or w1v.shape[0],
-        x.dtype,
+        act_dtype,
         shared[0].shape[1],
         shared[1].dtype,
         use_ep=use_ep,
@@ -1588,9 +1652,40 @@ def fused_moe_func(
         valid_count=sorted_valid_count[0] if sorted_valid_count else None,
         combine_experts=combine_experts,
         layer=layer,
+        **({} if x_row_scale is None else {"lhs_row_scale": x_row_scale}),
     )
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
+
+
+def _e4m3_lhs_applies(
+    hidden_states, w1, w2, w1_bias, w2_bias, *, topk, use_ep, use_sparse_core,
+    onehot_moe_permute_threshold, rhs_quant_dtype, dual,
+) -> bool:
+    """Whether `fused_moe_func` keeps e4m3 hidden rows (TPU_MOE_SP_E4M3_LHS)
+    as they are: the step takes the SparseCore ragged gather into
+    `moe_gmm`'s fp4 expert MLP (no dense, decode, one-hot, fold or route-prep
+    path, which all take bf16 rows) with unpadded hidden rows."""
+    num_tokens, hidden_size = hidden_states.shape
+    decode_cap = max(
+        _DUAL_LAYOUT_MAX_TOKENS if dual else 0,
+        _DENSE_EXPERT_THRESHOLD,
+        _DENSE_FP4_MAX_TOKENS,
+        _DENSE_FP4_SPARSE_MAX_TOKENS,
+    )
+    return (
+        hidden_states.dtype == jnp.float8_e4m3fn
+        and use_ep
+        and use_sparse_core
+        and num_tokens * topk > onehot_moe_permute_threshold
+        and num_tokens > decode_cap
+        and rhs_quant_dtype is None
+        and w1_bias is None
+        and w2_bias is None
+        and _is_fp4_weight(w1)
+        and _is_fp4_weight(w2)
+        and w1.shape[1] == hidden_size
+    )
 
 
 _route_prep_logged: set[int] = set()

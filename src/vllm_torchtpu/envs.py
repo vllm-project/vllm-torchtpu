@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FUSED_NORM: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
+    TPU_MOE_SP_E4M3_LHS: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
@@ -1151,6 +1152,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_E4M3_SHARED": env_bool(
         "TPU_MINIMAX_M3_SP_E4M3_SHARED", default=False
     ),
+    # With the e4m3 gathers on a shared-in-combine SP step
+    # (TPU_MINIMAX_M3_SHARED_IN_COMBINE): the routed experts take the gathered
+    # e4m3 rows and their per-row f32 scales directly. The SparseCore gather
+    # moves the e4m3 rows (as int8) and the prefill gmm_v2 gate_up call
+    # contracts them as its pre-quantized fp8 lhs (TPU_GMM_FP8_W8A8 buckets),
+    # instead of dequantizing to bf16 and requantizing per row in the kernel.
+    # Not bitwise with the bf16 path (one rounding fewer). The router and the
+    # shared expert keep their inputs. Default off: graph unchanged.
+    "TPU_MOE_SP_E4M3_LHS": env_bool("TPU_MOE_SP_E4M3_LHS", default=False),
     # "full" SP steps whose MoE combine runs on the TensorCore
     # (TPU_MOE_TC_COMBINE): the shared expert's down_proj runs inside the
     # combine's output pass (kernels/megablox/tc_combine.tc_combine_shared),

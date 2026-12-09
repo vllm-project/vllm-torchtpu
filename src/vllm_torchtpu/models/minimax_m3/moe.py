@@ -191,18 +191,28 @@ class MiniMaxM3MoE(nn.Module):
         (TPU_MINIMAX_M3_SP_FFN_PIECES) hands the gathered pieces as a list
         (`_join_pieces`)."""
         rows = None
+        # The e4m3 rows the routed experts take (TPU_MOE_SP_E4M3_LHS).
+        routed_rows = None
         router_logits = None
         if isinstance(hidden_states, list):
-            hidden_states, rows, router_logits = self._join_pieces(hidden_states)
+            hidden_states, e4m3, router_logits = self._join_pieces(hidden_states)
+            if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED:
+                rows = e4m3
+            if envs.TPU_MOE_SP_E4M3_LHS:
+                routed_rows = e4m3
         elif isinstance(hidden_states, tuple):
             q8, row_scale = hidden_states
             hidden_states = (q8.float() * row_scale).to(torch.bfloat16)
             if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED:
                 rows = (q8, row_scale)
+            if envs.TPU_MOE_SP_E4M3_LHS:
+                routed_rows = (q8, row_scale)
         if router_logits is None:
             router_logits = self._router_logits(hidden_states)
         if self._shared_in_combine(hidden_states.shape[0]):
-            return self._forward_shared_in_combine(hidden_states, router_logits, rows)
+            return self._forward_shared_in_combine(
+                hidden_states, router_logits, rows, routed_rows
+            )
         if rows is None:
             return self.experts(hidden_states=hidden_states, router_logits=router_logits)
         # The shared expert runs inside the MoE runner on hidden_states; hand
@@ -228,7 +238,8 @@ class MiniMaxM3MoE(nn.Module):
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor]:
         """An SP step's gathered row pieces (piece-major rows; the layer sets
         their padding mask, model.py `_ffn_sp`) as (bf16 rows, the e4m3 rows
-        for TPU_MINIMAX_M3_SP_E4M3_SHARED or None, router logits). Each piece
+        for TPU_MINIMAX_M3_SP_E4M3_SHARED / TPU_MOE_SP_E4M3_LHS or None,
+        router logits). Each piece
         is dequantized and routed on its own, so that work can start on a
         piece while the next one lands; every step is row-local (same bits
         as one block). This is the hook where the whole MoE sees the pieces:
@@ -237,7 +248,9 @@ class MiniMaxM3MoE(nn.Module):
         router_logits = torch.cat([self._router_logits(x) for x in rows_bf16])
         hidden_states = torch.cat(rows_bf16)
         rows = None
-        if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED and isinstance(pieces[0], tuple):
+        if (
+            envs.TPU_MINIMAX_M3_SP_E4M3_SHARED or envs.TPU_MOE_SP_E4M3_LHS
+        ) and isinstance(pieces[0], tuple):
             rows = cat_rows(pieces)
         return hidden_states, rows, router_logits
 
@@ -274,11 +287,15 @@ class MiniMaxM3MoE(nn.Module):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
+        routed_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The runner's unreduced shared + routed sum, with the shared
         down_proj run inside the TensorCore combine (same roundings).
         ``rows``: the e4m3 rows of TPU_MINIMAX_M3_SP_E4M3_SHARED, which the
-        shared gate_up contracts as the runner's shared expert would."""
+        shared gate_up contracts as the runner's shared expert would.
+        ``routed_rows``: the same e4m3 rows for the routed experts
+        (TPU_MOE_SP_E4M3_LHS); activations only, so the subgraph's
+        parameter order is unchanged."""
         from vllm_torchtpu.layers.adapter import mkb_layout
 
         down = self.shared_experts.down_proj
@@ -303,4 +320,5 @@ class MiniMaxM3MoE(nn.Module):
             act,
             shared_w,
             shared_scale,
+            **({} if routed_rows is None else {"rows": routed_rows}),
         )
