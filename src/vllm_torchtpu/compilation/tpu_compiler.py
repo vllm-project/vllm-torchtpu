@@ -356,6 +356,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # prefill token split's rotated collectives and fused projection ops.
     "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
     "vllm_torchtpu/layers/adapter/prefill_token_split.py",
+    # The torch ops over the vocab-parallel speculative-verify kernels.
+    "vllm_torchtpu/layers/adapter/sample/vp_spec_verify_op.py",
     # Still listed: on this base `pp_shift.py` is a second caller, so the
     # module stays even though the fused EP op no longer needs it.
     "vllm_torchtpu/distributed/sharded_jax_op.py",
