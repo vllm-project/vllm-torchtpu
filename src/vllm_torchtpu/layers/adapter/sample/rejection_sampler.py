@@ -744,6 +744,13 @@ def _random_rejection_sample_with_segment_impl(
             # A probability is never negative (and NaN < 0 is False), so this
             # leaves `accepted` unchanged while keeping the gather live.
             accepted = accepted | (target_token_probs < 0)
+            if draft_probs is not None:
+                # The ratio test's q(x) gather (u * q(x) < p(x)), kept live
+                # the same way; recovery below reads q too.
+                draft_token_probs = draft_probs.gather(
+                    -1, draft_token_ids.clamp(min=0).unsqueeze(-1)
+                ).squeeze(-1)
+                accepted = accepted | (draft_token_probs < 0)
     else:
         is_greedy = temperatures.squeeze(-1) == 0
         if split_rows is not None:

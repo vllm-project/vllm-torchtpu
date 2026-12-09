@@ -8244,6 +8244,19 @@ class TPUModelRunner(GPUModelRunner):
                             target_logits_ng.shape, dtype=torch.bfloat16
                         ).to(self.device)
                     )
+                    # The q gather itself (`take_draft_probs`), keyed on the
+                    # draft bucket of this bucket's request counts.
+                    warm_q = getattr(self.drafter, "precompile_draft_probs", None)
+                    if warm_q is not None:
+                        warm_q(
+                            num_tokens,
+                            max(
+                                (p for p in self.num_reqs_paddings if p < num_reqs),
+                                default=0,
+                            )
+                            + 1,
+                            num_reqs,
+                        )
                 out = self.rejection_sampler(
                     draft_token_ids=draft_token_ids,
                     num_draft_tokens=draft_lengths,

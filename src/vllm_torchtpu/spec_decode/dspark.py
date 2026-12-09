@@ -46,6 +46,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -194,15 +195,19 @@ class DSparkProposer(DFlashProposer):
                     "DSpark probabilistic drafting needs the draft vocab to be "
                     "the target vocab (no d2t remap)."
                 )
-            # Under synthetic verification nothing reads q (the one-row
-            # verify decides from the schedule; a full-verify fallback step
-            # finds no q and verifies the drafts as one-hot, still exact), so
-            # the draws stay on the vocab shards: per-rank Gumbel-max and one
-            # (max, id) pair per rank and row, no full-vocab gather. Real
-            # verification needs q, so it keeps the gathered logits.
+            # Under the synthetic one-row verify nothing reads q (it decides
+            # from the schedule; a full-verify fallback step finds no q and
+            # verifies the drafts as one-hot, still exact), so the draws stay
+            # on the vocab shards: per-rank Gumbel-max and one (max, id) pair
+            # per rank and row, no full-vocab gather. Real verification, and
+            # synthetic acceptance on the full verify
+            # (TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY=0, whose sampler recovers
+            # every row from max(0, p - q) as real serving does), need q, so
+            # they keep the gathered logits.
             self._vocab_parallel_markov = (
                 self._vocab_parallel_markov
                 and self.speculative_config.rejection_sample_method == "synthetic"
+                and envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
                 and callable(getattr(self.draft_model, "markov_bias_shard", None))
             )
             self._fused_markov = False
@@ -293,6 +298,40 @@ class DSparkProposer(DFlashProposer):
             return None
         index = torch.tensor(idx, dtype=torch.int32).to(q_all.device)
         return _draft_probs_from_logits(q_all, index)
+
+    def precompile_draft_probs(
+        self, num_rows: int, min_reqs: int, max_reqs: int
+    ) -> int:
+        """Warm `take_draft_probs`'s gather + softmax for a verify bucket of
+        ``num_rows`` rows whose step drafts ``min_reqs``..``max_reqs``
+        requests in one chunk: one program per draft bucket those request
+        counts pad to (q holds that bucket's rows). Only when q is kept as the
+        gathered logits. Returns how many programs it warmed."""
+        if (
+            not self.probabilistic
+            or self._vocab_parallel_markov
+            or self.draft_model is None
+        ):
+            return 0
+        warmed = getattr(self, "_warmed_q_shapes", None)
+        if warmed is None:
+            warmed = self._warmed_q_shapes = set()
+        block = self.block_size
+        steps = block - (0 if self.sample_from_anchor else 1)
+        vocab = int(self.draft_model.lm_head.org_vocab_size)
+        device = self.runner.device
+        top = min(max_reqs, self._max_chunk_reqs())
+        count = 0
+        for reqs in range(max(min_reqs, 1), top + 1):
+            q_rows = self._get_padded_len(reqs * block) // block * steps
+            if (q_rows, num_rows) in warmed:
+                continue
+            warmed.add((q_rows, num_rows))
+            q = torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(device)
+            index = torch.zeros(num_rows, dtype=torch.int32).to(device)
+            synchronize_tensors(_draft_probs_from_logits(q, index))
+            count += 1
+        return count
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs

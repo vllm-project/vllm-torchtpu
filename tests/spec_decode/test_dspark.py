@@ -433,3 +433,68 @@ def test_minimax_m3_dspark_model_allows_mesh_rank_buffer_registration():
     rank = torch.tensor(3, dtype=torch.int32)
     model.register_buffer("_mesh_rank", rank, persistent=False)
     assert model._mesh_rank is rank
+
+
+@pytest.mark.parametrize(
+    "method,one_row,shards",
+    [
+        ("synthetic", True, True),  # nothing reads q: draws on the shards
+        ("synthetic", False, False),  # full verify reads q: gathered logits
+        ("block", True, False),  # real verify reads q
+    ],
+)
+def test_probabilistic_keeps_q_when_the_verify_reads_it(
+    monkeypatch, method, one_row, shards
+):
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        draft_sample_method="probabilistic",
+        rejection_sample_method=method,
+    )
+    draft = _FakeShardDraft()
+    draft.markov_bias_shard = lambda e: e
+
+    def fake_load(self, target_model):
+        self.draft_model = draft
+        self._draft_replicated = False
+
+    monkeypatch.setattr(DFlashProposer, "load_model", fake_load)
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.dspark.envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY",
+        one_row,
+    )
+    p.load_model(None)
+    assert p._vocab_parallel_markov is shards
+
+
+def test_precompile_draft_probs_warms_each_draft_bucket(monkeypatch):
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        num_speculative_tokens=3,
+        draft_sample_method="probabilistic",
+        rejection_sample_method="synthetic",
+    )
+    p.draft_model = SimpleNamespace(lm_head=SimpleNamespace(org_vocab_size=16))
+    p._vocab_parallel_markov = False
+    # Draft buckets of 8 / 16 / 32 tokens.
+    monkeypatch.setattr(
+        p, "_get_padded_len", lambda n: next(b for b in (8, 16, 32) if b >= n)
+    )
+    monkeypatch.setattr(p, "_max_chunk_reqs", lambda: 8)
+    seen = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.dspark._draft_probs_from_logits",
+        lambda q, index: seen.append((tuple(q.shape), tuple(index.shape)))
+        or torch.softmax(q.index_select(0, index).float(), -1),
+    )
+    block = p.block_size
+    steps = block - (0 if p.sample_from_anchor else 1)
+    assert 8 * block <= 32
+    n = p.precompile_draft_probs(24, 1, 8)
+    assert n == len(seen) and n > 0
+    assert all(idx == (24,) and q[1] == 16 and q[0] % steps == 0 for q, idx in seen)
+    # Shapes already warmed are not compiled again.
+    assert p.precompile_draft_probs(24, 1, 8) == 0
+    # The shard path keeps no q: nothing to warm.
+    p._vocab_parallel_markov = True
+    assert p.precompile_draft_probs(48, 1, 8) == 0
