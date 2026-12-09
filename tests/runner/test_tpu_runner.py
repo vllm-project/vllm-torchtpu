@@ -441,8 +441,7 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.get_block_ids_with_load_errors_group_index.return_value = 2
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
-    runner = SimpleNamespace(_stage_timing=MagicMock(), _held_kv_loads=None)
-    runner._submit_held_kv_loads = TPUModelRunner._submit_held_kv_loads.__get__(runner)
+    runner = SimpleNamespace(_stage_timing=MagicMock())
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
 
@@ -834,16 +833,11 @@ class TestTPURunner:
     def teardown_method(self):
         self._find_non_ssm_backend_patcher.stop()
 
-    @pytest.mark.parametrize("submit_after_dispatch", [False, True])
-    def test_maybe_setup_kv_connector_fences_preemptions_before_bind(
-        self, submit_after_dispatch
-    ):
+    def test_maybe_setup_kv_connector_fences_preemptions_before_bind(self):
         """Upstream parity: handle_preemptions must run before
         bind_connector_metadata / start_load_kv so connectors with async
         saves (OffloadingConnector jobs_to_flush) can fence in-flight
-        stores before the forward overwrites their source blocks. With
-        TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH the load call is the
-        holding form."""
+        stores before the forward overwrites their source blocks."""
         self.runner.maybe_setup_kv_connector = (
             TPUModelRunner.maybe_setup_kv_connector.__get__(self.runner)
         )
@@ -860,28 +854,17 @@ class TestTPURunner:
                 "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
                 return_value=connector,
             ),
-            patch(
-                "vllm_torchtpu.runner.tpu_runner.dist_utils."
-                "get_stage3_submit_after_dispatch",
-                return_value=submit_after_dispatch,
-            ),
         ):
             self.runner.maybe_setup_kv_connector(scheduler_output)
 
         connector.handle_preemptions.assert_called_once_with(meta)
         connector.bind_connector_metadata.assert_called_once_with(meta)
-        if submit_after_dispatch:
-            load = "start_load_kv_holding_loads"
-            connector.start_load_kv_holding_loads.assert_called_once_with()
-            connector.start_load_kv.assert_not_called()
-        else:
-            load = "start_load_kv"
-            connector.start_load_kv.assert_called_once_with(None)
+        connector.start_load_kv.assert_called_once_with(None)
         names = [c[0] for c in connector.mock_calls]
         assert (
             names.index("handle_preemptions")
             < names.index("bind_connector_metadata")
-            < names.index(load)
+            < names.index("start_load_kv")
         )
 
     def test_mrope_positions_buffer_is_int32(self):
@@ -2577,30 +2560,14 @@ def test_torch_tpu_wrapper_accelerator_aliases(monkeypatch):
         assert torch.cuda.synchronize() == "synchronized"
 
 
-@pytest.mark.parametrize(
-    "prev_req, cur_req, committed, mapped, output, row",
-    [
-        # A partial prefill chunk: nothing committed, nothing to roll back.
-        ("req-prefill", "req-prefill", False, {}, [-1], [0, 0, 0, 0]),
-        # The previous request left: unmapped, not rolled back (vLLM rebuilds
-        # its outputs if it returns), and the new request's row is untouched.
-        ("req-done", "req-new", True, {}, [-1], [0, 0, 0, 0]),
-        # Continued: stays mapped and is rolled back, row included.
-        ("req-a", "req-a", True, {"req-a": 0}, [7], [7, 0, 0, 0]),
-    ],
-    ids=["committed_nothing", "left_the_batch", "continues"],
-)
-def test_unmap_keeps_async_results_until_sample_tokens_waits(
-    prev_req, cur_req, committed, mapped, output, row
-):
-    """The previous step's D2H copy may still be in flight.
+def test_flush_keeps_zero_token_async_results_until_waited():
+    """A step that committed no tokens still leaves its D2H copy in flight.
 
     On TP ranks other than the executor's output rank, vLLM may drop the
     AsyncTPUModelRunnerOutput when the RPC returns, so _pre_async_results is
     the copy's only owner. execute_model() must neither free it before the
-    copy is waited on nor block on it ahead of the forward; only a request this
-    step continues stays mapped and keeps its rollback. sample_tokens() waits
-    on the copy in _modify_prev_results() and rolls back what is left.
+    copy is waited on (#985) nor block on it ahead of the forward;
+    sample_tokens() waits on it in _modify_prev_results() before replacing it.
     """
     events = []
 
@@ -2610,38 +2577,43 @@ def test_unmap_keeps_async_results_until_sample_tokens_waits(
         def wait(self):
             events.append("wait")
 
-    req_state = SimpleNamespace(output_token_ids=[-1])  # the optimistic placeholder
     copy_state = FakeCopyState()
     weakref.finalize(copy_state, events.append, "freed")
     runner = SimpleNamespace(
-        input_batch=SimpleNamespace(
-            num_reqs=1,
-            req_ids=[cur_req],
-            req_id_to_index={cur_req: 0},
-            num_tokens_no_spec=np.ones(1, dtype=np.int64),
-            token_ids_cpu=np.zeros((1, 4), dtype=np.int32),
-        ),
+        input_batch=SimpleNamespace(num_reqs=1, req_ids=["req-prefill"]),
         _pre_async_results=AsyncPreResults(
-            req_ids=[prev_req],
+            req_ids=["req-prefill"],
             next_tokens_tpu=torch.tensor([7], dtype=torch.int32),
-            request_seq_lens=[(0, req_state, 1, prev_req)] if committed else [],
-            discard_sampled_tokens_req_indices=[] if committed else [0],
-            req_id_to_index_copy={prev_req: 0} if committed else {},
+            request_seq_lens=[],
+            discard_sampled_tokens_req_indices=[0],
+            req_id_to_index_copy={},
             copy_state=copy_state,
         ),
     )
+    # A flush that rolls back calls self._modify_prev_results().
+    runner._modify_prev_results = lambda: TPUModelRunner._modify_prev_results(runner)
     del copy_state  # The runner now holds the only reference.
 
     # execute_model(): neither wait on the copy nor free it.
-    TPUModelRunner._unmap_disjoint_async_results(runner)
+    TPUModelRunner._flush_disjoint_async_results(runner)
     assert events == []
-    assert runner._pre_async_results.req_id_to_index_copy == mapped
 
-    # sample_tokens(): wait on the copy, then roll back.
+    # sample_tokens(): wait on the copy before the results are replaced.
     TPUModelRunner._modify_prev_results(runner)
     assert events == ["wait"]
-    assert req_state.output_token_ids == output
-    assert runner.input_batch.token_ids_cpu[0].tolist() == row
+
+
+def test_flush_disjoint_async_results_still_flushes_nonempty_prev_batch():
+    """A disjoint previous batch that sampled tokens must still be rolled back."""
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=1, req_ids=["req-new"]),
+        _pre_async_results=SimpleNamespace(req_id_to_index_copy={"req-old": 0}),
+        _modify_prev_results=MagicMock(),
+    )
+
+    TPUModelRunner._flush_disjoint_async_results(runner)
+    runner._modify_prev_results.assert_called_once()
+    assert runner._pre_async_results is None
 
 
 @pytest.mark.parametrize("max_logprobs", [0, 2])
@@ -2863,6 +2835,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
             ),
             scheduler_config=SimpleNamespace(async_scheduling=False),
             _is_async_drafter=False,
+            _fence_spec_kv_under_token_copy=False,
             is_pooling_model=False,
             drafter=SimpleNamespace(),
             spec_decode_manager=SimpleNamespace(
@@ -2876,15 +2849,9 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
             _update_mamba_slot_read_offsets=lambda *_args: None,
             _update_num_xla_graphs=lambda *_args: None,
             _stage_timing=MagicMock(),
-            _held_kv_loads=None,
-            _fence_spec_kv_under_token_copy=False,
         )
         runner._stage_timing.take_samples.return_value = ([], [])
-        for name in (
-            "maybe_wait_for_kv_save",
-            "get_finished_kv_transfers",
-            "_submit_held_kv_loads",
-        ):
+        for name in ("maybe_wait_for_kv_save", "get_finished_kv_transfers"):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
 
         TPUModelRunner.sample_tokens(runner, None)

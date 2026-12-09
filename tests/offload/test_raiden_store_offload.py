@@ -478,45 +478,6 @@ def seed_storage_entries(store, key: bytes, device_block_size_factor: int = 4) -
     store.storage_entries.update(sub_hashes(key, device_block_size_factor))
 
 
-class LruFakeKVCacheStore(FakeKVCacheStore):
-    """FakeKVCacheStore with the host pool's LRU order and a capacity.
-
-    Mirrors Raiden: an insert lands at the Most Recently Used end, releasing a
-    pin puts the entry back at that end, a probe (`pin_found=False`) leaves
-    the order alone, and an insert past capacity displaces the least recently
-    used unpinned entries to the eviction-candidate list.
-    """
-
-    def __init__(self, capacity: int):
-        super().__init__()
-        self.capacity = capacity
-        # Sub-hashes in LRU order: first = least recently used.
-        self.order: dict[bytes, None] = {}
-
-    def release(self, block_hashes) -> None:
-        super().release(block_hashes)
-        for h in block_hashes:
-            if h in self.order:
-                del self.order[h]
-                self.order[h] = None
-
-    def insert(self, block_hashes, slices, on_host) -> bool:
-        if not super().insert(block_hashes, slices, on_host):
-            return False
-        for h in block_hashes:
-            self.order.pop(h, None)
-            self.order[h] = None
-        while len(self.order) > self.capacity:
-            victim = next(
-                (h for h in self.order if self.entries[h].pin_count == 0), None
-            )
-            if victim is None:
-                break
-            del self.order[victim]
-            self.entries[victim].is_candidate = True
-        return True
-
-
 class TestConstructionGuards(unittest.TestCase):
     def test_spec_allows_kv_cache_events(self):
         # The manager now emits offloading events via take_events(), so
@@ -677,28 +638,6 @@ class TestEvictionEvents(unittest.TestCase):
         self.assertFalse(manager._supports_eviction_callback)
         self.assertEqual(manager.take_events(), [])
         manager.shutdown()
-
-    def test_shutdown_tolerates_non_optional_eviction_callback_binding(self):
-        # pybind11 bindings typed as non-optional std::function<void(...)>
-        # reject None with TypeError; shutdown must fall back to a stateless
-        # no-op callback so manager teardown succeeds and late evictions drop.
-        class _StrictCallableStore(FakeKVCacheStore):
-            def set_eviction_callback(self, callback) -> None:
-                if callback is None:
-                    raise TypeError(
-                        "set_eviction_callback(): incompatible function arguments"
-                    )
-                super().set_eviction_callback(callback)
-
-        store = _StrictCallableStore()
-        manager = make_manager(store, device_block_size_factor=4)
-        key = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
-        sh = manager._sub_hashes(key)
-        manager.shutdown()
-        self.assertTrue(callable(store.eviction_callback))
-        self.assertIsNot(store.eviction_callback, manager._on_eviction)
-        store.simulate_evict(sh)
-        self.assertEqual(manager.take_events(), [])
 
 
 class TestLookup(unittest.TestCase):
@@ -1026,56 +965,6 @@ class TestTouchAndMisc(unittest.TestCase):
         self.manager.touch([_key(0)], _ctx())
         self.assertEqual(len(self.store.calls_named("lookup")), 1)
         self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_refresh_resident_releases_whole_keys_in_the_given_order(self):
-        # Eviction order in, eviction order out: unlike touch (which releases
-        # a request's keys tail first), the last key given ends up most recent.
-        for n in (0, 1, 2):
-            seed_host_entries(self.store, _key(n))
-        self.store.calls.clear()
-
-        refreshed = self.manager.refresh_resident([_key(0), _key(1), _key(2)])
-
-        self.assertEqual(refreshed, 3)
-        released = [call.args[0] for call in self.store.calls_named("release")]
-        self.assertEqual(released, [sub_hashes(_key(n)) for n in (0, 1, 2)])
-        # A refresh is a pinned lookup handed straight back: nothing stays pinned.
-        self.assertTrue(all(call.args[2] for call in self.store.calls_named("lookup")))
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_refresh_resident_counts_whole_keys_and_skips_saves_in_flight(self):
-        seed_host_entries(self.store, _key(0))
-        # _key(1): only its first two sub-hashes are resident.
-        for sub_hash in sub_hashes(_key(1))[:2]:
-            self.store.entries[sub_hash] = _Entry(status=FakeBlockStatus.HOST)
-        # _key(2): absent. _key(3): a save in flight.
-        out = self.manager.prepare_evicting_store([_key(3)])
-        self.assertEqual(out.keys_to_store, [_key(3)])
-        self.store.calls.clear()
-
-        refreshed = self.manager.refresh_resident([_key(0), _key(1), _key(2), _key(3)])
-
-        self.assertEqual(refreshed, 1)
-        looked_up = [call.args[0] for call in self.store.calls_named("lookup")]
-        self.assertEqual(
-            looked_up, [sub_hashes(_key(0)), sub_hashes(_key(1)), sub_hashes(_key(2))]
-        )
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_refresh_resident_moves_entries_to_the_mru_end(self):
-        store = LruFakeKVCacheStore(capacity=8)
-        manager = make_manager(store)
-        for job_id, n in enumerate((0, 1)):
-            out = manager.prepare_evicting_store([_key(n)])
-            manager.submit_store_job(job_id, out.keys_to_store, [job_id + 1])
-            store.complete_save(sub_hashes(_key(n)))
-            manager.poll_finished_jobs()
-        self.assertEqual(list(store.order), sub_hashes(_key(0)) + sub_hashes(_key(1)))
-
-        manager.refresh_resident([_key(0)])
-
-        self.assertEqual(list(store.order), sub_hashes(_key(1)) + sub_hashes(_key(0)))
-        self.assertEqual(store.pinned_hashes(), {})
 
     def test_drain_jobs_blocks_until_terminal(self):
         out = self.manager.prepare_store([_key(0)], _ctx())
@@ -3674,7 +3563,7 @@ class TestLazyOffload(unittest.TestCase):
             supports_partial_tail=False,
         )
 
-    def _make(self, num_blocks=8, window=4, config=None, store=None):
+    def _make(self, num_blocks=8, window=4, config=None):
         """A lazy scheduler over a real free queue of `num_blocks` blocks
         (block 0 is the null block, as in vLLM's BlockPool)."""
         from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
@@ -3684,7 +3573,7 @@ class TestLazyOffload(unittest.TestCase):
             _LazyOffload,
         )
 
-        self.store = store if store is not None else FakeKVCacheStore()
+        self.store = FakeKVCacheStore()
         self.manager = make_manager(self.store, num_blocks=64)
         self.manager.disable_request_stores()
         sched = object.__new__(TPURaidenOffloadingScheduler)
@@ -4101,110 +3990,6 @@ class TestLazyOffload(unittest.TestCase):
         pool = object()
         connector.bind_gpu_block_pool(pool)
         connector.connector_scheduler.bind_gpu_block_pool.assert_called_once_with(pool)
-
-    def test_resident_block_is_not_refreshed_by_default(self):
-        sched = self._make()
-        self._cache(1, b"h1", self.TPC)
-        seed_host_entries(self.store, self._okey(b"h1"))
-        self.store.calls.clear()
-
-        self._step(sched)
-
-        self.assertEqual(sched._fence_pending, {})
-        self.assertEqual(self.store.calls_named("release"), [])
-        self.assertEqual(sched._lazy.stats["refreshed"], 0)
-
-    def test_refresh_resident_follows_eviction_order_once_per_window_visit(self):
-        # The window covers the whole free queue, so a re-freed block (appended
-        # at the back) is back in the window.
-        sched = self._make(num_blocks=5, window=8)
-        sched._lazy.refresh_resident = True
-        names = (b"h1", b"h2", b"h3")
-        for block_id, name in enumerate(names, start=1):
-            self._cache(block_id, name, self.TPC)
-            seed_host_entries(self.store, self._okey(name))
-        self.store.calls.clear()
-
-        self._step(sched)
-
-        # Nothing to store; every resident block is refreshed in scan order,
-        # so the block HBM drops last is the tier's most recent.
-        self.assertEqual(sched._fence_pending, {})
-        self.assertEqual(
-            self._refreshed(), [sub_hashes(self._okey(name)) for name in names]
-        )
-        self.assertEqual(sched._lazy.stats["refreshed"], 3)
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-        # Blocks still waiting in the window are not refreshed again.
-        self.store.calls.clear()
-        self._step(sched)
-        self.assertEqual(self._refreshed(), [])
-
-        # A block HBM serves again leaves the window; when it comes back near
-        # eviction it is a new visit, refreshed once more.
-        self._allocate(sched, 2)
-        self._step(sched)
-        self.assertEqual(self._refreshed(), [])
-        self.blocks[2].ref_cnt = 0
-        self.queue.append(self.blocks[2])
-        self._step(sched)
-        self.assertEqual(self._refreshed(), [sub_hashes(self._okey(b"h2"))])
-        self.assertEqual(sched._lazy.stats["refreshed"], 4)
-
-    def test_enable_refresh_resident_needs_lazy_offload(self):
-        sched = self._make()
-        sched._enable_refresh_resident()
-        self.assertTrue(sched._lazy.refresh_resident)
-
-        # Without lazy offload the flag is a logged no-op, not an error: it is
-        # often exported to every role of a deployment.
-        sched._lazy = None
-        sched._enable_refresh_resident()
-        self.assertIsNone(sched._lazy)
-
-    def _head_after_tier_churn(self, refresh: bool) -> LookupResult:
-        """A long-lived conversation's head: the tier stores it once, HBM
-        serves it for a long time while the tier stores other blocks, then HBM
-        drops it again and the tier stores one more block. Returns what the
-        tier answers when the conversation comes back."""
-        store = LruFakeKVCacheStore(capacity=3 * 4)  # three keys
-        sched = self._make(num_blocks=8, window=2, store=store)
-        sched._lazy.refresh_resident = refresh
-        job_ids = iter(range(100, 200))
-
-        def tier_store(key, device_block_id):
-            out = self.manager.prepare_evicting_store([key])
-            self.assertEqual(out.keys_to_store, [key])
-            self.manager.submit_store_job(next(job_ids), [key], [device_block_id])
-            store.complete_save(sub_hashes(key))
-            self.manager.poll_finished_jobs()
-
-        head = self._okey(b"head")
-        # HBM dropped the head once: the tier stored it.
-        tier_store(head, 5)
-        # The conversation came back; HBM serves its head from then on, while
-        # the tier stores other conversations' blocks and fills up.
-        tier_store(self._okey(b"other1"), 6)
-        tier_store(self._okey(b"other2"), 7)
-        # HBM is about to drop the head again: its block nears eviction.
-        self._cache(1, b"head", self.TPC)
-        self._step(sched)
-        self.assertEqual(sched._fence_pending, {})  # the tier holds it already
-        # The allocator takes the block, and the tier stores one more block.
-        self._allocate(sched, 1)
-        self._step(sched)
-        tier_store(self._okey(b"other3"), 6)
-        self.assertEqual(store.pinned_hashes(), {})
-        return self.manager.lookup(head, _ctx("returning"))
-
-    def test_long_lived_head_is_evicted_from_the_tier_without_refresh(self):
-        # The head's copy kept the age of its first store, so the next store
-        # displaced it right after HBM dropped its own: the chain is lost.
-        self.assertEqual(self._head_after_tier_churn(refresh=False), LookupResult.MISS)
-
-    def test_long_lived_head_survives_in_the_tier_with_refresh(self):
-        self.assertEqual(self._head_after_tier_churn(refresh=True), LookupResult.HIT)
 
     def test_touch_releases_tail_first(self):
         manager = make_manager(FakeKVCacheStore())

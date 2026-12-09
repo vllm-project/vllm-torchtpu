@@ -1665,101 +1665,12 @@ def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None):
     if (
         rs_table is not None
         and y.dtype == jnp.bfloat16
-        and rotated_collectives.reduce_scatter_supports(
-            *y.shape, cores=rotated_collectives.cores_of_table(rs_table)
-        )
+        and rotated_collectives.reduce_scatter_supports(*y.shape)
     ):
         return rotated_collectives.reduce_scatter(
-            y,
-            rank,
-            jnp.asarray(rs_table),
-            axis=axis_name,
-            fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
+            y, rank, jnp.asarray(rs_table), axis=axis_name
         )
     return lax.psum_scatter(y, axis_name, scatter_dimension=0, tiled=True)
-
-
-def _table_cores(table) -> int:
-    size = int(jnp.asarray(table).size)
-    if size % rotated_collectives.TABLE_WIDTH:
-        return 0
-    cores = size // rotated_collectives.TABLE_WIDTH
-    return cores if cores in rotated_collectives.SUPPORTED_CORES else 0
-
-
-def rotated_scatter_rows(x, rank, table, axis_name):
-    """`scatter_rows` of x [tokens, h] bf16 as one rotated_collectives
-    reduce-scatter per combine chunk on the TensorCore, with `table`
-    (peer_table "reduce_scatter") and `rank` (this core's mesh index, int32
-    [1]); the same bf16 terms, added in another order. Another dtype, or a
-    chunk shape the kernel does not take, keeps scatter_rows."""
-    cores = _table_cores(table)
-    chunk = x.shape[0] // token_chunks(x.shape[0])
-    kw = {"cores": cores} if cores and cores != rotated_collectives.CORES else {}
-    if (
-        x.dtype != jnp.bfloat16
-        or not rotated_collectives.reduce_scatter_supports(chunk, x.shape[1], **kw)
-        or not cores
-    ):
-        return scatter_rows(x, axis_name)
-    return rotated_collectives.reduce_scatter_chunks(
-        x,
-        rank,
-        jnp.asarray(table),
-        axis=axis_name,
-        chunk=chunk,
-        fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
-    )
-
-
-def rotated_gather_rows(x, rank, table, axis_name):
-    """`gather_rows` of x [rows, h] bf16 as one rotated_collectives all-gather
-    per combine chunk on the TensorCore, with `table` (peer_table
-    "all_gather") and `rank` (this core's mesh index, int32 [1]); the same
-    rows, copied. Another dtype, or a chunk shape the kernel does not take,
-    keeps gather_rows."""
-    cores = _table_cores(table)
-    chunk = x.shape[0] // token_chunks(x.shape[0] * lax.axis_size(axis_name))
-    kw = {"cores": cores} if cores and cores != rotated_collectives.CORES else {}
-    if (
-        x.dtype != jnp.bfloat16
-        or not rotated_collectives.all_gather_supports(chunk, x.shape[1], **kw)
-        or not cores
-    ):
-        return gather_rows(x, axis_name)
-    return rotated_collectives.all_gather_chunks(
-        x, rank, jnp.asarray(table), axis=axis_name, chunk=chunk
-    )
-
-
-def rotated_gather_words(w, rank, table, axis_name):
-    """`gather_rows` of int32 words w [rows, k] as one rotated_collectives
-    all-gather per combine chunk. The kernel takes whole 16-row tiles of at
-    least one 128-lane tile per part, so each chunk's words are laid out as
-    rows of 128 lanes, padded with zero words to a multiple of 16 rows and
-    with zero columns to the kernel's narrowest width; the receiver drops the
-    padding. The same words, copied."""
-    spec = rotated_collectives.spec_for_table(table)
-    ranks = lax.axis_size(axis_name)
-    chunk = w.shape[0] // token_chunks(w.shape[0] * ranks)
-    words = chunk * w.shape[1]
-    lanes = rotated_collectives.LANES
-    tile = 16 * lanes
-    packed_rows = -(-words // tile) * 16
-    width = spec.nsub * lanes
-    table = jnp.asarray(table)
-
-    def call(c):
-        flat = jnp.pad(c.reshape(-1), (0, packed_rows * lanes - words))
-        packed = jnp.pad(flat.reshape(packed_rows, lanes), ((0, 0), (0, width - lanes)))
-        (out,) = rotated_collectives.all_gather_many(
-            (packed,), rank, table, axis=axis_name
-        )
-        out = out[:, :lanes].reshape(ranks, packed_rows * lanes)[:, :words]
-        return out.reshape(ranks * chunk, w.shape[1])
-
-    outs = [call(w[c * chunk : (c + 1) * chunk]) for c in range(w.shape[0] // chunk)]
-    return outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0)
 
 
 def combine(
@@ -1784,13 +1695,7 @@ def combine(
     h = slab.shape[1] * _LANES
     chunks = token_chunks(tokens)
     chunk = tokens // chunks
-    fused = (
-        scatter
-        and cs_table is not None
-        and combine_scatter.supports(
-            chunk, h, cores=combine_scatter.rc.cores_of_table(cs_table)
-        )
-    )
+    fused = scatter and cs_table is not None and combine_scatter.supports(chunk, h)
     outs = []
     for c in range(chunks):
         rows = slice(c * chunk, (c + 1) * chunk)

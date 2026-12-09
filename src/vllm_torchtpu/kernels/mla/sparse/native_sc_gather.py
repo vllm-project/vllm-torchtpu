@@ -28,7 +28,6 @@ instead of a TensorCore kernel of its own.
 from __future__ import annotations
 
 import functools
-import math
 from typing import Any
 
 import jax
@@ -58,9 +57,9 @@ QUAD_ROPE_WORDS = ROPE_PACKING * PACKED_ROPE_WORDS
 PACKED_OUT_ROWS = QUADS_PER_ATOM // 2
 # `write_rows` (the write phase's one operand), u32[3 * T, 128]: row blocks.
 WRITE_NOPE_PART, WRITE_ROPE_PART, WRITE_DST_PART, WRITE_PARTS = 0, 1, 2, 3
-# The write phase takes up to sixteen rounds of `NUM_SUBCORES` tokens; rounds past
+# The write phase takes up to four rounds of `NUM_SUBCORES` tokens; rounds past
 # the second share one semaphore set (`write_semaphore_sets`).
-MAX_WRITE_TOKENS = 16 * NUM_SUBCORES
+MAX_WRITE_TOKENS = 4 * NUM_SUBCORES
 MAX_SEPARATE_WRITE_ROUNDS = 2
 # Window cache (`window_cache`, TPU_PREFILL_GATHER_WINDOW_CACHE): each call
 # copies WINDOW_ROWS cache rows (the request's newest) into each SparseCore's
@@ -1029,10 +1028,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
     ``live_vec`` itself uses these, so its live bound cannot drift from the
     one this module would derive from ``num_live_indices``.
     """
-    try:
-        tpu_info = pltpu.get_tpu_info()
-    except ValueError:
-        tpu_info = None
+    tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core if tpu_info is not None else None
     num_cores = sc_info.num_cores if sc_info is not None else NUM_CORES
     num_subcores = sc_info.num_subcores if sc_info is not None else NUM_SUBCORES
@@ -1041,12 +1037,6 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
     max_possible_atoms = out_size // (num_owners * OCCURRENCES_PER_ATOM)
     if atoms_per_batch > max_possible_atoms > 0:
         atoms_per_batch = max_possible_atoms
-    if (
-        atoms_per_batch > 0
-        and max_possible_atoms > 0
-        and out_size % (num_owners * OCCURRENCES_PER_ATOM) == 0
-    ):
-        atoms_per_batch = math.gcd(max_possible_atoms, atoms_per_batch)
     if atoms_per_batch <= 0:
         raise ValueError(
             f"atoms_per_batch ({atoms_per_batch}) must be > 0 "
