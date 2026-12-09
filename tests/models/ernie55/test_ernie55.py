@@ -308,3 +308,11 @@ def test_config_hook_serves_fp8_mxfp4_with_dsv4_quant_config():
     assert model_config.quantization == "deepseek_v4_fp8"
     assert hf_config.quantization_config["quant_method"] == "deepseek_v4_fp8"
     assert hf_config.quantization_config["weight_block_size"] == [128, 128]
+    from vllm_torchtpu.layers.adapter.quantization.deepseek_v4_fp8 import (
+        VllmDeepseekV4Fp8Config,
+    )
+
+    key = VllmDeepseekV4Fp8Config.KEEP_EXPERT_BLOCKS_KEY
+    assert hf_config.quantization_config[key] is True
+    quant_config = VllmDeepseekV4Fp8Config.from_config(hf_config.quantization_config)
+    assert quant_config.keep_expert_checkpoint_blocks

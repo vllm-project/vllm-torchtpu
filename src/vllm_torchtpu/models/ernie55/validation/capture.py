@@ -217,22 +217,14 @@ def _wrap_hca_q(rec: _Recorder, attn: nn.Module, p: str) -> None:
 
 
 def _hook_dsa(rec: _Recorder, attn: Ernie55DSAAttention, p: str) -> None:
-    q_nope: list[torch.Tensor] = []
-
-    def q_b(m, args, out):
+    def mla_inputs(m, args):
+        # vLLM caches rotary modules, so every DSA layer shares one: the
+        # roped q / k_pe are read at this layer's own MLA core instead.
         if rec.tensors is None:
             return
-        q = out[0].view(-1, attn.num_local_heads, attn.qk_head_dim)
-        q_nope[:] = [q[..., : attn.qk_nope_head_dim]]
-
-    def rope(m, args, out):
-        if rec.tensors is None:
-            return
-        q_pe, k_pe = out
+        (q_nope, q_pe), _, k_pe = args[:3]
+        rec.put(f"{p}.attn.q", torch.cat([q_nope, q_pe], dim=-1), 1)
         rec.put(f"{p}.attn.k_pe", k_pe.reshape(-1, attn.qk_rope_head_dim))
-        if q_nope:
-            q_pe = q_pe.reshape(-1, attn.num_local_heads, attn.qk_rope_head_dim)
-            rec.put(f"{p}.attn.q", torch.cat([q_nope[0], q_pe], dim=-1), 1)
 
     def indexer(m, args, rows):
         if rec.tensors is None:
@@ -248,8 +240,7 @@ def _hook_dsa(rec: _Recorder, attn: Ernie55DSAAttention, p: str) -> None:
     attn.kv_a_layernorm.register_forward_hook(
         lambda m, args, out: rec.put(f"{p}.attn.kv", out)
     )
-    attn.q_b_proj.register_forward_hook(q_b)
-    attn.rotary_emb.register_forward_hook(rope)
+    attn.mla_attn.register_forward_pre_hook(mla_inputs)
     attn.indexer.register_forward_hook(indexer)
 
 
