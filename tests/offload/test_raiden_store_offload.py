@@ -4978,8 +4978,9 @@ class TestDenseDpIndex(unittest.TestCase):
 
 
 class TestQuietLookup(unittest.TestCase):
-    """_quiet_lookup runs the lookup from a given base without lookup events,
-    and puts back what it moved, also when the lookup raises."""
+    """_quiet_lookup runs the lookup from a given base and puts back the
+    lookup state it moved, also when the lookup raises. It leaves the events
+    tracker to the lookup, as upstream's hook does."""
 
     def _sched(self, lookup):
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
@@ -4993,7 +4994,7 @@ class TestQuietLookup(unittest.TestCase):
         sched._lookup = lookup
         return sched, recorded
 
-    def test_the_probe_is_quiet_and_restores_the_lookup_state(self):
+    def test_the_probe_restores_the_lookup_state(self):
         seen: list[tuple[int, int | None]] = []
 
         def lookup(req_status, max_num_new_tokens=None):
@@ -5009,15 +5010,14 @@ class TestQuietLookup(unittest.TestCase):
         )
         self.assertEqual(sched._quiet_lookup(status, 8), 2)
         self.assertEqual(seen, [(8, None)])
-        self.assertEqual(recorded, [])
         # The bound reaches the lookup.
         self.assertEqual(sched._quiet_lookup(status, 8, 3), 2)
         self.assertEqual(seen, [(8, None), (8, 3)])
         self.assertEqual(status.num_locally_computed_tokens, 12)
         self.assertIsNone(status.partial_tail_boundary)
-        # The recorders are back: a later lookup records again.
-        sched._events_tracker.record_lookup("k2")
-        self.assertEqual(recorded, [("lookup", ("k2",))])
+        # The tracker gets what the lookup records, as from upstream's
+        # lookup: vLLM's recorders emit no event and keep one payload per key.
+        self.assertEqual(recorded, [("lookup", ("k",)), ("partial", ("k",))] * 2)
 
     def test_a_failing_probe_restores_the_lookup_state(self):
         def lookup(req_status, max_num_new_tokens=None):
@@ -5033,8 +5033,7 @@ class TestQuietLookup(unittest.TestCase):
             sched._quiet_lookup(status, 8)
         self.assertEqual(status.num_locally_computed_tokens, 12)
         self.assertEqual(status.partial_tail_boundary, 4)
-        sched._events_tracker.record_partial_lookup("k")
-        self.assertEqual(recorded, [("partial", ("k",))])
+        self.assertEqual(recorded, [])
 
 
 class TestPartialTailLookup(unittest.TestCase):

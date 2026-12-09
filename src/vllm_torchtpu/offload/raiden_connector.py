@@ -518,26 +518,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         max_num_new_tokens: int | None = None,
     ) -> int | None:
         """Probe ``self._lookup(req_status, max_num_new_tokens)`` starting
-        from ``base_tokens`` without emitting duplicate lookup events. The
-        cap passes the hook's ``max_num_new_tokens`` (upstream's
-        ``_max_loadable_tokens``), so a request that can load nothing is not
-        deferred. The lookup state the probe moves (the locally computed
-        tokens and the partial-tail boundary) and the tracker's recorders are
-        restored afterwards, also on an error."""
+        from ``base_tokens``. The cap passes the hook's ``max_num_new_tokens``
+        (upstream's ``_max_loadable_tokens``), so a request that can load
+        nothing is not deferred. The lookup state the probe moves (the locally
+        computed tokens and the partial-tail boundary) is restored afterwards,
+        also on an error. The events tracker sees what upstream's lookup
+        records: its ``record_lookup`` and ``record_partial_lookup`` emit no
+        event and keep one payload per offload key."""
         orig_local = req_status.num_locally_computed_tokens
         orig_boundary = req_status.partial_tail_boundary
         req_status.num_locally_computed_tokens = base_tokens
-        # vLLM's OffloadingConnectorScheduler.__init__ builds the tracker.
-        tracker = self._events_tracker
-        orig_record = tracker.record_lookup
-        orig_partial = tracker.record_partial_lookup
-        tracker.record_lookup = lambda *a, **kw: None
-        tracker.record_partial_lookup = lambda *a, **kw: None
         try:
             return self._lookup(req_status, max_num_new_tokens)
         finally:
-            tracker.record_lookup = orig_record
-            tracker.record_partial_lookup = orig_partial
             req_status.num_locally_computed_tokens = orig_local
             req_status.partial_tail_boundary = orig_boundary
 
