@@ -57,8 +57,9 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 # Tokens of a page scored together: 16 tokens x 16 query heads fill the
 # MXU's 256 rows.
 PAIR_BLOCK = 16
-# Tokens per grid step: the step's queries (bf16), accumulators (f32) and
-# outputs stay in VMEM, ~24 MiB at 16 query heads.
+# Tokens per grid step: the step's queries (as copied, and in f32 rows strided
+# like the accumulators), accumulators (f32) and outputs stay in VMEM, ~34 MiB
+# at 16 query heads.
 CHUNK_TOKENS = 1024
 # Blocks per turn (`_kernel.turn`). Each block copies its own page; a turn
 # waits for its blocks' copies and starts those _AHEAD turns on at its start,
@@ -237,8 +238,8 @@ def _kernel(
     out_hbm,  # [H, N * C, D] (HBM)
     lse_ref,  # [H, C] block
     # Scratch
-    q_vmem,  # [(C + 1) * H / 2, D] f32: token t's queries' bits from row t * H / 2
-    # (token C: zeros)
+    q_vmem,  # [(C + 1) * H, D] f32: token t's queries' bits at rows t * H + [0, H / 2)
+    # (indexed like the accumulators; token C: zeros)
     q_heads,  # [H, C, D] the chunk's queries as copied ([C, H, D] token-major)
     out_ref,  # [(C + 1) * H, D]: row t * H + h: p @ v of token t, head h
     sum_ref,  # [(C + 1) * H, D]: its p summed by slot
@@ -390,21 +391,26 @@ def _kernel(
     for copy in q_copies:
         copy.wait()
 
+    half_heads = num_heads // 2
+
     def transpose_queries(i, carry):
         tile = pl.ds(pl.multiple_of(i * 16, 16), 16)
-        rows = pl.ds(pl.multiple_of(i * 8 * num_heads, 8 * num_heads), 8 * num_heads)
         if q_head_major:
             q = pltpu.einshape("htd->thd", q_heads[:, tile])
         else:
             q = q_heads[tile]
-        # f32 rows: a token's (bf16 [H, D]) is H / 2 rows that one shift of its
-        # pair word addresses (bf16 rows took two).
-        q_vmem[rows] = pltpu.bitcast(q.reshape(16 * num_heads, head_dim), jnp.float32)
+        # f32 rows: a token's (bf16 [H, D]) is H / 2 rows at its pair word's
+        # row, which addresses the accumulators too (no shift).
+        q = pltpu.bitcast(q.reshape(16 * num_heads, head_dim), jnp.float32)
+        first = pl.multiple_of(i * 16 * num_heads, 16 * num_heads)
+        for u in range(16):
+            q_vmem[pl.ds(first + u * num_heads, half_heads)] = q[
+                u * half_heads : (u + 1) * half_heads
+            ]
         return carry
 
     jax.lax.fori_loop(0, chunk // 16, transpose_queries, 0)
-    half_heads = num_heads // 2
-    q_vmem[pl.ds(chunk * half_heads, half_heads)] = jnp.zeros(
+    q_vmem[pl.ds(chunk * num_heads, half_heads)] = jnp.zeros(
         (half_heads, head_dim), jnp.float32
     )
     slot_lane = jax.lax.broadcasted_iota(jnp.int32, (num_heads, page_size), 1)
@@ -445,12 +451,8 @@ def _kernel(
         tokens = [
             pl.multiple_of(info_smem[base + b], num_heads) for b in range(PAIR_BLOCK)
         ]
-        q_rows = [
-            pl.multiple_of(jax.lax.shift_right_logical(t, 1), half_heads)
-            for t in tokens
-        ]
         q = jnp.concatenate(
-            [pltpu.bitcast(q_vmem[pl.ds(r, half_heads)], q_dtype) for r in q_rows],
+            [pltpu.bitcast(q_vmem[pl.ds(t, half_heads)], q_dtype) for t in tokens],
             axis=0,
         )
         # Row b * H + h: token b, head h. K^T goes through VMEM, transposed on
@@ -673,7 +675,7 @@ def msa_sparse_attention_lse_pairs(
             pl.BlockSpec((num_heads, chunk), lambda c, *_: (0, c)),
         ],
         scratch_shapes=[
-            pltpu.VMEM(((chunk + 1) * num_heads // 2, head_dim), jnp.float32),
+            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
             pltpu.VMEM(
                 (num_heads, chunk, head_dim)
                 if q_head_major
