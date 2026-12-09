@@ -183,7 +183,7 @@ def patched_spawn(monkeypatch):
     """Install the worker-spawn wrapper over a fake make_worker_process."""
     calls = []
 
-    def install(make_worker_process, local_rank_offset=0):
+    def install(make_worker_process, local_rank_offset=0, dp_size=1):
         monkeypatch.setattr(
             multiproc_executor.WorkerProc,
             "make_worker_process",
@@ -206,7 +206,7 @@ def patched_spawn(monkeypatch):
                 world_size=8,
                 local_world_size=local_rank_offset + pc.local_world_size,
                 dp_rank=0,
-                dp_size=1,
+                dp_size=dp_size,
                 local_rank_offset=local_rank_offset,
                 init_local_rank=local_rank,
             )
@@ -386,6 +386,16 @@ def test_a_whole_host_spawn_leaves_the_chip_env_alone(patched_spawn, v6e_8_chip_
     install, _ = patched_spawn
 
     assert _spawn_chip_env(install, 8) == [(None, None)] * 8
+
+
+def test_a_data_parallel_spawn_leaves_the_chip_env_alone(
+    patched_spawn, v6e_8_chip_host
+):
+    """Each DP engine's TP group is part of the host, but its workers pick
+    their own chips later (tpu_worker.py)."""
+    install, _ = patched_spawn
+
+    assert _spawn_chip_env(install, 4, dp_size=2) == [(None, None)] * 4
 
 
 def test_a_set_device_order_wins_over_the_pci_order(
