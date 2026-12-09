@@ -545,22 +545,31 @@ def test_verify_rows_trim_is_exact(tp_group, synthetic, uniform_slice):
         )
 
 
-def test_real_acceptance_runs_one_more_exchange(tp_group):
-    """Collectives of one 160-token-like chunk: the statistics all-gather,
-    ten radix rounds at 3 bits, the draft-probability all-reduce (real
-    acceptance only) and the pair all-gather."""
+def test_verify_exchanges_by_acceptance_mode(tp_group):
+    """Collectives of one 160-token-like chunk. Real acceptance: the
+    statistics all-gather of every row, ten radix rounds at 3 bits, the
+    draft-probability all-reduce and the pair all-gather. Synthetic
+    acceptance: one all-gather of each request's one row (statistics and
+    candidate columns) and one all-reduce of the candidates' masses."""
     vocab = 4 * 64
     logits, md, temps, top_p = _chunk([K] * 9, 1, vocab)
     uniforms = _uniforms(md, vocab, 1)
     rows = md.target_logits_indices.shape[0] + md.bonus_logits_indices.shape[0]
     slots = md.target_logits_indices.shape[0]
+    reqs = md.bonus_logits_indices.shape[0]
+    n = vpv.TOPP_PROB_COLUMNS + vpv.TOPP_RACE_COLUMNS
     for synthetic in (True, False):
         sim = tp_group(4)
         _on_shards(sim, logits, md, temps, top_p, uniforms, synthetic)
-        expected = [("all_gather", (rows, 4))] + [("all_reduce", (7, rows))] * 10
-        if not synthetic:
+        if synthetic:
+            expected = [
+                ("all_gather", (reqs, 4 + 3 * n)),
+                ("all_reduce", (4 * n, reqs)),
+            ]
+        else:
+            expected = [("all_gather", (rows, 4))] + [("all_reduce", (7, rows))] * 10
             expected.append(("all_reduce", (2, slots)))
-        expected.append(("all_gather", (rows, 2)))
+            expected.append(("all_gather", (rows, 2)))
         assert sim.calls == expected
 
 
@@ -918,7 +927,19 @@ def _sweep_runner(trim_rows=(64, 96, 128, 160), graph_rng=False):
 
     def verify(shard, target_idx, bonus_idx, draft, lengths, seg, group, *rest, **kw):
         assert target_idx is not draft and draft is not group  # no aliasing
-        calls.append((shard.shape[0], bonus_idx.shape[0], kw["verify_rows"]))
+        if shard is None:
+            # The verify that runs the head (ShardHeadRows): its hidden rows
+            # are the logits rows.
+            hidden, indices = kw["hidden_states"], kw["logits_indices"]
+            assert hidden.shape[0] == indices.shape[0]
+            calls.append(
+                (indices.shape[0], bonus_idx.shape[0], kw["verify_rows"], "rows")
+            )
+        else:
+            assert kw.get("hidden_states") is None
+            calls.append(
+                (shard.shape[0], bonus_idx.shape[0], kw["verify_rows"], "shard")
+            )
         return torch.zeros(1)
 
     runner = SimpleNamespace(
@@ -949,6 +970,9 @@ def _sweep_runner(trim_rows=(64, 96, 128, 160), graph_rng=False):
         sequence_layout_planner=SimpleNamespace(
             uses_selected_logits_hidden_states=False
         ),
+        get_pcp_planner=lambda: SimpleNamespace(
+            uses_selected_logits_hidden_states=False
+        ),
         compute_selected_shard_logits=shard_head,
         spec_verify_on_shard=verify,
     )
@@ -976,7 +1000,8 @@ def test_precompile_sweep_is_not_rotated(monkeypatch, flag, rank):
     runner, calls, _ = _sweep_runner()
     TPUModelRunner._precompile_vocab_parallel_target(runner)
     pairs = tpu_runner._spec_verify_warmup_pairs(runner)
-    assert [c[:2] for c in calls if c[2] == 0] == pairs
+    for form in ("shard", "rows"):
+        assert [c[:2] for c in calls if c[2] == 0 and c[3] == form] == pairs
     reference, ref_calls, _ = _sweep_runner()
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
@@ -1017,12 +1042,125 @@ def test_precompile_covers_every_runtime_shape(monkeypatch, trim_rows, paddings)
             if drafts % K:
                 lengths[drafts // K] = drafts % K
             rows = runner._verify_trim_rows(num_tokens, lengths) if trim_rows else 0
-            assert (num_tokens, num_reqs, rows) in warmed
+            for form in ("shard", "rows"):
+                assert (num_tokens, num_reqs, rows, form) in warmed
     if paddings is CAP56:
         # A full cap-56 step: 224 tokens, 168 drafts, trimmed only by the 176 bucket.
         full = runner._verify_trim_rows(224, np.full(56, K, dtype=np.int32))
         assert full == (176 if 176 in trim_rows else 0)
-        assert (224, 56, full) in warmed
+        assert (224, 56, full, "rows") in warmed
+
+
+def test_decode_verify_chunk_defers_its_head_to_the_verify():
+    """A decode verify chunk (every hidden row a logits row) hands the verify
+    its hidden rows; a mixed chunk (verify rows gathered from a larger chunk)
+    keeps its own head program."""
+    heads: list[tuple] = []
+
+    def shard_head(hidden, indices):
+        heads.append((hidden.shape[0], indices.shape[0]))
+        return torch.zeros((indices.shape[0], 8))
+
+    r = SimpleNamespace(compute_selected_shard_logits=shard_head)
+    hidden = torch.randn(32, 4)
+    rows = TPUModelRunner._shard_head_or_rows(r, hidden, torch.arange(32))
+    assert isinstance(rows, tpu_runner.ShardHeadRows) and not heads
+    assert rows.hidden_states is hidden
+    mixed = TPUModelRunner._shard_head_or_rows(r, torch.randn(64, 4), torch.arange(32))
+    assert isinstance(mixed, torch.Tensor) and heads == [(64, 32)]
+
+
+def test_verify_running_the_head_equals_the_verify_on_its_logits(tp_group):
+    """spec_verify_on_shard with the hidden rows computes the shard logits as
+    compute_selected_shard_logits does (index_select, then the shard head) and
+    returns the verify's output on them, on every rank."""
+    tp, vocab, hsize = 4, 4 * 64, 16
+    width, _, real = _layout(vocab, tp)
+    logits, md, temps, top_p = _chunk([K] * 6 + [1, 0], 3, vocab)
+    num_tokens = logits.shape[0]
+    g = torch.Generator().manual_seed(4)
+    hidden = torch.randn(num_tokens, hsize, generator=g).to(torch.bfloat16)
+    order = torch.randperm(num_tokens, generator=g).to(torch.int32)
+    weight = torch.randn(vocab, hsize, generator=g).to(torch.bfloat16)
+    accept_u = torch.rand(md.draft_token_ids.shape, generator=g)
+    recover_u = torch.rand((md.target_logits_indices.shape[0], vocab), generator=g)
+    bonus_u = torch.rand((md.bonus_logits_indices.shape[0], vocab), generator=g)
+    verify = TPUModelRunner.spec_verify_on_shard._torchdynamo_orig_callable
+
+    def runner_of(rank):
+        w = weight[rank * width : (rank + 1) * width]
+
+        class Owner:
+            lm_head = None
+
+            @staticmethod
+            def logits_processor(_head, x, skip_gather=False):
+                assert skip_gather
+                return x @ w.t()
+
+        return SimpleNamespace(
+            _vp_head=vocab_parallel_target.VocabShardHead(
+                owner=Owner,
+                vocab_start=_start(rank, width),
+                num_org_local=real[rank],
+                width=width,
+                tp_size=tp,
+                vocab_size=vocab,
+            )
+        )
+
+    def args(rank, shard):
+        return (
+            shard,
+            md.target_logits_indices,
+            md.bonus_logits_indices,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            temps,
+            top_p,
+            accept_u,
+            recover_u,
+            bonus_u,
+            _start(rank, width),
+            torch.tensor(RATES),
+        )
+
+    kw = dict(
+        tp_size=tp,
+        vocab_size=vocab,
+        max_draft_tokens=K,
+        synthetic_mode=True,
+        radix_bits=3,
+    )
+    sim = tp_group(tp)
+    on_rows = sim.run(
+        lambda r: verify(
+            runner_of(r),
+            *args(r, None),
+            num_org_local=real[r],
+            **kw,
+            hidden_states=hidden,
+            logits_indices=order,
+        )
+    )
+    sim = tp_group(tp)
+    on_logits = sim.run(
+        lambda r: verify(
+            runner_of(r),
+            *args(
+                r,
+                torch.index_select(hidden, 0, order)
+                @ weight[r * width : (r + 1) * width].t(),
+            ),
+            num_org_local=real[r],
+            **kw,
+        )
+    )
+    for a, b in zip(on_rows, on_logits):
+        assert torch.equal(a, b)
+    assert torch.equal(on_rows[0], on_rows[-1])
 
 
 def test_precompile_restores_the_default_generator(monkeypatch):

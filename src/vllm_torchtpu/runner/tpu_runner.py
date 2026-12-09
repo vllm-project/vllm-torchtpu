@@ -316,6 +316,16 @@ class ExecuteModelState:
 
 
 @dataclass(frozen=True)
+class ShardHeadRows:
+    """A verify chunk's hidden rows and logits indices in place of its shard
+    logits: the shard verify's program runs the head on them
+    (`spec_verify_on_shard`), so the head and the verify are one program."""
+
+    hidden_states: torch.Tensor
+    logits_indices: torch.Tensor
+
+
+@dataclass(frozen=True)
 class _ChunkSamplingParams:
     """A sampled chunk's padded ``[rows, 1]`` sampling params. The rejection
     sampler reuses them to verify the chunk's drafts."""
@@ -1368,6 +1378,10 @@ class TPUModelRunner(GPUModelRunner):
         self._vp_small_coll = bool(envs.TPU_SAMPLER_VP_SMALL_COLL)
         self._vp_shard_rng = bool(envs.TPU_SAMPLER_VP_SHARD_RNG)
         self._vp_head: vocab_parallel_target.VocabShardHead | None = None
+        # The shard head's logits dtype, read off the head's warm-up; the
+        # verify's temperatures take it where the verify runs the head
+        # (ShardHeadRows), as they take the logits' dtype otherwise.
+        self._vp_logits_dtype: torch.dtype | None = None
         self._sampling_params_fast_cache: tuple | None = None
 
         # TPU async-scheduling state (passed between execute_model and
@@ -4361,17 +4375,6 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
-        )
-        if self.uses_mrope:
-            if zero_pad_tail:
-                self.mrope_positions.cpu[
-                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
-                ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
-            )
         if use_max_model_len:
             target_num_reqs = self.num_reqs_max_model_len
         else:
@@ -4384,12 +4387,24 @@ class TPUModelRunner(GPUModelRunner):
             and self._pre_async_results.spec_decode_num_rejected_tokens is not None
             and self._pre_async_results.req_id_to_index_copy
         )
-        # On a TPU step that subtracts the rejected counts, 1-D positions and
-        # seq_lens go up as one transfer, split inside the compiled
-        # subtract (`compiled_subtract_rejected_packed`).
+        # On a TPU step that subtracts the rejected counts, seq_lens, 1-D
+        # positions and the input ids go up as one transfer, split inside the
+        # compiled subtract (`compiled_subtract_rejected_packed`).
         packed_rejected = (
             subtract_rejected and not self.uses_mrope and self.device.type == "tpu"
         )
+        if not packed_rejected:
+            self.input_ids = self.input_ids_cpu[local_token_slice].to(
+                self.device, non_blocking=True
+            )
+        if self.uses_mrope:
+            if zero_pad_tail:
+                self.mrope_positions.cpu[
+                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+                ] = 0
+            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
+                self.device, non_blocking=True
+            )
         if not self.uses_mrope and not packed_rejected:
             self.position_ids = self.positions_cpu[local_token_slice].to(
                 self.device, non_blocking=True
@@ -4432,14 +4447,17 @@ class TPUModelRunner(GPUModelRunner):
             num_rejected = self._pre_async_results.spec_decode_num_rejected_tokens
             assert num_rejected is not None
             if packed_rejected:
-                seq_lens, self.position_ids = compiled_subtract_rejected_packed(
-                    self._stage_seq_lens_positions(
-                        self.seq_lens_cpu[:target_num_reqs],
-                        self.positions_cpu[local_token_slice],
-                    ),
-                    target_num_reqs,
-                    num_rejected,
-                    *subtract_idx,
+                seq_lens, self.position_ids, self.input_ids = (
+                    compiled_subtract_rejected_packed(
+                        self._stage_seq_lens_positions(
+                            self.seq_lens_cpu[:target_num_reqs],
+                            self.positions_cpu[local_token_slice],
+                            self.input_ids_cpu[local_token_slice],
+                        ),
+                        target_num_reqs,
+                        num_rejected,
+                        *subtract_idx,
+                    )
                 )
             else:
                 assert seq_lens is not None
@@ -5557,9 +5575,7 @@ class TPUModelRunner(GPUModelRunner):
                             hidden_states, logits_indices
                         )
                     elif vp_target and spec_decode_metadata is not None:
-                        logits = self.compute_selected_shard_logits(
-                            hidden_states, logits_indices
-                        )
+                        logits = self._shard_head_or_rows(hidden_states, logits_indices)
                     else:
                         logits = self._logits_at_dp_vocab_rows(
                             hidden_states, logits_indices
@@ -6623,11 +6639,18 @@ class TPUModelRunner(GPUModelRunner):
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         head = self._vp_head
+        hidden_rows = logits if isinstance(logits, ShardHeadRows) else None
+        if hidden_rows is not None:
+            logits = hidden_rows.hidden_states
         if self._vp_small_coll and logits.device.type == "tpu":
             prebuild_vp_spec_verify_ops()
         num_reqs = md.bonus_logits_indices.shape[0]
         temperatures, _, top_p = self._build_padded_sampling_params(
-            cur_start_idx, cur_end_idx, logits, padded_num_reqs=num_reqs
+            cur_start_idx,
+            cur_end_idx,
+            logits,
+            temp_dtype=self._vp_logits_dtype if hidden_rows is not None else None,
+            padded_num_reqs=num_reqs,
         )
         verify_rows = 0
         if self._sampler_verify_trim_rows:
@@ -6663,7 +6686,7 @@ class TPUModelRunner(GPUModelRunner):
                 sampling_generator is self._get_sampling_generator()
             )
         return self.spec_verify_on_shard(
-            logits,
+            None if hidden_rows is not None else logits,
             md.target_logits_indices,
             md.bonus_logits_indices,
             md.draft_token_ids,
@@ -6679,6 +6702,8 @@ class TPUModelRunner(GPUModelRunner):
             self.rejection_sampler.synthetic_conditional_rates,
             **self._spec_verify_on_shard_kwargs(),
             verify_rows=verify_rows,
+            hidden_states=None if hidden_rows is None else hidden_rows.hidden_states,
+            logits_indices=None if hidden_rows is None else hidden_rows.logits_indices,
         )
 
     def _spec_verify_on_shard_kwargs(self) -> dict[str, Any]:
@@ -8834,24 +8859,30 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _stage_seq_lens_positions(
-        self, seq_lens_cpu: torch.Tensor, positions_cpu: torch.Tensor
+        self,
+        seq_lens_cpu: torch.Tensor,
+        positions_cpu: torch.Tensor,
+        input_ids_cpu: torch.Tensor,
     ) -> torch.Tensor:
-        """This step's host seq_lens then positions in one pinned staging
-        buffer, uploaded as one transfer. Like `seq_lens_cpu` and
+        """This step's host seq_lens, positions and input ids in one pinned
+        staging buffer, uploaded as one transfer. Like `seq_lens_cpu` and
         `positions_cpu`, the buffer persists across steps."""
+        assert input_ids_cpu.shape == positions_cpu.shape
         staging = self.__dict__.get("_seq_lens_positions_cpu")
         if staging is None:
             # Lazily: runners built without __init__ (tests) have none yet.
             staging = torch.zeros(
-                self.max_num_tokens + self.positions_cpu.shape[0],
+                self.max_num_tokens + 2 * self.positions_cpu.shape[0],
                 dtype=torch.int32,
                 pin_memory=PIN_MEMORY,
             )
             self._seq_lens_positions_cpu = staging
         num_seq = seq_lens_cpu.shape[0]
-        staged = staging[: num_seq + positions_cpu.shape[0]]
+        num_tokens = positions_cpu.shape[0]
+        staged = staging[: num_seq + 2 * num_tokens]
         staged[:num_seq].copy_(seq_lens_cpu)
-        staged[num_seq:].copy_(positions_cpu)
+        staged[num_seq : num_seq + num_tokens].copy_(positions_cpu)
+        staged[num_seq + num_tokens :].copy_(input_ids_cpu)
         return staged.to(self.device, non_blocking=True)
 
     def _park_async_spec_source(
@@ -8977,7 +9008,7 @@ class TPUModelRunner(GPUModelRunner):
                 else:
                     # The packed form serving runs (`_stage_seq_lens_positions`).
                     out = compiled_subtract_rejected_packed(
-                        zeros(chunk_reqs + num_tokens),
+                        zeros(chunk_reqs + 2 * num_tokens),
                         chunk_reqs,
                         num_rejected,
                         zeros(chunk_reqs),
@@ -9393,6 +9424,7 @@ class TPUModelRunner(GPUModelRunner):
                     indices = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
                     shard = self.compute_selected_shard_logits(hidden, indices)
                     synchronize_tensors(shard)
+                    self._vp_logits_dtype = shard.dtype
                     if uses_hidden_rows:
                         shard = self.compute_shard_logits_from_hidden_states(hidden)
                         synchronize_tensors(shard)
@@ -9403,6 +9435,8 @@ class TPUModelRunner(GPUModelRunner):
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
+                        hidden,
+                        indices,
                     )
                 (
                     shard,
@@ -9410,6 +9444,8 @@ class TPUModelRunner(GPUModelRunner):
                     draft_token_ids,
                     segment_ids,
                     group_indices,
+                    hidden,
+                    indices,
                 ) = token_inputs
                 draft_lengths = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                 bonus_logits_indices = torch.zeros(num_reqs, dtype=torch.int32).to(
@@ -9433,25 +9469,31 @@ class TPUModelRunner(GPUModelRunner):
                 for rows in [0, *self._verify_trim_buckets(num_tokens)]:
                     if rows and not self._sampler_verify_trim_rows:
                         continue
-                    out = self.spec_verify_on_shard(
-                        shard,
-                        target_logits_indices,
-                        bonus_logits_indices,
-                        draft_token_ids,
-                        draft_lengths,
-                        segment_ids,
-                        group_indices,
-                        temperatures,
-                        top_p,
-                        accept_u,
-                        recover_u,
-                        bonus_u,
-                        head.vocab_start,
-                        self.rejection_sampler.synthetic_conditional_rates,
-                        **kwargs,
-                        verify_rows=rows,
-                    )
-                    synchronize_tensors(out)
+                    # The verify on the shard logits (a mixed chunk's), then
+                    # the verify that runs the head (a decode chunk's,
+                    # ShardHeadRows), whose hidden rows are the logits rows.
+                    for rows_in in (False, True):
+                        out = self.spec_verify_on_shard(
+                            None if rows_in else shard,
+                            target_logits_indices,
+                            bonus_logits_indices,
+                            draft_token_ids,
+                            draft_lengths,
+                            segment_ids,
+                            group_indices,
+                            temperatures,
+                            top_p,
+                            accept_u,
+                            recover_u,
+                            bonus_u,
+                            head.vocab_start,
+                            self.rejection_sampler.synthetic_conditional_rates,
+                            **kwargs,
+                            verify_rows=rows,
+                            hidden_states=hidden if rows_in else None,
+                            logits_indices=indices if rows_in else None,
+                        )
+                        synchronize_tensors(out)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -11634,6 +11676,18 @@ class TPUModelRunner(GPUModelRunner):
             and vocab_parallel_target.step_eligible(self.input_batch, self.requests)
         )
 
+    def _shard_head_or_rows(
+        self, hidden_states: torch.Tensor, logits_indices: torch.Tensor
+    ) -> torch.Tensor | ShardHeadRows:
+        """A verify chunk's shard logits, or, where every hidden row has a
+        logits row (a decode verify chunk), its rows for the verify's program
+        to run the head on (`ShardHeadRows`): the head then pays no program
+        start of its own. A mixed chunk's head gathers its verify rows from a
+        larger chunk and keeps its own program."""
+        if hidden_states.shape[0] == logits_indices.shape[0]:
+            return ShardHeadRows(hidden_states, logits_indices)
+        return self.compute_selected_shard_logits(hidden_states, logits_indices)
+
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_shard_logits(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
@@ -11924,7 +11978,7 @@ class TPUModelRunner(GPUModelRunner):
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def spec_verify_on_shard(
         self,
-        shard_logits: torch.Tensor,
+        shard_logits: torch.Tensor | None,
         target_logits_indices: torch.Tensor,
         bonus_logits_indices: torch.Tensor,
         draft_token_ids: torch.Tensor,
@@ -11950,6 +12004,8 @@ class TPUModelRunner(GPUModelRunner):
         topp_low_skip_bits: int = 0,
         use_small_coll: bool = False,
         shard_rng: bool = False,
+        hidden_states: torch.Tensor | None = None,
+        logits_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The non-greedy verify of one chunk from this rank's logit shard
         (TPU_SAMPLER_VOCAB_PARALLEL_TARGET); holds TP collectives, so every
@@ -11962,7 +12018,15 @@ class TPUModelRunner(GPUModelRunner):
         collectives through the Pallas small collectives. ``shard_rng``
         (static, TPU_SAMPLER_VP_SHARD_RNG, with ``graph_rng``): draw a 4-word
         shared key instead of full-vocab uniforms and expand only this rank's
-        columns from it."""
+        columns from it. With ``shard_logits`` None, the shard logits are the
+        head's on ``hidden_states`` at ``logits_indices`` (`ShardHeadRows`),
+        computed here as `compute_selected_shard_logits` computes them."""
+        if shard_logits is None:
+            assert hidden_states is not None and logits_indices is not None
+            assert self._vp_head is not None
+            shard_logits = vocab_parallel_target.shard_logits(
+                self._vp_head, torch.index_select(hidden_states, 0, logits_indices)
+            )
         rng_key: torch.Tensor | None = None
         if graph_rng:
             device = shard_logits.device
