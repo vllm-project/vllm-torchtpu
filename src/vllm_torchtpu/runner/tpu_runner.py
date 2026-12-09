@@ -9801,6 +9801,10 @@ class TPUModelRunner(GPUModelRunner):
             # Last, so that no warmup step above is admitted before the
             # programs are warmed.
             if self._mk_engine is not None:
+                # (tpu_worker imports this module; the worker is loaded by now)
+                from vllm_torchtpu.worker.tpu_worker import release_compile_host_memory
+
+                release_compile_host_memory("before the megakernel compose")
                 with self._precompile_timed("decode megakernel step programs"):
                     self._mk_engine.warmup(self)
         # After every warmup step: the plant counts served steps from here.

@@ -623,6 +623,44 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     assert calls == ["drop", "freeze"]
 
 
+def test_release_compile_host_memory_frees_records_graphs_and_heap():
+    """Records go before the graphs, and the heap is trimmed after the collection."""
+    calls = []
+
+    with (
+        patch.object(
+            tpu_worker.CacheArtifactManager,
+            "clear",
+            side_effect=lambda: calls.append("records"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs",
+            side_effect=lambda: calls.append("graphs"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.gc.collect",
+            side_effect=lambda: calls.append("collect"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._release_free_host_heap",
+            side_effect=lambda: calls.append("heap"),
+        ),
+    ):
+        tpu_worker.release_compile_host_memory("in a test")
+
+    assert calls == ["records", "graphs", "collect", "heap"]
+
+
+def test_capture_model_releases_compile_memory_before_the_megakernel_compose():
+    """The megakernel's host-only compose starts with the compile memory freed."""
+    import inspect
+
+    src = inspect.getsource(TPUModelRunner.capture_model)
+    release = src.index('release_compile_host_memory("before the megakernel compose")')
+    compose = src.index("self._mk_engine.warmup(self)")
+    assert release < compose
+
+
 def test_reset_encoder_cache_delegates_to_model_runner():
     worker = TPUWorker.__new__(TPUWorker)
     worker.model_runner = MagicMock()
