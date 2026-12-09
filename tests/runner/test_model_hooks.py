@@ -166,7 +166,7 @@ def test_bare_hooks_leave_the_runner_inputs_alone(monkeypatch):
 
 def _forward_runner(hooks):
     model = MagicMock(return_value=torch.ones(2, 3))
-    runner = NS(model=model, model_hooks=hooks)
+    runner = NS(model=model, model_hooks=hooks, _megakernel=None)
     runner._forward_model_with_kwargs = (
         TPUModelRunner._forward_model_with_kwargs.__get__(runner)
     )

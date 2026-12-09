@@ -185,6 +185,26 @@ def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:
 
 
 @pytest.mark.parametrize(
+    "extra",
+    [
+        {"model_adapter": object()},
+        {"model_hooks": type("_Hooks", (), {})()},
+    ],
+)
+def test_a_model_adapter_declines_at_startup(extra: dict[str, Any]) -> None:
+    """A model with a registered adapter or runner hooks owns its runner path
+    (its steps carry model kwargs the megakernel declines), so the megakernel
+    declines at startup whatever the spec declares."""
+    res = _check(testing.fake_runner(**extra), features=_QWEN_CAPS)
+    assert res is not None and res.code == "model_adapter_unsupported"
+    assert "model adapter" in res.message
+    base_hooks = type("ModelHooks", (), {})()
+    assert (
+        _check(testing.fake_runner(model_hooks=base_hooks), features=_QWEN_CAPS) is None
+    )
+
+
+@pytest.mark.parametrize(
     "kw, par, kind",
     [
         ({"_pp_is_last": False}, {}, "pp"),

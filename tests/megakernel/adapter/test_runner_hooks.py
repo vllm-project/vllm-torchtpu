@@ -53,6 +53,11 @@ def _runner_forward_model(name: str = "forward_model") -> Any:
         "Any": Any,
         "megakernel_adapter": megakernel_adapter,
         "IntermediateTensors": _FakeIntermediateTensors,
+        # No registered model hooks: `try_forward` leaves every forward alone.
+        "model_hooks": lambda runner: SimpleNamespace(
+            try_forward=lambda runner, inputs: None
+        ),
+        "ForwardInputs": SimpleNamespace,
     }
     for fn_name in ("forward_model", "_forward_model_with_kwargs"):
         fn = next(
@@ -203,6 +208,15 @@ def test_runner_passes_model_adapter_kwargs_to_the_megakernel_and_stock() -> Non
         dict(input_ids=ids, positions=pos, inputs_embeds=None, **extra)
     ]
 
+    class _Hit:
+        def try_forward(self, runner: Any, ctx: Any) -> tuple[bool, Any]:
+            return True, h
+
+    hit = fwd(
+        SimpleNamespace(_megakernel=_Hit(), model=model), ids, pos, None, None, extra
+    )
+    assert hit[0] is h and len(stock_calls) == 1, "a hit never runs the stock model"
+
 
 def _source_function(rel_path: str, name: str, ns: dict[str, Any]) -> Any:
     """The function (or method) `name` in `vllm_torchtpu/<rel_path>`, compiled
@@ -267,7 +281,15 @@ def _runner_capture_model() -> Any:
     try:
         from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
     except ImportError:
-        return _source_function("runner/tpu_runner.py", "capture_model", {})
+        # No registered model hooks: `before_capture` / `after_warmup` no-ops.
+        no_hooks = SimpleNamespace(
+            before_capture=lambda runner: None, after_warmup=lambda runner: None
+        )
+        return _source_function(
+            "runner/tpu_runner.py",
+            "capture_model",
+            {"model_hooks": lambda runner: no_hooks},
+        )
     return TPUModelRunner.capture_model
 
 

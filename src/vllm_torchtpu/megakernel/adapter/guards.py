@@ -191,6 +191,18 @@ def check_spec(
     return None
 
 
+def _model_hooks_registered(runner: Any) -> bool:
+    """Whether the model registered runner hooks or an adapter
+    (`runner.model_hooks` / `runner.model_adapter`, set in `load_model` before
+    `maybe_create`). Without a registration the runner holds the no-op base
+    `ModelHooks`, matched by name so this module doesn't import the runner's
+    adapter module (it loads vLLM's logger)."""
+    if getattr(runner, "model_adapter", None) is not None:
+        return True
+    hooks = getattr(runner, "__dict__", {}).get("model_hooks")
+    return hooks is not None and type(hooks).__name__ != "ModelHooks"
+
+
 def check_runner_features(
     runner: RunnerProtocol, features: frozenset[str]
 ) -> EligibilityResult | None:
@@ -203,6 +215,12 @@ def check_runner_features(
             "runner_forward_unsupported",
             f"{type(runner).__name__} runs its own forward, which never reaches "
             "the megakernel",
+        ),
+        (
+            _model_hooks_registered(runner),
+            "model_adapter_unsupported",
+            "a model adapter (registered model hooks) owns this model's runner "
+            "path: its steps carry model kwargs the megakernel can't consume",
         ),
         (
             runner.supports_mm_inputs and "multimodal" not in features,
