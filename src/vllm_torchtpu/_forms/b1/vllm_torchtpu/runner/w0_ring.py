@@ -27,6 +27,16 @@ had when the step was dispatched:
   read in a thread joined with the timeout, so a copy that never lands does
   not hold the dump.
 
+- after the step's MTP draft step 0 is dispatched (spec_decode/eagle3.py,
+  steps the W0 dispatcher took), host copies of the selection rows it read
+  from the target's sink (the draft's ``_selection_rows``, one row per
+  request, VLLM_TPU_QSA_DRAFT_SHARED_SELECTION) and of the sink row index
+  each request read (``last_token_indices``); at the stall each request's
+  ``draft`` entry is [row, row // ``SINK_BLOCK_ROWS``, selected entries >= 0,
+  their min, their max, a digest of the row]. These
+  copies follow draft step 0 on the device, so they stay unread when the
+  device stopped before it finished.
+
 Raiden stage-3 landings are taken from the KV connector's log events
 (``raiden_stage3_receiver_complete``, ``Raiden Stage 3 reshard``) with their
 times, by a handler on the ``vllm`` logger.
@@ -48,6 +58,7 @@ import time
 from typing import Any
 
 import numpy as np
+import torch
 
 from vllm_torchtpu.logger import init_logger
 
@@ -61,6 +72,7 @@ FLAG_WORDS = 64
 ENTRY_WORDS = (0, 16)
 ENTRY_NONZERO = 64
 READ_TIMEOUT_S = 2.0
+SINK_BLOCK_ROWS = 16
 LANDING_MARKS = ("raiden_stage3_receiver_complete", "Raiden Stage 3 reshard")
 CONNECTOR_LOGGER = "kv_transfer.tpu_connector"
 
@@ -122,6 +134,10 @@ def _read_now(t: Any, view) -> Any:
     return box[0] if box else f"not read in {READ_TIMEOUT_S} s"
 
 
+def _summary(x: Any) -> Any:
+    return x.tolist() if isinstance(x, np.ndarray) and x.ndim == 1 else x
+
+
 def _read(t: Any, view=_first) -> Any:
     """``view`` of ``t``'s words, or why not, without waiting past
     ``READ_TIMEOUT_S`` on a copy the device never finished; a tensor still on
@@ -139,6 +155,44 @@ def _read(t: Any, view=_first) -> Any:
     return box[0] if box else f"not read in {READ_TIMEOUT_S} s"
 
 
+def _draft_entries(rows: np.ndarray, sel: np.ndarray) -> list:
+    """Each request's draft entry from the sink row indices and the rows."""
+    import hashlib
+
+    out = []
+    for i in range(min(rows.shape[0], sel.shape[0])):
+        r = int(rows[i])
+        ok = sel[i][sel[i] >= 0]
+        out.append(
+            [
+                r,
+                r // SINK_BLOCK_ROWS,
+                int(ok.shape[0]),
+                int(ok.min()) if ok.shape[0] else None,
+                int(ok.max()) if ok.shape[0] else None,
+                hashlib.blake2b(sel[i].tobytes(), digest_size=8).hexdigest(),
+            ]
+        )
+    return out
+
+
+def _selection_carry(drafter: Any) -> Any:
+    """The draft's carried selection rows (the first draft module holding
+    ``_selection_rows``), found once; None without a shared selection."""
+    got = drafter.__dict__.get("_w0_ring_carry", False)
+    if got is False:
+        got = next(
+            (
+                m._selection_rows
+                for m in drafter.draft_model.modules()
+                if isinstance(getattr(m, "_selection_rows", None), torch.Tensor)
+            ),
+            None,
+        )
+        drafter._w0_ring_carry = got
+    return got
+
+
 class StepRing:
     """The last ``RING_STEPS`` served program steps on this rank."""
 
@@ -147,6 +201,8 @@ class StepRing:
         self.steps: collections.deque = collections.deque(maxlen=steps)
         self.landings: collections.deque = collections.deque(maxlen=LANDING_EVENTS)
         self.dumps = 0
+        # The record whose draft step 0 has not been taken yet.
+        self.open: dict | None = None
 
     def record(self, w0: Any, d: Any, declined: str | None = None) -> None:
         runner = w0._runner
@@ -179,8 +235,21 @@ class StepRing:
                 "declined": declined,
             }
         )
+        self.open = self.steps[-1]
         if w0.guard is not None:
             w0.guard.last = None
+
+    def after_draft(self, drafter: Any, num_reqs: int, rows: torch.Tensor) -> None:
+        """Issues the host copies of the selection rows draft step 0 read and
+        of their sink row indices, onto the step's record."""
+        rec, self.open = self.open, None
+        carry = _selection_carry(drafter)
+        if rec is None or carry is None:
+            return
+        n = int(num_reqs)
+        rec["draft_n"] = n
+        rec["draft_rows"] = rows[:n].to("cpu", non_blocking=True, copy=True)
+        rec["draft_sel"] = carry[:n].to("cpu", non_blocking=True, copy=True)
 
     def after_dispatch(self) -> None:
         """Issues the host copies of the last record's flag words (after the
@@ -215,6 +284,16 @@ class StepRing:
                 n: _read(t, _nonzero) for n, t in rec["flags_entry"].items()
             }
             r["flags"] = {n: _read(t) for n, t in rec["flags"].items()}
+            if "draft_rows" in rec:
+                rows = _read(rec["draft_rows"], lambda a: a)
+                sel = _read(rec["draft_sel"], lambda a: a)
+                for key in ("draft_rows", "draft_sel"):
+                    r.pop(key)
+                r["draft"] = (
+                    _draft_entries(rows, sel.reshape(len(rows), -1))
+                    if isinstance(rows, np.ndarray) and isinstance(sel, np.ndarray)
+                    else {"rows": _summary(rows), "sel": _summary(sel)}
+                )
             steps.append(r)
         return {
             "rank": self.rank,

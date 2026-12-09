@@ -37,6 +37,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.runner import greedy_top_tokens, host_phases
 from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (default off)
+from vllm_torchtpu.runner import w0_ring as _w0_ring
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -1727,6 +1728,9 @@ class Eagle3Proposer:
                 rejected_np_per_chunk[ci],
                 last_token_indices,
             )
+            if _w0_ring.RING is not None and getattr(self.runner, "_w0_e_step", False):
+                # q38 W0's stall record: the sink rows draft step 0 read.
+                _w0_ring.RING.after_draft(self, chunk.num_reqs, last_token_indices)
             host_phases.mark("dp_forward0")
             if self._draft_rows:
                 # Back from the fixed draft_rows length to the p carry rows.

@@ -140,6 +140,52 @@ def test_ring_records_served_steps_and_the_hook_writes_them(
         root.removeHandler(h)
 
 
+def test_ring_keeps_the_sink_rows_draft_step0_read(tmp_path, monkeypatch):
+    """After a served step's draft step 0 the record holds each request's
+    sink row, its 16-row block, the count, min and max of the selected
+    entries and a digest of the row. Controls: a second draft call with no
+    new served step attaches nothing; a step whose draft copy never landed
+    reads as not read."""
+    monkeypatch.setenv("CDK_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(stall_watchdog, "_on_stall", [])
+    monkeypatch.setattr(stall_watchdog, "_seconds", lambda: 60.0)
+    monkeypatch.setattr(w0_ring, "RING", None)
+    ring = w0_ring.install(0)
+    d = _dual()
+    _program(d.small, [12] * 17)
+    orig = w0_step.DualW0.decide
+
+    def decide(self, runner, so, n):
+        runner.input_batch.block_table = _runner([[[1]] * 10]).input_batch.block_table
+        for w in self.programs:
+            w._runner = runner
+        return orig(self, runner, so, n)
+
+    monkeypatch.setattr(w0_step.DualW0, "decide", decide)
+    carry = torch.full((257, 6), -1, dtype=torch.int32)
+    holder = torch.nn.Module()
+    holder.register_buffer("_selection_rows", carry, persistent=False)
+    drafter = SimpleNamespace(draft_model=torch.nn.Sequential(holder))
+    hit, _, _ = _step(d, 10, ("serve", 1, 32))
+    assert hit
+    carry[:10, :3] = torch.arange(30, dtype=torch.int32).reshape(10, 3)
+    rows = torch.arange(3, 43, 4, dtype=torch.int32)  # each request's last row
+    ring.after_draft(drafter, 10, rows)
+    carry[0, 0] = 99  # after the copy: not in the record
+    ring.after_draft(drafter, 10, rows + 1)  # control: no new served step
+    rec = ring.snapshot()["steps"][-1]
+    assert [e[:5] for e in rec["draft"][:2]] == [[3, 0, 3, 0, 2], [7, 0, 3, 3, 5]]
+    assert rec["draft"][9][:2] == [39, 2] and len(rec["draft"]) == 10
+    assert len({e[5] for e in rec["draft"]}) == 10
+    hit, _, _ = _step(d, 10, ("serve", 2, 32))
+    ring.after_draft(drafter, 10, rows)
+    ring.steps[-1]["draft_rows"] = torch.empty(0).to("meta")  # never lands
+    assert ring.snapshot()["steps"][-1]["draft"]["rows"] == "not copied"
+    root = logging.getLogger("vllm")
+    for h in [h for h in root.handlers if isinstance(h, w0_ring._Landings)]:
+        root.removeHandler(h)
+
+
 def test_ring_off_without_the_watchdog_and_hooks_survive_a_raise(monkeypatch):
     """No watchdog, no ring and served steps record nothing. A hook that
     raises does not stop the next one."""
