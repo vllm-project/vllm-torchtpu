@@ -236,6 +236,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        # Before super().__init__, whose spec.get_manager() builds the store
+        # and blocks until every worker registers: a bad option fails first.
+        options = read_options(RaidenOffloadingOptions, spec.extra_config)
         super().__init__(spec, vllm_config, kv_cache_config)
         if self.config.sync_load_budget_bytes:
             raise ValueError(
@@ -260,7 +263,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # build_connector_meta: vLLM takes load failures only from a step's
         # output (failed_recving).
         self._pending_failed_jobs: list[Any] = []
-        options = read_options(RaidenOffloadingOptions, spec.extra_config)
         self._max_async_loads = options.max_async_loads
         self._host_tier_recency = options.host_tier_recency
 
@@ -546,57 +548,38 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         num_computed_tokens: int,
         max_num_new_tokens: int | None = None,
     ) -> tuple[int | None, bool]:
-        recency = self._host_tier_recency
-        if (
-            recency
-            and num_computed_tokens > 0
-            and self.config.kv_group_configs
-            and num_computed_tokens % self.config.kv_group_configs[0].tokens_per_chunk
-            != 0
-        ):
-            req_status = self._req_status.get(request.request_id)
-            if req_status is None:
-                self.on_new_request(request)
-                req_status = self._req_status.get(request.request_id)
-            if req_status is not None:
-                # This hook can be the step's first to touch the manager, so
-                # it opens schedule()'s step region, as upstream's hook does
-                # before its lookup.
-                self._acquire_step()
-                # Upstream's hook first: a request restarting at token 0
-                # offers every chunk again, and a request with transfers in
-                # flight waits for them.
-                for group_state in req_status.group_states:
-                    group_state.block_ids.clear()
-                    group_state.next_stored_chunk_idx = 0
-                if req_status.transfer_jobs:
-                    return None, False
-                req_status.num_locally_computed_tokens = num_computed_tokens
-                req_status.update_offload_keys()
-                req_status.update_num_hit_chunks(num_computed_tokens)
-                self._touch(req_status)
-            return 0, False
         max_loads = self._max_async_loads
-        if max_loads > 0:
+        # A request that skips the prefix cache loads nothing, and vLLM
+        # admits it with no external tokens whatever this hook answers: the
+        # cap leaves it to upstream's hook, which answers 0 and resets its
+        # lookup state.
+        if max_loads > 0 and not request.skip_reading_prefix_cache:
             active_loads = sum(1 for js in self._jobs.values() if not js.is_store)
             if active_loads >= max_loads:
-                req_status = self._req_status.get(request.request_id)
-                if req_status is None:
-                    self.on_new_request(request)
-                    req_status = self._req_status.get(request.request_id)
-                if req_status is not None and not req_status.transfer_jobs:
+                # vLLM's add_request registered the request (on_new_request),
+                # as upstream's hook below relies on.
+                req_status = self._req_status[request.request_id]
+                if not req_status.transfer_jobs:
                     req_status.update_offload_keys()
                     self._acquire_step()
-                    probe_hit = self._quiet_lookup(req_status, num_computed_tokens)
+                    probe_hit = self._quiet_lookup(
+                        req_status, num_computed_tokens, max_num_new_tokens
+                    )
                     if probe_hit is None or probe_hit > 0:
                         return None, False
         num_hit_tokens, load_async = super().get_num_new_matched_tokens(
             request, num_computed_tokens, max_num_new_tokens
         )
-        if not recency:
+        if not self._host_tier_recency:
             return num_hit_tokens, load_async
         req_status = self._req_status.get(request.request_id)
         if req_status is not None and not req_status.transfer_jobs:
+            if not num_hit_tokens:
+                # Nothing loads, so _touch must not refresh the partial tail
+                # an earlier lookup found. Upstream's _lookup clears it, but a
+                # lookup the hook skips (skip_reading_prefix_cache, or main's
+                # fine-prefix wrapper on a local hit inside a chunk) does not.
+                req_status.partial_tail_boundary = None
             # Upstream leaves cache recency to the manager, and the Raiden
             # store learns it only through touch: refresh this request's keys
             # on every lookup that ran (one deferred for in-flight transfers
@@ -612,6 +595,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return
         req_status = self._req_status.get(request.request_id)
         if req_status is not None:
+            if num_external_tokens == 0:
+                # The request loads nothing, so _touch must not keep
+                # refreshing a partial tail its lookup found; upstream clears
+                # it only in _lookup and after a load.
+                req_status.partial_tail_boundary = None
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
             ):
@@ -743,25 +731,26 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 )
         super().update_connector_output(connector_output)
 
-    def _quiet_lookup(self, req_status: Any, base_tokens: int) -> int | None:
-        """Probe ``self._lookup(req_status)`` starting from ``base_tokens``
-        without emitting duplicate lookup events. The lookup state the probe
-        moves (the locally computed tokens and the partial-tail boundary) and
-        the tracker's recorders are restored afterwards, also on an error."""
+    def _quiet_lookup(
+        self,
+        req_status: Any,
+        base_tokens: int,
+        max_num_new_tokens: int | None = None,
+    ) -> int | None:
+        """Probe ``self._lookup(req_status, max_num_new_tokens)`` starting
+        from ``base_tokens``. The cap passes the hook's ``max_num_new_tokens``
+        (upstream's ``_max_loadable_tokens``), so a request that can load
+        nothing is not deferred. The lookup state the probe moves (the locally
+        computed tokens and the partial-tail boundary) is restored afterwards,
+        also on an error. The events tracker sees what upstream's lookup
+        records: its ``record_lookup`` and ``record_partial_lookup`` emit no
+        event and keep one payload per offload key."""
         orig_local = req_status.num_locally_computed_tokens
         orig_boundary = req_status.partial_tail_boundary
         req_status.num_locally_computed_tokens = base_tokens
-        # vLLM's OffloadingConnectorScheduler.__init__ builds the tracker.
-        tracker = self._events_tracker
-        orig_record = tracker.record_lookup
-        orig_partial = tracker.record_partial_lookup
-        tracker.record_lookup = lambda *a, **kw: None
-        tracker.record_partial_lookup = lambda *a, **kw: None
         try:
-            return self._lookup(req_status)
+            return self._lookup(req_status, max_num_new_tokens)
         finally:
-            tracker.record_lookup = orig_record
-            tracker.record_partial_lookup = orig_partial
             req_status.num_locally_computed_tokens = orig_local
             req_status.partial_tail_boundary = orig_boundary
 
