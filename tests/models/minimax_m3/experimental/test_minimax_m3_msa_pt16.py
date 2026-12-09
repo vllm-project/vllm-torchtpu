@@ -153,12 +153,19 @@ def _attention_inputs(rng, heads, reqs, fp4):
     "heads,reqs,fp4,envs,kw",
     [
         (1, 3, False, (), {}),
-        (2, 4, True, (), {}),
-        (2, 6, True, ("pair",), {}),
+        pytest.param(2, 4, True, (), {}, marks=pytest.mark.nightly),
+        pytest.param(2, 6, True, ("pair",), {}, marks=pytest.mark.nightly),
         (4, 3, True, ("one",), {}),
         (1, 3, False, ("work",), {}),
         # 4-bit prefill with the page cache (`_page_cache_tables` key bound).
-        (2, 40, True, (), {"page_cache_slots": 32, "block_q": 8}),
+        pytest.param(
+            2,
+            40,
+            True,
+            (),
+            {"page_cache_slots": 32, "block_q": 8},
+            marks=pytest.mark.nightly,
+        ),
     ],
 )
 def test_attention_same_bits(monkeypatch, heads, reqs, fp4, envs, kw):
@@ -230,6 +237,7 @@ def _index_case(seed, ctx, max_num_seqs, pages_per_seq):
     return args, cu
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("pps", [471, 512])  # 471: per-entry loads; 512: runs
 @pytest.mark.parametrize("spec", ["", "noclamp,defer,lanes", "noclamp,full"])
 def test_indexer_same_bits(monkeypatch, spec, pps):

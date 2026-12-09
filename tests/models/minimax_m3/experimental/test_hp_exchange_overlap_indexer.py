@@ -100,6 +100,9 @@ _SCRIPT = textwrap.dedent(
 )
 
 
+# DCP 8 in interpret mode takes over the default 600 s on the CPU runner.
+@pytest.mark.nightly
+@pytest.mark.timeout(1800)
 @pytest.mark.parametrize("dcp", [4, 8])
 def test_overlap_indexer_same_bits(dcp):
     r = subprocess.run(

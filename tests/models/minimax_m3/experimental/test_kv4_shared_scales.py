@@ -136,6 +136,7 @@ def _layers(seed, dcp, g):
     return [t._layer(rng, num_tokens, dcp, g, "fp4") for _ in range(share)], meta
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
 def test_shared_page_write_and_candidates(dcp, g):
     """Every layer of a page, in order, writes and scores with its rows of the
@@ -163,6 +164,7 @@ def test_shared_page_write_and_candidates(dcp, g):
             shared[r] = jnp.asarray(page)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
 @pytest.mark.parametrize("path", ["small", "large", "prefill"])
 def test_shared_page_attention(dcp, g, path, monkeypatch):
@@ -208,6 +210,7 @@ def test_shared_page_attention(dcp, g, path, monkeypatch):
     assert any(not np.array_equal(a[0], w[0]) for a, w in zip(alt, want))
 
 
+@pytest.mark.nightly
 def test_heads_kernel_rows_from_offset():
     """`msa_sparse_attention_lse_heads` over a page whose rows [4, 8) hold
     the two heads' scales equals the call over a page with them at [0, 4)."""

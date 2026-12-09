@@ -108,6 +108,7 @@ _E2E = textwrap.dedent(
 )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,nreq", [(4, 1), (8, 1), (4, 2)])
 def test_row_split_same_bits(dcp, nreq):
     r = subprocess.run(

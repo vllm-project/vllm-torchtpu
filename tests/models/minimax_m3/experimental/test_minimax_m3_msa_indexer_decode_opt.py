@@ -84,6 +84,7 @@ def _valid(out, cu, ctx):
 CTX = [128 * 300 + 5, 128 * 150, 128 * 33 + 1, 128 * 130, 128 * 470 + 77]
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "spec",
     [

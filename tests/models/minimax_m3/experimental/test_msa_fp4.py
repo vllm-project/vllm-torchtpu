@@ -145,7 +145,7 @@ def test_cache_specs_match_allocated_shapes():
         cache = object.__new__(attn.MiniMaxM3Cache)
         cache.row_width, cache.dtype, cache.prefix = cls_args
         cache.scales_in_page = cache.prefix.endswith("index_cache")
-        cache.block_size = 128
+        cache.block_size, cache.token_shards = 128, 1
         assert cache.kv_cache_shape(7) == expected
     scale = object.__new__(attn.MiniMaxM3ScaleCache)
     scale.block_size, scale.row_width = 128, msa_fp4.scale_rows(4)

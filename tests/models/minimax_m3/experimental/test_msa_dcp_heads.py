@@ -292,6 +292,7 @@ def test_multi_head_dcp_matches_each_heads_single_rank(
     np.testing.assert_allclose(merged[:num_real], ref_out[:num_real], atol=2e-2)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dtype", CACHE_DTYPES)
 def test_lse_kernel_attends_the_chosen_kv_head(dtype):
     """With rows of several KV heads, `head` reads exactly that head's
@@ -322,6 +323,7 @@ def test_lse_kernel_attends_the_chosen_kv_head(dtype):
             np.testing.assert_array_equal(np.asarray(g), np.asarray(e))
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("chunk_tokens", [2048, 32])
 def test_lse_heads_kernel_matches_each_head(monkeypatch, chunk_tokens):
     """One `lax.map`-ed kernel over the KV heads (and, with a small
@@ -388,8 +390,9 @@ def test_gather_group_kv_picks_one_rank_per_kv_head():
             assert dim == 1
             return torch.cat(per_rank, dim=1)
 
+    # 5 tokens do not split over 2 replicas: the plain all-gather path.
     k, v, index_q = gather_group_kv(
-        full(0.0), full(0.0), full(0.0), _Group(), dcp, replicas
+        full(0.0), full(0.0), full(0.0), _Group(), dcp, replicas, torch.tensor([0])
     )
     for tensor, c in ((k, 1), (v, 2), (index_q, 3)):
         assert tensor.shape == (num_tokens, dcp // replicas, d)
@@ -426,7 +429,7 @@ def test_multi_head_dcp_lowers_for_tpu(dtype):
     attend_args = (
         jax.ShapeDtypeStruct((tokens, heads * 16, hd), bf16),
         kv,
-        jax.ShapeDtypeStruct((dcp, 32, tokens * heads), jnp.int32),
+        jax.ShapeDtypeStruct((dcp, tokens, heads * 32), jnp.int32),
         *meta,
     )
     tpu7x = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))

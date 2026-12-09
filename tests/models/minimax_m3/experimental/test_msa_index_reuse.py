@@ -222,6 +222,7 @@ def _attend(q, caches, meta, dcp, candidates=None, selected=None):
 
 
 # ------------------------------------------------- off: same results
+@pytest.mark.nightly
 @pytest.mark.parametrize("fp4", [False, True])
 def test_attend_split_is_bitwise(fp4):
     """`msa_attend_dcp` (the default path) = merge + `msa_attend_selected_dcp`,
@@ -247,6 +248,7 @@ def test_attend_split_is_bitwise(fp4):
             np.testing.assert_array_equal(np.asarray(want), np.asarray(b))
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "dtype,g", [(jnp.bfloat16, 1), (jnp.float8_e4m3fn, 2), ("fp4", 1), ("fp4", 2)]
 )
@@ -269,6 +271,7 @@ def test_shared_write_matches_full_write(dtype, g):
 
 
 # --------------------------------------- on: the Full layer's selection
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "dcp,g,dtype",
     [(2, 1, jnp.bfloat16), (2, 1, "fp4"), (4, 2, jnp.bfloat16), (8, 4, "fp4")],
@@ -347,6 +350,7 @@ print("OK")
 """
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("fp4", ["bf16", "fp4"])
 @pytest.mark.parametrize("path", ["small", "large"])
 def test_attend_and_merge_selection_programs(path, fp4):

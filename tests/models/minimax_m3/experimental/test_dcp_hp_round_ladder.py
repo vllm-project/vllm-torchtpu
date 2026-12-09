@@ -115,6 +115,7 @@ _E2E = textwrap.dedent(
 )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,nreq", [(4, 1), (8, 1), (4, 2)])
 def test_round_ladder_same_bits(dcp, nreq):
     r = subprocess.run(
@@ -201,6 +202,7 @@ _TRACE = textwrap.dedent(
 )
 
 
+@pytest.mark.nightly
 def test_round_ladder_trace_signature():
     r = subprocess.run(
         [sys.executable, "-c", _TRACE],

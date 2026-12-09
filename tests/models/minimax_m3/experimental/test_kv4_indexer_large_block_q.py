@@ -44,6 +44,7 @@ def test_large_block_q_selection(monkeypatch):
             msa_indexer.kv4_large_block_q(fp4, 8192, 512)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
 @pytest.mark.parametrize("wide", [72, 128])
 def test_candidates_bitwise(dcp, g, wide, monkeypatch):

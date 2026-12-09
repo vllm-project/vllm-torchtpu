@@ -150,6 +150,7 @@ CASES = (
 )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("case", range(len(CASES)))
 def test_levers_vs_oracle(case):
     G, T, wide, kw = CASES[case]
@@ -173,6 +174,7 @@ def test_levers_vs_oracle(case):
         assert lmax <= LSE_BOUNDS.get(spec, 3e-2), spec
 
 
+@pytest.mark.nightly
 def test_decode_ignores_levers():
     G, T = 2, 32
     args, sc = make(T, 5, G)

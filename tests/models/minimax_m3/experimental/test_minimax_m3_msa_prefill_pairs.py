@@ -146,6 +146,7 @@ def prefill_config(monkeypatch):
     return monkeypatch
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "num_heads,num_tokens,q_head_major", [(1, 300, True), (2, 200, False)]
 )
@@ -171,6 +172,7 @@ def test_pairs_match_reference_and_tile_kernel(
     np.testing.assert_allclose(lse[seen], tile_lse[seen], atol=2e-3)
 
 
+@pytest.mark.nightly
 def test_narrow_steps_keep_the_tiles(prefill_config):
     x = _inputs(1, 128, seed=4)
     jax.clear_caches()
@@ -183,6 +185,7 @@ def test_narrow_steps_keep_the_tiles(prefill_config):
     np.testing.assert_array_equal(lse, tile_lse)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("threshold", ["1", "1000"])
 def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     """The head-parallel calls' dispatch: page-major past the threshold, the
@@ -244,6 +247,7 @@ def test_pair_plan_orders_pages_and_local_pairs():
     np.testing.assert_array_equal(np.asarray(starts[0, : num_pages + 1]), [0, 2, 5, 6])
 
 
+@pytest.mark.nightly
 def test_pairs_need_max_free(prefill_config):
     """With the max-free softmax off the dispatch keeps the tiles; the kernel
     itself refuses."""

@@ -96,6 +96,7 @@ def _scores(args):
     ]
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize(
     "pages_per_seq, ctx",
@@ -116,6 +117,7 @@ def test_table_runs_match_reference(monkeypatch, packed, pages_per_seq, ctx):
         np.testing.assert_allclose(got, want, rtol=2e-6, atol=1e-5)
 
 
+@pytest.mark.nightly
 def test_table_runs_prefill_tiles(monkeypatch):
     """A 200-row request takes the large (prefill) tiles, with the whole
     table, beside decode tiles copying their runs. Those tiles scale the

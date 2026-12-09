@@ -46,6 +46,7 @@ def _shared(args, row0):
     return (*rest, view)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("max_free", [False, True], ids=["runmax", "maxfree"])
 def test_tiers_with_shared_scale_page(ad_config, max_free):
     ad_config.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, TIERS)
