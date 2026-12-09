@@ -958,6 +958,7 @@ class RaidenOffloadingManager(OffloadingManager):
                     return LookupResult.HIT_PENDING
                 all_local = False
                 remote_slices[sub_hash] = block
+                self._remote_lookup_hits = getattr(self, "_remote_lookup_hits", 0) + 1
                 continue
             return LookupResult.MISS
         if not all_local:
