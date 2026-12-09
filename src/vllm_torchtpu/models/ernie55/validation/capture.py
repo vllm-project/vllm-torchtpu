@@ -27,7 +27,7 @@ layer ``i``::
     MoE:  L{i}.moe.scores  L{i}.moe.topk_ids  L{i}.moe.topk_weights
           L{i}.moe.latent_in  L{i}.moe.routed_latent  L{i}.moe.routed_out
           L{i}.moe.shared_out
-    input_ids  positions  final.residual  final.hc_head  final.norm  logits
+    input_ids  positions  final.residual  final.hc_head  final.norm
 
 Rows are the runner's (possibly padded) token rows; ``positions`` tells them
 apart. Layer 0's ``in.residual`` is the embedding ``[T, H]``.
@@ -127,22 +127,17 @@ def install(model: nn.Module, settings: dict[str, Any]) -> None:
     backbone.norm.register_forward_pre_hook(
         lambda m, args: rec.put("final.hc_head", args[0])
     )
-    backbone.norm.register_forward_hook(lambda m, args, out: rec.put("final.norm", out))
     last = len(backbone.layers) - 1
     for i, layer in enumerate(backbone.layers):
         _hook_layer(rec, layer, i, captured=i in rec.layers, last=i == last)
 
-    compute_logits = model.compute_logits
-
-    @functools.wraps(compute_logits)
-    def _compute_logits(hidden_states: torch.Tensor):
-        logits = compute_logits(hidden_states)
-        if logits is not None:
-            rec.put("logits", logits)
+    def final_norm(m, args, out):
+        rec.put("final.norm", out)
+        # The last eager point of a forward: the runner computes logits in a
+        # compiled helper, even under enforce_eager.
         rec.finish()
-        return logits
 
-    model.compute_logits = _compute_logits  # type: ignore[method-assign]
+    backbone.norm.register_forward_hook(final_norm)
     logger.info(
         "ERNIE 5.5 capture: hooks installed (dir=%s, layers=%s, max_captures=%d)",
         rec.directory,
