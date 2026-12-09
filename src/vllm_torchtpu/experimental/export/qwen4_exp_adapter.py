@@ -112,9 +112,25 @@ _WHOLESTEP_MAX_ROWS = 64
 _T_VERIFY = 4
 
 
-def _mtp_loop_initial_seq_lens(cur_pos: torch.Tensor) -> torch.Tensor:
-    """KV length after step 0 at each request's last accepted position."""
-    return cur_pos.to(torch.int32) + 1
+def _mtp_loop_controls(
+    q_lens: torch.Tensor,
+    positions: torch.Tensor,
+    idx: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns ``(live, loop_starts, cur_pos, cur_seq)`` with idle slots masked.
+
+    Masking idle request slots (``q_len == 0``) keeps ``starts[r+1] == starts[r]``
+    and zeroes ``cur_pos`` / ``cur_seq`` so ``wholestep_qsa_writes`` never writes
+    garbage K/V into shared prefix block 0 for inactive rows.
+    """
+    ql = q_lens.to(torch.int32)
+    live = ql > 0
+    zero = torch.zeros(1, dtype=torch.int32, device=ql.device)
+    loop_starts = torch.cat([zero, torch.cumsum(live.to(torch.int32), dim=0)])
+    zeros = torch.zeros_like(ql)
+    cur_pos = torch.where(live, positions[idx].to(torch.int32), zeros)
+    cur_seq = torch.where(live, cur_pos + 1, zeros)
+    return live, loop_starts, cur_pos, cur_seq
 
 
 def is_qwen4_exp_model(model: Any) -> bool:
@@ -229,6 +245,27 @@ class _ForwardBranchProxy:
         return self._owner.export_config
 
     def forward(self, *args: Any, **kwargs: Any) -> tuple[Sequence[Any], ...]:
+        return self._fn(*args, **kwargs)
+
+
+class _DraftBranchProxy:
+    """Thin proxy presenting an alternate ``mtp_draft`` method to ``tpu_lowering``."""
+
+    def __init__(
+        self,
+        owner: Qwen4ExpExportableLLM,
+        fn: Callable[..., tuple[list[torch.Tensor], torch.Tensor]],
+    ) -> None:
+        self._owner = owner
+        self._fn = fn
+
+    @property
+    def export_config(self) -> api.TextOnlyLLMExportConfig:
+        return self._owner.export_config
+
+    def mtp_draft(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
         return self._fn(*args, **kwargs)
 
 
@@ -628,6 +665,46 @@ class Qwen4ExpExportableLLM:
             ],
         )
 
+    def draft_case_variants(
+        self, bucket_size: int
+    ) -> tuple[Callable[..., torch.Tensor], list[Any]] | None:
+        """Composes ``[layer_fallback, mk_draft]`` for small verify draft buckets."""
+        mk_max_rows = min(
+            _WHOLESTEP_MAX_ROWS, self._export_config.max_num_seqs * _T_VERIFY
+        )
+        if (
+            self._mk_draft is None
+            or bucket_size > mk_max_rows
+            or bucket_size % _T_VERIFY != 0
+        ):
+            return None
+        max_cap = self._export_config.max_model_len
+
+        def _selector(
+            _input_ids: torch.Tensor,
+            _positions: torch.Tensor,
+            kv_lens: torch.Tensor,
+            _block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            _req_dist: torch.Tensor,
+            *_extra: torch.Tensor,
+        ) -> torch.Tensor:
+            return qwen4_exp_pool.wholestep_eligible(
+                query_start_loc,
+                kv_lens,
+                bucket_size=bucket_size,
+                max_cap=max_cap,
+                t_verify=_T_VERIFY,
+            )
+
+        return (
+            _selector,
+            [
+                _DraftBranchProxy(self, self._mtp_draft_layers),
+                _DraftBranchProxy(self, self._mtp_draft_megakernel),
+            ],
+        )
+
     # ------------------------------------------------------------------ forward helpers
     def _build_attn_metadata(
         self,
@@ -985,6 +1062,16 @@ class Qwen4ExpExportableLLM:
         )
 
     # ------------------------------------------------------------------ MTP draft
+    def _mtp_draft_layers(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        return self._mtp_draft_impl(*args, use_mk=False, **kwargs)
+
+    def _mtp_draft_megakernel(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        return self._mtp_draft_impl(*args, use_mk=True, **kwargs)
+
     def mtp_draft(
         self,
         weights: Mapping[str, Any],
@@ -1001,6 +1088,37 @@ class Qwen4ExpExportableLLM:
         mamba_state_indices: Any = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         """Runs Qwen4Exp's MTP drafter over ``mtp_pool`` for ``k`` steps."""
+        return self._mtp_draft_impl(
+            weights,
+            kv_caches,
+            input_ids=input_ids,
+            positions=positions,
+            kv_lens=kv_lens,
+            block_tables=block_tables,
+            query_start_loc=query_start_loc,
+            req_dist=req_dist,
+            last_token_indices=last_token_indices,
+            aux_hidden_states=aux_hidden_states,
+            mamba_state_indices=mamba_state_indices,
+            use_mk=False,
+        )
+
+    def _mtp_draft_impl(
+        self,
+        weights: Mapping[str, Any],
+        kv_caches: Sequence[Any],
+        *,
+        input_ids: Any,
+        positions: Any,
+        kv_lens: Any,
+        block_tables: Any,
+        query_start_loc: Any,
+        req_dist: Any,
+        last_token_indices: Any,
+        aux_hidden_states: Any,
+        mamba_state_indices: Any = None,
+        use_mk: bool = False,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
         from vllm.forward_context import set_forward_context
 
         from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_draft import (
@@ -1068,7 +1186,8 @@ class Qwen4ExpExportableLLM:
         bucket_size = int(input_ids.shape[0])
         mk_max_rows = min(_WHOLESTEP_MAX_ROWS, cfg.max_num_seqs * _T_VERIFY)
         use_mk_draft = (
-            self._mk_draft is not None
+            use_mk
+            and self._mk_draft is not None
             and bucket_size <= mk_max_rows
             and bucket_size % STEP0_T == 0
         )
@@ -1077,9 +1196,8 @@ class Qwen4ExpExportableLLM:
 
         tokens: list[torch.Tensor] = []
         idx = last_token_indices.to(torch.int64).clamp(0, bucket_size - 1)
-        loop_starts = torch.arange(
-            cfg.max_num_seqs + 1, dtype=torch.int32, device=positions.device
-        )
+        live, loop_starts, cur_pos, cur_seq = _mtp_loop_controls(q_lens, positions, idx)
+        zeros = torch.zeros_like(cur_pos)
         with (
             _bind_all_weights(self._model, target_weights),
             _bind_all_weights(mtp, mtp_weights),
@@ -1097,11 +1215,9 @@ class Qwen4ExpExportableLLM:
                 tok = tok0[idx].to(torch.int32)
                 tokens.append(tok)
                 cur_h = carry0[idx]
-                cur_pos = positions[idx]
-                cur_seq = _mtp_loop_initial_seq_lens(cur_pos)
                 for _ in range(1, k):
-                    cur_pos = cur_pos + 1
-                    cur_seq = cur_seq + 1
+                    cur_pos = torch.where(live, cur_pos + 1, zeros)
+                    cur_seq = torch.where(live, cur_seq + 1, zeros)
                     cur_h, tok = mtp.mk_draft_step(
                         tok,
                         cur_pos,
@@ -1118,11 +1234,9 @@ class Qwen4ExpExportableLLM:
                 tok = greedy_draft_token(mtp, last_h[idx]).to(torch.int32)
                 tokens.append(tok)
                 cur_h = carry_h[idx]
-                cur_pos = positions[idx]
-                cur_seq = _mtp_loop_initial_seq_lens(cur_pos)
                 for step_i in range(1, k):
-                    cur_pos = cur_pos + 1
-                    cur_seq = cur_seq + 1
+                    cur_pos = torch.where(live, cur_pos + 1, zeros)
+                    cur_seq = torch.where(live, cur_seq + 1, zeros)
                     attn_md[mtp_attn.prefix] = AttentionMetadata(
                         input_positions=cur_pos,
                         query_start_loc=loop_starts,

@@ -823,20 +823,24 @@ def _draft_params(
     state_specs = list(getattr(model, drafter.states_fn)())
     read: set[int] = set()
     num_user = 0
+    case_fn = getattr(model, "draft_case_variants", None)
     for bucket in dict.fromkeys((min(cfg.token_buckets), max(cfg.token_buckets))):
         user_inputs = _draft_user_inputs(model, bucket)
         num_user = len(user_inputs)
-        mlir_text = tpu_lowering.lower_torch_draft_to_mlir(
-            model,
-            draft_fn=drafter.draft_fn,
-            user_inputs=user_inputs,
-            weight_names=names,
-            params_map=norm_params,
-            state_specs=state_specs,
-            intermediates=_draft_intermediates(model, drafter, bucket),
-            bucket_size=bucket,
-        )
-        read |= _main_args_read(mlir_text)
+        case_spec = case_fn(bucket) if callable(case_fn) else None
+        targets = case_spec[1] if case_spec is not None else [model]
+        for target in targets:
+            mlir_text = tpu_lowering.lower_torch_draft_to_mlir(
+                target,
+                draft_fn=drafter.draft_fn,
+                user_inputs=user_inputs,
+                weight_names=names,
+                params_map=norm_params,
+                state_specs=state_specs,
+                intermediates=_draft_intermediates(model, drafter, bucket),
+                bucket_size=bucket,
+            )
+            read |= _main_args_read(mlir_text)
     names = [n for i, n in enumerate(names) if num_user + i in read]
     return {n: own[n] for n in names if n in own}, names
 
@@ -1243,7 +1247,46 @@ def _export_draft(
             weight_reshapes=reshapes,
         )
         counts = draft_slot_counts(bucket_size, cfg.max_num_seqs)
-        if not slot_variants:
+        case_fn = getattr(model, "draft_case_variants", None)
+        case_spec = case_fn(bucket_size) if callable(case_fn) else None
+        if case_spec is not None:
+            selector_fn, branch_models = case_spec
+            branch_mlirs = [
+                tpu_lowering.lower_torch_draft_to_mlir(
+                    branch_model,
+                    draft_fn=drafter.draft_fn,
+                    user_inputs=user_inputs,
+                    weight_names=draft_weight_names,
+                    params_map=lowered,
+                    state_specs=state_specs,
+                    intermediates=intermediates,
+                    bucket_size=bucket_size,
+                    weight_reshapes=reshapes,
+                )
+                for branch_model in branch_models
+            ]
+            sel_specs = [
+                api.ShapeDtypeStruct((s,) if isinstance(s, int) else tuple(s), "i32")
+                for _, s in user_inputs
+            ]
+            sel_mlir = tpu_lowering.lower_torch_callable_to_mlir(
+                selector_fn,
+                sel_specs,
+                module_name=f"draft_bucket{bucket_size}_selector",
+            )
+            mlir = case_compose.compose_by_selector(
+                branch_mlirs,
+                sel_mlir,
+                selector_args=tuple(range(len(user_inputs))),
+            )
+            mlir = re.sub(
+                r"^module @[\w.$-]+",
+                f"module @draft_bucket{bucket_size}",
+                mlir,
+                count=1,
+                flags=re.M,
+            )
+        elif not slot_variants:
             mlir = lower()
         elif len(counts) == 1:
             mlir = lower(draft_slots=counts[0])

@@ -332,11 +332,90 @@ def test_draft_user_inputs_passes_mamba_state_indices_when_accepted() -> None:
 
 def test_mtp_draft_loop_seq_lens_uses_accepted_position_after_reject() -> None:
     from vllm_torchtpu.experimental.export.qwen4_exp_adapter import (
-        _mtp_loop_initial_seq_lens,
+        _mtp_loop_controls,
     )
 
-    # Req 0: kv_lens=100, verified 4 tokens [100,101,102,103], accepted 1 -> idx=0, cur_pos=100.
-    # Req 1: kv_lens=50, verified 4 tokens [50,51,52,53], accepted all 4 -> idx=7, cur_pos=53.
-    cur_pos = torch.tensor([100, 53], dtype=torch.int32)
-    seq_lens = _mtp_loop_initial_seq_lens(cur_pos)
-    assert seq_lens.tolist() == [101, 54]
+    # Req 0: kv_lens=100, verified 4 tokens [100..103], accepted 1 -> idx=0, cur_pos=100.
+    # Req 1: kv_lens=50, verified 4 tokens [50..53], accepted all 4 -> idx=7, cur_pos=53.
+    # Idle slots 2, 3: q_len=0, spec_draft_inputs sets idx=7 (end - 1 = 7).
+    q_lens = torch.tensor([4, 4, 0, 0], dtype=torch.int32)
+    positions = torch.tensor([100, 101, 102, 103, 50, 51, 52, 53], dtype=torch.int32)
+    idx = torch.tensor([0, 7, 7, 7], dtype=torch.int64)
+    live, loop_starts, cur_pos, cur_seq = _mtp_loop_controls(q_lens, positions, idx)
+    assert live.tolist() == [True, True, False, False]
+    assert loop_starts.tolist() == [0, 1, 2, 2, 2]
+    assert cur_pos.tolist() == [100, 53, 0, 0]
+    assert cur_seq.tolist() == [101, 54, 0, 0]
+
+
+def test_draft_case_variants_composes_mk_and_fallback(monkeypatch) -> None:
+    from vllm_torchtpu.experimental.export import (
+        api,
+        case_compose,
+        exporter,
+        tpu_lowering,
+    )
+
+    class _DraftCaseModel:
+        def __init__(self) -> None:
+            self.export_config = api.TextOnlyLLMExportConfig(
+                model_name="fake",
+                hidden_size=8,
+                vocab_size=16,
+                num_layers=2,
+                block_size=128,
+                num_blocks=64,
+                max_num_seqs=4,
+                max_model_len=256,
+                token_buckets=(4,),
+                req_buckets=(4,),
+                speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+            )
+
+        def mtp_abstract_states(self):
+            return [api.ShapeDtypeStruct((64, 1), "bf16")]
+
+        def mtp_draft(self, *args, **kwargs):
+            del args, kwargs
+
+        def draft_case_variants(self, bucket_size: int):
+            if bucket_size <= 32:
+                return (lambda *a: None, ["draft_layers", "draft_mk"])
+            return None
+
+    lowered_targets = []
+    composed = []
+
+    def _fake_lower_draft(target, **_kw):
+        lowered_targets.append(target)
+        return "module @branch { func.func public @main() -> () { return } }\n"
+
+    def _fake_lower_sel(fn, specs, *, module_name):
+        del fn, specs, module_name
+        return "module @sel { func.func public @main() -> () { return } }\n"
+
+    def _fake_compose(branches, sel, *, selector_args):
+        composed.append((len(branches), selector_args))
+        return "module @composed { func.func public @main() -> () { return } }\n"
+
+    monkeypatch.setattr(tpu_lowering, "lower_torch_draft_to_mlir", _fake_lower_draft)
+    monkeypatch.setattr(tpu_lowering, "lower_torch_callable_to_mlir", _fake_lower_sel)
+    monkeypatch.setattr(case_compose, "compose_by_selector", _fake_compose)
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        exporter._export_draft(
+            _DraftCaseModel(),
+            exporter._DRAFTERS["mtp"],
+            params_map={},
+            layouts={},
+            weight_slots={},
+            target_dir=tmp,
+            subdir="",
+            draft_weight_names=[],
+            first_state_index=1,
+            constants=frozenset(),
+        )
+    assert lowered_targets == ["draft_layers", "draft_mk"]
+    assert len(composed) == 1
