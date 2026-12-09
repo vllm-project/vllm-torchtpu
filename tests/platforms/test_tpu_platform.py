@@ -614,9 +614,12 @@ class TestTpuPlatform:
         "backend_name,method,env_layout,preset,expected",
         [
             ("CUSTOM", "mtp", None, None, "LBHNC"),
-            # An explicit env layout and a layout already on CacheConfig win.
+            # An explicit env layout and a layout already on CacheConfig win,
+            # and an explicit LBHNC does not log the preference.
             ("CUSTOM", "mtp", "NHD", None, "LBNHC"),
             ("CUSTOM", "mtp", None, "LBNHC", "LBNHC"),
+            ("CUSTOM", "mtp", "HND", None, "LBHNC"),
+            ("CUSTOM", "mtp", None, "LBHNC", "LBHNC"),
             ("CUSTOM", "ngram", None, None, "LBNHC"),
             ("CUSTOM", "ngram", "HND", None, "LBHNC"),
             # FLASH_ATTN allocates only HEAD_ALONG_SUBLANE pages.
@@ -678,7 +681,7 @@ class TestTpuPlatform:
 
     @staticmethod
     def _spec_layout_config(**overrides):
-        """Qwen3.5 MTP K=3 at TP8 on hd256 attention."""
+        """MTP K=3 at TP8 on a dense (non-hybrid) model with hd256 attention."""
 
         def model(layer_head_sizes, use_mla=False, is_hybrid=False, arch=None):
             arch_config = MagicMock(total_num_hidden_layers=len(layer_head_sizes))
