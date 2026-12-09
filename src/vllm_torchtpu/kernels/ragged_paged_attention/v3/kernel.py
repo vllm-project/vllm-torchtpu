@@ -1610,8 +1610,13 @@ def get_default_block_sizes(
     pages_per_seq,
     *,
     case: RpaCase = RpaCase.MIXED,
+    sliding_window: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
+
+    With a sliding window, the KV block is capped at the window (rounded up to
+    a page): queries skip whole blocks before their window, so a block much
+    longer than the window reads KV no query attends to.
 
     Note the default block sizes are not necessarily optimal.
     """
@@ -1654,6 +1659,12 @@ def get_default_block_sizes(
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
         case _:
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
+
+    if sliding_window is not None:
+        bkv_sz = min(bkv_sz, align_to(sliding_window, page_size))
+        if bkv_sz % align_to(bkv_csz, page_size):
+            # The compute chunks must tile the fetched block.
+            bkv_csz = bkv_sz
 
     # The query compute block should never exceed the query fetch block.
     bq_csz = min(bq_csz, bq_sz)
@@ -2020,6 +2031,7 @@ def ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                sliding_window=sliding_window,
             )
         return {
             "bq_sz": block_sizes[0],
