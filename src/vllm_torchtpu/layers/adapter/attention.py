@@ -1647,7 +1647,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         bounds the KV blocks the kernel schedules for each q block, and the
         kernel sizes the schedule for that bound (`worst_case_schedule_chunks`,
         warning when traced if it is past the cap), so the count would refuse
-        steps the kernel runs."""
+        steps the kernel runs.
+
+        A non-causal layer (use_causal_mask False, as a DFlash or DSpark
+        draft layer sets) is checked: its query blocks each attend to every
+        KV block of the sequence, and the runner counts its steps that way."""
         other_kernel = (
             self._pcp_streaming
             or self.dcp_world_size > 1
