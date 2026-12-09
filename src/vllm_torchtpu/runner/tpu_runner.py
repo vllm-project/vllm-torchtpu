@@ -6636,6 +6636,12 @@ class TPUModelRunner(GPUModelRunner):
                     self.model.lm_head, envs.TPU_LM_HEAD_E4M3_DUMP
                 )
 
+        # After the drafter (shared LM head) and the e4m3 head, which it yields to.
+        if envs.TPU_LM_HEAD_PALLAS_MAX_ROWS:
+            from vllm_torchtpu.layers.adapter import lm_head_pallas
+
+            lm_head_pallas.arm(self.model, getattr(self.drafter, "draft_model", None))
+
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
             from vllm_torchtpu.layers.adapter.fused_moe_decode import arm_runner_models

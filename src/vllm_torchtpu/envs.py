@@ -352,6 +352,7 @@ if TYPE_CHECKING:
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
+    TPU_LM_HEAD_PALLAS_MAX_ROWS: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -2504,6 +2505,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for this many decode steps, the LM head inputs under
     # $CDK_OUTPUT_DIR/lm_head_dump. 0 = off.
     "TPU_LM_HEAD_E4M3_DUMP": env_nonnegative_int("TPU_LM_HEAD_E4M3_DUMP", 0),
+    # bf16 LM head (shared with the draft) calls of at most this many rows run
+    # as one Pallas call streaming the weight in vocab tiles
+    # (`layers.adapter.lm_head_pallas`): the weight-bound decode logits (verify
+    # and draft) read the 307 MB shard nearer the HBM rate than XLA's fusion.
+    # Same precision (bf16 x bf16, f32 accumulation). 0 = off.
+    "TPU_LM_HEAD_PALLAS_MAX_ROWS": env_nonnegative_int("TPU_LM_HEAD_PALLAS_MAX_ROWS", 0),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
