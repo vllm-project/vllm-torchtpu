@@ -279,6 +279,19 @@ def _hier_table(mesh, n: int, hidden: int) -> np.ndarray | None:
         return None
 
 
+def _qar_table(mesh, n: int) -> np.ndarray | None:
+    """qar_all_reduce's layout table when the mesh is 4 chips x 2 cores, else
+    None (TPU_TP_QAR_MIN_TOKENS unused, the other paths stay)."""
+    if n != 8:
+        logger.warning("qar_all_reduce: not armed: %d ranks", n)
+        return None
+    try:
+        return qar.layout_table(_qar_devices(mesh))
+    except ValueError as e:
+        logger.warning("qar_all_reduce: not armed: %s", e)
+        return None
+
+
 def _make_op(
     mesh,
     max_bytes: int,
@@ -702,6 +715,8 @@ def arm(hidden: int, device: torch.device) -> bool:
                 [round(r["rel"], 5) for r in seen],
             )
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
+    if qar_min_rows > 0 and _qar_table(mesh, n) is None:
+        qar_min_rows = 0
     if qar_min_rows > 0:
         op = _make_op(
             mesh,
