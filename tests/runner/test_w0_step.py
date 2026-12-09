@@ -3,6 +3,7 @@
 shadow and read-back schedule and the step routing (runner/w0_step.py,
 runner/w0_tables.py, runner/w0_check.py)."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -225,13 +226,30 @@ def _w0(mode="serve", schedule=None):
 
 
 def test_override_on_eligible_steps_only(monkeypatch):
+    """The 256-row bucket for an eligible step: in serve mode's serving phase
+    only for a step the core flagged (an unflagged one is stock's, in its own
+    bucket), in warm-up and in shadow mode for every eligible step; never for
+    a step of fewer requests than ``min_live``."""
     monkeypatch.setattr(w0_step, "debug_hooks_on", lambda: [])
     w = _w0()
     r, s = _runner(40)
+    s.w0 = SERVE
     w.decide(r, s, 1)
     assert r._dp_target_bucket == 256 and r._w0_e_step is True
     assert w.pending.kind == "E" and w.pending.phase == "serving"
+    assert w.pending.flag == SERVE and w.last == (1, False)
+    r, s = _runner(40)
+    w.decide(r, s, 1)
+    assert r._dp_target_bucket is None and r._w0_e_step is False
+    assert w.pending.kind == "E" and w.pending.flag is None
+    for mode, warm in (("shadow", True), ("serve", False)):
+        w = _w0(mode)
+        r, s = _runner(40, warm=warm)
+        w.decide(r, s, 1)
+        assert r._dp_target_bucket == 256 and r._w0_e_step is True, mode
+    w = _w0()
     r, s = _runner(20)
+    s.w0 = SERVE
     w.decide(r, s, 1)
     assert r._dp_target_bucket is None and r._w0_e_step is False
     assert w.pending.kind == "stock" and w.pending.reason == "low_rows"
@@ -249,8 +267,12 @@ def test_override_needs_the_object_active(monkeypatch):
 # Routing ---------------------------------------------------------------------------
 
 
-def _route(w, reqs=40, rows=256, phase="serving"):
-    w.pending = w0_step.Pending("E", None, reqs, phase, [100] * reqs)
+# A serving step the engine core flagged "serve" (serve mode, core/w0_core.py).
+SERVE = ("serve", 1, 64)
+
+
+def _route(w, reqs=40, rows=256, phase="serving", flag=None):
+    w.pending = w0_step.Pending("E", None, reqs, phase, [100] * reqs, flag=flag)
     runner = SimpleNamespace(max_num_tokens=256)
     return w.try_forward(
         runner, torch.zeros(rows, dtype=torch.int32), torch.zeros(rows), None, None, {}
@@ -274,44 +296,50 @@ def test_shadow_mode_runs_the_program_only_on_shadow_steps(monkeypatch):
     assert w.counts["serving"]["stock:not_shadow"] == 5
 
 
-def test_serve_mode_serves_the_returned_rows_and_reads_back(monkeypatch):
+def test_serve_mode_serves_the_returned_rows_without_a_read_back(monkeypatch):
+    """Serve mode: the core's flags decide (a "shadow" step, then "serve"
+    steps); a served step hands the tail the program's own returned rows,
+    writes the engine's sink with no plant and no host operand, pushes
+    nothing to the watch and reads nothing back (S2); its gathered summary
+    is kept for rank 0's report. An unflagged step is stock's."""
     w = _w0("serve", Schedule(first=1, every=0, readback=2))
     w.sink = "sink"
     w.plant_off = "off"
     seen, rb = [], []
     monkeypatch.setattr(w, "_shadow_step", lambda *a: ("m", "s"), raising=False)
 
-    def step(i, p, kw, plant, sk, host):
-        seen.append((plant, sk, host))
+    def step(i, p, kw, plant, sk, host_pack=None):
+        seen.append((plant, sk, host_pack))
         n = len(seen)
-        return (f"mixed{n}", f"streams{n}", "x", "sel")
+        return (f"mixed{n}", f"streams{n}", "x", "sel", f"summary{n}")
 
     monkeypatch.setattr(w, "_step", step, raising=False)
     monkeypatch.setattr(
         w, "_readback_before", lambda kw: rb.append("b") or ("p", "c"), raising=False
     )
-    monkeypatch.setattr(
-        w, "_readback_after", lambda p, c, d: rb.append("a"), raising=False
-    )
-    outs = [_route(w) for _ in range(5)]
+    flags = [("shadow", 1, 64)] + [("serve", n, 64) for n in (2, 3, 4, 5)]
+    outs = [_route(w, flag=f) for f in flags]
     assert outs[0] == (True, ("m", "s"))  # the shadow step
-    # Each served step hands the tail the program's own returned rows.
     assert [o[1] for o in outs[1:]] == [
         (f"mixed{n}", f"streams{n}") for n in (1, 2, 3, 4)
     ]
-    # Served steps write the engine's sink, never with a plant.
     assert seen == [("off", "sink", None)] * 4
-    # Read-back on served steps 2 and 4.
-    assert rb == ["b", "a", "b", "a"] and w.served == 4
+    assert rb == [] and not w.watch.pending and w.served == 4
+    assert w.program_steps == 4 and w.summary == "summary4" and w.last == (5, True)
+    assert _route(w) == (False, None)
+    assert w.counts["serving"] == {"shadow": 1, "served": 4, "stock:core": 1}
 
 
 def test_routing_declines_other_buckets_and_differing_hashes(monkeypatch):
+    """A flagged step every rank leaves to stock at a check of shared inputs
+    or agreed state: another bucket, differing hashes (rank 0 reports it did
+    not run)."""
     w = _w0("serve")
-    assert _route(w, rows=192) == (False, None)
-    assert w.counts["serving"]["stock:bucket"] == 1
+    assert _route(w, rows=192, flag=SERVE) == (False, None)
+    assert w.counts["serving"]["stock:bucket"] == 1 and w.last == (1, False)
     w.hash_state = "differ"
     w.schedule = Schedule(first=0, every=0)
-    assert _route(w) == (False, None)
+    assert _route(w, flag=SERVE) == (False, None)
     assert w.counts["serving"]["stock:hash_differ"] == 1
 
 
@@ -635,27 +663,44 @@ def test_rowfinite_read_on_every_rank_named_on_rank_0():
     assert [(a[4], a[5]) for a in pushed] == [("META", "FIN")] * 4
 
 
-def test_serve_mode_disarms_after_a_refusal_flag_step(monkeypatch):
+def _summary(meta: torch.Tensor, live_rows: int = 160) -> torch.Tensor:
+    """One rank's gathered summary ([1, 16]) of a served step over ``meta``."""
+    fin = torch.zeros(256, 128, dtype=torch.int32)
+    fin[:live_rows, 1] = 1
+    lr = torch.tensor([live_rows], dtype=torch.int32)
+    plant = torch.zeros(4, dtype=torch.int32)
+    return w0_step.serve_summary(
+        meta, fin, torch.ones(256, 8), lr, plant, w0_check.FinLive(1, "live_mask")
+    )[None]
+
+
+def test_serve_mode_reports_a_refusal_flag_step(monkeypatch):
+    """Serve mode: rows dropped at a cap on a served step reach rank 0's
+    report as that step's fault (the core fails its requests and turns W0
+    off); the ranks do not disarm on their own, so the next flagged step
+    still enters."""
     w = _w0("serve", Schedule(first=0, every=0, readback=0))
-    w.watch.refusal = w0_check.CapRefusal(dropped_lane=w0_check.META_OVERCAP)
+    w.watch.refusal = w0_check.CapRefusal(dropped_lane=w0_check.META_DROPPED)
     w.sink = "sink"
     w.plant_off = "off"
-    w.other_roles = ["meta", "rowfinite"]
+    w.summary_order = (0,)
     flags = [0, 1, 0]
 
-    def step(i, p, kw, plant, sk, host):
+    def step(i, p, kw, plant, sk, host_pack=None):
         meta = torch.zeros(8, dtype=torch.int32)
         meta[:2] = torch.tensor([10, 100])
-        meta[w0_check.META_OVERCAP] = flags.pop(0)
-        return ("m", "s", "x", "sel", meta, torch.zeros(256, dtype=torch.int32))
+        meta[w0_check.META_DROPPED] = flags.pop(0)
+        return ("m", "s", "x", "sel", _summary(meta))
 
     monkeypatch.setattr(w, "_step", step, raising=False)
-    outs = [_route(w)[0] for _ in range(3)]
-    # The second step set the flag; the third runs stock and so do the rest.
-    assert outs == [True, True, False]
-    assert w.watch.overcap_steps == 1 and "step 2" in w.watch.disarmed
-    assert w.counts["serving"]["stock:disarmed"] == 1
-    assert _route(w)[0] is False
+    runner = SimpleNamespace(max_num_tokens=256, warmup_done=True)
+    reps = []
+    for n in (1, 2, 3):
+        assert _route(w, flag=("serve", n, 64))[0] is True
+        reps.append(w.take_report(runner).finish())
+    assert [r.faults for r in reps] == [{}, {0: "dropped"}, {}]
+    assert [r.seq for r in reps] == [1, 2, 3] and all(r.ran for r in reps)
+    assert w.watch.overcap_steps == 1 and w.watch.disarmed is None
 
 
 def test_serve_refused_without_the_overcap_and_rowfinite_outputs():
@@ -1764,49 +1809,48 @@ def test_reset_flags_from_the_sidecar_and_the_arm_check():
         w.check_reset_flags("after warm-up")
 
 
-def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
-    """Flash Ruling 167 L798 addition 1: after a device error in a W0 call the
-    step goes to stock, and every later step too, in warm-up as in serving
-    (Flash Ruling 193 L902); under ``strict`` the error reaches the caller."""
-    w = _w0("serve", Schedule(first=0, every=0, readback=0))
-    w.sink = "sink"
-    w.plant_off = "off"
+def test_device_error_in_a_w0_call_disarms_in_warmup_and_raises_when_served(
+    tmp_path, monkeypatch
+):
+    """Flash Ruling 167 L798 addition 1 in warm-up: after a device error in a
+    W0 call the step goes to stock, and every later step too; under
+    ``strict`` the error reaches the caller. A served step under serve mode
+    cannot stand down on one rank (its peers are in the program's
+    collectives): the error leaves this rank's marker and raises (Flash
+    Ruling 211 L976), strict or not."""
+    monkeypatch.setenv("VLLM_TPU_W0_MARKER_DIR", str(tmp_path))
 
-    def fail(*a):
+    def fail(*a, **k):
         raise RuntimeError("TPU halted")
 
-    w._step = fail
-    assert _route(w) == (False, None)
+    def made(strict=0):
+        w = _w0("serve", Schedule(first=0, every=0, readback=0, strict=strict))
+        w.sink = "sink"
+        w.plant_off = "off"
+        w._step = fail
+        w._readback_before = lambda kw: ("p", "c")
+        w.program = SimpleNamespace(spec=SimpleNamespace(export_key="k"))
+        # The warm-up's odd eligible steps are served program steps.
+        w.eligible["warmup"] = 1
+        return w
+
+    w = made()
+    assert _route(w, phase="warmup") == (False, None)
     assert w.watch.dead and "TPU halted" in w.watch.disarmed
-    assert w.counts["serving"]["stock:device_error"] == 1
-    # The next step's entry agreement keeps every rank out for the process.
-    assert _route(w) == (False, None)
-    assert w.counts["serving"]["stock:disarmed"] == 1
-    assert w.entry_off == "refused before entry: rank 0 disarmed"
-    assert _route(w) == (False, None)
-    assert w.counts["serving"]["stock:disarmed"] == 2 and w.entry_agreements == 2
+    assert w.counts["warmup"]["stock:device_error"] == 1
     assert w.refusals == {"step_error": 1}
-    w2 = _w0("serve", Schedule(first=0, every=0, readback=0))
-    w2.sink = "sink"
-    w2.plant_off = "off"
-    w2._step = fail
-    w2._readback_before = lambda kw: ("p", "c")
-    # The warm-up's odd eligible steps are served program steps.
-    w2.eligible["warmup"] = 1
-    assert _route(w2, phase="warmup") == (False, None)
-    assert w2.watch.dead and w2.counts["warmup"]["stock:device_error"] == 1
-    for phase in ("warmup", "serving"):
-        w3 = _w0("serve", Schedule(first=0, every=0, readback=0, strict=1))
-        w3.sink = "sink"
-        w3.plant_off = "off"
-        w3._step = fail
-        w3._readback_before = lambda kw: ("p", "c")
-        w3.eligible["warmup"] = 1
+    w3 = made(strict=1)
+    with pytest.raises(RuntimeError, match="TPU halted"):
+        _route(w3, phase="warmup")
+    assert w3.strict_error.endswith("step_error at warmup: RuntimeError: TPU halted")
+    for strict in (0, 1):
+        w2 = made(strict)
         with pytest.raises(RuntimeError, match="TPU halted"):
-            _route(w3, phase=phase)
-        assert w3.strict_error.endswith(
-            "step_error at " + phase + ": RuntimeError: TPU halted"
-        )
+            _route(w2, flag=SERVE)
+        assert not w2.watch.dead and w2.refusals == {}
+        body = json.loads((tmp_path / "w0-marker-k-r-1.json").read_text())
+        assert body["class"] == "serve_error" and body["step"] == 1
+        assert body["error"] == "RuntimeError: TPU halted"
 
 
 def test_timeout_lane_from_the_sidecar_and_the_watch():
@@ -1849,33 +1893,28 @@ def _meta(timeouts: int, lane: int = 4) -> torch.Tensor:
     return meta
 
 
-def test_planted_timeout_count_disarms_on_the_first_armed_step(monkeypatch):
-    """Flash Ruling 190 L887: the timeout lane is sticky from W0's bind; a
-    planted non-zero words[timeout_lane] on the first armed step disarms W0,
-    the next step runs stock, and the TIMEOUT line says the count is since
-    bind."""
+def test_planted_timeout_count_faults_the_first_served_step(monkeypatch):
+    """Flash Ruling 190 L887 under serve mode: the timeout lane is sticky from
+    W0's bind; a non-zero words[timeout_lane] on a served step is that step's
+    fault in rank 0's report, the line says the count is since bind, and the
+    ranks do not disarm on their own (the core turns W0 off)."""
     w = _w0("serve", Schedule(first=0, every=0, readback=0))
     w.watch.timeout_lane = 4
     w.sink = "sink"
     w.plant_off = "off"
-    w.other_roles = ["meta"]
-    warn = []
-    monkeypatch.setattr(
-        w0_step.logger, "warning", lambda fmt, *a: warn.append(fmt % a), raising=False
-    )
+    w.summary_order = (0,)
     monkeypatch.setattr(
         w,
         "_step",
-        lambda *a: ("m", "s", "x", "sel", _meta(3)),
+        lambda *a, **k: ("m", "s", "x", "sel", _summary(_meta(3)[0])),
         raising=False,
     )
-    assert _route(w)[0] is True
-    assert _route(w)[0] is False
-    assert w.counts["serving"] == {"served": 1, "stock:disarmed": 1}
-    assert w.watch.timeout_steps == 1 and w.watch.last_timeout == 3
-    assert w.watch.disarmed == "timed-out polls at serving step 1: 3 since bind"
-    (line,) = [x for x in warn if "TIMEOUT" in x]
-    assert "3 hand-off polls reached their trip limit since W0's bind (meta[4]" in line
+    assert _route(w, flag=SERVE)[0] is True
+    rep = w.take_report(SimpleNamespace(warmup_done=True)).finish()
+    assert rep.faults == {0: "timeout"} and w.watch.timeout_steps == 1
+    (line,) = [x for x in rep.lines if "timeout" in x]
+    assert line == "SERVED FAULT step 1: rank 0 timeout: 3 timed-out polls since bind"
+    assert w.watch.disarmed is None and w.counts["serving"] == {"served": 1}
 
 
 def test_warmup_refuses_to_arm_on_a_timeout_left_by_a_clean_call(monkeypatch):
@@ -2075,7 +2114,9 @@ def test_gate5_declines_w0_on_every_rank_when_a_rank_traces_another_graph(
                 rank_order=tuple(range(8)),
             )
             w.log_hash()
-            served, _ = _route(w)
+            w.sink, w.plant_off = "sink", "off"
+            w._step = lambda *a, **k: ("m", "s", "x", "sel", None)
+            served, _ = _route(w, flag=SERVE)
             states.append((w.hash_state, served, dict(w.counts["serving"])))
         return states
 
@@ -2459,26 +2500,36 @@ def test_refusals_at_warmup_end_disarm_unless_strict(monkeypatch):
         assert hashed == []
 
 
-def test_serving_refusals_disarm_unless_strict(monkeypatch):
-    """Flash Ruling 193 L902 in serving: timed-out polls read by the drain and
-    a dry run over its bound disarm W0, counted, with stock serving; under
-    ``strict`` each raises to the runner."""
+def test_refusals_disarm_unless_strict(monkeypatch):
+    """Flash Ruling 193 L902: timed-out polls read by the drain (at a warm-up
+    served step's next entry; a served step under serve mode reports them
+    instead) and a serving shadow step's dry run over its bound disarm W0,
+    counted, with stock serving; under ``strict`` each raises to the
+    runner."""
     for strict in (0, 1):
         w = _w0("serve", Schedule(first=0, every=0, readback=0, strict=strict))
         w.watch.timeout_lane = 4
         w.sink = "sink"
         w.plant_off = "off"
         w.other_roles = ["meta"]
+        w._readback_before = lambda kw: (
+            torch.tensor([7], dtype=torch.int32),
+            torch.zeros((1, 2), dtype=torch.long),
+        )
+        w.pool = None
+        w.checksum_program = lambda pool, pages: torch.zeros((1, 2), dtype=torch.long)
         monkeypatch.setattr(
             w, "_step", lambda *a: ("m", "s", "x", "sel", _meta(3)), raising=False
         )
-        assert _route(w)[0] is True
+        w.eligible["warmup"] = 1
+        assert _route(w, phase="warmup")[0] is True
+        w.eligible["warmup"] = 1
         if strict:
             with pytest.raises(RuntimeError, match="strict, refusal watch: timed-out"):
-                _route(w)
+                _route(w, phase="warmup")
         else:
-            assert _route(w) == (False, None)
-            assert w.counts["serving"] == {"served": 1, "stock:disarmed": 1}
+            assert _route(w, phase="warmup") == (False, None)
+            assert w.counts["warmup"] == {"served": 1, "stock:disarmed": 1}
         assert w.refusals == {"watch": 1}
         d = _w0("shadow", Schedule(strict=strict))
         d.watch = w0_check.StepWatch(dry_bound_ms=50.0)
@@ -2547,7 +2598,7 @@ def test_gate5_declines_on_a_rank_with_its_own_compile(tmp_path, monkeypatch):
     own = linked[:5] + [{"artifact_0": "64:9"}] + linked[6:]
     for w in run(own):
         assert w.hash_state == "differ" and w.refusals == {"gate5": 1}
-        assert _route(w) == (False, None)
+        assert _route(w, flag=SERVE) == (False, None)
         assert w.counts["serving"] == {"stock:hash_differ": 1}
     with pytest.raises(
         RuntimeError, match=r"strict, refusal gate5: gate 5: ranks \[5\]"

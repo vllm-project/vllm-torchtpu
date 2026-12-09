@@ -2503,6 +2503,7 @@ class W0:
         if flag is None:
             self._count(d.phase, "stock:core" if d.kind == "E" else f"stock:{d.reason}")
             return False, None
+        self.last = (flag[1], False)
         why = (
             f"stock:{d.reason}"
             if d.kind != "E"
