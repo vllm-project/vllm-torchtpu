@@ -33,6 +33,7 @@ from vllm.config import (
 from vllm.distributed import parallel_state
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_torchtpu.dtype_utils import to_torch_dtype
 from vllm_torchtpu.models.qwen4_exp import config as qwen4_config_mod
 from vllm_torchtpu.models.qwen4_exp.adapter import dense_attn as dense_attn_mod
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
@@ -368,9 +369,14 @@ def _build_qwen4_attn(
     monkeypatch.setattr(
         attn_mod, "batched_rpa_supports_quantize_p", lambda: quantize_p_supported
     )
-    monkeypatch.setattr(
-        attn_mod, "load_batched_rpa_op", lambda: (lambda *_a, **_kw: None)
-    )
+    preload_calls = 0
+
+    def _stub_load_op() -> object:
+        nonlocal preload_calls
+        preload_calls += 1
+        return lambda *_a, **_kw: None
+
+    monkeypatch.setattr(attn_mod, "load_batched_rpa_op", _stub_load_op)
     for mod in (parallel_state, vllm_linear, vllm_parameter, attn_mod):
         if hasattr(mod, "get_tensor_model_parallel_rank"):
             monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
@@ -424,6 +430,7 @@ def _build_qwen4_attn(
         finally:
             vllm_rope._ROPE_DICT.clear()
             torch.set_default_dtype(torch.float32)
+    assert preload_calls == (1 if layer.plan.core_attn is CoreAttn.BATCHED_RPA else 0)
     return layer, cfg
 
 
@@ -714,6 +721,37 @@ def test_qwen4_attention_batched_rpa_runtime_kv_geometry(
     assert rpa_v3_calls == []
 
 
+def test_qwen4_attention_batched_rpa_rejects_strided_block_major_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layer, _ = _build_qwen4_attn(
+        monkeypatch,
+        sparse=False,
+        cache_dtype="fp8",
+        block_size=16,
+        attn_batched_rpa=True,
+        attn_dtype=None,
+    )
+    fake_op, batched_calls = _make_fake_tokamax_op(with_quantize_p=False)
+    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
+
+    # 6D dense block-major bundle sliced per layer -> non-contiguous 5D view.
+    bundle = torch.zeros((2, 2, 16, 1, 4, 128), dtype=torch.float8_e4m3fn)
+    kv_view = bundle[:, 0]
+    assert kv_view.ndim == 5
+    assert not kv_view.is_contiguous()
+    num_tokens = 4
+    _attach_fake_attn_and_metadata(
+        monkeypatch, layer, kv_cache=kv_view, num_tokens=num_tokens
+    )
+    with pytest.raises(NotImplementedError, match="contiguous 5D"):
+        layer(
+            torch.arange(num_tokens, dtype=torch.int64),
+            torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
+        )
+    assert batched_calls == []
+
+
 def test_qwen4_attention_batched_rpa_rejects_zero_q_scale(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -818,6 +856,8 @@ def test_config_accepts_valid_tpu_attn_dtype(
         )
         == expected_name
     )
+    if expected_name != "auto":
+        assert to_torch_dtype(expected_name) == torch.float8_e4m3fn
 
 
 @pytest.mark.parametrize(

@@ -67,13 +67,18 @@ def _validate_batched_rpa_inputs(
         0 < page_size <= _MAX_BATCHED_RPA_PAGE_SIZE
         and (page_size & (page_size - 1)) == 0
     )
-    if kv_cache.ndim != _KV_CACHE_NDIM or not is_valid_page:
+    if (
+        kv_cache.ndim != _KV_CACHE_NDIM
+        or not kv_cache.is_contiguous()
+        or not is_valid_page
+    ):
         raise NotImplementedError(
-            "additional_config['tpu_attn_batched_rpa']=True needs a 5D KV cache "
-            f"with a power-of-two page size <= {_MAX_BATCHED_RPA_PAGE_SIZE}, "
-            f"got {kv_cache.ndim}D shape {tuple(kv_cache.shape)} (e.g. a unified "
-            "hybrid pool page size or a block-major pool). Unset "
-            "tpu_attn_batched_rpa for this configuration."
+            "additional_config['tpu_attn_batched_rpa']=True needs a contiguous 5D "
+            f"KV cache with a power-of-two page size <= {_MAX_BATCHED_RPA_PAGE_SIZE}, "
+            f"got {kv_cache.ndim}D shape {tuple(kv_cache.shape)} "
+            f"(contiguous={kv_cache.is_contiguous()}; e.g. a unified hybrid pool "
+            "page size or a block-major pool). Unset tpu_attn_batched_rpa for "
+            "this configuration."
         )
     if kv_cache.dtype != k_dtype and (k_scale is None or v_scale is None):
         raise ValueError(

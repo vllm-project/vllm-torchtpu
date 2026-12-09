@@ -389,6 +389,9 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
     expected_core: CoreAttn,
 ) -> None:
     """Instantiates real Qwen4ExpAttention and runs RPA_V3, BATCHED_RPA, and QSA."""
+    monkeypatch.setattr(
+        attn_mod, "load_batched_rpa_op", lambda: (lambda *_a, **_kw: None)
+    )
     for mod in (parallel_state, vllm_linear, vllm_parameter, attn_mod):
         if hasattr(mod, "get_tensor_model_parallel_rank"):
             monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
