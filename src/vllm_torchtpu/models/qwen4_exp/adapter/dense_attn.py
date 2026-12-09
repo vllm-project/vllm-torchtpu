@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -56,10 +55,8 @@ def _validate_batched_rpa_inputs(
     *,
     kv_cache: torch.Tensor,
     k_dtype: torch.dtype,
-    q_scale: float | None,
     k_scale: float | None,
     v_scale: float | None,
-    quantize_p: bool,
 ) -> None:
     """Validates runtime KV pool geometry and quantization scales for tokamax."""
     page_size = int(kv_cache.shape[1]) if kv_cache.ndim == _KV_CACHE_NDIM else -1
@@ -85,18 +82,6 @@ def _validate_batched_rpa_inputs(
             "k_scale and v_scale are required when kv_cache dtype "
             f"({kv_cache.dtype}) differs from K/V dtype ({k_dtype})."
         )
-    if quantize_p and q_scale == 0.0:
-        raise ValueError("q_scale must be non-zero when fp8 attention is enabled.")
-
-
-def batched_rpa_supports_quantize_p() -> bool:
-    """Whether the installed tokamax PallasMosaicTpuBatchedRpa accepts quantize_p.
-
-    Callers check this once at layer init, never in forward, so the probe stays
-    out of torch.compile tracing. Temporary until the pinned tokamax release
-    exposes quantize_p on the PyTorch op.
-    """
-    return "quantize_p" in inspect.signature(load_batched_rpa_op()).parameters
 
 
 def batched_rpa_attention(
@@ -110,10 +95,8 @@ def batched_rpa_attention(
     query_start_loc: torch.Tensor,
     request_distribution: torch.Tensor,
     sm_scale: float,
-    q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
-    quantize_p: bool = False,
 ) -> torch.Tensor:
     """Runs tokamax PallasMosaicTpuBatchedRpa and updates ``kv_cache`` in place.
 
@@ -124,10 +107,8 @@ def batched_rpa_attention(
     _validate_batched_rpa_inputs(
         kv_cache=kv_cache,
         k_dtype=k.dtype,
-        q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
-        quantize_p=quantize_p,
     )
 
     if kv_cache.dtype != k.dtype:
@@ -136,10 +117,6 @@ def batched_rpa_attention(
         v = _quantize_kv_tensor(v, kv_cache.dtype, v_scale)
 
     op = load_batched_rpa_op()
-    # Pass quantize_p only when set: tokamax releases without it reject the kwarg.
-    # Callers gate quantize_p on batched_rpa_supports_quantize_p() at init.
-    extra_kwargs: dict[str, bool] = {"quantize_p": True} if quantize_p else {}
-
     out, new_kv_cache = op(
         q,
         k,
@@ -153,13 +130,12 @@ def batched_rpa_attention(
         sm_scale=sm_scale,
         sliding_window=None,
         soft_cap=None,
-        q_scale=q_scale,
+        q_scale=None,
         k_scale=k_scale,
         v_scale=v_scale,
         skip_kv_update=False,
         kv_layout="head_along_sublane",
         decode_query_size=1,
-        **extra_kwargs,
     )
     if new_kv_cache.shape != kv_cache.shape:
         raise RuntimeError(

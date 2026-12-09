@@ -32,7 +32,6 @@ from vllm_torchtpu.layers.adapter.attention import (
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
     batched_rpa_attention,
-    batched_rpa_supports_quantize_p,
 )
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -116,20 +115,16 @@ def _run_vendored_batched_rpa(
 
 
 @pytest.mark.parametrize(
-    ("head_dim", "kv_cache_dtype", "torch_kv_dtype", "fp8_attn"),
+    ("head_dim", "kv_cache_dtype", "torch_kv_dtype"),
     [
-        (256, "bfloat16", torch.bfloat16, False),
-        (128, "bfloat16", torch.bfloat16, False),
-        (128, "fp8", torch.float8_e4m3fn, False),
-        (128, "fp8", torch.float8_e4m3fn, True),
+        (256, "bfloat16", torch.bfloat16),
+        (128, "bfloat16", torch.bfloat16),
+        (128, "fp8", torch.float8_e4m3fn),
     ],
 )
 def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
-    head_dim: int, kv_cache_dtype: str, torch_kv_dtype: torch.dtype, fp8_attn: bool
+    head_dim: int, kv_cache_dtype: str, torch_kv_dtype: torch.dtype
 ) -> None:
-    if fp8_attn and not batched_rpa_supports_quantize_p():
-        pytest.skip("installed tokamax PallasMosaicTpuBatchedRpa lacks quantize_p")
-
     torch.default_generator.manual_seed(0)
     num_q_heads = 8
     num_kv_heads = 1
@@ -164,7 +159,6 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
     is_fp8 = torch_kv_dtype == torch.float8_e4m3fn
     k_scale = 0.5 if is_fp8 else 1.0
     v_scale = 2.0 if is_fp8 else 1.0
-    q_scale = 0.5 if fp8_attn else None
 
     out_ref, kv_ref = _run_vendored_batched_rpa(
         kv_cache_dtype=kv_cache_dtype,
@@ -192,13 +186,11 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
         query_start_loc=query_start_loc_cpu.to(device),
         request_distribution=distribution_cpu.to(device),
         sm_scale=head_dim**-0.5,
-        q_scale=q_scale,
         k_scale=k_scale if is_fp8 else None,
         v_scale=v_scale if is_fp8 else None,
-        quantize_p=fp8_attn,
     ).cpu()
     kv_brpa_cpu = kv_brpa.cpu()
 
-    tol = 5e-2 if fp8_attn else 1e-2
+    tol = 1e-2
     torch.testing.assert_close(out_brpa.float(), out_ref.float(), atol=tol, rtol=tol)
     torch.testing.assert_close(kv_brpa_cpu.float(), kv_ref.float(), atol=0.0, rtol=0.0)

@@ -29,7 +29,6 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
     batched_rpa_attention,
-    batched_rpa_supports_quantize_p,
     load_batched_rpa_op,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
@@ -63,7 +62,6 @@ class Qwen4ExpAttention(nn.Module):
         prefix: str,
         reduce_results: bool = True,
         attn_batched_rpa: bool = False,
-        attn_dtype: torch.dtype | None = None,
         core_attn: CoreAttn | None = None,
     ) -> None:
         super().__init__()
@@ -136,34 +134,6 @@ class Qwen4ExpAttention(nn.Module):
                 self.desc.kv_cache_dtype,
                 self.desc.head_dim,
             )
-        self.fp8_attn = False
-        if attn_dtype is not None:
-            if (
-                attn_dtype == torch.float8_e4m3fn
-                and self.plan.core_attn is CoreAttn.BATCHED_RPA
-                and self.desc.kv_cache_dtype == torch.float8_e4m3fn
-            ):
-                # Probe tokamax once here, not in forward, so torch.compile never
-                # traces it. Temporary until the tokamax pin has quantize_p.
-                if batched_rpa_supports_quantize_p():
-                    self.fp8_attn = True
-                else:
-                    init_logger(__name__).warning_once(
-                        "additional_config['tpu_attn_dtype']=%s: installed tokamax "
-                        "PallasMosaicTpuBatchedRpa does not expose quantize_p; "
-                        "running dense batched RPA with default attention dtype.",
-                        attn_dtype,
-                    )
-            else:
-                init_logger(__name__).warning_once(
-                    "additional_config['tpu_attn_dtype']=%s is only supported "
-                    "for dense CoreAttn.BATCHED_RPA with float8_e4m3fn KV cache "
-                    "(got core_attn=%s, kv_cache_dtype=%s); running with default "
-                    "attention dtype.",
-                    attn_dtype,
-                    self.plan.core_attn,
-                    self.desc.kv_cache_dtype,
-                )
 
         # Attribute name "indexer" matches HF checkpoint paths self_attn.indexer.*
         self.indexer: Qwen4ExpQSA | None = (
@@ -246,11 +216,6 @@ class Qwen4ExpAttention(nn.Module):
             # Upstream vLLM stores static KV scales on private float attrs.
             k_scale = float(self.attn._k_scale_float)  # noqa: SLF001
             v_scale = float(self.attn._v_scale_float)  # noqa: SLF001
-        q_scale: float | None = None
-        if self.fp8_attn:
-            # Upstream vLLM stores static Q scale on a private float attr.
-            raw_q_scale = self.attn._q_scale_float  # noqa: SLF001 - upstream private attr
-            q_scale = 1.0 if raw_q_scale is None else float(raw_q_scale)
         return batched_rpa_attention(
             q=q,
             k=k,
@@ -261,10 +226,8 @@ class Qwen4ExpAttention(nn.Module):
             query_start_loc=metadata.query_start_loc,
             request_distribution=metadata.request_distribution,
             sm_scale=self.scaling,
-            q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
-            quantize_p=self.fp8_attn,
         )
 
     def _core_attn(

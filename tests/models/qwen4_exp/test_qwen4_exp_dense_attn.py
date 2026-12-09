@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for Qwen4Exp dense Batched RPA (tokamax) and fp8 attention gating."""
+"""CPU unit tests for Qwen4Exp dense Batched RPA (tokamax)."""
 
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from vllm.config import (
 from vllm.distributed import parallel_state
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu.dtype_utils import to_torch_dtype
 from vllm_torchtpu.models.qwen4_exp import config as qwen4_config_mod
 from vllm_torchtpu.models.qwen4_exp.adapter import dense_attn as dense_attn_mod
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
@@ -49,128 +48,71 @@ if TYPE_CHECKING:
 
 
 def _make_fake_tokamax_op(
-    *, with_quantize_p: bool = True, bad_kv_shape: bool = False
+    *, bad_kv_shape: bool = False
 ) -> tuple[Any, list[dict[str, Any]]]:
     calls: list[dict[str, Any]] = []
 
-    if with_quantize_p:
-
-        def fake_op(
-            queries: torch.Tensor,
-            keys: torch.Tensor,
-            values: torch.Tensor,
-            kv_cache: torch.Tensor,
-            kv_lens: torch.Tensor,
-            page_indices: torch.Tensor,
-            cu_q_lens: torch.Tensor,
-            distribution: torch.Tensor,
-            cp_rank: torch.Tensor | None = None,
-            *,
-            use_causal_mask: bool = True,
-            sm_scale: float = 1.0,
-            sliding_window: int | None = None,
-            soft_cap: float | None = None,
-            q_scale: float | None = None,
-            k_scale: float | None = None,
-            v_scale: float | None = None,
-            skip_kv_update: bool = False,
-            kv_layout: str = "head_along_sublane",
-            decode_query_size: int = 1,
-            quantize_p: bool = False,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            del cp_rank
-            calls.append(
-                {
-                    "args": (
-                        queries,
-                        keys,
-                        values,
-                        kv_cache,
-                        kv_lens,
-                        page_indices,
-                        cu_q_lens,
-                        distribution,
-                    ),
-                    "kwargs": {
-                        "use_causal_mask": use_causal_mask,
-                        "sm_scale": sm_scale,
-                        "sliding_window": sliding_window,
-                        "soft_cap": soft_cap,
-                        "q_scale": q_scale,
-                        "k_scale": k_scale,
-                        "v_scale": v_scale,
-                        "skip_kv_update": skip_kv_update,
-                        "kv_layout": kv_layout,
-                        "decode_query_size": decode_query_size,
-                        "quantize_p": quantize_p,
-                    },
-                }
-            )
-            out = torch.full_like(queries, 3.0)
-            new_kv = (
-                torch.zeros((1,), dtype=kv_cache.dtype)
-                if bad_kv_shape
-                else torch.ones_like(kv_cache)
-            )
-            return out, new_kv
-
-    else:
-
-        def fake_op(
-            queries: torch.Tensor,
-            keys: torch.Tensor,
-            values: torch.Tensor,
-            kv_cache: torch.Tensor,
-            kv_lens: torch.Tensor,
-            page_indices: torch.Tensor,
-            cu_q_lens: torch.Tensor,
-            distribution: torch.Tensor,
-            cp_rank: torch.Tensor | None = None,
-            *,
-            use_causal_mask: bool = True,
-            sm_scale: float = 1.0,
-            sliding_window: int | None = None,
-            soft_cap: float | None = None,
-            q_scale: float | None = None,
-            k_scale: float | None = None,
-            v_scale: float | None = None,
-            skip_kv_update: bool = False,
-            kv_layout: str = "head_along_sublane",
-            decode_query_size: int = 1,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            del cp_rank
-            calls.append(
-                {
-                    "args": (
-                        queries,
-                        keys,
-                        values,
-                        kv_cache,
-                        kv_lens,
-                        page_indices,
-                        cu_q_lens,
-                        distribution,
-                    ),
-                    "kwargs": {
-                        "use_causal_mask": use_causal_mask,
-                        "sm_scale": sm_scale,
-                        "sliding_window": sliding_window,
-                        "soft_cap": soft_cap,
-                        "q_scale": q_scale,
-                        "k_scale": k_scale,
-                        "v_scale": v_scale,
-                        "skip_kv_update": skip_kv_update,
-                        "kv_layout": kv_layout,
-                        "decode_query_size": decode_query_size,
-                    },
-                }
-            )
-            return torch.full_like(queries, 3.0), torch.ones_like(kv_cache)
+    def fake_op(
+        queries: torch.Tensor,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        kv_cache: torch.Tensor,
+        kv_lens: torch.Tensor,
+        page_indices: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        cp_rank: torch.Tensor | None = None,
+        *,
+        use_causal_mask: bool = True,
+        sm_scale: float = 1.0,
+        sliding_window: int | None = None,
+        soft_cap: float | None = None,
+        q_scale: float | None = None,
+        k_scale: float | None = None,
+        v_scale: float | None = None,
+        skip_kv_update: bool = False,
+        kv_layout: str = "head_along_sublane",
+        decode_query_size: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del cp_rank
+        calls.append(
+            {
+                "args": (
+                    queries,
+                    keys,
+                    values,
+                    kv_cache,
+                    kv_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                ),
+                "kwargs": {
+                    "use_causal_mask": use_causal_mask,
+                    "sm_scale": sm_scale,
+                    "sliding_window": sliding_window,
+                    "soft_cap": soft_cap,
+                    "q_scale": q_scale,
+                    "k_scale": k_scale,
+                    "v_scale": v_scale,
+                    "skip_kv_update": skip_kv_update,
+                    "kv_layout": kv_layout,
+                    "decode_query_size": decode_query_size,
+                },
+            }
+        )
+        out = torch.full_like(queries, 3.0)
+        new_kv = (
+            torch.zeros((1,), dtype=kv_cache.dtype)
+            if bad_kv_shape
+            else torch.ones_like(kv_cache)
+        )
+        return out, new_kv
 
     return fake_op, calls
 
 
-def _sample_inputs(kv_dtype: torch.dtype = torch.float8_e4m3fn) -> dict[str, Any]:
+def _sample_inputs(kv_dtype: torch.dtype) -> dict[str, Any]:
     packing = 4 // kv_dtype.itemsize
     return {
         "q": torch.ones((4, 8, 128), dtype=torch.bfloat16),
@@ -178,10 +120,10 @@ def _sample_inputs(kv_dtype: torch.dtype = torch.float8_e4m3fn) -> dict[str, Any
         "v": torch.full((4, 2, 128), 4.0, dtype=torch.bfloat16),
         "kv_cache": torch.zeros((4, 16, 4 // packing, packing, 128), dtype=kv_dtype),
         "seq_lens": torch.tensor([4, 0], dtype=torch.int64),
-        "block_tables": torch.arange(8, dtype=torch.int64).view(2, 4),
+        "block_tables": torch.arange(8, dtype=torch.int64).reshape(2, 4),
         "query_start_loc": torch.tensor([0, 4, 4], dtype=torch.int64),
         "request_distribution": torch.tensor([0, 0, 1], dtype=torch.int64),
-        "sm_scale": 128**-0.5,
+        "sm_scale": 0.125,
     }
 
 
@@ -232,12 +174,11 @@ def test_plan_batched_rpa_opt_in_and_admission() -> None:
         is CoreAttn.RPA_V3
     )
 
-    # head_dim not a multiple of 128 falls back to RPA_V3.
+    # head_dim not a multiple of 128 falls back to RPA_V3 (bf16 so 192 hits the
+    # multiple-of-128 guard rather than the folded-fp8 guard).
     for bad_head_dim in (64, 192):
-        assert (
-            AttentionPlan.resolve(_dense_desc(head_dim=bad_head_dim)).core_attn
-            is CoreAttn.RPA_V3
-        )
+        desc_bad_hd = _dense_desc(head_dim=bad_head_dim, kv_cache_dtype=torch.bfloat16)
+        assert AttentionPlan.resolve(desc_bad_hd).core_attn is CoreAttn.RPA_V3
 
     # Folded FP8 KV (head_dim > 128) falls back; bf16 head_dim=256 uses BATCHED_RPA.
     desc_256_fp8 = _dense_desc(head_dim=256, kv_cache_dtype=torch.float8_e4m3fn)
@@ -266,16 +207,14 @@ def test_quantize_kv_tensor_guards_zero_scale_and_clamps_out_of_range() -> None:
 def test_adapter_forwards_args_quantizes_fp8_kv_and_writes_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_op, calls = _make_fake_tokamax_op(with_quantize_p=True)
+    fake_op, calls = _make_fake_tokamax_op()
     monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
 
     inputs = _sample_inputs(torch.float8_e4m3fn)
     out = dense_attn_mod.batched_rpa_attention(
         **inputs,
-        q_scale=0.25,
         k_scale=0.5,
         v_scale=2.0,
-        quantize_p=True,
     )
 
     assert len(calls) == 1
@@ -301,38 +240,11 @@ def test_adapter_forwards_args_quantizes_fp8_kv_and_writes_back(
     assert kwargs["skip_kv_update"] is False
     assert kwargs["kv_layout"] == "head_along_sublane"
     assert kwargs["decode_query_size"] == 1
-    assert kwargs["q_scale"] == 0.25
+    assert kwargs["q_scale"] is None
     assert kwargs["k_scale"] == 0.5
     assert kwargs["v_scale"] == 2.0
-    assert kwargs["quantize_p"] is True
     assert torch.all(out == 3.0)
     assert torch.all(inputs["kv_cache"].float() == 1.0)
-
-
-@pytest.mark.parametrize("with_quantize_p", [True, False])
-def test_supports_quantize_p_probes_installed_op(
-    monkeypatch: pytest.MonkeyPatch, with_quantize_p: bool
-) -> None:
-    fake_op, calls = _make_fake_tokamax_op(with_quantize_p=with_quantize_p)
-    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
-    assert dense_attn_mod.batched_rpa_supports_quantize_p() is with_quantize_p
-    assert calls == []
-
-
-def test_adapter_omits_quantize_p_kwarg_when_off(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A tokamax op without quantize_p would raise TypeError if it were passed.
-    fake_op, calls = _make_fake_tokamax_op(with_quantize_p=False)
-    monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
-
-    inputs = _sample_inputs(torch.float8_e4m3fn)
-    dense_attn_mod.batched_rpa_attention(
-        **inputs, q_scale=None, k_scale=1.0, v_scale=1.0, quantize_p=False
-    )
-
-    assert len(calls) == 1
-    assert calls[0]["kwargs"]["q_scale"] is None
 
 
 def test_adapter_guards_invalid_kv_shapes_and_missing_scales(
@@ -347,7 +259,7 @@ def test_adapter_guards_invalid_kv_shapes_and_missing_scales(
 
     inputs_4d = _sample_inputs(torch.bfloat16)
     inputs_4d["kv_cache"] = torch.zeros((4, 16, 2, 128), dtype=torch.bfloat16)
-    with pytest.raises(NotImplementedError, match="5D KV cache"):
+    with pytest.raises(NotImplementedError, match="5D"):
         dense_attn_mod.batched_rpa_attention(**inputs_4d)
 
     inputs_fp8 = _sample_inputs(torch.float8_e4m3fn)
@@ -362,13 +274,8 @@ def _build_qwen4_attn(
     cache_dtype: str = "fp8",
     block_size: int = 16,
     attn_batched_rpa: bool = True,
-    attn_dtype: torch.dtype | None = None,
     core_attn: CoreAttn | None = None,
-    quantize_p_supported: bool = True,
 ) -> tuple[Qwen4ExpAttention, Qwen4ExpTextConfig]:
-    monkeypatch.setattr(
-        attn_mod, "batched_rpa_supports_quantize_p", lambda: quantize_p_supported
-    )
     preload_calls = 0
 
     def _stub_load_op() -> object:
@@ -424,7 +331,6 @@ def _build_qwen4_attn(
                 quant_config=None,
                 prefix="model.layers.0.self_attn",
                 attn_batched_rpa=attn_batched_rpa,
-                attn_dtype=attn_dtype,
                 core_attn=core_attn,
             )
         finally:
@@ -432,51 +338,6 @@ def _build_qwen4_attn(
             torch.set_default_dtype(torch.float32)
     assert preload_calls == (1 if layer.plan.core_attn is CoreAttn.BATCHED_RPA else 0)
     return layer, cfg
-
-
-@pytest.mark.parametrize(
-    (
-        "sparse",
-        "cache_dtype",
-        "attn_batched_rpa",
-        "core_attn",
-        "expect_fp8_attn",
-    ),
-    [
-        (False, "fp8", True, None, True),
-        (False, "fp8_e4m3", True, None, True),
-        (False, "fp8", False, None, False),
-        (False, "fp8_e5m2", True, None, False),
-        (False, "auto", True, None, False),
-        (True, "fp8", True, None, False),
-        (False, "fp8", True, CoreAttn.RPA_V3, False),
-    ],
-)
-def test_qwen4_attention_fp8_attn_gating(
-    monkeypatch: pytest.MonkeyPatch,
-    sparse: bool,
-    cache_dtype: str,
-    attn_batched_rpa: bool,
-    core_attn: CoreAttn | None,
-    expect_fp8_attn: bool,
-) -> None:
-    warnings: list[tuple[object, ...]] = []
-    monkeypatch.setattr(
-        attn_mod,
-        "init_logger",
-        lambda _name: SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
-    )
-    layer, _ = _build_qwen4_attn(
-        monkeypatch,
-        sparse=sparse,
-        cache_dtype=cache_dtype,
-        attn_batched_rpa=attn_batched_rpa,
-        attn_dtype=torch.float8_e4m3fn,
-        core_attn=core_attn,
-    )
-    assert layer.fp8_attn is expect_fp8_attn
-    dtype_warnings = [w for w in warnings if "tpu_attn_dtype" in str(w[0])]
-    assert len(dtype_warnings) == (0 if expect_fp8_attn else 1)
 
 
 @pytest.mark.parametrize(
@@ -507,7 +368,6 @@ def test_qwen4_attention_batched_rpa_fallback_warns(
         sparse=sparse,
         cache_dtype=cache_dtype,
         attn_batched_rpa=True,
-        attn_dtype=None,
         core_attn=core_attn,
     )
     assert layer.plan.core_attn is expect_core
@@ -520,37 +380,12 @@ def test_qwen4_attention_batched_rpa_fallback_warns(
         assert f"sparse={sparse}" in msg
 
 
-def test_qwen4_attention_fp8_attn_off_when_tokamax_lacks_quantize_p(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    warnings: list[tuple[object, ...]] = []
-    monkeypatch.setattr(
-        attn_mod,
-        "init_logger",
-        lambda _name: SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
-    )
-    layer, _ = _build_qwen4_attn(
-        monkeypatch,
-        sparse=False,
-        cache_dtype="fp8",
-        attn_batched_rpa=True,
-        attn_dtype=torch.float8_e4m3fn,
-        quantize_p_supported=False,
-    )
-    assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
-    assert layer.fp8_attn is False
-    assert len(warnings) == 1
-    assert "tpu_attn_dtype" in str(warnings[0][0])
-    assert "quantize_p" in str(warnings[0][0])
-
-
 def _attach_fake_attn_and_metadata(
     monkeypatch: pytest.MonkeyPatch,
     layer: Qwen4ExpAttention,
     *,
     kv_cache: torch.Tensor,
     num_tokens: int = 4,
-    raw_q_scale: float | None = None,
     k_scale: float = 0.5,
     v_scale: float = 0.75,
 ) -> tuple[SimpleNamespace, list[tuple[tuple[int, ...], ...]]]:
@@ -561,7 +396,6 @@ def _attach_fake_attn_and_metadata(
             super().__init__()
             self.kv_cache = kv_cache
             self.layer_name = "model.layers.0.self_attn.attn"
-            self._q_scale_float = raw_q_scale
             self._k_scale_float = k_scale
             self._v_scale_float = v_scale
 
@@ -589,43 +423,26 @@ def _attach_fake_attn_and_metadata(
 
 
 @pytest.mark.parametrize(
-    (
-        "cache_dtype",
-        "kv_dtype",
-        "attn_dtype",
-        "raw_q_scale",
-        "expect_k_scale",
-        "expect_v_scale",
-        "expect_q_scale",
-        "expect_quantize_p",
-    ),
+    ("cache_dtype", "kv_dtype", "expect_k_scale", "expect_v_scale"),
     [
-        ("auto", torch.bfloat16, None, None, None, None, None, False),
-        ("fp8", torch.float8_e4m3fn, None, None, 0.5, 0.75, None, False),
-        ("fp8", torch.float8_e4m3fn, torch.float8_e4m3fn, 0.25, 0.5, 0.75, 0.25, True),
-        ("fp8", torch.float8_e4m3fn, torch.float8_e4m3fn, None, 0.5, 0.75, 1.0, True),
+        ("auto", torch.bfloat16, None, None),
+        ("fp8", torch.float8_e4m3fn, 0.5, 0.75),
     ],
 )
 def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
     monkeypatch: pytest.MonkeyPatch,
     cache_dtype: str,
     kv_dtype: torch.dtype,
-    attn_dtype: torch.dtype | None,
-    raw_q_scale: float | None,
     expect_k_scale: float | None,
     expect_v_scale: float | None,
-    expect_q_scale: float | None,
-    expect_quantize_p: bool,
 ) -> None:
     layer, _ = _build_qwen4_attn(
         monkeypatch,
         sparse=False,
         cache_dtype=cache_dtype,
         attn_batched_rpa=True,
-        attn_dtype=attn_dtype,
     )
     assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
-    assert layer.fp8_attn is expect_quantize_p
 
     captured: list[dict[str, object]] = []
 
@@ -641,11 +458,7 @@ def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
     packing = 4 // kv_dtype.itemsize
     kv_cache = torch.zeros((4, 16, 4 // packing, packing, 128), dtype=kv_dtype)
     md, rpa_v3_calls = _attach_fake_attn_and_metadata(
-        monkeypatch,
-        layer,
-        kv_cache=kv_cache,
-        num_tokens=num_tokens,
-        raw_q_scale=raw_q_scale,
+        monkeypatch, layer, kv_cache=kv_cache, num_tokens=num_tokens
     )
 
     out = layer(
@@ -663,8 +476,6 @@ def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
     assert captured[0]["sm_scale"] == layer.scaling
     assert captured[0]["k_scale"] == expect_k_scale
     assert captured[0]["v_scale"] == expect_v_scale
-    assert captured[0]["q_scale"] == expect_q_scale
-    assert captured[0]["quantize_p"] is expect_quantize_p
 
 
 @pytest.mark.parametrize(
@@ -692,11 +503,10 @@ def test_qwen4_attention_batched_rpa_runtime_kv_geometry(
         cache_dtype="fp8",
         block_size=16,
         attn_batched_rpa=True,
-        attn_dtype=None,
     )
     assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
 
-    fake_op, batched_calls = _make_fake_tokamax_op(with_quantize_p=False)
+    fake_op, batched_calls = _make_fake_tokamax_op()
     monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
 
     num_tokens = 4
@@ -730,9 +540,8 @@ def test_qwen4_attention_batched_rpa_rejects_strided_block_major_view(
         cache_dtype="fp8",
         block_size=16,
         attn_batched_rpa=True,
-        attn_dtype=None,
     )
-    fake_op, batched_calls = _make_fake_tokamax_op(with_quantize_p=False)
+    fake_op, batched_calls = _make_fake_tokamax_op()
     monkeypatch.setattr(dense_attn_mod, "load_batched_rpa_op", lambda: fake_op)
 
     # 6D dense block-major bundle sliced per layer -> non-contiguous 5D view.
@@ -750,29 +559,6 @@ def test_qwen4_attention_batched_rpa_rejects_strided_block_major_view(
             torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
         )
     assert batched_calls == []
-
-
-def test_qwen4_attention_batched_rpa_rejects_zero_q_scale(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    layer, _ = _build_qwen4_attn(
-        monkeypatch,
-        sparse=False,
-        cache_dtype="fp8",
-        attn_batched_rpa=True,
-        attn_dtype=torch.float8_e4m3fn,
-    )
-    num_tokens = 4
-    kv_cache = torch.zeros((4, 16, 1, 4, 128), dtype=torch.float8_e4m3fn)
-    _attach_fake_attn_and_metadata(
-        monkeypatch, layer, kv_cache=kv_cache, num_tokens=num_tokens, raw_q_scale=0.0
-    )
-
-    with pytest.raises(ValueError, match="q_scale must be non-zero"):
-        layer(
-            torch.arange(num_tokens, dtype=torch.int64),
-            torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
-        )
 
 
 def _mock_config_verify_vllm_cfg(
@@ -818,6 +604,18 @@ def _mock_config_verify_vllm_cfg(
     )
 
 
+@pytest.mark.parametrize(
+    "additional",
+    [None, {}, {"tpu_attn_batched_rpa": False}, {"tpu_attn_batched_rpa": True}],
+)
+def test_config_accepts_valid_tpu_attn_batched_rpa(
+    monkeypatch: pytest.MonkeyPatch,
+    additional: dict[str, object] | None,
+) -> None:
+    vllm_cfg = _mock_config_verify_vllm_cfg(monkeypatch, additional)
+    qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+
+
 def test_config_rejects_non_bool_tpu_attn_batched_rpa(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -825,49 +623,4 @@ def test_config_rejects_non_bool_tpu_attn_batched_rpa(
         monkeypatch, {"tpu_attn_batched_rpa": "yes"}
     )
     with pytest.raises(ValueError, match="tpu_attn_batched_rpa"):
-        qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
-
-
-@pytest.mark.parametrize(
-    ("additional", "expected_name"),
-    [
-        (None, "auto"),
-        ({}, "auto"),
-        ({"tpu_attn_dtype": "auto"}, "auto"),
-        ({"tpu_attn_dtype": "AUTO"}, "auto"),
-        ({"tpu_attn_dtype": "fp8"}, "fp8"),
-        ({"tpu_attn_dtype": "fp8_e4m3"}, "fp8_e4m3"),
-        ({"tpu_attn_dtype": " FP8 "}, "fp8"),
-    ],
-)
-def test_config_accepts_valid_tpu_attn_dtype(
-    monkeypatch: pytest.MonkeyPatch,
-    additional: dict[str, object] | None,
-    expected_name: str,
-) -> None:
-    vllm_cfg = _mock_config_verify_vllm_cfg(monkeypatch, additional)
-    qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
-    assert (
-        qwen4_config_mod.additional_config_choice(
-            vllm_cfg,
-            qwen4_config_mod.ATTN_DTYPE_KEY,
-            qwen4_config_mod.SUPPORTED_ATTN_DTYPE_NAMES,
-            default="auto",
-        )
-        == expected_name
-    )
-    if expected_name != "auto":
-        assert to_torch_dtype(expected_name) == torch.float8_e4m3fn
-
-
-@pytest.mark.parametrize(
-    "bad_value",
-    [True, 123, None, "yes", "bfloat16", "fp8_e5m2"],
-)
-def test_config_rejects_invalid_tpu_attn_dtype(
-    monkeypatch: pytest.MonkeyPatch,
-    bad_value: object,
-) -> None:
-    vllm_cfg = _mock_config_verify_vllm_cfg(monkeypatch, {"tpu_attn_dtype": bad_value})
-    with pytest.raises(ValueError, match="tpu_attn_dtype"):
         qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)

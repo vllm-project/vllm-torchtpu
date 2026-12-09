@@ -58,12 +58,8 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
 
 from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
-    ATTN_DTYPE_KEY,
-    SUPPORTED_ATTN_DTYPE_NAMES,
     additional_config_bool,
-    additional_config_choice,
 )
-from vllm_torchtpu.dtype_utils import to_torch_dtype
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -137,12 +133,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         elif self.layer_type == "indexed_attention":
             # The checkpoint's full_attention (QSA) layers; see config.py.
-            attn_dtype_name = additional_config_choice(
-                vllm_config,
-                ATTN_DTYPE_KEY,
-                SUPPORTED_ATTN_DTYPE_NAMES,
-                default="auto",
-            )
             self.self_attn = Qwen4ExpAttention(
                 config,
                 model_config=vllm_config.model_config,
@@ -152,11 +142,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 reduce_results=not self.sequence_parallel,
                 attn_batched_rpa=additional_config_bool(
                     vllm_config, ATTN_BATCHED_RPA_KEY
-                ),
-                attn_dtype=(
-                    None
-                    if attn_dtype_name == "auto"
-                    else to_torch_dtype(attn_dtype_name)
                 ),
             )
         else:
