@@ -3095,6 +3095,130 @@ def test_dsv4_csa_allocates_int32_nope_and_rope_arrays():
     assert tuple(overflow.shape) == tuple(nope.shape)
 
 
+def test_mixed_dsv4_model_pins_blocks_to_the_summed_pages():
+    """DSv4 caches beside other attention caches: vLLM would budget the
+    groups as one aliased block, but every layer is allocated on its own, so
+    the block count is pinned from the summed per-block bytes."""
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+
+    swa = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        sliding_window=128,
+    )
+    mla = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.uint8
+    )
+    indexer = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=129, dtype=torch.uint8
+    )
+    specs = {"a.swa_cache": swa, "b.attn": mla, "b.indexer.k_cache": indexer}
+    runner = MagicMock()
+    runner.cache_config.num_gpu_blocks_override = None
+    runner.vllm_config.compilation_config.static_forward_context = {
+        "a.swa_cache": DeepseekV4SWACache.__new__(DeepseekV4SWACache),
+        "b.attn": MLAAttention.__new__(MLAAttention),
+        "b.indexer.k_cache": DeepseekV32IndexerCache.__new__(DeepseekV32IndexerCache),
+    }
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = runner
+    indexer_shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(
+        1, 128, 1, 129, torch.uint8
+    )
+    block_bytes = swa.page_size_bytes + mla.page_size_bytes + math.prod(indexer_shape)
+    with patch.object(KVCacheManager, "get_kv_cache_spec", return_value=specs):
+        manager.size_mixed_ds_v4_kv_cache(10 * block_bytes + 1)
+    assert runner.cache_config.num_gpu_blocks_override == 10
+
+    # A pure DSv4 model keeps vLLM's packed budget; a user pin wins.
+    runner.cache_config.num_gpu_blocks_override = None
+    with patch.object(
+        KVCacheManager, "get_kv_cache_spec", return_value={"a.swa_cache": swa}
+    ):
+        manager.size_mixed_ds_v4_kv_cache(10 * block_bytes)
+    assert runner.cache_config.num_gpu_blocks_override is None
+    runner.cache_config.num_gpu_blocks_override = 7
+    with patch.object(KVCacheManager, "get_kv_cache_spec", return_value=specs):
+        manager.size_mixed_ds_v4_kv_cache(10 * block_bytes)
+    assert runner.cache_config.num_gpu_blocks_override == 7
+
+
+def test_dsv4_hca_only_model_hosts_overlays_and_skips_other_layers():
+    """Without CSA layers the SWA caches and HCA states get standalone arrays
+    of a CSA NoPE array's geometry, and layers outside the DSv4 set (e.g. a
+    sparse MLA layer of a hybrid model) are left to the generic allocation.
+    """
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    hca = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.uint8,
+        tokens_per_state=128,
+        alignment=None,
+    )
+    sparse_mla = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=576, dtype=torch.uint8
+    )
+    swa = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.uint8,
+        sliding_window=128,
+        alignment=None,
+    )
+    specs = {
+        "m.layers.0.attn": hca,
+        "m.layers.1.attn": sparse_mla,
+        "m.layers.0.attn.compressor.state_cache": swa,
+        "m.layers.0.attn.swa_cache": swa,
+    }
+    groups = [
+        SimpleNamespace(layer_names=["m.layers.0.attn"]),
+        SimpleNamespace(layer_names=["m.layers.1.attn"]),
+        SimpleNamespace(layer_names=["m.layers.0.attn.compressor.state_cache"]),
+        SimpleNamespace(layer_names=["m.layers.0.attn.swa_cache"]),
+    ]
+    for group in groups:
+        group.kv_cache_spec = specs[group.layer_names[0]]
+    runner = MagicMock()
+    runner.shared_kv_cache_layers = {}
+    runner.device = "cpu"
+    runner.max_num_reqs = 256
+    runner.max_num_tokens = 1024
+    runner.most_model_len = None
+    runner.cache_config.block_size = 1024
+    runner.input_batch.block_table = [
+        SimpleNamespace(max_num_blocks_per_req=pages) for pages in (8, 128, 64, 64)
+    ]
+    kv_caches: dict = {}
+    num_blocks = 3
+
+    DsV4KVCacheAllocator(runner)._initialize_ds_v4_kv_cache(
+        SimpleNamespace(kv_cache_groups=groups),
+        specs.__getitem__,
+        kv_caches,
+        num_blocks,
+        ds_v4_layer_names=set(specs) - {"m.layers.1.attn"},
+    )
+
+    assert "m.layers.1.attn" not in kv_caches
+    # HCA keeps raw bf16 latents: 1024 / 128 = 8 compressed tokens per page,
+    # two 512-byte rows each.
+    assert tuple(kv_caches["m.layers.0.attn"].shape) == (num_blocks, 16, 4, 128)
+    # SWA and HCA state are different groups, so they share one host shaped
+    # like a CSA NoPE array (1024 / 4 = 256 rows of 128 words).
+    host = kv_caches["m.layers.0.attn.swa_cache"]
+    assert host.dtype == torch.int32
+    assert tuple(host.shape) == (num_blocks, 256, 128)
+    assert kv_caches["m.layers.0.attn.compressor.state_cache"] is host
+
+
 @pytest.mark.parametrize(
     "block_size, expected",
     [

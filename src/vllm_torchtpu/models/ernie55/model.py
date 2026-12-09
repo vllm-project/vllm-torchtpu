@@ -386,6 +386,13 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
             if weight_name not in name:
                 continue
             mapped = name.replace(weight_name, param_name)
+            if mapped not in params:
+                experts = mapped.split(".experts.")[0] + ".experts."
+                raise KeyError(
+                    f"Expert tensor {name} maps to {mapped}, which is not a "
+                    "parameter; the layer's expert parameters are "
+                    f"{sorted(n for n in params if n.startswith(experts))}"
+                )
             param = staged.stage(mapped, params[mapped])
             loader = typing.cast(Callable[..., bool], param.weight_loader)
             # Experts of other EP ranks report failure.

@@ -93,12 +93,13 @@ class DsV4KVCacheAllocator:
         self,
         kv_cache_config: KVCacheConfig,
         per_layer_spec: Callable[[str], KVCacheSpec],
-        ds_v4_layer_names: set[str],
+        ds_v4_layer_names: set[str] | None = None,
     ) -> tuple[list[str], list[list[str]], list[str]]:
         """Split DSv4's layers by the kernel that reads their array.
 
         Layers outside `ds_v4_layer_names` (another attention type in the same
-        model, e.g. sparse MLA) are left to the runner's generic allocation.
+        model, e.g. sparse MLA) are left to the runner's generic allocation;
+        None means every layer is DSv4's.
 
         Iteration is in cache-group order so allocation and overlay
         assignment are deterministic across workers.
@@ -130,9 +131,9 @@ class DsV4KVCacheAllocator:
                 )
             swa_in_group: list[str] = []
             for layer_name in group.layer_names:
-                if (
-                    layer_name in self.runner.shared_kv_cache_layers
-                    or layer_name not in ds_v4_layer_names
+                if layer_name in self.runner.shared_kv_cache_layers or (
+                    ds_v4_layer_names is not None
+                    and layer_name not in ds_v4_layer_names
                 ):
                     continue
                 spec = per_layer_spec(layer_name)
@@ -166,7 +167,7 @@ class DsV4KVCacheAllocator:
         per_layer_spec: Callable[[str], KVCacheSpec],
         kv_caches: dict[str, torch.Tensor],
         num_blocks: int,
-        ds_v4_layer_names: set[str],
+        ds_v4_layer_names: set[str] | None = None,
     ) -> None:
         """Allocate and alias DeepSeek-V4's KV caches.
 
