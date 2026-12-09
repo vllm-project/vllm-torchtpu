@@ -78,7 +78,11 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core.tpu_scheduler import blocks_to_allocate, next_unblocked_waiting
+from vllm_torchtpu.core.tpu_scheduler import (
+    blocks_to_allocate,
+    next_unblocked_waiting,
+    prefix_hit,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -384,13 +388,7 @@ class SrptPrefillScheduler(AsyncScheduler):
         return next_unblocked_waiting(self)
 
     def _prefix_hit(self, request: Request) -> tuple[KVCacheBlocks, int]:
-        if request.num_computed_tokens > 0:
-            return (
-                self.kv_cache_manager.empty_kv_cache_blocks,
-                request.num_computed_tokens,
-            )
-        blocks, num_hit_tokens, _, _ = self._get_local_prefix_cache_hit(request)
-        return blocks, num_hit_tokens
+        return prefix_hit(self, request)
 
     def _select_chunks_to_hold(self) -> tuple[list[Request], Request | None]:
         """Return ``(chunks_to_hold, target_waiting_request)``."""
