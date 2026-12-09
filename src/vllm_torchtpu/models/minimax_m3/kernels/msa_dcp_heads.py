@@ -1530,7 +1530,7 @@ def pairs_or_tiles(
 
 
 def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
-                      replicas, block_q, axis, dcp):
+                      replicas, block_q, axis, dcp, q_sent=False):
     """``attend`` (head-major out ``[Hl, T, D]``) with the rows split across
     the ``replicas`` ranks of this rank's KV head instead of the query
     heads: replica ``j`` takes the query tiles ``i`` with ``i % replicas ==
@@ -1546,7 +1546,11 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     the (8, 128)-tiled outputs (4-row runs relaid out every output before
     its all-to-all: bf16[2, 8, 1024, 4, 128], 25 us a layer at 8K tokens).
     The same tiles, each over its own pages; which replica runs a tile
-    changes."""
+    changes.
+
+    `q_sent`: ``q`` holds the queries in the send layout
+    (`msa_fp4.rotate_queries_send`, runs of `Q_SEND_RUN` rows), built ahead
+    of the step's KV all-gather."""
     num_tokens, num_q_heads, head_dim = q.shape
     if msa_fp4.k29_glue("rs8"):
         if block_q < 8 and 8 % block_q == 0 and num_tokens % (replicas * 8) == 0:
@@ -1557,6 +1561,11 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
                 "rs8", False, q.shape,
                 f"block_q {block_q} / rows not a multiple of {replicas} x 8",
             )  # fmt: skip
+    if q_sent and (block_q != Q_SEND_RUN or num_tokens % (replicas * block_q)):
+        raise ValueError(
+            f"queries sent in runs of {Q_SEND_RUN} rows, row split block {block_q}, "
+            f"{num_tokens} rows over {replicas} replicas"
+        )
     tiles = num_tokens // (replicas * block_q)
     groups = [list(range(h * replicas, (h + 1) * replicas))
               for h in range(dcp // replicas)]
@@ -1568,20 +1577,48 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
         x = jax.lax.dynamic_index_in_dim(x, j, axis=1, keepdims=False)
         return x.reshape(tiles * block_q, *x.shape[2:])
 
-    # [dst replica, tiles, block_q, Hl, D] -> [src replica, ...].
-    send = q.reshape(tiles, replicas, block_q, num_q_heads, head_dim)
-    send = jnp.moveaxis(send, 1, 0)
-    recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
+    if q_sent:
+        # [dst replica, Hl, tiles, block_q, D] -> [src replica, ...].
+        send = q.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
+        recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
+        recv = jnp.transpose(recv, (2, 3, 0, 1, 4))
+    else:
+        # [dst replica, tiles, block_q, Hl, D] -> [src replica, ...].
+        send = q.reshape(tiles, replicas, block_q, num_q_heads, head_dim)
+        send = jnp.moveaxis(send, 1, 0)
+        recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
+        recv = jnp.moveaxis(recv, 0, 2)
     # Query heads replica-major: [tiles * block_q, replicas * Hl, D].
-    q_rows = jnp.moveaxis(recv, 0, 2).reshape(
-        tiles * block_q, replicas * num_q_heads, head_dim
-    )
+    q_rows = recv.reshape(tiles * block_q, replicas * num_q_heads, head_dim)
     out, _ = attend(q_rows, kv, mine(keys), mine(local), mine(limit), page_table)
     # out [replicas * Hl, tiles * block_q, D] -> back to the heads' owners.
     send = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
     recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
     # recv [src replica (= tile phase), Hl, tiles, block_q, D] -> [Hl, T, D].
     return jnp.moveaxis(recv, 0, 2).reshape(num_q_heads, num_tokens, head_dim)
+
+
+Q_SEND_RUN = 8  # rows per run of the queries' send layout
+
+
+def _q_send_view(q, replicas):
+    """`msa_fp4.rotate_queries_send`'s ``[T, Hl, D]`` as its ``[R, Hl, T / (R
+    * run), run, D]`` (a bitcast)."""
+    rows, heads, head_dim = q.shape
+    return q.reshape(replicas, heads, rows // (replicas * Q_SEND_RUN), Q_SEND_RUN, head_dim)
+
+
+def q_send_rows(q, idx, replicas):
+    """Token rows ``idx`` ``[n, Hl, D]`` of queries in the send layout."""
+    x = _q_send_view(q, replicas)
+    run, phases = Q_SEND_RUN, replicas * Q_SEND_RUN
+    return x[(idx // run) % replicas, :, idx // phases, idx % run]
+
+
+def q_send_token_major(q, replicas):
+    """Queries in the send layout as token-major ``[T, Hl, D]`` (a copy)."""
+    x = _q_send_view(q, replicas)
+    return jnp.transpose(x, (2, 0, 3, 1, 4)).reshape(q.shape)
 
 
 def _head_parallel_attend(
@@ -1604,6 +1641,7 @@ def _head_parallel_attend(
     interpret,
     between=None,
     indexer=None,
+    q_sent=False,
 ):
     """Head-major ``[Hl, T, D]`` attention (rotated basis) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
@@ -1623,7 +1661,11 @@ def _head_parallel_attend(
     Requests are attended in rounds of at most ``pages_per_seq`` logical
     blocks (one max-length request): each round exchanges the live pages
     of one page buffer and attends the round's rows in windows of one
-    kernel call."""
+    kernel call.
+
+    `q_sent`: ``q`` is in the row split's send layout
+    (`msa_fp4.rotate_queries_send`); the first round's call takes it as it
+    is, further rounds (under a cond) attend a token-major copy."""
     num_tokens, num_q_heads, head_dim = q.shape
     block_size = msa.page_size(kv_cache)
     max_num_seqs = seq_lens.shape[0]
@@ -1669,7 +1711,12 @@ def _head_parallel_attend(
         j = jnp.clip(logical - base[q_of], 0, width - 1)
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
-    def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part):
+    def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part,
+                     rows_q=None):
+        # `rows_q`: token-major queries for this round in place of `q` (as
+        # the step left it, e.g. after the exchange's barrier).
+        sent = q_sent and rows_q is None
+        q_round = q if rows_q is None else rows_q
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
         pages = round_pages(plan, part)
@@ -1727,7 +1774,7 @@ def _head_parallel_attend(
             )
         split = replicas > 1 and hp_row_split()
 
-        def call(q, keys, local, limit):
+        def call(q, keys, local, limit, sent=False):
             if split and q.shape[0] % (replicas * block_q) == 0:
                 return _attend_row_split(
                     attend,
@@ -1742,14 +1789,19 @@ def _head_parallel_attend(
                     block_q=block_q,
                     axis=axis,
                     dcp=dcp,
+                    q_sent=sent,
                 )
+            if sent:
+                raise ValueError("queries in the send layout need a row split call")
             return attend(q, kv, keys, local, limit, page_table)[0]
 
         if not merge:
             # One call over every row: the kernel chunks the rows and writes
             # its output in place; rows outside the round see no page and
             # come back zero (cheap empty tiles).
-            return call(q, keys, local, limit)
+            return call(q_round, keys, local, limit, sent)
+        if sent:
+            raise ValueError("windowed rounds take token-major queries")
 
         def window_body(i, acc):
             start = jnp.minimum(lo + i * window, num_tokens - window)
@@ -1757,7 +1809,7 @@ def _head_parallel_attend(
             def sl(x):
                 return jax.lax.dynamic_slice_in_dim(x, start, window, 0)
 
-            out = call(sl(q), sl(keys), sl(local), sl(limit))
+            out = call(sl(q_round), sl(keys), sl(local), sl(limit))
             old = jax.lax.dynamic_slice_in_dim(acc, start, window, 1)
             out = jnp.where(sl(mine)[None, :, None], out, old)  # earlier rounds
             return jax.lax.dynamic_update_slice_in_dim(acc, out, start, 1)
@@ -1769,9 +1821,13 @@ def _head_parallel_attend(
         # makes XLA copy the whole cache ahead of it (0.45 ms per layer at
         # c64).
         def more_rounds(state):
+            q_rows = q_send_token_major(q, replicas) if q_sent else q
+
             def body(s):
                 plan = plan_round(s[0])
-                return plan[4], attend_round(plan, s[1], merge=True, selected=selected)
+                return plan[4], attend_round(
+                    plan, s[1], merge=True, selected=selected, rows_q=q_rows
+                )
 
             return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)
 
@@ -1961,6 +2017,7 @@ def attend_and_merge(
     q_dec: jax.Array | None = None,
     indexer=None,
     queries_prerotated: bool = False,
+    q_sent: bool = False,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -1977,7 +2034,10 @@ def attend_and_merge(
     a head-parallel step it runs under the page exchange.
 
     `queries_prerotated`: the layer's queries come rotated on steps that
-    `msa_fp4.queries_prerotated` (`q_gathered` heads included)."""
+    `msa_fp4.queries_prerotated` (`q_gathered` heads included).
+
+    `q_sent`: on a head-parallel row split step, ``q`` holds the rotated
+    queries in the row split's send layout (`msa_fp4.rotate_queries_send`)."""
     num_tokens = q.shape[0]
     q_rotated = msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
@@ -1995,6 +2055,8 @@ def attend_and_merge(
         raise ValueError(
             f"q_gathered needs a DCP-attention step, got {num_tokens} tokens"
         )
+    if q_sent and small:
+        raise ValueError(f"queries in the send layout on a {num_tokens}-token DCP step")
     if indexer is not None and small:
         candidates = indexer[0](*indexer[1], scheduling_group_id=None)
         indexer = None
@@ -2055,8 +2117,14 @@ def attend_and_merge(
             # The compacted decode rows are the first cu_d[-1] of `rows`: the
             # first `n` hold them all when cu_d[-1] <= n.
             def fn(q, candidates, q_dec):
+                if q_dec is not None:
+                    rows_q = q_dec[:n]
+                elif q_sent:
+                    rows_q = q_send_rows(q, src_row[:n], kv_head_replicas)
+                else:
+                    rows_q = q[src_row[:n]]
                 out = _dcp_attend(
-                    q[src_row[:n]] if q_dec is None else q_dec[:n],
+                    rows_q,
                     kv_cache,
                     scale_cache,
                     candidates[src_row[:n]],
@@ -2100,12 +2168,13 @@ def attend_and_merge(
             kv_head_replicas=kv_head_replicas,
             between=decode_rows_attend,
             indexer=indexer,
+            q_sent=q_sent,
             **common,
         )
     else:
         dcp_out = decode_rows_attend(q, candidates)
         hp_out = _head_parallel_attend(
-            *hp_args, kv_head_replicas=kv_head_replicas, **common
+            *hp_args, kv_head_replicas=kv_head_replicas, q_sent=q_sent, **common
         )
     hp_rows = msa_fp4.unrotate_head_major_rows(hp_out)
     if hp_rows is not None:
