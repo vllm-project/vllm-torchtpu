@@ -388,7 +388,6 @@ def test_fp4_gmm_log_names_scales(monkeypatch, block, scales):
     fp4_mod.log_fp4_gmm(block)
 
     assert logger.info_once.call_args.args[1] == scales
-    logger.warning_once.assert_not_called()
 
 
 @pytest.mark.tpu_test

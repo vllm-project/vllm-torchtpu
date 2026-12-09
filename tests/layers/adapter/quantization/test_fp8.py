@@ -1510,8 +1510,8 @@ if __name__ == "__main__":
 @pytest.mark.tpu_test
 class TestMoERequantizationChunks:
     """Requantizing a few experts at a time must give the whole-tensor
-    result, for every MOE_REQUANTIZE_WEIGHT_DTYPE target: FP8, and FP4, whose
-    chunks are joined as packed uint8 and unpacked once."""
+    result, for the fp8 and fp4 MOE_REQUANTIZE_WEIGHT_DTYPE targets (FP4
+    chunks are joined as packed uint8 and unpacked once)."""
 
     @pytest.fixture(params=["float8_e4m3fn", "fp4"])
     def target(self, request, monkeypatch):

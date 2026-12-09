@@ -1075,9 +1075,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
         self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         if fp4 := fp4_moe_requant.resolve_fp4_dtype(envs.MOE_REQUANTIZE_WEIGHT_DTYPE):
-            # Kernels that cannot run FP4 experts and never fall back refuse
-            # here, before any requantization or weight install: the decision
-            # needs only the settings, not the checkpoint tensors.
+            # Kernels that cannot run FP4 experts on this method refuse here,
+            # before any requantization or weight install: the decision needs
+            # only the settings, not the checkpoint tensors.
             if self._use_adaptive_fused_moe:
                 fp4_moe_requant.refuse_adaptive_fused_moe(fp4[0])
             if envs.TPU_USE_ROUTING_MOE:

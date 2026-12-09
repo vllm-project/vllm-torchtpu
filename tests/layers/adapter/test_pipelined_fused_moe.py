@@ -503,14 +503,17 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
     w1_fp4 = torch.empty((2, 512, 8), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
 
     group = _MockCollectiveGroup(world_size=4, rank=0)
-    with patch(
-        "vllm_torchtpu.layers.adapter.pipelined_fused_moe._log_fp4_keeps_bf16_gather"
-    ) as log_skip:
+    with patch("vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger") as logger:
         out, calls = _run_with_fp8_all_gather(
             hidden_states, group=group, chunk_size=chunk_size, w1=w1_fp4
         )
-    # The skip is logged (once per layer call; the helper logs once per process).
-    log_skip.assert_called_once_with("DP", 4)
+    # The skip is logged once per layer call (info_once dedups per process).
+    skips = [
+        c
+        for c in logger.info_once.call_args_list
+        if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
+    ]
+    assert len(skips) == 1 and skips[0].args[1:] == ("DP", 4)
     gathered = [c[2] for c in group.call_log if c[0] == "all_gather"]
     assert torch.int8 not in gathered and gathered[0] is torch.bfloat16
     assert all(c["hidden_states"].dtype is torch.bfloat16 for c in calls)

@@ -153,6 +153,23 @@ def requant_unpack_kmajor(
     )
 
 
+def _quantize_blocks_to_fp4(
+    blocked: jax.Array, axis: int
+) -> tuple[jax.Array, jax.Array]:
+    """Absmax-scale float32 ``blocked`` along ``axis`` (one block) to native
+    ``float4_e2m1fn``: scale = absmax / 6 (fp32, kept as a size-1 axis),
+    multiply by its reciprocal (0 for an all-zero block), clip, cast. The
+    K-major and N-major quantizers share it so their bytes cannot drift."""
+    fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
+    abs_max = jnp.max(jnp.abs(blocked), axis=axis, keepdims=True)
+    scale = abs_max / fp4_max
+    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+    quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(
+        jnp.float4_e2m1fn
+    )
+    return quantized, scale.astype(jnp.float32)
+
+
 def quantize_to_native_fp4_kmajor(
     w: jax.Array, block: int, pack: bool = True
 ) -> tuple[jax.Array, jax.Array]:
@@ -175,16 +192,9 @@ def quantize_to_native_fp4_kmajor(
     blocked = w.astype(jnp.float32).reshape(
         *w.shape[:-2], num_blocks, block, w.shape[-1]
     )
-    fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
-    abs_max = jnp.max(jnp.abs(blocked), axis=-2, keepdims=True)
-    scale = abs_max / fp4_max
-    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
-    quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(
-        jnp.float4_e2m1fn
-    )
+    quantized, scale = _quantize_blocks_to_fp4(blocked, axis=-2)
     quantized = quantized.reshape(*w.shape[:-2], size_k, w.shape[-1])  # [..., K, N]
-
-    scale = scale.astype(jnp.float32)  # [..., num_blocks, 1, N]
+    # scale: [..., num_blocks, 1, N]
     if not pack:
         return quantized, scale
 
@@ -211,18 +221,12 @@ def quantize_nmajor_to_packed_fp4_kmajor(
     size_n, size_k = w.shape[-2], w.shape[-1]
     num_blocks = size_k // block
     blocked = w.astype(jnp.float32).reshape(*w.shape[:-1], num_blocks, block)
-    fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
-    abs_max = jnp.max(jnp.abs(blocked), axis=-1, keepdims=True)
-    scale = abs_max / fp4_max
-    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
-    quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(
-        jnp.float4_e2m1fn
-    )
+    quantized, scale = _quantize_blocks_to_fp4(blocked, axis=-1)
     pairs = quantized.reshape(*w.shape[:-1], size_k // 2, 2)  # [..., N, K/2, 2]
     packed = jax.lax.bitcast_convert_type(pairs, jnp.uint8)  # [..., N, K/2]
     packed = jnp.swapaxes(packed, -1, -2)  # [..., K/2, N]
     scale = jnp.swapaxes(scale.reshape(*w.shape[:-2], size_n, num_blocks), -1, -2)
-    return packed, jnp.expand_dims(scale.astype(jnp.float32), -2)
+    return packed, jnp.expand_dims(scale, -2)
 
 
 def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:

@@ -223,8 +223,9 @@ def quantize_nmajor_to_packed_fp4_kmajor_torch(
 
 
 def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
-    """Packed uint8 ``[..., K/2, N]`` from ``quantize_native_fp4_kmajor`` ->
-    native ``torch.float4_e2m1fn_x2`` (logical ``[..., K, N]``).
+    """Packed uint8 ``[..., K/2, N]`` from ``quantize_native_fp4_kmajor`` or
+    ``quantize_nmajor_to_packed_fp4_kmajor_torch`` -> native
+    ``torch.float4_e2m1fn_x2`` (logical ``[..., K, N]``).
 
     torch_tpu cannot concatenate ``float4_e2m1fn_x2`` tensors, so chunked
     load-time requantization joins the packed uint8 chunks and unpacks once.
