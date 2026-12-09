@@ -717,6 +717,35 @@ def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
     )
 
 
+def _fp8_kv_heads_per_rank_if_padded(vllm_config: VllmConfig) -> int | None:
+    """KV heads per rank if the resolved KV cache dtype pads
+    `PallasAttentionBackend.get_kv_cache_shape`'s head axis, else None.
+
+    That method packs `num_kv_heads_per_rank * 2` up to the dtype's packing
+    (4 for FP8, so an odd number of KV heads per rank wastes up to half the
+    page; always even for BF16's packing of 2, so it never pads). Mirrors the
+    same math so the two never disagree, via the same packing helper rather
+    than a hard-coded 4. hd64 layers use a different, already-unpadded head
+    axis there (no `* 2`), so they are excluded.
+    """
+    model_config = vllm_config.model_config
+    if (
+        model_config is None
+        or model_config.use_mla
+        or _has_head_size_64_layer(model_config)
+    ):
+        return None
+
+    from vllm_torchtpu.layers.adapter.attention import get_dtype_packing
+    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
+
+    packing = get_dtype_packing(_resolve_tpu_cache_dtype(vllm_config))
+    kv_heads_per_rank = model_config.get_num_kv_heads(vllm_config.parallel_config)
+    if (2 * kv_heads_per_rank) % packing != 0:
+        return kv_heads_per_rank
+    return None
+
+
 # Speculative methods validated on SEQ_ALONG_LANE pages. EAGLE and EAGLE3 are
 # also chain drafters on the target's kernel; add them once measured.
 _SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
@@ -727,11 +756,14 @@ def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
     (HND) pages for `vllm_config` when no layout is set, or None to leave
     HEAD_ALONG_SUBLANE pages.
 
-    One reason so far:
+    Two reasons:
       - "verify": the speculative verify forward runs batched RPA's DECODE
         stage with K+1 query tokens per request. On HEAD_ALONG_SUBLANE pages
         each of those queries re-reads the request's KV pages; SEQ_ALONG_LANE
         pages stream them once through the triple-buffered KV DMA pipeline.
+      - "unpadded": `_fp8_kv_heads_per_rank_if_padded` says this config's KV
+        pages would be padded on HEAD_ALONG_SUBLANE; SEQ_ALONG_LANE does not
+        pad on heads.
 
     The checks below are grouped in two parts:
       - Hard blockers that apply no matter the reason: they keep a config off
@@ -739,7 +771,10 @@ def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
         its own layout rules, or off a chip the preference has not been
         measured on.
       - Checks that only matter when speculation is on: the draft's own TP
-        and head size, and the method allowlist.
+        and head size, and the method allowlist. Without speculation, only
+        "unpadded" can apply. With speculation, a method not measured on
+        SEQ_ALONG_LANE pages keeps HEAD_ALONG_SUBLANE pages even when its FP8
+        pages would pad (an EAGLE3 config, say).
     """
     from jax.experimental.pallas import tpu as pltpu
 
@@ -781,6 +816,9 @@ def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
 
     spec = vllm_config.speculative_config
     if spec is None:
+        # No speculation: only the unpadded reason can apply.
+        if _fp8_kv_heads_per_rank_if_padded(vllm_config) is not None:
+            return "unpadded"
         return None
     tp = parallel.tensor_parallel_size
     # A tp=1 draft runs the local RPA kernel, which takes no kv_layout. The
@@ -1309,12 +1347,14 @@ class TpuPlatform(Platform):
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
         # An explicit VLLM_KV_CACHE_LAYOUT or a layout already on CacheConfig
         # decides the layout; the preference only reorders an open choice.
-        seq_along_lane_reason = None
-        if (
-            backend is PallasBatchedRPAAttentionBackend
-            and vllm_config.cache_config.kv_cache_layout is None
+        # Captured before resolve_kv_cache_layout, which sets kv_cache_layout
+        # as a side effect.
+        no_explicit_layout = (
+            vllm_config.cache_config.kv_cache_layout is None
             and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
-        ):
+        )
+        seq_along_lane_reason = None
+        if backend is PallasBatchedRPAAttentionBackend and no_explicit_layout:
             seq_along_lane_reason = _seq_along_lane_reason(vllm_config)
         if (
             vllm_config.model_config is not None
@@ -1324,7 +1364,7 @@ class TpuPlatform(Platform):
         elif seq_along_lane_reason is not None:
             supported = _move_seq_along_lane_first(supported)
         layout = resolve_kv_cache_layout(vllm_config, [supported])
-        if seq_along_lane_reason == "verify" and layout is VllmKVCacheLayout.LBHNC:
+        if layout is VllmKVCacheLayout.LBHNC and seq_along_lane_reason == "verify":
             assert vllm_config.speculative_config is not None
             logger.info_once(
                 "Speculative decoding (%s) on %s: using SEQ_ALONG_LANE (LBHNC) "
@@ -1333,6 +1373,28 @@ class TpuPlatform(Platform):
                 vllm_config.speculative_config.method,
                 backend.__name__,
             )
+        elif layout is VllmKVCacheLayout.LBHNC and seq_along_lane_reason == "unpadded":
+            assert vllm_config.model_config is not None
+            logger.info_once(
+                "FP8 KV cache pages with %d KV heads per rank would be padded "
+                "on HEAD_ALONG_SUBLANE pages; using SEQ_ALONG_LANE (LBHNC) KV "
+                "cache pages instead. Set VLLM_KV_CACHE_LAYOUT=NHD to keep "
+                "HEAD_ALONG_SUBLANE pages.",
+                vllm_config.model_config.get_num_kv_heads(vllm_config.parallel_config),
+            )
+        elif layout is VllmKVCacheLayout.LBNHC and no_explicit_layout:
+            # No layout was set, but something other than an unmeasured reason
+            # (the backend, or one of _seq_along_lane_reason's hard blockers)
+            # kept HEAD_ALONG_SUBLANE pages padded.
+            padded_heads = _fp8_kv_heads_per_rank_if_padded(vllm_config)
+            if padded_heads is not None:
+                logger.info_once(
+                    "FP8 KV cache pages with %d KV heads per rank are padded "
+                    "on HEAD_ALONG_SUBLANE (NHD) pages. Use --attention-backend "
+                    "CUSTOM, or VLLM_KV_CACHE_LAYOUT=HND where it is supported, "
+                    "for unpadded SEQ_ALONG_LANE pages.",
+                    padded_heads,
+                )
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         if (
             layout is VllmKVCacheLayout.LBHNC
