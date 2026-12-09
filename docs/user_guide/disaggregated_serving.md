@@ -100,7 +100,12 @@ attention kernel page, and vLLM picks the largest supported page that divides
 each engine's block size: 128 or 256 tokens, or up to 4096 tokens on an engine
 with prefill context parallelism. The setting below applies only to an engine
 with a KV transfer config, this backend and this layout; any other engine logs a
-warning and keeps vLLM's page. When the prefill and decode block sizes differ
+warning and keeps vLLM's page. An engine that applies it refuses at startup a
+page outside its list and, with prefill context parallelism, a page that
+`--cp-kv-cache-interleave-size` does not divide; a prefill (`kv_producer`)
+engine with prefill context parallelism also needs the page equal to that size,
+so the engine above takes a page of 128 with `--cp-kv-cache-interleave-size 128`.
+When the prefill and decode block sizes differ
 (for example 2304 and 640 tokens), the two engines page differently and every
 transfer is refused with "Layout fingerprint mismatch". Give both engines the
 same page:

@@ -298,6 +298,36 @@ def test_a_page_the_kernel_lacks_is_refused(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "kv_role,interleave,page,refusal",
+    [
+        # The guide's Step 2 prefill engine (PCP 2) with a 256-token interleave.
+        ("kv_producer", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
+        ("kv_producer", 128, 256, "differs from cp_kv_cache_interleave_size=128"),
+        ("kv_producer", 256, 256, None),
+        # An offloading engine runs no seq-on-lane transfer, only the kernel.
+        ("kv_both", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
+        ("kv_both", 128, 512, None),
+    ],
+)
+def test_a_pcp_page_the_pcp_kernel_or_transfer_rejects_is_refused(
+    monkeypatch, kv_role, interleave, page, refusal
+):
+    """On a PCP engine the PCP streaming kernel needs a page that
+    cp_kv_cache_interleave_size divides, and a prefill engine's seq-on-lane
+    Raiden transfer needs the page equal to it; the startup check refuses any
+    other page."""
+    section = {"kernel_page_tokens": page}
+    with _engine(monkeypatch, kv_role=kv_role, pcp=2, section=section) as config:
+        config.parallel_config.cp_kv_cache_interleave_size = interleave
+        layout = config.cache_config.get_resolved_kv_cache_layout()
+        if refusal is None:
+            attention.check_kv_transfer_page(config, layout, BATCHED)
+        else:
+            with pytest.raises(ValueError, match=refusal):
+                attention.check_kv_transfer_page(config, layout, BATCHED)
+
+
+@pytest.mark.parametrize(
     "section,match",
     [
         (128, "must be a JSON object"),

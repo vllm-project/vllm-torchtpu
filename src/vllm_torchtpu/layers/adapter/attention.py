@@ -319,9 +319,12 @@ def check_kv_transfer_page(
     """Startup check of the ``tpu_kv_transfer`` section for an engine whose
     KV cache layout resolved to ``layout`` and whose attention backend is
     ``backend`` (None: not checked). A malformed section raises ValueError,
-    and so does a page the engine applies but its batched-RPA kernel does not
-    run, so the engine stops before its workers load the model; a page the
-    engine will not apply is logged once. Only the batched-RPA backend
+    and so does a page the engine applies but cannot run, so the engine stops
+    before its workers load the model: a page outside its batched-RPA kernel
+    page list, and on an engine with prefill context parallelism a page that
+    ``cp_kv_cache_interleave_size`` does not divide or, on a prefill
+    (``kv_producer``) engine, a page other than that interleave size. A page
+    the engine will not apply is logged once. Only the batched-RPA backend
     (``--attention-backend CUSTOM``) pages by the setting."""
     page = kv_transfer_page_option(vllm_config)
     if page is None:
@@ -346,14 +349,35 @@ def check_kv_transfer_page(
             reason,
         )
         return
-    supported = _batched_rpa_kernel_pages(
-        layout, vllm_config.parallel_config.prefill_context_parallel_size
-    )
+    parallel = vllm_config.parallel_config
+    pcp_size = parallel.prefill_context_parallel_size
+    setting = f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens']"
+    supported = _batched_rpa_kernel_pages(layout, pcp_size)
     if page not in supported:
         raise ValueError(
-            f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens']"
-            f"={page} is not a batched-RPA kernel page of this engine; "
+            f"{setting}={page} is not a batched-RPA kernel page of this engine; "
             f"supported pages: {supported}."
+        )
+    if pcp_size == 1:
+        return
+    # The PCP streaming kernel needs a page that the interleave size divides
+    # (pcp_streaming_rpa/wrapper.py), and a PCP producer's seq-on-lane Raiden
+    # transfer needs the page equal to it (seq_on_lane.lower_fa_spans_sol).
+    interleave = parallel.cp_kv_cache_interleave_size
+    if interleave <= 0 or page % interleave:
+        raise ValueError(
+            f"{setting}={page} is not a multiple of cp_kv_cache_interleave_size="
+            f"{interleave}; the PCP streaming kernel needs a page that the "
+            "interleave size divides."
+        )
+    transfer = vllm_config.kv_transfer_config
+    producer = transfer is not None and transfer.kv_role == "kv_producer"
+    if producer and page != interleave:
+        raise ValueError(
+            f"{setting}={page} differs from cp_kv_cache_interleave_size="
+            f"{interleave}; the seq-on-lane Raiden transfer of a prefill "
+            "(kv_producer) engine with prefill context parallelism needs the "
+            "page equal to the interleave size."
         )
 
 
