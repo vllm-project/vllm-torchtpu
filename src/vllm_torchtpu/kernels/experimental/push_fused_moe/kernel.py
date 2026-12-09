@@ -1871,13 +1871,18 @@ def build_push_moe_kernel(**kwargs):
     return fn
 
 
+# TPU7x reported ~1.4 KiB beyond the raw tables at T=256, K=6.
+# Reserve 4 KiB for Mosaic scalar state and allocation alignment.
+_COMBINE_SMEM_RESERVE_BYTES = 4 * 1024
+
+
 def combine_needs_pregather(slots: int, mirror_entries: int, smem_bytes: int) -> bool:
     """Stage coefficients when the scalar-prefetch operands cannot fit.
 
     The unguarded kernel keeps position, mirror index and weight per slot,
     plus the full scale mirror.
     """
-    return (3 * slots + mirror_entries) * 4 > smem_bytes
+    return (3 * slots + mirror_entries) * 4 > smem_bytes - _COMBINE_SMEM_RESERVE_BYTES
 
 
 def _build_combine_fs_kernel(

@@ -43,12 +43,15 @@ def _cpu_backend():
 
 def test_combine_mirror_budget():
     from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+        _COMBINE_SMEM_RESERVE_BYTES,
         combine_needs_pregather,
     )
 
     # Exactly at the scalar table budget and one f32 entry over it.
     slots, mirror_entries = 256 * 6, 8192
-    capacity = 4 * (3 * slots + mirror_entries)
+    table_bytes = 4 * (3 * slots + mirror_entries)
+    assert combine_needs_pregather(slots, mirror_entries, table_bytes)
+    capacity = table_bytes + _COMBINE_SMEM_RESERVE_BYTES
     assert not combine_needs_pregather(slots, mirror_entries, capacity)
     assert combine_needs_pregather(slots, mirror_entries + 1, capacity)
 

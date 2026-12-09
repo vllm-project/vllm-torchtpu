@@ -13,18 +13,40 @@
 # limitations under the License.
 """Single-device coverage for the guarded Push-EP epilogue."""
 
+from unittest.mock import patch
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import _combine_arrivals_fs
+from vllm_torchtpu.kernels.experimental.push_fused_moe import layer
+
+pytestmark = pytest.mark.tpu_test
 
 
-@pytest.mark.parametrize("rows,mirror_tiles", [(96, 3), (256, 3), (256, 2048)])
-def test_combine_preserves_mask_and_bf16_rounding(rows, mirror_tiles):
+@pytest.mark.parametrize(
+    "rows,mirror_kind,expected_pregather",
+    [
+        (96, "small", None),
+        (256, "small", False),
+        (256, "at_capacity", True),
+        (256, "oversized", True),
+        (384, "oversized", True),  # 12 steps, 192 coefficients padded to 256.
+    ],
+)
+def test_combine_preserves_mask_and_bf16_rounding(
+    rows, mirror_kind, expected_pregather
+):
     rng = np.random.default_rng(34)
     k, hidden = 6, 1024
+    capacity = pltpu.get_tpu_info().smem_capacity_bytes
+    mirror_tiles = {
+        "small": 3,
+        "at_capacity": (capacity // 4 - 3 * rows * k) // 128,
+        "oversized": capacity // (4 * 128),
+    }[mirror_kind]
     arrivals = rng.normal(size=(129, hidden // 128, 128)).astype(jnp.float8_e4m3fn)
     arrivals[-1] = np.nan
     mirror = rng.integers(1, 129, (mirror_tiles, 128)).astype(np.float32) / 128
@@ -36,12 +58,22 @@ def test_combine_preserves_mask_and_bf16_rounding(rows, mirror_tiles):
     weights[~keep[:, 0]] = 0
 
     def run(arrivals, mirror, pos, idx, weights, keep):
-        out = _combine_arrivals_fs(arrivals, mirror, pos, idx, weights, jnp.bfloat16)
+        out = layer._combine_arrivals_fs(
+            arrivals, mirror, pos, idx, weights, jnp.bfloat16
+        )
         return jnp.where(keep, out, 0)
 
-    got = jax.jit(run, compiler_options={"xla_allow_excess_precision": False})(
-        arrivals, mirror, pos, idx, weights, keep
-    )
+    with patch.object(
+        layer, "build_combine_fs_kernel", wraps=layer.build_combine_fs_kernel
+    ) as build:
+        got = jax.jit(run, compiler_options={"xla_allow_excess_precision": False})(
+            arrivals, mirror, pos, idx, weights, keep
+        )
+    if expected_pregather is None:
+        build.assert_not_called()
+    else:
+        build.assert_called_once()
+        assert build.call_args.kwargs["pregather"] is expected_pregather
     # Accumulate in slot order, then round the complete routed sum.
     coef = mirror.ravel()[np.minimum(idx, mirror.size - 1)] * weights
     wire = arrivals.astype(np.float32).reshape(-1, hidden)
