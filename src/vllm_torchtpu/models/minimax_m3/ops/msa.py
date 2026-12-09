@@ -1421,6 +1421,48 @@ def _get_msa_dcp_fp4_op(
             )
 
         score_hm_op.register_fake(_score_hm_fake)
+
+    def _score_hm_qr_jax(
+        kvq: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        # `q` comes rotated (K25 "qrope"); XLA drops the unused rotation.
+        *rest, _ = _score_hm_jax(
+            kvq,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+            q,
+        )
+        return (*rest, q)
+
+    score_hm_qr_op = None
+    if score_hm_op is not None and score_qr_op is not None:
+        score_hm_qr_op = pallas.jax_op(
+            f"pallas::minimax_m3_msa_dcp_fp4_score_hm_qr_{suffix}",
+            _score_hm_qr_jax,
+            donate_argnums=(
+                _SHARD_KV_CACHE_ARG - 2,
+                _SHARD_INDEX_CACHE_ARG - 2,
+                _DCP_SCALE_CACHE_ARG - 2,
+            ),
+        )
+        score_hm_qr_op.register_fake(_score_hm_fake)
     attend_merge_op = (
         _get_msa_dcp_attend_merge_op(
             sm_scale, topk, dcp, True, suffix, scale_row0=scale_row0
@@ -1609,12 +1651,10 @@ def _get_msa_dcp_fp4_op(
         (`msa_fp4.rotate_queries`); the scoring and write ops pass it on."""
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
-        if q_rotated and (
-            score_qr_op is None or early_q_op is not None or score_hm_op is not None
-        ):
+        if q_rotated and (score_qr_op is None or early_q_op is not None):
             raise ValueError(
                 "rotated queries need K25 \"qrope\" over several KV heads, "
-                "without the early query gather or the head-major KV gather"
+                "without the early query gather"
             )
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
@@ -1826,7 +1866,8 @@ def _get_msa_dcp_fp4_op(
                     k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                 )
             if kvq is not None:
-                score, score_in = score_hm_op, (kvq,)
+                score = score_hm_qr_op if q_rotated else score_hm_op
+                score_in = (kvq,)
             else:
                 if kv_heads > 1:
                     k, v, index_q = gather_group_kv(
@@ -1959,9 +2000,7 @@ def _get_msa_dcp_fp4_op(
 
     op.index_reuse = reuse
     # Whether `op` takes `q_rotated=True` (K25 "qrope"; checked at its top).
-    op.accepts_rotated_q = (
-        score_qr_op is not None and early_q_op is None and score_hm_op is None
-    )
+    op.accepts_rotated_q = score_qr_op is not None and early_q_op is None
     return op
 
 
