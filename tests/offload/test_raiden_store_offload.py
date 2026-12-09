@@ -3634,9 +3634,9 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 additional_config=additional_config,
             ).key_namespace
 
-        table = namespace({})
-        self.assertEqual(table, namespace({"tpu_rope_in_graph": False}))
-        self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
+        in_graph = namespace({})
+        self.assertEqual(in_graph, namespace({"tpu_rope_in_graph": True}))
+        self.assertNotEqual(in_graph, namespace({"tpu_rope_in_graph": False}))
 
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):
