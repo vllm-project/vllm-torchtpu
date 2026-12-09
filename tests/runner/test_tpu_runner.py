@@ -130,40 +130,62 @@ def test_dflash_proposes_only_at_prompt_boundary_or_decode(
 
 @pytest.mark.parametrize("preselected", [False, True])
 @pytest.mark.parametrize(
-    "proposals,greedy,logprobs,structured,skip",
-    [
-        (False, True, None, False, True),
-        (True, True, None, False, False),  # A local or peer request needs a token.
-        (False, False, None, False, False),
-        (False, True, 1, False, False),
-        (False, True, None, True, False),
-    ],
+    "fallback",
+    [None, "prompt_tail", "random", "logprobs", "structured", "model", "tp", "verify"],
 )
-def test_partial_prefill_head_dispatch(
-    preselected, proposals, greedy, logprobs, structured, skip
-):
+def test_partial_prefill_head_dispatch(preselected, fallback):
     runner = MagicMock()
-    runner._draft_proposals_needed = proposals
-    runner._is_deepseek_v41 = True
-    runner.parallel_config.tensor_parallel_size = 1
-    runner.input_batch.all_greedy = greedy
-    runner.input_batch.max_num_logprobs = logprobs
+    runner._draft_proposals_needed = fallback == "prompt_tail"
+    runner._is_deepseek_v41 = fallback != "model"
+    runner.parallel_config.tensor_parallel_size = 2 if fallback == "tp" else 1
+    runner.input_batch.all_greedy = fallback != "random"
+    runner.input_batch.max_num_logprobs = 1 if fallback == "logprobs" else None
     runner._can_use_fused_greedy_head.return_value = False
     runner.vocab_size = 32
+    runner.device = torch.device("cpu")
     runner._hidden_states_dtype = torch.bfloat16
-    sched = SimpleNamespace(has_structured_output_requests=structured)
+    runner._discarded_prefill_logits.side_effect = (
+        TPUModelRunner._discarded_prefill_logits.__get__(runner)
+    )
+    sched = SimpleNamespace(has_structured_output_requests=fallback == "structured")
+    metadata = MagicMock() if fallback == "verify" else None
     indices = None if preselected else torch.tensor([0, 3])
     hidden = torch.ones((2 if preselected else 4, 8))
-    logits = TPUModelRunner._compute_chunk_logits(runner, sched, None, hidden, indices)
-    if skip:
+    logits = TPUModelRunner._compute_chunk_logits(
+        runner, sched, metadata, hidden, indices
+    )
+    if fallback is None:
         torch.testing.assert_close(logits, torch.zeros(2, 32, dtype=torch.bfloat16))
         runner.compute_selected_logits.assert_not_called()
         runner.compute_logits_from_hidden_states.assert_not_called()
         runner._can_use_fused_greedy_head.assert_not_called()
-    elif preselected:
-        runner.compute_logits_from_hidden_states.assert_called_once_with(hidden)
     else:
-        runner.compute_selected_logits.assert_called_once_with(hidden, indices)
+        runner._discarded_prefill_logits.assert_not_called()
+        if preselected:
+            runner.compute_logits_from_hidden_states.assert_called_once_with(hidden)
+            assert logits is runner.compute_logits_from_hidden_states.return_value
+        else:
+            runner.compute_selected_logits.assert_called_once_with(hidden, indices)
+            assert logits is runner.compute_selected_logits.return_value
+
+
+@pytest.mark.parametrize("preselected", [False, True])
+def test_chunk_logits_fused_verify_dispatch(preselected):
+    runner = MagicMock()
+    runner._draft_proposals_needed = True
+    runner._can_use_fused_greedy_head.return_value = True
+    indices = None if preselected else torch.tensor([0, 3])
+    hidden = torch.ones((2 if preselected else 4, 8))
+    result = TPUModelRunner._compute_chunk_logits(
+        runner, MagicMock(), MagicMock(), hidden, indices
+    )
+    assert isinstance(result, tpu_runner.GreedyTokenIds)
+    if preselected:
+        runner.compute_greedy_ids.assert_called_once_with(hidden)
+        assert result.token_ids is runner.compute_greedy_ids.return_value
+    else:
+        runner.compute_selected_greedy_ids.assert_called_once_with(hidden, indices)
+        assert result.token_ids is runner.compute_selected_greedy_ids.return_value
 
 
 @pytest.mark.parametrize("peer_needs_draft", [False, True])
@@ -3400,6 +3422,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _precompile_timed=lambda _name: contextlib.nullcontext(),
         sample_from_logits_func=fake_sample_from_logits,
     )
+    precompile_runner._is_deepseek_v41 = False
     TPUModelRunner._precompile_sample_from_logits(precompile_runner)
     assert seen_u_dtypes == [torch.float32, torch.float32]
     seen_u_dtypes.clear()

@@ -6155,6 +6155,15 @@ class TPUModelRunner(GPUModelRunner):
                         all_greedy=all_greedy,
                     )
                     synchronize_tensors(out)
+                if (
+                    self._is_deepseek_v41
+                    and self.parallel_config.tensor_parallel_size == 1
+                ):
+                    # Exercise the same eager producer and greedy consumer as a
+                    # discarded partial-prefill step at each padded request size.
+                    synchronize_tensors(
+                        self._greedy_sample(self._discarded_prefill_logits(num_reqs))
+                    )
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_gather_logprobs(self) -> None:
@@ -7691,6 +7700,11 @@ class TPUModelRunner(GPUModelRunner):
             spec is not None,
         )
 
+    def _discarded_prefill_logits(self, rows: int) -> torch.Tensor:
+        return torch.zeros(
+            (rows, self.vocab_size), dtype=self._hidden_states_dtype, device=self.device
+        )
+
     def _compute_chunk_logits(
         self,
         scheduler_output: "SchedulerOutput",
@@ -7702,6 +7716,8 @@ class TPUModelRunner(GPUModelRunner):
         # The existing DP-wide proposal decision is false only for partial
         # prefills with no prompt tail on any rank. sample_tokens discards
         # every sampled ID and still performs the draft context handoff.
+        # Only the DSV4.1 TP1 head was qualified; other heads may need
+        # collectives or apply additional model-specific logits processing.
         if (
             not self._draft_proposals_needed
             and metadata is None
@@ -7711,11 +7727,7 @@ class TPUModelRunner(GPUModelRunner):
             and self.input_batch.max_num_logprobs is None
             and not scheduler_output.has_structured_output_requests
         ):
-            return torch.zeros(
-                (rows, self.vocab_size),
-                dtype=self._hidden_states_dtype,
-                device=hidden.device,
-            )
+            return self._discarded_prefill_logits(rows)
         if self._can_use_fused_greedy_head(scheduler_output, metadata, rows):
             ids = (
                 self.compute_greedy_ids(hidden)
