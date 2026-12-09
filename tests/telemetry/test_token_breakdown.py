@@ -1114,3 +1114,39 @@ def test_used_parent_distinguishes_child_compaction_and_parent_fork():
             parent_session_id="parent-1",
         )
         assert res_fork.total_tokens == len(child_fork_prompt)
+
+
+def test_tier2_hash_reuse_and_backward_server_hop_fallback():
+    """Verify Tier-2 completion reuses prefix hashes and fallback scans from end."""
+    # Role markers absent -> backward fallback splits at 2nd-to-last im_end when >= 3.
+    end_only = ChatTurnMarkers(im_end_token_id=151645)
+    hop_tracker = SessionTurnTracker(block_size=4, turn_markers=end_only)
+    prompt_2_ends = [1, 2, 151645, 3, 4, 151645]
+    assert hop_tracker.classify_prefill(
+        prompt_2_ends, num_cached_tokens=0, session_id="s-hop", turn_id=2
+    ) == TokenBreakdown(routing_loss=len(prompt_2_ends))
+    prompt_3_ends = [1, 2, 151645, 3, 4, 151645, 5, 6, 7, 151645]
+    assert hop_tracker.classify_prefill(
+        prompt_3_ends, num_cached_tokens=4, session_id="s-hop", turn_id=2
+    ) == TokenBreakdown(cache_hit=4, routing_loss=2, new_input=4)
+
+    # Demote session to Tier 2, classify clean Turn 2, and confirm record reuses hashes.
+    t2_tracker = SessionTurnTracker(
+        block_size=4, tier1_maxsize=1, tier2_maxsize=8, turn_markers=_CHATML_MARKERS
+    )
+    p1 = [10, 11, 12, 13, 20, 21, 22, 23]
+    o1 = [30, 31, 32, 33]
+    t2_tracker.record_turn_completion("s-t2", p1, o1, turn_id=1)
+    t2_tracker.record_turn_completion("s-evict", [90, 91, 92, 93], [], turn_id=1)
+    assert t2_tracker.tier2.peek("s-t2") is not None
+
+    p2 = p1 + o1 + [40, 41, 42, 43]
+    b2 = t2_tracker.classify_prefill(
+        p2, num_cached_tokens=8, session_id="s-t2", turn_id=2
+    )
+    assert b2 == TokenBreakdown(cache_hit=8, affinity_honored_eviction=4, new_input=4)
+    full_hashes, reused = t2_tracker.record_turn_completion(
+        "s-t2", p2, [50, 51, 52, 53], turn_id=2
+    )
+    assert reused == 3
+    assert len(full_hashes) == 5

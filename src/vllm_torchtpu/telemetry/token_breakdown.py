@@ -275,9 +275,15 @@ def _find_server_hop_reply_end(
         return last_asst_end
 
     im_end = markers.im_end_token_id
-    im_end_positions = [i for i, tok in enumerate(prompt_token_ids) if tok == im_end]
-    if len(im_end_positions) >= 3:
-        return im_end_positions[-2] + 1
+    found = 0
+    second_last = -1
+    for idx in range(len(prompt_token_ids) - 1, -1, -1):
+        if prompt_token_ids[idx] == im_end:
+            found += 1
+            if found == 2:
+                second_last = idx
+            elif found == 3:
+                return second_last + 1
     return None
 
 
@@ -511,6 +517,7 @@ class SessionTurnTracker:
                 hit,
                 t2,
                 used_parent or parent_session_id,
+                session_id=session_id if not used_parent else None,
                 used_parent=used_parent is not None,
                 cache_key=cache_key,
             )
@@ -567,21 +574,32 @@ class SessionTurnTracker:
             diverge_idx = 0
         else:
             prior_tokens = prior.tokens
-            prompt_arr = (
-                prompt_token_ids[:limit]
-                if isinstance(prompt_token_ids, array)
-                else array("q", prompt_token_ids[:limit])
-            )
-            if prompt_arr != prior_tokens[:limit]:
-                bs = self.block_size
-                for cur in range(0, limit, bs):
-                    nxt = min(cur + bs, limit)
-                    if prompt_arr[cur:nxt] != prior_tokens[cur:nxt]:
-                        for idx in range(cur, nxt):
-                            if prompt_arr[idx] != prior_tokens[idx]:
-                                diverge_idx = idx
-                                break
-                        break
+            bs = self.block_size
+            is_arr = isinstance(prompt_token_ids, array)
+            chunk_size = max(bs * 64, 4096)
+            for chunk_start in range(0, limit, chunk_size):
+                chunk_end = min(chunk_start + chunk_size, limit)
+                chunk_arr = (
+                    prompt_token_ids[chunk_start:chunk_end]
+                    if is_arr
+                    else array("q", prompt_token_ids[chunk_start:chunk_end])
+                )
+                if chunk_arr != prior_tokens[chunk_start:chunk_end]:
+                    for rel in range(0, chunk_end - chunk_start, bs):
+                        rel_end = min(rel + bs, chunk_end - chunk_start)
+                        if (
+                            chunk_arr[rel:rel_end]
+                            != prior_tokens[chunk_start + rel : chunk_start + rel_end]
+                        ):
+                            for offset in range(rel, rel_end):
+                                if (
+                                    chunk_arr[offset]
+                                    != prior_tokens[chunk_start + offset]
+                                ):
+                                    diverge_idx = chunk_start + offset
+                                    break
+                            break
+                    break
 
         if session_id:
             self._verified_match_len.put(
@@ -621,25 +639,33 @@ class SessionTurnTracker:
         prior: _Tier2State,
         parent_session_id: str | None,
         *,
+        session_id: str | None = None,
         used_parent: bool = False,
         cache_key: Hashable | None = None,
     ) -> TokenBreakdown:
         total = len(prompt_token_ids)
+        bs = self.block_size
         expected_prefix = max(hit, min(prior.seq_len, total))
         new_input = total - expected_prefix
 
-        cur_hashes = _compute_rolling_hashes_array(
-            prompt_token_ids, self.block_size, cache_key=cache_key
-        )
-        max_blk = min(len(cur_hashes), len(prior.block_hashes))
-
+        max_blk = min(total // bs, len(prior.block_hashes))
         diverge_idx: int | None = None
         if prior.cache_key != cache_key:
             diverge_idx = 0
-        elif cur_hashes[:max_blk] != prior.block_hashes[:max_blk]:
+        else:
+            prev_hash = hash((1, cache_key)) if cache_key is not None else 0
+            is_tuple = isinstance(prompt_token_ids, tuple)
+            prior_hashes = prior.block_hashes
             for blk_idx in range(max_blk):
-                if cur_hashes[blk_idx] != prior.block_hashes[blk_idx]:
-                    diverge_idx = blk_idx * self.block_size
+                start = blk_idx * bs
+                chunk = (
+                    prompt_token_ids[start : start + bs]
+                    if is_tuple
+                    else tuple(prompt_token_ids[start : start + bs])
+                )
+                prev_hash = hash((prev_hash, chunk))
+                if prev_hash != prior_hashes[blk_idx]:
+                    diverge_idx = start
                     break
 
         im_end = self.turn_markers.im_end_token_id
@@ -647,27 +673,31 @@ class SessionTurnTracker:
             diverge_idx is None
             and prior.tail_hash != 0
             and total >= prior.seq_len
-            and max_blk * self.block_size < prior.seq_len
+            and max_blk * bs < prior.seq_len
         ):
-            cur_tail = tuple(
-                prompt_token_ids[max_blk * self.block_size : prior.seq_len]
-            )
+            cur_tail = tuple(prompt_token_ids[max_blk * bs : prior.seq_len])
             if hash(cur_tail) != prior.tail_hash:
-                diverge_idx = max_blk * self.block_size
+                diverge_idx = max_blk * bs
         elif (
             diverge_idx is None
             and total < prior.seq_len
-            and max_blk * self.block_size < total
+            and max_blk * bs < total
             and (
                 used_parent
                 or 0 < prior.reply_start_idx < total
                 or (
                     im_end is not None
-                    and im_end in prompt_token_ids[max_blk * self.block_size : total]
+                    and im_end in prompt_token_ids[max_blk * bs : total]
                 )
             )
         ):
-            diverge_idx = max_blk * self.block_size
+            diverge_idx = max_blk * bs
+
+        if session_id:
+            self._verified_match_len.put(
+                session_id,
+                diverge_idx if diverge_idx is not None else max_blk * bs,
+            )
 
         if diverge_idx is None:
             return TokenBreakdown(
@@ -678,9 +708,14 @@ class SessionTurnTracker:
             )
 
         reply_boundary = (
-            (prior.reply_start_idx // self.block_size) * self.block_size
+            (prior.reply_start_idx // bs) * bs
             if 0 < prior.reply_start_idx < prior.seq_len
             else prior.seq_len
+        )
+        matched_prefix_end = (
+            prior.reply_start_idx
+            if prior.reply_start_idx > 0 and diverge_idx >= prior.reply_start_idx
+            else 0
         )
         return self._build_diverged_breakdown(
             prompt_token_ids,
@@ -690,6 +725,7 @@ class SessionTurnTracker:
             reply_boundary=reply_boundary,
             prior_im_ends=prior.prior_im_ends,
             parent_session_id=parent_session_id,
+            matched_prefix_end=matched_prefix_end,
             used_parent=used_parent,
         )
 
@@ -754,17 +790,31 @@ class SessionTurnTracker:
         *,
         cache_key: Hashable | None = None,
     ) -> int:
-        cur_hashes = _compute_rolling_hashes_array(
-            prompt_token_ids, self.block_size, cache_key=cache_key
-        )
-        start_blk = hit // self.block_size
+        if len(self.cross_session) == 0:
+            return 0
+        bs = self.block_size
+        num_blocks = len(prompt_token_ids) // bs
+        start_blk = hit // bs
+        if start_blk >= num_blocks:
+            return 0
+        prev_hash = hash((1, cache_key)) if cache_key is not None else 0
+        is_tuple = isinstance(prompt_token_ids, tuple)
         matched_tokens = 0
-        for blk_idx in range(start_blk, len(cur_hashes)):
-            owner = self.cross_session.get(cur_hashes[blk_idx])
+        for blk_idx in range(num_blocks):
+            start = blk_idx * bs
+            chunk = (
+                prompt_token_ids[start : start + bs]
+                if is_tuple
+                else tuple(prompt_token_ids[start : start + bs])
+            )
+            prev_hash = hash((prev_hash, chunk))
+            if blk_idx < start_blk:
+                continue
+            owner = self.cross_session.get(prev_hash)
             if owner is None or (session_id is not None and owner == session_id):
                 break
-            blk_start = max(hit, blk_idx * self.block_size)
-            blk_end = (blk_idx + 1) * self.block_size
+            blk_start = max(hit, start)
+            blk_end = start + bs
             if blk_end > blk_start:
                 matched_tokens += blk_end - blk_start
         return matched_tokens
@@ -831,6 +881,9 @@ class SessionTurnTracker:
         reused_blocks = 0
         matched_len = self._verified_match_len.pop(session_id) if session_id else None
         prior_t1 = self.tier1.peek(session_id) if session_id else None
+        prior_t2 = (
+            self.tier2.peek(session_id) if (session_id and prior_t1 is None) else None
+        )
         if (
             prior_t1 is not None
             and prior_t1.block_hashes
@@ -852,6 +905,21 @@ class SessionTurnTracker:
                 start_block=reused_blocks,
                 cache_key=cache_key,
             )
+        elif (
+            prior_t2 is not None
+            and prior_t2.block_hashes
+            and prior_t2.cache_key == cache_key
+            and matched_len is not None
+        ):
+            max_reuse = min(len(prior_t2.block_hashes), len(full_tokens) // bs)
+            reused_blocks = min(max_reuse, matched_len // bs)
+            full_hashes_arr = _compute_rolling_hashes_array(
+                full_tokens,
+                bs,
+                prefix_hashes=prior_t2.block_hashes,
+                start_block=reused_blocks,
+                cache_key=cache_key,
+            )
         else:
             full_hashes_arr = _compute_rolling_hashes_array(
                 full_tokens, bs, cache_key=cache_key
@@ -867,17 +935,20 @@ class SessionTurnTracker:
 
         reply_start_idx = _detect_reply_start_idx(prompt_token_ids, self.turn_markers)
         verified_prefix = matched_len if matched_len is not None else reused_blocks * bs
+        prior_any = prior_t1 if prior_t1 is not None else prior_t2
         im_end = self.turn_markers.im_end_token_id
         if im_end is None:
             prior_im_ends = 0
         elif (
-            prior_t1 is not None
-            and reply_start_idx >= prior_t1.reply_start_idx
-            and verified_prefix >= prior_t1.reply_start_idx
+            prior_any is not None
+            and reply_start_idx >= prior_any.reply_start_idx
+            and verified_prefix >= prior_any.reply_start_idx
         ):
-            prior_im_ends = prior_t1.prior_im_ends + full_tokens[
-                prior_t1.reply_start_idx : reply_start_idx
+            prior_im_ends = prior_any.prior_im_ends + full_tokens[
+                prior_any.reply_start_idx : reply_start_idx
             ].count(im_end)
+        elif reply_start_idx >= len(full_tokens):
+            prior_im_ends = full_tokens.count(im_end)
         else:
             prior_im_ends = full_tokens[:reply_start_idx].count(im_end)
 
