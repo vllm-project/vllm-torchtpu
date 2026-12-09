@@ -23,10 +23,18 @@ At decode each MLA layer runs three XLA ops in front of its attention:
        ``kv_a_layernorm`` on the next 512; the 64 rope columns pass through.
 
 This kernel does all three in one call. It starts the weight stream first
-(K-major row slabs through a VMEM ring, as ``fp8_skinny``'s ``k`` split) and
+(K-slabs through a VMEM ring, as ``fp8_skinny``'s ``k`` split) and
 computes the add + RMSNorm and the activation quant while the first slabs are
 in flight; the latent norms run on the f32 accumulators after the last slab.
 The norm output and the new residual go back to HBM by DMA under the stream.
+
+The weight's HBM layout follows from its width: XLA stores a ``[hidden, n]``
+fp8 array N-major (layout ``{0,1}``) when ``n`` is not a lane multiple (2624),
+row-major when it is. A row-major (K-major) weight takes plain row slabs and a
+``(k) x (k, n)`` dot; an N-major one takes column blocks and a transposed dot,
+whose weight pushes cost the MXU more: at 64 rows the kernel without its weight
+stream runs 8.1 us N-major against 5.0 us K-major (tpu7x). A caller can pad the
+weight to a lane multiple once at load (``out_cols`` names the real width).
 
 Numerics, step for step today's ops (``vllm/ir/ops/layernorm.py`` and
 ``quantized_matmul.util``):
@@ -112,6 +120,7 @@ def _kernel(
     emit_y=True,
     emit_qc=True,
     qs_cols=1,
+    k_major=False,
 ):
     x_hbm, r_hbm, lnw_ref, ws_ref, qaw_ref, kvaw_ref, w_hbm = all_refs[:7]
     idx = 7
@@ -146,12 +155,16 @@ def _kernel(
     x_in.start()
     r_in.start()
 
-    # The weight as XLA stores the canonical [hidden, n] parameter: N-major
-    # ([n, hidden] row-major), so a K-slab is a column block of it.
+    # A K-slab is a row block of a K-major weight, a column block of an N-major
+    # one (`[n, hidden]` row-major).
     def w_copy(j):
-        return pltpu.make_async_copy(
-            w_hbm.at[:, pl.ds(j * t, t)], wbuf.at[j % nbuf], w_sem.at[j % nbuf]
-        )
+        src = w_hbm.at[pl.ds(j * t, t), :] if k_major else w_hbm.at[:, pl.ds(j * t, t)]
+        return pltpu.make_async_copy(src, wbuf.at[j % nbuf], w_sem.at[j % nbuf])
+
+    def w_cols(slot, start, size):
+        if k_major:
+            return wbuf[slot, :, pl.ds(start, size)]
+        return wbuf[slot, pl.ds(start, size), :]
 
     for j in range(min(nbuf, n_tiles)):
         w_copy(j).start()
@@ -187,7 +200,7 @@ def _kernel(
 
     # The weight stream: each slab's three column blocks (q, kv, rope) into
     # their own f32 accumulators, so every later slice is lane-aligned.
-    dn = (((1,), (1,)), ((), ()))
+    dn = (((1,), (0,) if k_major else (1,)), ((), ()))
     kv_end = q_rank + kv_rank
     for j in range(n_tiles):
         w_copy(j).wait()
@@ -197,7 +210,7 @@ def _kernel(
             for q0 in range(0, q_rank, 512):
                 p = jax.lax.dot_general(
                     xt,
-                    wbuf[slot, pl.ds(q0, 512), :],
+                    w_cols(slot, q0, 512),
                     dn,
                     preferred_element_type=jnp.float32,
                 )
@@ -207,14 +220,14 @@ def _kernel(
                 else:
                     acc_q[:, sl_q] += p
             parts = (
-                (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
-                (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
+                (acc_kv, w_cols(slot, q_rank, kv_rank)),
+                (acc_pe, w_cols(slot, kv_end, rope)),
             )
         else:
             parts = (
-                (acc_q, wbuf[slot, pl.ds(0, q_rank), :]),
-                (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
-                (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
+                (acc_q, w_cols(slot, 0, q_rank)),
+                (acc_kv, w_cols(slot, q_rank, kv_rank)),
+                (acc_pe, w_cols(slot, kv_end, rope)),
             )
         for acc, w in parts:
             p = jax.lax.dot_general(xt, w, dn, preferred_element_type=jnp.float32)
@@ -277,7 +290,12 @@ def _build(
     emit_qc=True,
     qs_cols=1,
     interpret=False,
+    w_cols=None,
 ):
+    """``w_cols``: the stored weight's width when it is lane-padded past
+    ``n_out`` (K-major)."""
+    w_cols = n_out if w_cols is None else w_cols
+    k_major = w_cols % 128 == 0
     if hidden % t or t % 128:
         raise ValueError(f"slab rows {t} must divide hidden {hidden} in lane multiples")
     nbuf = max(1, min(nbuf, hidden // t))
@@ -309,6 +327,7 @@ def _build(
         emit_y=emit_y,
         emit_qc=emit_qc,
         qs_cols=qs_cols,
+        k_major=k_major,
     )
     y_spec = [any_spec] if emit_y else []
     y_shape = [jax.ShapeDtypeStruct((rows, hidden), dtype)] if emit_y else []
@@ -330,7 +349,7 @@ def _build(
             any_spec,  # x
             any_spec,  # residual
             row_block(hidden),  # input_layernorm weight
-            row_block(n_out),  # per-channel weight scale
+            row_block(w_cols),  # per-channel weight scale
             row_block(q_rank),  # q_a_layernorm weight
             row_block(kv_rank),  # kv_a_layernorm weight
             any_spec,  # fp8 weight [hidden, n_out], streamed
@@ -356,7 +375,9 @@ def _build(
             pltpu.VMEM((rows, hidden), dtype),  # residual, then the new one
             pltpu.VMEM((rows, hidden), jnp.bfloat16),  # x_q held as bf16
             pltpu.VMEM((rows, 1), jnp.float32),  # x scale
-            pltpu.VMEM((nbuf, n_out, t), w_dtype),  # weight ring, N-major slabs
+            pltpu.VMEM(
+                (nbuf, t, w_cols) if k_major else (nbuf, n_out, t), w_dtype
+            ),  # weight ring
             pltpu.VMEM((rows, q_rank), jnp.float32),
             pltpu.VMEM((rows, kv_rank), jnp.float32),
             pltpu.VMEM((rows, rope), jnp.float32),
@@ -369,7 +390,8 @@ def _build(
         ),
         name=f"fused_norm_qkva_m{rows}_k{hidden}_n{n_out}_t{t}_b{nbuf}"
         f"{'_q8' if emit_q8 else ''}{'' if emit_y else '_noy'}"
-        f"{'' if emit_qc else '_noqc'}{f'_qs{qs_cols}' if qs_cols > 1 else ''}",
+        f"{'' if emit_qc else '_noqc'}{f'_qs{qs_cols}' if qs_cols > 1 else ''}"
+        f"{'_kmaj' if k_major else ''}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )
 
@@ -384,10 +406,10 @@ def _call_hbm_pinned(call, x, residual, ln_w, w_s, qa_w, kva_w, w_q):
 
 
 def _n_major(w_q: jax.Array) -> jax.Array:
-    """[hidden, n] -> [n, hidden]: the canonical parameter is stored N-major
-    (layout {0,1}), so this transpose is a bitcast, where handing the kernel
-    the [hidden, n] row-major operand made XLA transpose the 16 MB weight
-    before every call (37.4 us at decode-b1)."""
+    """[hidden, n] -> [n, hidden]: a parameter whose n is not a lane multiple
+    is stored N-major (layout {0,1}), so this transpose is a bitcast, where
+    handing the kernel the [hidden, n] row-major operand made XLA transpose
+    the 16 MB weight before every call (37.4 us at decode-b1)."""
     return w_q.T
 
 
@@ -411,15 +433,24 @@ def fused_norm_qkva(
     q_scale_lanes: bool = False,
     hbm_pin: bool = True,
     interpret: bool = False,
+    out_cols: int | None = None,
 ):
-    """Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)``, then with
+    """``out_cols``: the projection's width when ``w_q`` (and ``w_s``) carry
+    zero lane padding past it, stored K-major (see the module docstring).
+
+    Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)``, then with
     ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1|128])``, bit for
     bit ``quantize_tensor(q_c, fp8)`` (q_b_proj's prequantized input). When
     ``emit_qc=False``, ``q_c`` is ``None`` in the returned tuple (no HBM write).
     """
     rows, hidden = x.shape
-    n_out = w_q.shape[1]
+    w_cols = w_q.shape[1]
+    n_out = w_cols if out_cols is None else out_cols
     rope = n_out - q_rank - kv_rank
+    if w_cols != n_out and (w_cols % 128 or w_cols - n_out >= 128):
+        raise ValueError(f"{w_q.shape=} is not {n_out} columns lane-padded")
+    if w_s.size != w_cols:
+        raise ValueError(f"{w_s.shape=} does not match {w_q.shape=}")
     if not supports(rows, hidden, n_out, q_rank, kv_rank, rope):
         raise ValueError(f"{x.shape=} {w_q.shape=} {q_rank=} {kv_rank=}")
     if w_q.shape[0] != hidden or residual.shape != x.shape:
@@ -458,15 +489,16 @@ def fused_norm_qkva(
         bool(emit_qc),
         qs_cols,
         bool(interpret),
+        w_cols,
     )
     args = (
         x,
         residual,
         ln_w.reshape(1, hidden),
-        w_s.reshape(1, n_out).astype(jnp.float32),
+        w_s.reshape(1, w_cols).astype(jnp.float32),
         qa_w.reshape(1, q_rank),
         kva_w.reshape(1, kv_rank),
-        _n_major(w_q),
+        w_q if w_cols % 128 == 0 else _n_major(w_q),
     )
     raw = tuple(_call_hbm_pinned(call, *args) if hbm_pin else call(*args))
     pos = 0

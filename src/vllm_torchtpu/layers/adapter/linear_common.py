@@ -66,13 +66,49 @@ FP8_PALLAS_HBM_PIN_ATTR = "_tpu_fp8_pallas_hbm_pin"
 # the norm holds the same slot. The norm's forward puts
 # `(x_q [m, k], x_scale f32 [m, 1])` in it and `apply` takes and clears it.
 PREQUANT_ATTR = "_tpu_prequant_slot"
+# Set on a per-channel FP8 linear whose (k, n) weight and scale were re-stored
+# zero-padded to a lane multiple (`pad_fp8_weight_to_lanes`); the value is the
+# real output width, which `apply` slices its output back to.
+FP8_OUT_COLS_ATTR = "_tpu_fp8_out_cols"
+
+
+def lane_padded_fp8(
+    weight: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A flipped `[n_in, n_out]` fp8 weight and its per-channel scale with
+    `n_out` zero-padded to a lane multiple (unit scale on the pad), moving raw
+    bytes so no fp8-specific pad support is needed on the device. XLA stores
+    the padded weight row-major (K-major); at an `n_out` that is not a lane
+    multiple it stores the weight N-major (layout {0,1})."""
+    n_in, n_out = weight.shape
+    n_pad = fp8_skinny.padded_n(n_out)
+    raw = torch.zeros(n_in, n_pad, dtype=torch.uint8, device=weight.device)
+    raw[:, :n_out].copy_(weight.contiguous().view(torch.uint8))
+    pad_scale = torch.ones(n_pad, dtype=scale.dtype, device=scale.device)
+    pad_scale[:n_out].copy_(scale)
+    return raw.view(weight.dtype), pad_scale
+
+
+def pad_fp8_weight_to_lanes(layer: torch.nn.Module) -> None:
+    """Re-store a per-channel FP8 linear's weight and scale lane-padded
+    (`lane_padded_fp8`), in place of the originals: for a consumer that wants
+    the weight K-major. `apply` keeps returning the real width."""
+    from vllm.model_executor.utils import replace_parameter
+
+    weight = cast(torch.Tensor, layer.weight).data
+    w_pad, s_pad = lane_padded_fp8(weight, cast(torch.Tensor, layer.weight_scale).data)
+    replace_parameter(layer, "weight", torch.nn.Parameter(w_pad, requires_grad=False))
+    replace_parameter(
+        layer, "weight_scale", torch.nn.Parameter(s_pad, requires_grad=False)
+    )
+    setattr(layer, FP8_OUT_COLS_ATTR, weight.shape[1])
 
 
 def is_xla_fp8_projection(layer: torch.nn.Module) -> bool:
     """Whether a prefill-sized `layer(x)` is ``xla_quantized_matmul(x, weight,
     weight_scale)``: a per-channel fp8 weight in (k, n) layout, no bias, no
-    gathered output, no padded kernel copy. Every fused path that runs such a
-    projection itself asks this one predicate."""
+    gathered output, no padded kernel copy or padded weight. Every fused path
+    that runs such a projection itself asks this one predicate."""
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 
     weight = getattr(layer, "weight", None)
@@ -88,6 +124,7 @@ def is_xla_fp8_projection(layer: torch.nn.Module) -> bool:
         and not getattr(layer, "gather_output", False)
         and not getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
         and getattr(layer, FP8_PALLAS_WEIGHT, None) is None
+        and getattr(layer, FP8_OUT_COLS_ATTR, None) is None
     )
 
 

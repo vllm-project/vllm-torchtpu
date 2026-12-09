@@ -87,3 +87,49 @@ def test_matches_today(rows):
         assert _bits(got[6]) == _bits(qs)
     bad = K.reference(*args, eps=EPS, q_eps=Q_EPS, kv_eps=1e-2, q_rank=Q, kv_rank=KV)
     assert _bits(got[3]) != _bits(bad[3])
+
+
+@pytest.mark.parametrize("rows", [16, 64, 96])
+@pytest.mark.parametrize("skip_qc", [False, True])
+def test_lane_padded_weight_matches(rows, skip_qc):
+    """The weight re-stored lane-padded (K-major slabs, plain dots) gives the
+    N-major weight's outputs bit for bit; a perturbed kv eps must differ."""
+    on_tpu = jax.devices()[0].platform == "tpu"
+    x, r, ln_w, w_q, w_s, qa_w, kva_w = _inputs(rows)
+    n_pad = 2688
+    raw = np.zeros((H, n_pad), np.uint8)
+    raw[:, : w_q.shape[1]] = np.asarray(w_q).view(np.uint8)
+    w_pad = jnp.asarray(raw.view(jnp.float8_e4m3fn))
+    s_pad = jnp.concatenate([w_s, jnp.ones(n_pad - w_s.shape[0], jnp.float32)])
+    kw = dict(
+        eps=EPS,
+        q_eps=Q_EPS,
+        q_rank=Q,
+        kv_rank=KV,
+        emit_q8=True,
+        emit_qc=not skip_qc,
+        q_scale_lanes=skip_qc,
+        hbm_pin=on_tpu,
+        interpret=not on_tpu,
+    )
+    want = K.fused_norm_qkva(x, r, ln_w, w_q, w_s, qa_w, kva_w, kv_eps=KV_EPS, **kw)
+    got = K.fused_norm_qkva(
+        x,
+        r,
+        ln_w,
+        w_pad,
+        s_pad,
+        qa_w,
+        kva_w,
+        kv_eps=KV_EPS,
+        out_cols=Q + KV + ROPE,
+        **kw,
+    )
+    for g, w in zip(got, want):
+        assert (g is None) == (w is None)
+        if g is not None:
+            assert _bits(g) == _bits(w)
+    bad = K.fused_norm_qkva(
+        x, r, ln_w, w_pad, s_pad, qa_w, kva_w, kv_eps=1e-2, out_cols=Q + KV + ROPE, **kw
+    )
+    assert _bits(bad[3]) != _bits(want[3])
