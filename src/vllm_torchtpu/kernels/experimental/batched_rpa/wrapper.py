@@ -20,6 +20,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -27,6 +28,9 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     schedule_cp,
     utils,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def prepare_inputs(
@@ -443,7 +447,11 @@ def calculate_block_sizes(
         # Step 3: Given current tile size, calculate compute tile size.
 
         # Threshold value based on hardware generation and precision.
-        is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
+        is_8bit = jnp.dtype(
+            serve_cfgs.dtype_q
+        ).itemsize == 1 or serve_cfgs.use_fp8_compute(
+            is_decode=(fixed_bq_sz is not None)
+        )
 
         match tpu_info.generation:
             case 8 if _is_sfs(tpu_info):
@@ -454,7 +462,14 @@ def calculate_block_sizes(
                 threshold = 1500
 
         if is_8bit:
-            flops_ratio = tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second
+            # Clamp flops_ratio to [1, 3]: prevents threshold=0 on chips without
+            # native FP8 MXU, and avoids collapsing bq_c_sz == bq_sz (losing
+            # QK/PV pipelining and inflating peak VMEM) on high FP8/BF16 ratio
+            # chips where VPU softmax stays at 1x rate.
+            flops_ratio = min(
+                3,
+                max(1, tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second),
+            )
             threshold *= flops_ratio
         num_bq_c = 1
         last_valid_bq_c_sz = bq_c_sz = bq_sz
@@ -526,6 +541,7 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "fp8_mode",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -571,6 +587,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    fp8_mode: str | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -640,6 +657,8 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        fp8_mode: Optional FP8 compute mode override ("off", "prefill",
+            or "all"). Defaults to TPU_BATCHED_RPA_FP8_MODE.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -716,6 +735,8 @@ def ragged_paged_attention(
     k_scale_tensor = dynamic_k_scale
     v_scale_tensor = dynamic_v_scale
 
+    resolved_fp8_mode = envs.TPU_BATCHED_RPA_FP8_MODE if fp8_mode is None else fp8_mode
+
     serve_cfgs = configs.ServingConfigs(
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
@@ -736,6 +757,7 @@ def ragged_paged_attention(
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        fp8_mode=resolved_fp8_mode,
     )
 
     if prepared_inputs is None:
@@ -792,6 +814,18 @@ def ragged_paged_attention(
         vmem_limit_bytes,
         decode_query_size=decode_query_size,
     )
+    decode_fp8 = serve_cfgs.use_fp8_compute(is_decode=True)
+    prefill_fp8 = serve_cfgs.use_fp8_compute(is_decode=False)
+    if decode_fp8 or prefill_fp8:
+        logger.info_once(
+            "batched_rpa FP8 compute traced: mode=%s decode_fp8=%s "
+            "prefill_fp8=%s decode_blocks=%s prefill_blocks=%s",
+            resolved_fp8_mode,
+            decode_fp8,
+            prefill_fp8,
+            default_decode,
+            default_prefill,
+        )
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:

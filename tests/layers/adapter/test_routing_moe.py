@@ -188,6 +188,28 @@ def test_forward_passes_the_layer_and_the_router_output():
     assert args[7].tolist() == [1]
 
 
+def test_forward_passes_nvfp4_scales():
+    """routing_moe falls back to NVFP4's w13_weight_scale / w2_weight_scale."""
+    layer = _layer()
+    del layer.w13_weight_scale_inv
+    del layer.w2_weight_scale_inv
+    layer.w13_weight_scale = torch.ones(4, 1, 1, 32)
+    layer.w2_weight_scale = torch.ones(4, 1, 1, 8)
+    calls = []
+    owner = SimpleNamespace()
+    setattr(
+        owner,
+        bridge.ROUTING_MOE_OP_ATTR,
+        _prebuild(layer, build_op=lambda *a, **k: lambda *args: calls.append(args)),
+    )
+    x, weights = torch.ones(3, 8), torch.ones(3, 2)
+    ids = torch.zeros(3, 2, dtype=torch.int64)
+    bridge.routing_moe(owner, layer, x, weights, ids)
+    (args,) = calls
+    assert args[5] is layer.w13_weight_scale
+    assert args[6] is layer.w2_weight_scale
+
+
 def test_fp8_forward_hands_the_router_output_to_the_op(fp8_moe_runner_kit):
     """apply_monolithic picks the experts with the shared router, input_ids
     included (hash routing here), and hands them to the op."""

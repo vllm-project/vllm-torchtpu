@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_BATCHED_RPA_FP8_MODE: str = "off"
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -213,6 +214,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_DP_INIT_PORTS: list[int] | None = None
 
 
 def env_with_choices(
@@ -522,6 +524,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # Opt-in FP8xFP8 QK/PV compute inside batched_rpa when the KV cache is FP8
+    # with per-tensor scales: "off" (default BF16 LHS), "prefill" (FP8 only in
+    # RpaCase.MIXED), or "all" (FP8 in both DECODE and MIXED).
+    "TPU_BATCHED_RPA_FP8_MODE": env_with_choices(
+        "TPU_BATCHED_RPA_FP8_MODE",
+        "off",
+        ["off", "prefill", "all"],
+        case_sensitive=False,
+    ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.
@@ -1372,6 +1383,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Explicit comma-separated DP-init ports for multi-host `mp` DP launches
+    # in container environments where orchestrators reserve fixed port ranges
+    # and block derived `data_parallel_rpc_port + 100 + i` ports.
+    "VLLM_DP_INIT_PORTS": lambda: (
+        [int(p.strip()) for p in raw.split(",") if p.strip()]
+        if (raw := os.getenv("VLLM_DP_INIT_PORTS")) and raw.strip()
+        else None
     ),
 }
 

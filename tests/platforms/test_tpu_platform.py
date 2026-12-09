@@ -48,6 +48,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP,
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_8I_MULTIHOST_TOPOLOGY_MAP,
+    TPU_8T_MULTIHOST_TOPOLOGY_MAP,
     TpuPlatform,
     _validate_artifact_store_config,
     _validate_executable_reload_config,
@@ -1396,6 +1397,15 @@ class TestTpuPlatform:
         assert get_tpu_multihost_topology(64, device_name="TPU8i") == "4,8,2"
         assert get_tpu_multihost_topology(1024, device_name="TPU v8i") == "4,8,32"
 
+        # Test TPU v8t lookup.
+        assert get_tpu_multihost_topology(1, device_name="TPU v8t") == "1,1,1"
+        assert get_tpu_multihost_topology(2, device_name="TPU8t") == "1,2,1"
+        assert get_tpu_multihost_topology(4, device_name="TPU v8t") == "2,2,1"
+        assert get_tpu_multihost_topology(8, device_name="TPU8t") == "2,2,2"
+        assert get_tpu_multihost_topology(16, device_name="TPU v8t") == "2,2,4"
+        assert get_tpu_multihost_topology(32, device_name="TPU8t") == "2,4,4"
+        assert get_tpu_multihost_topology(64, device_name="TPU v8t") == "4,4,4"
+
         # A mesh must describe exactly as many devices as were asked for,
         # otherwise the slice builder sizes its worker address list against a
         # world that does not exist. Devices per chip is what separates the
@@ -1405,6 +1415,7 @@ class TestTpuPlatform:
             (TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP, 1),
             (TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP, 2),
             (TPU_8I_MULTIHOST_TOPOLOGY_MAP, 1),
+            (TPU_8T_MULTIHOST_TOPOLOGY_MAP, 1),
         ):
             for world_size, topo in topo_map.items():
                 dims = [int(d) for d in topo.split(",")]
@@ -1427,6 +1438,8 @@ class TestTpuPlatform:
             ("TPU7x", "TPU v7"),
             ("TPU8i", "TPU v8i"),
             ("TPU v8i", "TPU v8i"),
+            ("TPU8t", "TPU v8t"),
+            ("TPU v8t", "TPU v8t"),
         ],
     )
     @patch("jax.local_devices")
@@ -1439,6 +1452,10 @@ class TestTpuPlatform:
         from vllm_torchtpu.utils import get_device_name
 
         assert get_device_name() == expected_name
+
+    def test_additional_env_vars_includes_routing_moe_and_fp8_rpa(self):
+        assert "TPU_USE_ROUTING_MOE" in TpuPlatform.additional_env_vars
+        assert "TPU_BATCHED_RPA_FP8_MODE" in TpuPlatform.additional_env_vars
 
 
 class TestPhasedProfilingConfigValidation:
