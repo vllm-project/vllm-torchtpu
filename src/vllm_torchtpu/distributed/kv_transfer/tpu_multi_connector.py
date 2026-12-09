@@ -36,6 +36,33 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
+def _check_divergent_hit_resolution(vllm_config) -> None:
+    """Refuses producer_divergent_hits on an engine that does not run the
+    pipeline chunk scheduler with ``tpu_pp_scheduler.prefix_aware``.
+
+    That admission is the only caller of
+    ``resolve_divergent_local_hit_tokens``. Without it, vLLM starts the
+    connector's lookup from the full-attention hit the option reports, and
+    when the host tier misses there, it recomputes the blocks between the
+    two hits, including those the host tier holds.
+    """
+    # Deferred: the scheduler module is heavy and only this check needs it.
+    from vllm_torchtpu.core import pp_chunk_scheduler, pp_scheduler_options
+
+    if not pp_chunk_scheduler.uses_dynamic_chunks(vllm_config):
+        runs = "does not run the pipeline chunk scheduler"
+    elif not pp_scheduler_options.get(vllm_config).prefix_aware:
+        runs = "runs the pipeline chunk scheduler without prefix_aware"
+    else:
+        return
+    raise ValueError(
+        "kv_connector_extra_config['producer_divergent_hits'] needs the "
+        "pipeline chunk scheduler with additional_config."
+        f"{pp_scheduler_options.SECTION}.prefix_aware, which resolves the "
+        f"divergent hits it reports; this engine {runs}"
+    )
+
+
 class TPUMultiConnector(MultiConnector):
     """MultiConnector combining TPURaidenConnector (disaggregation) with
     TPURaidenOffloadingConnector (offloading).
@@ -67,6 +94,8 @@ class TPUMultiConnector(MultiConnector):
                 "to a KV producer, not to kv_role "
                 f"{vllm_config.kv_transfer_config.kv_role!r}"
             )
+        if options.producer_divergent_hits:
+            _check_divergent_hit_resolution(vllm_config)
         super().__init__(vllm_config, role, kv_cache_config)
         self._producer_divergent_hits = options.producer_divergent_hits
         # Only a consumer starts from a decode-local hit; on a producer the
@@ -144,6 +173,8 @@ class TPUMultiConnector(MultiConnector):
         This applies only on a producer whose kv_connector_extra_config sets
         producer_divergent_hits; otherwise upstream's every-child rule holds,
         which on a producer is False because the transfer child never loads.
+        The option is refused at start-up on an engine without that
+        scheduler and its prefix_aware admission.
         """
         if self._producer_divergent_hits:
             return any(c.supports_divergent_local_hybrid_hits for c in self._connectors)
