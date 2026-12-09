@@ -1,0 +1,420 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The ``inkling2`` checkpoint format of Inkling2 loop checkpoints on TPU
+(``hf_quant_config.json``), registered as ``inkling2_loop``.
+
+Only the routed experts are quantized; every other layer is bf16 (or fp32).
+Each layer's experts are NVFP4 or MXFP8, as the format's ``parameter_groups``
+declare. Both are stored stacked per layer (``[experts, ...]``) with the w13
+rows interleaved (row ``2j`` is gate row ``j``, row ``2j + 1`` up row ``j``):
+
+- NVFP4: ``w13_weight`` u8 ``[E, 2I, H/2]`` (two e2m1 codes per byte, even
+  element in the low nibble), ``w13_weight_scale`` e4m3 ``[E, 2I, H/16]``,
+  ``w13_weight_amax`` f32 ``[E]`` and ``w13_weight_outer_scale_denominator``
+  f32 ``[1]``; value = e2m1 * scale * amax[e] / denominator. Same for ``w2``.
+- MXFP8: ``w13_weight`` e4m3 ``[E, 2I, H]`` and ``w13_weight_scale`` ue8m0
+  ``[E, 2I, H/32]`` (one power of two per row per 32 values, although the file
+  declares a [32, 32] block). Same for ``w2``.
+
+The loaders keep this rank's experts (and intermediate shard), de-interleave
+w13 into [gate; up] and hand the tensors to the TPU NVFP4 / FP8 GMM methods.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
+
+import torch
+from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.utils import set_weight_attrs
+
+from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    VllmUnquantizedConfig,
+)
+from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.inkling2_mini.config import (
+    CHECKPOINT_QUANT_FORMAT,
+    INKLING2_LOOP_QUANT_METHOD,
+)
+from vllm_torchtpu.models.inkling2_mini.hf_config import INKLING2_LOOP_ARCHITECTURE
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.layers.adapter.quantization.configs import TpuRoutedExperts
+
+logger = init_logger(__name__)
+
+_COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4")
+_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+NVFP4_BLOCK = 16
+MXFP8_BLOCK = 32
+
+
+def mxfp8_layer_ids(quant_config: dict[str, Any]) -> frozenset[int]:
+    """Decoder layers whose experts the format declares MXFP8; the rest of the
+    quantized experts are NVFP4."""
+    layer_ids = set()
+    for group in quant_config["model"]["parameter_groups"]:
+        compute = group["compute_dtype"]
+        if compute not in _COMPUTE_DTYPES:
+            raise ValueError(f"Unsupported Inkling2 compute dtype: {compute!r}")
+        if compute == "mxfp8":
+            for name in group["tensors"]:
+                match = _LAYER_INDEX.search(name)
+                if match is None or ".mlp.experts." not in name:
+                    raise ValueError(f"Unexpected MXFP8 Inkling2 tensor: {name}")
+                layer_ids.add(int(match.group(1)))
+    return frozenset(layer_ids)
+
+
+class TPUInkling2LoopQuantConfig(VllmUnquantizedConfig):
+    """bf16 linears (the unquantized TPU methods) with NVFP4 or MXFP8 experts.
+
+    ``from_config`` gets the contents of ``hf_quant_config.json``:
+    ``TPUInkling2LoopConfig`` puts them in place of the ModelOpt stub that the
+    checkpoint's ``config.json`` declares.
+    """
+
+    def __init__(self, mxfp8_layers: frozenset[int]) -> None:
+        super().__init__()
+        self.mxfp8_layers = mxfp8_layers
+
+    @classmethod
+    # pyrefly: ignore[bad-override]
+    def get_name(cls) -> str:
+        return INKLING2_LOOP_QUANT_METHOD
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_config_filenames(cls) -> list[str]:
+        return ["hf_quant_config.json"]
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> TPUInkling2LoopQuantConfig:
+        if (
+            config.get("quant_method") != CHECKPOINT_QUANT_FORMAT
+            or "model" not in config
+        ):
+            raise ValueError(
+                "The inkling2_loop quant config needs the checkpoint's "
+                "hf_quant_config.json (quant_method 'inkling2'), got "
+                f"{ {k: v for k, v in config.items() if k != 'model'} }; "
+                "TPUInkling2LoopConfig loads it when vLLM builds the config."
+            )
+        return cls(mxfp8_layer_ids(config))
+
+    @classmethod
+    def override_quantization_method(
+        cls, hf_quant_cfg: dict[str, Any], user_quant: str | None, hf_config=None
+    ) -> str | None:
+        # The checkpoint's config.json declares a ModelOpt NVFP4 stub; its
+        # per-tensor precisions are in hf_quant_config.json.
+        architectures = getattr(hf_config, "architectures", None) or []
+        if INKLING2_LOOP_ARCHITECTURE in architectures:
+            return INKLING2_LOOP_QUANT_METHOD
+        return None
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if not isinstance(layer, RoutedExperts):
+            return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
+        match = _LAYER_INDEX.search(prefix)
+        if match is None:
+            raise ValueError(f"Inkling2 experts outside a decoder layer: {prefix}")
+        moe_config = self.get_moe_config(layer)
+        if int(match.group(1)) in self.mxfp8_layers:
+            return Inkling2Mxfp8MoEMethod(moe_config)
+        return Inkling2Nvfp4MoEMethod(moe_config)
+
+
+class _StackedExpertLoader:
+    """Loads one rank's part of a stacked ``[E, ...]`` checkpoint tensor.
+
+    Keeps the rank's experts (expert parallelism, linear placement) and its
+    intermediate shard (MoE tensor parallelism); ``elems_per_col`` is how many
+    intermediate elements one stored column holds along the contracting
+    dimension of w2 (2 for packed fp4, a block for a scale).
+    """
+
+    def __init__(self, layer: RoutedExperts) -> None:
+        moe = layer.moe_config
+        parallel = moe.moe_parallel_config
+        self.num_experts = moe.num_local_experts
+        self.expert_start = moe_routing.get_experts_start(layer) or 0
+        self.intermediate = moe.intermediate_size_per_partition
+        self.tp_rank = parallel.tp_rank
+        self.tp_size = parallel.tp_size
+
+    def _experts(self, loaded: torch.Tensor) -> torch.Tensor:
+        return loaded.narrow(0, self.expert_start, self.num_experts)
+
+    def w13(self, param: torch.nn.Parameter, loaded: torch.Tensor) -> None:
+        """Interleaved rows -> this rank's [gate; up] rows."""
+        experts = self._experts(loaded)
+        gate, up = experts[:, 0::2], experts[:, 1::2]
+        start = self.tp_rank * self.intermediate
+        param.data.copy_(
+            torch.cat(
+                [
+                    gate.narrow(1, start, self.intermediate),
+                    up.narrow(1, start, self.intermediate),
+                ],
+                dim=1,
+            )
+        )
+
+    def w2(
+        self, elems_per_col: int
+    ) -> Callable[[torch.nn.Parameter, torch.Tensor], None]:
+        cols = self.intermediate // elems_per_col
+
+        def load(param: torch.nn.Parameter, loaded: torch.Tensor) -> None:
+            experts = self._experts(loaded)
+            param.data.copy_(experts.narrow(2, self.tp_rank * cols, cols))
+
+        return load
+
+    def per_expert(self, param: torch.nn.Parameter, loaded: torch.Tensor) -> None:
+        param.data.copy_(self._experts(loaded))
+
+    @staticmethod
+    def whole(param: torch.nn.Parameter, loaded: torch.Tensor) -> None:
+        param.data.copy_(loaded.reshape(param.shape))
+
+
+def _register(
+    layer: torch.nn.Module,
+    name: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    loader: Callable[[torch.nn.Parameter, torch.Tensor], None],
+) -> None:
+    param = torch.nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
+    layer.register_parameter(name, param)
+    set_weight_attrs(param, {"weight_loader": loader})
+
+
+def _check_shard(intermediate: int, block: int) -> None:
+    # The GMM kernel lays each gate/up half on 128 lanes; padding a shard is
+    # not implemented.
+    if intermediate % 128 or intermediate % block:
+        raise NotImplementedError(
+            f"Inkling2 experts need an intermediate shard divisible by 128, got "
+            f"{intermediate}; serve with --enable-expert-parallel."
+        )
+
+
+class Inkling2Nvfp4MoEMethod(VllmNvfp4MoEMethod):
+    """The TPU NVFP4 GMM method on the inkling2 NVFP4 expert tensors.
+
+    The per-expert global scale ``amax / denominator`` multiplies the e4m3
+    block scale, as ModelOpt's ``weight_scale_2`` does in the parent.
+    """
+
+    # The fused EP W4A8 kernel has not been validated with the situ activation.
+    allow_fused_ep = False
+
+    def __init__(self, moe_config) -> None:
+        # The parent's __init__ reads the block size off a ModelOpt config.
+        FusedMoEMethodBase.__init__(self, moe_config)
+        self.group_size = NVFP4_BLOCK
+        self.use_global_sf = False
+
+    def create_weights(
+        self,
+        layer,
+        num_experts,
+        hidden_size,
+        intermediate_size_per_partition,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        _check_shard(intermediate_size_per_partition, NVFP4_BLOCK)
+        layer.params_dtype = params_dtype
+        loader = _StackedExpertLoader(layer)
+        e, h, i = num_experts, hidden_size, intermediate_size_per_partition
+        for name, shape, dtype, load in (
+            ("w13_weight", (e, 2 * i, h // 2), torch.uint8, loader.w13),
+            (
+                "w13_weight_scale",
+                (e, 2 * i, h // NVFP4_BLOCK),
+                torch.float8_e4m3fn,
+                loader.w13,
+            ),
+            ("w2_weight", (e, h, i // 2), torch.uint8, loader.w2(2)),
+            (
+                "w2_weight_scale",
+                (e, h, i // NVFP4_BLOCK),
+                torch.float8_e4m3fn,
+                loader.w2(NVFP4_BLOCK),
+            ),
+        ):
+            _register(layer, name, shape, dtype, load)
+        for proj in ("w13", "w2"):
+            _register(
+                layer, f"{proj}_weight_amax", (e,), torch.float32, loader.per_expert
+            )
+            _register(
+                layer,
+                f"{proj}_weight_outer_scale_denominator",
+                (1,),
+                torch.float32,
+                loader.whole,
+            )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer = cast("TpuRoutedExperts", layer)
+        # The parent's [E, 2] (gate, up) and [E] global scales.
+        for proj in ("w13", "w2"):
+            amax = getattr(layer, f"{proj}_weight_amax").data
+            denominator = getattr(layer, f"{proj}_weight_outer_scale_denominator").data
+            scale_2 = amax.float() / denominator.float()
+            if proj == "w13":
+                scale_2 = scale_2[:, None].expand(-1, 2).contiguous()
+            delattr(layer, f"{proj}_weight_amax")
+            delattr(layer, f"{proj}_weight_outer_scale_denominator")
+            setattr(
+                layer,
+                f"{proj}_weight_scale_2",
+                torch.nn.Parameter(scale_2, requires_grad=False),
+            )
+        super().process_weights_after_loading(layer)
+
+
+class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
+    """MXFP8 experts on the TPU FP8 GMM path, without requantization.
+
+    The e4m3 weights go K-major as stored and the ue8m0 scales become the
+    kernel's fp32 block-32 scales ``[E, K/32, 1, N]``, so the GMM reproduces
+    the checkpoint's values exactly (W8A16).
+    """
+
+    def __init__(self, moe_config) -> None:
+        # The parent's __init__ reads an Fp8Config.
+        FusedMoEMethodBase.__init__(self, moe_config)
+        self.weight_block_size = None
+        self.block_quant = False
+        self.weight_scale_name = "weight_scale"
+        self.moe_block_shape = None
+        self.weight_scale_refine = None
+        # pyrefly: ignore[bad-assignment]
+        self.fp8_backend = None
+        self._dummy_load = False
+
+    def maybe_roundup_sizes(
+        self,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        act_dtype: torch.dtype,
+        moe_parallel_config,
+    ) -> tuple[int, int]:
+        return hidden_size, intermediate_size_per_partition
+
+    @property
+    def uses_meta_device(self) -> bool:  # pyrefly: ignore[bad-override]
+        return False
+
+    def create_weights(
+        self,
+        layer,
+        num_experts,
+        hidden_size,
+        intermediate_size_per_partition,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        _check_shard(intermediate_size_per_partition, MXFP8_BLOCK)
+        loader = _StackedExpertLoader(layer)
+        e, h, i = num_experts, hidden_size, intermediate_size_per_partition
+        for name, shape, dtype, load in (
+            ("w13_weight", (e, 2 * i, h), torch.float8_e4m3fn, loader.w13),
+            ("w13_weight_scale", (e, 2 * i, h // MXFP8_BLOCK), torch.uint8, loader.w13),
+            ("w2_weight", (e, h, i), torch.float8_e4m3fn, loader.w2(1)),
+            (
+                "w2_weight_scale",
+                (e, h, i // MXFP8_BLOCK),
+                torch.uint8,
+                loader.w2(MXFP8_BLOCK),
+            ),
+        ):
+            _register(layer, name, shape, dtype, load)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        assert isinstance(layer, RoutedExperts)
+        layer = cast("TpuRoutedExperts", layer)
+        assert not self.moe.has_bias, "Inkling2 experts have no bias."
+        self._use_adaptive_fused_moe = False
+        activation_str = self._set_tpu_activation(layer)
+
+        w13, w13_scale = mxfp8_to_kernel_layout(
+            layer.w13_weight.data, layer.w13_weight_scale.data
+        )
+        w2, w2_scale = mxfp8_to_kernel_layout(
+            layer.w2_weight.data, layer.w2_weight_scale.data
+        )
+        del layer.w13_weight_scale, layer.w2_weight_scale
+        layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
+        layer.w13_weight_scale_inv = torch.nn.Parameter(w13_scale, requires_grad=False)
+        layer.w2_weight_scale_inv = torch.nn.Parameter(w2_scale, requires_grad=False)
+        if layer.w13_weight.device.type == "tpu":
+            synchronize_tensors(
+                [
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale_inv,
+                    layer.w2_weight_scale_inv,
+                ]
+            )
+        logger.info_once(
+            "Inkling2 MXFP8 MoE weights prepared (fp8 block-%d): w13=%s, w2=%s",
+            MXFP8_BLOCK,
+            tuple(layer.w13_weight.shape),
+            tuple(layer.w2_weight.shape),
+        )
+        if layer.moe_config.moe_parallel_config.use_ep:
+            moe_routing.validate_linear_ep_placement(layer)
+        moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
+            topk=layer.moe_config.experts_per_token,
+            activation=activation_str,
+            use_ep=layer.moe_config.moe_parallel_config.use_ep,
+        )
+
+
+def mxfp8_to_kernel_layout(
+    weight: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``[E, N, K]`` e4m3 + ``[E, N, K/32]`` ue8m0 -> the GMM kernel's K-major
+    ``[E, K, N]`` e4m3 and fp32 ``[E, K/32, 1, N]`` scales."""
+    assert weight.shape[-1] == scale.shape[-1] * MXFP8_BLOCK, (
+        weight.shape,
+        scale.shape,
+    )
+    kernel_weight = fresh_buffer(weight.transpose(1, 2).contiguous())
+    kernel_scale = e8m0_to_fp32_bits(scale).transpose(1, 2).contiguous()
+    return kernel_weight, fresh_buffer(kernel_scale.unsqueeze(2))
