@@ -1591,8 +1591,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # index heads by a row gather of f32 queries (the bf16 row gather packs
     # two rows per sublane and is not offloaded); "wide" = the large tiles'
     # candidate pick in 1024-row blocks of 16 fold slots (256 x 32 by
-    # default); "peel" = its first column chunk outside the scan loops.
-    # Empty = off.
+    # default); "peel" = its first column chunk outside the scan loops;
+    # "lanes" = the head-parallel candidate all-to-all and merge with the
+    # candidates token-minor (`msa_dcp_heads._own_selection`; any step whose
+    # token share is a multiple of 128, prefill or not). Empty = off.
     "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE": env_str(
         "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE", ""
     ),

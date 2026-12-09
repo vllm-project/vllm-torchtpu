@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_heads, msa_fp4
 
 
 @pytest.mark.parametrize("spec", ["f32fold", "wide+peel", "f32fold+wide+peel"])
@@ -65,3 +65,38 @@ def test_prefill_glue_keeps_the_candidates(monkeypatch, spec):
         outs.append(np.asarray(out))
     assert outs[0].shape == (t, g * 2 * topk)
     np.testing.assert_array_equal(outs[1].view(np.uint32), outs[0].view(np.uint32))
+
+
+@pytest.mark.parametrize("t", [256, 384])
+def test_merge_candidates_lanes_matches(t):
+    """Lever "lanes": the token-minor merge equals `merge_head_candidates`."""
+    dcp, topk = 8, 16
+    rng = np.random.default_rng(3)
+    # Few distinct scores (ties across ranks), -inf misses, disjoint blocks.
+    scores = rng.integers(0, 6, (dcp, t, topk)).astype(np.float32)
+    scores[rng.random((dcp, t, topk)) < 0.1] = -np.inf
+    blocks = (
+        rng.permutation(8192)[: topk * t].reshape(t, topk)[None] * dcp
+        + np.arange(dcp)[:, None, None]
+    ).astype(np.float32)
+    packed = jnp.asarray(np.concatenate([scores, blocks], axis=-1))
+    want = msa_dcp.merge_head_candidates(packed, topk, interpret=True)[:, 0]
+    got = msa_dcp.merge_candidates_lanes(
+        packed.transpose(0, 2, 1), topk, interpret=True
+    ).T
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize("t, replicas", [(512, 2), (512, 4), (510, 4)])
+def test_selection_send_lanes_is_the_transposed_send(t, replicas):
+    """Lever "lanes": the all-to-all operand is `selection_send`'s, token-minor
+    (token split, a repeat per replica, and the unsplit case)."""
+    dcp, topk = 8, 16
+    rng = np.random.default_rng(t + replicas)
+    cand = jnp.asarray(
+        rng.standard_normal((t, dcp // replicas * 2 * topk)), jnp.float32
+    )
+    kw = dict(dcp=dcp, replicas=replicas, topk=topk)
+    want = msa_dcp_heads.selection_send(cand, **kw)
+    got = msa_dcp_heads.selection_send_lanes(cand, **kw)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want).transpose(0, 2, 1))

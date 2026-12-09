@@ -924,6 +924,46 @@ def _merge_transposed(ranks: list[jax.Array], topk: int) -> jax.Array:
     return jnp.concatenate(out, axis=0).T
 
 
+def _merge_kernel_lanes(c_ref, o_ref, *, topk: int):
+    """`_merge_kernel_t` of one head's candidates already token-minor:
+    ``c_ref [dcp, 2 * topk, Bt]``, ``o_ref [topk, Bt]``."""
+    dcp = c_ref.shape[0]
+    s = jnp.concatenate([c_ref[r, :topk] for r in range(dcp)], axis=0)
+    b = jnp.concatenate([c_ref[r, topk:] for r in range(dcp)], axis=0).astype(jnp.int32)
+    no_block = jnp.iinfo(jnp.int32).max
+    out = []
+    for _ in range(topk):
+        best_score = jnp.max(s, axis=0, keepdims=True)  # [1, Bt]
+        best = jnp.min(jnp.where(s == best_score, b, no_block), axis=0, keepdims=True)
+        out.append(jnp.where(best_score > _NEG_INF, best, -1))
+        s = jnp.where(b == best, _NEG_INF, s)
+    o_ref[...] = jnp.concatenate(out, axis=0)
+
+
+def merge_candidates_lanes(
+    candidates: jax.Array, topk: int, interpret: bool = False
+) -> jax.Array:
+    """`merge_head_candidates` of one head per rank with the candidates
+    token-minor, ``[dcp, 2 * topk, T]`` (T a multiple of
+    `_TRANSPOSED_ROWS`) -> selection ``[topk, T]``: the transposed merge
+    without its in-kernel transposes, and an all-to-all operand that is lane
+    dense (``[.., T, 2 * topk]`` rows fill a quarter of each tile)."""
+    dcp, width, num_tokens = candidates.shape
+    block_t = next(
+        b for b in (_MERGE_BLOCK_TOKENS, _TRANSPOSED_ROWS) if num_tokens % b == 0
+    )
+    return pl.pallas_call(
+        functools.partial(_merge_kernel_lanes, topk=topk),
+        grid=(num_tokens // block_t,),
+        in_specs=[pl.BlockSpec((dcp, width, block_t), lambda i: (0, 0, i))],
+        out_specs=pl.BlockSpec((topk, block_t), lambda i: (0, i)),
+        out_shape=jax.ShapeDtypeStruct((topk, num_tokens), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_merge",
+    )(candidates)
+
+
 # Merges of more than this many candidates per token (DCP 8: 128) run
 # `_merge_kernel`: `merge_candidates`' [rows, n, n] ranking and the relayouts
 # of the [dcp, rows, 2 * topk] candidates into rows cost ~3 ms per layer in the
