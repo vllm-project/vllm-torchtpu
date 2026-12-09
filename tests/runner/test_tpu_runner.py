@@ -74,7 +74,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import token_id_logprobs, tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
@@ -4195,8 +4195,9 @@ def test_processed_logits_apply_top_k_and_keep_greedy_rows():
 
 def test_precompile_processed_logits_warms_fast_path_and_fp32_logprobs(monkeypatch):
     """`_precompile_processed_logits` warms random_sampler_variants with
-    float32 temperatures, and warms `gather_logprobs` on float32 processed
-    logits when model logits are bfloat16."""
+    float32 temperatures, and warms `gather_logprobs` plus the
+    `logprob_token_ids` gathers on float32 processed logits when model
+    logits are bfloat16."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
     sample_calls: list[tuple[int, bool, torch.dtype]] = []
     gather_dtypes: list[torch.dtype] = []
@@ -4214,12 +4215,27 @@ def test_precompile_processed_logits_warms_fast_path_and_fp32_logprobs(monkeypat
         gather_dtypes.append(logits.dtype)
         return SimpleNamespace(logprobs=torch.zeros((logits.shape[0], 1)))
 
+    token_id_calls: list[tuple[str, torch.dtype, int]] = []
+
+    def fake_for_ids(logits, tokens, ids, valid):
+        token_id_calls.append(("for_ids", logits.dtype, ids.shape[0] // 4))
+        return SimpleNamespace(logprobs=torch.zeros((logits.shape[0], 1)))
+
+    def fake_mixed(logits, tokens, ids, valid, use_custom):
+        token_id_calls.append(("mixed", logits.dtype, ids.shape[0] // 4))
+        return SimpleNamespace(logprobs=torch.zeros((logits.shape[0], 1)))
+
     runner = SimpleNamespace(
         device=torch.device("cpu"),
+        model_config=SimpleNamespace(
+            max_logprobs=5, logprobs_mode="processed_logprobs"
+        ),
         _dummy_logits=lambda n: torch.zeros((n, 16), dtype=torch.bfloat16),
         _topk_candidate_blocks=lambda: 4,
         sample_with_processed_logits=fake_sample,
         gather_logprobs=fake_gather,
+        gather_logprobs_for_token_ids=fake_for_ids,
+        gather_logprobs_with_token_ids=fake_mixed,
     )
     TPUModelRunner._precompile_processed_logits(runner, 4)
     assert sample_calls == [
@@ -4228,6 +4244,10 @@ def test_precompile_processed_logits_warms_fast_path_and_fp32_logprobs(monkeypat
         (4, True, torch.float32),
     ]
     assert gather_dtypes == [torch.float32]
+    widths = token_id_logprobs.static_widths(5)
+    assert token_id_calls == [
+        (kind, torch.float32, w) for w in widths for kind in ("for_ids", "mixed")
+    ]
 
 
 def test_sample_from_logits_float32_noise_preserves_gumbel_tail():

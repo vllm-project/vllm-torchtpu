@@ -8242,11 +8242,19 @@ class TPUModelRunner(GPUModelRunner):
             )
             synchronize_tensors((tokens, processed))
         if processed is not None and processed.dtype != logits.dtype:
-            out = self.gather_logprobs(
-                processed,
-                torch.zeros((num_reqs, 1), dtype=torch.int64).to(self.device),
+            dummy_tokens = torch.zeros((num_reqs, 1), dtype=torch.int64).to(
+                self.device
             )
+            out = self.gather_logprobs(processed, dummy_tokens)
             synchronize_tensors(out.logprobs)
+            # FP32 processed logits also feed the `logprob_token_ids` gathers.
+            token_id_logprobs.precompile_for_rows(
+                self,
+                processed,
+                dummy_tokens,
+                token_id_logprobs.static_widths(self.model_config.max_logprobs),
+                sync_fn=synchronize_tensors,
+            )
 
     def _precompile_spec_logprobs(self) -> None:
         """Warm the logprobs graphs of a spec-decode verify step.
@@ -10650,7 +10658,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         return tokens
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("sample_with_processed_logits")
     def sample_with_processed_logits(
         self,
         logits: torch.Tensor,
