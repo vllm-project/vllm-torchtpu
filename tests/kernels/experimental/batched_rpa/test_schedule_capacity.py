@@ -497,3 +497,89 @@ def test_schedule_capacity_is_the_hbm_schedule_where_a_step_can_overflow(
             assert pairs == held
         else:
             assert worst <= held <= pairs
+
+
+@pytest.mark.parametrize(
+    ("tuned_tiles", "decode_batch_size", "tokens"),
+    [(True, 4, 1024), (True, 8, 512), (False, 4, 1024)],
+    ids=["tuned-4-lanes", "tuned-512-tokens", "4-lanes"],
+)
+def test_schedule_capacity_plans_the_calls_tuned_tiles_and_lanes(
+    monkeypatch, tuned_tiles, decode_batch_size, tokens
+):
+    """A layer whose kernel runs with tuned_tiles or another
+    decode_batch_size gets other tiles and lanes than the defaults, so the
+    runner sizes its check with schedule_capacity given the same options.
+    At 1,024 sequences of 1M-token block tables, where the HBM schedule of
+    either mode is at the cap, schedule_capacity given the call's options
+    and token count returns the traced call's tiles and exactly its HBM
+    schedule's pairs, and the defaults' capacity differs."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    traced = []
+    generate = schedule.generate_rpa_metadata
+
+    def spy(*args, cfgs, **kwargs):
+        traced.append(cfgs)
+        return generate(*args, cfgs=cfgs, **kwargs)
+
+    monkeypatch.setattr(schedule, "generate_rpa_metadata", spy)
+    num_seqs, pages_per_seq, page = 1024, 8192, 128
+    kv_shape = wrapper.get_kv_cache_shape(
+        num_seqs * pages_per_seq, page, 1, 256, jnp.float8_e4m3fn
+    )
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    def call(*args):
+        # A scale of its own, so that jit traces this call afresh.
+        return wrapper.ragged_paged_attention(
+            *args,
+            sm_scale=1 / 4,
+            k_scale=1.0,
+            tuned_tiles=tuned_tiles,
+            decode_batch_size=decode_batch_size,
+        )
+
+    jax.make_jaxpr(call)(
+        spec((tokens, 4, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec(kv_shape, jnp.float8_e4m3fn),
+        spec((num_seqs,), jnp.int32),
+        spec((num_seqs * pages_per_seq,), jnp.int32),
+        spec((num_seqs + 1,), jnp.int32),
+        spec((3,), jnp.int32),
+    )
+    assert [cfgs.mode for cfgs in traced] == [
+        configs.RpaCase.DECODE,
+        configs.RpaCase.MIXED,
+    ]
+    shape = dict(
+        num_q_heads=4,
+        num_kv_heads=1,
+        head_dim=256,
+        num_seqs=num_seqs,
+        pages_per_seq=pages_per_seq,
+        page_size=page,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+    )
+    planned = [
+        wrapper.schedule_capacity(
+            mode=cfgs.mode,
+            tuned_tiles=tuned_tiles,
+            decode_batch_size=decode_batch_size,
+            total_q_tokens=tokens,
+            **shape,
+        )
+        for cfgs in traced
+    ]
+    for (pairs, bq, bkv), cfgs in zip(planned, traced, strict=True):
+        assert (bq, bkv) == (cfgs.bq_sz, cfgs.bkv_sz)
+        assert cfgs.max_schedule_size_multiplier == configs.MAX_SCHEDULE_CHUNKS
+        lanes = cfgs.max_steps_ub * cfgs.batch_size
+        assert pairs == configs.MAX_SCHEDULE_CHUNKS * lanes
+    default = [wrapper.schedule_capacity(mode=cfgs.mode, **shape) for cfgs in traced]
+    assert planned != default
