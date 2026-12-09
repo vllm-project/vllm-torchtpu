@@ -6057,6 +6057,15 @@ class TPUModelRunner(GPUModelRunner):
             apply_top_k=self._sampler_applies_top_k(),
         )
 
+    def reset_serving_proof_lines(self) -> None:
+        """Forget the once-per-row-count TPU_SPEC_FULL_VERIFY_KERNEL proof
+        lines logged during warmup, so the first serving step of each verify
+        row count logs again and the proof covers served traffic."""
+        self._spec_glue_logged = {
+            k for k in self._spec_glue_logged
+            if not k.startswith("TPU_SPEC_FULL_VERIFY_KERNEL:")
+        }
+
     def _log_full_verify_kernel_once(
         self, target_logits: torch.Tensor, topk_candidates: int, rows: int
     ) -> None:

@@ -837,6 +837,7 @@ class TPUWorker(WorkerBase):
             # models keep upstream's warm-up at the startup count.
             set_torch_threads_for_runtime()
         self.model_runner.capture_model()
+        self.model_runner.reset_serving_proof_lines()
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
         set_torch_threads_for_runtime()
