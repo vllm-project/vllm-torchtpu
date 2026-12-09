@@ -196,3 +196,29 @@ def test_pair_rows_keeps_table_out_of_smem(served):
     _run(args, 16, served, "pair")
     _run(args, 16, served, "pair+rows")
     assert seen == [4, 3], seen
+
+
+@pytest.mark.parametrize(
+    "heads,hg,reqs,pages_per_seq,pool,pps",
+    [
+        (2, 4, 8, 512, 12, 16),  # table 4096 words: 2 x 4-tile steps
+        (2, 16, 4, 640, 40, 32),  # served geometry, wide pools: 2-group tiles
+    ],
+)
+def test_pair_tcopy_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
+    """``tcopy`` (the table's front copied into SMEM instead of the whole
+    table scalar-prefetched) reads the same pages into the same slots: the
+    served call's bits."""
+    args = _inputs(
+        np.random.default_rng(reqs * 100 + pool), heads, hg, reqs, pages_per_seq, pool
+    )
+    ref = _run(args, pps, served, "")
+    orig = msa_attention_lse._pair_loop
+
+    def checked(*a, rows=None, table_copy=None, **k):
+        assert rows is None and table_copy is not None, "tcopy must copy the table"
+        return orig(*a, rows=rows, table_copy=table_copy, **k)
+
+    served.setattr(msa_attention_lse, "_pair_loop", checked)
+    for opt in ("pair+quad+tcopy",):
+        _same(ref, _run(args, pps, served, opt))
