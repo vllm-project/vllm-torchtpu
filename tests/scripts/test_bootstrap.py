@@ -103,10 +103,12 @@ def _expand_env(text: str, env: Mapping[str, str]) -> str:
     return re.sub(r"\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}", _sub, text)
 
 
-# The uploads of a lane in TPU_GENERATION_FILES, as _RunRecorder tags them: one
-# per default generation (v7x). The tpu-all extra adds v6e's, first, so
+# The uploads of each lane in TPU_GENERATION_FILES, as _RunRecorder tags them:
+# one per default generation (v7x). The tpu-all extra adds v6e's, first, so
 # v7x's still shows (and queues) first.
 _TESTS = ("tests:v7x",)
+_INTEGRATION = ("integration:v7x",)
+_PERF = ("perf:v7x",)
 _ALL = "tpu-all"
 
 
@@ -352,16 +354,57 @@ class TestBootstrapUnits(unittest.TestCase):
     def test_build_context_properties_and_priorities(self) -> None:
         bp = self.bp
         ctx = bp.BuildContext.from_env
+        # The nightly on main ties with pull requests for agent pods.
+        self.assertEqual(bp.PRIORITIES["nightly"][0], bp.PRIORITIES["pre-merge"][0])
 
         for env, expected_kind, expected_prio in (
             (
-                {"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"},
+                {
+                    "NIGHTLY": "1",
+                    "BUILDKITE_SOURCE": "schedule",
+                    "BUILDKITE_BRANCH": "main",
+                },
                 "nightly",
+                (6, "nightly"),
+            ),
+            # Started by hand on main: still the nightly.
+            (
+                {"NIGHTLY": "1", "BUILDKITE_SOURCE": "ui", "BUILDKITE_BRANCH": "main"},
+                "nightly",
+                (6, "nightly"),
+            ),
+            # NIGHTLY=1 off main: a manual full suite or a release gate.
+            (
+                {
+                    "NIGHTLY": "1",
+                    "BUILDKITE_SOURCE": "ui",
+                    "BUILDKITE_BRANCH": "exp/foo",
+                },
+                "unclassed-nightly",
                 (1, None),
             ),
             (
-                {"TORCHTPU_NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"},
-                "nightly",
+                {"NIGHTLY": "1", "BUILDKITE_BRANCH": "releases/v0.32.0"},
+                "unclassed-nightly",
+                (1, None),
+            ),
+            (
+                {
+                    "TORCHTPU_NIGHTLY": "1",
+                    "BUILDKITE_SOURCE": "schedule",
+                    "BUILDKITE_BRANCH": "main",
+                },
+                "unclassed-nightly",
+                (1, None),
+            ),
+            (
+                {
+                    "NIGHTLY": "1",
+                    "TORCHTPU_NIGHTLY": "1",
+                    "BUILDKITE_SOURCE": "schedule",
+                    "BUILDKITE_BRANCH": "main",
+                },
+                "unclassed-nightly",
                 (1, None),
             ),
             (
@@ -478,7 +521,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_SOURCE": "schedule",
                 },
-                "nightly",
+                "unclassed-nightly",
                 (1, None),
             ),
             (
@@ -487,7 +530,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_SOURCE": "api",
                 },
-                "nightly",
+                "unclassed-nightly",
                 (1, None),
             ),
             (
@@ -496,7 +539,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_SOURCE": "ui",
                 },
-                "nightly",
+                "unclassed-nightly",
                 (1, None),
             ),
             (
@@ -505,7 +548,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_SOURCE": "ui",
                 },
-                "nightly",
+                "unclassed-nightly",
                 (1, None),
             ),
         ):
@@ -867,31 +910,37 @@ class TestBootstrapUnits(unittest.TestCase):
             (
                 "ready",
                 "pr",
-                (("build", "cpu"), ("tests", "integration", "verify")),
+                (("build", "cpu", "build_wheels"), ("tests", "integration", "verify")),
                 False,
             ),
             (
                 "ready,oncall-fix",
                 "pr",
-                (("build", "cpu"), ("tests", "integration", "verify")),
+                (("build", "cpu", "build_wheels"), ("tests", "integration", "verify")),
                 False,
             ),
             (
                 "ready,oncall-fix,skip-tpu-ci",
                 "pr+cpu-only",
-                (("build", "cpu"),),
+                (("build", "cpu", "build_wheels"),),
                 False,
             ),
             (
                 "ready,oncall-fix,run-perf-eval",
                 "pr+perf-eval",
-                (("build", "cpu"), ("tests", "integration", "perf", "verify")),
+                (
+                    ("build", "cpu", "build_wheels"),
+                    ("tests", "integration", "perf", "verify"),
+                ),
                 False,
             ),
             (
                 "ready,oncall-fix,run-full-ci",
                 "pr+nightly-suite",
-                (("build", "cpu"), ("tests", "integration", "perf", "verify")),
+                (
+                    ("build", "cpu", "build_wheels"),
+                    ("tests", "integration", "perf", "verify"),
+                ),
                 True,
             ),
         ):
@@ -1537,7 +1586,8 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(rec.uploads, [])
 
-        # PR default: priority 6, stage 0 uploads upload_stages + cpu + build;
+        # PR default: priority 6, stage 0 uploads upload_stages + build_wheels +
+        # cpu + build;
         # stage 1 uploads verify + integration + tests with concurrency group.
         pr = self._run_bootstrap(
             {
@@ -1552,6 +1602,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 ("JOB_PRIORITY", "6"),
                 ("WORKLOAD_PRIORITY", "pre-merge"),
                 ("VLLM_COMMIT_HASH", self.pinned),
+                ("upload-stages:upload_stage_0:build_wheels", "1"),
                 ("upload-stages:upload_stage_0:cpu", "1"),
                 ("upload-stages:upload_stage_0:build", "1"),
             ],
@@ -1562,7 +1613,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(
             [u[0] for u in pr.uploads],
-            ["upload_stages", "cpu", "build"],
+            ["upload_stages", "build_wheels", "cpu", "build"],
         )
         self.assertIn(
             ":pipeline: Upload tests, integration, verify",
@@ -1571,8 +1622,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual(
             json.loads(pr.uploads[0][1])["steps"][1]["env"]["CI_FLEET"], "kube"
         )
-        self.assertEqual(pr.uploads[2][2]["OMNI_IMAGE_SKIP"], "")
-        self.assertNotIn("tpu-pr/alice@example.com", pr.uploads[1][1])
+        self.assertNotIn("tpu-pr/alice@example.com", pr.uploads[2][1])
         self.assertEqual(pr.stderr, "")
         for expected_line in (
             "--- Determining job priority",
@@ -1591,14 +1641,14 @@ class TestBootstrapUnits(unittest.TestCase):
         pr_stage1 = self._run_next_stage(pr)
         self.assertEqual(
             [u[0] for u in pr_stage1.uploads],
-            ["verify", "integration", *_TESTS],
+            ["verify", *_INTEGRATION, *_TESTS],
         )
         self.assertIn("Stage 2 now: tests, integration, verify", pr_stage1.stdout)
         self.assertEqual(
             pr_stage1.meta,
             [
                 ("upload-stages:upload_stage_1:verify", "1"),
-                ("upload-stages:upload_stage_1:integration", "1"),
+                ("upload-stages:upload_stage_1:integration:v7x", "1"),
                 ("upload-stages:upload_stage_1:tests:v7x", "1"),
             ],
         )
@@ -1619,7 +1669,8 @@ class TestBootstrapUnits(unittest.TestCase):
         retry_rec = _RunRecorder(bp)
         retry_rec.meta = [
             ("upload-stages:upload_stage_1:verify", "1"),
-            ("upload-stages:upload_stage_1:integration", "1"),
+            ("upload-stages:upload_stage_1:integration:v6e", "1"),
+            ("upload-stages:upload_stage_1:integration:v7x", "1"),
             ("upload-stages:upload_stage_1:tests:v6e", "1"),
         ]
         with (
@@ -1667,7 +1718,7 @@ class TestBootstrapUnits(unittest.TestCase):
             chain_s1 = self._run_next_stage(chain_s0, expected_key="upload_stage_1")
             self.assertEqual(
                 [u[0] for u in chain_s1.uploads],
-                ["upload_stages", "integration", *_TESTS],
+                ["upload_stages", *_INTEGRATION, *_TESTS],
             )
             chain_s2 = self._run_next_stage(chain_s1, expected_key="upload_stage_2")
             self.assertEqual([u[0] for u in chain_s2.uploads], ["verify"])
@@ -1685,7 +1736,7 @@ class TestBootstrapUnits(unittest.TestCase):
         perf_eval_stage1 = self._run_next_stage(perf_eval_pr)
         self.assertEqual(
             [u[0] for u in perf_eval_stage1.uploads],
-            ["verify", "perf", "integration", *_TESTS],
+            ["verify", *_PERF, *_INTEGRATION, *_TESTS],
         )
         self.assertNotIn("NIGHTLY", perf_eval_stage1.uploads[0][2])
 
@@ -1710,7 +1761,7 @@ class TestBootstrapUnits(unittest.TestCase):
         oncall_stage1 = self._run_next_stage(oncall_full)
         self.assertEqual(
             [u[0] for u in oncall_stage1.uploads],
-            ["verify", "perf", "integration", *_TESTS],
+            ["verify", *_PERF, *_INTEGRATION, *_TESTS],
         )
         self.assertEqual(json.loads(oncall_stage1.uploads[0][1])["priority"], 12)
         self.assertIn("tpu-pr/oncall@example.com", oncall_stage1.uploads[-1][1])
@@ -1718,7 +1769,8 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertNotIn('build.env("NIGHTLY")', content)
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
-        # PR skip-tpu-ci & post-merge main webhook upload ONLY ["cpu", "build"].
+        # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
+        # ["build_wheels", "cpu", "build"].
         for fx, prio, wprio in (
             (
                 self._run_bootstrap(
@@ -1746,9 +1798,9 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertIn(("JOB_PRIORITY", prio), fx.meta)
             self.assertIn(("WORKLOAD_PRIORITY", wprio), fx.meta)
             self.assertTrue(fx.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
-            self.assertEqual([u[0] for u in fx.uploads], ["cpu", "build"])
-            self.assertTrue(bool(fx.uploads[1][2]["OMNI_IMAGE_SKIP"]))
-            self.assertLessEqual(len(fx.uploads[1][2]["OMNI_IMAGE_SKIP"]), 70)
+            self.assertEqual(
+                [u[0] for u in fx.uploads], ["build_wheels", "cpu", "build"]
+            )
 
         # main post-merge (even when merged PR had run-full-ci / run-perf-eval)
         # runs default suite in one stage without NIGHTLY.
@@ -1765,7 +1817,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertTrue(main_pm.annotations[0][2].startswith("CI suite: default: "))
         self.assertEqual(
             [u[0] for u in main_pm.uploads],
-            ["verify", "integration", *_TESTS, "cpu", "build"],
+            ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
         )
         self.assertNotIn("NIGHTLY", main_pm.uploads[0][2])
 
@@ -1788,8 +1840,7 @@ class TestBootstrapUnits(unittest.TestCase):
         perf_sched = self._run_bootstrap(
             {"CI_SUITE": "perf", "CI_LANES": "perf", "BUILDKITE_BRANCH": "main"}
         )
-        self.assertEqual([u[0] for u in perf_sched.uploads], ["perf", "build"])
-        self.assertTrue(bool(perf_sched.uploads[-1][2]["OMNI_IMAGE_SKIP"]))
+        self.assertEqual([u[0] for u in perf_sched.uploads], [*_PERF, "build"])
 
         # Scheduled Nightly, release builds (tag or releases/vX.Y.Z branch), and
         # manual CI_SUITE=full run 1-stage full suite with NIGHTLY=1 substituted.
@@ -1801,7 +1852,12 @@ class TestBootstrapUnits(unittest.TestCase):
             }
         )
         self.assertEqual(
-            nightly.meta[:2], [("JOB_PRIORITY", "1"), ("VLLM_COMMIT_HASH", self.pinned)]
+            nightly.meta[:3],
+            [
+                ("JOB_PRIORITY", "6"),
+                ("WORKLOAD_PRIORITY", "nightly"),
+                ("VLLM_COMMIT_HASH", self.pinned),
+            ],
         )
         tag_fx = self._run_bootstrap(
             {"BUILDKITE_TAG": "v0.32.0", "BUILDKITE_BRANCH": "v0.32.0"}
@@ -1816,7 +1872,15 @@ class TestBootstrapUnits(unittest.TestCase):
             )
             self.assertEqual(
                 [u[0] for u in fx.uploads],
-                ["verify", "perf", "integration", *_TESTS, "cpu", "build"],
+                [
+                    "verify",
+                    *_PERF,
+                    *_INTEGRATION,
+                    *_TESTS,
+                    "build_wheels",
+                    "cpu",
+                    "build",
+                ],
             )
             for _, content, _ in fx.uploads:
                 self.assertNotIn('build.env("NIGHTLY")', content)
@@ -1840,7 +1904,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(
             [u[0] for u in canary_torchtpu.uploads],
-            ["verify", "integration", *_TESTS, "cpu", "build"],
+            ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
         )
 
         torchtpu_nightly = self._run_bootstrap(
@@ -1858,7 +1922,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(("TORCHTPU_NIGHTLY_LEG", "torch-tpu"), torchtpu_nightly.meta)
         self.assertEqual(
             [u[0] for u in torchtpu_nightly.uploads],
-            ["verify", "integration", *_TESTS, "cpu", "build"],
+            ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
         )
 
         # Standalone version overrides and non-canonical TORCHTPU_NIGHTLY_LEG
@@ -1903,7 +1967,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 self.assertIn(("TORCHTPU_NIGHTLY_LEG", expected_leg), rec_leg.meta)
                 self.assertEqual(
                     [u[0] for u in rec_leg.uploads],
-                    ["verify", "integration", *_TESTS, "cpu", "build"],
+                    ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
                 )
 
         # vLLM HEAD canary (canonical slug, legacy slug, and CI_SUITE=vllm-canary
@@ -1957,9 +2021,10 @@ class TestBootstrapUnits(unittest.TestCase):
                     [
                         "promote",
                         "verify",
-                        "perf",
-                        "integration",
+                        *_PERF,
+                        *_INTEGRATION,
                         *_TESTS,
+                        "build_wheels",
                         "cpu",
                         "build",
                     ],
@@ -1988,7 +2053,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(
             [u[0] for u in api_torchtpu_nightly.uploads],
-            ["verify", "integration", *_TESTS, "cpu", "build"],
+            ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
         )
         api_nightly = self._run_bootstrap(
             {
@@ -2016,7 +2081,7 @@ class TestBootstrapUnits(unittest.TestCase):
         ci_run_stage1 = self._run_next_stage(ci_run)
         self.assertEqual(
             [u[0] for u in ci_run_stage1.uploads],
-            ["verify", "perf", "integration", *_TESTS],
+            ["verify", *_PERF, *_INTEGRATION, *_TESTS],
         )
         self.assertIn("tpu-pr/alice@example.com", ci_run_stage1.uploads[-1][1])
 
@@ -2031,8 +2096,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertIn(("JOB_PRIORITY", "6"), pre.meta)
         self.assertTrue(pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
-        self.assertEqual([u[0] for u in pre.uploads], ["cpu", "build"])
-        self.assertTrue(bool(pre.uploads[1][2]["OMNI_IMAGE_SKIP"]))
+        self.assertEqual([u[0] for u in pre.uploads], ["build_wheels", "cpu", "build"])
 
         # Merge queue on main: priority 11 (post-merge), ignores PR labels and
         # CI_PR_PUSH_CPU_ONLY, diffs against BUILDKITE_MERGE_QUEUE_BASE_COMMIT, and
@@ -2064,7 +2128,7 @@ class TestBootstrapUnits(unittest.TestCase):
         mq_main_stage1 = self._run_next_stage(mq_main)
         self.assertEqual(
             [u[0] for u in mq_main_stage1.uploads],
-            ["verify", "integration", *_TESTS],
+            ["verify", *_INTEGRATION, *_TESTS],
         )
         for _, content, _ in mq_main_stage1.uploads:
             self.assertNotIn("tpu-pr/", content)
@@ -2085,7 +2149,7 @@ class TestBootstrapUnits(unittest.TestCase):
             )
         )
         mq_rel_stage1 = self._run_next_stage(mq_rel)
-        self.assertIn("perf", [u[0] for u in mq_rel_stage1.uploads])
+        self.assertIn(_PERF[0], [u[0] for u in mq_rel_stage1.uploads])
 
         # Merge queue without BUILDKITE_MERGE_QUEUE_BASE_COMMIT falls back to
         # fetching the base branch ref, and with precheck-only marker runs pr+cpu-only.
@@ -2112,7 +2176,10 @@ class TestBootstrapUnits(unittest.TestCase):
             ],
         )
         self.assertTrue(mq_pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
-        self.assertEqual([u[0] for u in mq_pre.uploads], ["cpu", "build", "precommit"])
+        self.assertEqual(
+            [u[0] for u in mq_pre.uploads],
+            ["build_wheels", "cpu", "build", "precommit"],
+        )
 
         # Merge queue fail-open: if base fetch or diff fails even when the queue
         # head commit is docs-only, never fall back to diff-tree on the head commit
@@ -2137,7 +2204,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 )
                 self.assertEqual(
                     [u[0] for u in mq_fail_open.uploads],
-                    ["upload_stages", "cpu", "build", "precommit"],
+                    ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
                 )
 
         # An unreadable /ci merge marker (API failure or >5000 comments) is retried,
@@ -2223,14 +2290,18 @@ class TestBootstrapUnits(unittest.TestCase):
         # After cutover a PR push runs it next to the CPU stage; a docs-only PR
         # runs only it.
         self.assertEqual(
-            lanes(self._run_bootstrap({**pr, **cutover})), ["cpu", "build", "precommit"]
+            lanes(self._run_bootstrap({**pr, **cutover})),
+            ["build_wheels", "cpu", "build", "precommit"],
         )
         docs = self._run_bootstrap({**pr, **cutover}, files=["README.md"])
         self.assertEqual(lanes(docs), ["precommit"])
 
         # /ci run puts it in stage 0, so the TPU stage waits for it too.
         ci_run = self._run_bootstrap({**pr, **cutover, "CI_RUN_TPU": "1"})
-        self.assertEqual(lanes(ci_run), ["upload_stages", "cpu", "build", "precommit"])
+        self.assertEqual(
+            lanes(ci_run),
+            ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
+        )
         self.assertNotIn("precommit", lanes(self._run_next_stage(ci_run)))
 
         # The lane needs no image: it runs on a cpu agent with no depends_on.
@@ -2520,19 +2591,47 @@ class TestBootstrapUnits(unittest.TestCase):
             [bp._and_list(items) for items in ([], ["a"], ["a", "b"], ["a", "b", "c"])],
             ["", "a", "a and b", "a, b and c"],
         )
-        # The extra sends the tests lane up once per generation it lists, v6e's
-        # first so v7x's still shows (and queues) first, and says so. (Unset,
-        # v7x alone: _TESTS in the tests above.) A PR build passes it on to its
-        # second stage's uploader, whose uploads these are.
-        both = ("tests:v6e", "tests:v7x")
-        with_both = ["verify", "integration", *both, "cpu", "build"]
-        for env, uploads in (
-            ({}, with_both),
+
+        # The extra sends each per-generation lane up once per generation it
+        # lists, v6e's first so v7x's still shows (and queues) first, and says
+        # so. (Unset, v7x alone: _TESTS, _INTEGRATION and _PERF in the tests
+        # above.) A PR build passes it on to its second stage's uploader, whose
+        # uploads these are.
+        def both(lane: str) -> list[str]:
+            return [f"{lane}:v6e", f"{lane}:v7x"]
+
+        tests_integration = "tests and integration lanes"
+        for env, uploads, lanes in (
+            (
+                {},
+                [
+                    "verify",
+                    *both("integration"),
+                    *both("tests"),
+                    "build_wheels",
+                    "cpu",
+                    "build",
+                ],
+                tests_integration,
+            ),
             (
                 {"NIGHTLY": "1"},
-                ["verify", "perf", "integration", *both, "cpu", "build"],
+                [
+                    "verify",
+                    *both("perf"),
+                    *both("integration"),
+                    *both("tests"),
+                    "build_wheels",
+                    "cpu",
+                    "build",
+                ],
+                "tests, integration and perf lanes",
             ),
-            ({"BUILDKITE_PULL_REQUEST": "42"}, ["verify", "integration", *both]),
+            (
+                {"BUILDKITE_PULL_REQUEST": "42"},
+                ["verify", *both("integration"), *both("tests")],
+                tests_integration,
+            ),
         ):
             with self.subTest(env=env):
                 rec = self._run_bootstrap({"CI_EXTRAS": _ALL, **env})
@@ -2540,7 +2639,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     _tpu_generations_note(rec),
                     (
                         "info",
-                        "Also runs the TPU v6e steps of the tests lane "
+                        f"Also runs the TPU v6e steps of the {lanes} "
                         "(extra `tpu-all`).",
                     ),
                 )
@@ -2552,7 +2651,17 @@ class TestBootstrapUnits(unittest.TestCase):
         every = (gens.TPU_V6E, gens.TPU_V7X)
         with mock.patch.object(gens, "DEFAULT_TPU_GENERATIONS", every):
             rec = self._run_bootstrap({"CI_EXTRAS": _ALL})
-        self.assertEqual([u[0] for u in rec.uploads], with_both)
+        self.assertEqual(
+            [u[0] for u in rec.uploads],
+            [
+                "verify",
+                *both("integration"),
+                *both("tests"),
+                "build_wheels",
+                "cpu",
+                "build",
+            ],
+        )
         self.assertNotIn("ci-tpu-generations", [c for _, c, _ in rec.annotations])
 
         # Refused with an error annotation, before any upload: a build none of
@@ -2588,13 +2697,26 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(_ALL, bp._VALID_CI_EXTRAS)
         self.assertNotIn(_ALL, bp._VALID_MERGE_EXTRAS)
 
-        # tpu-v6e sends the tests lane up for v6e alone, and says so. A PR
-        # build passes it on to its second stage's uploader, whose uploads
+        # tpu-v6e sends each per-generation lane up for v6e alone, and says so.
+        # A PR build passes it on to its second stage's uploader, whose uploads
         # these are.
         v6e_extra = gens.TPU_V6E_EXTRA
         for env, uploads in (
-            ({}, ["verify", "integration", "tests:v6e", "cpu", "build"]),
-            ({"BUILDKITE_PULL_REQUEST": "42"}, ["verify", "integration", "tests:v6e"]),
+            (
+                {},
+                [
+                    "verify",
+                    "integration:v6e",
+                    "tests:v6e",
+                    "build_wheels",
+                    "cpu",
+                    "build",
+                ],
+            ),
+            (
+                {"BUILDKITE_PULL_REQUEST": "42"},
+                ["verify", "integration:v6e", "tests:v6e"],
+            ),
         ):
             with self.subTest(env=env):
                 rec = self._run_bootstrap({"CI_EXTRAS": v6e_extra, **env})
@@ -2602,8 +2724,8 @@ class TestBootstrapUnits(unittest.TestCase):
                     _tpu_generations_note(rec),
                     (
                         "info",
-                        "Runs only the TPU v6e steps of the tests lane "
-                        "(extra `tpu-v6e`).",
+                        "Runs only the TPU v6e steps of the tests and "
+                        "integration lanes (extra `tpu-v6e`).",
                     ),
                 )
                 if "BUILDKITE_PULL_REQUEST" in env:
@@ -2654,7 +2776,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     self.assertEqual(refused.uploads, [])
         # Nor would a failing one block the merge queue: a queue build takes
         # its extras from the /ci merge marker, so CI_EXTRAS does not reach its
-        # tests lane, which goes up for v7x alone.
+        # per-generation lanes, which go up for v7x alone.
         for extra in gens.TPU_GENERATION_EXTRAS:
             with self.subTest(extra=extra, build="merge-queue"):
                 rec = self._run_bootstrap(
@@ -2668,8 +2790,9 @@ class TestBootstrapUnits(unittest.TestCase):
                     "ci-tpu-generations", [c for _, c, _ in rec.annotations]
                 )
                 rec = self._run_next_stage(rec)
-                self.assertIn("tests:v7x", [u[0] for u in rec.uploads])
-                self.assertNotIn("tests:v6e", [u[0] for u in rec.uploads])
+                uploads = [u[0] for u in rec.uploads]
+                self.assertIn("tests:v7x", uploads)
+                self.assertEqual([u for u in uploads if u.endswith(":v6e")], [])
 
     def test_stamped_upload_fails_closed(self) -> None:
         bp = self.bp
@@ -2798,15 +2921,65 @@ class TestBootstrapUnits(unittest.TestCase):
             depends_on = step.get("depends_on", [])
             for dep in depends_on if isinstance(depends_on, list) else [depends_on]:
                 self.assertIn(dep["step"] if isinstance(dep, dict) else dep, known)
-        # Each generation's upload of the tests lane runs on its shapes, both.
+        # Each generation's upload of a per-generation lane runs on its shapes,
+        # and every step that names a chip type names its own.
         gens = self.bp.tpu_generations
-        for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
-            shapes = {
-                s["env"]["SHAPE"]
-                for s in uploaded[f"tests:{gen.name}"]
-                if "SHAPE" in s.get("env", ())
-            }
-            self.assertEqual(shapes, {gen.shape_single, gen.shape_multi}, gen.name)
+        for path, listed in gens.TPU_GENERATION_FILES.items():
+            lane = pathlib.Path(path).stem.removeprefix("pipeline_")
+            for gen in listed:
+                envs = [s.get("env", {}) for s in uploaded[f"{lane}:{gen.name}"]]
+                shapes = {env["SHAPE"] for env in envs if "SHAPE" in env}
+                self.assertEqual(
+                    shapes, {gen.shape_single, gen.shape_multi}, (lane, gen.name)
+                )
+                for env in envs:
+                    if "TPU_ACCELERATOR_TYPE" in env:
+                        self.assertEqual(
+                            env["TPU_ACCELERATOR_TYPE"],
+                            gen.accelerator_type,
+                            (lane, gen.name),
+                        )
+                # The stamp alone names the generation: under it, no label,
+                # group or key of the lane's file names one.
+                for step in uploaded[f"{lane}:{gen.name}"]:
+                    for field, prefix in (
+                        ("label", gen.label_prefix),
+                        ("group", gen.label_prefix),
+                        ("key", gen.key_prefix),
+                    ):
+                        own = step.get(field, "").removeprefix(prefix).lower()
+                        for name in gens.TPU_GENERATIONS_BY_NAME:
+                            self.assertNotIn(name, own, (lane, gen.name, field))
+                # A step only v7x runs says so in its `if`, which the upload
+                # fills in: `"<this generation>" == "v7x"`. The agent of these
+                # tests keeps every step, so the condition itself is read: a
+                # wrong variable or anchor would run the step on v6e, or drop
+                # it from v7x. Apart from that comparison an `if` names no
+                # generation, and a run_multihost.sh step always has it.
+                v7x_only = f'"{gen.name}" == "{gens.TPU_V7X.name}"'
+                for step in uploaded[f"{lane}:{gen.name}"]:
+                    cond = step.get("if", "")
+                    where = (lane, step.get("label") or step.get("group"), cond)
+                    rest = cond.replace(v7x_only, "")
+                    for name in gens.TPU_GENERATIONS_BY_NAME:
+                        self.assertNotIn(name, rest, where)
+                    commands = " ".join(map(str, step.get("commands", [])))
+                    if "run_multihost.sh" in commands:
+                        self.assertIn(v7x_only, cond, where)
+                # A lane bktec shards plans and uploads under the generation's
+                # prefix, which keeps its recorded durations from the others'.
+                prefixes = {
+                    config.get("location-prefix")
+                    for step in uploaded[f"{lane}:{gen.name}"]
+                    for plugin in step.get("plugins", [])
+                    if isinstance(plugin, dict)
+                    for name, config in plugin.items()
+                    if name.startswith("tests#")
+                }
+                if lane == "tests":
+                    self.assertTrue(prefixes, "the tests lane has no tests# plugin")
+                if prefixes:
+                    self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
 
 
 if __name__ == "__main__":
