@@ -29,6 +29,7 @@ groups are lane-aligned either way and come out token-major.
 """
 
 import functools
+import math
 import os
 from collections.abc import Callable
 from typing import NamedTuple
@@ -1776,8 +1777,16 @@ def class_plan(
     transposed_tile_q: int = _SMALL_TILE_Q_TRANSPOSED,
     interpret: bool = False,
     fp8_q: bool = False,
+    small_spare_tiles: int = 0,
+    small_rows_multiple: int = 1,
+    shared_q_pad: bool = True,
 ) -> _ClassPlan:
-    """`block_scores`' tile classes, unscored (arguments as `block_scores`)."""
+    """`block_scores`' tile classes, unscored (arguments as `block_scores`).
+    The small class's score rows hold at least `small_spare_tiles` tiles past
+    the most it can use, rounded up to a multiple of `small_rows_multiple`
+    rows (rows nothing writes). `shared_q_pad=False`: each class pads its own
+    copy of the queries by its own tile rows, for a caller that scores the
+    large class only conditionally."""
     num_tokens, num_heads, _ = index_q.shape
     if num_heads != 1:
         raise NotImplementedError(
@@ -1815,7 +1824,7 @@ def class_plan(
         scale_row=scale_row,
         # One padded f32 copy of the queries for both classes (~32 us per
         # layer each at DCP 8, c64 twin j-0a66fa2e).
-        q_pad=max(block_q, large_block_q),
+        q_pad=max(block_q, large_block_q) if shared_q_pad else None,
     )
     # Large requests have more than block_q tokens each.
     max_large = min(max_num_seqs, num_tokens // (block_q + 1))
@@ -1858,14 +1867,19 @@ def class_plan(
             _log_pages_fallback(wide, pages_per_seq, small_pages_per_step)
     # Aligned tile starts add up to _ROW_ALIGN - 1 rows per request.
     tiles_per_request = -(-(block_q + _ROW_ALIGN - 1) // tile)
+    small_tiles = (
+        min(
+            tiles_per_request * max_num_seqs,
+            (num_tokens + (_ROW_ALIGN - 1) * max_num_seqs) // tile + max_num_seqs,
+        )
+        + small_spare_tiles
+    )
+    tiles_multiple = small_rows_multiple // math.gcd(small_rows_multiple, tile)
     small = functools.partial(
         score,
         active & ~is_large,
         block_q=tile,
-        max_tiles=min(
-            tiles_per_request * max_num_seqs,
-            (num_tokens + (_ROW_ALIGN - 1) * max_num_seqs) // tile + max_num_seqs,
-        ),
+        max_tiles=-(-small_tiles // tiles_multiple) * tiles_multiple,
         pages_per_step=small_pages_per_step,
         kernel=small_kernel,
         token_major=token_major,

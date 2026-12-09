@@ -1,0 +1,100 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""`msa_dcp._tile_candidates` (decode candidates picked in the indexer's tile
+rows) against the gathered-rows path on CPU (interpret mode), bit for bit:
+decode requests, unaligned and partial ones, padding tokens, a request past
+128 blocks on the rank (two column chunks) and a large-class request."""
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4, msa_indexer
+
+_DECODE_ROWS = 8
+
+
+@pytest.mark.parametrize(
+    "q_lens,ctx,pad",
+    [
+        ([8, 8, 8, 8, 8], [5000, 9000, 700, 3000, 140000], 0),  # 2 chunks
+        ([8, 8, 3, 8], [5000, 9000, 700, 3000], 5),  # unaligned rows, padding
+        ([8, 1, 8, 8, 8], [70000, 300, 20000, 3000, 9000], 3),
+        ([40, 8, 8, 8], [5000, 9000, 700, 3000], 0),  # a large request
+    ],
+)
+def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad):
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", "6")
+    tiled = []
+    tile_candidates = msa_dcp._tile_candidates
+    monkeypatch.setattr(
+        msa_dcp,
+        "_tile_candidates",
+        lambda *a, **kw: tiled.append(1) or tile_candidates(*a, **kw),
+    )
+    dcp, page, d, topk = 8, 128, 128, 16
+    g = dcp // 2
+    rng = np.random.default_rng(sum(q_lens) + pad)
+    q_lens, ctx = np.array(q_lens), np.array(ctx)
+    reqs = len(q_lens)
+    t = int(q_lens.sum()) + pad
+    max_seqs = 8
+    # The conditional (decode) form.
+    assert not msa_indexer.is_prefill_step(g * t, max_seqs, g * _DECODE_ROWS)
+    seq_lens = ctx + q_lens
+    logical = -(-seq_lens // (dcp * page))
+    # As served, block-table rows far wider than the contexts (the kernels'
+    # page groups span 32 to 256 columns).
+    pps = 256
+    # The kernels' DMA waits name up to 256 pages of the cache.
+    num_pages = max(int(logical.sum()) + 2, 320)
+    tables = np.zeros((max_seqs, pps), np.int32)
+    perm = rng.permutation(np.arange(1, num_pages))
+    at = 0
+    for j in range(reqs):
+        tables[j, : logical[j]] = perm[at : at + logical[j]]
+        at += logical[j]
+    sl = np.zeros(max_seqs, np.int32)
+    sl[:reqs] = seq_lens
+    cu = np.full(max_seqs + 1, t - pad, np.int32)
+    cu[: reqs + 1] = np.concatenate([[0], np.cumsum(q_lens)])
+    dist = np.array([0, 0, reqs], np.int32)
+    kv = jnp.asarray(
+        rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8)
+    )
+    # Coarse scales: many exactly tied block scores.
+    nib = rng.integers(0, 16, (num_pages, page, d), np.uint8)
+    scale = (rng.integers(1, 4, (num_pages, page)) / 16).astype(np.float32)
+    idx = msa_fp4.pack_rows(jnp.asarray(nib), jnp.asarray(scale))
+    sc = jnp.asarray(
+        rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32
+    )
+    iq = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
+    ik = jnp.asarray(rng.standard_normal((t, d)), jnp.bfloat16)
+    meta = [jnp.asarray(x) for x in (sl, tables.reshape(-1), cu, dist)]
+    outs = []
+    for min_tokens in (1 << 30, 1):
+        monkeypatch.setattr(msa_dcp, "_TILE_PICKS_MIN_TOKENS", min_tokens)
+        for rank in (0, 5):
+            out = msa_dcp.msa_write_and_candidates_dcp(
+                k, k, iq, ik, kv, idx, *meta, topk=topk, init_blocks=0,
+                local_blocks=1, rank=rank, dcp=dcp, scale_cache=sc, interpret=True,
+                decode_rows=_DECODE_ROWS,
+            )  # fmt: skip
+            outs.append(np.asarray(out[-1]))
+    assert len(tiled) == 2
+    assert outs[0].shape == (t, g * 2 * topk)
+    for gathered, tile in zip(outs[:2], outs[2:]):
+        np.testing.assert_array_equal(tile.view(np.uint32), gathered.view(np.uint32))
