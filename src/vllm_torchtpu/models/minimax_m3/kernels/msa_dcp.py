@@ -1069,6 +1069,11 @@ def exchange_merge_candidates(
     return out[:num_tokens].reshape(num_tokens, num_heads, topk)
 
 
+def prefill_glue(lever: str) -> bool:
+    """TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE holds `lever` (read at trace time)."""
+    return lever in envs.TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE.split("+")
+
+
 def _class_candidates(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -1099,7 +1104,9 @@ def _class_candidates(
         folded = index_q
         rows = jnp.arange(num_tokens, dtype=jnp.int32)[None]
     else:
-        folded, rows = msa.fold_index_heads(index_q, local_lens, cu_q_lens)
+        folded, rows = msa.fold_index_heads(
+            index_q, local_lens, cu_q_lens, f32=prefill_glue("f32fold")
+        )
         folded = folded[:, None]
     folded_cu = num_heads * cu_q_lens
     plan = msa_indexer.class_plan(

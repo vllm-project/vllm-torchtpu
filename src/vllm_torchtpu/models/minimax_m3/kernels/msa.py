@@ -528,11 +528,13 @@ def write_index_shard(
 
 
 def fold_index_heads(
-    index_q: jax.Array, seq_lens: jax.Array, cu_q_lens: jax.Array
+    index_q: jax.Array, seq_lens: jax.Array, cu_q_lens: jax.Array, f32: bool = False
 ) -> tuple[jax.Array, jax.Array]:
     """``index_q [T, H, D]`` folded into query rows ``[H * T, D]`` (request
     ``s`` owns rows ``[H * cu[s], H * cu[s + 1])`` in (head, token) order),
-    and each head's and token's row ``[H, T]``."""
+    and each head's and token's row ``[H, T]``. `f32` (gather path,
+    "gather" in TPU_MINIMAX_M3_INDEX_FOLD_OPT): the rows are f32 (the same
+    values)."""
     num_tokens, num_heads, head_dim = index_q.shape
     seq_id, _, valid = token_positions(num_tokens, seq_lens, cu_q_lens)
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
@@ -574,6 +576,11 @@ def fold_index_heads(
         src_tok = jnp.where(pad, num_real + pad_off % pad_len, cu_req + off % r_len)
         src = src_tok * num_heads + src_head
         flat = index_q.reshape(num_tokens * num_heads, head_dim)
+        if f32:
+            # One f32 row per sublane: XLA offloads the row gather to the
+            # SparseCore (bf16 rows pack two per sublane: 114 us vs ~26 us at
+            # 32768 rows, anvil bench). The barrier keeps the convert out of it.
+            flat = jax.lax.optimization_barrier(flat.astype(jnp.float32))
         if "fold" in decode_glue_k25() and num_heads * num_tokens <= _K25_FOLD_MAX_ROWS:
             # A one-hot matmul instead of the row gather (1.6 us per scoring
             # layer at c64 T=128, j-4e1e4a31): every output row is one

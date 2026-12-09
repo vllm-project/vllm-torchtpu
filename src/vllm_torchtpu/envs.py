@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_DECODE_K21: str = ""
     TPU_MINIMAX_M3_INDEXER_K20: str = ""
+    TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
@@ -1585,6 +1586,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ahead group start its page copies unpredicated. Use "ds+fb" ("fb"
     # alone multiplies the bodies and measured ~5x slower). Empty = off.
     "TPU_MINIMAX_M3_INDEXER_K20": env_str("TPU_MINIMAX_M3_INDEXER_K20", ""),
+    # MSA DCP indexer levers of prefill-sized steps (`msa_dcp._class_candidates`),
+    # "+"-separated, read at trace time, all bitwise: "f32fold" = fold the
+    # index heads by a row gather of f32 queries (the bf16 row gather packs
+    # two rows per sublane and is not offloaded). Empty = off.
+    "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE": env_str(
+        "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE", ""
+    ),
     # TPU_MOE_SKIP_PADDED_TOKENS drops padded rows from the grouped matmul only
     # in batches of at least this many routes (T * top_k); smaller batches run
     # them as with the skip off (bitwise for real rows). 0 = every size.
