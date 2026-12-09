@@ -46,7 +46,7 @@ graph only), see ``DSparkProposer.load_model``.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Literal, NamedTuple, overload
 
 import numpy as np
 import torch
@@ -209,8 +209,9 @@ class DSparkProposer(DFlashProposer):
             assert self.draft_model is not None
             if self.probabilistic:
                 # Confidence-head scoring runs inside the greedy draft graph
-                # (_dflash_forward_and_sample) only: the probabilistic path's
-                # forward (_dflash_forward_logits) never computes it.
+                # only: the probabilistic path's forward
+                # (_dflash_forward_and_sample with return_logits) never
+                # computes it.
                 logger.warning(
                     "DSpark: adaptive verification needs the greedy draft "
                     "graph; disabling it because draft_sample_method="
@@ -285,14 +286,14 @@ class DSparkProposer(DFlashProposer):
             # Precompile the greedy graph too; a live step picks one by
             # input_batch.all_greedy.
             super()._run_draft_forward(input_ids, positions, block_size, chunk, warmup)
-        # Probabilistic drafting: the draft forward (with its greedy chain,
-        # see `_dflash_forward_logits`) runs inside the forward context and
-        # also hands out the draft logits; `_finish_draft_forward` samples
-        # from them in a separate program after the context block. Adaptive
-        # verification is disabled whenever probabilistic drafting is (see
-        # load_model), so `hidden` here never feeds a confidence computation.
-        greedy_tokens, hidden, logits = self._dflash_forward_logits(
-            input_ids, positions, block_size
+        # Probabilistic drafting: the draft forward runs inside the forward
+        # context and also hands out the draft logits; `_finish_draft_forward`
+        # samples from them in a separate program after the context block.
+        # Adaptive verification is disabled whenever probabilistic drafting
+        # is (see load_model), so `hidden` here never feeds a confidence
+        # computation.
+        greedy_tokens, hidden, logits = self._dflash_forward_and_sample(
+            input_ids, positions, block_size, return_logits=True
         )
         self._pending_logits = (logits, input_ids)
         # Placeholder: `_finish_draft_forward` replaces it with the sampled drafts.
@@ -400,46 +401,6 @@ class DSparkProposer(DFlashProposer):
         return source[stage_h2d_upload(self.runner, torch.from_numpy(index))]
 
     @tpu_compile
-    def _dflash_forward_logits(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        block_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The greedy draft graph (`_dflash_forward_and_sample`, verbatim)
-        that additionally returns the draft logits `[rows * block_size,
-        vocab]` for the probabilistic sampler. The greedy Markov chain is
-        kept in the program on purpose: without a consumer of the logits
-        inside the program, the live-step logits come out NaN on TPU.
-        """
-        assert self.draft_model is not None
-        hidden = self.draft_model.model(
-            input_ids=input_ids,
-            positions=positions,
-        )
-
-        padded_num_reqs = hidden.shape[0] // block_size
-        valid_hidden = hidden[: padded_num_reqs * block_size]
-        logits = self.draft_model.compute_draft_logits(valid_hidden)
-        logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
-
-        ids_3d = input_ids[: padded_num_reqs * block_size].view(
-            padded_num_reqs, block_size
-        )
-        prev = ids_3d[:, 0]
-        draft_tokens = []
-        sample_start = 0 if self.sample_from_anchor else 1
-        for i in range(sample_start, block_size):
-            bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
-            step = self.draft_model.map_draft_to_target(
-                (logits_3d[:, i] + bias).argmax(dim=-1)
-            )
-            draft_tokens.append(step)
-            prev = step
-        draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
-        return draft_tokens_chunk, hidden, logits + 0
-
-    @tpu_compile
     def _markov_sample_probs(
         self,
         logits: torch.Tensor,
@@ -448,7 +409,8 @@ class DSparkProposer(DFlashProposer):
         temperatures: torch.Tensor,
         uniform: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sequential Markov sampling over `_dflash_forward_logits` output.
+        """Sequential Markov sampling over the draft logits that
+        `_dflash_forward_and_sample(..., return_logits=True)` returns.
 
         `logits` is `[rows * block_size, vocab]`; the chain seeds from each
         request's anchor (slot 0 of `input_ids`). Each step samples from
@@ -495,13 +457,38 @@ class DSparkProposer(DFlashProposer):
         confidences, self._draft_confidences = self._draft_confidences, None
         return confidences
 
+    @overload
+    def _dflash_forward_and_sample(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        *,
+        return_logits: Literal[False] = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def _dflash_forward_and_sample(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        *,
+        return_logits: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
     @tpu_compile
     def _dflash_forward_and_sample(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         block_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        return_logits: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
         """Backbone forward + sequential greedy Markov sampling, in-graph.
 
         Dense layout: every query slot predicts the token at its position + 1,
@@ -515,6 +502,11 @@ class DSparkProposer(DFlashProposer):
         acceptance confidence ``[padded_num_reqs, K]`` instead of the hidden
         states. A slot's confidence reads its hidden state and the previous
         token, never the token it drafts.
+
+        ``return_logits`` (static; probabilistic drafting) adds a third
+        output, the draft logits ``[padded_num_reqs * block_size, vocab]``
+        that ``_markov_sample_probs`` samples from, and the second output
+        stays the hidden states.
         """
         assert self.draft_model is not None
         hidden = self.draft_model.model(
@@ -548,6 +540,16 @@ class DSparkProposer(DFlashProposer):
             prev = step
         draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
 
+        if return_logits:
+            # TODO: Drop the greedy chain and the `+ 0` from this variant.
+            # They are a workaround: when the program's output is the only
+            # consumer of the logits, a live TPU step returns NaN logits. The
+            # chain consumes them inside the program, and `+ 0` returns them
+            # as their own output buffer. The root cause (torch_tpu or XLA)
+            # is not known. Remove both once a variant that returns the bare
+            # logits passes test_dspark_probabilistic_mixed_batch on TPU;
+            # each probabilistic draft step then skips K greedy Markov steps.
+            return draft_tokens_chunk, hidden, logits + 0
         if not self.use_confidence_head:
             return draft_tokens_chunk, hidden
         sampled_hidden = valid_hidden.view(padded_num_reqs, block_size, -1)[

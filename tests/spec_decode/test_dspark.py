@@ -210,7 +210,8 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
     rows_per_chunk = [4, 2]
     calls = []
 
-    def fake_logits_graph(input_ids, positions, block_size):
+    def fake_logits_graph(input_ids, positions, block_size, *, return_logits=False):
+        assert return_logits, "a sampled batch runs the logits variant"
         rows = input_ids.shape[0] // block_size
         greedy = torch.zeros((rows, K), dtype=torch.int64)
         return greedy, None, torch.zeros((input_ids.shape[0], V))
@@ -221,9 +222,8 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
         probs = torch.arange(rows * K * V, dtype=torch.float32).view(rows, K, V)
         return torch.zeros((rows, K), dtype=torch.int64), probs
 
-    p._dflash_forward_logits = fake_logits_graph
+    p._dflash_forward_and_sample = fake_logits_graph
     p._markov_sample_probs = fake_sample_graph
-    p._dflash_forward_and_sample = mock.MagicMock(side_effect=AssertionError)
     for chunk, rows in zip(chunks, rows_per_chunk):
         ids = torch.zeros(rows * block_size, dtype=torch.int32)
         # Sampling inputs are built before the forward context; the forward
@@ -265,7 +265,6 @@ def test_run_draft_forward_stays_greedy_for_greedy_batches():
     p = _probabilistic_proposer(num_reqs=2, all_greedy=True)
     greedy_tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
     p._dflash_forward_and_sample = mock.MagicMock(return_value=(greedy_tokens, None))
-    p._dflash_forward_logits = mock.MagicMock(side_effect=AssertionError)
     p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
     chunk = SimpleNamespace(start_index=0, num_reqs=2)
     ids = torch.zeros(2 * p.block_size, dtype=torch.int32)
@@ -275,6 +274,7 @@ def test_run_draft_forward_stays_greedy_for_greedy_batches():
     out = p._finish_draft_forward(out, chunk)
     assert out is greedy_tokens
     assert aux is None
+    assert p._dflash_forward_and_sample.call_args.kwargs == {}  # greedy variant
     assert p._draft_probs is None
     assert p.gather_draft_probs(["r0"], np.array([1]), 4) is None
 
@@ -556,6 +556,13 @@ def test_draft_step_scores_each_slot_from_its_hidden_and_previous_token():
 
     _, hidden = forward(p, input_ids, positions, 3)
     assert hidden.shape == (6, 2), "without the head the hidden states pass through"
+
+    # The probabilistic variant drafts the same greedy chain and also hands
+    # out the draft logits.
+    drafts, hidden, logits = forward(p, input_ids, positions, 3, return_logits=True)
+    assert drafts.tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert hidden.shape == (6, 2)
+    assert torch.equal(logits, p.draft_model.compute_draft_logits(hidden))
 
     p.use_confidence_head = True
     drafts, confidence = forward(p, input_ids, positions, 3)
