@@ -1497,9 +1497,9 @@ _fold_logged: set[tuple[int, int]] = set()
 # raises the bucket; those then keep at most _large_fold_rcap() rows in VMEM.
 _FOLD_MAX_TOKENS = 256
 # Smallest decode bucket the fold serves: below it the dense permute and
-# combine it removes cost less than the in-kernel gather and combine it adds
-# (tpu7x, MiniMax M3 EP8 shapes: +0.9 us at T=48, +4.5 us at T=64, -2.1 us at
-# T=96, -11.5 us at T=192 per call).
+# combine it removes cost less than the in-kernel gather and combine it adds.
+# Tuned on tpu7x at MiniMax M3 EP8 shapes (fold vs unfolded per call: +1.1 us
+# at T=32, +0.8 at T=48, +6.0 at T=64, -2.1 at T=96, -11.5 at T=192).
 _FOLD_MIN_TOKENS = 96
 
 

@@ -203,8 +203,9 @@ def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens, bounded):
 
 
 def test_fold_plan_token_gate(monkeypatch):
-    """The fold serves decode buckets up to _FOLD_MAX_TOKENS (T=384 overflows
-    scoped VMEM at compile time); larger steps keep the unfolded path."""
+    """The fold serves decode buckets from _FOLD_MIN_TOKENS (below it the
+    dense permute and combine cost less) up to _FOLD_MAX_TOKENS (T=384
+    overflows scoped VMEM at compile time); other steps keep the unfolded path."""
     from vllm_torchtpu.layers.core import fused_moe_gmm as M
 
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "1")
