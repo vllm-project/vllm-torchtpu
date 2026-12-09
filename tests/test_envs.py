@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config import CacheConfig, VllmConfig
+from vllm.config.aux_output import AuxOutputConfig
 
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -41,6 +42,7 @@ def vllm_config():
     config.scheduler_config.max_num_batched_tokens = 32
     config.speculative_config = None
     config.lora_config = None
+    config.aux_output_config = AuxOutputConfig()
     config.parallel_config.nnodes = 1
     config.parallel_config.data_parallel_size = 1
     config.parallel_config.prefill_context_parallel_size = 1
@@ -78,11 +80,36 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         TpuPlatform.check_and_update_config(vllm_config)
 
 
-@pytest.mark.parametrize("key", ["tpu_moe_silu_bf16", "tpu_moe_topk_weights_float32"])
-def test_startup_rejects_non_bool_moe_reference_parity(monkeypatch, vllm_config, key):
+@pytest.mark.parametrize(
+    "key",
+    [
+        "tpu_moe_silu_bf16",
+        "tpu_moe_topk_weights_float32",
+        "tpu_rope_in_graph",
+        "tpu_dense_sequence_parallel",
+        "tpu_moe_remote_scatter",
+    ],
+)
+def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
     vllm_config.additional_config = {key: "true"}
 
     with pytest.raises(ValueError, match=key):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "fused_ep_env",
+    [("USE_MOE_FUSED_EP_KERNEL", "1"), ("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")],
+)
+def test_startup_rejects_routing_moe_with_fused_ep(
+    monkeypatch, vllm_config, fused_ep_env
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
+    monkeypatch.setenv(*fused_ep_env)
+
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
         TpuPlatform.check_and_update_config(vllm_config)

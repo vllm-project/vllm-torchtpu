@@ -16,6 +16,7 @@ import glob
 import hashlib
 import importlib.util
 import os
+import socket
 from importlib import metadata as importlib_metadata
 
 import requests
@@ -23,6 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_vfio import count_vfio_tpu_chips, resolve_tpu_type
 
 logger = init_logger(__name__)
 
@@ -55,20 +57,20 @@ def get_tpu_metadata(key: str = "") -> str:
     return None
 
 
-def get_tpu_type() -> str:
-    tpu_type = envs.TPU_ACCELERATOR_TYPE
-    if tpu_type is None:
-        tpu_type = get_tpu_metadata(key="accelerator-type")
-    return tpu_type
+def get_tpu_type() -> str | None:
+    return resolve_tpu_type(lambda: get_tpu_metadata(key="accelerator-type"))
 
 
-def parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion | None:
-    """Parses an accelerator type string into a `ChipVersion`, or `None`."""
-    if not accelerator_type:
-        return None
+def parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion:
+    """The chip an accelerator type names ("tpu7x-8", "v6e").
+
+    Raises ValueError for a type that names no chip. For a caller that must
+    not guess the chip; `get_chip_version` falls back to TPU7x instead.
+    """
     # ChipVersion's values are bare chip names ("7x", "v6e"); accelerator types
     # add a chip-count suffix and sometimes a "tpu" prefix ("tpu7x", "v6e-8").
-    name = accelerator_type.strip().lower().split("-")[0].removeprefix("tpu").strip()
+    name = accelerator_type.strip().lower().split("-")[0].removeprefix("tpu")
+    # These prefixes still differ from ChipVersion values after stripping.
     name = {
         "v5litepod": "v5e",
         "v7x": "7x",
@@ -78,7 +80,9 @@ def parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion | None:
     try:
         return pltpu.ChipVersion(name)
     except ValueError:
-        return None
+        raise ValueError(
+            f"Unrecognized TPU accelerator type {accelerator_type!r}"
+        ) from None
 
 
 @functools.cache
@@ -91,14 +95,15 @@ def get_chip_version(accelerator_type: str | None = None) -> pltpu.ChipVersion:
     warning when the accelerator type is unrecognized.
     """
     accelerator_type = accelerator_type or get_tpu_type() or ""
-    chip = parse_chip_version(accelerator_type)
-    if chip is not None:
-        return chip
-    logger.warning(
-        "Unrecognized TPU accelerator type %r; defaulting to TPU7x static geometry.",
-        accelerator_type,
-    )
-    return pltpu.ChipVersion.TPU_7X
+    try:
+        return parse_chip_version(accelerator_type)
+    except ValueError:
+        logger.warning(
+            "Unrecognized TPU accelerator type %r; defaulting to TPU7x "
+            "static geometry.",
+            accelerator_type,
+        )
+        return pltpu.ChipVersion.TPU_7X
 
 
 def get_libtpu_version() -> str | None:
@@ -185,36 +190,45 @@ def get_libtpu_cache_key() -> str:
 
 def get_node_name() -> str:
     tpu_name = envs.TPU_NAME
+    if not tpu_name and (envs.LWS_LEADER_ADDRESS or envs.LWS_WORKER_INDEX is not None):
+        return socket.gethostname()
     if not tpu_name:
         tpu_name = get_tpu_metadata(key="instance-id")
-    return tpu_name
+    return tpu_name or socket.gethostname()
 
 
 def get_node_worker_id() -> int:
     """For multi-host TPU VM, this returns the worker id for the current node."""
     worker_id = envs.TPU_WORKER_ID
-    if worker_id is None:
-        worker_id = get_tpu_metadata(key="agent-worker-number")
+    if worker_id:
+        return int(worker_id)
+    if envs.LWS_WORKER_INDEX is not None:
+        return envs.LWS_WORKER_INDEX
+    if envs.LWS_LEADER_ADDRESS:
+        return 0
+    worker_id = get_tpu_metadata(key="agent-worker-number")
     if worker_id is None:
         return 0
     return int(worker_id)
 
 
-def get_num_cores_per_chip() -> int | None:
-    chip = parse_chip_version(get_tpu_type() or "")
-    if chip is None:
-        return None
-    return int(chip.num_physical_tensor_cores_per_chip)
+def get_num_cores_per_chip() -> int:
+    """Physical tensor cores per chip of the detected accelerator type.
+
+    Raises ValueError when no type is detected or the type names no chip.
+    """
+    # Not get_chip_version(): _log_tpu_info() calls this during `import vllm`,
+    # before a Ray worker receives the driver's TPU_ACCELERATOR_TYPE, and that
+    # cache would keep the import-time chip for the rest of the process.
+    chip_version = parse_chip_version(get_tpu_type() or "")
+    return int(chip_version.num_physical_tensor_cores_per_chip)
 
 
 def get_num_chips() -> int:
-    accel_files = glob.glob("/dev/accel*")
+    # Linux DRM accel / NVIDIA >= 570.x drivers expose /dev/accel as a
+    # directory (/dev/accel/accel0), whereas TPU nodes expose char devices
+    # (/dev/accel0, ...).
+    accel_files = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
     if accel_files:
         return len(accel_files)
-    try:
-        vfio_entries = os.listdir("/dev/vfio")
-        numeric_entries = [int(entry) for entry in vfio_entries if entry.isdigit()]
-        return len(numeric_entries)
-    except FileNotFoundError as e:
-        logger.warning("Failed to detect number of TPUs: %s", e)
-        return 0
+    return count_vfio_tpu_chips()

@@ -22,12 +22,15 @@ import torch
 from vllm.distributed import parallel_state
 
 from vllm_torchtpu.distributed import ep_mesh as ep
+from vllm_torchtpu.distributed import mesh_utils
 
 
 @pytest.fixture(autouse=True)
 def mesh_cache(monkeypatch):
     monkeypatch.setattr(ep, "_MESH_CACHE", {})
+    monkeypatch.setattr(ep, "_SINGLE_RANK_MESH_CACHE", {})
     monkeypatch.setattr(ep, "_TOKEN_GROUP_CACHE", {})
+    monkeypatch.setattr(mesh_utils, "_LAYOUT_CACHE", {})
     monkeypatch.setattr(ep, "get_pcp_world_size", lambda: 1)
     monkeypatch.setattr(ep, "get_dcp_world_size", lambda: 1)
 
@@ -63,28 +66,67 @@ def test_disabled_ep_helpers(monkeypatch):
     assert ep.ep_rank_order() is None
     assert ep.ep_mesh_index() is None
     assert ep.build_ep_mesh() is None
+    assert ep.ep_device_placement_key() == ()
 
 
 @pytest.fixture
 def group(monkeypatch):
-    group = SimpleNamespace(world_size=4, ranks=[2, 4, 6, 8])
+    group = SimpleNamespace(world_size=4, ranks=[2, 4, 6, 8], rank_in_group=2)
     monkeypatch.setattr(ep, "get_ep_group", lambda: group)
     monkeypatch.setattr(ep, "_get_current_global_rank", lambda: 6)
-    monkeypatch.setattr(ep, "_get_tpu_global_device_id", lambda: 10)
+    monkeypatch.setattr(mesh_utils, "_get_current_global_rank", lambda: 6)
+    monkeypatch.setattr(mesh_utils, "_get_tpu_global_device_id", lambda: 10)
     return group
 
 
 def test_ep_rank_mapping_and_mesh_index(monkeypatch, group):
     """The mesh is in ascending device-id order, so mesh index i holds the
     EP rank whose device sorts i-th, and this rank's index is where its own
-    device sorts."""
+    device sorts. The device ids are gathered once and reused."""
     gather = Mock(return_value={8: 30, 2: 40, 6: 10, 4: 20})
-    monkeypatch.setattr(ep, "_collect_rank_to_device_id", gather)
+    monkeypatch.setattr(mesh_utils, "_collect_rank_to_device_id", gather)
     assert ep.ep_device_ids() == (40, 20, 10, 30)
-    gather.assert_called_once_with(group, 6, 10)
     # Devices 10, 20, 30, 40 belong to EP ranks 2, 1, 3, 0.
     assert ep.ep_rank_order() == (2, 1, 3, 0)
     assert ep.ep_mesh_index() == 0
+    gather.assert_called_once_with(group, 6, 10)
+
+
+def test_device_placement_key_holds_the_gathered_device_ids(monkeypatch, group):
+    monkeypatch.setattr(
+        mesh_utils,
+        "_collect_rank_to_device_id",
+        lambda *a: {2: 40, 4: 20, 6: 10, 8: 30},
+    )
+    ep.ep_device_ids()
+    assert ep.ep_device_placement_key() == (((2, 4, 6, 8), (40, 20, 10, 30)),)
+
+
+def test_placement_gathered_after_the_key_raises(monkeypatch, group):
+    """Gathering the same placement again is fine; a new one would be missing
+    from a compile cache key already in use."""
+    placement = {2: 40, 4: 20, 6: 10, 8: 30}
+    monkeypatch.setattr(mesh_utils, "_collect_rank_to_device_id", lambda *a: placement)
+    ep.ep_device_ids()
+    ep.ep_device_placement_key()
+    assert ep.ep_device_ids() == (40, 20, 10, 30)
+    placement = {2: 10, 4: 20, 6: 30, 8: 40}
+    mesh_utils._LAYOUT_CACHE.clear()
+    with pytest.raises(RuntimeError, match="after the compile cache key"):
+        ep.ep_device_ids()
+
+
+def test_first_placement_gathered_after_the_key_raises(monkeypatch, group):
+    """The key was read before this group's placement was gathered, so the
+    key in use does not cover it."""
+    monkeypatch.setattr(
+        mesh_utils,
+        "_collect_rank_to_device_id",
+        lambda *a: {2: 40, 4: 20, 6: 10, 8: 30},
+    )
+    assert ep.ep_device_placement_key() == ()
+    with pytest.raises(RuntimeError, match="after the compile cache key"):
+        ep.ep_device_ids()
 
 
 @_RANK_ORDERED_CP
@@ -104,7 +146,7 @@ def test_cp_keeps_rank_order(monkeypatch, group, cp_size_fn, cp_size):
 
 def test_missing_rank_mapping(monkeypatch, group):
     monkeypatch.setattr(
-        ep, "_collect_rank_to_device_id", lambda *args: {2: 40, 4: 20, 8: 30}
+        mesh_utils, "_collect_rank_to_device_id", lambda *args: {2: 40, 4: 20, 8: 30}
     )
     with pytest.raises(RuntimeError, match=r"missing=\[6\]"):
         ep.ep_device_ids()
@@ -331,3 +373,148 @@ def test_token_groups_reject_inconsistent_membership(monkeypatch, group, reports
     monkeypatch.setattr(ep.torch.distributed, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="replica"):
         ep.ep_token_replica_groups()
+
+
+@pytest.mark.parametrize("global_dev_id", [0, 1])
+def test_build_single_rank_mesh_aligns_device_id(monkeypatch, global_dev_id):
+    """Odd TPU v7x TensorCores report PJRT device id 1 while get_pallas_mesh()
+    hardcodes id 0 for world_size=1; build_single_rank_mesh re-wraps when they
+    differ, keeps the mesh as-is when they match, preserves process_index, and
+    caches per (axis_name, dev0_id, dev_id, device_kind)."""
+    from jax.sharding import Mesh
+    from torch_tpu._internal.distributed import tpu_distributed
+    from torch_tpu._internal.pallas.pallas import _PallasDevice
+
+    ranked_by_axis: dict[tuple[str, ...], Mesh] = {}
+
+    def fake_get_pallas_mesh(axis_names):
+        mesh = Mesh(
+            np.array(
+                [_PallasDevice(id=0, process_index=3, device_kind="TPU7x")],
+                dtype=object,
+            ),
+            axis_names=axis_names,
+        )
+        ranked_by_axis[axis_names] = mesh
+        return mesh
+
+    monkeypatch.setattr(torch.tpu.pallas, "get_pallas_mesh", fake_get_pallas_mesh)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(tpu_distributed, "global_device_id", lambda: global_dev_id)
+
+    mesh = ep.build_single_rank_mesh()
+    assert mesh is not None
+    assert mesh.shape == {ep.EP_AXIS_NAME: 1}
+    dev = mesh.devices.flat[0]
+    assert isinstance(dev, _PallasDevice)
+    assert int(dev.id) == global_dev_id
+    assert dev.process_index == 3
+    assert dev.device_kind == "TPU7x"
+    if global_dev_id == 0:
+        assert mesh is ranked_by_axis[(ep.EP_AXIS_NAME,)]
+    # Subsequent calls reuse the cached Mesh object so _OPS hits its id(mesh) key.
+    assert ep.build_single_rank_mesh() is mesh
+    # Distinct axis names get distinct cached meshes.
+    other = ep.build_single_rank_mesh("experts")
+    assert other is not None and other is not mesh
+    assert other.shape == {"experts": 1}
+    assert int(other.devices.flat[0].id) == global_dev_id
+    assert ep.build_single_rank_mesh("experts") is other
+    # Local PJRT device id is recorded in ep_device_placement_key() so even (0)
+    # and odd (1) TPU v7x cores sharing VLLM_CACHE_ROOT get distinct cache keys,
+    # and repeat calls after the key is read succeed with the same device id.
+    assert ep.ep_device_placement_key() == (((0,), (global_dev_id,)),)
+    assert ep.build_single_rank_mesh() is mesh
+
+
+def test_build_single_rank_mesh_after_placement_key_raises(monkeypatch):
+    """First single-rank mesh build after the compile cache key is read raises
+    so an uncovered odd/even device id cannot silently pollute a shared cache."""
+    from jax.sharding import Mesh
+    from torch_tpu._internal.distributed import tpu_distributed
+    from torch_tpu._internal.pallas.pallas import _PallasDevice
+
+    monkeypatch.setattr(
+        torch.tpu.pallas,
+        "get_pallas_mesh",
+        lambda axis_names: Mesh(
+            np.array(
+                [_PallasDevice(id=0, process_index=0, device_kind="TPU7x")],
+                dtype=object,
+            ),
+            axis_names=axis_names,
+        ),
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(tpu_distributed, "global_device_id", lambda: 1)
+
+    assert ep.ep_device_placement_key() == ()
+    with pytest.raises(RuntimeError, match="after the compile cache key"):
+        ep.build_single_rank_mesh()
+
+
+def test_build_single_rank_mesh_propagates_device_id_error(monkeypatch):
+    """If TorchTPU's global_device_id() fails, build_single_rank_mesh() lets
+    the error propagate instead of silently falling back to device id 0, and
+    leaves placement keys and the mesh cache untouched."""
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        tpu_distributed,
+        "global_device_id",
+        Mock(side_effect=RuntimeError("PJRT not initialized")),
+    )
+
+    with pytest.raises(RuntimeError, match="PJRT not initialized"):
+        ep.build_single_rank_mesh()
+    assert ep.ep_device_placement_key() == ()
+    assert ep._SINGLE_RANK_MESH_CACHE == {}
+
+
+@pytest.mark.parametrize(
+    "dist_init, world_size, tp_size",
+    [(False, 1, None), (True, 2, 1), (True, 1, 2), (True, 1, AssertionError)],
+)
+def test_build_single_rank_mesh_declines_non_single_rank(
+    monkeypatch, dist_init, world_size, tp_size
+):
+    """Non-single-rank or uninitialized distributed worlds return None without
+    calling get_tensor_model_parallel_world_size() before dist init."""
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: dist_init)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    if tp_size is None:
+        tp_mock = Mock(side_effect=AssertionError("TP group queried before dist init"))
+        monkeypatch.setattr(
+            parallel_state, "get_tensor_model_parallel_world_size", tp_mock
+        )
+        assert ep.build_single_rank_mesh() is None
+        tp_mock.assert_not_called()
+    elif tp_size is AssertionError:
+        monkeypatch.setattr(
+            parallel_state,
+            "get_tensor_model_parallel_world_size",
+            Mock(side_effect=AssertionError("TP group not initialized")),
+        )
+        assert ep.build_single_rank_mesh() is None
+    else:
+        monkeypatch.setattr(
+            parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size
+        )
+        assert ep.build_single_rank_mesh() is None

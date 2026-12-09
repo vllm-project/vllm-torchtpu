@@ -15,20 +15,20 @@
 
 Follows the layer structure of upstream vllm/models/qwen4_exp/nvidia/model.py;
 upstream enables Qwen4Exp only on CUDA and ROCm. Hyper-connections use the
-upstream torch implementation in qwen4_exp.common; the sublayers reuse the GDN,
-gated attention and sparse MoE layers that Qwen3.5 runs on TPU.
+upstream torch implementation in qwen4_exp.common; the sublayers reuse GDN
+linear attention alongside dedicated TPU attention/QSA, n-gram PLE, and
+tokamax routing-MoE blocks with optional ``--enable-hc-sp`` sequence
+parallelism.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
+from torch import _check as torch_check
 from torch import nn
-from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -45,10 +45,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
-from vllm.model_executor.models.qwen3_next import (
-    Qwen3NextAttention,
-    Qwen3NextSparseMoeBlock,
-)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -60,11 +56,29 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     HyperConnectionConfig,
 )
 
-from vllm_torchtpu.models.qwen4_exp.ple import Qwen4ExpPLELayer
+from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
+    sp_all_gather,
+    sp_reduce_scatter,
+    sp_shard,
+    tp_rank_buffer,
+)
+from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
+from vllm_torchtpu.models.qwen4_exp.layers.moe import Qwen4ExpSparseMoeBlock
+from vllm_torchtpu.models.qwen4_exp.layers.ple import (
+    PLEStateCache,
+    Qwen4ExpPLELayer,
+    Qwen4ExpPLETable,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
+    from vllm.config import VllmConfig
 
 
 def _hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
-    config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+    config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
     # Qwen4Exp checkpoints store one hc_norm weight per element of the
     # hc_count * hidden_size stream, normalized per stream.
     return HyperConnectionConfig(
@@ -84,78 +98,152 @@ class Qwen4ExpDecoderLayer(nn.Module):
     input and post-attention norms.
     """
 
-    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        *,
+        input_is_sharded: bool | None = None,
+    ) -> None:
         super().__init__()
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         layer_types = config.layer_types
         assert layer_types is not None
         layer_index = extract_layer_index(prefix)
         self.layer_type = layer_types[layer_index]
-
-        # ple_layer_ids is one-indexed; each PLE layer's hash layout follows
-        # its rank among them.
-        ple_layer_ids = config.ple_layer_ids or []
-        self.ple = (
-            Qwen4ExpPLELayer(
-                config,
-                sorted(set(ple_layer_ids)).index(layer_index + 1),
-                vllm_config.quant_config,
-                prefix=f"{prefix}.ple",
-            )
-            if layer_index + 1 in ple_layer_ids
-            else None
+        self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
+        self.input_is_sharded = (
+            self.sequence_parallel if input_is_sharded is None else input_is_sharded
         )
 
         # The Qwen3-Next layers read only fields the Qwen4Exp text config also
         # has; the transformers class just does not subclass Qwen3NextConfig.
-        layer_config = cast(Qwen3NextConfig, config)
+        layer_config = cast("Qwen3NextConfig", config)
         if self.layer_type == "linear_attention":
             self.linear_attn = QwenGatedDeltaNetAttention(
                 layer_config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
+                reduce_results=not self.sequence_parallel,
             )
         elif self.layer_type == "indexed_attention":
             # The checkpoint's full_attention (QSA) layers; see config.py.
-            # TODO(QSA): add the indexer and attend over the selected blocks.
-            self.self_attn = Qwen3NextAttention(
-                layer_config,
+            self.self_attn = Qwen4ExpAttention(
+                config,
                 model_config=vllm_config.model_config,
                 cache_config=vllm_config.cache_config,
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.self_attn",
+                reduce_results=not self.sequence_parallel,
             )
         else:
             raise ValueError(f"Unsupported Qwen4Exp layer type {self.layer_type!r}")
 
-        self.mlp = Qwen3NextSparseMoeBlock(vllm_config, prefix=f"{prefix}.mlp")
+        # ple_layer_ids is one-indexed; each PLE layer's hash layout follows
+        # its rank among them. Its state shares this layer's GDN state spec
+        # (config.py admits PLE only on GDN layers).
+        ple_layer_ids = config.ple_layer_ids or []
+        if layer_index + 1 in ple_layer_ids:
+            self.ple: Qwen4ExpPLELayer | None = Qwen4ExpPLELayer(
+                config,
+                sorted(set(ple_layer_ids)).index(layer_index + 1),
+                vllm_config.quant_config,
+                prefix=f"{prefix}.ple",
+            )
+            self.ple_cache: PLEStateCache | None = PLEStateCache(
+                prefix=f"{prefix}.ple",
+                vllm_config=vllm_config,
+                state_spec_layer=self.linear_attn,
+                window_shape=(
+                    self.ple.conv_state_len,
+                    config.hidden_size * config.hc_count,
+                ),
+                window_dtype=self.ple.conv1d.weight.dtype,
+                context_len=self.ple.ple_embedding.ngram_size - 1,
+                eos_token_id=self.ple.ple_embedding.eos_token_id,
+            )
+        else:
+            self.ple = None
+            self.ple_cache = None
+        if self.input_is_sharded and not self.sequence_parallel:
+            raise ValueError("input_is_sharded requires sequence_parallel.")
+        if self.sequence_parallel and not self.input_is_sharded and self.ple is None:
+            raise ValueError(
+                "Unsharded sequence-parallel input is only supported on PLE layers."
+            )
+        self.tp_rank: torch.Tensor | None
+        self.register_buffer(
+            "tp_rank",
+            tp_rank_buffer()
+            if self.ple is not None and self.sequence_parallel
+            else None,
+            persistent=False,
+        )
+
+        self.mlp = Qwen4ExpSparseMoeBlock(
+            vllm_config,
+            prefix=f"{prefix}.mlp",
+            sequence_parallel=self.sequence_parallel,
+        )
         hc_config = _hc_config(vllm_config)
         self.attn_hyper_connection = GatedResidual(hc_config)
         self.mlp_hyper_connection = GatedResidual(hc_config)
 
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
     ) -> torch.Tensor:
-        if self.ple is not None:
-            # TODO(PLE): read and write the conv windows in the unified pool,
-            # take the PLE inputs from the TPU runner, and add the PLE term to
-            # hidden_states here, before the attention mix.
-            raise NotImplementedError(
-                "Qwen4Exp n-gram PLE needs its inputs and conv state from the "
-                "TPU runner, which does not provide them yet."
-            )
+        num_tokens = positions.shape[-1]
+
+        # Step 1: Optional PLE layer.
+        if (ple_layer := self.ple) is not None:
+            assert self.ple_cache is not None
+            if input_ids is None:
+                raise ValueError("Qwen4Exp n-gram PLE needs the input token ids.")
+            if self.input_is_sharded:
+                hidden_states = sp_all_gather(hidden_states, num_tokens=num_tokens)
+
+            ple_inputs, prev_windows = self.ple_cache.read(hidden_states, input_ids)
+            ple_out = ple_layer(hidden_states, ple_inputs, prev_windows)
+            self.ple_cache.write(ple_inputs, prev_windows, ple_out)
+            hidden_states = hidden_states + ple_out.output
+
+        # Step 2.1: HC for attention layer.
         block_input, residuals = self.attn_hyper_connection.mix(hidden_states)
+        if self.sequence_parallel:
+            # On PLE layers, hidden_states is already replicated, so
+            # block_input spans all tokens and only residuals are sharded.
+            if self.ple is not None:
+                assert self.tp_rank is not None
+                hyper_input, hyper_input_normed = residuals
+                residuals = (
+                    sp_shard(hyper_input, tp_rank=self.tp_rank),
+                    sp_shard(hyper_input_normed, tp_rank=self.tp_rank),
+                )
+            else:
+                block_input = sp_all_gather(block_input, num_tokens=num_tokens)
+
+        # Step 2.2: Attention layer.
         if self.layer_type == "linear_attention":
             block_output = self.linear_attn(hidden_states=block_input)
         else:
             block_output = self.self_attn(
                 positions=positions, hidden_states=block_input
             )
+        if self.sequence_parallel:
+            block_output = sp_reduce_scatter(block_output)
+
+        # Step 2.3: HC and attention combine layer.
         hidden_states = self.attn_hyper_connection.combine(block_output, residuals)
 
+        # Step 3.1: HC for MLP layer.
         block_input, residuals = self.mlp_hyper_connection.mix(hidden_states)
+        # Step 3.2: MLP layer.
         block_output = self.mlp(block_input)
+        # Step 3.3: HC and MLP combine layer.
         return self.mlp_hyper_connection.combine(block_output, residuals)
 
 
@@ -167,17 +255,36 @@ class Qwen4ExpDecoderLayer(nn.Module):
     }
 )
 class Qwen4ExpModel(nn.Module):
+    """Hyper-connected Qwen4Exp text backbone without the LM head."""
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         self.hc_count = config.hc_count
+        self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
+        # PLE requires replicated tokens, which embed_tokens already outputs, so
+        # inputs_embeds stays replicated when layer 0 has PLE (1-indexed) to
+        # avoid an immediate all-gather in layer 0.
+        ple_layer_ids = config.ple_layer_ids or ()
+        self.shard_input_embeds = self.sequence_parallel and 1 not in ple_layer_ids
+        self.tp_rank: torch.Tensor | None
+        self.register_buffer(
+            "tp_rank",
+            tp_rank_buffer() if self.shard_input_embeds else None,
+            persistent=False,
+        )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             prefix=f"{prefix}.embed_tokens",
         )
         self.layers = nn.ModuleList(
-            Qwen4ExpDecoderLayer(vllm_config, prefix=f"{prefix}.layers.{idx}")
+            Qwen4ExpDecoderLayer(
+                vllm_config,
+                prefix=f"{prefix}.layers.{idx}",
+                input_is_sharded=self.sequence_parallel
+                and (idx > 0 or self.shard_input_embeds),
+            )
             for idx in range(config.num_hidden_layers)
         )
         # Reduces the hc_count streams to the single stream fed to lm_head.
@@ -198,17 +305,29 @@ class Qwen4ExpModel(nn.Module):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
+        if self.sequence_parallel:
+            # Unify inputs_embeds.shape[0] and positions.shape[-1] in ShapeEnv
+            # so sharded lengths match later narrows to positions.shape[-1].
+            torch_check(
+                inputs_embeds.shape[0] == positions.shape[-1],
+                lambda: "inputs_embeds and positions token counts must match.",
+            )
+        if self.shard_input_embeds:
+            assert self.tp_rank is not None
+            inputs_embeds = sp_shard(inputs_embeds, tp_rank=self.tp_rank)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
         for layer in self.layers:
-            hidden_states = layer(positions, hidden_states)
+            hidden_states = layer(positions, hidden_states, input_ids)
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+        if self.sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
         return hidden_states
 
 
 class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     """Text-only Qwen4Exp on TPU, also used for the vision-language arch."""
 
-    packed_modules_mapping = {
+    packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
         "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
@@ -218,9 +337,6 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     # projections that Qwen4Exp checkpoints use as well.
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_substr={
-            # TODO(QSA): load the indexer weights once the QSA indexer lands;
-            # dense attention does not use them.
-            ".self_attn.indexer.": None,
             # PLE hash statistics, which upstream skips as well.
             "hashstats_": None,
             "token_lookup": None,
@@ -234,7 +350,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -276,7 +392,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             vllm_config.parallel_config.tensor_parallel_size,
             config.linear_num_key_heads,
@@ -294,8 +410,22 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper
-        if not any(isinstance(module, Qwen4ExpPLELayer) for module in self.modules()):
+        modules = list(self.modules())
+        if not any(isinstance(module, Qwen4ExpPLELayer) for module in modules):
             # The checkpoint keeps its PLE weights when ple_layer_ids is
             # overridden to [].
             mapper = mapper | WeightsMapper(orig_to_new_substr={".ple.": None})
-        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+        if not any(
+            isinstance(module, Qwen4ExpAttention) and module.indexer is not None
+            for module in modules
+        ):
+            # Within dense_max_model_len QSA is dense attention (see
+            # Qwen4ExpAttention) and needs no indexer.
+            mapper = mapper | WeightsMapper(
+                orig_to_new_substr={".self_attn.indexer.": None}
+            )
+        loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+        for module in self.modules():
+            if isinstance(module, Qwen4ExpPLETable):
+                module.finalize_weights()
+        return loaded

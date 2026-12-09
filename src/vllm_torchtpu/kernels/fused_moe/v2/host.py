@@ -26,6 +26,9 @@ from jax import lax
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.fp8_wire import FP8, FP8_E4M3_MAX
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 FP8_MAX = FP8_E4M3_MAX
 # Storage only: there is no four-bit MXU, so each block is widened to e4m3.
@@ -105,6 +108,12 @@ TOKEN_GATHER_DMA_ALIGNMENT = HIDDEN_LANE_BLOCK
 HIDDEN_MAX_BLOCKS = 64
 # The share of the chip's VMEM the kernel may claim.
 VMEM_FRACTION = 0.98
+# SMEM a kernel leaves free beyond the arrays it sizes itself: register spill
+# slots, small-array padding and short prefetches. Measured on v7x (1 MiB
+# SMEM): the route plan at EP32, t_local=256 went 5.2 KiB over against 1.6
+# KiB estimated, and the combine at t_local=16384, topk=10 used 1.1 KiB
+# beyond its two prefetched tables.
+SMEM_HEADROOM_BYTES = 32 << 10
 # The routing tables pack an arrival position and an alignment slot into
 # one word as position * this + slot, so the slot field is this wide and
 # the alignment slots a mesh needs have to fit under it.
@@ -170,13 +179,14 @@ OUT_PARITIES = 2
 # buffered, so the next chunk widens while the current one feeds the MXU.
 WIDENED_BLOCK_BUFFERS = 2
 # The wire's scale mirror carries one f32 per row and is indexed by the
-# TILE the row was computed in: one 128-lane SUBLANE of the mirror holds a
-# whole tile's scales, and a run's scales are the sublanes of the tiles it
-# spans. Mosaic refuses a DMA slice whose offset is not tile-aligned, so a
-# transport can only address a mirror one sublane at a time however the
-# array is shaped or typed -- 512 bytes either way. The only question is how
-# many scales share those bytes: `tile_m` of them here, ROWBLK of them for a
-# [blocks, ROWBLK] mirror.
+# TILE the row was computed in: one SUBLANE of the mirror holds a whole
+# tile's scales, and a run's scales are the sublanes of the tiles it spans.
+# Mosaic refuses a DMA slice whose offset is not tile-aligned, so a
+# transport can only address a mirror a whole 128-lane row at a time however
+# the array is shaped or typed -- 512 bytes either way. A sublane is one such
+# row up to a lane block and tile_m / 128 of them above it
+# (mirror_rows_per_tile); a [blocks, ROWBLK] mirror packs ROWBLK scales into
+# a row's bytes instead.
 
 
 def align_up(v, m):
@@ -219,6 +229,25 @@ def contrib_mirror_rows(rows_alloc, g_local, tile_m):
 def arrival_mirror_rows(recv_rows, e_total, tile_m):
     """Sublanes the arrival mirror needs, on the same slack rule."""
     return recv_rows // tile_m + 2 * e_total + 2
+
+
+def mirror_rows_per_tile(tile_m):
+    """Rows of a scale mirror that one tile's sublane of tile_m f32 occupies.
+
+    One up to a lane block. Above it, the sublane is stored as tile_m / 128
+    rows of 128 lanes -- the same bytes in the same order. A [rows, 256] f32
+    array in HBM is laid out in (8, 128) tiles, and Mosaic cannot slice such
+    an array a row at a time, which is how every mirror transport addresses
+    it; a 128-lane array it can.
+    """
+    if tile_m <= HIDDEN_LANE_BLOCK:
+        return 1
+    if tile_m % HIDDEN_LANE_BLOCK:
+        raise ValueError(
+            f"a tile of {tile_m} rows above one lane block must be a whole "
+            f"number of {HIDDEN_LANE_BLOCK}-lane rows in the scale mirror"
+        )
+    return tile_m // HIDDEN_LANE_BLOCK
 
 
 def row_lane_blocks(hidden):
@@ -1496,6 +1525,14 @@ def vmem_limit(info=None):
     return int(info.vmem_capacity_bytes * VMEM_FRACTION)
 
 
+def smem_budget(info=None):
+    """SMEM a kernel may size its own arrays to: this generation's capacity
+    less SMEM_HEADROOM_BYTES. Takes the device record like vmem_limit."""
+    if info is None:
+        info = pltpu.get_tpu_info()
+    return info.smem_capacity_bytes - SMEM_HEADROOM_BYTES
+
+
 # The oldest chip generation this kernel has been built and measured on.
 # Everything below reads its geometry off the device record, so an earlier
 # generation produces a kernel that compiles and runs and has never been
@@ -1607,6 +1644,8 @@ def vmem_scratch_arrays(
     lane_blocks = row_lane_blocks(hidden)
     # The tile height IS the capacity, and the out pair is in tile units.
     tile_m = capacity
+    # A tile's scales stage as the mirror stores them (mirror_rows_per_tile).
+    mirror_rows = mirror_rows_per_tile(tile_m)
     # A scale table rides the weight slots, not the expert list: it is read
     # only alongside the slab it scales, so it is staged with that slab and
     # is nbuf deep.
@@ -1672,7 +1711,15 @@ def vmem_scratch_arrays(
             (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
             form.wire_dtype,
         ),
-        ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+        (
+            "oscl_vm",
+            (
+                OUT_PARITIES,
+                mirror_rows,
+                tile_m // mirror_rows,
+            ),
+            jnp.float32,
+        ),
     ]
 
 
@@ -1870,3 +1917,142 @@ def fit_weight_slots(
     # caller to refuse by name.
     assert slots is not None
     return slots
+
+
+# --------------------------------------------------------------------------- #
+# The tile height of a step
+# --------------------------------------------------------------------------- #
+
+# The tile height a step's rows are slabbed into (and the unit its ragged
+# stride rounds to), unless the step is prefill-sized and takes PREFILL_TILE_M.
+TILE_M = 128
+# Prefill-sized steps slab their rows in taller tiles. A tile pays fixed costs
+# (the token-row wait, the commits and pushes, the epilogue, its scales) and
+# loads each weight block into the matrix unit once; at prefill an expert
+# holds hundreds of rows (the busiest shard's hot experts ~800 at 16k tokens),
+# so a taller tile pays those half as often, on the shard every other waits
+# for. What decides it is how full the experts are: a step takes the taller
+# tile from PREFILL_TILE_MIN_ROWS_PER_EXPERT routed rows per expert on
+# average (tokens * topk / experts, the tokens counted after the replica
+# split). Measured on TPU8i with Qwen3.8 (topk 10 of 512 experts): at 320
+# rows per expert (its 16384-token step) the taller tile takes the step from
+# 249.5 to 242.6 ms; at 160 (its 8192-token step) it makes it slower, 151.8
+# to 164.7 ms, with the MoE kernel itself +29%. So the cutoff is the measured
+# win; between the two is unmeasured. The rule is per step, not per phase: a
+# decode step whose experts are as full takes the taller tile too. A
+# full-batch decode step holds a few dozen rows per expert and is bound by
+# streaming the weights, so it stays at TILE_M. A step stays at TILE_M too
+# off the chips and weight formats below, or where its taller build would
+# lose weight slots or not fit VMEM (taller_tile_applies).
+PREFILL_TILE_M = 256
+PREFILL_TILE_MIN_ROWS_PER_EXPERT = 320
+# Where the taller tile is validated: its speed is measured on TPU8i (Qwen3.8's
+# FP8 expert), and the kernel's 256-row tests use FP8 weights. Other chips and
+# formats keep TILE_M until it is measured there; enabling one is an entry here.
+# TODO(#4225): measure the taller tile on v7x and on FP4 weights, and enable
+# them here where it pays.
+PREFILL_TILE_CHIPS = frozenset({pltpu.ChipVersion.TPU_8I})
+PREFILL_TILE_FORMATS = frozenset({WeightFormat.FP8})
+
+
+def tpu_info_or_none():
+    """This chip's record, or None outside a device process (a CPU host).
+
+    On a TPU the record should always be there; without it every step keeps
+    TILE_M, so that is logged.
+    """
+    try:
+        return pltpu.get_tpu_info()
+    except Exception as e:  # noqa: BLE001 - CPU host, or an unknown device kind
+        if jax.default_backend() == "tpu":
+            logger.warning_once(
+                "Fused EP MoE v2: no device record for this TPU (%s), so every "
+                "step keeps %d-row tiles.",
+                str(e),
+                TILE_M,
+            )
+        return None
+
+
+def taller_tile_applies(
+    g_local,
+    hidden,
+    inter,
+    weight_format,
+    rhs_qb=None,
+    *,
+    has_w1_bias=False,
+    has_w2_bias=False,
+    info=None,
+):
+    """Whether a prefill-sized step of this expert takes the PREFILL_TILE_M
+    build.
+
+    Only on a chip and weight format it is validated on, and only where the
+    taller build fits VMEM at the TILE_M build's weight schedule: its
+    per-tile buffers grow with its height, and where they push the build past
+    VMEM, or force fewer weight slots (a shallower prefetch, or none), the
+    taller tile costs the weight streaming more than it saves in per-tile
+    overhead. On TPU8i (192 MiB) Qwen3.8's FP8 expert fits at both heights
+    with the same three slots. Both builds are sized as the kernel builds
+    them, expert-bias tables included. A format outside the table is refused
+    before it is parsed, so any string gets an answer.
+    """
+    if weight_format not in PREFILL_TILE_FORMATS:
+        return False
+    info = info if info is not None else tpu_info_or_none()
+    if info is None or info.chip_version not in PREFILL_TILE_CHIPS:
+        return False
+    kw = dict(
+        weight_format=WeightFormat(weight_format),
+        has_w1_bias=has_w1_bias,
+        has_w2_bias=has_w2_bias,
+        info=info,
+    )
+    if rhs_qb is not None:
+        kw["rhs_qb"] = rhs_qb
+    short = fit_weight_slots(g_local, TILE_M, hidden, inter, **kw)
+    tall = fit_weight_slots(g_local, PREFILL_TILE_M, hidden, inter, **kw)
+    return tall.fits and (tall.distance, tall.nbuf) == (short.distance, short.nbuf)
+
+
+def step_tile_rows(n_tokens, topk, e_total, taller_applies):
+    """The tile height for a step of `n_tokens` tokens (counted as the layer
+    counts them, after the token replica split) routed `topk` ways over
+    `e_total` experts.
+
+    A step whose routes fill the experts to PREFILL_TILE_MIN_ROWS_PER_EXPERT
+    rows each on average takes PREFILL_TILE_M where `taller_applies()` says
+    so (see taller_tile_applies); it is asked only for such steps.
+    """
+    pairs = n_tokens * topk
+    if pairs < PREFILL_TILE_MIN_ROWS_PER_EXPERT * e_total or not taller_applies():
+        return TILE_M
+    return PREFILL_TILE_M
+
+
+def prefill_tile_rows(
+    g_local,
+    hidden,
+    inter,
+    weight_format,
+    rhs_qb=None,
+    *,
+    has_w1_bias=False,
+    has_w2_bias=False,
+    info=None,
+):
+    """The tile a prefill-sized step of this expert takes: TILE_M or
+    PREFILL_TILE_M, by taller_tile_applies. What a caller sizes per-tile
+    resources for (the token-gather windows in SMEM)."""
+    applies = taller_tile_applies(
+        g_local,
+        hidden,
+        inter,
+        weight_format,
+        rhs_qb,
+        has_w1_bias=has_w1_bias,
+        has_w2_bias=has_w2_bias,
+        info=info,
+    )
+    return PREFILL_TILE_M if applies else TILE_M
