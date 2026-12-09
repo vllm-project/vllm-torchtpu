@@ -41,11 +41,13 @@ and runs both steps per head; the caller all-gathers the new K/V and index
 queries of the group's heads along with the query heads.
 """
 
+import contextlib
 import functools
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
@@ -186,7 +188,7 @@ def _candidates_kernel_t(
     score_out_ref,
     block_out_ref,
     s_ref,
-    *,
+    *sem,
     block_size,
     topk,
     init_blocks,
@@ -194,6 +196,8 @@ def _candidates_kernel_t(
     dcp,
     chunk,
     pretransposed,
+    step=None,
+    stream=False,
 ):
     """`_candidates_kernel` with the row block transposed in VMEM: columns
     on sublanes, rows on lanes (``pos_ref [1, rows]``, outputs ``[topk,
@@ -203,23 +207,81 @@ def _candidates_kernel_t(
     `pretransposed` scores already come as ``[columns, rows]``.
 
     Row block ``i`` scans only its first ``widths_ref[i]`` columns (a
-    multiple of `chunk` covering every block its rows see): the scores span
+    multiple of `step` covering every block its rows see): the scores span
     the whole max-model-len width, mostly past every row's context. One
     body loops over the width in `chunk`-column steps, so the code does not
     grow with the widths: with a body per static width (20 at 4,096
     columns, ~70k bundles), a 157k-context 8K-token pick took 970 us, and
     149 us with only the bodies up to its 768 columns compiled.
 
+    `step` (pretransposed only, a divisor of `chunk`): the widths are
+    multiples of `step`, and the columns past the last whole chunk are
+    scanned in `step`-column steps by a second body.
+
+    `stream` (pretransposed, sequential grid): `scores_ref` stays in HBM and
+    each row block copies in only its first ``widths_ref[i]`` columns, into
+    one of two `s_ref` slots (``[2, columns, rows]``, DMA semaphores `sem`),
+    while the previous block picks. The whole ``[columns, rows]`` block is
+    otherwise copied in for every row block, mostly columns past the width.
+
     The masked scores go to `s_ref` while the first pick folds them; every
     later pick reads them back, drops the previous pick and folds again:
     one pass per pick."""
     rank = rank_ref[0]
-    num_chunks = widths_ref[pl.program_id(0)] // chunk
+    step = chunk if step is None else step
+    width = widths_ref[pl.program_id(0)]
+    num_chunks = width // chunk
+    num_steps = width % chunk // step
+    tail = num_chunks * chunk
     rows = pos_ref.shape[1]
+    src, dst = scores_ref, s_ref
+    if stream:
+        i, slot = pl.program_id(0), pl.program_id(0) % 2
+
+        def copies(block, slot, op):
+            # The block's first widths[block] columns, chunks then steps.
+            n_chunks = widths_ref[block] // chunk
+            n_steps = widths_ref[block] % chunk // step
+
+            def copy(base, size):
+                op(
+                    pltpu.make_async_copy(
+                        scores_ref.at[pl.ds(base, size), pl.ds(block * rows, rows)],
+                        s_ref.at[slot, pl.ds(base, size)],
+                        sem[0].at[slot],
+                    )
+                )
+
+            def chunk_copy(j, carry):
+                copy(pl.multiple_of(j * chunk, chunk), chunk)
+                return carry
+
+            def step_copy(j, carry):
+                copy(pl.multiple_of(n_chunks * chunk + j * step, step), step)
+                return carry
+
+            jax.lax.fori_loop(0, n_chunks, chunk_copy, 0)
+            jax.lax.fori_loop(0, n_steps, step_copy, 0)
+
+        @pl.when(i == 0)
+        def _():
+            copies(i, slot, lambda c: c.start())
+
+        @pl.when(i + 1 < pl.num_programs(0))
+        def _():
+            copies(i + 1, 1 - slot, lambda c: c.start())
+
+        copies(i, slot, lambda c: c.wait())
+        src = dst = s_ref.at[slot]
     num_visible = pos_ref[...] // block_size + 1  # [1, rows]
     # Each fold slot keeps the max of its columns and the first column
     # holding it; the slots of a chunk's sub-slices fold independently.
-    slots = _FOLD_SLOTS if chunk % _FOLD_SLOTS == 0 else chunk
+    # Row blocks wider than 256 rows fold fewer slots: one fold step stays
+    # _FOLD_VREGS vregs, and each pick's cross-sublane reductions cover more
+    # rows. Every slot keeps its first column holding the max, so the picks
+    # do not depend on the slot count.
+    slots = min(_FOLD_SLOTS, max(8, _FOLD_VREGS * 8 * 128 // rows))
+    slots = slots if chunk % slots == 0 else chunk
     iota = jax.lax.broadcasted_iota(jnp.int32, (slots, rows), 0)
     empty = (
         jnp.full((slots, rows), _NEG_INF, jnp.float32),
@@ -242,13 +304,29 @@ def _candidates_kernel_t(
         )
         return best
 
-    def mask(j, acc):
-        base = pl.multiple_of(j * chunk, chunk)
+    def scan(body, acc):
+        # Whole chunks, then the tail in steps: columns in increasing order.
+        acc = jax.lax.fori_loop(
+            0,
+            num_chunks,
+            lambda j, a: body(pl.multiple_of(j * chunk, chunk), chunk, a),
+            acc,
+        )
+        if step == chunk:
+            return acc
+        return jax.lax.fori_loop(
+            0,
+            num_steps,
+            lambda j, a: body(pl.multiple_of(tail + j * step, step), step, a),
+            acc,
+        )
+
+    def mask(base, size, acc):
         if not pretransposed:
-            block = scores_ref[:, pl.ds(base, chunk)].T
-        for h in range(0, chunk, slots):
+            block = scores_ref[:, pl.ds(base, size)].T
+        for h in range(0, size, slots):
             if pretransposed:
-                s = scores_ref[pl.ds(base + h, slots), :]
+                s = src[pl.ds(base + h, slots), :]
             else:
                 s = block[h : h + slots]
             cols = iota + (base + h)
@@ -263,26 +341,25 @@ def _candidates_kernel_t(
             s = jnp.where(
                 visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
             )
-            s_ref[pl.ds(base + h, slots), :] = s
+            dst[pl.ds(base + h, slots), :] = s
             acc = fold(acc, s, cols)
         return acc
 
     def pick(k, picked):
         picked = jnp.broadcast_to(picked, (slots, rows))
 
-        def drop_and_fold(j, acc):
-            base = pl.multiple_of(j * chunk, chunk)
-            for h in range(0, chunk, slots):
+        def drop_and_fold(base, size, acc):
+            for h in range(0, size, slots):
                 cols = iota + (base + h)
-                s = s_ref[pl.ds(base + h, slots), :]
+                s = dst[pl.ds(base + h, slots), :]
                 s = jnp.where(cols == picked, _NEG_INF, s)
-                s_ref[pl.ds(base + h, slots), :] = s
+                dst[pl.ds(base + h, slots), :] = s
                 acc = fold(acc, s, cols)
             return acc
 
-        return emit(k, jax.lax.fori_loop(0, num_chunks, drop_and_fold, empty))
+        return emit(k, scan(drop_and_fold, empty))
 
-    picked = emit(0, jax.lax.fori_loop(0, num_chunks, mask, empty))
+    picked = emit(0, scan(mask, empty))
     jax.lax.fori_loop(1, topk, pick, picked)
 
 
@@ -292,6 +369,7 @@ def _candidates_kernel_t(
 # slots per row.
 _PICK_CHUNK = 128
 _FOLD_SLOTS = 32
+_FOLD_VREGS = _FOLD_SLOTS * msa_select.DEFAULT_BLOCK_ROWS // (8 * 128)
 _NO_COLUMN = 2**30
 
 # Row blocks of a multiple of this many rows (a vreg's lanes) pick
@@ -318,6 +396,7 @@ def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
         "local_blocks",
         "dcp",
         "block_rows",
+        "scores_in_hbm",
         "interpret",
     ),
 )
@@ -333,12 +412,15 @@ def local_candidates(
     dcp: int,
     block_rows: int = msa_select.DEFAULT_BLOCK_ROWS,
     live_rows: jax.Array | None = None,
+    scores_in_hbm: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
 
     With `live_rows` (a traced count), only the row blocks holding rows
     ``[0, live_rows)`` are picked; the other rows' results are unset.
+    `scores_in_hbm`: the scores stay in HBM, so XLA does not copy a whole
+    table that fits VMEM in ahead of a call that reads its live rows only.
 
     ``scores [T, 1, P]`` are this rank's block scores (column ``c`` is global
     block ``c * dcp + rank``), or ``[P, T]`` transposed (the large tiles'
@@ -364,6 +446,8 @@ def local_candidates(
     s = scores if pretransposed else scores[:, 0]
     if pad and (live_rows is None or num_tokens < block_rows):
         s = jnp.pad(s, ((0, 0), (0, pad)) if pretransposed else ((0, pad), (0, 0)))
+    if scores_in_hbm and not interpret:
+        s = pltpu.with_memory_space_constraint(s, pltpu.HBM)
     # Without `live_rows` every row block runs, so a last block past the
     # scores always reads past them: in the c48 decode twin (384 tokens, DCP 2,
     # 4-bit) that halted every chip at warmup (j-433e936a). A class's grid
@@ -387,7 +471,7 @@ def local_candidates(
     )
     transposed = block_rows % _TRANSPOSED_ROWS == 0
     if transposed:
-        # Each row block scans the fewest whole chunks holding every block
+        # Each row block scans the fewest whole steps holding every block
         # its rows see (a rank's blocks below n are among its first
         # ceil(n / dcp) columns). A decode batch scans the full width: its
         # scan is a few us, and picking a width would cost more. K21 "cw":
@@ -396,16 +480,36 @@ def local_candidates(
         # dynamic chunk count, so no code is added (~-10 us per layer at 128
         # and 256 decode rows, K21 mb1); row-major blocks are unchanged.
         chunk = _pick_chunk(num_cols, pretransposed)
+        # Prefill picks round their widths to `_FOLD_SLOTS` columns: most
+        # row blocks see fewer than one chunk (an 8K chunk at 19k context
+        # sees 19 columns at DCP 8), and every scanned column costs `topk`
+        # passes over the block.
+        step = (
+            _FOLD_SLOTS
+            if pretransposed
+            and num_tokens > _MIN_CANDIDATE_TOKENS
+            and chunk % _FOLD_SLOTS == 0
+            and num_cols % _FOLD_SLOTS == 0
+            else chunk
+        )
         if num_tokens > _MIN_CANDIDATE_TOKENS or (
             num_cols > _K21_CW_MIN_COLS and "cw" in msa_indexer.decode_k21()
         ):
             last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
             needed = -(-(last_pos // block_size + 1) // dcp)
-            row_widths = jnp.minimum(-(-needed // chunk) * chunk, num_cols)
+            row_widths = jnp.minimum(-(-needed // step) * step, num_cols)
         else:
             row_widths = jnp.full((num_blocks,), num_cols, jnp.int32)
+        # Prefill row blocks stream their widths' columns in (sequential
+        # grid, no partial last block).
+        stream = step != chunk and live_rows is not None and pad == 0
         kernel = functools.partial(
-            _candidates_kernel_t, chunk=chunk, pretransposed=pretransposed, **params
+            _candidates_kernel_t,
+            chunk=chunk,
+            pretransposed=pretransposed,
+            step=step,
+            stream=stream,
+            **params,
         )
         operands = (rank_array(rank), row_widths, s, p.T)
         widths_spec = [pl.BlockSpec(memory_space=pltpu.SMEM)]
@@ -413,7 +517,13 @@ def local_candidates(
         out_spec = pl.BlockSpec((topk, block_rows), lambda i: (0, i))
         out_dims = (topk, num_tokens + pad)
         scratch = [pltpu.VMEM((num_cols, block_rows), jnp.float32)]
+        if stream:
+            scratch = [
+                pltpu.VMEM((2, num_cols, block_rows), jnp.float32),
+                pltpu.SemaphoreType.DMA((2,)),
+            ]
     else:
+        stream = False
         kernel = functools.partial(_candidates_kernel, **params)
         operands = (rank_array(rank), s, p)
         widths_spec = []
@@ -428,7 +538,9 @@ def local_candidates(
             pl.BlockSpec(memory_space=pltpu.SMEM),
             *widths_spec,
             (
-                pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
+                pl.BlockSpec(memory_space=pl.ANY)
+                if stream
+                else pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
                 if pretransposed
                 else pl.BlockSpec((block_rows, num_cols), lambda i: (i, 0))
             ),
@@ -1086,6 +1198,40 @@ def _class_picks(
     return picks, jnp.clip(col + off % block_q, 0, picks.shape[0] - 1)
 
 
+# Row block of a prefill tile class's picks: the large tiles' rows (a whole
+# tile per block) up to this many. Per block the pick pays a fixed cost (its
+# 16 picks' cross-sublane reductions, the column copy-in) that wider blocks
+# spread over more rows: served large-class shape (1024 x 67584 f32 scores,
+# 33 live tiles, 8K-token chunk), 256 -> 1024 rows 219.5 -> 129.4 us at 167K
+# context and 120.6 -> 51.3 us at 19K (anvil tpu7x, identical picks).
+_MAX_PICK_ROWS = 1024
+# Steps of more tokens than this take the whole-tile row blocks: measured at
+# 8192-token steps only, so smaller prefill buckets keep the default blocks.
+_WHOLE_TILE_PICK_MIN_TOKENS = 6144
+
+
+def _pick_rows(
+    block_q: int, transposed: bool, num_cols: int, num_tokens: int
+) -> dict:
+    """`local_candidates`' `block_rows` for a tile class of `block_q`-row
+    tiles over `num_cols` score columns in a `num_tokens`-token step: a
+    whole tile per row block for pretransposed classes in steps of more
+    than `_WHOLE_TILE_PICK_MIN_TOKENS` tokens, when the tile is a multiple
+    of the default block whose fold slots (`_candidates_kernel_t`) divide
+    the default block's and the streamed pick's two f32 column buffers fit
+    in half its VMEM limit; else the default."""
+    default = msa_select.DEFAULT_BLOCK_ROWS
+    whole = (
+        transposed
+        and num_tokens > _WHOLE_TILE_PICK_MIN_TOKENS
+        and default < block_q <= _MAX_PICK_ROWS
+        and block_q % default == 0
+        and (_FOLD_SLOTS * default) % block_q == 0
+        and 2 * num_cols * block_q * 4 <= msa_select._VMEM_LIMIT_BYTES // 2
+    )
+    return {"block_rows": block_q} if whole else {}
+
+
 def _class_candidates(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -1100,6 +1246,7 @@ def _class_candidates(
     interpret: bool,
     scale_cache: jax.Array | None,
     scale_row: int | None,
+    scheduling_group_id: int | None = None,
 ) -> jax.Array:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
     head-major) of a prefill-sized step: each `msa_indexer` tile class picks
@@ -1108,16 +1255,23 @@ def _class_candidates(
     concatenate, column gather and transpose, ~110 us per layer at c48)
     moved 32x the bytes, which the transposing pick kernel then turned back.
 
-    ``index_q [T, G, D]``: ``G > 1`` heads are folded into each request's
-    query rows (`msa.fold_index_heads`), as `msa.partial_block_scores` does.
+    ``index_q [T, G, D]``: the ``G`` heads are folded into each request's
+    query rows token-major (request ``s`` owns rows ``[G * cu[s], G * cu[s +
+    1])``, token ``t``'s head ``h`` at row ``G * t + h``): a reshape, where
+    `msa.fold_index_heads`' head-major rows cost a 4T-row gather (89.5 us
+    per layer at 8K tokens). Rows are scored and picked independently, so
+    the picks are the same bits in either order.
+
+    `scheduling_group_id`: the large class's scoring and picks join that XLA
+    scheduling group (the caller's asynchronous call overlaps them).
     """
-    num_tokens, num_heads, _ = index_q.shape
-    if num_heads == 1:
-        folded = index_q
-        rows = jnp.arange(num_tokens, dtype=jnp.int32)[None]
-    else:
-        folded, rows = msa.fold_index_heads(index_q, local_lens, cu_q_lens)
-        folded = folded[:, None]
+    num_tokens, num_heads, head_dim = index_q.shape
+    if msa_indexer._ROW_ALIGN % num_heads:
+        raise NotImplementedError(
+            f"{num_heads} index heads per rank: a token's folded rows must not "
+            f"straddle a {msa_indexer._ROW_ALIGN}-row tile start"
+        )
+    folded = index_q.reshape(num_heads * num_tokens, 1, head_dim)
     folded_cu = num_heads * cu_q_lens
     plan = msa_indexer.class_plan(
         folded,
@@ -1136,48 +1290,68 @@ def _class_candidates(
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
     picks, cols = [], []
-    for scored, block_q, transposed in (
-        (plan.small(), plan.small_block_q, not plan.token_major),
-        (plan.large(), plan.large_block_q, True),
+    # The small class's scores (decode-sized requests; a static worst-case
+    # table, 20 MiB at 8K tokens) stay in HBM: XLA otherwise copies the whole
+    # table into VMEM ahead of a pick that reads its live tiles only, none in
+    # most prefill steps.
+    for scored, block_q, transposed, group, in_hbm in (
+        (plan.small(), plan.small_block_q, not plan.token_major, None, True),
+        (plan.large(), plan.large_block_q, True, scheduling_group_id, False),
     ):
-        p, c = _class_picks(
-            scored,
-            block_q,
-            transposed,
-            candidates,
-            folded_cu=folded_cu,
-            q_lens=q_lens,
-            seq_lens=seq_lens,
-            rows=rows,
-            seq_of_token=seq_of_token,
+        # A column's query row sits at offset o of its request's folded rows,
+        # token o // G of it: position = len - q_len + o // G. Tile rows
+        # outside the request (never gathered back) clip to its tokens.
+        per_tile = functools.partial(msa_indexer.lookup, index=scored.tile_seq)
+        row = scored.tile_row0[:, None] + jnp.arange(block_q, dtype=jnp.int32)[None, :]
+        offset = row - per_tile(folded_cu[:-1])[:, None]
+        q_len = jnp.maximum(per_tile(q_lens), 1)[:, None]
+        token = jnp.clip(offset // num_heads, 0, q_len - 1)
+        col_pos = (per_tile(seq_lens)[:, None] - q_len + token).reshape(-1)
+        # A class's scores are padded to its worst-case tile count (the large
+        # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in
+        # its live tiles only.
+        scores = scored.scores
+        in_group = contextlib.nullcontext()
+        if group is not None:
+            # `scores` is the scoring kernel's own output: the annotation
+            # lands on the kernel call.
+            scores = xla_metadata.set_xla_metadata(scores, _scheduling_group_id=group)
+            in_group = xla_metadata.set_xla_metadata(_scheduling_group_id=group)
+        with in_group:
+            s, b = candidates(
+                scores if transposed else scores[:, None, :],
+                col_pos,
+                live_rows=scored.num_tiles * block_q,
+                scores_in_hbm=in_hbm,
+                **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
+            )
+        # A token's G rows are consecutive in every tile (tiles start at
+        # multiples of _ROW_ALIGN rows), so its picks move as one row of G
+        # lists: a gather of T rows of G * 2 * topk, already token-major,
+        # instead of G * T lane-padded rows of 2 * topk.
+        if block_q % num_heads:
+            raise NotImplementedError(f"{block_q}-row tiles of {num_heads} heads")
+        packed_c = pack_candidates(s, b)
+        picks.append(packed_c.reshape(-1, num_heads * packed_c.shape[1]))
+        # Each token's first column in this class (`_class_scores`).
+        start = msa_indexer.lookup(scored.tile_start, seq_of_token)
+        off = num_heads * jnp.arange(num_tokens, dtype=jnp.int32) - start
+        col = (
+            msa_indexer.lookup(scored.first_tile, seq_of_token) + off // block_q
+        ) * block_q
+        cols.append(
+            jnp.clip((col + off % block_q) // num_heads, 0, picks[-1].shape[0] - 1)
         )
-        picks.append(p)
-        cols.append(c)
-    # A head's and token's picks: its large-class column if its request is
-    # large, else its small-class one.
-    col = jnp.where(
-        msa_indexer.lookup(plan.is_large, seq_of_token)[None],
-        picks[0].shape[0] + cols[1],
-        cols[0],
-    )
+    # A token's picks: its large-class row if its request is large, else its
+    # small-class one.
+    large = msa_indexer.lookup(plan.is_large, seq_of_token)
     if len(picks) == 2 and msa_fp4.k29_glue("nocat"):
         # TPU_MINIMAX_M3_K29_GLUE "nocat": each class's picks gathered from
         # its own array and selected (the concatenate copied every class's
         # padded picks, f32 [93184, 32] at 8K tokens: 23 us a layer).
-        def flat(x):
-            return jnp.broadcast_to(x, col.shape).reshape(-1)
-
-        large = flat(msa_indexer.lookup(plan.is_large, seq_of_token)[None])
-        packed = jnp.where(
-            large[:, None], picks[1][flat(cols[1])], picks[0][flat(cols[0])]
-        )
-    else:
-        packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
-    return (
-        packed.reshape(num_heads, num_tokens, -1)
-        .transpose(1, 0, 2)
-        .reshape(num_tokens, -1)
-    )
+        return jnp.where(large[:, None], picks[1][cols[1]], picks[0][cols[0]])
+    col = jnp.where(large, picks[0].shape[0] + cols[1], cols[0])
+    return jnp.concatenate(picks, axis=0)[col]  # [T, G * 2 * topk]
 
 
 def _write_tokens(
@@ -1192,10 +1366,11 @@ def _write_tokens(
     *,
     max_num_seqs: int,
     interpret: bool,
+    kv_head_major: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Write a step's K/V rows and index keys at their owner `pages`
-    (4-bit caches with `scale_cache`): ``(kv_cache, index_cache,
-    scale_cache)``."""
+    (4-bit caches with `scale_cache`; `kv_head_major` as `msa.write_fp4`):
+    ``(kv_cache, index_cache, scale_cache)``."""
     if scale_cache is not None:
         return msa.write_fp4(
             kv_cache,
@@ -1207,6 +1382,7 @@ def _write_tokens(
             pages,
             pos,
             max_num_seqs=max_num_seqs,
+            kv_head_major=kv_head_major,
             interpret=interpret,
         )
     kv_rows = jnp.concatenate([k, v], axis=-1).reshape(k.shape[0], -1)
@@ -1234,11 +1410,13 @@ def msa_write_dcp(
     dcp: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    kv_head_major: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """The writes of `msa_write_and_candidates_dcp` alone, the same cache
     bytes, for a Shared layer of MSA index reuse (`index_reuse`: it attends
     over a Full layer's selection, so it scores nothing). Returns
-    ``(kv_cache, index_cache[, scale_cache])``."""
+    ``(kv_cache, index_cache[, scale_cache])``; `kv_head_major` as
+    `msa.write_fp4`."""
     num_tokens = k.shape[0]
     rank = rank_array(rank)[0]
     block_size = msa.page_size(kv_cache)
@@ -1265,6 +1443,7 @@ def msa_write_dcp(
         pos,
         max_num_seqs=max_num_seqs,
         interpret=interpret,
+        kv_head_major=kv_head_major,
     )
     if scale_cache is None:
         return kv_cache, index_cache
@@ -1377,17 +1556,22 @@ def candidates_dcp(
     interpret: bool = False,
     tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     decode_rows: int | None = None,
+    scheduling_group_id: int | None = None,
     index_q_rotated: bool = False,
+    queries_rotated: bool = False,
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
-    2 * topk]`` (unrotated ``index_q [T, G, D]``). `tokens`: the step's
+    2 * topk]`` (``index_q [T, G, D]``, unrotated unless `queries_rotated`:
+    `msa_fp4.rotate_queries` already applied, 4-bit caches only). `tokens`: the step's
     `msa.token_positions`, when the caller has them. `block_size`: tokens
     per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
     rows of a decode request (1 + speculative tokens); a step with more tokens
     than ``max_num_seqs`` such requests scores per tile class, with no
-    conditional (`msa_indexer.is_prefill_step`). `index_q_rotated`: a 4-bit
-    cache's ``index_q`` is already rotated (`msa_fp4.queries_prerotated`)."""
+    conditional (`msa_indexer.is_prefill_step`). `scheduling_group_id`: an
+    XLA scheduling group for the large tile class's scoring and picks
+    (`_class_candidates`); prefill-sized steps only. `index_q_rotated` /
+    `queries_rotated`: a 4-bit cache's ``index_q`` is already rotated."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -1396,8 +1580,11 @@ def candidates_dcp(
     seq_id, pos, _ = tokens
     fp4 = scale_cache is not None
     scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
+    rotated = index_q_rotated or queries_rotated
+    if queries_rotated and not fp4:
+        raise ValueError("rotated index queries need a 4-bit index cache")
     if fp4:
-        index_q = msa_fp4.rotate_queries_unless(index_q, index_q_rotated)
+        index_q = msa_fp4.rotate_queries_unless(index_q, rotated)
     local_lens = local_seq_lens(seq_lens, block_size=block_size, rank=rank, dcp=dcp)
     candidates = functools.partial(
         local_candidates,
@@ -1409,11 +1596,16 @@ def candidates_dcp(
         dcp=dcp,
         interpret=interpret,
     )
-    if msa_indexer.is_prefill_step(
+    prefill = msa_indexer.is_prefill_step(
         num_heads * num_tokens,
         max_num_seqs,
         None if decode_rows is None else num_heads * decode_rows,
-    ):
+    )
+    if scheduling_group_id is not None and not prefill:
+        raise ValueError(
+            f"a scheduling group needs a prefill-sized step, got {num_tokens} tokens"
+        )
+    if prefill:
         packed = _class_candidates(
             index_q,
             index_cache,
@@ -1427,6 +1619,7 @@ def candidates_dcp(
             interpret=interpret,
             scale_cache=scale_cache,
             scale_row=scale_row,
+            scheduling_group_id=scheduling_group_id,
         )
         return packed
     if num_heads == 1:

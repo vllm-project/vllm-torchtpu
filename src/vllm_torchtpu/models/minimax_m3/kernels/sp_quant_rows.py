@@ -178,3 +178,70 @@ def quantize_rows_pow2(
         interpret=interpret,
         name="minimax_m3_sp_rows_quant1",
     )(x)
+
+
+def _rescale_rotated_kernel(rank_ref, q_ref, r_ref, o_ref):
+    """One row tile of block ``j``: source block ``(rank + j) % E``'s e4m3
+    rows shifted onto their largest scale over the E blocks. The scales come
+    lane-dense (``[E, tm]``, rows on lanes) and are turned into a column once
+    per tile."""
+    blocks, tm = r_ref.shape
+    src = (pl.program_id(1) + rank_ref[0]) % blocks
+    r = r_ref[...]
+    top = jnp.max(r, axis=0, keepdims=True)
+    mine = jax.lax.broadcasted_iota(jnp.int32, r.shape, 0) == src
+    shift = jnp.sum(jnp.where(mine, r, 0.0), axis=0, keepdims=True) / top
+    col = jnp.transpose(jnp.broadcast_to(shift, (128, tm)))
+    for c in range(o_ref.shape[2] // 128):
+        lanes = slice(c * 128, (c + 1) * 128)
+        x = q_ref[0, :, lanes].astype(jnp.float32)
+        o_ref[0, :, lanes] = (x * col).astype(FP8)
+
+
+# Elements of one e4m3 row tile (in and out blocks, each double-buffered: 2 MiB).
+_RESCALE_TILE_ELEMS = 512 * 1024
+
+
+def rescale_rotated_tile(rows: int, width: int) -> int | None:
+    """Row tile of `rescale_rotated` for ``[E, rows, width]`` blocks, or None
+    where it does not tile (the caller keeps the XLA gather + rescale)."""
+    if width % 128:
+        return None
+    for tm in (512, 256, 128):
+        if rows % tm == 0 and tm * width <= _RESCALE_TILE_ELEMS:
+            return tm
+    return None
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def rescale_rotated(
+    q: jax.Array, r: jax.Array, rank: jax.Array, *, interpret: bool = False
+) -> jax.Array:
+    """e4m3 rows ``q [E, R, K]`` with power-of-two scales ``r [E, R, 1]``,
+    block ``e`` from source rank ``e``, as the blocks of a weight replicated
+    from ``rank`` on: block ``j`` is source ``(rank + j) % E``'s, each row
+    shifted onto ``top = max(r, axis=0)``: ``e4m3(q * (r / top))``, the bits
+    of the XLA gather + rescale. The rotation is the input DMA's index map,
+    so the blocks are read and written once."""
+    blocks, rows, width = q.shape
+    tm = rescale_rotated_tile(rows, width)
+    assert tm is not None, q.shape
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(rows // tm, blocks),
+        in_specs=[
+            pl.BlockSpec((1, tm, width), lambda i, j, rk: ((j + rk[0]) % blocks, i, 0)),
+            pl.BlockSpec((blocks, tm), lambda i, j, rk: (0, i)),
+        ],
+        out_specs=pl.BlockSpec((1, tm, width), lambda i, j, rk: (j, i, 0)),
+    )
+    return pl.pallas_call(
+        _rescale_rotated_kernel,
+        grid_spec=grid_spec,
+        out_shape=jax.ShapeDtypeStruct(q.shape, FP8),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "arbitrary"), vmem_limit_bytes=32 << 20
+        ),
+        interpret=interpret,
+        name="minimax_m3_sp_rows_rescale_rotated",
+    )(jnp.reshape(rank, (-1,)).astype(jnp.int32), q, r.reshape(blocks, rows))

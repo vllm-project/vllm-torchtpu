@@ -269,6 +269,27 @@ def _o_proj_e4m3(q: jax.Array, r: jax.Array, w: jax.Array, s: jax.Array) -> jax.
     return (acc * top * s.astype(jnp.float32)[None, :]).astype(jnp.bfloat16)
 
 
+def _o_proj_e4m3_rotated(
+    q: jax.Array, r: jax.Array, rank: jax.Array, w: jax.Array, s: jax.Array
+) -> jax.Array:
+    """`_o_proj_e4m3` of the all-to-all's blocks in source-rank order, for a
+    replicated weight (block j is rank (rank + j) % TP's). Where the rows
+    tile, one Pallas pass rotates and rescales them (the same bits as the
+    gather + `_o_proj_e4m3`'s rescale, without XLA's gather and its spill)."""
+    if sp_quant_rows.rescale_rotated_tile(q.shape[1], q.shape[2]) is None:
+        msa_fp4.k29_route("sp_rescale_rotated", False, q.shape, "rows not tileable")
+        blocks = q.shape[0]
+        order = (jnp.arange(blocks, dtype=jnp.int32) + jnp.reshape(rank, ())) % blocks
+        return _o_proj_e4m3(q[order], r[order], w, s)
+    msa_fp4.k29_route("sp_rescale_rotated", True, q.shape)
+    top = jnp.max(r, axis=0)
+    q = sp_quant_rows.rescale_rotated(q, r, rank)
+    acc = jax.lax.dot_general(
+        q, w, (((0, 2), (0, 1)), ((), ())), preferred_element_type=jnp.float32
+    )
+    return (acc * top * s.astype(jnp.float32)[None, :]).astype(jnp.bfloat16)
+
+
 def _o_proj_bf16(x: jax.Array, w: jax.Array, s: jax.Array) -> jax.Array:
     """x bf16 [E, T, I], every rank's heads of T rows; w e4m3 [E, I, N] with
     s [N]: bf16 [T, N] by one bf16 dot over (E, I), f32 accumulate
@@ -291,12 +312,18 @@ _quantize_op.register_fake(
     )
 )
 _o_proj_e4m3_op = pallas.jax_op("pallas::minimax_m3_sp_o_proj_e4m3", _o_proj_e4m3)
+_o_proj_e4m3_rotated_op = pallas.jax_op(
+    "pallas::minimax_m3_sp_o_proj_e4m3_rotated", _o_proj_e4m3_rotated
+)
 _o_proj_bf16_op = pallas.jax_op("pallas::minimax_m3_sp_o_proj_bf16", _o_proj_bf16)
 _o_proj_bf16_op.register_fake(
     lambda x, w, s: x.new_empty((x.shape[1], w.shape[2]), dtype=torch.bfloat16)
 )
 _o_proj_e4m3_op.register_fake(
     lambda q, r, w, s: q.new_empty((q.shape[1], w.shape[2]), dtype=torch.bfloat16)
+)
+_o_proj_e4m3_rotated_op.register_fake(
+    lambda q, r, rank, w, s: q.new_empty((q.shape[1], w.shape[2]), dtype=torch.bfloat16)
 )
 
 
@@ -316,11 +343,13 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
         q, r = _quantize_op(attn)
         if pieces == 1:
-            q = order(all_to_all_rows(q).view(tp, rows // tp, k))
-            r = order(all_to_all_rows(r).view(tp, rows // tp, 1))
+            q = all_to_all_rows(q).view(tp, rows // tp, k)
+            r = all_to_all_rows(r).view(tp, rows // tp, 1)
             # The weight is the op's first reader of o_proj's parameters, as in
             # the plain trace (placeholders follow first use; shape_variants
             # compares).
+            if _replicated(o_proj, tp):
+                return _o_proj_e4m3_rotated_op(q, r, _rank(), w, o_proj.weight_scale)
             return _o_proj_e4m3_op(q, r, w, o_proj.weight_scale)
         # Piece i: row block i of every destination's shard.
         q = q.view(tp, pieces, -1, k)

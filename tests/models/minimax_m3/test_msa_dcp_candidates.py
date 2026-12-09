@@ -15,8 +15,8 @@
 (forced blocks first, then score, ties to the lower block), in Pallas
 interpret mode: both score layouts, scan steps of 128 columns, narrower
 sublane steps and one whole-width step, prefill-sized row blocks that pick
-their width, decode-sized ones, live rows, and scores past every row's
-context left as garbage (NaN / inf)."""
+their width (streamed in under live rows), decode-sized ones, live rows,
+and scores past every row's context left as garbage (NaN / inf)."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -92,17 +92,22 @@ def test_local_candidates_matches_reference(num_tokens, num_cols, pretransposed,
         np.testing.assert_array_equal(np.asarray(g), w)
 
 
-def test_live_rows_pick_only_live_blocks():
+@pytest.mark.parametrize("block_rows", [256, 512, 1024])
+@pytest.mark.parametrize("live", [700, 2048])
+def test_live_rows_pick_only_live_blocks(live, block_rows):
     """With `live_rows` the picks of rows ``[0, live_rows)`` match; the
-    grid stops at their last block."""
+    grid stops at their last block. Each row block streams in only its
+    width's columns (whole chunks and 32-column steps), alternating two
+    buffers, with garbage past the width left in HBM. Wider row blocks
+    fold fewer slots per column step, with the same picks."""
     scores, pos = _inputs(2048, 384, dcp=2, seed=7)
     kw = dict(init_blocks=0, local_blocks=1, rank=0, dcp=2)
-    live = 700
     got = msa_dcp.local_candidates(
         jnp.asarray(scores.T),
         jnp.asarray(pos),
         block_size=BLOCK_SIZE,
         topk=TOPK,
+        block_rows=block_rows,
         live_rows=jnp.int32(live),
         interpret=True,
         **kw,
@@ -130,3 +135,18 @@ def test_reference_catches_a_wrong_tie_break():
     )[1]
     np.testing.assert_array_equal(np.asarray(got), blocks)
     assert not np.array_equal(blocks[:, ::-1], np.asarray(got))
+
+
+def test_pick_rows_take_whole_large_tiles():
+    t = 8192
+    assert msa_dcp._pick_rows(1024, True, 1024, t) == {"block_rows": 1024}
+    assert msa_dcp._pick_rows(512, True, 1024, t) == {"block_rows": 512}
+    assert msa_dcp._pick_rows(256, True, 1024, t) == {}  # the default already
+    assert msa_dcp._pick_rows(2048, True, 1024, t) == {}  # past _MAX_PICK_ROWS
+    assert msa_dcp._pick_rows(160, True, 1024, t) == {}  # not whole default blocks
+    assert msa_dcp._pick_rows(768, True, 1024, t) == {}  # fold slots would not divide
+    assert msa_dcp._pick_rows(1024, False, 1024, t) == {}  # token-major scores
+    assert msa_dcp._pick_rows(1024, True, 4096, t) == {}  # buffers past the VMEM budget
+    # Only steps past the measured bucket boundary take whole tiles.
+    assert msa_dcp._pick_rows(1024, True, 1024, 6144) == {}
+    assert msa_dcp._pick_rows(1024, True, 1024, 4096) == {}

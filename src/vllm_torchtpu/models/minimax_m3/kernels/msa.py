@@ -171,11 +171,14 @@ def write_fp4(
     pos: jax.Array,
     *,
     max_num_seqs: int | None = None,
+    kv_head_major: jax.Array | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Rotate, quantize and write one step's K/V (``[T, G, D]``) and index keys
     (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), in one
-    `write_caches` call.
+    `write_caches` call. `kv_head_major`: the same K/V as lanes ``[0, D)`` /
+    ``[D, 2D)`` of a head-major ``[G, T, C]`` array (the group gather), which a
+    prefill-sized write reads in place.
 
     Scale-page rows ``2h`` / ``2h + 1`` hold the K / V scales of head ``h``;
     the index-key scales are folded into the index pages' last word row
@@ -206,6 +209,65 @@ def write_fp4(
             interpret=interpret,
         )
         return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
+    if kv_head_major is None:
+        k_hm, v_hm, cols = k.transpose(1, 0, 2), v.transpose(1, 0, 2), (0, 0)
+    else:
+        k_hm = v_hm = kv_head_major
+        cols = (0, k.shape[-1])
+    if msa_write.fp4_window_fits(
+        kv_cache, scale_pages, row0, k_hm, v_hm, index_k, *cols, head_dim=k.shape[-1]
+    ):  # prefill: each run quantizes its own rows in the write kernel
+        kv_cache, index_cache, scale_cache = msa_write.write_fp4_window_runs(
+            kv_cache,
+            index_cache,
+            scale_pages,
+            row0,
+            k_hm,
+            v_hm,
+            index_k,
+            pages,
+            pos % block_size,
+            max_runs=msa_write.max_write_runs(
+                num_tokens,
+                num_tokens if max_num_seqs is None else max_num_seqs,
+                block_size,
+            ),
+            k_col=cols[0],
+            v_col=cols[1],
+            interpret=interpret,
+        )
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
+    return write_fp4_xla(
+        kv_cache,
+        index_cache,
+        scale_cache,
+        k,
+        v,
+        index_k,
+        pages,
+        pos,
+        max_num_seqs=max_num_seqs,
+        interpret=interpret,
+    )
+
+
+def write_fp4_xla(
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_cache: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    pos: jax.Array,
+    *,
+    max_num_seqs: int | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`write_fp4` with the rotation and quantization in XLA: the batches
+    neither write kernel quantizes, and the reference for both."""
+    num_tokens = k.shape[0]
+    scale_pages, row0 = msa_fp4.split_scales(scale_cache)
     k_nib, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
     v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
     i_nib, i_scale = msa_fp4.quantize(msa_fp4.rotate_keys(index_k))

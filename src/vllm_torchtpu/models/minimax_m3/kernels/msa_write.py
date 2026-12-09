@@ -105,6 +105,7 @@ def _kernel(
     prologue=None,
     stage=None,
     first_page=None,
+    source=None,
 ):
     """In (HBM): each `Rows` target's rows ``[T, W]`` as unsigned ints of its
     slot width (8 bits for 4-bit slots), the lane values ``[T, 128]`` (if
@@ -122,18 +123,24 @@ def _kernel(
     ``stage(staging, lane_window)`` fills slot 0 of both once, before the
     first merge, and runs copy only their pages.
 
+    With a `source` (`_RunSource`) there are no row inputs either: each run
+    copies its window of the source's inputs (``source.copies``) and
+    ``source.fill`` writes slot 0 of the staging and lane window from them
+    at the run's merge.
+
     `prologue()` runs first when there are runs, and ``first_page(i)``, if
     given, is the page of run ``i < _DEPTH`` for the copies started before
     `stage` (`write_fp4_runs`: its run tables are still in flight then)."""
     num_rows = sum(isinstance(s, _RowsSpec) for s in specs)
     staged = stage is not None
+    no_rows = staged or source is not None
     it = iter(refs)
-    words_hbm = [] if staged else [next(it) for _ in range(num_rows)]
-    lanes_hbm = next(it) if has_lanes and not staged else None
+    words_hbm = [] if no_rows else [next(it) for _ in range(num_rows)]
+    lanes_hbm = next(it) if has_lanes and not no_rows else None
     for _ in specs:  # the aliased inputs: `caches` below are the same buffers
         next(it)
     caches = [next(it) for _ in specs]
-    windows = [] if staged else [next(it) for _ in range(num_rows)]
+    windows = [] if no_rows else [next(it) for _ in range(num_rows)]
     staging = [next(it) for _ in range(num_rows)]
     lane_window = next(it) if has_lanes else None
     in_bufs = [next(it) for _ in specs]
@@ -150,7 +157,9 @@ def _kernel(
     def in_copies(r, slot, page=None):
         page = run_page_ref[r] if page is None else page
         copies = []
-        if not staged:  # staged runs copy only their page (no first-slot reads)
+        if source is not None:
+            copies += source.copies(placement(r)[0], slot, in_sem.at[slot])
+        elif not staged:  # staged runs copy only their page (no first-slot reads)
             start, _ = placement(r)
             rows = pl.ds(start, window)
             copies += [
@@ -181,6 +190,8 @@ def _kernel(
     def merge(r, slot):
         lo, hi = run_lo_ref[r], run_hi_ref[r]
         _, row0 = placement(r)
+        if source is not None:
+            source.fill(slot, staging, lane_window.at[slot])
         # [lane value, slot]: the run's lane values, one row per value.
         by_slot = None
         if has_lanes:
@@ -201,7 +212,7 @@ def _kernel(
                 out_buf[slot] = jnp.where(take, values, page)
                 continue
             buf = next(staging_left)
-            if not staged:
+            if not no_rows:
                 new_rows = next(windows_left)[slot].astype(jnp.uint32)
                 if spec.bits == 4:
                     new_rows = new_rows & 0xF
@@ -519,6 +530,33 @@ def _quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (q.astype(jnp.int32) & 0xF).astype(jnp.uint32), scale
 
 
+def _stage_fp4(staging, lane_rows, row, kv, index_keys, row0: int) -> None:
+    """Rotate and quantize one batch of keys into `_kernel`'s staging from
+    its row `row` on: `kv` loads the bf16 ``[n, D]`` K / V rows of head ``g``
+    as items ``2g`` / ``2g + 1`` (nibbles into those folds of ``staging[0]``,
+    scales into lanes ``row0 + 2g`` / ``row0 + 2g + 1`` of `lane_rows`),
+    `index_keys` the index keys (nibbles into ``staging[1]``, scale into lane
+    127)."""
+    ik = index_keys()
+    num_tokens, width = ik.shape
+    h = _hadamard(width)
+    rows = pl.ds(row, num_tokens)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, _LANES), 1)
+    lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
+
+    def rotated(x):
+        return jnp.dot(x, h, preferred_element_type=jnp.float32)
+
+    for i, load in enumerate(kv):
+        nib, scale = _quantize(rotated(load()))
+        staging[0][i, rows] = nib
+        lanes = jnp.where(lane == row0 + i, pltpu.bitcast(scale, jnp.uint32), lanes)
+    nib, scale = _quantize(rotated(ik))
+    staging[1][0, rows] = nib
+    lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
+    lane_rows[rows, :] = lanes
+
+
 @dataclasses.dataclass(frozen=True)
 class _Column:
     """A column of a flat ``[columns * rows]`` SMEM table ref, read like a ref."""
@@ -575,25 +613,15 @@ def _fp4_kernel(
         table_copy.wait()
         for c in key_copies:
             c.wait()
-        num_tokens, width = ik_buf.shape
-        h = _hadamard(width)
-        rows = pl.ds(page_size, num_tokens)
-        lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, _LANES), 1)
-        lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
-
-        def rotated(x):
-            return jnp.dot(x, h, preferred_element_type=jnp.float32)
-
-        for g in range(k_buf.shape[1] // width):
-            for j, buf in enumerate((k_buf, v_buf)):
-                nib, scale = _quantize(rotated(buf[:, g * width : (g + 1) * width]))
-                staging[0][2 * g + j, rows] = nib
-                bits = pltpu.bitcast(scale, jnp.uint32)
-                lanes = jnp.where(lane == row0 + 2 * g + j, bits, lanes)
-        nib, scale = _quantize(rotated(ik_buf[...]))
-        staging[1][0, rows] = nib
-        lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
-        lane_window[0, rows, :] = lanes
+        width = ik_buf.shape[1]
+        heads = [
+            lambda g=g, buf=buf: buf[:, g * width : (g + 1) * width]
+            for g in range(k_buf.shape[1] // width)
+            for buf in (k_buf, v_buf)
+        ]
+        _stage_fp4(
+            staging, lane_window.at[0], page_size, heads, lambda: ik_buf[...], row0
+        )
 
     run_tables = [_Column(tables, i * max_runs) for i in range(4)]
     _kernel(
@@ -709,6 +737,220 @@ def write_fp4_runs(
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
     )(num_runs[None], run_pages, tables, *inputs, *caches)
+
+
+@dataclasses.dataclass(frozen=True)
+class _RunSource:
+    """`_kernel`'s `source` for `write_fp4_window_runs`: each run copies its
+    window of the bf16 keys (head-major ``k`` / ``v`` ``[G, T, C]``, head
+    ``g``'s rows at lanes ``[col, col + D)``, and ``index_k [T, D]``) and
+    rotates and quantizes it into the staging at its merge."""
+
+    k_hbm: Any
+    v_hbm: Any
+    ik_hbm: Any
+    k_buf: Any  # [_DEPTH, G, window, D]
+    v_buf: Any
+    ik_buf: Any  # [_DEPTH, window, D]
+    k_col: int
+    v_col: int
+    row0: int
+    page_size: int
+
+    def copies(self, start, slot, sem):
+        _, heads, window, width = self.k_buf.shape
+        rows = pl.ds(start, window)
+        copies = [
+            pltpu.make_async_copy(
+                src.at[g, rows, pl.ds(col, width)], dst.at[slot, g], sem
+            )
+            for g in range(heads)
+            for src, col, dst in (
+                (self.k_hbm, self.k_col, self.k_buf),
+                (self.v_hbm, self.v_col, self.v_buf),
+            )
+        ]
+        copies.append(
+            pltpu.make_async_copy(self.ik_hbm.at[rows], self.ik_buf.at[slot], sem)
+        )
+        return copies
+
+    def fill(self, slot, staging, lane_rows):
+        heads = [
+            lambda g=g, buf=buf: buf[slot, g]
+            for g in range(self.k_buf.shape[1])
+            for buf in (self.k_buf, self.v_buf)
+        ]
+        index_keys = lambda: self.ik_buf[slot]  # noqa: E731
+        _stage_fp4(staging, lane_rows, self.page_size, heads, index_keys, self.row0)
+
+
+def _fp4_window_kernel(
+    num_runs_ref,
+    run_page_ref,
+    run_lo_ref,
+    run_hi_ref,
+    run_tok0_ref,
+    k_hbm,
+    v_hbm,
+    ik_hbm,
+    *refs,
+    k_col: int,
+    v_col: int,
+    row0: int,
+    **kw,
+):
+    """`_kernel` over `write_fp4`'s three caches with a `_RunSource`: refs
+    are the caches (aliased inputs, then outputs), the source's three window
+    buffers, then `_kernel`'s scratch."""
+    caches, (k_buf, v_buf, ik_buf), rest = refs[:6], refs[6:9], refs[9:]
+    source = _RunSource(
+        k_hbm, v_hbm, ik_hbm, k_buf, v_buf, ik_buf, k_col, v_col, row0, kw["page_size"]
+    )
+    _kernel(
+        num_runs_ref,
+        run_page_ref,
+        run_lo_ref,
+        run_hi_ref,
+        run_tok0_ref,
+        *caches,
+        *rest,
+        source=source,
+        **kw,
+    )
+
+
+def fp4_window_fits(
+    kv_cache,
+    scale_pages,
+    row0,
+    k,
+    v,
+    index_k,
+    k_col: int = 0,
+    v_col: int = 0,
+    *,
+    head_dim: int,
+) -> bool:
+    """Whether `write_fp4_window_runs` takes these writes: head-major bf16
+    ``k`` / ``v`` ``[G, T, C]`` with `head_dim` (128) wide heads at lanes
+    `k_col` / `v_col` (128-aligned), more tokens than `write_fp4_runs` stages
+    (its decode-sized batches keep that kernel), whole row windows, 128-slot
+    pages and the K/V scale rows inside the page."""
+    num_heads, num_tokens, _ = k.shape
+    page_size = kv_cache.shape[1] * 32 // 4
+    return (
+        num_tokens > _FP4_MAX_TOKENS
+        and num_tokens % _ROW_ALIGN == 0
+        and num_tokens >= _window(page_size)
+        and page_size == _LANES
+        and head_dim == _LANES
+        and v.shape[:2] == k.shape[:2]
+        and all(
+            col % _LANES == 0 and col + _LANES <= x.shape[2]
+            for x, col in ((k, k_col), (v, v_col))
+        )
+        and index_k.shape == (num_tokens, _LANES)
+        and all(x.dtype == jnp.bfloat16 for x in (k, v, index_k))
+        and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
+    )
+
+
+def write_fp4_window_runs(
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_pages: jax.Array,
+    row0: int,
+    k: jax.Array,
+    v: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    slots: jax.Array,
+    *,
+    max_runs: int,
+    k_col: int = 0,
+    v_col: int = 0,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """`write_fp4_runs` for prefill-sized batches: each run rotates and
+    quantizes only its own window of rows in the kernel, so a rank's write
+    reads and quantizes only the tokens it stores, instead of XLA quantizing
+    (and relaying out) every token of the group. ``k`` / ``v``: head-major
+    ``[G, T, C]``, head ``g``'s rows at lanes ``[col, col + 128)`` (one
+    ``[G, T, 3D]`` group gather can be both: `k_col` 0, `v_col` 128);
+    ``index_k [T, 128]``. The same cache bytes as `msa.write_fp4`'s XLA
+    quantization. For a batch that `fp4_window_fits`."""
+    num_heads, num_tokens, _ = k.shape
+    num_pages, rows_per_page = kv_cache.shape[:2]
+    page_size = rows_per_page * 32 // 4
+    if not fp4_window_fits(
+        kv_cache, scale_pages, row0, k, v, index_k, k_col, v_col, head_dim=_LANES
+    ):
+        raise ValueError(
+            f"write_fp4_window_runs takes > {_FP4_MAX_TOKENS} tokens (a multiple of "
+            f"{_ROW_ALIGN}) of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
+        )
+    width = index_k.shape[1]
+    window = _window(page_size)
+    specs = (
+        _RowsSpec(4, 2 * num_heads, rows_per_page, None),
+        _RowsSpec(4, 1, msa_fp4.data_rows(index_cache.shape[1]), _LANES - 1),
+        _ValuesSpec(2 * num_heads, row0),
+    )
+    caches = [kv_cache, index_cache, scale_pages]
+    buffer_rows = 2 * page_size + window + 8
+    pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
+    key_bufs = [
+        pltpu.VMEM((_DEPTH, num_heads, window, width), k.dtype),
+        pltpu.VMEM((_DEPTH, num_heads, window, width), v.dtype),
+        pltpu.VMEM((_DEPTH, window, width), index_k.dtype),
+    ]
+    scratch = key_bufs + [
+        pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((_DEPTH, buffer_rows, _LANES), jnp.uint32),
+    ]
+    scratch += pages_scratch + pages_scratch
+    scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
+    vmem_bytes = _DEPTH * window * width * 2 * (2 * num_heads + 1)
+    vmem_bytes += (2 * num_heads + 1 + _DEPTH) * buffer_rows * _LANES * 4
+    vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
+    kernel = functools.partial(
+        _fp4_window_kernel,
+        k_col=k_col,
+        v_col=v_col,
+        row0=row0,
+        specs=specs,
+        page_size=page_size,
+        num_tokens=num_tokens,
+        window=window,
+        has_lanes=True,
+    )
+    num_runs, run_page, run_lo, run_hi, run_tok0 = token_runs(
+        pages, slots, num_pages, max_runs
+    )
+    scalars = (num_runs[None], run_page, run_lo, run_hi, run_tok0)
+    inputs = [k, v, index_k]
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    first_cache = len(scalars) + len(inputs)
+    return tight_vmem.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=len(scalars),
+            grid=(1,),
+            in_specs=[any_spec] * (len(inputs) + len(caches)),
+            out_specs=[any_spec] * len(caches),
+            scratch_shapes=scratch,
+        ),
+        out_shape=[jax.ShapeDtypeStruct(c.shape, c.dtype) for c in caches],
+        input_output_aliases={first_cache + i: i for i in range(len(caches))},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_write_runs",
+    )(*scalars, *inputs, *caches)
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):

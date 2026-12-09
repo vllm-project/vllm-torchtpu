@@ -40,6 +40,7 @@ import re
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.logger import init_logger
@@ -1589,9 +1590,12 @@ def _head_parallel_attend(
     requests in ``hp_req`` over their pages of this rank's KV head; other
     rows are zero. ``tokens`` is `msa.token_positions` of the step.
 
-    `indexer` (``(fn, args)``, with ``candidates`` None): the candidates are
-    ``fn(*args)``, computed here after the first round's page copies have
-    started (the asynchronous exchange) and before they are retired.
+    `indexer` (``(fn, args, group)``, with ``candidates`` None): the
+    candidates are ``fn(*args, scheduling_group_id=...)``, computed here
+    after the first round's page copies have started (the asynchronous
+    exchange) and before they are retired. `group` (an XLA scheduling group
+    id, unique in the program, or None): under the SparseCore exchange, the
+    call and the indexer's large-class scoring and picks form that group.
 
     `between` (``(q, candidates) -> x``, with `exchange_async()`): work the
     first round's page copies overlap (they start before it and are retired
@@ -1842,7 +1846,17 @@ def _head_parallel_attend(
             **table_kw,
         )
         if indexer is not None:
-            candidates = indexer[0](*indexer[1])
+            fn, args, group = indexer
+            if group is not None:
+                # XLA starts the call only its latency estimate ahead of its
+                # first use, i.e. after the indexer, with the page copies
+                # then sharing the links with the candidates' all-to-all.
+                # Grouped with the indexer's large-class scoring and picks,
+                # the copies start ahead of that work.
+                future = xla_metadata.set_xla_metadata(
+                    future, _scheduling_group_id=group
+                )
+            candidates = fn(*args, scheduling_group_id=group)
         if between is not None:
             extra = between(q, candidates)
     elif asynchronous:
@@ -1870,7 +1884,7 @@ def _head_parallel_attend(
         # The overlapped work starts after the copies.
         if indexer is not None:
             future, q, args = jax.lax.optimization_barrier((future, q, indexer[1]))
-            candidates = indexer[0](*args)
+            candidates = indexer[0](*args, scheduling_group_id=None)
         else:
             future, q, candidates = jax.lax.optimization_barrier(
                 (future, q, candidates)
@@ -1879,7 +1893,7 @@ def _head_parallel_attend(
             extra = between(q, candidates)
     else:
         if indexer is not None:
-            candidates = indexer[0](*indexer[1])
+            candidates = indexer[0](*indexer[1], scheduling_group_id=None)
         if between is not None:
             extra = between(q, candidates)
     selected = _own_selection(
@@ -1937,9 +1951,9 @@ def attend_and_merge(
     decode_rows, dcp * Hl, D]`` (`decode_row_plan`), gathered by the caller.
     Runs inside a ``shard_map`` over `axis` (the DCP group).
 
-    `indexer` (``(fn, args)``, `attend_and_merge_indexed`): ``candidates``
-    is None and is ``fn(*args)``; on a head-parallel step it runs under the
-    page exchange.
+    `indexer` (``(fn, args, group)``, `attend_and_merge_indexed`):
+    ``candidates`` is None and is ``fn(*args, scheduling_group_id=...)``; on
+    a head-parallel step it runs under the page exchange.
 
     `queries_prerotated`: the layer's queries come rotated on steps that
     `msa_fp4.queries_prerotated` (`q_gathered` heads included)."""
@@ -1961,7 +1975,8 @@ def attend_and_merge(
             f"q_gathered needs a DCP-attention step, got {num_tokens} tokens"
         )
     if indexer is not None and small:
-        candidates, indexer = indexer[0](*indexer[1]), None
+        candidates = indexer[0](*indexer[1], scheduling_group_id=None)
+        indexer = None
     fold = small and heads_fold_applies(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
     )
@@ -2039,14 +2054,19 @@ def attend_and_merge(
 
             return fn
 
-        if not buckets:
-            return attend(rows)(q, candidates, q_dec)
+        branches = [attend(n) for n in (*buckets, rows)]
+        out = jax.eval_shape(branches[-1], q, candidates, q_dec)
+
+        def no_rows(q, candidates, q_dec):
+            # A step without decode rows (every step of a prefill-only
+            # server): the merge below drops every row, so skip the smallest
+            # bucket's collectives (~46 us per layer at 8K tokens).
+            return jnp.zeros(out.shape, out.dtype)
+
         # TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: the smallest bucket that
         # holds the step's decode rows (a lax.switch in the same program).
-        index = sum((cu_d[-1] > b).astype(jnp.int32) for b in buckets)
-        return jax.lax.switch(
-            index, [attend(n) for n in (*buckets, rows)], q, candidates, q_dec
-        )
+        index = sum((cu_d[-1] > b).astype(jnp.int32) for b in (0, *buckets))
+        return jax.lax.switch(index, [no_rows, *branches], q, candidates, q_dec)
 
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     hp_args = (q, kv_cache, scale_cache, candidates, seq_lens, block_tables)
@@ -2130,15 +2150,20 @@ def attend_and_merge_indexed(
     *,
     init_blocks: int,
     local_blocks: int,
+    scheduling_group_id: int | None = None,
+    index_q_rotated: bool = False,
     **kwargs,
 ) -> jax.Array:
     """`attend_and_merge` that also runs the indexer
-    (`msa_dcp.candidates_dcp` over ``index_q [T, G, D]``, unrotated, and
-    the caches already written; OVERLAP_INDEXER_ENV): the same candidates,
-    so the same output bits, with the head-parallel page exchange in flight
-    under the indexer."""
+    (`msa_dcp.candidates_dcp` over ``index_q [T, G, D]``, unrotated unless
+    `index_q_rotated`, and the caches already written;
+    OVERLAP_INDEXER_ENV): the same candidates, so the same output bits, with
+    the head-parallel page exchange in flight under the indexer.
+    `scheduling_group_id`: an XLA scheduling group id unique in the program
+    (one per layer) for the SparseCore exchange and the indexer work it
+    overlaps (`_head_parallel_attend`)."""
 
-    def fn(index_q, index_cache):
+    def fn(index_q, index_cache, scheduling_group_id):
         return msa_dcp.candidates_dcp(
             index_q,
             index_cache,
@@ -2155,7 +2180,9 @@ def attend_and_merge_indexed(
             scale_cache=scale_cache,
             interpret=kwargs.get("interpret", False),
             decode_rows=kwargs["decode_rows"],
-            index_q_rotated=msa_fp4.queries_prerotated(
+            scheduling_group_id=scheduling_group_id,
+            queries_rotated=index_q_rotated
+            or msa_fp4.queries_prerotated(
                 kwargs.get("queries_prerotated", False), index_q.shape[0]
             ),
         )
@@ -2170,6 +2197,6 @@ def attend_and_merge_indexed(
         block_tables,
         cu_q_lens,
         distribution,
-        indexer=(fn, (index_q, index_cache)),
+        indexer=(fn, (index_q, index_cache), scheduling_group_id),
         **kwargs,
     )

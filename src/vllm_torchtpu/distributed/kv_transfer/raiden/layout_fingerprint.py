@@ -582,7 +582,7 @@ def measured_packed_staging_layout_fingerprint(
     closed on any mismatch in per-page byte order, offsets, padding, tiling,
     or underlying raw pool geometry.
     """
-    from vllm_torchtpu.offload.raiden_staging import STAGING_LANES
+    from vllm_torchtpu.offload.raiden_staging import ROW_FORMAT, STAGING_LANES
 
     if not isinstance(packed_manifest, PoolManifest) or len(packed_manifest.pools) != 1:
         raise ValueError("packed_manifest must be a 1-pool PoolManifest")
@@ -647,12 +647,14 @@ def measured_packed_staging_layout_fingerprint(
             "itemsize": int(geom.itemsize),
             "offset_bytes": int(off),
             "page_bytes": int(pbytes),
+            "page_format": "bytes" if wr is None else "word_rows",
         }
-        for pool, geom, off, pbytes in zip(
+        for pool, geom, off, pbytes, wr in zip(
             raw_manifest.pools,
             staging_layout.pools,
             staging_layout.offsets,
             staging_layout.page_bytes,
+            staging_layout.word_rows,
             strict=True,
         )
     ]
@@ -672,6 +674,7 @@ def measured_packed_staging_layout_fingerprint(
         "staging_dtype_tag": packed_pool.dtype_tag,
         "staging_minor_to_major": list(minor_to_major),
         "staging_tiles": [list(tile) for tile in tiles],
+        "staging_row_format": ROW_FORMAT,
         "packed_entries": packed_entries,
     }
     return canonical_layout_fingerprint(payload), payload

@@ -16,8 +16,9 @@ decode rows in the smallest configured row count that holds them.
 
 - (host devices, interpret) `attend_and_merge` and `attend_and_merge_indexed`
   at DCP 4 give the same output bits with the flag off and with a bucket that
-  holds the step's decode rows (decode rows not first: the scatter merge), and
-  with a bucket too small for them (the full-size branch).
+  holds the step's decode rows (decode rows not first: the scatter merge),
+  with a bucket too small for them (the full-size branch), and on a step
+  without decode rows (the empty branch).
 - The spec is parsed at trace time: multiples of 8 below the static rows.
 - The 4-bit DCP4 op keeps its compiled region's placeholder lists with the
   flag off and on, and traces under ``torch.compile(fullgraph=True)`` with it
@@ -62,8 +63,13 @@ _SCRIPT = textwrap.dedent(
     cat = lambda i, src: jnp.concatenate([c[i] for c in src])
 
     # (q_lens, overlap settings): 1 + 3 + 1 = 5 decode rows fit the 8-row
-    # bucket; 4 + 3 + 4 = 11 do not (the full-size branch).
-    for q_lens, overlaps in (([1, 130, 3, 1], ("0", "1")), ([4, 130, 3, 4], ("0",))):
+    # bucket; 4 + 3 + 4 = 11 do not (the full-size branch); no decode rows
+    # (the empty branch).
+    for q_lens, overlaps in (
+        ([1, 130, 3, 1], ("0", "1")),
+        ([4, 130, 3, 4], ("0",)),
+        ([130, 9, 40, 5], ("0", "1")),
+    ):
         t.Q_LENS = q_lens
         rng, num_tokens, meta = t._setup(7, dcp)
         layer = t._layer(rng, num_tokens, dcp, g, "fp4")

@@ -158,3 +158,22 @@ def test_rot_matches_xla(monkeypatch, heads):
     np.testing.assert_array_equal(
         np.asarray(msa_fp4.rotate_queries(small)), np.asarray(want_q[:64].astype(np.float32)).astype(jnp.bfloat16)
     )
+
+
+@pytest.mark.parametrize("heads,lane_block", [(4, 2), (2, 0)])
+def test_rot_head_major_fold_matches_rot(monkeypatch, heads, lane_block):
+    """`rotate_head_major_queries` of head-major lanes = `rotate_queries` of
+    the token-major view, bit for bit (K23 "rot"); None without the lever
+    or below the Pallas rotation's rows."""
+    rng = np.random.default_rng(heads)
+    x = jnp.asarray(rng.standard_normal((heads, 4096, 3 * 128)) * 2, jnp.bfloat16)
+    monkeypatch.setattr(msa_fp4, "ROT_INTERPRET", True)
+    monkeypatch.delenv(ENV, raising=False)
+    assert msa_fp4.rotate_head_major_queries(x, lane_block) is None
+    monkeypatch.setenv(ENV, "rot")
+    view = x.transpose(1, 0, 2)[:, :, lane_block * 128 : (lane_block + 1) * 128]
+    want = np.asarray(msa_fp4.rotate_queries(view))
+    got = msa_fp4.rotate_head_major_queries(x, lane_block)
+    assert got.shape == (4096, heads, 128)
+    np.testing.assert_array_equal(np.asarray(got), want)
+    assert msa_fp4.rotate_head_major_queries(x[:, :2048], lane_block) is None

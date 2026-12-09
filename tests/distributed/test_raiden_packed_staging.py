@@ -59,8 +59,8 @@ def _make_cpu_jax_programs(layout):
 
     from vllm_torchtpu.offload.raiden_staging import make_pack_fn, make_unpack_fn
 
-    pack_fn = make_pack_fn(layout, interpret=True)
-    unpack_fn = make_unpack_fn(layout, interpret=True)
+    pack_fn = make_pack_fn(layout)
+    unpack_fn = make_unpack_fn(layout)
 
     def _to_jnp(t: torch.Tensor):
         if t.dtype == torch.float8_e4m3fn:

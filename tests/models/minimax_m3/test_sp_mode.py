@@ -788,6 +788,7 @@ def test_attention_e4m3_rows_input(monkeypatch):
     monkeypatch.setattr(quant, "_e4m3_matmul", lambda *a: _jax_call(quant._e4m3_rows_matmul, *a))
     attn = object.__new__(attn_mod.MiniMaxM3SparseAttention)
     nn.Module.__init__(attn)
+    attn.dcp_size = 1
     attn.qkv_proj = _Linear(H, 96, ("qkv",))
     for name in ("num_heads", "num_kv_heads", "head_dim", "rotary_emb", "norm_rope_op"):
         object.__setattr__(attn, name, None)

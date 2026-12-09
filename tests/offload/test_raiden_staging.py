@@ -97,6 +97,22 @@ def _block_bytes(pool: np.ndarray, block: int) -> bytes:
     return pool[block * split : (block + 1) * split].tobytes()
 
 
+def _word_rows(pool: np.ndarray, block: int) -> bytes:
+    """A page in the staging word-row format, from its definition: entries
+    packed little-endian along the second-minor dim into 32-bit words, the
+    words in row-major order as rows of 128, each row as 4 byte planes."""
+    split = pool.shape[0] // NUM_BLOCKS
+    page = np.ascontiguousarray(pool[block * split : (block + 1) * split])
+    per_word = 4 // page.itemsize
+    raw = page.view(np.uint8).reshape(page.shape + (page.itemsize,))
+    raw = raw.reshape(
+        page.shape[:-2] + (page.shape[-2] // per_word, per_word) + raw.shape[-2:]
+    )
+    raw = np.moveaxis(raw, -3, -2)  # (..., words, lanes, per_word, itemsize)
+    words = np.ascontiguousarray(raw).reshape(-1, 128, 4)  # word rows, LE bytes
+    return np.ascontiguousarray(words.transpose(0, 2, 1)).tobytes()
+
+
 class _LegacyPath:
     """Today's path: one host slot per array per block, raw page copies."""
 
@@ -127,8 +143,8 @@ class _StagedPath:
 
     def __init__(self, pools: list[np.ndarray], rows: int, layout=None):
         self.layout = layout or _layout(pools, rows)
-        self.pack = jax.jit(rs.make_pack_fn(self.layout, interpret=True))
-        self.unpack = jax.jit(rs.make_unpack_fn(self.layout, interpret=True))
+        self.pack = jax.jit(rs.make_pack_fn(self.layout))
+        self.unpack = jax.jit(rs.make_unpack_fn(self.layout))
         self.staging = jnp.zeros(self.layout.staging_shape, jnp.int8)
         self.host: dict[int, bytes] = {}
 
@@ -224,8 +240,15 @@ class TestStagingExactness(unittest.TestCase):
         layout = staged.layout
         self.assertEqual(len(row), layout.row_bytes)
         self.assertEqual(layout.row_bytes % (32 * 128), 0)
-        for pool, off, page in zip(pools, layout.offsets, layout.page_bytes):
-            self.assertEqual(row[off : off + page], _block_bytes(pool, 5))
+        formats = [wr is not None for wr in layout.word_rows]
+        # Every 1-, 2- and 4-byte page packs into words except the drafter's
+        # (one fp8 row per word row), which stays raw bytes.
+        self.assertEqual(formats, [True] * 5 + [False])
+        for pool, off, page, wr in zip(
+            pools, layout.offsets, layout.page_bytes, layout.word_rows
+        ):
+            want = _block_bytes(pool, 5) if wr is None else _word_rows(pool, 5)
+            self.assertEqual(row[off : off + page], want)
         self.assertEqual(
             row[layout.payload_bytes :], bytes(layout.row_bytes - layout.payload_bytes)
         )
@@ -263,7 +286,7 @@ class TestStagingExactness(unittest.TestCase):
         object.__setattr__(
             layout, "offsets", tuple(o + 1 if o else o for o in layout.offsets)
         )
-        bad.unpack = jax.jit(rs.make_unpack_fn(layout, interpret=True))
+        bad.unpack = jax.jit(rs.make_unpack_fn(layout))
         got = bad.load(dst, [0], [5], [1])
         self.assertNotEqual([g.tobytes() for g in got], [w.tobytes() for w in want])
 
@@ -280,119 +303,42 @@ class TestStagingExactness(unittest.TestCase):
         self.assertNotEqual(_block_bytes(got[1], 5), _block_bytes(pools[0], 3))
 
 
-class TestWideDtypeUnpack(unittest.TestCase):
-    """Runs of 2- and 4-byte pools decoded by matmul, next to pools the bitcast
-    path decodes (an unaligned offset), byte-exact against the legacy path."""
+class TestStagingKernelsTrace(unittest.TestCase):
+    """The Pallas pack/unpack trace on any host (they run on TPU only;
+    tests/kernels/test_kv_staging.py checks their bytes there)."""
 
-    GEOMETRIES = [
-        ((NUM_BLOCKS, 3, 4, 1024), "uint8"),
-        ((NUM_BLOCKS, 8, 128), "float32"),
-        ((NUM_BLOCKS, 8, 128), "float32"),
-        ((NUM_BLOCKS, 8, 128), "float32"),
-        ((NUM_BLOCKS * 2, 16, 128), "bfloat16"),
-        ((NUM_BLOCKS, 3, 5), "float32"),  # 60 B: what follows is unaligned
-        ((NUM_BLOCKS, 8, 128), "float32"),
-        ((NUM_BLOCKS, 17, 4, 128), "uint8"),
-    ]
+    def test_pack_and_unpack_trace(self):
+        from vllm_torchtpu.kernels import kv_staging
 
-    # Two adjacent split-2 pools in one run, and a rank-2 array (XLA ops).
-    SPLIT_GEOMETRIES = [
-        ((NUM_BLOCKS * 2, 16, 128), "bfloat16"),
-        ((NUM_BLOCKS * 2, 16, 128), "bfloat16"),
-        ((NUM_BLOCKS * 2, 4, 128), "float32"),
-        ((NUM_BLOCKS * 2, 4, 128), "float32"),
-        ((NUM_BLOCKS, 256), "uint8"),
-    ]
-
-    def _pools(self, seed, geometries=None):
-        # Finite floats: every arm moves bits, but a NaN payload is not what is
-        # under test here.
-        rng = np.random.default_rng(seed)
-        out = []
-        for shape, dtype in geometries or self.GEOMETRIES:
-            if dtype == "uint8":
-                out.append(rng.integers(0, 256, size=shape, dtype=np.uint8))
-            else:
-                vals = rng.standard_normal(shape).astype(np.float32) * 1e3
-                out.append(vals.astype(getattr(ml_dtypes, dtype, np.dtype(dtype))))
-        return out
-
-    def test_runs_cover_aligned_wide_pools_only(self):
-        layout = _layout(self._pools(0), 8)
-        self.assertEqual(rs._matmul_runs(layout), [(1, 4), (4, 5)])
-
-    def test_matches_legacy_split_runs(self):
-        self.test_matches_legacy(self.SPLIT_GEOMETRIES)
-
-    def test_matches_legacy(self, geometries=None):
-        pools, dst = self._pools(0, geometries), self._pools(1, geometries)
-        src_blocks, dst_blocks = [3, 7, 1, 11], [5, 9, 2, 0]
-        slots = [100 + i for i in range(len(src_blocks))]
-        legacy = _LegacyPath(pools)
-        legacy.save(src_blocks, slots)
-        want = legacy.load(dst, slots, dst_blocks)
-        staged = _StagedPath(pools, 8)
-        staged.save(pools, src_blocks, slots, [7, 0, 3, 5])
-        got = staged.load(dst, slots, dst_blocks, [1, 6, 2, 4])
-        for g, w in zip(got, want):
-            self.assertEqual(g.tobytes(), w.tobytes())
-
-    def test_words_from_byte_rows_is_bit_exact(self):
-        rng = np.random.default_rng(2)
-        raw = rng.integers(-128, 128, size=(16, 128), dtype=np.int8)
-        for dtype, view in (
-            ("float32", np.uint32),
-            ("bfloat16", np.uint16),
-            ("int32", np.uint32),
-        ):
-            got = np.asarray(rs._words_from_byte_rows(jnp.asarray(raw), dtype))
-            want = raw.view(np.uint8).copy().view("<" + np.dtype(view).str[1:])
-            self.assertEqual(got.shape, want.shape)
-            self.assertEqual(got.view(view).tobytes(), want.tobytes())
-
-
-class TestPageKernels(unittest.TestCase):
-    """page_scatter's kernels, interpreted, with several pool groups."""
-
-    SHAPES = [
-        ((10, 2, 4, 128), np.uint8),
-        ((10, 8, 128), np.float32),
-        ((10, 3, 5), np.float32),
-        ((10, 16, 128), np.int8),
-    ]
-
-    def _pools(self, seed):
-        rng = np.random.default_rng(seed)
-        return [
-            jnp.asarray(rng.integers(-100, 100, size=s).astype(d))
-            for s, d in self.SHAPES
+        geoms = [
+            ((NUM_BLOCKS, 16, 4, 1024), jnp.uint8),
+            ((NUM_BLOCKS, 17, 4, 128), jnp.uint8),
+            ((NUM_BLOCKS, 8, 128), jnp.float32),
+            ((NUM_BLOCKS, 128, 2, 4, 128), jnp.float8_e4m3fn),
         ]
-
-    def test_gather_matches_take(self):
-        from vllm_torchtpu.kernels.page_scatter import gather_pages
-
-        pools = self._pools(0)
-        idx = jnp.asarray([7, 2, 7, 0], jnp.int32)
-        got = gather_pages(pools, idx, group_bytes=1024, interpret=True)
-        for g, p in zip(got, pools):
-            np.testing.assert_array_equal(np.asarray(g), np.asarray(p)[np.asarray(idx)])
-
-    def test_scatter_matches_set(self):
-        from vllm_torchtpu.kernels.page_scatter import scatter_pages
-
-        pools, src = self._pools(0), self._pools(1)
-        # A repeated index carries the same page, as pad_pairs makes it.
-        idx = jnp.asarray([3, 9, 1, 3], jnp.int32)
-        pages = [p[jnp.asarray([4, 5, 6, 4])] for p in src]
-        got = scatter_pages(pools, pages, idx, group_bytes=1024, interpret=True)
-        for g, p, v in zip(got, pools, pages):
-            np.testing.assert_array_equal(np.asarray(g), np.asarray(p.at[idx].set(v)))
-
-    def test_rank_two_is_refused(self):
-        from vllm_torchtpu.kernels.page_scatter import gather_pages
-
-        with self.assertRaises(ValueError):
-            gather_pages([jnp.zeros((4, 128))], jnp.zeros((1,), jnp.int32))
+        layout = rs.StagingLayout(
+            num_blocks=NUM_BLOCKS,
+            rows=8,
+            pools=tuple(
+                rs.PoolGeometry(
+                    shape=s, dtype=jnp.dtype(d).name, itemsize=jnp.dtype(d).itemsize
+                )
+                for s, d in geoms
+            ),
+        )
+        pools = [jax.ShapeDtypeStruct(s, d) for s, d in geoms]
+        staging = jax.ShapeDtypeStruct(layout.staging_shape, jnp.int8)
+        ids = jax.ShapeDtypeStruct((8,), jnp.int32)
+        jax.make_jaxpr(
+            lambda s, p, b, r: kv_staging.pack(
+                s, p, b, r, layout=layout, interpret=True
+            )
+        )(staging, pools, ids, ids)
+        jax.make_jaxpr(
+            lambda p, s, r, b: kv_staging.unpack(
+                p, s, r, b, layout=layout, interpret=True
+            )
+        )(pools, staging, ids, ids)
 
 
 class TestStagingHelpers(unittest.TestCase):
@@ -466,8 +412,8 @@ def _torch_programs(layout):
         raw = np.array(arr).view(np.uint8).reshape(t.view(torch.uint8).shape)
         t.view(torch.uint8).copy_(torch.from_numpy(raw))
 
-    pack_fn = rs.make_pack_fn(layout, interpret=True)
-    unpack_fn = rs.make_unpack_fn(layout, interpret=True)
+    pack_fn = rs.make_pack_fn(layout)
+    unpack_fn = rs.make_unpack_fn(layout)
 
     def run_pack(staging, pools, blocks, rows):
         new = pack_fn(

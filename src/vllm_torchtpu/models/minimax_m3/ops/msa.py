@@ -105,6 +105,14 @@ def _packed_collectives_enabled() -> bool:
     )
 
 
+def kv_first_step(num_tokens: int) -> bool:
+    """Whether an SP step of `num_tokens` projects qkv's KV columns before the
+    query ones (``TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS``), so the group KV
+    all-gather can run under the query product. Compared while tracing."""
+    first = envs.TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS
+    return 0 < first <= num_tokens
+
+
 def _packed_step(num_tokens: int) -> bool:
     """Whether a one-KV-head DCP step of `num_tokens` takes a packed DCP
     collective, and so the separate attend + `merge_head_partials` instead of
@@ -1034,6 +1042,36 @@ def _get_msa_dcp_write_op(
             msa_fp4.k29_route(
                 "kvhm", False, k.shape, "token-major write (reuse layer or T % replicas)"
             )
+        return _write_fp4(
+            k,
+            v,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            q,
+        )
+
+    def _write_fp4(
+        k,
+        v,
+        index_k,
+        kv_cache,
+        index_cache,
+        scale_cache,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp_rank,
+        q,
+        kv_head_major=None,
+    ):
+        """The token-major and head-major write ops' shared body
+        (`kv_head_major` as `msa.write_fp4`)."""
         kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
             k,
             v,
@@ -1046,6 +1084,7 @@ def _get_msa_dcp_write_op(
             rank=dcp_rank,
             dcp=dcp,
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
+            kv_head_major=kv_head_major,
         )
         rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         return (
@@ -1069,7 +1108,7 @@ def _get_msa_dcp_write_op(
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         msa_fp4.k29_route("kvhm", True, kvq.shape)
         k, v, _ = split_head_major_kv(kvq)
-        return _write_fp4_jax(
+        return _write_fp4(
             k,
             v,
             index_k,
@@ -1081,6 +1120,7 @@ def _get_msa_dcp_write_op(
             query_start_loc,
             dcp_rank,
             q,
+            kv_head_major=kvq,
         )
 
     if fp4 and head_major:
@@ -1444,20 +1484,32 @@ def _get_msa_dcp_fp4_op(
     # TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: head-parallel steps write
     # (write_op) and run the indexer inside the attention op, under the page
     # exchange.
-    indexed_op = None
-    if kv_heads > 1 and msa_dcp_heads.exchange_overlap_indexer():
-        indexed_op = _get_msa_dcp_heads_indexed_op(
-            sm_scale,
-            topk,
-            init_blocks,
-            local_blocks,
-            dcp,
-            kv_head_replicas,
-            decode_rows,
-            suffix,
-            scale_row0=scale_row0,
-            **qr,
+    def indexed_ops(group=None):
+        """The indexer-running head-parallel op, token-major and (K29
+        "kvhm") head-major, with XLA scheduling group `group`."""
+        return tuple(
+            _get_msa_dcp_heads_indexed_op(
+                sm_scale,
+                topk,
+                init_blocks,
+                local_blocks,
+                dcp,
+                kv_head_replicas,
+                decode_rows,
+                suffix,
+                scale_row0=scale_row0,
+                head_major=head_major,
+                scheduling_group=group,
+                **qr,
+            )
+            if not head_major or msa_fp4.k29_glue("kvhm")
+            else None
+            for head_major in (False, True)
         )
+
+    indexed_op = indexed_hm_op = None
+    if kv_heads > 1 and msa_dcp_heads.exchange_overlap_indexer():
+        indexed_op, indexed_hm_op = indexed_ops()
         logger.info_once(
             "MiniMax M3 DCP: head-parallel steps run the indexer under the "
             "page exchange (%s)",
@@ -1475,24 +1527,32 @@ def _get_msa_dcp_fp4_op(
     # queries cross one lane-dense head-major all-gather
     # (`gather_group_kv_head_major`) instead of three token-major copies of a
     # padded [T, 3, 128] gather; the same values.
-    write_hm_op = indexed_hm_op = None
-    if indexed_op is not None and msa_fp4.k29_glue("kvhm"):
+    write_hm_op = query_fence = None
+    if indexed_hm_op is not None:
+        if envs.TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS:
+            from vllm_torchtpu.layers.adapter.custom_ops import (
+                optimization_barrier_op as barrier,
+            )
+
+            query_fence = barrier.optimization_barrier_pair_op()
         write_hm_op = _get_msa_dcp_write_op(
             dcp, suffix, True, scale_row0=scale_row0, head_major=True, **qr
         )
-        indexed_hm_op = _get_msa_dcp_heads_indexed_op(
-            sm_scale,
-            topk,
-            init_blocks,
-            local_blocks,
-            dcp,
-            kv_head_replicas,
-            decode_rows,
-            suffix,
-            scale_row0=scale_row0,
-            head_major=True,
-            **qr,
-        )
+    # Under the SparseCore page exchange, each layer's own indexer ops
+    # (`prepare_layer`), whose scheduling group ids differ between the
+    # layers of a program; the shared ops otherwise (nothing to group).
+    # The ids are fixed when the ops are built (layer id + 1), not drawn from
+    # `streamindex_topk.config.reserve_scheduling_group_ids`: that counter
+    # restarts for every traced program, while these ops are built once at
+    # model init and reused by every bucket's program.
+    layer_indexed_ops: dict[int, tuple] = {}
+
+    def prepare_layer(layer_id: int) -> None:
+        replicas = kv_head_replicas
+        if indexed_op is not None and msa_dcp_heads.exchange_sc(
+            replicas, msa_dcp_heads.exchange_direct(replicas)
+        ):
+            layer_indexed_ops[layer_id] = indexed_ops(group=layer_id + 1)
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
     if split_max:
@@ -1562,9 +1622,13 @@ def _get_msa_dcp_fp4_op(
         index_reuse: dict | None = None,
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
+        layer_id: int | None = None,
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
+        indexed, indexed_hm = layer_indexed_ops.get(
+            layer_id, (indexed_op, indexed_hm_op)
+        )
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
             # SPLIT_MIN..SPLIT_MAX rows take it. The warmup's shape-variant
@@ -1752,6 +1816,12 @@ def _get_msa_dcp_fp4_op(
                 kvq = gather_group_kv_head_major(
                     k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                 )
+            kv_first = query_fence is not None and kv_first_step(k.shape[0])
+            if kvq is not None and kv_first:
+                # A kv-first step's query heads are not inputs of the gather:
+                # finish them before anything reads its result, so they run
+                # while it is in flight.
+                q, kvq = query_fence(q.contiguous(), kvq)
             if kvq is not None:
                 new_kv_cache, new_index_cache, new_scale_cache, q = write_hm_op(
                     kvq,
@@ -1768,7 +1838,7 @@ def _get_msa_dcp_fp4_op(
                 kv_cache.copy_(new_kv_cache)
                 index_cache.copy_(new_index_cache)
                 scale_cache.copy_(new_scale_cache)
-                return indexed_hm_op(
+                return indexed_hm(
                     dcp_rank,
                     q,
                     kv_cache,
@@ -1799,7 +1869,7 @@ def _get_msa_dcp_fp4_op(
             kv_cache.copy_(new_kv_cache)
             index_cache.copy_(new_index_cache)
             scale_cache.copy_(new_scale_cache)
-            return indexed_op(
+            return indexed(
                 dcp_rank,
                 q,
                 kv_cache,
@@ -1949,6 +2019,7 @@ def _get_msa_dcp_fp4_op(
         return merge_head_partials(out, lse, group, hadamard)
 
     op.index_reuse = reuse
+    op.prepare_layer = prepare_layer
     return op
 
 
@@ -2499,6 +2570,7 @@ def _get_msa_dcp_heads_indexed_op(
     scale_row0: int = 0,
     head_major: bool = False,
     queries_prerotated: bool = False,
+    scheduling_group: int | None = None,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
@@ -2506,7 +2578,10 @@ def _get_msa_dcp_heads_indexed_op(
     queries and the index cache in place of the candidates, after the
     write-only scoring op. `head_major` (TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     the index queries come as `gather_group_kv_head_major`'s ``[G, T, 3 *
-    D]`` (split here, where XLA fuses the split into its consumers)."""
+    D]`` (split here, where XLA fuses the split into its consumers).
+    `scheduling_group`: the op's XLA scheduling group id for the SparseCore
+    page exchange and the indexer work it overlaps; ids must differ between
+    the op's calls in one program, so each layer takes its own op."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2518,8 +2593,27 @@ def _get_msa_dcp_heads_indexed_op(
     if head_major:
 
         def fn(rank, q, kv_cache, scale_cache, kvq, *args, **kwargs):
+            # The index queries rotated straight from their head-major lanes
+            # into the token-major rows the indexer folds (no relayout copy
+            # of the transposed view), where that kernel applies.
+            head_dim = kvq.shape[2] // 3
+            index_q = (
+                msa_fp4.rotate_head_major_queries(kvq, lane_block=2)
+                if head_dim == 128
+                else None
+            )
+            rotated = index_q is not None
+            if not rotated:
+                index_q = split_head_major_kv(kvq)[2]
             return msa_dcp_heads.attend_and_merge_indexed(
-                rank, q, kv_cache, scale_cache, split_head_major_kv(kvq)[2], *args, **kwargs
+                rank,
+                q,
+                kv_cache,
+                scale_cache,
+                index_q,
+                *args,
+                index_q_rotated=rotated,
+                **kwargs,
             )
 
     body = jax.shard_map(
@@ -2535,6 +2629,7 @@ def _get_msa_dcp_heads_indexed_op(
             decode_rows=decode_rows,
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
             queries_prerotated=queries_prerotated,
+            scheduling_group_id=scheduling_group,
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2574,7 +2669,9 @@ def _get_msa_dcp_heads_indexed_op(
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}"
-        + ("_hm" if head_major else ""),
+        + ("_hm" if head_major else "")
+        + ("_qr" if queries_prerotated else "")
+        + (f"_sg{scheduling_group}" if scheduling_group is not None else ""),
         _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,

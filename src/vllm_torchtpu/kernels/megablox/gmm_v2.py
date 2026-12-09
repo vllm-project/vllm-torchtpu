@@ -236,13 +236,42 @@ class FusedWeightsRef(RhsRef):
 
     def get_scale(self, replicate_size: int | None = None) -> jax.Array:
         s_gate = self.gate.get_scale(replicate_size)
-        s_up = self.up.get_scale(replicate_size)
+        if scale_pairs.is_packed(s_gate):
+            # Word n holds gate column n and up column n: up has no scale ref.
+            s_gate, s_up = (scale_pairs.unpack_half(s_gate, h) for h in (False, True))
+        else:
+            s_up = self.up.get_scale(replicate_size)
         return interleave_lane(s_gate, s_up)
 
     def get_bias(self) -> jax.Array:
         b_gate = self.gate.get_bias()
         b_up = self.up.get_bias()
         return interleave_lane(b_gate, b_up)
+
+
+@dataclasses.dataclass(frozen=True)
+class WidenedScaleRef(RhsRef):
+    """rhs whose bf16-pair scale block (scale_pairs) a grid step widened into
+    an f32 VMEM buffer.
+
+    Every use then loads the scale in the layout it needs (e.g. broadcast
+    across sublanes), as from a DMA'd f32 block, where uses of the widened
+    value itself relay it out with sublane permutes.
+    """
+
+    rhs: RhsRef
+    scale: Any  # f32 [num_quant_blocks, 1, rhs tile_n]
+
+    def get_weight(self) -> jax.Array:
+        return self.rhs.get_weight()
+
+    def get_scale(self, replicate_size: int | None = None) -> jax.Array:
+        if replicate_size is not None:
+            return self.scale[:, pl.ds(0, replicate_size, 0), :]
+        return self.scale[...]
+
+    def get_bias(self) -> jax.Array:
+        return self.rhs.get_bias()
 
 
 @jax.tree_util.register_dataclass
@@ -289,6 +318,8 @@ class InputConfigs:
     dtype: jnp.dtype
     has_bias: bool = False
     has_scale: bool = False
+    # Scales stay bf16 pairs (scale_pairs) in HBM and are widened per tile.
+    packed_scale: bool = False
 
     @property
     def should_unpack(self) -> bool:
@@ -343,12 +374,32 @@ def fp8_rhs_feed_dtype(
 
 def _f32_scale(rhs_scale: jax.Array, rhs: jax.Array) -> jax.Array:
     """Scales stored as bf16 pairs (scale_pairs) unpacked to gmm_v2's f32 layout:
-    one pass over the scales per call, which the decode stream kernel avoids."""
+    one pass over the scales per call, which the decode stream kernel and
+    gmm_v2 tiles that widen their own scale block (_tiles_widen_packed_scale)
+    avoid."""
     if scale_pairs.is_packed(rhs_scale):
         # Only the NVFP4 requant writes bf16 pairs; no other scale is int32.
         assert rhs.dtype == jnp.float4_e2m1fn, (rhs.dtype, rhs_scale.dtype)
         return scale_pairs.unpack_experts(rhs_scale)
     return rhs_scale
+
+
+def _tiles_widen_packed_scale(cfgs: "GmmConfigs") -> bool:
+    """Whether each grid step widens its own bf16-pair scale block.
+
+    A word holds columns n and n + size_n / 2, so a fused gate/up tile gets
+    its gate and up columns from the same words. An unfused tile would need
+    a lane concat of both halves, which costs more per grid step than the
+    one unpack pass. The roll / chunk / pipe bodies slice the f32 scale ref
+    by column.
+    """
+    # Only the NVFP4 requant writes bf16 pairs; no other scale is int32.
+    assert cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn, cfgs.rhs_cfgs
+    return cfgs.fuse_act is not None and _k1_body_mode(cfgs) in (
+        None,
+        "single",
+        "hoist",
+    )
 
 
 def requantize_fp8_colscale(
@@ -552,6 +603,7 @@ def inner_kernel(
     partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
+    scale_buf_ref: jax.Array | None = None,  # [num_quant_blocks, 1, rhs tile_n]
     *,
     cfgs: GmmConfigs,
 ):
@@ -572,8 +624,14 @@ def inner_kernel(
             Will be initialized to zero if this is first tile for grid[n_id, :, :].
         acc_ref: Reference to the accumulator.
         metadata_ref: Reference to the metadata.
+        scale_buf_ref: f32 buffer the step widens a bf16-pair scale block into
+            (see WidenedScaleRef).
         cfgs: GmmConfigs.
     """
+
+    if scale_buf_ref is not None:
+        scale_buf_ref[...] = tiled_rhs_ref.get_scale()
+        tiled_rhs_ref = WidenedScaleRef(tiled_rhs_ref, scale_buf_ref)
 
     gm_id = pl.program_id(1)
     m_start = metadata_ref.gm_id_to_m_offset[gm_id]
@@ -1501,12 +1559,27 @@ def run_gmm_pipeline(
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
     if cfgs.fuse_act is not None:
-        rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
+        def up_half(x):
+            return x.at[..., cfgs.out_size_n :]
+
+        if cfgs.rhs_cfgs.packed_scale:
+            # Word n holds gate column n and up column n (out_size_n apart):
+            # the gate block's words carry both.
+            rhs_up_ref = dataclasses.replace(
+                rhs_ref,
+                weight=up_half(rhs_ref.weight),
+                scale=None,
+                bias=None if rhs_ref.bias is None else up_half(rhs_ref.bias),
+            )
+            rhs_up_spec = dataclasses.replace(rhs_spec, scale=None)
+        else:
+            rhs_up_ref = jax.tree.map(up_half, rhs_ref)
+            rhs_up_spec = rhs_spec
         rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
         rhs_spec = FusedWeightsRef(
             gate=rhs_spec,
-            up=rhs_spec,
+            up=rhs_up_spec,
         )
 
     # Bounded slice requires second last dim to be aligned to the sublane size.
@@ -1527,6 +1600,21 @@ def run_gmm_pipeline(
             pl.when(is_last)(last_step_hook)
             inner_body(*refs)
 
+    if cfgs.rhs_cfgs.packed_scale:
+        # kernel_mlp reads f32 scales; unfused calls unpack (gmm_v2).
+        assert rhs_weight_window is None and cfgs.fuse_act is not None
+        rhs_tile_n = 2 * cfgs.tiles.tile_n  # fused gate/up (see gmm_v2)
+
+        def with_scale_buf(scale_buf_ref):
+            pltpu.emit_pipeline(
+                body, grid=grid, in_specs=(lhs_spec, rhs_spec), out_specs=out_spec
+            )(lhs_in, rhs_ref, out_in, scratches=[*scratches, scale_buf_ref])
+
+        pl.run_scoped(
+            with_scale_buf,
+            pltpu.VMEM((cfgs.num_quant_blocks_per_tile_k, 1, rhs_tile_n), jnp.float32),
+        )
+        return
     if rhs_weight_window is None:
         pltpu.emit_pipeline(
             body, grid=grid, in_specs=(lhs_spec, rhs_spec), out_specs=out_spec
@@ -2007,7 +2095,8 @@ def validate_inputs(
         assert rhs_bias.shape == (size_group, 1, size_n)
     if rhs_scale is not None:
         num_quant_blocks = rhs_scale.shape[1]
-        assert rhs_scale.shape == (size_group, num_quant_blocks, 1, size_n)
+        assert rhs_scale.shape[:3] == (size_group, num_quant_blocks, 1)
+        assert scale_pairs.columns(rhs_scale) == size_n, (rhs_scale.shape, size_n)
         assert size_k % num_quant_blocks == 0
 
     assert group_offset.shape == (1,)
@@ -2122,6 +2211,7 @@ def make_gmm_configs(
         dtype=rhs.dtype,
         has_bias=rhs_bias is not None,
         has_scale=has_scale,
+        packed_scale=rhs_scale is not None and scale_pairs.is_packed(rhs_scale),
     )
 
     lhs_q_dtype = None
@@ -2301,16 +2391,14 @@ def gmm_v2(
 
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
-    if rhs_scale is not None:
-        rhs_scale = _f32_scale(rhs_scale, rhs)
 
-    cfgs = make_gmm_configs(
+    make_cfgs = functools.partial(
+        make_gmm_configs,
         lhs,
         rhs,
-        rhs_scale,
-        rhs_bias,
-        group_sizes,
-        group_offset,
+        rhs_bias=rhs_bias,
+        group_sizes=group_sizes,
+        group_offset=group_offset,
         tile_info=tile_info,
         vmem_limit_bytes=vmem_limit_bytes,
         out_dtype=preferred_element_type,
@@ -2320,12 +2408,17 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
     )
+    cfgs = make_cfgs(rhs_scale=rhs_scale)
+    if cfgs.rhs_cfgs.packed_scale and not _tiles_widen_packed_scale(cfgs):
+        rhs_scale = _f32_scale(rhs_scale, rhs)
+        cfgs = make_cfgs(rhs_scale=rhs_scale)
     dims = cfgs.dims
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = None
     if rhs_scale is not None:
-        rhs_scale = rhs_scale.astype(jnp.float32)
+        if not cfgs.rhs_cfgs.packed_scale:
+            rhs_scale = rhs_scale.astype(jnp.float32)
         rhs_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_bias is not None:
         rhs_bias = rhs_bias.astype(jnp.float32)
@@ -2576,9 +2669,9 @@ def gmm_v2_mlp(
             )[:size_m]
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
-    # Past the streamed kernel, the scales are read as f32.
-    rhs1_scale = None if rhs1_scale is None else _f32_scale(rhs1_scale, rhs1)
-    rhs2_scale = None if rhs2_scale is None else _f32_scale(rhs2_scale, rhs2)
+    # kernel_mlp reads the scales as f32; two_calls lets gmm_v2 decide.
+    f32_scale1 = None if rhs1_scale is None else _f32_scale(rhs1_scale, rhs1)
+    f32_scale2 = None if rhs2_scale is None else _f32_scale(rhs2_scale, rhs2)
     common = dict(
         tile_info=calculate_tiling,
         vmem_limit_bytes=vmem_limit_bytes,
@@ -2589,7 +2682,7 @@ def gmm_v2_mlp(
     cfgs1 = make_gmm_configs(
         lhs,
         rhs1,
-        rhs1_scale,
+        f32_scale1,
         None,
         group_sizes,
         group_offset,
@@ -2603,7 +2696,7 @@ def gmm_v2_mlp(
     cfgs2 = make_gmm_configs(
         h_shape,
         rhs2,
-        rhs2_scale,
+        f32_scale2,
         None,
         group_sizes,
         group_offset,
@@ -2623,8 +2716,8 @@ def gmm_v2_mlp(
         )
         return WeightsRef(weight=rhs, scale=rhs_scale, bias=None), spec
 
-    rhs1_ref, rhs1_spec = weights_ref(rhs1, rhs1_scale)
-    rhs2_ref, rhs2_spec = weights_ref(rhs2, rhs2_scale)
+    rhs1_ref, rhs1_spec = weights_ref(rhs1, f32_scale1)
+    rhs2_ref, rhs2_spec = weights_ref(rhs2, f32_scale2)
     num_lanes = pltpu.get_tpu_info().num_lanes
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     cost1, cost2 = get_cost_estimate(cfgs1), get_cost_estimate(cfgs2)
