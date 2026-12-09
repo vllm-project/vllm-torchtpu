@@ -1647,12 +1647,10 @@ _fold_logged: set[tuple[int, int]] = set()
 # run unfolded (same values) unless TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS
 # raises the bucket; those then keep at most _large_fold_rcap() rows in VMEM.
 _FOLD_MAX_TOKENS = 256
-# Decode buckets the fold serves: from _FOLD_MIN_TOKENS (smaller buckets
-# keep the unfolded path), and off whole 128-token tiles only up to
-# _FOLD_UNTILED_MAX_TOKENS (one TensorCore, 18 local experts: faster at
-# T=192..352, slower at 448 and 480).
+# Smallest decode bucket the fold serves (smaller buckets keep the unfolded
+# path); every bucket from it up to _fold_max_tokens() folds, off whole
+# 128-token tiles too.
 _FOLD_MIN_TOKENS = 128
-_FOLD_UNTILED_MAX_TOKENS = 384
 
 
 def _fold_max_tokens() -> int:
@@ -1687,7 +1685,6 @@ def _stream_fold_plan(
     if (
         stream is None
         or not _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
-        or (num_tokens % 128 and num_tokens > _FOLD_UNTILED_MAX_TOKENS)
         or tc_shared
         or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"

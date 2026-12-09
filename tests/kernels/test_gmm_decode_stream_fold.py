@@ -335,7 +335,7 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) == (1536, 3, 512) and plan(512) == (1536, 3, 512)
     assert plan(288) == (1536, 3, 512) and plan(352) == (1536, 3, 512)
-    assert plan(448) is None and plan(480) is None  # off 128-token tiles, > 384
+    assert plan(448) == (1536, 3, 512) and plan(480) == (1536, 3, 512)
     assert plan(640) is None
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", "256")
     assert plan(384) == (1536, 3, 256) and plan(256) == (1536, 3, 1024)
