@@ -337,6 +337,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             else max_long_override
         )
         self.long_prefill_tokens = envs.TPU_PREFIX_AWARE_LONG_TOKENS
+        self.fill_chunk_min = envs.TPU_PREFIX_AWARE_FILL_CHUNK_MIN
         self.step_fill = envs.TPU_PREFIX_AWARE_STEP_FILL
         self.fill_long_chunk = _fill_long_chunk_enabled()
         self._step_fill_defer_long = False
@@ -460,6 +461,31 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             )
         return min(sizes)
 
+    def _pipeline_fill_chunk(self, orig_chunk: int) -> int | None:
+        """TPU_PREFIX_AWARE_FILL_CHUNK_MIN: the chunk that spreads the pending
+        prefill work over the pipeline's stages, or None to keep orig_chunk."""
+        stages = self.vllm_config.parallel_config.pipeline_parallel_size
+        pending = 0
+        requests = 0
+        for req in self.running:
+            left = req.num_prompt_tokens - req.num_computed_tokens
+            if left > 0:
+                pending += left
+                requests += 1
+        for queue in (self.waiting, getattr(self, "skipped_waiting", None) or ()):
+            for req in queue:
+                left = self._uncached_prompt_waiting_tokens(req)
+                if left:
+                    pending += left
+                    requests += 1
+        if requests == 0 or pending >= stages * self.max_num_scheduled_tokens:
+            return None
+        block = int(self.vllm_config.cache_config.block_size)
+        # Rounded down to the block, so a lone request's chunk does not spill
+        # into the next compiled step size.
+        per = pending // (stages * requests) // block * block
+        return min(orig_chunk, max(self.fill_chunk_min, per))
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self._forget_blocks_hashed_last_step()
         if self.follow_shared_prefix:
@@ -473,6 +499,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             tuple[FCFSRequestQueue, dict[str, int], list[Request]]
         ] = []
         orig_chunk = self.scheduler_config.long_prefill_token_threshold
+        if 0 < self.fill_chunk_min < orig_chunk:
+            fill_chunk = self._pipeline_fill_chunk(orig_chunk)
+            if fill_chunk is not None:
+                # Restored with orig_chunk in the finally below.
+                self.scheduler_config.long_prefill_token_threshold = fill_chunk
         self._srpt_pending_admit_id = None
         self._srpt_active_main_id = None
         self._srpt_prio_cap_by_req = None

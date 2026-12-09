@@ -331,6 +331,7 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS: int = 64
     TPU_PREFIX_AWARE_MAX_WAIT_S: float = 0.0
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
+    TPU_PREFIX_AWARE_FILL_CHUNK_MIN: int = 0
     TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
     TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
@@ -2668,6 +2669,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # letting warm/short turns bypass queued long prefills.
     "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
         "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
+    ),
+    # PrefixAwareScheduler, pipeline parallelism: pipeline-filling prefill chunk.
+    # With N > 0, when the prompt tokens still to compute (running prefills plus
+    # waiting requests' uncached tokens) are fewer than pipeline stages x step
+    # budget, a step chunks each request at ceil(pending / (stages x requests)),
+    # rounded down to the block size, between N and long_prefill_token_threshold:
+    # the remaining work spreads over the stages instead of a few batches, so a
+    # nearly idle pipeline fills (few requests) and a busy one drains in full
+    # batches. At or above that much work the configured threshold applies. 0 = off.
+    "TPU_PREFIX_AWARE_FILL_CHUNK_MIN": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_FILL_CHUNK_MIN", 0
     ),
     # PrefixAwareScheduler: HBM-uncached prompt-token threshold above which an
     # admitted prefill counts toward TPU_PREFIX_AWARE_MAX_LONG_RUNNING.
