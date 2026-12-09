@@ -227,6 +227,13 @@ def test_plan_batched_rpa_opt_in_and_admission() -> None:
         desc_bad_page = _dense_desc(page_size=bad_page_size)
         assert AttentionPlan.resolve(desc_bad_page).core_attn is CoreAttn.RPA_V3
 
+    # Non-NHD layouts fall back to RPA_V3: HND, and BLNHC, which the TPU
+    # attention backends resolve to under VLLM_TPU_BLOCK_MAJOR_KV=1.
+    for layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLNHC):
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            desc_layout = _dense_desc(kv_layout=layout, kv_cache_dtype=dtype)
+            assert AttentionPlan.resolve(desc_layout).core_attn is CoreAttn.RPA_V3
+
     # float8_e5m2 falls back to RPA_V3.
     assert (
         AttentionPlan.resolve(_dense_desc(kv_cache_dtype=torch.float8_e5m2)).core_attn
