@@ -268,6 +268,96 @@ def test_get_num_chips_excludes_sriov_pf_and_mgmt_vf(monkeypatch):
     assert tpu_info.get_tpu_type() == "v6e"
 
 
+def _group_of(sysfs_path: str) -> int:
+    return int(sysfs_path.split("/iommu_groups/")[1].split("/")[0])
+
+
+def test_compute_functions_are_the_groups_get_num_chips_counts(monkeypatch):
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+    pci_ids_by_group = {
+        0: _V6E_PCI_IDS,
+        1: _NIC_PCI_IDS,
+        2: _V6E_PCI_IDS,
+        3: ("0x1ae0", "0x001f"),  # a Google device that is no TPU
+        4: _V6E_PCI_IDS,  # not writable
+        5: _V6E_PCI_IDS,  # not a char device
+        10: _V6E_PCI_IDS,
+    }
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=["10", "vfio", *(str(g) for g in range(6))],
+        iommu_devices_fn=lambda s: [f"0000:00:{_group_of(s):02x}.0"],
+        open_sysfs_fn=_open_pci_ids_by_group(pci_ids_by_group),
+        stat_fn=lambda s: types.SimpleNamespace(
+            st_mode=(stat.S_IFREG if s == "/dev/vfio/5" else stat.S_IFCHR) | 0o660
+        ),
+        access_fn=lambda s, _: s != "/dev/vfio/4",
+    )
+
+    functions = tpu_vfio.list_vfio_tpu_compute_functions()
+
+    assert functions == [
+        (0, "0000:00:00.0"),
+        (2, "0000:00:02.0"),
+        (10, "0000:00:0a.0"),
+    ]
+    assert tpu_info.get_num_chips() == len(functions)
+    assert [chip["group"] for chip in tpu_info.scan_chips()] == ["0", "10", "2"]
+
+
+def test_compute_functions_exclude_sriov_pf_and_mgmt_vf(monkeypatch):
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+    sriov_bdfs = {
+        0: "0000:10:00.0",  # PF (has virtfn0)
+        1: "0000:10:00.1",  # virtfn0 -> compute
+        2: "0000:10:00.2",  # virtfn1 -> compute
+        3: "0000:10:00.3",  # virtfn2 -> ICI management
+    }
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=[str(i) for i in range(4)],
+        iommu_devices_fn=lambda s: [sriov_bdfs[_group_of(s)]],
+        open_sysfs_fn=_open_pci_ids_by_group(dict.fromkeys(range(4), _TPU7X_PCI_IDS)),
+        exists_fn=lambda s: (
+            s.endswith("0000:10:00.0/virtfn0")
+            or (s.endswith("/physfn") and not s.endswith("0000:10:00.0/physfn"))
+        ),
+        readlink_fn=lambda s: (
+            "../0000:10:00.1" if s.endswith("/virtfn0") else "../0000:10:00.2"
+        ),
+    )
+
+    functions = tpu_vfio.list_vfio_tpu_compute_functions()
+
+    assert functions == [(1, "0000:10:00.1"), (2, "0000:10:00.2")]
+    assert tpu_info.get_num_chips() == len(functions)
+
+
+def test_compute_functions_are_empty_where_the_count_falls_back(monkeypatch):
+    """Unreadable sysfs: the count is of accessible groups, none known as TPU."""
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+
+    def _unreadable(path):
+        raise PermissionError(13, "Permission denied", path)
+
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=["0", "1"],
+        iommu_devices_fn=_unreadable,
+        open_sysfs_fn=_unreadable,
+    )
+    assert tpu_info.get_num_chips() == 2
+    assert tpu_vfio.list_vfio_tpu_compute_functions() == []
+
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=None,
+        iommu_devices_fn=_unreadable,
+        open_sysfs_fn=_unreadable,
+    )
+    assert tpu_vfio.list_vfio_tpu_compute_functions() == []
+
+
 class _FailOnUse:
     def __getattr__(self, name: str):
         raise AssertionError(f"logger.{name} must not be used")

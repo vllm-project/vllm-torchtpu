@@ -100,11 +100,20 @@ def _classify_tpu_pci_function(
 
 def _classify_sysfs_iommu_group(group: int) -> tuple[_VfioGroupKind, str | None]:
     """Inspect ``/sys/kernel/iommu_groups/<group>/devices`` without opening VFIO."""
+    kind, device_id, _ = _classify_sysfs_iommu_group_function(group)
+    return kind, device_id
+
+
+def _classify_sysfs_iommu_group_function(
+    group: int,
+) -> tuple[_VfioGroupKind, str | None, str | None]:
+    """``_classify_sysfs_iommu_group`` plus the PCI address of the function that
+    makes the group a TPU compute one (None for every other kind)."""
     sysfs_root = f"/sys/kernel/iommu_groups/{group}/devices"
     try:
         devices = os.listdir(sysfs_root)
     except OSError:
-        return _VfioGroupKind.SYSFS_UNREADABLE, None
+        return _VfioGroupKind.SYSFS_UNREADABLE, None, None
 
     saw_readable = False
     saw_excluded_tpu = False
@@ -125,18 +134,18 @@ def _classify_sysfs_iommu_group(group: int) -> tuple[_VfioGroupKind, str | None]
         if device_id in TPU_PCI_DEVICE_ID_TO_TYPE:
             function_kind = _classify_tpu_pci_function(dev_dir, bdf, device_id)
             if function_kind is not _VfioGroupKind.TPU_EXCLUDED:
-                return function_kind, device_id
+                return function_kind, device_id, bdf
             saw_excluded_tpu = True
         elif unknown_google_id is None:
             unknown_google_id = device_id
 
     if saw_excluded_tpu:
-        return _VfioGroupKind.TPU_EXCLUDED, None
+        return _VfioGroupKind.TPU_EXCLUDED, None, None
     if unknown_google_id is not None:
-        return _VfioGroupKind.UNKNOWN_GOOGLE, unknown_google_id
+        return _VfioGroupKind.UNKNOWN_GOOGLE, unknown_google_id, None
     if saw_readable:
-        return _VfioGroupKind.NON_GOOGLE, None
-    return _VfioGroupKind.SYSFS_UNREADABLE, None
+        return _VfioGroupKind.NON_GOOGLE, None, None
+    return _VfioGroupKind.SYSFS_UNREADABLE, None, None
 
 
 def _is_accessible_vfio_char_device(group: int) -> bool:
@@ -193,6 +202,28 @@ def resolve_tpu_type(
     if tpu_type:
         return tpu_type
     return (fetch_metadata() or "").strip() or None
+
+
+def list_vfio_tpu_compute_functions() -> list[tuple[int, str]]:
+    """The (VFIO group, PCI address) of each accessible TPU compute group.
+
+    These are the groups ``count_vfio_tpu_chips`` counts as TPU compute
+    devices, by the same rule, in group number order. Empty when there is none,
+    including the hosts where that count falls back to the number of accessible
+    VFIO groups.
+    """
+    try:
+        vfio_entries = os.listdir("/dev/vfio")
+    except OSError:
+        return []
+    functions: list[tuple[int, str]] = []
+    for group in sorted(int(entry) for entry in vfio_entries if entry.isdigit()):
+        if not _is_accessible_vfio_char_device(group):
+            continue
+        kind, _, bdf = _classify_sysfs_iommu_group_function(group)
+        if kind in _TPU_COMPUTE_KINDS and bdf is not None:
+            functions.append((group, bdf))
+    return functions
 
 
 def count_vfio_tpu_chips() -> int:

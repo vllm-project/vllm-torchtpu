@@ -25,7 +25,11 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.tpu_vfio import count_vfio_tpu_chips, resolve_tpu_type
+from vllm_torchtpu.tpu_vfio import (
+    count_vfio_tpu_chips,
+    list_vfio_tpu_compute_functions,
+    resolve_tpu_type,
+)
 
 logger = init_logger(__name__)
 
@@ -245,7 +249,6 @@ def get_num_chips() -> int:
 # on v6e only, the generation the abort is known on; other generations keep
 # chip r.
 
-_GOOGLE_PCI_VENDOR_ID = 0x1AE0
 # The chip generations whose partial-host engines take the PCI address order.
 _PCI_ORDERED_CHIP_VERSIONS = frozenset({pltpu.ChipVersion.TPU_V6E})
 _PCI_BDF_RE = re.compile(
@@ -254,7 +257,7 @@ _PCI_BDF_RE = re.compile(
 
 
 class ChipScanError(RuntimeError):
-    """The host's chips could not be read well enough to order them."""
+    """A chip's PCI address could not be read, so the chips cannot be ordered."""
 
 
 def _parse_pci_bdf(bdf: str) -> tuple[int, int, int, int]:
@@ -270,42 +273,22 @@ def _parse_pci_bdf(bdf: str) -> tuple[int, int, int, int]:
     )
 
 
-def scan_chips(
-    vfio_glob: str = "/dev/vfio/[0-9]*",
-    iommu_root: str = "/sys/kernel/iommu_groups",
-    pci_root: str = "/sys/bus/pci/devices",
-) -> list[dict]:
+def scan_chips() -> list[dict]:
     """The TPU chips under /dev/vfio, in libtpu's index order.
 
     Each is {"index", "group", "bdf"}; "index" is the position among the TPU
     entries of the sorted paths, which is the number TPU_VISIBLE_CHIPS takes.
+    The chips are the groups get_num_chips() counts on a vfio host
+    (tpu_vfio.list_vfio_tpu_compute_functions).
     """
-    chips: list[dict] = []
     # A string sort, as libtpu's own path match does: group 10 is before 9.
-    for path in sorted(glob.glob(vfio_glob)):
-        group = os.path.basename(path)
-        if not group.isdigit() or not os.access(path, os.R_OK):
-            continue
-        devices_dir = os.path.join(iommu_root, group, "devices")
-        try:
-            devices = sorted(os.listdir(devices_dir))
-        except OSError as e:
-            raise ChipScanError(f"cannot list {devices_dir}: {e}") from e
-        if not devices:
-            raise ChipScanError(f"{devices_dir} is empty")
-        bdf = devices[0]
-        try:
-            with open(os.path.join(pci_root, bdf, "vendor"), encoding="utf-8") as f:
-                if int(f.read().strip(), 16) != _GOOGLE_PCI_VENDOR_ID:
-                    continue
-        except FileNotFoundError:
-            # Without a vendor file the device cannot be ruled out, so it
-            # counts as a chip.
-            pass
-        except (OSError, ValueError) as e:
-            raise ChipScanError(f"cannot read the vendor of {bdf}: {e}") from e
-        chips.append({"index": len(chips), "group": group, "bdf": bdf})
-    return chips
+    functions = sorted(
+        list_vfio_tpu_compute_functions(), key=lambda function: str(function[0])
+    )
+    return [
+        {"index": index, "group": str(group), "bdf": bdf}
+        for index, (group, bdf) in enumerate(functions)
+    ]
 
 
 def pci_order(chips: list[dict]) -> list[int] | None:
@@ -327,7 +310,8 @@ def get_ordered_chip_ids() -> tuple[int, ...] | None:
     """This host's chips in PCI address order, or None to keep the index order.
 
     None for /dev/accel* devices, a host with several functions per chip, no
-    chip at all, and a scan that failed (logged). Read once per process.
+    TPU compute group under /dev/vfio, and a PCI address that cannot be parsed
+    (logged). Read once per process.
     """
     if glob.glob("/dev/accel*"):
         return None

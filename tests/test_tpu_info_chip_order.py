@@ -50,37 +50,30 @@ def chip_version(monkeypatch):
     return set_version
 
 
-def _host(tmp_path, devices, vendor="0x1ae0"):
-    """A fake /dev/vfio, iommu_groups and PCI tree: {group: bdf or [bdf...]}."""
-    vfio = tmp_path / "vfio"
-    vfio.mkdir()
-    (vfio / "vfio").touch()  # the control node, which is not a chip
-    for group, bdfs in devices.items():
-        (vfio / str(group)).touch()
-        for bdf in [bdfs] if isinstance(bdfs, str) else bdfs:
-            (tmp_path / "iommu" / str(group) / "devices" / bdf).mkdir(parents=True)
-            pci = tmp_path / "pci" / bdf
-            pci.mkdir(parents=True, exist_ok=True)
-            (pci / "vendor").write_text(vendor + "\n", encoding="utf-8")
-    return {
-        "vfio_glob": str(vfio / "[0-9]*"),
-        "iommu_root": str(tmp_path / "iommu"),
-        "pci_root": str(tmp_path / "pci"),
-    }
+def _host(monkeypatch, functions):
+    """A host whose TPU compute VFIO groups are `functions`: (group, bdf) pairs."""
+    monkeypatch.setattr(
+        tpu_info, "list_vfio_tpu_compute_functions", lambda: list(functions)
+    )
 
 
-def test_the_observed_v6e_host_is_ordered_by_pci_address(tmp_path):
-    chips = scan_chips(**_host(tmp_path, dict(enumerate(_V6E_8T))))
+def test_the_observed_v6e_host_is_ordered_by_pci_address(monkeypatch):
+    _host(monkeypatch, enumerate(_V6E_8T))
+
+    chips = scan_chips()
 
     assert [chip["bdf"] for chip in chips] == _V6E_8T
     assert tuple(pci_order(chips)) == _V6E_8T_ORDER
 
 
-def test_chips_are_indexed_in_the_string_order_of_their_groups(tmp_path):
+def test_chips_are_indexed_in_the_string_order_of_their_groups(monkeypatch):
     """Group 10 sorts before group 9, as in libtpu's own path match."""
-    chips = scan_chips(
-        **_host(tmp_path, {9: "0000:00:05.0", 10: "0000:00:04.0", 8: "0000:00:06.0"})
+    _host(
+        monkeypatch,
+        [(8, "0000:00:06.0"), (9, "0000:00:05.0"), (10, "0000:00:04.0")],
     )
+
+    chips = scan_chips()
 
     assert [(chip["index"], chip["group"]) for chip in chips] == [
         (0, "10"),
@@ -90,36 +83,29 @@ def test_chips_are_indexed_in_the_string_order_of_their_groups(tmp_path):
     assert pci_order(chips) == [0, 2, 1]
 
 
-def test_a_device_of_another_vendor_is_not_a_chip(tmp_path):
-    paths = _host(tmp_path, {0: "0000:00:05.0", 1: "0000:00:04.0"})
-    (tmp_path / "pci" / "0000:00:05.0" / "vendor").write_text("0x8086\n")
-
-    assert [chip["bdf"] for chip in scan_chips(**paths)] == ["0000:00:04.0"]
-
-
-def test_several_functions_per_chip_are_left_alone(tmp_path):
+def test_several_functions_per_chip_are_left_alone(monkeypatch):
     """tpu7x: a rank's device is a core there, so whole chips are not ordered."""
-    chips = scan_chips(
-        **_host(
-            tmp_path,
-            {
-                0: "0000:00:05.1",
-                1: "0000:00:05.0",
-                2: "0000:00:04.1",
-                3: "0000:00:04.0",
-            },
-        )
+    _host(
+        monkeypatch,
+        [
+            (0, "0000:00:05.1"),
+            (1, "0000:00:05.0"),
+            (2, "0000:00:04.1"),
+            (3, "0000:00:04.0"),
+        ],
     )
 
-    assert pci_order(chips) is None
+    assert pci_order(scan_chips()) is None
 
 
-def test_a_group_without_devices_fails_the_scan(tmp_path):
-    paths = _host(tmp_path, {0: "0000:00:05.0"})
-    (tmp_path / "vfio" / "1").touch()
-
-    with pytest.raises(ChipScanError):
-        scan_chips(**paths)
+def test_a_host_without_tpu_compute_groups_changes_nothing(monkeypatch):
+    _host(monkeypatch, [])
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+    tpu_info.get_ordered_chip_ids.cache_clear()
+    try:
+        assert tpu_info.get_ordered_chip_ids() is None
+    finally:
+        tpu_info.get_ordered_chip_ids.cache_clear()
 
 
 def test_an_unparseable_address_fails_the_ordering():
@@ -185,11 +171,8 @@ def test_an_index_order_that_is_the_pci_order_changes_nothing():
 
 
 def test_a_host_whose_chips_cannot_be_ordered_changes_nothing(monkeypatch):
-    def failing_scan():
-        raise ChipScanError("no sysfs")
-
+    _host(monkeypatch, [(0, "0000:00:04.0"), (1, "not-a-bdf")])
     monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
-    monkeypatch.setattr(tpu_info, "scan_chips", failing_scan)
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:
         assert tpu_info.get_ordered_chip_ids() is None
@@ -198,15 +181,9 @@ def test_a_host_whose_chips_cannot_be_ordered_changes_nothing(monkeypatch):
         tpu_info.get_ordered_chip_ids.cache_clear()
 
 
-def test_this_hosts_chips_are_scanned_into_the_pci_order(monkeypatch, tmp_path):
-    paths = _host(tmp_path, dict(enumerate(_V6E_8T)))
-    real_glob = tpu_info.glob.glob
-    monkeypatch.setattr(
-        tpu_info.glob,
-        "glob",
-        lambda pattern: [] if pattern == "/dev/accel*" else real_glob(pattern),
-    )
-    monkeypatch.setattr(tpu_info, "scan_chips", lambda: scan_chips(**paths))
+def test_this_hosts_chips_are_scanned_into_the_pci_order(monkeypatch):
+    _host(monkeypatch, enumerate(_V6E_8T))
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:
         assert tpu_info.get_ordered_chip_ids() == _V6E_8T_ORDER
