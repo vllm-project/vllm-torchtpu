@@ -248,6 +248,19 @@ def vllm_config(tmp_path_factory):
         num_key_value_heads=1,
         max_position_embeddings=4096,
     ).save_pretrained(model)
+    import vllm.model_executor.models.registry as registry
+
+    with pytest.MonkeyPatch.context() as mp:
+        # The architecture is inspected in this process: the registry's
+        # subprocess loads the installed plugins, not this tree's.
+        mp.setattr(registry, "_run_in_subprocess", lambda fn: fn())
+        model_config = ModelConfig(
+            model=str(model),
+            tokenizer=str(model),
+            dtype="float16",
+            skip_tokenizer_init=True,
+            max_model_len=4096,
+        )
     config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=64,
@@ -258,13 +271,7 @@ def vllm_config(tmp_path_factory):
             # The AsyncScheduler class is built directly (_sched_cls).
             async_scheduling=False,
         ),
-        model_config=ModelConfig(
-            model=str(model),
-            tokenizer=str(model),
-            dtype="float16",
-            skip_tokenizer_init=True,
-            max_model_len=4096,
-        ),
+        model_config=model_config,
         cache_config=CacheConfig(
             block_size=BS,
             gpu_memory_utilization=0.9,
