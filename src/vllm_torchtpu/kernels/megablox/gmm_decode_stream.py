@@ -599,7 +599,8 @@ def _fold_gather(fold: _Fold, stage, sem, chunk: int) -> None:
 def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int) -> None:
     """out[t] = sum_k w[t, k] * routed[rev[t, k]] over the valid prefix, as
     bounded_onehot_combine computes it (same one-hot matrix, same contraction
-    length, f32 accumulation), from the routed rows in VMEM."""
+    length, f32 accumulation), from the routed rows in VMEM. A cap past
+    T * topk (rounded up to 128 rows) only adds zero columns: rev < T * topk."""
     buf, comb, ost = fold.buf_ref, fold.comb_ref, fold.ost_ref
     topk, num_tokens = fold.rev_ref.shape
     n = out_hbm.shape[1]

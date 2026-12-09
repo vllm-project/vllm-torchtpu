@@ -1614,7 +1614,7 @@ def _stream_fold_moe(
         )
 
     def unfolded():
-        if _use_bounded_onehot(num_tokens, num_tokens * topk, hidden_states):
+        if _use_bounded_onehot(num_tokens, argsort_revert_indices.size, hidden_states):
             x = bounded_onehot_permute(
                 hidden_states, argsort_revert_indices, valid_count
             )
