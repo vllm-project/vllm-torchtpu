@@ -131,22 +131,35 @@ def _words(ref):
     return ref.reshape(-1, ref.shape[-1])
 
 
+def _transpose_bytes(w):
+    """4x4 byte transpose: word `b` of the result holds byte `b` of `w[t]`
+    as its byte `t` (SWAR, two swap stages)."""
+    srl, shl = jax.lax.shift_right_logical, jax.lax.shift_left
+    lo8, hi8 = jnp.int32(0x00FF00FF), jnp.int32(-0x00FF0100)  # 0xFF00FF00
+    lo16, hi16 = jnp.int32(0x0000FFFF), jnp.int32(-0x00010000)  # 0xFFFF0000
+    even, odd = [], []
+    for w0, w1 in ((w[0], w[1]), (w[2], w[3])):
+        even.append((w0 & lo8) | shl(w1 & lo8, 8))
+        odd.append((srl(w0, 8) & lo8) | (w1 & hi8))
+    out = [None] * 4
+    for b, x in ((0, even), (1, odd)):
+        out[b] = (x[0] & lo16) | shl(x[1], 16)
+        out[b + 2] = srl(x[0], 16) | (x[1] & hi16)
+    return out
+
+
 def _spread(src, out, base: int, j: int):
-    """`src` int32 `(L, 128 * j)` page words -> `out` rows `base + ...`.
+    """`src` int32 `(L * j, 128)` page words, row `a*j + jj` holding the 4
+    sublane bytes `b` of lane group `jj` -> `out` rows `base + ...`.
 
     Row-major byte `a*4C + b*C + c` (C = 128 j) is staging row
     `a*4j + b*j + c // 128`, so int32 row `a*j + b*(j//4) + k` takes byte `b`
-    of page words `(a, (4k + t)*128 + lane)` as its byte `t`.
+    of page words `(a*j + 4k + t, lane)` as its byte `t`.
     """
-    rows = src.shape[0]
+    rows = src.shape[0] // j
     for k in range(j // 4):
-        words = [src[:, pl.ds((4 * k + t) * _LANES, _LANES)] for t in range(4)]
-        for b in range(4):
-            val = None
-            for t, w in enumerate(words):
-                byte = jax.lax.shift_right_logical(w, 8 * b) & 0xFF
-                byte = jax.lax.shift_left(byte, 8 * t) if t else byte
-                val = byte if val is None else val | byte
+        words = [src[pl.ds(4 * k + t, rows, stride=j), :] for t in range(4)]
+        for b, val in enumerate(_transpose_bytes(words)):
             out[pl.ds(base + b * (j // 4) + k, rows, stride=j), :] = val
 
 
@@ -168,8 +181,8 @@ def _fill(plan: PackPlan, pool_refs, span_refs, out):
         if pool.kind == "copy":
             out[pl.ds(pool.word_offset, pool.words), :] = _words(ref)[...]
         elif pool.kind == "spread":
-            src = _words(ref)
-            _spread(src, out, pool.word_offset, src.shape[1] // _LANES)
+            j = pool.block_shape[-1] // _LANES
+            _spread(_words(ref).reshape(-1, _LANES), out, pool.word_offset, j)
     for span, ref in zip(plan.spans, span_refs):
         out[pl.ds(span.word_offset, span.words), :] = _words(ref.at[0])[...]
     pad = plan.row_words - plan.payload_words
