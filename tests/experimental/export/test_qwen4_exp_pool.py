@@ -419,3 +419,99 @@ def test_draft_case_variants_composes_mk_and_fallback(monkeypatch) -> None:
         )
     assert lowered_targets == ["draft_layers", "draft_mk"]
     assert len(composed) == 1
+
+
+def test_build_attn_metadata_uses_total_kv_lens_and_ple_ckpts() -> None:
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.experimental.export import api, qwen4_exp_adapter
+
+    class _FakeAttn:
+        def __init__(self, prefix: str) -> None:
+            self.prefix = prefix
+            self.main_cache_name = prefix + ".main"
+            self.compressed_cache_name = prefix + ".comp"
+
+    class _FakeLinearAttn:
+        def __init__(self, prefix: str) -> None:
+            self.prefix = prefix
+
+    class _FakePle:
+        def __init__(self, prefix: str) -> None:
+            self.prefix = prefix
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self, layer_type: str, idx: int, has_ple: bool = False) -> None:
+            super().__init__()
+            self.layer_type = layer_type
+            self.self_attn = (
+                _FakeAttn(f"l{idx}.qsa") if layer_type == "full_attention" else None
+            )
+            self.linear_attn = (
+                _FakeLinearAttn(f"l{idx}.gdn")
+                if layer_type == "linear_attention"
+                else None
+            )
+            self.ple = _FakePle(f"l{idx}.ple") if has_ple else None
+
+    class Qwen4ExpForCausalLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.hc_count = 4
+            self.model.layers = torch.nn.ModuleList(
+                [_FakeLayer("linear_attention", i, has_ple=(i == 1)) for i in range(4)]
+                + [_FakeLayer("full_attention", 4 + i) for i in range(4)]
+            )
+
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="qwen3.8-flash-test",
+        hidden_size=8,
+        vocab_size=16,
+        num_layers=4,
+        block_size=128,
+        num_blocks=64,
+        max_num_seqs=4,
+        max_model_len=512,
+        token_buckets=(4, 128),
+        req_buckets=(4,),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+    )
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        Qwen4ExpForCausalLM(), cfg, SimpleNamespace(), enable_megakernel=False
+    )
+    # Req 0: fresh prefill of 128 tokens (kv_lens = 128, context = 0).
+    # Req 1: verify 4 tokens at context 100 (kv_lens = 104, context = 100).
+    # Req 2, 3: idle (q_len = 0, kv_lens = 0).
+    qsl = torch.tensor([0, 128, 132, 132, 132], dtype=torch.int32)
+    kv_lens = torch.tensor([128, 104, 0, 0], dtype=torch.int32)
+    positions = torch.zeros((132,), dtype=torch.int32)
+    bt = torch.zeros((4 * 4,), dtype=torch.int32)
+    req_dist = torch.tensor([0, 2, 2, 0, 2, 2], dtype=torch.int32)
+    state_idx = torch.tensor([1, 2, 0, 0], dtype=torch.int32)
+    ckpt_idx = torch.tensor(
+        [[1, 3, 4, 5], [2, 6, 7, 8], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.int32
+    )
+    read_off = torch.zeros((cfg.num_state_slots,), dtype=torch.int32)
+
+    md = adapter._build_attn_metadata(
+        positions=positions,
+        block_tables=bt,
+        kv_lens=kv_lens,
+        query_start_loc=qsl,
+        req_dist=req_dist,
+        mamba_state_indices=state_idx,
+        mamba_ckpt_indices=ckpt_idx,
+        mamba_slot_read_offsets=read_off,
+    )
+    # kv_lens from runtime is already total seq_lens (context + q_len).
+    assert md["l0.gdn"].seq_lens.tolist() == [128, 104, 0, 0]
+    assert md["l1.ple"].seq_lens.tolist() == [128, 104, 0, 0]
+    # PLE must receive mamba_ckpt_indices so speculative rejection rolls back conv state.
+    assert md["l1.ple"].mamba_ckpt_indices is not None
+    expected_ple_ck = adapter._layout.ple_block_ids(ckpt_idx)
+    assert torch.equal(md["l1.ple"].mamba_ckpt_indices, expected_ple_ck)
+
+    seq_lens, context_lens = qwen4_exp_adapter._step_seq_and_context_lens(kv_lens, qsl)
+    assert seq_lens.tolist() == [128, 104, 0, 0]
+    assert context_lens.tolist() == [0, 100, 0, 0]

@@ -112,6 +112,18 @@ _WHOLESTEP_MAX_ROWS = 64
 _T_VERIFY = 4
 
 
+def _step_seq_and_context_lens(
+    kv_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Splits runtime ``kv_lens`` (total length) into ``(seq_lens, context_lens)``."""
+    qsl = query_start_loc.to(torch.int32)
+    q_lens = qsl[1:] - qsl[:-1]
+    seq_lens = kv_lens.to(torch.int32)
+    context_lens = (seq_lens - q_lens).clamp_min(0)
+    return seq_lens, context_lens
+
+
 def _mtp_loop_controls(
     q_lens: torch.Tensor,
     positions: torch.Tensor,
@@ -726,10 +738,8 @@ class Qwen4ExpExportableLLM:
         attn_rd = req_dist[:3]
         mamba_rd = req_dist[3:6]
         qsl = query_start_loc.to(torch.int32)
-        q_lens = qsl[1:] - qsl[:-1]
-        # rvllm passes context length before this step in kv_lens; vLLM attention/GDN
-        # metadata expects total seq_lens = context_len + query_len.
-        seq_lens = kv_lens.to(torch.int32) + q_lens
+        # Runtime kv_lens is already total seq_lens = context_len + query_len.
+        seq_lens, _ = _step_seq_and_context_lens(kv_lens, qsl)
         # Expand per-slot read offsets [num_state_slots] so indexing by physical
         # GDN or PLE manager block (slot * slot_mb + off) resolves back to
         # mamba_slot_read_offsets[slot].
@@ -784,6 +794,11 @@ class Qwen4ExpExportableLLM:
         for idx in self._ple_layer_ids:
             ple = layers[idx].ple
             ple_si = self._layout.ple_block_ids(mamba_state_indices)
+            ple_ck = (
+                self._layout.ple_block_ids(mamba_ckpt_indices)
+                if mamba_ckpt_indices is not None
+                else None
+            )
             md[ple.prefix] = AttentionMetadata(
                 input_positions=positions,
                 query_start_loc=qsl,
@@ -791,6 +806,7 @@ class Qwen4ExpExportableLLM:
                 request_distribution=attn_rd,
                 mamba_request_distribution=mamba_rd,
                 mamba_state_indices=ple_si,
+                mamba_ckpt_indices=ple_ck,
                 mamba_slot_read_offsets=ple_read_offsets,
             )
 
@@ -854,11 +870,12 @@ class Qwen4ExpExportableLLM:
         from vllm.forward_context import set_forward_context
 
         qsa_pool, state_pool = kv_caches[0], kv_caches[1]
+        _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
         ngram_context = qwen4_exp_pool.read_ngram_context(
             state_pool,
             self._layout,
             mamba_state_indices,
-            kv_lens,
+            context_lens,
             mamba_ckpt_indices,
             mamba_slot_read_offsets,
         )
@@ -887,7 +904,7 @@ class Qwen4ExpExportableLLM:
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
                 state_slots=mamba_state_indices,
-                context_lens=kv_lens,
+                context_lens=context_lens,
                 valid_tokens=valid_tokens,
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
@@ -933,11 +950,12 @@ class Qwen4ExpExportableLLM:
 
         assert self._whole is not None and self._segments is not None
         qsa_pool, state_pool = kv_caches[0], kv_caches[1]
+        _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
         ngram_context = qwen4_exp_pool.read_ngram_context(
             state_pool,
             self._layout,
             mamba_state_indices,
-            kv_lens,
+            context_lens,
             mamba_ckpt_indices,
             mamba_slot_read_offsets,
         )
@@ -986,7 +1004,7 @@ class Qwen4ExpExportableLLM:
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
                 state_slots=mamba_state_indices,
-                context_lens=kv_lens,
+                context_lens=context_lens,
                 valid_tokens=valid_tokens,
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
@@ -1151,7 +1169,7 @@ class Qwen4ExpExportableLLM:
         )
         qsl = query_start_loc.to(torch.int32)
         q_lens = qsl[1:] - qsl[:-1]
-        step0_seq_lens = kv_lens.to(torch.int32) + q_lens
+        step0_seq_lens = kv_lens.to(torch.int32)
         attn_md = {
             mtp_attn.prefix: AttentionMetadata(
                 input_positions=positions,
