@@ -428,6 +428,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q: bool = False
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3439,6 +3440,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same tokens on fixed uniforms; the per-row sums run in another order.
     "TPU_SPEC_FULL_VERIFY_KERNEL": env_bool(
         "TPU_SPEC_FULL_VERIFY_KERNEL", default=False
+    ),
+    # With TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8 / i8rs: a target all-reduce
+    # bucket whose rows are not a multiple of 64 (served T96, T160), which
+    # today runs the RH kernel in bf16, is zero-padded to the next multiple of
+    # 64 rows and takes the int8 mode (the padded rows are sliced off). Same
+    # precision class as the int8 buckets (not bitwise vs the bf16 fallback).
+    # The draft all-reduce never takes it (its RH mode is bf16).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q", default=False
     ),
 }
 

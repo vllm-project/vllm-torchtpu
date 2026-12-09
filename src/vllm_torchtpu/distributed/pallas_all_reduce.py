@@ -106,6 +106,7 @@ _DRAFT_SCOPE = False
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
 _RH_EXT_TRACED: set[int] = set()
+_RH_PAD_TRACED: set[int] = set()
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -123,7 +124,7 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0):
+          rh_max_rows: int = 0, rh_pad_q: bool = False):
     def body(x, rank):
         rows, hidden = x.shape
         rh_min = rh_min_rows if rh_tab is not None else 0
@@ -140,7 +141,15 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
             x = _qdq(x)
-        if rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
+        padded = rh_pad_rows(rows, hidden, n, rh_min, rh_max_rows, rh_mode) if rh_pad_q else 0
+        if padded:
+            if rows not in _RH_PAD_TRACED:
+                _RH_PAD_TRACED.add(rows)
+                logger.warning("tp_all_reduce: tp_all_reduce_rh %s on [%d, %d] padded to %d rows"
+                               " (TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)", rh_mode, rows, hidden, padded)
+            xp = jnp.pad(x, ((0, padded - rows), (0, 0)))
+            out = rh_ar.all_reduce(xp, rank, rh_tab, rh_mode, rh_parts)[:rows]
+        elif rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
             if (rows not in _RH_EXT_TRACED
                     and (rows * hidden * 2 > kernel.MAX_VIEW_BYTES
                          or (qar_tab is not None and 0 < qar_min_rows <= rows))
@@ -189,6 +198,22 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
 RH_EXT_VMEM_BYTES = 48 << 20
 # Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
 RH_EXT_BF16_MAX_ROWS = 384
+
+
+def rh_pad_rows(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
+                rh_mode: str) -> int:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q: the row count (next multiple of
+    rh_ar.QSCALE_ROWS * 8) a bucket the int8 RH mode cannot tile is padded to
+    so it takes that mode, or 0 (already tiled, not an int8 mode, below
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, or the padded rows do not fit the
+    RH kernel)."""
+    if rh_mode not in rh_ar.Q_MODES or rows < max(rh_min_rows, 1) or rh_ar.q_supported(rows):
+        return 0
+    if not rh_applies(rows, hidden, n, rh_min_rows, rh_max_rows, rh_mode):
+        return 0
+    q = rh_ar.QSCALE_ROWS * 8
+    t = -(-rows // q) * q
+    return t if rh_applies(t, hidden, n, rh_min_rows, rh_max_rows, rh_mode) else 0
 
 
 def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
@@ -324,7 +349,8 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0))
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0),
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
