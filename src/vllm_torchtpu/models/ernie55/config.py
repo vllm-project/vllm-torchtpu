@@ -75,6 +75,15 @@ class TPUErnie55Config(VerifyAndUpdateConfig):
         if cache_config.enable_prefix_caching:
             # The DSA indexer and HCA compressor states are not prefix-cached.
             cache_config.enable_prefix_caching = False
+        # DeepSeek-V4's packed caches (the HCA layers) are block-outermost; the
+        # DSA layers' backends declare it too (dsa.py, indexer.py).
+        if cache_config.kv_cache_layout is None:
+            cache_config.kv_cache_layout = "BLHNC"
+        elif cache_config.kv_cache_layout != "BLHNC":
+            raise NotImplementedError(
+                "ERNIE 5.5 on TPU needs the BLHNC KV cache layout; got "
+                f"{cache_config.kv_cache_layout}. Unset VLLM_KV_CACHE_LAYOUT."
+            )
         vllm_config.additional_config.setdefault(_TOPK_WEIGHTS_FLOAT32_KEY, True)
         if CAPTURE_KEY in vllm_config.additional_config:
             # Boundary tensors are read back between ops.
