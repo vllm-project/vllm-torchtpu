@@ -29,6 +29,8 @@ holds 4 consecutive int8 rows at a lane (Mosaic `ref.bitcast`). Per pool:
   the 4 sublane bytes `b` of one lane; the row-major bytes put lane groups
   `j` of one `b` side by side. The page is read as int32 `(L * J, 128)` with
   sublane-strided loads, 4 words at a time byte-transposed (SWAR).
+- "lanes": 32-bit pages `(..., 128)`. Each word gathers its 4 bytes from 4
+  page words of the same row (an in-vreg lane gather).
 - "xla": anything else; XLA builds those pages' row bytes (the reference
   path) and the kernel copies them in. Consecutive such pools form one span.
 """
@@ -74,6 +76,8 @@ class PackPlan:
 
 
 def _kind(page: tuple[int, ...], itemsize: int) -> str:
+    if itemsize == 4 and len(page) >= 2 and page[-1] == _LANES:
+        return "lanes"
     if itemsize != 1 or len(page) < 2 or page[-2] != 4 or page[-1] % _LANES:
         return "xla"
     j = page[-1] // _LANES
@@ -148,6 +152,26 @@ def _transpose_bytes(w):
     return out
 
 
+def _lanes(src):
+    """`src` int32 `(R, 128)` words of a 32-bit page -> its staging words.
+
+    Row-major byte `(r*128 + l)*4 + k` is staging row `4r + l // 32`, lane
+    `(l % 32)*4 + k`, so word `(r, L)` takes byte `L % 4` of page word
+    `(r, 32t + L // 4)` as its byte `t` (an in-vreg lane gather).
+    """
+    lane = jax.lax.broadcasted_iota(jnp.int32, src.shape, 1)
+    shift = (lane % 4) * 8
+    out = None
+    for t in range(4):
+        word = jnp.take_along_axis(
+            src, 32 * t + lane // 4, axis=1, mode="promise_in_bounds"
+        )
+        byte = jax.lax.shift_right_logical(word, shift) & 0xFF
+        byte = jax.lax.shift_left(byte, 8 * t) if t else byte
+        out = byte if out is None else out | byte
+    return out
+
+
 def _spread(src, out, base: int, j: int):
     """`src` int32 `(L * j, 128)` page words, row `a*j + jj` holding the 4
     sublane bytes `b` of lane group `jj` -> `out` rows `base + ...`.
@@ -180,6 +204,10 @@ def _fill(plan: PackPlan, pool_refs, span_refs, out):
     for pool, ref in zip(plan.pools, pool_refs):
         if pool.kind == "copy":
             out[pl.ds(pool.word_offset, pool.words), :] = _words(ref)[...]
+        elif pool.kind == "lanes":
+            src = ref.bitcast(jnp.int32) if ref.dtype != jnp.int32 else ref
+            src = src.reshape(-1, _LANES)[...]
+            out[pl.ds(pool.word_offset, pool.words), :] = _lanes(src)
         elif pool.kind == "spread":
             j = pool.block_shape[-1] // _LANES
             _spread(_words(ref).reshape(-1, _LANES), out, pool.word_offset, j)

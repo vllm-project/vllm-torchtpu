@@ -24,13 +24,15 @@ from vllm_torchtpu.kernels import staging_pack
 from vllm_torchtpu.offload import raiden_staging as rs
 
 NB, ROWS = 12, 9
-# The MiniMax M3 kinds: KV (spread), index keys (copy), f32 scales (XLA span),
-# drafter KV with two array rows per block (copy).
+# The MiniMax M3 kinds: KV (spread), index keys (copy), f32 scales (lanes),
+# drafter KV with two array rows per block (copy), plus a page only XLA lays
+# out (bf16 scales: an XLA span).
 SHAPES = (
     [((NB, 16, 4, 1024), "uint8")] * 2
     + [((NB, 17, 4, 128), "uint8")] * 3
     + [((NB, 8, 128), "float32")] * 2
     + [((2 * NB, 64, 2, 4, 128), "float8_e4m3fn")]
+    + [((NB, 16, 128), "bfloat16")]
 )
 
 
@@ -55,10 +57,9 @@ def _layout(pools):
 
 def test_plan_kinds():
     plan = staging_pack.make_plan(_layout(_pools(np.random.default_rng(0))))
-    assert [p.kind for p in plan.pools] == ["spread"] * 2 + ["copy"] * 3 + [
-        "xla"
-    ] * 2 + ["copy"]
-    assert [s.pools for s in plan.spans] == [(5, 6)]
+    kinds = ["spread"] * 2 + ["copy"] * 3 + ["lanes"] * 2 + ["copy", "xla"]
+    assert [p.kind for p in plan.pools] == kinds
+    assert [s.pools for s in plan.spans] == [(8,)]
 
 
 @pytest.mark.parametrize("repeat_last", [False, True])
