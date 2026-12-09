@@ -37,10 +37,11 @@ forward-context metadata, which the runner's MTP proposer builds for step 0
 """
 
 import copy
+import importlib
 import itertools
 import re
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import Any, ClassVar, Literal, cast
 
 import torch
 from torch import nn
@@ -51,12 +52,15 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.logger import init_logger
 
 from . import envs, plan
 from .attention import QSAMetadata
@@ -71,8 +75,11 @@ from .model import (
     load_layer_mlp_weights,
     local_expert_ids,
     moe_weights_mapper,
+    replicated_lookup,
     verify_moe_checkpoint,
 )
+
+logger = init_logger(__name__)
 
 _CHECKPOINT_LAYER = re.compile(r"^mtp\.layers\.(\d+)\.")
 
@@ -104,6 +111,249 @@ def draft_quant_config(quant_config, first_layer):
     config = copy.copy(quant_config)
     config.ignored_layers = remap_mtp_ignored_layers(ignored, first_layer)
     return config
+
+
+# The target's embedding in the checkpoint (Qwen4ExpForCausalLM.hf_to_vllm_mapper maps
+# "model.language_model." to "model."); the draft shares it.
+TARGET_EMBED_CHECKPOINT_NAMES = (
+    "model.language_model.embed_tokens.weight",
+    "model.embed_tokens.weight",
+)
+
+
+def draft_needs_own_embedding(vllm_config) -> bool:
+    """Whether this engine's draft must hold its own copy of the shared embedding.
+
+    A pipeline builds the target's ``embed_tokens`` on its first stage only
+    (``Qwen4ExpBackbone``: ``PPMissingLayer`` elsewhere), while the draft runs
+    on the last stage: there the draft loads the checkpoint embedding itself;
+    everywhere else it borrows the target's.
+    """
+    from .pp import is_first_stage, pipeline_size
+
+    return pipeline_size(vllm_config) > 1 and not is_first_stage(vllm_config)
+
+
+def draft_kv_producer(vllm_config) -> bool:
+    """Whether this engine ships KV to another engine (kv_producer or kv_both).
+
+    ``VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE`` leaves the draft's compressed keys,
+    raw ring and tags unwritten, which is only valid on a decode consumer; a
+    producer would ship that stale index state to its peer.
+    """
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return getattr(transfer, "kv_role", None) in ("kv_producer", "kv_both")
+
+
+def _gather_tp_agreement(vec: list[int]) -> list[list[int]]:
+    """Gather ``vec`` from every TP rank over the TP CPU group (fail-stop)."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    group = get_tp_group()
+    world = int(getattr(group, "world_size", 1))
+    if world <= 1:
+        return [list(vec)]
+    tensor = torch.tensor([int(v) for v in vec], dtype=torch.int64)
+    gathered = [torch.zeros_like(tensor) for _ in range(world)]
+    try:
+        torch.distributed.all_gather(gathered, tensor, group=group.cpu_group)
+    except Exception as exc:
+        raise RuntimeError(
+            "TP ranks could not agree on replicated-embedding flags "
+            "(CPU-group all_gather failed); stopping rather than diverging."
+        ) from exc
+    return [row.tolist() for row in gathered]
+
+
+def agree_draft_embed_repl(on: bool, target: bool = False) -> list[tuple[int, int]]:
+    """Verify every TP rank agrees on (DRAFT_EMBED_REPL, TARGET_EMBED_REPL).
+
+    The draft and target programs omit the embedding all-reduce only where these
+    flags are on, so disagreeing ranks would execute mismatched TP collectives.
+    """
+    votes = [
+        (int(v[0]), int(v[1]))
+        for v in _gather_tp_agreement([int(bool(on)), int(bool(target))])
+    ]
+    if len(set(votes)) != 1:
+        raise RuntimeError(
+            "VLLM_TPU_DRAFT_EMBED_REPL / VLLM_TPU_TARGET_EMBED_REPL differ across "
+            f"TP ranks (per-rank values {votes}); the draft / target programs would "
+            "carry different collectives. Set them identically on every worker."
+        )
+    return votes
+
+
+def _vocab_parallel_partial(emb: Any, input_ids: torch.Tensor) -> torch.Tensor:
+    """This rank's masked embedding lookup before the TP all-reduce."""
+    tpu_partial = getattr(emb, "_tpu_partial", None)
+    if tpu_partial is not None:
+        return tpu_partial(input_ids)
+    import vllm.model_executor.layers.vocab_parallel_embedding as vpe
+
+    masked_input, input_mask = vpe.get_masked_input_and_mask(
+        input_ids,
+        getattr(emb, "org_vocab_start_index", emb.shard_indices.org_vocab_start_index),
+        getattr(emb, "org_vocab_end_index", emb.shard_indices.org_vocab_end_index),
+        getattr(emb, "num_org_vocab_padding", emb.shard_indices.num_org_vocab_padding),
+        getattr(
+            emb, "added_vocab_start_index", emb.shard_indices.added_vocab_start_index
+        ),
+        getattr(emb, "added_vocab_end_index", emb.shard_indices.added_vocab_end_index),
+    )
+    output_parallel = emb.quant_method.embedding(emb, masked_input.long())
+    output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+    return output_parallel
+
+
+def _load_tp_ar_decode() -> Any | None:
+    """Return the experimental or shared TP8 H8 decode all-reduce module if present."""
+    for mod_name in (
+        f"{__package__}.ops.tp_ar_decode",
+        "vllm_torchtpu.layers.adapter.tp_ar_decode",
+    ):
+        try:
+            return importlib.import_module(mod_name)
+        except ImportError:
+            continue
+    return None
+
+
+class HiddenMajorLMHeadMethod(UnquantizedEmbeddingMethod):
+    """LM head whose weight is stored ``[hidden, vocab_shard]`` row-major.
+
+    Replaces the ``(m, k) @ (n, k)^T`` projection with ``(m, k) @ (k, n)`` so
+    XLA streams the draft LM head weight from HBM without transposing.
+    """
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is None:
+            return torch.matmul(x, layer.weight)
+        out_shape = (*x.shape[:-1], layer.weight.shape[-1])
+        return torch.addmm(bias, x.reshape(-1, x.shape[-1]), layer.weight).reshape(
+            out_shape
+        )
+
+    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("a [hidden, vocab] LM head is not an embedding table")
+
+
+def hidden_major_refusal(head: Any, processor: Any, embed: Any) -> str | None:
+    """Return why ``head`` cannot be stored ``[hidden, vocab_shard]``, or None."""
+    if not isinstance(head, ParallelLMHead):
+        return f"the head is a {type(head).__name__}, not a ParallelLMHead"
+    if type(head.quant_method) is not UnquantizedEmbeddingMethod:
+        return (
+            f"the head's quant method is {type(head.quant_method).__name__}, "
+            "not UnquantizedEmbeddingMethod"
+        )
+    if head.weight.ndim != 2:
+        return f"the head's weight is {head.weight.ndim}-D"
+    if embed is not None and getattr(embed, "weight", None) is head.weight:
+        return "the head is tied to the input embedding"
+    if processor is None:
+        return "no logits_processor next to the head"
+    if processor.head_dtype not in (None, head.weight.dtype):
+        return (
+            f"the logits processor projects in {processor.head_dtype}, the head is "
+            f"{head.weight.dtype}"
+        )
+    return None
+
+
+def _hidden_major_weight(head: torch.nn.Module) -> torch.nn.Parameter:
+    """Return ``head``'s weight transposed to ``[hidden, vocab_shard]`` row-major."""
+    transposed = head.weight.data.t().contiguous()
+    if transposed.device.type == "tpu":
+        from vllm_torchtpu.runner import utils as runner_utils
+
+        transposed = runner_utils._to_row_major(transposed)
+    return torch.nn.Parameter(transposed, requires_grad=False)
+
+
+def hidden_major_head_copy(head: ParallelLMHead) -> ParallelLMHead:
+    """Shallow-copy ``head`` with a ``[hidden, vocab_shard]`` hidden-major weight.
+
+    The original ``head`` module, its weight, and its quant method are left
+    untouched so a shared target verify head is unaffected.
+    """
+    new = copy.copy(head)
+    new._parameters = head._parameters.copy()
+    new._buffers = head._buffers.copy()
+    new._modules = head._modules.copy()
+    new.weight = _hidden_major_weight(head)
+    new.quant_method = HiddenMajorLMHeadMethod()
+    return new
+
+
+def _head_census(head: Any) -> str:
+    w = head.weight
+    return (
+        f"{tuple(w.shape)} {str(w.dtype).replace('torch.', '')} "
+        f"{w.numel() * w.element_size()} B"
+    )
+
+
+def arm_draft_lm_head_hidden_major(
+    target_model: torch.nn.Module | None,
+    draft_model: torch.nn.Module,
+) -> dict[str, str]:
+    """``VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT``: store the draft LM head hidden-major.
+
+    When the draft shares the target's LM head module, the draft receives its
+    own ``[hidden, vocab_shard]`` copy and the target head stays untouched; an
+    unshared draft head is relayouted in place. Idempotent once armed.
+    """
+    draft_head: Any = getattr(draft_model, "lm_head", None)
+    if isinstance(getattr(draft_head, "quant_method", None), HiddenMajorLMHeadMethod):
+        return {"draft": "already hidden-major " + _head_census(draft_head)}
+    target_lm = (
+        target_model.get_language_model()
+        if target_model is not None and hasattr(target_model, "get_language_model")
+        else target_model
+    )
+    target_head = getattr(target_lm, "lm_head", None) if target_lm is not None else None
+    shared = draft_head is not None and draft_head is target_head
+    why = hidden_major_refusal(
+        draft_head,
+        getattr(draft_model, "logits_processor", None),
+        getattr(getattr(draft_model, "model", None), "embed_tokens", None),
+    )
+    if why is not None:
+        raise ValueError(
+            f"VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT=1: draft {why}; unset it for this model."
+        )
+    if not isinstance(draft_head, ParallelLMHead):
+        raise ValueError(
+            "VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT=1: draft has no ParallelLMHead; "
+            "unset it for this model."
+        )
+    if shared:
+        draft_model.lm_head = hidden_major_head_copy(draft_head)
+        desc = "own hidden-major copy " + _head_census(draft_model.lm_head)
+    else:
+        head = cast(Any, draft_head)
+        head.weight = _hidden_major_weight(head)
+        head.quant_method = HiddenMajorLMHeadMethod()
+        desc = "hidden-major in place " + _head_census(head)
+    if draft_model.lm_head.weight.device.type == "tpu":
+        from vllm_torchtpu.runner import utils as runner_utils
+
+        runner_utils._install_entry_layout_pin()
+    census = {"draft": desc}
+    if target_head is not None and hasattr(target_head, "weight"):
+        census["verify"] = "kept [vocab, hidden] " + _head_census(target_head)
+    logger.info(
+        "MTP draft LM head armed hidden-major: draft=%s verify=%s",
+        census["draft"],
+        census.get("verify", "off"),
+    )
+    return census
 
 
 def mtp_checkpoint_name(name):
@@ -145,6 +395,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.hidden_size = t.hidden_size
         self.hc_count = t.hc_count
         self.embed_tokens = VocabParallelEmbedding(t.vocab_size, t.hidden_size)
+        # Read once at build time (static per traced draft graph).
+        self.embed_h8 = bool(envs.VLLM_TPU_DRAFT_EMBED_H8)
+        self.embed_repl = bool(envs.VLLM_TPU_DRAFT_EMBED_REPL)
+        self.embed_repl_tgt = bool(envs.VLLM_TPU_TARGET_EMBED_REPL)
         self.pre_fc_norm_embedding = GemmaRMSNorm(t.hidden_size, eps=t.rms_norm_eps)
         self.pre_fc_norm_hidden = GemmaRMSNorm(
             t.hidden_size * t.hc_count, eps=t.rms_norm_eps
@@ -200,33 +454,79 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # VLLM_TPU_MK_DRAFT: the whole draft step as one kernel call
         # (megakernel_runtime.qwen38_draft.MkDraft), attached by the MK driver.
         self.mk_draft: nn.Module | None = None
+        # Trace-time switch for DRAFT_ASM_ONE / DRAFT_ASM_CAP: keep ragged
+        # metadata in int32 instead of casting to int64 (avoids X64Split pairs).
+        self.meta_i32 = False
+
+    def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Token embedding lookup for the draft.
+
+        - ``VLLM_TPU_DRAFT_EMBED_REPL`` (takes precedence when TP > 1): looks
+          up the replicated table bound at load (``embed_full``), eliminating
+          the per-pass embedding all-reduce.
+        - ``VLLM_TPU_DRAFT_EMBED_H8`` (when TP > 1): reduces this rank's
+          masked partial through the armed H8 decode all-reduce kernel when
+          eligible, falling back to the standard TP all-reduce otherwise.
+        """
+        emb = self.embed_tokens
+        if getattr(self, "embed_repl", False) and int(getattr(emb, "tp_size", 1)) > 1:
+            table = getattr(self, "embed_full", None)
+            if table is None:
+                raise RuntimeError(
+                    "VLLM_TPU_DRAFT_EMBED_REPL is set but the draft's replicated "
+                    "embedding was never bound (Qwen4ExpMTP.bind_replicated_embedding "
+                    "at load); refusing to trace mismatched TP collectives."
+                )
+            return replicated_lookup(table, input_ids)
+        if not getattr(self, "embed_h8", False) or int(getattr(emb, "tp_size", 1)) <= 1:
+            return emb(input_ids)
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        partial = _vocab_parallel_partial(emb, input_ids)
+        tp_ar_decode = _load_tp_ar_decode()
+        if tp_ar_decode is not None and tp_ar_decode.use_kernel(partial):
+            return tp_ar_decode.kernel_all_reduce(partial)
+        return tensor_model_parallel_all_reduce(partial)
 
     def fuse_inputs(self, input_ids, hidden_states, inputs_embeds=None):
         """[T, hc*H] decoder input from the token and the previous hidden."""
         tokens = hidden_states.shape[0]
-        embeds = (
-            self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        )
+        embeds = self.embed(input_ids) if inputs_embeds is None else inputs_embeds
         embeds = self.fc_embedding(self.pre_fc_norm_embedding(embeds))
         hidden = self.pre_fc_norm_hidden(hidden_states)
         hidden = self.fc_hidden(hidden.reshape(tokens * self.hc_count, -1))
         hidden = hidden.reshape(tokens, self.hc_count, self.hidden_size)
         return (hidden + embeds.unsqueeze(1)).reshape(tokens, -1)
 
-    def _step_inputs(self, input_ids, positions, hidden_states, inputs_embeds, step):
+    def _step_inputs(
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        inputs_embeds,
+        step,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+    ):
         """`(fused input, layer, starts, seq_lens, context, block tables)` of a step."""
         hidden = self.fuse_inputs(input_ids, hidden_states, inputs_embeds)
         layer = cast(Qwen4ExpDecoderLayer, self.layers[step % len(self.layers)])
         metadata = cast(
             dict[str, AttentionMetadata], get_forward_context().attn_metadata
         )[layer.self_attn.prefix]
-        starts = cast(torch.Tensor, metadata.query_start_loc)
-        seq_lens = cast(torch.Tensor, metadata.seq_lens)
+        starts = cast(
+            torch.Tensor,
+            metadata.query_start_loc if query_start_loc is None else query_start_loc,
+        )
+        seq_lens_t = cast(
+            torch.Tensor, metadata.seq_lens if seq_lens is None else seq_lens
+        )
         # The same ragged geometry the target adapter derives: context is the
         # length before this chunk. Loop steps advance seq_lens in place.
-        context = (seq_lens - (starts[1:] - starts[:-1])).to(torch.int64)
+        idx_dtype = torch.int32 if self.meta_i32 else torch.int64
+        context = (seq_lens_t - (starts[1:] - starts[:-1])).to(idx_dtype)
         tables = cast(torch.Tensor, metadata.block_tables)
-        return hidden, layer, starts, seq_lens, context, tables
+        return hidden, layer, starts, seq_lens_t, context, tables
 
     @staticmethod
     def _tail_attention(
@@ -239,6 +539,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         tables,
         rows=None,
         loop_step=False,
+        idx_dtype: torch.dtype = torch.int64,
     ):
         """Stock attention (caches written for every token) before the tail kernel:
         `(hidden at the attended rows, attention)`. `loop_step` (a fused-loop step,
@@ -251,9 +552,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             tables,
             tables,
         )
-        pos = positions.to(torch.int64)
+        pos = positions.to(idx_dtype)
         if rows is not None:
-            rows = rows.to(torch.int64)
+            rows = rows.to(idx_dtype)
             attention = layer.self_attn.attend_with_indices(
                 block, pos, qsa_md, rows=rows
             )[0]
@@ -273,6 +574,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden, layer, starts, seq_lens, context, tables = self._step_inputs(
             input_ids, positions, hidden_states, None, step
         )
+        idx_dtype = torch.int32 if self.meta_i32 else torch.int64
         hidden, attention = self._tail_attention(
             hidden,
             positions,
@@ -282,15 +584,32 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             context,
             tables,
             loop_step=step > 0,
+            idx_dtype=idx_dtype,
         )
         return tail.greedy(hidden, attention)
 
     def forward(
-        self, input_ids, positions, hidden_states, inputs_embeds, step, rows=None
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        inputs_embeds,
+        step,
+        rows=None,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
     ):
-        hidden, layer, starts, seq_lens, context, tables = self._step_inputs(
-            input_ids, positions, hidden_states, inputs_embeds, step
+        hidden, layer, starts, seq_lens_t, context, tables = self._step_inputs(
+            input_ids,
+            positions,
+            hidden_states,
+            inputs_embeds,
+            step,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
         )
+        seq_lens = seq_lens_t
+        idx_dtype = torch.int32 if self.meta_i32 else torch.int64
         tail = self.mk_tail
         # No branch on the token count: vLLM rejects a traced graph that does
         # (ShapeSpecializationError). The tail op resolves concrete rows itself;
@@ -307,14 +626,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 tables,
                 rows,
                 loop_step=step > 0,
+                idx_dtype=idx_dtype,
             )
             hidden = tail(hidden, attention)
             return self.hyper_connection_mixer.mix(hidden)[0], hidden
         if rows is not None:
             hidden = layer.forward_rows(
                 hidden,
-                positions.to(torch.int64),
-                rows.to(torch.int64),
+                positions.to(idx_dtype),
+                rows.to(idx_dtype),
                 starts,
                 torch.zeros_like(seq_lens, dtype=torch.int32),
                 context,
@@ -324,15 +644,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             return self.hyper_connection_mixer.mix(hidden)[0], hidden
         hidden = layer(
             hidden,
-            positions.to(torch.int64),
-            input_ids.to(torch.int64),
+            positions.to(idx_dtype),
+            input_ids.to(idx_dtype),
             starts,
             None,
             # Pooled QSA reads its ring slot and page tables from the
             # per-group forward-context metadata; these are placeholders.
             torch.zeros_like(seq_lens, dtype=torch.int32),
             context,
-            torch.arange(hidden.shape[0], device=hidden.device) < starts[-1],
+            torch.arange(hidden.shape[0], device=hidden.device, dtype=idx_dtype)
+            < starts[-1],
             tables,
             tables,
         )
@@ -359,14 +680,36 @@ class Qwen4ExpMTP(nn.Module):
     # Draft step 0 consumes the target's second output, the multi-stream
     # hidden state, rather than its LM-head input (see Eagle3Proposer).
     uses_target_aux_hidden_states = True
+    # Borrowed from the target, except on a pipeline stage without the target's
+    # embedding (draft_needs_own_embedding, set per instance in __init__).
     has_own_embed_tokens = False
     has_own_lm_head = False
+    # compute_logits is exactly lm_head + logits_processor (spec_step_idx is
+    # unused), so vocabulary-parallel argmax reproduces its argmax.
+    plain_compute_logits = True
+    # Draft cache specs a prefill-only producer may hold: the QSA main KV and
+    # compressed keys (FullAttentionSpec family) and the raw ring.
+    prefill_only_kv_spec_types = (FullAttentionSpec, CircularBufferSpec)
     # Draft step 0 may pass `draft_rows` (each request's last token): the
     # draft then writes its QSA caches for every token but evaluates the
     # layer, and returns both outputs, at those rows only.
     supports_draft_rows = True
+    # VLLM_TPU_FUSED_DRAFT_ALL_STEPS: forward accepts optional explicit
+    # query_start_loc / seq_lens for loop steps inside the all-steps program.
+    supports_explicit_step_metadata = True
     # Identical to the target's: vLLM writes this onto the shared quant config.
     packed_modules_mapping = Qwen4ExpForCausalLM.packed_modules_mapping
+    # A pipeline producer runs this draft (prefill-only, K = 1) whole on its
+    # last stage. vLLM's config check requires every model under a pipeline to
+    # satisfy SupportsPP.
+    supports_pp: ClassVar[Literal[True]] = True
+    kv_producer = False
+
+    def make_empty_intermediate_tensors(self, batch_size, dtype, device):
+        raise NotImplementedError(
+            "the Qwen4Exp MTP draft runs whole on the last pipeline stage; it has "
+            "no intermediate tensors"
+        )
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
@@ -380,6 +723,8 @@ class Qwen4ExpMTP(nn.Module):
         )
         cfg.additional_config = draft_additional_config(vllm_config.additional_config)
         self.config = t
+        self.has_own_embed_tokens = draft_needs_own_embedding(vllm_config)
+        self.kv_producer = draft_kv_producer(vllm_config)
         self.model = Qwen4ExpMultiTokenPredictor(cfg, prefixes)
         self.lm_head = ParallelLMHead(t.vocab_size, t.hidden_size, prefix="lm_head")
         self.logits_processor = LogitsProcessor(t.vocab_size)
@@ -387,7 +732,7 @@ class Qwen4ExpMTP(nn.Module):
         self.target_hidden_size = t.hidden_size * t.hc_count
 
     def embed_input_ids(self, input_ids):
-        return self.model.embed_tokens(input_ids)
+        return self.model.embed(input_ids)
 
     def forward(
         self,
@@ -398,6 +743,8 @@ class Qwen4ExpMTP(nn.Module):
         inputs_embeds=None,
         spec_step_idx: int = 0,
         draft_rows: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
     ):
         if intermediate_tensors is not None:
             raise NotImplementedError("Qwen4Exp MTP runs whole on one stage")
@@ -408,16 +755,108 @@ class Qwen4ExpMTP(nn.Module):
             inputs_embeds,
             spec_step_idx,
             draft_rows,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
         )
 
-    def bind_shared_selection(self, target_model: nn.Module, max_tokens: int) -> bool:
-        """VLLM_TPU_QSA_DRAFT_SHARED_SELECTION: the draft's QSA layers attend
-        the target's last QSA layer selection instead of their own indexer.
+    def bind_replicated_embedding(self) -> bool:
+        """``VLLM_TPU_DRAFT_EMBED_REPL`` / ``VLLM_TPU_TARGET_EMBED_REPL``:
+        assemble and bind the replicated embedding table once at load.
 
-        The target layer writes its ``selected`` rows into a shared buffer;
-        draft step 0 reads each request's last verified row from it and
-        carries those rows to the later steps. Returns whether it bound.
+        Every TP rank agrees on both flags (``agree_draft_embed_repl``). When
+        enabled on a vocab-parallel (TP > 1) embedding, the full table is
+        assembled via ``gather_sharded_weight`` and registered as
+        ``model.embed_full`` (and, with ``VLLM_TPU_TARGET_EMBED_REPL=1``,
+        shared onto the borrowed target embedding as ``_q38_repl_table``).
         """
+        model = getattr(self, "model", None)
+        emb = getattr(model, "embed_tokens", None)
+        if emb is None or int(getattr(emb, "tp_size", 1) or 1) <= 1:
+            return False
+        on = bool(getattr(model, "embed_repl", False))
+        tgt = bool(getattr(model, "embed_repl_tgt", False))
+        votes = agree_draft_embed_repl(on, tgt)
+        if tgt and not on:
+            raise ValueError(
+                "VLLM_TPU_TARGET_EMBED_REPL=1 needs VLLM_TPU_DRAFT_EMBED_REPL=1 "
+                "(it reuses the draft's replicated table); set both or neither."
+            )
+        if not on:
+            return False
+        weight = getattr(emb, "weight", None)
+        if (
+            hasattr(emb, "weight_scale")
+            or weight is None
+            or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            raise ValueError(
+                "VLLM_TPU_DRAFT_EMBED_REPL needs an unquantized shared embedding; "
+                f"this one is {getattr(weight, 'dtype', None)}"
+                f"{' with a weight_scale' if hasattr(emb, 'weight_scale') else ''}. "
+                "Unset VLLM_TPU_DRAFT_EMBED_REPL."
+            )
+        from vllm_torchtpu.spec_decode.utils import gather_sharded_weight
+
+        full, org_vocab, dim, _ = gather_sharded_weight(emb)
+        if tuple(full.shape) != (int(emb.org_vocab_size), int(emb.embedding_dim)):
+            raise ValueError(
+                f"VLLM_TPU_DRAFT_EMBED_REPL: assembled table {tuple(full.shape)} != "
+                f"({emb.org_vocab_size}, {emb.embedding_dim})"
+            )
+        if full.device.type == "tpu":
+            from vllm_torchtpu.utils import synchronize_tensors
+
+            synchronize_tensors(full)
+        if model is None:
+            return False
+        model.register_buffer("embed_full", full, persistent=False)
+        if tgt:
+            # Shared tensor, no extra copy: emb is the target's borrowed module.
+            emb.register_buffer("_q38_repl_table", full, persistent=False)
+            logger.info(
+                "VLLM_TPU_TARGET_EMBED_REPL engaged: target embedding uses the "
+                "replicated table (no extra HBM, no embedding all-reduce)."
+            )
+        logger.info(
+            "VLLM_TPU_DRAFT_EMBED_REPL engaged: MTP draft embeds from replicated "
+            "table [%d, %d] %s (%.3f GiB on this rank; TP ranks agree: %s).",
+            org_vocab,
+            dim,
+            str(full.dtype).removeprefix("torch."),
+            full.numel() * full.element_size() / 1024**3,
+            votes,
+        )
+        return True
+
+    def arm_hidden_major_lm_head(
+        self, target_model: nn.Module | None = None
+    ) -> dict[str, str]:
+        """Arm ``VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT`` once after LM-head sharing."""
+        if not envs.VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT:
+            return {}
+        return arm_draft_lm_head_hidden_major(target_model, self)
+
+    def bind_shared_selection(self, target_model: nn.Module, max_tokens: int) -> bool:
+        """Load-time draft hooks and ``VLLM_TPU_QSA_DRAFT_SHARED_SELECTION``.
+
+        Called once per rank by the proposer after borrowing the target's
+        embedding and LM head and before tracing any draft graph:
+        1. Replicated-embedding bind and TP-rank agreement
+           (``VLLM_TPU_DRAFT_EMBED_REPL`` / ``VLLM_TPU_TARGET_EMBED_REPL``).
+        2. Draft hidden-major LM head relayout
+           (``VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT``).
+        3. KV-producer guard for ``VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE``.
+        4. Shared target-to-draft QSA selection buffers when enabled.
+        """
+        self.bind_replicated_embedding()
+        self.arm_hidden_major_lm_head(target_model)
+        if envs.VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE and self.kv_producer:
+            raise ValueError(
+                "VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE=1 on a KV producer "
+                "(kv_role kv_producer / kv_both): the draft's compressed keys, "
+                "raw ring and tags would go unwritten and ship stale to the "
+                "consumer. Set it on the decode consumer only."
+            )
         if not plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"):
             return False
         backbone = getattr(target_model, "model", None)
@@ -493,6 +932,11 @@ class Qwen4ExpMTP(nn.Module):
         """Checkpoint tensors the draft does not load (the main model's, and
         other EP ranks' routed-expert FP8 block scales), so the loader can
         skip them before reading their bytes."""
+        if (
+            getattr(self, "has_own_embed_tokens", False)
+            and weight_name in TARGET_EMBED_CHECKPOINT_NAMES
+        ):
+            return False
         if mtp_checkpoint_name(weight_name) is None:
             return True
         if not weight_name.endswith(".weight_scale_inv"):
@@ -514,11 +958,20 @@ class Qwen4ExpMTP(nn.Module):
         ]
         loaded: set[str] = set()
         source: set[str] = set()
+        own_embed = bool(self.has_own_embed_tokens)
+        seen_embed = False
 
         def _classified_weights():
             """(("mlp", layer), item) for MLP tensors, (None, item) otherwise,
             so consecutive tensors of one layer's MLP load as one batch."""
+            nonlocal seen_embed
             for original, weight in weights:
+                if own_embed and original in TARGET_EMBED_CHECKPOINT_NAMES:
+                    if seen_embed:
+                        raise ValueError(f"Duplicate checkpoint embedding {original}")
+                    seen_embed = True
+                    yield None, (original, "model.embed_tokens.weight", "", weight)
+                    continue
                 name = mtp_checkpoint_name(original)
                 if name is None:
                     continue
@@ -588,6 +1041,8 @@ class Qwen4ExpMTP(nn.Module):
             for name in ordinary - loaded
             if _parameter_storage_key(parameters[name]) not in loaded_storage
         }
+        if own_embed and "model.embed_tokens.weight" not in loaded:
+            missing.add("model.embed_tokens.weight (the shared checkpoint embedding)")
         if missing:
             raise ValueError(f"Incomplete Qwen4Exp MTP checkpoint: {sorted(missing)}")
         for module in self.modules():
