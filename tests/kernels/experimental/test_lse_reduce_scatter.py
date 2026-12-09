@@ -29,6 +29,17 @@ RANKS, H, C, V = 16, 64, 128, 256
 CHUNK, CHUNKS = 96, 3
 O_PARTS = 4
 ULPS = 6
+# The Pallas TPU interpreter runs across devices only on CPU devices. On TPU
+# its io_callbacks lower to host send/recv, and jax 0.11.2's
+# callback.receive_from_host gives every recv the sharding of the callback's
+# first result, so a callback whose results differ in rank fails verification
+# ("'stablehlo.recv' op result 0 - sharding doesn't match tensor rank").
+# test_rotated_scatter_host_devices.py runs the merge8 tests on 8 CPU devices;
+# the T=4096 test, which takes over 27 GB of host memory there, it does not.
+HOST_DEVICES_ONLY = (
+    "the multi-device Pallas TPU interpreter needs CPU devices (jax 0.11.2 "
+    "lowers its io_callbacks on TPU with mismatched recv shardings)"
+)
 
 
 @pytest.fixture(scope="module")
@@ -118,6 +129,8 @@ def merge8():
     chunk = 128
     if jax.device_count() != ranks:
         pytest.skip("requires 8 devices; CPU virtual devices are sufficient")
+    if jax.devices()[0].platform != "cpu":
+        pytest.skip(HOST_DEVICES_ONLY)
     t = chunk * CHUNKS
     rng = np.random.default_rng(8)
     o = jnp.asarray(rng.standard_normal((ranks, t, H, C)), jnp.bfloat16)
@@ -251,6 +264,8 @@ def test_8core_t4096_two_chunks_matches_reference():
     ranks = 8
     if jax.device_count() != ranks:
         pytest.skip("requires 8 devices; CPU virtual devices are sufficient")
+    if jax.devices()[0].platform != "cpu":
+        pytest.skip(HOST_DEVICES_ONLY)
     t, c_lat, chunks = 4096, 512, 2
     span = t // chunks
     rng = np.random.default_rng(4096)

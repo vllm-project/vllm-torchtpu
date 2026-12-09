@@ -630,6 +630,25 @@ def mesh8():
     return Mesh(np.asarray(jax.devices()[:8]), ("d",))
 
 
+# The Pallas TPU interpreter runs across devices only on CPU devices. On TPU
+# its io_callbacks lower to host send/recv, and jax 0.11.2's
+# callback.receive_from_host gives every recv the sharding of the callback's
+# first result, so a callback whose results differ in rank fails verification
+# ("'stablehlo.recv' op result 0 - sharding doesn't match tensor rank").
+# test_rotated_scatter_host_devices.py runs these tests on 8 CPU devices.
+HOST_DEVICES_ONLY = (
+    "the multi-device Pallas TPU interpreter needs CPU devices (jax 0.11.2 "
+    "lowers its io_callbacks on TPU with mismatched recv shardings); run by "
+    "test_rotated_scatter_host_devices.py"
+)
+
+
+@pytest.fixture
+def host_devices():
+    if jax.devices()[0].platform != "cpu":
+        pytest.skip(HOST_DEVICES_ONLY)
+
+
 def _places8():
     rng = np.random.default_rng(15)
     cores = [((x, y, 0), c) for x in (0, 1) for y in (0, 1) for c in (0, 1)]
@@ -638,7 +657,7 @@ def _places8():
 
 @pytest.mark.parametrize("tokens", [2048, 4096])
 def test_8core_rotated_scatter_gather_and_fused_oproj_match_xla(
-    mesh8, interpret, monkeypatch, tokens
+    mesh8, host_devices, interpret, monkeypatch, tokens
 ):
     """8-core (2x2x1) Pallas interpret + race-detector parity for
     rotated_scatter_rows, rotated_gather_rows, rotated_gather_words, and
@@ -766,7 +785,7 @@ def test_8core_rotated_scatter_gather_and_fused_oproj_match_xla(
     ],
 )
 def test_8core_quantized_gather_absorb_fn_modes(
-    mesh8, monkeypatch, use_places, prequant_gather, projections
+    mesh8, host_devices, monkeypatch, use_places, prequant_gather, projections
 ):
     """8-core (2x2x1) Pallas interpret + race-detector parity for
     quantized_gather_absorb_fn across rotated FP8 gather, decoupled rotated
