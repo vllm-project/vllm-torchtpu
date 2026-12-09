@@ -98,3 +98,46 @@ def test_k3_mixed_tuned_params_require_matching_geometry(
     assert tuned.num_kv_pages_per_block == 1
     assert tuned.num_queries_per_block == 16
     assert tuned.q_split == 1
+
+
+def _ling_mixed_key(max_num_tokens: int) -> TuningKey:
+    return TuningKey(
+        case="mixed",
+        max_num_tokens=max_num_tokens,
+        actual_num_q_heads=4,
+        actual_lkv_dim=512,
+        actual_r_dim=64,
+        q_dtype="bfloat16",
+        kv_dtype="bfloat16",
+        page_size_per_kv_packing=111,
+        kv_packing=2,
+        max_num_seqs=32,
+        pages_per_seq=640,
+    )
+
+
+@pytest.mark.parametrize(
+    "max_num_tokens,num_queries_per_block,num_kv_pages_per_block",
+    [(64, 64, 4), (256, 256, 4), (1024, 512, 4), (8192, 512, 8)],
+)
+def test_ling_mixed_tuned_params(
+    max_num_tokens: int, num_queries_per_block: int, num_kv_pages_per_block: int
+) -> None:
+    tuned = get_tuned_params(_ling_mixed_key(max_num_tokens))
+
+    assert tuned.num_queries_per_block == num_queries_per_block
+    assert tuned.num_kv_pages_per_block == num_kv_pages_per_block
+    assert tuned.q_split == 1
+
+
+def test_ling_mixed_tuned_params_require_the_served_pool_geometry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tuned_params, "logger", MagicMock())
+
+    tuned = get_tuned_params(
+        replace(_ling_mixed_key(8192), page_size_per_kv_packing=64)
+    )
+
+    assert tuned.num_kv_pages_per_block == 1
+    assert tuned.num_queries_per_block == 16
