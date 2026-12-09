@@ -157,6 +157,12 @@ def _xclimb_stage3_reattempt_min_interval_s() -> float:
 # (FA first = H2D order rank 0).
 _STAGE3_STATE_CLASS_TAGS = ("gdn.conv", "gdn.ssm")
 _STAGE3_GLM_TRANSFER_POOL_TAGS = ("mla.nope", "mla.rope", "dsa.idx")
+# A Raiden GLM producer whose indexer K cache is SEQ_ALONG_LANE says so in its
+# kv_transfer_params; absent means packed rows (HEAD_ALONG_SUBLANE), so older
+# and packed-row producers publish the same params as before.
+_GLM_INDEXER_LAYOUT_PARAM = "src_indexer_layout"
+_GLM_INDEXER_LAYOUT_SAL = "seq_along_lane"
+_GLM_INDEXER_LAYOUT_HAS = "head_along_sublane"
 # Concurrent Stage-3 coordination RPCs per worker. The source controller
 # handles concurrent coordinations (plan claims are per request), so a small
 # pool keeps an admission burst from queueing behind one slow peer.
@@ -715,10 +721,9 @@ def _raiden_glm_dcp_identity() -> bool:
 
 
 def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
-    """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE, which
-    only the DCP identity transfer admits."""
-    if not _raiden_glm_dcp_identity():
-        return False
+    """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE. Raiden GLM
+    admission ships it only as whole pages: between DCP identity peers, or
+    from a pipeline TP1 prefill to a DCP decode at interleave == block size."""
     from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
         KVLayout,
         indexer_kv_layout,
@@ -726,6 +731,39 @@ def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
 
     block_size = int(vllm_config.cache_config.block_size)
     return indexer_kv_layout(block_size) == KVLayout.SEQ_ALONG_LANE
+
+
+def _validate_glm_seq_along_lane_interleave(vllm_config: VllmConfig) -> None:
+    """A SEQ_ALONG_LANE DCP decode fed by a pipeline prefill needs interleave ==
+    block size.
+
+    A pipeline prefill ships each indexer page whole to the one decode rank
+    that owns it, which holds only when the interleave is the block size.
+    Run it on the scheduler side: vLLM raises the worker's interleave to the
+    block size under a KV connector only after the model is built, while the
+    kernels keep the launch value and so does the scheduler, which checks
+    every load against it. Launch the decode with
+    --cp-kv-cache-interleave-size equal to --block-size.
+    """
+    parallel_config = vllm_config.parallel_config
+    if int(parallel_config.decode_context_parallel_size or 1) <= 1:
+        return
+    page_tokens = int(vllm_config.cache_config.block_size)
+    interleave = int(parallel_config.cp_kv_cache_interleave_size)
+    if interleave != page_tokens:
+        raise ValueError(
+            "A SEQ_ALONG_LANE indexer cache on a Raiden GLM DCP decode fed by a "
+            "pipeline prefill needs --cp-kv-cache-interleave-size equal to the "
+            f"block size {page_tokens}, got {interleave}; or set "
+            "VLLM_TPU_INDEXER_KV_CACHE_MODE=has on both legs"
+        )
+
+
+def _glm_indexer_layout_name(vllm_config: VllmConfig) -> str:
+    """The GLM indexer K cache layout as named in kv_transfer_params."""
+    if _glm_indexer_seq_along_lane(vllm_config):
+        return _GLM_INDEXER_LAYOUT_SAL
+    return _GLM_INDEXER_LAYOUT_HAS
 
 
 def _use_raiden_dsv4_admission() -> bool:
@@ -1552,6 +1590,13 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
     def __init__(self, vllm_config: "VllmConfig"):
         super().__init__(vllm_config)
         stage3_consumer = not self.is_producer and _use_raiden_stage3_transport()
+        if (
+            stage3_consumer
+            and _use_raiden_glm_admission()
+            and not _raiden_glm_dcp_identity()
+            and _glm_indexer_seq_along_lane(vllm_config)
+        ):
+            _validate_glm_seq_along_lane_interleave(vllm_config)
         self._stage3_prefix_aware_load_enabled = (
             stage3_consumer and _prefix_aware_load_enabled()
         )
@@ -1776,6 +1821,24 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     f"{params.get('src_interleave_size')!r}; engine "
                     f"dcp={dcp_size}, interleave={interleave_size}, "
                     f"identity={_raiden_glm_dcp_identity()}"
+                )
+        # The pages copy as raw bytes, so both legs' indexer K caches must share
+        # one layout. Per-layer pool tags keep the measured indexer page out of
+        # the compared layout fingerprint, so name the cause here, early. (A DCP
+        # identity pair keeps the indexer in its fingerprint instead.) The
+        # advice changes this engine: matching the producer works whichever
+        # layouts the producer can ship.
+        if _use_raiden_glm_admission() and not _raiden_glm_dcp_identity():
+            src_layout = params.get(_GLM_INDEXER_LAYOUT_PARAM, _GLM_INDEXER_LAYOUT_HAS)
+            layout = _glm_indexer_layout_name(self.vllm_config)
+            if src_layout != layout:
+                return (
+                    "Stage-3 GLM producer and decode indexer K cache layouts "
+                    f"differ: {_GLM_INDEXER_LAYOUT_PARAM}={src_layout!r}, this "
+                    f"engine {layout!r}; set VLLM_TPU_INDEXER_KV_CACHE_MODE on "
+                    "this engine to match the producer: sal for "
+                    f"{_GLM_INDEXER_LAYOUT_SAL!r}, has for "
+                    f"{_GLM_INDEXER_LAYOUT_HAS!r}"
                 )
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
@@ -3172,12 +3235,28 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
+        # A SEQ_ALONG_LANE page holds no packed rows, so it only ships whole:
+        # between DCP identity peers, or from a pipeline prefill to this DCP
+        # decode.
+        indexer_seq_along_lane = _glm_indexer_seq_along_lane(self.vllm_config)
+        if indexer_seq_along_lane and not _raiden_glm_dcp_identity():
+            dcp_size = int(
+                self.vllm_config.parallel_config.decode_context_parallel_size
+            )
+            if dcp_size == 1:
+                raise ValueError(
+                    "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
+                    f"only on a DCP engine, got topology {topology}; set "
+                    "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
+                )
+            # A DCP engine here is a decode; the scheduler checks its interleave
+            # (_validate_glm_seq_along_lane_interleave).
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
             per_layer_tags=_use_per_layer_pool_tags(),
-            indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+            indexer_seq_along_lane=indexer_seq_along_lane,
         )
         rpm.verify_storage_binding(
             manifest=manifest,
@@ -3580,9 +3659,11 @@ class TPURaidenConnectorWorker:
             measured_glm_layout_fingerprint,
         )
 
-        # Pipeline stage may hold no indexer layer, so the indexer class stays out of
-        # the fingerprint on both sides. A DCP identity peer holds every layer, and
-        # its indexer layout (packed rows or SEQ_ALONG_LANE) must match.
+        # Pipeline stage may hold no indexer layer, so under per-layer tags the
+        # measured indexer class stays out of the fingerprint on both sides; a
+        # SEQ_ALONG_LANE indexer is then declared instead, so a packed-row peer
+        # never pairs with it. A DCP identity peer holds every layer, and its
+        # indexer layout (packed rows or SEQ_ALONG_LANE) must match.
         return measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
