@@ -345,6 +345,37 @@ def compare(ref, other):
     return {"tokens_equal": ref.get("token_ids") == other.get("token_ids")}
 
 
+def target_prompt_tokens(blocks: int, hit_block_size: int) -> int:
+    """Return the target prompt length just past `blocks` whole blocks."""
+    return blocks * hit_block_size + hit_block_size // 8
+
+
+def select_prefix_ladder(
+    client: Client, hit_block_size: int, max_tokens: int
+) -> list[int]:
+    """Return prefix-block rungs whose prompts plus generation fit max_model_len."""
+    # A rung also has to leave room for the generation, or the engine rejects
+    # the request and the triple never runs at all.
+    ladder = list(PREFIX_BLOCKS)
+    limit = client.max_model_len()
+    if limit is not None:
+        room = limit - max_tokens
+        dropped = [b for b in ladder if target_prompt_tokens(b, hit_block_size) > room]
+        ladder = [b for b in ladder if b not in dropped]
+        if dropped:
+            print(
+                f"skipping the {dropped}-block rungs: max_model_len="
+                f"{limit} leaves room for only {room} prompt tokens",
+                flush=True,
+            )
+    if not ladder:
+        raise SystemExit(
+            f"no prompt of more than one {hit_block_size}-token block fits this "
+            f"server's max_model_len ({limit}), so no arm could hit anything"
+        )
+    return ladder
+
+
 def run_length(client, salt, want_blocks, settle_s, hit_block):
     """One cold/hbm/store triple over a prompt that recalls `want_blocks`
     whole hit blocks. Returns a list of failure strings."""
@@ -352,7 +383,7 @@ def run_length(client, salt, want_blocks, settle_s, hit_block):
     namespace = f"{salt}-b{want_blocks}"
     code = manifest_code(namespace)
 
-    aim = want_blocks * hit_block + hit_block // 8
+    aim = target_prompt_tokens(want_blocks, hit_block)
     prompt, sized = size_prompt(client, namespace, code, aim, hit_block)
     print(f"  sized: {sized} tokens (aim {aim}), manifest code {code}", flush=True)
 
@@ -565,25 +596,7 @@ def main() -> int:
     client = Client(args.base, args.model, args.timeout, args.max_tokens, dp_rank)
     failures = []
 
-    # A rung also has to leave room for the generation, or the engine rejects
-    # the request and the triple never runs at all.
-    ladder = list(PREFIX_BLOCKS)
-    limit = client.max_model_len()
-    if limit is not None:
-        room = limit - args.max_tokens
-        dropped = [b for b in ladder if b * hit_block + hit_block // 8 > room]
-        ladder = [b for b in ladder if b not in dropped]
-        if dropped:
-            print(
-                f"skipping the {dropped}-block rungs: max_model_len="
-                f"{limit} leaves room for only {room} prompt tokens",
-                flush=True,
-            )
-    if not ladder:
-        raise SystemExit(
-            f"no prompt of more than one {hit_block}-token block fits this "
-            f"server's max_model_len ({limit}), so no arm could hit anything"
-        )
+    ladder = select_prefix_ladder(client, hit_block, args.max_tokens)
 
     print(
         f"=== offload store/load correctness, salt={salt}, "

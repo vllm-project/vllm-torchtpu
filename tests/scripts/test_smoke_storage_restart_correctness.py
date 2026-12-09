@@ -64,7 +64,8 @@ class _FakeServerState:
         ]
         if self.emit_disk_metric and (not self.lazy_disk_metric or self.disk_hits > 0):
             lines.append(
-                'vllm:prompt_tokens_cached_by_source_total{source="disk"} '
+                "vllm:prompt_tokens_cached_by_source_total"
+                '{engine="0",model_name="test-model",source="disk"} '
                 f"{self.disk_hits}"
             )
         return "\n".join(lines) + "\n"
@@ -231,6 +232,11 @@ def test_record_fails_without_writing_snapshot_when_cold_hits(tmp_path: Path) ->
         ({"mode": "miss"}, "test-model", "no external hits"),
         ({"mode": "partial"}, "test-model", "partial storage recall"),
         ({"mode": "host_only"}, "test-model", "disk source hit delta"),
+        (
+            {"mode": "disk_hit", "emit_disk_metric": False},
+            "test-model",
+            "disk source hit delta=None",
+        ),
         (
             {"mode": "disk_hit", "output_tokens": [99, 88], "output_text": "wrong"},
             "test-model",
@@ -488,3 +494,86 @@ def test_record_rejects_empty_token_ids(tmp_path: Path) -> None:
                 "0",
             ]
         )
+
+
+def test_record_generates_fresh_salt_by_default(tmp_path: Path) -> None:
+    snap1 = tmp_path / "snap1.json"
+    snap2 = tmp_path / "snap2.json"
+    with _fake_vllm_server(_FakeServerState(mode="cold")) as base:
+        for snap in (snap1, snap2):
+            assert (
+                restart_smoke.main(
+                    [
+                        "record",
+                        "--base",
+                        base,
+                        "--model",
+                        "test-model",
+                        "--snapshot",
+                        str(snap),
+                        "--hit-block-size",
+                        "128",
+                        "--settle-s",
+                        "0",
+                    ]
+                )
+                == 0
+            )
+    s1 = restart_smoke.RestartSnapshot.from_json(snap1.read_text(encoding="utf-8"))
+    s2 = restart_smoke.RestartSnapshot.from_json(snap2.read_text(encoding="utf-8"))
+    assert s1.salt.startswith("restart-")
+    assert s2.salt.startswith("restart-")
+    assert s1.salt != s2.salt
+
+
+def test_record_rejects_empty_salt(tmp_path: Path) -> None:
+    snap = tmp_path / "snap.json"
+    with (
+        _fake_vllm_server(_FakeServerState(mode="cold")) as base,
+        pytest.raises(SystemExit, match="--salt must be non-empty"),
+    ):
+        restart_smoke.main(
+            [
+                "record",
+                "--base",
+                base,
+                "--model",
+                "test-model",
+                "--snapshot",
+                str(snap),
+                "--salt",
+                "",
+                "--hit-block-size",
+                "128",
+                "--settle-s",
+                "0",
+            ]
+        )
+
+
+def test_record_logs_skipped_rungs_when_max_model_len_is_small(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap = tmp_path / "snap.json"
+    # With hit_block_size=128 and max_tokens=64, 4*128 + 16 = 528 > 400 - 64 = 336,
+    # so the 4-block rung is dropped while 1- and 2-block rungs fit.
+    with _fake_vllm_server(_FakeServerState(mode="cold", max_model_len=400)) as base:
+        rc = restart_smoke.main(
+            [
+                "record",
+                "--base",
+                base,
+                "--model",
+                "test-model",
+                "--snapshot",
+                str(snap),
+                "--hit-block-size",
+                "128",
+                "--settle-s",
+                "0",
+            ]
+        )
+    assert rc == 0
+    assert "skipping the [4]-block rungs" in capsys.readouterr().out
+    parsed = restart_smoke.RestartSnapshot.from_json(snap.read_text(encoding="utf-8"))
+    assert [rung.prefix_blocks for rung in parsed.rungs] == [1, 2]

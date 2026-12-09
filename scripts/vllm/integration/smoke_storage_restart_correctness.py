@@ -70,7 +70,12 @@ class RungRecord:
 
 @dataclass(frozen=True)
 class RestartSnapshot:
-    """Versioned manifest passed from ``record`` to ``verify`` across boots."""
+    """Versioned manifest passed from ``record`` to ``verify`` across boots.
+
+    ``salt`` and ``hit_block_size`` are recorded as provenance from the
+    ``record`` pass and logged during ``verify``; ``verify`` replays the
+    exact recorded prompts and expected hit counts.
+    """
 
     schema_version: int
     model: str
@@ -80,9 +85,7 @@ class RestartSnapshot:
     rungs: tuple[RungRecord, ...]
 
     def to_json(self) -> str:
-        payload = asdict(self)
-        payload["rungs"] = [asdict(rung) for rung in self.rungs]
-        return json.dumps(payload, indent=2)
+        return json.dumps(asdict(self), indent=2)
 
     @classmethod
     def from_json(cls, raw: str) -> RestartSnapshot:
@@ -146,22 +149,6 @@ def _disk_hits_total(base: str) -> int | None:
     return int(round(total)) if found else None
 
 
-def _select_ladder(
-    client: basic.Client, hit_block_size: int, max_tokens: int
-) -> list[int]:
-    ladder = list(basic.PREFIX_BLOCKS)
-    limit = client.max_model_len()
-    if limit is not None:
-        room = limit - max_tokens
-        ladder = [b for b in ladder if b * hit_block_size + hit_block_size // 8 <= room]
-    if not ladder:
-        raise SystemExit(
-            f"no prompt of more than one {hit_block_size}-token block fits "
-            f"max_model_len={limit}"
-        )
-    return ladder
-
-
 def record_snapshot(
     client: basic.Client,
     *,
@@ -173,14 +160,14 @@ def record_snapshot(
     snapshot_path: Path,
 ) -> list[str]:
     """Runs cold passes on Boot 1 and writes ``RestartSnapshot`` on success."""
-    ladder = _select_ladder(client, hit_block_size, max_tokens)
+    ladder = basic.select_prefix_ladder(client, hit_block_size, max_tokens)
     failures: list[str] = []
     rungs: list[RungRecord] = []
 
     for blocks in ladder:
         namespace = f"{salt}-b{blocks}"
         code = basic.manifest_code(namespace)
-        aim = blocks * hit_block_size + hit_block_size // 8
+        aim = basic.target_prompt_tokens(blocks, hit_block_size)
         prompt, _ = basic.size_prompt(client, namespace, code, aim, hit_block_size)
         cold = client.ask("cold", prompt)
         print("  " + json.dumps({k: cold.get(k) for k in basic.SHOW}), flush=True)
@@ -249,14 +236,10 @@ def verify_snapshot(
     client: basic.Client,
     *,
     model: str,
-    snapshot_path: Path,
+    snapshot: RestartSnapshot,
     require_disk_source: bool,
 ) -> list[str]:
     """Replays ``RestartSnapshot`` on Boot 2 and validates storage recall."""
-    try:
-        snapshot = RestartSnapshot.from_json(snapshot_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, KeyError, TypeError) as err:
-        return [f"invalid snapshot {snapshot_path}: {err}"]
     if snapshot.model != model:
         return [f"snapshot model {snapshot.model!r} does not match --model {model!r}"]
     if client.max_tokens != snapshot.max_tokens:
@@ -264,6 +247,12 @@ def verify_snapshot(
             f"verify max_tokens={client.max_tokens} does not match "
             f"snapshot max_tokens={snapshot.max_tokens}"
         ]
+    print(
+        f"=== storage restart verify, model={snapshot.model}, "
+        f"salt={snapshot.salt}, hit block={snapshot.hit_block_size}, "
+        f"rungs={len(snapshot.rungs)} ===",
+        flush=True,
+    )
 
     failures: list[str] = []
     for rung in snapshot.rungs:
@@ -337,7 +326,14 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--dp-rank", type=int, default=-1)
         if name == "record":
             sp.add_argument("--max-tokens", type=int, default=64)
-            sp.add_argument("--salt", default=basic.DEFAULT_SALT)
+            sp.add_argument(
+                "--salt",
+                default=None,
+                help="prompt namespace; defaults to a fresh per-run salt "
+                "(restart-<ns>) so repeated runs against a persistent storage "
+                "directory stay cold. Passing a fixed --salt requires wiping "
+                "the storage directory first",
+            )
             sp.add_argument("--settle-s", type=float, default=15.0)
             sp.add_argument("--hit-block-size", type=int, default=basic.HIT_BLOCK_SIZE)
         else:
@@ -366,13 +362,16 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--hit-block-size must be positive")
         if args.max_tokens <= 0:
             raise SystemExit("--max-tokens must be positive")
+        salt = f"restart-{time.time_ns()}" if args.salt is None else args.salt
+        if not salt:
+            raise SystemExit("--salt must be non-empty")
         client = basic.Client(
             args.base, args.model, args.timeout, args.max_tokens, dp_rank
         )
         failures = record_snapshot(
             client,
             model=args.model,
-            salt=args.salt,
+            salt=salt,
             hit_block_size=args.hit_block_size,
             max_tokens=args.max_tokens,
             settle_s=args.settle_s,
@@ -397,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
             failures = verify_snapshot(
                 client,
                 model=args.model,
-                snapshot_path=args.snapshot,
+                snapshot=snapshot,
                 require_disk_source=args.require_disk_source,
             )
 
