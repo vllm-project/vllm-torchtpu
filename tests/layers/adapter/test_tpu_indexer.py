@@ -579,12 +579,14 @@ def test_streamidx_shared_meta_is_off_for_the_mtp_indexer(monkeypatch, flag):
         (True, None, 128, 8, False),  # no small bucket
     ],
 )
-def test_decode_rows_take_mixed_pass(
-    monkeypatch, pack, bq, bucket, num_tokens, expected
-):
-    from vllm_torchtpu import envs
+def test_decode_rows_take_mixed_pass(pack, bq, bucket, num_tokens, expected):
+    import jax.numpy as jnp
 
-    monkeypatch.setattr(envs, "TPU_STREAMIDX_DECODE_PACK", pack)
-    monkeypatch.setattr(envs, "TPU_STREAMIDX_SMALL_BUCKET_BQ", bq)
-    monkeypatch.setattr(envs, "TPU_STREAMIDX_SMALL_BUCKET_TOKENS", bucket)
-    assert mla_attention_op._decode_rows_take_mixed_pass(num_tokens) is expected
+    small_bucket = (bq, None, bucket)
+    assert (
+        mla_attention_op._decode_rows_take_mixed_pass(num_tokens, small_bucket, pack)
+        is expected
+    )
+    dist = jnp.asarray([8, 8, 8], jnp.int32)
+    got = mla_attention_op._score_distribution(dist, num_tokens, small_bucket, pack)
+    assert got.tolist() == ([0, 0, 8] if expected else [8, 8, 8])
