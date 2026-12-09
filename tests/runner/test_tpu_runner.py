@@ -4741,6 +4741,23 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert TPUModelRunner._get_warmup_sampling_generator(runner) is warmup
 
 
+def test_warmup_sampling_generator_is_made_on_a_runner_built_without_init():
+    """A runner built without __init__, as many runner unit tests build it,
+    still gets the warm-up generator lazily: seeded from model_config.seed,
+    on the runner's device, and kept on the instance."""
+    runner = object.__new__(TPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.model_config = SimpleNamespace(seed=7)
+
+    warmup = TPUModelRunner._get_warmup_sampling_generator(runner)
+
+    assert isinstance(warmup, torch.Generator)
+    assert warmup.initial_seed() == 7
+    assert warmup.device == runner.device
+    assert runner._warmup_sampling_generator is warmup
+    assert TPUModelRunner._warmup_sampling_generator is None
+
+
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
     monkeypatch, caplog
 ):
