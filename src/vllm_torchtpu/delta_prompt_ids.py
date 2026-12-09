@@ -165,10 +165,15 @@ class SentPrompts:
 
 class HeldPrompts:
     """Engine side: the prompts each API client numbered, until it evicts them.
-    Used only by the engine core's input thread."""
+    Used only by the engine core's input thread.
+
+    Held as tuples: a tuple of ints leaves the cyclic collector after one
+    pass, while a list stays tracked, so up to 128 held lists of 100k+ ids
+    would lengthen every explicit engine-core collection (gc_policy.py) by
+    tens of milliseconds, a pause every DP rank waits for."""
 
     def __init__(self):
-        self._held: dict[int, dict[int, list[int]]] = {}
+        self._held: dict[int, dict[int, tuple[int, ...]]] = {}
         self._rebuilt = 0
 
     def rebuild(self, request: Any) -> None:
@@ -184,12 +189,12 @@ class HeldPrompts:
             if request.extends is not None:
                 self._extend(held, request)
             if request.held_as is not None:
-                held[request.held_as] = request.prompt_token_ids
+                held[request.held_as] = tuple(request.prompt_token_ids)
         finally:
             for number in request.evict or ():
                 held.pop(number, None)
 
-    def _extend(self, held: dict[int, list[int]], request: Any) -> None:
+    def _extend(self, held: dict[int, tuple[int, ...]], request: Any) -> None:
         base = held.get(request.extends)
         shared = request.shared
         if (
@@ -202,7 +207,8 @@ class HeldPrompts:
                 f"prompt {request.extends}, which this engine core "
                 + ("does not hold" if base is None else "holds with other ids")
             )
-        ids = base[:shared]
+        ids = list(base)
+        del ids[shared:]
         ids.extend(request.prompt_token_ids)
         request.prompt_token_ids = ids
         self._rebuilt += 1

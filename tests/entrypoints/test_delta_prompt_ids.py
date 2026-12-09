@@ -101,6 +101,8 @@ def test_every_prompt_rebuilt_exactly(engines, max_prompts, sticky):
     assert t.extended > t.count // 2  # the check exercises the delta path
     for held in t.held.values():
         assert sum(len(h) for h in held._held.values()) <= max_prompts + t.count // 4
+        # Untracked by the cyclic collector (see HeldPrompts).
+        assert all(type(p) is tuple for h in held._held.values() for p in h.values())
 
 
 def test_unlinked_request_sent_as_is_and_decodes():
@@ -120,7 +122,7 @@ def test_store_out_of_step_fails_the_request():
     t.send(first, engine)
     held = t.held[engine]._held[0]
     number = next(iter(held))
-    held[number] = held[number][:-1] + [held[number][-1] + 1]
+    held[number] = held[number][:-1] + (held[number][-1] + 1,)
     with pytest.raises(ValueError, match="holds with other ids"):
         t.send(first + t.text(5) + "<|end|><|User|>" + t.text(5), engine)
     held.clear()
