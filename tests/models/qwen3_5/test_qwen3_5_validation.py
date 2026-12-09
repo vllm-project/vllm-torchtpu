@@ -442,11 +442,19 @@ def test_point_legs_host_the_reshard_store_in_process(path, monkeypatch):
                 tpu_connector._resolved_reshard_controller_address(0)
 
 
-def test_decode_legs_run_their_state_size_under_hnd():
+@pytest.mark.parametrize(
+    "page,expected",
+    [(None, {1: 2560, 8: 640}), (128, {1: 2560, 8: 640}), (256, {1: 2560, 8: 768})],
+    ids=["unset", "page128", "page256"],
+)
+def test_decode_legs_run_their_state_size_under_hnd(page, expected):
     """Validation README, "Record tree and main": under HND a decode leg's page
     holds 512 bytes per token, so p01's decode leg runs 2560 tokens (its 1280
-    is raised) and the TP8 decode legs run their 640."""
-    for point, expected in ((1, 2560), (8, 640)):
+    is raised) and the TP8 decode legs run their 640. A kernel page pinned
+    with tpu_kv_transfer rounds the block up to a multiple of it: 256 turns
+    the TP8 decode leg's 640 into 768, 20% more per block and GDN state slot,
+    and 128 keeps it."""
+    for point, want in expected.items():
         args = entries.point(entries.point_path(point))["legs"]["decode"]["serve_args"]
         block = platform_block_size(
             tp=int(_arg(args, "--tensor-parallel-size")),
@@ -458,5 +466,6 @@ def test_decode_legs_run_their_state_size_under_hnd():
                 "num_speculative_tokens"
             ],
             kv_cache_layout="LBHNC",
+            kernel_page_tokens=page,
         )
-        assert block == expected, (point, block)
+        assert block == want, (point, page, block)

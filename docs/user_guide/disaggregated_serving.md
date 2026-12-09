@@ -105,7 +105,10 @@ page outside its list and, with prefill context parallelism, a page that
 `--cp-kv-cache-interleave-size` does not divide; a prefill (`kv_producer`)
 engine with prefill context parallelism also needs the page equal to that size,
 so the engine above takes a page of 128 with `--cp-kv-cache-interleave-size 128`.
-When the prefill and decode block sizes differ
+On a hybrid model such as Qwen3.5 the platform rounds the block size up to a
+multiple of the pinned page: a page of 256 turns a 640-token TP8 decode block
+into 768 tokens, so each block and GDN state slot grows by 20%, while 128 keeps
+it. When the prefill and decode block sizes differ
 (for example 2304 and 640 tokens), the two engines page differently and every
 transfer is refused with "Layout fingerprint mismatch". Give both engines the
 same page:
