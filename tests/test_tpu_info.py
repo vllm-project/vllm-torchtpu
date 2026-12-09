@@ -37,12 +37,12 @@ def test_get_tpu_metadata_passes_timeout_and_caches_per_key(monkeypatch):
     tpu_info.get_tpu_metadata.cache_clear()
     try:
         monkeypatch.setattr(tpu_info.requests, "get", fake_get)
-        assert tpu_info.get_tpu_metadata("accelerator-type") == "v8t-16"
-        assert tpu_info.get_tpu_metadata("accelerator-type") == "v8t-16"
+        assert tpu_info.get_tpu_metadata(key="accelerator-type") == "v8t-16"
+        assert tpu_info.get_tpu_metadata(key="accelerator-type") == "v8t-16"
         assert len(calls) == 1
         assert calls[0][1]["timeout"] == 2.0
 
-        assert tpu_info.get_tpu_metadata("instance-id") == "v8t-16"
+        assert tpu_info.get_tpu_metadata(key="instance-id") == "v8t-16"
         assert len(calls) == 2
 
         tpu_info.get_tpu_metadata.cache_clear()
@@ -52,8 +52,8 @@ def test_get_tpu_metadata_passes_timeout_and_caches_per_key(monkeypatch):
             raise requests.Timeout("timed out")
 
         monkeypatch.setattr(tpu_info.requests, "get", timeout_get)
-        assert tpu_info.get_tpu_metadata("accelerator-type") is None
-        assert tpu_info.get_tpu_metadata("accelerator-type") is None
+        assert tpu_info.get_tpu_metadata(key="accelerator-type") is None
+        assert tpu_info.get_tpu_metadata(key="accelerator-type") is None
         assert len(calls) == 3
         err.assert_called_once()
     finally:

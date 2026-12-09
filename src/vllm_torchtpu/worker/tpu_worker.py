@@ -183,7 +183,13 @@ def _drop_traced_module_refs() -> None:
 
 
 def _validate_chip_version() -> None:
-    """Verify host-resolved ChipVersion matches the initialized TPU device."""
+    """Verify host-resolved ChipVersion matches the initialized TPU device.
+
+    Host-side KV cache sizing and subpage packing rely on ``get_chip_version()``,
+    whereas kernels read hardware geometry from ``pltpu.get_tpu_info()``. A
+    mismatch (for example falling back to 8-sublane TPU7x on a 16-sublane
+    TPU8t host) produces incompatible KV cache shapes.
+    """
     resolved = get_chip_version()
     actual = pltpu.get_tpu_info().chip_version
     if resolved != actual:

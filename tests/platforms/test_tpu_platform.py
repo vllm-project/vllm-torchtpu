@@ -1428,6 +1428,8 @@ class TestTpuPlatform:
         # Test ValueError on unsupported device counts
         with pytest.raises(ValueError, match="Cannot find topology for 10 devices"):
             get_tpu_multihost_topology(10, device_name="TPU v6e")
+        with pytest.raises(ValueError, match="Cannot find topology for 128 devices"):
+            get_tpu_multihost_topology(128, device_name="TPU v8t")
 
     @pytest.mark.parametrize(
         "raw_kind,expected_name",

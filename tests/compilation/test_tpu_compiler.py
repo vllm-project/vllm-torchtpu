@@ -657,28 +657,16 @@ class TestTpuCompilerCache:
             )
             assert self._sc_offload_flags() == expected
 
-    @pytest.mark.parametrize(
-        ("tpu_type", "expected_threshold"),
-        [
-            ("tpu8i-8", 201326592),
-            ("v8i-8", 201326592),
-            ("tpu8t-16", 134217728),
-            ("v8t-16", 134217728),
-        ],
-    )
-    def test_env_override_sc_offload_threshold_v8_families(
-        self, tpu_type, expected_threshold
+    @pytest.mark.parametrize("tpu_type", ["tpu8i-8", "v8i-8", "tpu8t-16", "v8t-16"])
+    def test_env_override_sc_offload_keeps_libtpu_default_on_v8_families(
+        self, tpu_type
     ):
         with patch.dict(os.environ, {"TPU_ACCELERATOR_TYPE": tpu_type}, clear=True):
             import vllm_torchtpu.env_override
 
             importlib.reload(vllm_torchtpu.env_override)
 
-            assert self._sc_offload_flags() == [
-                f"--xla_tpu_sparse_core_{op}_offload_min_size_in_bytes="
-                f"{expected_threshold}"
-                for op in ("all_reduce", "all_gather")
-            ]
+            assert self._sc_offload_flags() == []
 
     def test_env_override_fetch_tpu_type_passes_request_timeout(self, monkeypatch):
         import requests

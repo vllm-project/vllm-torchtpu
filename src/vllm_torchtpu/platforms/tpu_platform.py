@@ -104,7 +104,9 @@ logger = init_logger(__name__)
 # Every map below is keyed on the number of devices in the slice, which is
 # what world_size counts and what the slice builder sizes its worker address
 # list against. How that key relates to the topology string differs by
-# generation, so the maps cannot be merged:
+# generation, so each family uses its own map (the 3D Torus maps below are
+# built from one shared chip-mesh table, differing only in devices per chip
+# and the trailing T field):
 #
 #   - 2D Torus (v5e, v6e): one core per chip, T=1, so key == X*Y.
 #   - 3D Torus (v4, v5p): two cores per chip, but megacore presents the pair
@@ -149,6 +151,10 @@ def _build_3d_torus_topology_map(
     min_chips: int,
     max_chips: int = 256,
 ) -> dict[int, str]:
+    """Build a device-count -> topology map for a 3D Torus TPU family.
+
+    Keys are ``chips * devices_per_chip``; ``t_dim=None`` omits the trailing T field.
+    """
     suffix = f",{t_dim}" if t_dim is not None else ""
     return {
         chips * devices_per_chip: f"{xyz}{suffix}"
