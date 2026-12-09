@@ -784,18 +784,30 @@ class TestTpuPlatform:
             ),
         ],
     )
-    def test_prefers_seq_along_lane_for_spec(
+    def test_seq_along_lane_reason_for_spec(
         self, monkeypatch, overrides, tpu_type, prefers
     ):
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
         config = self._spec_layout_config(**overrides)
-        assert tpu_platform._prefers_seq_along_lane_for_spec(config) is prefers
+        expected = "verify" if prefers else None
+        assert tpu_platform._seq_along_lane_reason(config) == expected
 
-    def test_prefers_seq_along_lane_needs_speculation(self):
+    def test_seq_along_lane_reason_needs_speculation(self):
         config = self._spec_layout_config()
         config.speculative_config = None
-        assert tpu_platform._prefers_seq_along_lane_for_spec(config) is False
+        assert tpu_platform._seq_along_lane_reason(config) is None
+
+    def test_move_seq_along_lane_first_reorders_stably(self):
+        assert tpu_platform._move_seq_along_lane_first(["LBNHC", "LBHNC"]) == [
+            "LBHNC",
+            "LBNHC",
+        ]
+
+    def test_move_seq_along_lane_first_adds_nothing(self):
+        # A backend whose own `supported_kv_cache_layouts()` already dropped
+        # LBHNC (e.g. a block-major-KV filter) must not get it back.
+        assert tpu_platform._move_seq_along_lane_first(["LBNHC"]) == ["LBNHC"]
 
     @patch.dict("os.environ", {"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"})
     @patch("vllm_torchtpu.patch_registry.apply")

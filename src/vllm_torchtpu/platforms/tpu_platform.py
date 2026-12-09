@@ -722,52 +722,49 @@ def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
 _SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
 
 
-def _prefers_seq_along_lane_for_spec(vllm_config: VllmConfig) -> bool:
-    """Whether `PallasBatchedRPAAttentionBackend` should prefer SEQ_ALONG_LANE
-    (HND) pages for this speculative config when no layout is set.
+def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
+    """Why `PallasBatchedRPAAttentionBackend` should prefer SEQ_ALONG_LANE
+    (HND) pages for `vllm_config` when no layout is set, or None to leave
+    HEAD_ALONG_SUBLANE pages.
 
-    The verify forward runs batched RPA's DECODE stage with K+1 query tokens
-    per request. On HEAD_ALONG_SUBLANE pages each of those queries re-reads
-    the request's KV pages; SEQ_ALONG_LANE pages stream them once through the
-    triple-buffered KV DMA pipeline.
+    One reason so far:
+      - "verify": the speculative verify forward runs batched RPA's DECODE
+        stage with K+1 query tokens per request. On HEAD_ALONG_SUBLANE pages
+        each of those queries re-reads the request's KV pages; SEQ_ALONG_LANE
+        pages stream them once through the triple-buffered KV DMA pipeline.
 
-    Each check below keeps a config off a kernel that reads only
-    HEAD_ALONG_SUBLANE pages, off a path with its own layout rules, or off a
-    chip or method the preference has not been measured on.
+    The checks below are grouped in two parts:
+      - Hard blockers that apply no matter the reason: they keep a config off
+        a kernel that reads only HEAD_ALONG_SUBLANE pages, off a path with
+        its own layout rules, or off a chip the preference has not been
+        measured on.
+      - Checks that only matter when speculation is on: the draft's own TP
+        and head size, and the method allowlist.
     """
     from jax.experimental.pallas import tpu as pltpu
 
     from vllm_torchtpu.tpu_info import get_tpu_type, parse_chip_version
 
-    spec = vllm_config.speculative_config
     model_config = vllm_config.model_config
-    if spec is None or model_config is None:
-        return False
-    if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS or model_config.use_mla:
-        return False
+    if model_config is None or model_config.use_mla:
+        return None
     # Not get_chip_version: it falls back to TPU7x for a host it cannot identify.
     try:
         chip = parse_chip_version(get_tpu_type() or "")
     except ValueError:
-        return False
+        return None
     if chip != pltpu.ChipVersion.TPU_7X:
-        return False
+        return None
     parallel = vllm_config.parallel_config
-    tp = parallel.tensor_parallel_size
-    # A tp=1 draft runs the local RPA kernel, which takes no kv_layout. The
-    # runner binds it to a tp=1 draft under a sharded target, and the export
-    # binds it to every tp=1 draft.
-    if tp == 1 or spec.draft_tensor_parallel_size != tp:
-        return False
     # PCP streaming under HND needs an FP8 KV cache, DCP's draft kernels are
     # unmeasured on HND, and both legs of a KV connector must agree on the
     # layout; leave those to the user.
     if parallel.prefill_context_parallel_size > 1:
-        return False
+        return None
     if parallel.decode_context_parallel_size > 1:
-        return False
+        return None
     if vllm_config.kv_transfer_config is not None:
-        return False
+        return None
     # SEQ_ALONG_LANE pages need page_size % 128 == 0. The platform sizes a
     # dense model's blocks and the unified hybrid pool's in multiples of 128.
     # It takes a user --block-size as given, and a hybrid model off the unified
@@ -775,12 +772,44 @@ def _prefers_seq_along_lane_for_spec(vllm_config: VllmConfig) -> bool:
     cache_config = vllm_config.cache_config
     if cache_config.user_specified_block_size:
         if cache_config.block_size % 128:
-            return False
+            return None
     elif model_config.is_hybrid and not unified_kv_layout_enabled(vllm_config):
-        return False
-    return not any(
-        config is not None and _has_head_size_64_layer(config)
-        for config in (model_config, spec.draft_model_config)
+        return None
+    # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
+    if _has_head_size_64_layer(model_config):
+        return None
+
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return None
+    tp = parallel.tensor_parallel_size
+    # A tp=1 draft runs the local RPA kernel, which takes no kv_layout. The
+    # runner binds it to a tp=1 draft under a sharded target, and the export
+    # binds it to every tp=1 draft.
+    if tp == 1 or spec.draft_tensor_parallel_size != tp:
+        return None
+    if spec.draft_model_config is not None and _has_head_size_64_layer(
+        spec.draft_model_config
+    ):
+        return None
+    if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS:
+        return None
+    return "verify"
+
+
+def _move_seq_along_lane_first(layouts: list[str]) -> list[str]:
+    """Stably reorder `layouts` so SEQ_ALONG_LANE layout names sort first.
+
+    Never adds a name the backend did not offer, so a filter applied to the
+    list earlier (block-major KV, say) still holds.
+    """
+    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+    from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_layout
+
+    return sorted(
+        layouts,
+        key=lambda name: not is_seq_along_lane_vllm_layout(VllmKVCacheLayout[name]),
     )
 
 
@@ -1279,22 +1308,23 @@ class TpuPlatform(Platform):
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
         # An explicit VLLM_KV_CACHE_LAYOUT or a layout already on CacheConfig
-        # decides the layout; the preference only orders an open choice.
-        spec_prefers_seq_along_lane = (
+        # decides the layout; the preference only reorders an open choice.
+        seq_along_lane_reason = None
+        if (
             backend is PallasBatchedRPAAttentionBackend
             and vllm_config.cache_config.kv_cache_layout is None
             and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
-            and _prefers_seq_along_lane_for_spec(vllm_config)
-        )
+        ):
+            seq_along_lane_reason = _seq_along_lane_reason(vllm_config)
         if (
             vllm_config.model_config is not None
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
-        elif spec_prefers_seq_along_lane:
-            supported = ["LBHNC", "LBNHC"]
+        elif seq_along_lane_reason is not None:
+            supported = _move_seq_along_lane_first(supported)
         layout = resolve_kv_cache_layout(vllm_config, [supported])
-        if spec_prefers_seq_along_lane and layout is VllmKVCacheLayout.LBHNC:
+        if seq_along_lane_reason == "verify" and layout is VllmKVCacheLayout.LBHNC:
             assert vllm_config.speculative_config is not None
             logger.info_once(
                 "Speculative decoding (%s) on %s: using SEQ_ALONG_LANE (LBHNC) "
