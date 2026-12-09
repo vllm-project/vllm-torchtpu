@@ -55,8 +55,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-# Rows of the decode programs this serves (4, 8, 16, 32, 48, 64).
-MAX_ROWS = 64
+# Rows of the decode programs this serves (4, 8, 16, 32, 48, 64, 80, 96).
+MAX_ROWS = 96
 # K-slab rows and ring depth: fp8_skinny's measured config for this weight
 # ((6144, 2688) -> ("k", 1024, 3)).
 TILE_K = 1024
@@ -355,7 +355,7 @@ def fused_norm_qkva(
     ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1])``, bit for
     bit ``quantize_tensor(q_c, fp8)`` (q_b_proj's prequantized input).
 
-    ``x``/``residual``: ``[rows <= 64, hidden]`` bf16; ``ln_w`` ``[hidden]``;
+    ``x``/``residual``: ``[rows <= 96, hidden]`` bf16; ``ln_w`` ``[hidden]``;
     ``w_q``: fp8 ``[hidden, q_rank + kv_rank + rope]`` (K-major, the canonical
     flipped layout); ``w_s``: f32 ``[n_out]``; ``qa_w`` ``[q_rank]``,
     ``kva_w`` ``[kv_rank]``. ``q_c`` is ``q_a_layernorm`` of the q columns,

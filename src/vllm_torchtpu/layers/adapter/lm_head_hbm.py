@@ -12,13 +12,14 @@ Every logits path goes through `quant_method.apply` (`LogitsProcessor._apply_hea
 differs from the hidden states' dtype bypasses it with its own F.linear, unchanged.
 
 Modes (`install_lm_head_hbm`, run once after the drafter has bound its heads):
-- "all": the target's head module gets the method. An MTP draft whose shared heads
-  are that module (spec_decode/utils.py `maybe_share_lm_head`) follows.
+- "all": the target's head module gets the method (up to `MAX_M` = 96 rows). An
+  MTP draft whose shared heads are that module (spec_decode/utils.py
+  `maybe_share_lm_head`) follows.
 - "drafter": the target's head is left alone. Every draft submodule slot that holds
   the target's head is rebound to a shallow copy of it -- same parameters, same
-  weight tensor, its own `quant_method`. Draft tokens only change where a logit
-  sits within a few bf16 ulp of the top; acceptance decides, the target distribution
-  is untouched.
+  weight tensor, its own `quant_method` capped at `DEFAULT_MAX_M` (64 rows, the
+  timed range). Draft tokens only change where a logit sits within a few bf16 ulp
+  of the top; acceptance decides, the target distribution is untouched.
 The kernel's logits are not bit-identical to XLA's (see kernels/lm_head_hbm.py), so
 "all" needs an accuracy check before it ships.
 """
@@ -38,26 +39,38 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 MODES = ("", "drafter", "all")
-_OP: Any = None
+_OPS: dict[int, Any] = {}
 
 
-def get_lm_head_op() -> Any:
+def get_lm_head_op(max_m: int | None = None) -> Any:
     """The torch op `x [m, k] bf16, w [n, k] bf16 -> [m, n]` over
-    `lm_head_hbm.lm_head_logits`. Built at load: jax_op takes a Lock."""
-    global _OP
-    if _OP is None:
+    `lm_head_hbm.lm_head_logits` capped at `max_m` rows (default `MAX_M`).
+    Built at load: jax_op takes a Lock."""
+    from vllm_torchtpu.kernels import lm_head_hbm
+
+    cap = lm_head_hbm.MAX_M if max_m is None else max_m
+    if cap not in (lm_head_hbm.DEFAULT_MAX_M, lm_head_hbm.MAX_M):
+        raise ValueError(
+            f"get_lm_head_op: expected max_m in "
+            f"{(lm_head_hbm.DEFAULT_MAX_M, lm_head_hbm.MAX_M)}, got {cap}"
+        )
+    if cap not in _OPS:
         from torch_tpu._internal import pallas
 
-        from vllm_torchtpu.kernels import lm_head_hbm
-
-        op = pallas.jax_op("pallas::lm_head_hbm_logits", lm_head_hbm.lm_head_logits)
+        if cap == lm_head_hbm.DEFAULT_MAX_M:
+            op_name = "pallas::lm_head_hbm_logits"
+            fn = lm_head_hbm.lm_head_logits_default
+        else:
+            op_name = f"pallas::lm_head_hbm_logits_{cap}"
+            fn = lm_head_hbm.lm_head_logits
+        op = pallas.jax_op(op_name, fn)
         op.register_fake(
             lambda x, w: torch.empty(
                 x.shape[0], w.shape[0], dtype=x.dtype, device=x.device
             )
         )
-        _OP = op
-    return _OP
+        _OPS[cap] = op
+    return _OPS[cap]
 
 
 class HbmLmHeadMethod(UnquantizedEmbeddingMethod):
@@ -137,7 +150,12 @@ def install_lm_head_hbm(
         logger.info("TPU_LM_HEAD_HBM=%s: not installed (%s).", mode, why)
         return 0
     assert head is not None  # _refusal(None) is a reason
-    op = op if op is not None else get_lm_head_op()
+    if op is None:
+        from vllm_torchtpu.kernels import lm_head_hbm
+
+        op = get_lm_head_op(
+            lm_head_hbm.MAX_M if mode == "all" else lm_head_hbm.DEFAULT_MAX_M
+        )
     n, k = head.weight.shape
     if mode == "all":
         head.quant_method = HbmLmHeadMethod(op)

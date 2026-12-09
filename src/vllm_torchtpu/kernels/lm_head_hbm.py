@@ -35,13 +35,14 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-MAX_M = 64
+DEFAULT_MAX_M = 64  # default TPU_LM_HEAD_HBM="drafter" cap (timed up to 64 rows)
+MAX_M = 96
 TILE = 512
 NBUF = 3
 MAX_K = 8192  # ring = NBUF x TILE x k x 2 B <= 24 MiB
 SUBLANE_BF16 = 16
 LANE = 128
-VMEM_LIMIT = 32 * 1024 * 1024  # default config: ring 18.9 MB + x / out blocks <= 4.1 MB
+VMEM_LIMIT = 32 * 1024 * 1024  # default config: ring 18.9 MB + x / out blocks <= 6.1 MB
 VMEM_LIMIT_MAX = 56 * 1024 * 1024
 
 # Timing-only and fault-injection variants for the kernel's own tests and benchmark.
@@ -66,12 +67,12 @@ def vmem_need(
     return nbuf * t * k * item + 2 * m * k * item + 2 * m * n * item
 
 
-def supports(m: int, x: jax.Array, w: jax.Array) -> bool:
-    """Decode row counts (m <= MAX_M), bf16 operands, k a lane multiple <= MAX_K,
-    n a bf16 sublane-tile multiple, and the default config's VMEM within the cap (a
-    very wide vocab shard keeps XLA's dot instead of failing to compile)."""
+def supports(m: int, x: jax.Array, w: jax.Array, max_m: int = MAX_M) -> bool:
+    """Decode row counts (m <= min(max_m, MAX_M)), bf16 operands, k a lane multiple
+    <= MAX_K, n a bf16 sublane-tile multiple, and the default config's VMEM within
+    the cap (a very wide vocab shard keeps XLA's dot instead of failing to compile)."""
     return (
-        1 <= m <= MAX_M
+        1 <= m <= min(max_m, MAX_M)
         and x.ndim == 2
         and w.ndim == 2
         and x.shape[0] == m
@@ -209,9 +210,14 @@ def lm_head_hbm(
     return _call_hbm_pinned(_build(m, k, n, x.dtype, t, nbuf, _variant), x, w)
 
 
-def lm_head_logits(x: jax.Array, w: jax.Array) -> jax.Array:
+def lm_head_logits(x: jax.Array, w: jax.Array, *, max_m: int = MAX_M) -> jax.Array:
     """`F.linear(x, w)` for a bias-free bf16 LM head: the HBM-streaming kernel at decode
-    row counts, XLA's dot otherwise (unchanged arithmetic)."""
-    if supports(x.shape[0], x, w):
+    row counts up to `max_m`, XLA's dot otherwise (unchanged arithmetic)."""
+    if supports(x.shape[0], x, w, max_m=max_m):
         return lm_head_hbm(x, w)
     return jax.lax.dot_general(x, w, (((1,), (1,)), ((), ())))
+
+
+def lm_head_logits_default(x: jax.Array, w: jax.Array) -> jax.Array:
+    """`lm_head_logits` capped at `DEFAULT_MAX_M` (64 rows) for default drafter mode."""
+    return lm_head_logits(x, w, max_m=DEFAULT_MAX_M)
