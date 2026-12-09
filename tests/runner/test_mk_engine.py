@@ -4877,14 +4877,32 @@ def test_partial_buckets_takes_a_declaration_of_each_buckets_key(tmp_path, monke
         mk_engine.envs, "TPU_MK_PROGRAM_CONFIG", str(tmp_path / "c{rows}.json")
     )
     monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "16:aaa")
-    assert mk_engine.partial_buckets([16])
+    assert mk_engine.partial_buckets([16]) == {16: True}
     # another key for the bucket, a bucket without a declaration, no key named
     monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "16:bbb")
-    assert not mk_engine.partial_buckets([16])
+    assert mk_engine.partial_buckets([16]) == {16: False}
     monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "16:aaa,32:ccc")
-    assert not mk_engine.partial_buckets([16, 32])
+    assert mk_engine.partial_buckets([16, 32]) == {16: True, 32: False}
     monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "")
-    assert not mk_engine.partial_buckets([16])
+    assert mk_engine.partial_buckets([16]) == {16: False}
+    # a declaration limited to the live counts its read-back passed
+    (tmp_path / "c32.partial.json").write_text(
+        json.dumps(
+            {"partial_buckets": True, "keys": ["32:ccc"], "live": {"32:ccc": [2, 4]}}
+        )
+    )
+    monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "16:aaa,32:ccc")
+    assert mk_engine.partial_buckets([16, 32]) == {16: True, 32: frozenset({2, 4})}
+
+
+@pytest.mark.parametrize(
+    "live, want", [(4, "mk"), (2, "mk"), (3, "partial_bucket"), (8, "mk")]
+)
+def test_a_declaration_limited_to_live_counts_admits_only_those(live, want):
+    d = classify(
+        verify(live), buckets=[32], runner_rows=32, partial={32: frozenset({2, 4})}
+    )
+    assert d.reason == want
 
 
 def test_hbm_phases_record_each_compose_phase_and_restart_the_peaks(monkeypatch):

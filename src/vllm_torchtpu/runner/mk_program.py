@@ -1062,6 +1062,21 @@ class ProgramOp:
             return f"{len(backbone.layers)} decoder layers, the program is built for 78"
         return None
 
+    def moe_form_check(self, backbone: torch.nn.Module, cfg: dict) -> None:
+        """Refuses an engine whose expert layers are not laid in the expert
+        layout the key's config states (mk_moe_form)."""
+        from vllm_torchtpu.runner import mk_moe_form as MF
+
+        built = MF.built_form(backbone)
+        if built is None:
+            self.info["moe_form"] = "no expert layer states its MoE layout"
+            return
+        key = MF.key_form(cfg, self.config_path)
+        why = MF.refusal(key, self.config_path, built, "the expert layers it built")
+        if why:
+            raise ValueError(why)
+        self.info["moe_form"] = f"EP {key[0]} x TP {key[1]}"
+
     # ------------------------------------------------------------- bind
 
     def bind(self, backbone, caches, *, runner, geometry=None, cols=None) -> None:
@@ -1079,6 +1094,7 @@ class ProgramOp:
 
         with open(self.config_path) as f:
             cfg = json.load(f)
+        self.moe_form_check(backbone, cfg)
         # The build targets the libtpu this process runs (bottomup.core.libtpu_caps).
         from importlib.metadata import version
 
@@ -1818,6 +1834,7 @@ class CutOp(ProgramOp):
         MS = importlib.import_module("bottomup.compose.mk_serve")
         with open(self.config_path) as f:
             cfg = json.load(f)
+        self.moe_form_check(backbone, cfg)
         from importlib.metadata import version
 
         cfg.setdefault("libtpu", version("libtpu"))
@@ -3790,6 +3807,11 @@ class CutOp(ProgramOp):
             # (the row-mixing sites the step's trace emitted, the builder's manifest:
             # GLM Ruling 438.3)
             self.export_side["mixsites"] = rec
+        if hasattr(sv, "beside") and sv.beside():
+            # (each call laid beside a part and the rows of the buffer both
+            # touch: the order check counts such a pair as ordered only where
+            # their rows are disjoint)
+            self.export_side["beside"] = sv.beside()
         self._mixsites_lines(name, rec)
         if folder and self.rank == 0:
             try:
