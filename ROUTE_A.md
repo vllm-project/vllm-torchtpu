@@ -38,3 +38,22 @@ decode of j-83aa632f pulls KV through its identity path with no decode change.
 
 Pending: the c54 replay of `j-9a4a6058` runs after the gate.
 Baseline `j-83aa632f`: 1.585 req/s, TTFT mean 8.06 s / p90 11.72 s, TPOT 10.1 ms.
+
+## Pending runs (status at 2026-12-09 00:28 UTC)
+
+| Job | Cluster | Config | Measures | Status |
+| --- | --- | --- | --- | --- |
+| `j-9a4a6058-74f8-4728-b1fb` | shared-capacity-cdk | this branch @`e2a5af6`, c54, 400 GiB offload, gate non-strict | Route A c54 throughput, TTFT and TPOT against `j-83aa632f` (the first run whose gate passed) | Running: gate passed 23:49, replay to about 00:55 |
+| `j-dabcd6e2-34c7-47c1-87b5` | shared-capacity-gsc | same as above, gsc weight loading | Second sample of the same config: run-to-run noise for the comparison | Running: servers up after 3 node evictions, gate not yet read |
+| `j-d72c8cd4-1404-423f-9fed` | inference-test | same as above | Third copy, submitted before the other two got capacity | Queued: redundant if either run above finishes |
+| `j-63c95ba0-fccc-41eb-bf32` | inference-test | `639519b` only, `USE_MOE_SPARSE_CORE=0`, strict gate, short replay | The staging-leak fix on its own, without the counting-sort fix | Running after 2 restarts (prefill failed twice) |
+
+Related prefill-only measurements (no decode), c54, same PP4 prefill as `j-e3baf156`:
+
+| Job | Config | Input tok/s/chip | Note |
+| --- | --- | --- | --- |
+| `j-e3baf156-a7c9-43f7-907b` | original code | 99,831 | long prompts corrupted (before `e2a5af6`) |
+| `j-5a67b81b-fc48-4173-8d12` | `USE_MOE_SPARSE_CORE=0` | 97,091 | correct; the workaround costs about 2.7%, within run-to-run spread |
+
+Still to measure: the cost of the `e2a5af6` argsort fallback at the 4096-token bucket
+(queued kernel timing `j-986a5c96`), and a prefill-only rerun of the best PP4 config on `e2a5af6`.
