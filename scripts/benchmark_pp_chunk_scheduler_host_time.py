@@ -26,10 +26,13 @@ cache at its start or its end. On each of 20 steps it times what the
 scheduler runs before vLLM's own waiting loop: the waiting-queue sort, the
 warmest-first promotion and the pending-work estimate of the step limit.
 It then times the local prefix-hit lookup (``_get_local_prefix_cache_hit``)
-of the first ``--examined`` waiting requests (8 by default), the requests
-vLLM's waiting loop looks at first; the loop stops earlier when the step's
-token budget runs out and looks at more when requests are deferred. vLLM's
-waiting loop is not timed otherwise. Between steps it caches a new prefix,
+of the first ``--examined`` waiting requests (8 by default). vLLM's waiting
+loop reads ``kv_holding_waiting`` (requests holding KV blocks, such as async
+loads) before ``waiting``, and the promotion returns that queue when it is
+not empty; the benchmark leaves it empty, so these are the requests the loop
+looks at first. The loop stops earlier when the step's token budget runs out
+and looks at more when requests are deferred. vLLM's waiting loop is not
+timed otherwise. Between steps it caches a new prefix,
 so the prefix-hit memo works under cache changes.
 
 Configurations: ``main`` (no option), ``quadratic`` (``quadratic_cost``),
@@ -321,18 +324,14 @@ def _seed_host_tier(host: _HostTier, cached: list[tuple[str, list[int]]]) -> Non
 class _DivergentHitConnector:
     """Stands in for the TPUMultiConnector of a prefill leg that sets
     producer_divergent_hits: it reports divergent local hybrid hits, and the
-    Raiden offloading child's scheduler side resolves them. It also offers
-    that side's other scheduler hooks, which the multi-connector forwards,
-    where this tree has them. It counts the resolutions."""
+    Raiden offloading child's scheduler side resolves them. It counts the
+    resolutions."""
 
     supports_divergent_local_hybrid_hits = True
 
     def __init__(self, offload: TPURaidenOffloadingScheduler):
         self.offload = offload
         self.resolutions = 0
-        for hook in ("poll_and_complete_transfers", "estimate_external_hit_tokens"):
-            if hasattr(offload, hook):
-                setattr(self, hook, getattr(offload, hook))
 
     def resolve_divergent_local_hit_tokens(
         self, request, num_local: int, num_reconciled: int, block_size: int
@@ -485,8 +484,11 @@ def run(name: str, waiting: int, steps: int, examined: int = 8) -> dict:
         t2 = time.perf_counter()
         scheduler._pending_step_limit()
         t3 = time.perf_counter()
-        # The local prefix-hit lookup of the requests vLLM's waiting loop
-        # looks at first; in divergent, with the resolver.
+        # The local prefix-hit lookup of the first waiting requests; in
+        # divergent, with the resolver. vLLM's waiting loop reads
+        # kv_holding_waiting first, which the promotion returns when it is
+        # not empty; it stays empty here, so these are the requests the loop
+        # looks at first.
         resolutions = connector.resolutions if connector else 0
         lookups = host.lookups if host else 0
         t4 = time.perf_counter()

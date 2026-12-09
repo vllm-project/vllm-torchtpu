@@ -866,15 +866,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
         The pipeline chunk scheduler's local-hit lookup
         (``TpuPipelineChunkScheduler._get_local_prefix_cache_hit``) asks this
-        when the connector reports divergent local hybrid hits."""
+        when the connector reports divergent local hybrid hits. A request
+        vLLM did not register raises KeyError, as upstream's hook does."""
         if request.skip_reading_prefix_cache:
             return None
-        req_status = self._req_status.get(request.request_id)
-        if req_status is None:
-            self.on_new_request(request)
-            req_status = self._req_status.get(request.request_id)
-        if req_status is None:
-            return None
+        # vLLM's add_request registered the request (on_new_request), as
+        # upstream's get_num_new_matched_tokens relies on.
+        req_status = self._req_status[request.request_id]
         if req_status.transfer_jobs:
             return (num_local // block_size) * block_size
         # The local-hit lookup can run before the step's first connector hook
@@ -918,10 +916,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # that ends higher is also a hit from the probe one block up, which
         # ran first and found none. The bound is one block plus the token
         # that upstream's _lookup_complete_chunks takes off for the
-        # recurrent groups (one-chunk windows). Without it, each probe
-        # looks up every chunk to the first miss: O(N^2) lookups for N
-        # blocks between the two hits. A store still in flight past a
-        # probe's block no longer makes that probe answer "wait"; the hook,
+        # recurrent groups (one-chunk windows). Under EAGLE/MTP it still
+        # covers the block: upstream widens the draft group's query by the
+        # chunk it pops after applying the bound, and bounds a partial
+        # tail's boundary, not its proof key past it. Without the bound,
+        # each probe looks up every chunk to the first miss: O(N^2) lookups
+        # for N blocks between the two hits. A store still in flight past a
+        # probe's block does not make that probe answer "wait"; the hook,
         # asked at the answer, still waits for it when it reaches it.
         # With the bound, a hit a probe finds ends within one block of its
         # base, and the answer is that base: get_num_new_matched_tokens

@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_torchtpu.core import pp_chunk_scheduler, pp_scheduler_options
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
     DivergentHitResolver,
     ExternalHitEstimator,
@@ -47,9 +48,6 @@ def _check_divergent_hit_resolution(vllm_config) -> None:
     when the host tier misses there, it recomputes the blocks between the
     two hits, including those the host tier holds.
     """
-    # Deferred: the scheduler module is heavy and only this check needs it.
-    from vllm_torchtpu.core import pp_chunk_scheduler, pp_scheduler_options
-
     if not pp_chunk_scheduler.uses_dynamic_chunks(vllm_config):
         runs = "does not run the pipeline chunk scheduler"
     elif not pp_scheduler_options.get(vllm_config).prefix_aware:

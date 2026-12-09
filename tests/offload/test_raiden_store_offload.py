@@ -5928,7 +5928,12 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
         init_none_hash(sha256)
         self.store = FakeKVCacheStore()
 
-    def _scheduler(self, **options):
+    def _scheduler(self, *, eagle_margin=None, **options):
+        """The scheduler with connector ``options``. ``eagle_margin`` (one
+        hash or one block) turns on EAGLE/MTP: vLLM marks the KV cache group
+        that holds the draft's attention layer, as an MTP layer shares the
+        target's attention group, and the margin follows the hit alignment
+        (one hash under hash-unit hits, else one block)."""
         import torch
         from vllm.v1.kv_cache_interface import (
             FullAttentionSpec,
@@ -5940,6 +5945,7 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
 
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
+        eagle = eagle_margin is not None
         manager = make_manager(self.store)
         attn = FullAttentionSpec(
             block_size=self.BLOCK, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
@@ -5954,9 +5960,12 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
             num_blocks=64,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["attn"], attn),
+                KVCacheGroupSpec(["attn"], attn, is_eagle_group=eagle),
                 KVCacheGroupSpec(["gdn"], mamba),
             ],
+            cache_hit_alignment_tokens=(
+                self.HASH if eagle_margin == self.HASH else None
+            ),
         )
         spec = SimpleNamespace(
             config=SimpleNamespace(
@@ -5987,13 +5996,16 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
             cache_config=SimpleNamespace(
                 prefix_cache_retention_interval=None, enable_prefix_caching=True
             ),
-            speculative_config=None,
+            speculative_config=(
+                SimpleNamespace(use_eagle_block_drop=lambda: True) if eagle else None
+            ),
             parallel_config=SimpleNamespace(
                 world_size=2, decode_context_parallel_size=1
             ),
         )
         sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
         self.assertTrue(sched.config.supports_partial_tail)
+        self.assertEqual(sched._max_eagle_proof_margin, eagle_margin or 0)
         return sched
 
     def _request(self, req_id="req"):
@@ -6077,6 +6089,30 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                 try:
                     with self.assertRaises(KeyError):
                         sched.get_num_new_matched_tokens(stray, local_hit)
+                    self.assertIs(sched._step_region, region)
+                    self.assertNotIn("stray", sched._req_status)
+                finally:
+                    sched._release_step()
+
+    def test_the_resolver_reads_the_request_vllm_registered(self):
+        """The divergent-hit resolver runs in schedule()'s waiting loop, just
+        before upstream's hook, and reads the request's status directly as
+        that hook does: a request nobody registered raises KeyError and stays
+        unregistered, before and after an earlier request's hook opened the
+        step region, which stays open. Registering it here would run
+        upstream's on_new_request, which releases that region."""
+        for region_open in (False, True):
+            with self.subTest(step_region_open=region_open):
+                sched, _ = self._resolver()
+                if region_open:
+                    sched._acquire_step()
+                region = sched._step_region
+                stray = self._request("stray")
+                try:
+                    with self.assertRaises(KeyError):
+                        sched.resolve_divergent_local_hit_tokens(
+                            stray, 4 * self.BLOCK, self.BLOCK, self.BLOCK
+                        )
                     self.assertIs(sched._step_region, region)
                     self.assertNotIn("stray", sched._req_status)
                 finally:
@@ -6372,6 +6408,77 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
         answer, probes = self._resolve(sched, request, 80, 16)
         self.assertEqual(answer, 48)
         self.assertEqual([p[0] for p in probes], [80, 64, 48])
+
+    def test_with_an_eagle_group_a_bounded_probe_finds_its_blocks_hits(self):
+        """With EAGLE/MTP on, upstream's lookup confirms the draft group's
+        chunk only with the chunk after it, which it then pops, and keys
+        that group's partial tail at the proof position, one hash or one
+        block past the boundary. A probe bounded at one block plus one token
+        finds what the unbounded lookup finds from its base: the block's
+        full hit, which needs the next chunk, and each partial tail inside
+        the block. Without the next chunk, neither finds the block."""
+        A, M, B = self.ATTN, self.MAMBA, self.BLOCK
+        for margin in (self.HASH, self.BLOCK):
+            for base in (B, 2 * B, 3 * B):
+                end = base + B
+                block = [(A, end), (M, end)]
+                layouts = [
+                    # (case, seeded keys [(group, boundary)], hit)
+                    ("the block and the next chunk", [*block, (A, end + B)], B),
+                    ("the block alone", block, 0),
+                ]
+                for k in range(self.HASH, B, self.HASH):
+                    # The draft group keys a partial tail at its proof position.
+                    tail = [(A, base + k + margin), (M, base + k)]
+                    layouts.append((f"a partial tail at {base + k}", tail, k))
+                for case, seeds, hit in layouts:
+                    with self.subTest(case, eagle_margin=margin, base=base):
+                        sched, request = self._resolver(eagle_margin=margin)
+                        for group, boundary in seeds:
+                            self._seed_keys(request, (group,), boundary)
+                        req_status = sched._req_status["req"]
+                        req_status.update_offload_keys()
+                        with sched._manager_locked():
+                            bounded = sched._quiet_lookup(req_status, base, B + 1)
+                            unbounded = sched._quiet_lookup(req_status, base)
+                        self.assertEqual((bounded, unbounded), (hit, hit))
+
+    def test_with_an_eagle_group_the_hook_loads_at_the_resolvers_answer(self):
+        """The host tier holds attention chunks 1 to 3 and the recurrent
+        state at 64, with EAGLE/MTP on. The probe one block back finds that
+        block only with attention chunk 4 there too, which upstream's lookup
+        pops: with it, the bounded probe finds the block and the resolver
+        answers 48, where upstream's hook loads the block; without it, no
+        probe finds a hit and the resolver keeps the reconciled hit."""
+        A, M, B = self.ATTN, self.MAMBA, self.BLOCK + 1
+        cases = (
+            # (attention chunks seeded up to, answer, probes [(base, bound)],
+            #  the hook at the answer)
+            (80, 48, [(64, None), (48, B)], (16, True)),
+            (64, None, [(64, None), (48, B), (32, B), (16, B)], None),
+        )
+        for margin in (self.HASH, self.BLOCK):
+            for last, answer, probes, hook in cases:
+                for recency in (False, True):
+                    with self.subTest(
+                        eagle_margin=margin,
+                        attention_to=last,
+                        host_tier_recency=recency,
+                    ):
+                        sched, request = self._resolver(
+                            eagle_margin=margin, host_tier_recency=recency
+                        )
+                        self._seed_keys(request, (A,), *range(32, last + 1, self.BLOCK))
+                        self._seed_keys(request, (M,), 64)
+                        got, seen = self._resolve(sched, request, 64, 16)
+                        self.assertEqual(got, answer)
+                        self.assertEqual([p[:2] for p in seen], probes)
+                        if answer is None:
+                            continue
+                        self.assertEqual(
+                            sched.get_num_new_matched_tokens(request, answer), hook
+                        )
+                        sched._release_step()
 
 
 if __name__ == "__main__":
