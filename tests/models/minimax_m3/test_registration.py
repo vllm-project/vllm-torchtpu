@@ -15,6 +15,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
@@ -34,6 +35,11 @@ from vllm_torchtpu.models.minimax_m3.experimental.model import (
 from vllm_torchtpu.models.minimax_m3.experimental.quant import MiniMaxM3QuantConfig
 from vllm_torchtpu.runner import model_adapters
 
+# register() needs `vllm_torchtpu.kv_cache_dtypes` (#3126).
+pytest.importorskip(
+    "vllm_torchtpu.kv_cache_dtypes", reason="needs kv_cache_dtypes from #3126"
+)
+
 
 def _register() -> None:
     """Plugin load, then the directory's own register() (MODEL_DIRECTORIES may
@@ -42,6 +48,9 @@ def _register() -> None:
     minimax_m3.register()
 
 
+@pytest.mark.skipif(
+    not hasattr(model_adapters, "_SETUPS"), reason="needs ModelHooks from #3566"
+)
 def test_minimax_m3_is_registered() -> None:
     _register()
     for arch in (

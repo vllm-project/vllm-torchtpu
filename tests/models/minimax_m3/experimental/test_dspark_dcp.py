@@ -54,6 +54,13 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.runner import kv_cache_manager
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
+# The DSpark draft's replicated DCP KV (kv_replicated_over_dcp,
+# dcp_replicated_page_tokens) comes from #3130.
+needs_3130 = pytest.mark.skipif(
+    not hasattr(kv_cache_manager, "dcp_replicated_page_tokens"),
+    reason="needs replicated DSpark DCP KV from #3130",
+)
+
 MAX_MODEL_LEN = 262144
 BLOCK = 128
 HEAD_DIM = 128
@@ -97,6 +104,7 @@ def _draft_layer(replicated: bool) -> Attention:
     return layer
 
 
+@needs_3130
 @pytest.mark.parametrize(
     "dcp,replicated,tokens", [(1, True, BLOCK), (2, False, BLOCK), (2, True, 256)]
 )
@@ -109,6 +117,7 @@ def test_page_tokens(dcp, replicated, tokens):
     assert page_tokens(object(), BLOCK, vllm_config) == BLOCK
 
 
+@needs_3130
 @pytest.mark.parametrize("replicated", [False, True])
 def test_replicated_impl_skips_the_dcp_kernels(monkeypatch, replicated):
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -195,6 +204,7 @@ def _specs(monkeypatch, dcp: int, replicated: bool, hma_disabled: bool = True):
     return manager.get_kv_cache_spec()
 
 
+@needs_3130
 @pytest.mark.parametrize("dcp", [2, 4])
 def test_draft_spec_groups_with_the_sharded_target(monkeypatch, dcp):
     specs = _specs(monkeypatch, dcp, replicated=True)
@@ -233,6 +243,7 @@ def test_draft_spec_groups_with_the_sharded_target(monkeypatch, dcp):
     )
 
 
+@needs_3130
 def test_replicated_draft_needs_the_unified_group(monkeypatch):
     with pytest.raises(NotImplementedError, match="hybrid"):
         _specs(monkeypatch, 2, replicated=True, hma_disabled=False)

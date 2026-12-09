@@ -23,9 +23,7 @@ import torch
 from vllm import SamplingParams
 
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import CANDIDATE_BLOCK
-from vllm_torchtpu.models.minimax_m3.experimental import runner as tpu_runner
 from vllm_torchtpu.models.minimax_m3.experimental import settings
-from vllm_torchtpu.models.minimax_m3.experimental.runner import MiniMaxM3Hooks
 from vllm_torchtpu.models.minimax_m3.experimental.runner_ops import (
     SAMPLER_VARIANTS,
     default_sampler_variant,
@@ -33,6 +31,14 @@ from vllm_torchtpu.models.minimax_m3.experimental.runner_ops import (
 )
 from vllm_torchtpu.models.minimax_m3.experimental.sample import rejection_sampler as rs
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+# The runner module needs `ModelHooks` (#3566); skip on a base without it.
+tpu_runner = pytest.importorskip(
+    "vllm_torchtpu.models.minimax_m3.experimental.runner",
+    reason="needs ModelHooks from #3566",
+    exc_type=ImportError,
+)
+MiniMaxM3Hooks = tpu_runner.MiniMaxM3Hooks
 
 ENV = "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS"
 K = 3
