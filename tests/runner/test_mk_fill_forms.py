@@ -389,3 +389,55 @@ def test_tables_check_and_permute_take_no_gather_scatter_or_cumsum():
         if op.endswith(GATHERS) or "cumsum" in op or any(s in op for s in SCATTERS)
     ]
     assert not bad, bad
+
+
+def test_the_step_and_share_trig_rows_come_from_one_rotary_gather():
+    """The rows of the DSA kinds' shares are read from the rotary cache in the
+    step's own gather, at their rows' positions, not gathered again from the
+    step's trig (two gathers a kind, each an op of its own)."""
+    rot = [
+        (op, shp)
+        for op, shp, dt, _ins in fill_ops()
+        if op.endswith(GATHERS) and dt in (torch.bfloat16, torch.float32)
+    ]
+    assert len(rot) == 1, rot
+
+
+def test_read_only_kinds_share_their_identical_operands_and_others_do_not():
+    """With every operand read-only by the writes record, the kinds' S1b
+    operands, index destinations and page write tables that take the same
+    words are one tensor each, with the same words as the plain form; an
+    operand the record leaves writable keeps a tensor of its own."""
+    rows, member = 32, 2
+    rng = np.random.default_rng(21)
+    seq, qsl, bt, pos, ids, n_live = step_inputs(rng, rows)
+    g = geometry(member)
+    spec = spec_for(rows, member, False)
+    lens = lens_for(spec)
+    tabs = MT.fill_tables(
+        seq, qsl, bt, rows, g, MT.member_operand(g, torch.device("cpu"))
+    )
+    tabs["stamp"] = torch.tensor([9], dtype=torch.int32)
+    cos_sin = torch.zeros((CAP // 2, 128), dtype=torch.bfloat16)
+    rank = MP.rank_operand(spec, 0, torch.device("cpu"))
+    plain = PL.fill(spec, tabs, lens, cos_sin, 2, rank)
+    names = set(plain)
+    every = MP.fill(spec, tabs, lens, cos_sin, 2, rank, read_only=frozenset(names))
+    same(every, plain, "read-only fill")
+    assert every["mla_t0_s1bpt"] is every["mla_t1_s1bpt"] is every["mla_t2_s1bpt"]
+    assert every["dsai_t0_idst"] is every["dsai_t2_idst"]
+    assert every["nl_t0tok"] is every["nl_t2tok"]
+    some = MP.fill(
+        spec,
+        tabs,
+        lens,
+        cos_sin,
+        2,
+        rank,
+        read_only=frozenset(names - {"mla_t1_s1bown", "dsai_t2_idst"}),
+    )
+    assert some["mla_t1_s1bpt"] is not some["mla_t0_s1bpt"]
+    assert some["mla_t0_s1bpt"] is some["mla_t2_s1bpt"]
+    assert some["dsai_t2_idst"] is not some["dsai_t0_idst"]
+    none = MP.fill(spec, tabs, lens, cos_sin, 2, rank)
+    assert none["mla_t0_s1bpt"] is not none["mla_t1_s1bpt"]

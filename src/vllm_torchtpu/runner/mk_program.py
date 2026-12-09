@@ -49,6 +49,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -729,6 +730,7 @@ def fill(
     pack: int = 1,
     rank: torch.Tensor | None = None,
     trig_rows: int | None = None,
+    read_only: frozenset[str] = frozenset(),
 ) -> dict[str, torch.Tensor]:
     """One rank's step tables and step operands of the program, as torch ops
     on the device, from the adapter's tables (`mk_tables.fill_tables`: the
@@ -743,6 +745,11 @@ def fill(
     `rank` the rank's operand (`rank_operand`), from which the fill takes the
     rank's member and shares, so that the graph is the same on every rank.
     Without it the fill lays one from the spec.
+    `read_only` the operands the module never writes (by its writes record,
+    mk_alias.operand_writes): kinds whose such operands take the same words
+    (the page write tables, the S1b operands, the index destinations) are
+    laid one tensor, one output of the step's front piece where each was an
+    output of its own with a copy.
     The forms are those of the builder's host tables
     (bottomup/compose/decode_mla.py `dsa_tables`, `dsa_share`, `step_trig`,
     `grid_ptab`; bottomup/templates/qsa_step.py `build_dsa`).
@@ -796,16 +803,37 @@ def fill(
         # as int64).
         return torch.full((), int(x), dtype=i32, device=dev)
 
-    def scal(**kw) -> torch.Tensor:
-        return MT.word_vector(
-            8, [(sl[k] if k in sl else spec[k], x) for k, x in kw.items()], dev
-        )
+    # The step's scalar tables (8 words each) are laid at the end as the rows
+    # of one table, a select a word over one iota: one fused op where a
+    # vector a table is an op of its own.
+    word_rows: list[tuple[str, list[tuple[int, torch.Tensor]]]] = []
+
+    def words(name: str, ws: list[tuple[int, torch.Tensor]]) -> None:
+        word_rows.append((name, ws))
+
+    def scal(name: str, **kw) -> None:
+        words(name, [(sl[k] if k in sl else spec[k], x) for k, x in kw.items()])
+
+    laid: dict[tuple, Any] = {}
+
+    def once(key: tuple, names: Sequence[str], make: Callable[[], Any]) -> Any:
+        # The words `make` lays for operands `names`, laid once for every set
+        # of read-only operands that takes them under `key`.
+        if not all(n in read_only for n in names):
+            return make()
+        if key not in laid:
+            laid[key] = make()
+        return laid[key]
 
     for p in spec["nl"]:
         for k in ("n", "tok", "row", "ru", "rl", "rr", "iu", "il", "ir"):
             name = f"{p}{k}"
             if name in lens:
-                out[name] = pad(name, tables[f"nl{k}"])
+                out[name] = once(
+                    ("nl", k, lens[name]),
+                    [name],
+                    lambda name=name, k=k: pad(name, tables[f"nl{k}"]),
+                )
     # The own-token patch of the kinds whose page write patches the gathered
     # buffer: its tables, and its counts in words 3-5 of the write's counts.
     nln_patch = None
@@ -820,7 +848,7 @@ def fill(
         assert nln_patch is not None
         out[f"{p}n"] = pad(f"{p}n", nln_patch)
     for name in spec["gscal"]:
-        out[name] = pad(name, MT.word_vector(8, [(spec["gscal_nreq"], n_live)], dev))
+        words(name, [(spec["gscal_nreq"], n_live)])
     # The row quarantine's live rows (word 0): the step's live row count over
     # every rank, the same on each, by which the kernel masks its flag bits
     # (bit i of a rank's row counts only while shard_row0 + i < it); word 1:
@@ -834,22 +862,42 @@ def fill(
                 f"step table {name!r}: the row quarantine's table takes the "
                 "call's stamp (tables['stamp']), and this step has none"
             )
-        out[name] = pad(
-            name,
-            MT.word_vector(
-                8, [(0, tables["live"][0:1]), (1, tables["stamp"][0:1])], dev
-            ),
-        )
+        words(name, [(0, tables["live"][0:1]), (1, tables["stamp"][0:1])])
 
-    # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0.
-    pos = torch.clamp(tables["row_pos"], max=cap - 1).long()
-    cs = rotary_rows(cos_sin, pos, pack).float()
+    # Each DSA kind's share of the step's requests: its first request q0 and
+    # its live requests nq.
+    shares = []
+    for k_dsa, d in enumerate(spec["dsa"].values()):
+        ireq = d["ireq"]
+        share_pos = rank[2 + k_dsa : 3 + k_dsa]
+        if bounds is not None and d["picks"] and ireq < spec["reqs"]:
+            nb = bounds.shape[0]
+            q0 = bounds[torch.clamp(share_pos, 0, nb - 2).long()]
+            nq = torch.clamp(
+                bounds[torch.clamp(share_pos + 1, 1, nb - 1).long()] - q0, 0, ireq
+            )
+        else:
+            q0 = share_pos * ireq
+            nq = torch.clamp(n_live - q0, 0, ireq)
+        shares.append((share_pos, q0, nq))
+
+    # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0. The
+    # rows of each DSA kind's share (rows q0 T onward of the step's) are read
+    # from the cache in the same gather, at those rows' positions.
+    pos = torch.clamp(tables["row_pos"].to(i32), max=cap - 1)
+    rows = pos.shape[0]
+    share_src = []
+    for (_sp, q0, _nq), d in zip(shares, spec["dsa"].values()):
+        src = q0 * T + torch.arange(d["ireq"] * T, device=dev, dtype=i32)
+        share_src.append((src < rows, torch.clamp(src, 0, rows - 1)))
+    pos_all = torch.cat([pos] + [MT.take(pos, src) for _inb, src in share_src])
+    cs = rotary_rows(cos_sin, pos_all.long(), pack).float()
     h = cs.shape[1] // 2
     cos, sin = cs[:, :h], cs[:, h:]
-    rows = pos.shape[0]
-    one = torch.ones((rows, 128 - 2 * h), dtype=torch.float32, device=dev)
-    C = torch.cat([cos, cos, one], dim=1).to(torch.bfloat16)
-    S = torch.cat([-sin, sin, torch.zeros_like(one)], dim=1).to(torch.bfloat16)
+    one = torch.ones((cs.shape[0], 128 - 2 * h), dtype=torch.float32, device=dev)
+    C_all = torch.cat([cos, cos, one], dim=1).to(torch.bfloat16)
+    S_all = torch.cat([-sin, sin, torch.zeros_like(one)], dim=1).to(torch.bfloat16)
+    C, S = C_all[:rows], S_all[:rows]
     # (The kinds' trig at the rows the program declares, `trig_rows`: a bucket
     # under the program's row tile takes nought rows past its own, one C and
     # one S for every kind.)
@@ -871,19 +919,11 @@ def fill(
     for c in spec["trig"]:
         out[f"mla_{c}_gptab"] = gptab
 
+    first_share = rows
     for k_dsa, (c, d) in enumerate(spec["dsa"].items()):
         ireq, ct_cap, cap, kg = d["ireq"], d["ct_cap"], d["itiles_cap"], d["kg"]
         pieces = kg // d["cpage"]
-        share_pos = rank[2 + k_dsa : 3 + k_dsa]
-        if bounds is not None and d["picks"] and ireq < spec["reqs"]:
-            nb = bounds.shape[0]
-            q0 = bounds[torch.clamp(share_pos, 0, nb - 2).long()]
-            nq = torch.clamp(
-                bounds[torch.clamp(share_pos + 1, 1, nb - 1).long()] - q0, 0, ireq
-            )
-        else:
-            q0 = share_pos * ireq
-            nq = torch.clamp(n_live - q0, 0, ireq)
+        share_pos, q0, nq = shares[k_dsa]
         j = torch.arange(ireq, device=dev, dtype=i32)
         q = q0 + j
         valid = j < nq
@@ -945,16 +985,14 @@ def fill(
         out[f"{pi_}_itile"] = pad(f"{pi_}_itile", itile)
         out[f"{pi_}_pgt"] = pad(f"{pi_}_pgt", pg)
         rows_n = nq * T
-        out[f"{pi_}_scal"] = pad(
+        scal(
             f"{pi_}_scal",
-            scal(
-                S_RANK=mem,
-                S_WORLD=const(world),
-                S_NREQ=nq,
-                S_NITILES=ntiles,
-                S_ROWS=rows_n,
-                share_row0=q0 * T,
-            ),
+            S_RANK=mem,
+            S_WORLD=const(world),
+            S_NREQ=nq,
+            S_NITILES=ntiles,
+            S_ROWS=rows_n,
+            share_row0=q0 * T,
         )
         base = dict(
             S_RANK=mem,
@@ -964,17 +1002,17 @@ def fill(
         if d["a2a"]:
             L = d["orows"]
             m_rows = torch.clamp(rows_n - mem * L, 0, L)
-        out[f"{pm_}_scal"] = pad(f"{pm_}_scal", scal(S_ROWS=m_rows, **base))
+        scal(f"{pm_}_scal", S_ROWS=m_rows, **base)
         rkw = dict(base, S_ROWS=rows_n)
         if d["picks"]:
             rkw["share_row0"] = share_pos * d["irows"]
-        out[f"{pr_}_scal"] = pad(f"{pr_}_scal", scal(**rkw))
+        scal(f"{pr_}_scal", **rkw)
         # The second round walks the share's rows of the index (its keys in at
         # row i icap, the exchange at row i's slots): the rows item's scalars
         # without the picks segment.
         p2_ = d.get("prefix_2", f"dsa2_{c}")
         if f"{p2_}_scal" in lens:
-            out[f"{p2_}_scal"] = pad(f"{p2_}_scal", scal(**dict(base, S_ROWS=rows_n)))
+            scal(f"{p2_}_scal", **dict(base, S_ROWS=rows_n))
         if "kunit" in d:
             out[f"{pi_}_kunit"] = pad(
                 f"{pi_}_kunit",
@@ -991,28 +1029,51 @@ def fill(
                 ),
             )
         # The share's rows of the trig, nought past the step's rows.
-        src = q0 * T + torch.arange(ireq * T, device=dev, dtype=i32)
-        inb = (src < rows)[:, None]
-        src = torch.clamp(src, 0, rows - 1).long()
-        Cp, Sp = C[src], S[src]
+        inb = share_src[k_dsa][0][:, None]
+        n_sh = ireq * T
+        Cp = C_all[first_share : first_share + n_sh]
+        Sp = S_all[first_share : first_share + n_sh]
+        first_share += n_sh
         out[f"{pi_}_trc"] = torch.where(inb, Cp, torch.zeros_like(Cp))
         out[f"{pi_}_trs"] = torch.where(inb, Sp, torch.zeros_like(Sp))
     for d in spec.get("s1b", {}).values():
-        out[d["pt"]], out[d["own"]], out[d["nreq"]] = s1b_operands(
-            ctx, ptab, n_live, member=mem, world=world, il=il, d=d, bounds=bounds
+        out[d["pt"]], out[d["own"]], out[d["nreq"]] = once(
+            ("s1b",)
+            + tuple(
+                sorted((k, v) for k, v in d.items() if k not in ("pt", "own", "nreq"))
+            ),
+            [d["pt"], d["own"], d["nreq"]],
+            lambda d=d: s1b_operands(
+                ctx, ptab, n_live, member=mem, world=world, il=il, d=d, bounds=bounds
+            ),
         )
     for name, d in spec.get("idst", {}).items():
-        out[name] = index_dst(
-            ctx,
-            ptab,
-            n_live,
-            T=T,
-            member=mem,
-            world=world,
-            il=il,
-            rows=d["rows"],
-            cpage=d["cpage"],
+        out[name] = once(
+            ("idst", int(d["rows"]), int(d["cpage"])),
+            [name],
+            lambda d=d: index_dst(
+                ctx,
+                ptab,
+                n_live,
+                T=T,
+                member=mem,
+                world=world,
+                il=il,
+                rows=d["rows"],
+                cpage=d["cpage"],
+            ),
         )
+    if word_rows:
+        wr = torch.arange(len(word_rows), device=dev, dtype=i32)[:, None]
+        wc = torch.arange(8, device=dev, dtype=i32)[None, :]
+        wt = torch.zeros((len(word_rows), 8), dtype=i32, device=dev)
+        for r, (_name, ws) in enumerate(word_rows):
+            for w, x in ws:
+                wt = torch.where(
+                    (wr == r) & (wc == int(w)), x.reshape(1, 1).to(i32), wt
+                )
+        for r, (name, _ws) in enumerate(word_rows):
+            out[name] = pad(name, wt[r])
     return out
 
 
@@ -3899,6 +3960,7 @@ class CutOp(ProgramOp):
             self.cos_sin_pack,
             self.rank_words,
             trig_rows=self.trig_rows,
+            read_only=self.read_only_operands(),
         )
         if self.step_pack is not None:
             dyn[STEP_PACK] = self._step_pack(dyn)
@@ -4075,6 +4137,13 @@ class CutOp(ProgramOp):
         hi = (w & -65536).view(torch.float32)
         out = torch.cat([lo, hi], dim=1).to(torch.bfloat16)
         return torch.narrow(out, 0, 0, rows)
+
+    def read_only_operands(self) -> frozenset[str]:
+        """The operands the module never writes, by the writes the bind's
+        alias check took (mk_alias.bind_check); none before it."""
+        if self.alias_writes is None:
+            return frozenset()
+        return frozenset(r[0] for r in self.roles if r[0] not in self.alias_writes)
 
     def entry_rows(self, backbone, h_full) -> dict[int, torch.Tensor]:
         """The step's input rows by operand position: res the rank's raw rows,
