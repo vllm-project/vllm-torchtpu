@@ -54,6 +54,7 @@ def _run(*argv, devices=2, timeout=3000):
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "kind,ctx,pad,control",
     [
@@ -68,6 +69,7 @@ def test_fused_matches_unfused_bitwise(kind, ctx, pad, control):
     _run(kind, ctx, str(pad), control)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("kind", ["fp8", "fp4"])
 def test_fused_matches_unfused_bitwise_max_free(kind):
     """With the max-free softmax (TPU_MINIMAX_M3_MSA_MAX_FREE) the fused call
@@ -75,6 +77,7 @@ def test_fused_matches_unfused_bitwise_max_free(kind):
     _run(kind, "5000,3000,700", "8", "0", "maxfree")
 
 
+@pytest.mark.nightly
 def test_fused_matches_unfused_bitwise_shared_scale_page():
     """TPU_MINIMAX_M3_KV4_SHARED_SCALES: with the layer's K/V scales at rows
     6 / 7 of a scale page shared with three layers, the fused call matches
@@ -82,6 +85,7 @@ def test_fused_matches_unfused_bitwise_shared_scale_page():
     _run("fp4", "5000,3000,700", "8", "0", "shared")
 
 
+@pytest.mark.nightly
 def test_fused_matches_unfused_bitwise_128_rows():
     """16 requests (the c16 128-row bucket): 16 tiles, the work list's
     bitonic unions (the unfused call's XLA work list)."""
@@ -89,6 +93,7 @@ def test_fused_matches_unfused_bitwise_128_rows():
     _run("fp8", ctx, "0", "0")
 
 
+@pytest.mark.nightly
 def test_fused_matches_unfused_bitwise_wide_groups():
     """17 requests, 4-bit (c48 decode past 128 rows): the unfused call's
     32-page groups, attended in the same groups by the fused call."""
@@ -96,6 +101,7 @@ def test_fused_matches_unfused_bitwise_wide_groups():
     _run("fp4", ctx, "0", "0")
 
 
+@pytest.mark.nightly
 def test_fused_matches_unfused_bitwise_wide_groups_shared_max_free():
     """The c48 combination: 17 requests past 128 rows on 4-bit caches, the
     layer's scales on a shared scale page (TPU_MINIMAX_M3_KV4_SHARED_SCALES)

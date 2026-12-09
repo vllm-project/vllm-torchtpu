@@ -91,6 +91,7 @@ def test_bad_mode(monkeypatch):
         msa_attention_lse._page_cache_tables(jnp.full((1, 64), -1, jnp.int32), 4, 16, 9)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("slots", [256, 8])
 def test_attention_bits(monkeypatch, slots):
     T, H, D, S, P = 64, 8, 128, 128, 40

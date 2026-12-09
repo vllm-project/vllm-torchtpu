@@ -45,6 +45,7 @@ def test_chunk_override():
     assert msa_indexer._v3_chunk(32, 1024, 128, 64) == 32
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
 @pytest.mark.parametrize("opt", ["unpair", "chunk4", "unpair,chunk16"])
 def test_candidates_bitwise(dcp, g, opt, monkeypatch):

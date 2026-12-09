@@ -79,6 +79,7 @@ def _same(a, b):
     return a[0].tobytes() == b[0].tobytes() and a[1].tobytes() == b[1].tobytes()
 
 
+@pytest.mark.nightly
 def test_off_and_rls_bitwise(served):
     args, sc = make(64, 0)
     served(None)
@@ -93,6 +94,7 @@ def test_off_and_rls_bitwise(served):
     assert _same(base, run(args, sc))
 
 
+@pytest.mark.nightly
 def test_one_multi_group_bitwise(served):
     args, sc = make(64, 3, union=100, pool=160)
     served(None)
@@ -136,6 +138,7 @@ def _close(new, base, ora):
     assert to_oracle(new) < 1.2 * to_oracle(base) + 1e-3
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "spec,union,pool,slots",
     [
@@ -155,6 +158,7 @@ def test_pw_close(served, spec, union, pool, slots):
     _close(new, base, oracle(args, sc))
 
 
+@pytest.mark.nightly
 def test_streamed_prefetch_bitwise(served):
     args, sc = make(64, 5)
     served(None)

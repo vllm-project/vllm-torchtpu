@@ -120,6 +120,7 @@ _E2E = textwrap.dedent(
 )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,nreq", [(4, 1), (8, 1), (4, 2)])
 def test_exchange_scales_same_bits(dcp, nreq):
     r = subprocess.run(
