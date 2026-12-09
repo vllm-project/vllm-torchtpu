@@ -5103,9 +5103,14 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
         return args[0], args[1]
 
     def record_packed(packed, num_seq, *args):
-        # Non-mrope steps: seq_lens and positions packed in one input.
+        # Non-mrope steps: seq_lens, positions and input ids packed in one input.
         warmed_subtract.add(("packed", *_shapes(packed), num_seq, *_shapes(*args)))
-        return packed[:num_seq], packed[num_seq:]
+        num_tokens = (packed.shape[0] - num_seq) // 2
+        return (
+            packed[:num_seq],
+            packed[num_seq : num_seq + num_tokens],
+            packed[num_seq + num_tokens :],
+        )
 
     def record_extract(*args):
         warmed_extract.add(_shapes(*args))
@@ -5172,10 +5177,10 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
                 total,
             )
             int32 = torch.int32
-            # `_stage_seq_lens_positions`: seq_lens then positions.
+            # `_stage_seq_lens_positions`: seq_lens, positions, input ids.
             assert (
                 "packed",
-                ((chunk_reqs + num_tokens,), int32),
+                ((chunk_reqs + 2 * num_tokens,), int32),
                 chunk_reqs,
                 ((rows,), int32),
                 ((chunk_reqs,), int32),

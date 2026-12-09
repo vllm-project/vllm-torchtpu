@@ -4375,17 +4375,6 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
-        )
-        if self.uses_mrope:
-            if zero_pad_tail:
-                self.mrope_positions.cpu[
-                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
-                ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
-            )
         if use_max_model_len:
             target_num_reqs = self.num_reqs_max_model_len
         else:
@@ -4398,12 +4387,24 @@ class TPUModelRunner(GPUModelRunner):
             and self._pre_async_results.spec_decode_num_rejected_tokens is not None
             and self._pre_async_results.req_id_to_index_copy
         )
-        # On a TPU step that subtracts the rejected counts, 1-D positions and
-        # seq_lens go up as one transfer, split inside the compiled
-        # subtract (`compiled_subtract_rejected_packed`).
+        # On a TPU step that subtracts the rejected counts, seq_lens, 1-D
+        # positions and the input ids go up as one transfer, split inside the
+        # compiled subtract (`compiled_subtract_rejected_packed`).
         packed_rejected = (
             subtract_rejected and not self.uses_mrope and self.device.type == "tpu"
         )
+        if not packed_rejected:
+            self.input_ids = self.input_ids_cpu[local_token_slice].to(
+                self.device, non_blocking=True
+            )
+        if self.uses_mrope:
+            if zero_pad_tail:
+                self.mrope_positions.cpu[
+                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+                ] = 0
+            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
+                self.device, non_blocking=True
+            )
         if not self.uses_mrope and not packed_rejected:
             self.position_ids = self.positions_cpu[local_token_slice].to(
                 self.device, non_blocking=True
@@ -4446,14 +4447,17 @@ class TPUModelRunner(GPUModelRunner):
             num_rejected = self._pre_async_results.spec_decode_num_rejected_tokens
             assert num_rejected is not None
             if packed_rejected:
-                seq_lens, self.position_ids = compiled_subtract_rejected_packed(
-                    self._stage_seq_lens_positions(
-                        self.seq_lens_cpu[:target_num_reqs],
-                        self.positions_cpu[local_token_slice],
-                    ),
-                    target_num_reqs,
-                    num_rejected,
-                    *subtract_idx,
+                seq_lens, self.position_ids, self.input_ids = (
+                    compiled_subtract_rejected_packed(
+                        self._stage_seq_lens_positions(
+                            self.seq_lens_cpu[:target_num_reqs],
+                            self.positions_cpu[local_token_slice],
+                            self.input_ids_cpu[local_token_slice],
+                        ),
+                        target_num_reqs,
+                        num_rejected,
+                        *subtract_idx,
+                    )
                 )
             else:
                 assert seq_lens is not None
@@ -8855,24 +8859,30 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _stage_seq_lens_positions(
-        self, seq_lens_cpu: torch.Tensor, positions_cpu: torch.Tensor
+        self,
+        seq_lens_cpu: torch.Tensor,
+        positions_cpu: torch.Tensor,
+        input_ids_cpu: torch.Tensor,
     ) -> torch.Tensor:
-        """This step's host seq_lens then positions in one pinned staging
-        buffer, uploaded as one transfer. Like `seq_lens_cpu` and
+        """This step's host seq_lens, positions and input ids in one pinned
+        staging buffer, uploaded as one transfer. Like `seq_lens_cpu` and
         `positions_cpu`, the buffer persists across steps."""
+        assert input_ids_cpu.shape == positions_cpu.shape
         staging = self.__dict__.get("_seq_lens_positions_cpu")
         if staging is None:
             # Lazily: runners built without __init__ (tests) have none yet.
             staging = torch.zeros(
-                self.max_num_tokens + self.positions_cpu.shape[0],
+                self.max_num_tokens + 2 * self.positions_cpu.shape[0],
                 dtype=torch.int32,
                 pin_memory=PIN_MEMORY,
             )
             self._seq_lens_positions_cpu = staging
         num_seq = seq_lens_cpu.shape[0]
-        staged = staging[: num_seq + positions_cpu.shape[0]]
+        num_tokens = positions_cpu.shape[0]
+        staged = staging[: num_seq + 2 * num_tokens]
         staged[:num_seq].copy_(seq_lens_cpu)
-        staged[num_seq:].copy_(positions_cpu)
+        staged[num_seq : num_seq + num_tokens].copy_(positions_cpu)
+        staged[num_seq + num_tokens :].copy_(input_ids_cpu)
         return staged.to(self.device, non_blocking=True)
 
     def _park_async_spec_source(
@@ -8998,7 +9008,7 @@ class TPUModelRunner(GPUModelRunner):
                 else:
                     # The packed form serving runs (`_stage_seq_lens_positions`).
                     out = compiled_subtract_rejected_packed(
-                        zeros(chunk_reqs + num_tokens),
+                        zeros(chunk_reqs + 2 * num_tokens),
                         chunk_reqs,
                         num_rejected,
                         zeros(chunk_reqs),

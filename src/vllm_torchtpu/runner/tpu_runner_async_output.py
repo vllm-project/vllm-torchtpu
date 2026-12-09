@@ -433,43 +433,47 @@ def compiled_subtract_num_rejected_tokens(
 
 
 def _subtract_rejected_packed(
-    seq_lens_positions: torch.Tensor,
+    packed: torch.Tensor,
     num_seq: int,
     num_rejected: torch.Tensor,
     seq_lens_subtract_indices: torch.Tensor,
     positions_subtract_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`subtract_num_rejected_tokens` on seq_lens and (1-D) positions
-    uploaded as one tensor, ``[seq_lens (num_seq), positions]``."""
-    return subtract_num_rejected_tokens(
-        seq_lens_positions[:num_seq],
-        seq_lens_positions[num_seq:],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`subtract_num_rejected_tokens` on seq_lens and (1-D) positions uploaded
+    with the step's input ids as one tensor, ``[seq_lens (num_seq), positions
+    (T), input ids (T)]``; (seq_lens, positions, input ids). The input ids
+    come back as a buffer of their own, not a view of the upload."""
+    num_tokens = (packed.shape[0] - num_seq) // 2
+    seq_lens, positions = subtract_num_rejected_tokens(
+        packed[:num_seq],
+        packed[num_seq : num_seq + num_tokens],
         num_rejected,
         seq_lens_subtract_indices,
         positions_subtract_indices,
     )
+    return seq_lens, positions, packed[num_seq + num_tokens :].clone()
 
 
 _subtract_rejected_packed_tpu = tpu_compile(_subtract_rejected_packed)
 
 
 def compiled_subtract_rejected_packed(
-    seq_lens_positions: torch.Tensor,
+    packed: torch.Tensor,
     num_seq: int,
     num_rejected: torch.Tensor,
     seq_lens_subtract_indices: torch.Tensor,
     positions_subtract_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`compiled_subtract_num_rejected_tokens` for 1-D positions packed
-    behind seq_lens (one host-to-device transfer instead of two); same
-    values, as one compiled program on TPU."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`compiled_subtract_num_rejected_tokens` for 1-D positions and the input
+    ids packed behind seq_lens (one host-to-device transfer instead of
+    three); same values, and the input ids, as one compiled program on TPU."""
     fn = (
         _subtract_rejected_packed_tpu
-        if seq_lens_positions.device.type == "tpu"
+        if packed.device.type == "tpu"
         else _subtract_rejected_packed
     )
     return fn(
-        seq_lens_positions,
+        packed,
         num_seq,
         num_rejected,
         seq_lens_subtract_indices,
