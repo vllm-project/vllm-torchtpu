@@ -47,7 +47,8 @@ def _rpa_kernels(fn, *args) -> list:
 def rpa_kernel_names(fn, *args) -> list[str]:
     """The names of the RPA kernels (not the schedule kernels) `fn(*args)`
     traces, in trace order. A name carries the kernel's batch, bq and bkv
-    tiles as "-b<batch>-q<bq>-k<bkv>", its last field unless the kernel has a
+    tiles as "-b<batch>-q<bq>-k<bkv>". A non-causal kernel's name ends in
+    "-nc"; otherwise the tiles are its last field unless the kernel has a
     sliding window ("-sw<window>" follows)."""
     return [eqn.params["name"] for eqn in _rpa_kernels(fn, *args)]
 
