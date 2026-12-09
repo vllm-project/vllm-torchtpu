@@ -36,7 +36,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 from vllm_torchtpu.layers.adapter import attention
 from vllm_torchtpu.layers.adapter.attention import PallasBatchedRPAAttentionBackend
 
-from .raiden_test_utils import FakeTensor
+from .seq_on_lane_test_utils import SOL_LAYOUT, TP8_GDN, qwen35_manifest
 
 BATCHED = PallasBatchedRPAAttentionBackend
 
@@ -46,14 +46,10 @@ DECODE_BLOCK = 640  # TP8 decode
 
 # Qwen3.5-397B: 2 KV heads of head_dim 256 in fp8; GDN 16 key and 64 value
 # heads of dim 128. A TP1 prefill holds every head, a TP8 decode an eighth of
-# the GDN heads and one KV head.
+# the GDN heads (TP8_GDN) and one KV head.
 TP1_GDN = rpm.GdnHeadGeometry(
     local_key_heads=16, local_value_heads=64, key_head_dim=128, value_head_dim=128
 )
-TP8_GDN = rpm.GdnHeadGeometry(
-    local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
-)
-SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
 
 
 @contextlib.contextmanager
@@ -126,31 +122,16 @@ def _kernel_page(monkeypatch, block, **engine):
 
 def _leg_fingerprint(*, block, kernel_page, num_kv_heads, gdn):
     """The seq-along-lane layout fingerprint of one engine whose FA cache is
-    paged at ``kernel_page`` (two blocks, one FA and one GDN layer)."""
-    blocks = 2
-    fa_name = "model.layers.3.self_attn.attn"
-    gdn_name = "model.layers.0.linear_attn"
-    fa_shape = (blocks * block // kernel_page, 2 * num_kv_heads, 64, 4, kernel_page)
-    conv = FakeTensor((blocks, 3, gdn.conv_dim), 4, dtype="torch.float32")
-    ssm = FakeTensor(
-        (blocks, gdn.local_value_heads, 128, 128), 2, dtype="torch.bfloat16"
-    )
-    manifest = sol.build_qwen35_pool_manifest_sol(
-        named_kv_caches={
-            fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
-            gdn_name: (conv, ssm),
-        },
-        kv_cache_groups=(
-            SimpleNamespace(
-                layer_names=(fa_name,),
-                kv_cache_spec=SimpleNamespace(
-                    block_size=block, num_kv_heads=num_kv_heads, head_size=256
-                ),
-            ),
-            SimpleNamespace(layer_names=(gdn_name,), kv_cache_spec=SimpleNamespace()),
-        ),
-        raw_tensors=(),
-        gdn_geometry=gdn,
+    paged at ``kernel_page`` (two blocks, one FA and one GDN layer, with main's
+    GDN state dtypes)."""
+    fa_shape = (2 * block // kernel_page, 2 * num_kv_heads, 64, 4, kernel_page)
+    manifest = qwen35_manifest(
+        fa_shape,
+        gdn,
+        num_kv_heads=num_kv_heads,
+        block_size=block,
+        conv_dtype="torch.float32",
+        ssm_dtype="torch.bfloat16",
     )
     assert sol.sol_fa_page_tokens(manifest) == block
     return sol.measured_sol_layout_fingerprint(
