@@ -6067,11 +6067,19 @@ class TPUModelRunner(GPUModelRunner):
         }
 
     def _log_full_verify_kernel_once(
-        self, target_logits: torch.Tensor, topk_candidates: int, rows: int
+        self,
+        target_logits: torch.Tensor,
+        topk_candidates: int,
+        rows: int,
+        path: str = "eager",
     ) -> None:
         """Proof line, once per verify row count, that the full verify runs
         on the dense-row kernel (TPU_SPEC_FULL_VERIFY_KERNEL) and whether
-        its rows split over the TP ranks."""
+        its rows split over the TP ranks. ``path`` names the verify program:
+        ``eager`` (the rejection sampler call) or ``keyed``
+        (TPU_SAMPLER_KEYED_RNG's one compiled program, which evaluates the
+        same `_full_verify_kernel_applies` gate on the same inputs at trace
+        time)."""
         from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
             _full_verify_kernel_applies,
         )
@@ -6096,13 +6104,14 @@ class TPUModelRunner(GPUModelRunner):
         split = armed and self._verify_rows_split(rows)
         logger.info(
             "TPU_SPEC_FULL_VERIFY_KERNEL: verify rows=%d synthetic=%s kernel=%s "
-            "row_split=%s (tp=%d, %d rows/rank)",
+            "row_split=%s (tp=%d, %d rows/rank) path=%s",
             rows,
             sampler.synthetic_mode,
             armed,
             split,
             tp,
             rows // tp if split else rows,
+            path,
         )
 
     def _keyed_real_verify(self) -> bool:
@@ -6136,6 +6145,13 @@ class TPUModelRunner(GPUModelRunner):
             _keyed_params_dtype(bonus_logits),
             bonus_logits.device,
         )
+        topk_candidates = self._sampler_topk_candidates(
+            cur_start_idx, cur_end_idx, grammar_output
+        )
+        if envs.TPU_SPEC_FULL_VERIFY_KERNEL:
+            self._log_full_verify_kernel_once(
+                target_logits, topk_candidates, md.draft_token_ids.shape[0], "keyed"
+            )
         out, self._synthetic_rng_counter = self._compiled_call(
             "random_rejection_sample_keyed",
             random_rejection_sample_keyed,
@@ -6152,7 +6168,7 @@ class TPUModelRunner(GPUModelRunner):
             self._get_synthetic_rng_counter(),
             self.rejection_sampler.synthetic_conditional_rates,
             self.rejection_sampler.synthetic_mode,
-            self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
+            topk_candidates,
             self._sampler_applies_topk_topp(),
             self._sampler_applies_top_k(),
             *self._keyed_row_split_args(target_logits, md.draft_token_ids.shape[0]),
