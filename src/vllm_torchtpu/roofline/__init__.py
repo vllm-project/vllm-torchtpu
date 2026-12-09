@@ -49,6 +49,10 @@ from .constants import (
     SUPPORTED_MODELS,
     ModelSpec,
 )
+from .emit import (
+    CeilingRow,
+    emit_ceiling_rows,
+)
 from .geometry import (
     KeyTracker,
     LayerCounts,
@@ -133,6 +137,7 @@ __all__ = [
     "SUPPORTED_MODEL_TYPES",
     "TOPOLOGIES",
     "ActivationRegime",
+    "CeilingRow",
     "ChipOverrides",
     "ChipSpec",
     "Collective",
@@ -177,6 +182,7 @@ __all__ = [
     "count_layer_types",
     "dsa_indexer_layer_weight_elems",
     "dtypes_from_hf_config",
+    "emit_ceiling_rows",
     "eval_link_subset_bound_s",
     "format_layout_label",
     "from_hf_config",
