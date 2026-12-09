@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+"""q38 W0: a host record of the last served program steps, written out when
+serving stalls (runner/w0_step.py, stall_watchdog.py).
+
+On while the stall watchdog is on (``VLLM_TPU_STALL_WATCHDOG_S`` > 0). A
+stalled step leaves the device unreadable, so each record holds what the host
+had when the step was dispatched:
+
+- the step: wall time, program (label, model tag, rows), the core's flag,
+  the program's served count, the live count, request ids, the host contexts
+  (``input_batch.num_computed_tokens_cpu``, which count the step before's
+  drafts as accepted under async scheduling);
+- every KV cache group's CPU block table rows of the live requests, each row
+  cut to the longest row's block count (``input_batch.block_table``; the
+  device fill lays the QSA owners' tables from their upload);
+- the program's reset-flag words (``Program.reset_flags``, its scratch),
+  copied to the host without blocking after the step is dispatched and read
+  at the stall with a timeout (the copy of a step the device never finished
+  stays unread).
+
+Raiden stage-3 landings are taken from the KV connector's log events
+(``raiden_stage3_receiver_complete``, ``Raiden Stage 3 reshard``) with their
+times, by a handler on the ``vllm`` logger.
+
+At a stall the watchdog's hook writes the whole record as JSON to
+``$CDK_OUTPUT_DIR`` (or /tmp) and logs the last ``LOG_STEPS`` steps and the
+landings of the last ``LOG_LANDING_S`` seconds as ``q38 W0 RING`` lines, so
+the record reaches the job's log even when the pod is killed after it.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import logging
+import os
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+RING_STEPS = 32
+LANDING_EVENTS = 1024
+LOG_STEPS = 4
+LOG_LANDING_S = 120.0
+FLAG_WORDS = 64
+READ_TIMEOUT_S = 2.0
+LANDING_MARKS = ("raiden_stage3_receiver_complete", "Raiden Stage 3 reshard")
+CONNECTOR_LOGGER = "kv_transfer.tpu_connector"
+
+RING: StepRing | None = None
+
+
+class _Landings(logging.Handler):
+    """Keeps the KV connector's stage-3 landing events with their times."""
+
+    def __init__(self, ring: StepRing) -> None:
+        super().__init__(level=logging.INFO)
+        self.ring = ring
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if CONNECTOR_LOGGER not in record.name:
+            return
+        try:
+            text = record.getMessage()
+        except Exception:  # noqa: BLE001 - a log record, never the serving path
+            return
+        if any(m in text for m in LANDING_MARKS):
+            self.ring.landings.append((record.created, text[:400]))
+
+
+def block_tables(runner: Any, n: int) -> dict[int, np.ndarray]:
+    """Every KV cache group's CPU block table rows of the first ``n``
+    requests, cut to the longest of their rows."""
+    out = {}
+    for g, b in enumerate(runner.input_batch.block_table.block_tables):
+        width = int(np.max(b.num_blocks_per_row[:n])) if n else 0
+        out[g] = np.array(b.get_numpy_array()[:n, :width], copy=True)
+    return out
+
+
+def _read(t: Any) -> Any:
+    """``t``'s first words, or why not, without waiting past
+    ``READ_TIMEOUT_S`` on a copy the device never finished."""
+    box: list = []
+
+    def read():
+        box.append(np.asarray(t).reshape(-1)[:FLAG_WORDS].tolist())
+
+    th = threading.Thread(target=read, daemon=True)
+    th.start()
+    th.join(READ_TIMEOUT_S)
+    return box[0] if box else f"not read in {READ_TIMEOUT_S} s"
+
+
+class StepRing:
+    """The last ``RING_STEPS`` served program steps on this rank."""
+
+    def __init__(self, rank: int, steps: int = RING_STEPS) -> None:
+        self.rank = rank
+        self.steps: collections.deque = collections.deque(maxlen=steps)
+        self.landings: collections.deque = collections.deque(maxlen=LANDING_EVENTS)
+        self.dumps = 0
+
+    def record(self, w0: Any, d: Any) -> None:
+        runner = w0._runner
+        flags = {}
+        for name, *_ in w0.program.reset_flags or ():
+            t = w0.ops.scratch.get(name)
+            if t is not None:
+                flags[name] = t
+        self.steps.append(
+            {
+                "t": time.time(),
+                "program": w0.label or "one",
+                "tag": w0.tag,
+                "rows": w0._rows(runner),
+                "flag": None if d.flag is None else list(d.flag),
+                "served": int(w0.served),
+                "live": int(d.num_reqs),
+                "req_ids": list(d.req_ids),
+                "ctx": [int(c) for c in d.ctx],
+                "block_tables": block_tables(runner, int(d.num_reqs)),
+                "flags": flags,
+            }
+        )
+
+    def after_dispatch(self) -> None:
+        """Issues the host copies of the last record's flag words (after the
+        step model call, so they follow the step on the device)."""
+        if self.steps:
+            rec = self.steps[-1]
+            rec["flags"] = {
+                n: t.to("cpu", non_blocking=True) for n, t in rec["flags"].items()
+            }
+
+    def snapshot(self) -> dict:
+        steps = []
+        for rec in list(self.steps):
+            r = dict(rec)
+            r["block_tables"] = {
+                str(g): a.tolist() for g, a in rec["block_tables"].items()
+            }
+            r["flags"] = {n: _read(t) for n, t in rec["flags"].items()}
+            steps.append(r)
+        return {
+            "rank": self.rank,
+            "steps": steps,
+            "landings": [list(x) for x in list(self.landings)],
+        }
+
+    def dump(self, idle: float) -> str:
+        """Writes the record and logs its tail; returns the file path."""
+        self.dumps += 1
+        snap = self.snapshot()
+        snap["idle_s"] = idle
+        snap["t_dump"] = time.time()
+        root = os.environ.get("CDK_OUTPUT_DIR") or "/tmp"
+        path = os.path.join(
+            root, f"w0-ring-rank{self.rank}-{int(snap['t_dump'])}-{self.dumps}.json"
+        )
+        try:
+            with open(path, "w") as fh:
+                json.dump(snap, fh)
+        except OSError as e:
+            path = f"not written ({e})"
+        cut = snap["t_dump"] - LOG_LANDING_S
+        landings = [x for x in snap["landings"] if x[0] >= cut]
+        logger.warning(
+            "q38 W0 RING (rank %d): stall %.0f s; %d steps recorded, file %s; "
+            "landings in the last %.0f s: %s",
+            self.rank,
+            idle,
+            len(snap["steps"]),
+            path,
+            LOG_LANDING_S,
+            json.dumps(landings),
+        )
+        for rec in snap["steps"][-LOG_STEPS:]:
+            logger.warning("q38 W0 RING step (rank %d): %s", self.rank, json.dumps(rec))
+        return path
+
+
+def install(rank: int) -> StepRing | None:
+    """The process's ring, made once while the stall watchdog is on, with its
+    landing handler and the watchdog's stall hook; None otherwise."""
+    global RING
+    from vllm_torchtpu import stall_watchdog
+
+    if RING is not None or stall_watchdog._seconds() <= 0:
+        return RING
+    RING = StepRing(rank)
+    logging.getLogger("vllm").addHandler(_Landings(RING))
+    stall_watchdog.on_stall(RING.dump)
+    logger.info(
+        "q38 W0 RING on (rank %d): the last %d served program steps and stage-3 "
+        "landings, written out at a stall",
+        rank,
+        RING_STEPS,
+    )
+    return RING

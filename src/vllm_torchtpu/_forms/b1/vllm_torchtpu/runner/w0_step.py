@@ -91,7 +91,7 @@ from torch import nn
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import w0_check, w0_standin, w0_tables
+from vllm_torchtpu.runner import w0_check, w0_ring, w0_standin, w0_tables
 from vllm_torchtpu.runner.w0_check import Schedule
 
 logger = init_logger(__name__)
@@ -1791,6 +1791,8 @@ class W0:
         check_placement(self.mesh_order, int(tp.rank_in_group), ep_mesh_index())
         self.layout = mesh_layout(mesh, self.mesh_order)
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
+        # The served steps' host record for a stall (on with the watchdog).
+        w0_ring.install(int(tp.rank_in_group))
         self._runner = runner
         self.async_spec = bool(
             runner.scheduler_config.async_scheduling and runner.speculative_config
@@ -2818,9 +2820,14 @@ class W0:
         gathered summary goes to rank 0's report (S3)."""
         self.program_steps += 1
         plant = self.fault if self.fault_step == self.served + 1 else self.plant_off
+        ring = w0_ring.RING
+        if ring is not None:
+            ring.record(self, d)
         outs = self._step(
             input_ids, positions, kw, plant, self.sink, **self._serve_inputs(d, kw)
         )
+        if ring is not None:
+            ring.after_dispatch()
         self.served += 1
         self.summary = outs[-1]
         self._count(d.phase, "served")

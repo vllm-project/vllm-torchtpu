@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+"""q38 W0's stall record (runner/w0_ring.py): each served program step's
+host inputs and flag words, the KV connector's stage-3 landings, written out
+by the stall watchdog's hook (stall_watchdog.py). Each check carries a
+planted control."""
+
+import json
+import logging
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from tests.runner.test_w0_dual import _dual, _step
+from vllm_torchtpu import stall_watchdog
+from vllm_torchtpu.runner import w0_ring, w0_step
+
+
+class _Table:
+    def __init__(self, rows):
+        self.a = np.zeros((64, 16), np.int32)
+        self.num_blocks_per_row = np.zeros(64, np.int32)
+        for i, row in enumerate(rows):
+            self.a[i, : len(row)] = row
+            self.num_blocks_per_row[i] = len(row)
+
+    def get_numpy_array(self):
+        return self.a
+
+
+def _runner(groups):
+    return SimpleNamespace(
+        input_batch=SimpleNamespace(
+            block_table=SimpleNamespace(block_tables=[_Table(g) for g in groups])
+        ),
+        max_num_tokens=256,
+        max_num_reqs=64,
+    )
+
+
+def _program(w, flag_words):
+    w.program = SimpleNamespace(
+        spec=SimpleNamespace(export_key="k"),
+        reset_flags=(("qsai_tcflag", 1, None), ("qsai_scflag", 1, None)),
+    )
+    w.ops = SimpleNamespace(
+        scratch={
+            "qsai_tcflag": torch.tensor(flag_words, dtype=torch.int32),
+            "qsai_scflag": torch.zeros(4, dtype=torch.int32),
+        }
+    )
+
+
+def test_ring_records_served_steps_and_the_hook_writes_them(
+    tmp_path, monkeypatch, caplog
+):
+    """Served 32-slot steps are recorded with their flag, live count,
+    contexts, each group's block table rows cut to the longest row, and the
+    flag words copied after the step; a stage-3 landing logged by the
+    connector is kept with its time; the stall hook writes the file and logs
+    the tail. Control: a step the program left to stock is not recorded."""
+    monkeypatch.setenv("CDK_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(stall_watchdog, "_on_stall", [])
+    monkeypatch.setattr(stall_watchdog, "_seconds", lambda: 60.0)
+    monkeypatch.setattr(w0_ring, "RING", None)
+    ring = w0_ring.install(3)
+    assert ring is w0_ring.RING and stall_watchdog._on_stall == [ring.dump]
+    d = _dual()
+    _program(d.small, [7, 7, 0, 0])
+    _program(d.big, [1, 0, 0, 0])
+    groups = [[[11, 12, 13]] + [[21]] * 7, [[5]] * 7 + [[6, 7]]]
+    orig = w0_step.DualW0.decide
+
+    def decide(self, runner, so, n):
+        runner.input_batch.block_table = _runner(groups).input_batch.block_table
+        for w in self.programs:
+            w._runner = runner
+        return orig(self, runner, so, n)
+
+    monkeypatch.setattr(w0_step.DualW0, "decide", decide)
+    # The pod's vLLM logging config holds the vllm logger at INFO.
+    caplog.set_level(logging.INFO, logger="vllm")
+    conn = logging.getLogger("vllm.vllm_torchtpu.distributed.kv_transfer.tpu_connector")
+    conn.info(
+        "%s",
+        json.dumps({"event": "raiden_stage3_receiver_complete", "num_tokens": 117444}),
+    )
+    conn.info("Stage-3 admission A/B stats rank3 mode=ON")  # not a landing
+    hit, _, _ = _step(d, 8, ("serve", 1, 32))
+    assert hit
+    hit, _, _ = _step(d, 24, ("serve", 2, 32), rows=256)  # control: stock:bucket
+    assert not hit and len(ring.steps) == 1
+    with caplog.at_level(logging.WARNING):
+        stall_watchdog.run_stall_hooks(75.0)
+    (path,) = tmp_path.glob("w0-ring-rank3-*.json")
+    snap = json.loads(path.read_text())
+    (rec,) = snap["steps"]
+    assert rec["flag"] == ["serve", 1, 32] and rec["live"] == 8
+    assert rec["program"] == "32-slot" and rec["rows"] == 128
+    assert rec["ctx"] == [100] * 8 and rec["served"] == 0
+    assert rec["block_tables"] == {
+        "0": [[11, 12, 13]] + [[21, 0, 0]] * 7,
+        "1": [[5, 0]] * 7 + [[6, 7]],
+    }
+    assert rec["flags"] == {"qsai_tcflag": [7, 7, 0, 0], "qsai_scflag": [0, 0, 0, 0]}
+    (landing,) = snap["landings"]
+    assert "117444" in landing[1] and snap["idle_s"] == 75.0
+    assert "q38 W0 RING (rank 3): stall 75 s; 1 steps recorded" in caplog.text
+    assert "q38 W0 RING step (rank 3)" in caplog.text
+    root = logging.getLogger("vllm")
+    for h in [h for h in root.handlers if isinstance(h, w0_ring._Landings)]:
+        root.removeHandler(h)
+
+
+def test_ring_off_without_the_watchdog_and_hooks_survive_a_raise(monkeypatch):
+    """No watchdog, no ring and served steps record nothing. A hook that
+    raises does not stop the next one."""
+    monkeypatch.setattr(stall_watchdog, "_seconds", lambda: 0.0)
+    monkeypatch.setattr(w0_ring, "RING", None)
+    assert w0_ring.install(0) is None
+    d = _dual()
+    hit, _, _ = _step(d, 24, ("serve", 1, 32))
+    assert hit and w0_ring.RING is None
+    seen = []
+    monkeypatch.setattr(stall_watchdog, "_on_stall", [])
+
+    def bad(idle):
+        raise RuntimeError("planted")
+
+    stall_watchdog.on_stall(bad)
+    stall_watchdog.on_stall(seen.append)
+    stall_watchdog.run_stall_hooks(61.0)
+    assert seen == [61.0]
