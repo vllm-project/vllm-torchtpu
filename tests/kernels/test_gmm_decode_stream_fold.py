@@ -128,6 +128,46 @@ def test_fold_matches_unfolded(
         assert not out.any()
 
 
+@pytest.mark.parametrize(
+    "num_tokens,topk,share,slots,rcap,hot",
+    [
+        (128, 4, 0.6, 3, 128, None),  # ~307 valid rows: 3 windows
+        (192, 4, 0.9, 2, 256, None),  # ~690 of 768 rows: 3 windows, a short last one
+        (256, 4, 0.3, 3, 128, 2),  # a hot expert's 256 rows split over windows
+    ],
+)
+@pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
+def test_fold_windows_past_rcap(num_tokens, topk, share, slots, rcap, hot, overlap):
+    """More valid rows than the routed buffer holds: the kernel runs the rest
+    in further rcap-row windows. Values agree with the three steps run apart
+    up to the extra bf16 rounding of each later window's sum (and the bf16 /
+    fp8 feed of an expert tile split at a window edge)."""
+    wts = _weights()
+    revert, gs, valid, w, order = _routing(num_tokens, topk, 11, share, hot)
+    assert valid > rcap
+    hidden = jax.random.uniform(
+        jax.random.key(5), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    ref = _unfolded(hidden, revert, w, gs, valid, order, wts, slots)
+    w1, w2, s1, s2 = wts
+    out = S.gmm_decode_stream_fold(
+        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
+        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
+        interpret=True, overlap=overlap,
+    )
+    out = np.asarray(out.astype(jnp.float32))
+    scale = np.abs(ref).max()
+    assert scale > 0
+    np.testing.assert_allclose(out, ref, rtol=0, atol=2e-2 * scale)
+    # Tokens with every local route in the first window are untouched by the
+    # later ones: bit for bit.
+    local = np.asarray(w, np.float32) != 0
+    first = np.all(~local | (revert.reshape(num_tokens, topk) < rcap), axis=1)
+    assert first.any()
+    np.testing.assert_array_equal(out[first], ref[first])
+
+
 def test_fold_rcap():
     # All routed rows when they fit, else a power-of-two cap of 128 rows.
     assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3) == 512
@@ -211,8 +251,8 @@ def test_fused_moe_func_route_plan_fold_bitwise(
     """TPU_MOE_ROUTE_PLAN_KERNEL with the fold: moe_route_plan.fold_plan's
     metadata gives the folded kernel's output bit for bit, with padded
     (zero-weight) tokens and other ranks' routes. Under a 128-row VMEM cap,
-    a quarter of the routes local (~96 valid rows of 512) take the folded
-    branch and half of them (~192) the unfolded one."""
+    a quarter of the routes local (~96 valid rows of 512) fit one window and
+    half of them (~192) take two."""
     import functools
 
     from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
@@ -288,7 +328,7 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) is None and plan(512) is None
     assert plan(96) is None and plan(64) is None  # below _FOLD_MIN_TOKENS
-    # Opt-in larger buckets keep a 512-row cap (2-branch cond above it);
+    # Opt-in larger buckets keep a 512-row cap (further windows above it);
     # the default buckets are unchanged.
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
     assert plan(128) == (1536, 3, 512)

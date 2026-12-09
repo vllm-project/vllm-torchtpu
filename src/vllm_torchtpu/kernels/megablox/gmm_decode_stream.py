@@ -161,7 +161,7 @@ class _Fold(NamedTuple):
     hid_hbm: object  # HBM [T, K1] bf16 hidden states
     rev_ref: object  # VMEM int32[topk, Tp]: routed row of each (token, k), -1 past T
     wt_ref: object  # VMEM [topk, Tp] out dtype: routing weights, 0 if not local
-    buf_ref: object  # VMEM [K1 / chunk, rcap + MCAP, chunk]: lhs rows, then out rows
+    buf_ref: object  # VMEM [K1 / chunk, rcap + MCAP, chunk]: one window's lhs rows, then out rows
     comb_ref: object  # VMEM [Tp, rcap] out dtype: combine matrix
     ost_ref: object  # VMEM [2, T, ACT] out dtype: output column stage
     rcap: int
@@ -216,38 +216,43 @@ def _stream(
     h_slot = 2 if fold is None else 0
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
-    # splits it into tiles of at most mcap rows from the slab start.
+    # splits it into tiles of at most mcap rows from the slab start. With
+    # fold, only rows [w_lo, w_lo + rcap) of one routed-row window, numbered
+    # from w_lo (their row in the routed buffer).
     group_offset = go_ref[0]
-    cnt_ref[0] = 0
     cnt_ref[1] = 0
     cnt_ref[2] = 0
 
-    def scan(lg, m_off):
-        g = lg - group_offset
-        size = gs_ref[lg]
+    def scan_entries(w_lo=0, w_hi=None) -> jax.Array:
+        cnt_ref[0] = 0
 
-        @pl.when(jnp.logical_and(size > 0, g >= 0))
-        def _():
-            lo = m_off % _SUB
-            first = jnp.minimum(mcap - lo, size)
-            pieces = 1 + pl.cdiv(size - first, mcap)
+        def scan(lg, m_off):
+            g = lg - group_offset
+            size = gs_ref[lg]
+            s_lo, s_hi = m_off, m_off + size
+            if w_hi is not None:
+                s_lo, s_hi = jnp.maximum(s_lo, w_lo), jnp.minimum(s_hi, w_hi)
 
-            def piece(p, cur):
-                rows = jnp.minimum(mcap - cur % _SUB, m_off + size - cur)
-                k = cnt_ref[0]
-                ent_ref[0, k] = g
-                ent_ref[1, k] = cur
-                ent_ref[2, k] = rows
-                cnt_ref[0] = k + 1
-                return cur + rows
+            @pl.when(jnp.logical_and(s_hi > s_lo, g >= 0))
+            def _():
+                first = jnp.minimum(mcap - s_lo % _SUB, s_hi - s_lo)
+                pieces = 1 + pl.cdiv(s_hi - s_lo - first, mcap)
 
-            lax.fori_loop(0, pieces, piece, m_off)
+                def piece(p, cur):
+                    rows = jnp.minimum(mcap - cur % _SUB, s_hi - cur)
+                    k = cnt_ref[0]
+                    ent_ref[0, k] = g
+                    ent_ref[1, k] = cur - w_lo
+                    ent_ref[2, k] = rows
+                    cnt_ref[0] = k + 1
+                    return cur + rows
 
-        return m_off + size
+                lax.fori_loop(0, pieces, piece, s_lo)
 
-    lax.fori_loop(0, group_offset + num_groups, scan, jnp.int32(0))
-    num_ent = cnt_ref[0]
-    num_chunks = num_ent * ce
+            return m_off + size
+
+        lax.fori_loop(0, group_offset + num_groups, scan, jnp.int32(0))
+        return cnt_ref[0]
 
     def ent(j):
         m_off = ent_ref[1, j]
@@ -433,68 +438,120 @@ def _stream(
 
     branches = [functools.partial(lambda t, mb: compute(t, mb), mb=mb) for mb in buckets]
 
-    @pl.when(num_chunks > 0)
-    def _():
-        for cp in x_copies(0) if fold is None else ():
-            cp.start()
-        if fold is not None and "hid" in fold.overlap:
-            # The first hidden-state block goes out ahead of the weights.
-            tb = min(mcap, fold.ost_ref.shape[1])
-            stage = x_ref.at[h_slot]
-            first = _fold_hidden_copies(fold, stage, xsem.at[0], chunk, 0, tb)
-            for cp in first:
-                cp.start()
+    def body(t, carry, num_ent, num_chunks):
+        nxt = t + slots - 1
+
+        @pl.when(nxt < num_chunks)
+        def _():
+            start_chunk(nxt)
+
+        j = t // ce
+
+        @pl.when(t % ce == 0 if fold is None else False)
+        def _():
+            for cp in x_copies(j):
+                cp.wait()
+
+            @pl.when(j + 1 < num_ent)
+            def _():
+                for cp in x_copies(j + 1):
+                    cp.start()
+
+        wait_chunk(t)
+        _, m_off, rows, a = ent(j)
+        need = m_off - a + rows
+        bidx = sum((need > b).astype(jnp.int32) for b in buckets[:-1])
+        if len(buckets) == 1:
+            branches[0](t)
+        else:
+            lax.switch(bidx, branches, t)
+        return carry
+
+    def run_stream(num_ent, prologue=None):
+        num_chunks = num_ent * ce
         for i in range(slots - 1):
 
             @pl.when(i < num_chunks)
             def _():
                 start_chunk(i)
 
-        if fold is not None:
-            _fold_prep(fold, gathered=True)
-            _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk)
+        if prologue is not None:
+            prologue()
+        lax.fori_loop(
+            0, num_chunks,
+            functools.partial(body, num_ent=num_ent, num_chunks=num_chunks), 0,
+        )
 
-        def body(t, carry):
-            nxt = t + slots - 1
+    if fold is None:
+        num_ent = scan_entries()
 
-            @pl.when(nxt < num_chunks)
-            def _():
-                start_chunk(nxt)
-
-            j = t // ce
-
-            @pl.when(t % ce == 0 if fold is None else False)
-            def _():
-                for cp in x_copies(j):
-                    cp.wait()
-
-                @pl.when(j + 1 < num_ent)
-                def _():
-                    for cp in x_copies(j + 1):
-                        cp.start()
-
-            wait_chunk(t)
-            _, m_off, rows, a = ent(j)
-            need = m_off - a + rows
-            bidx = sum((need > b).astype(jnp.int32) for b in buckets[:-1])
-            if len(buckets) == 1:
-                branches[0](t)
-            else:
-                lax.switch(bidx, branches, t)
-            return carry
-
-        lax.fori_loop(0, num_chunks, body, 0)
-        if fold is None:
+        @pl.when(num_ent > 0)
+        def _():
+            for cp in x_copies(0):
+                cp.start()
+            run_stream(num_ent)
             wait_out(0)
             wait_out(1)
 
-    if fold is not None:
+        return
 
-        @pl.when(num_chunks == 0)
+    windowed = fold.rcap < fold.rev_ref.shape[0] * fold.ost_ref.shape[1]
+
+    def fold_window(w):
+        """Routed rows [w * rcap, (w + 1) * rcap): gather, stream, combine
+        (added to the earlier windows' output from window 1 on). ``w`` is 0
+        when one window holds every routed row, else traced: one copy of the
+        body serves every window."""
+        w_lo = pl.multiple_of(w * fold.rcap, _SLOT_BLOCK) if windowed else 0
+        later = w > 0 if windowed else False
+        num_ent = scan_entries(w_lo, w_lo + fold.rcap) if windowed else scan_entries()
+        ahead = jnp.logical_not(later) if windowed else True
+        ahead = ahead if "hid" in fold.overlap else False
+
+        @pl.when(num_ent > 0)
         def _():
-            _fold_prep(fold, gathered=False)
+            def first_hidden():
+                # The first hidden-state block goes out ahead of the weights.
+                tb = min(mcap, fold.ost_ref.shape[1])
+                stage = x_ref.at[h_slot]
+                for cp in _fold_hidden_copies(fold, stage, xsem.at[0], chunk, 0, tb):
+                    cp.start()
 
-        _fold_combine(fold, out_hbm, osem, chunk, math.gcd(chunk, _ACT_COLS))
+            _when(ahead, first_hidden)
+
+            def prologue():
+                _fold_prep(fold, gathered=True, w_lo=w_lo)
+                _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk, w_lo, ahead)
+
+            run_stream(num_ent, prologue)
+
+        @pl.when(num_ent == 0)
+        def _():
+            _fold_prep(fold, gathered=False, w_lo=w_lo)
+
+        cols = math.gcd(chunk, _ACT_COLS)
+        _when(
+            jnp.logical_not(later) if windowed else True,
+            lambda: _fold_combine(fold, out_hbm, osem, chunk, cols, w_lo),
+        )
+        _when(later, lambda: _fold_combine_add(fold, out_hbm, osem, chunk, cols, w_lo))
+
+    if not windowed:
+        fold_window(0)
+        return
+    # More valid rows than the routed buffer holds run in further windows of
+    # rcap rows, each streaming its experts' weights again.
+    num_win = jnp.maximum(pl.cdiv(fold.vc_ref[0], fold.rcap), 1)
+    lax.fori_loop(0, num_win, lambda w, carry: (fold_window(w), carry)[1], 0)
+
+
+def _when(cond, f) -> None:
+    """f() under cond, a Python bool (decided at trace time) or a traced one."""
+    if isinstance(cond, bool):
+        if cond:
+            f()
+    else:
+        pl.when(cond)(f)
 
 
 _SLOT_BLOCK = 128  # routed rows per one-hot gather / combine block
@@ -521,12 +578,20 @@ def _fold_caps(rcap: int) -> list[int]:
     return caps
 
 
-def _fold_comb_build(fold: _Fold, cap: int) -> None:
-    """comb[:, :cap] = the bounded combine's one-hot matrix (weights); its
-    rows past T stay zero (their rev entries are -1)."""
+def _fold_valid(fold: _Fold, w_lo) -> jax.Array:
+    """Valid routed rows in the window starting at routed row w_lo."""
+    return jnp.clip(fold.vc_ref[0] - w_lo, 0, fold.rcap)
+
+
+def _fold_comb_build(fold: _Fold, cap: int, w_lo=0) -> None:
+    """comb[:, :cap] = the bounded combine's one-hot matrix (weights) of
+    routed rows w_lo + [0, cap); its rows past T stay zero (their rev entries
+    are -1)."""
     topk, num_tokens = fold.rev_ref.shape
     for s0 in range(0, cap, _SLOT_BLOCK):
-        slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, num_tokens), 0) + s0
+        slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, num_tokens), 0) + (
+            s0 + w_lo
+        )
         comb_t = jnp.zeros((_SLOT_BLOCK, num_tokens), jnp.float32)
         for k in range(topk):
             comb_t += jnp.where(
@@ -537,7 +602,7 @@ def _fold_comb_build(fold: _Fold, cap: int) -> None:
         fold.comb_ref[:, s0 : s0 + _SLOT_BLOCK] = comb_t.T.astype(fold.comb_ref.dtype)
 
 
-def _fold_prep(fold: _Fold, gathered: bool) -> None:
+def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
     """Epilogue work moved under the first weight chunks' DMA
     (TPU_MOE_DECODE_STREAM_FOLD_OVERLAP items; same values):
     "comb": build the combine matrix for all rcap columns now (the
@@ -547,16 +612,16 @@ def _fold_prep(fold: _Fold, gathered: bool) -> None:
     the valid prefix (the gather already writes zeros there up to the next
     128-row block, and entries keep rows that are not theirs)."""
     if "comb" in fold.overlap:
-        _fold_comb_build(fold, fold.rcap)
+        _fold_comb_build(fold, fold.rcap, w_lo)
     if "mask" in fold.overlap:
         buf = fold.buf_ref
-        valid = fold.vc_ref[0]
+        valid = _fold_valid(fold, w_lo)
         caps = _fold_caps(fold.rcap)
         cap = caps[0]
         for c_lo, c_hi in zip(caps[:-1], caps[1:]):
             cap = jnp.where(valid > c_lo, c_hi, cap)
         if gathered:
-            lo = pl.cdiv(jnp.clip(valid, 0, fold.rcap), _SLOT_BLOCK) * _SLOT_BLOCK
+            lo = pl.cdiv(valid, _SLOT_BLOCK) * _SLOT_BLOCK
         else:
             lo = jnp.int32(0)
         for s0 in range(0, fold.rcap, _SLOT_BLOCK):
@@ -568,24 +633,37 @@ def _fold_prep(fold: _Fold, gathered: bool) -> None:
                 )
 
 
-def _fold_gather(fold: _Fold, stage, sem, chunk: int) -> None:
-    """Routed buffer rows [0, valid) <- their tokens' hidden rows, as the
-    bounded one-hot permute builds them (exact: one product per element),
-    with non-finite values zeroed. The hidden states pass through `stage`
-    ([K1 / chunk, MCAP, chunk], h's slot, free until the first gate_up ends)
-    MCAP tokens at a time (the last block may be shorter); the weight chunks
-    already in flight overlap it."""
+def _fold_gather(
+    fold: _Fold, stage, sem, chunk: int, w_lo=0, first_ahead=False
+) -> None:
+    """Routed buffer rows [0, valid) <- the hidden rows of routed rows
+    w_lo + [0, valid), as the bounded one-hot permute builds them (exact: one
+    product per element), with non-finite values zeroed. The hidden states
+    pass through `stage` ([K1 / chunk, MCAP, chunk], h's slot, free until the
+    first gate_up ends) MCAP tokens at a time (the last block may be shorter;
+    the first one's copies already started when ``first_ahead``); the weight
+    chunks already in flight overlap it."""
     buf = fold.buf_ref
     topk = fold.rev_ref.shape[0]
     num_tokens = fold.ost_ref.shape[1]
     c1, mcap, _ = stage.shape
-    valid = jnp.clip(fold.vc_ref[0], 0, fold.rcap)
+    valid = _fold_valid(fold, w_lo)
     for t0 in range(0, num_tokens, mcap):
         tb_rows = min(mcap, num_tokens - t0)
         copies = _fold_hidden_copies(fold, stage, sem, chunk, t0, tb_rows)
-        if t0 or "hid" not in fold.overlap:
+
+        def start(copies=copies):
             for cp in copies:
                 cp.start()
+
+        if t0:
+            start()
+        else:
+            _when(
+                not first_ahead if isinstance(first_ahead, bool)
+                else jnp.logical_not(first_ahead),
+                start,
+            )
         for cp in copies:
             cp.wait()
         for i in range(c1):
@@ -596,7 +674,9 @@ def _fold_gather(fold: _Fold, stage, sem, chunk: int) -> None:
 
         def block(b, carry, t0=t0, rev=rev, tb_rows=tb_rows):
             s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
-            slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, tb_rows), 0) + s0
+            slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, tb_rows), 0) + (
+                s0 + w_lo
+            )
             onehot = jnp.zeros((_SLOT_BLOCK, tb_rows), jnp.float32)
             for k in range(topk):
                 onehot += (rev[k : k + 1, :] == slots_).astype(jnp.float32)
@@ -614,13 +694,13 @@ def _fold_gather(fold: _Fold, stage, sem, chunk: int) -> None:
         lax.fori_loop(0, pl.cdiv(valid, _SLOT_BLOCK), block, 0)
 
 
-def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int) -> None:
+def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> None:
     """out[t] = sum_k w[t, k] * routed[rev[t, k]] over the valid prefix, as
     bounded_onehot_combine computes it (same one-hot matrix, same contraction
     length, f32 accumulation), from the routed rows in VMEM."""
     buf, comb, ost = fold.buf_ref, fold.comb_ref, fold.ost_ref
     num_tokens, n = out_hbm.shape
-    valid = fold.vc_ref[0]
+    valid = _fold_valid(fold, w_lo)
     caps = _fold_caps(fold.rcap)
 
     def out_copy(ci):
@@ -630,7 +710,7 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int) -> None:
 
     def branch(cap):
         if "comb" not in fold.overlap:
-            _fold_comb_build(fold, cap)
+            _fold_comb_build(fold, cap, w_lo)
         row = lax.broadcasted_iota(jnp.int32, (cap, cols), 0)
         steps = n // cols
         for ci in range(steps):
@@ -653,6 +733,37 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int) -> None:
         branch(caps[0])
     else:
         lax.switch(idx, [functools.partial(branch, c) for c in caps])
+
+
+def _fold_combine_add(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo) -> None:
+    """A later window's combine over all rcap slots (rows past its valid ones
+    masked), added to the bf16 output the earlier windows wrote; one column
+    block at a time, in a loop (overflow steps only: kept small)."""
+    buf, comb, ost = fold.buf_ref, fold.comb_ref, fold.ost_ref
+    num_tokens, _ = out_hbm.shape
+    rcap = fold.rcap
+    valid = _fold_valid(fold, w_lo)
+    if "comb" not in fold.overlap:
+        _fold_comb_build(fold, rcap, w_lo)
+    row = lax.broadcasted_iota(jnp.int32, (rcap, cols), 0)
+
+    def k_slice(xi, carry):
+        for lo in range(0, chunk, cols):
+            col = pl.multiple_of(xi * chunk + lo, cols)
+            blk = out_hbm.at[:, pl.ds(col, cols)]
+            prev = pltpu.make_async_copy(blk, ost.at[0], osem.at[0])
+            prev.start()
+            rows = buf[xi, 0:rcap, lo : lo + cols]
+            rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
+            y = jnp.dot(comb[0:num_tokens, :], rows, preferred_element_type=jnp.float32)
+            prev.wait()
+            ost[0] = (y + ost[0].astype(jnp.float32)).astype(ost.dtype)
+            done = pltpu.make_async_copy(ost.at[0], blk, osem.at[0])
+            done.start()
+            done.wait()
+        return carry
+
+    lax.fori_loop(0, buf.shape[0], k_slice, 0)
 
 
 def vmem_bytes(
@@ -829,7 +940,7 @@ def gmm_decode_stream_fold(
     overlap: str = "",
 ) -> jax.Array:
     """bounded_onehot_combine(gmm_decode_stream_mlp(bounded_onehot_permute(
-    hidden)), weights) as one kernel, for valid_count <= rcap.
+    hidden)), weights) as one kernel, for any valid_count.
 
     The routed rows never leave VMEM: the prologue gathers each valid routed
     row's hidden row (the one-hot matmul of the permute, exact) into a VMEM
@@ -840,6 +951,12 @@ def gmm_decode_stream_fold(
     permute and the stream rows are the same, and the combine is the same
     matrix product over the same slot cap (only signed zeros of the gathered
     rows may differ).
+
+    The buffer holds rcap routed rows. A step with more valid rows runs the
+    rest in further windows of rcap rows inside the kernel, each streaming
+    its experts' weights again and adding its combine to the bf16 output, so
+    callers need no fallback path; those steps alone round the output once
+    per window (and may split an expert's rows at a window edge).
     """
     num_tokens, k1 = hidden.shape
     topk = weights.shape[1]
