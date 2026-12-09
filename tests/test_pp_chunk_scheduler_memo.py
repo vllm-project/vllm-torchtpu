@@ -479,10 +479,12 @@ def test_a_divergent_hit_is_cut_by_vllms_own_manager(engine_block_pool):
 def test_the_host_time_benchmark_times_the_divergent_hit_lookups(engine_block_pool):
     """scripts/benchmark_pp_chunk_scheduler_host_time.py's divergent
     configuration times the waiting loop's local-hit lookups through the
-    resolver: on one step over the whole waiting queue, returning requests'
-    hits diverge and are resolved by the Raiden offloading scheduler, whose
-    probes look the host tier up. Without a connector (entries) nothing is
-    resolved, so the timing cannot leave the path out unnoticed."""
+    resolver: on one step over the whole waiting queue, the hit of every
+    request whose conversation prefix is cached diverges and is resolved by
+    the Raiden offloading scheduler, whose probes look the host tier up.
+    Without a connector (entries) nothing is resolved, so the timing cannot
+    leave the path out unnoticed. Eight waiting requests keep the test
+    short."""
     path = (
         pathlib.Path(__file__).resolve().parents[1]
         / "scripts"
@@ -493,12 +495,16 @@ def test_the_host_time_benchmark_times_the_divergent_hit_lookups(engine_block_po
     benchmark = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(benchmark)
     init_none_hash(sha256)
-    divergent = benchmark.run("divergent", waiting=150, steps=1, examined=150)
-    assert divergent["examined"] == 150
-    assert divergent["resolved_per_step"] >= 1
+    waiting = 8
+    divergent = benchmark.run("divergent", waiting, steps=1, examined=waiting)
+    # Each cached conversation prefix starts two of the waiting requests, and
+    # the divergent configuration leaves each of them a full-attention hit
+    # deeper than its recurrent one: every one of them is resolved.
+    assert divergent["cached_prefixes"] >= 1
+    assert divergent["resolved_per_step"] == 2 * divergent["cached_prefixes"]
     # Each resolution probes the host tier at least once.
     assert divergent["store_lookups_per_step"] >= divergent["resolved_per_step"]
-    entries = benchmark.run("entries", waiting=150, steps=1, examined=150)
+    entries = benchmark.run("entries", waiting, steps=1, examined=waiting)
     assert entries["resolved_per_step"] == entries["store_lookups_per_step"] == 0
 
 
