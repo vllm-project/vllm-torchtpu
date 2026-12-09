@@ -514,7 +514,7 @@ class Composed:
         except Exception as e:  # noqa: BLE001
             self.saved = f"not written: {type(e).__name__}: {str(e)[:200]}"
             logger.warning(
-                "MK_COMPOSE b%d: entry %s %s", self.rows, self.name, self.saved
+                "MK_COMPOSE_CACHE b%d: entry %s %s", self.rows, self.name, self.saved
             )
         finally:
             with contextlib.suppress(OSError):

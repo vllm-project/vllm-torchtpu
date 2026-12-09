@@ -1872,7 +1872,7 @@ class CutOp(ProgramOp):
             for k in range(len(sv.builts)):
                 tabs.update(sv.part_tables(k))
         self.table_lens = {n: int(np.asarray(v).size) for n, v in tabs.items()}
-        # What this rank's bind laid from the compose, digested (MK_COMPOSE's
+        # What this rank's bind laid from the compose, digested (MK_COMPOSE_CACHE's
         # bind_digest): the fill spec, the tables, the plan, the row share, the
         # weights' bytes, the engine tensors' wanted lays, the operand roles
         # and the export key. A bind from the compose's entry and one that
@@ -2185,7 +2185,7 @@ class CutOp(ProgramOp):
             self.composed.record(), bind_digest=self._bind_h.hexdigest()[:24]
         )
         logger.info(
-            "MK_COMPOSE %s",
+            "MK_COMPOSE_CACHE %s",
             json.dumps(
                 dict(
                     rank=rank,
