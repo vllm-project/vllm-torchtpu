@@ -658,3 +658,139 @@ def test_fused_flag_defaults_on(monkeypatch):
     monkeypatch.delenv("TPU_FUSED_OPROJ_AR_WAVES", raising=False)
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR"]() is True
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR_WAVES"]() is True
+
+
+def test_fused_fast_pairs_env_defaults_off(monkeypatch):
+    from vllm_torchtpu import envs
+
+    for name in (
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS",
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert envs.environment_variables["TPU_FUSED_OPROJ_AR_FAST_PAIRS"]() is False
+    assert envs.environment_variables["TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES"]() is False
+
+
+@pytest.mark.parametrize(
+    "cores,hidden,pairs,max_r,fp,halves,uv,exp_fp,exp_h,exp_warn,exp_hwarn",
+    [
+        # Default off: no warnings.
+        (16, 6144, 0, 16, False, False, False, False, False, False, False),
+        # _PAIR_ROWS > oproj_max_rows (32 > 16): warns and disables fast_pairs.
+        (16, 6144, 32, 16, True, False, False, False, False, True, False),
+        # CHIP_PAIRS=0 with FAST_PAIRS=1: warns and disables fast_pairs.
+        (16, 6144, 0, 64, True, False, False, False, False, True, False),
+        # HALVES=1 without FAST_PAIRS=1: warns and stays off.
+        (8, 6144, 32, 64, False, True, False, False, False, True, False),
+        # TP16 (own=384, not % 256): fast_pairs on, halves warns & off.
+        (16, 6144, 32, 64, True, True, False, True, False, False, True),
+        # TP8 (own=768, % 256 == 0) + UV: fast_pairs + halves active, no warns.
+        (8, 6144, 32, 64, True, True, True, True, True, False, False),
+    ],
+    ids=[
+        "default_off",
+        "pairs_gt_max",
+        "no_chip_pairs",
+        "halves_without_fp",
+        "tp16_halves_off",
+        "tp8_halves_uv",
+    ],
+)
+def test_prebuild_fused_oproj_ar_wiring_and_warnings(
+    monkeypatch,
+    cores,
+    hidden,
+    pairs,
+    max_r,
+    fp,
+    halves,
+    uv,
+    exp_fp,
+    exp_h,
+    exp_warn,
+    exp_hwarn,
+):
+    """`prebuild` forwards resolved fast-pairs/halves kwargs to both fused
+    o_proj builders, warns when fast-pairs or halves turns off, and logs the
+    resolved flags."""
+    import types
+
+    import vllm.distributed.parallel_state as ps
+
+    ranks = list(range(cores))
+    group = types.SimpleNamespace(ranks=ranks)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE", True)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_DRAFT", False)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_VALID_ROWS", False)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_CHIP_PAIRS", pairs)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR", True)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_WAVES", True)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_MAX_ROWS", max_r)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_FAST_PAIRS", fp)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES", halves)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_UV_OPROJ", uv)
+    monkeypatch.setattr(op, "_PAIR_ROWS", 0)
+    monkeypatch.setattr(op, "_arm_chip_pairs", lambda mesh, index, h: pairs)
+    for name in (
+        "_AR_OP",
+        "_AR_SIZED_OP",
+        "_RS_OP",
+        "_MM_AR_OP",
+        "_UV_MM_AR_OP",
+        "_RANK",
+    ):
+        monkeypatch.setattr(op, name, None)
+    monkeypatch.setattr(
+        op,
+        "build_ep_mesh",
+        lambda: types.SimpleNamespace(shape={op.EP_AXIS_NAME: cores}),
+    )
+    monkeypatch.setattr(op, "get_ep_group", lambda: group)
+    monkeypatch.setattr(op, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(op.torch, "tensor", lambda *a, **kw: "rank")
+    monkeypatch.setattr(op, "_build_all_reduce", lambda *a, **kw: "ar")
+    monkeypatch.setattr(op, "_build_reduce_scatter", lambda *a, **kw: "rs")
+    monkeypatch.setattr(ps, "get_dp_group", lambda: group)
+    monkeypatch.setattr(ps, "get_tp_group", lambda: group)
+
+    mm_calls: list[dict] = []
+    uv_calls: list[dict] = []
+    warns: list[tuple] = []
+    warn_once: list[tuple] = []
+    infos: list[tuple] = []
+    monkeypatch.setattr(
+        op,
+        "_build_matmul_all_reduce",
+        lambda mesh, waves, max_m, **kw: mm_calls.append(
+            dict(waves=waves, max_m=max_m, **kw)
+        )
+        or "mm",
+    )
+    monkeypatch.setattr(
+        op,
+        "_build_uv_matmul_all_reduce",
+        lambda mesh, waves, max_m, **kw: uv_calls.append(
+            dict(waves=waves, max_m=max_m, **kw)
+        )
+        or "uv",
+    )
+    monkeypatch.setattr(op.logger, "warning", lambda *a: warns.append(a))
+    monkeypatch.setattr(op.logger, "warning_once", lambda *a: warn_once.append(a))
+    monkeypatch.setattr(op.logger, "info", lambda *a: infos.append(a))
+
+    op.prebuild(hidden)
+
+    expected = dict(
+        waves=True,
+        max_m=max_r,
+        pair_rows=pairs,
+        fast_pairs=exp_fp,
+        fast_pairs_halves=exp_h,
+    )
+    assert mm_calls == [expected]
+    assert uv_calls == ([expected] if uv else [])
+    assert bool(warns) is exp_warn
+    assert bool(warn_once) is exp_hwarn
+    armed_msg = infos[-1][0] % infos[-1][1:]
+    assert f"fast_pairs={exp_fp}, halves={exp_h}" in armed_msg
