@@ -102,7 +102,8 @@ def _is_qualify_trigger(job: Mapping[str, Any]) -> bool:
 
 
 def collect(build: Mapping[str, Any], fetch: Fetch) -> list[ChildResult]:
-    """Fetch the build triggered by each trigger job of `build`."""
+    """Fetch the build triggered by each of `build`'s two qualify trigger jobs
+    (functional and performance); every other trigger is skipped."""
     results: list[ChildResult] = []
     for job in build.get("jobs") or []:
         # A retried trigger step leaves its earlier attempt in the list, marked

@@ -90,11 +90,27 @@ only (`nightly-YYYYMMDD` and `latest`).
   `ci-release@cloud-ullm-inference-ci-cd.iam.gserviceaccount.com` on
   `gs://tpu-commons-ci` so `publish_nightly_experimental_gar` can fetch the
   experimental `rvllm` binary.
-- Buildkite: `vllm-torchtpu-nightly`, in another cluster, must be able to trigger
-  this pipeline for `nightly_dockerhub`. A triggered build runs as the user
-  who created the triggering build (for a schedule, the schedule's owner), so
-  that user needs build access to `vllm-torchtpu-release`. Check it with one
-  hand-started nightly before the cut-over.
+- Buildkite: a `pipeline.trigger_build.pipeline` rule so `vllm-torchtpu-nightly`,
+  in another cluster, can trigger this pipeline for `nightly_dockerhub`.
+  Pipelines in different clusters can't trigger each other without one, and
+  the rule replaces the user permission checks, so limit it to `main` on both
+  sides:
+
+  ```json
+  {
+    "rule": "pipeline.trigger_build.pipeline",
+    "value": {
+      "source_pipeline": "vllm-torchtpu-nightly",
+      "target_pipeline": "vllm-torchtpu-release",
+      "conditions": [
+        "source.build.branch == 'main'",
+        "target.trigger.branch == 'main'"
+      ]
+    }
+  }
+  ```
+
+  Check it with one hand-started nightly before the cut-over.
 
 ## Cut-over from vllm-torchtpu-nightly-image
 

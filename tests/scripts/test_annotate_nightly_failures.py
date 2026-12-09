@@ -101,8 +101,7 @@ PARENT = {
         trigger("Performance", "vllm-torchtpu-performance", 5),
         {"id": "w", "type": "waiter"},
         # Uploaded after a promotion; they don't decide qualification, whatever
-        # their state.
-        # Started, with a build: still never counted.
+        # their state, even once started with a build (the torch-tpu one).
         trigger("torch-tpu canary", "vllm-torchtpu-canary-torchtpu", 9),
         trigger("tpu-sync canary", "vllm-torchtpu-canary-tpu-sync", None),
         trigger("Docker Hub nightly", "vllm-torchtpu-release", None),

@@ -67,8 +67,8 @@ esac
 """
 # Build meta-data is one file per key under $META_DIR, empty unless a test or
 # a script under test sets a key. For a missing key `meta-data exists` says
-# "not found": 100 for the release-* keys of the release library, 1 for the
-# approval lookup of the nightly script. Every other call succeeds.
+# "not found": 100 for the release-* keys of the release library, else 1.
+# Every other call succeeds.
 _BUILDKITE_AGENT_STUB = """#!/bin/bash
 if [ "$1" = "meta-data" ]; then
     case "$2" in
