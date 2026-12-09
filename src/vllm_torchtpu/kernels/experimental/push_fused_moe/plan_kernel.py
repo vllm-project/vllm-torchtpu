@@ -205,17 +205,19 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
     meta = jnp.where(lane1 == 2 * g + 1, n_remote, meta)
     meta = jnp.where(lane1 == 2 * g + 2, n_sent, meta)
 
-    # Shard tables, [e, d] after the transposes.
-    true_rows_t = _transpose(r_dme)  # [e, s] = r3[s, me, e]
-    aligned_t = _transpose(ar_dme)
-    run_start_t = _lane_excl_cumsum(aligned_t)
-    out_total = jnp.sum(aligned_t, 0, keepdims=True)  # [1, d]
-    contrib_base = _lane_excl_cumsum(out_total)
-    contrib_off_t = _transpose(_lane_excl_cumsum(ar_dme)) + contrib_base
+    # Shard tables, [d, e]: the [s, e] views of column me, with the source s
+    # being the destination d of this shard's result pushes.
+    out_total = jnp.sum(ar_dme, 1, keepdims=True)  # [d, 1]
+    contrib_base = jnp.zeros((ep, 1), i32)  # [d, 1]: out_total of d' < d
+    acc_o = jnp.zeros((1, 1), i32)
+    for d in range(ep):
+        contrib_base = jnp.where(row[:, :1] == d, acc_o, contrib_base)
+        acc_o = acc_o + out_total[d : d + 1]
+    contrib_off = _lane_excl_cumsum(ar_dme) + contrib_base
     s1 = jnp.zeros((ep, 1), i32)  # [x, 1] rows source x sends to shards < me
     for d in range(ep):
         s1 = s1 + _sel(d < me, jnp.sum(ar3[:, d, :], 1, keepdims=True))
-    push_dst_t = _transpose(s1 + _lane_excl_cumsum(ar_dme))
+    push_dst = s1 + _lane_excl_cumsum(ar_dme)
     expert_rows = jnp.sum(_sel(row == me, ea), 0, keepdims=True)
     slab_base = jnp.sum(_sel(row == me, local_base), 0, keepdims=True)
 
@@ -280,11 +282,11 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
         seg=(seg_a_t, src_off_t, seg_c_t),
         small=(meta, my_visit, counts_sc, expert_rows, slab_base),
         kernel_tables=(
-            run_start_t >> ROWBLK_SHIFT,
-            aligned_t >> ROWBLK_SHIFT,
-            contrib_off_t >> ROWBLK_SHIFT,
-            push_dst_t >> ROWBLK_SHIFT,
-            true_rows_t,
+            run_start_se >> ROWBLK_SHIFT,
+            ar_dme >> ROWBLK_SHIFT,
+            contrib_off >> ROWBLK_SHIFT,
+            push_dst >> ROWBLK_SHIFT,
+            r_dme,
         ),
         counts=counts_t,
         plan=(my_recv_base, mir_base, run_base),
@@ -431,7 +433,8 @@ def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
     slab_base, counts, plan_tables) equal to host.push_dispatch_tables(...,
     n_pre)'s (seg, meta, my_visit, counts_sc) and, for the same routing,
     v2's shard_transport_tables_in_blocks [:3] + [5],
-    shard_push_tables_in_rows [0], shard_expert_slabs and
+    shard_push_tables_in_rows [0] (each transposed to [ep, g_local], the
+    layout the expert kernel stages them in), shard_expert_slabs and
     shard_count_vector; plan_tables = (arrival base [e_total], mirror base
     [e_total], run slab base [ep, g_local]) for
     host.routing_pairs_from_tables. `light_prepush` (1 or 2) reorders the
@@ -469,7 +472,7 @@ def _store_tables(t, outs, *, ep, g):
     for o, part, n in zip(small_o, t["small"], _small_sizes(g)):
         o[...] = part[0, :n]
     for o, part in zip(kt_o, t["kernel_tables"]):
-        o[...] = part[:g, :ep]
+        o[...] = part[:ep, :g]
     counts_o[...] = t["counts"][:8, :ep]
     pos_o, mir_o, run_o = outs[12:15]
     for o, tile in ((pos_o, t["plan"][0]), (mir_o, t["plan"][1])):
@@ -489,7 +492,7 @@ def _table_out_shapes(ep, g):
     return (
         jax.ShapeDtypeStruct((3 * g * ep,), i32),
         *(jax.ShapeDtypeStruct((n,), i32) for n in _small_sizes(g)),
-        *(jax.ShapeDtypeStruct((g, ep), i32) for _ in range(5)),
+        *(jax.ShapeDtypeStruct((ep, g), i32) for _ in range(5)),
         jax.ShapeDtypeStruct((8, ep), i32),
         jax.ShapeDtypeStruct((ep * g,), i32),
         jax.ShapeDtypeStruct((ep * g,), i32),

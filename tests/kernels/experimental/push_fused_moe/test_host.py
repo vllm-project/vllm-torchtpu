@@ -436,8 +436,9 @@ def test_table_kernel_matches_the_xla_tables(n_pre, skew):
         np.testing.assert_array_equal(meta, np.asarray(want_meta))
         np.testing.assert_array_equal(visit, np.asarray(want_visit))
         np.testing.assert_array_equal(sc, np.asarray(want_sc))
+        # The table kernel builds the expert kernel's [ep, g_local] layout.
         for k, want in enumerate((*blocks[:3], blocks[5], rows_t[0])):
-            np.testing.assert_array_equal(kt[k], np.asarray(want), err_msg=str(k))
+            np.testing.assert_array_equal(kt[k], np.asarray(want).T, err_msg=str(k))
         np.testing.assert_array_equal(er, np.asarray(want_er))
         np.testing.assert_array_equal(sb, np.asarray(want_sb))
         np.testing.assert_array_equal(cnt, np.asarray(want_counts))

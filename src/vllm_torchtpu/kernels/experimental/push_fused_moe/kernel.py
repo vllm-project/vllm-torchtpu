@@ -506,6 +506,10 @@ def _build_push_moe_kernel(
         #     tests/kernels/fused_moe/test_fused_ep_moe_v2_tables.py; that test
         #     is what keeps this derivation honest if recv_base ever changes to
         #     track true lengths.
+        # All five per-(expert, destination) tables arrive [ep, g_local]: a
+        # scalar-prefetched table pads every row to a full lane tile in SMEM,
+        # so the long axis goes on the lanes (20 KB of entry DMA for the five
+        # in place of 143 KB at g_local 52).
         (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm) = (
             next(it) for _ in range(N_TRANSPORT_TABLES)
         )
@@ -951,10 +955,10 @@ def _build_push_moe_kernel(
             two sublanes of slack keep two runs off one sublane. Nonempty
             runs only -- the callers predicate on the length.
             """
-            start = commit_start_sm[e, d]
+            start = commit_start_sm[d, e]
             lo = jnp.right_shift(start, tile_block_shift)
             hi = jnp.right_shift(start + region_blocks - 1, tile_block_shift)
-            dst = jnp.right_shift(push_dst_sm[e, d], tile_block_shift) + 2 * (
+            dst = jnp.right_shift(push_dst_sm[d, e], tile_block_shift) + 2 * (
                 me * g_local + e
             )
             return _mirror_base(e) + lo, dst, hi - lo + 1
@@ -1077,8 +1081,8 @@ def _build_push_moe_kernel(
                 # run; the scales go once, below, because a tile's are one
                 # sublane wherever its rows went.
                 for d in range(ep):
-                    run_start = commit_start_sm[e, d]
-                    run_len = commit_len_sm[e, d]
+                    run_start = commit_start_sm[d, e]
+                    run_len = commit_len_sm[d, e]
                     lo = jnp.maximum(run_start, tile_block_base)
                     hi = jnp.minimum(run_start + run_len, tile_block_base + live_blocks)
                     overlap = jnp.maximum(hi - lo, 0)
@@ -1089,7 +1093,7 @@ def _build_push_moe_kernel(
                     # contributes zero bytes either way.
                     lo = jnp.minimum(lo, hi)
                     src_block = lo - tile_block_base
-                    dst_block = contrib_off_sm[e, d] + (lo - run_start)
+                    dst_block = contrib_off_sm[d, e] + (lo - run_start)
 
                     @pl.when(overlap > 0)
                     def _(
@@ -1130,8 +1134,8 @@ def _build_push_moe_kernel(
                 rows_out = jnp.int32(0)
                 subs_out = jnp.int32(0)
                 for d in range(ep):
-                    run_start = commit_start_sm[e, d]
-                    run_len = commit_len_sm[e, d]
+                    run_start = commit_start_sm[d, e]
+                    run_len = commit_len_sm[d, e]
                     lo = jnp.maximum(run_start, tile_block_base)
                     hi = jnp.minimum(run_start + run_len, tile_block_base + live_blocks)
                     overlap = jnp.maximum(hi - lo, 0)
@@ -1143,7 +1147,7 @@ def _build_push_moe_kernel(
                     # The run's true rows are its leading rows, so this tile
                     # carries whatever is left of them inside its overlap.
                     true_here = jnp.clip(
-                        true_rows_sm[e, d] - into_run, 0, overlap * ROWBLK
+                        true_rows_sm[d, e] - into_run, 0, overlap * ROWBLK
                     )
                     is_me = jnp.int32(d) == me
 
@@ -1159,11 +1163,11 @@ def _build_push_moe_kernel(
                         d=d,
                     ):
                         src_row = (lo - tile_block_base) * ROWBLK
-                        dst_row = push_dst_sm[e, d] * ROWBLK + into_run
+                        dst_row = push_dst_sm[d, e] * ROWBLK + into_run
                         # One sublane per tile a run spans, at the destination
                         # base that run's own arrival rows give it.
                         dst_sub = (
-                            jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
+                            jnp.right_shift(push_dst_sm[d, e], tile_block_shift)
                             + 2 * (me * g_local + e)
                             + t
                             - jnp.right_shift(run_start, tile_block_shift)
@@ -1507,28 +1511,28 @@ def _build_push_moe_kernel(
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
             for d in range(ep):
-                region_blocks = commit_len_sm[e, d]
+                region_blocks = commit_len_sm[d, e]
                 # A staged build's contribution slab is shaped like the expert
                 # slab (see commit_tile); otherwise it is packed per dest.
                 src_row = (
-                    expert_base_sm[e] + commit_start_sm[e, d] * ROWBLK
+                    expert_base_sm[e] + commit_start_sm[d, e] * ROWBLK
                     if hbm_staging
-                    else contrib_off_sm[e, d] * ROWBLK
+                    else contrib_off_sm[d, e] * ROWBLK
                 )
-                dst_block = push_dst_sm[e, d]
+                dst_block = push_dst_sm[d, e]
                 is_me = jnp.int32(d) == me
 
                 @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
                 def _():
                     # One expert per push, so the region IS expert e's run.
-                    true_rows = true_rows_sm[e, d]
+                    true_rows = true_rows_sm[d, e]
 
                     def push_run():
                         """The rows themselves, at their true length."""
                         pltpu.make_async_remote_copy(
                             src_ref=contrib_hbm.at[pl.ds(src_row, true_rows)],
                             dst_ref=recv_hbm.at[
-                                pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
+                                pl.ds(push_dst_sm[d, e] * ROWBLK, true_rows)
                             ],
                             send_sem=send_sem,
                             recv_sem=recv_sem,
@@ -1643,9 +1647,9 @@ def _build_push_moe_kernel(
             _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
             # Deferred own-destination drain: the total sums my own-dest
             # region lengths, and a skipped pair owes exactly zero rows.
-            self_blocks = commit_len_sm[0, me]
+            self_blocks = commit_len_sm[me, 0]
             for g in range(1, g_local):
-                self_blocks = self_blocks + commit_len_sm[g, me]
+                self_blocks = self_blocks + commit_len_sm[me, g]
             _rows_wait(mehop_sem, recv_hbm, self_blocks * ROWBLK)
             _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
 

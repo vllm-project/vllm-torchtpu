@@ -1197,10 +1197,13 @@ def fused_ep_moe_push(
             scale_slab, slab, *shared_out = lax.optimization_barrier(
                 (scale_slab, slab) + tuple(shared_out)
             )
+        # The expert kernel takes its five per-(expert, destination) tables
+        # [ep, g_local] (kernel.py, where they are unpacked); the table kernel
+        # builds them so, the other plans [g_local, ep].
         if shard_tables is not None:
             kernel_tables, expert_rows, slab_base, counts, _ = shard_tables
         elif routing_inputs is not None:
-            kernel_tables = routing_inputs.kernel_tables
+            kernel_tables = tuple(t.T for t in routing_inputs.kernel_tables)
             expert_rows = routing_inputs.expert_rows
             slab_base = routing_inputs.slab_base
             counts = routing_inputs.counts
@@ -1216,7 +1219,9 @@ def fused_ep_moe_push(
             counts = shard_count_vector(
                 routing, expert_rows, me, e_total=e_total, ep=ep
             )
-            kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
+            kernel_tables = tuple(
+                t.T for t in (*block_tables[:3], block_tables[5], row_tables[0])
+            )
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
