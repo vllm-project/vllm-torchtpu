@@ -101,7 +101,13 @@ def _call(
     interpret=None,
     ablate: frozenset = frozenset(),
     lanes: bool = False,
+    w2t: bool = False,
 ):
+    # `w2t`: the Markov rows arrive transposed ([rank_dim, vp], vocab on
+    # lanes), so each bias tile is an NN matmul of the embeddings against a
+    # [rank_dim, TILE_COLS] block instead of contracting a [TILE_COLS,
+    # rank_dim] block on its minor dim. Same products, same ids.
+    assert not (w2t and "T" in ablate), "w2t streams no transposed tiles"
     # `ablate` (timing attribution only; wrong ids): "gather" skips the
     # embedding DMAs, "dot" the bias matmul, "score" the whole tile loop,
     # "exchange" the remote DMAs, "w2load" the Markov row load, "barrier"
@@ -115,13 +121,26 @@ def _call(
     blk = _SUBLANES_32 * 4 // jnp.dtype(w1_dtype).itemsize
     assert vocab % blk == 0, (vocab, blk)
 
+    def _bias_tile(e, w2_v, c0):
+        """f32 ``e @ w2[c0 : c0 + TILE_COLS].T``, [rp, TILE_COLS]."""
+        if w2t:
+            return jnp.dot(
+                e, w2_v[:, pl.ds(c0, TILE_COLS)], preferred_element_type=F32
+            )
+        return lax.dot_general(
+            e,
+            w2_v[pl.ds(c0, TILE_COLS), :],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=F32,
+        )
+
     def kernel(
         rank_ref,  # SMEM [1] mesh index (remote DMA addressing)
         start_ref,  # SMEM [1] global id of this rank's first vocab column
         prev0_ref,  # SMEM [rp]
         logits_hbm,  # ANY [k, rp, vp] bf16
         w1_hbm,  # ANY [vocab, rank_dim] bf16
-        w2_hbm,  # ANY [vp, rank_dim] bf16
+        w2_hbm,  # ANY [vp, rank_dim] bf16 ([rank_dim, vp] with w2t)
         out_ref,  # SMEM [k, rp] int32
         w2_v,
         lg_v,
@@ -142,6 +161,12 @@ def _call(
         # gathers and step 0's own tiles.
         def w2_copy(t):
             c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
+            if w2t:
+                return pltpu.make_async_copy(
+                    w2_hbm.at[:, pl.ds(c0, TILE_COLS)],
+                    w2_v.at[:, pl.ds(c0, TILE_COLS)],
+                    load_sem.at[t],
+                )
             return pltpu.make_async_copy(
                 w2_hbm.at[pl.ds(c0, TILE_COLS)],
                 w2_v.at[pl.ds(c0, TILE_COLS)],
@@ -214,13 +239,10 @@ def _call(
                 if first and "w2load" not in ablate:
                     w2_copy(t).wait()
                 c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
-                w = w2_v[pl.ds(c0, TILE_COLS), :]
                 if "dot" in ablate:
-                    bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
+                    bias = jnp.zeros((rp, TILE_COLS), BF16) + w2_v[0:1, 0:1]
                 else:
-                    bias = lax.dot_general(
-                        e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    ).astype(BF16)
+                    bias = _bias_tile(e, w2_v, c0).astype(BF16)
                 q0 = jnp.zeros((rp, _LANES), jnp.int32) + t * chunks
                 for c in range(chunks):
                     lg = lg_v[par, :, pl.ds(c0 + c * _LANES, _LANES)]
@@ -236,18 +258,16 @@ def _call(
                 if first and "w2load" not in ablate:
                     w2_copy(t).wait()
                 c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
-                w = w2_v[pl.ds(c0, TILE_COLS), :]
                 if "dot" in ablate:
-                    bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
+                    bias = jnp.zeros((rp, TILE_COLS), BF16) + w2_v[0:1, 0:1]
                 elif "T" in ablate:
+                    w = w2_v[pl.ds(c0, TILE_COLS), :]
                     bias_t = lax.dot_general(
                         w, e, (((1,), (1,)), ((), ())), preferred_element_type=F32
                     )
                     bias = bias_t.T[:rp].astype(BF16)
                 else:
-                    bias = lax.dot_general(
-                        e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    ).astype(BF16)
+                    bias = _bias_tile(e, w2_v, c0).astype(BF16)
                 lg = lg_v[par, :, pl.ds(c0, TILE_COLS)]
                 s = (lg.astype(F32) + bias.astype(F32)).astype(BF16).astype(F32)
                 # Column ids in f32 (exact below 2**24): the first max by min.
@@ -340,7 +360,7 @@ def _call(
             in_specs=[hbm, hbm, hbm],
             out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
             scratch_shapes=[
-                pltpu.VMEM((vp, rank_dim), BF16),
+                pltpu.VMEM((rank_dim, vp) if w2t else (vp, rank_dim), BF16),
                 pltpu.VMEM((2, rp, vp), BF16),
                 pltpu.VMEM((rp, blk, rank_dim), w1_dtype),
                 pltpu.VMEM((2, rp, _LANES), F32),
@@ -357,7 +377,7 @@ def _call(
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=vmem_bytes(rp, vp, rank_dim) + (8 << 20),
         ),
-        name=f"dspark_markov_argmax-k_{k}-r_{rows}-v_{vp}-n_{n}{'-lanes' if lanes else ''}",
+        name=f"dspark_markov_argmax-k_{k}-r_{rows}-v_{vp}-n_{n}{'-lanes' if lanes else ''}{'-w2t' if w2t else ''}",
         **({} if interpret is None else {"interpret": interpret}),
     )
 
@@ -374,6 +394,7 @@ def markov_argmax(
     interpret=None,
     ablate: frozenset = frozenset(),
     lanes: bool = False,
+    w2t: bool = False,
 ) -> jax.Array:
     """Greedy Markov drafts ``[rows, k]`` int32 (global ids).
 
@@ -383,14 +404,14 @@ def markov_argmax(
       w1     [vocab, r] bf16/f32 markov_w1 (replicated); vocab a multiple of
                                  the row tile (16 for bf16)
       w2p    [vp, r] bf16        this rank's markov_w2 rows, zero-padded to
-                                 ``padded_vocab(vs)``
+                                 ``padded_vocab(vs)`` ([r, vp] with ``w2t``)
       rank   [1] int32           this rank's mesh index
       start  [1] int32           global id of this rank's first vocab column
     """
     rows, k, width = logits.shape
     assert rows <= MAX_ROWS, (rows, MAX_ROWS)
     assert width == vs, (width, vs)
-    vp, rank_dim = w2p.shape
+    vp, rank_dim = w2p.shape[::-1] if w2t else w2p.shape
     assert vp == padded_vocab(vs), (vp, vs)
     vocab = w1.shape[0]
     rp = padded_rows(rows)
@@ -404,7 +425,7 @@ def markov_argmax(
     p0 = jnp.pad(prev0.astype(jnp.int32), (0, rp - rows))
     out = _call(
         n, k, rp, vp, vs, rank_dim, vocab, jnp.dtype(w1.dtype), rows, interpret, ablate,
-        lanes,
+        lanes, w2t,
     )(
         rank.reshape(1).astype(jnp.int32),
         start.reshape(1).astype(jnp.int32),

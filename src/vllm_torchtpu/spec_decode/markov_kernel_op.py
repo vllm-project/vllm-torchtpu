@@ -42,6 +42,9 @@ logger = init_logger(__name__)
 # Hold markov_w1 in f32 for the kernel (a copy) instead of reading the bf16
 # weight in place.
 W1_F32 = False
+# Hold the Markov rows transposed ([r, padded vocab]): the kernel's bias tiles
+# are then NN matmuls (`markov_argmax` ``w2t``; -10 us at 22 rows, same ids).
+W2T = True
 _SELFTEST_ROWS = 2
 
 
@@ -51,7 +54,7 @@ class FusedMarkov:
     rank: torch.Tensor  # [1, 1] int32 mesh index
     start: torch.Tensor  # [1, 1] int32 first global id of this rank's shard
     w1: torch.Tensor  # [vocab, r]
-    w2p: torch.Tensor  # [padded_vocab(vs), r] bf16
+    w2p: torch.Tensor  # [padded_vocab(vs), r] bf16 ([r, padded_vocab(vs)] with W2T)
     vs: int
 
     def draft(self, logits: torch.Tensor, prev0: torch.Tensor) -> torch.Tensor:
@@ -75,7 +78,7 @@ def _make_op(mesh, vs: int, lanes: bool = False):
 
     def body(logits, prev0, w1, w2p, rank, start):
         return kernel.markov_argmax(
-            logits, prev0, w1, w2p, rank, start, n, vs, lanes=lanes
+            logits, prev0, w1, w2p, rank, start, n, vs, lanes=lanes, w2t=W2T
         )
 
     sharded = jax.shard_map(
@@ -98,7 +101,9 @@ def _make_op(mesh, vs: int, lanes: bool = False):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dspark_markov_argmax" + ("_lanes" if lanes else ""),
+        "pallas::dspark_markov_argmax"
+        + ("_lanes" if lanes else "")
+        + ("_w2t" if W2T else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -210,6 +215,8 @@ def arm(
     t_start = torch.tensor([[tp_rank * vs]], dtype=torch.int32, device=device)
     t_w2 = torch.zeros((vp, rank_dim), dtype=torch.bfloat16)
     t_w2[:vs] = torch.from_numpy(tw2[tp_rank * vs : (tp_rank + 1) * vs])
+    if W2T:
+        t_w2 = t_w2.t().contiguous()
     test = FusedMarkov(
         op,
         rank_t,
@@ -234,6 +241,8 @@ def arm(
 
     w2p = torch.zeros((vp, rank_dim), dtype=torch.bfloat16, device=device)
     w2p[: min(vs, w2_shard.shape[0])] = w2_shard[:vs].to(torch.bfloat16)
+    if W2T:
+        w2p = w2p.t().contiguous()
     fused = FusedMarkov(
         op,
         rank_t,
