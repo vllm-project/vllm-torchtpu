@@ -61,6 +61,9 @@ variable:
 
     vllm serve thinkingmachines/Inkling-2-Mini --additional-config '{"model_plan": {"profile": "<name>"}}'
 
-Profiles are listed in `experimental/profiles.py`. Promote a profile by moving
-its variant into `variants.py`, adding its plan to `plans.py` and committing
-the plan's snapshot; `onboard check-model` must pass before review.
+`experimental/variants.py` lists the variants of each slot (`attention`:
+`xla_reference`, the `ops/attention.py` path) and `experimental/profiles.py`
+the profiles, each picking one variant per slot (`baseline`, the default).
+Promote a profile by moving its variants into `variants.py`, adding its plan
+to `plans.py` and committing the plan's snapshot; `onboard check-model` must
+pass before review.
