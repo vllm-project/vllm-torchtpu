@@ -176,7 +176,7 @@ class Ernie55Indexer(nn.Module):
         )
 
     def _rotate(self, x: torch.Tensor) -> torch.Tensor:
-        return (x.float() @ self.hadamard).to(x.dtype)
+        return (x.float() @ self.hadamard.float()).to(x.dtype)
 
     def forward(
         self, hidden_states: torch.Tensor, q_c: torch.Tensor, positions: torch.Tensor
