@@ -1120,6 +1120,11 @@ class MkEngine:
         try:
             self._compose(runner, t0)
             outcome = "ready" if self.unbound is None else f"unbound: {self.unbound}"
+        except BaseException as e:
+            # (a worker that dies on the raise takes its traceback with it)
+            outcome = f"raised: {type(e).__name__}: {str(e)[:2000]}"
+            logger.exception("MK_COMPOSE raised (rank %d)", self.rank)
+            raise
         finally:
             logger.info(
                 "MK_COMPOSE %s",
