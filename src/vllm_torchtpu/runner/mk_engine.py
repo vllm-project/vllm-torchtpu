@@ -220,6 +220,8 @@ class StandinOp:
     flags = None
     # No program spec (mk_program.ProgramOp.spec): no index shares to order.
     spec = None
+    # No fill kernel (mk_program.ProgramOp.front).
+    front = None
 
     def scratch_specs(self, max_rows: int) -> list[tuple[tuple[int, ...], torch.dtype]]:
         del max_rows
@@ -491,21 +493,30 @@ def run_step(
         input_ids, positions, seq_lens, qsl, block_tables = MT.permute_step(
             order, input_ids, positions, seq_lens, qsl, block_tables, step.rows
         )
-    tables = MT.fill_tables(
-        seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
-    )
     R = step.rows // MT.ROWS_PER_REQ
-    if order is not None and order.shape[0] > 2 * R:
-        # (under "group_extent" the operand's tail: each share's first slot,
-        # then the live count, which the fill's shares read)
-        tables["share_bounds"] = order[2 * R :]
-    if stamp is not None:
-        tables["stamp"] = stamp
-    if envs.TPU_MK_CUT_TABLE_CHECK:
-        engine_rows = MT.engine_write_rows(
+    if step.op.front is not None:
+        # The tables, the table check and the op's operands in one kernel
+        # (mk_front); its form takes no share bounds (mk_fill_kernel.refusal).
+        tables = step.op.front_tables(
+            seq_lens, qsl, block_tables, positions, step.member, stamp
+        )
+        if "check" in tables:
+            step.check_acc.add_(tables["check"])
+    else:
+        tables = MT.fill_tables(
             seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
         )
-        step.check_acc.add_(MT.check_counts(tables, positions, engine_rows))
+        if order is not None and order.shape[0] > 2 * R:
+            # (under "group_extent" the operand's tail: each share's first
+            # slot, then the live count, which the fill's shares read)
+            tables["share_bounds"] = order[2 * R :]
+        if stamp is not None:
+            tables["stamp"] = stamp
+        if envs.TPU_MK_CUT_TABLE_CHECK:
+            engine_rows = MT.engine_write_rows(
+                seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
+            )
+            step.check_acc.add_(MT.check_counts(tables, positions, engine_rows))
     h = step.backbone.embed_input_ids(input_ids)
     entry = None
     if step.entry_test:

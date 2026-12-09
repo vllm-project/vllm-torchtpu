@@ -245,6 +245,8 @@ def test_run_step_tests_layer_0s_rows_before_the_op(monkeypatch):
         seen.append(h_full)
         return h_full * 2
 
+    op.front = None
+
     md = types.SimpleNamespace(seq_lens=None, query_start_loc=None, block_tables=None)
     for test in (True, False):
         step = types.SimpleNamespace(
@@ -924,6 +926,8 @@ def test_run_step_hands_the_stamp_to_the_ops_tables(monkeypatch):
     def op(backbone, h_cols, h_full, tables, scratch):
         seen.append(dict(tables))
         return h_full
+
+    op.front = None
 
     step = types.SimpleNamespace(
         rows=16, geometry=None, backbone=_EntryBackbone(torch.ones((16, 8))),

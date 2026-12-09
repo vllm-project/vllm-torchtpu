@@ -57,6 +57,8 @@ import torch
 from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import mk_alias, mk_compose
+from vllm_torchtpu.runner import mk_fill_kernel as MFK
+from vllm_torchtpu.runner import mk_front as MF
 from vllm_torchtpu.runner import mk_tables as MT
 from vllm_torchtpu.runner import share_order as SO
 
@@ -1152,6 +1154,10 @@ class ProgramOp:
     # composed program has neither.
     union: MT.UnionFlags | None = None
     flags: MT.StepFlags | None = None
+    # The step's front piece through the fill kernel (CutOp, where the kernel
+    # lays its fill spec's forms, mk_front.FrontOp): run_step then lays the
+    # tables with it and the op takes its operands from tables["front"].
+    front: Any = None
     # The MLA weights the step takes in place as the engine holds them (the
     # config's "mla_engine", decode_mla.ENGINE; CutOp), and each one's wanted
     # digest from the step's own lay (TPU_MK_ENGINE_CHECK, `_weights`).
@@ -2307,6 +2313,29 @@ class CutOp(ProgramOp):
             self.info["digests"] = self._digests(weights_host)
         self._build_cut_op(sv)
         mk_alias.bind_check(self, args)
+        # The front piece through the fill kernel where it lays this step's
+        # forms; mk_fill_kernel.refusal names the form it does not, and the
+        # step then takes the torch fill.
+        consumed = frozenset(r[0] for r in self.roles) | frozenset(
+            n for n, _ln in (self.step_pack or {}).get("members", ())
+        )
+        why = MFK.refusal(self.spec, geometry, rows, consumed)
+        self.front = None
+        if why is None:
+            self.front = MF.FrontOp(
+                self.spec,
+                self.table_lens,
+                geometry,
+                rows,
+                check=bool(envs.TPU_MK_CUT_TABLE_CHECK),
+                stamp=bool(self.spec.get("sum_live")),
+            )
+            self.front.register()
+        self.info["front"] = json.loads(MF.describe(self.front, why))
+        logger.info(
+            "MK_FRONT %s",
+            json.dumps({"rank": rank, "rows": rows, **self.info["front"]}),
+        )
         self.info.update(
             bind_s=round(time.monotonic() - t0, 1),
             operands=len(sv.order),
@@ -3952,16 +3981,22 @@ class CutOp(ProgramOp):
             raise RuntimeError(
                 f"{self.reloaded} (cut step b{self.spec['rows']} rank {self.rank})"
             )
-        dyn = fill(
-            self.spec,
-            tables,
-            self.table_lens,
-            self.cos_sin,
-            self.cos_sin_pack,
-            self.rank_words,
-            trig_rows=self.trig_rows,
-            read_only=self.read_only_operands(),
-        )
+        if "front" in tables:
+            assert self.front is not None
+            dyn = self.front.dyn(
+                tables, self.cos_sin, self.cos_sin_pack, self.trig_rows
+            )
+        else:
+            dyn = fill(
+                self.spec,
+                tables,
+                self.table_lens,
+                self.cos_sin,
+                self.cos_sin_pack,
+                self.rank_words,
+                trig_rows=self.trig_rows,
+                read_only=self.read_only_operands(),
+            )
         if self.step_pack is not None:
             dyn[STEP_PACK] = self._step_pack(dyn)
         n = self.spec["rows"] // tp_ranks()
@@ -4137,6 +4172,15 @@ class CutOp(ProgramOp):
         hi = (w & -65536).view(torch.float32)
         out = torch.cat([lo, hi], dim=1).to(torch.bfloat16)
         return torch.narrow(out, 0, 0, rows)
+
+    def front_tables(
+        self, seq_lens, qsl, block_tables, positions, member, stamp
+    ) -> dict:
+        """The step's tables through the fill kernel (`front`), for run_step."""
+        assert self.front is not None
+        return self.front.tables(
+            seq_lens, qsl, block_tables, positions, member, self.rank_words, stamp
+        )
 
     def read_only_operands(self) -> frozenset[str]:
         """The operands the module never writes, by the writes the bind's

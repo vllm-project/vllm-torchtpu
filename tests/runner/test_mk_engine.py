@@ -3134,6 +3134,8 @@ class _RowOp:
     position, and its request's first physical page in the residual's first
     column; it keeps the tables it saw."""
 
+    front = None
+
     def __init__(self):
         self.seen = []
 
@@ -3314,6 +3316,8 @@ KUNIT_64 = dict(
 class _UnitsOp:
     """An op that lays each index share's units table from the tables it is
     given, as mk_program.fill does for DCP member 0 (shares of 4 requests)."""
+
+    front = None
 
     def __init__(self, ireq=4, T=4):
         self.ireq, self.T = ireq, T
