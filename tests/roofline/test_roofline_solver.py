@@ -946,7 +946,8 @@ def test_solver_think_time_preserves_working_set_and_resident_cap() -> None:
         concurrencies=(512,),
         kv_working_set_turns=1.0,
     )
-    think_scen = dc_replace(base_scen, think_time_s=150.0)
+    # 300 s: with the expected EP push priced, 150 s still saturates the 192-seq cap.
+    think_scen = dc_replace(base_scen, think_time_s=300.0)
     plan_tt0 = rf.solve_serving_plan(
         geometry, dtypes, chip, base_scen, SolveOptions(mode="mixed", max_chips=4)
     )
@@ -3064,9 +3065,11 @@ def test_mixed_request_rate_monotonic_across_dp_boundaries() -> None:
                 by_c[next_c].output_throughput_per_chip
                 >= by_c[prev_c].output_throughput_per_chip - 1e-12
             )
-        assert by_c[dp_step_b].request_rate_qps >= by_c[dp_step_a].request_rate_qps
-        assert by_c[dp_step_d].request_rate_qps >= by_c[dp_step_c].request_rate_qps
-        assert by_c[dp_step_f].request_rate_qps >= by_c[dp_step_e].request_rate_qps
+        # Same 1e-12 slack as above: a flat rate across a DP step can differ by 1 ULP.
+        rate = {c: by_c[c].request_rate_qps for c in by_c}
+        assert rate[dp_step_b] >= rate[dp_step_a] - 1e-12
+        assert rate[dp_step_d] >= rate[dp_step_c] - 1e-12
+        assert rate[dp_step_f] >= rate[dp_step_e] - 1e-12
 
     think_concurrencies = tuple(range(1, 41))
     think_scenario = rf.TrafficScenario(
@@ -3593,7 +3596,8 @@ def test_mixed_c1_excludes_own_chunks_from_decode_and_tpot() -> None:
     ]
     assert tp8_candidates
     dec_steps = _decode_steps_per_req(chunked_scenario.osl, chunked_scenario.accept_len)
-    min_expected_chunked_qps = 1.35
+    # SP rows reach 1.058-1.091 QPS once each 2048-token chunk pays the expected push.
+    min_expected_chunked_qps = 1.05
     max_pure_decode_tpot_ms = 2.0
     sp_candidates = [
         candidate
@@ -3629,7 +3633,8 @@ def test_mixed_c1_excludes_own_chunks_from_decode_and_tpot() -> None:
         and candidate.decode_pool.pp == 1
     ]
     assert unchunked_tp8
-    min_expected_unchunked_qps = 1.75
+    # The one 32768-token chunk pays the expected EP push: max 1.83 -> 1.32 QPS.
+    min_expected_unchunked_qps = 1.30
     assert max(c.request_rate_qps for c in unchunked_tp8) > min_expected_unchunked_qps
 
 
@@ -5436,7 +5441,11 @@ def test_decode_offload_rate_respects_per_replica_pcie_ceiling() -> None:
                 ),
                 chip=slow_chip,
             )
-            spilled_d = max(0.0, h_off_d - h_hbm_d)
+            # The solver serves any hit in [h_hbm, h_off] (recompute can beat a slow
+            # PCIe read); only the served spill crosses PCIe, as in the pool check.
+            served_hit_d = pt.decode_effective_prefix_hit_rate
+            assert served_hit_d <= h_off_d * (1.0 + 1e-6)
+            spilled_d = max(0.0, served_hit_d - h_hbm_d)
             if spilled_d <= 0.0:
                 continue
             pcie_d_s = spilled_d * float(pair_scen.isl) * kv_tok_d / pcie_core_bw

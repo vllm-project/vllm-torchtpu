@@ -1436,6 +1436,23 @@ def _prefill_rows(
     return {_pool_key(record): record for record in plan.prefill_pools}
 
 
+def _pp_prefill_chunks(record: PoolFloorRecord) -> int | None:
+    """Return the chunk count n of a PP > 1 prefill row, or None if not integral.
+
+    TTFT = (n + pp - 1) * step and rate = dp / (n * step), so
+    rate * TTFT = dp * (n + pp - 1) / n.
+    """
+    pool = record.pool
+    if record.ttft_ms is None or pool.pp <= 1:
+        return None
+    excess = record.request_rate_per_instance * record.ttft_ms * 1e-3 / pool.dp - 1.0
+    if excess <= 0.0:
+        return None
+    chunks = (pool.pp - 1) / excess
+    nearest = round(chunks)
+    return nearest if math.isclose(chunks, nearest, rel_tol=1e-6) else None
+
+
 @pytest.mark.parametrize("fixture_name", ["qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"])
 def test_disagg_prefill_never_slows_with_fewer_uncached_tokens(
     fixture_name: str,
@@ -1443,8 +1460,9 @@ def test_disagg_prefill_never_slows_with_fewer_uncached_tokens(
     """Check disagg prefill TTFT and rate are monotone in the uncached prompt.
 
     One token below a chunk multiple, or a higher hit rate, must never raise
-    a prefill row's TTFT or lower its rate, and its floor never exceeds its
-    TTFT. The 2x2x2 slice includes PP > 1 prefill layouts.
+    a prefill row's TTFT or lower its rate (unless a PP > 1 row buys a lower
+    TTFT with more chunks), and its floor never exceeds its TTFT. The 2x2x2
+    slice includes PP > 1 prefill layouts.
     """
     sweeps = [
         (
@@ -1467,8 +1485,17 @@ def test_disagg_prefill_never_slows_with_fewer_uncached_tokens(
             assert fewer.ttft_floor_ms <= fewer.ttft_ms * (1.0 + _RELATIVE_TOLERANCE)
             if fewer.ttft_ms > more.ttft_ms * (1.0 + _RELATIVE_TOLERANCE):
                 failing.append((index, key, "ttft"))
-            if fewer.request_rate_per_instance < more.request_rate_per_instance * (
-                1.0 - _RELATIVE_TOLERANCE
+            # PP > 1 rows run the TTFT-optimal chunk count n (rate = dp / (n * step)):
+            # rate may drop only when n grows and TTFT strictly falls.
+            n_more, n_fewer = _pp_prefill_chunks(more), _pp_prefill_chunks(fewer)
+            traded_rate = (
+                n_more is not None
+                and n_fewer is not None
+                and n_fewer > n_more
+                and fewer.ttft_ms < more.ttft_ms
+            )
+            if not traded_rate and fewer.request_rate_per_instance < (
+                more.request_rate_per_instance * (1.0 - _RELATIVE_TOLERANCE)
             ):
                 failing.append((index, key, "rate"))
     assert not failing, failing

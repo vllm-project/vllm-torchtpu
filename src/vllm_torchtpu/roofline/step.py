@@ -58,6 +58,8 @@ from .modules import (
     ModuleCost,
     Parallel,
     StepShape,
+    _ced_decoder_shape,
+    _ced_loaded_geometry,
     _ced_replay_shape,
     _MatmulBuckets,
     _route_matmul_flops,
@@ -1217,7 +1219,10 @@ def _build_prefill_draft_modules(
         and (sparse.ced_post_only or sparse.ced_boundary > 0)
         and geometry.sliding_window > 0
     ):
-        eff_shape = _ced_replay_shape(geometry, shape)
+        eff_shape = _ced_decoder_shape(geometry, shape)
+        if eff_shape.prefill_tokens <= 0:
+            # Non-final CED chunk: the drafter reads decoder states (no prompt rows).
+            return [], {}
     draft_shape = replace(
         eff_shape,
         batch=0,
@@ -1341,9 +1346,11 @@ def _eval_unpadded_modules(
     )
     zero_map: dict[str, ModuleCost] = {}
     if zero_shape is not None:
+        # A pure non-final CED chunk loads encoder weights only; match its baseline.
+        zero_geom = _ced_loaded_geometry(geometry, parallel, shape)
         zero_map = {
             module.name: module
-            for module in _run(geometry, parallel, zero_shape, opts.dtypes)
+            for module in _run(zero_geom, parallel, zero_shape, opts.dtypes)
             if _keep_stage_boundary(module.name)
         }
         if has_draft and draft_geom is not None:
@@ -1528,7 +1535,7 @@ def _ced_pp_stage_floor(
     opts: FloorOptions,
 ) -> StepFloor:
     """Evaluate balanced PP stages under active CED via combine_modules."""
-    replay = _ced_replay_shape(geometry, shape)
+    replay = _ced_decoder_shape(geometry, shape)
     stages = balanced_pp_stage_ranges(geometry.num_layers, parallel.pp)
     par1 = replace(parallel, pp=1)
     eff_ranks = (
@@ -1652,7 +1659,7 @@ def step_floor(
         and geometry.num_layers > 0
     ):
         replay = _ced_replay_shape(geometry, shape)
-        ced_active = (
+        ced_active = not shape.ced_prefill_final or (
             replay.prefill_tokens != shape.prefill_tokens
             or abs(replay.prefix_hit_rate - shape.prefix_hit_rate) > 1e-12
         )

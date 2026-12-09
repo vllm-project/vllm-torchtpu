@@ -22,9 +22,10 @@ from tests.roofline.conftest import load_locked_config
 from vllm_torchtpu.roofline.constants import BF16_BYTES, FP8_BYTES, FP32_BYTES
 
 _GLM52_MAX_CHIPS: int = 8
-_GLM52_EXPECTED_CONC: int = 256
-# Stage-exact PP2 HBM clamps c=256 (tp2, dp4, pp2) to rb=60 (~98.0k tok/s/chip).
-_GLM52_MIN_TPUT_PER_CHIP: float = 95_000.0
+_GLM52_EXPECTED_CONC: int = 128
+# Expected EP push in the serial estimate: c=128 (tp2, dp8, ep16, kv2) reaches
+# ~59.0k tok/s/chip, just above c=256 (tp2, dp4, pp2, rb=60) at ~58.5k.
+_GLM52_MIN_TPUT_PER_CHIP: float = 57_000.0
 _GLM52_C64_CONC: int = 64
 _GLM52_C64_TP: int = 2
 _GLM52_C64_DP: int = 8
@@ -33,7 +34,8 @@ _Q35_RESV24_MAX_CHIPS: int = 4
 _Q35_RESV24_HBM_RESERVE_GB: float = 24.0
 _Q35_RESV24_HF_CONC: int = 64
 _Q35_RESV24_TPU_CONC: int = 128
-_Q35_RESV24_TPU_MIN_TPUT: float = 145_000.0
+# ~106.0k tok/s/chip at c=128 once the serial estimate prices the expected EP push.
+_Q35_RESV24_TPU_MIN_TPUT: float = 100_000.0
 
 
 def test_dtypes_tpu_serving_bound_vs_hf_raw_and_flag_provenance() -> None:

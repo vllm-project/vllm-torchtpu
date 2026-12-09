@@ -952,6 +952,23 @@ def hbm_footprint_per_core_bytes(
     ).total
 
 
+def _csa2_stored_layer_weight(
+    geometry: ModelGeometry, layer_ids: tuple[int, ...]
+) -> float:
+    """Sum stored records per token over CSA2 source layers.
+
+    Same convention as count_layer_types: r > 1 keeps 1/r, 0 <= r <= 1 is a retention
+    fraction, missing ratios keep 1.0. PP slicing keeps ratios aligned with ids.
+    """
+    ratios = geometry.compress_ratios
+    return sum(
+        (1.0 / ratios[layer_id] if ratios[layer_id] > 1.0 else ratios[layer_id])
+        if layer_id < len(ratios)
+        else 1.0
+        for layer_id in layer_ids
+    )
+
+
 class _KvPartsOptions(TypedDict, total=False):
     """Optional keyword arguments for :func:`kv_bytes_per_core_parts`."""
 
@@ -1016,8 +1033,11 @@ def _kv_bytes_per_core_parts_cached(
         else max(0, ctx_tokens)
     )
     if is_csa2 and sparse is not None:
-        num_kv_sources = float(len(sparse.kv_source_layer_ids))
-        num_index_sources = float(len(sparse.index_source_layer_ids))
+        # Compressed latent and indexer K records are both per compressed token.
+        num_kv_sources = _csa2_stored_layer_weight(geometry, sparse.kv_source_layer_ids)
+        num_index_sources = _csa2_stored_layer_weight(
+            geometry, sparse.index_source_layer_ids
+        )
         index_bytes = sparse.index_record_bytes or max(0.0, dsa_kv_b - mla_kv_b)
         linear_part = (
             counts.eff_gqa * gqa_kv_b

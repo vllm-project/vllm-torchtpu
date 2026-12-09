@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from vllm_torchtpu.roofline import (
@@ -156,8 +158,15 @@ def test_collective_bytes_equal_physics_minimum() -> None:
     assert gqa_colls["dcp_out_rs"][0].payload == pytest.approx(
         1.0 * 4.0 * num_q_heads * 64.0 * 2.0, rel=1e-12
     )
-    # Local routing (64 // 8 = 8 >= top_k=4) + SP shared expert -> 0 MoE colls.
-    assert mods_sp["moe"].collectives == ()
+    # Local routing (64 // 8 = 8 >= top_k=4) + SP shared expert -> 0 strict MoE colls.
+    assert mods_sp["moe"].strict_collectives == ()
+    # Serial path: 1/8 row per rank x 7 * (1 - C(56,4)/C(64,4)) expected peers at 1 B.
+    exp_peers = 7.0 * (1.0 - math.comb(56, 4) / math.comb(64, 4))
+    moe_push = {c.name: c for c in mods_sp["moe"].collectives}
+    assert set(moe_push) == {"dispatch_push", "combine_push"}
+    assert moe_push["dispatch_push"].payload == pytest.approx(
+        (1.0 / 8.0) * exp_peers * 1024.0 * 1.0, rel=1e-12
+    )
     # tail_ag is unpadded sampled_rows=1 at 1 B.
     lm_sp = {c.name: c for c in mods_sp["lm_head"].collectives}
     assert lm_sp["tail_ag"].payload == pytest.approx(1.0 * 1024.0 * 1.0, rel=1e-12)

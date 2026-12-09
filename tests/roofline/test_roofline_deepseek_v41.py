@@ -42,7 +42,12 @@ from vllm_torchtpu.roofline.constants import (
 from vllm_torchtpu.roofline.geometry import draft_layer_geometry
 from vllm_torchtpu.roofline.hf_loader import audit_hf_config
 from vllm_torchtpu.roofline.memory import kv_bytes_per_core_parts
-from vllm_torchtpu.roofline.modules import host_table_elem_bytes, pass_costs
+from vllm_torchtpu.roofline.modules import (
+    _ced_replay_shape,
+    _merge_module_costs,
+    host_table_elem_bytes,
+    pass_costs,
+)
 from vllm_torchtpu.roofline.partition import (
     _pp_handoff_mods,
     _stage_handoff_shape,
@@ -50,6 +55,7 @@ from vllm_torchtpu.roofline.partition import (
     scale_pp_stage_floor,
     stage_slice_geometry,
 )
+from vllm_torchtpu.roofline.step import unpadded_strict_resource_buckets_with_pcie
 
 _DSV41_FIXTURE = FIXTURES_DIR / "deepseek_v4_1_flash.json"
 _GIB = float(1024**3)
@@ -75,6 +81,9 @@ _HC_MULT = 4
 
 _KV_SOURCE_LAYERS = (2, 8, 14, 20)
 _INDEX_SOURCE_LAYERS = (2, 8, 14, 20, 24, 28, 32, 36)
+# config.json compress_ratios at the source layers (ratio r keeps ctx / r records).
+_KV_SOURCE_RATIOS = (2.0, 2.0, 2.0, 1.0)
+_INDEX_SOURCE_RATIOS = (2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 _CANDIDATE_SCAN_CAP = 2048 * 8
 _CED_BOUNDARY = 20
 _CSA2_INDEX_RECORD_BYTES = 132.0
@@ -310,7 +319,7 @@ def _assert_dsv41_kv_and_ced_soundness(
     dtypes: rf.Dtypes,
     chip: rf.ChipSpec,
 ) -> None:
-    """Verify CSA2 KV bytes (640B latent + 132B idx + 1024B SWA) and CED soundness."""
+    """Verify CSA2 KV bytes (640B/r latent + 132B/r idx + 1024B SWA) and CED."""
     fp8_kv_dtypes = replace(dtypes, kv=FP8_BYTES, kv_dtype="fp8")
     parallel_dp8 = rf.Parallel(tp=1, dp=_DP_LOCAL_RANKS, ep=_DP_LOCAL_RANKS, moe="ep")
     kv_lin, kv_fix = kv_bytes_per_core_parts(
@@ -331,10 +340,10 @@ def _assert_dsv41_kv_and_ced_soundness(
         include_mtp_kv=False,
         chip=chip,
     )
-    expected_lin = (
-        float(len(_KV_SOURCE_LAYERS)) * _CSA2_ALIGNED_LATENT_BYTES
-        + float(len(_INDEX_SOURCE_LAYERS)) * _CSA2_INDEX_RECORD_BYTES
-    )
+    # 2.5 * 640 + 6.5 * 132 = 2458 B/token (3616 without compress_ratios scaling).
+    expected_lin = sum(
+        _CSA2_ALIGNED_LATENT_BYTES / ratio for ratio in _KV_SOURCE_RATIOS
+    ) + sum(_CSA2_INDEX_RECORD_BYTES / ratio for ratio in _INDEX_SOURCE_RATIOS)
     expected_fix = (
         float(_TRUNK_LAYERS + _DRAFT_LAYERS)
         * float(_SLIDING_WINDOW)
@@ -886,3 +895,248 @@ def test_deepseek_v41_pp10_ced_stage_cache_parity() -> None:
 
     assert cached_sum.ici_s == pytest.approx(direct_ici, rel=1e-9)
     assert cached_sum.serial_estimate_s == pytest.approx(direct_serial, rel=1e-9)
+
+
+def test_deepseek_v41_csa2_kv_bytes_scale_by_compress_ratio_and_pp_slices() -> None:
+    """Verify CSA2 KV records scale by 1/compress_ratio, survive PP4, and fall back."""
+    raw_cfg = load_locked_config("deepseek_v4_1_flash.json")
+    geometry = rf.from_hf_config(raw_cfg, model_ref="deepseek-ai/DeepSeek-V4.1-Flash")
+    dtypes = replace(rf.dtypes_from_hf_config(raw_cfg), kv=FP8_BYTES, kv_dtype="fp8")
+    chip = rf.CHIPS["tpu7x"]
+    parallel = rf.Parallel(tp=1, dp=_DP_LOCAL_RANKS, ep=_DP_LOCAL_RANKS, moe="ep")
+    ratios = geometry.compress_ratios
+    assert tuple(ratios[i] for i in _KV_SOURCE_LAYERS) == _KV_SOURCE_RATIOS
+    assert tuple(ratios[i] for i in _INDEX_SOURCE_LAYERS) == _INDEX_SOURCE_RATIOS
+
+    def linear(geom: rf.ModelGeometry, *, physical: bool = True) -> float:
+        lin, _ = kv_bytes_per_core_parts(
+            geom,
+            dtypes,
+            parallel,
+            _KV_TEST_CONTEXT,
+            physical=physical,
+            include_mtp_kv=False,
+            chip=chip,
+        )
+        return lin
+
+    kv_weight = sum(1.0 / ratio for ratio in _KV_SOURCE_RATIOS)
+    full_lin = linear(geometry)
+    assert full_lin == pytest.approx(
+        kv_weight * _CSA2_ALIGNED_LATENT_BYTES
+        + sum(_CSA2_INDEX_RECORD_BYTES / ratio for ratio in _INDEX_SOURCE_RATIOS)
+    )
+    # Missing compress_ratios falls back to 1.0 per source layer (unscaled bytes).
+    unscaled = replace(geometry, compress_ratios=())
+    assert linear(unscaled) == pytest.approx(
+        len(_KV_SOURCE_LAYERS) * _CSA2_ALIGNED_LATENT_BYTES
+        + len(_INDEX_SOURCE_LAYERS) * _CSA2_INDEX_RECORD_BYTES
+    )
+    # Latent alignment padding (physical - minimal) scales by the same KV weight.
+    assert full_lin - linear(geometry, physical=False) == pytest.approx(
+        (linear(unscaled) - linear(unscaled, physical=False))
+        * kv_weight
+        / len(_KV_SOURCE_LAYERS)
+    )
+    # Ratios follow count_layer_types (0 <= r <= 1 is a retention fraction): source
+    # layer 2 (r = 2, weight 0.5) stores nothing at r = 0 and the same at r = 0.5.
+    for ratio_at_first, weight in ((0.0, 0.0), (0.5, 0.5)):
+        swapped = replace(
+            geometry,
+            compress_ratios=tuple(
+                ratio_at_first if layer_id == _KV_SOURCE_LAYERS[0] else ratio
+                for layer_id, ratio in enumerate(ratios)
+            ),
+        )
+        assert linear(swapped) == pytest.approx(
+            full_lin
+            + (weight - 0.5) * (_CSA2_ALIGNED_LATENT_BYTES + _CSA2_INDEX_RECORD_BYTES)
+        )
+
+    # PP4 slices keep each rebased source id aligned with its compress ratio.
+    stages = [
+        stage_slice_geometry(geometry, start, end) for start, end in _PP4_BOUNDARIES
+    ]
+    for (start, _), stage in zip(_PP4_BOUNDARIES, stages, strict=True):
+        assert stage.sparse_attn is not None
+        for ids in (
+            stage.sparse_attn.kv_source_layer_ids,
+            stage.sparse_attn.index_source_layer_ids,
+        ):
+            assert tuple(stage.compress_ratios[i] for i in ids) == tuple(
+                ratios[i + start] for i in ids
+            )
+    assert sum(linear(stage) for stage in stages) == pytest.approx(full_lin)
+
+
+def test_deepseek_v41_ced_non_final_prefill_chunk_runs_encoder_only() -> None:
+    """Verify non-final CED chunks: encoder on every row, decoder on decode rows."""
+    raw_cfg = load_locked_config("deepseek_v4_1_flash.json")
+    geometry = rf.from_hf_config(raw_cfg, model_ref="deepseek-ai/DeepSeek-V4.1-Flash")
+    dtypes = replace(rf.dtypes_from_hf_config(raw_cfg), kv=FP8_BYTES, kv_dtype="fp8")
+    chip = rf.CHIPS["tpu7x"]
+    parallel = rf.Parallel(tp=1, dp=_DP_LOCAL_RANKS, ep=_DP_LOCAL_RANKS, moe="ep")
+    encoder = stage_slice_geometry(geometry, 0, _CED_BOUNDARY)
+    decoder = stage_slice_geometry(geometry, _CED_BOUNDARY, _TRUNK_LAYERS)
+
+    def costs(
+        geom: rf.ModelGeometry, shape: rf.StepShape, drop: str = ""
+    ) -> tuple[rf.ModuleCost, ...]:
+        return tuple(
+            m
+            for m in pass_costs(geom, parallel, shape, dtypes, chip=chip)
+            if m.name != drop
+        )
+
+    pure = rf.StepShape(
+        batch=0,
+        rows_per_seq=0,
+        prefill_tokens=_CED_MED_PREFILL,
+        execution="ced",
+        ced_prefill_final=False,
+    )
+    # Pure non-final chunk: encoder layers on the whole chunk; no decoder, no lm_head.
+    assert costs(geometry, pure) == costs(
+        encoder, replace(pure, execution="full"), "lm_head"
+    )
+    # Zero-weight unpadded HBM subtracts only the encoder weights this chunk loads.
+    zero_w = rf.UnpaddedFloorOptions(dtypes=dtypes, zero_weights=True)
+    hbm_zero_w = unpadded_strict_resource_buckets_with_pcie(
+        geometry, chip, parallel, pure, zero_w
+    )[0]
+    assert hbm_zero_w > 0.0
+    assert hbm_zero_w == pytest.approx(
+        unpadded_strict_resource_buckets_with_pcie(
+            encoder, chip, parallel, replace(pure, execution="full"), zero_w
+        )[0]
+    )
+    # Short chunks (<= sliding_window) skip the decoder too; final CED would not.
+    short = replace(pure, prefill_tokens=_CED_SHORT_PREFILL)
+    assert "lm_head" not in {m.name for m in costs(geometry, short)}
+    assert "lm_head" in {
+        m.name for m in costs(geometry, replace(short, ced_prefill_final=True))
+    }
+
+    # Mixed non-final step: decoder layers and lm_head see the decode rows only.
+    mixed = rf.StepShape(
+        batch=4,
+        context=_KV_TEST_CONTEXT,
+        prefill_tokens=_CED_MED_PREFILL,
+        execution="ced",
+        ced_prefill_final=False,
+    )
+    decode_rows_only = replace(mixed, prefill_tokens=0, execution="full")
+    assert costs(geometry, mixed) == _merge_module_costs(
+        (
+            *costs(encoder, replace(mixed, execution="full"), "lm_head"),
+            *costs(decoder, decode_rows_only, "embed"),
+        )
+    )
+    # Default StepShape is a final chunk: decoder layers replay the prompt tail.
+    final = replace(mixed, ced_prefill_final=True)
+    assert rf.StepShape(batch=4, execution="ced").ced_prefill_final
+    assert costs(geometry, final) == _merge_module_costs(
+        (
+            *costs(encoder, replace(final, execution="full"), "lm_head"),
+            *costs(decoder, _ced_replay_shape(geometry, final), "embed"),
+        )
+    )
+    assert costs(geometry, final) != costs(geometry, mixed)
+
+    opts = rf.FloorOptions(dtypes=dtypes)
+
+    def floor(shape: rf.StepShape) -> rf.StepFloor:
+        return rf.step_floor(geometry, chip, parallel, shape, opts)
+
+    pure_final = replace(pure, ced_prefill_final=True)
+    assert floor(pure).hard_floor_s < floor(pure_final).hard_floor_s
+    assert floor(pure).serial_estimate_s < floor(pure_final).serial_estimate_s
+    assert floor(mixed).hard_floor_s <= floor(final).hard_floor_s
+    assert floor(mixed).serial_estimate_s < floor(final).serial_estimate_s
+    for shape in (pure, mixed):
+        fl = floor(shape)
+        assert fl.hard_floor_s <= fl.envelope_floor_s <= fl.serial_estimate_s
+    # Without a prefill chunk the flag is inert.
+    decode = rf.StepShape(batch=4, context=_KV_TEST_CONTEXT, execution="ced")
+    assert floor(replace(decode, ced_prefill_final=False)).hard_floor_s == (
+        pytest.approx(floor(decode).hard_floor_s)
+    )
+
+
+def test_deepseek_v41_ced_non_final_chunk_pp_handoff_and_prefill_draft() -> None:
+    """Verify PP>1 CED stages, P2P handoff, and prefill drafting on non-final chunks."""
+    raw_cfg = load_locked_config("deepseek_v4_1_flash.json")
+    geometry = rf.from_hf_config(raw_cfg, model_ref="deepseek-ai/DeepSeek-V4.1-Flash")
+    dtypes = replace(rf.dtypes_from_hf_config(raw_cfg), kv=FP8_BYTES, kv_dtype="fp8")
+    chip = rf.CHIPS["tpu7x"]
+    pp2 = rf.Parallel(
+        tp=1,
+        dp=_DP_LOCAL_RANKS,
+        ep=_DP_LOCAL_RANKS,
+        moe="ep",
+        pp=2,
+        ranks_per_chip=chip.cores_per_chip,
+    )
+    par1 = replace(pp2, pp=1)
+    encoder = stage_slice_geometry(geometry, 0, _CED_BOUNDARY)
+    decoder = stage_slice_geometry(geometry, _CED_BOUNDARY, _TRUNK_LAYERS)
+    pure = rf.StepShape(
+        batch=0,
+        rows_per_seq=0,
+        prefill_tokens=_CED_MED_PREFILL,
+        execution="ced",
+        ced_prefill_final=False,
+    )
+    mixed = rf.StepShape(
+        batch=4,
+        context=_KV_TEST_CONTEXT,
+        prefill_tokens=_CED_MED_PREFILL,
+        execution="ced",
+        ced_prefill_final=False,
+    )
+    # Decoder stage is idle on a pure non-final chunk; zero rows cross the boundary.
+    assert pass_costs(decoder, par1, pure, dtypes, chip=chip) == ()
+    pure_handoff = _stage_handoff_shape(encoder, pure)
+    assert pure_handoff.prefill_tokens == 0
+    assert pure_handoff.batch * pure_handoff.rows_per_seq == 0
+    # Mixed: only decode rows cross; the final chunk also hands off the replay tail.
+    mixed_handoff = _stage_handoff_shape(encoder, mixed)
+    assert (mixed_handoff.batch, mixed_handoff.prefill_tokens) == (4, 0)
+    final_handoff = _stage_handoff_shape(
+        encoder, replace(mixed, ced_prefill_final=True)
+    )
+    assert final_handoff.prefill_tokens == _SLIDING_WINDOW
+
+    # The pass_costs PP branch and step_floor's PP path size pp_p2p the same way.
+    p2p_per_row = float(geometry.hidden * geometry.hc_mult) * BF16_BYTES
+    opts = rf.FloorOptions(dtypes=dtypes)
+    for shape, rows in ((pure, 0), (mixed, 4)):
+        for mods in (
+            pass_costs(geometry, pp2, shape, dtypes, chip=chip),
+            rf.step_floor(geometry, chip, pp2, shape, opts).modules,
+        ):
+            p2p = next(m for m in mods if m.name == "pp_p2p")
+            assert p2p.collectives[0].payload == pytest.approx(rows * p2p_per_row)
+    pp_sum = {
+        final_flag: scale_pp_stage_floor(
+            geometry,
+            chip,
+            pp2,
+            (replace(pure, ced_prefill_final=final_flag), opts),
+            (_CED_BOUNDARY, _TRUNK_LAYERS - _CED_BOUNDARY),
+            reduce="sum",
+        )
+        for final_flag in (False, True)
+    }
+    assert pp_sum[False].serial_estimate_s < pp_sum[True].serial_estimate_s
+    assert pp_sum[False].hard_floor_s < pp_sum[True].hard_floor_s
+
+    # Prefill drafting reads decoder states, so a non-final chunk drafts nothing.
+    parallel = rf.Parallel(tp=1, dp=_DP_LOCAL_RANKS, ep=_DP_LOCAL_RANKS, moe="ep")
+    draft_shape = replace(pure, prefill_draft=True)
+    assert not rf.step.prefill_draft_modules(
+        geometry, chip, parallel, draft_shape, opts
+    )
+    assert rf.step.prefill_draft_modules(
+        geometry, chip, parallel, replace(draft_shape, ced_prefill_final=True), opts
+    )

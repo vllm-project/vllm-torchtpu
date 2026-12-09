@@ -64,6 +64,7 @@ from vllm_torchtpu.roofline.constants import (
 )
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
 from vllm_torchtpu.roofline.modules import (
+    _expected_ep_remote_peers,
     activation_wire_bytes,
     ep_busiest_experts,
     experts_touched,
@@ -341,7 +342,12 @@ def test_sequence_parallel_collective_count() -> None:
         Dtypes(),
     )
     expected_sp_colls = 123
-    colls = [c for m in mods for c in m.collectives]
+    # 64 experts/rank >= top_k: no pigeonhole push, but the serial path prices the
+    # expected uniform-routing dispatch + combine push on each of the 60 MoE layers.
+    push_names = ("dispatch_push", "combine_push")
+    pushes = [c for m in mods for c in m.collectives if c.name in push_names]
+    assert len(pushes) == 2 * geometry.num_layers
+    colls = [c for m in mods for c in m.collectives if c.name not in push_names]
     assert len(colls) == expected_sp_colls
     # Physics minimum: embed_rs + 60*(entry_ag@1B + out_rs@2B) + tail_ag + logits.
     assert sum(c.wire_bytes for c in colls) == pytest.approx(2623712.0, abs=1.0)
@@ -357,9 +363,13 @@ def test_a2a_push_wire_bytes() -> None:
     replicated_costs = pass_costs(
         geometry, Parallel(tp=8, moe="ep", moe_dispatch="a2a_push"), shape, Dtypes()
     )
-    replicated_collectives = [c for m in replicated_costs for c in m.collectives]
+    # Expected uniform-routing EP pushes are checked in test_ep_expected_push_*.
+    push_names = ("dispatch_push", "combine_push")
+    replicated_collectives = [
+        c for m in replicated_costs for c in m.collectives if c.name not in push_names
+    ]
     assert len(replicated_collectives) == expected_rep_colls
-    # Local routing skips cross-EP push; replicated shared expert keeps moe_ar.
+    # Local routing has no pigeonhole push; replicated shared expert keeps moe_ar.
     assert sum(c.wire_bytes for c in replicated_collectives) == pytest.approx(
         27554016.0, abs=1.0
     )
@@ -369,7 +379,7 @@ def test_a2a_push_wire_bytes() -> None:
         shape,
         Dtypes(),
     )
-    sp_c = [c for m in sp for c in m.collectives]
+    sp_c = [c for m in sp for c in m.collectives if c.name not in push_names]
     assert len(sp_c) == expected_sp_colls
     assert sum(c.wire_bytes for c in sp_c) == pytest.approx(2623712.0, abs=1.0)
 
@@ -1603,7 +1613,13 @@ def test_block_parallel_sp_collectives_follow_physics_minimum() -> None:
         tp=8, ep=8, residual="sp", moe="ep", moe_dispatch="a2a_push"
     )
     costs_local = modules_by_name(geometry, par_local_ep, shape, dtypes)
-    assert not costs_local["moe"].collectives
+    # experts/rank (2) >= top_k (2): the strict pigeonhole floor has no push, while
+    # the serial path prices the expected 7 * (1 - C(14,2)/C(16,2)) remote peers.
+    assert not costs_local["moe"].strict_collectives
+    assert {coll.name for coll in costs_local["moe"].collectives} == {
+        "dispatch_push",
+        "combine_push",
+    }
     par_remote_ep = Parallel(
         tp=8, dp=2, ep=16, residual="sp", moe="ep", moe_dispatch="a2a_push"
     )
@@ -1655,6 +1671,78 @@ def test_moe_strict_collectives_chip_pigeonhole_zero_offchip_on_glm52_ep64() -> 
     )
     assert floor_ep128.coll_bound_s > 0.0
     assert floor_ep128.coll_bound_s < floor_ep128.chain_s
+
+
+@pytest.mark.parametrize(
+    ("num_experts", "ep_ranks", "top_k"),
+    [(384, 8, 6), (128, 8, 3), (16, 8, 2), (16, 8, 8), (8, 4, 7), (256, 64, 8)],
+)
+def test_ep_expected_remote_peers_match_hypergeometric_oracle(
+    num_experts: int, ep_ranks: int, top_k: int
+) -> None:
+    """Verify expected remote EP peers match a product-form oracle and the clamps."""
+    e_per = num_experts // ep_ranks
+    # P(remote rank missed) = prod_i (E - e_per - i) / (E - i), without replacement.
+    miss = math.prod(
+        (num_experts - e_per - i) / (num_experts - i) for i in range(top_k)
+    )
+    oracle = float(ep_ranks - 1) * (1.0 - max(0.0, miss))
+    peers = _expected_ep_remote_peers(num_experts, ep_ranks, top_k)
+    assert peers == pytest.approx(oracle, rel=1e-12)
+    assert max(0, math.ceil(top_k / e_per) - 1) <= peers <= min(top_k, ep_ranks - 1)
+
+
+def test_ep_expected_remote_peers_dsv41_and_degenerate_inputs() -> None:
+    """Verify DSv4.1 EP8 expected peers and safe zero/capped degenerate inputs."""
+    # 7 * (1 - C(336, 6) / C(384, 6)); with replacement would give 3.8584.
+    assert _expected_ep_remote_peers(384, 8, 6) == pytest.approx(
+        3.876095427956735, rel=1e-12
+    )
+    assert _expected_ep_remote_peers(0, 8, 6) == 0.0
+    assert _expected_ep_remote_peers(384, 1, 6) == 0.0
+    assert _expected_ep_remote_peers(384, 8, 0) == 0.0
+    # E < P (one expert per rank): 7 * k / E = 3.5 exceeds k, so it caps at k = 2.
+    assert _expected_ep_remote_peers(4, 8, 2) == pytest.approx(2.0)
+
+
+def test_ep_expected_push_prices_serial_but_not_hard_floor_on_dsv41_ep8() -> None:
+    """Verify DSv4.1 EP8 non-strict push uses expected peers; strict floor stays 0."""
+    bundle = load_locked_bundle("deepseek_v4_1_flash.json")
+    geometry = bundle.geometry
+    shape = StepShape(batch=9, rows_per_seq=6, context=147000)
+    parallel = Parallel(tp=1, dp=8, ep=8, moe="ep", ranks_per_chip=2)
+    moe_mod = modules_by_name(geometry, parallel, shape, bundle.dtypes)["moe"]
+    assert moe_mod.strict_collectives is not None
+    assert not {coll.name for coll, _ in moe_mod.strict_collectives} & {
+        "dispatch_push",
+        "combine_push",
+        "dispatch_d2d_push",
+        "dispatch_vertex_push",
+    }
+    pushes = {
+        coll.name: coll
+        for coll in moe_mod.collectives
+        if coll.name in ("dispatch_push", "combine_push")
+    }
+    peers = _expected_ep_remote_peers(geometry.num_experts, 8, geometry.top_k)
+    local_rows = float(shape.batch * shape.rows_per_seq)
+    act_b = activation_wire_bytes(bundle.dtypes.act)
+    assert pushes["dispatch_push"].payload == pytest.approx(
+        local_rows * peers * geometry.hidden * act_b, rel=1e-12
+    )
+    assert pushes["combine_push"].payload == pytest.approx(
+        local_rows * peers * geometry.hidden * BF16_BYTES, rel=1e-12
+    )
+    floor = step_floor(
+        geometry,
+        CHIPS["tpu7x"],
+        parallel,
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=TOPOLOGIES["2x2x1"]),
+    )
+    assert floor.coll_bound_s == 0.0
+    assert floor.chain_s > 0.0
+    assert floor.hard_floor_s <= floor.envelope_floor_s <= floor.serial_estimate_s
 
 
 def test_pass_costs_rejects_tp_exceeding_num_heads() -> None:
