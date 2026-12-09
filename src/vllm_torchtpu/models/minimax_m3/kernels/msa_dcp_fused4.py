@@ -17,8 +17,8 @@ Pallas call per rank (`msa_dcp_heads._dcp_attend`, DCP 4).
 On decode-only steps `msa_dcp_heads._dcp_attend` runs an all-gather of the
 query heads, an all-gather of the packed candidates, the candidate merge,
 the work list and sparse attention of each KV head, and the partial merge
-(two all-to-alls plus `msa_dcp.merge_partials`, or an LSE all-gather and a
-reduce-scatter). At 8-256 decode rows the collectives are latency bound
+(one all-to-all of the partials with their LSEs plus `msa_dcp.merge_partials`,
+or an LSE all-gather and a reduce-scatter). At 8-256 decode rows the collectives are latency bound
 (~2 ms of a 13 ms c64 DCP-4 step over 57 layers at 32 rows).
 
 `fused_attend_and_merge` runs the same chain in one call per rank, inside a

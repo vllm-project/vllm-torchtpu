@@ -366,11 +366,38 @@ def _fused4_max_tokens() -> int:
     return limit
 
 
+def _pack_partials(out: jax.Array, lse: jax.Array) -> jax.Array:
+    """``out [H, T, D]`` (bf16) and ``lse [H, T]`` as int16 ``[H, T + r, D]``:
+    each head's partial rows, then its f32 LSEs' bit patterns as ``r`` extra
+    rows, so one all-to-all carries both (a collective may flush f32
+    subnormals; int16 patterns cross untouched)."""
+    if jnp.dtype(out.dtype).itemsize != 2:
+        raise ValueError(f"16-bit partials only, got {out.dtype}")
+    num_heads, num_tokens, head_dim = out.shape
+    words = jax.lax.bitcast_convert_type(lse.astype(jnp.float32), jnp.int16)
+    words = words.reshape(num_heads, 2 * num_tokens)
+    rows = -(-2 * num_tokens // head_dim)
+    words = jnp.pad(words, ((0, 0), (0, rows * head_dim - 2 * num_tokens)))
+    payload = jax.lax.bitcast_convert_type(out, jnp.int16)
+    return jnp.concatenate([payload, words.reshape(num_heads, rows, head_dim)], axis=1)
+
+
+def _unpack_partials(
+    recv: jax.Array, num_tokens: int, dtype
+) -> tuple[jax.Array, jax.Array]:
+    """`_pack_partials` payloads ``[..., T + r, D]`` -> the partials ``[..., T, D]``
+    in `dtype` and the f32 LSEs ``[..., T]``."""
+    parts = jax.lax.bitcast_convert_type(recv[..., :num_tokens, :], dtype)
+    words = recv[..., num_tokens:, :].reshape(*recv.shape[:-2], -1)
+    words = words[..., : 2 * num_tokens].reshape(*recv.shape[:-2], num_tokens, 2)
+    return parts, jax.lax.bitcast_convert_type(words, jnp.float32)
+
+
 def _merge_partials_a2a(
     out: jax.Array, lse: jax.Array, axis: str, *, interpret: bool = False
 ) -> jax.Array:
-    """`merge_partials` by one all-to-all of the partials' head blocks (and
-    one of their LSEs) and `msa_dcp.merge_partials`, which weights and sums
+    """`merge_partials` by one all-to-all of the partials' head blocks with
+    their LSEs (`_pack_partials`) and `msa_dcp.merge_partials`, which weights and sums
     them in f32 and unrotates in one pass. The reduce-scatter path rounds
     each weighted partial to bf16 and sums in bf16, so the results differ
     in the last bits. The rank attended nothing for a token -> its partial
@@ -378,10 +405,10 @@ def _merge_partials_a2a(
     num_heads, num_tokens, head_dim = out.shape
     dcp = jax.lax.axis_size(axis)
     local = num_heads // dcp
-    parts = out.reshape(dcp, local, num_tokens, head_dim)
-    lses = lse.astype(jnp.float32).reshape(dcp, local, num_tokens).transpose(0, 2, 1)
-    parts = jax.lax.all_to_all(parts, axis, 0, 0, tiled=True)
-    lses = jax.lax.all_to_all(lses, axis, 0, 0, tiled=True)
+    recv = jax.lax.all_to_all(_pack_partials(out, lse), axis, 0, 0, tiled=True)
+    recv = recv.reshape(dcp, local, -1, head_dim)
+    parts, lses = _unpack_partials(recv, num_tokens, out.dtype)
+    lses = lses.transpose(0, 2, 1)
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16)
     merged = msa_dcp.merge_partials(parts, lses, hadamard, interpret=interpret)
     return merged.reshape(num_tokens, local, head_dim)
