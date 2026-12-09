@@ -60,6 +60,8 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+LOG_EVERY_REQUESTS = 100
+
 
 def boundary_hashes(token_ids: Sequence[int], chunk_tokens: int) -> list[int]:
     """One hash per whole chunk of the prompt; hash k covers tokens
@@ -127,6 +129,30 @@ def backlog_guard_choice(client, match: set[int], prefix_tokens: int) -> int | N
     return None
 
 
+class AffinityStats:
+    """Counts of what the prefix choice decided, logged every LOG_EVERY_REQUESTS
+    requests it saw."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+        self.held = 0
+        self.kept = 0
+        self.over_margin = 0
+        self.guard_kept = 0
+
+    def log(self) -> None:
+        logger.info(
+            "dp prefix affinity: %d requests, %d with a prefix some engines hold, "
+            "%d kept on a holder (%d of them by the backlog guard), %d holders "
+            "past the load margin",
+            self.requests,
+            self.held,
+            self.kept,
+            self.guard_kept,
+            self.over_margin,
+        )
+
+
 def make_router(
     stock,
     chunk_tokens: int,
@@ -137,6 +163,8 @@ def make_router(
     """A get_core_engine_for_request that prefers the engine holding the
     prompt's deepest remembered prefix and otherwise calls `stock`."""
     from vllm_torchtpu.core import dp_prompt_backlog
+
+    stats = AffinityStats()
 
     def get_core_engine_for_request(self, request):
         token_ids = request.prompt_token_ids
@@ -156,13 +184,18 @@ def make_router(
         depth, match = table.deepest_match(hashes)
         prefix_tokens = depth * chunk_tokens
         chosen_index = None
+        stats.requests += 1
         if match is not None and len(match) < len(self.core_engines):
+            stats.held += 1
             scores = load_scores(self)
             engine_index = min(match, key=scores.__getitem__)
             if scores[engine_index] - min(scores) <= load_margin:
                 chosen_index = engine_index
-            elif backlog_guard:
-                chosen_index = backlog_guard_choice(self, match, prefix_tokens)
+            else:
+                stats.over_margin += 1
+                if backlog_guard:
+                    chosen_index = backlog_guard_choice(self, match, prefix_tokens)
+                    stats.guard_kept += chosen_index is not None
 
         if chosen_index is None:
             chosen = stock(self, request)
@@ -178,12 +211,17 @@ def make_router(
             if backlog_guard:
                 pending_tokens = max(0, len(token_ids) - prefix_tokens)
             dp_prompt_backlog.add_pending(self, chosen_index, pending_tokens)
+            stats.kept += 1
 
         table.remember(hashes, chosen_index)
+        if stats.requests % LOG_EVERY_REQUESTS == 0:
+            stats.log()
         return chosen
 
     # pyrefly: ignore[missing-attribute]
     get_core_engine_for_request.stock = stock
+    # pyrefly: ignore[missing-attribute]
+    get_core_engine_for_request.affinity_stats = stats
     return get_core_engine_for_request
 
 

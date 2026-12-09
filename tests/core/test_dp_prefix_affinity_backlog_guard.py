@@ -219,3 +219,29 @@ def test_switch_installs_the_guard(monkeypatch, backlog_on, value, kept):
     hold_prefix(client, {0: MARGIN + 2}, idle_rest(len(PROMPT)))
     engine = client.get_core_engine_for_request(request("a", TURN))
     assert (engine == client.core_engines[0]) is kept
+
+
+def test_stats_count_the_guard_decisions(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_DP_PROMPT_BACKLOG", "1")
+    router = affinity.make_router(
+        backlog.make_router(DPLBAsyncMPClient.get_core_engine_for_request, 1.0),
+        CHUNK,
+        MARGIN,
+        1024,
+        backlog_guard=True,
+    )
+    client = Client()
+    client._lb_pending = [0] * ENGINES
+    first = router(client, request("a", PROMPT))
+    holder = client.core_engines.index(first)
+    # The holder is past the margin by requests but within the prefix by tokens.
+    client.lb_engines[holder][0] += 10 * client.client_count
+    assert router(client, request("b", TURN)) == first
+    stats = router.affinity_stats
+    assert (stats.requests, stats.held, stats.over_margin, stats.guard_kept) == (
+        2,
+        1,
+        1,
+        1,
+    )
+    assert stats.kept == 1
