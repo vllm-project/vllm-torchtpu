@@ -19,7 +19,12 @@ them, with the root handed to Compare's ``serve_config`` and
 plan that names an absolute path is refused by name.
 
 The spec follows ``StepServe.jax_fn``'s call form one argument for one
-operand: ``rows`` -> streams; ``pool`` -> the engine's one pool tensor
+operand: ``rows`` -> by the sidecar's role detail, streams, or (a program
+from the token ids, the program file's ``start_layer`` 0, which the plan step
+must lay) tokens and ple_ids; ``embed`` and ``ple_table`` -> the engine
+tensor the detail names, read in place; a ``bind`` operand that is no input
+of the device fill -> the engine tensor its detail names (``ENGINE_BIND``:
+the PLE table's scale), read in place; ``pool`` -> the engine's one pool tensor
 (Compare's entry lays it at gdn_pool, qsa_pool and qsai_cpool); the static
 pack -> static (the rank's ``pack_static``); a step table -> table, the GDN
 core's filled on the device by the engine (``gdn_fill``'s rule) and the QSA
@@ -28,8 +33,10 @@ kinds' by the program's host builder; ``step`` -> step (host builder);
 ``EngineTensors``); ``expert`` -> the engine's stored tensor, reshaped
 inside the entry where Compare's array splits a dimension of it (same
 dtype, elements and leading dimension); ``scratch``, ``plant``, ``zero`` ->
-allocated once. The call returns ``rows_io.OUTPUTS`` (the build's
-``owned_rows``).
+allocated once; a routed expert is bound by its sidecar role detail (model
+layer, Compare prefix) where the store states one. The call returns
+``rows_io.OUTPUTS`` (the build's ``owned_rows``); the sidecar's
+``counter_caps`` ``fin_entry`` names ex.fin's lane of entry flags.
 
 Compare's QSA tables and step operands come from its host builder over the
 engine's step (``StepServe.qsa_host_step``, compose/qsa_fill.py, from
@@ -106,7 +113,10 @@ LIVE_STEP_TABLES = ("live_rows", "live_rows_d")
 LIVE_RULES = {"live_rows": "live_rows", "live_rows_d": "live_reqs"}
 # Fill rules of Compare's fill spec the engine's device fill implements
 # (runner/w0_tables.py); every other per-step operand is host-filled.
-DEVICE_RULES = ("gdn_fill", *LIVE_RULES.values())
+# The PLE step tables of a program from the token ids (w0_tables.fill_tables:
+# the PLE group's read checkpoint and its checkpoint pages a verify position).
+PLE_STEP_TABLES = ("ple_read", "ple_ckpt")
+DEVICE_RULES = ("gdn_fill", *LIVE_RULES.values(), *PLE_STEP_TABLES)
 ROW_OUTPUTS = {
     "out.streams": "out_streams",
     "out.mixed": "out_mixed",
@@ -200,12 +210,18 @@ class ProgramFile:
     walk_snap: str | None = None
     module: str | None = None
     walk_order: tuple[int, ...] | None = None
+    # The program's first layer (the plan step's ``start_layer``): 1 takes the
+    # streams after layer 1's PLE, 0 the token ids.
+    start_layer: int = 1
+    # The drafts part's stored sidecar (runner/w0_drafts.py), None without
+    # one.
+    drafts_module: str | None = None
 
     @classmethod
     def read(cls, path: str, root: str | None = None) -> ProgramFile:
-        """The program file, its ``root``, ``plan`` and ``module`` resolved
-        against the workspace root ``root`` when given (an absolute path
-        stays as it is)."""
+        """The program file, its ``root``, ``plan``, ``module`` and
+        ``drafts_module`` resolved against the workspace root ``root`` when
+        given (an absolute path stays as it is)."""
         with open(path) as fh:
             d = json.load(fh)
         missing = [k for k in ("root", "rev", "plan", "step") if not d.get(k)]
@@ -223,6 +239,8 @@ class ProgramFile:
             d.get("walk_snap"),
             at(d.get("module")),
             tuple(int(r) for r in d["walk_order"]) if d.get("walk_order") else None,
+            int(d.get("start_layer", 1)),
+            at(d.get("drafts_module")),
         )
 
 
@@ -278,6 +296,12 @@ def import_snapshot(root: str, rev: str):
     if root not in sys.path:
         sys.path.insert(0, root)
     return importlib.import_module("bottomup.compose.step_serve")
+
+
+def start_layer_of(path: str) -> int:
+    """The program file's first layer (``ProgramFile.start_layer``), read
+    before the bind lays the engine's binding."""
+    return ProgramFile.read(path).start_layer
 
 
 def plan_config(plan: str, step: str) -> dict:
@@ -340,6 +364,7 @@ class StepServeProgram:
     packer_uploads = 0
     rank_order: tuple[int, ...] | None = None
     fill_export: FillExport | None = None
+    fin_entry: int | None = None
 
     @classmethod
     def load(
@@ -370,10 +395,21 @@ class StepServeProgram:
                     f"{tuple(mesh_order)}"
                 )
             words["mesh_order"] = list(mesh_order)
+        if conf.start_layer != binding.start_layer:
+            raise W0ProgramError(
+                f"{path}: start_layer {conf.start_layer}, the engine's binding lays "
+                f"layers from {binding.start_layer}"
+            )
+        plan = plan_config(conf.plan, conf.step)
+        if int(plan.get("start_layer", conf.start_layer)) != conf.start_layer:
+            raise W0ProgramError(
+                f"{path}: start_layer {conf.start_layer}, the plan step "
+                f"{conf.step!r} lays {plan.get('start_layer')}"
+            )
         cfg = ss.serve_config(
-            plan_config(conf.plan, conf.step),
+            plan,
             requests=binding.requests,
-            start_layer=1,
+            start_layer=conf.start_layer,
             pool_pages=binding.pool_pages,
             **words,
             **_with_root(ss.serve_config, root),
@@ -499,6 +535,9 @@ class StepServeProgram:
         self.kernel_shapes: dict[str, tuple[tuple[int, ...], str]] = {}
         self.bitcasts: dict[str, str] = {}
         self.reshapes: dict[str, tuple[int, ...]] = {}
+        # Each routed expert's (model layer, Compare prefix) where the sidecar
+        # states it (the store's roles).
+        self.expert_details: dict[str, tuple[int, str]] = {}
         operands = [
             self._slot(binding, arg, role, names) for arg, role, names in self.form
         ]
@@ -539,6 +578,7 @@ class StepServeProgram:
         self.marker = marker_of((self.side or {}).get(META_CAPS_KEY))
         self.fill_over = fill_over_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
+        self.fin_entry = fin_entry_of((self.side or {}).get(COUNTER_CAPS_KEY))
         self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
         if self.side is not None and "ex.fin" in want and self.fin_live is None:
             raise W0ProgramError(
@@ -728,9 +768,40 @@ class StepServeProgram:
             self.bitcasts[name] = dtype
         return shape, torch_dtype(dtype)
 
+    def _detail(self, name: str) -> Any:
+        """The sidecar's role detail of operand ``name`` (``roles``: name ->
+        [role, detail]), None where it states none."""
+        got = ((self.side or {}).get("roles") or {}).get(name)
+        return got[1] if got and len(got) > 1 else None
+
     def _slot(self, b: wi.Binding, arg: str, role: str, names: list) -> wi.OperandSlot:
         if role == "rows":
-            return wi.OperandSlot(arg, "streams", *self._declared(names[0]))
+            # By the role's detail: the streams after layer 1's PLE, or (a
+            # program from the token ids) the ids and the n-gram row ids.
+            detail = self._detail(names[0]) or {
+                "emb_tokens": "tokens",
+                "ple_ids": "ple_ids",
+            }.get(names[0], "streams")
+            if detail not in wi.ROW_ROLES:
+                raise W0ProgramError(
+                    f"call argument {arg!r}: rows {names[0]!r} of detail {detail!r} "
+                    "have no engine binding"
+                )
+            return wi.OperandSlot(arg, str(detail), *self._declared(names[0]))
+        if role in wi.IN_PLACE_ROLES:
+            # An engine tensor read in place, named by the role's detail.
+            what = self._detail(names[0]) or self._detail(arg) or ""
+            return wi.OperandSlot(arg, role, *self._declared(arg), "", str(what))
+        if role == "bind" and arg not in self.fill_inputs:
+            what = self._detail(arg) or arg
+            if what not in wi.ENGINE_BIND:
+                raise W0ProgramError(
+                    f"call argument {arg!r} of role 'bind' has no engine binding: "
+                    f"{what!r} is neither an input of the device fill nor an engine "
+                    f"tensor of {wi.ENGINE_BIND}"
+                )
+            self.fill_rules[arg] = f"engine {what}"
+            return wi.OperandSlot(arg, "bind", *self._declared(arg), "", str(what))
         if role == "pool":
             bad = [
                 n for n in names if self.inputs[n] != (b.pool_shape, "float8_e4m3fn")
@@ -788,6 +859,9 @@ class StepServeProgram:
             elif hasattr(self.serve, "engine_shape"):
                 shape = tuple(int(d) for d in self.serve.engine_shape(arg))
             self.kernel_shapes[arg] = (shape, dtype)
+            detail = self._detail(arg)
+            if detail is not None:
+                self.expert_details[arg] = (int(detail[0]), str(detail[1]))
             return wi.OperandSlot(arg, "expert", (), None)
         raise W0ProgramError(
             f"call argument {arg!r} of role {role!r} has no engine binding"
@@ -805,7 +879,8 @@ class StepServeProgram:
         rule = entry.get("rule") if entry else None
         self.fill_rules[name] = rule
         if rule in DEVICE_RULES or (
-            rule is None and name in GDN_STEP_TABLES + LIVE_STEP_TABLES
+            rule is None
+            and name in GDN_STEP_TABLES + LIVE_STEP_TABLES + PLE_STEP_TABLES
         ):
             return wi.FILL_DEVICE
         return wi.FILL_HOST
@@ -958,7 +1033,13 @@ class StepServeProgram:
         """The engine's stored expert tensors by Compare's names, read in
         place; where Compare's array splits a dimension of the engine's (the
         same dtype, elements and leading dimension), the entry reshapes it."""
-        experts = wi.collect_expert_tensors(model, self.spec.binding)
+        details = self.expert_details or None
+        if details is not None and set(details) != set(self.kernel_shapes):
+            raise W0ProgramError(
+                "the sidecar states the model layer of "
+                f"{len(details)} of {len(self.kernel_shapes)} expert operands"
+            )
+        experts = wi.collect_expert_tensors(model, self.spec.binding, details)
         if set(experts) != set(self.kernel_shapes):
             raise W0ProgramError(
                 f"expert operands {sorted(set(self.kernel_shapes) ^ set(experts))[:6]} "
@@ -1006,7 +1087,7 @@ class StepServeProgram:
         at an admitted context reads), and the KV scale pair [k, v]."""
         out = {}
         for o in self.spec.operands:
-            if o.role != "bind":
+            if o.role != "bind" or o.what in wi.ENGINE_BIND:
                 continue
             if o.what == "scales":
                 out[o.name] = np.asarray(scales, np.float32).reshape(-1)
@@ -1266,6 +1347,11 @@ FIN_LIVE_KEY = "fin_live"
 # it neither checks them a call nor saves them on a shadow step.
 RESET_FLAGS_KEY = "reset_flags"
 FIN_LIVE_FORMS = ("live_mask", "live_count")
+# The sidecar's counter lanes past ex.fin's live form: {"fin_entry": {"form":
+# "entry_rows", "lane": n}}: lane n of row r is 1 where row r's layer-1 entry
+# streams hold a non-finite value, 0 elsewhere (pad rows 0; a program from the
+# token ids, the summary's entry judgement).
+COUNTER_CAPS_KEY = "counter_caps"
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
 LAYOUT_KEY = "layout"
@@ -1830,6 +1916,19 @@ def fin_live_of(spec: dict | None):
     if form not in FIN_LIVE_FORMS:
         raise W0ProgramError(f"the sidecar's {FIN_LIVE_KEY} form {form!r} is not known")
     return FinLive(lane=int(spec.get("lane", 1)), form=form)
+
+
+def fin_entry_of(caps: dict | None) -> int | None:
+    """The ex.fin lane of the entry flags from the sidecar's
+    ``COUNTER_CAPS_KEY``, None without one; another form refuses."""
+    spec = (caps or {}).get("fin_entry")
+    if not spec:
+        return None
+    if spec.get("form") != "entry_rows":
+        raise W0ProgramError(
+            f"the sidecar's fin_entry form {spec.get('form')!r} is not known"
+        )
+    return int(spec["lane"])
 
 
 def derived_in_place(side: dict | None) -> tuple[tuple[str, str], ...] | None:

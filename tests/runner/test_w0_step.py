@@ -1246,7 +1246,7 @@ def test_program_args_bind_each_role_in_the_call_form():
     host_ops = {"qsa_req": "HQ", "qsa_trq": "HT"}
     args = w0_step.program_args(
         spec,
-        streams="X",
+        rows={"streams": "X"},
         tables=tables,
         host=host_ops,
         weights={"norm": "N"},
@@ -1260,7 +1260,7 @@ def test_program_args_bind_each_role_in_the_call_form():
     with pytest.raises(KeyError, match="not filled"):
         w0_step.program_args(
             spec,
-            streams="X",
+            rows={"streams": "X"},
             tables={"gdn_nreq": tables["gdn_nreq"]},
             host=host_ops,
             weights={"norm": "N"},
@@ -2208,7 +2208,7 @@ def test_live_rows_fill_is_the_count_fin_live_predicts(live):
         )
     )
     rows, reqs = w0_step.program_args(
-        spec, streams=None, tables=t, host={}, weights={}, ops=None
+        spec, rows={}, tables=t, host={}, weights={}, ops=None
     )
     assert rows.tolist() == [live * W, 0] and reqs.tolist() == [live, 0]
     assert rows.dtype == reqs.dtype == torch.int32

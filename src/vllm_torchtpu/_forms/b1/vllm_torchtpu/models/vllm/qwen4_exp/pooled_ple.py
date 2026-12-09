@@ -123,9 +123,11 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         if self._cs is not None:
             self._bind_channel_shard(pool)
 
-    def _lookup_ids(
+    def local_lookup_ids(
         self, inputs: PLEInputs, valid_tokens: torch.Tensor
     ) -> torch.Tensor:
+        """The step's n-gram table rows, int32 [tokens, heads], -1 past
+        ``valid_tokens``, before any DP gather (the W0 program's ple_ids)."""
         request, chunk_pos = token_requests(
             inputs.query_start_loc, inputs.input_ids.shape[0]
         )
@@ -135,7 +137,12 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         # Hash products use int64. The bounded row ids cross an int32 Pallas ABI.
         ids = ids.to(torch.int32)
         valid = torch.arange(ids.shape[0], device=ids.device) < valid_tokens
-        return self.parallel.gather_ids(torch.where(valid[:, None], ids, -1))
+        return torch.where(valid[:, None], ids, -1)
+
+    def _lookup_ids(
+        self, inputs: PLEInputs, valid_tokens: torch.Tensor
+    ) -> torch.Tensor:
+        return self.parallel.gather_ids(self.local_lookup_ids(inputs, valid_tokens))
 
     def lookup_for_model(
         self, inputs: PLEInputs, valid_tokens: torch.Tensor
