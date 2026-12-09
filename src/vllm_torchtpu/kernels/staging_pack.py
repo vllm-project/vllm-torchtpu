@@ -27,8 +27,8 @@ holds 4 consecutive int8 rows at a lane (Mosaic `ref.bitcast`). Per pool:
   the int32 view of its row-major bytes; copied word for word.
 - "spread": 8-bit pages `(..., 4, 128 * J)`, `J % 4 == 0`. A page word holds
   the 4 sublane bytes `b` of one lane; the row-major bytes put lane groups
-  `j` of one `b` side by side, so each output word gathers byte `b` of 4
-  page words (shifts and masks).
+  `j` of one `b` side by side. The page is read as int32 `(L * J, 128)` with
+  sublane-strided loads, 4 words at a time byte-transposed (SWAR).
 - "xla": anything else; XLA builds those pages' row bytes (the reference
   path) and the kernel copies them in. Consecutive such pools form one span.
 """
