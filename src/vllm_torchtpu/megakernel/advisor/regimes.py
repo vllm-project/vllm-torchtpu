@@ -15,8 +15,11 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass, replace
 from math import ceil, gcd
+from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NoReturn, cast, get_args
 
 from vllm_torchtpu.megakernel.core import errors
@@ -26,6 +29,7 @@ from .chips import ChipSpec, resolve_chip_spec
 from .constants import (
     CORE_LIMITS,
     DEFAULT_CHIP,
+    DEFAULT_DECODE_OSL,
     DEFAULT_PHASE,
     DEFAULT_PREFILL_ISL,
     DEFAULT_PREFILL_OSL,
@@ -33,6 +37,7 @@ from .constants import (
     RECOMMEND_DEFAULT_BATCH,
     SATURATION_BATCH_CAP,
     TURBOQUANT_DEFAULT_PAGE_SIZE,
+    VMEM_TOKEN_TICKS,
     ExecutionMode,
 )
 from .models import (
@@ -45,35 +50,47 @@ from .models import (
 from .roofline import (
     compute_dcn_transfer_ms,
     compute_disagg_wire_payload_bytes,
+    evaluate_scopes,
 )
 from .specs import (
+    BUCKET_CONSUMER_STATUS,
+    BUCKET_SCHEDULE_SCHEMA,
     DEFAULT_COST_MODEL_PRIORS,
     DEFAULT_SEARCH_POLICY,
     AdvisorReport,
     AdvisorSweepReport,
+    BucketScheduleEntry,
+    BucketScheduleReport,
     CostModelPriors,
     DisaggHandoffSpec,
     LayerGroupSearchReport,
     MeasurementsData,
     MoEMode,
+    ObjectiveMode,
     ParallelismRecommendation,
     Phase,
     RegimeEntry,
     SearchPolicy,
+    VmemTickBar,
     WorkloadSpec,
     align_batch_to_dp,
     checked_int,
+    find_reference_regime,
     format_measurements_source,
+    is_invalid_config_verdict,
     load_measurements,
     measurements_for_phase,
     measurements_for_workload,
+    recommended_scope_dict,
     validate_table_overrides_tuple,
+    workload_spec_from_serialized,
 )
-from .verdict import advise, search_layer_groups
+from .verdict import advise, find_scope_estimate, search_layer_groups
 from .vmem import (
     can_group_moe_in_scope,
     compute_per_token_vmem_bytes,
     default_ep_degree,
+    effective_host_table_hbm_resident,
     effective_moe_mode_for_scope,
     effective_pcp,
     effective_tp,
@@ -83,17 +100,55 @@ from .vmem import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from pathlib import Path
+    from collections.abc import Mapping, Sequence
 
     from .specs import FusionScope, ScopeEstimate
 
 __all__ = [
+    "BUCKET_COALESCE_FIELDS",
+    "MIN_MIXED_PHASE_TOKENS",
+    "PHASE_CONTEXT_GRID",
+    "PHASE_MIXED_TOKEN_GRID",
+    "PHASE_PREFILL_TOKEN_GRID",
+    "PHASE_SORT_ORDER",
+    "PHASE_TOKEN_GRID",
     "ParallelismSearchOptions",
+    "PhaseMapOptions",
     "RegimeSweepOptions",
     "advise_regimes",
+    "build_bucket_schedule",
+    "build_phase_map_payload",
+    "mesh_tuple",
     "recommend_parallelism",
+    "resolve_unoverridden_phase_layout",
+    "sweep_reference_workload",
+    "write_bucket_schedule",
 ]
+
+UNKNOWN_PHASE_SORT_ORDER = 99
+MIN_MIXED_PHASE_TOKENS = 2
+PHASE_TOKEN_GRID: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+PHASE_SORT_ORDER: Mapping[str, int] = MappingProxyType(
+    {"decode": 0, "verify": 1, "mixed": 2, "prefill": 3}
+)
+PHASE_MIXED_TOKEN_GRID: tuple[int, ...] = tuple(
+    tok for tok in PHASE_TOKEN_GRID if tok >= MIN_MIXED_PHASE_TOKENS
+)
+PHASE_PREFILL_TOKEN_GRID: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384)
+PHASE_CONTEXT_GRID: tuple[int, ...] = (1024, 4096, 16384, 65536, 262144)
+BUCKET_COALESCE_FIELDS: tuple[str, ...] = (
+    "phase",
+    "layout",
+    "step_floor_kind",
+    "recommended_scope",
+    "recommended_moe_mode",
+    "num_vmem_splits",
+    "hbm_pool_overflow",
+    "verdict",
+    "core_support",
+    "core_ready_scope",
+    "core_blockers",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1483,6 +1538,265 @@ def _resolve_requested_layout(
     )
 
 
+def _resolve_ref_moe_mode(
+    target: _EvalTarget,
+    ref_workload: WorkloadSpec,
+    decode_report: AdvisorReport,
+    reference_scope: FusionScope,
+) -> MoEMode | None:
+    """Resolve the active MoE execution mode matching `decode_report`'s VMEM scope."""
+    if target.profile.num_moe_layers <= 0 or target.profile.num_experts <= 0:
+        return None
+    eff_tp_ref = effective_tp(ref_workload)
+    ep_dp_ref = max(1, ref_workload.ep // gcd(ref_workload.ep, eff_tp_ref))
+    candidate_moe_mode: object = ref_workload.moe_mode
+    if decode_report.eval_moe_mode in ("grouped_on_chip", "masked_on_chip"):
+        candidate_moe_mode = decode_report.eval_moe_mode
+    elif not ref_workload.moe_mode_explicit and decode_report.recommended_moe_mode in (
+        "grouped_on_chip",
+        "masked_on_chip",
+    ):
+        candidate_moe_mode = decode_report.recommended_moe_mode
+    return effective_moe_mode_for_scope(
+        reference_scope,
+        replace(ref_workload, moe_mode=cast("MoEMode", candidate_moe_mode)),
+        eff_tp_ref,
+        ep_dp_ref,
+        max_ici_slice_cores(target.chip_spec),
+    )
+
+
+def _compute_vmem_tick_bars(
+    target: _EvalTarget,
+    ref_workload: WorkloadSpec,
+    layout: ParallelismRecommendation,
+    reference_scope: FusionScope,
+    ref_moe_mode: MoEMode | None,
+) -> tuple[VmemTickBar, ...]:
+    """Precompute Chart 1 static VMEM and ring slot ticks in L2 once per sweep."""
+    has_moe = target.profile.num_moe_layers > 0 and target.profile.num_experts > 0
+    moe_mode: MoEMode = ref_moe_mode or ref_workload.moe_mode
+    moe_explicit = (
+        ref_moe_mode is not None and has_moe
+    ) or ref_workload.moe_mode_explicit
+    base_tick = replace(
+        ref_workload,
+        phase="decode",
+        batch=VMEM_TOKEN_TICKS[0] * layout.dp,
+        isl=DEFAULT_PREFILL_ISL,
+        osl=DEFAULT_DECODE_OSL,
+        context=0,
+        chunk_size=0,
+        spec_tokens=0,
+        max_rows_per_call=0,
+        batch_explicit=True,
+        moe_mode=moe_mode,
+        moe_mode_explicit=moe_explicit,
+    ).with_layout(layout, override_layer_groups=True)
+    bars: list[VmemTickBar] = []
+    for tok in VMEM_TOKEN_TICKS:
+        est = evaluate_scopes(
+            target.profile, replace(base_tick, batch=tok * layout.dp), target.chip_spec
+        )
+        ref = find_scope_estimate(est, reference_scope)
+        use_min_floor = (
+            tok > ref.max_vmem_tokens
+            and ref.vmem_min_static_mib is not None
+            and base_tick.tiles is None
+            and base_tick.ring_plan is None
+        )
+        static_mib = (
+            ref.vmem_min_static_mib
+            if use_min_floor and ref.vmem_min_static_mib is not None
+            else ref.vmem_static_mib
+        )
+        dense_slots = (
+            base_tick.dma_buffers if use_min_floor else ref.selected_dense_slots
+        )
+        expert_slots = (
+            (base_tick.dma_buffers if has_moe and ref.selected_expert_slots > 0 else 0)
+            if use_min_floor
+            else ref.selected_expert_slots
+        )
+        bars.append(
+            VmemTickBar(
+                tok,
+                static_mib,
+                dense_slots,
+                expert_slots,
+                ref.max_vmem_tokens,
+            )
+        )
+    return tuple(bars)
+
+
+def mesh_tuple(
+    layout: ParallelismRecommendation | WorkloadSpec,
+) -> tuple[int, int, int, int, int, int, tuple[int, ...]]:
+    """Return the 6-axis parallelism and layer-group tuple for equality checks."""
+    return (
+        layout.tp,
+        layout.ep,
+        layout.dp,
+        layout.pp,
+        layout.dcp,
+        layout.pcp,
+        layout.layer_groups,
+    )
+
+
+def _copy_ovr(
+    dst: ParallelismRecommendation, src: ParallelLayout | ParallelismRecommendation
+) -> ParallelismRecommendation:
+    """Copy `execution` and `host_table_hbm_overrides` from `src` onto `dst`."""
+    return replace(
+        dst,
+        execution=src.execution,
+        host_table_hbm_overrides=src.host_table_hbm_overrides,
+    )
+
+
+def _has_execution_override(sweep: AdvisorSweepReport, bw: WorkloadSpec | None) -> bool:
+    """Return True when `bw` or `sweep` carries an explicit `execution` override."""
+    if bw is not None:
+        return bw.execution is not None
+    return sweep.base_execution is not None or any(
+        e.workload.get("execution") is not None for e in sweep.regimes
+    )
+
+
+def _has_host_table_override(
+    sweep: AdvisorSweepReport, bw: WorkloadSpec | None
+) -> bool:
+    """Return True when `bw` or `sweep` carries host-table HBM overrides."""
+    if bw is not None:
+        return bw.host_table_hbm_overrides is not None
+    return sweep.base_host_table_hbm_overrides is not None or any(
+        e.workload.get("host_table_hbm_overrides") is not None for e in sweep.regimes
+    )
+
+
+def _preset_phase_layout(
+    sat: ParallelismRecommendation | None,
+    chosen: ParallelismRecommendation,
+    *,
+    model_name: str,
+    is_prefill: bool,
+) -> ParallelismRecommendation | None:
+    """Recover un-overridden preset layout fields when `chosen` is preset-sourced."""
+    if (
+        chosen.source != "deployment preset"
+        or (preset := models.get_deployment_preset(model_name)) is None
+    ):
+        return None
+    sat_mesh = (
+        chosen
+        if (
+            not is_prefill and sat is not None and mesh_tuple(chosen) == mesh_tuple(sat)
+        )
+        else None
+    )
+    src = models.preset_layout_for(
+        preset, phase="prefill" if is_prefill else "decode", mesh=sat_mesh
+    )
+    return _copy_ovr(chosen, src)
+
+
+def resolve_unoverridden_phase_layout(
+    sweep: AdvisorSweepReport,
+    phase: str | None,
+    *,
+    profile: ModelProfile | None = None,
+    base_workload: WorkloadSpec | None = None,
+) -> ParallelismRecommendation:
+    """Return the un-overridden sweep layout matching `phase`."""
+    is_pre = type(phase) is str and phase.strip().lower() == "prefill"
+    chosen = (
+        sweep.prefill_parallelism
+        if is_pre and sweep.prefill_parallelism is not None
+        else sweep.parallelism
+    )
+    if profile is None:
+        return chosen
+    if sweep.unoverridden_phase_layouts:
+        pre = dict(sweep.unoverridden_phase_layouts)
+        if (match := pre.get("prefill" if is_pre else "decode")) is not None:
+            sat = pre.get("saturation")
+            return (
+                sat
+                if (
+                    not is_pre
+                    and sat is not None
+                    and mesh_tuple(chosen) != mesh_tuple(match)
+                    and mesh_tuple(chosen) == mesh_tuple(sat)
+                )
+                else match
+            )
+    if (
+        preset_lay := _preset_phase_layout(
+            sweep.saturation_parallelism,
+            chosen,
+            model_name=profile.name,
+            is_prefill=is_pre,
+        )
+    ) is not None:
+        return preset_lay
+    has_exec = _has_execution_override(sweep, base_workload)
+    has_tbl = _has_host_table_override(sweep, base_workload)
+    if not has_exec and not has_tbl:
+        return chosen
+    return replace(
+        chosen,
+        execution="full" if has_exec else chosen.execution,
+        host_table_hbm_overrides=() if has_tbl else chosen.host_table_hbm_overrides,
+    )
+
+
+def _unoverridden_phase_layouts(
+    preset: DeploymentPreset | None,
+    raw_base: WorkloadSpec | None,
+    explicit_layout: ParallelLayout | None,
+    base_objective: ObjectiveMode,
+    selected: _SelectedLayouts,
+) -> tuple[tuple[str, ParallelismRecommendation], ...]:
+    """Record un-overridden decode/prefill/saturation layouts prior to overrides."""
+    if preset is not None:
+        dec_src = (
+            preset.saturation
+            if base_objective == "throughput" and preset.saturation is not None
+            else preset.decode
+        )
+        dec = _copy_ovr(selected.decode, dec_src)
+        pre = (
+            dec
+            if selected.prefill is None
+            else _copy_ovr(selected.prefill, preset.prefill)
+        )
+        pairs: list[tuple[str, ParallelismRecommendation]] = [
+            ("decode", dec),
+            ("prefill", pre),
+        ]
+        if selected.saturation is not None and preset.saturation is not None:
+            pairs.append(
+                ("saturation", _copy_ovr(selected.saturation, preset.saturation))
+            )
+        return tuple(pairs)
+    dec = (
+        _copy_ovr(selected.decode, explicit_layout)
+        if explicit_layout is not None
+        else replace(
+            selected.decode,
+            execution="full"
+            if (raw_base is not None and raw_base.execution is not None)
+            else selected.decode.execution,
+            host_table_hbm_overrides=()
+            if (raw_base is not None and raw_base.host_table_hbm_overrides is not None)
+            else selected.decode.host_table_hbm_overrides,
+        )
+    )
+    return (("decode", dec), ("prefill", dec))
+
+
 def advise_regimes(
     profile: ModelProfile | str | Mapping[str, object],
     chip: ChipSpec | str = DEFAULT_CHIP,
@@ -1495,7 +1809,8 @@ def advise_regimes(
     measurements_input = (
         measurements if measurements is not None else sweep_options.measurements
     )
-    base_workload = sweep_options.base_workload or WorkloadSpec()
+    raw_base = sweep_options.base_workload
+    base_workload = raw_base or WorkloadSpec()
     model_profile = resolve_model_profile(profile)
     chip_spec = resolve_chip_spec(chip)
     requested_layout = _resolve_requested_layout(sweep_options, base_workload.phase)
@@ -1506,7 +1821,7 @@ def advise_regimes(
     ):
         msg = "tp=1 shorthand with dcp > 1 cannot be combined with pcp > 1"
         raise errors.MegakernelConfigError(msg)
-    explicit = sweep_options.layout is not None or (
+    ex = sweep_options.layout is not None or (
         requested_layout
         != ParallelismSearchOptions(
             dcp=0,
@@ -1517,7 +1832,7 @@ def advise_regimes(
     )
     preset = (
         models.get_deployment_preset(model_profile.name)
-        if sweep_options.deployment_preset and not explicit
+        if (sweep_options.deployment_preset and not ex)
         else None
     )
     measurements_data = (
@@ -1530,16 +1845,14 @@ def advise_regimes(
         if measurements_input is not None
         else None
     )
+    target = _EvalTarget(
+        model_profile,
+        chip_spec,
+        measurements_data,
+        explicit_layout=sweep_options.layout,
+    )
     selected_layouts = _select_layouts_for_target(
-        _EvalTarget(
-            model_profile,
-            chip_spec,
-            measurements_data,
-            explicit_layout=sweep_options.layout,
-        ),
-        base_workload,
-        requested_layout,
-        preset,
+        target, base_workload, requested_layout, preset
     )
     orig_phase = base_workload.phase
     base_workload = replace(
@@ -1547,7 +1860,7 @@ def advise_regimes(
         phase=orig_phase,
         batch_explicit=True,
     )
-    spec_tokens = (
+    spec_tok = (
         base_workload.spec_tokens
         or selected_layouts.decode.spec_tokens
         or (preset.decode.spec_tokens if preset is not None else 0)
@@ -1556,7 +1869,7 @@ def advise_regimes(
     workloads = _with_preset_prefill(
         _build_reference_workloads(
             base_workload,
-            spec_tokens,
+            spec_tok,
             preserve_saturation_role=(
                 preset is not None and preset.saturation is not None
             ),
@@ -1574,67 +1887,67 @@ def advise_regimes(
         priors=sweep_options.priors,
     )
     ref_idx = next(
-        (i for i, (label, _) in enumerate(workloads) if label.startswith("Decode Med")),
-        0,
+        (i for i, (lbl, _) in enumerate(workloads) if lbl.startswith("Decode Med")), 0
     )
-    decode_report = reports[ref_idx]
-    ref_workload = workloads[ref_idx][1]
-    reference_scope = _select_vmem_reference_scope(decode_report)
-    eff_tp_ref = effective_tp(ref_workload)
-    ep_dp_ref = max(1, ref_workload.ep // gcd(ref_workload.ep, eff_tp_ref))
-    if model_profile.num_moe_layers <= 0 or model_profile.num_experts <= 0:
-        ref_moe_mode: MoEMode | None = None
-    else:
-        candidate_moe_mode: object = ref_workload.moe_mode
-        if decode_report.eval_moe_mode in ("grouped_on_chip", "masked_on_chip"):
-            candidate_moe_mode = decode_report.eval_moe_mode
-        elif (
-            not ref_workload.moe_mode_explicit
-            and decode_report.recommended_moe_mode
-            in ("grouped_on_chip", "masked_on_chip")
-        ):
-            candidate_moe_mode = decode_report.recommended_moe_mode
-        ref_moe_mode = effective_moe_mode_for_scope(
-            reference_scope.scope,
-            replace(ref_workload, moe_mode=cast("MoEMode", candidate_moe_mode)),
-            eff_tp_ref,
-            ep_dp_ref,
-            max_ici_slice_cores(chip_spec),
-        )
+    decode_rep, ref_wl = reports[ref_idx], workloads[ref_idx][1]
+    ref_scope = _select_vmem_reference_scope(decode_rep)
+    ref_moe = _resolve_ref_moe_mode(target, ref_wl, decode_rep, ref_scope.scope)
     vmem_parts = compute_per_token_vmem_bytes(
-        model_profile, ref_workload, moe_mode_override=ref_moe_mode
+        model_profile, ref_wl, moe_mode_override=ref_moe
+    )
+    tick_bars = _compute_vmem_tick_bars(
+        target, ref_wl, selected_layouts.decode, ref_scope.scope, ref_moe
+    )
+    residency = tuple(
+        (tbl.name, effective_host_table_hbm_resident(tbl, ref_wl))
+        for tbl in model_profile.host_tables
+    )
+    un_layouts = _unoverridden_phase_layouts(
+        preset,
+        raw_base,
+        sweep_options.layout,
+        base_workload.objective,
+        selected_layouts,
+    )
+    handoff = (
+        None
+        if preset is None
+        else _build_disagg_handoff(
+            model_profile,
+            chip_spec,
+            measurements_data,
+            isl=base_workload.isl,
+            kv_page_size=base_workload.kv_page_size,
+        )
+    )
+    sub_labels = _sublayer_labels(
+        {
+            "decode": selected_layouts.decode,
+            "prefill": selected_layouts.prefill,
+            "saturation": selected_layouts.saturation,
+        }
     )
     return AdvisorSweepReport(
         model=model_profile.name,
         chip=chip_spec.name,
         parallelism=selected_layouts.decode,
-        vmem_budget_mib=decode_report.vmem_budget_mib,
-        vmem_static_mib=reference_scope.vmem_static_mib,
+        vmem_budget_mib=decode_rep.vmem_budget_mib,
+        vmem_static_mib=ref_scope.vmem_static_mib,
         per_token_vmem_bytes=vmem_parts["total_per_token_bytes"],
         vmem_breakdown_bytes=vmem_parts,
-        max_vmem_tokens=reference_scope.max_vmem_tokens,
-        ridge_dense_flop_per_byte=decode_report.ridge_dense_flop_per_byte,
-        ridge_tokens=decode_report.ridge_tokens,
+        max_vmem_tokens=ref_scope.max_vmem_tokens,
+        ridge_dense_flop_per_byte=decode_rep.ridge_dense_flop_per_byte,
+        ridge_tokens=decode_rep.ridge_tokens,
         regimes=tuple(entries),
         tailoring_guide=_build_tailoring_guide(
-            model_profile, chip_spec, decode_report, vmem_parts, base_workload
+            model_profile, chip_spec, decode_rep, vmem_parts, base_workload
         ),
         dma_buffers=base_workload.dma_buffers,
-        vmem_reference_scope=reference_scope.scope,
+        vmem_reference_scope=ref_scope.scope,
         prefill_parallelism=selected_layouts.prefill,
         saturation_parallelism=selected_layouts.saturation,
-        disagg_handoff=(
-            None
-            if preset is None
-            else _build_disagg_handoff(
-                model_profile,
-                chip_spec,
-                measurements_data,
-                isl=base_workload.isl,
-                kv_page_size=base_workload.kv_page_size,
-            )
-        ),
-        chip_sources=chip_spec.sources if chip_spec.sources is not None else {},
+        disagg_handoff=handoff,
+        chip_sources=chip_spec.sources or {},
         model_sources=_build_model_sources(model_profile),
         chip_spec=chip_spec,
         layer_group_search=_sweep_layer_group_search(
@@ -1647,119 +1960,456 @@ def advise_regimes(
             policy=sweep_options.policy,
         ),
         model_profile=model_profile,
-        submodule_labels=_sublayer_labels(
-            {
-                "decode": selected_layouts.decode,
-                "prefill": selected_layouts.prefill,
-                "saturation": selected_layouts.saturation,
-            }
-        ),
-        vmem_min_static_mib=reference_scope.vmem_min_static_mib,
+        submodule_labels=sub_labels,
+        vmem_min_static_mib=ref_scope.vmem_min_static_mib,
         measurements_source=format_measurements_source(measurements_data),
+        vmem_tick_bars=tick_bars,
+        vmem_reference_moe_mode=ref_moe,
+        host_table_residency=residency,
+        base_execution=raw_base.execution if raw_base is not None else None,
+        base_host_table_hbm_overrides=(
+            raw_base.host_table_hbm_overrides if raw_base is not None else None
+        ),
+        unoverridden_phase_layouts=un_layouts,
     )
 
 
 def _build_model_sources(profile: ModelProfile) -> dict[str, str]:
     """Extract provenance sources for model architecture facts."""
-    base_source = models.MODEL_PRESET_SOURCES.get(
+    base_src = models.MODEL_PRESET_SOURCES.get(
         profile.name, f"Model config: {profile.name}"
     )
-    dtype_source = profile.dtype_source or "preset"
-    extra_dtypes = "".join(
-        f", {key}={val}"
-        for key, val, keep in (
-            ("act", profile.act_dtype, bool(profile.act_dtype)),
-            (
-                "expert_act",
-                profile.expert_act_dtype,
-                bool(profile.expert_act_dtype),
-            ),
-            ("kv", profile.kv_dtype, True),
-            ("state", profile.state_dtype, profile.num_linear_layers > 0),
-            ("block_k", profile.weight_block_k, profile.weight_block_k > 0),
-            (
-                "expert_block_k",
-                profile.expert_weight_block_k,
-                profile.expert_weight_block_k is not None
-                and profile.expert_weight_block_k > 0,
-            ),
+    d_src = profile.dtype_source or "preset"
+    extras = "".join(
+        f", {k}={v}"
+        for k, v in (
+            ("act", profile.act_dtype),
+            ("expert_act", profile.expert_act_dtype),
+            ("kv", profile.kv_dtype),
+            ("state", profile.state_dtype if profile.num_linear_layers > 0 else ""),
+            ("block_k", profile.weight_block_k or ""),
+            ("expert_block_k", profile.expert_weight_block_k or ""),
         )
-        if keep
+        if v
     )
-    source_tag = (
-        f"[source: {dtype_source} - WARNING: no quantization_config block; "
+    src_tag = (
+        f"[source: {d_src} - WARNING: no quantization_config block; "
         "using default dtype]"
-        if dtype_source.startswith("default")
-        else f"(source: {dtype_source})"
-    )
-    dtype_summary = (
-        f"weight={profile.weight_dtype}, expert={profile.expert_dtype}"
-        f"{extra_dtypes} {source_tag}"
+        if d_src.startswith("default")
+        else f"(source: {d_src})"
     )
     sources = {
-        "config": base_source,
-        "num_layers": f"{profile.num_layers} layers ({base_source})",
-        "hidden_size": f"hidden={profile.hidden_size} ({base_source})",
+        "config": base_src,
+        "num_layers": f"{profile.num_layers} layers ({base_src})",
+        "hidden_size": f"hidden={profile.hidden_size} ({base_src})",
         "attention_heads": (
             f"attn_heads={profile.num_attention_heads}, "
             f"kv_heads={profile.num_kv_heads}, head_dim={profile.head_dim}"
         ),
-        "dtypes": dtype_summary,
+        "dtypes": (
+            f"weight={profile.weight_dtype}, expert={profile.expert_dtype}"
+            f"{extras} {src_tag}"
+        ),
     }
     if profile.num_experts > 0:
         sources["moe"] = (
             f"experts={profile.num_experts}, top_k={profile.top_k}, "
-            f"moe_intermediate={profile.moe_intermediate_size} ({base_source})"
+            f"moe_intermediate={profile.moe_intermediate_size} ({base_src})"
         )
     return sources
 
 
 def _sweep_layer_group_search(
-    model_profile: ModelProfile,
+    profile: ModelProfile,
     chip_spec: ChipSpec,
-    layout_preset: DeploymentPreset | None,
+    preset: DeploymentPreset | None,
     selected: _SelectedLayouts,
-    workload_and_measurements: tuple[WorkloadSpec, MeasurementsData | None],
+    wl_meas: tuple[WorkloadSpec, MeasurementsData | None],
     *,
     priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS,
     policy: SearchPolicy = DEFAULT_SEARCH_POLICY,
 ) -> LayerGroupSearchReport:
     """Evaluate `search_layer_groups` on the sweep's prefill role (or decode role)."""
-    base_workload, measurements_data = workload_and_measurements
-    prefill_layout, decode_layout = selected.prefill, selected.decode
-    if prefill_layout is not None:
-        window_tokens = (
-            layout_preset.prefill_windows[0]
-            if layout_preset is not None and layout_preset.prefill_windows
+    base_wl, meas = wl_meas
+    pre, dec = selected.prefill, selected.decode
+    if pre is not None:
+        win = (
+            preset.prefill_windows[0]
+            if preset is not None and preset.prefill_windows
             else DEFAULT_PREFILL_ISL
         )
-        search_workload = replace(
-            base_workload.with_layout(prefill_layout),
+        wl = replace(
+            base_wl.with_layout(pre),
             phase="prefill",
-            batch=align_batch_to_dp(1, prefill_layout.dp),
-            isl=window_tokens,
+            batch=align_batch_to_dp(1, pre.dp),
+            isl=win,
             osl=DEFAULT_PREFILL_OSL,
-            context=window_tokens,
-            layer_groups=prefill_layout.layer_groups,
+            context=win,
+            layer_groups=pre.layer_groups,
         )
     else:
-        search_workload = replace(
-            base_workload.with_layout(decode_layout),
-            phase=base_workload.phase,
-            batch=align_batch_to_dp(max(1, base_workload.batch), decode_layout.dp),
-            dcp=1 if base_workload.phase == "prefill" else decode_layout.dcp,
+        wl = replace(
+            base_wl.with_layout(dec),
+            phase=base_wl.phase,
+            batch=align_batch_to_dp(max(1, base_wl.batch), dec.dp),
+            dcp=1 if base_wl.phase == "prefill" else dec.dcp,
         )
+    scoped = measurements_for_workload(
+        meas,
+        wl,
+        profile=profile,
+        chip_name=chip_spec.name,
+        model_canonicalizer=canonicalize_model_name,
+    )
     return search_layer_groups(
-        model_profile,
-        search_workload,
+        profile,
+        wl,
         chip_spec,
-        measurements=measurements_for_workload(
-            measurements_data,
-            search_workload,
-            profile=model_profile,
-            chip_name=chip_spec.name,
-            model_canonicalizer=canonicalize_model_name,
-        ),
+        measurements=scoped,
         priors=priors,
         policy=policy,
     )
+
+
+def _bucket_sort_key(regime_entry: RegimeEntry) -> tuple[int, str, int, int]:
+    """Return deterministic sort key ordering regimes for bucket coalescing."""
+    return (
+        PHASE_SORT_ORDER.get(regime_entry.phase, UNKNOWN_PHASE_SORT_ORDER),
+        regime_entry.layout,
+        regime_entry.active_tokens,
+        regime_entry.effective_context,
+    )
+
+
+def _entry_is_bucket_eligible(entry: RegimeEntry) -> bool:
+    """Return True when a regime fits HBM/scratchpad and has a feasible scope."""
+    if (
+        not entry.hbm_fits
+        or is_invalid_config_verdict(entry.verdict)
+        or entry.max_vmem_tokens <= 0
+    ):
+        return False
+    return bool(recommended_scope_dict(entry).get("feasible", True))
+
+
+def _multi_context_token_boundaries(
+    entries: Sequence[RegimeEntry],
+) -> set[tuple[str, str, int]]:
+    """Return `(phase, layout, active_tokens)` pairs spanning multiple contexts."""
+    contexts_by_token: dict[tuple[str, str, int], set[int]] = {}
+    for entry in entries:
+        key = (entry.phase, entry.layout, entry.active_tokens)
+        contexts_by_token.setdefault(key, set()).add(entry.effective_context)
+    return {key for key, contexts in contexts_by_token.items() if len(contexts) > 1}
+
+
+def _can_coalesce_bucket(
+    prev: BucketScheduleEntry,
+    entry: RegimeEntry,
+    *,
+    split_from_earlier: bool,
+    entry_has_context_split: bool,
+) -> bool:
+    """Return True when `entry` merges into `prev` without overlapping intervals."""
+    prev_key = tuple(getattr(prev, field_name) for field_name in BUCKET_COALESCE_FIELDS)
+    entry_key = tuple(
+        getattr(entry, field_name) for field_name in BUCKET_COALESCE_FIELDS
+    )
+    if prev_key != entry_key:
+        return False
+    if entry.active_tokens > prev.max_active_tokens and entry_has_context_split:
+        return False
+    return not (
+        split_from_earlier
+        and entry.active_tokens > prev.max_active_tokens
+        and prev.effective_context != entry.effective_context
+    )
+
+
+def build_bucket_schedule(sweep: AdvisorSweepReport) -> BucketScheduleReport:
+    """Coalesce valid, HBM/scratchpad-fitting regimes into an offline bucket schedule.
+
+    Rows sharing `(phase, layout, active_tokens)` with distinct scopes,
+    verdicts, or core-readiness status across `effective_context` remain
+    separate intervals distinguished by their `effective_context`, and later
+    larger-token rows only merge onto an earlier split interval when their
+    `effective_context` matches and the larger token count does not cross a
+    multi-context boundary. Non-fitting or invalid rows break coalescing
+    without being emitted so buckets never span an OOM gap.
+    """
+    sorted_e = sorted(sweep.regimes, key=_bucket_sort_key)
+    eligible = [e for e in sorted_e if _entry_is_bucket_eligible(e)]
+    multi_ctx = _multi_context_token_boundaries(eligible)
+    entries: list[BucketScheduleEntry] = []
+    coalesce = split_prev = False
+    for e in sorted_e:
+        if not _entry_is_bucket_eligible(e):
+            coalesce = split_prev = False
+            continue
+        prev = entries[-1] if entries else None
+        ctx_split = (e.phase, e.layout, e.active_tokens) in multi_ctx
+        if (
+            coalesce
+            and prev is not None
+            and _can_coalesce_bucket(
+                prev,
+                e,
+                split_from_earlier=split_prev,
+                entry_has_context_split=ctx_split,
+            )
+        ):
+            entries[-1] = replace(
+                prev,
+                max_active_tokens=max(prev.max_active_tokens, e.active_tokens),
+                effective_context=max(prev.effective_context, e.effective_context),
+                max_vmem_tokens=min(prev.max_vmem_tokens, e.max_vmem_tokens),
+                num_vmem_splits=max(prev.num_vmem_splits, e.num_vmem_splits),
+                step_bound_us=max(prev.step_bound_us, e.step_bound_us),
+            )
+            continue
+        split_prev = (
+            prev is not None
+            and prev.phase == e.phase
+            and prev.layout == e.layout
+            and e.active_tokens <= prev.max_active_tokens
+        )
+        entries.append(
+            BucketScheduleEntry(
+                **{f: getattr(e, f) for f in BUCKET_COALESCE_FIELDS},
+                min_active_tokens=e.active_tokens,
+                max_active_tokens=e.active_tokens,
+                effective_context=e.effective_context,
+                max_vmem_tokens=e.max_vmem_tokens,
+                step_bound_us=e.step_bound_us,
+            )
+        )
+        coalesce = True
+    return BucketScheduleReport(
+        schema=BUCKET_SCHEDULE_SCHEMA,
+        consumer_status=BUCKET_CONSUMER_STATUS,
+        model=sweep.model,
+        chip=sweep.chip,
+        default_layout=sweep.parallelism.label(),
+        vmem_budget_mib=sweep.vmem_budget_mib,
+        max_vmem_tokens=sweep.max_vmem_tokens,
+        ridge_tokens=sweep.ridge_tokens,
+        buckets=tuple(entries),
+    )
+
+
+def write_bucket_schedule(sweep: AdvisorSweepReport, path: str | Path) -> Path:
+    """Write an `advisor.bucket_schedule.v1` JSON schedule to disk."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = (
+        json.dumps(
+            build_bucket_schedule(sweep).to_dict(),
+            indent=2,
+            sort_keys=True,
+            allow_nan=False,
+        )
+        + "\n"
+    )
+    out.write_text(text, encoding="utf-8")
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class PhaseMapOptions:
+    """Optional overrides for 2D phase-map evaluation."""
+
+    phase: Phase = DEFAULT_PHASE
+    base_workload: WorkloadSpec | None = None
+    measurements: MeasurementsData | None = None
+    include_bucket_schedule: bool = True
+
+
+def _sweep_ref_spec_tokens(
+    sweep: AdvisorSweepReport, ref_spec: WorkloadSpec, phase: Phase
+) -> int:
+    """Resolve phase-matched `spec_tokens` for `sweep_reference_workload`."""
+    if phase in ("mixed", "prefill"):
+        return 0
+    if phase != "verify":
+        return ref_spec.spec_tokens
+    v_entry = next((e for e in sweep.regimes if e.phase == "verify"), None)
+    spec_tok = (
+        workload_spec_from_serialized(v_entry.workload).spec_tokens if v_entry else 0
+    )
+    if spec_tok <= 0 and ref_spec.spec_tokens > 0:
+        spec_tok = ref_spec.spec_tokens
+    if spec_tok <= 0 and sweep.parallelism.source == "deployment preset":
+        preset = models.get_deployment_preset(sweep.model)
+        if preset is not None:
+            dec_layout = models.preset_layout_for(preset, phase="decode")
+            if dec_layout.spec_tokens > 0:
+                spec_tok = dec_layout.spec_tokens
+    return spec_tok if spec_tok > 0 else DEFAULT_SPEC_TOKENS
+
+
+def sweep_reference_workload(
+    sweep: AdvisorSweepReport, *, phase: Phase = DEFAULT_PHASE
+) -> WorkloadSpec:
+    """Reconstruct the `WorkloadSpec` matching `sweep`'s phase and layout."""
+    is_pre = phase == "prefill"
+    layout = (
+        sweep.prefill_parallelism
+        if is_pre and sweep.prefill_parallelism is not None
+        else sweep.parallelism
+    )
+    ref_entry = find_reference_regime(sweep.regimes)
+    ref_spec = (
+        WorkloadSpec(
+            phase=phase,
+            vmem_budget_mib=sweep.vmem_budget_mib,
+            dma_buffers=sweep.dma_buffers,
+        )
+        if ref_entry is None
+        else workload_spec_from_serialized(ref_entry.workload)
+    )
+    if ref_spec.execution is None:
+        ref_spec = replace(ref_spec, execution=layout.execution)
+    if ref_spec.host_table_hbm_overrides is None:
+        ref_spec = replace(
+            ref_spec, host_table_hbm_overrides=layout.host_table_hbm_overrides
+        )
+    default_batch = 1 if is_pre else RECOMMEND_DEFAULT_BATCH
+    resolved = replace(
+        ref_spec,
+        phase=phase,
+        batch=align_batch_to_dp(default_batch, max(1, layout.dp)),
+        isl=DEFAULT_PREFILL_ISL,
+        osl=DEFAULT_PREFILL_OSL if is_pre else DEFAULT_DECODE_OSL,
+        context=0,
+        chunk_size=0,
+        prefix_hit_rate=0.0,
+        spec_tokens=_sweep_ref_spec_tokens(sweep, ref_spec, phase),
+        batch_explicit=not is_pre,
+    ).with_layout(layout, override_layer_groups=True)
+    return (
+        replace(resolved, spec_tokens=0)
+        if phase in ("mixed", "prefill") and resolved.spec_tokens != 0
+        else resolved
+    )
+
+
+def _phase_map_token_grid(phase: Phase) -> tuple[int, ...]:
+    """Return the 2D phase-map token grid axis matching `phase`."""
+    return (
+        PHASE_PREFILL_TOKEN_GRID
+        if phase == "prefill"
+        else (PHASE_MIXED_TOKEN_GRID if phase == "mixed" else PHASE_TOKEN_GRID)
+    )
+
+
+def _phase_map_cell_workload(
+    phase_ref: WorkloadSpec, ctx: int, tok: int, eff_pcp: int
+) -> WorkloadSpec:
+    """Build the `WorkloadSpec` for one `(context_tokens, token_count)` grid cell."""
+    phase, dp = phase_ref.phase, max(1, phase_ref.dp)
+    if phase == "prefill":
+        batch, chunk, isl, spec = dp, tok * eff_pcp, max(tok * eff_pcp, ctx), 0
+    elif phase == "verify":
+        spec = max(1, phase_ref.spec_tokens)
+        batch, isl, chunk = (
+            max(1, (tok + spec) // (spec + 1)) * dp,
+            min(DEFAULT_PREFILL_ISL, ctx),
+            0,
+        )
+    elif phase == "mixed":
+        spec = max(0, phase_ref.spec_tokens)
+        per_req = spec + 1 if spec > 0 else 1
+        d_seqs = max(1, (max(1, tok // 2) + per_req - 1) // per_req)
+        batch, chunk = d_seqs * dp, max(1, tok - d_seqs * per_req) * eff_pcp
+        isl = max(DEFAULT_PREFILL_ISL, ctx, chunk)
+    else:
+        batch, isl, chunk, spec = tok * dp, min(DEFAULT_PREFILL_ISL, ctx), 0, 0
+    return replace(
+        phase_ref,
+        batch=batch,
+        isl=isl,
+        context=max(ctx, chunk),
+        chunk_size=chunk,
+        spec_tokens=spec,
+    )
+
+
+def build_phase_map_payload(
+    profile: ModelProfile,
+    chip_spec: ChipSpec,
+    sweep: AdvisorSweepReport,
+    *,
+    options: PhaseMapOptions | None = None,
+) -> dict[str, object]:
+    """Evaluate the 2D (tokens x context) winning-scope grid and schedule."""
+    opts = options or PhaseMapOptions()
+    phase = opts.phase
+    phase_ref = replace(
+        opts.base_workload or sweep_reference_workload(sweep, phase=phase), phase=phase
+    )
+    eff_pcp, token_grid = effective_pcp(phase_ref), _phase_map_token_grid(phase)
+    cells: list[dict[str, object]] = []
+    for ctx in PHASE_CONTEXT_GRID:
+        for tok in token_grid:
+            cw = _phase_map_cell_workload(phase_ref, ctx, tok, eff_pcp)
+            c_meas = measurements_for_workload(
+                opts.measurements,
+                cw,
+                require_source_dims=True,
+                profile=profile,
+                chip_name=chip_spec.name,
+                model_canonicalizer=canonicalize_model_name,
+            )
+            try:
+                rep = advise(profile, cw, chip_spec, measurements=c_meas)
+            except errors.MegakernelConfigError as exc:
+                cells.append(
+                    {
+                        "tokens": tok,
+                        "context": ctx,
+                        "effective_context": cw.context,
+                        "active_tokens": cw.chunk_size if cw.chunk_size > 0 else tok,
+                        "batch": cw.batch,
+                        "isl": cw.isl,
+                        "chunk_size": cw.chunk_size,
+                        "spec_tokens": cw.spec_tokens,
+                        "recommended_scope": "invalid",
+                        "core_ready_scope": "per_op",
+                        "core_support": "baseline",
+                        "core_blockers": [],
+                        "hbm_fits": False,
+                        "valid": False,
+                        "error": str(exc),
+                        "verdict": f"invalid_config({exc})",
+                    }
+                )
+                continue
+            cells.append(
+                {
+                    "tokens": tok,
+                    "context": ctx,
+                    "effective_context": cw.context,
+                    "active_tokens": rep.active_tokens,
+                    "batch": cw.batch,
+                    "isl": cw.isl,
+                    "chunk_size": cw.chunk_size,
+                    "spec_tokens": cw.spec_tokens,
+                    "recommended_scope": rep.recommended_scope,
+                    "core_ready_scope": rep.core_ready_scope,
+                    "core_support": rep.core_support,
+                    "core_blockers": list(rep.core_blockers),
+                    "hbm_fits": rep.hbm_fits,
+                    "valid": True,
+                    "error": None,
+                    "verdict": rep.verdict,
+                }
+            )
+    payload: dict[str, object] = {
+        "phase": phase,
+        "token_grid": list(token_grid),
+        "context_grid": list(PHASE_CONTEXT_GRID),
+        "cells": cells,
+    }
+    if opts.include_bucket_schedule:
+        payload["bucket_schedule"] = build_bucket_schedule(sweep).to_dict()
+    return payload

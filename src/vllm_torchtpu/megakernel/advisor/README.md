@@ -52,7 +52,7 @@ Run `python -m vllm_torchtpu.megakernel.advisor serve --help` for workbench serv
 | `--prefix-hit-rate` / `--chunk-size` | Prefix KV cache hit fraction in `[0, 1)` and chunked prefill token budget per step. |
 | `--microbatches` / `--segment-layers` | Pipeline microbatches per step and layers per fused segment (`layer_group`). |
 | `--spec-tokens` / `--layer-groups` | Speculative draft token count (`verify` / `mixed`) and comma-separated `layer_group` sizes. |
-| `--output-tok-s` / `--mean-tpot-ms` | Derive active decoding sequences `B = output_tok_s * (mean_tpot_ms / 1000)`. |
+| `--output-tok-s` / `--mean-tpot-ms` | Derive active decoding sequences `B = output_tok_s * (mean_tpot_ms / 1000)`, where `mean_tpot_ms` is mean time per output token (TPOT) in ms. |
 | `--tp` / `--ep` / `--dp` / `--pp` / `--dcp` / `--pcp` | Explicit 6-axis parallelism mesh degrees (`--tp` auto-selected if omitted). |
 | `--kv-split` / `--kv-page-size` / `--dma-buffers` / `--moe-mode` | KV head split factor, 4-bit KV cache page size in tokens (`64` default), DMA staging buffer slots (`2` or `3`), and MoE dispatch mode (`masked_on_chip`, `grouped_on_chip`, `grouped_in_hbm`, `dense_mlp`). |
 | `--no-vmem-alias` / `--vmem-fit-headroom` / `--vmem-budget-mib` | Disable VMEM scratchpad aliasing, require core fit headroom, or override VMEM MiB budget. |
@@ -72,7 +72,7 @@ Run `python -m vllm_torchtpu.megakernel.advisor serve --help` for workbench serv
 | `--html <out.html>` | Write a self-contained static HTML/SVG audit report (with zero JavaScript) to `out.html` (distinct destination path; invalid with `--search-layer-groups`). |
 | `--bucket-schedule <out.json>` | Write an advisory `advisor.bucket_schedule.v1` JSON bucket schedule to `out.json` (or `-` for stdout; distinct destination path). |
 | `--workbench-html <out.html>` | Write a static-snapshot 3-pane Fusion Workbench HTML file to `out.html`. |
-| `serve --model <m> --port <p>` | Launch the loopback (`127.0.0.1`) Python-backed interactive Fusion Workbench server (`--no-browser` skips opening the URL; `--export-html <out.html>` writes a static snapshot and exits). |
+| `serve --model <m> --port <p>` | Launch the loopback (`127.0.0.1`) Python-backed interactive Fusion Workbench server (`--execution`, `--host-table-hbm` supported alongside `--no-browser` and `--export-html <out.html>`). |
 
 ### `calibrate` Subcommand Flags
 

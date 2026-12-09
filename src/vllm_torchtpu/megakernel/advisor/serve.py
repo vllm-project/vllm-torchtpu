@@ -45,29 +45,38 @@ from .models import (
     canonicalize_model_name,
     resolve_model_profile,
 )
-from .regimes import RegimeSweepOptions, advise_regimes
+from .regimes import (
+    PhaseMapOptions,
+    RegimeSweepOptions,
+    advise_regimes,
+    build_phase_map_payload,
+    sweep_reference_workload,
+)
 from .specs import (
     VALID_SOURCE_SCOPES,
     MeasurementsData,
     Phase,
     WorkloadSpec,
     as_mapping,
+    effective_dcp,
+    effective_pcp,
+    effective_tp,
     load_measurements,
     load_strict_json,
     opt_enum_field,
     reject_unknown_keys,
+    workload_server_field_groups,
     workload_spec_from_mapping,
 )
-from .vmem import effective_dcp, effective_pcp, effective_tp
 from .workbench import (
-    PhaseMapOptions,
-    _build_regime_evals,
-    _calibrated_source_label,
-    build_phase_map_payload,
+    build_regime_evals,
+    calibrated_source_label,
     evaluate_workbench_payload,
     extract_advisor_body_html,
+    mesh_tuple,
     render_workbench_html,
-    sweep_reference_workload,
+    resolve_unoverridden_phase_layout,
+    serialize_workbench_regimes,
 )
 
 if TYPE_CHECKING:
@@ -160,11 +169,6 @@ def validate_loopback_host(host: str) -> str:
     return cleaned
 
 
-def _workload_from_json(payload: Mapping[str, object]) -> WorkloadSpec:
-    """Construct validated `WorkloadSpec` (with `EfficiencySpec`) from JSON."""
-    return workload_spec_from_mapping(payload)
-
-
 def _validate_upload_filename(raw_name: object) -> str:
     """Validate uploaded trace filename against path traversal and suffixes."""
     if type(raw_name) is not str or not raw_name.strip():
@@ -249,38 +253,60 @@ class _WorkbenchServerState:
         with self._lock:
             return self.measurements, self.sweep
 
+    def _commit_calibration_locked(
+        self,
+        measurements: MeasurementsData | None,
+        calibrated_payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Validate, serialize, and commit state under `_calibration_lock`."""
+        updated = advise_regimes(
+            self.profile,
+            self.chip_spec,
+            options=RegimeSweepOptions(
+                base_workload=self.base_workload, measurements=measurements
+            ),
+        )
+        dec_lay, pre_lay = (
+            resolve_unoverridden_phase_layout(
+                updated, phase, profile=self.profile, base_workload=self.base_workload
+            )
+            for phase in (DEFAULT_PHASE, "prefill")
+        )
+        resp: dict[str, object] = {
+            "measurements": dict(calibrated_payload),
+            "active": measurements is not None,
+            "measurements_source": calibrated_source_label(measurements),
+            "regimes": serialize_workbench_regimes(
+                self.profile, updated, dec_lay, pre_lay
+            ),
+            "regime_evals": build_regime_evals(
+                self.profile, self.chip_spec, updated, measurements
+            ),
+            "audit_inner_html": extract_advisor_body_html(updated),
+        }
+        json.dumps(resp, sort_keys=True, allow_nan=False)
+        with self._lock:
+            self.measurements, self.sweep = measurements, updated
+        return resp
+
     def commit_calibration(
         self,
         measurements: MeasurementsData | None,
         calibrated_payload: Mapping[str, object],
     ) -> dict[str, object]:
         """Validate, serialize, and atomically commit calibrated server state."""
+        return self.calibrate_and_commit(
+            lambda: (measurements, dict(calibrated_payload))
+        )
+
+    def calibrate_and_commit(
+        self,
+        calibrate_fn: Callable[[], tuple[MeasurementsData | None, dict[str, object]]],
+    ) -> dict[str, object]:
+        """Run `calibrate_fn` and atomically commit under `_calibration_lock`."""
         with self._calibration_lock:
-            updated_sweep = advise_regimes(
-                self.profile,
-                self.chip_spec,
-                options=RegimeSweepOptions(
-                    base_workload=self.base_workload, measurements=measurements
-                ),
-            )
-            response_dict: dict[str, object] = {
-                "measurements": dict(calibrated_payload),
-                "active": measurements is not None,
-                "measurements_source": _calibrated_source_label(measurements),
-                "regimes": [entry.to_dict() for entry in updated_sweep.regimes],
-                "regime_evals": _build_regime_evals(
-                    self.profile,
-                    self.chip_spec,
-                    updated_sweep,
-                    measurements,
-                ),
-                "audit_inner_html": extract_advisor_body_html(updated_sweep),
-            }
-            json.dumps(response_dict, allow_nan=False)
-            with self._lock:
-                self.measurements = measurements
-                self.sweep = updated_sweep
-            return response_dict
+            measurements, calibrated_payload = calibrate_fn()
+            return self._commit_calibration_locked(measurements, calibrated_payload)
 
 
 def _upload_disk_name(filename: str) -> str:
@@ -289,27 +315,22 @@ def _upload_disk_name(filename: str) -> str:
     for suffix in ALLOWED_UPLOAD_SUFFIXES:
         if lowered.endswith(suffix):
             return f"{filename[: -len(suffix)]}{suffix}"
-    return filename
+    msg = f"Unsupported upload extension: {filename!r}"
+    raise errors.MegakernelConfigError(msg)
 
 
-def _opt_pos_int(body: Mapping[str, object], key: str) -> int | None:
-    """Parse an optional positive integer field from a JSON payload."""
+def _opt_int(body: Mapping[str, object], key: str, *, pow2: bool = False) -> int | None:
+    """Parse an optional positive integer (optionally power-of-2) from `body`."""
     raw = body.get(key)
     if raw is None:
         return None
     if type(raw) is not int or raw < 1:
         msg = f"{key} must be >= 1, got {raw!r}"
         raise errors.MegakernelConfigError(msg)
-    return raw
-
-
-def _opt_pow2_int(body: Mapping[str, object], key: str) -> int | None:
-    """Parse an optional power-of-2 integer `>= 1` field from a JSON payload."""
-    val = _opt_pos_int(body, key)
-    if val is not None and (val & (val - 1)) != 0:
-        msg = f"{key} must be a power of 2 >= 1, got {val!r}"
+    if pow2 and (raw & (raw - 1)) != 0:
+        msg = f"{key} must be a power of 2 >= 1, got {raw!r}"
         raise errors.MegakernelConfigError(msg)
-    return val
+    return raw
 
 
 def _opt_source_scope(body: Mapping[str, object]) -> str | None:
@@ -317,9 +338,9 @@ def _opt_source_scope(body: Mapping[str, object]) -> str | None:
     raw = body.get("scope")
     if raw is None:
         return None
-    valid_scopes = sorted(VALID_SOURCE_SCOPES - {""})
-    if type(raw) is not str or raw not in valid_scopes:
-        msg = f"scope must be one of {valid_scopes}, got {raw!r}"
+    valid = sorted(VALID_SOURCE_SCOPES - {""})
+    if type(raw) is not str or raw not in valid:
+        msg = f"scope must be one of {valid}, got {raw!r}"
         raise errors.MegakernelConfigError(msg)
     return raw
 
@@ -329,20 +350,20 @@ def _parse_calibrate_source_overrides(
 ) -> _CalibrateSourceOverrides:
     """Validate optional trace-source workload metadata in `/api/calibrate`."""
     raw_phase = body.get("phase")
-    explicit_phase: Phase | None = (
+    phase: Phase | None = (
         cast("Phase", opt_enum_field(body, "phase", DEFAULT_PHASE, get_args(Phase)))
         if raw_phase is not None
         else None
     )
     return _CalibrateSourceOverrides(
-        pp=_opt_pos_int(body, "pp"),
-        phase=explicit_phase,
-        batch=_opt_pos_int(body, "batch"),
-        tp=_opt_pow2_int(body, "tp"),
-        ep=_opt_pos_int(body, "ep"),
-        dp=_opt_pos_int(body, "dp"),
-        dcp=_opt_pow2_int(body, "dcp"),
-        pcp=_opt_pow2_int(body, "pcp"),
+        pp=_opt_int(body, "pp"),
+        phase=phase,
+        batch=_opt_int(body, "batch"),
+        tp=_opt_int(body, "tp", pow2=True),
+        ep=_opt_int(body, "ep"),
+        dp=_opt_int(body, "dp"),
+        dcp=_opt_int(body, "dcp", pow2=True),
+        pcp=_opt_int(body, "pcp", pow2=True),
         scope=_opt_source_scope(body),
     )
 
@@ -360,39 +381,45 @@ def _resolve_effective_trace_axes(
         dcp=overrides.dcp or 1,
         pcp=overrides.pcp or 1,
     )
-    eff_tp = effective_tp(probe) if overrides.tp is not None else None
-    eff_dcp = effective_dcp(probe) if overrides.dcp is not None else None
-    eff_pcp = effective_pcp(probe) if overrides.pcp is not None else None
-    return eff_tp, eff_dcp, eff_pcp
+    return (
+        effective_tp(probe) if overrides.tp is not None else None,
+        effective_dcp(probe) if overrides.dcp is not None else None,
+        effective_pcp(probe) if overrides.pcp is not None else None,
+    )
 
 
 def _validate_precalibrated_overrides(
     filename: str,
     loaded: MeasurementsData,
     overrides: _CalibrateSourceOverrides,
+    *,
+    num_layers: int | None = None,
 ) -> None:
     """Reject `/api/calibrate` overrides conflicting with recorded metadata."""
+    if (
+        num_layers is not None
+        and loaded.source_pp is not None
+        and loaded.source_pp > num_layers
+    ):
+        msg = (
+            f"Pre-calibrated measurements upload {filename!r} records "
+            f"source.pp={loaded.source_pp}, exceeding model num_layers ({num_layers})"
+        )
+        raise errors.MegakernelConfigError(msg)
     is_prior = loaded.source_kind == "architectural_prior"
     if is_prior and overrides.phase is not None:
         msg = (
-            f"Pre-calibrated measurements upload {filename!r} is an "
-            f"architectural prior, incompatible with requested "
-            f"phase={overrides.phase!r}"
+            f"Pre-calibrated measurements upload {filename!r} is an architectural "
+            f"prior, incompatible with requested phase={overrides.phase!r}"
         )
         raise errors.MegakernelConfigError(msg)
     valid_phases = get_args(Phase)
-    source_phase = loaded.source_phase.strip().lower()
-    resolved_phase: Phase = (
-        overrides.phase
-        if overrides.phase is not None
-        else (
-            cast("Phase", source_phase)
-            if source_phase in valid_phases
-            else DEFAULT_PHASE
-        )
+    src_phase = loaded.source_phase.strip().lower()
+    resolved_phase: Phase = overrides.phase or (
+        cast("Phase", src_phase) if src_phase in valid_phases else DEFAULT_PHASE
     )
     eff_tp, eff_dcp, eff_pcp = _resolve_effective_trace_axes(overrides, resolved_phase)
-    checks: tuple[tuple[str, object, object], ...] = (
+    for field_name, requested, recorded in (
         ("pp", overrides.pp, loaded.source_pp),
         ("batch", overrides.batch, loaded.source_batch),
         ("tp", eff_tp, loaded.source_tp),
@@ -401,8 +428,7 @@ def _validate_precalibrated_overrides(
         ("dcp", eff_dcp, loaded.source_dcp),
         ("pcp", eff_pcp, loaded.source_pcp),
         ("scope", overrides.scope, loaded.source_scope or None),
-    )
-    for field_name, requested, recorded in checks:
+    ):
         if requested is not None and (is_prior or recorded != requested):
             msg = (
                 f"Pre-calibrated measurements upload {filename!r} records "
@@ -428,7 +454,9 @@ def _load_precalibrated_json_upload(
         phase_name=overrides.phase,
         model_canonicalizer=canonicalize_model_name,
     )
-    _validate_precalibrated_overrides(filename, loaded, overrides)
+    _validate_precalibrated_overrides(
+        filename, loaded, overrides, num_layers=state.profile.num_layers
+    )
     typed_doc: dict[str, object] = {str(key): val for key, val in parsed_doc.items()}
     if loaded.source_kind == "architectural_prior" and not _has_empirical_measurements(
         loaded
@@ -459,10 +487,7 @@ def _calibrate_in_tempdir(
             raise errors.MegakernelConfigError(msg) from exc
         if type(parsed_doc) is dict and parsed_doc.get("schema") == MEASUREMENTS_SCHEMA:
             return _load_precalibrated_json_upload(
-                state,
-                upload_path,
-                parsed_doc,
-                overrides=overrides,
+                state, upload_path, parsed_doc, overrides=overrides
             )
     out_json = upload_path.parent / "calibrated.json"
     is_preset = state.profile.name in models.MODEL_PRESETS
@@ -482,7 +507,7 @@ def _calibrate_in_tempdir(
             tp=eff_tp,
             ep=overrides.ep,
             dp=overrides.dp,
-            num_layers=(None if is_preset else ceil(state.profile.num_layers / cal_pp)),
+            num_layers=None if is_preset else ceil(state.profile.num_layers / cal_pp),
             pp=cal_pp,
             dcp=eff_dcp,
             pcp=eff_pcp,
@@ -510,15 +535,12 @@ def _calibrate_uploaded_bytes(
     overrides: _CalibrateSourceOverrides | None = None,
 ) -> tuple[MeasurementsData | None, dict[str, object]]:
     """Validate and calibrate uploaded bytes without mutating live state."""
-    effective_overrides = overrides or _CalibrateSourceOverrides()
+    eff_ovr = overrides or _CalibrateSourceOverrides()
     with tempfile.TemporaryDirectory(prefix="mka_wb_upload_") as tmp_dir:
         upload_path = Path(tmp_dir) / _upload_disk_name(filename)
         try:
             return _calibrate_in_tempdir(
-                state,
-                upload_path,
-                raw_bytes,
-                overrides=effective_overrides,
+                state, upload_path, raw_bytes, overrides=eff_ovr
             )
         except (errors.MegakernelConfigError, ValueError, OSError) as exc:
             raise errors.MegakernelConfigError(
@@ -527,156 +549,166 @@ def _calibrate_uploaded_bytes(
 
 
 def _default_layout_for_phase(
-    active_sweep: AdvisorSweepReport, body: Mapping[str, object]
+    active_sweep: AdvisorSweepReport,
+    body: Mapping[str, object],
+    *,
+    profile: ModelProfile | None = None,
+    base_workload: WorkloadSpec | None = None,
 ) -> ParallelismRecommendation:
-    """Return the sweep default layout matching the requested serving phase."""
-    raw_phase = body.get("phase")
-    normalized_phase = raw_phase.strip().lower() if type(raw_phase) is str else None
-    if normalized_phase == "prefill" and active_sweep.prefill_parallelism is not None:
-        return active_sweep.prefill_parallelism
-    return active_sweep.parallelism
+    """Return the un-overridden sweep layout matching the requested serving phase."""
+    raw = body.get("phase")
+    return resolve_unoverridden_phase_layout(
+        active_sweep,
+        raw if type(raw) is str else None,
+        profile=profile,
+        base_workload=base_workload,
+    )
+
+
+def _extract_server_table_tombstones(
+    body: Mapping[str, object], *, known_tables: frozenset[str] | None = None
+) -> tuple[dict[str, object], frozenset[str]]:
+    """Strip `None` table tombstones from `body` before strict boolean validation."""
+    raw = body.get("host_table_hbm_overrides")
+    if not isinstance(raw, Mapping):
+        return dict(body), frozenset()
+    tombstones = {
+        k.strip()
+        for k, v in raw.items()
+        if v is None and isinstance(k, str) and k.strip()
+    }
+    if known_tables is not None and (unknown := tombstones - known_tables):
+        names = ", ".join(sorted(unknown))
+        msg = f"Unknown host table(s) in host_table_hbm_overrides: {names}"
+        raise errors.MegakernelConfigError(msg)
+    if not tombstones:
+        return dict(body), frozenset()
+    cleaned = {
+        k: v
+        for k, v in raw.items()
+        if not (v is None and isinstance(k, str) and k.strip())
+    }
+    sanitized = (
+        {**body, "host_table_hbm_overrides": cleaned}
+        if cleaned
+        else {k: v for k, v in body.items() if k != "host_table_hbm_overrides"}
+    )
+    return sanitized, frozenset(tombstones)
+
+
+def _merge_server_table_overrides(
+    base_workload: WorkloadSpec | None,
+    request_overrides: tuple[tuple[str, bool], ...] | None,
+    tombstones: frozenset[str] = frozenset(),
+) -> tuple[tuple[str, bool], ...] | None:
+    """Layer CLI host-table overrides beneath explicit JSON overrides."""
+    base_ovr = None if base_workload is None else base_workload.host_table_hbm_overrides
+    if not tombstones:
+        if request_overrides is None:
+            return base_ovr
+        if request_overrides == ():
+            return ()
+    merged: dict[str, bool] = dict(base_ovr) if base_ovr else {}
+    for name in tombstones:
+        merged.pop(name, None)
+    if request_overrides:
+        merged.update(request_overrides)
+    return tuple(sorted(merged.items())) if merged else None
 
 
 def _apply_base_tuning_defaults(
     workload: WorkloadSpec,
     body: Mapping[str, object],
     base_workload: WorkloadSpec,
+    tombstones: frozenset[str] = frozenset(),
 ) -> WorkloadSpec:
     """Apply `base_workload` tuning and efficiency defaults for omitted keys."""
-    eff_copy_fields = (
-        "eta_hbm",
-        "eta_dense",
-        "eta_moe_grouped",
-        "eta_ici",
+    nullable, non_nullable = workload_server_field_groups()
+    raw_eff = body.get("efficiency")
+    if raw_eff is not None and not isinstance(raw_eff, Mapping):
+        msg = "efficiency must be a JSON object mapping eta keys to values"
+        raise errors.MegakernelConfigError(msg)
+    eff_src: Mapping[str, object] = raw_eff if raw_eff is not None else body
+    eff_vars, base_vars = vars(workload.efficiency), vars(base_workload)
+    eff = replace(
+        base_workload.efficiency,
+        **{
+            f: eff_vars[f]
+            for f in ("eta_hbm", "eta_dense", "eta_moe_grouped", "eta_ici")
+            if eff_src.get(f) is not None
+        },
     )
-    nullable_reset_fields = (
-        "tiles",
-        "vmem_budget_mib",
-        "ring_plan",
-        "per_op_step_us",
-        "step_coverage",
-        "op_overhead_us",
-    )
-    non_nullable_tuning_fields = (
-        "kv_split",
-        "segment_layers",
-        "moe_mode",
-        "moe_mode_explicit",
-        "vmem_alias",
-        "vmem_fit_headroom",
-        "dma_buffers",
-        "objective",
-        "hbm_utilization_cap",
-        "dispatch_regime",
-        "max_rows_per_call",
-        "host_head_per_op_us",
-        "host_head_fused_us",
-        "host_head_explicit",
-        "latent_proj_tp",
-    )
-    raw_efficiency = body.get("efficiency")
-    eff_source: Mapping[str, object] = (
-        raw_efficiency if isinstance(raw_efficiency, Mapping) else body
-    )
-    parsed_eff_vars = vars(workload.efficiency)
-    eff_updates: dict[str, Any] = {
-        field_name: parsed_eff_vars[field_name]
-        for field_name in eff_copy_fields
-        if eff_source.get(field_name) is not None
+    updates: dict[str, Any] = {
+        **{f: base_vars[f] for f in nullable if f not in body},
+        **{f: base_vars[f] for f in non_nullable if body.get(f) is None},
     }
-    efficiency = replace(base_workload.efficiency, **eff_updates)
-    base_vars = vars(base_workload)
-    workload_updates: dict[str, Any] = {
-        field_name: base_vars[field_name]
-        for field_name in nullable_reset_fields
-        if field_name not in body
-    }
-    for field_name in non_nullable_tuning_fields:
-        if body.get(field_name) is None:
-            workload_updates[field_name] = base_vars[field_name]
-    return replace(workload, **workload_updates, efficiency=efficiency)
+    return replace(
+        workload,
+        **updates,
+        host_table_hbm_overrides=_merge_server_table_overrides(
+            base_workload, workload.host_table_hbm_overrides, tombstones
+        ),
+        efficiency=eff,
+    )
 
 
 def _workload_with_server_defaults(
     body: Mapping[str, object],
     base_workload: WorkloadSpec | None,
     layout: ParallelismRecommendation,
+    *,
+    known_tables: frozenset[str] | None = None,
 ) -> WorkloadSpec:
     """Inherit omitted sweep mesh axes and base tuning before JSON overrides."""
-    parsed = workload_spec_from_mapping(body)
+    sanitized_body, tombstones = _extract_server_table_tombstones(
+        body, known_tables=known_tables
+    )
+    parsed = workload_spec_from_mapping(sanitized_body)
+    axes = ("tp", "ep", "dp", "pp", "dcp", "pcp", "layer_groups")
     target_layout = ParallelLayout(
-        tp=layout.tp if body.get("tp") is None else parsed.tp,
-        ep=layout.ep if body.get("ep") is None else parsed.ep,
-        dp=layout.dp if body.get("dp") is None else parsed.dp,
-        pp=layout.pp if body.get("pp") is None else parsed.pp,
-        dcp=layout.dcp if body.get("dcp") is None else parsed.dcp,
-        pcp=layout.pcp if body.get("pcp") is None else parsed.pcp,
-        layer_groups=(
-            layout.layer_groups
-            if body.get("layer_groups") is None
-            else parsed.layer_groups
-        ),
+        **{ax: getattr(layout if body.get(ax) is None else parsed, ax) for ax in axes},
+        execution=layout.execution,
+        host_table_hbm_overrides=layout.host_table_hbm_overrides,
     )
     resolved = (
         parsed
         if base_workload is None
-        else _apply_base_tuning_defaults(parsed, body, base_workload)
+        else _apply_base_tuning_defaults(
+            parsed, sanitized_body, base_workload, tombstones
+        )
     )
     with_axes = resolved.with_layout(target_layout, override_layer_groups=True)
-    if body.get("kv_split") is not None:
-        return replace(with_axes, kv_split=parsed.kv_split)
-    return with_axes
-
-
-def _mesh_key(
-    layout: WorkloadSpec | ParallelismRecommendation,
-) -> tuple[int, int, int, int, int, int, tuple[int, ...]]:
-    """Return the 6-axis parallelism and layer-group tuple for equality checks."""
     return (
-        layout.tp,
-        layout.ep,
-        layout.dp,
-        layout.pp,
-        layout.dcp,
-        layout.pcp,
-        layout.layer_groups,
+        replace(with_axes, kv_split=parsed.kv_split)
+        if body.get("kv_split") is not None
+        else with_axes
     )
 
 
-def _matches_startup_layout(
-    workload: WorkloadSpec,
-    ref: WorkloadSpec,
-    sweep: AdvisorSweepReport,
-) -> bool:
-    """Return True when `workload`'s 6-axis mesh matches a startup sweep layout."""
-    req_mesh = _mesh_key(workload)
-    if req_mesh == _mesh_key(ref):
-        return True
-    sat = sweep.saturation_parallelism
-    return (
-        workload.phase in ("decode", "verify")
-        and sat is not None
-        and req_mesh == _mesh_key(sat)
-    )
-
-
-def _matches_startup_moe_mode(
-    workload: WorkloadSpec,
-    ref: WorkloadSpec,
-    sweep: AdvisorSweepReport,
-) -> bool:
-    """Return True when `moe_mode` matches `ref` or an unmodified startup regime."""
-    if (workload.moe_mode, workload.moe_mode_explicit) == (
-        ref.moe_mode,
-        ref.moe_mode_explicit,
-    ):
-        return True
-    return any(
-        entry.phase == workload.phase
-        and entry.workload.get("moe_mode") == workload.moe_mode
-        and bool(entry.workload.get("moe_mode_explicit")) == workload.moe_mode_explicit
-        for entry in sweep.regimes
-    )
+STARTUP_SWEPT_FIELDS: tuple[str, ...] = (
+    "batch",
+    "isl",
+    "osl",
+    "context",
+    "prefix_hit_rate",
+    "spec_tokens",
+    "chunk_size",
+    "microbatches",
+    "batch_explicit",
+    "tp",
+    "ep",
+    "dp",
+    "pp",
+    "dcp",
+    "pcp",
+    "layer_groups",
+    "moe_mode",
+    "moe_mode_explicit",
+    "execution",
+    "layout_execution",
+    "host_table_hbm_overrides",
+    "layout_host_table_hbm_overrides",
+)
 
 
 def _matches_startup_bucket_schedule(
@@ -684,40 +716,59 @@ def _matches_startup_bucket_schedule(
 ) -> bool:
     """Return True when `workload` matches the startup sweep mesh and tuning."""
     ref = sweep_reference_workload(sweep, phase=workload.phase)
-    if not _matches_startup_layout(workload, ref, sweep):
-        return False
-    if not _matches_startup_moe_mode(workload, ref, sweep):
+    req_mesh, sat = mesh_tuple(workload), sweep.saturation_parallelism
+    is_sat_match = (
+        workload.phase in ("decode", "verify")
+        and sat is not None
+        and req_mesh == mesh_tuple(sat)
+        and req_mesh != mesh_tuple(ref)
+    )
+    mesh_ok = req_mesh == mesh_tuple(ref) or is_sat_match
+    expected_wl = ref
+    if is_sat_match and sat is not None:
+        sat_exec = (
+            sweep.base_execution if sweep.base_execution is not None else sat.execution
+        )
+        sat_tbls = (
+            sweep.base_host_table_hbm_overrides
+            if sweep.base_host_table_hbm_overrides is not None
+            else sat.host_table_hbm_overrides
+        )
+        expected_wl = replace(
+            ref,
+            execution=sat_exec,
+            host_table_hbm_overrides=sat_tbls,
+            layout_execution=sat.execution,
+            layout_host_table_hbm_overrides=sat.host_table_hbm_overrides,
+        )
+    moe_ok = (workload.moe_mode, workload.moe_mode_explicit) == (
+        ref.moe_mode,
+        ref.moe_mode_explicit,
+    ) or any(
+        e.phase == workload.phase
+        and e.workload.get("moe_mode") == workload.moe_mode
+        and bool(e.workload.get("moe_mode_explicit")) == workload.moe_mode_explicit
+        for e in sweep.regimes
+    )
+    if (
+        not mesh_ok
+        or not moe_ok
+        or workload.effective_execution != expected_wl.effective_execution
+        or workload.effective_host_table_hbm_overrides
+        != expected_wl.effective_host_table_hbm_overrides
+    ):
         return False
     vmem = (
-        workload.vmem_budget_mib
-        if workload.vmem_budget_mib is not None
-        else sweep.vmem_budget_mib
+        sweep.vmem_budget_mib
+        if workload.vmem_budget_mib is None
+        else workload.vmem_budget_mib
     )
     ref_vmem = (
-        ref.vmem_budget_mib
-        if ref.vmem_budget_mib is not None
-        else sweep.vmem_budget_mib
+        sweep.vmem_budget_mib if ref.vmem_budget_mib is None else ref.vmem_budget_mib
     )
     normalized = replace(
         workload,
-        batch=ref.batch,
-        isl=ref.isl,
-        osl=ref.osl,
-        context=ref.context,
-        prefix_hit_rate=ref.prefix_hit_rate,
-        spec_tokens=ref.spec_tokens,
-        chunk_size=ref.chunk_size,
-        microbatches=ref.microbatches,
-        batch_explicit=ref.batch_explicit,
-        tp=ref.tp,
-        ep=ref.ep,
-        dp=ref.dp,
-        pp=ref.pp,
-        dcp=ref.dcp,
-        pcp=ref.pcp,
-        layer_groups=ref.layer_groups,
-        moe_mode=ref.moe_mode,
-        moe_mode_explicit=ref.moe_mode_explicit,
+        **{f: getattr(ref, f) for f in STARTUP_SWEPT_FIELDS},
         vmem_budget_mib=ref.vmem_budget_mib
         if math.isclose(vmem, ref_vmem, rel_tol=0.0, abs_tol=1e-6)
         else workload.vmem_budget_mib,
@@ -745,57 +796,61 @@ def _handle_calibrate_route(
             "error": f"Decoded trace exceeds {MAX_TRACE_UPLOAD_BYTES} byte limit"
         }
     overrides = _parse_calibrate_source_overrides(body)
-    new_measurements, calibrated_payload = _calibrate_uploaded_bytes(
-        state,
-        filename,
-        raw_bytes,
-        overrides=overrides,
+    return HTTPStatus.OK, state.calibrate_and_commit(
+        lambda: _calibrate_uploaded_bytes(
+            state, filename, raw_bytes, overrides=overrides
+        )
     )
-    return HTTPStatus.OK, state.commit_calibration(new_measurements, calibrated_payload)
+
+
+def _resolve_route_workload(
+    state: _WorkbenchServerState,
+    body: Mapping[str, object],
+    known_tables: frozenset[str],
+) -> tuple[MeasurementsData | None, AdvisorSweepReport, WorkloadSpec]:
+    """Snapshot server state and build workload with phase/layout/table defaults."""
+    active_measurements, active_sweep = state.snapshot()
+    default_layout = _default_layout_for_phase(
+        active_sweep, body, profile=state.profile, base_workload=state.base_workload
+    )
+    workload = _workload_with_server_defaults(
+        body, state.base_workload, default_layout, known_tables=known_tables
+    )
+    return active_measurements, active_sweep, workload
 
 
 def _dispatch_post_route(
     state: _WorkbenchServerState, route: str, body: Mapping[str, object]
 ) -> tuple[HTTPStatus, dict[str, object]]:
     """Route a decoded JSON POST payload to the matching Python advisor API."""
+    known = frozenset(table.name for table in state.profile.host_tables)
+    if route == "/api/calibrate":
+        return _handle_calibrate_route(state, body)
     if route == "/api/advise":
-        active_measurements, active_sweep = state.snapshot()
-        default_layout = _default_layout_for_phase(active_sweep, body)
-        workload = _workload_with_server_defaults(
-            body, state.base_workload, default_layout
-        )
+        meas, _, wl = _resolve_route_workload(state, body, known)
         return HTTPStatus.OK, evaluate_workbench_payload(
-            state.profile,
-            workload,
-            state.chip_spec,
-            measurements=active_measurements,
+            state.profile, wl, state.chip_spec, measurements=meas
         )
     if route == "/api/phase_map":
-        active_measurements, active_sweep = state.snapshot()
-        default_layout = _default_layout_for_phase(active_sweep, body)
-        workload = _workload_with_server_defaults(
-            body, state.base_workload, default_layout
-        )
-        matches_startup = _matches_startup_bucket_schedule(workload, active_sweep)
+        meas, sweep, wl = _resolve_route_workload(state, body, known)
+        matches = _matches_startup_bucket_schedule(wl, sweep)
         payload = build_phase_map_payload(
             state.profile,
             state.chip_spec,
-            active_sweep,
+            sweep,
             options=PhaseMapOptions(
-                phase=workload.phase,
-                base_workload=workload,
-                measurements=active_measurements,
-                include_bucket_schedule=matches_startup,
+                phase=wl.phase,
+                base_workload=wl,
+                measurements=meas,
+                include_bucket_schedule=matches,
             ),
         )
-        if not matches_startup:
+        if not matches:
             payload["bucket_schedule_note"] = (
                 "Bucket schedule reflects startup layout/scratchpad and is omitted "
                 "for custom mesh or scratchpad overrides."
             )
         return HTTPStatus.OK, payload
-    if route == "/api/calibrate":
-        return _handle_calibrate_route(state, body)
     return HTTPStatus.NOT_FOUND, {"error": "Unknown route"}
 
 
@@ -870,90 +925,75 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
         """Return typed workbench session state attached to the server."""
         return cast("_WorkbenchHTTPServer", self.server).workbench_state
 
-    def _send_bytes(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+    def _send(
+        self, status: HTTPStatus, body: bytes | Mapping[str, object], ctype: str
+    ) -> None:
         """Write an HTTP response with explicit status, type, and length."""
+        raw = (
+            body
+            if isinstance(body, bytes)
+            else json.dumps(body, sort_keys=True, allow_nan=False).encode("utf-8")
+        )
         self.send_response(int(status))
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(raw)
 
     def _send_json(self, status: HTTPStatus, payload: Mapping[str, object]) -> None:
         """Serialize `payload` as strict UTF-8 JSON and transmit."""
-        self._send_bytes(
-            status,
-            json.dumps(payload, allow_nan=False).encode("utf-8"),
-            "application/json; charset=utf-8",
-        )
-
-    def _parse_content_length(self) -> tuple[int | None, str | None]:
-        """Validate strict HTTP framing headers and return `(length, error)`."""
-        if self.headers.get_all("Transfer-Encoding"):
-            return None, "Transfer-Encoding is not supported"
-        cl_headers = self.headers.get_all("Content-Length") or []
-        if len(cl_headers) != 1:
-            return None, "Invalid Content-Length"
-        raw_cl = cl_headers[0]
-        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-            return None, "Invalid Content-Length"
-        return int(raw_cl), None
+        self._send(status, payload, "application/json; charset=utf-8")
 
     def _read_json_body(
         self, max_bytes: int
     ) -> tuple[HTTPStatus | None, dict[str, object]]:
         """Read and parse a strict size-bounded JSON POST body."""
-        content_length, header_err = self._parse_content_length()
-        if content_length is None:
-            return HTTPStatus.BAD_REQUEST, {"error": header_err or "Invalid headers"}
-        if content_length > max_bytes:
+        if self.headers.get_all("Transfer-Encoding"):
+            return HTTPStatus.BAD_REQUEST, {
+                "error": "Transfer-Encoding is not supported"
+            }
+        cls = self.headers.get_all("Content-Length") or []
+        raw_cl = cls[0] if len(cls) == 1 else ""
+        if not (raw_cl and raw_cl.isascii() and raw_cl.isdigit()):
+            return HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"}
+        if (cl := int(raw_cl)) > max_bytes:
             return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
                 "error": f"Payload exceeds {max_bytes} byte limit"
             }
-        raw_body = self.rfile.read(content_length)
-        if len(raw_body) != content_length:
+        if len(raw := self.rfile.read(cl)) != cl:
             return HTTPStatus.BAD_REQUEST, {"error": "Incomplete request body"}
         try:
-            decoded = load_strict_json(raw_body.decode("utf-8"))
+            decoded = load_strict_json(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": f"Invalid JSON: {exc}"}
-        mapped = as_mapping(decoded)
-        if mapped is None:
+        if (mapped := as_mapping(decoded)) is None:
             return HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object body"}
         return None, dict(mapped)
 
     def _reject_untrusted_request(self, *, require_json: bool = False) -> bool:
         """Refuse non-loopback Host, foreign Origin, and non-JSON POST payloads."""
-        server = cast("_WorkbenchHTTPServer", self.server)
-        host_headers = self.headers.get_all("Host") or []
-        if (
-            len(host_headers) != 1
-            or host_headers[0].strip().lower() not in server.allowed_authorities
+        srv = cast("_WorkbenchHTTPServer", self.server)
+        hosts = self.headers.get_all("Host") or []
+        origins = self.headers.get_all("Origin") or []
+        err: tuple[HTTPStatus, str] | None = None
+        if len(hosts) != 1 or hosts[0].strip().lower() not in srv.allowed_authorities:
+            err = (HTTPStatus.FORBIDDEN, "Forbidden Host header")
+        elif len(origins) > 1 or (
+            origins and origins[0].strip().lower() not in srv.allowed_origins
         ):
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden Host header"})
-            self.close_connection = True
-            return True
-        origin_headers = self.headers.get_all("Origin") or []
-        if len(origin_headers) > 1 or (
-            origin_headers
-            and origin_headers[0].strip().lower() not in server.allowed_origins
-        ):
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden Origin header"})
-            self.close_connection = True
-            return True
-        if require_json:
-            ct_headers = self.headers.get_all("Content-Type") or []
-            media_type = (
-                ct_headers[0].split(";", 1)[0].strip().lower()
-                if len(ct_headers) == 1
-                else ""
-            )
-            if media_type != "application/json":
-                self._send_json(
+            err = (HTTPStatus.FORBIDDEN, "Forbidden Origin header")
+        elif require_json:
+            cts = self.headers.get_all("Content-Type") or []
+            mtype = cts[0].split(";", 1)[0].strip().lower() if len(cts) == 1 else ""
+            if mtype != "application/json":
+                err = (
                     HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                    {"error": "POST requires Content-Type: application/json"},
+                    "POST requires Content-Type: application/json",
                 )
-                self.close_connection = True
-                return True
+        if err is not None:
+            self._send_json(err[0], {"error": err[1]})
+            self.close_connection = True
+            return True
         return False
 
     def do_GET(self) -> None:
@@ -964,28 +1004,22 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             return
         state = self._state()
-        active_measurements, active_sweep = state.snapshot()
-        html_doc = render_workbench_html(
-            state.profile,
-            state.chip_spec,
-            active_sweep,
-            mode="live",
-            measurements=active_measurements,
+        meas, sweep = state.snapshot()
+        doc = render_workbench_html(
+            state.profile, state.chip_spec, sweep, mode="live", measurements=meas
         )
-        self._send_bytes(
-            HTTPStatus.OK, html_doc.encode("utf-8"), "text/html; charset=utf-8"
-        )
+        self._send(HTTPStatus.OK, doc.encode("utf-8"), "text/html; charset=utf-8")
 
     def do_POST(self) -> None:
         """Dispatch JSON POST requests to live Python advisor endpoints."""
         if self._reject_untrusted_request(require_json=True):
             return
-        max_bytes = (
+        max_b = (
             MAX_TRACE_UPLOAD_JSON_BODY_BYTES
             if self.path == "/api/calibrate"
             else MAX_JSON_BODY_BYTES
         )
-        err_status, body = self._read_json_body(max_bytes)
+        err_status, body = self._read_json_body(max_b)
         if err_status is not None:
             self._send_json(err_status, body)
             return
@@ -1005,34 +1039,32 @@ def create_workbench_server(
     options: WorkbenchServerOptions | None = None,
 ) -> _WorkbenchHTTPServer:
     """Create a loopback-bound workbench HTTP server."""
-    server_options = options or WorkbenchServerOptions()
-    bind_host = server_options.host if host is None else host
-    bind_port = server_options.port if port is None else port
+    opts = options or WorkbenchServerOptions()
+    bind_host = opts.host if host is None else host
+    bind_port = opts.port if port is None else port
     safe_host = validate_loopback_host(bind_host)
     if type(bind_port) is not int or bind_port < 0 or bind_port > MAX_TCP_PORT:
         msg = f"--port must be in [0, {MAX_TCP_PORT}], got {bind_port!r}"
         raise errors.MegakernelConfigError(msg)
-    profile = resolve_model_profile(model)
-    chip_spec = resolve_chip_spec(chip)
-    loaded_measurements = (
+    profile, chip_spec = resolve_model_profile(model), resolve_chip_spec(chip)
+    meas = (
         load_measurements(
-            server_options.measurements,
+            opts.measurements,
             chip_name=chip_spec.name,
             model_name=profile.name,
             model_canonicalizer=canonicalize_model_name,
         )
-        if server_options.measurements is not None
+        if opts.measurements is not None
         else None
     )
-    server_cls = _select_server_class(safe_host)
-    return server_cls(
+    return _select_server_class(safe_host)(
         (safe_host, bind_port),
         _WorkbenchServerState(
             profile,
             chip_spec,
-            measurements=loaded_measurements,
-            pp=server_options.pp,
-            base_workload=server_options.base_workload,
+            measurements=meas,
+            pp=opts.pp,
+            base_workload=opts.base_workload,
         ),
     )
 
@@ -1044,19 +1076,15 @@ def run_workbench_server(
     options: WorkbenchServerOptions | None = None,
 ) -> int:
     """Start the loopback Fusion Workbench server until interrupted."""
-    server_options = options or WorkbenchServerOptions()
+    opts = options or WorkbenchServerOptions()
     server = create_workbench_server(
-        model=model,
-        chip=chip,
-        host=server_options.host,
-        port=server_options.port,
-        options=server_options,
+        model=model, chip=chip, host=opts.host, port=opts.port, options=opts
     )
     bound_host, bound_port = server.server_address[:2]
     url = _format_server_url(str(bound_host), bound_port)
     sys.stderr.write(f"Megakernel advisor workbench listening at {url}\n")
     sys.stderr.flush()
-    if server_options.open_browser:
+    if opts.open_browser:
         server.set_on_ready(lambda: webbrowser.open(url))
     try:
         with suppress(KeyboardInterrupt):
