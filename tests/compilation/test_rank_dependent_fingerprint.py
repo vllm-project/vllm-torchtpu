@@ -1,0 +1,71 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A graph calling a rank-dependent op gets a per-rank fingerprint."""
+
+import torch
+import torch.distributed as dist
+import torch.fx as fx
+
+# Registers torch.ops.vllm.sequence_parallel_chunk_impl, the custom op that
+# vLLM's `sequence_parallel_chunk` calls.
+import vllm.model_executor.models.utils  # noqa: F401
+
+from vllm_torchtpu.compilation import graph_fingerprint as gf
+
+
+class SP(torch.nn.Module):
+    """Calls the real op, as a traced model graph does: an upstream rename
+    fails here instead of silently dropping the rank salt."""
+
+    def forward(self, x):
+        return torch.ops.vllm.sequence_parallel_chunk_impl(x) + 1
+
+
+class Plain(torch.nn.Module):
+    def forward(self, x):
+        return x + 1
+
+
+def _fp(module, monkeypatch, rank):
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
+    return gf._graph_fingerprint(fx.symbolic_trace(module))
+
+
+def test_rank_dependent_graph_fingerprint_differs_per_rank(monkeypatch):
+    gm = fx.symbolic_trace(SP())
+    assert gf.graph_is_rank_dependent(gm)
+    assert _fp(SP(), monkeypatch, 0) != _fp(SP(), monkeypatch, 3)
+
+
+def test_other_graphs_keep_one_fingerprint(monkeypatch):
+    assert not gf.graph_is_rank_dependent(fx.symbolic_trace(Plain()))
+    assert _fp(Plain(), monkeypatch, 0) == _fp(Plain(), monkeypatch, 3)
+
+
+def test_a_name_with_the_op_fragment_is_not_rank_dependent(monkeypatch):
+    """The salt keys on the op a call node runs, not on text in the code: an
+    input named after the op leaves the fingerprint the same on every rank."""
+
+    class NamedLikeTheOp(torch.nn.Module):
+        def forward(self, sequence_parallel_chunk):
+            return sequence_parallel_chunk + 1
+
+    gm = fx.symbolic_trace(NamedLikeTheOp())
+    assert "sequence_parallel_chunk" in gm.code
+    assert not gf.graph_is_rank_dependent(gm)
+    assert _fp(NamedLikeTheOp(), monkeypatch, 0) == _fp(
+        NamedLikeTheOp(), monkeypatch, 3
+    )

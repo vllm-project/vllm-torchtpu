@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from itertools import pairwise
 from typing import TYPE_CHECKING
@@ -1265,6 +1266,109 @@ def test_cli_ici_bw_override_scales_ici_bw_and_pool_tables(
     assert "pareto" in table_out
 
 
+def _assert_search_funnel(serving_plan: rf.ServingPlan) -> None:
+    """Assert SearchStats monotonicity and frontier/SLO candidate counts match."""
+    assert serving_plan.search is not None
+    assert serving_plan.search.core_grid >= serving_plan.search.enumerated
+    assert serving_plan.search.enumerated >= serving_plan.search.hbm_fit
+    assert serving_plan.search.hbm_fit >= serving_plan.search.slo_met
+    assert serving_plan.search.slo_met >= serving_plan.search.frontier
+    assert serving_plan.search.frontier == len(serving_plan.frontier)
+    assert serving_plan.search.slo_met == sum(
+        1 for point in serving_plan.candidates if point.slo_met
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FunnelCase:
+    """Test configuration for SearchStats funnel and decode floor checks."""
+
+    mode: str
+    max_chips: int
+    include_pairs: bool
+    topo_names: tuple[str, ...] | None = None
+    think_time_s: float | None = None
+    tpot_slo_ms: float | None = None
+    concurrencies: tuple[int, ...] = (1, 8)
+    check_floor: bool = False
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _FunnelCase(mode="mixed", max_chips=4, include_pairs=False, check_floor=True),
+        _FunnelCase(
+            mode="mixed",
+            max_chips=4,
+            include_pairs=False,
+            think_time_s=0.0,
+            tpot_slo_ms=0.001,
+        ),
+        _FunnelCase(
+            mode="disagg",
+            max_chips=256,
+            include_pairs=True,
+            topo_names=("2x2x1",),
+            concurrencies=(8,),
+        ),
+    ],
+    ids=["mixed_4chips", "mixed_tight_slo", "disagg_256chips_pairs"],
+)
+def test_hbm_breakdown_search_funnel_and_decode_floor_on_basis(
+    case: _FunnelCase,
+) -> None:
+    """Verify HBM breakdown sums, SearchStats monotonicity, and decode_floor."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    funnel_isl = 4096
+    funnel_osl = 256
+    scenario = rf.TrafficScenario(
+        name=f"funnel-{case.mode}",
+        isl=funnel_isl,
+        osl=funnel_osl,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=case.think_time_s,
+        tpot_slo_ms=case.tpot_slo_ms,
+        concurrencies=case.concurrencies,
+        kv_working_set_turns=1.0,
+    )
+    topologies = (
+        tuple(rf.TOPOLOGIES[name] for name in case.topo_names)
+        if case.topo_names is not None
+        else None
+    )
+    serving_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode=case.mode,
+            max_chips=case.max_chips,
+            include_pairs=case.include_pairs,
+            topologies=topologies,
+        ),
+    )
+    _assert_search_funnel(serving_plan)
+    if case.tpot_slo_ms is not None:
+        assert serving_plan.search is not None
+        assert serving_plan.search.slo_met == 0
+        assert serving_plan.search.frontier == 0
+        assert len(serving_plan.frontier) == 0
+        assert any("INFEASIBLE_SLO" in warn for warn in serving_plan.warnings)
+    if case.check_floor:
+        assert serving_plan.search is not None
+        assert serving_plan.search.frontier > 0
+        assert serving_plan.recommended is not None
+        record = serving_plan.recommended
+        assert record.decode_floor is not None
+        assert record.decode_floor.hard_floor_ms > 0.0
+        pool = record.decode_pool
+        hbm_sum = pool.hbm_weights_gb + pool.hbm_kv_gb + pool.hbm_state_gb
+        assert hbm_sum == pytest.approx(pool.hbm_used_gb, rel=1e-6)
+
+
 def test_decode_pool_record_counts_decode_steps_after_first_token() -> None:
     """Verify standalone decode pool records use max(0, osl - 1) decode steps."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
@@ -2010,25 +2114,14 @@ def test_frontier_built_before_top_k_slice() -> None:
             max_chips=8,
             topologies=topos,
             sort_by="throughput",
-            top_k=None,
-        ),
-    )
-    topk_plan = rf.solve_serving_plan(
-        bundle.geometry,
-        bundle.dtypes,
-        chip,
-        scenario,
-        SolveOptions(
-            mode="mixed",
-            max_chips=8,
-            topologies=topos,
-            sort_by="throughput",
-            top_k=1,
         ),
     )
     assert len(full_plan.frontier) >= _EXPECTED_TWO_INSTANCES
-    assert len(topk_plan.candidates) == 1
-    assert topk_plan.frontier == full_plan.frontier
+    full_payload = rf.build_solve_payload(full_plan, chip=chip, top_k=None)
+    topk_payload = rf.build_solve_payload(full_plan, chip=chip, top_k=1)
+    assert len(topk_payload["candidates"]) == 1
+    assert len(topk_payload["frontier"]) == len(full_plan.frontier)
+    assert len(topk_payload["frontier"]) == len(full_payload["frontier"])
 
 
 def test_disagg_ratio_search_clamps_b_one_by_hbm_cap() -> None:
@@ -2587,10 +2680,10 @@ def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
         assert rec.kv_cache_capacity_tokens is not None
         assert rec.effective_prefix_hit_rate is not None
         pair_pt = pairs_1x.get(_pool_identity(rec.pool))
-        if pair_pt is not None:
-            assert rec.effective_prefix_hit_rate == pytest.approx(
-                pair_pt.effective_prefix_hit_rate, abs=1e-6
-            )
+        assert pair_pt is not None
+        assert rec.effective_prefix_hit_rate == pytest.approx(
+            pair_pt.effective_prefix_hit_rate, abs=1e-6
+        )
     sample = clamped_records[0]
     assert sample.effective_prefix_hit_rate is not None
     sample_par = pool_to_parallel(sample.pool, topo)
@@ -2609,11 +2702,9 @@ def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
     )
     unclamped_floor_ms = whole_unclamped.hard_floor_s * UNIT_MILLIS_PER_SECOND
     assert sample.ttft_floor_ms is not None
-    assert sample.ttft_floor_ms == pytest.approx(
-        whole_clamped.hard_floor_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
-    )
+    assert sample.ttft_floor_ms == pytest.approx(unclamped_floor_ms, rel=1e-6)
     assert sample.ttft_floor_ms <= sample.ttft_ms + 1e-9
-    assert sample.ttft_floor_ms > unclamped_floor_ms
+    assert sample.ttft_ms > whole_unclamped.serial_estimate_s * UNIT_MILLIS_PER_SECOND
 
 
 def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
@@ -2622,6 +2713,7 @@ def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
     chip = rf.CHIPS["tpu7x"]
     topo = rf.TOPOLOGIES["2x2x1"]
     max_instances = 10
+    budget_instances = 6
     scenario = rf.build_example_scenario(
         "chat-8k1k", overrides=ScenarioOverrides(concurrencies=(64,))
     )
@@ -2646,7 +2738,7 @@ def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
         SolveOptions(
             mode="disagg",
             include_pairs=True,
-            max_chips=topo.num_chips * (max_instances // 2),
+            max_chips=topo.num_chips * budget_instances,
             max_instances=max_instances,
             topologies=(topo,),
         ),
@@ -3144,6 +3236,7 @@ def test_mixed_think_time_clamped_hit_rate_avoids_queue_ttft_spike() -> None:
         if candidate.decode_pool.tp == target_tp
         and candidate.decode_pool.ep == target_ep
         and candidate.decode_pool.kv_split == target_kv_split
+        and candidate.decode_pool.residual == "replicated"
     ]
     assert target_candidates
     max_non_spiked_ttft_ms = 5000.0
@@ -3272,10 +3365,17 @@ def test_mixed_c1_excludes_own_chunks_from_decode_and_tpot() -> None:
     dec_steps = _decode_steps_per_req(chunked_scenario.osl, chunked_scenario.accept_len)
     min_expected_chunked_qps = 1.35
     max_pure_decode_tpot_ms = 2.0
+    sp_candidates = [
+        candidate
+        for candidate in tp8_candidates
+        if candidate.decode_pool.residual == "sp"
+    ]
+    assert sp_candidates
     for candidate in tp8_candidates:
         assert candidate.p_mixed == 0.0
         assert candidate.est_tpot_ms < max_pure_decode_tpot_ms
-        assert candidate.request_rate_qps > min_expected_chunked_qps
+        if candidate.decode_pool.residual == "sp":
+            assert candidate.request_rate_qps > min_expected_chunked_qps
         cycle_s = (
             candidate.est_ttft_ms / UNIT_MILLIS_PER_SECOND
             + dec_steps * candidate.est_tpot_ms / UNIT_MILLIS_PER_SECOND
@@ -3544,3 +3644,224 @@ def test_prefill_only_osl_one_ignores_tpot_slo() -> None:
     assert disagg_plan.candidates
     assert any(pt.slo_met for pt in disagg_plan.candidates)
     assert not any("tpot_slo_ms" in w for w in disagg_plan.warnings)
+
+
+def test_traffic_scenario_rejects_duplicate_concurrencies() -> None:
+    """Verify TrafficScenario rejects duplicate concurrency entries."""
+    with pytest.raises(ValueError, match="duplicate"):
+        rf.TrafficScenario(
+            name="dup-conc",
+            isl=1024,
+            osl=128,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(8, 16, 8),
+            kv_working_set_turns=1.0,
+        )
+
+
+def test_residual_pruning_preserves_looser_bounds_and_calibration_invariance() -> None:
+    """Check residual pruning never drops looser bounds or shifts under latency."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent",
+        overrides=rf.ScenarioOverrides(
+            concurrencies=(16,), ttft_slo_ms=2000.0, tpot_slo_ms=10.0
+        ),
+    )
+    plan_zero = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(mode="mixed", max_chips=4, collective_latency_s=0.0),
+    )
+    plan_lat = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(mode="mixed", max_chips=4, collective_latency_s=500e-6),
+    )
+
+    def _base_key(pt: rf.ParetoPoint) -> tuple[object, ...]:
+        """Group variants by base non-residual layout axes."""
+        d = pt.decode_pool
+        return (d.topology, d.tp, d.dp, d.ep, d.pp, d.pcp, d.kv_split, d.moe_dispatch)
+
+    def _best_floor(
+        plan: rf.ServingPlan,
+    ) -> dict[tuple[object, ...], tuple[float, float, float]]:
+        """Return loosest (decode_hard_ms, bound_ttft_ms, floor_tput) per base key."""
+        out: dict[tuple[object, ...], tuple[float, float, float]] = {}
+        for pt in plan.candidates:
+            key = _base_key(pt)
+            bt = getattr(pt, "bound_tpot_ms", None)
+            if bt is None:
+                bt = (
+                    pt.decode_floor.hard_floor_ms
+                    if pt.decode_floor is not None
+                    else math.inf
+                )
+            bf = getattr(pt, "bound_ttft_ms", None)
+            bf_val = bf if bf is not None else math.inf
+            fl = float(getattr(pt, "floor_output_throughput_per_chip", 0.0) or 0.0)
+            cur = out.get(key)
+            out[key] = (
+                (bt, bf_val, fl)
+                if cur is None
+                else (min(cur[0], bt), min(cur[1], bf_val), max(cur[2], fl))
+            )
+        return out
+
+    m0, m500 = _best_floor(plan_zero), _best_floor(plan_lat)
+    shared = set(m0) & set(m500)
+    assert shared
+    for key in shared:
+        for a, b in zip(m0[key], m500[key], strict=True):
+            if math.isfinite(a) and math.isfinite(b):
+                assert a == pytest.approx(b, rel=1e-6, abs=1e-9)
+
+
+def test_prefill_pool_floor_uses_unclamped_hit_rate() -> None:
+    """Check prefill pool ttft_floor_ms stays invariant to kv_working_set_turns."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    sc_base = make_scenario(
+        "d4-turns-1",
+        isl=32768,
+        osl=1024,
+        prefix_hit_rate=0.90,
+        ttft_slo_ms=50.0,
+        concurrencies=(128,),
+        kv_working_set_turns=1.0,
+    )
+    sc_heavy = dc_replace(sc_base, kv_working_set_turns=50.0)
+    opts = rf.SolveOptions(
+        mode="disagg", max_chips=4, include_pairs=False, hbm_utilization=0.70
+    )
+    plan_a = rf.solve_serving_plan(bundle.geometry, bundle.dtypes, chip, sc_base, opts)
+    plan_b = rf.solve_serving_plan(bundle.geometry, bundle.dtypes, chip, sc_heavy, opts)
+
+    def _pool_id(rec: rf.PoolFloorRecord) -> tuple[object, ...]:
+        """Build structural identity for a prefill pool record."""
+        p = rec.pool
+        return (p.topology, p.tp, p.dp, p.ep, p.pp, p.pcp, p.residual)
+
+    floors_a = {_pool_id(r): r.ttft_floor_ms for r in plan_a.prefill_pools}
+    floors_b = {_pool_id(r): r.ttft_floor_ms for r in plan_b.prefill_pools}
+    shared = set(floors_a) & set(floors_b)
+    assert shared
+    for key in shared:
+        assert floors_a[key] is not None
+        assert floors_b[key] is not None
+        assert floors_a[key] == pytest.approx(floors_b[key], rel=1e-6, abs=1e-9)
+
+
+def test_decode_pool_single_state_and_sort_invariance() -> None:
+    """Check decode_pools is invariant to sort_by and never mixes residual floors."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent", overrides=rf.ScenarioOverrides(concurrencies=(16,))
+    )
+    plan_tput = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(
+            mode="disagg", max_chips=4, include_pairs=False, sort_by="throughput"
+        ),
+    )
+    plan_inter = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(
+            mode="disagg", max_chips=4, include_pairs=False, sort_by="interactivity"
+        ),
+    )
+
+    def _sig(rec: rf.PoolFloorRecord) -> tuple[object, ...]:
+        """Build rounded decode pool record signature."""
+        p = rec.pool
+        return (
+            p.topology,
+            p.tp,
+            p.dp,
+            p.ep,
+            p.pp,
+            p.kv_split,
+            p.residual,
+            round(rec.tpot_floor_ms or 0.0, 6),
+            round(rec.output_throughput_per_chip, 4),
+        )
+
+    assert {_sig(r) for r in plan_tput.decode_pools} == {
+        _sig(r) for r in plan_inter.decode_pools
+    }
+
+
+def test_slo_unmet_text_names_active_slos_and_no_slo_header() -> None:
+    """Check SLO_UNMET names only active SLOs on single-SLO runs."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    sc_tpot_only = rf.build_example_scenario(
+        "coding-agent",
+        overrides=rf.ScenarioOverrides(
+            concurrencies=(16,), tpot_slo_ms=1.0, ttft_slo_ms=None
+        ),
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        sc_tpot_only,
+        rf.SolveOptions(mode="mixed", max_chips=4),
+    )
+    slo_warnings = [w for w in plan.warnings if w.startswith("SLO_UNMET:")]
+    assert slo_warnings
+    assert all("both TTFT and TPOT" not in w for w in slo_warnings)
+    assert any("TPOT" in w for w in slo_warnings)
+
+
+def test_residual_dominates_prunes_replicated_when_sp_strictly_wins_bounds() -> None:
+    """Check _residual_dominates lets sp prune tied replicated with worse bounds."""
+    from vllm_torchtpu.roofline.solver import _residual_dominates
+
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent", overrides=rf.ScenarioOverrides(concurrencies=(16,))
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(mode="mixed", max_chips=4),
+    )
+    base = plan.candidates[0]
+    rep = dc_replace(
+        base,
+        decode_pool=dc_replace(base.decode_pool, residual="replicated"),
+        decode_floor=dc_replace(base.decode_floor, hard_floor_ms=1.0)
+        if base.decode_floor is not None
+        else None,
+    )
+    sp = dc_replace(
+        base,
+        decode_pool=dc_replace(base.decode_pool, residual="sp"),
+        decode_floor=dc_replace(base.decode_floor, hard_floor_ms=0.8)
+        if base.decode_floor is not None
+        else None,
+    )
+    if hasattr(base, "bound_tpot_ms"):
+        rep = dc_replace(rep, bound_tpot_ms=1.0)
+        sp = dc_replace(sp, bound_tpot_ms=0.8)
+    assert _residual_dominates(sp, rep)
+    assert not _residual_dominates(rep, sp)
