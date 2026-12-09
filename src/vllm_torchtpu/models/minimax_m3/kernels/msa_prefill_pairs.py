@@ -74,7 +74,7 @@ _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
 # the chunk's other pairs ("lmask" of `levers`).
 _LOCAL_BIT = 30
 PAIRS_OPT_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_OPT"
-_LEVERS = ("lmask", "tsum", "fuse", "lean", "pb32")
+_LEVERS = ("lmask", "tsum", "fuse", "lean", "pb32", "deep")
 # "pb32": blocks of 32 pairs cost this many 16-pair blocks (kernel bench, one
 # TensorCore, 16 heads, 128-token pages: 0.29 vs 0.17 us per block with
 # lmask+tsum+fuse+lean; other lever sets or shapes may differ).
@@ -98,7 +98,9 @@ def levers(spec: str | None = None) -> frozenset:
     counts make that cheaper by `_PB32_COST` (same outputs). "lean" trims a
     pair's scalar work: a padding pair reads the pair list past its page
     (slack words) and scores a spare query row of the dummy token instead of
-    clamping its index and its token apart (same outputs)."""
+    clamping its index and its token apart (same outputs). "deep" starts each
+    turn's page copies two turns ahead instead of one (a longer DMA lead for
+    the shorter turns; same outputs)."""
     if spec is None:
         from vllm_torchtpu import envs
 
@@ -267,6 +269,8 @@ def _kernel(
     chunk_id = pl.program_id(0)
     num_heads, chunk, head_dim = out_vmem.shape
     pair_block = tok_smem.shape[0] // _DEPTH  # PAIR_BLOCK, or "pb32"'s 32
+    ring = kv_ring.shape[0]  # page slots: (turns of copies ahead + 2) x _TURN
+    ahead = ring // _TURN - 2
     page_size = msa_fp4.data_rows(kv_ring.shape[2]) * msa_fp4.TOKENS_PER_WORD
     bits = _tok_bits(chunk)
     tok_mask = (1 << bits) - 1
@@ -366,7 +370,7 @@ def _kernel(
     # drain the pipeline and those whose pages the last turn copies.
     turns = (num_blocks + _TURN - 1) // _TURN
 
-    jax.lax.fori_loop(num_blocks, turns * _TURN + 2 * _TURN + 2, pad, 0)
+    jax.lax.fori_loop(num_blocks, turns * _TURN + (ahead + 1) * _TURN + 2, pad, 0)
 
     def start_copy(j, slot):
         """Block j's page into ring slot `slot` (padding blocks: page 0)."""
@@ -379,7 +383,7 @@ def _kernel(
         for copy in page_copies(slot, page_table_lib.load(table_ref, key)):
             copy.start()
 
-    for j in range(_TURN + 2):
+    for j in range(ahead * _TURN + 2):
         start_copy(j, j)
 
     for copy in q_copies:
@@ -552,15 +556,16 @@ def _kernel(
         # no copy or wait between the steps, so they schedule as one region.
         first = k * _TURN + 2
         for r in range(_TURN):
-            wait_copy((first + r) % _RING)
+            wait_copy((first + r) % ring)
         for r in range(_TURN):
-            start_copy(first + _TURN + r, (first + _TURN + r) % _RING)
+            j = first + ahead * _TURN + r
+            start_copy(j, j % ring)
         for r in range(_TURN):
             j = k * _TURN + r
             # Block j + 2 is staged at step r + 1: past the turn, maybe masked.
             limits = masked or r == _TURN - 1
-            scores(j + 2, (r + 2) % _DEPTH, (j + 2) % _RING, limits)
-            values((r + 1) % _DEPTH, (j + 1) % _RING, masked)
+            scores(j + 2, (r + 2) % _DEPTH, (j + 2) % ring, limits)
+            values((r + 1) % _DEPTH, (j + 1) % ring, masked)
             if not fuse:
                 add(r % _DEPTH)
         return carry
@@ -568,8 +573,8 @@ def _kernel(
     masked_from = jnp.minimum(masked_from, turns)
     jax.lax.fori_loop(0, masked_from, functools.partial(turn, masked=False), 0)
     jax.lax.fori_loop(masked_from, turns, turn, 0)
-    for r in range(_TURN):  # the copies started for the turn after the last
-        wait_copy((turns * _TURN + 2 + r) % _RING)
+    for r in range(ahead * _TURN):  # the copies started for turns after the last
+        wait_copy((turns * _TURN + 2 + r) % ring)
 
     tiny = float(jnp.finfo(jnp.float32).tiny)
     eye = jax.lax.broadcasted_iota(
@@ -687,6 +692,7 @@ def msa_sparse_attention_lse_pairs(
     tsum = "tsum" in lever_set and _tsum_fits(num_heads, head_dim)
     fuse = "fuse" in lever_set
     lean = "lean" in lever_set
+    ring = _RING + (_TURN if "deep" in lever_set else 0)
     if lever_set:
         msa_attention_lse._proof(
             PAIRS_OPT_ENV,
@@ -727,20 +733,21 @@ def msa_sparse_attention_lse_pairs(
                 pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
                 pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
                 pltpu.VMEM(
-                    (_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype
+                    (ring, 1, rows_per_page, packing, row_width), kv_cache.dtype
                 ),
-                pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
+                pltpu.VMEM((ring, 1) + scale_cache.shape[1:], jnp.float32),
                 pltpu.VMEM((_DEPTH, pair_block * num_heads, page_size), jnp.float32),
                 pltpu.VMEM((_DEPTH, pair_block * num_heads, 2 * head_dim), jnp.float32),
                 pltpu.SMEM((chunk * topk + pair_block,), jnp.int32),
                 pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
                 # Blocks: at most one per pair_block pairs plus one per page.
                 pltpu.SMEM(
-                    (chunk * topk + chunk * topk // pair_block + 4 * _TURN,), jnp.int32
+                    (chunk * topk + chunk * topk // pair_block + ring + 2 * _TURN,),
+                    jnp.int32,
                 ),
                 pltpu.SMEM((_DEPTH * pair_block,), jnp.int32),
                 pltpu.SMEM((_DEPTH * pair_block,), jnp.int32),
-                pltpu.SemaphoreType.DMA((2, _RING)),
+                pltpu.SemaphoreType.DMA((2, ring)),
                 pltpu.SemaphoreType.DMA((3,)),
             ],
         )
