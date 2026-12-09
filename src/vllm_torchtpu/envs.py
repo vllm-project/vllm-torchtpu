@@ -389,6 +389,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_EXCHANGE_MERGE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
@@ -2739,6 +2741,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # values. 0 (default) keeps XLA's.
     "TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP-attention steps (`msa_dcp_heads`) of at most this many
+    # rows all-gather the group's query heads head-major with the Pallas
+    # direct-copy all-gather (`tp_all_reduce.all_gather_small`) instead of
+    # XLA's synchronous TensorCore all-gather (~11-14 us per layer at 32 rows,
+    # DCP 8, latency-bound). Same values. 0 (default) keeps XLA's.
+    "TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP-attention steps (`msa_dcp_heads`) of at most this many
+    # rows reduce-scatter the weighted partials with the Pallas direct-copy
+    # reduce-scatter (`tp_all_reduce.reduce_scatter_small`: f32 sum in rank
+    # order) instead of XLA's (offloaded to the SparseCore, ~20 us per layer
+    # whatever the size). Not bitwise: XLA sums in bf16. 0 (default) off.
+    "TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS", 0
     ),
     # MiniMax M3 DCP decode steps of at most this many tokens merge the
     # packed candidates by an exchange in one Pallas call

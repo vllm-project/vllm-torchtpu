@@ -228,18 +228,26 @@ def merge_partials(
     a2a: bool = False,
     interpret: bool = False,
     fold: bool = False,
+    rank: jax.Array | None = None,
 ) -> jax.Array:
     """`ops.msa.merge_head_partials` inside the SPMD program: head-major
     partials ``out [H, T, D]``, ``lse [H, T]`` -> this rank's heads,
     unrotated, ``[T, H / dcp, D]``. `a2a`: merge by `_merge_partials_a2a`
     whatever the row count. `fold` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS):
     no merge collective: every head's weighted partial of this rank,
-    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj)."""
+    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj).
+    `rank` (this rank's index along `axis`, int32): allows the Pallas
+    reduce-scatter (`_reduce_scatter_heads`)."""
     if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
     if not fold and fixed_offset_merge_applies(out):
         return _merge_partials_fixed_offset(
-            out, lse, axis, rs_out_precision=rs_out_precision, interpret=interpret
+            out,
+            lse,
+            axis,
+            rs_out_precision=rs_out_precision,
+            interpret=interpret,
+            rank=rank,
         )
     lse = lse.astype(jnp.float32).T  # token-major across the gather
     lses = jax.lax.all_gather(lse, axis, axis=0)
@@ -259,8 +267,44 @@ def merge_partials(
             weighted = weighted.astype(out.dtype)
     if fold:
         return msa_fp4.unrotate_output(weighted.astype(out.dtype)).transpose(1, 0, 2)
-    merged = jax.lax.psum_scatter(weighted, axis, scatter_dimension=0, tiled=True)
+    merged = _reduce_scatter_heads(weighted, axis, rank, out.shape[1])
     return msa_fp4.unrotate_output(merged.astype(out.dtype)).transpose(1, 0, 2)
+
+
+def _reduce_scatter_heads(
+    x: jax.Array, axis: str, rank: jax.Array | None, num_tokens: int
+) -> jax.Array:
+    """The tiled reduce-scatter of ``x [H, ...]`` over `axis` along heads: by
+    the Pallas direct-copy reduce-scatter on steps of at most
+    TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS rows when `rank` is given,
+    else by XLA's."""
+    from vllm_torchtpu import envs
+
+    dcp = jax.lax.axis_size(axis)
+    if (
+        rank is not None
+        and num_tokens <= envs.TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS
+        and _small_collective_fits(x.size // dcp, x.dtype, dcp)
+    ):
+        return tp_all_reduce.reduce_scatter_small(x, rank, dcp, axis=axis)
+    return jax.lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
+
+
+# The Pallas small collectives hold every rank's block in VMEM.
+_PALLAS_SMALL_COLLECTIVE_MAX_BYTES = 4 << 20
+
+
+def _small_collective_fits(block_numel: int, dtype, dcp: int) -> bool:
+    """Whether a Pallas small collective moves blocks of `block_numel` with
+    no padding (whole [tile, 128] views) within its VMEM cap."""
+    itemsize = jnp.dtype(dtype).itemsize
+    if itemsize not in (2, 4):
+        return False
+    rows, lanes = tp_all_reduce._small_view(block_numel, itemsize)
+    return (
+        rows * lanes == block_numel
+        and dcp * block_numel * itemsize <= _PALLAS_SMALL_COLLECTIVE_MAX_BYTES
+    )
 
 
 # TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE: the offset c every rank weights its
@@ -332,6 +376,7 @@ def _merge_partials_fixed_offset(
     *,
     rs_out_precision: bool,
     interpret: bool = False,
+    rank: jax.Array | None = None,
 ) -> jax.Array:
     """`merge_partials` without the LSE all-gather: ``sum_r out_r * w_r /
     sum_r w_r`` with ``w_r = exp(lse_r - FIXED_OFFSET)``, the numerators and
@@ -351,7 +396,7 @@ def _merge_partials_fixed_offset(
         # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
         weighted = jnp.where(w > 0, out.astype(jnp.float32) * w, 0.0)
         packed = jnp.concatenate([weighted.astype(rs_dtype), sums], axis=1)
-    merged = jax.lax.psum_scatter(packed, axis, scatter_dimension=0, tiled=True)
+    merged = _reduce_scatter_heads(packed, axis, rank, num_tokens)
     if (
         "unrot" in msa.decode_glue_k25()
         and num_tokens <= _FINISH_MAX_TOKENS
@@ -651,8 +696,13 @@ def _dcp_attend(
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
     unrotated."""
+    q_head_major = False
     if q_gathered:
         q_all = msa_fp4.rotate_queries(q)
+    elif _q_gather_pallas(q, dcp):
+        # Head-major blocks, as the attention kernel reads the queries.
+        q_all = tp_all_reduce.all_gather_small(q.transpose(1, 0, 2), rank, dcp, axis=axis)
+        q_head_major = True
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
     if _exchange_merge_applies(candidates, dcp=dcp, topk=topk):
@@ -670,6 +720,7 @@ def _dcp_attend(
             rank=rank,
             dcp=dcp,
             scale_cache=scale_cache,
+            q_head_major=q_head_major,
             interpret=interpret,
         )
     else:
@@ -685,6 +736,7 @@ def _dcp_attend(
             rank=rank,
             dcp=dcp,
             scale_cache=scale_cache,
+            q_head_major=q_head_major,
             interpret=interpret,
         )
     return merge_partials(
@@ -695,6 +747,17 @@ def _dcp_attend(
         a2a=merge_a2a,
         interpret=interpret,
         fold=fold,
+        rank=rank,
+    )
+
+
+def _q_gather_pallas(q: jax.Array, dcp: int) -> bool:
+    """TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS: `_dcp_attend` gathers
+    this step's query heads ``q [T, Hl, D]`` with the Pallas all-gather."""
+    from vllm_torchtpu import envs
+
+    return q.shape[0] <= envs.TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS and (
+        _small_collective_fits(q.size, q.dtype, dcp)
     )
 
 
