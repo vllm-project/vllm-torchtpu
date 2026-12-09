@@ -35,37 +35,68 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.k2_horizon.config import TPUK2HorizonConfig
 from vllm_torchtpu.models.k2_horizon.model import GroupedRMSNorm, K2HorizonForCausalLM
+from vllm_torchtpu.models.k2_horizon.plans import PLANS
 
 BF16 = torch.bfloat16
 
-# The fields of IFM/K2-Horizon-7B's config.json that the model reads.
-RELEASED_CONFIG = dict(
-    architectures=["K2HorizonForCausalLM"],
-    model_type="k2_horizon",
-    vocab_size=250624,
-    hidden_size=4096,
-    intermediate_size=12288,
-    num_hidden_layers=36,
-    num_attention_heads=32,
-    num_key_value_heads=8,
-    head_dim=128,
-    hidden_act="silu",
-    max_position_embeddings=524288,
-    rms_norm_eps=1e-06,
-    layernorm_num_groups=4,
-    tie_word_embeddings=False,
-    attention_bias=False,
-    rope_parameters={"rope_theta": 10000000.0, "rope_type": "default"},
-    rope_head_dim=128,
-    query_key_norm=False,
-    attention_gate_func=None,
-    use_sliding_window=False,
-    sliding_window=None,
-    num_experts=0,
-    mlp_only_layers=list(range(36)),
-    decoder_sparse_step=1,
-    mova_num_experts=0,
-)
+# The fields of the released config.json files that the model reads.
+RELEASED_CONFIGS = {
+    "IFM/K2-Horizon-7B": dict(
+        architectures=["K2HorizonForCausalLM"],
+        model_type="k2_horizon",
+        vocab_size=250624,
+        hidden_size=4096,
+        intermediate_size=12288,
+        num_hidden_layers=36,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        hidden_act="silu",
+        max_position_embeddings=524288,
+        rms_norm_eps=1e-06,
+        layernorm_num_groups=4,
+        tie_word_embeddings=False,
+        attention_bias=False,
+        rope_parameters={"rope_theta": 10000000.0, "rope_type": "default"},
+        rope_head_dim=128,
+        query_key_norm=False,
+        attention_gate_func=None,
+        use_sliding_window=False,
+        sliding_window=None,
+        num_experts=0,
+        mlp_only_layers=list(range(36)),
+        decoder_sparse_step=1,
+        mova_num_experts=0,
+    ),
+    "IFM/K2-Horizon-32B": dict(
+        architectures=["K2HorizonForCausalLM"],
+        model_type="k2_horizon",
+        vocab_size=250624,
+        hidden_size=5120,
+        intermediate_size=26624,
+        num_hidden_layers=64,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        hidden_act="silu",
+        max_position_embeddings=524288,
+        rms_norm_eps=1e-06,
+        layernorm_num_groups=4,
+        tie_word_embeddings=False,
+        attention_bias=False,
+        rope_parameters={"rope_theta": 10000000.0, "rope_type": "default"},
+        rope_head_dim=128,
+        query_key_norm=False,
+        attention_gate_func=None,
+        use_sliding_window=False,
+        sliding_window=None,
+        num_experts=0,
+        mlp_only_layers=list(range(64)),
+        decoder_sparse_step=1,
+        mova_num_experts=0,
+    ),
+}
+RELEASED_CONFIG = RELEASED_CONFIGS["IFM/K2-Horizon-7B"]
 TINY = dict(
     vocab_size=64, hidden_size=64, intermediate_size=96, num_hidden_layers=2,
     num_attention_heads=4, num_key_value_heads=2, head_dim=16,
@@ -95,8 +126,17 @@ def _check(hf_config: PretrainedConfig) -> None:
     )
 
 
-def test_config_accepts_released_model():
-    _check(_hf_config())
+@pytest.mark.parametrize("model_id", RELEASED_CONFIGS)
+def test_config_accepts_released_model(model_id):
+    _check(PretrainedConfig(**RELEASED_CONFIGS[model_id]))
+
+
+@pytest.mark.parametrize("plan", PLANS.values(), ids=PLANS.keys())
+@pytest.mark.parametrize("model_id", RELEASED_CONFIGS)
+def test_plans_shard_every_released_model(model_id, plan):
+    config = RELEASED_CONFIGS[model_id]
+    assert config["num_attention_heads"] % plan["tp"] == 0
+    assert config["num_key_value_heads"] % plan["tp"] == 0
 
 
 REJECTED = {  # id: (overrides, error match)
@@ -198,8 +238,13 @@ def _checkpoint_shape(name: str, config: PretrainedConfig) -> tuple[int, ...]:
     return next((s for key, s in shapes.items() if f"{key}." in name), (h,))
 
 
-def test_released_checkpoint_has_327_tensors():
-    assert len(_checkpoint_names(RELEASED_CONFIG["num_hidden_layers"])) == 327
+# The counts are the tensors in each checkpoint's model.safetensors.index.json.
+@pytest.mark.parametrize(
+    "model_id,count", [("IFM/K2-Horizon-7B", 327), ("IFM/K2-Horizon-32B", 579)]
+)
+def test_released_checkpoint_tensor_count(model_id, count):
+    layers = RELEASED_CONFIGS[model_id]["num_hidden_layers"]
+    assert len(_checkpoint_names(layers)) == count
 
 
 def test_checkpoint_loads_into_every_parameter(monkeypatch, request):
