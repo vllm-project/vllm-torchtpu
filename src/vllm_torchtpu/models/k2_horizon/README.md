@@ -7,8 +7,12 @@ code, so serve them with `--trust-remote-code`.
 Models:
 
 - [IFM/K2-Horizon-7B](https://huggingface.co/IFM/K2-Horizon-7B): dense,
-  36 layers, GQA 32/8, bf16. Served at TP8 on one tpu7x 2x2x1 host
-  (`plans.py`).
+  36 layers, hidden 4096, GQA 32/8, bf16.
+- [IFM/K2-Horizon-32B](https://huggingface.co/IFM/K2-Horizon-32B): dense,
+  64 layers, hidden 5120, GQA 64/8, bf16 (70 GB of weights).
+
+Both are served at TP8 on one tpu7x 2x2x1 host (`plans.py`): one KV head
+per device.
 
 - **Support tier**: `Experimental`
 

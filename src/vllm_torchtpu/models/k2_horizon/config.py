@@ -28,7 +28,7 @@ class TPUK2HorizonConfig(VerifyAndUpdateConfig):
     """Rejects the K2-Horizon features `model.py` does not implement yet.
 
     The checkpoint's own config class (`--trust-remote-code`) describes every
-    K2-Horizon size; the dense 7B uses none of these features.
+    K2-Horizon size; the dense 7B and 32B use none of these features.
     """
 
     @staticmethod
@@ -69,7 +69,8 @@ def check_supported(hf_config: PretrainedConfig) -> None:
     if found:
         raise NotImplementedError(
             f"K2-Horizon on TPU does not support {', '.join(found)} yet; only "
-            "the dense checkpoints (IFM/K2-Horizon-7B) are implemented."
+            "the dense checkpoints (IFM/K2-Horizon-7B, IFM/K2-Horizon-32B) are "
+            "implemented."
         )
     groups = getattr(hf_config, "layernorm_num_groups", 1)
     if hf_config.hidden_size % groups:
