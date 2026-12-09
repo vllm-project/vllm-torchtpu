@@ -187,9 +187,18 @@ def test_kv_cache_manager_delegates_spec_and_cache(monkeypatch, connector):
 def test_kv_connector_needs_the_adapter_caches(monkeypatch):
     monkeypatch.setattr(kv_cache_manager, "has_kv_transfer_group", lambda: True)
     manager = KVCacheManager.__new__(KVCacheManager)
-    manager.runner = NS()
+    manager.runner = _fresh_runner()
+    adapter = _Adapter(manager.runner)
+    full_init = adapter.initialize_kv_cache
+
+    def init_without_named_caches(config):
+        full_init(config)
+        return None
+
+    adapter.initialize_kv_cache = init_without_named_caches
+    manager.model_adapter = adapter
     with pytest.raises(NotImplementedError):
-        manager._register_kv_connector(None)
+        manager.initialize_kv_cache(NS(num_blocks=None, kv_cache_groups=[]))
 
 
 def _fresh_runner(enforce_eager=False):

@@ -1758,7 +1758,7 @@ class KVCacheManager:
             )
         self._pending_kv_caches = kv_caches
 
-    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache] | None) -> bool:
+    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache]) -> bool:
         """Register the live caches with the KV connector, if there is one.
 
         TPUConnector reads runner.kv_caches lazily and doesn't need
@@ -1767,27 +1767,16 @@ class KVCacheManager:
         """
         if not has_kv_transfer_group():
             return False
-        if kv_caches is None:
-            raise NotImplementedError(
-                "The model cache must expose its live named buffers for KV transfer"
-            )
         kv_connector = get_kv_transfer_group()
-        # Register KV caches with connector. TPURaidenOffloadingConnector
-        # deduplicates strided views by underlying storage, registering only
-        # the single canonical bundle.
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no
         # set_host_xfer_buffer_ops, so only call that on connectors that
         # expose it.
-        set_host_xfer_buffer_ops = getattr(
-            kv_connector, "set_host_xfer_buffer_ops", None
-        )
-        if set_host_xfer_buffer_ops is not None:
-            set_host_xfer_buffer_ops(copy_kv_blocks)
-        register_runner = getattr(kv_connector, "register_runner", None)
-        if register_runner is not None:
-            register_runner(self.runner)
+        if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
+            kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+        if hasattr(kv_connector, "register_runner"):
+            kv_connector.register_runner(self.runner)
         return True
 
     def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
