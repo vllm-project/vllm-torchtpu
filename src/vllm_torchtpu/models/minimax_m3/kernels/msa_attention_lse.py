@@ -2030,9 +2030,10 @@ def _pair_loop(
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
-    step whose tiles hold one group each runs them `n_par` at a time, their
-    softmax in one straight-line body at the widest tile's step width, so
-    their dependency chains (MXU push / pop, reductions, exp) interleave
+    step whose tiles hold one group each runs them `n_par` at a time (the
+    last 2 together when `n_par` leaves 2 over), their softmax in one
+    straight-line body at the widest tile's step width, so their dependency
+    chains (MXU push / pop, reductions, exp) interleave
     instead of running back to back (one 8-token tile's body is latency
     bound, ~2.5 ops per bundle); the set's rows fill whole packed output
     tiles, so they store at once instead of each merging into a shared one.
@@ -2145,22 +2146,21 @@ def _pair_loop(
 
     widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
-    def n_at_a_time(i, carry):
-        w = lo + n_par * i
-        for j in range(n_par):
+    def run_set(w, n, i):
+        """Groups ``w .. w + n - 1`` (``n <= n_par`` tiles, set `i` of `n_par`
+        tiles from the step's first: its output rows) in one body."""
+        for j in range(n):
             start_if(w + n_par + j)
-        for j in range(n_par):
+        for j in range(n):
             wait(w + j)
-        outs = tuple([] for _ in range(n_par))
+        outs = tuple([] for _ in range(n))
         gs = [
             group(w + j, mode="setup", sink=None if sorted_sets else outs[j])
-            for j in range(n_par)
+            for j in range(n)
         ]
         count = functools.reduce(jnp.maximum, [g.count for g in gs])
         block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(
-            pl.multiple_of(n_par * i * block_q, n_par * block_q), n_par * block_q
-        )
+        rows = pl.ds(pl.multiple_of(n_par * i * block_q, n * block_q), n * block_q)
 
         def store():
             if sorted_sets:  # each tile stored its own rows
@@ -2187,16 +2187,21 @@ def _pair_loop(
                 g.empty()
             store()
 
+    def n_at_a_time(i, carry):
+        run_set(lo + n_par * i, n_par, i)
         return carry
 
-    if tiles_per_step % n_par:  # no full sets of n_par tiles in a step
+    sets, rest = divmod(tiles_per_step, n_par)
+    if rest % 2 or not sets:  # odd: no sets of 2 tiles to close a step with
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
     paired = hi - lo == tiles_per_step
 
     @pl.when(paired)
     def _pairs():
-        jax.lax.fori_loop(0, tiles_per_step // n_par, n_at_a_time, 0)
+        jax.lax.fori_loop(0, sets, n_at_a_time, 0)
+        if rest:  # the step's last 2 tiles (`_attention_call` keeps n_par 4)
+            run_set(lo + n_par * sets, rest, sets)
 
     @pl.when(jnp.logical_not(paired))
     def _singles():
@@ -2353,12 +2358,13 @@ def _attention_call(
     # stream use the cache's flat buffer, so no more VMEM up to its size).
     k16 = k16_levers() if fp4 else frozenset()
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
-    # `pair` (decode, streamed): tiles per body (whole sets of them a grid
-    # step, else halved); that many running groups + as many in flight.
+    # `pair` (decode, streamed): tiles per body (sets of them a grid step,
+    # the last 2 tiles of an even step one more set; halved for odd steps or
+    # fewer tiles); that many running groups + as many in flight.
     pair = (2 if pair is True else int(pair)) if (
         not cache_size and not transposed and row_split == 1
     ) else 0
-    while pair > 2 and tiles_per_step % pair:
+    while pair > 2 and (tiles_per_step % 2 or tiles_per_step < pair):
         pair //= 2
     if pair:
         ring = 2 * pair

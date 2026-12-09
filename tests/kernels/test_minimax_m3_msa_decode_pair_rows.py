@@ -118,7 +118,8 @@ def _same(ref, got):
         (2, 4, 8, 512, 24, 16),  # mixed 1- and 2-group tiles: carried groups
         # run at the full width (`carry_full_width`, decode) in both calls
         (2, 4, 16, 512, 12, 16),  # 128 tokens: the whole table in SMEM, no rows
-        (2, 4, 18, 300, 6, 32),  # 144 tokens: 18 tiles a head, sets of 2
+        (2, 4, 18, 300, 6, 32),  # 144 tokens: 18 tiles a step, 4 sets of 4 + 2
+        (2, 4, 6, 512, 12, 16),  # 48 tokens (rows): 6 tiles, a set of 4 + 2
     ],
 )
 def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
@@ -186,6 +187,7 @@ def test_pair_rows_keeps_table_out_of_smem(served):
         (8, 12, 16),  # 64 tokens: rows streamed
         (16, 12, 16),  # 128 tokens: whole table
         (24, 14, 16),  # 192 tokens: one 24-tile grid step a head
+        (22, 10, 16),  # 176 tokens: 22-tile steps, 5 sets of 4 + 2
     ],
 )
 def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
@@ -207,4 +209,14 @@ def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
     served.setattr(msa_attention_lse, "_sorted_step_groups", spy)
     got = _run(args, pps, served, "pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS)
     assert calls, "the paired work list must sort its sets"
+    _same(ref, got)
+
+
+def test_pair_tail_unsorted_same_bits(served):
+    """Without the work-list kernel (no sorted sets), a step's last 2 tiles
+    store their rows as one set after the sets of 4 (18-tile steps)."""
+    served.delenv(msa_attention_lse.WORK_LIST_KERNEL_ENV)
+    args = _inputs(np.random.default_rng(18), 2, 4, 18, 300, 6)
+    ref = _run(args, 32, served, "")
+    got = _run(args, 32, served, "pair+rows")
     _same(ref, got)
