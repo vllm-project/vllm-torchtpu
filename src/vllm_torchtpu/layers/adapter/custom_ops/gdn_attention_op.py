@@ -31,7 +31,6 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
@@ -50,6 +49,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_config
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -793,10 +793,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 # models construct GDN layers before the first
                 # full-attention layer would ever see the adjusted value.
                 pool_block_tokens=vllm_config.cache_config.block_size,
-                seq_along_lane_pool=(
-                    vllm_config.cache_config.get_resolved_kv_cache_layout()
-                    is KVCacheLayout.LBHNC
-                ),
+                seq_along_lane_pool=is_seq_along_lane_vllm_config(vllm_config),
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
             )
@@ -903,10 +900,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_v=d_v,
                 kernel_size=kernel_size,
                 pool_block_tokens=vllm_config.cache_config.block_size,
-                seq_along_lane_pool=(
-                    vllm_config.cache_config.get_resolved_kv_cache_layout()
-                    is KVCacheLayout.LBHNC
-                ),
+                seq_along_lane_pool=is_seq_along_lane_vllm_config(vllm_config),
                 pcp_size=pcp_size,
                 interleave_size=interleave_size,
                 recurrent_state_dtype=recurrent_state_dtype,

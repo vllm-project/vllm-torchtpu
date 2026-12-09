@@ -78,6 +78,7 @@ def _vllm_config(
             mamba_cache_mode=None,
             use_kda_recoverssm=False,
             use_replayssm=False,
+            kv_cache_layout=kv_cache_layout,
             get_resolved_kv_cache_layout=lambda: kv_cache_layout,
         ),
         speculative_config=None,
@@ -269,14 +270,23 @@ class TestVllmGatedDeltaNetAttention:
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_or_create_pcp_mesh"
     )
+    @pytest.mark.parametrize(
+        "kv_cache_layout,seq_along_lane",
+        [(KVCacheLayout.LBHNC, True), (KVCacheLayout.LBNHC, False)],
+    )
     def test_pooled_pcp_seq_on_lane_uses_native_pool_layout(
-        self, mock_get_pcp_mesh, _mock_get_pcp_world_size, monkeypatch
+        self,
+        mock_get_pcp_mesh,
+        _mock_get_pcp_world_size,
+        monkeypatch,
+        kv_cache_layout,
+        seq_along_lane,
     ):
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         attn = _qwen35_397b_gdn_attn("seq_on_lane_test_layer")
         mock_get_pcp_mesh.return_value = SimpleNamespace(shape={"pcp": 8, "tp": 1})
         vllm_config = _vllm_config(
-            pcp_size=8, block_size=4096, kv_cache_layout=KVCacheLayout.LBHNC
+            pcp_size=8, block_size=4096, kv_cache_layout=kv_cache_layout
         )
         captured = {}
 
@@ -312,7 +322,7 @@ class TestVllmGatedDeltaNetAttention:
 
         assert captured["pooled_state"].shape == raw_pool.shape
         assert captured["pool_block_tokens"] == 4096
-        assert captured["seq_along_lane_pool"] is True
+        assert captured["seq_along_lane_pool"] is seq_along_lane
         assert new_pool.shape == raw_pool.shape
 
     def test_get_kv_cache_spec_localizes_gdn_state_for_pcp(self):
@@ -1631,12 +1641,28 @@ def test_pooled_op_block_major_folds_the_pool_and_restores_its_shape(
     assert tuple(new_pool.shape) == tuple(pool.shape)
 
 
-def test_pooled_op_folds_the_pool_by_the_resolved_layout(monkeypatch):
-    """A KV connector or the platform can resolve LBHNC with
-    VLLM_KV_CACHE_LAYOUT unset; the pool then holds SEQ_ALONG_LANE pages."""
+# Qwen3.5's fp8 attention pool on one TP shard, two 1152-token manager blocks
+# of nine 128-token pages each, in the shape each layout allocates and the
+# shape the V3 kernel must receive after the fold.
+_RESOLVED_LAYOUT_POOLS = [
+    # SEQ_ALONG_LANE (kernel blocks, Kx2, D // P, P, page): `split` folds into dim 1.
+    (KVCacheLayout.LBHNC, (18, 2, 64, 4, 128), (2, 18, 64, 4, 128)),
+    # HEAD_ALONG_SUBLANE (kernel blocks, page, Kx2 / P, P, D): pages fold into dim 1.
+    (KVCacheLayout.LBNHC, (18, 128, 1, 4, 256), (2, 1152, 1, 4, 256)),
+]
+
+
+@pytest.mark.parametrize(
+    "kv_cache_layout,pool_shape,kernel_pool_shape", _RESOLVED_LAYOUT_POOLS
+)
+def test_pooled_op_folds_the_pool_by_the_resolved_layout(
+    monkeypatch, kv_cache_layout, pool_shape, kernel_pool_shape
+):
+    """A KV connector or the platform can resolve the layout with
+    VLLM_KV_CACHE_LAYOUT unset; the fold must follow the pool it allocated."""
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
-    vllm_config = _vllm_config(block_size=1152, kv_cache_layout=KVCacheLayout.LBHNC)
+    vllm_config = _vllm_config(block_size=1152, kv_cache_layout=kv_cache_layout)
     captured = {}
 
     def fake_jax_op(_name, wrapped_fn, **_kwargs):
@@ -1647,9 +1673,7 @@ def test_pooled_op_folds_the_pool_by_the_resolved_layout(monkeypatch):
         captured["kernel_pool_shape"] = pool.shape
         return pool, jnp.zeros((mixed_qkv.shape[0], 8))
 
-    # (kernel blocks, Kx2, D // P, P, page): Qwen3.5's fp8 attention pool, two
-    # 1152-token manager blocks of nine 128-token pages each.
-    pool = jnp.zeros((18, 2, 64, 4, 128), jnp.float8_e4m3fn)
+    pool = jnp.zeros(pool_shape, jnp.float8_e4m3fn)
     mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
     with (
         set_vllm_model_wrapper_context(mesh=mesh, vllm_config=vllm_config),
@@ -1669,7 +1693,7 @@ def test_pooled_op_folds_the_pool_by_the_resolved_layout(monkeypatch):
             *(jnp.zeros(4, jnp.int32) for _ in range(4)),  # per-sequence metadata
         )
 
-    assert captured["kernel_pool_shape"] == (2, 18, 64, 4, 128)
+    assert captured["kernel_pool_shape"] == kernel_pool_shape
     assert new_pool.shape == pool.shape
 
 

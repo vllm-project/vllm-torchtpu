@@ -801,8 +801,11 @@ def _as_logical_block_pool(
 ) -> jnp.ndarray:
     """Reshape the attention-shaped pool so dim 0 is `num_logical_blocks`.
 
-    `*pool_shape[-2:]` is kept untouched so the reshape is a free 0-copy one;
-    the V3 kernel addresses each logical block through granule views.
+    `seq_along_lane_pool` names the page layout the pool was allocated with:
+    True folds the SEQ_ALONG_LANE (HND) shape, False the HEAD_ALONG_SUBLANE
+    (NHD) one. `*pool_shape[-2:]` is kept untouched so the reshape is a free
+    0-copy one; the V3 kernel addresses each logical block through granule
+    views.
     """
     pool_shape = recurrent_state.shape
     if seq_along_lane_pool:

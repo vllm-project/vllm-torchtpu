@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Literal, cast
 
 import jax
 import torch
+import vllm.envs as vllm_envs
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
@@ -216,6 +217,38 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
     VllmKVCacheLayout.LBHNC: batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
     VllmKVCacheLayout.BLHNC: batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
 }
+
+
+def is_seq_along_lane_vllm_layout(layout: VllmKVCacheLayout) -> bool:
+    """Return whether `layout` selects the `SEQ_ALONG_LANE` KV page layout."""
+    return (
+        KV_LAYOUT_BY_VLLM_LAYOUT.get(layout)
+        is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+    )
+
+
+def is_seq_along_lane_vllm_config(vllm_config: VllmConfig | None) -> bool:
+    """Return whether `vllm_config` selects a `SEQ_ALONG_LANE` KV layout.
+
+    Reads `cache_config.get_resolved_kv_cache_layout()` whenever the layout has
+    been resolved on `vllm_config`, falling back to `VLLM_KV_CACHE_LAYOUT` only
+    when `vllm_config` or its layout is unset.
+    """
+    cache_config = vllm_config.cache_config if vllm_config is not None else None
+    if cache_config is not None and cache_config.kv_cache_layout is not None:
+        return is_seq_along_lane_vllm_layout(
+            cache_config.get_resolved_kv_cache_layout()
+        )
+    raw = vllm_envs.VLLM_KV_CACHE_LAYOUT
+    if raw is None or raw == "NHD":
+        return False
+    if raw == "HND":
+        return True
+    try:
+        layout = VllmKVCacheLayout[raw]
+    except KeyError:
+        return False
+    return is_seq_along_lane_vllm_layout(layout)
 
 
 def get_tpu_min_page_size(vllm_config: VllmConfig) -> int:
