@@ -4621,10 +4621,20 @@ class TestTPURaidenConnectorWorker:
                     assert worker._load_block_ids["dst-late"] == [11, 12]
         assert facade.start_transfer.call_count == 1
 
-    def test_stage3_layout_mismatch_log_names_the_fingerprints_to_compare(self):
+    @pytest.mark.parametrize("kernel_page", [None, 128])
+    def test_stage3_layout_mismatch_log_names_the_fingerprints_to_compare(
+        self, kernel_page
+    ):
+        """On an engine whose fingerprint pins its seq-along-lane kernel page
+        (fa_kernel_page_tokens), the hint also names that page and the
+        tpu_kv_transfer setting that gives both engines the same one."""
         worker = _make_raiden_worker(
             is_producer=False, tp_rank=0, tp_size=1, block_size=1024
         )
+        if kernel_page is not None:
+            worker._raiden_layout_fingerprint_payload = {
+                "fa_kernel_page_tokens": kernel_page
+            }
         self._park_missing_registration_load(
             worker,
             [
@@ -4643,6 +4653,9 @@ class TestTPURaidenConnectorWorker:
         message = log.call_args.args[0] % log.call_args.args[1:]
         assert "before receiver arming" in message
         assert "compare layout_fingerprint" in message
+        pinned = kernel_page is not None
+        assert ("at 128 tokens (fa_kernel_page_tokens)" in message) is pinned
+        assert ("tpu_kv_transfer.kernel_page_tokens" in message) is pinned
 
     def test_stage3_missing_registration_then_cancelled_does_not_retry(self):
         worker = _make_raiden_worker(

@@ -21,8 +21,6 @@ exactly that 64 KiB. The FA lowering is checked by reassembling every
 destination shard's request-global byte space from per-rank producer pages.
 """
 
-import types
-
 import pytest
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
@@ -33,62 +31,16 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import RegionSpec
 
-from .raiden_test_utils import FakeTensor
+from .seq_on_lane_test_utils import SOL_LAYOUT, TP8_GDN, qwen35_manifest
 
 # Qwen3.5-397B FA: 2 KV heads, head_dim 256, fp8.
 PRODUCER_SHAPE = (2048, 4, 64, 4, 128)  # 262,144 tokens = 32 blocks of 8192
 TP2_SHAPE = (4096, 2, 64, 4, 128)  # 524,288 tokens = 64 blocks of 8192
 TOKEN_MAJOR_SHAPE = (1024, 256, 1, 4, 256)
 
-SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
-
-
-def _fa_group(layer_names, *, block_size, num_kv_heads, head_size):
-    return types.SimpleNamespace(
-        layer_names=tuple(layer_names),
-        kv_cache_spec=types.SimpleNamespace(
-            block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size
-        ),
-    )
-
-
-def _gdn_group(layer_names):
-    return types.SimpleNamespace(
-        layer_names=tuple(layer_names), kv_cache_spec=types.SimpleNamespace()
-    )
-
-
-TP8_GDN = rpm.GdnHeadGeometry(
-    local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
-)
 TP2_GDN = rpm.GdnHeadGeometry(
     local_key_heads=8, local_value_heads=32, key_head_dim=128, value_head_dim=128
 )
-
-
-def _manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
-    fa_name = "model.layers.3.self_attn.attn"
-    gdn_name = "model.layers.0.linear_attn"
-    tokens = fa_shape[0] * fa_shape[4]
-    blocks = tokens // 8192
-    conv = FakeTensor((blocks, 3, gdn_geometry.conv_dim), 2, dtype="torch.bfloat16")
-    ssm = FakeTensor(
-        (blocks, gdn_geometry.local_value_heads, 128, 128), 4, dtype="torch.float32"
-    )
-    named = {
-        fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
-        gdn_name: (conv, ssm),
-    }
-    groups = (
-        _fa_group([fa_name], block_size=8192, num_kv_heads=num_kv_heads, head_size=256),
-        _gdn_group([gdn_name]),
-    )
-    return builder(
-        named_kv_caches=named,
-        kv_cache_groups=groups,
-        raw_tensors=(),
-        gdn_geometry=gdn_geometry,
-    )
 
 
 # --------------------------------------------------------------------------
@@ -142,7 +94,7 @@ def test_regions_are_one_dense_kernel_page_run_per_block():
 
 
 def test_sol_manifest_fa_geometry_and_page_tokens():
-    producer = _manifest(
+    producer = qwen35_manifest(
         PRODUCER_SHAPE,
         TP8_GDN,
         num_kv_heads=2,
@@ -156,7 +108,7 @@ def test_sol_manifest_fa_geometry_and_page_tokens():
     assert sol.sol_fa_page_tokens(producer) == 8192
     assert sol.sol_fa_geometry_from_manifest(producer).kv_rows == 4
 
-    shard = _manifest(
+    shard = qwen35_manifest(
         TP2_SHAPE, TP2_GDN, num_kv_heads=1, builder=sol.build_qwen35_pool_manifest_sol
     )
     (fa2,) = [pool for pool in shard.pools if pool.tag == rpm.TAG_FA]
@@ -179,7 +131,7 @@ def test_sol_manifest_fa_geometry_and_page_tokens():
 
 def test_sol_manifest_rejects_token_major_fa_cache():
     with pytest.raises(sol.SeqOnLaneError):
-        _manifest(
+        qwen35_manifest(
             TOKEN_MAJOR_SHAPE,
             TP8_GDN,
             num_kv_heads=2,
@@ -188,7 +140,7 @@ def test_sol_manifest_rejects_token_major_fa_cache():
 
 
 def test_token_major_builder_is_unchanged_by_the_hook():
-    manifest = _manifest(
+    manifest = qwen35_manifest(
         TOKEN_MAJOR_SHAPE,
         TP8_GDN,
         num_kv_heads=2,
@@ -515,13 +467,13 @@ def test_gdn_ssm_shard_lowering_and_single_shard_identity():
 
 
 def test_sol_fingerprint_is_role_invariant_and_layout_specific():
-    producer = _manifest(
+    producer = qwen35_manifest(
         PRODUCER_SHAPE,
         TP8_GDN,
         num_kv_heads=2,
         builder=sol.build_qwen35_pool_manifest_sol,
     )
-    shard = _manifest(
+    shard = qwen35_manifest(
         TP2_SHAPE, TP2_GDN, num_kv_heads=1, builder=sol.build_qwen35_pool_manifest_sol
     )
     getter = lambda tensor: SOL_LAYOUT  # noqa: E731
@@ -548,7 +500,7 @@ def test_sol_fingerprint_is_role_invariant_and_layout_specific():
     assert fp_a == sol.canonical_fingerprint(payload_a)
     # A token-major peer cannot produce this fingerprint: the module refuses
     # its manifest outright (and the schema token differs anyway).
-    token_major = _manifest(
+    token_major = qwen35_manifest(
         TOKEN_MAJOR_SHAPE,
         TP8_GDN,
         num_kv_heads=2,

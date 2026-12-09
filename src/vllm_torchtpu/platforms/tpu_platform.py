@@ -1222,11 +1222,11 @@ class TpuPlatform(Platform):
                     "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
                 )
         kv_cache_layout = get_flashinfer_layout_string(layout)
-        # A malformed tpu_kv_transfer section fails here, and a page this engine
-        # will not apply is logged; a page outside the engine's kernel page list
-        # fails when its layers pick their kernel block sizes. The check gets the
-        # backend the layers will run: an MLA model runs FLASH_ATTN_MLA whatever
-        # --attention-backend names (get_attn_backend_cls).
+        # A malformed tpu_kv_transfer section fails here, and so does a page this
+        # engine applies but its kernel does not run; a page this engine will not
+        # apply is logged. The check gets the backend the layers will run: an MLA
+        # model runs FLASH_ATTN_MLA whatever --attention-backend names
+        # (get_attn_backend_cls).
         model_config = vllm_config.model_config
         check_kv_transfer_page(
             vllm_config,

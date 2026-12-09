@@ -21,8 +21,9 @@ The settings live in one section of vLLM's ``additional_config``::
 Each setting is one field of :class:`Qwen35Settings`. A setting is added by
 the change that implements it, together with a test that its consumer honours
 it, so every accepted key changes something. ``parse`` derives the accepted
-keys and their types from the dataclass and rejects anything else, so a typo
-fails at engine start instead of being ignored.
+keys and their types from the dataclass and rejects anything else
+(``additional_config_schema.parse_section``), so a typo fails at engine start
+instead of being ignored.
 
 The settings apply to Qwen3.5 targets only (``ARCHITECTURES``). The Qwen3.5
 config hook (``hooks.py``) parses them at engine start, so only Qwen3.5
@@ -35,10 +36,10 @@ setting that changes a compiled program also changes the compile-cache key.
 from __future__ import annotations
 
 import dataclasses
-import types
-import typing
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
+from typing import TYPE_CHECKING, Any
+
+from vllm_torchtpu.additional_config_schema import parse_section
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -56,69 +57,13 @@ class Qwen35Settings:
     implements them; keep them sorted by name."""
 
 
-def _field_types() -> dict[str, Any]:
-    hints = typing.get_type_hints(Qwen35Settings)
-    return {f.name: hints[f.name] for f in dataclasses.fields(Qwen35Settings)}
-
-
-def _check_value(key: str, value: Any, expected: Any) -> None:
-    origin = get_origin(expected)
-    if origin is Literal:
-        choices = get_args(expected)
-        # `True == 1` and `1 == True`, so compare the type as well.
-        if not any(type(value) is type(c) and value == c for c in choices):
-            raise ValueError(
-                f"additional_config[{SECTION!r}][{key!r}] must be one of "
-                f"{list(choices)}, got {value!r}"
-            )
-        return
-    if origin in (typing.Union, types.UnionType):
-        alternatives = get_args(expected)
-    else:
-        alternatives = (expected,)
-    for alt in alternatives:
-        if alt is type(None) and value is None:
-            return
-        if alt is bool and type(value) is bool:
-            return
-        # A bool is an int in Python; an int or float field must not take one.
-        if alt is int and type(value) is int:
-            return
-        if alt is float and type(value) in (int, float):
-            return
-        if alt is str and isinstance(value, str):
-            return
-    names = " | ".join(getattr(a, "__name__", repr(a)) for a in alternatives)
-    raise ValueError(
-        f"additional_config[{SECTION!r}][{key!r}] must be {names}, got "
-        f"{type(value).__name__} {value!r}"
-    )
-
-
 def parse(raw: Any) -> Qwen35Settings:
     """The settings in one ``additional_config["qwen3_5"]`` value.
 
     ``None`` or an empty mapping gives the defaults. Unknown keys and values of
     the wrong type raise ``ValueError``.
     """
-    if raw is None:
-        return Qwen35Settings()
-    if not isinstance(raw, Mapping):
-        raise ValueError(
-            f"additional_config[{SECTION!r}] must be a JSON object, got "
-            f"{type(raw).__name__} {raw!r}"
-        )
-    types_by_key = _field_types()
-    unknown = sorted(str(k) for k in raw if k not in types_by_key)
-    if unknown:
-        known = ", ".join(sorted(types_by_key)) or "none yet"
-        raise ValueError(
-            f"Unknown Qwen3.5 setting(s) {unknown} in additional_config"
-            f"[{SECTION!r}]; known settings: {known}"
-        )
-    for key, value in raw.items():
-        _check_value(key, value, types_by_key[key])
-    return Qwen35Settings(**dict(raw))
+    return parse_section(raw, Qwen35Settings, section=SECTION, kind="Qwen3.5")
 
 
 def is_qwen3_5(model_config: ModelConfig | None) -> bool:

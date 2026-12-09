@@ -43,7 +43,7 @@ from vllm_torchtpu.layers.adapter import attention
 from vllm_torchtpu.layers.adapter.attention import PallasBatchedRPAAttentionBackend
 from vllm_torchtpu.models.qwen3_5 import hooks as qwen3_5_hooks
 
-from .raiden_test_utils import FakeTensor
+from .seq_on_lane_test_utils import SOL_LAYOUT, TP8_GDN, qwen35_manifest
 
 BATCHED = PallasBatchedRPAAttentionBackend
 QWEN35 = "Qwen3_5MoeForConditionalGeneration"
@@ -60,14 +60,10 @@ DECODE_BLOCK = 640  # TP8 decode
 
 # Qwen3.5-397B: 2 KV heads of head_dim 256 in fp8; GDN 16 key and 64 value
 # heads of dim 128. A TP1 prefill holds every head, a TP8 decode an eighth of
-# the GDN heads and one KV head.
+# the GDN heads (TP8_GDN) and one KV head.
 TP1_GDN = rpm.GdnHeadGeometry(
     local_key_heads=16, local_value_heads=64, key_head_dim=128, value_head_dim=128
 )
-TP8_GDN = rpm.GdnHeadGeometry(
-    local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
-)
-SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
 
 
 @contextlib.contextmanager
@@ -152,31 +148,16 @@ def _kernel_page(monkeypatch, block, **engine):
 
 def _leg_fingerprint(*, block, kernel_page, num_kv_heads, gdn):
     """The seq-along-lane layout fingerprint of one engine whose FA cache is
-    paged at ``kernel_page`` (two blocks, one FA and one GDN layer)."""
-    blocks = 2
-    fa_name = "model.layers.3.self_attn.attn"
-    gdn_name = "model.layers.0.linear_attn"
-    fa_shape = (blocks * block // kernel_page, 2 * num_kv_heads, 64, 4, kernel_page)
-    conv = FakeTensor((blocks, 3, gdn.conv_dim), 4, dtype="torch.float32")
-    ssm = FakeTensor(
-        (blocks, gdn.local_value_heads, 128, 128), 2, dtype="torch.bfloat16"
-    )
-    manifest = sol.build_qwen35_pool_manifest_sol(
-        named_kv_caches={
-            fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
-            gdn_name: (conv, ssm),
-        },
-        kv_cache_groups=(
-            SimpleNamespace(
-                layer_names=(fa_name,),
-                kv_cache_spec=SimpleNamespace(
-                    block_size=block, num_kv_heads=num_kv_heads, head_size=256
-                ),
-            ),
-            SimpleNamespace(layer_names=(gdn_name,), kv_cache_spec=SimpleNamespace()),
-        ),
-        raw_tensors=(),
-        gdn_geometry=gdn,
+    paged at ``kernel_page`` (two blocks, one FA and one GDN layer, with main's
+    GDN state dtypes)."""
+    fa_shape = (2 * block // kernel_page, 2 * num_kv_heads, 64, 4, kernel_page)
+    manifest = qwen35_manifest(
+        fa_shape,
+        gdn,
+        num_kv_heads=num_kv_heads,
+        block_size=block,
+        conv_dtype="torch.float32",
+        ssm_dtype="torch.bfloat16",
     )
     assert sol.sol_fa_page_tokens(manifest) == block
     return sol.measured_sol_layout_fingerprint(
@@ -580,18 +561,50 @@ def test_a_page_the_kernel_lacks_is_refused(monkeypatch):
         section={"kernel_page_tokens": 512},
     )
     refused = pytest.raises(ValueError, match=r"supported pages: \[128, 256\]")
-    with engine, refused:
-        BATCHED.get_supported_kernel_block_sizes()
+    with engine as config, refused:
+        attention.check_kv_transfer_page(
+            config, config.cache_config.get_resolved_kv_cache_layout(), BATCHED
+        )
+
+
+@pytest.mark.parametrize(
+    "kv_role,interleave,page,refusal",
+    [
+        # The guide's Step 2 prefill engine (PCP 2) with a 256-token interleave.
+        ("kv_producer", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
+        ("kv_producer", 128, 256, "differs from cp_kv_cache_interleave_size=128"),
+        ("kv_producer", 256, 256, None),
+        # An offloading engine runs no seq-on-lane transfer, only the kernel.
+        ("kv_both", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
+        ("kv_both", 128, 512, None),
+    ],
+)
+def test_a_pcp_page_the_pcp_kernel_or_transfer_rejects_is_refused(
+    monkeypatch, kv_role, interleave, page, refusal
+):
+    """On a PCP engine the PCP streaming kernel needs a page that
+    cp_kv_cache_interleave_size divides, and a prefill engine's seq-on-lane
+    Raiden transfer needs the page equal to it; the startup check refuses any
+    other page."""
+    section = {"kernel_page_tokens": page}
+    with _engine(monkeypatch, kv_role=kv_role, pcp=2, section=section) as config:
+        config.parallel_config.cp_kv_cache_interleave_size = interleave
+        layout = config.cache_config.get_resolved_kv_cache_layout()
+        if refusal is None:
+            attention.check_kv_transfer_page(config, layout, BATCHED)
+        else:
+            with pytest.raises(ValueError, match=refusal):
+                attention.check_kv_transfer_page(config, layout, BATCHED)
 
 
 @pytest.mark.parametrize(
     "section,match",
     [
-        (128, "must be an object"),
-        ({"page": 128}, "Unknown key"),
-        ({"kernel_page_tokens": True}, "positive int"),
-        ({"kernel_page_tokens": 0}, "positive int"),
-        ({"kernel_page_tokens": "128"}, "positive int"),
+        (128, "must be a JSON object"),
+        ({"page": 128}, r"Unknown KV transfer setting\(s\) \['page'\]"),
+        ({"kernel_page_tokens": True}, r"must be int \| NoneType, got bool"),
+        ({"kernel_page_tokens": 0}, "must be positive, got 0"),
+        ({"kernel_page_tokens": "128"}, r"must be int \| NoneType, got str"),
     ],
 )
 def test_malformed_setting_is_refused(section, match):
