@@ -12,7 +12,10 @@ compiled once at 256 rows:
 2. the table fill (runner/w0_tables.py): the GDN step tables on the device
    from the step's metadata (Compare's ``gdn_fill`` rule), and the operands
    the program's host builder fills, packed into one upload a step and
-   sliced here;
+   sliced here; or, for a program that fills its QSA tables on the device,
+   that fill's inputs from the forward context (the QSA owners' block
+   tables, each slot's context) with its rotary rows and scales bound once,
+   and no host operand;
 3. the program, layers 1-47 and the final mixer: one torch op over the EP
    mesh whose JAX entry is Compare's (runner/w0_interface.py), its operands
    bound by role (runner/w0_operands.py). It writes the pool in place
@@ -42,7 +45,11 @@ Modes:
   bound program is a package allowed to serve and lowered from the snap
   Compare's walk passed (the test double never is).
 
-Shadow step (gate 3; the first 64 eligible steps, then every 512th): the
+Shadow step (gate 3; the first 64 eligible steps, then every 512th): for a
+program that fills its QSA tables on the device, its fill exported alone
+runs first on the step's own inputs and its tables are compared, bit for
+bit, with the host builder's at the true context (class ``fill`` on a
+serving step, its overflow word class ``capacity``); the
 pool spans the program writes are saved, the step model runs (the stock
 front once, the program, its sink rows into the private buffer), the spans
 are swapped (the program's bytes into the buffer, the saved bytes back), a stock
@@ -123,11 +130,14 @@ IN_PLACE_PRIVATE = ("scratch", "table:step", "step")
 # a changed page 0), ``disarmed`` (W0 already
 # disarmed on the rank), ``spans`` (a serving shadow step's spans cannot be
 # saved and restored), ``capacity`` (the program's tables cannot hold the
-# step's live contexts: the program's capacity check, Flash Ruling 213 L986).
+# step's live contexts: the program's capacity check, Flash Ruling 213 L986,
+# or the overflow word of its device fill run alone on a shadow step), ``fill``
+# (a serving shadow step's device fill alone laid tables unlike the host
+# builder's at the true context, Flash Ruling 211 L974 (B)).
 # ``spans`` and ``capacity`` leave the step to stock (``STEP_CLASSES``, by the
 # count each takes); every other class, and ranks at different agreement
 # counts (``desync``), keep every rank out for the process.
-ENTRY_CLASSES = ("error", "watch", "disarmed", "spans", "capacity")
+ENTRY_CLASSES = ("error", "watch", "disarmed", "fill", "spans", "capacity")
 STEP_CLASSES = {"spans": "stock:dup_pages", "capacity": "stock:capacity"}
 # The entry agreement's word (``W0._agree_entry``): bits of a rank's class
 # code, low bits of the agreement number (and of its complement) compared
@@ -718,6 +728,8 @@ def _call_model_cls():
             sink,
             host_pack=None,
         ):
+            from vllm.forward_context import get_forward_context
+
             tables = {
                 "live": live,
                 "ctx": ctx,
@@ -731,6 +743,9 @@ def _call_model_cls():
                 "live_rows": live_rows,
                 "live_rows_d": live_rows_d,
             }
+            tables.update(
+                self._w0.forward_tables(get_forward_context().attn_metadata, ctx)
+            )
             return program_part(
                 self, self._w0, x, tables, plant, sink, host_pack, update_rows_
             )
@@ -797,9 +812,11 @@ def program_args(spec, *, streams, tables, host, weights, ops) -> list[torch.Ten
     the entry streams, the engine's one pool tensor for every pool operand,
     the tables (the device fill's, or the host builder's from ``host``, the
     unpacked host pack) at their operands' lengths, the host-filled step
-    operands, the packed weights (the step model's parameters), the experts
-    in place, the packed statics, the scratch, the plants and the zero."""
-    from vllm_torchtpu.runner.w0_interface import FILL_HOST
+    operands, the step operands laid from the forward context (``tables``
+    by name), the bind operands, the packed weights (the step model's
+    parameters), the experts in place, the packed statics, the scratch, the
+    plants and the zero."""
+    from vllm_torchtpu.runner.w0_interface import FILL_FORWARD, FILL_HOST
 
     args = []
     for o in spec.operands:
@@ -809,6 +826,10 @@ def program_args(spec, *, streams, tables, host, weights, ops) -> list[torch.Ten
             args.append(ops.pools[o.name])
         elif o.role in ("table", "step") and o.fill == FILL_HOST:
             args.append(host[o.name])
+        elif o.role == "step" and o.fill == FILL_FORWARD:
+            args.append(tables[o.name])
+        elif o.role == "bind":
+            args.append(ops.bound[o.name])
         elif o.role == "table":
             t = w0_tables.ordered(tables, (o.name,))[0]
             args.append(w0_tables.fit(t, o.shape[0]) if o.shape else t)
@@ -945,6 +966,52 @@ def build_program_op(program, mesh, axis: str):
     @op.register_fake
     def _(args):
         return [args[0].new_empty(o.shape, dtype=o.dtype) for o in spec.outputs]
+
+    return op, name
+
+
+def build_fill_op(fill, mesh, axis: str, ranks: int):
+    """A program's device fill exported alone (runner/w0_program.py
+    ``FillExport``) as one torch op over the EP mesh, in
+    ``build_program_op``'s form: its single argument the inputs in the
+    export's call order, every input and output the rank's block on dim 0."""
+    from jax.sharding import PartitionSpec
+
+    from vllm_torchtpu.kernels.closure_op_name import closure_op_name
+    from vllm_torchtpu.megakernel_runtime.exported_bridge import (
+        make_typed_step_wrapper,
+        sharded_jax_callable,
+    )
+
+    outs = fill.outputs
+    n_in, n_out = len(fill.inputs), len(outs)
+    key = (
+        mesh,
+        axis,
+        fill.key,
+        tuple(fill.inputs),
+        tuple((o.name, o.shape, str(o.dtype)) for o in outs),
+    )
+    name = closure_op_name("q38_w0::fill", key)
+    typed = make_typed_step_wrapper(
+        name.replace("::", "_"), fill.jax_fn(axis, ranks), n_in, n_out
+    )
+    pspec = PartitionSpec(axis)
+    call = sharded_jax_callable(
+        name.replace("q38_w0::", "q38_w0::call_"),
+        typed,
+        mesh=mesh,
+        input_partition_specs=(pspec,) * n_in,
+        output_partition_specs=(pspec,) * n_out,
+    )
+
+    @torch.library.custom_op(name, mutates_args=())
+    def op(args: list[torch.Tensor]) -> list[torch.Tensor]:
+        return list(call(*args))
+
+    @op.register_fake
+    def _(args):
+        return [args[0].new_empty(o.shape, dtype=o.dtype) for o in outs]
 
     return op, name
 
@@ -1172,6 +1239,9 @@ class Pending:
     # A shadow step's previous-step rejected drafts subtracted from each
     # request's context (``W0._true_context``), empty where none was.
     rejected: tuple = ()
+    # A shadow step's device fill compare (``W0._fill_check``) as its gate 3
+    # line reads it; "" for a program without a device fill.
+    fill: str = ""
 
 
 @dataclasses.dataclass
@@ -1207,6 +1277,10 @@ class ShadowPrep:
     # The wait for the previous step's rejected-draft counts (``_true_context``),
     # None where there was none.
     reject_span: tuple[int, int] | None = None
+    # The host builder at the true context (the device fill's oracle) and the
+    # fill alone with its read-back, each timed; None without a device fill.
+    oracle_span: tuple[int, int] | None = None
+    fill_span: tuple[int, int] | None = None
 
 
 class W0:
@@ -1233,6 +1307,12 @@ class W0:
     # The program's capacity check of a step's live contexts (set at bind,
     # ``Program.capacity``); None checks nothing.
     capacity_check: Any = None
+    # The program's device fill exported alone (``Program.fill_export``), run
+    # on shadow steps by ``fill_check_program``; None without one.
+    fill_export: Any = None
+    # The step operands laid from the forward context: (name, what, shape)
+    # each (``forward_tables``).
+    forward_ops: tuple = ()
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1488,6 +1568,7 @@ class W0:
         self.watch.fin_live = program.fin_live
         self.watch.timeout_lane = program.timeout_lane
         self.watch.marker = program.marker
+        self.watch.fill_over = program.fill_over
         self.capacity_check = program.capacity
         from vllm_torchtpu.runner.w0_program import (
             check_live_tables,
@@ -1535,6 +1616,30 @@ class W0:
         from vllm_torchtpu.runner.w0_weights import EngineTensors
 
         tensors = EngineTensors(runner.model, tp)
+        qsa0 = layers[binding.qsa_layers[0]].self_attn
+        self.main_cache_name = qsa0.main_cache_name
+        attns = [layers[i].self_attn for i in binding.qsa_layers]
+        self.owners = w0_tables.owner_tables(attns)
+        text = runner.model_config.hf_text_config
+        self.kv_scales, self.rope_rows = w0_tables.qsa_constants(
+            attns, int(attns[0].head_dim * text.partial_rotary_factor)
+        )
+        self.fill_export = program.fill_export
+        self.forward_ops = tuple(
+            (o.name, o.what, tuple(o.shape))
+            for o in pspec.operands
+            if o.fill == w0_interface.FILL_FORWARD
+        )
+        # The rotary positions the fill's bind operand holds, which the
+        # oracle's builder takes too.
+        self.fill_positions = next(
+            (
+                2 * int(o.shape[0])
+                for o in pspec.operands
+                if o.role == "bind" and o.what == "rope"
+            ),
+            None,
+        )
         free_before = hbm_free(device)
         self._load_phase = "bind"
         self.ops = w0_operands.bind(
@@ -1545,6 +1650,7 @@ class W0:
             self.sink,
             rank=int(tp.rank_in_group),
             tensors=tensors,
+            constants=(self.kv_scales, self.rope_rows),
         )
         free_after = hbm_free(device)
         if free_before is not None and free_after is not None:
@@ -1573,14 +1679,6 @@ class W0:
         host = pspec.filled(w0_interface.FILL_HOST)
         self.host_pack = w0_tables.HostPack(host) if host else None
         self.gdn_prefixes = [layers[i].linear_attn.prefix for i in binding.gdn_layers]
-        qsa0 = layers[binding.qsa_layers[0]].self_attn
-        self.main_cache_name = qsa0.main_cache_name
-        attns = [layers[i].self_attn for i in binding.qsa_layers]
-        self.owners = w0_tables.owner_tables(attns)
-        text = runner.model_config.hf_text_config
-        self.kv_scales, self.rope_rows = w0_tables.qsa_constants(
-            attns, int(attns[0].head_dim * text.partial_rotary_factor)
-        )
         self.entry_tokens = max(1, main_kv_dcp()) * 512
         self.binding = binding
         self.program_op, self.op_name = build_program_op(program, mesh, self.axis)
@@ -1616,7 +1714,9 @@ class W0:
             for _ in range(2)
         )
         self.page0_pages = torch.zeros((1,), dtype=torch.int32, device=device)
-        shapes = {o.name: o.shape for o in pspec.operands}
+        # The write sets' tables: operands, or the device fill's laid tables.
+        laid = () if program.fill_export is None else program.fill_export.laid
+        shapes = {o.name: o.shape for o in (*pspec.operands, *laid)}
         key_cls = [c for c in pspec.span_classes if c.name == "qsa_keys"]
         if key_cls:
             src = program.key_source
@@ -1659,7 +1759,8 @@ class W0:
             "engine's pool; outputs %s; limits %s; HBM %s; weights %s; host pack "
             "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
             "pool %s; sink %s; GDN page rows: state %d, conv %d; counters' "
-            "liveness %s; capacity %s (a step it refuses is stock's on every rank)",
+            "liveness %s; capacity %s (a step it refuses is stock's on every rank); "
+            "QSA tables %s",
             self.mode,
             dataclasses.asdict(self.schedule),
             type(program).__name__,
@@ -1694,6 +1795,19 @@ class W0:
             else f"marker: meta row 0 lane {program.marker[0]} = {program.marker[1]} "
             "every step, and lanes 0-1 upper bounds",
             program.capacity_form,
+            "from the host builder (one packed upload a step)"
+            if program.fill_export is None
+            else "filled on the device inside the step from "
+            f"{[(n, w, s) for n, w, s in self.forward_ops]} laid from the forward "
+            f"context and {sorted(self.ops.bound)} bound once; shadow steps run the "
+            f"fill alone ({program.fill_export.key}) against the host builder at "
+            "the true context; fill-over lane "
+            + (
+                "none"
+                if program.fill_over is None
+                else f"meta row 0 lane {program.fill_over[0]} bits "
+                f"{program.fill_over[1]}"
+            ),
         )
 
     def _publish_compile_failures(self) -> None:
@@ -1908,6 +2022,48 @@ class W0:
         self.checksum_program = _compile(checksum_program, "q38_w0_checksum")
         self.page0_program = _compile(page0_program, "q38_w0_page0")
         self.fill_program = _compile(fill_program, "q38_w0_fill")
+        if self.fill_export is not None:
+            self._build_fill_check()
+
+    def _build_fill_check(self) -> None:
+        """The device fill alone (``fill_export``) over a step's inputs as the
+        step model lays them: the live rows table and the contexts
+        (``w0_tables.live_tables``), the QSA owners' block tables from the
+        forward context (``OwnerTables.on_device``) and the bind operands.
+        ``fill_check_program`` takes the contexts, the padding mask, the bind
+        operands in ``fill_bound`` order and each owner's (block table, seq
+        lens) in ``owners.names`` order, and returns every output of the
+        export, the overflow word last."""
+        fill = self.fill_export
+        op, self.fill_op_name = build_fill_op(
+            fill, self.mesh, self.axis, int(self.tp.world_size)
+        )
+        owners, names = self.owners, self.owners.names
+        window, requests = self.k + 1, self.binding.requests
+        widths = {w: s[-1] for _, w, s in self.forward_ops if w != "ctx"}
+        shapes = {c["arg"]: c["shape"] for c in fill.side["inputs"]["call_form"]}
+        forward = {n: w for n, w, _ in self.forward_ops}
+        bound = [n for n in fill.inputs if n in self.ops.bound]
+        self.fill_bound = [self.ops.bound[n] for n in bound]
+
+        def fill_check_program(context_lens, valid_tokens, *rest):
+            held = dict(zip(bound, rest[: len(bound)]))
+            tabs = rest[len(bound) :]
+            held_tabs = {n: (b, sl) for n, b, sl in zip(names, tabs[0::2], tabs[1::2])}
+            t = w0_tables.live_tables(context_lens, valid_tokens, window, requests)
+            got = owners.on_device(held_tabs, requests, widths)
+            got["ctx"] = t["ctx"]
+            args = []
+            for n in fill.inputs:
+                if n in held:
+                    args.append(held[n])
+                elif n in forward:
+                    args.append(got[forward[n]])
+                else:
+                    args.append(w0_tables.fit(t[n], int(shapes[n][0])))
+            return tuple(op(args))
+
+        self.fill_check_program = _compile(fill_check_program, "q38_w0_fillcheck")
 
     def _build_kv_programs(self, op) -> None:
         """The paired KV class's gather, swap and byte-plane compare over
@@ -2051,7 +2207,7 @@ class W0:
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
         g = self.program.spec.gdn_fill
-        return w0_tables.fill_tables(
+        tables = w0_tables.fill_tables(
             gdn_state_indices=indices,
             read_offsets=md[self.gdn_prefixes[0]].mamba_slot_read_offsets,
             context_lens=context_lens,
@@ -2062,6 +2218,23 @@ class W0:
             rpt=g.rpt,
             period=g.period,
         )
+        tables.update(self.forward_tables(md, tables["ctx"]))
+        return tables
+
+    def forward_tables(self, md: dict, ctx: torch.Tensor) -> dict[str, torch.Tensor]:
+        """The program's step operands laid from the forward context
+        (``forward_ops``) by name: each slot's context ``ctx`` (the fill's, 0
+        past the live count) and the QSA owners' block tables at the operands'
+        widths (``OwnerTables.on_device``). Traced inside the step model; empty
+        for a program without them."""
+        if not self.forward_ops:
+            return {}
+        widths = {w: s[-1] for _, w, s in self.forward_ops if w != "ctx"}
+        got = self.owners.on_device(
+            self.owners.tensors(md), self.binding.requests, widths
+        )
+        got["ctx"] = ctx
+        return {n: got[w] for n, w, _ in self.forward_ops}
 
     # The per-step guard ---------------------------------------------------------
 
@@ -2326,8 +2499,9 @@ class W0:
         desync keeps every rank out for the process
         (``entry_off``): the rank whose work raised takes it as a step error
         (``_step_failed``), a rank whose drain saw a cause or that sees
-        another rank's refuses under the drain's class as ``_drain`` does, and
-        every other rank not yet disarmed refuses as ``other_rank``. Rank 0
+        another rank's refuses under the drain's class as ``_drain`` does, a
+        ``fill`` vote makes every rank refuse as ``fill``, and every other
+        rank not yet disarmed refuses as ``other_rank``. Rank 0
         logs the agreement."""
         process = desync or any(c not in STEP_CLASSES for c in votes.values())
         refused = ", ".join(f"rank {r} {c}" for r, c in sorted(votes.items()))
@@ -2356,6 +2530,9 @@ class W0:
         if "watch" in votes.values():
             self.watch.disarm(True)
             refusal = self.watch.seen_class or "watch"
+        elif "fill" in votes.values():
+            self.watch.disarm_for(self.entry_off)
+            refusal = "fill"
         else:
             self.watch.disarm_for(self.entry_off)
             refusal = "other_rank"
@@ -2486,6 +2663,10 @@ class W0:
             times["reject"] = sp.reject_span
         if sp.arrays is not None:
             times["host"], times["pack"] = sp.host_span, sp.pack_span
+        if sp.oracle_span is not None:
+            times["oracle"] = sp.oracle_span
+        if sp.fill_span is not None:
+            times["fill_e"] = sp.fill_span
         t = time.perf_counter_ns()
         tables = self.fill_program(
             indices, read, kw["context_lens"], positions, kw["valid_tokens"]
@@ -2502,6 +2683,7 @@ class W0:
             outs = self._step(
                 input_ids, positions, kw, plant, self.shadow_sink, host_pack
             )
+            times["dispatch"] = (t, time.perf_counter_ns())
             synchronize_tensors(list(outs[:4]))
             times["dry"] = (t, time.perf_counter_ns())
         mixed_w, streams_w, x, sink_w = outs[:4]
@@ -2799,24 +2981,30 @@ class W0:
             f"invalid, {int(inputs.both.size)} both non-finite)"
         )
         logger.info(
-            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s; %s, no compare",
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s%s; %s, no "
+            "compare",
             f"PLANT UNJUDGED ({planted})" if planted else "UNJUDGED",
             d.phase,
             self.shadows,
             d.num_reqs,
             w0_check.gate3_text(counts),
+            f"; fill {d.fill}" if d.fill else "",
             why,
         )
 
     def _shadow_prepare(self, d: Pending, positions, kw):
         """A shadow step's rank-local work before entry: the device's
-        contexts, the program's capacity check on them, the GDN spans saved,
-        gate 4's before-checksums, the host operands and the write set, the
-        check that its spans can be saved and restored, the KV and key spans
-        saved, the host pack uploaded, the device queue drained. Returns
-        (``ShadowPrep``, None), (None, "capacity") on a step the program's
-        tables cannot hold, or (None, "spans") on a serving step whose spans
-        cannot be saved and restored; the pool is not written."""
+        contexts, the program's capacity check on them, for a program that
+        fills its QSA tables on the device that fill alone against the host
+        builder at those contexts (``_fill_check``), the GDN spans saved,
+        gate 4's before-checksums, the host operands and the write set (from
+        the host builder's tables), the check that its spans can be saved and
+        restored, the KV and key spans saved, the host pack uploaded, the
+        device queue drained. Returns (``ShadowPrep``, None), (None,
+        "capacity") on a step the program's tables cannot hold, (None, "fill")
+        on a serving step whose device fill differs from the builder, or
+        (None, "spans") on a serving step whose spans cannot be saved and
+        restored; the pool is not written."""
         from vllm.forward_context import get_forward_context
 
         from vllm_torchtpu.utils import synchronize_tensors
@@ -2824,6 +3012,14 @@ class W0:
         reject_span = self._true_context(d)
         if self._capacity(d):
             return None, "capacity"
+        oracle = oracle_span = fill_span = None
+        if self.fill_export is not None:
+            t = time.perf_counter_ns()
+            oracle = self._oracle_arrays(d)
+            oracle_span = (t, time.perf_counter_ns())
+            cls, fill_span = self._fill_check(d, kw, oracle)
+            if cls:
+                return None, cls
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
         read = md[self.gdn_prefixes[0]].mamba_slot_read_offsets
@@ -2845,15 +3041,18 @@ class W0:
         t_host = time.perf_counter_ns()
         arrays = self._host_arrays(d)
         host_span = (t_host, time.perf_counter_ns())
+        # The write sets' tables: the host pack's, or the builder's tables the
+        # device fill was just checked equal to.
+        tabs = arrays if oracle is None else oracle
         kv = self.kv
         kv_pages = kv_rows = np.zeros(0, np.int32)
         kv_pages_d = kv_rows_d = None
         if kv is not None:
-            kv_pages, kv_rows = kv.source.spans(arrays)
+            kv_pages, kv_rows = kv.source.spans(tabs)
         keys = self.keys
         key_spans = []
         if keys is not None:
-            key_spans = list(zip(keys.parts, keys.source.spans(arrays)))
+            key_spans = list(zip(keys.parts, keys.source.spans(tabs)))
             key_spans = [(part, (p, r), lay) for part, (p, r, lay) in key_spans]
         why = disjoint_spans(
             pages_h,
@@ -2933,9 +3132,115 @@ class W0:
                 key_spans=[(part, p, r, lay) for part, (p, r), lay in key_spans],
                 gdn0=gdn0,
                 reject_span=reject_span,
+                oracle_span=oracle_span,
+                fill_span=fill_span,
             ),
             None,
         )
+
+    def _oracle_arrays(self, d: Pending) -> dict[str, np.ndarray]:
+        """The host builder's tables at the step's contexts (``d.ctx``, the
+        true ones after ``_true_context``) for each table the device fill lays
+        (``Program.oracle_step``), over the owners' block tables read on the
+        host and the rotary rows the fill's bind operand holds."""
+        from vllm.forward_context import get_forward_context
+
+        from vllm_torchtpu.runner.w0_interface import HostStep
+
+        tables = self.owners.read(get_forward_context().attn_metadata)
+        rope = self.rope_rows
+        if self.fill_positions is not None:
+            rope = rope[: self.fill_positions]
+        step = HostStep(
+            d.num_reqs,
+            tuple(d.ctx),
+            **tables,
+            rank=0 if self.tp is None else int(self.tp.rank_in_group),
+            kv_scales=self.kv_scales,
+            rope=rope,
+        )
+        return self.program.oracle_step(step)
+
+    def _fill_check(self, d: Pending, kw, oracle) -> tuple[str | None, tuple]:
+        """Runs the program's device fill alone (``fill_export``) on the step's
+        own inputs and compares its tables, this rank's, with the host
+        builder's at the true context (``oracle``), bit for bit (Flash Ruling
+        211 L974 (B)). Returns (the class this rank votes before entry, or
+        None; the span of the run and its read-back): the fill's overflow word
+        set is ``capacity``, the step left to stock on every rank (Flash
+        Ruling 213 L986); a table unlike the builder's is ``fill`` on a
+        serving step (W0 off for the process), and on a warm-up step it is
+        logged and the step runs (warm-up verdicts are not taken). Every rank
+        logs one line a step: the outcome, and the first differing tables with
+        their first differing words."""
+        from vllm.forward_context import get_forward_context
+
+        from vllm_torchtpu.runner.w0_program import fill_differences
+
+        md = get_forward_context().attn_metadata
+        tabs = []
+        for n in self.owners.names:
+            tabs += [md[n].block_tables, md[n].seq_lens]
+        t = time.perf_counter_ns()
+        outs = self.fill_check_program(
+            kw["context_lens"], kw["valid_tokens"], *self.fill_bound, *tabs
+        )
+        got = {o.name: x.cpu().numpy() for o, x in zip(self.fill_export.outputs, outs)}
+        span = (t, time.perf_counter_ns())
+        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        ctx = float(np.mean(d.ctx)) if d.ctx else 0.0
+        where = (
+            f"{d.phase}, shadow {self.shadows}, rank {rank}, live {d.num_reqs}, "
+            f"mean ctx {ctx:.0f}"
+        )
+        over = int(np.asarray(got[self.fill_export.over]).reshape(-1)[0])
+        if over:
+            bits = {} if self.watch.fill_over is None else self.watch.fill_over[1]
+            named = ", ".join(w0_check.over_bits(over, bits))
+            self.watch.count_fill(d.phase, "over")
+            d.fill = f"over {over} ({named})"
+            logger.warning(
+                "q38 W0 FILL OVER (%s): the device fill alone sets its overflow word "
+                "%d (%s) on the step's inputs; this rank refuses the step before "
+                "entry, stock runs it (class capacity)",
+                where,
+                over,
+                named,
+            )
+            return "capacity", span
+        names = [o.name for o in self.fill_export.laid]
+        diffs = fill_differences(got, oracle, names)
+        if not diffs:
+            self.watch.count_fill(d.phase, "equal")
+            d.fill = f"equal ({len(names)} tables)"
+            logger.info(
+                "q38 W0 FILL EQUAL (%s): the device fill alone lays its %d tables "
+                "equal to the host builder's at the true context, bit for bit; "
+                "overflow word 0",
+                where,
+                len(names),
+            )
+            return None, span
+        self.watch.count_fill(d.phase, "different")
+        refuse = d.phase == "serving"
+        d.fill = (
+            f"different ({len(diffs)} of {len(names)} tables, first "
+            f"{diffs[0].partition(':')[0]})"
+        )
+        logger.warning(
+            "q38 W0 FILL DIFFERS (%s): %d of %d tables of the device fill alone "
+            "differ from the host builder's at the true context: %s; %s",
+            where,
+            len(diffs),
+            len(names),
+            "; ".join(diffs[:6]),
+            "this rank refuses the step before entry (class fill: W0 off for the "
+            "process)"
+            if refuse
+            else "warm-up: not a refusal (warm-up verdicts are not taken), the "
+            "step runs",
+        )
+        return ("fill" if refuse else None), span
 
     def _capacity(self, d: Pending) -> str:
         """Why the program's tables cannot hold the step's live contexts (the
@@ -3026,9 +3331,20 @@ class W0:
         ),
         ("host", "W0 host step (owner tables read, Compare's builder; L599)"),
         ("pack", "W0 host pack and upload (L599)"),
+        (
+            "oracle",
+            "W0 host builder at the true context (owner tables read; the device "
+            "fill's oracle)",
+        ),
+        ("fill_e", "W0 device fill alone (the stored fill export) and its read-back"),
         ("front", "stock front (embedding, layer 0, PLE; once, shared)"),
         ("fill", "W0 table fill (alone, no writes)"),
         ("call", "W0 program call alone (dry run, writes restored)"),
+        (
+            "dispatch",
+            "W0 step model call to its return on the host (dispatch; for a device "
+            "fill its step inputs from the forward context)",
+        ),
         ("dry", "W0 step model dry run (front + fill + program, writes restored)"),
         (
             "stock",
@@ -3129,12 +3445,14 @@ class W0:
         else:
             state = "PASS" if verdict.passed else "FAIL"
         logger.info(
-            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s; %s; metrics %s",
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s%s; %s; "
+            "metrics %s",
             state,
             d.phase,
             self.shadows,
             d.num_reqs,
             w0_check.gate3_text(counts),
+            f"; fill {d.fill}" if d.fill else "",
             "; ".join(verdict.reasons) or "all within bounds",
             verdict.metrics,
         )

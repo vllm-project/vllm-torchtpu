@@ -37,8 +37,14 @@ Operand roles:
     table        per-step table: filled on the device by the engine
                  (``FILL_DEVICE``) or by the program's host builder
                  (``FILL_HOST``), at its operand's length
-    step         per-step HBM operand of the host builder (QSA page-table
-                 values, rotary rows)
+    step         per-step HBM operand: of the host builder (QSA page-table
+                 values, rotary rows; ``FILL_HOST``), or, for a program that
+                 fills its QSA tables on the device, an input of that fill laid
+                 by the step model from the forward context (``FILL_FORWARD``:
+                 the QSA owners' block tables, the context lengths)
+    bind         an input of the program's device fill laid once at bind from
+                 the engine's constants (the QSA rotary rows as the fill reads
+                 them, the KV scales)
     static       the rank's static tables packed into one int32 operand,
                  made once at bind
     weight       packed non-expert weight, made once at bind
@@ -98,13 +104,25 @@ ROLES = (
     "step",
     "plant",
     "zero",
+    "bind",
 )
 # Who fills a per-step operand (roles ``table`` and ``step``): the engine's
 # device fill inside the step model (runner/w0_tables.py), or the program's
 # host builder every step, all of a step's host operands packed into one
-# uploaded int32 operand that the step model slices.
+# uploaded int32 operand that the step model slices, or (a step operand of a
+# program that fills its QSA tables on the device) the step model from the
+# forward context, by the input's ``what`` (``FORWARD_INPUTS``).
 FILL_DEVICE = "device"
 FILL_HOST = "host"
+FILL_FORWARD = "forward"
+# The inputs of a program's device fill of its QSA tables (Compare's
+# ``step_serve.FILL_INPUTS``), by what each holds. Per step, from the forward
+# context: each request slot's context before the step, the main-KV pair
+# owners' block tables, the compressed-key owner groups' and the raw rings'
+# (``w0_tables.OwnerTables.on_device``). Once at bind, from the engine's
+# constants: the rotary rows and the KV scales (``Program.bind_arrays``).
+FORWARD_INPUTS = ("ctx", "pairs", "keys", "rings")
+BIND_INPUTS = ("rope", "scales")
 OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "meta", "rowfinite", "word")
 ROW_OUTPUT_ROLES = ("out_streams", "out_mixed", "sink")
 # The engine's unified KV pool: f8e4m3fn [pages, page tokens, 1, 4, 256].
@@ -196,7 +214,10 @@ class OperandSlot:
     role: str
     shape: tuple[int, ...]  # per rank; () when the engine's tensor decides
     dtype: Any  # torch dtype; None when the engine's tensor decides
-    fill: str = ""  # FILL_DEVICE or FILL_HOST for roles table and step
+    fill: str = ""  # FILL_DEVICE, FILL_HOST or FILL_FORWARD (table, step)
+    # The device fill input a step or bind operand is (FORWARD_INPUTS,
+    # BIND_INPUTS); "" for every other operand.
+    what: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -356,6 +377,14 @@ class Program(Protocol):
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
+    # (ex.meta row 0 lane, {limit: bit}) of the word its device fill sets for a
+    # step its tables cannot hold, written every step; None when its cut
+    # declares none.
+    fill_over: tuple[int, dict[str, int]] | None
+    # Its device fill exported alone (runner/w0_program.py ``FillExport``),
+    # which shadow steps run and compare with the host builder at the true
+    # context; None for a program without one.
+    fill_export: Any
 
     def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]: ...
 
@@ -364,6 +393,13 @@ class Program(Protocol):
     def static_tables(self, device: Any, rank: int) -> dict[str, torch.Tensor]: ...
 
     def host_step(self, step: HostStep) -> dict[str, np.ndarray]: ...
+
+    # The bind operands (role ``bind``) from the engine's QSA rotary rows
+    # [positions, rotary dim] float32 (cos then sin) and its KV scale pair,
+    # each by its ``what``.
+    def bind_arrays(
+        self, rope: np.ndarray, scales: tuple[float, float]
+    ) -> dict[str, np.ndarray]: ...
 
     # Why its tables cannot hold a step of the live contexts ``ctx`` (any
     # order), or "" (Flash Ruling 211 L975, Flash Ruling 213 L986), and how
@@ -591,6 +627,8 @@ class TestDoubleProgram:
     timeout_lane = None
     marker = None
     rank_order = None
+    fill_over = None
+    fill_export = None
     capacity_form = "none (the test double's tables hold any context)"
 
     def __init__(
@@ -681,6 +719,11 @@ class TestDoubleProgram:
 
     def capacity(self, ctx: Sequence[int]) -> str:
         return ""
+
+    def bind_arrays(
+        self, rope: np.ndarray, scales: tuple[float, float]
+    ) -> dict[str, np.ndarray]:
+        return {}
 
     def host_step(self, step: HostStep) -> dict[str, np.ndarray]:
         """The host-filled operands: each live request's context length, and
