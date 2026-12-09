@@ -300,9 +300,9 @@ def _small_collective_fits(block_numel: int, dtype, dcp: int) -> bool:
     itemsize = jnp.dtype(dtype).itemsize
     if itemsize not in (2, 4):
         return False
-    rows, lanes = tp_all_reduce._small_view(block_numel, itemsize)
+    rows, lanes = tp_all_reduce.small_view(block_numel, itemsize)
     return (
-        rows * lanes == block_numel
+        0 < block_numel == rows * lanes
         and dcp * block_numel * itemsize <= _PALLAS_SMALL_COLLECTIVE_MAX_BYTES
     )
 
@@ -701,7 +701,8 @@ def _dcp_attend(
         q_all = msa_fp4.rotate_queries(q)
     elif _q_gather_pallas(q, dcp):
         # Head-major blocks, as the attention kernel reads the queries.
-        q_all = tp_all_reduce.all_gather_small(q.transpose(1, 0, 2), rank, dcp, axis=axis)
+        q_hm = q.transpose(1, 0, 2)
+        q_all = tp_all_reduce.all_gather_small(q_hm, rank, dcp, axis=axis)
         q_head_major = True
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)

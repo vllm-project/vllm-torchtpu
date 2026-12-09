@@ -190,10 +190,10 @@ def gather_view(numel: int, itemsize: int) -> tuple[int, int] | None:
     multiple of 8 (zero padded), or None when the tensor does not fit it."""
     if itemsize != 4:
         return None
-    return _small_view(numel, itemsize)
+    return small_view(numel, itemsize)
 
 
-def _small_view(numel: int, itemsize: int) -> tuple[int, int]:
+def small_view(numel: int, itemsize: int) -> tuple[int, int]:
     """(rows, lanes) of the [rows, 128] view of a 32- or 16-bit tensor,
     rows whole sublane tiles (zero padded)."""
     tile = {4: 8, 2: _TILE_ROWS}[itemsize]
@@ -211,7 +211,7 @@ def reduce_scatter_small(
     has the same bits whatever the rank. Call under shard_map; `axis` as
     `all_gather_small`. Needs x.size / n whole [tile, 128] views."""
     block = x.size // n
-    m, w = _small_view(block, x.dtype.itemsize)
+    m, w = small_view(block, x.dtype.itemsize)
     if m * w != block or x.shape[0] % n:
         raise ValueError(f"reduce_scatter_small: {x.shape} {x.dtype} over {n} ranks")
     out = _reduce_scatter_call(n, m, w, x.dtype, axis)(
@@ -297,7 +297,7 @@ def all_gather_small(
     (16 KiB of row scales: ~20 us there). Call under shard_map; `axis`, the
     mesh axis gathered over when the mesh has more than one (rank is the
     index along it)."""
-    m, w = _small_view(x.size, x.dtype.itemsize)
+    m, w = small_view(x.size, x.dtype.itemsize)
     flat = x.reshape(-1)
     flat = jnp.pad(flat, (0, m * w - flat.size))
     out = _gather_call(n, m, w, x.dtype, axis)(

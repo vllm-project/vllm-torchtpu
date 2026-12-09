@@ -83,7 +83,11 @@ def test_all_gather_small_bf16_heads(interpret):
 
 @pytest.mark.parametrize(
     "shape,dtype",
-    [((N * 2, 8, 128), jnp.bfloat16), ((N, 48, 128), jnp.bfloat16), ((N, 8, 128), jnp.float32)],
+    [
+        ((N * 2, 8, 128), jnp.bfloat16),
+        ((N, 48, 128), jnp.bfloat16),
+        ((N, 8, 128), jnp.float32),
+    ],
 )
 def test_reduce_scatter_small_sums_in_rank_order(interpret, shape, dtype):
     xs = jax.random.normal(jax.random.key(1), (N * shape[0], *shape[1:]), jnp.float32)
@@ -94,7 +98,8 @@ def test_reduce_scatter_small_sums_in_rank_order(interpret, shape, dtype):
         return kernel.reduce_scatter_small(x, rank, N, axis="dcp")
 
     got = _run(body, xs).reshape(N, shape[0] // N, *shape[1:])
-    per_rank = np.asarray(xs.astype(jnp.float32)).reshape(N, N, shape[0] // N, *shape[1:])
+    per_rank = np.asarray(xs.astype(jnp.float32))
+    per_rank = per_rank.reshape(N, N, shape[0] // N, *shape[1:])
     acc = per_rank[0].copy()
     for r in range(1, N):
         acc = acc + per_rank[r]  # f32, rank order
@@ -118,21 +123,25 @@ def test_fixed_offset_merge_pallas_rs_matches_xla(interpret, monkeypatch):
 
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE", "1")
     h, t, d = N, 16, 128
-    out = jax.random.normal(jax.random.key(2), (N * h, t, d), jnp.float32).astype(jnp.bfloat16)
+    out = jax.random.normal(jax.random.key(2), (N * h, t, d), jnp.float32)
+    out = out.astype(jnp.bfloat16)
     lse = jax.random.normal(jax.random.key(3), (N * h, t), jnp.float32) * 2.0
     lse = lse.at[:h, :4].set(-jnp.inf)  # rank 0 attended nothing for 4 rows
 
     def merge(limit):
         monkeypatch.setenv("TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS", str(limit))
-        assert envs.TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS == limit
+        assert limit == envs.TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS
 
-        def body(o, l):
+        def body(o, lse_):
             assert heads.fixed_offset_merge_applies(o)
             rank = jax.lax.axis_index("dcp")
-            return heads.merge_partials(o, l, "dcp", rs_out_precision=True, rank=rank)
+            return heads.merge_partials(
+                o, lse_, "dcp", rs_out_precision=True, rank=rank
+            )
 
         return _run(body, out, lse).astype(np.float32)
 
     base, pallas = merge(0), merge(64)
     assert np.isfinite(pallas).all()
-    np.testing.assert_allclose(pallas, base, rtol=2**-6, atol=2**-6 * np.abs(base).max())
+    atol = 2**-6 * np.abs(base).max()
+    np.testing.assert_allclose(pallas, base, rtol=2**-6, atol=atol)

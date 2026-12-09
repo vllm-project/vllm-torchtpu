@@ -391,6 +391,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_CAND_GATHER_PALLAS_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_EXCHANGE_MERGE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
@@ -2757,6 +2758,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # whatever the size). Not bitwise: XLA sums in bf16. 0 (default) off.
     "TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP steps of at most this many tokens all-gather the group's
+    # K/V (and index query) rows (`ops.msa.gather_group_kv`) with the armed
+    # Pallas small all-gather (TPU_TP_PALLAS_SMALL_ALL_GATHER; bf16 pairs as
+    # 32-bit words) when the DCP group is the armed TP group, instead of
+    # XLA's (~10 us per layer for 12 KiB per rank at 32 rows, DCP 8). Same
+    # values. 0 (default) keeps XLA's.
+    "TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS", 0
     ),
     # MiniMax M3 DCP decode steps of at most this many tokens merge the
     # packed candidates by an exchange in one Pallas call

@@ -579,13 +579,32 @@ def _gather_group_rows(
         return tuple(per_head[:, :, i].contiguous() for i in range(n))
     part = num_tokens // reps
     mine = torch.index_select(rows.view(reps, part, n, head_dim), 0, dcp_rank % reps)
-    parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, n, D]
+    parts = _gather_kv_rows(mine.contiguous(), group, num_tokens)  # [dcp, part, n, D]
     per_head = (
         parts.view(dcp // reps, reps, part, n, head_dim)
         .permute(1, 2, 0, 3, 4)
         .reshape(num_tokens, dcp // reps, n, head_dim)
     )
     return tuple(per_head[:, :, i].contiguous() for i in range(n))
+
+
+def _gather_kv_rows(mine: torch.Tensor, group: Any, num_tokens: int) -> torch.Tensor:
+    """``group.all_gather(mine, dim=0)`` of a replica-split part ``[1, ...]``
+    (bf16): by the armed Pallas small all-gather on steps of at most
+    TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS tokens when it serves the
+    DCP group (bf16 pairs of the last dim as 32-bit words), else XLA's."""
+    if (
+        num_tokens <= envs.TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS
+        and mine.element_size() == 2
+        and mine.shape[-1] % 2 == 0
+    ):
+        from vllm_torchtpu.distributed import pallas_all_reduce
+
+        words = mine.view(torch.int32)
+        gathered = pallas_all_reduce.all_gather_small(group.ranks, words)
+        if gathered is not None:  # [dcp * 1, ...] words, group rank order
+            return gathered.view(mine.dtype)
+    return group.all_gather(mine, dim=0)
 
 
 def gather_group_kv_head_major(
@@ -617,7 +636,7 @@ def gather_group_kv_head_major(
     rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D], lane-dense
     part = num_tokens // reps
     mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
-    parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
+    parts = _gather_kv_rows(mine.contiguous(), group, num_tokens)  # [dcp, part, 3D]
     return parts.view(dcp // reps, num_tokens, 3 * head_dim)
 
 
