@@ -224,6 +224,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
+    TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
@@ -1998,6 +1999,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # P = 2 top-k, 98 us per 256-row call (47 us at P = 1). Bitwise identical.
     "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY": env_nonnegative_int(
         "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY", 0
+    ),
+    # With TPU_SC_TOPK_ONE_SUBCORE_CAPACITY > 0 on multi-block SparseCore top-k
+    # calls (B > 32): when at least one row exceeds the capacity, dispatch each
+    # 32-row block independently so short blocks stay on barrier-free 1-wave
+    # P = 1 while only blocks with a long row run cooperative P > 1. Keeps the
+    # full multi-wave double-buffered P = 1 fast path when no row exceeds
+    # capacity. Bitwise identical.
+    "TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE": env_bool(
+        "TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE", default=False
     ),
     # With TPU_SC_TOPK_DCP_MERGE_FLAT's flat path, buckets T <= 8
     # (streamindex_topk.SMALL_AG_MAX_TOKENS): the DCP
