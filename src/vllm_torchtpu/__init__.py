@@ -1333,6 +1333,34 @@ def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
     return raiden.get("kv_role") == "kv_producer"
 
 
+def _is_raiden_glm_dcp_identity_consumer(kv_transfer_config) -> bool:
+    """A TPURaidenConnector consumer under TPU_RAIDEN_GLM_DCP_IDENTITY, alone or
+    as the single P/D child of a TPUMultiConnector next to Raiden offload tiers."""
+    if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
+        return False
+    children = _raiden_children(kv_transfer_config)
+    if children is None:
+        return False
+    if not children:
+        return bool(
+            kv_transfer_config.is_kv_consumer and not kv_transfer_config.is_kv_producer
+        )
+    (raiden,) = [c for c in children if c.get("kv_connector") == "TPURaidenConnector"]
+    return raiden.get("kv_role") == "kv_consumer"
+
+
+def _raiden_consumer_fine_prefix(kv_transfer_config) -> bool:
+    """TPU_RAIDEN_CONSUMER_FINE_PREFIX on a GLM DCP identity decode: its block
+    hashes may be fine, because the only consumer of block alignment there, the
+    Stage-3 suffix load, gets block-aligned local hits from
+    _patch_raiden_consumer_remote_hits_block_aligned."""
+    return bool(
+        envs.TPU_RAIDEN_CONSUMER_FINE_PREFIX
+        and kv_transfer_config is not None
+        and _is_raiden_glm_dcp_identity_consumer(kv_transfer_config)
+    )
+
+
 def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
     """Whether this connector config tolerates sub-block (fine) block hashes.
 
@@ -1342,6 +1370,8 @@ def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
     resolved against its own config (the child's), so the offload child must
     reach the same answer as the engine, which sees the parent."""
     if _is_raiden_glm_dcp_identity_producer(kv_transfer_config):
+        return True
+    if _raiden_consumer_fine_prefix(kv_transfer_config):
         return True
     return bool(
         envs.use_raiden_glm_admission()
@@ -1471,6 +1501,89 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
             f"block_size*dcp={logical_block} must be divisible by it."
         )
     return unit
+
+
+def _remote_load_pending(request) -> bool:
+    """Whether a Raiden Stage-3 load from a producer is still due for this
+    request (the consumer marks a handled load _remote_kv_processed)."""
+    params = getattr(request, "kv_transfer_params", None)
+    return bool(
+        isinstance(params, dict)
+        and params.get("uuid") is not None
+        and params.get("src_controller_address")
+        and not params.get("_remote_kv_processed")
+    )
+
+
+def _block_aligned_remote_hit(
+    num_local: int, logical_block: int, hash_unit: int, drops_eagle: bool
+) -> int:
+    """The local hit the block-hash (coarse) lookup would have returned, from a
+    fine-grained one: a fine hit drops one hash unit for EAGLE/MTP where the
+    coarse lookup drops one logical block. Fine hits that ended inside a block
+    are cut back to the run of whole blocks."""
+    if num_local <= 0:
+        return 0
+    restored = num_local + (hash_unit if drops_eagle else 0)
+    whole = (restored // logical_block) * logical_block
+    if drops_eagle:
+        whole -= logical_block
+    return max(0, whole)
+
+
+def _patch_raiden_consumer_remote_hits_block_aligned() -> None:
+    """TPU_RAIDEN_CONSUMER_FINE_PREFIX: keep block-aligned local hits for the
+    requests a GLM DCP identity decode loads from its producer.
+
+    With fine hashes a local hit can end inside a logical block (block_size x
+    dcp tokens), but a Stage-3 suffix load lands whole destination pages and
+    asserts a page-aligned local prefix (tpu_connector "Prefix hits must be
+    destination-page aligned"). For a request whose producer load is still
+    pending, the hit is cut back to exactly what the block-hash lookup used to
+    return, so P/D requests behave as before; requests the decode prefills
+    itself (no producer params) keep the fine hit.
+    """
+    import functools
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    if getattr(Scheduler, "_tpu_raiden_consumer_aligned_hits", False):
+        return
+    if not envs.TPU_RAIDEN_CONSUMER_FINE_PREFIX:
+        return
+    original = Scheduler._get_local_prefix_cache_hit
+
+    @functools.wraps(original)
+    def _get_local_prefix_cache_hit(self, request, max_cache_hit_length=None):
+        blocks, num_local, boundary, diverged = original(
+            self, request, max_cache_hit_length
+        )
+        coordinator = self.kv_cache_manager.coordinator
+        if not (
+            num_local
+            and getattr(coordinator, "enable_partial_hash_hits", False)
+            and _remote_load_pending(request)
+        ):
+            return blocks, num_local, boundary, diverged
+        logical_block = coordinator.block_size * coordinator.dcp_world_size
+        drops_eagle = 0 in getattr(coordinator, "drop_eagle_group_ids", ())
+        aligned = _block_aligned_remote_hit(
+            num_local, logical_block, coordinator.hash_block_size, drops_eagle
+        )
+        if aligned == num_local:
+            return blocks, num_local, boundary, diverged
+        keep = aligned // logical_block
+        blocks = self.kv_cache_manager.create_kv_cache_blocks(
+            tuple(list(group[:keep]) for group in blocks.blocks)
+        )
+        return blocks, aligned, boundary if boundary <= aligned else 0, diverged
+
+    Scheduler._get_local_prefix_cache_hit = _get_local_prefix_cache_hit
+    Scheduler._tpu_raiden_consumer_aligned_hits = True
+    logger.info(
+        "Applied TPU patch: block-aligned local hits for Raiden producer loads "
+        "under consumer fine prefix hits."
+    )
 
 
 def _patch_vllm_dcp_fine_prefix_hits() -> None:

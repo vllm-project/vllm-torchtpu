@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_KIMIK3_ADMISSION: bool = False
     TPU_RAIDEN_GLM_ADMISSION: bool = False
     TPU_RAIDEN_GLM_DCP_IDENTITY: bool = False
+    TPU_RAIDEN_CONSUMER_FINE_PREFIX: bool = False
     TPU_RAIDEN_DSV4_ADMISSION: bool = False
     TPU_KV_RESHARD_TRANSPORT: str = "zmq"
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
@@ -154,6 +155,7 @@ if TYPE_CHECKING:
     TPU_GREEDY_TOP_TOKENS: bool = False
     DP_SCHED_ENABLED: bool = False
     TPU_SHORT_PREFILL_FIRST_TOKENS: int = 0
+    TPU_SHORT_PREFILL_MAX_WAIT_S: float = 0.0
     TPU_DECODE_BEFORE_PREFILL: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -1288,6 +1290,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole pages need no packed-row geometry, so the indexer K cache may keep
     # its SEQ_ALONG_LANE layout under Raiden GLM admission.
     "TPU_RAIDEN_GLM_DCP_IDENTITY": env_bool("TPU_RAIDEN_GLM_DCP_IDENTITY"),
+    # GLM DCP identity decode (TPURaidenConnector kv_consumer, alone or in a
+    # TPUMultiConnector): fine (prefix_match_unit) local prefix hits for
+    # requests the decode prefills itself, while requests that pull KV from a
+    # producer keep block-aligned local hits (Stage-3 suffix loads need them).
+    "TPU_RAIDEN_CONSUMER_FINE_PREFIX": env_bool("TPU_RAIDEN_CONSUMER_FINE_PREFIX"),
     # DeepSeek-V4 admits several attention KV cache groups at once: CSA,
     # indexer, HCA, SWA and the compressor states. Every other model here has
     # exactly one.
@@ -1580,6 +1587,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SHORT_PREFILL_FIRST_TOKENS": env_nonnegative_int(
         "TPU_SHORT_PREFILL_FIRST_TOKENS", 0
     ),
+    # With TPU_SHORT_PREFILL_FIRST_TOKENS: starvation guard. No short prompt
+    # is promoted while a longer prompt (waiting, or in mid-prefill) has been
+    # in the system longer than this many seconds; 0 is off (always promote).
+    "TPU_SHORT_PREFILL_MAX_WAIT_S": env_float("TPU_SHORT_PREFILL_MAX_WAIT_S", 0.0),
     # With TPU_SHORT_PREFILL_FIRST_TOKENS: schedule running decodes before
     # running prefill chunks. vLLM walks `running` in order and a prefill
     # chunk takes the whole remaining token budget, so decodes queued behind
