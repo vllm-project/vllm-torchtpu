@@ -157,15 +157,17 @@ def classify_step(
     ctx_cap: int,
     pads_rows: bool,
     rows_per_req: int = ROWS_PER_REQ,
+    partial: bool = True,
 ) -> Decision:
     """The bucket a step runs the megakernel at, or why it runs stock.
 
     A step is admitted only if it is one chunk with no encoder input, every
     request is a verify request (past its prompt, 1 + its drafts scheduled)
-    with exactly `rows_per_req` rows, its live rows fit a bucket, the runner
-    padded it to that bucket (or the op pads rows itself), and no request's
-    sequence exceeds `ctx_cap`. The checks run in that order and the first
-    that fails names the reason.
+    with exactly `rows_per_req` rows, its live rows fit a bucket, they fill
+    it unless the op takes partial buckets (`partial`), the runner padded it
+    to that bucket (or the op pads rows itself), and no request's sequence
+    exceeds `ctx_cap`. The checks run in that order and the first that fails
+    names the reason.
     """
     if num_chunks != 1:
         return Decision(None, "multi_chunk", f"{num_chunks} chunks")
@@ -203,6 +205,13 @@ def classify_step(
     if not fit:
         return Decision(None, "over_bucket", f"{detail}; buckets {sorted(buckets)}")
     bucket = fit[0]
+    if not partial and rows != bucket:
+        return Decision(
+            None,
+            "partial_bucket",
+            f"{detail}; {rows} of bucket {bucket}'s rows, its program built "
+            "for every request slot live",
+        )
     if not pads_rows and runner_rows != bucket:
         return Decision(
             None,
@@ -1207,6 +1216,11 @@ class RowQuarantined(StepFlagRaised):
 class RowQuarantineDefect(StepFlagRaised):
     """A quarantine bit on no live row of the step: a bit past the rank's
     rows, or on a row at or past the step's live rows."""
+
+
+class NonFiniteExit(StepFlagRaised):
+    """A live row of the step's exit (the hidden states the sampler reads)
+    holds a NaN or an infinity."""
 
 
 def _union_message(bad: list[str], where: str) -> str:

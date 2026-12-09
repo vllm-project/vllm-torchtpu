@@ -4851,3 +4851,148 @@ def test_paddings_under_a_bucket_are_left_out(paddings, buckets, want):
     assert gone == sorted(set(paddings) - set(want))
     # A step of 2 live requests (8 rows) now pads to a bucket the op runs at.
     assert mk_engine.padded_rows(want, 8) in buckets
+
+
+@pytest.mark.parametrize(
+    "live, partial, want",
+    [
+        (4, False, (16, "mk")),
+        (3, False, (None, "partial_bucket")),
+        (3, True, (16, "mk")),
+        (1, False, (None, "partial_bucket")),
+    ],
+)
+def test_a_step_that_leaves_slots_empty_runs_stock_unless_partial(live, partial, want):
+    d = classify(verify(live), buckets=[16], runner_rows=16, partial=partial)
+    assert (d.bucket, d.reason) == want
+
+
+def test_partial_buckets_takes_a_declaration_of_each_buckets_key(tmp_path, monkeypatch):
+    for rows in (16, 32):
+        (tmp_path / f"c{rows}.json").write_text(json.dumps({"rows": rows}))
+    (tmp_path / "c16.partial.json").write_text(
+        json.dumps({"partial_buckets": True, "keys": ["16:aaa"]})
+    )
+    monkeypatch.setattr(
+        mk_engine.envs, "TPU_MK_PROGRAM_CONFIG", str(tmp_path / "c{rows}.json")
+    )
+    monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "16:aaa")
+    assert mk_engine.partial_buckets([16])
+    # another key for the bucket, a bucket without a declaration, no key named
+    monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "16:bbb")
+    assert not mk_engine.partial_buckets([16])
+    monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "16:aaa,32:ccc")
+    assert not mk_engine.partial_buckets([16, 32])
+    monkeypatch.setattr(mk_engine.envs, "TPU_MK_CUT_EXPECT_KEY", "")
+    assert not mk_engine.partial_buckets([16])
+
+
+def test_hbm_phases_record_each_compose_phase_and_restart_the_peaks(monkeypatch):
+    from vllm_torchtpu.worker import hbm_account
+
+    peaks = iter([7, 5, 9])
+    resets = []
+    monkeypatch.setattr(hbm_account, "enabled", lambda: True)
+    monkeypatch.setattr(
+        hbm_account, "allocator_stats", lambda: {"peak_allocated": next(peaks)}
+    )
+    monkeypatch.setattr(hbm_account, "reset_peaks", lambda: resets.append(1))
+    eng = object.__new__(mk_engine.MkEngine)
+    eng.rank, eng.warm = 0, {}
+    for phase in ("stock_warm", "bind", "build"):
+        eng._hbm_phase(phase)
+    assert eng.warm["hbm_phases"] == {
+        "stock_warm": {"peak_allocated": 7},
+        "bind": {"peak_allocated": 5},
+        "build": {"peak_allocated": 9},
+    }
+    assert len(resets) == 3
+    monkeypatch.setattr(hbm_account, "enabled", lambda: False)
+    eng._hbm_phase("compile_warm")
+    assert "compile_warm" not in eng.warm["hbm_phases"] and len(resets) == 3
+
+
+def test_release_device_hold_asks_past_free_and_records_both_sides(monkeypatch):
+    from vllm_torchtpu import utils
+
+    limit = 100 << 30
+    state = {"allocated": 90 << 30, "reserved": 5 << 30}
+    asks, syncs = [], []
+
+    def zeros(shape, dtype, device):
+        n = shape[0] * shape[1]
+        asks.append((n, dtype, device))
+        # the runtime's retry: a defragment unloads the loaded programs
+        state["allocated"] -= state["reserved"]
+        state["reserved"] = 0
+        return torch.empty(0)
+
+    monkeypatch.setattr(
+        torch.accelerator,
+        "memory_stats",
+        lambda: {
+            "allocated_bytes.all.current": state["allocated"],
+            "reserved_bytes.all.current": state["reserved"],
+        },
+    )
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, limit))
+    monkeypatch.setattr(mk_engine.torch, "zeros", zeros)
+    monkeypatch.setattr(utils, "synchronize_tensors", lambda t=None: syncs.append(t))
+    rec = mk_engine.release_device_hold("tpu:0")
+    free = limit - (90 << 30)
+    assert rec["before"] == {"allocated": 90 << 30, "reserved": 5 << 30, "free": free}
+    assert rec["ask"] == free + mk_engine.RELEASE_ASK_OVER
+    n, dtype, device = asks[0]
+    assert n >= rec["ask"] and n - rec["ask"] < 1024
+    assert dtype == torch.uint8 and device == "tpu:0"
+    assert rec["landed"] and len(syncs) == 2
+    assert rec["after"] == {
+        "allocated": 85 << 30,
+        "reserved": 0,
+        "free": free + (5 << 30),
+    }
+
+
+def test_release_device_hold_records_an_ask_that_does_not_land(monkeypatch):
+    from vllm_torchtpu import utils
+
+    monkeypatch.setattr(
+        torch.accelerator,
+        "memory_stats",
+        lambda: {"allocated_bytes.all.current": 10, "reserved_bytes.all.current": 0},
+    )
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, 100))
+
+    def zeros(shape, dtype, device):
+        raise RuntimeError("RESOURCE_EXHAUSTED: Attempting to allocate")
+
+    monkeypatch.setattr(mk_engine.torch, "zeros", zeros)
+    monkeypatch.setattr(utils, "synchronize_tensors", lambda t=None: None)
+    rec = mk_engine.release_device_hold("tpu:0")
+    assert not rec["landed"] and "RESOURCE_EXHAUSTED" in rec["why"]
+    assert rec["after"] == rec["before"] == {"allocated": 10, "reserved": 0, "free": 90}
+
+
+def test_compose_releases_the_device_before_the_bind(monkeypatch):
+    order = []
+    eng = object.__new__(mk_engine.MkEngine)
+    eng.rank, eng.warm = 0, {}
+    monkeypatch.setattr(
+        mk_engine,
+        "release_device_hold",
+        lambda device: order.append("hold") or {"landed": True},
+    )
+    monkeypatch.setattr(
+        eng, "_hbm_phase", lambda phase: order.append(phase), raising=False
+    )
+
+    def bind(runner):
+        order.append("bind")
+        raise StopIteration
+
+    monkeypatch.setattr(eng, "_bind", bind, raising=False)
+    runner = type("R", (), {"device": "tpu:0"})()
+    with pytest.raises(StopIteration):
+        eng._compose(runner, 0.0)
+    assert order == ["stock_warm", "hold", "release", "bind"]
+    assert eng.warm["release"] == {"landed": True}
