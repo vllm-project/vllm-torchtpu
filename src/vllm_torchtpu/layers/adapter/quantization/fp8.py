@@ -399,7 +399,8 @@ def _quantize_and_format_single_moe_weight(
     block_size: int | None,
     activation: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
+    """Quantize a float32 MoE weight tensor to the requant dtype and format it
+    for the GMM kernel.
 
     Handles swigluoai deinterleaving (for w13), 128-alignment padding,
     block alignment validation, quantization, transpose, and scale reshaping.
@@ -498,7 +499,7 @@ def _requantize_expert_chunks(
     else:
         w = torch.cat(weights, dim=0)
         w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
-    if fp4_moe_requant.is_fp4(format_kwargs.get("quant_dtype")):
+    if fp4_moe_requant.is_fp4(format_kwargs["quant_dtype"]):
         w = fp4_moe_requant.unpack_fp4_moe_weight(w)
     return w, w_scale
 
@@ -1072,6 +1073,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             return
 
         self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        if fp4 := fp4_moe_requant.resolve_fp4_dtype(envs.MOE_REQUANTIZE_WEIGHT_DTYPE):
+            # Kernels that cannot run FP4 experts and never fall back refuse
+            # here, before any requantization or weight install: the decision
+            # needs only the settings, not the checkpoint tensors.
+            if self._use_adaptive_fused_moe:
+                fp4_moe_requant.refuse_adaptive_fused_moe(fp4[0])
+            if envs.TPU_USE_ROUTING_MOE:
+                fp4_moe_requant.refuse_routing_moe(fp4[0])
         activation_str = self._set_tpu_activation(layer)
 
         is_fp8_serialized = self.quant_config.is_checkpoint_fp8_serialized
@@ -1140,10 +1149,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         is_fp4 = fp4_moe_requant.is_fp4(layer.w13_weight.dtype)
-        if is_fp4 and self._use_adaptive_fused_moe:
-            fp4_moe_requant.refuse_adaptive_fused_moe(requant_dtype_name)
-        if is_fp4 and envs.TPU_USE_ROUTING_MOE:
-            fp4_moe_requant.refuse_routing_moe(requant_dtype_name)
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,

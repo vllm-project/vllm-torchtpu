@@ -94,7 +94,8 @@ QUANTIZE_ON_LOAD_PREFIXES="self_attn,experts" vllm serve nvidia/Qwen3-30B-A3B-NV
 
 # BF16 checkpoint: routed experts only to FP4 (W4A16, per-channel scales);
 # attention, shared experts and the router stay BF16. Validated on TPU v7x-8;
-# same settings as scripts/vllm/benchmarking/configs/qwen3-30b-a3b-fp4-moe-tp8-ep.sh
+# same quantization settings as
+# scripts/vllm/benchmarking/configs/qwen3-30b-a3b-fp4-moe-tp8-ep.sh
 QUANTIZE_ON_LOAD_PREFIXES="experts" MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 \
   vllm serve Qwen/Qwen3-30B-A3B --tensor-parallel-size 8 --enable-expert-parallel
 ```

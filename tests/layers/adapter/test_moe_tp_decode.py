@@ -320,15 +320,17 @@ def test_refuses_unsupported_activation(harness, activation):
     assert f"activation {activation!r} is not silu" in harness.logs[-1]
 
 
-def test_refuses_fp4_routed_experts(harness):
-    """MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 leaves the FP8 method holding fp4
-    experts, which the FP8-only kernel cannot read."""
+@pytest.mark.parametrize("dtype", [torch.float4_e2m1fn_x2, torch.int8])
+def test_refuses_non_fp8_routed_experts(harness, dtype):
+    """MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 or int8 leaves the FP8 method holding
+    fp4 or int8 experts, which the FP8-only kernel cannot read."""
     model = harness.model({})
     routed = model.layers[0].routed_experts
     e, h, two_i = routed.w13_weight.shape
+    # float4_e2m1fn_x2 packs two values per element along the last axis.
+    n = two_i // 2 if dtype == torch.float4_e2m1fn_x2 else two_i
     routed.w13_weight = torch.nn.Parameter(
-        torch.empty((e, h, two_i // 2), dtype=torch.float4_e2m1fn_x2),
-        requires_grad=False,
+        torch.empty((e, h, n), dtype=dtype), requires_grad=False
     )
     assert moe_tp_decode.arm(model) == 0
     assert not _armed(model.layers[0])

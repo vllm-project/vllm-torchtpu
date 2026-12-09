@@ -200,6 +200,17 @@ def _log_active_chunk_pipeline(collective_kind: str, parallel_size: int) -> None
     )
 
 
+@torch.compiler.assume_constant_result
+def _log_fp4_keeps_bf16_gather(collective_kind: str, parallel_size: int) -> None:
+    """Trace-time note that TPU_MOE_FP8_ALL_GATHER is skipped for this layer."""
+    logger.info_once(
+        "TPU_MOE_FP8_ALL_GATHER=1 is skipped for native fp4 MoE weights (W4A16 "
+        "keeps bf16 activations): the %s all-gather over %d ranks stays bf16.",
+        collective_kind,
+        parallel_size,
+    )
+
+
 def pipelined_fused_moe_gmm(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -289,11 +300,10 @@ def pipelined_fused_moe_gmm(
     # would only round the activations for nothing. Native fp4 weights run
     # W4A16: gmm_wrapper keeps their activations in bf16, because FP8
     # activations lose accuracy there, so their gather stays bf16 too.
-    quantize_ag = (
-        parallel_size > 1
-        and envs.TPU_MOE_FP8_ALL_GATHER
-        and w1.dtype != torch.float4_e2m1fn_x2
-    )
+    fp4_weights = w1.dtype == torch.float4_e2m1fn_x2
+    quantize_ag = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER and not fp4_weights
+    if parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER and fp4_weights:
+        _log_fp4_keeps_bf16_gather(collective_kind, parallel_size)
 
     if num_chunks == 1 or parallel_size == 1:
         if parallel_size > 1:

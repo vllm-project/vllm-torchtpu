@@ -38,7 +38,7 @@ def _fake_fp4_quantizer(calls):
     """Stands in for `quantize_native_fp4_kmajor`: records its input and
     returns tensors of the layout the real op produces."""
 
-    def quantize(w, block, pack=False):
+    def quantize(w, block, pack=True):
         calls.append((tuple(w.shape), w.dtype, block, pack, w.is_contiguous()))
         e, k, n = w.shape
         if pack:
@@ -170,10 +170,12 @@ def test_fp4_online_experts_kmajor_layout(make_fp8_experts, monkeypatch, block):
 @pytest.mark.cpu_test
 def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypatch):
     """The adaptive fused MoE kernel never falls back to GMM and does not serve
-    FP4 on this path, so loading fails instead of silently running GMM."""
+    FP4 on this path, so loading fails instead of silently running GMM, and
+    before any expert is requantized."""
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
     monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")
-    _stub_fp4_ops(monkeypatch)
+    calls = []
+    _stub_fp4_ops(monkeypatch, calls)
     _stub_moe_kernel_setup(monkeypatch)
 
     def no_adaptive(*args, **kwargs):
@@ -186,25 +188,33 @@ def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypa
     layer = make_fp8_experts(
         VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
     )
+    w13_before = layer.w13_weight
     with pytest.raises(ValueError, match="MOE_FUSED_EP_KERNEL_IMPL=adaptive"):
         layer.quant_method.process_weights_after_loading(layer)
+    # Refused before requantization and weight install.
+    assert calls == []
+    assert layer.w13_weight is w13_before and layer.w13_weight.dtype != FP4
 
 
 @pytest.mark.cpu_test
 def test_fp4_online_experts_refuse_routing_moe(make_fp8_experts, monkeypatch):
     """TPU_USE_ROUTING_MOE fails a layer it can't run instead of falling back,
-    and its kernel takes FP8 experts only."""
+    and its kernel takes FP8 experts only: refused before any requant."""
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
     monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
     monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
-    _stub_fp4_ops(monkeypatch)
+    calls = []
+    _stub_fp4_ops(monkeypatch, calls)
     _stub_moe_kernel_setup(monkeypatch)
 
     layer = make_fp8_experts(
         VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
     )
+    w13_before = layer.w13_weight
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE"):
         layer.quant_method.process_weights_after_loading(layer)
+    assert calls == []
+    assert layer.w13_weight is w13_before and layer.w13_weight.dtype != FP4
 
 
 class _FakeMoEConfig:
