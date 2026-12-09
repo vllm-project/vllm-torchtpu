@@ -15,7 +15,9 @@
 table streamed into an SMEM row ring, `_pair_loop` ``rows``) gives the bits
 of the served unpaired decode call, with the served 4-bit levers (max-free,
 MXU mask, K1, K16 defaults), one call over both KV heads and the work-list
-kernel, on tables large enough for the row windows and on small ones."""
+kernel, on tables large enough for the row windows and on small ones; from
+`_PAIR_TABLE_MIN_TOKENS` tokens on the paired calls prefetch the whole table
+instead."""
 
 import jax
 import jax.numpy as jnp
@@ -114,6 +116,8 @@ def _same(ref, got):
         (2, 4, 5, 300, 6, 32),  # odd tile count (singles path), pps 32
         (2, 4, 8, 512, 24, 16),  # mixed 1- and 2-group tiles: carried groups
         # run at the full width (`carry_full_width`, decode) in both calls
+        (2, 4, 16, 512, 12, 16),  # 128 tokens: the whole table in SMEM, no rows
+        (2, 4, 18, 300, 6, 32),  # 144 tokens: 18 tiles a head, sets of 2
     ],
 )
 def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
