@@ -11,11 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RPA v3 attention sinks: the kernel against its reference on TPU.
+"""RPA v3 attention sinks and sliding windows: the kernel against its
+reference on TPU.
 
 A sink is one extra logit per q head with a zero value row (gpt-oss, MiMo-V2).
 The reference concatenates it to every softmax row; the kernel starts each
-query block's online softmax at it.
+query block's online softmax at it. With a sliding window the kernel skips KV
+blocks before each query block's window, but must still write every new token
+to the cache.
 """
 
 import jax
@@ -85,3 +88,47 @@ def test_rpa_v3_sinks_match_reference(
     np.testing.assert_array_equal(np.asarray(got_cache), np.asarray(want_cache))
     # The sinks matter at this scale, so the comparison above can see them.
     assert np.abs(want - np.asarray(without_sink[:tokens], np.float32)).max() > 0.1
+
+
+@pytest.mark.parametrize("default_blocks", [True, False], ids=["default", "small"])
+def test_rpa_v3_window_writes_every_new_token(default_blocks):
+    """A prefill longer than one query block: the cache holds every new token,
+    including those before the last query block's window, which a later
+    request sharing the prefix reads."""
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+    rng = np.random.default_rng(1)
+    num_q_heads, num_kv_heads, head_dim, window = 8, 1, 192, 128
+    q_lens, kv_lens = (1, 900), (700, 1000)
+    tokens = sum(q_lens)
+    pages_per_seq = -(-max(kv_lens) // _PAGE)
+    num_pages = len(q_lens) * pages_per_seq
+    shape = get_kv_cache_shape(num_pages, _PAGE, num_kv_heads, head_dim, jnp.bfloat16)
+
+    def normal(*shape):
+        return jnp.asarray(rng.standard_normal(shape), jnp.bfloat16)
+
+    args = (
+        normal(tokens, num_q_heads, head_dim),
+        normal(tokens, num_kv_heads, head_dim),
+        normal(tokens, num_kv_heads, head_dim),
+        normal(*shape),
+        jnp.asarray(kv_lens, jnp.int32),
+        jnp.asarray(rng.permutation(num_pages).astype(np.int32)),
+        jnp.asarray(np.cumsum((0, *q_lens)), jnp.int32),
+        jnp.asarray((1, 1, 2), jnp.int32),
+        jnp.asarray(rng.standard_normal(num_q_heads), jnp.float32),
+    )
+    kwargs = dict(sm_scale=head_dim**-0.5, sliding_window=window)
+    blocks = {} if default_blocks else dict(m_block_sizes=(64, 32, 32, 16))
+    got, got_cache = jax.jit(lambda *a: ragged_paged_attention(*a, **kwargs, **blocks))(
+        *args
+    )
+    want, want_cache = ref_ragged_paged_attention(*args, **kwargs)
+    np.testing.assert_array_equal(np.asarray(got_cache), np.asarray(want_cache))
+    np.testing.assert_allclose(
+        np.asarray(got[:tokens], np.float32),
+        np.asarray(want[:tokens], np.float32),
+        atol=2e-2,
+        rtol=2e-2,
+    )
