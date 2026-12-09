@@ -49,6 +49,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -729,6 +730,7 @@ def fill(
     pack: int = 1,
     rank: torch.Tensor | None = None,
     trig_rows: int | None = None,
+    read_only: frozenset[str] = frozenset(),
 ) -> dict[str, torch.Tensor]:
     """One rank's step tables and step operands of the program, as torch ops
     on the device, from the adapter's tables (`mk_tables.fill_tables`: the
@@ -743,6 +745,11 @@ def fill(
     `rank` the rank's operand (`rank_operand`), from which the fill takes the
     rank's member and shares, so that the graph is the same on every rank.
     Without it the fill lays one from the spec.
+    `read_only` the operands the module never writes (by its writes record,
+    mk_alias.operand_writes): kinds whose such operands take the same words
+    (the page write tables, the S1b operands, the index destinations) are
+    laid one tensor, one output of the step's front piece where each was an
+    output of its own with a copy.
     The forms are those of the builder's host tables
     (bottomup/compose/decode_mla.py `dsa_tables`, `dsa_share`, `step_trig`,
     `grid_ptab`; bottomup/templates/qsa_step.py `build_dsa`).
@@ -801,11 +808,26 @@ def fill(
             8, [(sl[k] if k in sl else spec[k], x) for k, x in kw.items()], dev
         )
 
+    laid: dict[tuple, Any] = {}
+
+    def once(key: tuple, names: Sequence[str], make: Callable[[], Any]) -> Any:
+        # The words `make` lays for operands `names`, laid once for every set
+        # of read-only operands that takes them under `key`.
+        if not all(n in read_only for n in names):
+            return make()
+        if key not in laid:
+            laid[key] = make()
+        return laid[key]
+
     for p in spec["nl"]:
         for k in ("n", "tok", "row", "ru", "rl", "rr", "iu", "il", "ir"):
             name = f"{p}{k}"
             if name in lens:
-                out[name] = pad(name, tables[f"nl{k}"])
+                out[name] = once(
+                    ("nl", k, lens[name]),
+                    [name],
+                    lambda name=name, k=k: pad(name, tables[f"nl{k}"]),
+                )
     # The own-token patch of the kinds whose page write patches the gathered
     # buffer: its tables, and its counts in words 3-5 of the write's counts.
     nln_patch = None
@@ -1016,20 +1038,31 @@ def fill(
         out[f"{pi_}_trc"] = torch.where(inb, Cp, torch.zeros_like(Cp))
         out[f"{pi_}_trs"] = torch.where(inb, Sp, torch.zeros_like(Sp))
     for d in spec.get("s1b", {}).values():
-        out[d["pt"]], out[d["own"]], out[d["nreq"]] = s1b_operands(
-            ctx, ptab, n_live, member=mem, world=world, il=il, d=d, bounds=bounds
+        out[d["pt"]], out[d["own"]], out[d["nreq"]] = once(
+            ("s1b",)
+            + tuple(
+                sorted((k, v) for k, v in d.items() if k not in ("pt", "own", "nreq"))
+            ),
+            [d["pt"], d["own"], d["nreq"]],
+            lambda d=d: s1b_operands(
+                ctx, ptab, n_live, member=mem, world=world, il=il, d=d, bounds=bounds
+            ),
         )
     for name, d in spec.get("idst", {}).items():
-        out[name] = index_dst(
-            ctx,
-            ptab,
-            n_live,
-            T=T,
-            member=mem,
-            world=world,
-            il=il,
-            rows=d["rows"],
-            cpage=d["cpage"],
+        out[name] = once(
+            ("idst", int(d["rows"]), int(d["cpage"])),
+            [name],
+            lambda d=d: index_dst(
+                ctx,
+                ptab,
+                n_live,
+                T=T,
+                member=mem,
+                world=world,
+                il=il,
+                rows=d["rows"],
+                cpage=d["cpage"],
+            ),
         )
     return out
 
@@ -3917,6 +3950,7 @@ class CutOp(ProgramOp):
             self.cos_sin_pack,
             self.rank_words,
             trig_rows=self.trig_rows,
+            read_only=self.read_only_operands(),
         )
         if self.step_pack is not None:
             dyn[STEP_PACK] = self._step_pack(dyn)
@@ -4093,6 +4127,13 @@ class CutOp(ProgramOp):
         hi = (w & -65536).view(torch.float32)
         out = torch.cat([lo, hi], dim=1).to(torch.bfloat16)
         return torch.narrow(out, 0, 0, rows)
+
+    def read_only_operands(self) -> frozenset[str]:
+        """The operands the module never writes, by the writes the bind's
+        alias check took (mk_alias.bind_check); none before it."""
+        if self.alias_writes is None:
+            return frozenset()
+        return frozenset(r[0] for r in self.roles if r[0] not in self.alias_writes)
 
     def entry_rows(self, backbone, h_full) -> dict[int, torch.Tensor]:
         """The step's input rows by operand position: res the rank's raw rows,
