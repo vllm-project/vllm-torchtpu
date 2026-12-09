@@ -207,8 +207,8 @@ def test_pair_rows_keeps_table_out_of_smem(served):
 )
 def test_pair_tcopy_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
     """``tcopy`` (the table's front copied into SMEM instead of the whole
-    table scalar-prefetched) reads the same pages into the same slots: the
-    served call's bits."""
+    table scalar-prefetched) and ``tiles`` (more tiles a grid step) read the
+    same pages into the same slots: the served call's bits."""
     args = _inputs(
         np.random.default_rng(reqs * 100 + pool), heads, hg, reqs, pages_per_seq, pool
     )
@@ -220,5 +220,5 @@ def test_pair_tcopy_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps)
         return orig(*a, rows=rows, table_copy=table_copy, **k)
 
     served.setattr(msa_attention_lse, "_pair_loop", checked)
-    for opt in ("pair+quad+tcopy",):
+    for opt in ("pair+quad+tcopy", "pair+quad+tcopy+tiles=32"):
         _same(ref, _run(args, pps, served, opt))

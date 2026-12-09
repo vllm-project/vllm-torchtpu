@@ -2534,12 +2534,14 @@ def _attention_call(
     )
 
 
-def _tiles_per_step(num_tiles: int, rows: int = 1, align: int = 1) -> int:
-    """The most tiles (up to `TILES_PER_STEP`) a grid step can take evenly;
+def _tiles_per_step(
+    num_tiles: int, rows: int = 1, align: int = 1, limit: int = TILES_PER_STEP
+) -> int:
+    """The most tiles (up to `limit`) a grid step can take evenly;
     with `align`, only counts whose `rows`-row tiles fill whole `align`-row
     output windows (`_store_unaligned_rows`), or one tile."""
     # Tiles of 2 rows (K19 block_q 2) need 8 a step for 16-row windows.
-    most = max(TILES_PER_STEP, align // rows) if rows < 4 else TILES_PER_STEP
+    most = max(limit, align // rows) if rows < 4 else limit
     return next(
         n
         for n in range(most, 0, -1)
@@ -3203,7 +3205,10 @@ def decode_opt() -> dict:
     ``pair``): paired calls that would scalar-prefetch the whole table copy
     only its words up to their largest page key into SMEM (`_pair_loop`):
     their requests' rows, at its front (DCP 8: the whole table is 256 KiB,
-    ~4 us a call). Empty = off (the defaults)."""
+    ~4 us a call); ``tiles=<n>``: one-call decode batches
+    (`_one_call_heads`) take up to n tiles a grid step (default
+    `TILES_PER_STEP`; each step's pipelined query / output blocks cost ~0.15
+    us at 8-token tiles). Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -3220,6 +3225,8 @@ def decode_opt() -> dict:
             opt["rows"] = int(val) if val else True
         elif key == "tcopy" and not val:
             opt["tcopy"] = True
+        elif key == "tiles" and val.isdigit() and int(val) > 0:
+            opt["tiles"] = int(val)
         elif key == "from" and val.isdigit():
             opt["min_tokens"] = int(val)
         else:
@@ -3243,6 +3250,11 @@ def decode_pair_rows(num_tokens: int) -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``, or
     ``rows=<n>`` with `num_tokens` at most n."""
     return "pair" in _decode_items() and _item_limit("rows", num_tokens, at_least=False)
+
+
+def decode_tiles() -> int:
+    """`TPU_MINIMAX_M3_MSA_DECODE_OPT`'s ``tiles=<n>``, else `TILES_PER_STEP`."""
+    return decode_opt().get("tiles", TILES_PER_STEP)
 
 
 def decode_table_copy() -> bool:
@@ -3783,7 +3795,7 @@ def _one_call_heads(
     per-head call's and the outputs are the same bits."""
     num_heads, step, topk = selected.shape
     tiles = step // block_q
-    tiles_per_step = _tiles_per_step(tiles, block_q, align)
+    tiles_per_step = _tiles_per_step(tiles, block_q, align, decode_tiles())
     keys = selected.reshape(1, num_heads * step, topk)
     offsets = None
     if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
