@@ -871,6 +871,10 @@ class TieredOffloadingManager(OffloadingManager):
                 f"oldest_stored_at={stamp} oldest_age_s={age} "
                 f"load_keys={self._load_keys[c.index]}{slru_s}"
                 f" remote_hits={getattr(self._managers[c.index], '_remote_lookup_hits', 0)}"
+                + "".join(
+                    f" pool_{k}={v}"
+                    for k, v in (getattr(self._managers[c.index], "pool_stats", dict)() or {}).items()
+                )
                 + (
                     f" discarded={self._managers[c.index].excl_stats()['discarded']}"
                     if self.__dict__.get("_excl", False)

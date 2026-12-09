@@ -725,6 +725,36 @@ class RaidenOffloadingManager(OffloadingManager):
         self._held_stored = 0
         self._held_evicted = 0
 
+        # Remote DRAM pool demotion (VLLM_TPU_OFFLOAD_POOL_DEMOTE, on by
+        # default with a global registry and a pool group): Raiden only
+        # demotes inside its own allocation sweep, and this connector frees
+        # host room with evict(), which erases. So before the free host
+        # blocks drop under the low-water mark, the oldest held keys are
+        # written to the pool's store node with save(dst_raiden_id=...) and
+        # evicted locally once the write lands; lookups then find them as
+        # REMOTE through the registry.
+        self._pool_dst = None
+        self._pool_pending: dict[bytes, OffloadKey] = {}
+        self._pool_key_left: dict[OffloadKey, set] = {}
+        self._pool_counts = {"launched": 0, "demoted": 0, "failed": 0, "launch_fail": 0}
+        if (
+            global_registry_address
+            and kv_pool_group
+            and track_held
+            and os.environ.get("VLLM_TPU_OFFLOAD_POOL_DEMOTE", "1") != "0"
+        ):
+            self._pool_dst_args = (kv_pool_group, "0", "kv_cache", 0)
+        else:
+            self._pool_dst_args = None
+        self._pool_low = float(os.environ.get("VLLM_TPU_OFFLOAD_POOL_DEMOTE_LOW", "0.05"))
+        self._pool_batch = int(os.environ.get("VLLM_TPU_OFFLOAD_POOL_DEMOTE_BATCH", "128"))
+        if self._pool_dst_args is not None:
+            self._pool_dst = type(self._raiden_id)(*self._pool_dst_args)
+            logger.info(
+                "TPURaidenOffloadingConnector: pool demotion on: dst %s, low %.3f, batch %d",
+                self._pool_dst_args, self._pool_low, self._pool_batch,
+            )
+
         # Exclusive restore (VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE; off unless
         # set_exclusive_restore): the local sub-hashes of a landed load are
         # evicted from the host pool, deferred to the parent job's verdict
@@ -1377,6 +1407,95 @@ class RaidenOffloadingManager(OffloadingManager):
         counts["demoted_sub_hashes"] += added * self._device_block_size_factor
         return added
 
+    def _pool_free_keys(self, incoming: int) -> int:
+        """Estimated free host keys after ``incoming`` keys land (held,
+        in-flight stores and partial evictions count as used)."""
+        factor = self._device_block_size_factor
+        with self._eviction_lock:
+            num_held = len(self._held)
+            partial = sum(
+                factor - len(lost) for lost in self._evicted_sub_hashes.values()
+            )
+        used = (num_held + len(self._inflight_store_keys) + incoming) * factor + partial
+        return (self._capacity_keys * factor - used) // factor
+
+    def _pool_demote_tick(self, incoming: int) -> int:
+        """Launches remote saves of the oldest held keys so the free host
+        keys stay above the low-water mark. Keys already being demoted count
+        as freed. Returns how many keys were launched."""
+        low = int(self._capacity_keys * self._pool_low)
+        want = low - self._pool_free_keys(incoming) - len(self._pool_key_left)
+        if want <= 0:
+            return 0
+        want = min(want, self._pool_batch)
+        picked: list[OffloadKey] = []
+        with self._eviction_lock:
+            for key in self._held:
+                if len(picked) >= want:
+                    break
+                if key in self._pool_key_left or key in self._inflight_store_keys:
+                    continue
+                if key in self._evicted_sub_hashes:
+                    continue
+                picked.append(key)
+        if not picked:
+            return 0
+        sub_hashes = self._expand_keys(picked)
+        try:
+            ok = self._store.save(sub_hashes, self._pool_dst)
+        except Exception as exc:  # noqa: BLE001 - a pool fault must not stop serving
+            logger.warning("TPURaidenOffloadingConnector: pool save raised: %s", exc)
+            ok = False
+        if not ok:
+            self._pool_counts["launch_fail"] += 1
+            return 0
+        for key in picked:
+            subs = set(self._sub_hashes(key))
+            self._pool_key_left[key] = subs
+            for h in subs:
+                self._pool_pending[h] = key
+        self._pool_counts["launched"] += len(picked)
+        return len(picked)
+
+    def _pool_route(self, done, failed) -> tuple[list, list]:
+        """Takes the pool demotion hashes out of a save poll; evicts each key
+        whose remote write fully landed. Returns the other hashes."""
+        if not self._pool_pending:
+            return done, failed
+        rest_done, rest_failed, finished = [], [], []
+        for h in failed:
+            key = self._pool_pending.pop(h, None)
+            if key is None:
+                rest_failed.append(h)
+                continue
+            left = self._pool_key_left.pop(key, None)
+            if left is not None:
+                self._pool_counts["failed"] += 1
+                for other in left:
+                    self._pool_pending.pop(other, None)
+        for h in done:
+            key = self._pool_pending.pop(h, None)
+            if key is None:
+                rest_done.append(h)
+                continue
+            left = self._pool_key_left.get(key)
+            if left is None:
+                continue
+            left.discard(h)
+            if not left:
+                del self._pool_key_left[key]
+                finished.append(key)
+        if finished:
+            # Not under _eviction_lock: evict fires the eviction callback.
+            self._store.evict(self._expand_keys(finished))
+            self._pool_counts["demoted"] += len(finished)
+        return rest_done, rest_failed
+
+    def pool_stats(self) -> dict[str, int]:
+        if self._pool_dst is None:
+            return {}
+        return dict(self._pool_counts, inflight=len(self._pool_key_left))
+
     def _demote_before_insert(self, keys: list[OffloadKey]) -> int:
         """Before a store of ``keys``: they leave the queue (stored afresh),
         and the oldest demoted keys are evicted until the estimated free host
@@ -1630,6 +1749,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 self._evicted_sub_hashes.pop(key, None)
         if self._demoted is not None:
             self._demote_before_insert(keys)
+        if self._pool_dst is not None:
+            self._pool_demote_tick(len(keys))
         sub_hashes = self._expand_keys(keys)
         device_ids = self._expand_device_blocks(device_block_ids)
         slices = [
@@ -2009,7 +2130,7 @@ class RaidenOffloadingManager(OffloadingManager):
         return len(unloadable)
 
     def _poll_once(self) -> None:
-        if not self._admissions:
+        if not self._admissions and not self._pool_pending:
             return
         has_stores = any(
             admission.op == AdmissionOp.STORE for admission in self._admissions.values()
@@ -2031,13 +2152,14 @@ class RaidenOffloadingManager(OffloadingManager):
             for admission in self._admissions.values()
         )
         results: list[tuple[list[bytes], list[bytes]]] = []
-        if has_stores:
+        if has_stores or self._pool_pending:
             # Save polls carry two extra lists that annotate why a REMOTE save
             # failed; a hash in either is already in `failed`, and both are
             # empty for the local saves this connector issues.
             done, failed, _pending, _existing, _unregistered = (
                 self._store.poll_save_status()
             )
+            done, failed = self._pool_route(done, failed)
             results.append((done, failed))
         if has_loads:
             done, failed, _pending = self._store.poll_load_status()
