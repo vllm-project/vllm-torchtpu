@@ -391,6 +391,7 @@ def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
         "local_blocks",
         "dcp",
         "block_rows",
+        "scores_in_hbm",
         "interpret",
     ),
 )
@@ -406,12 +407,15 @@ def local_candidates(
     dcp: int,
     block_rows: int = msa_select.DEFAULT_BLOCK_ROWS,
     live_rows: jax.Array | None = None,
+    scores_in_hbm: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
 
     With `live_rows` (a traced count), only the row blocks holding rows
     ``[0, live_rows)`` are picked; the other rows' results are unset.
+    `scores_in_hbm`: the scores stay in HBM, so XLA does not copy a whole
+    table that fits VMEM in ahead of a call that reads its live rows only.
 
     ``scores [T, 1, P]`` are this rank's block scores (column ``c`` is global
     block ``c * dcp + rank``), or ``[P, T]`` transposed (the large tiles'
@@ -437,6 +441,8 @@ def local_candidates(
     s = scores if pretransposed else scores[:, 0]
     if pad and (live_rows is None or num_tokens < block_rows):
         s = jnp.pad(s, ((0, 0), (0, pad)) if pretransposed else ((0, pad), (0, 0)))
+    if scores_in_hbm and not interpret:
+        s = pltpu.with_memory_space_constraint(s, pltpu.HBM)
     # Without `live_rows` every row block runs, so a last block past the
     # scores always reads past them: in the c48 decode twin (384 tokens, DCP 2,
     # 4-bit) that halted every chip at warmup (j-433e936a). A class's grid
@@ -1541,9 +1547,13 @@ def _class_candidates(
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
     picks, cols = [], []
-    for scored, block_q, transposed, group in (
-        (plan.small(), plan.small_block_q, not plan.token_major, None),
-        (plan.large(), plan.large_block_q, True, scheduling_group_id),
+    # The small class's scores (decode-sized requests; a static worst-case
+    # table, 20 MiB at 8K tokens) stay in HBM: XLA otherwise copies the whole
+    # table into VMEM ahead of a pick that reads its live tiles only, none in
+    # most prefill steps.
+    for scored, block_q, transposed, group, in_hbm in (
+        (plan.small(), plan.small_block_q, not plan.token_major, None, True),
+        (plan.large(), plan.large_block_q, True, scheduling_group_id, False),
     ):
         # A column's query row sits at offset o of its request's folded rows,
         # token o // G of it: position = len - q_len + o // G. Tile rows
@@ -1569,6 +1579,7 @@ def _class_candidates(
                 scores if transposed else scores[:, None, :],
                 col_pos,
                 live_rows=scored.num_tiles * block_q,
+                scores_in_hbm=in_hbm,
                 **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
             )
         # A token's G rows are consecutive in every tile (tiles start at
