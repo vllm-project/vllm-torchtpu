@@ -204,26 +204,33 @@ def resolve_tpu_type(
     return (fetch_metadata() or "").strip() or None
 
 
-def list_vfio_tpu_compute_functions() -> list[tuple[int, str]]:
-    """The (VFIO group, PCI address) of each accessible TPU compute group.
+def list_vfio_tpu_compute_functions() -> tuple[list[tuple[int, str]], list[int]]:
+    """The accessible TPU compute VFIO groups, and the unreadable ones.
 
-    These are the groups ``count_vfio_tpu_chips`` counts as TPU compute
-    devices, by the same rule, in group number order. Empty when there is none,
-    including the hosts where that count falls back to the number of accessible
-    VFIO groups.
+    The first list is the (VFIO group, PCI address) of each group
+    ``count_vfio_tpu_chips`` counts as a TPU compute device, by the same rule,
+    in group number order. It is empty when there is none, including the hosts
+    where that count falls back to the number of accessible VFIO groups.
+
+    The second list is the accessible groups whose sysfs entry cannot be read.
+    Any of them may be a TPU compute group, so the first list is known to be
+    complete only when the second is empty.
     """
     try:
         vfio_entries = os.listdir("/dev/vfio")
     except OSError:
-        return []
+        return [], []
     functions: list[tuple[int, str]] = []
+    unreadable: list[int] = []
     for group in sorted(int(entry) for entry in vfio_entries if entry.isdigit()):
         if not _is_accessible_vfio_char_device(group):
             continue
         kind, _, bdf = _classify_sysfs_iommu_group_function(group)
-        if kind in _TPU_COMPUTE_KINDS and bdf is not None:
+        if kind is _VfioGroupKind.SYSFS_UNREADABLE:
+            unreadable.append(group)
+        elif kind in _TPU_COMPUTE_KINDS and bdf is not None:
             functions.append((group, bdf))
-    return functions
+    return functions, unreadable
 
 
 def count_vfio_tpu_chips() -> int:

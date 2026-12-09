@@ -294,13 +294,14 @@ def test_compute_functions_are_the_groups_get_num_chips_counts(monkeypatch):
         access_fn=lambda s, _: s != "/dev/vfio/4",
     )
 
-    functions = tpu_vfio.list_vfio_tpu_compute_functions()
+    functions, unreadable = tpu_vfio.list_vfio_tpu_compute_functions()
 
     assert functions == [
         (0, "0000:00:00.0"),
         (2, "0000:00:02.0"),
         (10, "0000:00:0a.0"),
     ]
+    assert unreadable == []
     assert tpu_info.get_num_chips() == len(functions)
     assert [chip["group"] for chip in tpu_info.scan_chips()] == ["0", "10", "2"]
 
@@ -327,19 +328,36 @@ def test_compute_functions_exclude_sriov_pf_and_mgmt_vf(monkeypatch):
         ),
     )
 
-    functions = tpu_vfio.list_vfio_tpu_compute_functions()
+    functions, unreadable = tpu_vfio.list_vfio_tpu_compute_functions()
 
     assert functions == [(1, "0000:10:00.1"), (2, "0000:10:00.2")]
+    assert unreadable == []
     assert tpu_info.get_num_chips() == len(functions)
 
 
-def test_compute_functions_are_empty_where_the_count_falls_back(monkeypatch):
-    """Unreadable sysfs: the count is of accessible groups, none known as TPU."""
+def test_compute_functions_report_the_groups_sysfs_hides(monkeypatch):
+    """A group whose sysfs entry cannot be read may be a chip, so it is
+    reported, and the chips are not indexed without it."""
     monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
 
     def _unreadable(path):
         raise PermissionError(13, "Permission denied", path)
 
+    # One group of a v6e host: its vendor file cannot be read.
+    open_ids = _open_pci_ids_by_group(dict.fromkeys(range(8), _V6E_PCI_IDS))
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=[str(g) for g in range(8)],
+        iommu_devices_fn=lambda s: [f"0000:00:{_group_of(s):02x}.0"],
+        open_sysfs_fn=lambda s: _unreadable(s) if _group_of(s) == 2 else open_ids(s),
+    )
+    functions, unreadable = tpu_vfio.list_vfio_tpu_compute_functions()
+    assert [group for group, _ in functions] == [0, 1, 3, 4, 5, 6, 7]
+    assert unreadable == [2]
+    with pytest.raises(tpu_info.ChipScanError, match=r"1 VFIO group\(s\) \(2\)"):
+        tpu_info.scan_chips()
+
+    # Every group: the count falls back to the accessible groups.
     _patch_vfio_fs(
         monkeypatch,
         vfio_entries=["0", "1"],
@@ -347,15 +365,19 @@ def test_compute_functions_are_empty_where_the_count_falls_back(monkeypatch):
         open_sysfs_fn=_unreadable,
     )
     assert tpu_info.get_num_chips() == 2
-    assert tpu_vfio.list_vfio_tpu_compute_functions() == []
+    assert tpu_vfio.list_vfio_tpu_compute_functions() == ([], [0, 1])
+    with pytest.raises(tpu_info.ChipScanError):
+        tpu_info.scan_chips()
 
+    # No /dev/vfio at all: nothing to report.
     _patch_vfio_fs(
         monkeypatch,
         vfio_entries=None,
         iommu_devices_fn=_unreadable,
         open_sysfs_fn=_unreadable,
     )
-    assert tpu_vfio.list_vfio_tpu_compute_functions() == []
+    assert tpu_vfio.list_vfio_tpu_compute_functions() == ([], [])
+    assert tpu_info.scan_chips() == []
 
 
 class _FailOnUse:

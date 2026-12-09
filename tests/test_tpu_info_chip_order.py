@@ -52,10 +52,14 @@ def chip_version(monkeypatch):
     return set_version
 
 
-def _host(monkeypatch, functions):
-    """A host whose TPU compute VFIO groups are `functions`: (group, bdf) pairs."""
+def _host(monkeypatch, functions, unreadable=()):
+    """A host whose TPU compute VFIO groups are `functions`, (group, bdf) pairs,
+    and whose `unreadable` groups have no readable sysfs entry."""
+    functions = list(functions)
     monkeypatch.setattr(
-        tpu_info, "list_vfio_tpu_compute_functions", lambda: list(functions)
+        tpu_info,
+        "list_vfio_tpu_compute_functions",
+        lambda: (list(functions), list(unreadable)),
     )
 
 
@@ -167,20 +171,60 @@ def test_only_v6e_takes_the_pci_order(chip_version, version):
 
 
 def test_an_index_order_that_is_the_pci_order_changes_nothing():
-    assert pci_ordered_device(local_rank=1, local_world_size=4, order=(0, 1, 2, 3)) is (
-        None
+    # Part of the host (4 of 8 chips), so only the order itself keeps chip r.
+    order = tuple(range(8))
+
+    assert pci_ordered_device(local_rank=1, local_world_size=4, order=order) is None
+
+
+def _warnings(monkeypatch):
+    """The warnings tpu_info logs from here on."""
+    messages = []
+    monkeypatch.setattr(
+        tpu_info.logger,
+        "warning",
+        lambda message, *args, **kwargs: messages.append(message % args),
     )
+    return messages
 
 
 def test_a_host_whose_chips_cannot_be_ordered_changes_nothing(monkeypatch):
     _host(monkeypatch, [(0, "0000:00:04.0"), (1, "not-a-bdf")])
     monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+    messages = _warnings(monkeypatch)
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:
         assert tpu_info.get_ordered_chip_ids() is None
         assert pci_ordered_device(local_rank=0, local_world_size=4) is None
     finally:
         tpu_info.get_ordered_chip_ids.cache_clear()
+    assert len(messages) == 1 and "'not-a-bdf' is not a PCI address" in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("readable", "unreadable"),
+    [
+        # One group: the chips after it would each move up one index.
+        pytest.param([g for g in range(8) if g != 2], [2], id="one_group"),
+        # Every group: nothing is known to be a chip.
+        pytest.param([], list(range(8)), id="every_group"),
+    ],
+)
+def test_an_unreadable_group_keeps_the_index_order_and_warns(
+    monkeypatch, readable, unreadable
+):
+    _host(monkeypatch, [(g, _V6E_8T[g]) for g in readable], unreadable)
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+    messages = _warnings(monkeypatch)
+    tpu_info.get_ordered_chip_ids.cache_clear()
+    try:
+        assert tpu_info.get_ordered_chip_ids() is None
+        assert pci_ordered_device(local_rank=0, local_world_size=4) is None
+    finally:
+        tpu_info.get_ordered_chip_ids.cache_clear()
+    assert len(messages) == 1
+    assert f"{len(unreadable)} VFIO group(s)" in messages[0]
+    assert f"{len(readable)} other group(s)" in messages[0]
 
 
 def test_this_hosts_chips_are_scanned_into_the_pci_order(monkeypatch):
