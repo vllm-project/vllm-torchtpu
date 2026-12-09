@@ -1368,6 +1368,7 @@ def _class_candidates(
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
+
     def class_picks(scored, block_q, transposed, group, in_hbm, tail_rows=0):
         """A class's packed picks ``[R / G (+ tail_rows), G * 2 * topk]``
         (rows past its live tiles unset) and each token's row in them."""
@@ -1433,8 +1434,7 @@ def _class_candidates(
 
     # The small class's scores (decode-sized requests; a static worst-case
     # table, 20 MiB at 8K tokens) stay in HBM: XLA otherwise copies the whole
-    # table into VMEM ahead of a pick that reads its live tiles only, none in
-    # most prefill steps.
+    # table into VMEM ahead of a pick that reads its live tiles only.
     def small_picks():
         return class_picks(
             plan.small(), plan.small_block_q, not plan.token_major, None, True
@@ -1446,13 +1446,28 @@ def _class_candidates(
     if msa_fp4.k29_glue("nocat"):
         # TPU_MINIMAX_M3_K29_GLUE "nocat": each class's picks gathered from
         # its own array and selected (the concatenate copied every class's
-        # padded picks, f32 [93184, 32] at 8K tokens: 23 us a layer).
+        # padded picks, f32 [93184, 32] at 8K tokens: 23 us a layer). The
+        # default below has no concatenate either and skips an empty small
+        # class; "nocat" scores it unconditionally.
         small_rows, small_col = small_picks()
         large_rows, large_col = class_picks(
             plan.large(), plan.large_block_q, True, scheduling_group_id, False
         )
         return jnp.where(large[:, None], large_rows[large_col], small_rows[small_col])
-    small_rows, small_col = small_picks()
+    # Most prefill steps hold no small request: the small class is scored,
+    # picked and packed under a cond (its kernels and glue for zero rows cost
+    # ~8.5 us a layer of 8K-token steps), else its rows are zeros that no
+    # token reads. The cond's empty branch takes its shapes from a trace of
+    # the class (trace time only).
+    small_shape = jax.eval_shape(small_picks)
+    has_small = jnp.any(
+        (jnp.arange(max_num_seqs) < num_seqs) & ~plan.is_large & (q_lens > 0)
+    )
+    small_rows, small_col = jax.lax.cond(
+        has_small,
+        small_picks,
+        lambda: tuple(jnp.zeros(x.shape, x.dtype) for x in small_shape),
+    )
     # The large class's packed picks, with the small class's rows after them
     # in place: one table for the gather, no concatenate.
     num_small = small_rows.shape[0]

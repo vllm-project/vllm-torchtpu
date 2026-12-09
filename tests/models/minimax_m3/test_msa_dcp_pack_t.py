@@ -13,8 +13,9 @@
 # limitations under the License.
 """(CPU, interpret) the prefill candidate glue of `msa_dcp._class_candidates`:
 the Pallas pack of the transposed picks, bit for bit against XLA's
-transpose + `pack_candidates`, and a whole prefill step's packed candidates
-against the XLA packing."""
+transpose + `pack_candidates`, a whole prefill step's packed candidates
+against the XLA packing, and the small tile class under its cond against the
+unconditional form."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -29,7 +30,9 @@ def test_pack_candidates_t_matches_xla(rows, live):
     rng = np.random.default_rng(rows + live)
     s = jnp.asarray(rng.standard_normal((topk, rows)), jnp.float32)
     b = jnp.asarray(rng.integers(-1, 8192, (topk, rows)), jnp.int32)
-    got = msa_dcp.pack_candidates_t(s, b, jnp.int32(live), tail_rows=tail, interpret=True)
+    got = msa_dcp.pack_candidates_t(
+        s, b, jnp.int32(live), tail_rows=tail, interpret=True
+    )
     assert got.shape == (rows // 4 + tail, 128)
     ref = msa_dcp.pack_candidates(s.T, b.T).reshape(-1, 128)
     # Only the row blocks holding the live rows are written.
@@ -67,11 +70,15 @@ def _step(dcp, q_lens, rng):
     cu = np.full(max_seqs + 1, t, np.int32)
     cu[: reqs + 1] = np.concatenate([[0], np.cumsum(q_lens)])
     dist = np.array([0, 0, reqs], np.int32)
-    kv = jnp.asarray(rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8))
+    kv = jnp.asarray(
+        rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8)
+    )
     nib = rng.integers(0, 16, (num_pages, page, d), np.uint8)
     scale = rng.uniform(0.05, 0.2, (num_pages, page)).astype(np.float32)
     idx = msa_fp4.pack_rows(jnp.asarray(nib), jnp.asarray(scale))
-    sc = jnp.asarray(rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32)
+    sc = jnp.asarray(
+        rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32
+    )
     iq = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
     k = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
     ik = jnp.asarray(rng.standard_normal((t, d)), jnp.bfloat16)
@@ -113,3 +120,16 @@ def test_class_candidates_pack_matches_xla(monkeypatch, dcp, q_lens):
     monkeypatch.setattr(msa_dcp, "pack_candidates_t", lambda *a, **kw: None)
     ref = run()
     np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
+
+
+@pytest.mark.parametrize("q_lens", [[300, 200, 140], [300, 9, 140, 3]])
+def test_small_class_cond_matches_unconditional(monkeypatch, q_lens):
+    """The small tile class runs under a cond (skipped in a step with no
+    small request); "nocat" scores it unconditionally."""
+    rng = np.random.default_rng(len(q_lens))
+    _, _, run = _step(4, q_lens, rng)
+    outs = []
+    for spec in ("", "nocat"):
+        monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", spec)
+        outs.append(run())
+    np.testing.assert_array_equal(outs[0].view(np.uint32), outs[1].view(np.uint32))
