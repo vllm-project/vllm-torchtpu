@@ -629,3 +629,13 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         super().load_weights(self._rename_checkpoint_weights(weights))
+
+    def process_weights_after_loading(self) -> None:
+        """Model-level post-load hook, as the target's: with
+        TPU_MINIMAX_M3_NORM_WEIGHT_HOIST the draft's Gemma RMSNorm ``1 + w``
+        weights (layer, q/k, hidden and final norms) are computed once, not in
+        every draft forward (served j-6036a4c3 b20: ~8 us per decode step)."""
+        if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
+            from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+            norm_hoist.hoist(self.model)
