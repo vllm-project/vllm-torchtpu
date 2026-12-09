@@ -66,6 +66,9 @@ PATCHES = (
         _ACTIVE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
+    # Workers hash ModelConfig with the renderer pool size the
+    # VLLM_TPU_RENDERER_NUM_WORKERS override replaced; a no-op while it is 0.
+    Patch("vllm_torchtpu.renderer_workers:patch_model_config_hash", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
     # After the PiecewiseBackend patch: records the calls it makes.

@@ -27,6 +27,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.renderer_workers import apply_renderer_num_workers
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -839,6 +840,7 @@ class TpuPlatform(Platform):
             )
 
         model_config = vllm_config.model_config
+        apply_renderer_num_workers(model_config)
 
         if model_config is not None and model_config.dtype in (
             torch.float16,
