@@ -39,9 +39,10 @@ CAPTURE_KEY = "ernie55_capture"
 # The TPU quant config of DeepSeek-V4's checkpoint format (block-FP8 linears,
 # MXFP4 or FP8 routed experts by `expert_dtype`), which ERNIE 5.5 shares.
 _DSV4_QUANT_METHOD = "deepseek_v4_fp8"
-# VllmDeepseekV4Fp8Config.KEEP_EXPERT_BLOCKS_KEY (not imported: this module
-# loads at plugin registration, before JAX may be imported).
+# VllmDeepseekV4Fp8Config.KEEP_{EXPERT,LINEAR}_BLOCKS_KEY (not imported: this
+# module loads at plugin registration, before JAX may be imported).
 _KEEP_EXPERT_BLOCKS_KEY = "tpu_keep_expert_checkpoint_blocks"
+_KEEP_LINEAR_BLOCKS_KEY = "tpu_keep_linear_checkpoint_blocks"
 
 
 class TPUErnie55Config(VerifyAndUpdateConfig):
@@ -127,9 +128,11 @@ def _serve_with_dsv4_quant_config(model_config) -> None:
     hf_config.quantization_config = {
         **quant,
         "quant_method": _DSV4_QUANT_METHOD,
-        # The experts were trained quantization-aware at the checkpoint's
-        # MXFP4 blocks; requantizing them to coarser blocks costs ~3x the
-        # checkpoint's own error (float64 parity of routed experts).
+        # The model was trained quantization-aware at the checkpoint's blocks
+        # (MXFP4 experts, 128x128 FP8 linears); requantizing the experts to
+        # coarser blocks costs ~3x the checkpoint's own error and the linears
+        # per channel exceed it in max-abs (float64 parity).
         _KEEP_EXPERT_BLOCKS_KEY: True,
+        _KEEP_LINEAR_BLOCKS_KEY: True,
     }
     model_config.quantization = _DSV4_QUANT_METHOD

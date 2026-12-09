@@ -312,7 +312,40 @@ def test_config_hook_serves_fp8_mxfp4_with_dsv4_quant_config():
         VllmDeepseekV4Fp8Config,
     )
 
-    key = VllmDeepseekV4Fp8Config.KEEP_EXPERT_BLOCKS_KEY
-    assert hf_config.quantization_config[key] is True
+    for key in (
+        VllmDeepseekV4Fp8Config.KEEP_EXPERT_BLOCKS_KEY,
+        VllmDeepseekV4Fp8Config.KEEP_LINEAR_BLOCKS_KEY,
+    ):
+        assert hf_config.quantization_config[key] is True
     quant_config = VllmDeepseekV4Fp8Config.from_config(hf_config.quantization_config)
     assert quant_config.keep_expert_checkpoint_blocks
+    assert quant_config.keep_linear_checkpoint_blocks
+
+
+def test_hca_inverse_rope_undoes_interleaved_rope():
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.ernie55.hca import Ernie55HCAAttention
+
+    torch.manual_seed(3)
+    tokens, heads, head_dim, rope_dim = 5, 2, 16, 8
+    angles = torch.rand(32, rope_dim // 2) * 6
+    cache = torch.cat([angles.cos(), angles.sin()], dim=-1)
+    attn = Ernie55HCAAttention.__new__(Ernie55HCAAttention)
+    object.__setattr__(attn, "rotary_emb", SimpleNamespace(cos_sin_cache=cache))
+    positions = torch.tensor([0, 3, 7, 7, 31])
+    o = torch.randn(tokens, heads, head_dim)
+    # Forward interleaved (GPT-J) RoPE on the trailing rope_dim channels.
+    cos, sin = (t[:, None, :] for t in cache[positions].chunk(2, dim=-1))
+    pe = o[..., -rope_dim:].unflatten(-1, (rope_dim // 2, 2))
+    even, odd = pe[..., 0], pe[..., 1]
+    roped = torch.cat(
+        [
+            o[..., :-rope_dim],
+            torch.stack([even * cos - odd * sin, odd * cos + even * sin], -1).flatten(
+                -2
+            ),
+        ],
+        dim=-1,
+    )
+    torch.testing.assert_close(attn._inverse_rope(roped, positions), o)
