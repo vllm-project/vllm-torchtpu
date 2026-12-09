@@ -300,6 +300,7 @@ ignore-missing-imports = [
     "tqdm", "tqdm.*",
     "transformers", "transformers.*",
     "vllm", "vllm.*",
+    "zmq", "zmq.*",
 ]
 
 [tool.setuptools]
