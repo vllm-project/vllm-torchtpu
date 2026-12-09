@@ -809,6 +809,22 @@ def meta_not_live(
 # lowest expert ids, so the ranks that hold none of them write zero counts and
 # the counters' liveness (L711) would name the counters, not the rows.
 ALL_ROWS_NONFINITE = "all_rows_nonfinite"
+# The refusal class of a program step whose meta fill-over lane is not 0
+# (``StepWatch.fill_over``): the step's device fill met a table limit on a
+# step the engine let enter, where the fill alone read 0 on the same inputs
+# before entry.
+FILL_OVER = "fill_over"
+# A shadow step's device fill alone against the host builder (Flash Ruling 211
+# L974 (B)): equal, different, or its overflow word set.
+FILL_OUTCOMES = ("equal", "different", "over")
+
+
+def over_bits(word: int, bits: dict[str, int]) -> list[str]:
+    """The limits a fill-over word names (``bits`` {limit: bit}), with any bit
+    no limit names as its value."""
+    names = [n for n, b in bits.items() if word & b]
+    rest = word & ~sum(bits.values())
+    return names + ([f"unnamed bits {rest:#x}"] if rest else [])
 
 
 def all_rows_nonfinite(v, live: int, rows: np.ndarray | None = None) -> bool:
@@ -952,6 +968,10 @@ class StepWatch:
     # (lane, value) of the program's liveness marker in its meta words; None
     # reads the lower bound of lanes 0 and 1 instead.
     marker: tuple[int, int] | None = None
+    # (lane, {limit: bit}) of the program's fill-over word in its meta words:
+    # not 0 disarms (``FILL_OVER``); None reads no such lane.
+    fill_over: tuple[int, dict[str, int]] | None = None
+    fill_over_steps: int = 0
     # The timeout lane at the last step read, None before one.
     last_timeout: int | None = None
     # A serving shadow step's dry run over its wall-time bound (Flash Ruling
@@ -1017,6 +1037,9 @@ class StepWatch:
         default_factory=lambda: {"warmup": 0, "serving": 0}
     )
     both_names: dict = dataclasses.field(default_factory=dict)
+    # Shadow steps by their device fill's compare (``FILL_OUTCOMES``), by
+    # phase; empty for a program without a device fill.
+    fill_steps: dict = dataclasses.field(default_factory=dict)
     # Gate 3's columns summed over the shadow steps without a plant, by phase
     # (``gate3_counts``).
     gate3: dict = dataclasses.field(
@@ -1095,6 +1118,11 @@ class StepWatch:
                 if name in kept or len(kept) < INPUT_NAMES_KEPT:
                     kept[name] = kept.get(name, 0) + 1
 
+    def count_fill(self, phase: str, outcome: str) -> None:
+        """Counts a shadow step's device fill compare (``FILL_OUTCOMES``)."""
+        got = self.fill_steps.setdefault(phase, dict.fromkeys(FILL_OUTCOMES, 0))
+        got[outcome] += 1
+
     def count_gate3(self, phase: str, counts: dict[str, int]) -> None:
         """Adds a shadow step's gate 3 columns (``gate3_counts``)."""
         for c in GATE3_COLUMNS:
@@ -1116,6 +1144,12 @@ class StepWatch:
                 f"{self.excluded_steps[phase]} judged with requests left out, "
                 f"{self.invalid_rows[phase]} live rows with a non-finite entry "
                 "stream"
+            )
+        for phase, got in self.fill_steps.items():
+            parts.append(
+                f"fill {phase} (the device fill alone against the host builder at "
+                "the true context): "
+                + ", ".join(f"{k} {got[k]}" for k in FILL_OUTCOMES)
             )
         for what, names in (
             ("left out", self.excluded_names),
@@ -1190,6 +1224,24 @@ class StepWatch:
                     f"{overflow} (most entries, most sorted rows, list1 tile overflow "
                     f"OR; lane 2 refuses nothing){note}"
                 )
+                if self.fill_over is not None:
+                    lane, bits = self.fill_over
+                    over = int(words[lane])
+                    lines[-1] += f"; fill-over lane {lane} = {over}"
+                    if over:
+                        named = over_bits(over, bits)
+                        self.fill_over_steps += 1
+                        self._saw(
+                            f"fill over at {phase} step {step}: meta[{lane}] = {over} "
+                            f"({', '.join(named)})",
+                            FILL_OVER,
+                        )
+                        lines.append(
+                            f"FILL OVER {phase} step {step}: meta[{lane}] = {over} "
+                            f"({', '.join(named)}): the step's device fill met a "
+                            "table limit on a step the engine let enter; the program "
+                            "is disarmed for the rest of the run"
+                        )
                 if self.timeout_lane is not None:
                     self.last_timeout = int(words[self.timeout_lane])
                 if self.timeout_lane is not None and self.last_timeout:

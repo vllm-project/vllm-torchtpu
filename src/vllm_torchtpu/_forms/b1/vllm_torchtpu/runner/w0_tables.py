@@ -46,6 +46,10 @@ the program takes ``gdn_page`` layer-major and every table padded with
 zeros to its operand's length (``fit``). ``ordered`` refuses a table nobody
 filled. Operands the program's host builder fills (``HostPack``) travel
 packed in one uploaded int32 operand a step, sliced inside the step model.
+
+A program that fills its QSA tables on the device takes the QSA owners'
+block tables from the forward context instead (``OwnerTables.on_device``),
+with ``ctx`` above as each slot's context before the step.
 """
 
 from __future__ import annotations
@@ -85,25 +89,40 @@ def fill_tables(
     runner's slot-indexed ``mamba_slot_read_offsets``. A layer's read offset
     of request ``s`` is ``read_offsets[page]`` at its page, as the stock GDN
     kernel reads it."""
-    live = live_count(valid_tokens, window)
+    out = live_tables(context_lens, valid_tokens, window, requests)
+    live = out["live"]
     req = torch.arange(requests, dtype=torch.int32, device=live.device)
     keep = req < live
     pages = torch.stack([s[:requests].to(torch.int32) for s in gdn_state_indices])
     pages = torch.where(keep[None, :], pages, 0)
     read = read_offsets.to(torch.int32)[pages.reshape(-1).long()].reshape(pages.shape)
     read = torch.where(keep[None, :], read, 0)
-    ctx = torch.where(keep, context_lens[:requests].to(torch.int32), 0)
     tiles = (live + rpt - 1) // rpt
+    out.update(
+        {
+            "positions": positions.to(torch.int32),
+            "gdn_page": pages,
+            "gdn_read": read,
+            "gdn_unf": read[0],
+            "gdn_nreq": live,
+            "gdn_req0": torch.zeros_like(live),
+            "gdn_ntiles": (tiles + period - 1) // period * period,
+        }
+    )
+    return out
+
+
+def live_tables(
+    context_lens: torch.Tensor, valid_tokens: torch.Tensor, window: int, requests: int
+) -> dict[str, torch.Tensor]:
+    """The tables above that read only the live count and the contexts:
+    ``live``, ``ctx`` (0 past the live count), ``live_rows``, ``live_rows_d``."""
+    live = live_count(valid_tokens, window)
+    req = torch.arange(requests, dtype=torch.int32, device=live.device)
+    ctx = torch.where(req < live, context_lens[:requests].to(torch.int32), 0)
     return {
         "live": live,
         "ctx": ctx,
-        "positions": positions.to(torch.int32),
-        "gdn_page": pages,
-        "gdn_read": read,
-        "gdn_unf": read[0],
-        "gdn_nreq": live,
-        "gdn_req0": torch.zeros_like(live),
-        "gdn_ntiles": (tiles + period - 1) // period * period,
         "live_rows": live * window,
         "live_rows_d": live,
     }
@@ -283,6 +302,45 @@ class OwnerTables:
             "pair_tables": stack(self.pairs),
             "key_tables": stack(self.groups),
             "ring_tables": stack(self.rings),
+        }
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Every owner's metadata name: the pairs, the groups, the rings."""
+        return (*self.pairs, *self.groups, *self.rings)
+
+    def tensors(self, md: dict) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        """{owner: (its flat block table, its seq lens)} from the forward
+        context's metadata ``md``, for ``on_device``."""
+        return {n: (md[n].block_tables, md[n].seq_lens) for n in self.names}
+
+    def on_device(
+        self, tabs: dict, requests: int, widths: dict[str, int]
+    ) -> dict[str, torch.Tensor]:
+        """One step's tables on the device as a program's device fill takes
+        them, int32 [owners, ``requests``, width] by kind ("pairs", "keys",
+        "rings"; the kinds ``widths`` names), from ``tabs`` (``tensors``): each
+        owner's request rows of its flat block table (``read``'s layout, one
+        row a seq lens entry), cut or padded with zeros to ``requests`` rows
+        and the kind's width in ``widths`` (1 for a raw ring: its state slot,
+        entry 0). Traced inside the step model; nothing is read on the host."""
+
+        def rows_of(n, width):
+            table, seq_lens = tabs[n]
+            t = table.reshape(seq_lens.shape[0], -1)[:requests, :width]
+            t = t.to(torch.int32)
+            return torch.nn.functional.pad(
+                t, (0, width - t.shape[1], 0, requests - t.shape[0])
+            )
+
+        return {
+            kind: torch.stack([rows_of(n, int(widths[kind])) for n in names])
+            for kind, names in (
+                ("pairs", self.pairs),
+                ("keys", self.groups),
+                ("rings", self.rings),
+            )
+            if kind in widths
         }
 
 

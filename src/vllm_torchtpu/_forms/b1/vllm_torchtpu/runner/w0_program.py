@@ -45,6 +45,20 @@ rotary rows (``HostStep``, runner/w0_tables.py ``OwnerTables`` and
 per-owner key and ring tables (``key_source_of``). ``serve_ok`` is False: no
 walked snap is bound yet.
 
+A store whose step fills its QSA tables on the device (the fill spec's
+``qsa.<kind>.device_fill``, Flash Ruling 211 L974 (B)) takes the fill's
+inputs in place of those tables: ``step`` operands the step model lays from
+the forward context each step (``FILL_FORWARD``, by the input's ``what``:
+the context lengths, the main-KV pair owners', the compressed groups' and
+the raw rings' block tables, each padded with zeros or cut to its width),
+and ``bind`` operands laid once at bind (``bind_arrays``: Compare's
+``packed_rope`` of the engine's rotary rows, the KV scales). No operand is
+host-filled. The fill exported alone (``<key>.fill.mlirbc``, its sidecar
+``<key>.fill.json``; ``FillExport``) is what shadow steps run to compare its
+tables with the host builder's at the true context (``oracle_step``); the
+paired KV and key write sets are read from those tables. The fill's
+overflow word rides ex.meta's ``fill_over_lane`` (``fill_over_of``).
+
 The stored module (L293): the program file's ``module`` names the sidecar
 ``<key>.json`` Compare's store writes beside ``<key>.mlirbc``. The step is
 then declared only (``StepServe.declared``, no kernel traced), and the call
@@ -325,6 +339,7 @@ class StepServeProgram:
 
     packer_uploads = 0
     rank_order: tuple[int, ...] | None = None
+    fill_export: FillExport | None = None
 
     @classmethod
     def load(
@@ -454,6 +469,28 @@ class StepServeProgram:
             fill = self.fill = serve.fill_spec(self.ranks[0])
             writes = serve.write_set()
         self.form = [(arg, role, list(names)) for arg, role, names in form]
+        # The device fill of the QSA tables (module docstring): its kind's
+        # record, and its inputs {name: (role, what)}.
+        self.device_fill = device_fill_of(fill, self.qsa_kinds)
+        self.fill_inputs = {
+            str(n): (str(v["role"]), str(v["what"]))
+            for n, v in (
+                (self.device_fill[1].get("inputs") or {}) if self.device_fill else {}
+            ).items()
+        }
+        if self.device_fill is not None:
+            if self.side is None:
+                raise W0ProgramError(
+                    "a device fill of the QSA tables binds from a stored module only"
+                )
+            if not self.host_ready:
+                raise W0ProgramError(
+                    "the step fills its QSA tables on the device and the snapshot "
+                    "has no host builder (qsa_host_step) to compare the fill with"
+                )
+            self.fill_export = FillExport.read(
+                conf.module, self.side, self.device_fill[1], len(self.ranks)
+            )
         self.fill_rules: dict[str, Any] = {}
         self.kernel_shapes: dict[str, tuple[tuple[int, ...], str]] = {}
         self.bitcasts: dict[str, str] = {}
@@ -496,6 +533,7 @@ class StepServeProgram:
         self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
         self.timeout_lane = timeout_lane_of((self.side or {}).get(META_CAPS_KEY))
         self.marker = marker_of((self.side or {}).get(META_CAPS_KEY))
+        self.fill_over = fill_over_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
         self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
         if self.side is not None and "ex.fin" in want and self.fin_live is None:
@@ -504,8 +542,13 @@ class StepServeProgram:
                 f"{FIN_LIVE_KEY} form: the engine has no value to check its write by "
                 "(Flash Ruling 148 L711)"
             )
-        self.kv_source = kv_source_of(operands, writes, binding)
-        self.key_source = key_source_of(operands, writes, binding)
+        # The write sets' tables: the operands, or the device fill's laid
+        # tables, which shadow steps read from the host builder.
+        sources = list(operands)
+        if self.fill_export is not None:
+            sources += self.fill_export.laid
+        self.kv_source = kv_source_of(sources, writes, binding)
+        self.key_source = key_source_of(sources, writes, binding)
         self.module = None
         key = None
         # The rank at each mesh index the build laid its rank statics for
@@ -644,6 +687,8 @@ class StepServeProgram:
         if not os.path.exists(module):
             raise W0ProgramError(f"the stored module {module} is missing")
         check_kernels(self, key, module, fake_plugin())
+        if self.fill_export is not None:
+            self.fill_export.check_kernels(side)
         self.module = module
         if "rank_order" in stored:
             self.rank_order = tuple(int(r) for r in stored["rank_order"])
@@ -709,6 +754,19 @@ class StepServeProgram:
                 dtype,
                 self.fill_of(arg),
             )
+        if role in ("step", "bind") and arg in self.fill_inputs:
+            # An input of the device fill: a step operand the step model lays
+            # from the forward context, a bind operand laid once at bind.
+            took, what = self.fill_inputs[arg]
+            ok = wi.FORWARD_INPUTS if role == "step" else wi.BIND_INPUTS
+            if took != role or what not in ok:
+                raise W0ProgramError(
+                    f"call argument {arg!r} of role {role!r}: the fill spec's input "
+                    f"{what!r} of role {took!r} has no engine binding"
+                )
+            self.fill_rules[arg] = f"device_fill {what}"
+            fill = wi.FILL_FORWARD if role == "step" else ""
+            return wi.OperandSlot(arg, role, *self._declared(arg), fill, what)
         if role == "step":
             return wi.OperandSlot(arg, "step", *self._declared(arg), self.fill_of(arg))
         if role in ("weight", "scratch", "plant", "zero"):
@@ -934,12 +992,44 @@ class StepServeProgram:
         ``ctx`` (any order), or "" (``capacity_of``)."""
         return self.capacity_rule[1](ctx)
 
-    def host_step(self, step: wi.HostStep) -> dict[str, np.ndarray]:
-        """The host-filled operands of one step from Compare's builder over the
-        engine's arrays (``StepServe.qsa_host_step``: the live contexts, the
-        per-owner block tables, the KV scales and the rotary rows), each laid
-        at its operand's shape: a table flattened and padded with zeros to its
-        length, a step operand as it is."""
+    def bind_arrays(
+        self, rope: np.ndarray, scales: tuple[float, float]
+    ) -> dict[str, np.ndarray]:
+        """The device fill's bind operands from the engine's QSA constants:
+        ``rope`` (the rotary rows [positions, rotary dim] float32, cos then
+        sin) as Compare's ``packed_rope`` lays its first ``positions`` rows,
+        two positions a row (positions the fill spec names: every one a step
+        at an admitted context reads), and the KV scale pair [k, v]."""
+        out = {}
+        for o in self.spec.operands:
+            if o.role != "bind":
+                continue
+            if o.what == "scales":
+                out[o.name] = np.asarray(scales, np.float32).reshape(-1)
+                continue
+            rec = self.device_fill[1] if self.device_fill else {}
+            positions = int(rec.get("positions") or 2 * o.shape[0])
+            rot = int(o.shape[-1]) // 2
+            r = np.asarray(rope, np.float32)
+            if r.ndim != 2 or r.shape[1] != rot:
+                raise W0ProgramError(
+                    f"{o.name}: the engine's rotary rows {r.shape}, the fill reads "
+                    f"rotary dim {rot}"
+                )
+            if r.shape[0] < positions:
+                raise W0ProgramError(
+                    f"{o.name}: the engine's rotary table holds {r.shape[0]} "
+                    f"positions, the fill reads {positions} (a step at an admitted "
+                    "context reads up to its context + 3)"
+                )
+            fk = importlib.import_module("bottomup.templates.qsa_fillk")
+            out[o.name] = np.asarray(fk.packed_rope(r[:positions], rot), np.float32)
+        return out
+
+    def _builder(self, step: wi.HostStep) -> dict[str, Any]:
+        """Compare's builder over the engine's arrays of one step
+        (``StepServe.qsa_host_step``: the live contexts, the per-owner block
+        tables, the KV scales and the rotary rows), by name."""
         if not self.host_ready:
             raise W0ProgramError(
                 "Compare's QSA host builder takes no engine step in this snapshot "
@@ -960,7 +1050,7 @@ class StepServeProgram:
                     f"the engine's rotary dim {rot}, the program's {want}"
                 )
             rope = step.rope.reshape(step.rope.shape[0], 2, rot // 2)
-        got = self.serve.qsa_host_step(
+        return self.serve.qsa_host_step(
             self.ranks[step.rank],
             step.num_reqs,
             np.asarray(step.ctx, np.int64),
@@ -968,6 +1058,29 @@ class StepServeProgram:
             {c: tuple(step.kv_scales)},
             rope=rope,
         )
+
+    def oracle_step(self, step: wi.HostStep) -> dict[str, np.ndarray]:
+        """Each table the device fill lays (``fill_export.laid``) as the host
+        builder makes it for one step at the contexts ``step`` holds (the true
+        ones on a shadow step), at the fill's dtype: the fill's oracle, and
+        the tables the shadow step's write sets are read from."""
+        got = self._builder(step)
+        out, bad = {}, []
+        for o in self.fill_export.laid:
+            if o.name not in got:
+                bad.append(f"{o.name}: not built")
+                continue
+            np_dtype = np.float32 if o.dtype == torch.float32 else np.int32
+            out[o.name] = np.asarray(got[o.name]).astype(np_dtype, copy=False)
+        if bad:
+            raise W0ProgramError("Compare's host builder: " + "; ".join(bad))
+        return out
+
+    def host_step(self, step: wi.HostStep) -> dict[str, np.ndarray]:
+        """The host-filled operands of one step from Compare's builder
+        (``_builder``), each laid at its operand's shape: a table flattened and
+        padded with zeros to its length, a step operand as it is."""
+        got = self._builder(step)
         out, bad = {}, []
         for o in self.spec.filled(wi.FILL_HOST):
             if o.name not in got:
@@ -1121,8 +1234,17 @@ META_CAPS_KEY = "meta_caps"
 # v}: row 0 lane n holds v after every step the stored call ran to its end,
 # whatever the live count (Compare's serve_order_copy writes it; Flash Ruling
 # 213 L985 (ii)).
-META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane", "marker_lane")
-LANE_FORMS = ("timeout_lane", "marker_lane")
+# The fill-over lane, {"form": "fill_over_lane", "lane": n, "bits": {limit:
+# bit}}: row 0 lane n holds the device fill's overflow word every step, 0
+# when the step's contexts fit its tables (a store with a device fill).
+META_FORMS = (
+    "pre_clamp",
+    "dropped_lane",
+    "timeout_lane",
+    "marker_lane",
+    "fill_over_lane",
+)
+LANE_FORMS = ("timeout_lane", "marker_lane", "fill_over_lane")
 # The sidecar's statement of the value ex.fin's write carries that the
 # engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
 # "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
@@ -1217,6 +1339,8 @@ def declared_lanes(program) -> list[tuple[str, int, str]]:
         out.append(("ex.meta", int(program.timeout_lane), "the timeout lane"))
     if getattr(program, "marker", None) is not None:
         out.append(("ex.meta", int(program.marker[0]), "the marker lane"))
+    if getattr(program, "fill_over", None) is not None:
+        out.append(("ex.meta", int(program.fill_over[0]), "the fill-over lane"))
     fin = getattr(program, "fin_live", None)
     if fin is not None:
         out.append(("ex.fin", int(fin.lane), f"the fin_live {fin.form} lane"))
@@ -1361,6 +1485,200 @@ def marker_of(spec) -> tuple[int, int] | None:
             f"the sidecar's {META_CAPS_KEY} names {len(got)} marker lanes"
         )
     return got[0] if got else None
+
+
+def fill_over_of(spec) -> tuple[int, dict[str, int]] | None:
+    """(lane, {limit: bit}) of the ex.meta fill-over word ({"form":
+    "fill_over_lane", "lane": n, "bits": {...}} among the sidecar's
+    ``META_CAPS_KEY`` forms), None without one."""
+    got = [
+        (int(f["lane"]), {str(k): int(v) for k, v in (f.get("bits") or {}).items()})
+        for f in _meta_forms(spec)
+        if f["form"] == "fill_over_lane"
+    ]
+    if len(got) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(got)} fill-over lanes"
+        )
+    return got[0] if got else None
+
+
+def device_fill_of(fill: dict, kinds: Sequence[str]) -> tuple[str, dict] | None:
+    """(QSA kind, its ``device_fill`` record) where the fill spec lays the
+    kind's tables on the device, None where it lays none; more than one kind
+    refuses (the engine's owner tables are one kind's)."""
+    got = [
+        (c, ((fill.get("qsa") or {}).get(c) or {}).get("device_fill")) for c in kinds
+    ]
+    got = [(c, d) for c, d in got if d]
+    if len(got) > 1:
+        raise W0ProgramError(
+            f"QSA kinds {[c for c, _ in got]} fill on the device: the engine's "
+            "owner tables are one kind's"
+        )
+    return got[0] if got else None
+
+
+@dataclasses.dataclass(frozen=True)
+class FillExport:
+    """A stored program's device fill exported alone (``<key>.fill.mlirbc``
+    beside the module, its sidecar ``<key>.fill.json``): the live rows table
+    and the fill's inputs in (``inputs``, call order), each operand the fill
+    lays and its overflow word out (``outputs``: per-rank shape and dtype, the
+    overflow word ``over`` last)."""
+
+    key: str
+    module: str
+    side: dict
+    inputs: tuple[str, ...]
+    outputs: tuple[wi.OperandSlot, ...]
+    over: str
+
+    @property
+    def laid(self) -> tuple[wi.OperandSlot, ...]:
+        return tuple(o for o in self.outputs if o.name != self.over)
+
+    @classmethod
+    def read(cls, sidecar: str, side: dict, record: dict, ranks: int) -> FillExport:
+        """The export the stored module's sidecar ``side`` names
+        (``fill_export``), checked against it: made from this key, taking the
+        live rows table and ``record``'s inputs (the device fill's) at the
+        module's call-form shapes in the module's rank order, returning every
+        operand ``record`` lays and the overflow word, and holding the step's
+        own fill kernels (Compare's verdict "SAME")."""
+        fe = side.get("fill_export") or {}
+        key = str(fe.get("key") or "")
+        if not key:
+            raise W0ProgramError(
+                f"{sidecar}: the step fills its QSA tables on the device and its "
+                "sidecar names no fill_export (the fill alone, which shadow steps "
+                "compare with the host builder)"
+            )
+        base = os.path.dirname(sidecar)
+        path, module = (os.path.join(base, f"{key}.{e}") for e in ("json", "mlirbc"))
+        for f in (path, module):
+            if not os.path.exists(f):
+                raise W0ProgramError(f"the stored fill export {f} is missing")
+        with open(path) as fh:
+            fside = json.load(fh)
+        bad = []
+        if fside.get("fill_of") != side["key"]:
+            bad.append(f"made from {fside.get('fill_of')!r}, not {side['key']!r}")
+        calls = {c["arg"]: c for c in side["inputs"]["call_form"]}
+        want = ["live_rows", *record["inputs"]]
+        got = [c["arg"] for c in fside["inputs"]["call_form"]]
+        if got != want:
+            bad.append(f"inputs {got}, the fill's {want}")
+        for c in fside["inputs"]["call_form"]:
+            m = calls.get(c["arg"])
+            if m is None or (list(m["shape"]), str(m["dtype"])) != (
+                list(c["shape"]),
+                str(c["dtype"]),
+            ):
+                bad.append(
+                    f"{c['arg']}: {c['shape']} {c['dtype']}, the module's "
+                    + ("none" if m is None else f"{m['shape']} {m['dtype']}")
+                )
+        if list(fside.get("rank_order") or []) != list(
+            side["inputs"].get("rank_order") or []
+        ):
+            bad.append(
+                f"rank order {fside.get('rank_order')}, the module's "
+                f"{side['inputs'].get('rank_order')}"
+            )
+        over = str((record.get("over") or {}).get("word") or "")
+        lays = [str(v) for v in (record.get("lays") or {}).values()]
+        outs = [str(n) for n in fside.get("outputs") or ()]
+        if not over or outs != [*lays, over]:
+            bad.append(f"outputs {outs}, the fill lays {lays} and {over!r}")
+        if fe.get("kernel_verdict") != "SAME":
+            bad.append(
+                f"its kernels are not the step's (verdict {fe.get('kernel_verdict')!r})"
+            )
+        slots = []
+        for n, (shape, dtype) in zip(outs, fside.get("out_avals") or ()):
+            shape = tuple(int(d) for d in shape)
+            if not shape or shape[0] % ranks:
+                bad.append(f"output {n} {shape}: not {ranks} ranks' blocks")
+                continue
+            slots.append(
+                wi.OperandSlot(
+                    n, "table", (shape[0] // ranks, *shape[1:]), torch_dtype(dtype)
+                )
+            )
+        if len(slots) != len(outs):
+            bad.append(
+                f"{len(fside.get('out_avals') or ())} out_avals, {len(outs)} outputs"
+            )
+        if bad:
+            raise W0ProgramError(
+                f"the stored fill export {path} is not this module's fill: "
+                + "; ".join(bad)
+            )
+        return cls(key, module, fside, tuple(got), tuple(slots), over)
+
+    def check_kernels(self, side: dict) -> None:
+        """Its bytes' custom calls against its sidecar's list, and each of them
+        among the step's (the module's sidecar list); raises with each that
+        differs."""
+        with open(self.module, "rb") as fh:
+            found = module_kernels(fh.read())
+        bad = kernels_differ(self.side.get(KERNELS_KEY) or [], found)
+        step = {(str(k["name"]), str(k["sha256"])) for k in side.get(KERNELS_KEY) or ()}
+        bad += [
+            f"{k['name']} {str(k['sha256'])[:12]}: not a kernel of the step"
+            for k in found
+            if (str(k["name"]), str(k["sha256"])) not in step
+        ]
+        if bad:
+            raise W0ProgramError(
+                f"the stored fill export {self.key}'s kernels: " + "; ".join(bad)
+            )
+
+    def jax_fn(self, axis: str, ranks: int):
+        call = stored_call(self.module, self.side, axis, ranks)
+
+        def fn(*args):
+            return tuple(call(*args))
+
+        return fn
+
+
+def fill_differences(
+    got: dict[str, np.ndarray], want: dict[str, np.ndarray], names: Sequence[str]
+) -> list[str]:
+    """Each of ``names`` whose words differ between ``got`` (the device fill's
+    tables, this rank's) and ``want`` (the host builder's): a size or dtype
+    unlike the builder's, else how many words differ and the first ones by
+    index, each side's value; float32 words compared as int32, bit for bit.
+    Empty when every table is equal."""
+    out = []
+    for n in names:
+        a, b = got.get(n), want.get(n)
+        if a is None or b is None:
+            out.append(f"{n}: {'no fill table' if a is None else 'not built'}")
+            continue
+        a, b = np.ascontiguousarray(a), np.ascontiguousarray(b)
+        if a.size != b.size or a.dtype != b.dtype or a.dtype.itemsize != 4:
+            out.append(
+                f"{n}: the fill's {a.shape} {a.dtype}, the builder's {b.shape} "
+                f"{b.dtype}"
+            )
+            continue
+        wa, wb = a.reshape(-1).view(np.int32), b.reshape(-1).view(np.int32)
+        at = np.nonzero(wa != wb)[0]
+        if not at.size:
+            continue
+        shape = a.shape if a.ndim > 1 else b.shape
+        first = []
+        for i in at[:4]:
+            idx = np.unravel_index(int(i), shape) if len(shape) > 1 else (int(i),)
+            va, vb = a.reshape(-1)[i], b.reshape(-1)[i]
+            first.append(f"{list(int(x) for x in idx)} fill {va} builder {vb}")
+        out.append(
+            f"{n}: {at.size} of {wa.size} words differ, first " + ", ".join(first)
+        )
+    return out
 
 
 def cap_refusal_of(spec):

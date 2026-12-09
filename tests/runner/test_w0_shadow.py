@@ -1023,16 +1023,21 @@ def _times_spy(w):
 def test_shadow_step_times_the_dry_run_the_fill_and_stock(monkeypatch, cpu):
     """One timing line a shadow step (Ruling 132 L620): the fill alone, the
     step model's dry run and the stock program, each from enqueue to outputs
-    ready, in that order; the running medians past the first calls."""
+    ready, in that order, and the step model call's dispatch (its return on
+    the host, within the dry run); the running medians past the first
+    calls."""
     f = Fixture(PAGES_OK)
     w = _w0(f, Schedule())
     seen = _times_spy(w)
     for _ in range(5):
         f.pool.copy_(f.pool0)
         _run(f, w, monkeypatch, cpu)
-    assert len(seen) == 5 and all(set(t) == {"fill", "dry", "stock"} for t in seen)
+    assert len(seen) == 5 and all(
+        set(t) == {"fill", "dispatch", "dry", "stock"} for t in seen
+    )
     for t in seen:
         assert t["fill"][0] <= t["fill"][1] <= t["dry"][0] <= t["dry"][1]
+        assert t["dispatch"][0] == t["dry"][0] <= t["dispatch"][1] <= t["dry"][1]
         assert t["dry"][1] <= t["stock"][0] <= t["stock"][1]
     med, n = w.times.median("dry")
     assert n == 5 - w0_step.w0_check.TIMES_SKIP and med is not None
