@@ -181,3 +181,15 @@ def test_pair_rows_keeps_table_out_of_smem(served):
     _run(args, 16, served, "pair")
     _run(args, 16, served, "pair+rows")
     assert seen == [4, 3], seen
+
+
+@pytest.mark.parametrize("reqs", [8, 5])
+def test_pair_rows_body_sizes_same_bits(served, reqs):
+    """4-bit paired calls run four one-group tiles a body (`_PAIR_BODY`;
+    pairs when a step's tiles do not divide by four): the bits of two a body."""
+    args = _inputs(np.random.default_rng(reqs), 2, 4, reqs, 512, 12)
+    served.setattr(msa_attention_lse, "_PAIR_BODY", 2)
+    ref = _run(args, 16, served, "pair+rows")
+    served.setattr(msa_attention_lse, "_PAIR_BODY", 4)
+    got = _run(args, 16, served, "pair+rows")
+    _same(ref, got)

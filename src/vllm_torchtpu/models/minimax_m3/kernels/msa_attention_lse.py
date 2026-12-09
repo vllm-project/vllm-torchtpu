@@ -159,13 +159,17 @@ _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 # Decode calls with `pair` (`_attention_call`): table rows a group copies as
 # one window when its pages' words span fewer (else one row a page; a
 # sequence's page keys at DCP 4 and ~450K context span < 8 rows), and the
-# groups whose page copies are in flight ahead of the running pair.
+# groups whose page copies are in flight ahead of the running ones.
 _PAIR_TABLE_WINDOW_ROWS = 8
-_PAIR_AHEAD = 6
+_PAIR_AHEAD = 4
+# One-group tiles a paired 4-bit body runs at once (`_pair_loop`): four
+# chains interleave where two left the MXU idle between them.
+_PAIR_BODY = 4
 # Paired 4-bit decode bodies run p @ v one dot a page, accumulated in the MXU
 # (K16 "pv1"): the dots start as each page's p is ready instead of after the
 # whole group's (kernel bench, T96 / T192 / wide unions: -2.0 / -2.1 / -4.2%
-# a call; f32 sums in page order).
+# a call; f32 sums in page order). Like every K16 body lever, it applies to
+# max-free bodies without "pv8" only.
 _PAIR_FP4_LEVERS = frozenset({"k16:pv1"})
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
@@ -739,6 +743,7 @@ def _kernel(
     precision: frozenset = frozenset(),
     pair: bool = False,
     pair_ahead: int = 2,
+    pair_body: int = 2,
     table_window_rows: int = 0,
     table_rows=None,
     carry_full_width: bool = False,
@@ -2056,6 +2061,7 @@ def _kernel(
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
         ahead=pair_ahead,
+        body=pair_body,
     )
 
 
@@ -2063,18 +2069,19 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None, ahead=2,
+    group_head, o_ref, rows=None, ahead=2, body=2,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
-    step whose tiles hold one group each runs them two at a time, both
-    tiles' softmax in one straight-line body at the wider tile's step width,
-    so their dependency chains (MXU push / pop, reductions, exp) interleave
-    instead of running back to back (one 8-token tile's body is latency
-    bound, ~2.5 ops per bundle); the pair's rows (an even tile's and the
-    next) fill whole packed output tiles, so they store at once instead of
-    each merging into a shared one. Other steps run their groups one by one.
-    Pages stream through a ring of ``ahead + 2`` group slots, group ``g`` in
-    slot ``g % (ahead + 2)``: before the groups ``[w, w + n)`` run, groups
+    step whose tiles hold one group each runs them `body` at a time (two
+    when the step's tiles do not divide by `body`), their softmax in one
+    straight-line body at the widest tile's step width, so their dependency
+    chains (MXU push / pop, reductions, exp) interleave instead of running
+    back to back (one 8-token tile's body is latency bound, ~2.5 ops per
+    bundle); the body's rows (consecutive tiles from an even one) fill whole
+    packed output tiles, so they store at once instead of each merging into
+    a shared one. Other steps run their groups one by one. Pages stream
+    through a ring of at least ``ahead + body`` group slots, group ``g`` in
+    slot ``g % ring``: before the groups ``[w, w + n)`` run, groups
     ``w + ahead .. w + n + ahead - 1`` start (`ahead` groups in flight ahead
     of the running ones; even, so a pair's two groups start together).
 
@@ -2086,7 +2093,7 @@ def _pair_loop(
     flight `ahead` groups before its own page copies start. The page copies
     are the same: the same pages into the same slots."""
     ring = sem_ref.shape[0]
-    assert ahead >= 2 and ahead % 2 == 0 and ring >= ahead + 2, (ahead, ring)
+    assert ahead >= 2 and ahead % 2 == 0 and ring >= ahead + body, (ahead, body, ring)
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
 
@@ -2188,51 +2195,54 @@ def _pair_loop(
 
     widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
-    def two_at_a_time(i, carry):
-        w = lo + 2 * i
-        start_if(w + ahead)
-        start_if(w + ahead + 1)
-        wait(w)
-        wait(w + 1)
-        outs = ([], [])
-        ga = group(w, mode="setup", sink=outs[0])
-        gb = group(w + 1, mode="setup", sink=outs[1])
-        count = jnp.maximum(ga.count, gb.count)
-        block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(pl.multiple_of(2 * i * block_q, 2 * block_q), 2 * block_q)
+    def n_at_a_time(n):
+        def run(i, carry):
+            w = lo + n * i
+            for d in range(n):
+                start_if(w + ahead + d)
+            for d in range(n):
+                wait(w + d)
+            outs = tuple([] for _ in range(n))
+            gs = [group(w + d, mode="setup", sink=outs[d]) for d in range(n)]
+            count = functools.reduce(jnp.maximum, [g.count for g in gs])
+            block_q = o_ref.shape[1] // tiles_per_step
+            rows = pl.ds(pl.multiple_of(n * i * block_q, n * block_q), n * block_q)
 
-        def store():
-            o_ref[:, rows, :] = jnp.concatenate(
-                [outs[0].pop(), outs[1].pop()], axis=1
-            ).astype(o_ref.dtype)
-        for k, width in enumerate(widths):
-            fits = count > (widths[k - 1] if k else 0)
-            if width < pages_per_step:
-                fits = fits & (count <= width)
+            def store():
+                o_ref[:, rows, :] = jnp.concatenate(
+                    [out.pop() for out in outs], axis=1
+                ).astype(o_ref.dtype)
+            for k, width in enumerate(widths):
+                fits = count > (widths[k - 1] if k else 0)
+                if width < pages_per_step:
+                    fits = fits & (count <= width)
 
-            def both(width=width):
-                ga.attend(width, True)
-                gb.attend(width, True)
+                def all_n(width=width):
+                    for g in gs:
+                        g.attend(width, True)
+                    store()
+
+                pl.when(fits)(all_n)
+
+            @pl.when(count == 0)
+            def _empty():
+                for g in gs:
+                    g.empty()
                 store()
 
-            pl.when(fits)(both)
+            return carry
 
-        @pl.when(count == 0)
-        def _empty():
-            ga.empty()
-            gb.empty()
-            store()
-
-        return carry
+        return run
 
     if tiles_per_step % 2:  # no pairs in a step
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
     paired = hi - lo == tiles_per_step
+    n = body if tiles_per_step % body == 0 else 2
 
     @pl.when(paired)
     def _pairs():
-        jax.lax.fori_loop(0, tiles_per_step // 2, two_at_a_time, 0)
+        jax.lax.fori_loop(0, tiles_per_step // n, n_at_a_time(n), 0)
 
     @pl.when(jnp.logical_not(paired))
     def _singles():
@@ -2388,12 +2398,15 @@ def _attention_call(
     # stream use the cache's flat buffer, so no more VMEM up to its size).
     k16 = k16_levers() if fp4 else frozenset()
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
-    # `pair` (decode, streamed): two running groups + `pair_ahead` in flight.
+    # `pair` (decode, streamed): `pair_body` running groups + `pair_ahead` in
+    # flight.
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
+    pair_body = 2
     if pair:
-        # Deeper prefetch measured on 4-bit pages only; others keep 2 ahead.
-        pair_ahead = pair_ahead if fp4 else 2
-        ring = 2 + pair_ahead
+        # Deeper prefetch and wider bodies measured on 4-bit pages only; others
+        # keep pairs, 2 ahead.
+        pair_ahead, pair_body = (pair_ahead, _PAIR_BODY) if fp4 else (2, 2)
+        ring = pair_body + pair_ahead
     # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
     # stays out of SMEM, its rows copied a group ahead (paired calls:
     # `pair_ahead` groups, `_pair_loop`). A table copies in whole rows: a
@@ -2506,6 +2519,7 @@ def _attention_call(
             | (_PAIR_FP4_LEVERS if pair and fp4 else frozenset()),
             pair=pair,
             pair_ahead=pair_ahead,
+            pair_body=pair_body,
             table_window_rows=_PAIR_TABLE_WINDOW_ROWS if pair else 0,
             carry_full_width=carry_full_width,
             **({"fp4_rows": scale_rows} if fp4 else {}),
