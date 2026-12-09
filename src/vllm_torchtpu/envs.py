@@ -321,6 +321,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK: bool = False
     VLLM_TPU_SEND_NEW_PROMPT_IDS: int = 0
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
+    VLLM_TPU_ASYNC_DRAFT_SEED_REGION: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     VLLM_TPU_MTP_FUSED_INDEXSHARE: bool = True
     TPU_MTP_TOPK_INPLACE: bool = True
@@ -2341,6 +2342,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   - EP-DP lockstep: run_dp_dummy_draft only replays the per-step
     #     collective trace.
     "VLLM_TPU_FUSED_DRAFT_LOOP": env_bool("VLLM_TPU_FUSED_DRAFT_LOOP"),
+    # Run the async (device-seeded) draft seed of each chunk as one compiled
+    # region: the seed token, seed position and rejected count derived from
+    # the rejection sampler's output, the padding-row masks, and the seed
+    # scatter into the draft's first-pass inputs (Eagle3Proposer.
+    # _async_draft_seed). Off (the default), those run as eager ops, which
+    # torch-tpu's deferred fusion may split into many single-op programs.
+    # Values are identical either way. It is off by default because its gain
+    # has only been measured together with another change, and its int64 keys
+    # (a step split into chunks) have not been checked in serving; once an
+    # isolated A/B and a VLLM_XLA_CHECK_RECOMPILATION=1 serving run show the
+    # gain and no post-warm-up compile, the region becomes the only path and
+    # this flag goes.
+    "VLLM_TPU_ASYNC_DRAFT_SEED_REGION": env_bool("VLLM_TPU_ASYNC_DRAFT_SEED_REGION"),
     # Non-greedy sampling filters the vocab to this many 128-logit blocks,
     # ranked by block max, before running top-k (and any subsequent top-p).
     # 0 searches the full vocab. Used only when every active request has
