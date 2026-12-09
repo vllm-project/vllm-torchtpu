@@ -1065,19 +1065,31 @@ def merge_head_candidates(
 # 33 live tiles, 8K-token chunk), 256 -> 1024 rows 219.5 -> 129.4 us at 167K
 # context and 120.6 -> 51.3 us at 19K (anvil tpu7x, identical picks).
 _MAX_PICK_ROWS = 1024
+# Steps of more tokens than this take the whole-tile row blocks: measured at
+# 8192-token steps only, so smaller prefill buckets keep the default blocks.
+_WHOLE_TILE_PICK_MIN_TOKENS = 6144
 
 
-def _pick_rows(block_q: int, transposed: bool, num_cols: int) -> dict:
+def _pick_rows(
+    block_q: int, transposed: bool, num_cols: int, num_tokens: int
+) -> dict:
     """`local_candidates`' `block_rows` for a tile class of `block_q`-row
-    tiles over `num_cols` score columns: a whole tile per row block for
-    pretransposed classes whose tiles hold whole multiples of the default
-    block, while the streamed pick's two f32 column buffers fit in half
-    its VMEM limit; else the default."""
+    tiles over `num_cols` score columns in a `num_tokens`-token step: a
+    whole tile per row block for pretransposed classes in steps of more
+    than `_WHOLE_TILE_PICK_MIN_TOKENS` tokens, when the tile is a multiple
+    of the default block whose fold slots (`_candidates_kernel_t`) divide
+    the default block's and the streamed pick's two f32 column buffers fit
+    in half its VMEM limit; else the default."""
     default = msa_select.DEFAULT_BLOCK_ROWS
-    fits = 2 * num_cols * block_q * 4 <= msa_select._VMEM_LIMIT_BYTES // 2
-    if transposed and block_q % default == 0 and default < block_q <= _MAX_PICK_ROWS:
-        return {"block_rows": block_q} if fits else {}
-    return {}
+    whole = (
+        transposed
+        and num_tokens > _WHOLE_TILE_PICK_MIN_TOKENS
+        and default < block_q <= _MAX_PICK_ROWS
+        and block_q % default == 0
+        and (_FOLD_SLOTS * default) % block_q == 0
+        and 2 * num_cols * block_q * 4 <= msa_select._VMEM_LIMIT_BYTES // 2
+    )
+    return {"block_rows": block_q} if whole else {}
 
 
 def _class_candidates(
@@ -1166,7 +1178,7 @@ def _class_candidates(
                 scores if transposed else scores[:, None, :],
                 col_pos,
                 live_rows=scored.num_tiles * block_q,
-                **_pick_rows(block_q, transposed, scores.shape[0]),
+                **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
             )
         # A token's G rows are consecutive in every tile (tiles start at
         # multiples of _ROW_ALIGN rows), so its picks move as one row of G

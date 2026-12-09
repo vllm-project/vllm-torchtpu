@@ -138,10 +138,15 @@ def test_reference_catches_a_wrong_tie_break():
 
 
 def test_pick_rows_take_whole_large_tiles():
-    assert msa_dcp._pick_rows(1024, True, 1024) == {"block_rows": 1024}
-    assert msa_dcp._pick_rows(512, True, 1024) == {"block_rows": 512}
-    assert msa_dcp._pick_rows(256, True, 1024) == {}  # the default already
-    assert msa_dcp._pick_rows(2048, True, 1024) == {}  # past _MAX_PICK_ROWS
-    assert msa_dcp._pick_rows(160, True, 1024) == {}  # not whole default blocks
-    assert msa_dcp._pick_rows(1024, False, 1024) == {}  # token-major scores
-    assert msa_dcp._pick_rows(1024, True, 4096) == {}  # buffers past the VMEM budget
+    t = 8192
+    assert msa_dcp._pick_rows(1024, True, 1024, t) == {"block_rows": 1024}
+    assert msa_dcp._pick_rows(512, True, 1024, t) == {"block_rows": 512}
+    assert msa_dcp._pick_rows(256, True, 1024, t) == {}  # the default already
+    assert msa_dcp._pick_rows(2048, True, 1024, t) == {}  # past _MAX_PICK_ROWS
+    assert msa_dcp._pick_rows(160, True, 1024, t) == {}  # not whole default blocks
+    assert msa_dcp._pick_rows(768, True, 1024, t) == {}  # fold slots would not divide
+    assert msa_dcp._pick_rows(1024, False, 1024, t) == {}  # token-major scores
+    assert msa_dcp._pick_rows(1024, True, 4096, t) == {}  # buffers past the VMEM budget
+    # Only steps past the measured bucket boundary take whole tiles.
+    assert msa_dcp._pick_rows(1024, True, 1024, 6144) == {}
+    assert msa_dcp._pick_rows(1024, True, 1024, 4096) == {}
