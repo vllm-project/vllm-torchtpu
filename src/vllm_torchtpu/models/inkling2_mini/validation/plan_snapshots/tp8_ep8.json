@@ -8,6 +8,6 @@
   "pp": 1,
   "enable_expert_parallel": true,
   "kv_cache_dtype": "auto",
-  "quantization": "modelopt",
+  "quantization": "inkling2_loop",
   "variant": "default"
 }

@@ -90,6 +90,14 @@ class Inkling2LoopTextConfig(PreTrainedConfig):
         if pre_norm_pre_affine or final_norm_pre_affine:
             raise ValueError("Inkling2 pre-affine norms are not supported")
         _check_loop_config(loop_config, num_hidden_layers, n_layers_per_attn_res_block)
+        # The caches and conv states are sized from the global layers' heads.
+        swa = (swa_num_attention_heads, swa_num_key_value_heads, swa_head_dim)
+        full = (num_attention_heads, num_key_value_heads, head_dim)
+        if any(s is not None and s != f for s, f in zip(swa, full, strict=True)):
+            raise ValueError(
+                "Inkling2 loop models on TPU need the sliding-window layers' heads "
+                f"(swa_*: {swa}) to equal the global layers' {full}"
+            )
         if not attn_res_normalize_values:
             raise ValueError("Loop K/V messages require attn_res_normalize_values=True")
         self.padded_vocab_size = vocab_size
