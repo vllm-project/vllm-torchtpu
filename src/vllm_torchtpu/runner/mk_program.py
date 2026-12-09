@@ -3807,6 +3807,11 @@ class CutOp(ProgramOp):
             # (the row-mixing sites the step's trace emitted, the builder's manifest:
             # GLM Ruling 438.3)
             self.export_side["mixsites"] = rec
+        if hasattr(sv, "beside") and sv.beside():
+            # (each call laid beside a part and the rows of the buffer both
+            # touch: the order check counts such a pair as ordered only where
+            # their rows are disjoint)
+            self.export_side["beside"] = sv.beside()
         self._mixsites_lines(name, rec)
         if folder and self.rank == 0:
             try:
