@@ -12,15 +12,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 import torch
+from torch._dynamo.testing import CompileCounter
 from vllm.distributed import parallel_state
 from vllm.v1.worker import encoder_cudagraph
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
 from vllm_torchtpu.runner import mm_encoder_manager as mm
+
+
+def _make_manager(
+    capture_values,
+    *,
+    paths=None,
+    budgets=(8, 4),
+    forward=None,
+    max_token_budget=None,
+    budget_range=(64, 4096),
+):
+    model = Mock()
+    model.use_data_parallel = False
+    if forward is not None:
+        model.encoder_cudagraph_forward = forward
+    model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
+        capture_axes=(),
+        padding_logics={},
+        paths=paths
+        or {"default": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False)},
+    )
+    model.prepare_encoder_cudagraph_capture_inputs.side_effect = (
+        lambda budget, *args, path: SimpleNamespace(values=capture_values(budget))
+    )
+    model.get_encoder_cudagraph_item_specs.return_value = [Mock(), Mock()]
+    # Only read on the auto-budget path (budgets=None).
+    model.get_encoder_cudagraph_budget_range.return_value = budget_range
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.float32,
+            multimodal_config=SimpleNamespace(
+                get_limit_per_prompt=lambda _: 0,
+                mm_encoder_tp_mode="weights",
+                video_pruning_rate=None,
+            ),
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=None if budgets is None else list(budgets),
+            encoder_cudagraph_max_token_budget=max_token_budget,
+            encoder_cudagraph_max_vision_items_per_batch=2,
+            encoder_cudagraph_max_frames_per_batch=0,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    return mm.MMEncoderManager(config, torch.device("cpu"), model)
 
 
 @pytest.fixture
@@ -32,40 +79,18 @@ def compile_mock(monkeypatch):
 
 @pytest.fixture
 def manager(compile_mock):
-    model = Mock()
-    model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
-        capture_axes=(),
-        padding_logics={},
+    return _make_manager(
+        lambda budget: {
+            "pixels": torch.zeros(budget, 2),
+            "scalar": torch.tensor(0),
+            "positions": torch.arange(budget),
+        },
         paths={
             "global": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False),
             "local": SimpleNamespace(min_token_budget=8, allow_zero_tokens=True),
         },
+        budgets=(8, 4),
     )
-    model.prepare_encoder_cudagraph_capture_inputs.side_effect = (
-        lambda budget, *args, path: SimpleNamespace(
-            values={
-                "pixels": torch.zeros(budget, 2),
-                "scalar": torch.tensor(0),
-                "positions": torch.arange(budget),
-            }
-        )
-    )
-    model.get_encoder_cudagraph_item_specs.return_value = [Mock(), Mock()]
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.float32,
-            multimodal_config=SimpleNamespace(
-                get_limit_per_prompt=lambda _: 0, mm_encoder_tp_mode="weights"
-            ),
-        ),
-        compilation_config=SimpleNamespace(
-            cudagraph_mm_encoder=True,
-            encoder_cudagraph_token_budgets=[8, 4],
-            encoder_cudagraph_max_vision_items_per_batch=2,
-            encoder_cudagraph_max_frames_per_batch=0,
-        ),
-    )
-    return mm.MMEncoderManager(config, torch.device("cpu"), model)
 
 
 def test_initialization_compiles_encoder_forward(manager, compile_mock):
@@ -75,6 +100,47 @@ def test_initialization_compiles_encoder_forward(manager, compile_mock):
         fullgraph=True,
         dynamic=False,
     )
+
+
+def test_auto_budgets_initialize_power_of_two_xla_buckets(compile_mock):
+    # With no user budgets, upstream's init builds them through the
+    # manager's _generate_budgets / _item_multiple_budgets: power-of-2 buckets
+    # instead of the subdivided CUDA-graph grid (34 budgets up to 4096).
+    mgr = _make_manager(
+        lambda budget: {"pixels": torch.zeros(budget, 2)},
+        paths={
+            "default": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False),
+            "fixed": SimpleNamespace(min_token_budget=256, allow_zero_tokens=False),
+        },
+        budgets=None,
+    )
+    powers = [64, 128, 256, 512, 1024, 2048, 4096]
+    assert mgr.token_budgets == powers
+    assert mgr.path_token_budgets == {"default": powers, "fixed": powers[2:]}
+    assert {path: list(t) for path, t in mgr.budget_templates.items()} == {
+        "default": powers,
+        "fixed": powers[2:],
+    }
+    # TPU ignores upstream's cap (see test below).
+    assert mm.MMEncoderManager._generate_budgets(64, 4096, cap=1500) == powers
+
+
+def test_auto_budgets_ignore_default_max_token_budget_cap(compile_mock):
+    # vLLM v0.34.0 caps auto budgets at encoder_cudagraph_max_token_budget
+    # (5120 by default) and runs larger batches eagerly. On TPU that would
+    # leave items above 5120 tokens without a compiled bucket, so the
+    # buckets must still reach the model's max budget.
+    mgr = _make_manager(
+        lambda budget: {"pixels": torch.zeros(budget, 2)},
+        budgets=None,
+        max_token_budget=5120,
+        budget_range=(64, 16384),
+    )
+    powers = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    assert mgr.token_budgets == powers
+    assert mgr.path_token_budgets == {"default": powers}
+    assert list(mgr.budget_templates["default"]) == powers
+    assert mgr._find_smallest_fitting_budget_given_tokens(6000) == 8192
 
 
 def test_initialization_builds_positive_budgets_per_path(manager):
@@ -118,6 +184,87 @@ def test_exact_shape_uses_input_without_overwriting_template(manager):
     torch.testing.assert_close(
         manager.budget_templates["global"][4]["pixels"], torch.zeros(4, 2)
     )
+
+
+def test_exact_shape_input_is_detached_to_match_template_guards(manager):
+    source = torch.ones(4, 2, requires_grad=True)
+    result = manager._pad_to_template({"pixels": source}, 4, "global")
+    assert not result["pixels"].requires_grad
+    assert result["pixels"].data_ptr() == source.data_ptr()
+
+
+def test_templates_are_built_without_autograd(compile_mock):
+    # Both parameter-derived tensors and pre-existing parameters / no-op .to()
+    # tensors must be detached so replays built under no_grad match template
+    # Dynamo guards; optional None metadata entries (e.g. Qwen2.5-VL
+    # sequence_lengths_*) must pass through untouched.
+    weight = torch.nn.Parameter(torch.ones(4, 2))
+    mgr = _make_manager(
+        lambda budget: {
+            "pos_embeds": weight[:1].repeat(budget, 1),
+            "raw_param": weight.to(torch.float32),
+            "optional_meta": None,
+        },
+        budgets=(4,),
+    )
+    assert torch.is_grad_enabled()
+    template = mgr.budget_templates["default"][4]
+    assert not template["pos_embeds"].requires_grad
+    assert not template["raw_param"].requires_grad
+    assert template["optional_meta"] is None
+    padded = mgr._pad_to_template({"optional_meta": None}, 4)
+    assert padded["optional_meta"] is None
+
+
+def test_exact_shape_replay_reuses_precompiled_dynamo_graph(monkeypatch):
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    real_compile = torch.compile
+    monkeypatch.setattr(
+        mm.torch,
+        "compile",
+        lambda fn, **kwargs: real_compile(fn, **{**kwargs, "backend": counter}),
+    )
+    monkeypatch.setattr(mm, "synchronize_tensors", lambda *args, **kwargs: None)
+    weight = torch.nn.Parameter(torch.ones(4, 2))
+
+    def forward(values, *, path):
+        return values["pixels"] + values["pos_embeds"] + values["raw_param"]
+
+    mgr = _make_manager(
+        lambda budget: {
+            "pixels": torch.zeros(budget, 2),
+            "pos_embeds": weight[:1].repeat(budget, 1),
+            "raw_param": weight.to(torch.float32),
+        },
+        budgets=(4,),
+        forward=forward,
+    )
+    mgr.precompile_vision_encoder()
+    assert counter.frame_count == 1
+
+    mgr.model.prepare_encoder_cudagraph_replay_buffers.side_effect = (
+        lambda *args, **kwargs: SimpleNamespace(
+            values={
+                "pixels": torch.ones(4, 2),
+                "pos_embeds": weight[:1].repeat(4, 1),
+                "raw_param": weight.to(torch.float32),
+            }
+        )
+    )
+    out = mgr._run_budget_graph({}, 4, allow_eager_fallback=False)
+    assert out is not None
+    assert counter.frame_count == 1
+    torch._dynamo.reset()
+
+
+@pytest.mark.parametrize(
+    ("tokens", "slot"),
+    [(0, 4), (1, 4), (4, 4), (5, 8), (8, 8), (9, 16), (16, 16), (17, 24)],
+)
+def test_gather_slot_is_padded_to_a_token_budget(manager, tokens, slot):
+    # budgets are [4, 8]; beyond the largest, the next multiple of it.
+    assert manager._gather_slot_tokens(tokens) == slot
 
 
 def test_custom_padding_is_selected_per_key_and_path(manager):
@@ -348,16 +495,20 @@ def test_coordinated_encoder_dp_shards_and_gathers_empty_and_uneven_ranks(
         plans[:] = [local, (None, [8, 8], 12), (None, [], 0), (None, [], 0)]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", plans_gather)
-    gathered = torch.zeros(24, 2)
+    # The largest peer share (12 tokens) is past the largest budget (8), so
+    # each rank's slot is padded to the next multiple of it.
+    slot = manager._gather_slot_tokens(12)
+    assert slot == 16
+    gathered = torch.zeros(2 * slot, 2)
     for peer, assigned in enumerate(assignments):
-        offset = peer * 12
+        offset = peer * slot
         for index in assigned:
             gathered[offset : offset + counts[index]] = counts[index]
             offset += counts[index]
 
     def tensors_gather(padded, *, dim):
         assert dim == 0
-        torch.testing.assert_close(padded, gathered[rank * 12 : (rank + 1) * 12])
+        torch.testing.assert_close(padded, gathered[rank * slot : (rank + 1) * slot])
         assert mm.synchronize_tensors.call_args == call(padded, wait=True)
         return gathered
 
@@ -422,39 +573,97 @@ def test_data_parallel_execute_gathers_between_synchronizations(
     tp.all_gather.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("max_step_tokens", "expected"),
+    [(0, [4, 8]), (8, [4, 8]), (9, [4, 8, 16]), (20, [4, 8, 16, 24])],
+)
 @pytest.mark.parametrize("use_dp", [True, False])
 def test_precompile_gathers_every_budget_under_data_parallelism(
-    coordinated_manager, monkeypatch, use_dp
+    coordinated_manager, monkeypatch, use_dp, max_step_tokens, expected
 ):
-    """A new all-gather size compiles on first use, so startup gathers each budget."""
+    """A new all-gather size compiles on first use, so startup warms reachable slots."""
     manager = coordinated_manager
     manager.use_dp = use_dp
     tp = SimpleNamespace(all_gather=Mock(side_effect=lambda t, *, dim: t.repeat(2, 1)))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
-    manager.precompile_vision_encoder()
+    manager.precompile_vision_encoder(max_step_tokens=max_step_tokens)
     sizes = [c.args[0].shape[0] for c in tp.all_gather.call_args_list]
-    assert sizes == (list(manager.token_budgets) if use_dp else [])
+    assert sizes == (expected if use_dp else [])
 
 
+class _AudioWarmupModel:
+    def __init__(self):
+        self.precompile_audio_encoder = Mock()
+
+
+@pytest.mark.parametrize(("mm_budget_tokens", "expected"), [(24, 24), (None, 16)])
+@pytest.mark.parametrize("audio_warmup", [True, False], ids=["audio", "no_audio"])
+@pytest.mark.parametrize("replay", [True, False], ids=["replay", "no_replay"])
+def test_capture_model_passes_encoder_step_budget_to_precompile(
+    monkeypatch, mm_budget_tokens, expected, audio_warmup, replay
+):
+    """The vision manager and, for a model with the audio warmup capability,
+    its audio warmup get the same budget. The audio warmup also runs without a
+    manager (the default, cudagraph_mm_encoder=False); other models skip it."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    encoder_mgr = Mock() if replay else None
+    monkeypatch.setattr(
+        tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: encoder_mgr
+    )
+    runner = MagicMock(spec=tpu_runner.TPUModelRunner)
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runner.enforce_eager = False
+    runner.lora_config = None
+    runner.vllm_config = runner.device = None
+    runner.model = _AudioWarmupModel() if audio_warmup else SimpleNamespace()
+    runner.model_adapter = None
+    runner.mm_budget = (
+        SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
+        if mm_budget_tokens is not None
+        else None
+    )
+    runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=16)
+    runner._mtp_prefill_only = False
+    runner._is_async_drafter = False
+    tpu_runner.TPUModelRunner.capture_model(runner)
+    if replay:
+        encoder_mgr.precompile_vision_encoder.assert_called_once_with(
+            max_step_tokens=expected
+        )
+    assert isinstance(runner.model, mm.SupportsAudioEncoderWarmup) == audio_warmup
+    if audio_warmup:
+        runner.model.precompile_audio_encoder.assert_called_once_with(
+            max_step_tokens=expected
+        )
+
+
+@pytest.mark.parametrize("image_limit", [1, 0], ids=["image", "no_image"])
 @pytest.mark.parametrize("capture_axes", [(), ((1, 2),)])
 @pytest.mark.parametrize(
     "enabled, supported", [(False, True), (True, False), (True, True)]
 )
 def test_factory_requires_enabled_and_supported(
-    monkeypatch, enabled, supported, capture_axes
+    monkeypatch, enabled, supported, capture_axes, image_limit
 ):
+    """A manager is built only for an enabled, supported model without capture
+    axes and with one of its replayed modalities enabled."""
+    limits = {"image": image_limit, "video": 0}
+    mm_config = SimpleNamespace(get_limit_per_prompt=lambda m: limits[m])
     config = SimpleNamespace(
-        compilation_config=SimpleNamespace(cudagraph_mm_encoder=enabled)
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=enabled),
+        model_config=SimpleNamespace(get_multimodal_config=lambda: mm_config),
     )
     model = Mock()
     model.get_encoder_cudagraph_config.return_value.capture_axes = capture_axes
+    model.get_encoder_cudagraph_config.return_value.modalities = ["image"]
     device = torch.device("cpu")
     supports = Mock(return_value=supported)
     constructor = Mock()
     monkeypatch.setattr(mm, "supports_encoder_cudagraph", supports)
     monkeypatch.setattr(mm, "MMEncoderManager", constructor)
     result = mm.maybe_create_mm_encoder_manager(config, device, model)
-    if enabled and supported and not capture_axes:
+    if enabled and supported and not capture_axes and image_limit:
         assert result is constructor.return_value
         constructor.assert_called_once_with(config, device, model)
     else:
@@ -466,20 +675,12 @@ def test_factory_requires_enabled_and_supported(
 
 def test_execute_local_chunks_oversized_video_into_compiled_budgets(compile_mock):
     """Chunk an oversized video so each chunk hits a compiled budget graph."""
-    model = Mock()
-    model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
-        capture_axes=(),
-        padding_logics={},
-        paths={
-            "default": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False),
-        },
-    )
     # 4 patches per output token (e.g. spatial_merge_size = 2)
-    model.prepare_encoder_cudagraph_capture_inputs.side_effect = (
-        lambda budget, *args, path: SimpleNamespace(
-            values={"pixel_values": torch.zeros(budget * 4, 2)}
-        )
+    mgr = _make_manager(
+        lambda budget: {"pixel_values": torch.zeros(budget * 4, 2)},
+        budgets=(4, 8),
     )
+    model = mgr.model
 
     def get_item_specs(mm_kwargs):
         grid = mm_kwargs["video_grid_thw"]
@@ -525,24 +726,6 @@ def test_execute_local_chunks_oversized_video_into_compiled_budgets(compile_mock
     model.prepare_encoder_cudagraph_replay_buffers.side_effect = prepare_replay
     model.postprocess_encoder_output.side_effect = postprocess
 
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.float32,
-            multimodal_config=SimpleNamespace(
-                get_limit_per_prompt=lambda _: 0,
-                mm_encoder_tp_mode="weights",
-                video_pruning_rate=None,
-            ),
-        ),
-        compilation_config=SimpleNamespace(
-            cudagraph_mm_encoder=True,
-            encoder_cudagraph_token_budgets=[4, 8],
-            encoder_cudagraph_max_vision_items_per_batch=2,
-            encoder_cudagraph_max_frames_per_batch=0,
-        ),
-    )
-    mgr = mm.MMEncoderManager(config, torch.device("cpu"), model)
-
     # Forward projects every group of 4 patch rows to 1 output token by summing
     def compiled_forward(values, *, path):
         pv = values["pixel_values"]
@@ -563,5 +746,110 @@ def test_execute_local_chunks_oversized_video_into_compiled_budgets(compile_mock
     expected = pixels.reshape(20, 4, 2).sum(dim=1)
     torch.testing.assert_close(outputs[0], expected)
     assert mgr.graph_hits == 3
+    assert mgr.graph_misses == 0
+    model.encoder_eager_forward.assert_not_called()
+
+
+def test_execute_local_splits_batch_into_compiled_budgets(coordinated_manager):
+    """Upstream replays one budget per batch; split oversized batches first."""
+    manager = coordinated_manager
+    # Budgets [4, 8], max_batch_size 2: 26 tokens in 6 items exceeds both, so
+    # upstream alone would encode the whole batch eagerly.
+    counts = [3, 6, 9, 2, 5, 1]
+    outputs = manager._execute_local({"tokens": counts})
+    assert [o.shape[0] for o in outputs] == counts
+    for count, output in zip(counts, outputs, strict=True):
+        assert (output == count).all()
+    # Fewest tokens first: {1, 2} -> 4, {3, 5} -> 8, {6} -> 8; upstream
+    # orders each group's items largest first.
+    assert manager._run_budget_graph.call_args_list == [
+        call({"tokens": [2, 1]}, 4, path="default", axis_keys=()),
+        call({"tokens": [5, 3]}, 8, path="default", axis_keys=()),
+        call({"tokens": [6]}, 8, path="default", axis_keys=()),
+    ]
+    # Only the item above the largest budget runs eagerly, as in v0.33.0.
+    manager.model.encoder_eager_forward.assert_called_once_with(
+        {"tokens": [9]}, path="default"
+    )
+
+
+def test_execute_local_chunks_a_split_video_with_a_list_grid(compile_mock):
+    """A batch split into groups reaches the chunker through
+    `select_encoder_cudagraph_items`, which upstream Qwen-VL answers with a
+    list grid; the video above the largest budget is chunked from it."""
+    # 4 patches per output token (e.g. spatial_merge_size = 2)
+    mgr = _make_manager(
+        lambda budget: {"pixel_values": torch.zeros(budget * 4, 2)},
+        budgets=(4, 8),
+    )
+    model = mgr.model
+    replay_grids = []
+
+    def grid_rows(mm_kwargs):
+        grid = mm_kwargs["video_grid_thw"]
+        return grid.tolist() if hasattr(grid, "tolist") else list(grid)
+
+    def get_item_specs(mm_kwargs):
+        return [
+            EncoderItemSpec(input_size=t * h * w, output_tokens=t * (h // 2) * (w // 2))
+            for t, h, w in grid_rows(mm_kwargs)
+        ]
+
+    def select_items(mm_kwargs, indices):
+        # As upstream Qwen-VL: slice the pixels by cumulative patch counts and
+        # return the selected grid rows as a list.
+        rows = grid_rows(mm_kwargs)
+        starts = [0]
+        for t, h, w in rows:
+            starts.append(starts[-1] + t * h * w)
+        pixels = mm_kwargs["pixel_values_videos"]
+        return {
+            "pixel_values_videos": torch.cat(
+                [pixels[starts[i] : starts[i + 1]] for i in indices]
+            ),
+            "video_grid_thw": [rows[i] for i in indices],
+        }
+
+    def prepare_replay(mm_kwargs, *args, path):
+        replay_grids.append(mm_kwargs["video_grid_thw"])
+        return SimpleNamespace(
+            values={"pixel_values": mm_kwargs["pixel_values_videos"]}
+        )
+
+    def postprocess(
+        outputs, indices, per_item_out_tokens, dest, clone, batch_mm_kwargs
+    ):
+        offset = 0
+        for idx in indices:
+            n = per_item_out_tokens[idx]
+            dest[idx] = outputs["default"][offset : offset + n].clone()
+            offset += n
+
+    model.get_encoder_cudagraph_item_specs.side_effect = get_item_specs
+    model.select_encoder_cudagraph_items.side_effect = select_items
+    model.prepare_encoder_cudagraph_replay_buffers.side_effect = prepare_replay
+    model.postprocess_encoder_output.side_effect = postprocess
+    # Forward projects every group of 4 patch rows to 1 output token by summing
+    mgr._compiled_budget_forward.side_effect = lambda values, *, path: (
+        values["pixel_values"].reshape(-1, 4, 2).sum(dim=1)
+    )
+
+    # Video 0 (t=5, h=w=4) has 20 output tokens, above the largest budget (8),
+    # so it gets a group of its own; video 1 (t=1) has 4.
+    pixels = torch.arange(192, dtype=torch.float32).reshape(96, 2)
+    outputs = mgr._execute_local(
+        {
+            "pixel_values_videos": pixels,
+            "video_grid_thw": torch.tensor([[5, 4, 4], [1, 4, 4]], dtype=torch.int64),
+        }
+    )
+
+    expected = pixels.reshape(24, 4, 2).sum(dim=1)
+    assert len(outputs) == 2
+    torch.testing.assert_close(outputs[0], expected[:20])
+    torch.testing.assert_close(outputs[1], expected[20:])
+    # Video 1 replays once; video 0 in chunks of 2, 2 and 1 temporal patches.
+    assert replay_grids == [[[1, 4, 4]], [[2, 4, 4]], [[2, 4, 4]], [[1, 4, 4]]]
+    assert mgr.graph_hits == 4
     assert mgr.graph_misses == 0
     model.encoder_eager_forward.assert_not_called()

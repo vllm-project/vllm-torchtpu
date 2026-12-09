@@ -19,6 +19,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v4.collective_ids import O_FETCH_COLLECTIVE_ID
 from vllm_torchtpu.kernels.deepseek_v4.rope import (
     LANE,
     CosSinRef,
@@ -46,7 +47,7 @@ def _cos_sin_body(
     *,
     rotary_dim: int,
     inverse: bool,
-    out_dtype: jnp.dtype,
+    out_dtype: jax.typing.DTypeLike,
 ) -> None:
     """Expand a ``(tile_n, rotary_dim)`` block to ``(tile_n, 2 * LANE)``."""
     cos, sin = _cos_sin_lanes(cos_sin_ref[...], rotary_dim=rotary_dim, inverse=inverse)
@@ -66,7 +67,7 @@ def _cos_sin_kernel(
     rotary_dim: int,
     inverse: bool,
     cos_sin_dtype: jnp.dtype,
-    out_dtype: jnp.dtype,
+    out_dtype: jax.typing.DTypeLike,
 ) -> None:
     cos_sin_spec = pl.BlockSpec(
         block_shape=(tile_n, rotary_dim),
@@ -119,7 +120,7 @@ def gather_cos_sin(
     cos_sin_cache: jax.Array,  # [max_position, rotary_dim] float32
     *,
     inverse: bool = False,
-    out_dtype: jnp.dtype = jnp.float32,
+    out_dtype: jax.typing.DTypeLike = jnp.float32,
     name: str = "gather_cos_sin",
 ) -> jax.Array:
     """Builds ``wo_a_projection``'s ``[T, 2 * LANE]`` cos/sin table.
@@ -430,10 +431,6 @@ def fused_reverse_rope_wo_a_projection(
 # The fused o-fetch kernel covers one token tile of the fused op, up to the
 # largest tested size: 2T <= 512.
 O_FETCH_MAX_TOKENS = 512
-# Barrier group of the chip-pair kernels; each call signals and waits once, so
-# calls in program order keep the count balanced. Distinct from the fused MoE
-# kernel's (0).
-O_FETCH_COLLECTIVE_ID = 3
 
 
 def _o_fetch_kernel(
