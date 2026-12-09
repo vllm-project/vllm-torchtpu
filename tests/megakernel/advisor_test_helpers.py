@@ -56,7 +56,13 @@ def minimal_valid_core_layout(
     """Return a valid core-sized layout preserving EP/DP coupling and execution."""
     tp_r, ep_r = min(layout.tp, max_rank), min(layout.ep, max_rank)
     dp_r = layout.dp if tp_r % max(1, ep_r) != 0 else 1
-    return advisor.ParallelLayout(tp=tp_r, ep=ep_r, dp=dp_r, execution=layout.execution)
+    return advisor.ParallelLayout(
+        tp=tp_r,
+        ep=ep_r,
+        dp=dp_r,
+        execution=layout.execution,
+        host_table_hbm_overrides=layout.host_table_hbm_overrides,
+    )
 
 
 def build_preset_workload(
@@ -76,6 +82,7 @@ def build_preset_workload(
         "pcp",
         "layer_groups",
         "execution",
+        "host_table_hbm_overrides",
     }
     if unknown := set(overrides) - allowed:
         msg = f"Unexpected workload overrides: {sorted(unknown)}"
@@ -87,7 +94,7 @@ def build_preset_workload(
         msg = "Pass at most one of batch and per_replica_batch"
         raise ValueError(msg)
     preset = advisor.DEPLOYMENT_PRESETS[model_slug]
-    lay = preset.decode if use_dec or phase in ("decode", "verify") else preset.prefill
+    lay = preset.decode if use_dec else models.preset_layout_for(preset, phase=phase)
     dflt_rb = (
         DEFAULT_PREFILL_REPLICA_BATCH
         if phase == "prefill"
@@ -213,9 +220,15 @@ class WorkloadOverrides(TypedDict, total=False):
     chunk_size: int
     microbatches: int
     spec_tokens: int
+    segment_layers: int
+    layer_groups: tuple[int, ...]
+    max_rows_per_call: int
     kv_page_size: int
     vmem_budget_mib: float | None
     execution: constants.ExecutionMode | None
+    layout_execution: constants.ExecutionMode
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None
+    layout_host_table_hbm_overrides: tuple[tuple[str, bool], ...]
     dispatch_regime: specs.DispatchRegime
     moe_mode: specs.MoEMode
     op_overhead_us: float | None
@@ -251,10 +264,10 @@ def make_zero_floor_workload(
 
 
 def make_chip(
-    mode: Literal["default", "hbm", "matmul", "vector"] = "default",
+    mode: Literal["default", "hbm", "matmul", "vector", "io_only"] = "default",
     **overrides: object,
 ) -> specs.ChipSpec:
-    """Build a `tpu7x` chip isolated to HBM, matmul, or vector bounds when requested."""
+    """Build a `tpu7x` chip isolated to HBM, matmul, vector, or PCIe I/O bounds."""
     flops = ("bf16_flops_per_s", "fp8_flops_per_s", "int8_flops_per_s")
     mode_keys: dict[str, tuple[str, ...]] = {
         "hbm": (*flops, "vector_f32_ops_per_s"),
@@ -265,6 +278,7 @@ def make_chip(
             "ici_egress_bw_bytes_per_s",
         ),
         "vector": (*flops, "hbm_bw_bytes_per_s"),
+        "io_only": (*flops, "hbm_bw_bytes_per_s", "vector_f32_ops_per_s"),
     }
     updates = dict.fromkeys(mode_keys.get(mode, ()), UNBOUNDED_RATE)
     return dataclasses.replace(
@@ -642,6 +656,7 @@ def compute_decoder_param_count(profile: models.ModelProfile) -> int:
         + models.hyper_connection_param_count(
             profile.hyper_connection, profile.num_layers, profile.hidden_size
         )
+        + sum(host_table.dense_proj_params for host_table in profile.host_tables)
     )
     return round(total)
 
@@ -709,3 +724,137 @@ def hf_scalar_int_invalid_cases() -> list[tuple[str, object, str]]:
         ("hc_sinkhorn_iters", 0, "hc_sinkhorn_iters-zero"),
         ("text_expert_weight_block_k", True, "text_expert_weight_block_k-true"),
     ]
+
+
+class HostTableOverrides(TypedDict, total=False):
+    """Optional `HostTableBreakSpec` overrides for `build_engram_host_table`."""
+
+    h2d_bytes_per_token: float
+    hbm_resident: bool
+    state_bytes_per_request: int
+    dense_proj_params: int
+    replicated_projection: bool
+
+
+def build_engram_host_table(
+    *,
+    name: str = "engram_l1",
+    layers: tuple[int, ...] = (1,),
+    table_bytes_total: int = 101_377_628_352,
+    shard_axis: constants.HostTableShardAxis = "dp_local",
+    **overrides: Unpack[HostTableOverrides],
+) -> specs.HostTableBreakSpec:
+    """Build an offloaded or HBM-resident HostTableBreakSpec fixture."""
+    if unknown := set(overrides) - set(HostTableOverrides.__annotations__):
+        msg = f"Unexpected host-table overrides: {sorted(unknown)}"
+        raise TypeError(msg)
+    return specs.HostTableBreakSpec(
+        name=name,
+        layers=layers,
+        table_bytes_total=table_bytes_total,
+        h2d_bytes_per_token=overrides.get("h2d_bytes_per_token", 6336.0),
+        hbm_resident=overrides.get("hbm_resident", False),
+        shard_axis=shard_axis,
+        state_bytes_per_request=overrides.get("state_bytes_per_request", 0),
+        dense_proj_params=overrides.get("dense_proj_params", 0),
+        replicated_projection=overrides.get("replicated_projection", False),
+    )
+
+
+def build_host_table_profile(
+    name: str,
+    *,
+    num_layers: int = 40,
+    ced_boundary: int = 0,
+    sparse_attn: specs.SparseAttnSpec | None = None,
+    host_tables: tuple[specs.HostTableBreakSpec, ...] = (),
+) -> models.ModelProfile:
+    """Build a finalized profile with shared geometry and optional host tables."""
+    return make_profile(
+        name,
+        num_layers=num_layers,
+        hidden_size=4096,
+        num_attention_heads=32,
+        num_kv_heads=8,
+        head_dim=128,
+        ced_boundary=ced_boundary,
+        sparse_attn=sparse_attn,
+        host_tables=host_tables,
+    )
+
+
+def build_override_sweep_pair(
+    name: str,
+) -> tuple[
+    models.ModelProfile,
+    advisor.ChipSpec,
+    advisor.ParallelismRecommendation,
+    advisor.AdvisorSweepReport,
+    advisor.AdvisorSweepReport,
+]:
+    """Build a host-table profile plus with-override and without-override sweeps."""
+    engram_l1 = build_engram_host_table()
+    profile = build_host_table_profile(
+        name,
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(engram_l1,),
+    )
+    tpu7x = advisor.resolve_chip_spec("tpu7x")
+    base_sweep = advisor.advise_regimes(
+        profile, tpu7x, options=advisor.RegimeSweepOptions(tp=1, dp=8, ep=8)
+    )
+    ced_par = dataclasses.replace(
+        base_sweep.parallelism,
+        execution="ced",
+        host_table_hbm_overrides=(("engram_l1", True),),
+        layer_groups=(),
+    )
+    return (
+        profile,
+        tpu7x,
+        ced_par,
+        dataclasses.replace(
+            base_sweep, parallelism=ced_par, vmem_reference_scope="layer_group"
+        ),
+        dataclasses.replace(
+            base_sweep,
+            parallelism=dataclasses.replace(ced_par, host_table_hbm_overrides=()),
+            vmem_reference_scope="layer_group",
+        ),
+    )
+
+
+def build_tp_flip_profiles() -> tuple[models.ModelProfile, models.ModelProfile]:
+    """Build host-table and 4-bit KV profiles whose HBM-min TP doubles on overrides."""
+    tp_table = build_engram_host_table(
+        shard_axis="tp", table_bytes_total=900_000_000_000
+    )
+    table_profile = build_host_table_profile(
+        "table-hbm-tp-doubling",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1.0,
+            select_tokens=512,
+        ),
+        host_tables=(tp_table,),
+    )
+    kv_profile = make_profile(
+        "turboquant-kv-tp-doubling",
+        num_layers=38,
+        num_attention_layers=38,
+        num_attention_heads=64,
+        num_kv_heads=64,
+        head_dim=128,
+        hidden_size=2048,
+        intermediate_size=4096,
+        kv_dtype="turboquant_4bit_nc",
+    )
+    return table_profile, kv_profile
