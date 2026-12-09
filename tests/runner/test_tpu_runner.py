@@ -51,6 +51,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
@@ -4281,6 +4282,88 @@ def test_sampler_precompile_draws_noise_as_serving_does(
     serve(runner, serving)
     assert all(kwargs.get("generator") is serving for _, _, kwargs in draws)
     assert without_generator(draws) == without_generator(warm_draws)
+
+
+# The test below runs on the chip in a spawned child, and spawns_tpu_workers
+# runs it before tests that hold the chip in-process.
+
+_TPU_VOCAB_SIZE = 1024
+
+
+def _tpu_sampler_runner(input_batch):
+    """A runner built without __init__ that samples on the chip with the
+    compiled `sample_from_logits`, holding what
+    `_precompile_sample_from_logits` and `_sample_chunk_logits` read."""
+    runner = object.__new__(TPUModelRunner)
+    runner.device = torch.device("tpu")
+    runner.model_config = SimpleNamespace(seed=0)
+    runner.vocab_size = _TPU_VOCAB_SIZE
+    runner._hidden_states_dtype = torch.bfloat16
+    runner.num_reqs_paddings = [8, 16]
+    runner.speculative_config = None
+    runner.input_batch = input_batch
+    runner._sampling_generator = None
+    runner._warmup_sampling_generator = None
+    # The real one also runs the pass under no_grad, as serving runs.
+    runner._precompile_timed = lambda _name: torch.no_grad()
+    runner.sample_from_logits_func = runner.sample_from_logits
+    return runner
+
+
+def _sampler_compiles_nothing_after_warmup_on_tpu():
+    from torch_tpu._internal import execution_mode
+
+    # The engine runs eager ops in this mode.
+    execution_mode.eager_mode = execution_mode.EagerMode.DEFER_AND_FUSE
+    torch._dynamo.reset()
+    top_k = torch.full((16,), _TPU_VOCAB_SIZE, dtype=torch.int32)
+    top_k[::2] = 20
+    top_p = torch.ones(16)
+    top_p[::2] = 0.9
+    input_batch = SimpleNamespace(
+        temperature_cpu_tensor=torch.full((16,), 0.8),
+        top_k_cpu_tensor=top_k,
+        top_p_cpu_tensor=top_p,
+        no_top_k=False,
+        no_top_p=False,
+    )
+    runner = _tpu_sampler_runner(input_batch)
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    compiles = torch.tpu._get_cache_stats().num_compilations
+
+    serving = TPUModelRunner._get_sampling_generator(runner)
+    assert serving is not runner._warmup_sampling_generator
+    # (bucket, requests, whether a request sets top-k/top-p)
+    steps = [(8, 3, True), (16, 9, True), (16, 16, False), (8, 1, False), (8, 8, True)]
+    with torch.no_grad():
+        for bucket, num_reqs, topk_topp in steps:
+            input_batch.no_top_k = input_batch.no_top_p = not topk_topp
+            logits = torch.randn((bucket, _TPU_VOCAB_SIZE), dtype=torch.bfloat16)
+            tokens, _ = TPUModelRunner._sample_chunk_logits(
+                runner,
+                logits.to("tpu"),
+                cur_start_idx=0,
+                cur_end_idx=num_reqs,
+                all_greedy=False,
+                grammar_output=None,
+                sampling_generator=serving,
+            )
+            tokens = tokens.cpu()
+            assert tokens.shape == (bucket, 1)
+            assert bool(((tokens >= 0) & (tokens < _TPU_VOCAB_SIZE)).all())
+
+    assert torch.tpu._get_cache_stats().num_compilations == compiles
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_sampler_compiles_nothing_after_warmup_on_tpu():
+    """The sampler precompile draws its noise with its own generator, and
+    serving draws it with the runner's, both as eager ops in DEFER_AND_FUSE
+    mode. Once each bucket is warmed, a sampled step with any request count,
+    with or without top-k/top-p, compiles nothing: the draw from the second
+    generator runs the program the precompile compiled."""
+    run_in_isolated_process(_sampler_compiles_nothing_after_warmup_on_tpu)
 
 
 def test_decode_metadata_cache_hit_updates_request_distribution_cpu():
