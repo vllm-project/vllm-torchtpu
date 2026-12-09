@@ -3657,8 +3657,6 @@ class CutOp(ProgramOp):
         """The 78 layers over the step's rows in 22 parts. Under the "normed"
         exit, the step's output rows (the model's final norm already applied);
         else (hidden, residual) for the stock final norm."""
-        from vllm.distributed import tensor_model_parallel_all_gather
-
         del h_cols, scratch
         if self.reloaded is not None and not torch.compiler.is_compiling():
             raise RuntimeError(
@@ -3695,8 +3693,18 @@ class CutOp(ProgramOp):
         outs = self.op(xs)
         for k, i in self.writes_back:
             self.args[i].copy_(outs[k])
-        # (torch.narrow, not a slice: vLLM lays the split op's item reads with its
-        # submodule, whose code generation takes integer item reads only)
+        return self._exit(outs, xs, n)
+
+    def _exit(self, outs, xs, n: int):
+        """The step's output from the op's outputs `outs` and operands `xs`
+        (`n` rows a rank), by the exit and the residual form.
+
+        Every read of a row range here is torch.narrow, never a slice: vLLM
+        lays the split op's item reads (operator.getitem on its outputs, and
+        on those reads) in the op's own submodule, whose code generation
+        (vllm/compilation/codegen.py) takes integer item reads only."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+
         if self.exit == "normed":
             # The returned pair waits on every write of the step (its copies
             # are made after the last call and every index writer's token).
@@ -3725,7 +3733,9 @@ class CutOp(ProgramOp):
         # The step writes its rows in place into the operand it took; the
         # outputs above order this read after the step's last call.
         res = xs[self.res_pos]
-        residual = tensor_model_parallel_all_gather(res[:n].contiguous(), dim=0)
+        residual = tensor_model_parallel_all_gather(
+            torch.narrow(res, 0, 0, n).contiguous(), dim=0
+        )
         # Named deviation (ruling 77): the residual sum rounded to bf16 at the
         # step's end, hidden zero, in a residual form without the pair.
         hidden = torch.zeros_like(residual)
@@ -3818,15 +3828,18 @@ class CutOp(ProgramOp):
         if sh is None and getattr(self, "carried_cols", 0):
             t = self.carried_cols
             w = self.carried_width // 128
-            got = buf[: w * t].reshape(w, t, 128).transpose(0, 1).reshape(t, w * 128)
-            out = torch.zeros((rows, w * 128), dtype=torch.bfloat16, device=buf.device)
+            got = torch.narrow(buf, 0, 0, w * t).reshape(w, t, 128)
+            got = got.transpose(0, 1).reshape(t, w * 128).to(torch.bfloat16)
             k = min(t, rows)
-            out[:k] = got[:k].to(torch.bfloat16)
-            return out
+            got = torch.narrow(got, 0, 0, k)
+            if k < rows:
+                got = torch.nn.functional.pad(got, (0, 0, 0, rows - k))
+            return got
         if sh is None:
             return torch.narrow(buf, 0, 0, rows).to(torch.bfloat16)
         n, nb, seg, m = sh["n"], sh["nb"], sh["seg"], sh["members"]
-        w = buf[: m * seg].view(torch.int32).reshape(m, seg, 128)[:, : nb * n]
+        w = torch.narrow(buf, 0, 0, m * seg).view(torch.int32).reshape(m, seg, 128)
+        w = torch.narrow(w, 1, 0, nb * n)
         w = w.reshape(m, nb, n, 128).permute(0, 2, 1, 3).reshape(m * n, nb * 128)
         lo = (w << 16).view(torch.float32)
         hi = (w & -65536).view(torch.float32)
