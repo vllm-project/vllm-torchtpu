@@ -192,6 +192,19 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
                 if _resolves(candidate):
                     return worker_idx, candidate
 
+        worker_hosts = [
+            h.strip()
+            for h in _os.getenv("TPU_WORKER_HOSTNAMES", "").split(",")
+            if h.strip()
+        ]
+        raw_tpu_wid = _os.getenv("TPU_WORKER_ID", "").strip()
+        if worker_hosts and raw_tpu_wid.isdigit():
+            tpu_wid = int(raw_tpu_wid)
+            if tpu_wid < len(worker_hosts):
+                candidate = worker_hosts[tpu_wid]
+                if _resolves(candidate):
+                    return worker_idx, candidate
+
         for candidate in (_socket.getfqdn(), _socket.gethostname()):
             if _resolves(candidate):
                 return worker_idx, candidate

@@ -25,7 +25,12 @@ from vllm_torchtpu.distributed import slicebuilder_hosts as sb
 
 @pytest.fixture(autouse=True)
 def _clean_lws_env(monkeypatch):
-    for key in ("LWS_LEADER_ADDRESS", "LWS_WORKER_INDEX"):
+    for key in (
+        "LWS_LEADER_ADDRESS",
+        "LWS_WORKER_INDEX",
+        "TPU_WORKER_HOSTNAMES",
+        "TPU_WORKER_ID",
+    ):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -81,6 +86,38 @@ def test_resolve_local_slicebuilder_host_lws_multinic(
         ),
     )
     assert sb.resolve_local_slicebuilder_host("fd00:1::3") == expected_host
+
+
+@pytest.mark.parametrize(
+    "worker_id,expected_host",
+    [
+        ("0", "tpu-worker-0.slice.internal"),
+        ("1", "tpu-worker-1.slice.internal"),
+    ],
+)
+def test_resolve_local_slicebuilder_host_tpu_worker_hostnames(
+    monkeypatch, worker_id, expected_host
+):
+    monkeypatch.setenv(
+        "TPU_WORKER_HOSTNAMES",
+        "tpu-worker-0.slice.internal,tpu-worker-1.slice.internal",
+    )
+    monkeypatch.setenv("TPU_WORKER_ID", worker_id)
+    monkeypatch.setattr(socket, "getfqdn", lambda: "unresolvable-local-fqdn")
+    dns_map = {
+        "tpu-worker-0.slice.internal": "2001:db8:2::10",
+        "tpu-worker-1.slice.internal": "2001:db8:2::11",
+    }
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: (
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (dns_map[host], 0, 0, 0))]
+            if host in dns_map
+            else (_ for _ in ()).throw(socket.gaierror(f"unknown {host}"))
+        ),
+    )
+    assert sb.resolve_local_slicebuilder_host("2001:db8:2::10") == expected_host
 
 
 def test_resolve_local_slicebuilder_host_fqdn_rejects_loopback_then_uses_ptr(
