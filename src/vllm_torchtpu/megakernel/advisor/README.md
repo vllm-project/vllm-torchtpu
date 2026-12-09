@@ -64,8 +64,10 @@ Run `python -m vllm_torchtpu.megakernel.advisor calibrate --help` for its flags.
 | `--objective` | Optimization objective (`step`, `throughput`, or `both`). |
 | `--regime-sweep` / `--no-deployment-preset` | Evaluate the canonical phase, context, and batch regime table (optionally ignoring presets). |
 | `--search-layer-groups` | Compare candidate `layer_group` partitions against `per_op`. |
-| `--explain` / `--unresolved` | Print provenance tags and unresolved `ASSUMED` inputs ranked by sensitivity. |
+| `--explain` / `--unresolved` | Print provenance tags and unresolved `ASSUMED` inputs ranked by sensitivity (`--unresolved` is plain-text only; invalid with `--json` or `--bucket-schedule` alone). |
 | `--json [out.json]` | Emit machine-readable JSON output to stdout (when omitted) or `out.json`. |
+| `--html <out.html>` | Write a self-contained static HTML/SVG audit report (with zero JavaScript) to `out.html` (distinct destination path; invalid with `--search-layer-groups`). |
+| `--bucket-schedule <out.json>` | Write an advisory `advisor.bucket_schedule.v1` JSON bucket schedule to `out.json` (or `-` for stdout; distinct destination path). |
 
 ### `calibrate` Subcommand Flags
 
