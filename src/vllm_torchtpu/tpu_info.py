@@ -223,11 +223,15 @@ def get_num_cores_per_chip() -> int:
     return int(chip_version.num_physical_tensor_cores_per_chip)
 
 
-def get_num_chips() -> int:
+def _accel_device_files() -> list[str]:
     # Linux DRM accel / NVIDIA >= 570.x drivers expose /dev/accel as a
     # directory (/dev/accel/accel0), whereas TPU nodes expose char devices
     # (/dev/accel0, ...).
-    accel_files = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
+    return [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
+
+
+def get_num_chips() -> int:
+    accel_files = _accel_device_files()
     if accel_files:
         return len(accel_files)
     return count_vfio_tpu_chips()
@@ -313,7 +317,7 @@ def get_ordered_chip_ids() -> tuple[int, ...] | None:
     TPU compute group under /dev/vfio, and a PCI address that cannot be parsed
     (logged). Read once per process.
     """
-    if glob.glob("/dev/accel*"):
+    if _accel_device_files():
         return None
     try:
         chips = scan_chips()

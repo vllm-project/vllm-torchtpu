@@ -13,6 +13,8 @@
 # limitations under the License.
 """Tests for the chip ordering in tpu_info.py (see the comment above scan_chips)."""
 
+import os
+
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
@@ -192,14 +194,27 @@ def test_this_hosts_chips_are_scanned_into_the_pci_order(monkeypatch):
         tpu_info.get_ordered_chip_ids.cache_clear()
 
 
-def test_accel_devices_keep_the_index_order(monkeypatch):
-    def unexpected_scan():
-        raise AssertionError("an accel host is not scanned")
-
-    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: ["/dev/accel0"])
-    monkeypatch.setattr(tpu_info, "scan_chips", unexpected_scan)
+@pytest.mark.parametrize(
+    ("accel_paths", "expected"),
+    [
+        # TPU accel devices: the index order is kept and the scan is not used.
+        pytest.param(["/dev/accel0"], None, id="accel_device"),
+        # A directory belongs to another driver, not to a TPU: still scanned.
+        pytest.param(["/dev/accel"], _V6E_8T_ORDER, id="accel_directory"),
+        pytest.param(["/dev/accel", "/dev/accel0"], None, id="both"),
+    ],
+)
+def test_only_accel_devices_keep_the_index_order(monkeypatch, accel_paths, expected):
+    real_isdir = os.path.isdir
+    _host(monkeypatch, enumerate(_V6E_8T))
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: list(accel_paths))
+    monkeypatch.setattr(
+        tpu_info.os.path,
+        "isdir",
+        lambda path: path == "/dev/accel" or real_isdir(path),
+    )
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:
-        assert tpu_info.get_ordered_chip_ids() is None
+        assert tpu_info.get_ordered_chip_ids() == expected
     finally:
         tpu_info.get_ordered_chip_ids.cache_clear()
