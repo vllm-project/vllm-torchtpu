@@ -2996,7 +2996,8 @@ def test_dsv4_request_caps_match_runner_refresh():
             input_batch=SimpleNamespace(block_table=block_tables),
             kv_cache_config=SimpleNamespace(kv_cache_groups=kv_cache_groups),
             vllm_config=SimpleNamespace(
-                parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+                parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+                compilation_config=SimpleNamespace(static_forward_context={}),
             ),
             _attention_capacity={"stale": object()},
             _decode_device_cache_key=("stale",),

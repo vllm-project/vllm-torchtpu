@@ -26,6 +26,13 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
+# Opt-in remote token-owner scatter in tokamax routing MoE (requires pure EP
+# and --enable-hc-sp). Off by default.
+# TODO: Which choice is faster depends on the TPU generation. Once each
+# generation has numbers, pick the default per generation and keep this key as
+# an override.
+MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
+
 # Defer KV connector cache registration (register_kv_caches,
 # set_host_xfer_buffer_ops, register_runner) until after capture_model() and
 # post-compile heap release so connector host staging buffers do not overlap
@@ -46,6 +53,7 @@ def additional_config_bool(
     if vllm_config is None:
         return default
     extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
     if not isinstance(extra, dict):
         return default
     additional_config = cast("dict[str, Any]", extra)
