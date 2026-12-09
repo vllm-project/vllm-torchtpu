@@ -1209,6 +1209,11 @@ class RowQuarantineDefect(StepFlagRaised):
     rows, or on a row at or past the step's live rows."""
 
 
+class NonFiniteExit(StepFlagRaised):
+    """A live row of the step's exit (the hidden states the sampler reads)
+    holds a NaN or an infinity."""
+
+
 def _union_message(bad: list[str], where: str) -> str:
     more = len(bad) - UNION_NAMED
     return (
