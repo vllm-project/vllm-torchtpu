@@ -567,3 +567,24 @@ def test_streamidx_shared_meta_is_off_for_the_mtp_indexer(monkeypatch, flag):
         )
         is flag
     )
+
+
+@pytest.mark.parametrize(
+    "pack, bq, bucket, num_tokens, expected",
+    [
+        (True, 4, 128, 8, True),  # the draft's 8 one-row requests
+        (True, 4, 128, 128, True),  # the bucket's edge
+        (True, 4, 128, 256, False),  # a large bucket keeps its passes
+        (False, 4, 128, 8, False),  # the unpacked MIXED body gains nothing
+        (True, None, 128, 8, False),  # no small bucket
+    ],
+)
+def test_decode_rows_take_mixed_pass(
+    monkeypatch, pack, bq, bucket, num_tokens, expected
+):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_STREAMIDX_DECODE_PACK", pack)
+    monkeypatch.setattr(envs, "TPU_STREAMIDX_SMALL_BUCKET_BQ", bq)
+    monkeypatch.setattr(envs, "TPU_STREAMIDX_SMALL_BUCKET_TOKENS", bucket)
+    assert mla_attention_op._decode_rows_take_mixed_pass(num_tokens) is expected
