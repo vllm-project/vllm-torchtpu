@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_Q16_MIN_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1437,6 +1438,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) = the byte cap only.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", 0
+    ),
+    # Modes i8 / i8rs also take buckets of at least this many rows that are
+    # a multiple of 16 but not of 64 (e.g. decode 144..224), with one scale
+    # per (16 rows, lane) (tp_all_reduce_rh.q_scale_rows), instead of mode
+    # bf16. 0 (default) = off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_Q16_MIN_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_Q16_MIN_ROWS", 0
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

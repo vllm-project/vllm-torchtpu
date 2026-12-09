@@ -47,7 +47,8 @@ Modes (numerics):
   bf16  partial sums are rounded to bf16 after stages 1 and 2: a bf16 tree
         reduction, as XLA's all-reduce rounds.
   i8    (`_call_q`) stages 2-3 and the chip-to-chip all-gather send int8
-        with one f32 absmax scale per (rows / 8, lane): ~0.56x the ICI
+        with one f32 absmax scale per (rows / 8, lane) (`q_scale_rows`;
+        16-row groups on q16 buckets): ~0.56x the ICI
         bytes; qar_all_reduce's precision class (~0.6-0.8% rel L2 per call),
         not bitwise with the other modes.
   i8rs  int8 on stages 2-3 only; the total is rounded to bf16 and
@@ -83,6 +84,7 @@ _LANES = 128
 MODES = ("f32", "bf16", "i8", "i8rs")
 Q_MODES = ("i8", "i8rs")
 QSCALE_ROWS = 8  # int8 modes: scale rows per [rows, lanes] chunk part
+Q16_GROUP_ROWS = 16  # int8 modes on q16 buckets: rows per scale row
 # Rows of the layout table (columns = mesh index).
 SIB, P2, P3, OWN, P3OWN = 0, 1, 2, 3, 4
 ORDER = 5  # 4 rows: this core's half, chunks in the order it consumes them
@@ -319,18 +321,33 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
     )
 
 
-def q_supported(rows: int) -> bool:
-    """Whether the int8 modes tile rows: QSCALE_ROWS scale rows of
-    rows / QSCALE_ROWS rows each, whole f32 row tiles."""
-    return rows > 0 and rows % (QSCALE_ROWS * 8) == 0
+def q_scale_rows(rows: int, q16_min_rows: int = 0) -> int:
+    """Scale rows of the int8 modes at rows, 0 where they do not tile it:
+    QSCALE_ROWS groups of rows / QSCALE_ROWS rows (whole f32 row tiles) when
+    rows % 64 == 0, else, at q16_min_rows > 0 and above, groups of
+    Q16_GROUP_ROWS rows (rows % 16 == 0; at least as fine as the first)."""
+    if rows > 0 and rows % (QSCALE_ROWS * 8) == 0:
+        return QSCALE_ROWS
+    if 0 < q16_min_rows <= rows and rows % Q16_GROUP_ROWS == 0:
+        return rows // Q16_GROUP_ROWS
+    return 0
 
 
-def quantize(v: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """f32 [m, n] -> int8 [m, n], f32 scales [QSCALE_ROWS, n]: one absmax
-    scale per (m / QSCALE_ROWS rows, lane), q = floor(v * 127 / absmax + 1/2).
+def q_supported(rows: int, q16_min_rows: int = 0) -> bool:
+    """Whether the int8 modes tile rows (`q_scale_rows`)."""
+    return q_scale_rows(rows, q16_min_rows) > 0
+
+
+def _round8(n: int) -> int:
+    return -(-n // 8) * 8
+
+
+def quantize(v: jax.Array, s_rows: int = QSCALE_ROWS) -> tuple[jax.Array, jax.Array]:
+    """f32 [m, n] -> int8 [m, n], f32 scales [s_rows, n]: one absmax
+    scale per (m / s_rows rows, lane), q = floor(v * 127 / absmax + 1/2).
     The int8 modes' payload rounding (also the host reference)."""
     m, n = v.shape
-    v3 = v.reshape(QSCALE_ROWS, m // QSCALE_ROWS, n)
+    v3 = v.reshape(s_rows, m // s_rows, n)
     amax = jnp.max(jnp.abs(v3), axis=1)
     scale = amax * F32(1.0 / 127.0)
     inv = jnp.where(amax > 0, F32(127.0) / jnp.where(amax > 0, amax, 1.0), 0.0)
@@ -339,17 +356,18 @@ def quantize(v: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
-    """int8 [m, n], f32 [QSCALE_ROWS, n] -> f32 [m, n]."""
+    """int8 [m, n], f32 [s_rows, n] -> f32 [m, n]."""
     m, n = q.shape
-    qf = q.astype(jnp.int32).astype(F32).reshape(QSCALE_ROWS, m // QSCALE_ROWS, n)
+    s_rows = s.shape[0]
+    qf = q.astype(jnp.int32).astype(F32).reshape(s_rows, m // s_rows, n)
     return (qf * s[:, None, :]).reshape(m, n)
 
 
-def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
+def q_vmem_bytes(m: int, h: int, q_ag: bool, s_rows: int = QSCALE_ROWS) -> int:
     w = h // _N
     total = 2 * m * h * 2  # x, y
     total += 4 * m * w * 2  # stage-1 receive slots
-    qb = m * w + QSCALE_ROWS * w * 4  # one int8 chunk + its scales
+    qb = m * w + _round8(s_rows) * w * 4  # one int8 chunk + its scales
     total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
     total += 2 * qb + m * w * 4  # s3 src/in, s3 keep
     total += (5 * qb) if q_ag else m * w * 2  # red (+ 4 all-gather slots)
@@ -357,7 +375,7 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
 
 
 @functools.cache
-def _call_q(m: int, h: int, parts: int, q_ag: bool):
+def _call_q(m: int, h: int, parts: int, q_ag: bool, s_rows: int = QSCALE_ROWS):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + per-(m/8 rows, lane) f32 scales
@@ -366,11 +384,13 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
     is quantized once by its sender, the receiver dequantizes and adds. With
     q_ag the owner quantizes the chunk total once and every core (the owner
     too) dequantizes those bytes, so all 8 cores get the same bits; i8rs
-    rounds the total to bf16 and all-gathers it as mode bf16 does."""
+    rounds the total to bf16 and all-gathers it as mode bf16 does.
+    s_rows scale rows per chunk part (`q_scale_rows`); scale buffers hold
+    whole f32 row tiles, the rows past s_rows are sent and never read."""
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
-    S = QSCALE_ROWS
+    S = _round8(s_rows)
 
     def kernel(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src_q, s2_src_s, s2_keep,
                s2_in_q, s2_in_s, s3_src_q, s3_src_s, s3_keep, s3_in_q, s3_in_s, *rest):
@@ -407,13 +427,16 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
         def wait(ref, sem):
             pltpu.make_async_copy(ref, ref, sem).wait_recv()
 
+        def scales(ref, p):  # the s_rows scale rows of column part p
+            return ref.at[pl.ds(0, s_rows), pl.ds(p * wp, wp)]
+
         def put_q(v, qref, sref, p):
-            q, s = quantize(v)
+            q, s = quantize(v, s_rows)
             part(qref, p)[...] = q
-            part(sref, p)[...] = s
+            scales(sref, p)[...] = s
 
         def get_q(qref, sref, p):
-            return dequantize(part(qref, p)[...], part(sref, p)[...])
+            return dequantize(part(qref, p)[...], scales(sref, p)[...])
 
         sends = []
         for i in range(4):
@@ -552,18 +575,20 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag) + (4 << 20),
+            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag, s_rows) + (4 << 20),
         ),
-        name=f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}",
+        name=f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}"
+             + (f"-s_{s_rows}" if s_rows != QSCALE_ROWS else ""),
     )
 
 
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
-               parts: int = 1) -> jax.Array:
+               parts: int = 1, q16_min_rows: int = 0) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
-    Modes i8 / i8rs need q_supported(rows) too; other rows run mode bf16."""
+    Modes i8 / i8rs need q_supported(rows, q16_min_rows) too; other rows run
+    mode bf16."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
@@ -571,8 +596,9 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
     if mode in Q_MODES:
-        if q_supported(rows):
-            return _call_q(rows, hidden, parts, mode == "i8")(*args)
+        s_rows = q_scale_rows(rows, q16_min_rows)
+        if s_rows:
+            return _call_q(rows, hidden, parts, mode == "i8", s_rows)(*args)
         mode = "bf16"
     return _call(rows, hidden, mode, parts, False, 0.0)(*args)
 

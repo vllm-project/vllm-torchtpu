@@ -109,10 +109,10 @@ def _ranks():
     return np.arange(N, dtype=np.int32).reshape(N, 1)
 
 
-def _run_rh(parts, order, mode, nparts=1, balanced=True):
+def _run_rh(parts, order, mode, nparts=1, balanced=True, q16=0):
     tab = rh.layout_table(_devices(order), balanced)
     rows = parts.shape[1]
-    f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts), 2)
+    f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts, q16), 2)
     out = f(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
     return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
 
@@ -223,20 +223,20 @@ def test_rh_precision_at_large_rows(interpret, rows):
     assert np.max(np.abs(got[0] - flat_out[0]) / np.maximum(np.abs(flat_out[0]), 2.0**-8)) <= 2.0**-7
 
 
-def _q_round(a):
+def _q_round(a, s_rows=rh.QSCALE_ROWS):
     """The int8 modes' payload rounding of an f32 [rows, w] chunk."""
-    q, sc = rh.quantize(jnp.asarray(a, jnp.float32))
+    q, sc = rh.quantize(jnp.asarray(a, jnp.float32), s_rows)
     return np.asarray(rh.dequantize(q, sc))
 
 
-@jax.jit
-def _q_add(keep, sent):
+@functools.partial(jax.jit, static_argnums=2)
+def _q_add(keep, sent, s_rows=rh.QSCALE_ROWS):
     """keep + the receiver's dequantized copy of `sent`, as one XLA program
     (the kernel's add of a dequantized partial, so XLA contracts it alike)."""
-    return keep + rh.dequantize(*rh.quantize(sent))
+    return keep + rh.dequantize(*rh.quantize(sent, s_rows))
 
 
-def _q_tree_ref(parts, order, mode):
+def _q_tree_ref(parts, order, mode, s_rows=rh.QSCALE_ROWS):
     """Modes i8 / i8rs on the host: stage-1 sums exact, every chip-to-chip
     reduce-scatter send rounded by `quantize`, the total rounded by it once
     more (i8) before bf16."""
@@ -251,10 +251,10 @@ def _q_tree_ref(parts, order, mode):
             return parts[j][:, sl] + parts[int(tab[rh.SIB, j])][:, sl]
 
         def s2(j):
-            return np.asarray(_q_add(s1(j), s1(int(tab[rh.P2, j]))))
+            return np.asarray(_q_add(s1(j), s1(int(tab[rh.P2, j])), s_rows))
 
-        total = np.asarray(_q_add(s2(i), s2(int(tab[rh.P3, i]))))
-        out[:, sl] = _bf16(_q_round(total) if mode == "i8" else total)
+        total = np.asarray(_q_add(s2(i), s2(int(tab[rh.P3, i])), s_rows))
+        out[:, sl] = _bf16(_q_round(total, s_rows) if mode == "i8" else total)
     return out
 
 
@@ -311,6 +311,40 @@ def test_rh_int8_zero_and_other_rows(interpret):
                                   _run_rh(parts, ORDERS[1], "bf16", 2))
 
 
+def test_q_scale_rows():
+    assert [rh.q_scale_rows(r) for r in (64, 96, 160, 192, 256)] == [8, 0, 0, 8, 8]
+    assert [rh.q_scale_rows(r, 129) for r in (96, 128, 144, 160, 168, 176, 192, 208, 224)] == [
+        0, 8, 9, 10, 0, 11, 8, 13, 14]
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows,nparts", [(144, 2), (160, 1)])
+def test_rh_int8_q16_bits_follow_the_tree(interpret, mode, rows, nparts):
+    """q16 buckets: 16-row scale groups, every core returns the host model's
+    bits (rows % 32 == 16 included: int8 chunks of partial row tiles)."""
+    parts = np.array(_random_parts(rows, H, seed=rows + 9))
+    parts[:, : rows // 2, :128] *= 32.0
+    got = _run_rh(parts, ORDERS[1], mode, nparts, q16=129)
+    want = _q_tree_ref(parts, ORDERS[1], mode, rows // rh.Q16_GROUP_ROWS)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("rows", [144, 176, 224])
+def test_rh_int8_q16_precision_and_default_off(interpret, rows):
+    """q16 buckets keep i8's precision class (groups no larger than the
+    rows % 64 buckets'); below q16_min_rows (and by default) they run mode
+    bf16."""
+    parts = _random_parts(rows, H, seed=rows + 17)
+    exact = parts.astype(np.float64).sum(0)
+    got = _run_rh(parts, ORDERS[0], "i8", 2, q16=rows)
+    rel = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+    assert np.isfinite(got).all() and rel < 0.012, rel
+    bf16 = _run_rh(parts, ORDERS[0], "bf16", 2)
+    np.testing.assert_array_equal(_run_rh(parts, ORDERS[0], "i8", 2), bf16)
+    np.testing.assert_array_equal(_run_rh(parts, ORDERS[0], "i8", 2, q16=rows + 16), bf16)
+
+
 def test_rh_int8_ici_bytes():
     """The int8 legs move <= 0.57x the bf16 bytes at 256 rows."""
     w = H // N
@@ -354,7 +388,7 @@ def test_rh_add_norm(interpret, rows):
 
 
 @pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16), ("i8", 64),
-                                       ("i8rs", 64)])
+                                       ("i8rs", 64), ("i8", 144)])
 def test_no_races(monkeypatch, kind, rows):
     """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
     if len(jax.devices()) < N:
@@ -372,7 +406,8 @@ def test_no_races(monkeypatch, kind, rows):
     flat._call.cache_clear()
     try:
         parts = _random_parts(rows, H, seed=2)
-        out = _run_flat(parts, 0) if kind == "flat" else _run_rh(parts, ORDERS[1], kind, 2)
+        out = (_run_flat(parts, 0) if kind == "flat"
+               else _run_rh(parts, ORDERS[1], kind, 2, q16=rows))
         assert np.isfinite(out).all()
         assert not ip.races.races_found
     finally:
@@ -404,7 +439,7 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     monkeypatch.setattr(par.hier_ar, "all_reduce",
                         lambda x, r, t, d=0, m="ag": calls.append("hier") or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1: calls.append("rh") or x)
+                        lambda x, r, t, m="f32", p=1, q16=0: calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
     devs = _devices(range(N))
@@ -440,7 +475,7 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1: calls.append("rh") or x)
+                        lambda x, r, t, m="f32", p=1, q16=0: calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
     devs = _devices(range(N))
@@ -459,6 +494,9 @@ def test_rh_extended_vmem_fallback():
     assert par.rh_extended(384, H, N, 64, 512, "bf16")
     assert not par.rh_extended(512, H, N, 64, 512, "bf16")
     assert not par.rh_extended(320, H, N, 64, 512, "f32")
+    # Multiples of 16 above the byte cap: int8 only from rh_q16_min_rows.
+    assert not par.rh_extended(400, H, N, 64, 512, "i8")
+    assert par.rh_extended(400, H, N, 64, 512, "i8", 129)
 
 
 @pytest.mark.parametrize("rows", [320, 384])
