@@ -428,17 +428,18 @@ def finish_fixed_offset(
     rounded to `out_dtype` and unrotated, as token-major rows ``[T, Hl * D]``
     (o_proj's input). XLA ran the sums' unpack, the division and the
     Hadamard dot as separate fusions, then relaid the head-major result out
-    token-major. The same expression and rounding steps. ``merged`` comes in
-    by the kernel's own copy from wherever XLA left it: as a VMEM block operand
-    XLA staged it by a copy the step then waited on (1 us a layer, c64 twin
-    j-7501bcf1)."""
+    token-major. The same expression and rounding steps. ``merged`` stays in
+    HBM, where the reduce-scatter writes it, and comes in by one copy (not
+    for overlap): as a VMEM (or ANY) operand XLA staged it by a copy-start
+    the step then waited on, 1 us a layer (c64 twins j-7501bcf1,
+    j-381c594e)."""
     heads, rows, head_dim = merged.shape
     h = jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16)
     return pl.pallas_call(
         functools.partial(_finish_fixed_offset_kernel, num_tokens=num_tokens),
         grid=(1,),
         in_specs=[
-            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
         ],
         out_specs=pl.BlockSpec((num_tokens, heads * head_dim), lambda i: (0, 0)),
