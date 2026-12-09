@@ -157,14 +157,15 @@ def classify_step(
     ctx_cap: int,
     pads_rows: bool,
     rows_per_req: int = ROWS_PER_REQ,
-    partial: bool = True,
+    partial: bool | dict = True,
 ) -> Decision:
     """The bucket a step runs the megakernel at, or why it runs stock.
 
     A step is admitted only if it is one chunk with no encoder input, every
     request is a verify request (past its prompt, 1 + its drafts scheduled)
     with exactly `rows_per_req` rows, its live rows fit a bucket, they fill
-    it unless the op takes partial buckets (`partial`), the runner padded it
+    it unless the op takes partial buckets (`partial`: True, or per bucket
+    True or the live request counts it takes), the runner padded it
     to that bucket (or the op pads rows itself), and no request's sequence
     exceeds `ctx_cap`. The checks run in that order and the first that fails
     names the reason.
@@ -205,7 +206,8 @@ def classify_step(
     if not fit:
         return Decision(None, "over_bucket", f"{detail}; buckets {sorted(buckets)}")
     bucket = fit[0]
-    if not partial and rows != bucket:
+    ok = partial if isinstance(partial, bool) else partial.get(bucket, False)
+    if rows != bucket and not (ok is True or (ok and len(reqs) in ok)):
         return Decision(
             None,
             "partial_bucket",
