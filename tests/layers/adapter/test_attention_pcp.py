@@ -335,6 +335,7 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
         (PallasBatchedRPAAttentionBackendImpl, {"dcp_world_size": 4}, False),
         (PallasBatchedRPAAttentionBackendImpl, {"rpa_kernel_bundled": object()}, False),
         (PallasBatchedRPAAttentionBackendImpl, {"head_size": 64}, False),
+        (PallasBatchedRPAAttentionBackendImpl, {"sliding_window": 4096}, False),
         (
             PallasBatchedRPAAttentionBackendImpl,
             {"_kernel_entry": _pallas_rpa_kernel_local},
@@ -342,14 +343,29 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
         ),
         (PallasAttentionBackendImpl, {}, False),
     ],
-    ids=["batched", "pcp", "dcp", "bundled", "head-dim-64", "local-draft", "default"],
+    ids=[
+        "batched",
+        "pcp",
+        "dcp",
+        "bundled",
+        "head-dim-64",
+        "sliding-window",
+        "local-draft",
+        "default",
+    ],
 )
 def test_only_a_one_pass_batched_layer_reports_its_schedule(impl_cls, state, runs):
     """Read on the attributes that initialize_kernel, setup_bundled and the
-    runner's draft relocation set, without building a kernel."""
+    runner's draft relocation set, without building a kernel. A layer with a
+    sliding window runs the batched kernel in one pass but is not checked:
+    the window bounds what the kernel schedules, not the runner's count."""
     impl = object.__new__(impl_cls)
     defaults = dict(
-        _pcp_streaming=False, dcp_world_size=1, rpa_kernel_bundled=None, head_size=256
+        _pcp_streaming=False,
+        dcp_world_size=1,
+        rpa_kernel_bundled=None,
+        head_size=256,
+        sliding_window=None,
     )
     for name, value in {**defaults, **state}.items():
         setattr(impl, name, value)
