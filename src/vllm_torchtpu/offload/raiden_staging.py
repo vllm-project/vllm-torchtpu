@@ -405,20 +405,52 @@ def make_pack_fn(layout: StagingLayout) -> Callable:
     return pack
 
 
+def _take_rows(staging, rows):
+    """`staging[rows]` as one dynamic slice per row.
+
+    XLA's TPU gather of whole rows slices the full operand into lane chunks
+    first, a staging-sized HBM temp per call (5.6 GiB at 2048 rows of a DCP4
+    MiniMax-M3 page)."""
+    import jax.numpy as jnp
+
+    return jnp.concatenate(
+        [
+            jax.lax.dynamic_slice_in_dim(staging, rows[i], 1, axis=0)
+            for i in range(rows.shape[0])
+        ]
+    )
+
+
+def _set_pages(pool, idx, vals):
+    """`pool.at[idx].set(vals)`, without copying a pool that has unit dims.
+
+    Scatter canonicalization drops a unit dim by copying the whole array
+    (each DCP4 drafter K/V array, [blocks, tokens, 1, 2, 128], 1.2 GiB), so
+    such pools take one dynamic update slice per page instead.
+    """
+    if 1 not in pool.shape[1:]:
+        return pool.at[idx].set(vals)
+    for i in range(idx.shape[0]):
+        pool = jax.lax.dynamic_update_slice_in_dim(
+            pool, vals[i : i + 1], idx[i], axis=0
+        )
+    return pool
+
+
 def make_unpack_fn(layout: StagingLayout) -> Callable:
     """`(pools, staging, rows, blocks) -> pools'`: block `blocks[i]` of every
     array gets its page back from staging row `rows[i]`."""
 
     def unpack(pools, staging, rows, blocks):
         n = rows.shape[0]
-        data = staging[rows].reshape(n, layout.row_bytes)
+        data = _take_rows(staging, rows).reshape(n, layout.row_bytes)
         out = []
         for pool, geom, off, page in zip(
             pools, layout.pools, layout.offsets, layout.page_bytes
         ):
             split = geom.split(layout.num_blocks)
             vals = _from_bytes(data[:, off : off + page], n, geom, split)
-            out.append(pool.at[_expand(blocks, split)].set(vals))
+            out.append(_set_pages(pool, _expand(blocks, split), vals))
         return out
 
     return unpack
