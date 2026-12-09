@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Two-pass MTP draft step 0 (TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS).
 
 CPU tests of the proposer side: when the two-pass path is taken, the narrowed
@@ -430,6 +442,35 @@ class _ToyFusedLoop:
         return tuple(tokens)
 
 
+class _ToyFusedDraft:
+    """The fused draft program: a two-pass chunk's draft steps 0..K-1 in one
+    call, under the pass-2 metadata, bumping its seq_lens in place before each
+    later step. It sets skip_topk itself (off at step 0, on after it), as
+    `_MtpFusedLoop` does while it traces, so step 0's top-k rows are the rows
+    the later steps read."""
+
+    def __init__(self, world, proposer, num_steps):
+        self.world = world
+        self.proposer = proposer
+        self.num_steps = num_steps
+        self.calls = 0
+
+    def __call__(self, input_ids, positions, hidden_states, seq_lens):
+        self.calls += 1
+        tokens = []
+        for step in range(self.num_steps):
+            if step > 0:
+                positions = positions + 1
+                seq_lens.add_(1)
+            self.world.skip_topk = step > 0
+            last_hidden, hidden_states = self.world.forward(
+                input_ids, positions, hidden_states, spec_step_idx=step
+            )
+            input_ids = self.proposer._draft_propose_token(last_hidden)
+            tokens.append(input_ids)
+        return tuple(tokens)
+
+
 class _ToyKvOnly:
     def __init__(self, world):
         self.world = world
@@ -597,6 +638,7 @@ def _run(
     num_chunks: int = 1,
     topk_inplace: bool = True,
     fused: bool = False,
+    fused_draft: bool = False,
 ):
     import torch._dynamo
 
@@ -607,6 +649,8 @@ def _run(
     # regions, which need a TPU device; on the CPU lane run their bodies
     # eagerly (the TPU equality run covers the compiled path).
     for name in _COMPILED_DRAFT_HELPERS:
+        if not hasattr(e3.Eagle3Proposer, name):
+            continue
         monkeypatch.setattr(
             e3.Eagle3Proposer, name, _eager_body(getattr(e3.Eagle3Proposer, name))
         )
@@ -665,6 +709,12 @@ def _run(
     kv_only = _ToyKvOnly(world)
     proposer._mtp_kv_only_model = kv_only if two_pass else None
     proposer._mtp_kv_only_min_tokens = GATE if two_pass else 0
+    fused_draft_program = _ToyFusedDraft(world, proposer, K)
+    if fused_draft:
+        # A two-pass chunk's steps 0..K-1 in one program.
+        proposer._mtp_fused_draft = fused_draft_program
+        proposer._mtp_fused_draft_sizes = None
+        proposer._mtp_fused_draft_warm = False
 
     @contextlib.contextmanager
     def fake_forward_context(attn_metadata, *_a, **_k):
@@ -683,6 +733,7 @@ def _run(
         world=world,
         kv_only_calls=kv_only.calls,
         fused_calls=fused_loop.calls,
+        fused_draft_calls=fused_draft_program.calls,
     )
 
 
@@ -732,3 +783,90 @@ def test_two_pass_step0_is_not_taken_below_the_gate(monkeypatch):
     proposer._dp_lockstep_sharded = lambda: False
     proposer._target_draft_attn_metadata = lambda chunk: {DRAFT_LAYER: object()}
     assert proposer._use_kv_only_two_pass(object(), 16, 4) is False
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["separate", "fused_indexshare"])
+@pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_fused_draft_matches_the_single_pass(monkeypatch, mode, num_chunks, fused):
+    """A two-pass chunk drafted by the fused draft program (steps 0..K-1 in
+    one call) leaves the drafts, caches and top-k rows of the single full
+    pass and of the two-pass path with separate programs. The second chunk is
+    below the gate and keeps the single pass and the loop programs."""
+    opts = dict(mode=mode, num_chunks=num_chunks, fused=fused)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    sep = _run(monkeypatch, two_pass=True, **opts)
+    new = _run(monkeypatch, two_pass=True, fused_draft=True, **opts)
+    # Chunk 0 went through the program (traced, then compiled: two calls).
+    assert new.fused_draft_calls == 2
+    assert new.kv_only_calls == 1
+    assert new.world.kv_only_rows_seen == [15]
+    # Step 0 ran on p = 4 rows in the program (twice: the warm call repeats).
+    assert new.world.step0_rows_seen == [4, 4, 8][: num_chunks + 1]
+    # The fused loop ran only for the single-pass chunk.
+    if fused:
+        assert new.fused_calls == (2 if num_chunks == 2 else 0)
+    for other in (ref, sep):
+        assert new.drafts == other.drafts
+        assert torch.equal(new.world.kv, other.world.kv)
+        assert torch.equal(new.world.idx, other.world.idx)
+    num_last = len(_CHUNK0 if num_chunks == 1 else _CHUNK1)
+    assert torch.equal(new.world.topk_buf[:num_last], ref.world.topk_buf[:num_last])
+
+
+def test_fused_draft_control_step1_metadata_fails(monkeypatch):
+    """Fault injection: handing the program step 1's seq_lens (the fused
+    loop's metadata) instead of step 0's places every row one position late,
+    which the toy's metadata check refuses, so the equality above rests on
+    the pass-2 metadata."""
+    real = e3.Eagle3Proposer._pass2_attn_metadata
+
+    def step1_md(self, chunk, target_md, num_rejected, loop_inputs):
+        md = real(self, chunk, target_md, num_rejected, loop_inputs)
+        (seq_lens,) = {id(m.seq_lens): m.seq_lens for m in md.values()}.values()
+        seq_lens.add_(1)
+        return md
+
+    monkeypatch.setattr(e3.Eagle3Proposer, "_pass2_attn_metadata", step1_md)
+    with pytest.raises(AssertionError):
+        _run(monkeypatch, two_pass=True, fused_draft=True, mode="sync", num_chunks=1)
+
+
+def test_fused_draft_off_runs_the_separate_programs(monkeypatch):
+    """`_mtp_fused_draft_on` False (a bench arm) keeps the separate step-0 and
+    loop programs on the same build."""
+    opts = dict(mode="sync", num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    real_init = e3.Eagle3Proposer.__init__
+
+    def init_off(self, *a, **k):
+        real_init(self, *a, **k)
+        self._mtp_fused_draft_on = False
+
+    monkeypatch.setattr(e3.Eagle3Proposer, "__init__", init_off)
+    off = _run(monkeypatch, two_pass=True, fused_draft=True, **opts)
+    assert off.fused_draft_calls == 0
+    assert off.drafts == ref.drafts
+
+
+@pytest.mark.parametrize(
+    "setup, rows, default_layout, expected",
+    [
+        ({}, 4, True, True),
+        ({"program": None}, 4, True, False),
+        ({"on": False}, 4, True, False),
+        ({}, 4, False, False),  # PCP streaming layout: head needs the reduce
+        ({"lockstep": True}, 4, True, False),
+        ({"sizes": frozenset({8, 16})}, 4, True, False),
+        ({"sizes": frozenset({4, 8})}, 4, True, True),
+    ],
+)
+def test_fused_draft_fits(setup, rows, default_layout, expected):
+    proposer = _make_proposer()
+    proposer._mtp_fused_draft = setup.get("program", object())
+    proposer._mtp_fused_draft_on = setup.get("on", True)
+    proposer._mtp_fused_draft_sizes = setup.get("sizes")
+    proposer.runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: setup.get("lockstep", False)
+    )
+    assert proposer._fused_draft_fits(object(), rows, default_layout) is expected
