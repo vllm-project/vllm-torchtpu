@@ -1674,14 +1674,25 @@ class PallasAttentionBackendImpl(AttentionImpl):
         schedule capacity the runner sizes with the kernel's
         `schedule_capacity` to refuse a step that would overflow it. The PCP
         streaming kernel, the two DCP passes, the bundled block-major kernel,
-        the head-dim-64 kernel and a local draft kernel schedule otherwise."""
+        the head-dim-64 kernel and a local draft kernel schedule otherwise.
+
+        A layer with a sliding window is not checked either. The runner
+        counts every q block over the whole block table, but the window
+        bounds the KV blocks the kernel schedules for each q block, and the
+        kernel sizes the schedule for that bound (`worst_case_schedule_chunks`,
+        warning when traced if it is past the cap), so the count would refuse
+        steps the kernel runs."""
         other_kernel = (
             self._pcp_streaming
             or self.dcp_world_size > 1
             or self.rpa_kernel_bundled is not None
             or self.head_size == 64
         )
-        return self._kernel_entry is _pallas_rpa_kernel_batched and not other_kernel
+        return (
+            self._kernel_entry is _pallas_rpa_kernel_batched
+            and not other_kernel
+            and self.sliding_window is None
+        )
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         """Process sinks after model loading - convert to float32 as required
