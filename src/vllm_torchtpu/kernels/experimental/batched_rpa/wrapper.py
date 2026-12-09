@@ -1064,15 +1064,29 @@ def schedule_capacity(
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     vmem_limit_bytes: int | None = None,
     decode_query_size: int = 1,
+    decode_batch_size: int = 8,
+    tuned_tiles: bool = False,
+    total_q_tokens: int = 0,
 ) -> tuple[int, int, int]:
     """(pairs, bq, bkv): how many (query block, KV block) pairs one ``mode``
     call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
     schedule without dropping a step, and the query and KV tiles it plans
-    with, as ragged_paged_attention picks them by default (no sliding window)
-    for DECODE queries of up to ``decode_query_size`` tokens, a speculative
+    with, as ragged_paged_attention picks them (no sliding window) for
+    DECODE queries of up to ``decode_query_size`` tokens, a speculative
     verify window. The runner refuses a step that needs more pairs. A
     non-causal call plans the same tiles and, wherever a step can overflow,
     holds the same pairs; it only schedules more of them for a step.
+
+    ``decode_batch_size`` and ``tuned_tiles`` are ragged_paged_attention's
+    arguments of those names, and a caller passes the values the layer's
+    kernel runs with: both change the tiles and the decode lanes, and so
+    the pairs. ``total_q_tokens`` is the most query tokens a call holds.
+    Only the tuned tiles read it: they clamp the MIXED bq to it, aligned to
+    the MXU width. A call of fewer tokens can take a smaller bq, but then
+    each of its sequences fits one q block at either bq, so it schedules
+    the pairs counted with this one; a call of more tokens takes at least
+    this bq, and no more pairs. 0, the default, plans the smallest bq the
+    clamp gives.
 
     The schedule kernel packs one pair per lane of every step, so the HBM
     schedule holds max_schedule_size_multiplier * max_steps_ub * batch_size
@@ -1094,7 +1108,7 @@ def schedule_capacity(
     serve_cfgs = configs.ServingConfigs(
         num_seqs=num_seqs,
         page_size=page_size,
-        total_q_tokens=0,
+        total_q_tokens=total_q_tokens,
         num_page_indices=num_seqs * pages_per_seq,
         dtype_q=jnp.dtype(dtype_q),
         dtype_kv=jnp.dtype(dtype_kv),
@@ -1103,7 +1117,12 @@ def schedule_capacity(
         decode_query_size=decode_query_size,
     )
     decode, mixed = calculate_block_sizes(
-        model_cfgs, serve_cfgs, vmem_limit_bytes, decode_query_size=decode_query_size
+        model_cfgs,
+        serve_cfgs,
+        vmem_limit_bytes,
+        decode_query_size=decode_query_size,
+        decode_batch_size=decode_batch_size,
+        tuned_tiles=tuned_tiles,
     )
     block = decode if mode == configs.RpaCase.DECODE else mixed
     cfgs = configs.RpaConfigs(
