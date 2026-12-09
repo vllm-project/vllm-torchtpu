@@ -74,6 +74,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     async_source = ([torch.tensor([7, 8])], {0: 0}, None, {"r0": 1})
     runner = SimpleNamespace(
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
