@@ -257,6 +257,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
+    TPU_SC_TOPK_ROW_SCHEDULE: bool = False
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -2373,6 +2374,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY": env_nonnegative_int(
         "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY", 0
     ),
+    # Multi-wave `sparsecore_topk` calls hand rows to subcores by length
+    # (`sparsecore_topk._schedule_rows`) instead of by index, so ragged row
+    # lengths (decode requests of very different contexts) do not leave one
+    # subcore with the long rows while the others wait. Bitwise identical.
+    # Meant for decode-only servers: on a prefill server it would also schedule
+    # the full-width chunk rows, which have nothing to balance (~6 us of
+    # TensorCore work per call).
+    "TPU_SC_TOPK_ROW_SCHEDULE": env_bool("TPU_SC_TOPK_ROW_SCHEDULE", default=False),
     # sparsecore_topk_dcp: after each level's histogram exchange, every vector
     # subcore of the owner rank sums and picks the bucket of its share of the
     # owned rows (row i on subcore i % 16), instead of the owner subcore doing
