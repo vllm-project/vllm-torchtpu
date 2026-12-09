@@ -39,6 +39,12 @@ Runner contract (runner/tpu_runner.py):
   own-token patch's flags, design 23.4, and the row quarantine's rows with
   layer 0's entry mask, spec-rowquar), copied to the host behind the step,
   are checked once that copy has landed, and a raised flag stops the engine.
+  With them, every admitted step's exit: each row's count of finite elements,
+  reduced on the device behind the step and copied the same way; a live row
+  short of its width (a NaN or an infinity) stops the engine, logged as
+  MK_NONFINITE with the bucket and the live count (`_finite_check`). Each
+  bucket's warm-up runs the reduction's control and prices it
+  (MK_FINITE_CTL, `_finite_warm`).
 
 Where a bucket's op returns the row quarantine's rows, its step program also
 applies the kernel's row test to layer 0's rows (mk_tables.entry_quarantine):
@@ -529,6 +535,32 @@ class StepRead:
     bounds: list[int] | None = None
 
 
+def finite_counts(out: torch.Tensor) -> torch.Tensor:
+    """Counts each row's finite elements (int32 [rows]); a row holding a NaN
+    or an infinity counts short of its width."""
+    return torch.isfinite(out.reshape(out.shape[0], -1)).sum(dim=-1, dtype=torch.int32)
+
+
+@dataclasses.dataclass
+class FiniteRead:
+    """What an admitted step's exit read keeps: the bucket, the live
+    requests, the step's ordinal among the admitted steps read, the row
+    width, and each row's finite count on the device (held until its copy
+    lands) with its host copy."""
+
+    bucket: int
+    live: int
+    step: int
+    width: int
+    dev: torch.Tensor
+    host: torch.Tensor
+
+
+# Calls of the exit reduction (and its host copy) MK_FINITE_CTL times at each
+# bucket's warm-up, with one wait after them.
+FINITE_WARM_CALLS = 50
+
+
 @dataclasses.dataclass
 class DealTime:
     """Host time the "group_extent" deal adds to the admitted steps (the
@@ -617,6 +649,15 @@ class MkEngine:
     # device, their host copy).
     flag_check: bool = False
     _flag_reads: list | None = None
+    # The admitted steps' exit reads not yet checked (FiniteRead), each
+    # bucket's exit (shape, dtype, device) from its forced warm-up call until
+    # `_finite_warm` takes it, each bucket's MK_FINITE_CTL record, and the
+    # exit gate's host time over served steps with the steps whose padded rows
+    # (only) were not finite.
+    _finite_reads: list | None = None
+    _exit_like: dict | None = None
+    finite_ctl: dict | None = None
+    finite_time: dict | None = None
     # Raised DSA index guard rows of served steps, every rank's (_guard_hits).
     guard_hits: int = 0
     # Raised MLA core flags of served steps, a kind a step (_core_hits).
@@ -767,6 +808,8 @@ class MkEngine:
         self.layer_pools: list = []
         self.logits_fn: Any = None
         self._flag_reads = []
+        self._finite_reads = []
+        self._exit_like = {}
         self.stamp_calls = {}
         self._stamp_const: dict[torch.device, torch.Tensor] = {}
         self.order_on = bool(envs.TPU_MK_CUT_SHARE_ORDER)
@@ -1151,9 +1194,30 @@ class MkEngine:
                 ),
             )
 
+    def _hbm_phase(self, phase: str) -> None:
+        """Logs the allocator's bytes and peaks over the compose phase that
+        ends here (TPU_HBM_ACCOUNT), then restarts the peaks.
+
+        The first phase, "stock_warm", holds the peaks since the worker's
+        kv_post snapshot: the runner's stock compiles and warm-ups. With the
+        peaks restarted here, the worker's "ready" snapshot holds only the
+        zero page and what follows it."""
+        from vllm_torchtpu.worker import hbm_account
+
+        if not hbm_account.enabled():
+            return
+        s = hbm_account.allocator_stats()
+        self.warm.setdefault("hbm_phases", {})[phase] = s
+        logger.info(
+            "MK_HBM_PHASE %s", json.dumps({"rank": self.rank, "phase": phase, **s})
+        )
+        hbm_account.reset_peaks()
+
     def _compose(self, runner: Any, t0: float) -> None:
         """Binds, builds, compiles and replays every bucket's program."""
+        self._hbm_phase("stock_warm")
         why = self._bind(runner)
+        self._hbm_phase("bind")
         # Admission must be alike on every rank: one rank declining a step the
         # others run would leave them waiting in its collectives.
         if not _all_ranks(why is None):
@@ -1166,6 +1230,7 @@ class MkEngine:
             return
         for rows in self.rows:
             self.steps[rows] = self._build(runner, rows)
+        self._hbm_phase("build")
         g0 = _xla_entries()
         for rows in self.rows:
             t1 = time.monotonic()
@@ -1177,9 +1242,11 @@ class MkEngine:
                 time.monotonic() - t1,
             )
         g1 = _xla_entries()
+        self._hbm_phase("compile_warm")
         for rows in self.rows:
             self._dummy(runner, rows)
         g2 = _xla_entries()
+        self._hbm_phase("replay")
         # The pools' zero page (MT.NULL_PAGE), the last act of warmup: every
         # dummy run of any kind is behind it (the runner's stock warmups and
         # this one's, all over zero block tables, so on block 0; this warmup is
@@ -1318,6 +1385,72 @@ class MkEngine:
         synchronize_tensors(None)
         if self.flag_check:
             self._flags_warm(rows)
+        self._finite_warm(rows)
+
+    def _finite_warm(self, rows: int) -> None:
+        """The exit gate's control and price at bucket `rows`'s exit shape,
+        once, after its first warm-up step (so the replay compiles nothing):
+        on a zero exit every row counts its full width; with a NaN planted in
+        the first row and an infinity in the last, those rows and no other
+        count short; then FINITE_WARM_CALLS reductions with their host copies
+        and one wait after them give the host time and the time a call. Logs
+        MK_FINITE_CTL and keeps it in `finite_ctl`; a control that reads
+        otherwise stops the start."""
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        like = (self._exit_like or {}).pop(rows, None)
+        if self.finite_ctl is None:
+            self.finite_ctl = {}
+        if like is None or rows in self.finite_ctl:
+            return
+        shape, dtype, device = like
+        if not dtype.is_floating_point:
+            return
+        width = 1
+        for d in shape[1:]:
+            width *= int(d)
+        x = torch.zeros(shape, dtype=dtype, device=device)
+        clean = finite_counts(x).cpu().tolist()
+        p = torch.zeros(shape, dtype=dtype)
+        p.view(shape[0], -1)[0, 0] = float("nan")
+        p.view(shape[0], -1)[-1, -1] = float("inf")
+        planted = finite_counts(p.to(device)).cpu().tolist()
+        want = [width] * shape[0]
+        want[0] = want[-1] = width - 1
+        if shape[0] == 1:
+            want = [width - 2]
+        held = []
+        synchronize_tensors(None)
+        t0 = time.perf_counter_ns()
+        for _ in range(FINITE_WARM_CALLS):
+            n = finite_counts(x)
+            held.append((n, n.to("cpu", non_blocking=True)))
+        t1 = time.perf_counter_ns()
+        synchronize_tensors(None)
+        t2 = time.perf_counter_ns()
+        rec = {
+            "rank": self.rank,
+            "bucket": rows,
+            "width": width,
+            "clean_short": [i for i, c in enumerate(clean) if c != width],
+            "planted_short": [i for i, c in enumerate(planted) if c != width],
+            "planted_counts_ok": planted == want,
+            "pass": clean == [width] * shape[0] and planted == want,
+            "calls": FINITE_WARM_CALLS,
+            "host_us_a_call": round((t1 - t0) / FINITE_WARM_CALLS / 1e3, 2),
+            "us_a_call": round((t2 - t0) / FINITE_WARM_CALLS / 1e3, 2),
+        }
+        self.finite_ctl[rows] = rec
+        (logger.info if rec["pass"] else logger.error)(
+            "MK_FINITE_CTL %s", json.dumps(rec)
+        )
+        if not rec["pass"]:
+            raise MT.NonFiniteExit(
+                f"decode megakernel b{rows}: the exit gate's control failed on rank "
+                f"{self.rank} (a zero exit read short rows {rec['clean_short']}, a "
+                f"NaN in row 0 and an infinity in row {shape[0] - 1} read short "
+                f"rows {rec['planted_short']}): the gate cannot be read"
+            )
 
     def _flags_warm(self, rows: int) -> None:
         """The warm-up step's flag rows, this rank's, after its sync: a raised
@@ -1361,8 +1494,9 @@ class MkEngine:
 
     def begin_step(self, runner: Any, scheduler_output: Any, num_chunks: int) -> None:
         """Decides this step (every rank alike) and counts a decline."""
-        if self._flag_reads:
-            # (an admitted step whose flags no host read took: read them now)
+        if self._flag_reads or self._finite_reads:
+            # (an admitted step whose flags or exit no host read took: read
+            # them now)
             self.attach_host_read(None)
         self._pending = None
         self._order = None
@@ -1646,7 +1780,11 @@ class MkEngine:
             self._count("mk_probe", f"b{bucket}")
             return out
         if forced:
-            return self._run(bucket, input_ids, positions, *self._warm_deal(bucket, md))
+            out = self._run(bucket, input_ids, positions, *self._warm_deal(bucket, md))
+            if self._exit_like is None:
+                self._exit_like = {}
+            self._exit_like[bucket] = (tuple(out.shape), out.dtype, out.device)
+            return out
         out = self._mk_step(runner, bucket, input_ids, positions, md)
         self._count("mk", f"b{bucket}")
         self._count(f"mk_b{bucket}", "")
@@ -1867,6 +2005,7 @@ class MkEngine:
             t_call = time.time_ns()
             out = self._run(bucket, input_ids, positions, order, bounds)
             t_ret = time.time_ns()
+            self._finite_take(bucket, out, live)
             if words:
                 self._words_gate(bucket, bounds, words)
             t_done = None
@@ -1932,6 +2071,7 @@ class MkEngine:
 
             mk_capture.readback_begin(runner, input_ids, positions)
         out = self._run(bucket, input_ids, positions, order, bounds)
+        self._finite_take(bucket, out, live)
         if words:
             self._words_gate(bucket, bounds, words)
         if self.flag_check:
@@ -1977,31 +2117,124 @@ class MkEngine:
         if cr is not None:
             cr.taken()
 
+    def _finite_take(self, bucket: int, out: torch.Tensor, live: int) -> None:
+        """The admitted step's exit read: each row's finite count, reduced on
+        the device behind the step, and its host copy, started without a
+        wait; the step's host read checks it after the flags
+        (`attach_host_read`). Each rank reads its own exit, the rows its
+        sampler reads. An integer exit holds no NaN or infinity and is not
+        read."""
+        if not out.is_floating_point():
+            return
+        t0 = time.perf_counter_ns()
+        ft = self.finite_time
+        if ft is None:
+            ft = self.finite_time = {
+                "steps": 0,
+                "host_ns": 0,
+                "max_ns": 0,
+                "pad_nonfinite_steps": 0,
+            }
+        ft["steps"] += 1
+        n = finite_counts(out)
+        if self._finite_reads is None:
+            self._finite_reads = []
+        self._finite_reads.append(
+            FiniteRead(
+                bucket,
+                live,
+                ft["steps"],
+                out.numel() // max(int(out.shape[0]), 1),
+                n,
+                n.to("cpu", non_blocking=True),
+            )
+        )
+        ns = time.perf_counter_ns() - t0
+        ft["host_ns"] += ns
+        ft["max_ns"] = max(ft["max_ns"], ns)
+
+    def _finite_check(self, reads: list) -> None:
+        """Raises MT.NonFiniteExit where a live row of an admitted step's
+        exit counts short of its width (a NaN or an infinity), after logging
+        MK_NONFINITE: the bucket, the live requests and rows, the step's
+        ordinal among the steps read, each short row with its non-finite
+        element count, the padded rows apart. Short padded rows alone stop
+        nothing: they are counted (`finite_time`) and the first such step is
+        logged."""
+        import numpy as np
+
+        for r in reads:
+            counts = r.host.numpy()
+            short = np.nonzero(counts < r.width)[0]
+            if short.size == 0:
+                continue
+            live_rows = int(r.live) * MT.ROWS_PER_REQ
+            bad = {int(i): int(r.width - counts[i]) for i in short}
+            live_bad = {i: v for i, v in bad.items() if i < live_rows}
+            rec = {
+                "rank": self.rank,
+                "bucket": r.bucket,
+                "live": int(r.live),
+                "live_rows": live_rows,
+                "step": r.step,
+                "width": r.width,
+                "live_rows_nonfinite": len(live_bad),
+                "pad_rows_nonfinite": len(bad) - len(live_bad),
+                "rows": {str(i): v for i, v in bad.items()},
+            }
+            if not live_bad:
+                ft = self.finite_time
+                if ft is not None:
+                    ft["pad_nonfinite_steps"] += 1
+                    if ft["pad_nonfinite_steps"] == 1:
+                        logger.warning("MK_NONFINITE_PAD %s", json.dumps(rec))
+                continue
+            logger.error("MK_NONFINITE %s", json.dumps(rec))
+            first = sorted(live_bad)
+            raise MT.NonFiniteExit(
+                f"decode megakernel: b{r.bucket} step at {r.live} live "
+                f"({live_rows} live rows, step {r.step}): {len(live_bad)} live "
+                f"rows of the exit hold a NaN or an infinity (rows "
+                f"{first[:16]}{' ...' if len(first) > 16 else ''}, up to "
+                f"{max(live_bad.values())} of {r.width} elements a row; rank "
+                f"{self.rank}; MK_NONFINITE)"
+            )
+
     def attach_host_read(self, copy_state: Any) -> None:
-        """Hands the admitted steps' flag copies to the step's host read (the
-        sampled tokens' AsyncTPUCopyState): checked after its event, which
-        every copy issued before it is behind, where the tokens are released
-        (TPU_MK_CUT_FLAGS_AT_RELEASE) or in its first wait. Without one the
-        device is synchronized and they are checked now. Under stage 2 the
-        copy state also takes the ids of the requests the check ends
-        (AsyncTPUCopyState.quarantined); a check with no copy state has no
-        output to carry them and raises as stage 1 does."""
+        """Hands the admitted steps' flag copies and exit reads to the step's
+        host read (the sampled tokens' AsyncTPUCopyState): checked after its
+        event, which every copy issued before it is behind, where the tokens
+        are released (TPU_MK_CUT_FLAGS_AT_RELEASE) or in its first wait, the
+        flags first. Without one the device is synchronized and they are
+        checked now. Under stage 2 the copy state also takes the ids of the
+        requests the check ends (AsyncTPUCopyState.quarantined); a check with
+        no copy state has no output to carry them and raises as stage 1
+        does."""
         reads = self._flag_reads
-        if not reads:
+        finite = self._finite_reads
+        if not reads and not finite:
             return
         self._flag_reads = []
+        self._finite_reads = []
+
+        def check(sink: Any = None) -> None:
+            if reads:
+                self._flags_check(reads, sink)
+            if finite:
+                self._finite_check(finite)
+
         if copy_state is None:
             from vllm_torchtpu.utils import synchronize_tensors
 
             synchronize_tensors(None)
-            self._flags_check(reads)
+            check()
             return
         hold = (
             copy_state.before_release
             if envs.TPU_MK_CUT_FLAGS_AT_RELEASE
             else copy_state.after_wait
         )
-        hold.append(lambda: self._flags_check(reads, copy_state))
+        hold.append(lambda: check(copy_state))
 
     def _flags_check(self, reads: list, sink: Any = None) -> None:
         """Raises on a raised flag of any rank (MT.StepFlags.check: a union
@@ -2440,6 +2673,25 @@ class MkEngine:
             "guard_hits": self.guard_hits,
             # raised MLA core flags of served steps, a kind a step
             "core_hits": self.core_hits,
+            # the exit gate's warm-up control and time a call by bucket
+            "finite_ctl": {
+                str(r): v for r, v in sorted((self.finite_ctl or {}).items())
+            },
+            # the exit gate over served steps: steps read, host time a step,
+            # steps whose padded rows alone were not finite
+            "finite": None
+            if self.finite_time is None
+            else {
+                "steps": self.finite_time["steps"],
+                "host_us_mean": round(
+                    self.finite_time["host_ns"]
+                    / max(self.finite_time["steps"], 1)
+                    / 1e3,
+                    2,
+                ),
+                "host_us_max": round(self.finite_time["max_ns"] / 1e3, 2),
+                "pad_nonfinite_steps": self.finite_time["pad_nonfinite_steps"],
+            },
             # the row quarantine's stage (2: a request ended alone), why stage
             # 2 was refused, and the requests it ended
             "quar_stage": 2 if self.quar_stage2 else 1,
@@ -2773,20 +3025,31 @@ def mk_paddings(paddings: list[int], buckets: list[int]) -> list[int]:
 
 
 def partial_buckets(rows: list[int]) -> bool:
-    """Whether every bucket's program config (TPU_MK_PROGRAM_CONFIG, "{rows}"
-    replaced by the bucket) declares "partial_buckets": true. The composed
-    program builds each request slot of its rows live on the MLA layers, so
-    an empty slot's rows run through the step as a request's would; at 3
-    live requests in the 16-row MoE TP8 FP4 program they turn every live
-    row's output NaN. A config declares it once a read-back at those live
-    counts holds."""
+    """Whether every bucket's key is declared to take partial buckets: the
+    declaration beside the bucket's program config (TPU_MK_PROGRAM_CONFIG,
+    "{rows}" replaced by the bucket, then ".partial.json") lists the key
+    TPU_MK_CUT_EXPECT_KEY names for that bucket. The composed program builds
+    each request slot of its rows live on the MLA layers, so an empty slot's
+    rows run through the step as a request's would; only a key whose
+    read-back at every live count kept its live rows finite and agreeing
+    with stock is declared (written by the key flow, never by hand). The
+    declaration sits beside the config, not in it: the config is part of the
+    export key's inputs."""
+    from vllm_torchtpu.runner.mk_program import expected_key
+
     path = envs.TPU_MK_PROGRAM_CONFIG
-    if not path:
+    if not path or not envs.TPU_MK_CUT_EXPECT_KEY.strip():
         return False
     for r in rows:
-        with open(path.replace("{rows}", str(r))) as f:
-            if json.load(f).get("partial_buckets") is not True:
-                return False
+        decl = path.replace("{rows}", str(r))
+        decl = (decl[:-5] if decl.endswith(".json") else decl) + ".partial.json"
+        if not os.path.isfile(decl):
+            return False
+        with open(decl) as f:
+            d = json.load(f)
+        key = f"{r}:{expected_key(envs.TPU_MK_CUT_EXPECT_KEY, r)}"
+        if d.get("partial_buckets") is not True or key not in d.get("keys", []):
+            return False
     return True
 
 
