@@ -575,21 +575,40 @@ def test_a_union_step_without_the_flags_output_never_binds(monkeypatch):
     assert op.union is not None and op.info["union_flags"] == len(LABELS)
 
 
-@pytest.mark.parametrize("req_cap, cap", [(32, 103), (32, 1056), (16, 288)])
-def test_a_cap_other_than_the_bound_never_binds(monkeypatch, req_cap, cap):
-    """A cap sized from a step (103 at 128 rows), the exact worst case (1,056)
-    or the 128-row cap on a 64-row build: refused at bind, with the kind and
-    the bound."""
+@pytest.mark.parametrize("req_cap, cap", [(32, 103), (32, 1055), (16, 288)])
+def test_a_cap_other_than_a_bound_never_binds(monkeypatch, req_cap, cap):
+    """A cap sized from a step (103 at 128 rows), one under the exact worst
+    case, or the 128-row cap on a 64-row build: refused at bind, with the kind
+    and both bounds."""
     op = cut_op()
     sv, dm = fake_build({"t1": cap, "t1~t1": cap, "t3": cap}, OUTS, req_cap=req_cap)
-    want = 288 if req_cap == 32 else 144
-    with pytest.raises(ValueError, match=rf"t1: {cap}, the bound {want}"):
+    split, exact = (288, 1056) if req_cap == 32 else (144, 528)
+    with pytest.raises(
+        ValueError,
+        match=rf"t1: {cap}, the bound {split} at an even split or {exact} exact",
+    ):
         bind(monkeypatch, op, sv, dm)
-    # 64 rows at its bound binds.
+    # 64 rows at its even split's bound binds.
     op = cut_op()
     sv, dm = fake_build({"t1": 144, "t1~t1": 144, "t3": 144}, OUTS, req_cap=16)
     bind(monkeypatch, op, sv, dm)
     assert op.info["union_caps"]["t3"] == 144
+    assert op.info["union_bounds"] == {"t1": "split", "t1~t1": "split", "t3": "split"}
+
+
+def test_the_exact_worst_case_binds(monkeypatch):
+    """The exact bound (every request's picks on one member, plan
+    gather_bound true) binds: 1,056 at 128 rows over 4 members, and 132 at the
+    FP4 16-row key's 4 requests over 8 members of a 1M context, where the even
+    split's 20 skipped a request on a served step."""
+    op = cut_op()
+    sv, dm = fake_build({"t1": 1056, "t1~t1": 1056, "t3": 1056}, OUTS)
+    bind(monkeypatch, op, sv, dm)
+    assert op.info["union_bounds"] == {"t1": "exact", "t1~t1": "exact", "t3": "exact"}
+    assert MT.union_tiles_exact(4, 4, 2048, 1048576, 8) == 132
+    assert MT.union_tiles_bound(4, 4, 2048, 1048576, 8) == 20
+    # A context under a member's share of the picks bounds them.
+    assert MT.union_tiles_exact(4, 4, 2048, 4096, 8) == 4 * 3
 
 
 def flags_bind(monkeypatch, op, own_env=True, names=OWN):
