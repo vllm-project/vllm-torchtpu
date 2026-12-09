@@ -352,6 +352,15 @@ def _merge_partials_fixed_offset(
         weighted = jnp.where(w > 0, out.astype(jnp.float32) * w, 0.0)
         packed = jnp.concatenate([weighted.astype(rs_dtype), sums], axis=1)
     merged = jax.lax.psum_scatter(packed, axis, scatter_dimension=0, tiled=True)
+    if (
+        "unrot" in msa.decode_glue_k25()
+        and num_tokens <= _FINISH_MAX_TOKENS
+        and out.dtype == jnp.bfloat16
+    ):
+        rows = finish_fixed_offset(
+            merged, num_tokens, out_dtype=out.dtype, interpret=interpret
+        )
+        return rows.reshape(num_tokens, merged.shape[0], head_dim)
     total = _unpack_weight_sums(merged[:, num_tokens:], num_tokens)  # [H / dcp, T]
     total = total[..., None]
     merged = merged[:, :num_tokens].astype(jnp.float32)
@@ -379,6 +388,58 @@ def _unpack_weight_sums(rows: jax.Array, num_tokens: int) -> jax.Array:
     rows = rows.astype(jnp.float32)
     total = rows[:, :half] + rows[:, half:]
     return total.reshape(rows.shape[0], half * _LANES)[:, :num_tokens]
+
+
+# K25 "unrot" (`finish_fixed_offset`): the whole step is one VMEM block.
+_FINISH_MAX_TOKENS = 512
+
+
+def _finish_fixed_offset_kernel(m_ref, h_ref, o_ref, *, num_tokens):
+    """``m_ref [Hl, T + R, D]``: each head's merged numerators, then its
+    `_pack_weight_sums` rows; ``o_ref [T, Hl * D]``: the divided,
+    unrotated rows, head ``i`` in lanes ``[D i, D (i + 1))``."""
+    n = h_ref.shape[0]
+    h = h_ref[...]
+    half = _FIXED_OFFSET_ROWS // 2
+    for i in range(m_ref.shape[0]):
+        sums = m_ref[i, num_tokens:].astype(jnp.float32)
+        # [_LANES, half]: token r * _LANES + l's total at [l, r] (exact XLU
+        # transpose), so each block of _LANES tokens reads one column.
+        total = (sums[:half] + sums[half:]).T
+        for r, t0 in enumerate(range(0, num_tokens, _LANES)):
+            t1 = min(t0 + _LANES, num_tokens)
+            w = jnp.broadcast_to(total[: t1 - t0, r : r + 1], (t1 - t0, n))
+            x = m_ref[i, t0:t1].astype(jnp.float32)
+            x = jnp.where(w > 0, x / jnp.where(w > 0, w, 1.0), 0.0)
+            y = jnp.dot(x.astype(o_ref.dtype), h, preferred_element_type=jnp.float32)
+            o_ref[t0:t1, i * n : (i + 1) * n] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+
+@functools.partial(jax.jit, static_argnames=("num_tokens", "out_dtype", "interpret"))
+def finish_fixed_offset(
+    merged: jax.Array, num_tokens: int, *, out_dtype, interpret: bool = False
+) -> jax.Array:
+    """The tail of `_merge_partials_fixed_offset` (TPU_MINIMAX_M3_DECODE_GLUE_K25
+    "unrot") in one Pallas pass: the reduce-scattered ``merged [Hl, T + R,
+    D]`` -> numerators over their weight sums (0 where a row's sum is 0),
+    rounded to `out_dtype` and unrotated, as token-major rows ``[T, Hl * D]``
+    (o_proj's input). XLA ran the sums' unpack, the division and the
+    Hadamard dot as separate fusions, then relaid the head-major result out
+    token-major. The same expression and rounding steps."""
+    heads, rows, head_dim = merged.shape
+    h = jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16)
+    return pl.pallas_call(
+        functools.partial(_finish_fixed_offset_kernel, num_tokens=num_tokens),
+        grid=(1,),
+        in_specs=[
+            pl.BlockSpec((heads, rows, head_dim), lambda i: (0, 0, 0)),
+            pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((num_tokens, heads * head_dim), lambda i: (0, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens, heads * head_dim), out_dtype),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_finish_fixed_offset",
+    )(merged, h)
 
 
 # K25 (TPU_MINIMAX_M3_DECODE_GLUE_K25 "merge"): `weight_partials` on decode

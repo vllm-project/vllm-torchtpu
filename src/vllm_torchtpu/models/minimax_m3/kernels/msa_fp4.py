@@ -253,6 +253,48 @@ def rotate_queries(x: jax.Array) -> jax.Array:
     return (rotate_keys(x) * (1.0 / n)).astype(x.dtype)
 
 
+# TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot" (`rotate_queries_head_major`): decode
+# steps only; the whole step is one VMEM block.
+_ROT_HM_MAX_ROWS = 512
+
+
+def _hadamard_rows_hm_kernel(x_ref, h_ref, o_ref):
+    """Token-major rows ``x [T, Hl * 128]`` -> head-major ``o [Hl, T, 128]``,
+    each head ``(x_h @ H) / 128``."""
+    n = h_ref.shape[0]
+    h = h_ref[...]
+    for i in range(o_ref.shape[0]):
+        y = jnp.dot(x_ref[:, i * n : (i + 1) * n], h, preferred_element_type=jnp.float32)
+        o_ref[i] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+
+def rotate_queries_head_major(x: jax.Array) -> jax.Array | None:
+    """`rotate_queries` of a decode step's ``x [T, Hl, D]``, as the ``[T, Hl,
+    D]`` transpose of a head-major ``[Hl, T, D]`` Pallas output, or None where
+    it does not apply. The kernel reads ``x`` as the rows qk-norm/rope writes
+    (``[T, Hl * D]``) and writes the layout of the DCP query all-gather's
+    operand: XLA's dot relaid ``x`` out on the way in and its result on the
+    way out (two copies a layer). Same bits (`_hadamard_dot`'s bf16 products,
+    f32 accumulation over one 128-deep pass, exact power-of-two scale)."""
+    rows, heads, n = x.shape
+    if x.dtype != jnp.bfloat16 or n != 128 or rows > _ROT_HM_MAX_ROWS or rows % 16:
+        return None
+    h = jnp.asarray(hadamard(n), jnp.bfloat16)
+    out = pl.pallas_call(
+        _hadamard_rows_hm_kernel,
+        grid=(1,),
+        in_specs=[
+            pl.BlockSpec((rows, heads * n), lambda i: (0, 0)),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((heads, rows, n), lambda i: (0, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((heads, rows, n), x.dtype),
+        name="minimax_m3_hadamard_rows_hm",
+        interpret=ROT_INTERPRET,
+    )(x.reshape(rows, heads * n), h)
+    return out.transpose(1, 0, 2)
+
+
 def unrotate_output(x: jax.Array) -> jax.Array:
     """``x @ H^T / n``: undoes `rotate_keys` on an attention output over rotated values."""
     n = x.shape[-1]

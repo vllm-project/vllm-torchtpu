@@ -450,6 +450,18 @@ def _rotate_heads(x: torch.Tensor, hadamard: torch.Tensor) -> torch.Tensor:
     return torch.matmul(x, hadamard) * (1.0 / x.shape[-1])
 
 
+def _rotate_step_queries(q: jax.Array) -> jax.Array:
+    """`msa_fp4.rotate_queries` of this rank's query heads, which the DCP
+    attention op gathers: with TPU_MINIMAX_M3_DECODE_GLUE_K25 "qrot", decode
+    steps rotate them straight into the gather's head-major layout
+    (`msa_fp4.rotate_queries_head_major`; same bits)."""
+    if "qrot" in msa.decode_glue_k25():
+        rotated = msa_fp4.rotate_queries_head_major(q)
+        if rotated is not None:
+            return rotated
+    return msa_fp4.rotate_queries(q)
+
+
 def _at_scale_row(fn: Callable[..., Any], arg: int, row0: int) -> Callable[..., Any]:
     """`fn` with its positional argument `arg`, a scale page array, viewed at
     a shared page's row `row0` (`msa_fp4.SharedScales`,
@@ -1037,7 +1049,7 @@ def _get_msa_dcp_write_op(
             kv_cache,
             index_cache,
             msa_fp4.pages_of(scale_cache),
-            msa_fp4.rotate_queries(q),
+            _rotate_step_queries(q),
         )
 
     def _write_fp4_hm_jax(
@@ -1170,7 +1182,7 @@ def _get_msa_dcp_fp4_op(
             index_cache,
             msa_fp4.pages_of(scale_cache),
             packed,
-            msa_fp4.rotate_queries(q),
+            _rotate_step_queries(q),
         )
 
     def _score_hm_jax(
