@@ -236,6 +236,10 @@ def merge_partials(
     unrotated, ``[T, H, D]`` (summed over the ranks after o_proj)."""
     if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
+    if not fold and lse_free_merge_applies(out):
+        return _merge_partials_lse_free(
+            out, lse, axis, rs_out_precision=rs_out_precision, interpret=interpret
+        )
     lse = lse.astype(jnp.float32).T  # token-major across the gather
     lses = jax.lax.all_gather(lse, axis, axis=0)
     weight = jnp.exp(lse - jax.nn.logsumexp(lses, axis=0)).T  # [H, T]
@@ -322,6 +326,130 @@ def weight_partials(
         interpret=interpret,
         name="minimax_m3_msa_dcp_weight_partials",
     )(weight, out)
+
+
+# Lse-free merge: with every score bounded, |s| <= B (`msa_attention_lse.
+# SCORE_BOUND`, max-free), a rank's lse is in [-B, B + log(keys)] (at most
+# 17 pages of 128 keys: +7.7), so ``e_r = exp(lse_r - _LSE_SHIFT)`` and
+# ``e_r * o_r`` (|v| <= ~50: +3.9) stay normal floats for B up to
+# `_LSE_FREE_MAX_BOUND` (e^-85 .. e^86.6 of f32 / bf16's e^-87.3 .. e^88.7).
+# The ranks then share one scale with no exchange: the merge is
+# ``sum_r e_r o_r / sum_r e_r``, one reduce-scatter of both, and the LSE
+# all-gather (and the logsumexp over it) goes.
+_LSE_SHIFT = 5.0
+_LSE_FREE_MAX_BOUND = 80.0
+# `scale_partials` blocks of 32 heads up to 512 bf16 rows (decode), else 8:
+# 2 x 2 x [Bh, T, D] bf16 buffers within the scoped VMEM.
+_SCALE_WIDE_MAX_TOKENS = 512
+_SCALE_MAX_TOKENS = 2048
+
+
+def lse_free_merge_applies(out: jax.Array) -> bool:
+    """Whether `merge_partials` merges head-major partials `out` by
+    `_merge_partials_lse_free` (read when a program is traced, after the
+    model's score bound is known)."""
+    bound = msa_attention_lse.SCORE_BOUND
+    num_heads, num_tokens, head_dim = out.shape
+    return (
+        bound is not None
+        and bound <= _LSE_FREE_MAX_BOUND
+        and num_tokens % 16 == 0
+        and num_tokens <= _SCALE_MAX_TOKENS
+        and head_dim % 128 == 0
+        and num_heads % 8 == 0
+    )
+
+
+def _denominator_rows(num_tokens: int, head_dim: int, dtype) -> int:
+    """Rows of ``head_dim`` lanes after each head's ``T`` partial rows that
+    carry its ``e_r`` (padded to lanes; bf16: a high and a low half)."""
+    padded = -(-num_tokens // head_dim) * head_dim
+    return (padded // head_dim) * (1 if dtype == jnp.float32 else 2)
+
+
+def _scale_partials_kernel(lse_ref, x_ref, o_ref, *, shift):
+    """``lse_ref [Bh, Tp]`` f32 head-major LSEs (``Tp``: T padded to lanes
+    with -inf), ``x_ref [Bh, T, D]``, ``o_ref [Bh, T + R, D]``: rows ``:T``
+    the partials times ``e = exp(lse - shift)``, rows ``T:`` each head's
+    ``e`` as lane rows (`_denominator_rows`)."""
+    num_heads, num_tokens, head_dim = x_ref.shape
+    e = jnp.exp(lse_ref[...] - shift)  # [Bh, Tp]; a rank that saw nothing: 0
+    w = e.T[:num_tokens]  # [T, Bh]: an exact XLU transpose
+    for h in range(num_heads):
+        wh = jnp.broadcast_to(w[:, h : h + 1], x_ref.shape[1:])
+        prod = x_ref[h].astype(jnp.float32) * wh
+        o_ref[h, :num_tokens] = jnp.where(wh > 0, prod, 0.0).astype(o_ref.dtype)
+    halves = [e.astype(o_ref.dtype)]
+    if o_ref.dtype != jnp.float32:  # bf16 sums: e = hi + lo keeps 16 bits
+        halves.append((e - halves[0].astype(jnp.float32)).astype(o_ref.dtype))
+    row = num_tokens
+    for half in halves:
+        for j in range(lse_ref.shape[1] // head_dim):
+            for h in range(num_heads):
+                o_ref[h, row : row + 1] = half[
+                    h : h + 1, j * head_dim : (j + 1) * head_dim
+                ]
+            row += 1
+
+
+@functools.partial(jax.jit, static_argnames=("out_dtype", "interpret"))
+def scale_partials(
+    out: jax.Array, lse: jax.Array, *, out_dtype, interpret: bool = False
+) -> jax.Array:
+    """`_merge_partials_lse_free`'s reduce-scatter operand for head-major
+    partials ``out [H, T, D]`` and ``lse [H, T]``: ``[H, T + R, D]`` of
+    `out_dtype`, the partials scaled by ``e = exp(lse - _LSE_SHIFT)`` (in
+    f32, rounded once, as `weight_partials`) and then ``e`` itself."""
+    num_heads, num_tokens, head_dim = out.shape
+    wide = num_tokens <= _SCALE_WIDE_MAX_TOKENS and out_dtype != jnp.float32
+    block = _WEIGHT_BLOCK_H if wide else 8
+    block_h = min(num_heads, block)
+    padded = -(-num_tokens // head_dim) * head_dim
+    rows = num_tokens + _denominator_rows(num_tokens, head_dim, out_dtype)
+    lse = jnp.pad(
+        lse.astype(jnp.float32),
+        ((0, 0), (0, padded - num_tokens)),
+        constant_values=-jnp.inf,
+    )
+    return pl.pallas_call(
+        functools.partial(_scale_partials_kernel, shift=_LSE_SHIFT),
+        grid=(pl.cdiv(num_heads, block_h),),
+        in_specs=[
+            pl.BlockSpec((block_h, padded), lambda i: (i, 0)),
+            pl.BlockSpec((block_h, num_tokens, head_dim), lambda i: (i, 0, 0)),
+        ],
+        out_specs=pl.BlockSpec((block_h, rows, head_dim), lambda i: (i, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_heads, rows, head_dim), out_dtype),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_scale_partials",
+    )(lse, out)
+
+
+def _merge_partials_lse_free(
+    out: jax.Array,
+    lse: jax.Array,
+    axis: str,
+    *,
+    rs_out_precision: bool,
+    interpret: bool = False,
+) -> jax.Array:
+    """`merge_partials` with no LSE exchange (`lse_free_merge_applies`): one
+    reduce-scatter of `scale_partials`, then ``sum e o / sum e`` for this
+    rank's heads, unrotated, ``[T, H / dcp, D]``. A token no rank attended
+    (every ``e`` 0) gets 0, as the weights' NaN -> 0 of the gather path."""
+    num_heads, num_tokens, head_dim = out.shape
+    dtype = out.dtype if rs_out_precision else jnp.float32
+    operand = scale_partials(out, lse, out_dtype=dtype, interpret=interpret)
+    merged = jax.lax.psum_scatter(operand, axis, scatter_dimension=0, tiled=True)
+    local = merged.shape[0]
+    padded = -(-num_tokens // head_dim) * head_dim
+    den = merged[:, num_tokens:].astype(jnp.float32).reshape(local, -1)
+    den = den[:, :padded] + (den[:, padded:] if dtype != jnp.float32 else 0.0)
+    den = den[:, :num_tokens, None]
+    num = merged[:, :num_tokens].astype(jnp.float32)
+    o = jnp.where(den > 0, num / jnp.where(den > 0, den, 1.0), 0.0)
+    return msa_fp4.unrotate_output(o.astype(out.dtype)).transpose(1, 0, 2)
 
 
 _merge_a2a_logged = False

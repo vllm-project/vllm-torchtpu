@@ -289,6 +289,8 @@ MAX_FREE_ENV = "TPU_MINIMAX_M3_MSA_MAX_FREE"
 MXU_MASK_ENV = "TPU_MINIMAX_M3_MSA_MXU_MASK"
 _MAX_FREE_SCORE_BOUND = 75.0
 MAX_FREE = False
+# The score bound `MAX_FREE` holds under (None while off): |s| <= SCORE_BOUND.
+SCORE_BOUND = None
 # With max-free (and TPU_MINIMAX_M3_MSA_MXU_MASK=1), `_kernel.attend_t` takes
 # each token's mask from the QK matmul: the keys carry a head_dim-wide column
 # block that is -_MASK_BIAS where a token does not see the key, the queries a
@@ -339,7 +341,7 @@ def configure_max_free(
     `_MAX_FREE_SCORE_BOUND` refuses (keeps the running max).
     `MAX_FREE_BF16_QUERIES` takes `bf16_query_bound` (the bound without any
     fp8 query rounding; default `bound`)."""
-    global MAX_FREE, MXU_MASK, MAX_FREE_BF16_QUERIES
+    global MAX_FREE, MXU_MASK, MAX_FREE_BF16_QUERIES, SCORE_BOUND
     if enabled is None or mxu_mask is None:
         from vllm_torchtpu import envs
 
@@ -353,6 +355,7 @@ def configure_max_free(
     # still safe (MiniMax-M3.1 loads at 76.7).
     limit = float(os.environ.get("TPU_MINIMAX_M3_MSA_MAX_FREE_BOUND", _MAX_FREE_SCORE_BOUND))
     MAX_FREE = bool(enabled) and bound <= limit
+    SCORE_BOUND = float(bound) if MAX_FREE else None
     MXU_MASK = MAX_FREE and bool(mxu_mask)
     if bf16_query_bound is None:
         bf16_query_bound = bound
