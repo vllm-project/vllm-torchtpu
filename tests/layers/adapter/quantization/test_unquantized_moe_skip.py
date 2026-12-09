@@ -13,13 +13,13 @@
 # limitations under the License.
 """Tests for BF16 MoE padded-token skipping in VllmUnquantizedFusedMoEMethod.
 
-- Skipping on: skip_padded_tokens=True and row_info=local_valid_tokens (the
-  row-count filter).
+- Skipping on: skip_padded_tokens=True and row_info=padding_mask (the
+  boolean row-mask filter).
 - Skipping off (flag off, an unsupported configuration, or a layer built
   outside the runner's policy scope): skip_padded_tokens=False and
   row_info=None (the stock kernel).
-- On the TPU, the compiled forward reads local_valid_tokens when it runs, so
-  one program serves every count the runner writes.
+- On the TPU, the compiled forward reads local_padding_mask when it runs, so
+  one program serves every padding pattern the runner writes.
 """
 
 import contextlib
@@ -84,9 +84,14 @@ def capture_forward(monkeypatch):
     fused_calls: list[dict] = []
     pipelined_calls: list[dict] = []
 
+    single_rank_group = SimpleNamespace(world_size=1)
     monkeypatch.setattr(
         "vllm.distributed.parallel_state.get_dp_group",
-        lambda: SimpleNamespace(world_size=1),
+        lambda: single_rank_group,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group",
+        lambda: single_rank_group,
     )
     monkeypatch.setattr(
         module.moe_routing, "route", lambda layer, x, logits, **kwargs: (weights, ids)
@@ -129,12 +134,8 @@ def _run_forward(method: VllmUnquantizedFusedMoEMethod, layer=None):
 def _padding_state(
     valid: int | None = None,
     padded: int = 4,
-    *,
-    track_valid_tokens: bool = True,
 ):
-    state = token_padding.TokenPaddingState.create(
-        16, "cpu", track_valid_tokens=track_valid_tokens
-    )
+    state = token_padding.TokenPaddingState.create(16, "cpu")
     if valid is not None:
         state.update(valid, padded)
     token_padding.set_padding_state(state)
@@ -144,11 +145,11 @@ def _padding_state(
         token_padding.set_padding_state(None)
 
 
-def test_count_forward_passes_count_and_does_not_zero_weights(capture_forward):
-    """With skipping on, the forward passes the row-count filter and
-    local_valid_tokens without touching routing weights (so padded rows stay
-    non-zero and real zero-gate rows keep stock dispatch)."""
-    with _padding_state(valid=2) as state:
+def test_mask_forward_passes_mask_and_does_not_zero_weights(capture_forward):
+    """With skipping on, the forward passes the boolean padding mask as
+    row_info without touching routing weights (so padded rows stay non-zero
+    and real zero-gate rows keep stock dispatch)."""
+    with _padding_state(valid=2, padded=4):
         method = _method(skip_padded_tokens=True)
         _run_forward(method)
 
@@ -156,65 +157,72 @@ def test_count_forward_passes_count_and_does_not_zero_weights(capture_forward):
     assert len(capture_forward.fused_calls) == 1
     call = capture_forward.fused_calls[0]
     assert call["skip_padded_tokens"] is True
-    assert call["row_info"] is state.local_valid_tokens
-    assert int(call["row_info"].item()) == 2
-    # Padded rows keep their original non-zero weights (exclusion is by count).
+    assert call["row_info"].dtype == torch.bool
+    assert call["row_info"].tolist() == [False, False, True, True]
+    # Padded rows keep their original non-zero weights (exclusion is by mask).
     assert torch.equal(call["topk_weights"], capture_forward.weights)
 
 
-def test_ep_non_pipelined_gathers_valid_tokens_and_pipelined_passes_local(
+def test_ep_non_pipelined_gathers_mask_and_pipelined_passes_local(
     capture_forward, monkeypatch
 ):
-    """Under DP+EP, non-pipelined forward gathers per-rank valid counts across
+    """Under DP+EP, non-pipelined forward gathers per-rank padding masks across
     DP to match the already-gathered token tensor; pipelined forward passes the
-    rank-local count so pipelined_fused_moe_gmm gathers and slices it."""
+    rank-local mask so pipelined_fused_moe_gmm gathers and slices it."""
 
     class _FakeDpGroup:
         world_size = 2
 
         @staticmethod
         def all_gather(t, dim=0):
-            return torch.cat([t, torch.tensor([1], dtype=t.dtype)], dim=dim)
+            assert t.dtype == torch.int8
+            peer = torch.tensor([0, 1], dtype=t.dtype)
+            return torch.cat([t, peer], dim=dim)
 
+    dp_group = _FakeDpGroup()
     monkeypatch.setattr(
-        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeDpGroup()
+        "vllm.distributed.parallel_state.get_dp_group", lambda: dp_group
     )
-    with _padding_state(valid=3) as state:
+    with _padding_state(valid=1, padded=4):
         method = _method(skip_padded_tokens=True)
+        # Non-pipelined x has 4 gathered rows (2 per DP rank): rank 0 slice is
+        # [False, True], peer rank 1 is [False, True].
         _run_forward(method, layer=_dummy_layer(use_ep=True, dp_size=2))
 
         monkeypatch.setattr(
             module, "enable_pipelined_collective_and_compute", lambda: True
         )
+        # Pipelined x has 4 local rows: rank 0 mask is [False, True, True, True].
         _run_forward(method, layer=_dummy_layer(use_ep=True, dp_size=2))
 
     assert capture_forward.zero_calls == []
     assert len(capture_forward.fused_calls) == 1
     assert capture_forward.fused_calls[0]["skip_padded_tokens"] is True
-    assert capture_forward.fused_calls[0]["row_info"].tolist() == [3, 1]
+    assert capture_forward.fused_calls[0]["row_info"].tolist() == [
+        False,
+        True,
+        False,
+        True,
+    ]
     assert len(capture_forward.pipelined_calls) == 1
     assert capture_forward.pipelined_calls[0]["skip_padded_tokens"] is True
-    assert capture_forward.pipelined_calls[0]["row_info"] is state.local_valid_tokens
+    assert capture_forward.pipelined_calls[0]["row_info"].tolist() == [
+        False,
+        True,
+        True,
+        True,
+    ]
 
 
 def test_sequence_parallel_forward_rejects_pipelined_mode(capture_forward, monkeypatch):
     """Combining sequence-parallel MoE with pipelined chunking must fail loudly
-    rather than applying the full-batch count to a TP-sharded tensor."""
+    rather than applying the wrong mask layout to a TP-sharded tensor."""
     monkeypatch.setattr(module, "enable_pipelined_collective_and_compute", lambda: True)
     sp_layer = _dummy_layer(use_ep=True, dp_size=1, is_sequence_parallel=True)
     with _padding_state(valid=2):
         method = _method(skip_padded_tokens=True)
         with pytest.raises(AssertionError, match="TPU_MOE_SEQUENCE_PARALLEL"):
             _run_forward(method, layer=sp_layer)
-
-
-def test_forward_asserts_if_row_info_segments_disagree_with_dp_size(capture_forward):
-    """If get_dp_group().world_size disagrees with moe_parallel_config.dp_size,
-    fail loudly instead of applying a 1-element count to a DP-gathered buffer."""
-    with _padding_state(valid=2):
-        method = _method(skip_padded_tokens=True)
-        with pytest.raises(AssertionError, match="row_info segments"):
-            _run_forward(method, layer=_dummy_layer(use_ep=True, dp_size=2))
 
 
 def test_stock_contract_when_disabled_or_fallback(capture_forward, monkeypatch):
@@ -237,11 +245,11 @@ def test_stock_contract_when_disabled_or_fallback(capture_forward, monkeypatch):
         assert call["row_info"] is None
 
 
-def test_count_mode_asserts_if_local_valid_tokens_missing(capture_forward):
-    with _padding_state(track_valid_tokens=False):
-        method = _method(skip_padded_tokens=True)
-        with pytest.raises(AssertionError, match="tracks no valid tokens"):
-            _run_forward(method)
+def test_mask_mode_asserts_if_padding_state_missing(capture_forward):
+    token_padding.set_padding_state(None)
+    method = _method(skip_padded_tokens=True)
+    with pytest.raises(AssertionError, match="TokenPaddingState is not initialized"):
+        _run_forward(method)
 
 
 def test_init_consumes_runner_policy_scope(monkeypatch):
@@ -376,18 +384,23 @@ def _xla_cache_entries() -> int:
 
 
 @pytest.mark.tpu_test
-def test_one_compiled_forward_reads_each_steps_row_count(monkeypatch):
+def test_one_compiled_forward_reads_each_steps_padding_mask(monkeypatch):
     """row_info enters the compiled forward through
-    token_padding.get_valid_tokens_for_padding(), not as an argument. One
-    row-count program, compiled for 16 rows, serves a warmup step (count 0) and
-    then counts 3, 16 and 5, which TokenPaddingState.update writes into the
+    token_padding.get_padding_mask_for_tokens(), not as an argument. One
+    row-mask program, compiled for 16 rows, serves a warmup step (0 valid) and
+    then 3, 16 and 5 valid rows, which TokenPaddingState.update writes into the
     same device tensor before each step, as the runner does. Each step's real
     rows match the stock program bit for bit and its padded rows are zero, and
-    no step after the warmup traces or compiles again, so no count is baked
+    no step after the warmup traces or compiles again, so no mask is baked
     in."""
+    single_rank_group = SimpleNamespace(world_size=1)
     monkeypatch.setattr(
         "vllm.distributed.parallel_state.get_dp_group",
-        lambda: SimpleNamespace(world_size=1),
+        lambda: single_rank_group,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group",
+        lambda: single_rank_group,
     )
     num_tokens, experts, hidden, inter, topk = 16, 16, 2048, 768, 8
     dev = torch.device("tpu")
@@ -412,8 +425,8 @@ def test_one_compiled_forward_reads_each_steps_row_count(monkeypatch):
         capture_fn=None,
     )
     stock_method = _method(skip_padded_tokens=False)
-    count_method = _method(skip_padded_tokens=True)
-    for method in (stock_method, count_method):
+    mask_method = _method(skip_padded_tokens=True)
+    for method in (stock_method, mask_method):
         # _method skips __init__, but Dynamo reads the nn.Module state (the
         # method is a vLLM CustomOp).
         torch.nn.Module.__init__(method)
@@ -429,16 +442,14 @@ def test_one_compiled_forward_reads_each_steps_row_count(monkeypatch):
     def stock_forward(x, logits):
         return stock_method._forward_monolithic_tpu(layer, x, logits)
 
-    def count_forward(x, logits):
-        return count_method._forward_monolithic_tpu(layer, x, logits)
+    def mask_forward(x, logits):
+        return mask_method._forward_monolithic_tpu(layer, x, logits)
 
     compile_opts = dict(backend="tpu", fullgraph=True, dynamic=False)
     stock_forward = torch.compile(stock_forward, **compile_opts)
-    count_forward = torch.compile(count_forward, **compile_opts)
+    mask_forward = torch.compile(mask_forward, **compile_opts)
 
-    state = token_padding.TokenPaddingState.create(
-        num_tokens, dev, track_valid_tokens=True
-    )
+    state = token_padding.TokenPaddingState.create(num_tokens, dev)
     token_padding.set_padding_state(state)
     compiled = []
     try:
@@ -451,7 +462,7 @@ def test_one_compiled_forward_reads_each_steps_row_count(monkeypatch):
             x, logits = x.to(torch.bfloat16).to(dev), logits.to(dev)
             state.update(num_valid, num_tokens)
             ref = stock_forward(x, logits).cpu()
-            out = count_forward(x, logits).cpu()
+            out = mask_forward(x, logits).cpu()
             # The warmup step traces and compiles both programs; the later
             # steps reuse them.
             compiled.append((_dynamo_graphs(), _xla_cache_entries()))

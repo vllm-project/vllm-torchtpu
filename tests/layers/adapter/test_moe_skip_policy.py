@@ -27,6 +27,7 @@ def _supported_parallel_config(**overrides):
         "prefill_context_parallel_size": 1,
         "decode_context_parallel_size": 1,
         "enable_expert_parallel": False,
+        "use_sequence_parallel_moe": False,
     }
     cfg.update(overrides)
     return SimpleNamespace(**cfg)
@@ -37,7 +38,6 @@ def _resolve(**overrides):
         "skip_flag": True,
         "parallel_config": _supported_parallel_config(),
         "pipelined_collective": False,
-        "sequence_parallel": False,
         "fused_decode_kernel": False,
         "has_speculative": False,
         "has_lora": False,
@@ -52,7 +52,7 @@ def _resolve(**overrides):
     [
         ({}, {}),
         ({"enable_expert_parallel": True}, {}),
-        ({"enable_expert_parallel": True}, {"sequence_parallel": True}),
+        ({"enable_expert_parallel": True, "use_sequence_parallel_moe": True}, {}),
         ({"enable_expert_parallel": True, "data_parallel_size": 4}, {}),
         (
             {"enable_expert_parallel": True, "data_parallel_size": 4},
@@ -82,6 +82,7 @@ def test_resolve_policy_flag_off_is_stock_without_reason():
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
+        "use_sequence_parallel_moe",
     ],
 )
 def test_resolve_policy_fails_loudly_on_missing_parallel_field(missing):
@@ -118,7 +119,12 @@ def test_resolve_policy_fails_loudly_on_missing_parallel_field(missing):
             "decode_context_parallel_size",
         ),
         (
-            {"sequence_parallel": True, "pipelined_collective": True},
+            {
+                "parallel_config": _supported_parallel_config(
+                    use_sequence_parallel_moe=True
+                ),
+                "pipelined_collective": True,
+            },
             "sequence-parallel",
         ),
         ({"fused_decode_kernel": True}, "fused MoE decode"),

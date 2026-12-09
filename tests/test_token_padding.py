@@ -220,13 +220,10 @@ def test_mask_router_logits_for_padding():
 def _padding_state(
     max_tokens: int = 8,
     *,
-    track_valid_tokens: bool = True,
     valid: int | None = None,
     padded: int = 8,
 ):
-    state = TokenPaddingState.create(
-        max_tokens, "cpu", track_valid_tokens=track_valid_tokens
-    )
+    state = TokenPaddingState.create(max_tokens, "cpu")
     if valid is not None:
         state.update(valid, padded)
     token_padding.set_padding_state(state)
@@ -236,62 +233,64 @@ def _padding_state(
         token_padding.set_padding_state(None)
 
 
-def test_valid_tokens_allocation_is_gated_by_track_valid_tokens():
-    with _padding_state(track_valid_tokens=False) as state_off:
-        assert state_off.local_valid_tokens is None
-        state_off.update(3, 8)
-        assert state_off.local_valid_tokens is None
-        assert token_padding.get_valid_tokens_for_padding(is_local_tensor=True) is None
-
-    with _padding_state(track_valid_tokens=True) as state_on:
-        assert state_on.local_valid_tokens is not None
-        assert state_on.local_valid_tokens.shape == (1,)
-        assert state_on.local_valid_tokens.dtype == torch.int32
-        state_on.update(5, 8)
-        count = token_padding.get_valid_tokens_for_padding(is_local_tensor=True)
-        assert count is state_on.local_valid_tokens
-        assert count is not None and count.tolist() == [5]
-        state_on.update(0, 8)
-        assert count.tolist() == [0]
-    assert token_padding.get_valid_tokens_for_padding(is_local_tensor=True) is None
+def test_get_padding_mask_for_tokens_none_when_unset():
+    token_padding.set_padding_state(None)
+    assert token_padding.get_padding_mask_for_tokens(8, is_local_tensor=True) is None
+    assert token_padding.get_padding_mask_for_tokens(8, is_local_tensor=False) is None
 
 
-def test_get_valid_tokens_for_padding(monkeypatch):
+def test_get_padding_mask_for_tokens_local_and_dp_gather(monkeypatch):
     class _FakeDpGroup:
-        def __init__(self, world_size: int, peer_counts: list[int] | None = None):
+        def __init__(self, world_size: int, peer_masks: list[list[bool]] | None = None):
             self.world_size = world_size
-            self._peer_counts = peer_counts
+            self._peer_masks = peer_masks
 
         def all_gather(self, t, dim=0):
-            if self._peer_counts is None:
+            if self._peer_masks is None:
                 raise AssertionError(
                     f"all_gather must not be called for world_size={self.world_size}"
                 )
-            return torch.cat(
-                [t, torch.tensor(self._peer_counts, dtype=t.dtype)], dim=dim
-            )
+            assert t.dtype == torch.int8
+            peers = [torch.tensor(m, dtype=t.dtype) for m in self._peer_masks]
+            return torch.cat([t, *peers], dim=dim)
 
-    with _padding_state(valid=5) as state:
-        monkeypatch.setattr(
-            "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeDpGroup(2)
-        )
-        local = token_padding.get_valid_tokens_for_padding(is_local_tensor=True)
-        assert local is state.local_valid_tokens and local.tolist() == [5]
+    pcp_single = _FakeDpGroup(1)
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: pcp_single
+    )
 
+    with _padding_state(max_tokens=8, valid=3, padded=4):
+        dp2_no_call = _FakeDpGroup(2)
         monkeypatch.setattr(
-            "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeDpGroup(1)
+            "vllm.distributed.parallel_state.get_dp_group", lambda: dp2_no_call
         )
-        single = token_padding.get_valid_tokens_for_padding(is_local_tensor=False)
-        assert single is state.local_valid_tokens and single.tolist() == [5]
+        local = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
+        assert local is not None
+        assert local.dtype == torch.bool
+        assert local.tolist() == [False, False, False, True]
 
-        monkeypatch.setattr(
-            "vllm.distributed.parallel_state.get_dp_group",
-            lambda: _FakeDpGroup(4, [0, 8, 2]),
-        )
-        gathered = token_padding.get_valid_tokens_for_padding(is_local_tensor=False)
+        dp1 = _FakeDpGroup(1)
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: dp1)
+        single = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=False)
+        assert single is not None
+        assert single.dtype == torch.bool
+        assert single.tolist() == [False, False, False, True]
+
+        dp2 = _FakeDpGroup(2, [[True, True, True, True]])
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: dp2)
+        gathered = token_padding.get_padding_mask_for_tokens(8, is_local_tensor=False)
         assert gathered is not None
-        assert gathered.dtype == torch.int32
-        assert gathered.tolist() == [5, 0, 8, 2]
+        assert gathered.dtype == torch.bool
+        assert gathered.tolist() == [
+            False,
+            False,
+            False,
+            True,
+            True,
+            True,
+            True,
+            True,
+        ]
 
 
 def _sequence_parallel_state(rank: int) -> TokenPaddingState:

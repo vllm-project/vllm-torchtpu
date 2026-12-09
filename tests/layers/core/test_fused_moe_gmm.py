@@ -1653,3 +1653,159 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
     )
+
+
+def _padding_mask_inputs(num_tokens: int, num_experts: int, topk: int, seed: int):
+    rng = np.random.default_rng(seed)
+    ids = np.stack(
+        [rng.choice(num_experts, topk, replace=False) for _ in range(num_tokens)]
+    ).astype(np.int32)
+    weights = rng.random((num_tokens, topk)).astype(np.float32) + 0.1
+    hidden = rng.standard_normal((num_tokens, 32)).astype(np.float32)
+    return jnp.asarray(hidden), jnp.asarray(ids), jnp.asarray(weights)
+
+
+def _prep_with_padding_mask(
+    x,
+    ids,
+    weights,
+    *,
+    local_num_experts: int,
+    topk: int = 8,
+    use_ep: bool = False,
+    use_sparse_core: bool = False,
+    **kwargs,
+):
+    out = prepare_routed_gmm_inputs(
+        x,
+        ids,
+        weights,
+        local_num_experts=local_num_experts,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        **kwargs,
+    )
+    return tuple(np.asarray(arr) for arr in out)
+
+
+@pytest.mark.parametrize(
+    "t, pad_mask",
+    [
+        (16, [True] * 16),
+        (16, [False] * 9 + [True] * 7),
+        (16, [False] * 16),
+        # Interleaved DP-gathered layout across 4 segments: [6, 0, 8, 3] valid of 8
+        (
+            32,
+            ([False] * 6 + [True] * 2)
+            + ([True] * 8)
+            + ([False] * 8)
+            + ([False] * 3 + [True] * 5),
+        ),
+    ],
+    ids=["all_padded", "prefix_padded", "full", "dp_interleaved"],
+)
+@pytest.mark.parametrize(
+    "use_ep, local_experts, use_sparse_core, threshold",
+    [
+        (False, 64, False, 0),
+        (True, 32, True, 1024),
+        (True, 32, True, 0),
+    ],
+    ids=["tp_plain", "ep_onehot", "ep_ragged"],
+)
+def test_prepare_routed_row_info_mask_matches_zeroed_weights(
+    monkeypatch,
+    t,
+    pad_mask,
+    use_ep,
+    local_experts,
+    use_sparse_core,
+    threshold,
+):
+    """Boolean row_info padding mask matches zeroing padded routing weights
+    across TP, EP one-hot, and EP SparseCore ragged paths, including
+    interleaved DP-gathered masks, without modifying padded weights."""
+    global_experts, topk = 64, 8
+    x, ids, weights = _padding_mask_inputs(t, global_experts, topk, seed=0)
+    if use_ep:
+        ids = jnp.where(
+            (ids >= local_experts) & (ids < 2 * local_experts),
+            ids - local_experts,
+            -1,
+        )
+    is_padding = jnp.asarray(pad_mask, dtype=jnp.bool_)
+    if use_ep and use_sparse_core and threshold == 0:
+        monkeypatch.setattr(
+            fused_moe_gmm, "ragged_gather_v2", lambda hs, idx, _off, _cnt: hs[idx]
+        )
+
+    common = dict(
+        local_num_experts=local_experts,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=threshold,
+    )
+    zeroed = jnp.where(is_padding[:, None], jnp.zeros_like(weights), weights)
+    by_zero = _prep_with_padding_mask(x, ids, zeroed, skip_padded_tokens=True, **common)
+    by_mask = _prep_with_padding_mask(
+        x, ids, weights, skip_padded_tokens=True, row_info=is_padding, **common
+    )
+
+    x_m, gs_m, rev_m, w_m, vm_m, tok_m = by_mask
+    x_z, gs_z, rev_z, _, vm_z, tok_z = by_zero
+    np.testing.assert_array_equal(x_m, x_z)
+    np.testing.assert_array_equal(gs_m, gs_z)
+    np.testing.assert_array_equal(rev_m, rev_z)
+    np.testing.assert_array_equal(vm_m, vm_z)
+    np.testing.assert_array_equal(tok_m, tok_z)
+    # Padded rows keep their untouched input weights under row_info.
+    np.testing.assert_array_equal(w_m, np.asarray(weights).reshape(-1))
+
+
+@pytest.mark.parametrize("use_ep", [False, True], ids=["tp", "ep"])
+def test_prepare_routed_row_info_mask_preserves_real_zero_gate(use_ep):
+    """A real row with a 0.0 routing weight stays dispatched under row_info."""
+    local_experts, topk = (32, 8) if use_ep else (64, 8)
+    x, ids, weights = _padding_mask_inputs(16, 64, topk, seed=3)
+    if use_ep:
+        ids = jnp.where(ids < local_experts, ids, -1)
+        ids = ids.at[0, 0].set(0)
+    weights = weights.at[0, 0].set(0.0)
+    is_padding = jnp.asarray([False] * 8 + [True] * 8, dtype=jnp.bool_)
+
+    common = dict(local_num_experts=local_experts, topk=topk, use_ep=use_ep)
+    _, gs_mask, _, _, vm_mask, _ = _prep_with_padding_mask(
+        x, ids, weights, skip_padded_tokens=True, row_info=is_padding, **common
+    )
+    # Count only valid local routes on real rows (0..7), including (0, 0).
+    ids_np = np.asarray(ids[:8])
+    expected_active = int((ids_np >= 0).sum())
+    assert int(gs_mask.sum()) == expected_active
+    assert bool(vm_mask[0]) is True
+
+    # Without skip_padded_tokens, row_info is ignored and matches stock.
+    stock = _prep_with_padding_mask(x, ids, weights, skip_padded_tokens=False, **common)
+    ignored = _prep_with_padding_mask(
+        x, ids, weights, skip_padded_tokens=False, row_info=is_padding, **common
+    )
+    for got, want in zip(ignored, stock):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_prepare_routed_row_info_rejects_mismatched_length():
+    x, ids, weights = _padding_mask_inputs(16, 64, 8, seed=0)
+    with pytest.raises(AssertionError, match="row_info length"):
+        prepare_routed_gmm_inputs(
+            x,
+            ids,
+            weights,
+            local_num_experts=64,
+            topk=8,
+            use_ep=False,
+            use_sparse_core=False,
+            skip_padded_tokens=True,
+            row_info=jnp.zeros((8,), dtype=jnp.bool_),
+        )

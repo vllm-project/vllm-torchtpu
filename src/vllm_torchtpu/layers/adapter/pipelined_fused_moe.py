@@ -252,8 +252,9 @@ def pipelined_fused_moe_gmm(
         activation: Gated activation function string (e.g., "silu" for SwiGLU).
         rhs_quant_dtype: Optional RHS quantization data type.
         skip_padded_tokens: Optional flag to skip padded tokens.
-        row_info: Optional 1-element int32 local valid-row count tensor. When
-            provided, gathered once across the collective group and sliced per
+        row_info: Optional 1-D bool local padding mask (``True`` = padded) of
+            length ``hidden_states.shape[0]``. When provided, gathered once
+            across the collective group (encoded as ``int8``) and sliced per
             chunk for ``fused_moe_gmm``.
         return_rows: Not supported here: the rows of each expert are reduced
             after this wrapper's reduce-scatter would already have run.
@@ -274,10 +275,11 @@ def pipelined_fused_moe_gmm(
                 "pipelined_fused_moe_gmm does not support row_info with "
                 "is_sequence_parallel=True."
             )
-        if row_info.numel() != 1:
+        if row_info.ndim != 1 or row_info.shape[0] != hidden_states.shape[0]:
             raise ValueError(
-                "pipelined_fused_moe_gmm expects a 1-element local row_info "
-                f"tensor, got shape {tuple(row_info.shape)}."
+                "pipelined_fused_moe_gmm expects a 1-D local row_info mask "
+                f"of length {hidden_states.shape[0]}, got shape "
+                f"{tuple(row_info.shape)}."
             )
     collective_group, collective_kind = _get_moe_collective_group(
         is_sequence_parallel=is_sequence_parallel
@@ -295,10 +297,11 @@ def pipelined_fused_moe_gmm(
     # would only round the activations for nothing.
     quantize_ag = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
 
-    # Gather per-rank valid-token counts once; single-chunk forwards pass it
-    # directly and multi-chunk forwards shift and clamp it to [0, chunk_size_local].
+    # Gather per-rank padding masks once (encoded as int8 because TPU
+    # collectives may not support bool); single-chunk forwards pass it directly
+    # and multi-chunk forwards slice per chunk.
     ag_row_info = (
-        collective_group.all_gather(row_info.reshape(1), dim=0)
+        collective_group.all_gather(row_info.to(torch.int8), dim=0).ne(0)
         if row_info is not None and collective_group is not None and parallel_size > 1
         else row_info
     )
@@ -394,6 +397,12 @@ def pipelined_fused_moe_gmm(
         else None
     )
 
+    ag_row_info_chunks = (
+        ag_row_info.reshape(parallel_size, num_chunks, chunk_size_local)
+        if ag_row_info is not None
+        else None
+    )
+
     rs_outputs = []
 
     for i in range(num_chunks):
@@ -416,8 +425,8 @@ def pipelined_fused_moe_gmm(
             )
 
         chunk_row_info = (
-            (ag_row_info - i * chunk_size_local).clamp(0, chunk_size_local)
-            if ag_row_info is not None
+            ag_row_info_chunks[:, i, :].reshape(-1)
+            if ag_row_info_chunks is not None
             else None
         )
 

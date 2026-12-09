@@ -6823,7 +6823,6 @@ class TPUModelRunner(GPUModelRunner):
             self._token_padding_state = token_padding.TokenPaddingState.create(
                 max_padded_tokens,
                 self.device,
-                track_valid_tokens=self._bf16_moe_skip_policy.enabled,
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
@@ -8930,7 +8929,6 @@ class TPUModelRunner(GPUModelRunner):
             skip_flag=bool(envs.TPU_MOE_SKIP_PADDED_TOKENS),
             parallel_config=self.parallel_config,
             pipelined_collective=enable_pipelined_collective_and_compute(),
-            sequence_parallel=bool(envs.TPU_MOE_SEQUENCE_PARALLEL),
             fused_decode_kernel=bool(
                 envs.USE_MOE_TP_DECODE_KERNEL or envs.FUSED_MOE_DECODE_KERNEL
             ),
@@ -8947,8 +8945,7 @@ class TPUModelRunner(GPUModelRunner):
         """Load the draft model under the target's BF16 MoE skipping policy.
 
         The draft's BF16 MoE layers must take the runner's policy: it is off
-        under speculative decoding, so TokenPaddingState tracks no valid-token
-        count for them to read.
+        under speculative decoding, so draft forwards keep the stock path.
         """
         with moe_skip_policy.bf16_policy_scope(self._bf16_moe_skip_policy):
             self._async_drafter.load_model(self.model)
