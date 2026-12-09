@@ -162,6 +162,11 @@ _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 # groups whose page copies are in flight ahead of the running pair.
 _PAIR_TABLE_WINDOW_ROWS = 8
 _PAIR_AHEAD = 6
+# Paired 4-bit decode bodies run p @ v one dot a page, accumulated in the MXU
+# (K16 "pv1"): the dots start as each page's p is ready instead of after the
+# whole group's (kernel bench, T96 / T192 / wide unions: -2.0 / -2.1 / -4.2%
+# a call; f32 sums in page order).
+_PAIR_FP4_LEVERS = frozenset({"k16:pv1"})
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
 # 2206 -> 2026, forced 2150 -> 2075 us per call), 8/16-bit ones do not.
@@ -2497,7 +2502,8 @@ def _attention_call(
             tiles_per_head=tiles_per_head,
             precision=(precision if fp4 else precision & frozenset(_FP8_LEVERS))
             | max_free_levers()
-            | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
+            | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset())
+            | (_PAIR_FP4_LEVERS if pair and fp4 else frozenset()),
             pair=pair,
             pair_ahead=pair_ahead,
             table_window_rows=_PAIR_TABLE_WINDOW_ROWS if pair else 0,

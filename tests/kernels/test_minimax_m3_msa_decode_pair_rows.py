@@ -90,8 +90,16 @@ def served(monkeypatch):
 def _run(args, pps, monkeypatch, opt):
     if opt:
         monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, opt)
+        monkeypatch.setenv(msa_attention_lse.K16_ENV, "1")
     else:
         monkeypatch.delenv(msa_attention_lse.DECODE_OPT_ENV, raising=False)
+        # Paired 4-bit calls run `_PAIR_FP4_LEVERS` (K16 "pv1"); so does the
+        # unpaired reference.
+        levers = "+".join(
+            [msa_attention_lse._K16_DEFAULT]
+            + [x.split(":", 1)[1] for x in sorted(msa_attention_lse._PAIR_FP4_LEVERS)]
+        )
+        monkeypatch.setenv(msa_attention_lse.K16_ENV, levers)
     jax.clear_caches()
     q, kv, sel, local, limit, table, sc = args
     return msa_attention_lse.msa_sparse_attention_lse_heads(
