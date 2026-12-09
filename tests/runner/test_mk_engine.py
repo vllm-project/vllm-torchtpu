@@ -1544,6 +1544,39 @@ def test_scratch_is_its_own_buffer_and_views_are_refused():
             MP.check_bases(["a", "x"], [base, bad])
 
 
+def test_a_packed_fp4_tensor_on_its_device_storage_is_its_own_buffer():
+    """A float4_e2m1fn_x2 tensor (two values an element) whose storage holds
+    one byte a value, as the device lays it, is its own buffer; one whose
+    storage holds its packed bytes too; a larger storage, a slice and a view
+    are refused by name."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    if not hasattr(torch, "float4_e2m1fn_x2"):
+        pytest.skip("no float4_e2m1fn_x2 in this torch")
+    fp4 = torch.float4_e2m1fn_x2
+
+    def on(nbytes, shape=(4, 8, 16)):
+        store = torch.empty(nbytes, dtype=torch.uint8).untyped_storage()
+        return torch.empty(0, dtype=fp4).set_(store, 0, shape)
+
+    n = 4 * 8 * 16
+    dev, host = on(2 * n), on(n)
+    assert MP._not_base(dev) is None and MP._not_base(host) is None
+    MP.check_bases(["w13:t1#0", "w2:t1#0"], [dev, host])
+    for bad, why in (
+        (on(3 * n), "a part of its storage"),
+        (dev[1:], "a view"),
+        (dev.reshape(-1), "a view"),
+    ):
+        with pytest.raises(RuntimeError, match=rf"x: {why}"):
+            MP.check_bases(["a", "x"], [dev, bad])
+    # (a one-byte dtype keeps the strict count: twice its bytes is a part)
+    i8 = torch.empty(0, dtype=torch.int8).set_(
+        torch.empty(2 * n, dtype=torch.uint8).untyped_storage(), 0, (n,)
+    )
+    assert MP._not_base(i8) == "a part of its storage"
+
+
 def test_device_digest_equals_host_digest():
     """digest_device (int32 arithmetic on the tensor's device, chunked) gives
     digest_host's value for every dtype the op's weights take, and the digest
