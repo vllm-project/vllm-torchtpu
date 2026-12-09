@@ -531,9 +531,9 @@ def prepare_routed_gmm_inputs(
     """Prepare the local-only routing layout using already-local expert ids.
 
     With `hidden_row_scale` (f32 ``[T, 1]``, TPU_MOE_SP_E4M3_LHS) the hidden
-    states are e4m3 rows: they are gathered as they are (the SparseCore
-    gather moves them as int8) and a last value holds the routed rows' scales
-    ``[T * topk, 1]``. The one-hot permute does not take them (the caller
+    states are e4m3 rows: they are gathered as they are and a last value holds
+    the routed rows' scales: ``[T * topk, 128]`` lane-broadcast from the
+    SparseCore gather (column 0 is the scale), ``[T * topk, 1]`` otherwise. The one-hot permute does not take them (the caller
     dequantizes for it).
 
     With `defer_bounded_permute`, the routed rows are None where the bounded
@@ -551,6 +551,7 @@ def prepare_routed_gmm_inputs(
     code path.
     """
     num_tokens_local = hidden_states_local.shape[0]
+    row_scale_sorted = None
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
     token_indices_flat = jnp.arange(num_tokens_local, dtype=jnp.int32).repeat(topk)
@@ -690,20 +691,20 @@ def prepare_routed_gmm_inputs(
                 if _VALID_COUNT_FROM_SORT and sorted_valid_count is not None
                 else group_sizes_local.sum(dtype=jnp.int32)[None]
             )
+            x = ragged_gather_v2(
+                hidden_states_local,
+                token_indices_sorted,
+                jnp.array([0], dtype=jnp.int32),
+                valid_count,
+            )
             if hidden_row_scale is not None:
-                # The SparseCore gather takes int8, not float8: same bytes.
-                x = jax.lax.bitcast_convert_type(
-                    ragged_gather_v2(
-                        jax.lax.bitcast_convert_type(hidden_states_local, jnp.int8),
-                        token_indices_sorted,
-                        jnp.array([0], dtype=jnp.int32),
-                        valid_count,
+                # The row scales ride the same SparseCore gather, lane-broadcast
+                # to one f32 row each (it needs lane-wide rows; an XLA take of
+                # [T, 1] costs ~150 us per call). gmm_v2 reads column 0.
+                row_scale_sorted = ragged_gather_v2(
+                    jnp.broadcast_to(
+                        hidden_row_scale, (hidden_row_scale.shape[0], 128)
                     ),
-                    hidden_states_local.dtype,
-                )
-            else:
-                x = ragged_gather_v2(
-                    hidden_states_local,
                     token_indices_sorted,
                     jnp.array([0], dtype=jnp.int32),
                     valid_count,
@@ -721,9 +722,10 @@ def prepare_routed_gmm_inputs(
     if with_valid_count:
         out = out + (sorted_valid_count,)
     if hidden_row_scale is not None:
-        # One f32 per routed row: an XLA take (the SparseCore gather needs
-        # lane-wide rows). Rows past the valid prefix are never computed.
-        out = out + (hidden_row_scale[token_indices_sorted],)
+        # Rows past the valid prefix are never computed.
+        if row_scale_sorted is None:
+            row_scale_sorted = hidden_row_scale[token_indices_sorted]
+        out = out + (row_scale_sorted,)
     return out
 
 
@@ -788,7 +790,7 @@ def moe_gmm(
     ``layer`` (TPU_MINIMAX_M3_MK_BACKBONE): w1/w2 and scales are [L, ...]
     stacks read at this row (fp4 gmm_v2_mlp path only).
 
-    ``lhs_row_scale`` (f32 [M, 1], TPU_MOE_SP_E4M3_LHS): ``x`` is e4m3 rows
+    ``lhs_row_scale`` (f32 [M, 1] or lane-broadcast [M, 128], TPU_MOE_SP_E4M3_LHS): ``x`` is e4m3 rows
     with these per-row scales; the fp4 expert MLP's gate_up contracts them as
     its pre-quantized lhs (gmm_v2), and the result is bf16.
 

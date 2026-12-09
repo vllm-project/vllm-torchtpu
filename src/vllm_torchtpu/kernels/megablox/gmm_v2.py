@@ -502,14 +502,16 @@ def _scale_buffering(tile_m: int) -> pl.Buffered:
 
 
 def lhs_row_scale_block_spec(
-    metadata_ref: MetadataRef, cfgs: GmmConfigs
+    metadata_ref: MetadataRef, cfgs: GmmConfigs, width: int = 1
 ) -> pl.BlockSpec:
-    """The pre-quantized lhs's f32 row scales [m // sublane, sublane, 1]: the
-    lhs tile's rows (see InputConfigs.prequantized_fp8)."""
+    """The pre-quantized lhs's f32 row scales [m // sublane, sublane, w]
+    (w = 1, or the lane width when the scales come lane-broadcast from the
+    SparseCore gather; column 0 is the scale): the lhs tile's rows (see
+    InputConfigs.prequantized_fp8)."""
     index_map = IndexMaps(metadata_ref, cfgs)
     bounded_slice_gm = pl.BoundedSlice(cfgs.tiles.tile_m // cfgs.dims.size_lhs_sublane)
     return pl.BlockSpec(
-        (bounded_slice_gm, cfgs.dims.size_lhs_sublane, 1),
+        (bounded_slice_gm, cfgs.dims.size_lhs_sublane, width),
         index_map.lhs_row_scale_index_map,
     )
 
@@ -871,7 +873,7 @@ def inner_kernel(
             )
             if tiled_row_scale_ref is not None:
                 # e4m3 rows with their scales from upstream: no in-kernel quant.
-                row_scale = tiled_row_scale_ref[...].reshape(-1, 1)[:bucket_m]
+                row_scale = tiled_row_scale_ref[:, :, :1].reshape(-1, 1)[:bucket_m]
             else:
                 valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
                 if is_last_k_step and valid_k != 0:
@@ -1562,9 +1564,16 @@ def run_gmm_pipeline(
         assert cfgs.lhs_cfgs.prequantized_fp8 and rhs_weight_window is None
         lhs_in = (
             lhs_in,
-            lhs_row_scale_ref.reshape(-1, cfgs.dims.size_lhs_sublane, 1),
+            lhs_row_scale_ref.reshape(
+                -1, cfgs.dims.size_lhs_sublane, lhs_row_scale_ref.shape[-1]
+            ),
         )
-        lhs_spec = (lhs_spec, lhs_row_scale_block_spec(metadata_ref, cfgs))
+        lhs_spec = (
+            lhs_spec,
+            lhs_row_scale_block_spec(
+                metadata_ref, cfgs, lhs_row_scale_ref.shape[-1]
+            ),
+        )
     scratches = [partial_out_ref, acc_ref, metadata_ref]
     grid = (num_n, num_gm, num_k)
     body = functools.partial(inner_kernel, cfgs=cfgs)
@@ -2156,7 +2165,12 @@ def validate_inputs(
     if lhs_row_scale is not None:
         # A per-row scale comes with an e4m3 lhs.
         assert lhs.dtype == jnp.float8_e4m3fn, lhs.dtype
-        assert lhs_row_scale.shape == (size_m, 1), lhs_row_scale.shape
+        # [m, 1], or lane-broadcast [m, lanes] (column 0 is the scale).
+        assert lhs_row_scale.ndim == 2, lhs_row_scale.shape
+        assert lhs_row_scale.shape[0] == size_m, lhs_row_scale.shape
+        assert lhs_row_scale.shape[1] in (1, 128), (
+            lhs_row_scale.shape
+        )
         assert lhs_row_scale.dtype == jnp.float32, lhs_row_scale.dtype
 
     # e4m3 rows: the 8-bit sublane tiling (32 on tpu7x). The 16-row block of
@@ -2613,8 +2627,9 @@ def gmm_v2(
 
 
 def dequantize_rows_fp8(x8: jax.Array, row_scale: jax.Array) -> jax.Array:
-    """bf16 rows of e4m3 ``x8`` [m, k] with f32 ``row_scale`` [m, 1]."""
-    return (x8.astype(jnp.float32) * row_scale).astype(jnp.bfloat16)
+    """bf16 rows of e4m3 ``x8`` [m, k] with f32 ``row_scale`` [m, 1] (or
+    lane-broadcast [m, lanes]: column 0 is the scale)."""
+    return (x8.astype(jnp.float32) * row_scale[:, :1]).astype(jnp.bfloat16)
 
 
 def _row_scaled_lhs_ok(cfgs: GmmConfigs) -> bool:

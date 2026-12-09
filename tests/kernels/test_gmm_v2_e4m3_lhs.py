@@ -74,7 +74,7 @@ def _body(lhs_ref, w_ref, s_ref, *rest, qbs, mxu, sub, prequant):
     )
     lhs = lhs_ref[...].reshape(-1, lhs_ref.shape[-1])
     if prequant:
-        row_scale = rs_ref[...].reshape(-1, 1)
+        row_scale = rs_ref[:, :, :1].reshape(-1, 1)
     else:
         lhs, row_scale = G.quantize_rows_fp8(lhs)
     accs = []
@@ -274,16 +274,24 @@ def test_validate_inputs_pairs_e4m3_with_scale(tpu7x):
         G.validate_inputs(
             sds((64, 256), F8), *args, lhs_row_scale=sds((64,), jnp.float32)
         )
+    with pytest.raises(AssertionError):
+        G.validate_inputs(
+            sds((64, 256), F8), *args, lhs_row_scale=sds((64, 2), jnp.float32)
+        )
     dims = G.validate_inputs(
         sds((64, 256), F8), *args, lhs_row_scale=sds((64, 1), jnp.float32)
     )
     assert dims.size_lhs_sublane == 32
+    # Lane-broadcast scales from the SparseCore gather.
+    G.validate_inputs(
+        sds((64, 256), F8), *args, lhs_row_scale=sds((64, 128), jnp.float32)
+    )
 
 
 # --- lowering (tpu7x, no device) ------------------------------------------
 
 
-def _lowered(size_m, prequant, monkeypatch, w8a8=True):
+def _lowered(size_m, prequant, monkeypatch, w8a8=True, scale_width=1):
     from jax._src.interpreters import mlir
     from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
     from jaxlib.mlir import ir
@@ -310,7 +318,7 @@ def _lowered(size_m, prequant, monkeypatch, w8a8=True):
         jax.ShapeDtypeStruct((e, k // 128, 1, n), jnp.float32),
     ]
     if prequant:
-        args.append(jax.ShapeDtypeStruct((size_m, 1), jnp.float32))
+        args.append(jax.ShapeDtypeStruct((size_m, scale_width), jnp.float32))
 
     def f(lhs, w, gs, s, rs=None):
         return G.gmm_v2(
@@ -361,3 +369,36 @@ def test_lowering_prequant_falls_back_without_w8a8(monkeypatch):
     assert names and not any(nm.endswith("-lhs_e4m3") for nm in names)
     names_b, body_b = _lowered(4096, False, monkeypatch, w8a8=False)
     assert body == body_b
+
+
+@pytest.mark.parametrize("m,k,n", [(64, 256, 256)])
+def test_prequant_body_lane_broadcast_scale(m, k, n):
+    # [m, 128] lane-broadcast scales (column 0) give the [m, 1] result.
+    k1, k2 = jax.random.split(jax.random.key(m))
+    x8, rs = _e4m3_rows(k1, m, k)
+    wq, scale = _fp4_weights(k2, k, n)
+    sub = 32
+    call = pl.pallas_call(
+        lambda *r: _body(*r, qbs=128, mxu=256, sub=sub, prequant=True),
+        out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
+        interpret=True,
+    )
+    a = call(x8.reshape(m // sub, sub, k), wq, scale, rs.reshape(m // sub, sub, 1))
+    wide = jnp.broadcast_to(rs, (m, 128)).reshape(m // sub, sub, 128)
+    b = call(x8.reshape(m // sub, sub, k), wq, scale, wide)
+    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    np.testing.assert_array_equal(
+        np.asarray(G.dequantize_rows_fp8(x8, rs)),
+        np.asarray(G.dequantize_rows_fp8(x8, jnp.broadcast_to(rs, (m, 128)))),
+    )
+
+
+def test_lowering_tpu7x_prequant_lane_broadcast_scale(monkeypatch):
+    pytest.importorskip("jaxlib.mlir")
+    names_1, body_1 = _lowered(4096, True, monkeypatch)
+    names_w, body_w = _lowered(4096, True, monkeypatch, scale_width=128)
+    assert names_w and all(nm.endswith("-lhs_e4m3") for nm in names_w)
+    # Same kernel apart from the scale block's lane width.
+    assert re.search(r"memref<[0-9x]+x128xf32", body_w)
+    f8 = r"vector<[0-9x]+xf8E4M3FN>"
+    assert re.search(rf"tpu\.matmul.*\({f8}, {f8}", body_w)
