@@ -192,8 +192,12 @@ def ragged_gather_v2(
         end = end[None]
 
     dtype = x.dtype
-    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
-        raise ValueError(f"dtype must be f32, bf16, int8, or int4, but got {dtype}")
+    # The kernel moves 32-bit words, so any dtype of these widths works; e4m3
+    # rows go as they are (no XLA bitcast_convert to int8, which copies).
+    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4, jnp.float8_e4m3fn):
+        raise ValueError(
+            f"dtype must be f32, bf16, int8, int4 or float8_e4m3fn, but got {dtype}"
+        )
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
