@@ -467,6 +467,36 @@ TABLE_NAMES = (
 )
 
 
+def page_table(
+    seq: torch.Tensor,
+    live_req: torch.Tensor,
+    block_tables: torch.Tensor,
+    S: int,
+    R: int,
+    g: TableGeometry,
+    member: int | torch.Tensor,
+) -> torch.Tensor:
+    """int32 [R, width]: each request's physical pages on this member, 0
+    past the virtual pages it owns tokens of and for a dead request
+    (`fill_tables`' ptab); `seq` [R] the sequence lengths, `live_req` [R]."""
+    i32 = torch.int32
+    dev = seq.device
+    bt = block_tables.to(i32).reshape(S, -1)
+    w = min(g.width, bt.shape[1])
+    phys = torch.remainder(bt[:R, :w], g.num_pages)
+    if w < g.width:
+        phys = torch.cat(
+            [phys, torch.zeros((R, g.width - w), dtype=i32, device=dev)], dim=1
+        )
+    owned_pages = -(-owned_count(seq, member, g.dcp, g.interleave) // g.page)
+    vp = torch.arange(g.width, device=dev, dtype=i32)
+    return torch.where(
+        (vp[None, :] < owned_pages[:, None]) & live_req[:, None],
+        phys,
+        torch.zeros_like(phys),
+    )
+
+
 def fill_tables(
     seq_lens: torch.Tensor,
     query_start_loc: torch.Tensor,
@@ -536,22 +566,9 @@ def fill_tables(
     row_pos = torch.where(live_row, per_row(ctx) + j, torch.zeros_like(t))
     row_req = torch.where(live_row, q, torch.full_like(t, -1))
 
-    bt = block_tables.to(i32).reshape(S, -1)
-    width_engine = bt.shape[1]
-    w = min(g.width, width_engine)
-    phys = torch.remainder(bt[:R, :w], g.num_pages)
-    if w < g.width:
-        phys = torch.cat(
-            [phys, torch.zeros((R, g.width - w), dtype=i32, device=dev)], dim=1
-        )
     mem = g.member if member is None else member
-    owned_pages = -(-owned_count(seq, mem, g.dcp, g.interleave) // g.page)
+    ptab = page_table(seq, live_req, block_tables, S, R, g, mem)
     vp = torch.arange(g.width, device=dev, dtype=i32)
-    ptab = torch.where(
-        (vp[None, :] < owned_pages[:, None]) & live_req[:, None],
-        phys,
-        torch.zeros_like(phys),
-    )
 
     cyc = g.dcp * g.interleave
     owner = (row_pos % cyc) // g.interleave
