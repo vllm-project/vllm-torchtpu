@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -147,16 +148,22 @@ class PooledGDNStateLayout:
         return self.required_tokens * self.token_bytes
 
     @property
-    def granules_per_token(self) -> int:
-        return self.token_bytes // GRANULE_BYTES
-
-    @property
     def ssm_granules(self) -> int:
-        return self.ssm_tokens * self.granules_per_token
+        return self.ssm_tokens * self.token_bytes // GRANULE_BYTES
 
     @property
     def conv_granules(self) -> int:
-        return self.conv_tokens * self.granules_per_token
+        return self.conv_tokens * self.token_bytes // GRANULE_BYTES
+
+
+def granule_aligned_tokens(token_bytes: int) -> int:
+    """Fewest FA tokens whose rows span whole `GRANULE_BYTES` granules.
+
+    1 when a token row is itself whole granules (bf16 and fp8 pools). A
+    per-token FP4 row is narrower than a granule (320 B for Qwen3.5 at TP=8),
+    so 8 such rows (2560 B, 5 granules) make the smallest aligned run.
+    """
+    return GRANULE_BYTES // math.gcd(token_bytes, GRANULE_BYTES)
 
 
 def derive_pooled_gdn_state_layout(
@@ -167,28 +174,28 @@ def derive_pooled_gdn_state_layout(
 ) -> PooledGDNStateLayout:
     """Derive the physical token extent of pooled GDN state regions.
 
-    If ssm_bytes cannot be evenly divided into FA token rows, its last row
-    is padded.
+    Regions are measured in runs of `granule_aligned_tokens(token_bytes)` FA
+    tokens, so every region starts and ends on a granule boundary even when one
+    token row is not whole granules. If ssm_bytes cannot be evenly divided into
+    such runs, its last run is padded; the conv region is a power-of-two number
+    of runs. With granule-wide token rows a run is one token.
     """
     if min(ssm_bytes, conv_bytes, token_bytes) <= 0:
         raise ValueError("pooled GDN byte sizes must be positive")
-    if token_bytes % GRANULE_BYTES != 0:
-        raise ValueError(
-            "pooled GDN token rows must be a whole number of "
-            f"{GRANULE_BYTES}-byte granules, got {token_bytes}"
-        )
 
-    ssm_tokens = (ssm_bytes + token_bytes - 1) // token_bytes
-    conv_tokens = 1
-    while conv_tokens * token_bytes < conv_bytes:
-        conv_tokens *= 2
+    run_tokens = granule_aligned_tokens(token_bytes)
+    run_bytes = run_tokens * token_bytes
+    ssm_runs = (ssm_bytes + run_bytes - 1) // run_bytes
+    conv_runs = 1
+    while conv_runs * run_bytes < conv_bytes:
+        conv_runs *= 2
 
     return PooledGDNStateLayout(
         ssm_bytes=ssm_bytes,
         conv_bytes=conv_bytes,
         token_bytes=token_bytes,
-        ssm_tokens=ssm_tokens,
-        conv_tokens=conv_tokens,
+        ssm_tokens=ssm_runs * run_tokens,
+        conv_tokens=conv_runs * run_tokens,
     )
 
 

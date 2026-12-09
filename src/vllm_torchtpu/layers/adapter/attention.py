@@ -82,7 +82,7 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     SparseMLAKVCacheSpec,
 )
 from vllm_torchtpu.kernels.mla.v2 import kernel as mla_v2_kernel
-from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD, per_token_fp4_scale_dtype
 from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp_mla_attention
 from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
@@ -190,14 +190,6 @@ def _is_per_token_fp4_kv_cache_dtype(cache_dtype: str | torch.dtype) -> bool:
     if isinstance(cache_dtype, torch.dtype):
         return cache_dtype == torch.uint8
     return cache_dtype.lower().strip() in (FP4_PER_TOKEN_HEAD, "uint8")
-
-
-# Determines the dtype of the scale factors themselves, based on the value of
-# the TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE env variable. By default, it's bf16
-def _per_token_scale_dtype() -> torch.dtype:
-    """Dtype of the per-token FP4 KV scales (TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE)."""
-    name = str(envs.TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE).lower()
-    return torch.float32 if name in ("float32", "fp32") else torch.bfloat16
 
 
 def _per_token_fp4_kv_cache_shape(
@@ -1031,7 +1023,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
                 block_size,
                 num_kv_heads,
                 head_size,
-                pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[_per_token_scale_dtype()],
+                pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[per_token_fp4_scale_dtype()],
             )
         # Resolve the layout last: the dtype-less probe and hd64 callers
         # do not need a current vLLM config.
@@ -1179,7 +1171,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     "CUSTOM and the HND (SEQ_ALONG_LANE) KV cache layout; got "
                     f"{type(self).__name__} with {self.kv_layout}."
                 )
-            self._per_token_scale_dtype = _per_token_scale_dtype()
+            self._per_token_scale_dtype = per_token_fp4_scale_dtype()
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP

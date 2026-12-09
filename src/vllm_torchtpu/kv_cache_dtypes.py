@@ -23,11 +23,19 @@ platform module can import the names below.
 
 import torch
 
+from vllm_torchtpu import envs
+
 # Per-token FP4 KV cache of the batched RPA (CUSTOM) backend: K/V packed as
 # FP4 (e2m1), two values per uint8, with one bf16 or fp32 scale per token and
 # KV head (TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE) in each token's row. Not
 # upstream's "nvfp4", which is NVIDIA's layout with an fp8 scale per 16 values.
 FP4_PER_TOKEN_HEAD = "fp4_per_token_head"
+
+
+def per_token_fp4_scale_dtype() -> torch.dtype:
+    """Dtype of the per-token FP4 KV scales (TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE)."""
+    name = str(envs.TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE).lower()
+    return torch.float32 if name in ("float32", "fp32") else torch.bfloat16
 
 
 def register_kv_cache_dtypes() -> None:

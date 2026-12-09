@@ -1239,23 +1239,6 @@ class TpuPlatform(Platform):
                     "decoding yet. Remove --speculative-config or use "
                     "--kv-cache-dtype fp8 or auto."
                 )
-            # The unified KV pool stores hybrid models' GDN
-            # state in rows exactly one attention token wide and needs that
-            # width in whole 512-byte granules (gdn_pool_layout.GRANULE_BYTES).
-            # A per-token FP4 row is head_dim / 2 plus the scale bytes, padded
-            # (320 bytes for Qwen3.5 at TP=8), so it does not fit. The
-            # compact-mamba layout keeps GDN state out of the attention pages.
-            if (
-                vllm_config.model_config is not None
-                and vllm_config.model_config.is_hybrid
-                and unified_kv_layout_enabled(vllm_config)
-            ):
-                raise NotImplementedError(
-                    "--kv-cache-dtype fp4_per_token_head does not fit the unified "
-                    "KV pool of hybrid models. Set "
-                    "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 and pass "
-                    "--no-enable-prefix-caching --block-size 256."
-                )
             supported = [VllmKVCacheLayout.LBHNC.name]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
