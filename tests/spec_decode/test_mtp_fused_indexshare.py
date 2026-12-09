@@ -55,6 +55,9 @@ def _loop(table, num_steps=2):
     loop.num_steps = num_steps
     loop.topk_indices_buffer = table
     loop.vocab_parallel_argmax = None
+    loop.first_step = 1
+    loop.index_share = False
+    loop.step0_from_fusion = False
     return loop, mtp
 
 
@@ -493,3 +496,146 @@ def test_proposer_bucket_outside_the_compiled_sizes_falls_back(monkeypatch):
     assert _run(prop, p, torch.ones(p, k, dtype=torch.int32)) is None
     assert torch.equal(table, before) and not prog.calls
     assert _run(prop, 8, torch.ones(8, k, dtype=torch.int32)) is not None
+
+
+# --- first_step 0: draft step 0 joins the program ---
+
+
+class _StepRecordingMtp(nn.Module):
+    """Records each step's spec_step_idx, skip_topk, positions and the seq_lens
+    it saw; under skip_topk it reads the table, else it writes it (as the MLA
+    layer's indexer does)."""
+
+    def __init__(self, table: torch.Tensor, vocab: int = 7):
+        super().__init__()
+        self.table = table
+        self.vocab = vocab
+        self.skip_topk = False
+        self.model = self
+        self.log: list[tuple] = []
+        self.seq_lens = None
+
+    def set_skip_topk(self, skip: bool) -> None:
+        self.skip_topk = skip
+
+    def forward(
+        self, input_ids, positions, hidden_states, it=None, emb=None, *, spec_step_idx=0
+    ):
+        p = input_ids.shape[0]
+        if self.skip_topk:
+            read = self.table[:p].clone()
+        else:
+            self.table[:p] = positions.view(p, 1).to(self.table.dtype) + 100
+            read = None
+        self.log.append(
+            (
+                spec_step_idx,
+                self.skip_topk,
+                positions.tolist(),
+                self.seq_lens.tolist(),
+                read,
+            )
+        )
+        return hidden_states + 1
+
+    def compute_logits(self, h):
+        return h[:, : self.vocab]
+
+
+def _first_step_loop(table, num_steps, index_share):
+    mtp = _StepRecordingMtp(table)
+    loop = _MtpFusedLoop.__new__(_MtpFusedLoop)
+    nn.Module.__init__(loop)
+    loop.prefix = "t"
+    loop.mtp = mtp
+    loop.num_steps = num_steps
+    loop.topk_indices_buffer = None
+    loop.vocab_parallel_argmax = None
+    loop.first_step = 0
+    loop.index_share = index_share
+    loop.step0_from_fusion = False
+    return loop, mtp
+
+
+def test_first_step_zero_runs_step0_with_the_indexer_then_reads_its_rows():
+    table = torch.full((8, 4), -1, dtype=torch.int32)
+    loop, mtp = _first_step_loop(table, num_steps=3, index_share=True)
+    seq_lens = torch.tensor([5, 7], dtype=torch.int32)
+    mtp.seq_lens = seq_lens
+    toks = loop(
+        torch.zeros(2, dtype=torch.int32),
+        torch.tensor([4, 6], dtype=torch.int32),
+        torch.zeros(2, 16),
+        seq_lens,
+    )
+    assert len(toks) == 3
+    steps = [(s, skip, pos, sl) for s, skip, pos, sl, _ in mtp.log]
+    assert steps == [
+        (0, False, [4, 6], [5, 7]),
+        (1, True, [5, 7], [6, 8]),
+        (2, True, [6, 8], [7, 9]),
+    ]
+    # Steps 1 and 2 read the rows step 0's indexer wrote.
+    step0_rows = torch.tensor([[104] * 4, [106] * 4], dtype=torch.int32)
+    for _, _, _, _, read in mtp.log[1:]:
+        assert torch.equal(read, step0_rows)
+
+
+def test_first_step_zero_without_index_share_leaves_skip_topk_alone():
+    table = torch.full((8, 4), -1, dtype=torch.int32)
+    loop, mtp = _first_step_loop(table, num_steps=2, index_share=False)
+    mtp.seq_lens = torch.ones(2, dtype=torch.int32)
+    loop(
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, 16),
+        mtp.seq_lens,
+    )
+    assert [(s, skip) for s, skip, *_ in mtp.log] == [(0, False), (1, False)]
+
+
+def test_first_step_one_is_the_loop_as_before():
+    """The default program (steps 1..K-1) never touches skip_topk."""
+    table = torch.full((8, 4), -1, dtype=torch.int32)
+    loop, mtp = _first_step_loop(table, num_steps=2, index_share=True)
+    loop.first_step = 1
+    mtp.skip_topk = True
+    mtp.seq_lens = torch.ones(2, dtype=torch.int32)
+    loop(
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, 16),
+        mtp.seq_lens,
+    )
+    assert [(s, skip) for s, skip, *_ in mtp.log] == [(1, True), (2, True)]
+
+
+def test_step0_from_fusion_starts_step0_at_the_decoder_layer(monkeypatch):
+    """With step0_from_fusion, step 0 runs mtp_layer_from_fusion on the
+    hidden_states it is given (the KV-only pass's fused rows); steps 1.. run
+    the draft forward on step 0's carry."""
+    import vllm_torchtpu.spec_decode.mtp_kv_only as kv_only
+
+    table = torch.full((8, 4), -1, dtype=torch.int32)
+    loop, mtp = _first_step_loop(table, num_steps=3, index_share=True)
+    loop.step0_from_fusion = True
+    seen = []
+
+    def from_fusion(m, positions, fused):
+        assert m is mtp
+        seen.append((positions.tolist(), fused.clone(), m.skip_topk))
+        return fused * 2, fused * 3
+
+    monkeypatch.setattr(kv_only, "mtp_layer_from_fusion", from_fusion)
+    mtp.seq_lens = torch.ones(2, dtype=torch.int32)
+    fused = torch.arange(32.0).view(2, 16)
+    loop(
+        torch.zeros(2, dtype=torch.int32),
+        torch.tensor([4, 6], dtype=torch.int32),
+        fused,
+        mtp.seq_lens,
+    )
+    assert len(seen) == 1 and seen[0][0] == [4, 6] and seen[0][2] is False
+    assert torch.equal(seen[0][1], fused)
+    # The draft forward ran for steps 1 and 2 only, under skip_topk.
+    assert [(s, skip) for s, skip, *_ in mtp.log] == [(1, True), (2, True)]

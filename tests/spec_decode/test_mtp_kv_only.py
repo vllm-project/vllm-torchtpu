@@ -1,5 +1,17 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Two-pass MTP draft step 0 (TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS).
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Two-pass MTP draft step 0 (a step 0 with more rows than its loop bucket).
 
 CPU tests of the proposer side: when the two-pass path is taken, the narrowed
 pass-2 metadata, and that a propose with the flag on leaves the same draft
@@ -48,7 +60,6 @@ def _make_proposer(method: str = "mtp") -> Eagle3Proposer:
 
 
 def _gating_proposer(monkeypatch, *, min_tokens=8, lockstep=False, target_md=True):
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", min_tokens)
     proposer = _make_proposer()
     proposer._mtp_kv_only_model = object()
     proposer._mtp_kv_only_min_tokens = min_tokens
@@ -66,7 +77,7 @@ def _gating_proposer(monkeypatch, *, min_tokens=8, lockstep=False, target_md=Tru
         ({}, 8, 4, True),  # exactly the gate
         ({}, 7, 4, False),  # below the gate
         ({"min_tokens": 4}, 4, 4, False),  # nothing to drop: T == p
-        ({"min_tokens": 0}, 4096, 16, False),  # flag off
+        ({"min_tokens": 0}, 4096, 16, False),  # pass 1 not built
         ({"lockstep": True}, 16, 4, False),  # EP-DP dummy replay
         ({"target_md": False}, 16, 4, False),  # dummy chunk / no target md
     ],
@@ -82,8 +93,7 @@ def test_use_kv_only_two_pass_needs_the_program(monkeypatch):
     assert proposer._use_kv_only_two_pass(object(), 4096, 16) is False
 
 
-def _build_proposer(monkeypatch, *, min_tokens=1024, method="mtp"):
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", min_tokens)
+def _build_proposer(monkeypatch, *, method="mtp"):
     proposer = _make_proposer(method)
     proposer.draft_model = object()
     proposer.draft_vllm_config = object()
@@ -134,12 +144,14 @@ def _patch_builder(monkeypatch, reason=None, raises=False):
     return built
 
 
-def test_build_kv_only_model_off_by_default(monkeypatch):
-    proposer = _build_proposer(monkeypatch, min_tokens=0)
+def test_build_kv_only_model_builds_without_a_switch(monkeypatch):
+    """Pass 1 is built for every draft that qualifies; no environment word."""
+    proposer = _build_proposer(monkeypatch)
     built = _patch_builder(monkeypatch)
     proposer._build_mtp_kv_only_model()
-    assert proposer._mtp_kv_only_model is None
-    assert built == []
+    assert proposer._mtp_kv_only_model is not None
+    assert len(built) == 1
+    assert not hasattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS")
 
 
 def test_build_kv_only_model_builds_with_draft_config_and_own_prefix(monkeypatch):
@@ -148,10 +160,10 @@ def test_build_kv_only_model_builds_with_draft_config_and_own_prefix(monkeypatch
     logs = _record_logs(monkeypatch)
     proposer._build_mtp_kv_only_model()
     assert proposer._mtp_kv_only_model is not None
-    # Above every loop bucket: the gate is the flag, as set.
-    assert proposer._mtp_kv_only_min_tokens == 1024
+    # One above the largest loop bucket (32 for max_num_reqs 32).
+    assert proposer._mtp_kv_only_min_tokens == 33
     assert [lvl for lvl, _ in logs] == ["info"]
-    assert ">= 1024 tokens" in logs[0][1]
+    assert ">= 33 tokens" in logs[0][1]
     (kwargs,) = built
     assert kwargs["vllm_config"] is proposer.draft_vllm_config
     assert kwargs["mtp"] is proposer.draft_model
@@ -159,25 +171,18 @@ def test_build_kv_only_model_builds_with_draft_config_and_own_prefix(monkeypatch
     assert kwargs["prefix"] == "mtp_prefill_kv_only"
 
 
-@pytest.mark.parametrize("min_tokens", [1, 16, 32])
-def test_build_kv_only_model_raises_the_gate_above_the_loop_buckets(
-    monkeypatch, min_tokens
-):
-    """A step 0 no larger than the largest loop bucket keeps the single pass:
-    the warmup's single-request specs at those sizes warm the draft at p = T."""
-    proposer = _build_proposer(monkeypatch, min_tokens=min_tokens)
+def test_two_pass_gate_is_the_step_shape(monkeypatch):
+    """A step 0 no larger than the largest loop bucket keeps the single pass
+    (the warmup's single-request specs at those sizes warm the draft at
+    p = T); above it, any step with more rows than its loop bucket splits."""
+    proposer = _build_proposer(monkeypatch)
     _patch_builder(monkeypatch)
-    logs = _record_logs(monkeypatch)
     proposer._build_mtp_kv_only_model()
-    assert proposer._mtp_kv_only_model is not None
-    assert proposer._mtp_kv_only_min_tokens == 33
-    ((lvl, msg), (lvl2, msg2)) = logs
-    assert lvl == "warning" and "largest draft loop bucket (32)" in msg
-    assert lvl2 == "info" and ">= 33 tokens" in msg2
     proposer._dp_lockstep_sharded = lambda: False
     proposer._target_draft_attn_metadata = lambda chunk: {DRAFT_LAYER: object()}
     assert proposer._use_kv_only_two_pass(object(), 32, 1) is False
     assert proposer._use_kv_only_two_pass(object(), 64, 1) is True
+    assert proposer._use_kv_only_two_pass(object(), 64, 64) is False
 
 
 @pytest.mark.parametrize(
@@ -218,8 +223,8 @@ def test_build_kv_only_model_refusals_keep_the_single_pass(monkeypatch, setup):
     if setup != "not_draft_layers":
         assert built == []
     # The log says why, and never claims the two-pass step 0 is active.
-    assert logs[-1][0] == "warning" and "keeps the single full pass" in logs[-1][1]
-    assert not any(lvl == "info" for lvl, _ in logs)
+    assert "keeps the single full pass" in logs[-1][1]
+    assert not any("runs a KV-only pass" in msg for _, msg in logs)
     if setup == "lockstep":
         assert "EP-DP lockstep" in logs[-1][1]
 
@@ -430,6 +435,44 @@ class _ToyFusedLoop:
         return tuple(tokens)
 
 
+class _ToyFusedDraft:
+    """The fused draft program: a two-pass chunk's draft steps 0..K-1 in one
+    call, under the pass-2 metadata, bumping its seq_lens in place before each
+    later step. It sets skip_topk itself (off at step 0, on after it), as
+    `_MtpFusedLoop` does while it traces, so step 0's top-k rows are the rows
+    the later steps read."""
+
+    def __init__(self, world, proposer, num_steps, from_fusion=False):
+        self.world = world
+        self.proposer = proposer
+        self.num_steps = num_steps
+        # Step 0's hidden_states is the KV-only pass's fused rows.
+        self.from_fusion = from_fusion
+        self.calls = 0
+
+    def __call__(self, input_ids, positions, hidden_states, seq_lens):
+        self.calls += 1
+        tokens = []
+        if self.from_fusion:
+            hidden_states = hidden_states / FUSE
+        for step in range(self.num_steps):
+            if step > 0:
+                positions = positions + 1
+                seq_lens.add_(1)
+            self.world.skip_topk = step > 0
+            last_hidden, hidden_states = self.world.forward(
+                input_ids, positions, hidden_states, spec_step_idx=step
+            )
+            input_ids = self.proposer._draft_propose_token(last_hidden)
+            tokens.append(input_ids)
+        return tuple(tokens)
+
+
+# The toy's "fusion" (embedding + eh_proj): a scale the toy layer undoes, so a
+# step 0 handed the target rows in place of the fused rows drafts differently.
+FUSE = 1.5
+
+
 class _ToyKvOnly:
     def __init__(self, world):
         self.world = world
@@ -439,7 +482,7 @@ class _ToyKvOnly:
         self.calls += 1
         placed = self.world.write(input_ids, positions, hidden_states)
         self.world.kv_only_rows_seen.append(len(placed))
-        return hidden_states
+        return hidden_states, hidden_states * FUSE
 
 
 class _Req:
@@ -597,6 +640,10 @@ def _run(
     num_chunks: int = 1,
     topk_inplace: bool = True,
     fused: bool = False,
+    fused_draft: bool = False,
+    fused_rows: bool = False,
+    mk_trim: bool = False,
+    own_paddings: bool = True,
 ):
     import torch._dynamo
 
@@ -607,6 +654,8 @@ def _run(
     # regions, which need a TPU device; on the CPU lane run their bodies
     # eagerly (the TPU equality run covers the compiled path).
     for name in _COMPILED_DRAFT_HELPERS:
+        if not hasattr(e3.Eagle3Proposer, name):
+            continue
         monkeypatch.setattr(
             e3.Eagle3Proposer, name, _eager_body(getattr(e3.Eagle3Proposer, name))
         )
@@ -631,7 +680,10 @@ def _run(
         ),
         requests=requests,
         device=torch.device("cpu"),
-        num_tokens_paddings=[4, 8, 16, 32],
+        num_tokens_paddings=[16, 32] if mk_trim else [4, 8, 16, 32],
+        # The decode megakernel adapter's trim (MkEngine.dropped_paddings):
+        # the target pads to its 16-row bucket, the drafter keeps 4 and 8.
+        _mk_engine=SimpleNamespace(dropped_paddings=[4, 8]) if mk_trim else None,
         max_num_reqs=4,
         num_reqs_max_model_len=KNR,
         num_reqs_most_model_len=None,
@@ -661,10 +713,21 @@ def _run(
         proposer._mtp_fused_loop_sizes = None
         proposer._mtp_fused_loop_warm = False
 
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", GATE)
     kv_only = _ToyKvOnly(world)
     proposer._mtp_kv_only_model = kv_only if two_pass else None
     proposer._mtp_kv_only_min_tokens = GATE if two_pass else 0
+    proposer._draft_own_paddings_on = own_paddings
+    fused_draft_program = _ToyFusedDraft(world, proposer, K)
+    fused_rows_program = _ToyFusedDraft(world, proposer, K, from_fusion=True)
+    if fused_draft:
+        # A two-pass chunk's steps 0..K-1 in one program.
+        proposer._mtp_fused_draft = fused_draft_program
+        proposer._mtp_fused_draft_sizes = None
+        proposer._mtp_fused_draft_warm = False
+        # Step 0 from the KV-only pass's fused rows.
+        proposer._mtp_fused_draft_rows = fused_rows_program
+        proposer._mtp_fused_draft_rows_warm = False
+        proposer._mtp_fused_rows_on = fused_rows
 
     @contextlib.contextmanager
     def fake_forward_context(attn_metadata, *_a, **_k):
@@ -683,6 +746,8 @@ def _run(
         world=world,
         kv_only_calls=kv_only.calls,
         fused_calls=fused_loop.calls,
+        fused_draft_calls=fused_draft_program.calls,
+        fused_rows_calls=fused_rows_program.calls,
     )
 
 
@@ -725,10 +790,198 @@ def test_two_pass_step0_matches_the_single_pass(
 
 
 def test_two_pass_step0_is_not_taken_below_the_gate(monkeypatch):
-    monkeypatch.setattr(envs, "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", 32)
     proposer = _make_proposer()
     proposer._mtp_kv_only_model = object()
     proposer._mtp_kv_only_min_tokens = 32
     proposer._dp_lockstep_sharded = lambda: False
     proposer._target_draft_attn_metadata = lambda chunk: {DRAFT_LAYER: object()}
     assert proposer._use_kv_only_two_pass(object(), 16, 4) is False
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["separate", "fused_indexshare"])
+@pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_fused_draft_matches_the_single_pass(monkeypatch, mode, num_chunks, fused):
+    """A two-pass chunk drafted by the fused draft program (steps 0..K-1 in
+    one call) leaves the drafts, caches and top-k rows of the single full
+    pass and of the two-pass path with separate programs. The second chunk is
+    below the gate and keeps the single pass and the loop programs."""
+    opts = dict(mode=mode, num_chunks=num_chunks, fused=fused)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    sep = _run(monkeypatch, two_pass=True, **opts)
+    new = _run(monkeypatch, two_pass=True, fused_draft=True, **opts)
+    # Chunk 0 went through the program (traced, then compiled: two calls).
+    assert new.fused_draft_calls == 2
+    assert new.kv_only_calls == 1
+    assert new.world.kv_only_rows_seen == [15]
+    # Step 0 ran on p = 4 rows in the program (twice: the warm call repeats).
+    assert new.world.step0_rows_seen == [4, 4, 8][: num_chunks + 1]
+    # The fused loop ran only for the single-pass chunk.
+    if fused:
+        assert new.fused_calls == (2 if num_chunks == 2 else 0)
+    for other in (ref, sep):
+        assert new.drafts == other.drafts
+        assert torch.equal(new.world.kv, other.world.kv)
+        assert torch.equal(new.world.idx, other.world.idx)
+    num_last = len(_CHUNK0 if num_chunks == 1 else _CHUNK1)
+    assert torch.equal(new.world.topk_buf[:num_last], ref.world.topk_buf[:num_last])
+
+
+def test_fused_draft_control_step1_metadata_fails(monkeypatch):
+    """Fault injection: handing the program step 1's seq_lens (the fused
+    loop's metadata) instead of step 0's places every row one position late,
+    which the toy's metadata check refuses, so the equality above rests on
+    the pass-2 metadata."""
+    real = e3.Eagle3Proposer._pass2_attn_metadata
+
+    def step1_md(self, chunk, target_md, num_rejected, loop_inputs):
+        md = real(self, chunk, target_md, num_rejected, loop_inputs)
+        (seq_lens,) = {id(m.seq_lens): m.seq_lens for m in md.values()}.values()
+        seq_lens.add_(1)
+        return md
+
+    monkeypatch.setattr(e3.Eagle3Proposer, "_pass2_attn_metadata", step1_md)
+    with pytest.raises(AssertionError):
+        _run(monkeypatch, two_pass=True, fused_draft=True, mode="sync", num_chunks=1)
+
+
+def test_fused_draft_off_runs_the_separate_programs(monkeypatch):
+    """`_mtp_fused_draft_on` False (a bench arm) keeps the separate step-0 and
+    loop programs on the same build."""
+    opts = dict(mode="sync", num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    real_init = e3.Eagle3Proposer.__init__
+
+    def init_off(self, *a, **k):
+        real_init(self, *a, **k)
+        self._mtp_fused_draft_on = False
+
+    monkeypatch.setattr(e3.Eagle3Proposer, "__init__", init_off)
+    off = _run(monkeypatch, two_pass=True, fused_draft=True, **opts)
+    assert off.fused_draft_calls == 0
+    assert off.drafts == ref.drafts
+
+
+@pytest.mark.parametrize(
+    "setup, rows, default_layout, expected",
+    [
+        ({}, 4, True, True),
+        ({"program": None}, 4, True, False),
+        ({"on": False}, 4, True, False),
+        ({}, 4, False, False),  # PCP streaming layout: head needs the reduce
+        ({"lockstep": True}, 4, True, False),
+        ({"sizes": frozenset({8, 16})}, 4, True, False),
+        ({"sizes": frozenset({4, 8})}, 4, True, True),
+    ],
+)
+def test_fused_draft_fits(setup, rows, default_layout, expected):
+    proposer = _make_proposer()
+    proposer._mtp_fused_draft = setup.get("program", object())
+    proposer._mtp_fused_draft_on = setup.get("on", True)
+    proposer._mtp_fused_draft_sizes = setup.get("sizes")
+    proposer.runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: setup.get("lockstep", False)
+    )
+    assert proposer._fused_draft_fits(object(), rows, default_layout) is expected
+
+
+@pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_fused_rows_match_the_single_pass(monkeypatch, mode, num_chunks):
+    """Step 0 started from the KV-only pass's fused rows (gathered at the
+    drafting rows) drafts and writes what the single full pass does."""
+    opts = dict(mode=mode, num_chunks=num_chunks)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    new = _run(monkeypatch, two_pass=True, fused_draft=True, fused_rows=True, **opts)
+    assert new.fused_rows_calls == 2 and new.fused_draft_calls == 0
+    assert new.drafts == ref.drafts
+    assert torch.equal(new.world.kv, ref.world.kv)
+    assert torch.equal(new.world.idx, ref.world.idx)
+    num_last = len(_CHUNK0 if num_chunks == 1 else _CHUNK1)
+    assert torch.equal(new.world.topk_buf[:num_last], ref.world.topk_buf[:num_last])
+
+
+def test_fused_rows_control_target_rows_differ(monkeypatch):
+    """Fault injection: a program that starts step 0 from the fused rows but
+    is handed the target rows drafts differently, so the equality above rests
+    on the proposer passing pass 1's fused rows."""
+    opts = dict(mode="sync", num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    real_call = _ToyKvOnly.__call__
+
+    def target_rows(self, input_ids, positions, hidden_states):
+        out, _ = real_call(self, input_ids, positions, hidden_states)
+        return out, hidden_states
+
+    monkeypatch.setattr(_ToyKvOnly, "__call__", target_rows)
+    bad = _run(monkeypatch, two_pass=True, fused_draft=True, fused_rows=True, **opts)
+    assert bad.fused_rows_calls == 2
+    assert bad.drafts != ref.drafts or not torch.equal(bad.world.kv, ref.world.kv)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_draft_rows_keep_the_paddings_the_megakernel_left_out(monkeypatch, mode):
+    """With the target's paddings trimmed to the megakernel's buckets, the
+    drafter still pads its rows to the paddings the adapter left out: chunk 0
+    (3 requests) drafts at p = 4, takes the two-pass step 0 and the fused draft
+    program, and drafts what the untrimmed run drafts."""
+    opts = dict(mode=mode, num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    new = _run(
+        monkeypatch,
+        two_pass=True,
+        fused_draft=True,
+        fused_rows=True,
+        mk_trim=True,
+        **opts,
+    )
+    assert new.kv_only_calls == 1
+    assert new.world.step0_rows_seen == [4, 4]
+    assert new.fused_rows_calls == 2
+    assert new.drafts == ref.drafts
+    assert torch.equal(new.world.kv, ref.world.kv)
+    assert torch.equal(new.world.idx, ref.world.idx)
+
+
+def test_draft_rows_at_the_megakernel_bucket_lose_the_two_pass(monkeypatch):
+    """Control: padding the drafter's rows to the trimmed paddings (p = 16 =
+    T) skips the two-pass step 0 and the fused draft program, and runs step 0
+    on all 16 rows: the served form before `_draft_row_paddings`."""
+    opts = dict(mode="sync", num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    off = _run(
+        monkeypatch,
+        two_pass=True,
+        fused_draft=True,
+        fused_rows=True,
+        mk_trim=True,
+        own_paddings=False,
+        **opts,
+    )
+    assert off.kv_only_calls == 0
+    assert off.fused_rows_calls == 0 and off.fused_draft_calls == 0
+    assert off.world.step0_rows_seen == [16]
+    assert off.drafts == ref.drafts
+
+
+def test_draft_row_paddings():
+    proposer = _make_proposer()
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[32, 64, 128],
+        _mk_engine=SimpleNamespace(dropped_paddings=[8, 16]),
+        max_num_reqs=8,
+        num_reqs_paddings=[8],
+    )
+    proposer._dp_lockstep_sharded = lambda: False
+    assert proposer._draft_row_paddings() == [8, 16, 32, 64, 128]
+    assert proposer._loop_bucket(6) == 8
+    assert proposer._max_loop_bucket() == 8
+    assert proposer._loop_bucket_sizes() == [8]
+    proposer._draft_own_paddings_on = False
+    assert proposer._loop_bucket(6) == 32
+    # No adapter, or an adapter that left nothing out.
+    proposer._draft_own_paddings_on = True
+    proposer.runner._mk_engine = None
+    assert proposer._draft_row_paddings() == [32, 64, 128]
+    proposer.runner._mk_engine = SimpleNamespace()
+    assert proposer._draft_row_paddings() == [32, 64, 128]

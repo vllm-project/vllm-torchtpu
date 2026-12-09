@@ -567,3 +567,26 @@ def test_streamidx_shared_meta_is_off_for_the_mtp_indexer(monkeypatch, flag):
         )
         is flag
     )
+
+
+@pytest.mark.parametrize(
+    "pack, bq, bucket, num_tokens, expected",
+    [
+        (True, 4, 128, 8, True),  # the draft's 8 one-row requests
+        (True, 4, 128, 128, True),  # the bucket's edge
+        (True, 4, 128, 256, False),  # a large bucket keeps its passes
+        (False, 4, 128, 8, False),  # the unpacked MIXED body gains nothing
+        (True, None, 128, 8, False),  # no small bucket
+    ],
+)
+def test_decode_rows_take_mixed_pass(pack, bq, bucket, num_tokens, expected):
+    import jax.numpy as jnp
+
+    small_bucket = (bq, None, bucket)
+    assert (
+        mla_attention_op._decode_rows_take_mixed_pass(num_tokens, small_bucket, pack)
+        is expected
+    )
+    dist = jnp.asarray([8, 8, 8], jnp.int32)
+    got = mla_attention_op._score_distribution(dist, num_tokens, small_bucket, pack)
+    assert got.tolist() == ([0, 0, 8] if expected else [8, 8, 8])
