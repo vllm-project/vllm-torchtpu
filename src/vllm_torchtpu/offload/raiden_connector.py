@@ -332,11 +332,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if max_loads > 0:
             active_loads = sum(1 for js in self._jobs.values() if not js.is_store)
             if active_loads >= max_loads:
-                req_status = self._req_status.get(request.request_id)
-                if req_status is None:
-                    self.on_new_request(request)
-                    req_status = self._req_status.get(request.request_id)
-                if req_status is not None and not req_status.transfer_jobs:
+                # vLLM's add_request registered the request (on_new_request),
+                # as upstream's hook below relies on.
+                req_status = self._req_status[request.request_id]
+                if not req_status.transfer_jobs:
                     req_status.update_offload_keys()
                     self._acquire_step()
                     probe_hit = self._quiet_lookup(req_status, num_computed_tokens)

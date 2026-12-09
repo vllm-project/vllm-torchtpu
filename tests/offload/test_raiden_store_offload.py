@@ -5291,6 +5291,38 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                 )
                 sched._release_step()
 
+    def test_the_hook_reads_the_request_vllm_registered(self):
+        """vLLM's add_request registers every request (on_new_request) before
+        schedule() asks about it, and upstream's hook reads its status
+        directly. So does this one, at the async-load cap and under
+        host_tier_recency: a request nobody registered raises KeyError, as
+        upstream's does. Registering it here would run upstream's
+        on_new_request inside schedule(), which releases the step region an
+        earlier request opened."""
+        cases = (
+            # (options, local hit): the cap with one load in flight, and a
+            # local hit inside a chunk under recency.
+            ({"max_async_loads": 1}, 16),
+            ({"host_tier_recency": True}, 24),
+        )
+        for options, local_hit in cases:
+            with self.subTest(options):
+                sched = self._scheduler(**options)
+                sched._jobs[99] = SimpleNamespace(is_store=False)
+                registered = self._request("earlier")
+                sched.on_new_request(registered)
+                # An earlier request's hook opened the step region.
+                sched._acquire_step()
+                region = sched._step_region
+                stray = self._request("stray")
+                try:
+                    with self.assertRaises(KeyError):
+                        sched.get_num_new_matched_tokens(stray, local_hit)
+                    self.assertIs(sched._step_region, region)
+                    self.assertNotIn("stray", sched._req_status)
+                finally:
+                    sched._release_step()
+
 
 if __name__ == "__main__":
     unittest.main()
