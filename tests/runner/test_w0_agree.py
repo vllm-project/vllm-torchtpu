@@ -111,7 +111,9 @@ def _program(rank, program, entered):
             dist.all_reduce(t, group=program)
         except RuntimeError as e:
             raise RuntimeError(f"{SPLIT}: {e}") from e
-        return ("mixed", "streams", "x", "sel")
+        # Entry streams: finite rows (the served step reads them for its
+        # inputs, Flash Ruling 210 L968).
+        return ("mixed", "streams", torch.ones(256, 8), "sel")
 
     return step
 

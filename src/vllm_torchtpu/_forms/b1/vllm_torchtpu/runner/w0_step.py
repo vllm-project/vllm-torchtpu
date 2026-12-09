@@ -159,7 +159,8 @@ SHADOW_CLASSES = ("watch", "dry_bound", "verdict", "other")
 # marker and fill-over lanes among them where the sidecar's meta_caps names
 # them), then ex.fin not live, every judged live row non-finite, the live rows
 # flagged non-finite (diagnostic), the planted class and "inputs invalid" (no
-# live row with a finite entry stream).
+# judged live row: every live request holds a row whose entry stream is
+# non-finite, Flash Ruling 210 L968).
 SUMMARY_LANES = 16
 S_FIN, S_NONFINITE, S_ROWFINITE, S_PLANT, S_INVALID = 8, 9, 10, 12, 13
 # A planted served-step fault (``VLLM_TPU_W0_PLANT_FAULT``) rides the plant
@@ -614,11 +615,16 @@ def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
     return (got["out_mixed"], got["out_streams"], rows, *got["others"])
 
 
-def serve_summary(meta, fin, x, live_rows, plant, fin_live=None) -> torch.Tensor:
+def serve_summary(
+    meta, fin, x, live_rows, plant, fin_live=None, *, window: int
+) -> torch.Tensor:
     """This rank's fault summary of a step (``SUMMARY_LANES``), on the device:
     reductions and elementwise selects only, so the graph is the same on every
     rank and for every plant value. ``live_rows`` is int32[1]; a judged row is
-    a live row whose entry stream (``x``) is finite (Flash Ruling 210 L968)."""
+    a live row of a request (``window`` rows) none of whose live rows holds a
+    non-finite entry stream (``x``): a request's later rows read its earlier
+    rows' keys and values, so a request holding one is left out whole, as on a
+    shadow step (Flash Ruling 210 L968, ``w0_check.step_inputs``)."""
     dev = x.device
     i32 = torch.int32
     zero = torch.zeros(1, dtype=i32, device=dev)
@@ -627,9 +633,17 @@ def serve_summary(meta, fin, x, live_rows, plant, fin_live=None) -> torch.Tensor
         if meta is None
         else meta.reshape(-1)[:8].to(i32)
     )
-    rows = torch.arange(x.shape[0], dtype=i32, device=dev)
+    n_rows = int(x.shape[0])
+    rows = torch.arange(n_rows, dtype=i32, device=dev)
     live = rows < live_rows
-    judged = live & torch.isfinite(x).reshape(x.shape[0], -1).all(dim=1)
+    ok = torch.isfinite(x).reshape(n_rows, -1).all(dim=1) | ~live
+    reqs = -(-n_rows // window)
+    if reqs * window > n_rows:
+        ok = torch.cat(
+            [ok, torch.ones(reqs * window - n_rows, dtype=torch.bool, device=dev)]
+        )
+    req_ok = ok.reshape(reqs, window).all(dim=1)
+    judged = live & req_ok[:, None].expand(reqs, window).reshape(-1)[:n_rows]
     n_judged = judged.to(i32).sum(dtype=i32).reshape(1)
     fin_bad = nonfinite = flagged_live = zero
     if fin is not None:
@@ -745,6 +759,7 @@ def _step_model_cls():
                 tables["live_rows"],
                 plant,
                 w0.watch.fin_live,
+                window=w0.k + 1,
             )
             return (mixed, streams, x, rows, *others, gather_summary(summary))
 
@@ -2674,6 +2689,7 @@ class W0:
             host,
         )
         self._watch_push(d, outs)
+        self._served_inputs(d, outs[2])
         self.served += d.phase == "serving"
         if readback:
             self._readback_after(pages, before, d)
@@ -3154,6 +3170,54 @@ class W0:
             got.get("meta"),
             got.get("rowfinite"),
         )
+
+    def _served_inputs(self, d: Pending, x) -> None:
+        """Flash Ruling 210 L968 on a served program step the watch reads (the
+        warm-up's under serve mode; serving steps read the summary's own
+        judged rows, ``serve_summary``): a served step has no stock side to
+        say its inputs are invalid, so this rank reads its entry streams
+        ``x`` (the stock front's rows the program takes) for the live rows
+        holding a non-finite value. Their requests are left out of the watch's
+        reading of the step as a shadow step's are (``w0_check.step_inputs``):
+        the all-rows-non-finite class, ex.fin's liveness and the rowfinite
+        rows read the judged rows alone, and a step with none is not judged
+        (the marker, cap, fill-over and timeout lanes, page 0 and the
+        read-back are still read). A step whose live requests all have finite
+        entry streams is read on all its live rows, as before this reading."""
+        window = self.k + 1
+        live_rows = d.num_reqs * window
+        bad = w0_check.finite_rows(
+            [("entry streams", _host(x, live_rows))], None, live_rows
+        )["entry streams"]
+        inputs = w0_check.step_inputs(bad, live_rows, window)
+        if not inputs.excluded.size:
+            return
+        step = self.program_steps
+        self.watch.count_served_inputs(d.phase, inputs)
+        reqs = sorted(
+            d.req_ids[q] if q < len(d.req_ids) else f"request {q}"
+            for q in inputs.excluded.tolist()
+        )
+        log = logger.warning if d.phase == "serving" else logger.info
+        log(
+            "q38 W0 INPUTS INVALID (%s, served step, program step %d, rank %d, "
+            "live %d): %d live rows hold a non-finite entry stream (rows %s), in "
+            "%d requests%s; %s",
+            d.phase,
+            step,
+            _rank(self.tp),
+            d.num_reqs,
+            int(inputs.invalid.size),
+            w0_check.rows_text(inputs.invalid),
+            int(inputs.excluded.size),
+            "" if inputs.unjudged else f" {reqs}",
+            "every live request: the step is not judged (no counters' liveness, "
+            "no ex.fin liveness, no all-rows-non-finite class; the marker, cap, "
+            "fill-over and timeout lanes, page 0 and the read-back are read)"
+            if inputs.unjudged
+            else f"the watch reads the other {int(inputs.judged.size)} live rows",
+        )
+        self.watch.judge(step, d.phase, d.req_ids, window, inputs.judged)
 
     def _drain_read(self) -> list[str]:
         """Reads the last program steps' words (their programs are enqueued

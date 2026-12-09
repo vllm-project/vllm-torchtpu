@@ -1037,6 +1037,12 @@ class StepWatch:
         default_factory=lambda: {"warmup": 0, "serving": 0}
     )
     both_names: dict = dataclasses.field(default_factory=dict)
+    # Served program steps the watch reads (warm-up's under serve mode) by
+    # their inputs (Flash Ruling 210 L968), by phase: not judged, judged with
+    # requests left out, and the live rows whose entry stream was non-finite.
+    served_inputs: dict = dataclasses.field(
+        default_factory=lambda: {"warmup": [0, 0, 0], "serving": [0, 0, 0]}
+    )
     # Shadow steps by their device fill's compare (``FILL_OUTCOMES``), by
     # phase; empty for a program without a device fill.
     fill_steps: dict = dataclasses.field(default_factory=dict)
@@ -1118,6 +1124,14 @@ class StepWatch:
                 if name in kept or len(kept) < INPUT_NAMES_KEPT:
                     kept[name] = kept.get(name, 0) + 1
 
+    def count_served_inputs(self, phase: str, inputs: StepInputs) -> None:
+        """Counts a served program step with requests left out for their
+        inputs."""
+        got = self.served_inputs[phase]
+        got[0] += int(inputs.unjudged)
+        got[1] += int(not inputs.unjudged and inputs.excluded.size > 0)
+        got[2] += int(inputs.invalid.size)
+
     def count_fill(self, phase: str, outcome: str) -> None:
         """Counts a shadow step's device fill compare (``FILL_OUTCOMES``)."""
         got = self.fill_steps.setdefault(phase, dict.fromkeys(FILL_OUTCOMES, 0))
@@ -1145,6 +1159,14 @@ class StepWatch:
                 f"{self.invalid_rows[phase]} live rows with a non-finite entry "
                 "stream"
             )
+        for phase, (unjudged, excluded, rows) in self.served_inputs.items():
+            if unjudged or excluded:
+                parts.append(
+                    f"served {phase}: {unjudged} steps not judged (every live "
+                    f"request's entry streams non-finite), {excluded} judged with "
+                    f"requests left out, {rows} live rows with a non-finite entry "
+                    "stream"
+                )
         for phase, got in self.fill_steps.items():
             parts.append(
                 f"fill {phase} (the device fill alone against the host builder at "

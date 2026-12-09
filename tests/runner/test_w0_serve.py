@@ -137,7 +137,9 @@ def _row(rank, live_rows, plant, meta_set=(), fin=None, x=None):
         fin[:live_rows, 1] = 1
     x = torch.ones(256, 8) if x is None else x
     lr = torch.tensor([live_rows], dtype=torch.int32)
-    return w0_step.serve_summary(meta, fin, x, lr, plant, FinLive(1, "live_mask"))
+    return w0_step.serve_summary(
+        meta, fin, x, lr, plant, FinLive(1, "live_mask"), window=K + 1
+    )
 
 
 def _step_fn(w, rank, program, gather, entered, sticky):
@@ -881,7 +883,9 @@ def test_t5b_plant_is_data_and_a_branch_is_not():
     x, lr = torch.ones(256, 8), torch.tensor([160], dtype=torch.int32)
 
     def summary(plant):
-        return w0_step.serve_summary(meta, fin, x, lr, plant, FinLive(1, "live_mask"))
+        return w0_step.serve_summary(
+            meta, fin, x, lr, plant, FinLive(1, "live_mask"), window=K + 1
+        )
 
     def branching(host, plant):
         # The plant as a branch: the host's value picks what is traced.
@@ -1192,3 +1196,167 @@ def test_t11_served_steps_push_nothing_and_count_from_the_summary():
     assert w.program_steps == 600 and w.served == 600
     assert w.watch.meta_steps == 600 and w.watch.overflow_steps == 200
     assert w.watch.max_entries == 10 + 99 and w.watch.max_sorted == 100
+
+
+# T12: a served step's invalid inputs (Flash Ruling 210 L968) ----------------------
+
+WARM_LIVE = 33
+
+
+def _warm_meta() -> torch.Tensor:
+    """ex.meta as j-1bc0ac5e's warm-up steps read it with every row non-finite
+    (rank 0: 40, 1280, 1) and the marker live."""
+    meta = torch.zeros(8, 128, dtype=torch.int32)
+    meta[0, :3] = torch.tensor([40, 1280, 1])
+    meta[0, MARKER[0]] = MARKER[1]
+    return meta
+
+
+def _warm_fin(flagged) -> torch.Tensor:
+    """ex.fin [256, 128]: lane 1 the live mask of ``WARM_LIVE`` requests, lane 0
+    set on the ``flagged`` rows."""
+    fin = torch.zeros(256, 128, dtype=torch.int32)
+    fin[: WARM_LIVE * (K + 1), 1] = 1
+    fin[list(flagged), 0] = 1
+    return fin
+
+
+def _warm_served(monkeypatch, x, fin):
+    """One served warm-up program step (an odd eligible warm-up step under
+    serve mode) whose step model returns entry streams ``x`` and ex.fin
+    ``fin``, then the drain that reads its words at the warm-up's end;
+    returns the W0 and the lines it logged."""
+    logged = []
+    for level in ("info", "warning", "error"):
+        monkeypatch.setattr(
+            w0_step.logger,
+            level,
+            lambda fmt, *a: logged.append(fmt % a),
+            raising=False,
+        )
+    w = _w0(0, world=1)
+    w.tp = None
+    w.other_roles = ["meta", "rowfinite"]
+    w.eligible["warmup"] = 1
+    w._readback_before = lambda kw: ("pages", "before")
+    w._readback_after = lambda pages, before, d: None
+
+    def step(input_ids, positions, kw, plant, sink, host_pack=None):
+        return ("mixed", "streams", x, "sel", _warm_meta(), fin, torch.zeros(1, 16))
+
+    w._step = step
+    ids = [f"__spec_warmup_b33_{i}__" for i in range(WARM_LIVE)]
+    w.pending = w0_step.Pending(
+        "E", None, WARM_LIVE, "warmup", [16] * WARM_LIVE, tuple(ids)
+    )
+    runner = SimpleNamespace(max_num_tokens=256)
+    hit, _ = w.try_forward(
+        runner, torch.zeros(256, dtype=torch.int32), torch.zeros(256), None, None, {}
+    )
+    assert hit and w.counts["warmup"] == {"served": 1}
+    w._drain()
+    return w, logged
+
+
+ROWS_33 = WARM_LIVE * (K + 1)
+
+
+def test_t12_served_warmup_step_with_invalid_inputs_is_not_judged(monkeypatch):
+    """j-1bc0ac5e warm-up step 2: every live row's entry stream non-finite and
+    ex.fin flagging all 132 live rows. The served step has no stock side, so
+    the entry streams say the inputs are invalid: the step is not judged, the
+    all-rows-non-finite class is not read and W0 stays armed; the marker is
+    still read. Control: the same ex.fin over finite entry streams refuses
+    all_rows_nonfinite, as the rule stands for a served step with valid
+    inputs."""
+    x = torch.ones(256, 8)
+    x[:ROWS_33] = float("nan")
+    w, lines = _warm_served(monkeypatch, x, _warm_fin(range(ROWS_33)))
+    assert w.refusals == {} and w.watch.disarmed is None
+    assert w.watch.nonfinite_steps == 0 and w.watch.fin_dead_steps == 0
+    (inv,) = [x for x in lines if "INPUTS INVALID" in x]
+    assert inv.startswith(
+        "q38 W0 INPUTS INVALID (warmup, served step, program step 1, rank -1, "
+        "live 33): 132 live rows hold a non-finite entry stream"
+    )
+    assert "the step is not judged" in inv
+    assert w.watch.served_inputs["warmup"] == [1, 0, 132]
+    assert "served warmup: 1 steps not judged" in w.watch.inputs_line()
+    assert any("liveness read from the marker alone" in x for x in lines)
+    # The marker is read on a step that is not judged.
+    meta_dead = _warm_meta()
+    meta_dead[0, MARKER[0]] = 0
+    w2 = _w0(0, world=1)
+    w2.watch.push(1, "warmup", ("r",) * WARM_LIVE, K + 1, meta_dead, None)
+    w2.watch.judge(1, "warmup", ("r",) * WARM_LIVE, K + 1, np.zeros(0, np.int64))
+    w2.tp = None
+    w2._drain()
+    assert w2.watch.disarmed.startswith("meta not live at warmup step 1")
+    # Control: finite entry streams, every live row flagged.
+    w, lines = _warm_served(monkeypatch, torch.ones(256, 8), _warm_fin(range(ROWS_33)))
+    assert w.refusals == {"all_rows_nonfinite": 1}
+    assert w.watch.disarmed == (
+        "all rows non-finite at warmup step 1: ex.fin flags all 132 live rows "
+        "non-finite"
+    )
+    assert not any("INPUTS INVALID" in x for x in lines)
+
+
+def test_t12_served_warmup_step_reads_the_judged_requests_alone(monkeypatch):
+    """Requests 0-31 hold a row with a non-finite entry stream (row 1 of
+    each), request 32's are finite: the watch reads request 32's four rows.
+    Flagged with the rest, they refuse all_rows_nonfinite as every judged
+    row; unflagged, nothing refuses."""
+    x = torch.ones(256, 8)
+    x[1 : ROWS_33 - (K + 1) : K + 1] = float("inf")
+    w, lines = _warm_served(monkeypatch, x, _warm_fin(range(ROWS_33)))
+    (inv,) = [x for x in lines if "INPUTS INVALID" in x]
+    assert "32 live rows hold a non-finite entry stream" in inv
+    assert "the watch reads the other 4 live rows" in inv
+    assert w.refusals == {"all_rows_nonfinite": 1}
+    assert w.watch.disarmed == (
+        "all rows non-finite at warmup step 1: ex.fin flags all 4 judged rows of "
+        "132 live non-finite"
+    )
+    assert w.watch.served_inputs["warmup"] == [0, 1, 32]
+    w, _ = _warm_served(monkeypatch, x, _warm_fin(range(ROWS_33 - (K + 1))))
+    assert w.refusals == {} and w.watch.disarmed is None
+
+
+def test_t12_summary_leaves_out_a_request_holding_an_invalid_row():
+    """The served step's summary judges by request (Flash Ruling 210 L968): a
+    request with one non-finite entry-stream row is left out whole, since
+    its later rows read the earlier rows' keys and values. Every request
+    holding one, with every live row flagged: inputs invalid, no fault (a
+    row-by-row reading would judge the finite rows and refuse). Controls:
+    finite entry streams with every row flagged fault "nonfinite"; one
+    request with finite entry streams, its rows flagged, faults too."""
+    w = _w0(0)
+    off = w.plant_off
+    live = 160
+    fin = torch.zeros(256, 128, dtype=torch.int32)
+    fin[:live, 1] = 1
+    fin[:live, 0] = 1
+    x = torch.ones(256, 8)
+    x[1:live:4] = float("nan")
+    row = _row(0, live, off, fin=fin, x=x)
+    assert int(row[w0_step.S_INVALID]) == 1 and int(row[w0_step.S_NONFINITE]) == 0
+    assert w.summary_faults(1, row[None].numpy())[0] == {}
+    assert w.summary_faults(1, _row(0, live, off, fin=fin)[None].numpy())[0] == {
+        0: "nonfinite"
+    }
+    x[1] = 1.0
+    row = _row(0, live, off, fin=fin, x=x)
+    assert int(row[w0_step.S_INVALID]) == 0
+    assert w.summary_faults(1, row[None].numpy())[0] == {0: "nonfinite"}
+    fin[:4, 0] = 0
+    assert w.summary_faults(1, _row(0, live, off, fin=fin, x=x)[None].numpy())[0] == {}
+    # A row count that is not a whole number of requests pads the last one.
+    lr = torch.tensor([8], dtype=torch.int32)
+    x6 = torch.ones(10, 8)
+    x6[5] = float("nan")
+    got = w0_step.serve_summary(None, None, x6, lr, off, window=4)
+    assert int(got[w0_step.S_INVALID]) == 0
+    x6[1] = float("nan")
+    got = w0_step.serve_summary(None, None, x6, lr, off, window=4)
+    assert int(got[w0_step.S_INVALID]) == 1

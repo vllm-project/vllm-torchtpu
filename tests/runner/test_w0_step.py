@@ -670,7 +670,13 @@ def _summary(meta: torch.Tensor, live_rows: int = 160) -> torch.Tensor:
     lr = torch.tensor([live_rows], dtype=torch.int32)
     plant = torch.zeros(4, dtype=torch.int32)
     return w0_step.serve_summary(
-        meta, fin, torch.ones(256, 8), lr, plant, w0_check.FinLive(1, "live_mask")
+        meta,
+        fin,
+        torch.ones(256, 8),
+        lr,
+        plant,
+        w0_check.FinLive(1, "live_mask"),
+        window=K + 1,
     )[None]
 
 
@@ -2519,7 +2525,10 @@ def test_refusals_disarm_unless_strict(monkeypatch):
         w.pool = None
         w.checksum_program = lambda pool, pages: torch.zeros((1, 2), dtype=torch.long)
         monkeypatch.setattr(
-            w, "_step", lambda *a: ("m", "s", "x", "sel", _meta(3)), raising=False
+            w,
+            "_step",
+            lambda *a: ("m", "s", torch.ones(256, 8), "sel", _meta(3)),
+            raising=False,
         )
         w.eligible["warmup"] = 1
         assert _route(w, phase="warmup")[0] is True
