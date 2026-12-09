@@ -613,13 +613,13 @@ def _moves_kernel(
     out_ref,
     ld_ref,
     *,
-    num_experts,
     ep,
     local,
     slots,
     k,
 ):
-    # The move chain on the scalar core; the table and the route map on vectors.
+    # The move chain on the scalar core; the route map on vectors, in the
+    # routed ids' own [T, K] layout (no [T * K, 1] relayout, no lane reduce).
     # Unrolled: k = ep * slots copies is a few dozen at most.
     for r in range(ep):
         ld_ref[r] = load_ref[r]
@@ -633,16 +633,13 @@ def _moves_kernel(
         d = jnp.where(mv, 1, 0)
         ld_ref[h] = ld_ref[h] - d
         ld_ref[r] = ld_ref[r] + d
-        moves.append((mv, e, p))
-    lane = lax.broadcasted_iota(jnp.int32, (1, num_experts), 1)
-    table = (lane // local) * slots + lane % local
-    for mv, e, p in moves:
-        table = jnp.where(jnp.logical_and(mv, lane == e), p, table)
+        # A copy that does not move matches no route (-1 ids keep -1 below).
+        moves.append((jnp.where(mv, e, -1), p))
     ids = ids_ref[...]
-    phys = jnp.sum(
-        jnp.where(ids == lane, table, 0), axis=1, keepdims=True, dtype=jnp.int32
-    )
-    out_ref[...] = jnp.where(ids >= 0, phys, -1)
+    phys = jnp.where(ids >= 0, ids // local * slots + ids % local, -1)
+    for e, p in moves:
+        phys = jnp.where(jnp.logical_and(ids == e, ids >= 0), p, phys)
+    out_ref[...] = phys
 
 
 def _moves_reference(hit, moves, *, num_experts, ep, local, slots):
@@ -681,17 +678,19 @@ def replica_moves(
     read twice, and the result is a function of the routed ids alone,
     identical on every rank. Per step, one XLA fusion counts the hits and
     each rank's load, and one kernel walks the copies on the scalar core and
-    maps the routes through the resulting table by one-hot selection; nothing
-    loops over the routes. Negative ids come back as ``-1``;
+    rewrites the routes of the moved experts in place, elementwise on the
+    ``[T, K]`` ids; nothing loops over the routes. Negative ids come back as
+    ``-1``;
     above ``MAX_ROUTES`` routes every id maps to its native copy. A move
     always debits the expert's home rank, so every expert may have at
     most one copy (as ``moe_redundant`` placements guarantee).
     """
     num_tokens, topk = ids.shape
+    ids = ids.astype(jnp.int32)
     if num_tokens * topk > MAX_ROUTES:
-        return _native(ids.astype(jnp.int32), local=local, slots=slots)
-    flat = ids.reshape(-1, 1).astype(jnp.int32)
-    hit = jnp.any(flat == jnp.arange(num_experts, dtype=jnp.int32)[None, :], axis=0)
+        return _native(ids, local=local, slots=slots)
+    experts = jnp.arange(num_experts, dtype=jnp.int32)
+    hit = jnp.any(ids[:, :, None] == experts[None, None, :], axis=(0, 1))
     load = hit.reshape(ep, local).sum(1, dtype=jnp.int32)
     hit = hit.astype(jnp.int32)
     moves = moves.astype(jnp.int32)
@@ -699,24 +698,17 @@ def replica_moves(
         table = _moves_reference(
             hit, moves, num_experts=num_experts, ep=ep, local=local, slots=slots
         )
-        phys = table[jnp.maximum(flat, 0)]
-        return jnp.where(flat >= 0, phys, -1).reshape(num_tokens, topk)
+        return jnp.where(ids >= 0, table[jnp.maximum(ids, 0)], -1)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    out = pl.pallas_call(
+    return pl.pallas_call(
         functools.partial(
-            _moves_kernel,
-            num_experts=num_experts,
-            ep=ep,
-            local=local,
-            slots=slots,
-            k=moves.shape[0] // 2,
+            _moves_kernel, ep=ep, local=local, slots=slots, k=moves.shape[0] // 2
         ),
-        out_shape=jax.ShapeDtypeStruct(flat.shape, jnp.int32),
+        out_shape=jax.ShapeDtypeStruct(ids.shape, jnp.int32),
         in_specs=[smem, smem, smem, vmem],
         out_specs=vmem,
         scratch_shapes=[pltpu.SMEM((ep,), jnp.int32)],
         interpret=interpret,
         name="moe_replica_moves",
-    )(hit, load, moves, flat)
-    return out.reshape(num_tokens, topk)
+    )(hit, load, moves, ids)
