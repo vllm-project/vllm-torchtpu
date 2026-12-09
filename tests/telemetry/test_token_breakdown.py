@@ -1150,3 +1150,47 @@ def test_tier2_hash_reuse_and_backward_server_hop_fallback():
     )
     assert reused == 3
     assert len(full_hashes) == 5
+
+
+def test_inplace_tier1_reuse_and_stale_verified_match_rejection():
+    """In-place Tier-1 updates avoid copies and reject stale verified match entries."""
+    tracker = SessionTurnTracker(block_size=4, turn_markers=_CHATML_MARKERS)
+    p1 = [1, 2, 3, 4, 5, 6, 7, 8]
+    o1 = [9, 10, 11, 12]
+    tracker.record_turn_completion("s-reuse", p1, o1, turn_id=1)
+    t1_before = tracker.tier1.peek("s-reuse")
+    assert t1_before is not None
+    orig_buf = t1_before.tokens
+    orig_hashes = t1_before.block_hashes
+
+    # Turn 2 clean append reuses the Tier-1 array buffers in place and honors
+    # return_hashes=False.
+    p2 = p1 + o1 + [13, 14, 15, 16]
+    b2 = tracker.classify_prefill(
+        p2, num_cached_tokens=8, session_id="s-reuse", turn_id=2
+    )
+    assert b2 == TokenBreakdown(cache_hit=8, affinity_honored_eviction=4, new_input=4)
+    hashes_t2, reused_t2 = tracker.record_turn_completion(
+        "s-reuse", p2, [17, 18, 19, 20], turn_id=2, return_hashes=False
+    )
+    assert hashes_t2 == ()
+    assert reused_t2 == 3
+    t1_after = tracker.tier1.peek("s-reuse")
+    assert t1_after is not None
+    assert t1_after.tokens is orig_buf
+    assert t1_after.block_hashes is orig_hashes
+    assert tracker._tier1_total_tokens == len(t1_after.tokens) == 20
+
+    # Simulate Turn 3 classify succeeding while Turn 3 finish/discard was dropped;
+    # Turn 4 arrives with an edited prefix and calls record_turn_completion directly.
+    p3 = list(t1_after.tokens) + [21, 22, 23, 24]
+    tracker.classify_prefill(p3, num_cached_tokens=16, session_id="s-reuse", turn_id=3)
+    p4_edited = [999] + list(t1_after.tokens[1:]) + [25, 26, 27, 28]
+    hashes_t4, reused_t4 = tracker.record_turn_completion(
+        "s-reuse", p4_edited, [29, 30, 31, 32], turn_id=4
+    )
+    assert reused_t4 == 0
+    assert hashes_t4 == compute_rolling_block_hashes(
+        p4_edited + [29, 30, 31, 32], block_size=4
+    )
+    assert tracker._tier1_total_tokens == len(p4_edited) + 4
