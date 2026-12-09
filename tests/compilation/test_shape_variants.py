@@ -1275,12 +1275,12 @@ def test_handover_refuses_moved_intermediates_that_cannot_be_told_apart():
 
 
 def test_handover_refuses_named_inputs_swapped_around_equal_intermediates():
-    """Two named inputs swapped their slots while two intermediates of the same
-    dtype and shape stayed where they were. They could have swapped in place
-    as well, and nothing in either trace would show it. Main matches by
-    position and refuses this bucket, so a reordered call would be a guess
-    main never makes: refused too, and the message counts what it leaves
-    out."""
+    """Two named inputs swapped their slots while ten intermediates of the same
+    dtype and shape stayed where they were. Any two of those could have
+    swapped in place as well, and nothing in either trace would show it.
+    Main matches by position and refuses this bucket, so a reordered call
+    would be a guess main never makes: refused too, and the message counts
+    the names it leaves out."""
     intermediates = [f"getitem_{k}" for k in range(10)]
     metas = {
         "l_self_a_": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
@@ -1301,6 +1301,31 @@ def test_handover_refuses_named_inputs_swapped_around_equal_intermediates():
         f"('torch.float32', (4, {HIDDEN}))"
     ) in message
     assert "getitem_7 ... 2 more in the earlier trace" in message
+
+
+def test_handover_refusal_blames_moved_inputs_only_when_some_moved():
+    """Equal intermediates with every named input in its place, refused because
+    one intermediate changed shape: the refusal names that intermediate and
+    does not claim that named inputs moved."""
+    stored_metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    current_metas = {
+        **stored_metas,
+        "getitem_8": torch.empty(4, 2 * HIDDEN, dtype=torch.bfloat16),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    order = ["getitem_7", "getitem_8", "l_self_weight_"]
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(order, stored_metas, named), lambda *a: a)
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", _stub_graph(order, current_metas, named))
+
+    message = str(info.value)
+    assert "Named, earlier trace: getitem_8" in message
+    assert "Named inputs moved" not in message
 
 
 def test_handover_serves_equal_intermediates_when_nothing_moved():
