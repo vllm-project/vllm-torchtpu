@@ -98,6 +98,7 @@ _DECODE_AND_CHUNK = ([1, 130, 3, 1], [1100, 200, 0, 40], 4, 0)
 _SPEC_ROWS = ([4, 4, 4, 4], [1000, 5, 127, 128], 3, 1)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "q_lens,ctx_lens,topk,init_blocks,dcp,dtype",
     [
@@ -339,7 +340,7 @@ def test_dcp_forward_lowers_for_tpu(dtype):
     attend_args = (
         jax.ShapeDtypeStruct((tokens, heads, HEAD_DIM), jnp.bfloat16),
         kv,
-        jax.ShapeDtypeStruct((dcp, 32, tokens), jnp.int32),
+        jax.ShapeDtypeStruct((dcp, tokens, 32), jnp.int32),
         *meta,
     )
     tpu7x = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
@@ -426,7 +427,7 @@ def test_dcp_forward_lowers_once_for_every_rank():
     attend_args = (
         jax.ShapeDtypeStruct((tokens, heads, HEAD_DIM), jnp.bfloat16),
         kv,
-        jax.ShapeDtypeStruct((dcp, 32, tokens), jnp.int32),
+        jax.ShapeDtypeStruct((dcp, tokens, 32), jnp.int32),
         *meta,
         rank,
     )

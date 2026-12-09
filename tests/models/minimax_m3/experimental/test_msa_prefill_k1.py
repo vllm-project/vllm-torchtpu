@@ -151,6 +151,7 @@ def test_levers_parse(monkeypatch):
         msa_attention_lse.k1_levers("split32+bogus")
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("spec", [None, "0"])
 def test_off_is_incumbent(served, spec):
     args, sc = make(64, 0)
@@ -162,6 +163,7 @@ def test_off_is_incumbent(served, spec):
     assert base[1].tobytes() == new[1].tobytes()
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("slots", [128, 16])  # 16: too few slots, the call streams
 def test_narrow_groups_bitwise(served, slots):
     args, sc = make(64, 1, union=24)
@@ -173,6 +175,7 @@ def test_narrow_groups_bitwise(served, slots):
     assert base[1].tobytes() == new[1].tobytes()
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("spec", ["1", "split16"])
 def test_split_close(served, spec):
     args, sc = make(64, 2)

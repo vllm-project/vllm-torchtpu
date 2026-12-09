@@ -96,7 +96,8 @@ def _reference(x, w1, w2, s1, s2, tw, ids, activation="swigluoai"):
         (17, 256, 256, 8, 4),  # just above the dense cap; pads to 24 / 32
         (24, 256, 256, 8, 4),  # whole-expert units (chunk == i)
         (40, 256, 512, 8, 2),
-        (100, 384, 1536, 16, 4),  # 768-column units, three slots
+        # 768-column units, three slots
+        pytest.param(100, 384, 1536, 16, 4, marks=pytest.mark.nightly),
         (128, 256, 256, 128, 4),  # the expert lane cap
     ],
 )

@@ -33,7 +33,7 @@ def _cache(pages, heads, dtype):
     return jnp.zeros((pages, PAGE, words, packing, HEAD_DIM), dtype)
 
 
-@pytest.mark.parametrize("dcp", [2, 8])
+@pytest.mark.parametrize("dcp", [2, pytest.param(8, marks=pytest.mark.nightly)])
 def test_write_layers_equals_per_layer(dcp):
     rng = np.random.default_rng(dcp)
     ctx = np.array([500, 0, 129], np.int32)

@@ -28,6 +28,25 @@ from pathlib import Path
 
 import pytest
 
+from vllm_torchtpu.models import MODEL_DIRECTORIES
+from vllm_torchtpu.runner import model_adapters
+
+# The general plugin runs minimax_m3.register() once MODEL_DIRECTORIES lists
+# it (#4221); register() needs `vllm_torchtpu.kv_cache_dtypes` (#3126) and
+# the runner ModelHooks setup (#3566).
+pytest.importorskip(
+    "vllm_torchtpu.kv_cache_dtypes", reason="needs kv_cache_dtypes from #3126"
+)
+pytestmark = [
+    pytest.mark.skipif(
+        not hasattr(model_adapters, "_SETUPS"), reason="needs ModelHooks from #3566"
+    ),
+    pytest.mark.skipif(
+        "minimax_m3" not in MODEL_DIRECTORIES,
+        reason="needs minimax_m3 in MODEL_DIRECTORIES from #4221",
+    ),
+]
+
 _SCRIPT = """
 import sys
 from vllm.plugins import load_general_plugins
@@ -104,7 +123,7 @@ def test_create_engine_config_accepts_dcp_up_to_tp(tmp_path, dcp):
     (model_dir / "config.json").write_text(json.dumps(_config()))
     script = tmp_path / "build_config.py"
     script.write_text(_SCRIPT)
-    src = Path(__file__).resolve().parents[3] / "src"
+    src = Path(__file__).resolve().parents[4] / "src"
     env = dict(
         os.environ,
         PYTHONPATH=f"{src}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",

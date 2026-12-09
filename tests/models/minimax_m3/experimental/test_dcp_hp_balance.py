@@ -108,6 +108,7 @@ def test_head_major_gather_is_bitwise(dcp, reps):
         )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dcp,g", [(4, 2), (8, 4)])
 def test_score_from_head_major_rows_is_bitwise(dcp, g):
     """The scoring program over `split_head_major_kv` of the head-major rows

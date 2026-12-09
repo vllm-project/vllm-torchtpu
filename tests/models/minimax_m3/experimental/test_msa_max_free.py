@@ -313,7 +313,14 @@ FP4_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(FP4_CASES))
+# One interpret-mode case in the PR CPU step, the rest nightly.
+@pytest.mark.parametrize(
+    "case",
+    [
+        c if c == "groups_p4" else pytest.param(c, marks=pytest.mark.nightly)
+        for c in FP4_CASES
+    ],
+)
 def test_max_free_fp4_vs_oracle(max_free, case):
     T, kw = FP4_CASES[case]
     kw = dict(kw)
@@ -332,6 +339,7 @@ def test_max_free_fp4_vs_oracle(max_free, case):
     assert rel_rms(new[0], base[0]) < (3e-2 if precision else 1e-2)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("precision", ["pv8", "qk8,pv8"])
 def test_pv8_keeps_running_max(max_free, precision):
     """p enters the "pv8" dot in fp8 (max 448): those calls refuse max-free

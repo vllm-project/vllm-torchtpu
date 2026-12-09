@@ -144,6 +144,7 @@ def _record_runs(monkeypatch):
     return ran
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("num_heads", [1, 2])
 def test_adaptive_gives_the_picked_configuration(prefill_config, num_heads):
     narrow = _inputs(num_heads, union=16, seed=1)
@@ -170,6 +171,7 @@ def test_adaptive_gives_the_picked_configuration(prefill_config, num_heads):
         np.testing.assert_array_equal(l, el)
 
 
+@pytest.mark.nightly
 def test_adaptive_off_runs_one_configuration(prefill_config):
     ran = _record_runs(prefill_config)
     jax.clear_caches()
@@ -282,6 +284,7 @@ def test_adaptive_tier_matches_reference(seed):
             assert got == _tier_reference(sel, block_q, tiers)
 
 
+@pytest.mark.nightly
 def test_adaptive_three_tiers_give_the_picked_configuration(prefill_config):
     narrow = _inputs(1, union=16, seed=1)
     mid = _inputs(1, union=28, seed=3)

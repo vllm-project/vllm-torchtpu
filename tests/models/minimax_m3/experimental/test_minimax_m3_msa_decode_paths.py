@@ -122,9 +122,13 @@ def _attention_inputs(rng, heads, reqs, fp4, min_pages=0):
     "env,heads,reqs,fp4",
     [
         (msa_attention_lse.WORK_LIST_KERNEL_ENV, 1, 3, False),
-        (msa_attention_lse.ONE_CALL_ENV, 4, 2, True),
+        pytest.param(
+            msa_attention_lse.ONE_CALL_ENV, 4, 2, True, marks=pytest.mark.nightly
+        ),
         (msa_attention_lse.ONE_CALL_ENV, 2, 3, False),
-        (msa_attention_lse.ONE_CALL_ENV + "+W", 4, 3, True),
+        pytest.param(
+            msa_attention_lse.ONE_CALL_ENV + "+W", 4, 3, True, marks=pytest.mark.nightly
+        ),
     ],
 )
 def test_decode_switch_same_bits(monkeypatch, env, heads, reqs, fp4):
@@ -176,6 +180,7 @@ def test_decode_opt_parse(monkeypatch):
         msa_attention_lse.decode_opt()
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("fp4", [True, False])
 def test_decode_finer_widths_same_bits(fp4):
     """Finer step widths only drop masked score columns of a group."""
@@ -209,7 +214,12 @@ def test_decode_finer_widths_same_bits(fp4):
 
 @pytest.mark.parametrize(
     "heads,reqs,fp4,one",
-    [(2, 4, True, False), (2, 6, True, True), (1, 4, False, False), (4, 3, True, True)],
+    [
+        pytest.param(2, 4, True, False, marks=pytest.mark.nightly),
+        pytest.param(2, 6, True, True, marks=pytest.mark.nightly),
+        (1, 4, False, False),
+        (4, 3, True, True),
+    ],
 )
 def test_decode_pair_same_bits(monkeypatch, heads, reqs, fp4, one):
     """Two one-group tiles per body (`_pair_loop`) give the per-tile bits."""

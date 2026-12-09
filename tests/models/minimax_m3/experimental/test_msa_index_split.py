@@ -65,6 +65,7 @@ def _caches(rng, num_pages, g, ties):
     return kv, idx, sc
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "dcp,ctx,ties,row0",
     [

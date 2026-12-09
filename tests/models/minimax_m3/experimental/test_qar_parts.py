@@ -126,6 +126,7 @@ _SCRIPT = textwrap.dedent("""
 """)
 
 
+@pytest.mark.nightly
 def test_fused_parts_interpret():
     env = dict(
         os.environ,

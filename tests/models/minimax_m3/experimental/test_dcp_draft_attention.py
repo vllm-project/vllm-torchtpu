@@ -476,7 +476,10 @@ def _errors(case, rank, got):
 
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float8_e4m3fn])
-@pytest.mark.parametrize("dcp,kv_heads,q_heads", [(1, 1, 8), (2, 1, 16), (8, 4, 64)])
+@pytest.mark.parametrize(
+    "dcp,kv_heads,q_heads",
+    [(1, 1, 8), (2, 1, 16), pytest.param(8, 4, 64, marks=pytest.mark.nightly)],
+)
 def test_flash_matches_float64_oracle(dcp, kv_heads, q_heads, dtype):
     case = _flash_case(dcp, kv_heads, q_heads, dtype, seed=dcp)
     for r in range(dcp):
@@ -528,6 +531,7 @@ def _merge_np(parts):
     return out
 
 
+@pytest.mark.nightly
 def test_flash_argmax_matches_xla_path():
     """Draft-logit argmax (both ranks merged, through a random LM head).
 

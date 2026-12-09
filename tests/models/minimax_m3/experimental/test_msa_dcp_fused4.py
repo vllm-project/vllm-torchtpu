@@ -59,6 +59,7 @@ def _ctx(n, start=1500, step=300):
     return ",".join(str(start + step * i) for i in range(n))
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "ctx,pad,modes",
     [
@@ -79,6 +80,7 @@ def test_fused4_matches_a2a_bitwise(ctx, pad, modes):
     _run(ctx, str(pad), modes)
 
 
+@pytest.mark.nightly
 def test_fused4_gathered_queries_shared_scales():
     """`q_gathered` (TPU_MINIMAX_M3_DCP_EARLY_Q_GATHER) and the layer's
     scales on a shared scale page: still bit for bit."""
@@ -111,7 +113,9 @@ def test_vmem_estimate_fits():
         assert msa_dcp_fused4.vmem_bytes(tokens) < msa_dcp_fused4._VMEM_LIMIT_BYTES
 
 
-@pytest.mark.parametrize("tokens", [8, 32, 128, 256])
+@pytest.mark.parametrize(
+    "tokens", [8, 32, 128, pytest.param(256, marks=pytest.mark.nightly)]
+)
 def test_compiles_for_tpu7x(tokens):
     """Mosaic lowers the fused call at the served shapes (8 query heads per
     rank, 2 KV heads per DCP-4 group, top-16, 128-token blocks, 4-bit

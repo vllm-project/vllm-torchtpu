@@ -171,6 +171,7 @@ def _same(a, b):
     return a[0].tobytes() == b[0].tobytes() and a[1].tobytes() == b[1].tobytes()
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("slots", [128, 256])  # 128: the 88-key pool still fits
 def test_pk_bitwise(served, slots):
     args, sc = make(128, 3)
@@ -180,6 +181,7 @@ def test_pk_bitwise(served, slots):
     assert _same(base, run(args, sc, slots=slots))
 
 
+@pytest.mark.nightly
 def test_bq4_close(served):
     args, sc = make(128, 4)
     served(None)

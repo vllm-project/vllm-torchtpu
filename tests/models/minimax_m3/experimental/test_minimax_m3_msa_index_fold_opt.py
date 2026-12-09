@@ -72,6 +72,7 @@ CASES = [
 ]
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "opt", ["gather", "compose", "gather+compose", "gather+compose+lookup", "lookup"]
 )
