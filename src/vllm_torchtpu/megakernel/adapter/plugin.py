@@ -158,6 +158,8 @@ class RunnerProtocol(Protocol):
     _pcp_enabled: bool
     # False on a runner whose `forward_model` doesn't call `try_forward`.
     megakernel_forward: bool
+    # The model's registered adapter (`runner.model_adapters`), or None.
+    model_adapter: Any
 
     def _dp_lockstep_enabled(self) -> bool: ...
 

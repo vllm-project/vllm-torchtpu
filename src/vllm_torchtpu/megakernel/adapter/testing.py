@@ -60,6 +60,7 @@ def fake_runner(
     kv_cache_initialized: bool = True,
     return_routed_experts: bool = False,
     megakernel_forward: bool = True,
+    model_adapter: Any = None,
     **extra: Any,
 ) -> SimpleNamespace:
     """A CPU runner stand-in; `extra` sets (or overrides) any attribute.
@@ -141,6 +142,7 @@ def fake_runner(
         _unified_kv_layout=bool(unified_kv_layout),
         supports_mm_inputs=bool(supports_mm_inputs),
         megakernel_forward=bool(megakernel_forward),
+        model_adapter=model_adapter,
         lora_config=lora_config,
         _pp_is_first=True,
         _pp_is_last=True,

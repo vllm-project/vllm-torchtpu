@@ -29,6 +29,7 @@ from vllm_torchtpu.megakernel.adapter import testing
 from vllm_torchtpu.megakernel.adapter.backbone import find_backbone
 from vllm_torchtpu.megakernel.adapter.plugin import RunnerView
 from vllm_torchtpu.megakernel.core.runtime.contract import TpuMonoSpec
+from vllm_torchtpu.runner.model_adapters import ModelHooks
 
 _QWEN_CAPS = frozenset({"spec_decode", "mrope", "prefix_caching", "kv_offload"})
 
@@ -184,24 +185,24 @@ def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:
     assert _check(testing.fake_runner(), features=_QWEN_CAPS) is None
 
 
+class _ModelOwnedHooks(ModelHooks):
+    """A model directory's registered runner hooks."""
+
+
 @pytest.mark.parametrize(
     "extra",
-    [
-        {"model_adapter": object()},
-        {"model_hooks": type("_Hooks", (), {})()},
-    ],
+    [{"model_adapter": object()}, {"model_hooks": _ModelOwnedHooks()}],
 )
 def test_a_model_adapter_declines_at_startup(extra: dict[str, Any]) -> None:
     """A model with a registered adapter or runner hooks owns its runner path
     (its steps carry model kwargs the megakernel declines), so the megakernel
-    declines at startup whatever the spec declares."""
+    declines at startup whatever the spec declares; the no-op base
+    `ModelHooks` (no registration) does not."""
     res = _check(testing.fake_runner(**extra), features=_QWEN_CAPS)
     assert res is not None and res.code == "model_adapter_unsupported"
     assert "model adapter" in res.message
-    base_hooks = type("ModelHooks", (), {})()
-    assert (
-        _check(testing.fake_runner(model_hooks=base_hooks), features=_QWEN_CAPS) is None
-    )
+    no_hooks = testing.fake_runner(model_hooks=ModelHooks())
+    assert _check(no_hooks, features=_QWEN_CAPS) is None
 
 
 @pytest.mark.parametrize(

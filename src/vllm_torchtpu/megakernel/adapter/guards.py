@@ -34,6 +34,7 @@ from vllm_torchtpu.megakernel.core.runtime.contract import (
     UNSUPPORTED_TPU_CHIP,
     EligibilityResult,
 )
+from vllm_torchtpu.runner.model_adapters import ModelHooks, model_hooks
 
 
 def _without_vllm(exc: ModuleNotFoundError) -> bool:
@@ -192,15 +193,13 @@ def check_spec(
 
 
 def _model_hooks_registered(runner: Any) -> bool:
-    """Whether the model registered runner hooks or an adapter
-    (`runner.model_hooks` / `runner.model_adapter`, set in `load_model` before
-    `maybe_create`). Without a registration the runner holds the no-op base
-    `ModelHooks`, matched by name so this module doesn't import the runner's
-    adapter module (it loads vLLM's logger)."""
-    if getattr(runner, "model_adapter", None) is not None:
-        return True
-    hooks = getattr(runner, "__dict__", {}).get("model_hooks")
-    return hooks is not None and type(hooks).__name__ != "ModelHooks"
+    """Whether the model registered a model adapter or runner hooks
+    (`runner.model_adapter` / `runner.model_hooks`, set in `load_model` before
+    `maybe_create`); without a registration the runner holds the no-op base
+    `ModelHooks`."""
+    return (
+        runner.model_adapter is not None or type(model_hooks(runner)) is not ModelHooks
+    )
 
 
 def check_runner_features(

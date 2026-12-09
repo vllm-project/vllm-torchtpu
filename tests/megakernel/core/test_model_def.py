@@ -1254,6 +1254,28 @@ def test_derive_regressions_sigmoid_moe_overrides_shrink_rope_and_experts(
     with pytest.raises(MegakernelConfigError, match="moe_tp"):
         _PinnedTPModel.to_model_spec(base_cfg, moe_tp=False, R=8)
 
+    # An already-built `MoEModule` is rebuilt against a differing derived
+    # geometry, keeping its `weight_dtypes`, `shared_gate` and explicit
+    # `moe_tp` / `e_slots` (an unchanged geometry returns the same module).
+    g_tp = SigmoidHFModel.derive_geometry(base_cfg)
+    g_ep = SigmoidHFModel.derive_geometry(base_cfg, moe_tp=False, e_slots=24)
+    assert g_ep != g_tp
+    dtypes = {"e13": "bf16", "e2": "bf16"}
+    built = MoEModule(
+        geometry=g_tp, prefix="mlp", shared_gate=True, weight_dtypes=dtypes
+    )
+    assert derive.instantiate_spec_module(built, g=g_tp) is built
+    rebuilt = derive.instantiate_spec_module(built, g=g_ep)
+    assert type(rebuilt) is MoEModule and rebuilt is not built
+    assert rebuilt.geometry is g_ep and rebuilt.prefix == "mlp"
+    assert rebuilt.shared_gate is True
+    for k, v in dtypes.items():
+        assert rebuilt.options["weight_dtypes"][k] == v
+    assert rebuilt.moe_tp is False and rebuilt.e_slots == 24
+    pinned = MoEModule(prefix="mlp", moe_tp=False, e_slots=24)
+    re_pinned = derive.instantiate_spec_module(pinned, g=g_ep)
+    assert re_pinned._explicit_moe_tp is False and re_pinned._explicit_e_slots == 24
+
     # 3) Layer-0 overrides do not hijack canonical geometry / hf_config_for_geometry.
     ov_attn = GQA.bind("self_attn", heads=32, kv_heads=8, head_dim=256)
     ov_moe = MoE.bind("mlp", experts=256, top_k=4, inter=2048, shared_inter=2048)
