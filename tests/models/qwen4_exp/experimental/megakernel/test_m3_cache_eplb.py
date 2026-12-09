@@ -27,6 +27,9 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from tests.models.qwen4_exp.experimental.ci_params import ci_cases
+from tests.models.qwen4_exp.experimental.megakernel.cpu_memory import (
+    _reclaim_cpu_jax_memory,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental import megakernel as mk
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen35
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen35_profile import (
@@ -350,8 +353,9 @@ def test_gather_gdn_states_cpu_interpret(T: int, NS: int, att_every: int):
 def test_paged_gqa_make_step_cpu_interpret(T: int, B: int):
     """Verify `GQABlock` with `paged_kv=True`, `G=2`, `NATT=2`, and permuted pages."""
     mesh = _cpu_mesh(2)
-    # L=8, att_every=4 -> NATT=2 attention pools; NKV=1 with R=2 -> G=2 (SPLIT=True)
-    g = _tiny_geom(L=8, att_every=4, NKV=1)
+    # L=4, att_every=2 -> NATT=2 attention pools with only two GDN layers (half
+    # the XLA:CPU interpret compile of L=8); NKV=1 with R=2 -> G=2 (SPLIT=True)
+    g = _tiny_geom(L=4, att_every=2, NKV=1)
     ex = _tiny_exec(R=2, B=B, T=T, ctx=512, paged_kv=True, num_pages=64)
     _, hid_l, w_l, st_l = qwen35.random_logical_inputs(jax.random.key(20 + T), g, ex)
     # Sequence 0 is in KV block 1 (page 2, pos >= 300); sequence 1 in block 0 (page 1)
@@ -371,6 +375,9 @@ def test_paged_gqa_make_step_cpu_interpret(T: int, B: int):
     mk_paged_step, _ = qwen35.make_step(mesh, g, ex, donate_states=False)
     out_hid, mk_st = mk_paged_step(pos, hid_mk, w_mk, st_mk_paged)
     out_b = mk.unfold(out_hid, ex.R)[0, :B]
+    # Free the paged executable before the unpaged compile (XLA:CPU peak).
+    del mk_paged_step
+    _reclaim_cpu_jax_memory()
 
     # Also run unpaged megakernel to verify parity across all NATT=2 pools
     ex_unp = _tiny_exec(R=2, B=B, T=T, ctx=512, paged_kv=False)
@@ -2308,6 +2315,11 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
             r_f, r_s, mk.cache_exec(ex).num_pages, kinds, max_ulp=rec_ulp
         )
 
+    # Each phase below compiles its own steps: free the split and fused
+    # executables first so the XLA:CPU peak is one phase, not their sum.
+    del step_split, step_fused
+    _reclaim_cpu_jax_memory()
+
     if seed == 0 and (T, B) in ((1, 2), (2, 4)):
         # Verify conv_stage=True (conv_fast VMEM staging) on CPU interpret
         ex_cstage = mk.with_cache(
@@ -2335,6 +2347,8 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
             _assert_pools_equal_up_to_rec_ulp(
                 r_cs, r_s, mk.cache_exec(ex).num_pages, kinds, max_ulp=rec_ulp
             )
+        del step_cstage
+        _reclaim_cpu_jax_memory()
 
     if (T, B) == (1, 2):
         # Verify act_mode="ref" with explicit active_seqs mask [1, 0]
