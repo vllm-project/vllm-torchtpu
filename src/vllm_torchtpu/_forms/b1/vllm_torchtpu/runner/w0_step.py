@@ -2400,6 +2400,7 @@ class W0:
             prog, self.mesh, self.axis
         )
         self.drafts_main = attn.main_cache_name
+        self.drafts_prefix = attn.prefix
         self.drafts = prog
         self.drafts_step = _compile(self._drafts_body(), "q38_w0_drafts")
         logger.info(
@@ -2468,7 +2469,13 @@ class W0:
             return
         from vllm.forward_context import get_forward_context
 
-        md = get_forward_context().attn_metadata[self.drafts_main]
+        per_layer = get_forward_context().attn_metadata
+        md = per_layer.get(self.drafts_main) or per_layer.get(self.drafts_prefix)
+        if md is None:
+            raise RuntimeError(
+                f"{ENV}: the step's metadata holds no MTP KV group "
+                f"{self.drafts_main!r} or layer {self.drafts_prefix!r}"
+            )
         self.served_step = (
             outs[1],
             outs[3],

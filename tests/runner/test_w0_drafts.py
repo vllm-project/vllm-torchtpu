@@ -372,3 +372,57 @@ def test_load_refuses_a_part_not_paired_or_keyed(tmp_path, monkeypatch):
     ss.export_key = lambda inputs: "other"
     with pytest.raises(wd.W0DraftsError, match="not export_key"):
         wd.DraftsProgram.load(str(path), part0)
+
+
+def test_bind_lays_every_argument_bf16_weights_included(tmp_path):
+    """The part's bind on CPU: the pool, the static packs, the embedding share
+    in place, the scale pair, a bf16 weight from the packer as an ml_dtypes
+    array, the MTP layer's experts in place and the allocated rest; a weight
+    of another dtype refuses."""
+    import ml_dtypes
+
+    from vllm_torchtpu.runner import w0_operands as wo
+
+    p = _program(tmp_path)
+    packed = {"win:draft": np.ones((8, 8), ml_dtypes.bfloat16)}
+    p.weights = lambda rank, get: packed
+    target = nn.Module()
+    target.model = nn.Module()
+    target.model.layers = nn.ModuleList([_layer() for _ in range(6)])
+    draft = nn.Module()
+    draft.model = nn.Module()
+    draft.model.layers = nn.ModuleList([_layer()])
+    runner = SimpleNamespace(
+        model=target,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=6)
+        ),
+        _async_drafter=SimpleNamespace(draft_model=draft),
+    )
+    pool = torch.zeros((3, 512, 1, 4, 256), dtype=torch.float8_e4m3fn)
+    embed = torch.zeros((16, 8), dtype=torch.bfloat16)
+    kw = dict(
+        runner=runner,
+        tp=None,
+        device=torch.device("cpu"),
+        pool=pool,
+        embed=embed,
+        rope=np.zeros((4, 2), np.float32),
+        scales=(0.5, 2.0),
+    )
+    ops = wd.bind(p, **kw)
+    f = ops.fixed
+    assert f["pool"] is pool and f["dr.embed"] is embed
+    assert f["win:draft"].dtype == torch.bfloat16 and float(f["win:draft"][0, 0]) == 1.0
+    assert f["dr.fill_scales"].tolist() == [0.5, 2.0]
+    assert (
+        f["w13:draft#0"] is draft.model.layers[0].mlp.experts.routed_experts.w13_weight
+    )
+    assert f["serve:static#p1"].shape == (128,)
+    assert f["blk.after#p1"].shape == (4,) and f["check:zero"].dtype == torch.int32
+    assert set(f) == {
+        o.name for o in p.operands if o.role not in ("carried", "seed", "step")
+    }
+    packed["win:draft"] = np.ones((8, 8), np.float32)
+    with pytest.raises(wo.W0BindError, match="win:draft"):
+        wd.bind(p, **kw)

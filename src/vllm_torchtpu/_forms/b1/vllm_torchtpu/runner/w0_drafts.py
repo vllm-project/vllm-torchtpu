@@ -477,6 +477,7 @@ def bind(
     scales uploaded), the packed weights, the experts in place, the scratch,
     plants and zero allocated."""
     from vllm_torchtpu.runner.w0_operands import W0BindError, _is_whole_base
+    from vllm_torchtpu.runner.w0_program import to_torch
 
     rank = int(tp.rank_in_group) if tp is not None else 0
     fixed: dict[str, torch.Tensor] = {}
@@ -516,12 +517,15 @@ def bind(
         )
     for o in program.operands:
         if o.role == "weight":
-            t = torch.from_numpy(np.ascontiguousarray(packed[o.name])).to(device)
-            if tuple(t.shape) != o.shape:
+            # bf16 and e4m3 arrays come as ml_dtypes, which torch.from_numpy
+            # does not take; to_torch lays them as fresh device tensors.
+            t = to_torch(packed[o.name], device)
+            if tuple(t.shape) != o.shape or t.dtype != o.dtype:
                 raise W0BindError(
-                    f"drafts part weight {o.name}: {tuple(t.shape)} != {o.shape}"
+                    f"drafts part weight {o.name}: {tuple(t.shape)} {t.dtype}, the "
+                    f"part takes {o.shape} {o.dtype}"
                 )
-            fixed[o.name] = t.to(o.dtype) if t.dtype != o.dtype else t
+            fixed[o.name] = t
     t_cfg = runner.model_config.hf_text_config
     experts = program.experts(
         runner.model.model.layers,
