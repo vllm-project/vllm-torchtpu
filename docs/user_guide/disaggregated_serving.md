@@ -60,6 +60,26 @@ Prefill/Decode pair on one host with `TPU_USE_RAIDEN_KV_CACHE_MANAGER=1` and
 `TPU_RAIDEN_QWEN35_ADMISSION=1`, combining `TPURaidenConnector` with
 `TPURaidenOffloadingConnector` through `TPUMultiConnector`.
 
+### Same-slice ICI transport for GLM
+
+Set `TPU_KV_RESHARD_TRANSPORT=ici` on prefill and decode to copy matching
+GLM KV pages directly between their workers on one slice. In the 4+4
+configuration, each role uses DP4 × TP2/DCP2 with EP. The source DP replica
+can differ from the destination replica. Each TP rank receives its matching
+shard. Independent TP1/DP1 replicas are also supported.
+
+See the [same-slice setup guide](raiden_ici.md) for the two-host launcher,
+rank mapping, required Raiden settings and per-replica token check.
+The existing controller, proxy and request completion interfaces still apply.
+
+A consumer checks the ordered pool layout and prefix extent against the
+producer's live registration before posting receives. A worker transfers up to
+16 pages per window. A cancelled or timed-out receive drains into private
+staging, and the scheduler receives the configured load-failure outcome.
+A process-group error during a posted transfer requires restarting the slice
+workers together. To use the native Raiden data path, leave the selector at its
+default value of `raiden`.
+
 ### Step 1: Start the Raiden Controller
 
 Run the Raiden controller on a reachable host/port (default `50055`):
@@ -193,4 +213,4 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Unique engine replica ID within the job role. |
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel (source rank transfer parallelism). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
-| `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
+| `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | Raiden Stage-3 KV transport. The optional [same-slice ICI transport](raiden_ici.md) supports matching GLM MLA pages on DP4 × TP2/DCP2 roles or single-device replicas. |

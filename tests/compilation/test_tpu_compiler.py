@@ -229,6 +229,33 @@ class TestTpuCompilerCache:
 
         assert first_pod == second_pod
 
+    def test_ici_cache_hash_includes_ordered_role_mesh(self, monkeypatch):
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.distributed import ici_world
+
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "ici")
+        monkeypatch.setattr(
+            tpu_compiler, "_iter_runtime_cache_key_files", lambda root: []
+        )
+
+        def placement_hash(devices):
+            monkeypatch.setattr(ici_world, "ici_model_devices", lambda: devices)
+            return tpu_compiler.compute_tpu_compilation_hash(self._config())
+
+        first = tuple(range(8))
+        assert placement_hash(first) == placement_hash(first)
+        assert (
+            len(
+                {
+                    placement_hash(first),
+                    placement_hash(first[::-1]),
+                    placement_hash(tuple(range(8, 16))),
+                    placement_hash((0,)),
+                }
+            )
+            == 4
+        )
+
     def test_tpu_hash_covers_the_ep_device_placement(self):
         """A fused EP MoE program has the EP placement compiled in, so a start
         whose EP ranks sit on other devices must not load it."""

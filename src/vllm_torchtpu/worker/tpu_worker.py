@@ -53,6 +53,11 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import envs, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
+from vllm_torchtpu.distributed.ici_world import (
+    ici_transport_enabled,
+    init_ici_world,
+    verify_ici_model_world,
+)
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
@@ -318,7 +323,18 @@ class TPUWorker(WorkerBase):
         # takes these at construction time.
         self.profile_rank = binding.rank
         self.profile_world_size = binding.world_size
-        if dp_size > 1:
+        use_ici = ici_transport_enabled()
+        if use_ici:
+            layout = init_ici_world(self.vllm_config, self.rank)
+            self.profile_rank = layout.rank
+            self.profile_world_size = 2 * layout.role_size
+            init_rank = self.rank
+            init_world = pc.world_size
+            dist_world_size = layout.engine_size
+            local_rank_for_init = layout.engine_rank
+            tpu_device_local_world = layout.local_size
+            dist_init_method = self.distributed_init_method
+        elif dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
 
@@ -535,7 +551,11 @@ class TPUWorker(WorkerBase):
         from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
         tpu_platform = cast(TpuPlatform, current_platform)
-        dist_backend = tpu_platform.get_worker_distributed_backend(dist_world_size)
+        dist_backend = (
+            tpu_platform.dist_backend
+            if use_ici
+            else tpu_platform.get_worker_distributed_backend(dist_world_size)
+        )
 
         with set_current_vllm_config(self.vllm_config):
             init_distributed_environment(
@@ -545,6 +565,8 @@ class TPUWorker(WorkerBase):
                 distributed_init_method=dist_init_method,
                 backend=dist_backend,
             )
+        if use_ici:
+            verify_ici_model_world()
         # The PCP group keeps its natural rank order. Reordering it used to be
         # how the ring was chosen, on the understanding that the ring followed
         # the group's own rank order. google-pytorch/torch_tpu#3522 binds

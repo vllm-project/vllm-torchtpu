@@ -739,14 +739,12 @@ class TestTPUConnector:
         connector_cls,
         monkeypatch,
     ):
-        """TPU_KV_RESHARD_TRANSPORT only accepts 'raiden': the removed 'zmq',
-        custom names and an explicit empty value fail before either half is
-        built."""
+        """Reject invalid transport names before building either connector half."""
         monkeypatch.delitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", raising=False)
         monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", transport)
         cfg = _make_vllm_config()
 
-        with pytest.raises(ValueError, match=r"Valid options: \['raiden'\]"):
+        with pytest.raises(ValueError, match=r"Valid options: \['raiden', 'ici'\]"):
             connector_cls(cfg, role, _make_test_kv_cache_config())
 
         mock_raiden_sched_cls.assert_not_called()
@@ -1824,6 +1822,7 @@ class TestTPURaidenConnectorScheduler:
             ({"src_data_replica_idx": -1}, True),
             ({"src_parallelism": "eight"}, True),
             ({"remote_host": "1.2.3.4"}, True),
+            ({"src_transport": "ici"}, True),
             ({"uuid": _MISSING}, False),
             ({"uuid": "abc"}, False),
             ({"uuid": 0}, False),
@@ -6061,6 +6060,64 @@ def test_glm_admission_topology_admits_dcp_producer_of_same_geometry():
     assert topology == "tp16dcp16_prefill"
 
 
+def test_ici_rejects_inline_load_before_serving(monkeypatch):
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        validate_raiden_pd_config,
+    )
+
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "ici")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
+    monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+    monkeypatch.setenv("TPU_RAIDEN_INLINE_LOAD", "1")
+    cfg = _make_vllm_config(is_producer=False)
+    with pytest.raises(ValueError, match="TPU_RAIDEN_INLINE_LOAD=0"):
+        validate_raiden_pd_config(cfg)
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+    assert validate_raiden_pd_config(cfg) == "TPU_RAIDEN_GLM_ADMISSION"
+
+
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize("dp,shard", [(0, 1), (3, 0), (3, 1)])
+def test_ici_glm_admission_binds_tp_shard_within_dp_replica(
+    monkeypatch, producer, dp, shard
+):
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "ici")
+    monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "2")
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "2")
+    worker = _make_raiden_worker(
+        is_producer=producer,
+        dp_rank=dp,
+        dp_size=4,
+        tp_rank=shard,
+        tp_size=2,
+        interleave_size=8,
+    )
+    cfg = worker.vllm_config
+    cfg.parallel_config.decode_context_parallel_size = 2
+    cfg.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": 2,
+        "destination_cp_kv_cache_interleave_size": 8,
+    }
+    world = SimpleNamespace(engine_size=8, engine_rank=dp * 2 + shard)
+    with (
+        patch("vllm_torchtpu.distributed.dcp.get_dcp_rank", return_value=shard),
+        patch(f"{_MOD}._uses_tp_stage3_source", return_value=True),
+        patch("vllm_torchtpu.distributed.ici_world.get_ici_world", return_value=world),
+        patch(
+            "vllm_torchtpu.distributed.kv_transfer.raiden.ici_transport.IciTransport"
+        ) as transport,
+    ):
+        role = "prefill" if producer else "decode"
+        assert worker._raiden_glm_admission_topology() == f"dp4tp2dcp2_{role}"
+        worker._raiden_layout_fingerprint = "layout"
+        worker._init_ici_transport()
+        assert transport.call_args.args[3] == shard
+        assert transport.call_args.args[7][2] == dp
+        world.engine_rank ^= 1
+        with pytest.raises(ValueError, match="rank or width"):
+            worker._init_ici_transport()
+
+
 def test_glm_dcp_producer_publishes_whole_scheduler_blocks():
     producer = _make_raiden_scheduler(is_producer=True, block_size=256, tp_size=16)
     _glm_dcp_config(producer.vllm_config)
@@ -7880,3 +7937,36 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_ici_load_uses_worker_submit_and_terminal_paths(failed):
+    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+    engine = _FakeRaidenEngine()
+    engine.poll_results = []
+    worker._raiden_transfer_engine = engine
+    worker._raiden_controller_address = "decode.test:9000"
+    worker._raiden_controller_facade = _FakeRaidenControllerFacade()
+    worker._raiden_work_unit = object()
+    worker._ici = MagicMock()
+    worker._ici.poll_receive.return_value = (
+        ([], ["producer-request"]) if failed else (["producer-request"], [])
+    )
+    meta = LoadMeta(
+        uuid=101,
+        source_req_id="producer-request",
+        local_block_ids=[8, 2],
+        num_tokens=32,
+        src_controller_address="prefill.test:9000",
+        src_job_name="prefill",
+        src_engine_id="source",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    metadata = TPUConnectorMetadata(reqs_to_load={"decode-request": meta})
+    worker.process_send_load(metadata)
+    worker.process_send_load(metadata)
+    worker._ici.submit.assert_called_once_with("decode-request", meta)
+    assert worker._raiden_controller_facade.start_transfer_calls == []
+    assert worker.get_finished() == (set(), {"decode-request"})
+    assert worker.get_block_ids_with_load_errors() == ({8, 2} if failed else set())

@@ -806,7 +806,7 @@ class TestTpuPlatform:
                 },
                 None,
                 4,
-                r"Valid options: \['raiden'\]",
+                r"Valid options: \['raiden', 'ici'\]",
                 id="zmq_transport",
             ),
             pytest.param(

@@ -203,6 +203,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Every registry entry not named here joins the cache key, so omitting
     # these would recompile the world whenever an operator retuned a port.
     "TPU_KV_RESHARD_TRANSPORT",
+    "MEGASCALE_NUM_SLICES",
+    "TORCH_TPU_DEVICES_PER_HOST",
     "TPU_KV_TRANSFER_PORT",
     "TPU_P2P_WAIT_PULL_TIMEOUT",
     "TPU_RAIDEN_INLINE_LOAD",
@@ -568,6 +570,10 @@ def compute_tpu_compilation_hash(
     global _COMPILE_HASH_COMPUTED
     _COMPILE_HASH_COMPUTED = True
     # Deferred: tpu_info imports Pallas, which this module otherwise avoids.
+    from vllm_torchtpu.distributed.ici_world import (
+        ici_model_devices,
+        ici_transport_enabled,
+    )
     from vllm_torchtpu.tpu_info import get_libtpu_cache_key
 
     cache_config = vllm_config.cache_config
@@ -615,6 +621,20 @@ def compute_tpu_compilation_hash(
             else None,
         },
     }
+    repo_root = _source_root()
+    runtime_files = _iter_runtime_cache_key_files(repo_root)
+    if ici_transport_enabled():
+        devices = ici_model_devices()
+        if devices is not None and len(devices) > 1:
+            # These role-local collectives lower behind a custom-op boundary.
+            factors["ici_model_devices"] = devices
+            runtime_files = [
+                *runtime_files,
+                repo_root / "vllm_torchtpu/distributed/ici_communicator.py",
+            ]
+        else:
+            # Preserve compatibility with existing singleton ICI caches.
+            factors["ici_model_device"] = devices[0] if devices else None
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
@@ -627,11 +647,10 @@ def compute_tpu_compilation_hash(
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         }
 
-    repo_root = _source_root()
     hash_obj = hashlib.sha256(
         json.dumps(factors, sort_keys=True, separators=(",", ":")).encode()
     )
-    for path in _iter_runtime_cache_key_files(repo_root):
+    for path in runtime_files:
         relpath = path.relative_to(repo_root).as_posix()
         hash_obj.update(relpath.encode())
         try:

@@ -229,8 +229,7 @@ def validate_raiden_pd_config(
         if any("use_raiden_connector" in e for e in extras):
             raise ValueError(USE_RAIDEN_CONNECTOR_REMOVED_MESSAGE)
 
-    # env_with_choices raises ValueError on anything but "raiden".
-    _ = tpu_envs.TPU_KV_RESHARD_TRANSPORT
+    transport = tpu_envs.TPU_KV_RESHARD_TRANSPORT.lower()
 
     if not tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
         raise ValueError(RAIDEN_PD_ADMISSION_REQUIRED_MESSAGE)
@@ -241,6 +240,20 @@ def validate_raiden_pd_config(
         raise ValueError(RAIDEN_PD_ADMISSION_REQUIRED_MESSAGE)
 
     admission = selected[0]
+    if transport == "ici":
+        if tpu_envs.TPU_RAIDEN_INLINE_LOAD:
+            raise ValueError(
+                "ICI requires TPU_RAIDEN_INLINE_LOAD=0 so decode waits for "
+                "every shard's receive terminal before its first forward"
+            )
+        pc = vllm_config.parallel_config
+        if (
+            admission != "TPU_RAIDEN_GLM_ADMISSION"
+            or int(pc.tensor_parallel_size) != int(pc.decode_context_parallel_size)
+            or int(pc.pipeline_parallel_size) != 1
+            or int(pc.prefill_context_parallel_size) != 1
+        ):
+            raise ValueError("ICI requires GLM admission with matching TP/DCP shards")
     is_kimi = is_kimi_architecture(vllm_config)
     if admission == "TPU_RAIDEN_KIMIK3_ADMISSION" and not is_kimi:
         raise ValueError(

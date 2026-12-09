@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     TPU_VISIBLE_DEVICE_PATHS: str = ""
     LWS_WORKER_INDEX: int | None = None
     LWS_LEADER_ADDRESS: str = ""
+    MEGASCALE_NUM_SLICES: int = 1
+    TORCH_TPU_DEVICES_PER_HOST: int = 1
     TPU_MULTIHOST_BACKEND: str = ""
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     PYTHON_TRACER_LEVEL: int = 1
@@ -570,6 +572,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backend for multi-host communication on TPU. "" auto-detects: "mp" is
     # used whenever --nnodes > 1 and this isn't set to "ray"; set explicitly
     # to "mp" to force it (e.g. to silence the auto-detection log line).
+    # Native bootstrap settings checked by the shared-slice Raiden transport.
+    "MEGASCALE_NUM_SLICES": env_int("MEGASCALE_NUM_SLICES", 1),
+    "TORCH_TPU_DEVICES_PER_HOST": env_int("TORCH_TPU_DEVICES_PER_HOST", 1),
     "TPU_MULTIHOST_BACKEND": env_with_choices(
         "TPU_MULTIHOST_BACKEND", "", ["ray", "mp"]
     ),
@@ -680,11 +685,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # indexer, HCA, SWA and the compressor states. Every other model here has
     # exactly one.
     "TPU_RAIDEN_DSV4_ADMISSION": env_bool("TPU_RAIDEN_DSV4_ADMISSION"),
-    # Deprecated: retained only for external launch configs that still export
-    # TPU_KV_RESHARD_TRANSPORT=raiden; new deployments do not need to set it.
-    # Remove once external callers drop the export.
+    # Opt in to same-slice point-to-point transfers between matching KV shards.
     "TPU_KV_RESHARD_TRANSPORT": env_with_choices(
-        "TPU_KV_RESHARD_TRANSPORT", "raiden", ["raiden"], case_sensitive=False
+        "TPU_KV_RESHARD_TRANSPORT", "raiden", ["raiden", "ici"], case_sensitive=False
     ),
     "TPU_RAIDEN_CONTROLLER_ADDRESS": lambda: os.getenv(
         "TPU_RAIDEN_CONTROLLER_ADDRESS", ""

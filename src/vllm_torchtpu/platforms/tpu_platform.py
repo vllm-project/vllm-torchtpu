@@ -1458,8 +1458,26 @@ class TpuPlatform(Platform):
             parallel_config.worker_cls = "vllm_torchtpu.worker.tpu_worker.TPUWorker"
         _validate_executable_reload_config(vllm_config)
 
+        from vllm_torchtpu.distributed.ici_world import (
+            ici_placement,
+            ici_transport_enabled,
+        )
+
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
-        if multihost_backend != "ray" and parallel_config.nnodes > 1:
+        if ici_transport_enabled():
+            from vllm_torchtpu.executors.tpu_multiproc_executor import (
+                TpuMultiprocExecutor,
+            )
+
+            layout = ici_placement(vllm_config)
+            if layout.engine_size > 1:
+                # vLLM must not narrow a role to two chips at DP engine spawn.
+                # Worker spawn pins its own chip from the full slice layout.
+                cls.device_control_env_var = "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
+            # Keep the provisioned full-slice address list. Spawn even the single
+            # model worker so it inherits its own native PjRt rank before import.
+            parallel_config.distributed_executor_backend = TpuMultiprocExecutor
+        elif multihost_backend != "ray" and parallel_config.nnodes > 1:
             # Genuine multi-host run without Ray: each host runs its own
             # `vllm serve --nnodes N --node-rank R [--headless]` process and
             # spawns its local TP-slice workers via TpuMultiprocExecutor.
@@ -1746,6 +1764,13 @@ class TpuPlatform(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        from vllm_torchtpu.distributed.ici_world import (
+            get_ici_world,
+            ici_transport_enabled,
+        )
+
+        if ici_transport_enabled() and get_ici_world().engine_size > 1:
+            return "vllm_torchtpu.distributed.ici_communicator.IciDeviceCommunicator"
         from vllm_torchtpu.distributed.tpu_communicator import TpuDeviceCommunicator
 
         return (

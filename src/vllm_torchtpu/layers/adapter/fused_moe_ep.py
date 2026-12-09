@@ -56,7 +56,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     build_ep_mesh,
     ep_mesh_index,
     ep_rank_order,
-    ep_sorted_gather_group,
+    ep_sorted_gather,
     ep_token_replica_groups,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
@@ -186,7 +186,7 @@ def _build_op(
 ):
     """The op for this closure, built once per distinct closure and reused.
 
-    `sorted_gather` is `ep_sorted_gather_group()`'s (group, positions), or
+    `sorted_gather` is `ep_sorted_gather()`'s (gather, positions), or
     None for the single fused program. With it the op is a `_SortedGatherOp`.
     """
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
@@ -378,22 +378,20 @@ class _SortedGatherOp:
     """The fused layer as route, a torch all-gather, compute.
 
     Called exactly like the single op. The gather runs over
-    `ep_sorted_gather_group`'s device-id ordered group while both programs
+    `ep_sorted_gather`'s device-id ordered group while both programs
     keep the rank-ordered mesh; compute is told where each rank's rows
     landed. Holds no mesh, so it is safe to reach from a traced forward.
     """
 
-    def __init__(self, route, compute, group):
+    def __init__(self, route, compute, gather):
         self.route = route
         self.compute = compute
-        self.group = group
+        self.gather = gather
 
     def __call__(self, x, w1, w2, w1_scale, w2_scale, gating, rank, *extra):
-        from torch.distributed import _functional_collectives as funcol
-
         operands = (x, w1, w2, w1_scale, w2_scale, gating, rank, *extra)
         q, router_weights, payload = self.route(*operands)
-        q_g = funcol.wait_tensor(funcol.all_gather_tensor(q, 0, self.group))
+        q_g = self.gather(q)
         return self.compute(*operands, q_g, router_weights, payload)
 
 
@@ -416,7 +414,7 @@ def _build_split_ops(
     from vllm_torchtpu.kernels.fused_moe.v2.layer import _exchange_layout
     from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import replica_wire_rows
 
-    group, positions = sorted_gather
+    gather, positions = sorted_gather
     ep = mesh.shape[EP_AXIS_NAME]
     quantized = weight_form(WeightFormat(weight_format)).quantized_activations
 
@@ -557,7 +555,7 @@ def _build_split_ops(
         "group | gather_positions=%s",
         positions,
     )
-    return _SortedGatherOp(route_op, compute_op, group)
+    return _SortedGatherOp(route_op, compute_op, gather)
 
 
 def fused_moe_ep(
@@ -901,9 +899,7 @@ def prebuild_fused_moe_ep(
     ep = mesh.shape[EP_AXIS_NAME]
     # Collective over the world, so before any refusal that could differ by
     # rank; cached after the first layer.
-    sorted_gather = (
-        ep_sorted_gather_group() if envs.MOE_FUSED_EP_SORTED_GATHER else None
-    )
+    sorted_gather = ep_sorted_gather() if envs.MOE_FUSED_EP_SORTED_GATHER else None
 
     if weights is None:
         if weight_format == "fp4":

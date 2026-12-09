@@ -271,11 +271,11 @@ def test_migrated_knob_defaults(monkeypatch, name, expected):
         (None, "raiden"),
         ("raiden", "raiden"),
         ("RAIDEN", "RAIDEN"),
+        ("ICI", "ICI"),
     ],
 )
-def test_tpu_kv_reshard_transport_accepts_only_raiden(monkeypatch, raw, expected):
-    """Unset defaults to 'raiden' and 'raiden' is accepted case-insensitively;
-    the variable is kept only for launch-config compatibility."""
+def test_tpu_kv_reshard_transport_accepts_known_names(monkeypatch, raw, expected):
+    """Default to Raiden and accept both transport names case-insensitively."""
     from vllm_torchtpu import envs
 
     monkeypatch.delitem(vars(envs), "TPU_KV_RESHARD_TRANSPORT", raising=False)
@@ -288,14 +288,14 @@ def test_tpu_kv_reshard_transport_accepts_only_raiden(monkeypatch, raw, expected
 
 
 @pytest.mark.parametrize("raw", ["zmq", "custom", "radien", ""])
-def test_tpu_kv_reshard_transport_rejects_non_raiden(monkeypatch, raw):
+def test_tpu_kv_reshard_transport_rejects_unknown_names(monkeypatch, raw):
     """The removed 'zmq' transport, custom names, typos, and an explicit empty
     string fail on first read instead of being passed through."""
     from vllm_torchtpu import envs
 
     monkeypatch.delitem(vars(envs), "TPU_KV_RESHARD_TRANSPORT", raising=False)
     monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", raw)
-    with pytest.raises(ValueError, match=r"Valid options: \['raiden'\]"):
+    with pytest.raises(ValueError, match=r"Valid options: \['raiden', 'ici'\]"):
         _ = envs.TPU_KV_RESHARD_TRANSPORT
 
 
