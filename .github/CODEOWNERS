@@ -227,3 +227,7 @@
 # Entrypoints & E2E Tests
 /tests/entrypoints/ @Lumosis @theminghuang @maxwillzq @Nanfang-Li @QiliangCui
 /tests/e2e/ @Lumosis @theminghuang @maxwillzq @Nanfang-Li @QiliangCui
+
+# Agentic Serving Telemetry
+/src/vllm_torchtpu/telemetry/ @notabee
+/tests/telemetry/ @notabee

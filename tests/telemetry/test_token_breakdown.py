@@ -15,11 +15,14 @@
 
 import pytest
 
+from vllm_torchtpu.telemetry.lru import BoundedLRU
 from vllm_torchtpu.telemetry.token_breakdown import (
-    BoundedLRU,
+    CATEGORIES,
     ChatTurnMarkers,
     SessionTurnTracker,
     TokenBreakdown,
+    _find_last_assistant_reply_end,
+    compute_rolling_block_hashes,
     resolve_turn_markers_from_tokenizer,
 )
 
@@ -41,6 +44,18 @@ def test_bounded_lru_eviction_and_recency():
     assert evicted == ("b", 2)
     assert lru.get("b") is None
     assert len(lru) == 2
+
+
+def test_bounded_lru_getsizeof_budget():
+    lru: BoundedLRU[str, list[int]] = BoundedLRU(maxsize=10, getsizeof=len)
+    assert lru.put("a", [1, 2, 3, 4]) is None
+    assert lru.put("b", [5, 6, 7, 8]) is None
+    assert lru.currsize == 8
+    evicted = lru.put("c", [9, 10, 11, 12, 13])
+    assert evicted == ("a", [1, 2, 3, 4])
+    assert lru.peek("a") is None
+    assert lru.currsize == 9
+    assert lru.recent_items(limit=1) == [("c", [9, 10, 11, 12, 13])]
 
 
 def test_turn1_cold_start_and_cross_session_opportunity():
@@ -121,7 +136,10 @@ def test_turn2_prefix_mutation_and_offset():
     assert res.total_tokens == len(t2_mutated)
     attrs = res.to_span_attributes()
     assert attrs["gen_ai.usage.mutation_offset_token_idx"] == 6
-    assert attrs["gen_ai.usage.input_tokens.prefix_mutation_loss"] == 8
+    assert attrs["vllm.usage.input_tokens.prefix_mutation_loss"] == 8
+    for category in CATEGORIES:
+        assert f"vllm.usage.input_tokens.{category}" in attrs
+        assert f"gen_ai.usage.input_tokens.{category}" not in attrs
 
 
 def test_routing_loss_and_subagent_fork_inheritance():
@@ -777,28 +795,56 @@ def test_token_and_block_budgets_bound_tier_memory():
 
 
 def test_tokenizer_turn_markers_and_no_false_match_on_gemma_or_repetition():
-    """Tokenizer-driven turn markers support ChatML/Llama/Gemma and avoid false hits."""
+    """Tokenizer-driven turn markers support ChatML/Llama3/Llama4/Gemma/DeepSeek."""
 
     class FakeTokenizer:
-        def __init__(self, vocab: dict[str, int], unk_token_id: int = 0) -> None:
+        def __init__(self, vocab: dict[str, int]) -> None:
             self._vocab = vocab
-            self.unk_token_id = unk_token_id
+            self.get_vocab_calls = 0
 
         def get_vocab(self) -> dict[str, int]:
+            self.get_vocab_calls += 1
             return self._vocab
 
         def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
             return [self._vocab[text]] if text in self._vocab else [99, 100]
 
-    llama_tok = FakeTokenizer(
+    # ChatML (Qwen / Hermes) + single get_vocab() call check
+    chatml_tok = FakeTokenizer(
+        {
+            "<|im_start|>": 151644,
+            "<|im_end|>": 151645,
+            "assistant": 77091,
+            "<think>": 151667,
+            "</think>": 151668,
+        }
+    )
+    assert resolve_turn_markers_from_tokenizer(chatml_tok) == _CHATML_MARKERS
+    assert chatml_tok.get_vocab_calls == 1
+
+    # Llama 3
+    llama3_tok = FakeTokenizer(
         {"<|start_header_id|>": 128006, "<|eot_id|>": 128009, "assistant": 78191}
     )
-    assert resolve_turn_markers_from_tokenizer(llama_tok) == ChatTurnMarkers(
+    assert resolve_turn_markers_from_tokenizer(llama3_tok) == ChatTurnMarkers(
         im_start_token_id=128006,
         im_end_token_id=128009,
         assistant_role_token_id=78191,
     )
+    assert llama3_tok.get_vocab_calls == 1
 
+    # Llama 4 (<|header_start|> / <|eot|>)
+    llama4_tok = FakeTokenizer(
+        {"<|header_start|>": 200005, "<|eot|>": 200008, "assistant": 64321}
+    )
+    assert resolve_turn_markers_from_tokenizer(llama4_tok) == ChatTurnMarkers(
+        im_start_token_id=200005,
+        im_end_token_id=200008,
+        assistant_role_token_id=64321,
+    )
+    assert llama4_tok.get_vocab_calls == 1
+
+    # Gemma 2 / 3 / 4
     gemma_tok = FakeTokenizer(
         {"<start_of_turn>": 106, "<end_of_turn>": 107, "model": 2516}
     )
@@ -808,6 +854,63 @@ def test_tokenizer_turn_markers_and_no_false_match_on_gemma_or_repetition():
         im_end_token_id=107,
         assistant_role_token_id=2516,
     )
+    assert gemma_tok.get_vocab_calls == 1
+
+    # DeepSeek requires both <｜Assistant｜> and <｜end▁of▁sentence｜>.
+    ds_tok = FakeTokenizer({"<｜Assistant｜>": 128799, "<｜end▁of▁sentence｜>": 128798})
+    assert resolve_turn_markers_from_tokenizer(ds_tok) == ChatTurnMarkers(
+        im_start_token_id=128799,
+        im_end_token_id=128798,
+        assistant_role_token_id=None,
+    )
+    ds_eos_only = FakeTokenizer({"<｜end▁of▁sentence｜>": 128798})
+    assert resolve_turn_markers_from_tokenizer(ds_eos_only) == ChatTurnMarkers()
+    assert ds_eos_only.get_vocab_calls == 1
+
+    # Multi-token role text on ChatML/Llama3/Llama4/Gemma must disable
+    # im_start_token_id rather than entering single-token DeepSeek mode.
+    for tok_vocab, expected_end in (
+        ({"<|im_start|>": 151644, "<|im_end|>": 151645}, 151645),
+        ({"<|start_header_id|>": 128006, "<|eot_id|>": 128009}, 128009),
+        ({"<|header_start|>": 200005, "<|eot|>": 200008}, 200008),
+        ({"<start_of_turn>": 106, "<end_of_turn>": 107}, 107),
+    ):
+        multi_tok = FakeTokenizer(tok_vocab)
+        markers = resolve_turn_markers_from_tokenizer(multi_tok)
+        assert markers.im_start_token_id is None
+        assert markers.assistant_role_token_id is None
+        assert markers.im_end_token_id == expected_end
+
+    # Verify multi-token role on ChatML does not treat trailing user turn as
+    # assistant history on a server hop.
+    multi_chatml_markers = resolve_turn_markers_from_tokenizer(
+        FakeTokenizer({"<|im_start|>": 151644, "<|im_end|>": 151645})
+    )
+    hop_tracker = SessionTurnTracker(block_size=4, turn_markers=multi_chatml_markers)
+    # [sys .. im_end, user_1 .. im_end, asst_1 .. im_end, user_2 (new) .. im_end]
+    hop_prompt = [
+        151644,
+        10,
+        11,
+        151645,
+        151644,
+        20,
+        21,
+        151645,
+        151644,
+        30,
+        31,
+        151645,
+        151644,
+        40,
+        41,
+        42,
+        151645,
+    ]
+    hop_res = hop_tracker.classify_prefill(
+        hop_prompt, num_cached_tokens=4, session_id="multi-role-hop", turn_id=2
+    )
+    assert hop_res == TokenBreakdown(cache_hit=4, routing_loss=8, new_input=5)
 
     # On Gemma (256k vocab), token IDs 151644/151645 are ordinary vocabulary words,
     # and trailing [16, 198, 17, 198] ("1\n2\n") does NOT trigger <think> suffix logic.
@@ -818,3 +921,196 @@ def test_tokenizer_turn_markers_and_no_false_match_on_gemma_or_repetition():
         "gemma-s", p1_gemma, [200, 201, 202, 203], turn_id=1
     )
     assert gemma_tracker.tier1.peek("gemma-s").reply_start_idx == len(p1_gemma)
+
+
+def test_find_last_assistant_reply_end_backward_scan_and_unclosed_markers():
+    im_start, im_end, asst_role, user_role = 151644, 151645, 77091, 872
+
+    # Repeated unclosed start markers return None in single-pass O(N).
+    assert _find_last_assistant_reply_end([im_start] * 2000, _CHATML_MARKERS) is None
+    assert (
+        _find_last_assistant_reply_end([im_start, asst_role] * 1000, _CHATML_MARKERS)
+        is None
+    )
+
+    # Completed assistant turn followed by trailing user turn and unclosed starts.
+    prompt = [
+        im_start,
+        user_role,
+        10,
+        im_end,
+        im_start,
+        asst_role,
+        20,
+        21,
+        im_end,  # index 8 -> reply end = 9
+        im_start,
+        user_role,
+        30,
+        im_end,
+        im_start,
+        asst_role,
+    ]
+    assert _find_last_assistant_reply_end(prompt, _CHATML_MARKERS) == 9
+
+    # DeepSeek single-token assistant marker mode.
+    ds_markers = ChatTurnMarkers(im_start_token_id=128799, im_end_token_id=128798)
+    ds_prompt = [10, 11, 128799, 20, 21, 128798, 30, 31, 128799]
+    assert _find_last_assistant_reply_end(ds_prompt, ds_markers) == 6
+
+
+def test_cache_key_salts_isolate_cross_session_opportunity():
+    prompt = [10, 11, 12, 13, 20, 21, 22, 23]
+    h_a = compute_rolling_block_hashes(prompt, 4, cache_key="salt-a")
+    h_b = compute_rolling_block_hashes(prompt, 4, cache_key="salt-b")
+    assert h_a != h_b
+
+    tracker = SessionTurnTracker(block_size=4)
+    tracker.record_turn_completion(
+        "tenant-a-1", prompt, [30, 31, 32, 33], turn_id=1, cache_key="salt-a"
+    )
+
+    # Tenant B uses the same prompt tokens under a different salt -> 0 opportunity.
+    res_b = tracker.classify_prefill(
+        prompt,
+        num_cached_tokens=0,
+        session_id="tenant-b-1",
+        turn_id=1,
+        cache_key="salt-b",
+    )
+    assert res_b == TokenBreakdown(
+        cache_hit=0, cross_session_opportunity=0, new_input=len(prompt)
+    )
+
+    # Another session in Tenant A with the matching salt detects shared prefix blocks.
+    res_a2 = tracker.classify_prefill(
+        prompt,
+        num_cached_tokens=0,
+        session_id="tenant-a-2",
+        turn_id=1,
+        cache_key="salt-a",
+    )
+    assert res_a2 == TokenBreakdown(
+        cache_hit=0, cross_session_opportunity=len(prompt), new_input=0
+    )
+
+
+def test_block_size_is_required_and_aligns_to_tpu_page_size():
+    with pytest.raises(TypeError, match="block_size"):
+        SessionTurnTracker()  # type: ignore[call-arg]
+
+    # With TPU page size 128, a divergence at token 2790 sits in page 21
+    # [2688..2816), so block_base aligns to 2688 (not 2784 as with block_size=16).
+    tracker = SessionTurnTracker(block_size=128)
+    t1_prompt = list(range(3000))
+    t1_output = list(range(10000, 10200))
+    tracker.record_turn_completion("tpu-page-sess", t1_prompt, t1_output, turn_id=1)
+
+    t2_prompt = list(range(3000)) + t1_output + list(range(20000, 20100))
+    t2_prompt[2790] = 999999
+    res = tracker.classify_prefill(
+        t2_prompt, num_cached_tokens=2560, session_id="tpu-page-sess", turn_id=2
+    )
+    assert res == TokenBreakdown(
+        cache_hit=2560,
+        affinity_honored_eviction=2688 - 2560,
+        prefix_mutation_loss=3200 - 2688,
+        new_input=100,
+        mutation_offset_token_idx=2790,
+    )
+    assert res.total_tokens == len(t2_prompt)
+
+
+def test_used_parent_distinguishes_child_compaction_and_parent_fork():
+    """Verify child compaction keeps new_input and parent fork treats tail as new."""
+    im_start, im_end, nl = 151644, 151645, 198
+    sys_role, user_role, asst_role = 8948, 872, 77091
+    think_block = [151667, 271, 151668, 271]
+    gen = [im_start, asst_role, nl]
+
+    def msg(role: int, content: list[int]) -> list[int]:
+        return [im_start, role, nl] + content + [im_end, nl]
+
+    sys_c = list(range(10000, 10300))
+    user_long = list(range(20000, 20500))
+    reply_rec = list(range(60000, 60083))
+    tool_new = list(range(70000, 70400))
+    t1_out = list(range(50000, 50200))
+
+    # Case 1: Child session on Turn 2 compacts its OWN history while still sending
+    # parent_session_id -> edited_same_session must be True so trailing tool_new
+    # stays new_input (both Tier 1 and Tier 2).
+    child_t1 = msg(sys_role, sys_c) + msg(user_role, user_long) + gen + think_block
+    child_t2_compacted = (
+        msg(sys_role, sys_c)
+        + msg(user_role, user_long[:300])
+        + gen
+        + reply_rec
+        + [im_end, nl]
+        + msg(user_role, tool_new)
+        + gen
+        + think_block
+    )
+
+    for tier1_cap in (16, 1):
+        tracker = SessionTurnTracker(
+            block_size=128, tier1_maxsize=tier1_cap, turn_markers=_CHATML_MARKERS
+        )
+        tracker.record_turn_completion("child-cmp", child_t1, t1_out, turn_id=1)
+        if tier1_cap == 1:
+            tracker.record_turn_completion("evictor", [1, 2, 3, 4], [], turn_id=1)
+            assert tracker.tier2.peek("child-cmp") is not None
+
+        res = tracker.classify_prefill(
+            child_t2_compacted,
+            num_cached_tokens=512,
+            session_id="child-cmp",
+            turn_id=2,
+            parent_session_id="parent-root",
+        )
+        assert res.cache_hit == 512
+        assert res.new_input == 413
+        assert res.prefix_mutation_loss == 697 - 512
+        assert res.unreused_reply_loss == 0
+        assert res.parent_session_id == "parent-root"
+        assert res.total_tokens == len(child_t2_compacted)
+
+    # Case 2: Child session on Turn 1 forks from parent BEFORE parent's last reply.
+    # Shared prefix blocks up to block_base count as cache_hit /
+    # affinity_honored_eviction; everything from block_base onward is new_input.
+    parent_prompt = msg(sys_role, sys_c) + msg(user_role, user_long) + gen + think_block
+    child_fork_prompt = (
+        msg(sys_role, sys_c)
+        + msg(user_role, list(range(90000, 90200)))
+        + gen
+        + think_block
+    )
+    # sys_c message is 305 tokens -> blocks 0..1 [0..256) are identical to parent;
+    # divergence occurs in block 2 [256..384) (at token 308 in Tier 1, block 256 in
+    # Tier 2), so block_base = 256.
+    for tier1_cap in (16, 1):
+        tracker = SessionTurnTracker(
+            block_size=128, tier1_maxsize=tier1_cap, turn_markers=_CHATML_MARKERS
+        )
+        tracker.record_turn_completion("parent-1", parent_prompt, t1_out, turn_id=1)
+        if tier1_cap == 1:
+            tracker.record_turn_completion("evictor", [1, 2, 3, 4], [], turn_id=1)
+            assert tracker.tier2.peek("parent-1") is not None
+
+        res_fork = tracker.classify_prefill(
+            child_fork_prompt,
+            num_cached_tokens=128,
+            session_id="child-fork",
+            turn_id=1,
+            parent_session_id="parent-1",
+        )
+        assert res_fork == TokenBreakdown(
+            cache_hit=128,
+            affinity_honored_eviction=128,
+            prefix_mutation_loss=0,
+            unreused_reply_loss=0,
+            new_input=len(child_fork_prompt) - 256,
+            mutation_offset_token_idx=None,
+            parent_session_id="parent-1",
+        )
+        assert res_fork.total_tokens == len(child_fork_prompt)

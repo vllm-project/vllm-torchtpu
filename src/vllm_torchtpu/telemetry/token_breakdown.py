@@ -13,15 +13,20 @@
 # limitations under the License.
 """Seven-category input token attribution and bounded two-tier session tracking."""
 
-import itertools
-import logging
-from array import array
-from collections import OrderedDict
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from __future__ import annotations
 
-logger = logging.getLogger("vllm." + __name__)
+from array import array
+from collections.abc import Hashable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.telemetry.lru import BoundedLRU
+
+if TYPE_CHECKING:
+    from vllm.tokenizers.protocol import TokenizerLike
+
+logger = init_logger(__name__)
 
 CATEGORIES: tuple[str, ...] = (
     "cache_hit",
@@ -32,65 +37,6 @@ CATEGORIES: tuple[str, ...] = (
     "unreused_reply_loss",
     "new_input",
 )
-
-_LOGGED_UNSUPPORTED_TOKENIZERS: set[str] = set()
-
-
-class BoundedLRU[K, V]:
-    """Fixed-capacity LRU mapping backed by OrderedDict."""
-
-    def __init__(self, maxsize: int) -> None:
-        if maxsize <= 0:
-            raise ValueError(f"maxsize must be > 0, got {maxsize}")
-        self.maxsize = maxsize
-        self._data: OrderedDict[K, V] = OrderedDict()
-
-    def get(self, key: K) -> V | None:
-        val = self._data.get(key)
-        if val is not None:
-            self._data.move_to_end(key)
-        return val
-
-    def peek(self, key: K) -> V | None:
-        return self._data.get(key)
-
-    def put(self, key: K, value: V) -> tuple[K, V] | None:
-        """Insert or update `key`, returning any evicted `(key, value)` pair."""
-        if key in self._data:
-            self._data.move_to_end(key)
-            self._data[key] = value
-            return None
-        evicted: tuple[K, V] | None = None
-        if len(self._data) >= self.maxsize:
-            evicted = self._data.popitem(last=False)
-        self._data[key] = value
-        return evicted
-
-    def pop(self, key: K) -> V | None:
-        return self._data.pop(key, None)
-
-    def pop_oldest(self) -> tuple[K, V] | None:
-        """Pop and return the least-recently-used `(key, value)` pair, if any."""
-        if not self._data:
-            return None
-        return self._data.popitem(last=False)
-
-    def clear(self) -> None:
-        self._data.clear()
-
-    def items(self) -> list[tuple[K, V]]:
-        return list(self._data.items())
-
-    def recent_items(self, limit: int = 0) -> list[tuple[K, V]]:
-        """Return up to `limit` most recent `(key, value)` pairs (`0` returns all)."""
-        if limit <= 0 or limit >= len(self._data):
-            return list(self._data.items())
-        newest_first = list(itertools.islice(reversed(self._data.items()), limit))
-        newest_first.reverse()
-        return newest_first
-
-    def __len__(self) -> int:
-        return len(self._data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,95 +50,89 @@ class ChatTurnMarkers:
     think_end_token_id: int | None = None
 
 
-def _lookup_special_token_id(tokenizer: Any, token_str: str) -> int | None:
-    """Resolve `token_str` to a single token ID on `tokenizer` without UNK fallback."""
-    unk_id = getattr(tokenizer, "unk_token_id", None)
-    vocab = None
-    get_vocab = getattr(tokenizer, "get_vocab", None)
-    if callable(get_vocab):
-        try:
-            vocab = get_vocab()
-        except Exception:
-            vocab = None
-    if isinstance(vocab, dict) and token_str in vocab:
-        tok_id = vocab[token_str]
-        if isinstance(tok_id, int) and tok_id >= 0 and tok_id != unk_id:
-            return tok_id
-
-    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
-    if callable(convert):
-        try:
-            tok_id = convert(token_str)
-            if isinstance(tok_id, int) and tok_id >= 0 and tok_id != unk_id:
-                return tok_id
-        except Exception:
-            logger.debug("Skipping convert_tokens_to_ids for %s", token_str)
+def _lookup_special_token_id(vocab: Mapping[str, int], token_str: str) -> int | None:
+    """Return `token_str`'s token ID from a pre-fetched `vocab`, or `None`."""
+    tok_id = vocab.get(token_str)
+    if tok_id is not None and tok_id >= 0:
+        return int(tok_id)
     return None
 
 
-def _encode_single_token_id(tokenizer: Any, text: str) -> int | None:
-    encode = getattr(tokenizer, "encode", None)
-    if callable(encode):
-        try:
-            ids = encode(text, add_special_tokens=False)
-            if isinstance(ids, Sequence) and len(ids) == 1 and isinstance(ids[0], int):
-                return int(ids[0])
-        except Exception:
-            logger.debug("Skipping single-token encode for %s", text)
-    return _lookup_special_token_id(tokenizer, text)
+def _encode_single_token_id(tokenizer: TokenizerLike, text: str) -> int | None:
+    """Return the single token ID for `text`, or `None` if it encodes to multiple."""
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(ids) == 1 and ids[0] >= 0:
+        return int(ids[0])
+    return None
 
 
-def resolve_turn_markers_from_tokenizer(tokenizer: Any) -> ChatTurnMarkers:
-    """Resolve turn boundary marker token IDs from a HuggingFace/vLLM tokenizer."""
+def resolve_turn_markers_from_tokenizer(
+    tokenizer: TokenizerLike | None,
+) -> ChatTurnMarkers:
+    """Resolve turn boundary marker token IDs from a vLLM tokenizer."""
     if tokenizer is None:
         return ChatTurnMarkers()
 
-    think_start = _lookup_special_token_id(tokenizer, "<think>")
-    think_end = _lookup_special_token_id(tokenizer, "</think>")
+    vocab = tokenizer.get_vocab()
+    think_start = _lookup_special_token_id(vocab, "<think>")
+    think_end = _lookup_special_token_id(vocab, "</think>")
 
     # 1. ChatML (Qwen, Hermes, Yi, etc.): <|im_start|>assistant ... <|im_end|>
-    im_start = _lookup_special_token_id(tokenizer, "<|im_start|>")
-    im_end = _lookup_special_token_id(tokenizer, "<|im_end|>")
+    im_start = _lookup_special_token_id(vocab, "<|im_start|>")
+    im_end = _lookup_special_token_id(vocab, "<|im_end|>")
     if im_start is not None and im_end is not None:
         asst = _encode_single_token_id(tokenizer, "assistant")
         return ChatTurnMarkers(
-            im_start_token_id=im_start,
+            im_start_token_id=im_start if asst is not None else None,
             im_end_token_id=im_end,
             assistant_role_token_id=asst,
             think_start_token_id=think_start,
             think_end_token_id=think_end,
         )
 
-    # 2. Llama 3 / 4: <|start_header_id|>assistant<|end_header_id|> ... <|eot_id|>
-    hdr_start = _lookup_special_token_id(tokenizer, "<|start_header_id|>")
-    eot_id = _lookup_special_token_id(tokenizer, "<|eot_id|>")
+    # 2. Llama 3: <|start_header_id|>assistant<|end_header_id|> ... <|eot_id|>
+    hdr_start = _lookup_special_token_id(vocab, "<|start_header_id|>")
+    eot_id = _lookup_special_token_id(vocab, "<|eot_id|>")
     if hdr_start is not None and eot_id is not None:
         asst = _encode_single_token_id(tokenizer, "assistant")
         return ChatTurnMarkers(
-            im_start_token_id=hdr_start,
+            im_start_token_id=hdr_start if asst is not None else None,
             im_end_token_id=eot_id,
             assistant_role_token_id=asst,
             think_start_token_id=think_start,
             think_end_token_id=think_end,
         )
 
-    # 3. Gemma 2 / 3 / 4: <start_of_turn>model ... <end_of_turn>
-    gemma_start = _lookup_special_token_id(tokenizer, "<start_of_turn>")
-    gemma_end = _lookup_special_token_id(tokenizer, "<end_of_turn>")
+    # 3. Llama 4: <|header_start|>assistant<|header_end|> ... <|eot|>
+    l4_hdr_start = _lookup_special_token_id(vocab, "<|header_start|>")
+    l4_eot = _lookup_special_token_id(vocab, "<|eot|>")
+    if l4_hdr_start is not None and l4_eot is not None:
+        asst = _encode_single_token_id(tokenizer, "assistant")
+        return ChatTurnMarkers(
+            im_start_token_id=l4_hdr_start if asst is not None else None,
+            im_end_token_id=l4_eot,
+            assistant_role_token_id=asst,
+            think_start_token_id=think_start,
+            think_end_token_id=think_end,
+        )
+
+    # 4. Gemma 2 / 3 / 4: <start_of_turn>model ... <end_of_turn>
+    gemma_start = _lookup_special_token_id(vocab, "<start_of_turn>")
+    gemma_end = _lookup_special_token_id(vocab, "<end_of_turn>")
     if gemma_start is not None and gemma_end is not None:
         model_role = _encode_single_token_id(tokenizer, "model")
         return ChatTurnMarkers(
-            im_start_token_id=gemma_start,
+            im_start_token_id=gemma_start if model_role is not None else None,
             im_end_token_id=gemma_end,
             assistant_role_token_id=model_role,
             think_start_token_id=think_start,
             think_end_token_id=think_end,
         )
 
-    # 4. DeepSeek: <｜Assistant｜> ... <｜end▁of▁sentence｜>
-    ds_asst = _lookup_special_token_id(tokenizer, "<｜Assistant｜>")
-    ds_eos = _lookup_special_token_id(tokenizer, "<｜end▁of▁sentence｜>")
-    if ds_eos is not None:
+    # 5. DeepSeek: <｜Assistant｜> ... <｜end▁of▁sentence｜>
+    ds_asst = _lookup_special_token_id(vocab, "<｜Assistant｜>")
+    ds_eos = _lookup_special_token_id(vocab, "<｜end▁of▁sentence｜>")
+    if ds_asst is not None and ds_eos is not None:
         return ChatTurnMarkers(
             im_start_token_id=ds_asst,
             im_end_token_id=ds_eos,
@@ -201,14 +141,12 @@ def resolve_turn_markers_from_tokenizer(tokenizer: Any) -> ChatTurnMarkers:
             think_end_token_id=think_end,
         )
 
-    tok_name = getattr(tokenizer, "name_or_path", None) or type(tokenizer).__name__
-    if tok_name not in _LOGGED_UNSUPPORTED_TOKENIZERS:
-        _LOGGED_UNSUPPORTED_TOKENIZERS.add(str(tok_name))
-        logger.info(
-            "Chat turn delimiter tokens not found on tokenizer %s; "
-            "reply-boundary attribution heuristics are disabled.",
-            tok_name,
-        )
+    tok_name = str(getattr(tokenizer, "name_or_path", None) or type(tokenizer).__name__)
+    logger.info_once(
+        "Chat turn delimiter tokens not found on tokenizer %s; "
+        "reply-boundary attribution heuristics are disabled.",
+        tok_name,
+    )
     return ChatTurnMarkers(
         think_start_token_id=think_start,
         think_end_token_id=think_end,
@@ -251,7 +189,7 @@ class TokenBreakdown:
 
     def to_span_attributes(self) -> dict[str, Any]:
         attrs: dict[str, Any] = {
-            f"gen_ai.usage.input_tokens.{name}": getattr(self, name)
+            f"vllm.usage.input_tokens.{name}": getattr(self, name)
             for name in CATEGORIES
         }
         if self.mutation_offset_token_idx is not None:
@@ -270,6 +208,7 @@ class _Tier1State:
     reply_start_idx: int = 0
     block_hashes: array = field(default_factory=lambda: array("q"))
     prior_im_ends: int = 0
+    cache_key: Hashable | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +219,7 @@ class _Tier2State:
     reply_start_idx: int = 0
     tail_hash: int = 0
     prior_im_ends: int = 0
+    cache_key: Hashable | None = None
 
 
 def _compute_tail_hash(tokens: Sequence[int], block_size: int) -> int:
@@ -301,34 +241,19 @@ def _find_last_assistant_reply_end(
     if im_start is None or im_end is None:
         return None
 
-    total = len(prompt_token_ids)
-    last_asst_end: int | None = None
-    idx = 0
-    if asst_role is None:
-        # Single-token assistant turn marker (e.g. DeepSeek <｜Assistant｜>).
-        while idx < total:
-            if prompt_token_ids[idx] == im_start:
-                end_idx = idx + 1
-                while end_idx < total and prompt_token_ids[end_idx] != im_end:
-                    end_idx += 1
-                if end_idx < total:
-                    last_asst_end = end_idx + 1
-                    idx = end_idx + 1
-                    continue
-            idx += 1
-        return last_asst_end
-
-    while idx + 1 < total:
-        if prompt_token_ids[idx] == im_start and prompt_token_ids[idx + 1] == asst_role:
-            end_idx = idx + 2
-            while end_idx < total and prompt_token_ids[end_idx] != im_end:
-                end_idx += 1
-            if end_idx < total:
-                last_asst_end = end_idx + 1
-                idx = end_idx + 1
-                continue
-        idx += 1
-    return last_asst_end
+    next_im_end: int | None = None
+    for idx in range(len(prompt_token_ids) - 1, -1, -1):
+        tok = prompt_token_ids[idx]
+        if tok == im_end:
+            next_im_end = idx
+            continue
+        if next_im_end is None or tok != im_start:
+            continue
+        if asst_role is None:
+            return next_im_end + 1
+        if idx + 1 < next_im_end and prompt_token_ids[idx + 1] == asst_role:
+            return next_im_end + 1
+    return None
 
 
 def _find_server_hop_reply_end(
@@ -423,6 +348,7 @@ def _compute_rolling_hashes_array(
     *,
     prefix_hashes: Sequence[int] = (),
     start_block: int = 0,
+    cache_key: Hashable | None = None,
 ) -> array:
     num_blocks = len(tokens) // block_size
     if num_blocks <= 0:
@@ -433,7 +359,10 @@ def _compute_rolling_hashes_array(
             return prefix_hashes[:num_blocks]
         return array("q", prefix_hashes[:num_blocks])
     hashes = array("q", prefix_hashes[:reuse])
-    prev_hash = hashes[-1] if hashes else 0
+    if hashes:
+        prev_hash = hashes[-1]
+    else:
+        prev_hash = hash((1, cache_key)) if cache_key is not None else 0
     is_tuple = isinstance(tokens, tuple)
     for blk_idx in range(reuse, num_blocks):
         start = blk_idx * block_size
@@ -453,6 +382,7 @@ def compute_rolling_block_hashes(
     *,
     prefix_hashes: Sequence[int] = (),
     start_block: int = 0,
+    cache_key: Hashable | None = None,
 ) -> tuple[int, ...]:
     """Compute chained block hashes over full blocks, reusing `prefix_hashes`."""
     return tuple(
@@ -461,6 +391,7 @@ def compute_rolling_block_hashes(
             block_size,
             prefix_hashes=prefix_hashes,
             start_block=start_block,
+            cache_key=cache_key,
         )
     )
 
@@ -477,7 +408,7 @@ class SessionTurnTracker:
     def __init__(
         self,
         *,
-        block_size: int = 16,
+        block_size: int,
         tier1_maxsize: int = 512,
         tier2_maxsize: int = 16384,
         cross_session_maxsize: int = 65536,
@@ -503,7 +434,7 @@ class SessionTurnTracker:
         self._tier1_total_tokens: int = 0
         self._tier2_total_blocks: int = 0
 
-    def configure_from_tokenizer(self, tokenizer: Any) -> None:
+    def configure_from_tokenizer(self, tokenizer: TokenizerLike | None) -> None:
         """Resolve chat turn delimiter IDs once from `tokenizer` if not yet set."""
         if self._tokenizer_configured or tokenizer is None:
             return
@@ -543,6 +474,7 @@ class SessionTurnTracker:
         session_id: str | None = None,
         turn_id: int | None = None,
         parent_session_id: str | None = None,
+        cache_key: Hashable | None = None,
     ) -> TokenBreakdown:
         """Classify `prompt_token_ids` into the 7 mutually exclusive categories."""
         total = len(prompt_token_ids)
@@ -570,10 +502,17 @@ class SessionTurnTracker:
                 t1,
                 used_parent or parent_session_id,
                 session_id=session_id if not used_parent else None,
+                used_parent=used_parent is not None,
+                cache_key=cache_key,
             )
         elif t2 is not None:
             return self._classify_from_tier2(
-                prompt_token_ids, hit, t2, used_parent or parent_session_id
+                prompt_token_ids,
+                hit,
+                t2,
+                used_parent or parent_session_id,
+                used_parent=used_parent is not None,
+                cache_key=cache_key,
             )
 
         # No prior state on this replica (or revisit hop after intermediate turns).
@@ -597,7 +536,9 @@ class SessionTurnTracker:
             )
 
         # Turn 1 (or stateless request): check cross-session shared prefix blocks.
-        cross_opp = self._count_cross_session_tokens(prompt_token_ids, hit, session_id)
+        cross_opp = self._count_cross_session_tokens(
+            prompt_token_ids, hit, session_id, cache_key=cache_key
+        )
         return TokenBreakdown(
             cache_hit=hit,
             cross_session_opportunity=cross_opp,
@@ -613,6 +554,8 @@ class SessionTurnTracker:
         parent_session_id: str | None,
         *,
         session_id: str | None = None,
+        used_parent: bool = False,
+        cache_key: Hashable | None = None,
     ) -> TokenBreakdown:
         total = len(prompt_token_ids)
         expected_prefix = max(hit, min(len(prior.tokens), total))
@@ -620,22 +563,25 @@ class SessionTurnTracker:
 
         diverge_idx: int | None = None
         limit = min(len(prior.tokens), total)
-        prior_tokens = prior.tokens
-        prompt_arr = (
-            prompt_token_ids[:limit]
-            if isinstance(prompt_token_ids, array)
-            else array("q", prompt_token_ids[:limit])
-        )
-        if prompt_arr != prior_tokens[:limit]:
-            bs = self.block_size
-            for cur in range(0, limit, bs):
-                nxt = min(cur + bs, limit)
-                if prompt_arr[cur:nxt] != prior_tokens[cur:nxt]:
-                    for idx in range(cur, nxt):
-                        if prompt_arr[idx] != prior_tokens[idx]:
-                            diverge_idx = idx
-                            break
-                    break
+        if prior.cache_key != cache_key:
+            diverge_idx = 0
+        else:
+            prior_tokens = prior.tokens
+            prompt_arr = (
+                prompt_token_ids[:limit]
+                if isinstance(prompt_token_ids, array)
+                else array("q", prompt_token_ids[:limit])
+            )
+            if prompt_arr != prior_tokens[:limit]:
+                bs = self.block_size
+                for cur in range(0, limit, bs):
+                    nxt = min(cur + bs, limit)
+                    if prompt_arr[cur:nxt] != prior_tokens[cur:nxt]:
+                        for idx in range(cur, nxt):
+                            if prompt_arr[idx] != prior_tokens[idx]:
+                                diverge_idx = idx
+                                break
+                        break
 
         if session_id:
             self._verified_match_len.put(
@@ -665,6 +611,7 @@ class SessionTurnTracker:
             prior_im_ends=prior.prior_im_ends,
             parent_session_id=parent_session_id,
             matched_prefix_end=matched_prefix_end,
+            used_parent=used_parent,
         )
 
     def _classify_from_tier2(
@@ -673,16 +620,23 @@ class SessionTurnTracker:
         hit: int,
         prior: _Tier2State,
         parent_session_id: str | None,
+        *,
+        used_parent: bool = False,
+        cache_key: Hashable | None = None,
     ) -> TokenBreakdown:
         total = len(prompt_token_ids)
         expected_prefix = max(hit, min(prior.seq_len, total))
         new_input = total - expected_prefix
 
-        cur_hashes = _compute_rolling_hashes_array(prompt_token_ids, self.block_size)
+        cur_hashes = _compute_rolling_hashes_array(
+            prompt_token_ids, self.block_size, cache_key=cache_key
+        )
         max_blk = min(len(cur_hashes), len(prior.block_hashes))
 
         diverge_idx: int | None = None
-        if cur_hashes[:max_blk] != prior.block_hashes[:max_blk]:
+        if prior.cache_key != cache_key:
+            diverge_idx = 0
+        elif cur_hashes[:max_blk] != prior.block_hashes[:max_blk]:
             for blk_idx in range(max_blk):
                 if cur_hashes[blk_idx] != prior.block_hashes[blk_idx]:
                     diverge_idx = blk_idx * self.block_size
@@ -705,7 +659,8 @@ class SessionTurnTracker:
             and total < prior.seq_len
             and max_blk * self.block_size < total
             and (
-                0 < prior.reply_start_idx < total
+                used_parent
+                or 0 < prior.reply_start_idx < total
                 or (
                     im_end is not None
                     and im_end in prompt_token_ids[max_blk * self.block_size : total]
@@ -735,6 +690,7 @@ class SessionTurnTracker:
             reply_boundary=reply_boundary,
             prior_im_ends=prior.prior_im_ends,
             parent_session_id=parent_session_id,
+            used_parent=used_parent,
         )
 
     def _build_diverged_breakdown(
@@ -748,9 +704,18 @@ class SessionTurnTracker:
         prior_im_ends: int,
         parent_session_id: str | None,
         matched_prefix_end: int = 0,
+        used_parent: bool = False,
     ) -> TokenBreakdown:
         total = len(prompt_token_ids)
         block_base = max(hit, (diverge_idx // self.block_size) * self.block_size)
+        if used_parent:
+            return TokenBreakdown(
+                cache_hit=hit,
+                affinity_honored_eviction=block_base - hit,
+                new_input=total - block_base,
+                mutation_offset_token_idx=None,
+                parent_session_id=parent_session_id,
+            )
         reply_end = max(
             block_base,
             _find_reply_end_idx(
@@ -760,9 +725,7 @@ class SessionTurnTracker:
                 self.turn_markers,
                 prior_im_ends,
                 matched_prefix_end=matched_prefix_end,
-                edited_same_session=(
-                    diverge_idx < reply_boundary and not parent_session_id
-                ),
+                edited_same_session=(diverge_idx < reply_boundary),
             ),
         )
         if diverge_idx >= reply_boundary:
@@ -788,8 +751,12 @@ class SessionTurnTracker:
         prompt_token_ids: Sequence[int],
         hit: int,
         session_id: str | None,
+        *,
+        cache_key: Hashable | None = None,
     ) -> int:
-        cur_hashes = _compute_rolling_hashes_array(prompt_token_ids, self.block_size)
+        cur_hashes = _compute_rolling_hashes_array(
+            prompt_token_ids, self.block_size, cache_key=cache_key
+        )
         start_blk = hit // self.block_size
         matched_tokens = 0
         for blk_idx in range(start_blk, len(cur_hashes)):
@@ -821,7 +788,11 @@ class SessionTurnTracker:
         evicted_hashes = (
             evicted_state.block_hashes
             if evicted_state.block_hashes
-            else _compute_rolling_hashes_array(evicted_state.tokens, self.block_size)
+            else _compute_rolling_hashes_array(
+                evicted_state.tokens,
+                self.block_size,
+                cache_key=evicted_state.cache_key,
+            )
         )
         self._put_tier2(
             evicted_sid,
@@ -832,6 +803,7 @@ class SessionTurnTracker:
                 reply_start_idx=evicted_state.reply_start_idx,
                 tail_hash=_compute_tail_hash(evicted_state.tokens, self.block_size),
                 prior_im_ends=evicted_state.prior_im_ends,
+                cache_key=evicted_state.cache_key,
             ),
         )
 
@@ -842,6 +814,7 @@ class SessionTurnTracker:
         output_token_ids: Sequence[int] = (),
         *,
         turn_id: int = 1,
+        cache_key: Hashable | None = None,
     ) -> tuple[tuple[int, ...], int]:
         """Record full sequence `(prompt + output)` upon turn completion.
 
@@ -858,7 +831,11 @@ class SessionTurnTracker:
         reused_blocks = 0
         matched_len = self._verified_match_len.pop(session_id) if session_id else None
         prior_t1 = self.tier1.peek(session_id) if session_id else None
-        if prior_t1 is not None and prior_t1.block_hashes:
+        if (
+            prior_t1 is not None
+            and prior_t1.block_hashes
+            and prior_t1.cache_key == cache_key
+        ):
             max_reuse = min(len(prior_t1.block_hashes), len(full_tokens) // bs)
             if matched_len is not None:
                 reused_blocks = min(max_reuse, matched_len // bs)
@@ -873,9 +850,12 @@ class SessionTurnTracker:
                 bs,
                 prefix_hashes=prior_t1.block_hashes,
                 start_block=reused_blocks,
+                cache_key=cache_key,
             )
         else:
-            full_hashes_arr = _compute_rolling_hashes_array(full_tokens, bs)
+            full_hashes_arr = _compute_rolling_hashes_array(
+                full_tokens, bs, cache_key=cache_key
+            )
 
         owner_tag = session_id or "_stateless"
         for blk_hash in full_hashes_arr[reused_blocks:]:
@@ -914,6 +894,7 @@ class SessionTurnTracker:
             reply_start_idx=reply_start_idx,
             block_hashes=full_hashes_arr,
             prior_im_ends=prior_im_ends,
+            cache_key=cache_key,
         )
         evicted = self.tier1.put(session_id, new_state)
         self._tier1_total_tokens += len(full_tokens)

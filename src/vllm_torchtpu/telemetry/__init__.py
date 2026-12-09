@@ -15,14 +15,11 @@
 
 from vllm_torchtpu.telemetry.eviction_tracker import (
     BlockEvictionTracker,
-    TpuPaddingCounterTracker,
-    compute_request_padding_tokens,
-    compute_tpu_bucket_padding_tokens,
     extract_hardware_span_attributes,
 )
+from vllm_torchtpu.telemetry.lru import BoundedLRU
 from vllm_torchtpu.telemetry.token_breakdown import (
     CATEGORIES,
-    BoundedLRU,
     ChatTurnMarkers,
     SessionTurnTracker,
     TokenBreakdown,
@@ -37,10 +34,7 @@ __all__ = [
     "ChatTurnMarkers",
     "SessionTurnTracker",
     "TokenBreakdown",
-    "TpuPaddingCounterTracker",
-    "compute_request_padding_tokens",
     "compute_rolling_block_hashes",
-    "compute_tpu_bucket_padding_tokens",
     "extract_hardware_span_attributes",
     "resolve_turn_markers_from_tokenizer",
 ]

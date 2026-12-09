@@ -13,80 +13,11 @@
 # limitations under the License.
 """HBM block eviction age tracking and hardware wastage attribute helpers."""
 
-import bisect
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from typing import Any
 
-from vllm_torchtpu.telemetry.token_breakdown import BoundedLRU
-
-
-class TpuPaddingCounterTracker:
-    """Tracks server-level TPU static bucket padding across prompt and reply rounds."""
-
-    def __init__(self) -> None:
-        self.prompt_rounds: int = 0
-        self.prompt_real_tokens: int = 0
-        self.prompt_filler_tokens: int = 0
-        self.reply_rounds: int = 0
-        self.reply_real_tokens: int = 0
-        self.reply_filler_tokens: int = 0
-
-    def record_round(
-        self,
-        scheduled_tokens: int,
-        padded_tokens: int,
-        *,
-        is_prompt_round: bool,
-    ) -> None:
-        """Accumulate real and filler tokens for one TPU execution round."""
-        if scheduled_tokens <= 0 or padded_tokens <= 0:
-            return
-        real = int(scheduled_tokens)
-        filler = max(0, int(padded_tokens) - real)
-        if is_prompt_round:
-            self.prompt_rounds += 1
-            self.prompt_real_tokens += real
-            self.prompt_filler_tokens += filler
-        else:
-            self.reply_rounds += 1
-            self.reply_real_tokens += real
-            self.reply_filler_tokens += filler
-
-    def as_dict(self) -> dict[str, int]:
-        return {
-            "prompt_rounds": self.prompt_rounds,
-            "prompt_real_tokens": self.prompt_real_tokens,
-            "prompt_filler_tokens": self.prompt_filler_tokens,
-            "reply_rounds": self.reply_rounds,
-            "reply_real_tokens": self.reply_real_tokens,
-            "reply_filler_tokens": self.reply_filler_tokens,
-        }
-
-    def update_from_dict(self, data: Mapping[str, Any]) -> None:
-        """Merge a cumulative counter snapshot via per-field monotonic max."""
-        self.prompt_rounds = max(self.prompt_rounds, int(data.get("prompt_rounds", 0)))
-        self.prompt_real_tokens = max(
-            self.prompt_real_tokens, int(data.get("prompt_real_tokens", 0))
-        )
-        self.prompt_filler_tokens = max(
-            self.prompt_filler_tokens, int(data.get("prompt_filler_tokens", 0))
-        )
-        self.reply_rounds = max(self.reply_rounds, int(data.get("reply_rounds", 0)))
-        self.reply_real_tokens = max(
-            self.reply_real_tokens, int(data.get("reply_real_tokens", 0))
-        )
-        self.reply_filler_tokens = max(
-            self.reply_filler_tokens, int(data.get("reply_filler_tokens", 0))
-        )
-
-    def clear(self) -> None:
-        self.prompt_rounds = 0
-        self.prompt_real_tokens = 0
-        self.prompt_filler_tokens = 0
-        self.reply_rounds = 0
-        self.reply_real_tokens = 0
-        self.reply_filler_tokens = 0
+from vllm_torchtpu.telemetry.lru import BoundedLRU
 
 
 class BlockEvictionTracker:
@@ -153,33 +84,6 @@ class BlockEvictionTracker:
         if self._last_evicted_ts is None or ts > self._last_evicted_ts:
             self._last_evicted_ts = ts
             self._last_evicted_wall_ms = wall_ms
-
-    def last_eviction_age_ms(self, now: float | None = None) -> float | None:
-        """Return milliseconds since the most recent block eviction on this pool."""
-        if self._last_evicted_ts is None:
-            return None
-        ts_now = time.monotonic() if now is None else now
-        return max(0.0, (ts_now - self._last_evicted_ts) * 1000.0)
-
-    def session_eviction_age_ms(
-        self, session_id: str | None, now: float | None = None
-    ) -> float | None:
-        """Return milliseconds since `session_id` blocks were last evicted."""
-        if not session_id:
-            return None
-        evict_ts = self._session_evicted_ts.peek(session_id)
-        if evict_ts is None:
-            return None
-        ts_now = time.monotonic() if now is None else now
-        return max(0.0, (ts_now - evict_ts) * 1000.0)
-
-    def lru_horizon_ms(
-        self, now: float | None = None, *, session_id: str | None = None
-    ) -> float | None:
-        """Return eviction age for `session_id`, or pool-wide age when unset."""
-        if session_id is not None:
-            return self.session_eviction_age_ms(session_id, now=now)
-        return self.last_eviction_age_ms(now=now)
 
     def session_evicted_ts(self, session_id: str | None) -> float | None:
         """Return monotonic timestamp when `session_id` blocks were evicted."""
@@ -267,10 +171,6 @@ class BlockEvictionTracker:
                 out[sid] = [float(ts), int(wall_ms)]
         return out
 
-    def export_session_state(self) -> dict[str, list[float | int]]:
-        """Serialize per-session eviction state for once-per-step IPC sync."""
-        return self.export_recent_session_state(limit=0)
-
     def import_session_state(self, data: Mapping[str, Any]) -> None:
         """Merge same-host per-session eviction state synced from EngineCore."""
         for sid, pair in data.items():
@@ -299,49 +199,6 @@ class BlockEvictionTracker:
 
     def __len__(self) -> int:
         return len(self._evicted_at)
-
-
-def compute_tpu_bucket_padding_tokens(
-    scheduled_tokens: int,
-    paddings: Sequence[int] | None = None,
-) -> int:
-    """Return TPU bucket padding tokens for `scheduled_tokens`.
-
-    Uses sorted `paddings` (`TPUModelRunner.num_tokens_paddings` /
-    `compile_sizes`) when supplied; falls back to power-of-two buckets (`>= 16`)
-    when runner bucket tables are unavailable.
-    """
-    if scheduled_tokens <= 0:
-        return 0
-    if paddings:
-        idx = bisect.bisect_left(paddings, scheduled_tokens)
-        if idx >= len(paddings):
-            return 0
-        return max(0, int(paddings[idx]) - scheduled_tokens)
-    padded = max(16, 1 << (scheduled_tokens - 1).bit_length())
-    return max(0, padded - scheduled_tokens)
-
-
-def compute_request_padding_tokens(
-    request_scheduled_tokens: int,
-    total_scheduled_tokens: int,
-    padded_total_scheduled_tokens: int,
-) -> int:
-    """Attribute batch-level TPU bucket padding proportionally to one request.
-
-    Each request's share is rounded independently (`round(share)`), so summed
-    per-request values across a batch may differ from batch padding by +/-1 per
-    request.
-    """
-    if (
-        request_scheduled_tokens <= 0
-        or total_scheduled_tokens <= 0
-        or padded_total_scheduled_tokens <= total_scheduled_tokens
-    ):
-        return 0
-    batch_padding = padded_total_scheduled_tokens - total_scheduled_tokens
-    share = (batch_padding * request_scheduled_tokens) / total_scheduled_tokens
-    return int(round(share))
 
 
 def extract_hardware_span_attributes(
