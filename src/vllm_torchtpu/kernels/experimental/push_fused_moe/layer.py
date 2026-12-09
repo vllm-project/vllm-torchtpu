@@ -39,6 +39,7 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
     build_routing_tables_sharded,
@@ -52,6 +53,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
 from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
     build_combine_fs_kernel,
     build_push_moe_kernel,
+    combine_needs_pregather,
 )
 from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_exchange_rows_tables,
@@ -162,6 +164,9 @@ def _combine_arrivals_fs(
         topk=topk,
         hidden=lane_blocks * lanes,
         lane_blocks=lane_blocks,
+        pregather=combine_needs_pregather(
+            pos.size, arrival_scales.size, pltpu.get_tpu_info().smem_capacity_bytes
+        ),
         wire_dtype=arrivals.dtype,
         out_dtype=out_dtype,
     )

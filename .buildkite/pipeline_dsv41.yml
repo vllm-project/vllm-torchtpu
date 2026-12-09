@@ -76,6 +76,11 @@ steps:
             -k 'test_aux_mean_preserves_tpu_reduction_order or test_ready_rows_packed_scales_match_tpu_and_cpu'
             -q --junitxml=perf_eval_results/dsv41-layout-parity.xml
 
+          - >-
+            .buildkite/kubernetes/run.sh python -m pytest
+            tests/kernels/experimental/push_fused_moe/test_combine.py
+            --use-tpu -q --junitxml=perf_eval_results/dsv41-push-combine.xml
+
       - label: "DeepSeek-V4.1 greedy head: CPU reference and rejection parity"
         key: "dsv41_greedy_head"
         <<: *tpu_step
@@ -213,6 +218,7 @@ steps:
             tests/models/vllm/test_dsv41_v2_model_sp.py
             tests/models/vllm/test_dsv41_v2_prefix_replay.py
             tests/layers/adapter/test_fused_moe_ep.py
+            tests/kernels/experimental/push_fused_moe/test_host.py
             tests/kernels/fused_moe/test_fused_ep_moe_v2_weight_slots.py
             tests/kernels/test_decode_preparation.py
             tests/kernels/test_decode_bridge.py
