@@ -39,7 +39,7 @@ def backport_vl_config_mrope_section() -> None:
 
     vLLM 0.34.0 defaults a missing top-level ``mrope_section`` to [12, 10, 10]
     and then rejects a checkpoint whose ``text_config`` sets another section
-    (Ling-3.2-flash: [8, 12, 12]), so the config never parses.
+    (Ling-3.2-flash and -air: [8, 12, 12]), so the config never parses.
     """
     # TODO: Remove once the pinned vLLM includes the upstream default.
     from vllm.transformers_utils.configs import bailing_moe_v3_vl

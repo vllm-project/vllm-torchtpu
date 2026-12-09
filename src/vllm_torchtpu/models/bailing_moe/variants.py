@@ -23,4 +23,13 @@ VARIANTS = {
         ),
         "serve_args": ["--language-model-only"],
     },
+    "ling_32_air": {
+        "checkpoint": "inclusionAI/Ling-3.2-air",
+        "architecture": "BailingMoeV3VLForConditionalGeneration",
+        "description": (
+            "124B FP8 (128x128 blocks): 35 KDA + 7 gated MLA layers (no q LoRA), "
+            "2 dense, 512 experts top-8 + 1 shared; served text-only"
+        ),
+        "serve_args": ["--language-model-only"],
+    },
 }
