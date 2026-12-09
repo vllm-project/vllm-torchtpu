@@ -454,6 +454,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
+    TPU_MINIMAX_M3_DCP_HEADS_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: str = ""
@@ -3283,6 +3284,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP attention over several KV heads (`msa_dcp_heads`):
+    # DCP-attention steps (decode, not head-parallel) of at most this many
+    # rows gather the group's query heads and the packed candidates in one
+    # all-gather (the candidates' bits as extra head rows) instead of two, one
+    # fixed collective latency less per layer. The same values. 0 = off.
+    "TPU_MINIMAX_M3_DCP_HEADS_QCAND_GATHER_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_HEADS_QCAND_GATHER_MAX_TOKENS", 0
     ),
     # MiniMax M3 decode-only steps of at most this many rows at DCP 4 (several
     # KV heads per group, `msa_dcp_heads`, 4-bit caches) run the DCP attention

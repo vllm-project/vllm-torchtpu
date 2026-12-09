@@ -370,7 +370,8 @@ def _pack_partials(out: jax.Array, lse: jax.Array) -> jax.Array:
     """``out [H, T, D]`` (bf16) and ``lse [H, T]`` as int16 ``[H, T + r, D]``:
     each head's partial rows, then its f32 LSEs' bit patterns as ``r`` extra
     rows, so one all-to-all carries both (a collective may flush f32
-    subnormals; int16 patterns cross untouched)."""
+    subnormals; int16 patterns cross untouched). The layout of
+    `dcp_pack.pack_partials`, in JAX."""
     if jnp.dtype(out.dtype).itemsize != 2:
         raise ValueError(f"16-bit partials only, got {out.dtype}")
     num_heads, num_tokens, head_dim = out.shape
@@ -414,6 +415,74 @@ def _merge_partials_a2a(
     return merged.reshape(num_tokens, local, head_dim)
 
 
+_qcand_logged = False
+
+
+def _qcand_max_tokens() -> int:
+    """`TPU_MINIMAX_M3_DCP_HEADS_QCAND_GATHER_MAX_TOKENS` (0 = off)."""
+    global _qcand_logged
+    from vllm_torchtpu import envs
+
+    limit = envs.TPU_MINIMAX_M3_DCP_HEADS_QCAND_GATHER_MAX_TOKENS
+    if limit and not _qcand_logged:
+        _qcand_logged = True
+        init_logger(__name__).warning(
+            "TPU_MINIMAX_M3_DCP_HEADS_QCAND_GATHER_MAX_TOKENS=%d: MSA DCP query "
+            "heads and candidates of DCP-attention steps up to that many rows "
+            "share one all-gather.",
+            limit,
+        )
+    return limit
+
+
+def _split_words(x: jax.Array) -> jax.Array:
+    """32-bit ``x [..., C]`` -> int16 ``[..., 2C]``: the high halves of the
+    words, then the low halves (contiguous lane runs, so `_join_words` reads
+    them back with two plain slices; the interleaved pairs of
+    ``bitcast_convert_type`` cost two strided lane slices, ~3 us each at
+    ``[4, 96, 64]``)."""
+    bits = jax.lax.bitcast_convert_type(x, jnp.int32)
+    hi = (bits >> 16).astype(jnp.int16)
+    lo = (((bits & 0xFFFF) ^ 0x8000) - 0x8000).astype(jnp.int16)
+    return jnp.concatenate([hi, lo], axis=-1)
+
+
+def _join_words(words: jax.Array, cols: int, dtype) -> jax.Array:
+    """Inverse of `_split_words` on the first ``2 * cols`` lanes of ``words``."""
+    hi = words[..., :cols].astype(jnp.int32) << 16
+    lo = words[..., cols : 2 * cols].astype(jnp.int32) & 0xFFFF
+    return jax.lax.bitcast_convert_type(hi | lo, dtype)
+
+
+def _gather_queries_and_candidates(
+    q: jax.Array, candidates: jax.Array, axis: str
+) -> tuple[jax.Array, jax.Array]:
+    """``(q_all [R, dcp * Hl, D], cand_all [dcp, R, C])`` from one all-gather
+    of ``q [R, Hl, D]`` (16-bit) and ``candidates [R, C]`` (32-bit), the
+    candidates' bit patterns riding as extra int16 head rows of the queries
+    (as `dcp_pack.gather_queries_and_candidates`): the same values as the
+    query-head and candidate all-gathers, in one latency."""
+    num_tokens, num_heads, head_dim = q.shape
+    if jnp.dtype(q.dtype).itemsize != 2 or jnp.dtype(candidates.dtype).itemsize != 4:
+        raise ValueError(
+            f"16-bit queries and 32-bit candidates only, got {q.dtype}, "
+            f"{candidates.dtype}"
+        )
+    cols = candidates.shape[1]
+    rows = -(-2 * cols // head_dim)
+    words = jnp.pad(_split_words(candidates), ((0, 0), (0, rows * head_dim - 2 * cols)))
+    heads = jax.lax.bitcast_convert_type(q, jnp.int16)
+    words = words.reshape(num_tokens, rows, head_dim)
+    payload = jnp.concatenate([heads, words], axis=1)
+    gathered = jax.lax.all_gather(payload, axis, axis=0)  # [dcp, R, Hl + r, D]
+    dcp = gathered.shape[0]
+    q_all = gathered[:, :, :num_heads].transpose(1, 0, 2, 3)
+    q_all = jax.lax.bitcast_convert_type(q_all, q.dtype)
+    q_all = q_all.reshape(num_tokens, dcp * num_heads, head_dim)
+    words = gathered[:, :, num_heads:].reshape(dcp, num_tokens, rows * head_dim)
+    return q_all, _join_words(words, cols, candidates.dtype)
+
+
 def _dcp_attend(
     q,
     kv_cache,
@@ -433,16 +502,21 @@ def _dcp_attend(
     q_gathered=False,
     merge_a2a=False,
     fold=False,
+    pack_q=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
-    unrotated."""
+    unrotated. `pack_q`: the query heads ride in the candidates' all-gather
+    (`_gather_queries_and_candidates`)."""
     if q_gathered:
         q_all = msa_fp4.rotate_queries(q)
+        cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+    elif pack_q:
+        q_all, cand_all = _gather_queries_and_candidates(q, candidates, axis)
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+        cand_all = jax.lax.all_gather(candidates, axis, axis=0)
     out, lse = msa_dcp.msa_attend_dcp(
         q_all,
         kv_cache,
@@ -2006,6 +2080,7 @@ def attend_and_merge(
             rs_out_precision=rs_out_precision,
             q_gathered=q_gathered,
             fold=fold,
+            pack_q=not q_gathered and 0 < num_tokens <= _qcand_max_tokens(),
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.
