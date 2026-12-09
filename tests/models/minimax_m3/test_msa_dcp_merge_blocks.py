@@ -32,7 +32,9 @@ def _candidates(num_tokens, seed):
         for g in range(HEADS):
             base = g * 2 * TOPK
             # A coarse grid: many exact ties across ranks.
-            s = np.sort(np.round(rng.standard_normal((num_tokens, TOPK)) * 2) / 2, axis=1)
+            s = np.sort(
+                np.round(rng.standard_normal((num_tokens, TOPK)) * 2) / 2, axis=1
+            )
             real = rng.integers(0, TOPK + 1, num_tokens)
             real[rng.random(num_tokens) < 0.7] = TOPK
             missing = np.arange(TOPK)[None] >= real[:, None]
@@ -55,5 +57,10 @@ def test_merge_blocks_match_reference(num_tokens):
 
 def test_merge_block_sizes():
     assert [msa_dcp._merge_block_tokens(t) for t in (96, 128, 192, 300, 512, 520)] == [
-        96, 128, 256, 384, 512, 256,
+        96,
+        128,
+        256,
+        384,
+        512,
+        256,
     ]
