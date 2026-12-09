@@ -54,6 +54,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
     KVCacheConfig,
     MambaSpec,
     get_kv_cache_spec_sliding_window,
@@ -194,6 +195,9 @@ class _Stage3TransferGroup:
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    # A `CircularBufferSpec` group: the request holds one block for its whole
+    # life, a ring of `page_tokens` rows, which is moved whole.
+    slot: bool = False
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -305,6 +309,10 @@ def _stage3_transfer_groups(
             cache_group_index=index,
             page_tokens=int(group.kv_cache_spec.block_size),
             window_tokens=get_kv_cache_spec_sliding_window(group.kv_cache_spec),
+            slot=any(
+                isinstance(spec, CircularBufferSpec)
+                for spec in iter_layer_specs(group.kv_cache_spec)
+            ),
         )
         for index, group in enumerate(kv_cache_groups)
         if not any(
@@ -755,6 +763,15 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
+
+    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        """A Stage-3 load restores the request's blocks in every transfer group.
+
+        The base class answers with the prefix-cacheable groups, which leaves
+        out a sliding-window group under bounded replay, and vLLM then
+        recomputes that window over the loaded pages.
+        """
+        return self._kv_cache_config.transfer_group_ids
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -1334,7 +1351,9 @@ class TPURaidenConnectorScheduler:
             group_block_ids = []
             for group in self._stage3_transfer_groups:
                 ids = list(grouped_block_ids[group.cache_group_index])
-                reason = _incomplete_pages(ids, group.page_tokens)
+                reason = (
+                    None if group.slot else _incomplete_pages(ids, group.page_tokens)
+                )
                 if reason is not None:
                     self._fail_load(request, local_block_ids, reason)
                     return
@@ -1803,6 +1822,25 @@ class TPURaidenConnectorScheduler:
                 )
             normalized_group_block_ids = []
             for group, ids in zip(self._stage3_transfer_groups, group_block_ids):
+                if group.slot:
+                    if computed_tokens > num_tokens:
+                        # The ring holds the rows of the last tokens computed,
+                        # and its block table does not change as it advances.
+                        logger.error(
+                            "Stage-3 skipping the send for req=%s: the "
+                            "producer ran to %d computed tokens, past the "
+                            "%d-token transfer prefix, and ring-buffer cache "
+                            "group %d holds the state at the last computed "
+                            "token. The decode replica will prefill this "
+                            "request itself.",
+                            request.request_id,
+                            computed_tokens,
+                            num_tokens,
+                            group.cache_group_index,
+                        )
+                        return False, {}
+                    normalized_group_block_ids.append(list(ids))
+                    continue
                 normalized = _normalize(ids, group.page_tokens)
                 if normalized is None:
                     return False, {}
@@ -2667,11 +2705,17 @@ class TPURaidenConnectorWorker:
         kv_cache_groups = tuple(runner.kv_cache_config.kv_cache_groups or ())
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
-        manifest = rpm.build_dsv4_pool_manifest(
-            named_kv_caches=named_kv_caches,
-            kv_cache_groups=kv_cache_groups,
-            raw_tensors=raw_tensors,
-        )
+        if runner.dsv41_materialized_kv is None:
+            manifest = rpm.build_dsv4_pool_manifest(
+                named_kv_caches=named_kv_caches,
+                kv_cache_groups=kv_cache_groups,
+                raw_tensors=raw_tensors,
+            )
+        else:
+            manifest = rpm.build_dsv41_pool_manifest(
+                kv_cache_groups=kv_cache_groups,
+                materialized=runner.dsv41_materialized_kv,
+            )
         rpm.verify_storage_binding(
             manifest=manifest,
             named_kv_caches=named_kv_caches,
@@ -4004,7 +4048,12 @@ class TPURaidenConnectorWorker:
             trimmed.append(
                 _Stage3Dsv4GroupPages(
                     pages=pages,
-                    num_tokens=int(num_tokens) - dropped * int(group.page_tokens),
+                    # A slot group's one block is a whole page of the ring.
+                    num_tokens=(
+                        group.page_tokens
+                        if group.slot
+                        else int(num_tokens) - dropped * int(group.page_tokens)
+                    ),
                 )
             )
         return trimmed

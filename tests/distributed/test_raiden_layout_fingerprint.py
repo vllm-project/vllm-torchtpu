@@ -24,6 +24,7 @@ from .raiden_test_utils import (
     SOL_PRODUCER_SHAPE,
     FakeTensor,
     dsv4_materialization,
+    dsv41_materialization,
     glm_named_kv_caches,
     kimi_pool_manifest,
     seq_on_lane_manifest,
@@ -589,6 +590,120 @@ def test_dsv4_fingerprint_is_stable_across_pool_capacity():
         _dsv4_manifest(num_blocks=64),
         rope_in_graph=True,
         layout_getter=_glm_layout_getter,
+        package_version=_glm_versions,
+    )
+    assert small == large
+
+
+def _dsv41_manifest(**kwargs):
+    materialized, kv_cache_groups = dsv41_materialization(**kwargs)
+    return rpm.build_dsv41_pool_manifest(
+        kv_cache_groups=kv_cache_groups, materialized=materialized
+    )
+
+
+def _dsv41_layout_getter(tensor):
+    """One tile level over the shared pool's rows and over the scale pool."""
+    if len(tensor.shape) == 2:
+        return ([1, 0], [[8, 128]], 0)
+    return ([0], [[1024]], 0)
+
+
+def test_measured_dsv4_layout_fingerprint_records_dsv41_shared_pools():
+    _, payload = rlf.measured_dsv4_layout_fingerprint(
+        _dsv41_manifest(),
+        rope_in_graph=True,
+        layout_getter=_dsv41_layout_getter,
+        package_version=_glm_versions,
+    )
+
+    # The pool itself is `int32[rows, 128]` for every tag, so the page shape is
+    # the tag's region: rows per page and 4-byte elements per row.
+    word_pool = {"minor_to_major": [1, 0], "tiles": [[8, 128]]}
+    assert payload["layouts"] == {
+        "dsv4.csa.nope.r2.g0": {
+            "page_shape": [32, 1, 128],
+            "row_bytes": 512,
+            "element_size_in_bits": 32,
+            **word_pool,
+        },
+        "dsv4.csa.scale.r2.g0": {
+            "page_shape": [32, 1, 1],
+            "row_bytes": 4,
+            "element_size_in_bits": 32,
+            "minor_to_major": [0],
+            "tiles": [[1024]],
+        },
+        "dsv4.idx.r2.g1": {
+            "page_shape": [1, 1, 1152],
+            "row_bytes": 4608,
+            "element_size_in_bits": 32,
+            **word_pool,
+        },
+        "dsv4.swa.g2": {
+            "page_shape": [1, 1, 16384],
+            "row_bytes": 65536,
+            "element_size_in_bits": 32,
+            **word_pool,
+        },
+        "dsv4.state.csa.g3": {
+            "page_shape": [8, 1, 1024],
+            "row_bytes": 4096,
+            "element_size_in_bits": 32,
+            **word_pool,
+        },
+        "dsv4.state.idx.g4": {
+            "page_shape": [8, 1, 256],
+            "row_bytes": 1024,
+            "element_size_in_bits": 32,
+            **word_pool,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("layout", "message"),
+    [
+        (([0, 1], [[8, 128]], 0), "physical order"),
+        # Two levels that both span the row.
+        (([1, 0], [[16, 128], [8, 128]], 0), "at most one tile level"),
+        # A tile narrower than the row splits each row across tiles.
+        (([1, 0], [[8, 64]], 0), "at most one tile level"),
+    ],
+)
+def test_dsv41_shared_pool_fingerprint_fails_closed(layout, message):
+    with pytest.raises(RuntimeError, match=message):
+        rlf.measured_dsv4_layout_fingerprint(
+            _dsv41_manifest(fp8=False),
+            rope_in_graph=True,
+            layout_getter=lambda tensor: layout,
+            package_version=_glm_versions,
+        )
+
+
+def test_dsv41_shared_pool_fingerprint_admits_an_untiled_pool():
+    _, payload = rlf.measured_dsv4_layout_fingerprint(
+        _dsv41_manifest(fp8=False),
+        rope_in_graph=True,
+        layout_getter=lambda tensor: ([1, 0], [], 0),
+        package_version=_glm_versions,
+    )
+    assert payload["layouts"]["dsv4.swa.g2"]["tiles"] == []
+
+
+def test_dsv41_fingerprint_is_stable_across_pool_capacity():
+    """The shared pool's row count follows the block count, which peers size
+    independently."""
+    small, _ = rlf.measured_dsv4_layout_fingerprint(
+        _dsv41_manifest(num_blocks=16),
+        rope_in_graph=True,
+        layout_getter=_dsv41_layout_getter,
+        package_version=_glm_versions,
+    )
+    large, _ = rlf.measured_dsv4_layout_fingerprint(
+        _dsv41_manifest(num_blocks=64),
+        rope_in_graph=True,
+        layout_getter=_dsv41_layout_getter,
         package_version=_glm_versions,
     )
     assert small == large

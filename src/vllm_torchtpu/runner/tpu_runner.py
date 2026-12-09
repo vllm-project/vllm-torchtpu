@@ -785,6 +785,9 @@ class TPUModelRunner(GPUModelRunner):
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
+    # The DeepSeek-V4.1 KV cache as `build_dsv41_pool_manifest` reads it;
+    # None for every other model.
+    dsv41_materialized_kv: Any | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft

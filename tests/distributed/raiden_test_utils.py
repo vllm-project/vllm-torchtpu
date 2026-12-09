@@ -21,6 +21,7 @@ must exist exactly once (two copies would hand out colliding data_ptr()
 values and silently weaken the dead-storage check).
 """
 
+import dataclasses
 import types
 
 
@@ -323,6 +324,91 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
         uniform_type_group([hca_state], hca_state_spec),
     ]
     return named, groups
+
+
+def dsv41_materialization(*, num_blocks=16, fp8=True):
+    """A DeepSeek-V4.1 KV cache in one shared word-row pool.
+
+    Two layers, each with a compressed-KV cache, an indexer cache, an SWA
+    cache and the compressor state caches of the first two. Every cache is a
+    byte range of one `int32[rows, 128]` pool. With `fp8` a compressed-KV
+    record is one pool row and has a scale in a `float32[rows]` pool; without
+    it a record is two pool rows and there is no scale pool.
+
+    Returns `(materialized, kv_cache_groups)`. `materialized` has the fields of
+    `TPUModelRunner.dsv41_materialized_kv` that `build_dsv41_pool_manifest`
+    and Raiden admission read. The groups hold the spec types upstream's
+    DeepSeek-V4.1 layers declare, wrapped as a worker sees them.
+    """
+    import torch
+    from vllm.v1.kv_cache_interface import CircularBufferSpec
+
+    def mla(head_size):
+        return dsv4_mla_spec(block_size=64, head_size=head_size, tokens_per_state=2)
+
+    def ring(head_size):
+        return CircularBufferSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=head_size,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
+
+    swa = dataclasses.replace(
+        dsv4_swa_spec(block_size=64, sliding_window=128), bounded_replay=True
+    )
+    attn = [f"model.layers.{i}.attn" for i in range(2)]
+    kv_width = 512 if fp8 else 1024
+    # (layer names, spec, rows per page, row width in elements, row dtype)
+    roles = [
+        (attn, mla(kv_width), 32, kv_width, torch.uint8),
+        ([f"{name}.indexer.k_cache" for name in attn], mla(132), 32, 132, torch.uint8),
+        ([f"{name}.swa_cache" for name in attn], swa, 64, 1024, torch.uint8),
+        (
+            [f"{name}.compressor.state_cache" for name in attn],
+            ring(1024),
+            8,
+            1024,
+            torch.float32,
+        ),
+        (
+            [f"{name}.indexer.compressor.state_cache" for name in attn],
+            ring(256),
+            8,
+            256,
+            torch.float32,
+        ),
+    ]
+    # Every group lays its layers out from byte 0 of a block, and the block
+    # stride fits the widest group, here the two 64 KiB SWA pages.
+    stride_bytes = 2 * 64 * 1024
+    pool = FakeTensor((num_blocks * stride_bytes // 512, 128), 4, dtype="torch.int32")
+    scale = FakeTensor((pool.shape[0],), 4, dtype="torch.float32")
+    materialized = types.SimpleNamespace(
+        kv_caches={},
+        raw_tensors=[pool, scale] if fp8 else [pool],
+        native_raw_cache={},
+        native_cache_layouts={},
+        scale_pools=dict.fromkeys(attn, scale) if fp8 else {},
+    )
+    groups = []
+    for names, spec, rows, width, dtype in roles:
+        # Each page is padded to whole 4 KiB.
+        page_bytes = -(-rows * width * dtype.itemsize // 4096) * 4096
+        for index, name in enumerate(names):
+            materialized.kv_caches[name] = FakeTensor(
+                (num_blocks, 1, rows, width), dtype.itemsize, storage=pool._storage
+            )
+            materialized.native_raw_cache[name] = pool
+            materialized.native_cache_layouts[name] = (
+                (num_blocks, rows, width),
+                dtype,
+                stride_bytes,
+                index * page_bytes,
+            )
+        groups.append(uniform_type_group(names, spec))
+    return materialized, groups
 
 
 # Qwen3.5-397B seq-on-lane FA: 2 KV heads, head_dim 256, fp8.
