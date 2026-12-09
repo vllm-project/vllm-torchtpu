@@ -285,6 +285,7 @@ def _make_vllm_config(profiler_torch_dir=None):
     cfg.compilation_config.compile_ranges_endpoints = []
     cfg.profiler_config.torch_profiler_dir = profiler_torch_dir
     cfg.additional_config = {}
+    cfg.weight_transfer_config = None
     return cfg
 
 
@@ -1095,7 +1096,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
         monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
     events = []
     config = object()
-    vllm_config = object()
+    vllm_config = SimpleNamespace(weight_transfer_config=None)
     monkeypatch.setattr(
         patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
     )
@@ -1391,7 +1392,59 @@ class TestRaidenRLWeightSync:
             worker.update_weights({"uuid": 1})
         with pytest.raises(RuntimeError, match="weight_transfer_config"):
             worker.finish_weight_update()
+        with pytest.raises(RuntimeError, match="weight_transfer_config"):
+            worker.get_weight_transfer_checksums()
         worker.shutdown_weight_transfer_engine()
+
+    def test_non_raiden_weight_transfer_engine_fails_closed(self):
+        from vllm.config.weight_transfer import WeightTransferConfig
+        from vllm.distributed.weight_transfer import WeightTransferEngineFactory
+
+        cfg, worker = self._make_raiden_worker(tp_size=1, with_engine=False)
+        cfg.weight_transfer_config = WeightTransferConfig(backend="raiden")
+        worker.devices = [torch.device("cpu")]
+        other_engine = MagicMock()
+
+        with (
+            patch.object(
+                WeightTransferEngineFactory,
+                "create_engine",
+                return_value=other_engine,
+            ),
+            patch("vllm_torchtpu.patch_registry.apply"),
+            patch("vllm_torchtpu.worker.tpu_worker._release_free_host_heap"),
+            patch("vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime"),
+            pytest.raises(NotImplementedError, match="RaidenWeightTransferEngine"),
+        ):
+            worker.load_model()
+
+        # Delegators also reject non-Raiden engines instead of failing open.
+        worker.weight_transfer_engine = other_engine
+        with pytest.raises(NotImplementedError, match="RaidenWeightTransferEngine"):
+            worker.init_weight_transfer_engine({})
+        with pytest.raises(NotImplementedError, match="RaidenWeightTransferEngine"):
+            worker.shutdown_weight_transfer_engine()
+        with pytest.raises(NotImplementedError, match="RaidenWeightTransferEngine"):
+            worker.has_incomplete_weight_update()
+        with pytest.raises(NotImplementedError, match="RaidenWeightTransferEngine"):
+            worker.get_weight_transfer_checksums()
+
+    @pytest.mark.parametrize("rank, expected_uuid", [(0, 30), (1, 40)])
+    def test_update_weights_list_indexes_by_dp_offset_and_rank(
+        self, rank: int, expected_uuid: int
+    ):
+        cfg, worker = self._make_raiden_worker(tp_size=2)
+        cfg.parallel_config.data_parallel_index = 1
+        cfg.parallel_config.world_size = 2
+        worker.rank = rank
+        fake_sync = MagicMock()
+        fake_sync.auto_h2d = False
+        worker.weight_transfer_engine._sync = fake_sync
+
+        worker.start_weight_update()
+        worker.update_weights([{"uuid": 10}, {"uuid": 20}, {"uuid": 30}, {"uuid": 40}])
+        fake_sync.h2d.assert_called_once_with(uuid=expected_uuid)
+        worker.finish_weight_update()
 
     def test_lifecycle_rpcs_and_shutdown(self):
         from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
@@ -1613,22 +1666,38 @@ class TestRaidenRLWeightSync:
             assert not worker.has_incomplete_weight_update()
 
             # Checksums computed when additional_config verify_weights=True,
-            # and update_weights commits explicit sync.h2d().
+            # exposed via get_weight_transfer_checksums(), and update_weights
+            # commits explicit sync.h2d().
             worker.start_weight_update()
             worker.update_weights({"uuid": 1})
             ws_inst.h2d.assert_called_once_with()
-            assert worker.weight_transfer_engine.last_checksums["__tensor_count__"] == 1
+            checksums = worker.get_weight_transfer_checksums()
+            assert checksums["__tensor_count__"] == 1
+            assert checksums["norm.weight"] == pytest.approx(8.0)
+            assert checksums["__grand_total__"] == pytest.approx(8.0)
             with pytest.raises(RuntimeError, match="active weight update"):
                 worker.init_weight_transfer_engine({"parallelism": 4})
             worker.finish_weight_update()
 
             # Pointer drift fails in start_weight_update before session opens
             # and recovers after rebinding via init_weight_transfer_engine.
+            old_ptr = model.norm.weight.data.data_ptr()
             model.norm.weight.data = model.norm.weight.data.clone()
+            new_ptr = model.norm.weight.data.data_ptr()
+            assert new_ptr != old_ptr
             with pytest.raises(RuntimeError, match="storage pointer changed"):
                 worker.start_weight_update()
             assert not worker.has_incomplete_weight_update()
+            ws_inst.bind_weights.assert_not_called()
             worker.init_weight_transfer_engine({})
+            ws_inst.bind_weights.assert_called_once()
+            rebound_ptrs = {
+                t.data_ptr()
+                for group in ws_inst.bind_weights.call_args.args[0]
+                for t in group
+            }
+            assert new_ptr in rebound_ptrs
+            assert old_ptr not in rebound_ptrs
             worker.start_weight_update()
             worker.update_weights({"uuid": 2})
             worker.finish_weight_update()
@@ -1644,9 +1713,9 @@ class TestRaidenRLWeightSync:
             ws_inst.shutdown.assert_called_once()
             worker.start_weight_update()
             worker.update_weights({"uuid": 3})
-            assert worker.weight_transfer_engine.last_checksums == {}
+            assert worker.get_weight_transfer_checksums() == {}
             worker.update_weights({"uuid": 4, "verify_weights": True})
-            assert worker.weight_transfer_engine.last_checksums["__tensor_count__"] == 1
+            assert worker.get_weight_transfer_checksums()["__tensor_count__"] == 1
             worker.finish_weight_update()
 
     def test_init_cleans_up_on_failure_and_preserves_existing_on_rebind_error(self):

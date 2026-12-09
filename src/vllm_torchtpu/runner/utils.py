@@ -70,10 +70,10 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
 # Keys that steer profiling, caching, scheduling, telemetry, host CPU pinning,
-# standalone sampling subgraphs, or startup host-side loading and do not
-# directly change the compiled backbone graph (any downstream KV block-count
-# shift is hashed through cache_config.num_gpu_blocks), so
-# `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
+# standalone sampling subgraphs, startup host-side loading, or RL weight-sync
+# runtime options and do not directly change the compiled backbone graph (any
+# downstream KV block-count shift is hashed through cache_config.num_gpu_blocks),
+# so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {

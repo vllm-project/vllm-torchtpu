@@ -638,16 +638,21 @@ class RaidenWorkerSync:
         )
         for v, expected_ptr in zip(self.variables, self._bound_ptrs, strict=True):
             tensor_ptr = v.tensor.data_ptr()
-            live_obj = params_by_name.get(v.name)
-            live_ptr = (
-                (
+            if self._bound_model is not None:
+                live_obj = params_by_name.get(v.name)
+                if live_obj is None:
+                    raise RuntimeError(
+                        f"{self.job_name}: bound parameter {v.name!r} is no longer "
+                        "present on the model; re-run "
+                        "init_weight_transfer_engine() / bind() before updating."
+                    )
+                live_ptr = (
                     live_obj.data
                     if isinstance(live_obj, torch.nn.Parameter)
                     else live_obj
                 ).data_ptr()
-                if live_obj is not None
-                else tensor_ptr
-            )
+            else:
+                live_ptr = tensor_ptr
             if tensor_ptr != expected_ptr or live_ptr != expected_ptr:
                 cur = live_ptr if live_ptr != expected_ptr else tensor_ptr
                 raise RuntimeError(
@@ -655,9 +660,6 @@ class RaidenWorkerSync:
                     f"since bind() (bound={expected_ptr:#x}, current={cur:#x}); "
                     "re-run init_weight_transfer_engine() / bind() before updating."
                 )
-
-    def _check_bound_ptrs_unchanged(self) -> None:
-        self.check_bound_ptrs_unchanged()
 
     def h2d(self, uuid: int) -> None:
         sync = self._require("h2d()")
@@ -909,15 +911,21 @@ class RaidenWeightTransferEngine(
             )
 
         raiden_cfg = get_raiden_sync_config(self.vllm_config)
-        eff_parallelism = (
-            int(init_info.parallelism)
-            if init_info.parallelism is not None
-            else (
+        if init_info.parallelism is not None:
+            if isinstance(init_info.parallelism, bool) or not isinstance(
+                init_info.parallelism, int
+            ):
+                raise ValueError(
+                    "init_info.parallelism must be an integer, "
+                    f"got {init_info.parallelism!r}."
+                )
+            eff_parallelism = init_info.parallelism
+        else:
+            eff_parallelism = (
                 raiden_cfg.parallelism
                 if raiden_cfg.parallelism is not None
                 else DEFAULT_RAIDEN_PARALLELISM
             )
-        )
         eff_auto_h2d = (
             raiden_cfg.auto_h2d
             if init_info.auto_h2d is None
@@ -933,10 +941,8 @@ class RaidenWeightTransferEngine(
         )
         coords = self._coords
         if coords is None:
-            tp_size = int(getattr(self.parallel_config, "tensor_parallel_size", 1))
-            coords = ShardingCoords(
-                tp_size=tp_size,
-                moe_tp_size=tp_size,
+            raise RuntimeError(
+                "set_sharding_coords must run before init_transfer_engine."
             )
 
         sync = self._sync

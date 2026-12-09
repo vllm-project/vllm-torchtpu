@@ -66,6 +66,9 @@ from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
 if TYPE_CHECKING:
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
     from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
 
 logger = init_logger(__name__)
@@ -217,6 +220,7 @@ class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
     model_runner_cls: type[TPUModelRunner] = TPUModelRunner
+    weight_transfer_engine: "RaidenWeightTransferEngine | None" = None
 
     def __init__(
         self,
@@ -308,7 +312,7 @@ class TPUWorker(WorkerBase):
             )
         self._dp_rank: int = 0
         self._dp_size: int = 1
-        self.weight_transfer_engine: Any = None
+        self.weight_transfer_engine = None
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -1008,26 +1012,34 @@ class TPUWorker(WorkerBase):
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
         _release_free_host_heap()
-        weight_transfer_config = getattr(
-            self.vllm_config, "weight_transfer_config", None
-        )
+        weight_transfer_config = self.vllm_config.weight_transfer_config
         if weight_transfer_config is not None:
             from vllm.distributed.weight_transfer import WeightTransferEngineFactory
 
             from vllm_torchtpu.platforms.tpu_platform import (
                 _register_tpu_weight_transfer_engines,
             )
+            from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+                RaidenWeightTransferEngine,
+            )
 
             # Spawned worker processes do not re-run check_and_update_config(),
             # so ensure TPU engines are registered in this process's factory.
             _register_tpu_weight_transfer_engines()
             wt_device = self.devices[0] if self.devices else torch.device("tpu")
-            self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
+            engine = WeightTransferEngineFactory.create_engine(
                 weight_transfer_config,
                 self.vllm_config,
                 wt_device,
                 self.model_runner.get_model(),
             )
+            if not isinstance(engine, RaidenWeightTransferEngine):
+                raise NotImplementedError(
+                    f"Unsupported TPU weight transfer engine "
+                    f"{type(engine).__name__!r}; only RaidenWeightTransferEngine "
+                    "is supported on TPU."
+                )
+            self.weight_transfer_engine = engine
         # Switch to the serving thread count right after weight loading so
         # profile_run(), initialize_kv_cache(), and capture_model() all trace
         # under the runtime GLOBAL_STATE guard.
@@ -1168,12 +1180,22 @@ class TPUWorker(WorkerBase):
     # Upstream vLLM WeightTransferEngine lifecycle hooks
     # ------------------------------------------------------------------
 
-    def _require_weight_transfer_engine(self) -> Any:
-        engine = getattr(self, "weight_transfer_engine", None)
+    def _require_weight_transfer_engine(self) -> "RaidenWeightTransferEngine":
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            RaidenWeightTransferEngine,
+        )
+
+        engine = self.weight_transfer_engine
         if engine is None:
             raise RuntimeError(
                 "Weight transfer not configured. "
                 "Please set weight_transfer_config to enable weight transfer."
+            )
+        if not isinstance(engine, RaidenWeightTransferEngine):
+            raise NotImplementedError(
+                f"Unsupported TPU weight transfer engine "
+                f"{type(engine).__name__!r}; only RaidenWeightTransferEngine "
+                "is supported on TPU."
             )
         return engine
 
@@ -1183,17 +1205,16 @@ class TPUWorker(WorkerBase):
 
         engine = self._require_weight_transfer_engine()
         guard_weight_update(self.model_runner)
-        if hasattr(engine, "set_sharding_coords"):
-            engine.set_sharding_coords(_resolve_sharding_coords(self))
+        engine.set_sharding_coords(_resolve_sharding_coords(self))
         typed_init_info = engine.parse_init_info(init_info or {})
         engine.init_transfer_engine(typed_init_info)
 
     def shutdown_weight_transfer_engine(self) -> None:
         """Release weight-transfer resources without stopping inference."""
-        engine = getattr(self, "weight_transfer_engine", None)
-        if engine is None:
+        if self.weight_transfer_engine is None:
             return
-        if getattr(engine, "weight_update_active", False):
+        engine = self._require_weight_transfer_engine()
+        if engine.weight_update_active:
             raise RuntimeError(
                 "Cannot release a trainer connection during an active weight update; "
                 "call finish_weight_update first."
@@ -1202,10 +1223,9 @@ class TPUWorker(WorkerBase):
 
     def has_incomplete_weight_update(self) -> bool:
         """Whether an in-place weight update session is active or failed."""
-        engine = getattr(self, "weight_transfer_engine", None)
-        if engine is None:
+        if self.weight_transfer_engine is None:
             return False
-        return bool(getattr(engine, "has_incomplete_weight_update", False))
+        return self._require_weight_transfer_engine().has_incomplete_weight_update
 
     def start_weight_update(self) -> None:
         """Open a weight update session on the configured transfer engine."""
@@ -1237,6 +1257,10 @@ class TPUWorker(WorkerBase):
         """Return transfer metrics from the configured transfer engine."""
         return self._require_weight_transfer_engine().metrics()
 
+    def get_weight_transfer_checksums(self) -> dict[str, float | int]:
+        """Return post-H2D verification checksums from the transfer engine."""
+        return self._require_weight_transfer_engine().last_checksums
+
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
             return None
@@ -1247,7 +1271,7 @@ class TPUWorker(WorkerBase):
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
 
     def shutdown(self) -> None:
-        engine = getattr(self, "weight_transfer_engine", None)
+        engine = self.weight_transfer_engine
         self.weight_transfer_engine = None
         try:
             if engine is not None:

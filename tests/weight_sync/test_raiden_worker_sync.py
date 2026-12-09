@@ -430,16 +430,33 @@ def test_h2d_rejects_rebound_or_realiased_parameter_storage() -> None:
 
         # Replacing param.data changes the live parameter's data_ptr().
         norm_param = model.model.norm.weight
+        old_ptr = norm_param.data.data_ptr()
         norm_param.data = norm_param.data.clone()
+        new_ptr = norm_param.data.data_ptr()
+        assert new_ptr != old_ptr
         with pytest.raises(RuntimeError, match="storage pointer changed since bind"):
             sync.h2d(uuid=1)
         ws_inst.wait_for_transfer_completion.assert_not_called()
+        ws_inst.bind_weights.assert_not_called()
 
-        # Re-binding refreshes _bound_ptrs and allows h2d() to proceed.
+        # Re-binding re-registers the new tensor buffers on the native synchronizer.
         sync.bind(model)
+        ws_inst.bind_weights.assert_called_once()
+        rebound_ptrs = {
+            t.data_ptr()
+            for group in ws_inst.bind_weights.call_args.args[0]
+            for t in group
+        }
+        assert new_ptr in rebound_ptrs
+        assert old_ptr not in rebound_ptrs
         with patch("vllm_torchtpu.utils.synchronize_device"):
             sync.h2d(uuid=2)
         ws_inst.wait_for_transfer_completion.assert_called_once_with(2)
+
+        # Removing a bound parameter from the model must fail pointer verification.
+        del model.model.norm._parameters["weight"]
+        with pytest.raises(RuntimeError, match="no longer present on the model"):
+            sync.check_bound_ptrs_unchanged()
 
 
 def test_raiden_weight_transfer_engine_session_abort_and_ptr_drift_recovery() -> None:
@@ -467,7 +484,19 @@ def test_raiden_weight_transfer_engine_session_abort_and_ptr_drift_recovery() ->
         torch.device("cpu"),
         model,
     )
+
+    # Calling init_transfer_engine before set_sharding_coords must fail closed
+    # instead of silently falling back to rank 0.
+    with pytest.raises(RuntimeError, match="set_sharding_coords"):
+        engine.init_transfer_engine(engine.parse_init_info({"job_name": "rollout"}))
+
     engine.set_sharding_coords(ShardingCoords())
+
+    # Bool parallelism must be rejected rather than coerced to 1.
+    with pytest.raises(ValueError, match="parallelism"):
+        engine.init_transfer_engine(
+            engine.parse_init_info({"job_name": "rollout", "parallelism": True})
+        )
 
     with (
         _patched_ws() as (_, ws_inst),
@@ -494,15 +523,27 @@ def test_raiden_weight_transfer_engine_session_abort_and_ptr_drift_recovery() ->
         # Pointer drift is caught in start_weight_update BEFORE opening session,
         # so caller can immediately rebind via init_transfer_engine and retry.
         norm_param = model.model.norm.weight
+        old_ptr = norm_param.data.data_ptr()
         norm_param.data = norm_param.data.clone()
+        new_ptr = norm_param.data.data_ptr()
+        assert new_ptr != old_ptr
         with pytest.raises(RuntimeError, match="storage pointer changed since bind"):
             engine.start_weight_update()
         assert not engine.weight_update_active
         assert not engine.has_incomplete_weight_update
+        ws_inst.bind_weights.assert_not_called()
 
         engine.init_transfer_engine(
             engine.parse_init_info({"job_name": "rollout", "auto_h2d": True})
         )
+        ws_inst.bind_weights.assert_called_once()
+        rebound_ptrs = {
+            t.data_ptr()
+            for group in ws_inst.bind_weights.call_args.args[0]
+            for t in group
+        }
+        assert new_ptr in rebound_ptrs
+        assert old_ptr not in rebound_ptrs
         engine.start_weight_update()
         engine.update_weights({"uuid": 12})
         engine.finish_weight_update()
