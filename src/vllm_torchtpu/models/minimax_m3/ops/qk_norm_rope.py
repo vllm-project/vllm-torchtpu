@@ -26,16 +26,29 @@ from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope
 _logged: list[int] = []
 
 
+_KERNELS = {
+    "all": qk_norm_rope.qk_norm_rope,
+    "kv": qk_norm_rope.qk_norm_rope_kv,
+    "q": qk_norm_rope.qk_norm_rope_q,
+}
+
+
 @functools.cache
 def get_qk_norm_rope_op(
-    num_heads: int, num_kv_heads: int, head_dim: int, eps: float, q_head_major: bool
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    eps: float,
+    q_head_major: bool,
+    part: str = "all",
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """`qk_norm_rope.qk_norm_rope` as a torch op, built once per config from
-    module ``__init__`` (as `ops.msa.get_msa_op`)."""
+    module ``__init__`` (as `ops.msa.get_msa_op`). ``part`` "kv" / "q" takes
+    only those columns of qkv and returns only their heads
+    (`qk_norm_rope.qk_norm_rope_kv` / `_q`)."""
+    kernel = _KERNELS[part]
 
-    def _norm_rope_jax(
-        qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    def _norm_rope(qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array):
         from vllm_torchtpu import envs
 
         block = int(envs.TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS)
@@ -51,7 +64,7 @@ def get_qk_norm_rope_op(
                     f"in {block}-token blocks",
                     flush=True,
                 )
-        return qk_norm_rope.qk_norm_rope(
+        return kernel(
             qkv,
             cos_sin,
             weight,
@@ -63,9 +76,34 @@ def get_qk_norm_rope_op(
             **kw,
         )
 
+    # jax_op reads the return annotation: one per part.
+    if part == "q":
+
+        def _norm_rope_jax(
+            qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
+        ) -> jax.Array:
+            return _norm_rope(qkv, cos_sin, weight)
+
+    elif part == "kv":
+
+        def _norm_rope_jax(
+            qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _norm_rope(qkv, cos_sin, weight)
+
+    else:
+
+        def _norm_rope_jax(
+            qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _norm_rope(qkv, cos_sin, weight)
+
+    suffix = "" if part == "all" else f"_{part}"
     op = pallas.jax_op(
-        f"pallas::minimax_m3_qk_norm_rope_q{num_heads}_kv{num_kv_heads}_d{head_dim}"
-        f"_e{eps!r}_hm{int(q_head_major)}".replace(".", "p").replace("-", "m"),
+        f"pallas::minimax_m3_qk_norm_rope{suffix}_q{num_heads}_kv{num_kv_heads}"
+        f"_d{head_dim}_e{eps!r}_hm{int(q_head_major)}".replace(".", "p").replace(
+            "-", "m"
+        ),
         _norm_rope_jax,
     )
 
@@ -76,14 +114,17 @@ def get_qk_norm_rope_op(
             if q_head_major
             else (num_tokens, num_heads * head_dim)
         )
+        q = qkv.new_empty(q_shape)
+        if part == "q":
+            return q
         kv = qkv.new_empty((num_tokens, num_kv_heads * head_dim))
-        return (
-            qkv.new_empty(q_shape),
+        heads = (
             kv,
             torch.empty_like(kv),
             torch.empty_like(kv),
             qkv.new_empty((num_tokens, head_dim)),
         )
+        return heads if part == "kv" else (q, *heads)
 
     op.register_fake(_fake)
     return op

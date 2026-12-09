@@ -105,6 +105,14 @@ def _packed_collectives_enabled() -> bool:
     )
 
 
+def kv_first_step(num_tokens: int) -> bool:
+    """Whether an SP step of `num_tokens` projects qkv's KV columns before the
+    query ones (``TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS``), so the group KV
+    all-gather can run under the query product. Compared while tracing."""
+    first = envs.TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS
+    return 0 < first <= num_tokens
+
+
 def _packed_step(num_tokens: int) -> bool:
     """Whether a one-KV-head DCP step of `num_tokens` takes a packed DCP
     collective, and so the separate attend + `merge_head_partials` instead of
@@ -1485,8 +1493,14 @@ def _get_msa_dcp_fp4_op(
     # queries cross one lane-dense head-major all-gather
     # (`gather_group_kv_head_major`) instead of three token-major copies of a
     # padded [T, 3, 128] gather; the same values.
-    write_hm_op = None
+    write_hm_op = query_fence = None
     if indexed_hm_op is not None:
+        if envs.TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS:
+            from vllm_torchtpu.layers.adapter.custom_ops import (
+                optimization_barrier_op as barrier,
+            )
+
+            query_fence = barrier.optimization_barrier_pair_op()
         write_hm_op = _get_msa_dcp_write_op(
             dcp, suffix, True, scale_row0=scale_row0, head_major=True
         )
@@ -1761,6 +1775,12 @@ def _get_msa_dcp_fp4_op(
                 kvq = gather_group_kv_head_major(
                     k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                 )
+            kv_first = query_fence is not None and kv_first_step(k.shape[0])
+            if kvq is not None and kv_first:
+                # A kv-first step's query heads are not inputs of the gather:
+                # finish them before anything reads its result, so they run
+                # while it is in flight.
+                q, kvq = query_fence(q.contiguous(), kvq)
             if kvq is not None:
                 new_kv_cache, new_index_cache, new_scale_cache, q = write_hm_op(
                     kvq,

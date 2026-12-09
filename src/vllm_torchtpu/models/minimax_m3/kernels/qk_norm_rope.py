@@ -60,12 +60,7 @@ def _kernel(
     weight_ref,
     partner_ref,
     factors_ref,
-    q_ref,
-    k_ref,
-    v_ref,
-    iq_ref,
-    ik_ref,
-    *,
+    *out_refs,
     num_heads,
     num_kv_heads,
     head_dim,
@@ -73,6 +68,9 @@ def _kernel(
     eps,
     q_head_major,
 ):
+    """Norm + rope of the heads ``qkv_ref`` holds: ``num_heads`` query heads,
+    then (``num_kv_heads`` > 0) k, v, index_q and index_k; ``out_refs`` are
+    the outputs of the heads present, in that order."""
     dtype = qkv_ref.dtype
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
     cos_sin = cos_sin_ref[...].astype(jnp.bfloat16)
@@ -90,32 +88,113 @@ def _kernel(
         return jnp.where(lane < rotary_dim, n * cos + partner * sin, n).astype(dtype)
 
     nq, nkv, d = num_heads, num_kv_heads, head_dim
-    for h in range(nq):
-        if q_head_major:
-            q_ref[h] = norm_rope(h, h)
-        else:
-            q_ref[:, h * d : (h + 1) * d] = norm_rope(h, h)
-    for h in range(nkv):
-        k_ref[:, h * d : (h + 1) * d] = norm_rope(nq + h, nq + h)
-        v_ref[:, h * d : (h + 1) * d] = qkv_ref[
-            :, (nq + nkv + h) * d : (nq + nkv + h + 1) * d
-        ]
-        iq_ref[:, h * d : (h + 1) * d] = norm_rope(nq + 2 * nkv + h, nq + nkv + h)
-    ik_ref[...] = norm_rope(nq + 3 * nkv, nq + 2 * nkv)
+    refs = iter(out_refs)
+    if nq:
+        q_ref = next(refs)
+        for h in range(nq):
+            if q_head_major:
+                q_ref[h] = norm_rope(h, h)
+            else:
+                q_ref[:, h * d : (h + 1) * d] = norm_rope(h, h)
+    if nkv:
+        k_ref, v_ref, iq_ref, ik_ref = refs
+        for h in range(nkv):
+            k_ref[:, h * d : (h + 1) * d] = norm_rope(nq + h, nq + h)
+            v_ref[:, h * d : (h + 1) * d] = qkv_ref[
+                :, (nq + nkv + h) * d : (nq + nkv + h + 1) * d
+            ]
+            iq_ref[:, h * d : (h + 1) * d] = norm_rope(nq + 2 * nkv + h, nq + nkv + h)
+        ik_ref[...] = norm_rope(nq + 3 * nkv, nq + 2 * nkv)
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=(
-        "num_heads",
-        "num_kv_heads",
-        "head_dim",
-        "eps",
-        "q_head_major",
-        "block_tokens",
-        "interpret",
-    ),
+_STATIC = (
+    "num_heads",
+    "num_kv_heads",
+    "head_dim",
+    "eps",
+    "q_head_major",
+    "block_tokens",
+    "interpret",
 )
+
+
+def _norm_rope_call(
+    qkv,
+    cos_sin,
+    weight,
+    *,
+    num_heads,
+    num_kv_heads,
+    head_dim,
+    eps,
+    q_head_major,
+    block_tokens,
+    interpret,
+) -> list[jax.Array]:
+    """The kernel over the heads ``qkv`` holds (`_kernel`), its outputs in
+    head order: q if ``num_heads``, then k, v, index_q, index_k if
+    ``num_kv_heads``."""
+    num_tokens = qkv.shape[0]
+    nq, nkv, d = num_heads, num_kv_heads, head_dim
+    kv_cols, kv_rows = (3 * nkv + 1, 2 * nkv + 1) if nkv else (0, 0)
+    if qkv.shape[1] != (nq + kv_cols) * d or weight.shape != (nq + kv_rows, d):
+        raise ValueError(
+            f"qkv {qkv.shape} / weight {weight.shape} do not hold {nq} query and "
+            f"{nkv} KV heads of {d}."
+        )
+    if qkv.dtype != jnp.bfloat16:
+        # The rope's partner lanes move on the MXU, exact for bf16 values.
+        raise NotImplementedError(f"qk_norm_rope takes bf16 qkv, got {qkv.dtype}.")
+    rotary_dim = cos_sin.shape[1]
+    # Whole-array blocks for small batches (any row count); else multiples
+    # of the 16-row bf16 tile, the last block partial.
+    block_t = max(1, min(num_tokens, block_tokens))
+    rows = lambda i: (i, 0)  # noqa: E731
+    out_specs, out_shape = [], []
+    if nq:
+        if q_head_major:
+            out_specs.append(pl.BlockSpec((nq, block_t, d), lambda i: (0, i, 0)))
+            out_shape.append(jax.ShapeDtypeStruct((nq, num_tokens, d), qkv.dtype))
+        else:
+            out_specs.append(pl.BlockSpec((block_t, nq * d), rows))
+            out_shape.append(jax.ShapeDtypeStruct((num_tokens, nq * d), qkv.dtype))
+    if nkv:
+        kv_spec = pl.BlockSpec((block_t, nkv * d), rows)
+        kv_shape = jax.ShapeDtypeStruct((num_tokens, nkv * d), qkv.dtype)
+        out_specs += [kv_spec] * 3 + [pl.BlockSpec((block_t, d), rows)]
+        out_shape += [kv_shape] * 3 + [jax.ShapeDtypeStruct((num_tokens, d), qkv.dtype)]
+    return pl.pallas_call(
+        functools.partial(
+            _kernel,
+            num_heads=nq,
+            num_kv_heads=nkv,
+            head_dim=d,
+            rotary_dim=rotary_dim,
+            eps=eps,
+            q_head_major=q_head_major,
+        ),
+        grid=(pl.cdiv(num_tokens, block_t),),
+        in_specs=[
+            pl.BlockSpec((block_t, qkv.shape[1]), rows),
+            pl.BlockSpec((block_t, rotary_dim), rows),
+            pl.BlockSpec(weight.shape, lambda i: (0, 0)),
+            pl.BlockSpec((d, d), lambda i: (0, 0)),
+            pl.BlockSpec((2, rotary_dim, d), lambda i: (0, 0, 0)),
+        ],
+        out_specs=out_specs,
+        out_shape=out_shape,
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_qk_norm_rope",
+    )(
+        qkv,
+        cos_sin,
+        weight.astype(jnp.float32),
+        *(jnp.asarray(m, jnp.bfloat16) for m in _rope_matrices(d, rotary_dim)),
+    )
+
+
+@functools.partial(jax.jit, static_argnames=_STATIC)
 def qk_norm_rope(
     qkv: jax.Array,
     cos_sin: jax.Array,
@@ -137,67 +216,85 @@ def qk_norm_rope(
     heads. q is ``[nq, T, D]`` with `q_head_major`, else ``[T, nq * D]``;
     k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``.
     """
-    num_tokens = qkv.shape[0]
-    nq, nkv, d = num_heads, num_kv_heads, head_dim
-    if qkv.shape[1] != (nq + 3 * nkv + 1) * d or weight.shape != (nq + 2 * nkv + 1, d):
+    if not num_heads or not num_kv_heads:
         raise ValueError(
-            f"qkv {qkv.shape} / weight {weight.shape} do not hold {nq} query and "
-            f"{nkv} KV heads of {d}."
+            "qk_norm_rope norms query and KV heads; see qk_norm_rope_q / _kv."
         )
-    if qkv.dtype != jnp.bfloat16:
-        # The rope's partner lanes move on the MXU, exact for bf16 values.
-        raise NotImplementedError(f"qk_norm_rope takes bf16 qkv, got {qkv.dtype}.")
-    rotary_dim = cos_sin.shape[1]
-    # Whole-array blocks for small batches (any row count); else multiples
-    # of the 16-row bf16 tile, the last block partial.
-    block_t = max(1, min(num_tokens, block_tokens))
-    rows = lambda i: (i, 0)  # noqa: E731
-    kv_shape = jax.ShapeDtypeStruct((num_tokens, nkv * d), qkv.dtype)
-    if q_head_major:
-        q_spec = pl.BlockSpec((nq, block_t, d), lambda i: (0, i, 0))
-        q_shape = jax.ShapeDtypeStruct((nq, num_tokens, d), qkv.dtype)
-    else:
-        q_spec = pl.BlockSpec((block_t, nq * d), rows)
-        q_shape = jax.ShapeDtypeStruct((num_tokens, nq * d), qkv.dtype)
-    kv_spec = pl.BlockSpec((block_t, nkv * d), rows)
-    return pl.pallas_call(
-        functools.partial(
-            _kernel,
-            num_heads=nq,
-            num_kv_heads=nkv,
-            head_dim=d,
-            rotary_dim=rotary_dim,
+    return tuple(
+        _norm_rope_call(
+            qkv,
+            cos_sin,
+            weight,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             eps=eps,
             q_head_major=q_head_major,
-        ),
-        grid=(pl.cdiv(num_tokens, block_t),),
-        in_specs=[
-            pl.BlockSpec((block_t, qkv.shape[1]), rows),
-            pl.BlockSpec((block_t, rotary_dim), rows),
-            pl.BlockSpec(weight.shape, lambda i: (0, 0)),
-            pl.BlockSpec((d, d), lambda i: (0, 0)),
-            pl.BlockSpec((2, rotary_dim, d), lambda i: (0, 0, 0)),
-        ],
-        out_specs=[
-            q_spec,
-            kv_spec,
-            kv_spec,
-            kv_spec,
-            pl.BlockSpec((block_t, d), rows),
-        ],
-        out_shape=[
-            q_shape,
-            kv_shape,
-            kv_shape,
-            kv_shape,
-            jax.ShapeDtypeStruct((num_tokens, d), qkv.dtype),
-        ],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        interpret=interpret,
-        name="minimax_m3_qk_norm_rope",
-    )(
-        qkv,
-        cos_sin,
-        weight.astype(jnp.float32),
-        *(jnp.asarray(m, jnp.bfloat16) for m in _rope_matrices(d, rotary_dim)),
+            block_tokens=block_tokens,
+            interpret=interpret,
+        )
     )
+
+
+@functools.partial(jax.jit, static_argnames=_STATIC)
+def qk_norm_rope_kv(
+    kv: jax.Array,
+    cos_sin: jax.Array,
+    weight: jax.Array,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    eps: float,
+    q_head_major: bool = False,
+    block_tokens: int = DEFAULT_BLOCK_TOKENS,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """`qk_norm_rope`'s ``(k, v, index_q, index_k)`` alone, of the KV columns
+    ``kv [T, (3 * nkv + 1) * D]`` of qkv; ``weight`` is `qk_norm_rope`'s
+    full table (its query rows are skipped)."""
+    return tuple(
+        _norm_rope_call(
+            kv,
+            cos_sin,
+            weight[num_heads:],
+            num_heads=0,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            eps=eps,
+            q_head_major=q_head_major,
+            block_tokens=block_tokens,
+            interpret=interpret,
+        )
+    )
+
+
+@functools.partial(jax.jit, static_argnames=_STATIC)
+def qk_norm_rope_q(
+    q: jax.Array,
+    cos_sin: jax.Array,
+    weight: jax.Array,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    eps: float,
+    q_head_major: bool = False,
+    block_tokens: int = DEFAULT_BLOCK_TOKENS,
+    interpret: bool = False,
+) -> jax.Array:
+    """`qk_norm_rope`'s q alone, of the query columns ``q [T, nq * D]`` of
+    qkv; ``weight`` is `qk_norm_rope`'s full table."""
+    (out,) = _norm_rope_call(
+        q,
+        cos_sin,
+        weight[:num_heads],
+        num_heads=num_heads,
+        num_kv_heads=0,
+        head_dim=head_dim,
+        eps=eps,
+        q_head_major=q_head_major,
+        block_tokens=block_tokens,
+        interpret=interpret,
+    )
+    return out

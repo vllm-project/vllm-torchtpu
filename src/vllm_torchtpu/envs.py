@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
     TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE: bool = False
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
+    TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
@@ -1157,6 +1158,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # projection run per piece. Row-local math only: same bits.
     "TPU_MINIMAX_M3_SP_ATTN_PIECES": env_bool(
         "TPU_MINIMAX_M3_SP_ATTN_PIECES", default=False
+    ),
+    # SP steps of at least this many tokens project qkv's KV columns first and
+    # the query columns after, so the DCP group KV all-gather runs under the
+    # query product (same bits). 0 = off.
+    "TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS", 8192
     ),
     # SP steps of at least TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS tokens (8192:
     # smaller steps would reduce-scatter pieces below

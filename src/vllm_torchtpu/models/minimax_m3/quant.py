@@ -531,15 +531,26 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         return torch.matmul(x, weight) * layer.weight_scale
 
     def apply_e4m3_rows(
-        self, layer: torch.nn.Module, q: torch.Tensor, row_scale: torch.Tensor
+        self,
+        layer: torch.nn.Module,
+        q: torch.Tensor,
+        row_scale: torch.Tensor,
+        cols: slice | None = None,
     ) -> torch.Tensor:
         """``apply`` of the rows ``q * row_scale`` (e4m3 [T, K], f32 [T, 1]),
         as an e4m3 x e4m3 matmul when the weight is e4m3 (an SP step's e4m3
-        all-gather, TPU_MINIMAX_M3_SP_E4M3_QKV)."""
+        all-gather, TPU_MINIMAX_M3_SP_E4M3_QKV). ``cols`` (e4m3 weights
+        only) computes just those output columns, each as in the full
+        product."""
         if layer.weight.dtype != torch.float8_e4m3fn:
+            if cols is not None:
+                raise ValueError("output columns need an e4m3 weight")
             return self.apply(layer, (q.float() * row_scale).to(torch.bfloat16))
         w8 = sp_o_proj.local_weight(layer)
-        return _e4m3_matmul(q, row_scale, w8, layer.weight_scale)
+        w_scale = layer.weight_scale
+        if cols is not None:
+            w8, w_scale = w8[:, cols], w_scale[cols]
+        return _e4m3_matmul(q, row_scale, w8, w_scale)
 
 
 class MiniMaxM3Nvfp4MoEMethod(VllmNvfp4MoEMethod):

@@ -48,6 +48,7 @@ from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
     get_msa_op,
     get_msa_sharded_op,
+    kv_first_step,
 )
 from vllm_torchtpu.models.minimax_m3 import norm_hoist
 from vllm_torchtpu.models.minimax_m3.ops.qk_norm_rope import get_qk_norm_rope_op
@@ -247,6 +248,31 @@ def norm_rope_heads(
     ``1 + w`` table, then rotates it, with the numerics of the TPU
     ``rms_norm`` provider and the FP32 rotary embedding.
     """
+    cos_sin, weight = norm_rope_inputs(
+        qkv,
+        positions,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        norms,
+        rotary_emb,
+        weight_table,
+    )
+    return op(qkv, cos_sin, weight)
+
+
+def norm_rope_inputs(
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    norms: tuple[GemmaRMSNorm, GemmaRMSNorm, GemmaRMSNorm, GemmaRMSNorm],
+    rotary_emb: nn.Module,
+    weight_table: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`norm_rope_heads`' per-token ``cos | sin`` rows and per-head ``1 + w``
+    table, for a norm + rope op over qkv (or any of its columns)."""
     if not rotary_emb.is_neox_style or rotary_emb.head_size != head_dim:
         raise NotImplementedError("MiniMax M3 rotates NeoX-style within each head.")
     q_norm, k_norm, index_q_norm, index_k_norm = norms
@@ -267,7 +293,7 @@ def norm_rope_heads(
     assert all(n.variance_epsilon == q_norm.variance_epsilon for n in norms)
     cos_sin = rotary_emb._match_cos_sin_cache_dtype(qkv)
     cos_sin = cos_sin.index_select(0, positions.flatten())
-    return op(qkv, cos_sin, weight)
+    return cos_sin, weight
 
 
 def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
@@ -491,13 +517,17 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.index_reuse_full = None if plan is None else plan.is_full(layer_id)
         # A DCP group over one KV head reads q head-major (`get_msa_dcp_op`).
         self.q_head_major = self.dcp_size > 1 and self.dcp_kv_heads == 1
-        self.norm_rope_op = get_qk_norm_rope_op(
+        rope_config = (
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
             eps,
             self.q_head_major,
         )
+        self.norm_rope_op = get_qk_norm_rope_op(*rope_config)
+        # `_kv_first_heads`: the KV and the query columns on their own.
+        self.norm_rope_kv_op = get_qk_norm_rope_op(*rope_config, part="kv")
+        self.norm_rope_q_op = get_qk_norm_rope_op(*rope_config, part="q")
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -537,8 +567,12 @@ class MiniMaxM3SparseAttention(nn.Module):
         )
 
     def _qkv(
-        self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+        self,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        cols: slice | None = None,
     ) -> torch.Tensor:
+        """qkv_proj of ``hidden_states``; ``cols`` (e4m3 rows only,
+        `_kv_first`) computes only those output columns."""
         if isinstance(hidden_states, tuple):
             e4m3_apply = getattr(self.qkv_proj.quant_method, "apply_e4m3_rows", None)
             if e4m3_apply is None:
@@ -546,9 +580,55 @@ class MiniMaxM3SparseAttention(nn.Module):
                 qkv, _ = self.qkv_proj((q8.float() * row_scale).to(torch.bfloat16))
                 return qkv
             # qkv_proj is bias-free and keeps the linear's forward = apply.
-            return e4m3_apply(self.qkv_proj, *hidden_states)
+            if cols is None:
+                return e4m3_apply(self.qkv_proj, *hidden_states)
+            return e4m3_apply(self.qkv_proj, *hidden_states, cols=cols)
         qkv, _ = self.qkv_proj(hidden_states)
         return qkv
+
+    def _kv_first(self, hidden_states: object) -> bool:
+        """Whether this call projects the KV columns before the query ones
+        (`_kv_first_heads`): an SP step's e4m3 rows (or their row pieces) of
+        a `kv_first_step` into an e4m3 qkv_proj on a DCP path, so its group
+        KV all-gather can start before the query heads are computed."""
+        pieces = hidden_states if isinstance(hidden_states, list) else [hidden_states]
+        hidden_states = pieces[0]
+        return (
+            self.dcp_size > 1
+            and isinstance(hidden_states, tuple)
+            and kv_first_step(len(pieces) * hidden_states[0].shape[0])
+            and getattr(self.qkv_proj.quant_method, "apply_e4m3_rows", None) is not None
+            and self.qkv_proj.weight.dtype == torch.float8_e4m3fn
+        )
+
+    def _kv_first_heads(
+        self, positions: torch.Tensor, hidden_states: tuple | list
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`norm_rope_heads` of qkv_proj's output, computed as two products:
+        the KV columns ``[k | v | index_q | index_k]`` and their norm + rope
+        first, then the query columns. Nothing of the KV heads waits for
+        the queries, so the group KV all-gather can run under the query
+        product (per element the same bits as one product)."""
+        pieces = hidden_states if isinstance(hidden_states, list) else [hidden_states]
+
+        def project(cols: slice) -> torch.Tensor:
+            out = [self._qkv(p, cols) for p in pieces]
+            return out[0] if len(out) == 1 else _step_rows(out)
+
+        kv = project(slice(self.q_size, None))
+        cos_sin, weight = norm_rope_inputs(
+            kv,
+            positions,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
+            self.rotary_emb,
+            getattr(self, norm_hoist.QK_TABLE, None),
+        )
+        k, v, index_q, index_k = self.norm_rope_kv_op(kv, cos_sin, weight)
+        q = self.norm_rope_q_op(project(slice(None, self.q_size)), cos_sin, weight)
+        return q, k, v, index_q, index_k
 
     def forward(
         self,
@@ -568,24 +648,27 @@ class MiniMaxM3SparseAttention(nn.Module):
         ``project=False`` returns this rank's heads before o_proj. ``qkv``
         (with hidden_states None) is qkv_proj's output, already computed
         (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
-        if qkv is None and isinstance(hidden_states, list):
-            # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
-            # project each as it lands, then put the rows in step order.
-            qkv = _step_rows([self._qkv(p) for p in hidden_states])
-        elif qkv is None:
-            qkv = self._qkv(hidden_states)
-        q, k, v, index_q, index_k = norm_rope_heads(
-            qkv,
-            positions,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
-            self.rotary_emb,
-            self.norm_rope_op,
-            getattr(self, norm_hoist.QK_TABLE, None),
-        )
-        num_tokens = qkv.shape[0]
+        if qkv is None and self._kv_first(hidden_states):
+            q, k, v, index_q, index_k = self._kv_first_heads(positions, hidden_states)
+        else:
+            if qkv is None and isinstance(hidden_states, list):
+                # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
+                # project each as it lands, then put the rows in step order.
+                qkv = _step_rows([self._qkv(p) for p in hidden_states])
+            elif qkv is None:
+                qkv = self._qkv(hidden_states)
+            q, k, v, index_q, index_k = norm_rope_heads(
+                qkv,
+                positions,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
+                self.rotary_emb,
+                self.norm_rope_op,
+                getattr(self, norm_hoist.QK_TABLE, None),
+            )
+        num_tokens = k.shape[0]
         if not self.q_head_major:
             q = q.view(num_tokens, self.num_heads, self.head_dim)
         metadata = get_forward_context().attn_metadata
