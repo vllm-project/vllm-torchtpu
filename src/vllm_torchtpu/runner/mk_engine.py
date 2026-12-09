@@ -1194,9 +1194,30 @@ class MkEngine:
                 ),
             )
 
+    def _hbm_phase(self, phase: str) -> None:
+        """Logs the allocator's bytes and peaks over the compose phase that
+        ends here (TPU_HBM_ACCOUNT), then restarts the peaks.
+
+        The first phase, "stock_warm", holds the peaks since the worker's
+        kv_post snapshot: the runner's stock compiles and warm-ups. With the
+        peaks restarted here, the worker's "ready" snapshot holds only the
+        zero page and what follows it."""
+        from vllm_torchtpu.worker import hbm_account
+
+        if not hbm_account.enabled():
+            return
+        s = hbm_account.allocator_stats()
+        self.warm.setdefault("hbm_phases", {})[phase] = s
+        logger.info(
+            "MK_HBM_PHASE %s", json.dumps({"rank": self.rank, "phase": phase, **s})
+        )
+        hbm_account.reset_peaks()
+
     def _compose(self, runner: Any, t0: float) -> None:
         """Binds, builds, compiles and replays every bucket's program."""
+        self._hbm_phase("stock_warm")
         why = self._bind(runner)
+        self._hbm_phase("bind")
         # Admission must be alike on every rank: one rank declining a step the
         # others run would leave them waiting in its collectives.
         if not _all_ranks(why is None):
@@ -1209,6 +1230,7 @@ class MkEngine:
             return
         for rows in self.rows:
             self.steps[rows] = self._build(runner, rows)
+        self._hbm_phase("build")
         g0 = _xla_entries()
         for rows in self.rows:
             t1 = time.monotonic()
@@ -1220,9 +1242,11 @@ class MkEngine:
                 time.monotonic() - t1,
             )
         g1 = _xla_entries()
+        self._hbm_phase("compile_warm")
         for rows in self.rows:
             self._dummy(runner, rows)
         g2 = _xla_entries()
+        self._hbm_phase("replay")
         # The pools' zero page (MT.NULL_PAGE), the last act of warmup: every
         # dummy run of any kind is behind it (the runner's stock warmups and
         # this one's, all over zero block tables, so on block 0; this warmup is
