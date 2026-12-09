@@ -1959,7 +1959,11 @@ class CutOp(ProgramOp):
             pools[li] = d
         self.pools = pools
         cpu_t0 = time.monotonic()
+        # (what `_weights` leaves beside the laid weights: the digests before
+        # upload, and each laid array's shape, dtype and bytes digest for the
+        # bind's digest; empty where it lays none)
         self._weights_host: dict[str, int] = {}
+        self._weights_digest: dict[str, tuple] = {}
         weights = self._weights(sv, rank, shared)
         self.info["weights_s"] = round(time.monotonic() - cpu_t0, 1)
         weights_host = self._weights_host
@@ -2168,7 +2172,7 @@ class CutOp(ProgramOp):
         feed_digest(
             self._bind_h,
             [
-                self.info["export_key"],
+                self.composed.export_key,
                 self.stage_slabs,
                 self.exit,
                 self.pair,
@@ -2190,7 +2194,7 @@ class CutOp(ProgramOp):
                 dict(
                     rank=rank,
                     rows=int(self.spec["rows"]),
-                    export_key=self.info["export_key"],
+                    export_key=self.composed.export_key,
                     **self.info["compose"],
                 )
             ),

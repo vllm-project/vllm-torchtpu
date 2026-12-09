@@ -150,6 +150,21 @@ def test_an_entry_loads_to_the_same_answers_without_its_functions(tree):
     assert back.np is np
 
 
+def test_the_builds_export_key_reaches_the_record_from_an_entry_or_not(tree):
+    root, store, cfg = tree
+    sv, fresh = _compose(root, store, cfg)
+    assert fresh.export_key is None
+    fresh.save(sv, "c" * 24)
+    assert fresh.export_key == "c" * 24 and "bytes in" in fresh.saved
+    _store(store, "c" * 24)
+    back, cached = _compose(
+        root, store, cfg, builder=lambda: pytest.fail("composed again")
+    )
+    assert cached.source == "cached" and cached.export_key is None
+    cached.save(back, "c" * 24)
+    assert cached.export_key == "c" * 24 and cached.saved == ""
+
+
 def test_an_entry_is_not_taken_without_its_stored_export_or_under_another_key(tree):
     root, store, cfg = tree
     sv, got = _compose(root, store, cfg)
