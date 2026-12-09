@@ -4785,7 +4785,7 @@ def test_warmup_logs_one_identity_line_a_rank(monkeypatch, tmp_path):
     [
         (None, False, "ready"),
         ("rank 3 declined", False, "unbound: rank 3 declined"),
-        (None, True, "raised"),
+        (None, True, "raised: RuntimeError: bind"),
     ],
     ids=["ready", "unbound", "raised"],
 )
@@ -4805,10 +4805,14 @@ def test_the_compose_logs_its_start_and_end(monkeypatch, unbound, fails, want):
     monkeypatch.setattr(
         mk_engine,
         "logger",
-        types.SimpleNamespace(info=lambda fmt, *a: lines.append(fmt % a)),
+        types.SimpleNamespace(
+            info=lambda fmt, *a: lines.append(fmt % a),
+            exception=lambda fmt, *a: lines.append("EXC " + fmt % a),
+        ),
     )
     with pytest.raises(RuntimeError) if fails else contextlib.nullcontext():
         eng.warmup(None)
+    assert ("EXC MK_COMPOSE raised (rank 2)" in lines) == fails
     recs = [
         json.loads(ln.split(" ", 1)[1]) for ln in lines if ln.startswith("MK_COMPOSE ")
     ]
