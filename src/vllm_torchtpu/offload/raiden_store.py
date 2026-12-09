@@ -742,6 +742,7 @@ class RaidenOffloadingManager(OffloadingManager):
         }
         self._pool_skip: dict[OffloadKey, int] = {}
         self._pool_tick = 0
+        self._pool_serial = os.environ.get("VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL", "1") != "0"
         if (
             global_registry_address
             and kv_pool_group
@@ -1428,6 +1429,10 @@ class RaidenOffloadingManager(OffloadingManager):
         """Launches remote saves of the oldest held keys so the free host
         keys stay above the low-water mark. Keys already being demoted count
         as freed. Returns how many keys were launched."""
+        if self._pool_key_left and self._pool_serial:
+            # One remote write per destination at a time: the destination
+            # declines a new offer while an earlier one is still landing.
+            return 0
         low = int(self._capacity_keys * self._pool_low)
         want = low - self._pool_free_keys(incoming) - len(self._pool_key_left)
         if want <= 0:
@@ -1474,9 +1479,11 @@ class RaidenOffloadingManager(OffloadingManager):
         launched = ready if self._pool_save(ready) else []
         if not launched:
             self._pool_counts["launch_fail"] += 1
-            for key in ready:
+            for key in ready if not self._pool_serial else ready[:1]:
                 if self._pool_save([key]):
                     launched.append(key)
+                    if self._pool_serial:
+                        break
                 else:
                     self._pool_skip[key] = self._pool_tick + 64
                     self._pool_counts["key_fail"] += 1
