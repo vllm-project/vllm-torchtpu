@@ -52,7 +52,8 @@ from __future__ import annotations
 import hashlib
 import inspect
 import time
-from typing import Any
+from collections.abc import Callable, Collection, Sequence
+from typing import Protocol, TypedDict, TypeVar, cast
 
 import numpy as np
 import torch
@@ -75,7 +76,98 @@ MAX_MISMATCH_LOGS = 20
 # them (with the VLLM_TPU_INBUILD hook in the collector).
 COLLECTOR_SHA256 = "8ea280ab0e575e82819a1bdb5dfc824d948d1fe74d1718a77978a409b117b4f2"
 
-_S: dict[str, Any] = {
+_T = TypeVar("_T")
+_RawBuffers = Sequence[torch.Tensor]
+_CopyPlanEntry = tuple[int, _RawBuffers]
+_HostCall = tuple[str, tuple[np.ndarray, ...], _RawBuffers | None, int | None]
+
+
+class _State(TypedDict):
+    steps: int
+    crossings: int
+    build_ns: int
+    stock_ns: int
+    checks: int
+    mismatches: int
+    mismatch_logs: int
+    engaged: bool
+    rank: int | None
+
+
+class _BlockTableEntry(Protocol):
+    def get_cpu_tensor(self) -> torch.Tensor: ...
+
+
+class _InputBatchLike(Protocol):
+    req_ids: Sequence[str]
+    block_table: Sequence[_BlockTableEntry]
+
+
+class _RunnerLike(Protocol):
+    _mamba_copy_plan: Sequence[_CopyPlanEntry]
+    _mamba_offset_seeded: set[str]
+    input_batch: _InputBatchLike
+    _pool_block_split: int
+    _mamba_ckpt_window: int
+    mamba_slot_read_offsets: torch.Tensor | None
+    _pending_mamba_state_copies: list[
+        tuple[_RawBuffers | None, torch.Tensor, torch.Tensor]
+    ]
+
+    def _bucket_len(self, n: int) -> int: ...
+
+    def _pad_to_bucket(self, items: list[_T], pad: _T = ...) -> list[_T]: ...
+
+
+class _Qwen38RunnerCls(Protocol):
+    @property
+    def _collect_mamba_state_seed_copies(self) -> Callable[..., object]: ...
+    @property
+    def _spec_seed_copies(self) -> Callable[..., object]: ...
+
+
+class _TPUModelRunnerCls(Protocol):
+    @property
+    def _pad_to_bucket(self) -> Callable[..., object]: ...
+
+    @staticmethod
+    def _bucket_len(n: int) -> int: ...
+
+
+class _RunnerModule(Protocol):
+    @property
+    def Qwen38Runner(self) -> _Qwen38RunnerCls: ...
+    @property
+    def TPUModelRunner(self) -> _TPUModelRunnerCls: ...
+    @property
+    def stage_h2d_upload(
+        self,
+    ) -> Callable[[_RunnerLike, torch.Tensor], torch.Tensor]: ...
+    @property
+    def _rollback_offsets_migrate(
+        self,
+    ) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], object]: ...
+    @property
+    def _rollback_offsets_seed(
+        self,
+    ) -> Callable[[torch.Tensor, torch.Tensor], object]: ...
+    @property
+    def _spec_seed_rows_compiled(
+        self,
+    ) -> Callable[
+        [torch.Tensor, torch.Tensor, int, int | None],
+        tuple[torch.Tensor, torch.Tensor],
+    ]: ...
+    @property
+    def _spec_seed_rows_impl(
+        self,
+    ) -> Callable[
+        [torch.Tensor, torch.Tensor, int, int | None],
+        tuple[torch.Tensor, torch.Tensor],
+    ]: ...
+
+
+_S: _State = {
     "steps": 0,
     "crossings": 0,
     "build_ns": 0,
@@ -86,18 +178,18 @@ _S: dict[str, Any] = {
     "engaged": False,
     "rank": None,
 }
-_RM: list[Any] = []
+_RM: list[_RunnerModule] = []
 
 
-def _runner_module():
+def _runner_module() -> _RunnerModule:
     if not _RM:
         from vllm_torchtpu.models.qwen4_exp.experimental.runner import runner
 
-        _RM.append(runner)
+        _RM.append(cast(_RunnerModule, runner))
     return _RM[0]
 
 
-def source_sha256(*fns) -> str:
+def source_sha256(*fns: Callable[..., object]) -> str:
     h = hashlib.sha256()
     for fn in fns:
         src = inspect.getsource(inspect.unwrap(fn))
@@ -140,7 +232,13 @@ class Plan:
 
     __slots__ = ("log_src", "log_dst", "spec_dsts", "spec")
 
-    def __init__(self, log_src, log_dst, spec_dsts, spec):
+    def __init__(
+        self,
+        log_src: np.ndarray,
+        log_dst: np.ndarray,
+        spec_dsts: np.ndarray,
+        spec: list[tuple[_RawBuffers, np.ndarray]],
+    ) -> None:
         # int64 [n]: window-log groups' old-owner sources, migrated to log_dst
         self.log_src = log_src
         self.log_dst = log_dst  # int64 [n]
@@ -168,12 +266,14 @@ class _Views:
         "nkeys",
     )
 
-    def __init__(self, plan, log_gids):
+    def __init__(
+        self, plan: Sequence[_CopyPlanEntry], log_gids: Collection[int]
+    ) -> None:
         self.plan = plan
         self.log_gids = log_gids
         n = len(plan)
-        self.tensors: list[Any] = [None] * n
-        self.flat: list[Any] = [None] * n
+        self.tensors: list[torch.Tensor | None] = [None] * n
+        self.flat: list[np.ndarray | None] = [None] * n
         self.width = np.zeros(n, dtype=np.int64)
         self.same_width = False
         self.is_log = np.array([gid in log_gids for gid, _raws in plan], dtype=bool)
@@ -187,7 +287,7 @@ class _Views:
         )
         self.nkeys = len(first)
 
-    def refresh(self, tables) -> None:
+    def refresh(self, tables: Sequence[_BlockTableEntry]) -> None:
         changed = False
         for i, (gid, _raws) in enumerate(self.plan):
             t = tables[gid].get_cpu_tensor()
@@ -206,11 +306,11 @@ class _Views:
 _VIEWS: list[_Views] = []
 
 
-def _log_gids(runner):
+def _log_gids(runner: _RunnerLike) -> Collection[int]:
     return getattr(runner, "_mamba_window_log_gids", ())
 
 
-def _views(runner) -> _Views:
+def _views(runner: _RunnerLike) -> _Views:
     plan = runner._mamba_copy_plan
     log_gids = _log_gids(runner)
     if not _VIEWS or _VIEWS[0].plan is not plan or _VIEWS[0].log_gids is not log_gids:
@@ -220,7 +320,9 @@ def _views(runner) -> _Views:
     return v
 
 
-def build(runner, crossings: list[tuple[int, int, int]], window: int) -> Plan:
+def build(
+    runner: _RunnerLike, crossings: list[tuple[int, int, int]], window: int
+) -> Plan:
     """Plans ``crossings`` ((row, prev, curr) a request) with numpy over all groups."""
     c = np.asarray(crossings, dtype=np.int64).reshape(-1, 3)
     rows, prevs, currs = c[:, 0], c[:, 1], c[:, 2]
@@ -257,9 +359,11 @@ def build(runner, crossings: list[tuple[int, int, int]], window: int) -> Plan:
                     (rows[:, None] * width + np.minimum(cols, width - 1)).reshape(-1),
                 ]
             )
+        flat_i = v.flat[i]
+        assert flat_i is not None
         if gathered is None:
-            gathered = np.empty((ng, len(idx)), dtype=v.flat[i].dtype)
-        np.take(v.flat[i], idx, out=gathered[i])
+            gathered = np.empty((ng, len(idx)), dtype=flat_i.dtype)
+        np.take(flat_i, idx, out=gathered[i])
     assert gathered is not None
     g64 = gathered.astype(np.int64)
     src = g64[:, :k]
@@ -303,15 +407,15 @@ def _padded(values: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
-def _rows_shape(bucket, num_rows: int, split: int) -> tuple[int, int]:
+def _rows_shape(
+    bucket: Callable[[int], int], num_rows: int, split: int
+) -> tuple[int, int]:
     """`_spec_seed_copies`' (in_len, out_len) for ``num_rows`` packed rows."""
     out_len = bucket(num_rows * split)
     return (out_len + split - 1) // split, out_len
 
 
-def host_calls(
-    plan: Plan, window: int, split: int
-) -> list[tuple[str, tuple[np.ndarray, ...], Any, int | None]]:
+def host_calls(plan: Plan, window: int, split: int) -> list[_HostCall]:
     """Lists the collector tail's device calls of ``plan`` with host operands.
 
     In the collector's order and bucket shapes: ("migrate", (src, dst), None, None),
@@ -319,7 +423,7 @@ def host_calls(
     pool-buffer set.
     """
     bucket = _runner_module().TPUModelRunner._bucket_len
-    calls: list[tuple[str, tuple[np.ndarray, ...], Any, int | None]] = []
+    calls: list[_HostCall] = []
     if len(plan.log_src):
         n = bucket(len(plan.log_src))
         calls.append(
@@ -349,11 +453,13 @@ def host_calls(
     return calls
 
 
-def _stock_calls(runner, crossings: list[tuple[int, int, int]], window: int) -> list:
+def _stock_calls(
+    runner: _RunnerLike, crossings: list[tuple[int, int, int]], window: int
+) -> list[_HostCall]:
     """Runs the collector's loop and tail (speculative path) up to the host operands."""
     req_ids = runner.input_batch.req_ids
     log_gids = _log_gids(runner)
-    per_raw_spec: dict[tuple[int, ...], tuple[list, list[list[int]]]] = {}
+    per_raw_spec: dict[tuple[int, ...], tuple[_RawBuffers, list[list[int]]]] = {}
     spec_dsts: list[int] = []
     log_offset_pairs: list[tuple[int, int]] = []
     for gid, raws in runner._mamba_copy_plan:
@@ -388,7 +494,7 @@ def _stock_calls(runner, crossings: list[tuple[int, int, int]], window: int) -> 
             continue
         key = tuple(id(raw) for raw in raws)
         per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
-    calls: list[tuple[str, tuple[np.ndarray, ...], Any, int | None]] = []
+    calls: list[_HostCall] = []
     if log_offset_pairs:
         log_offset_pairs = runner._pad_to_bucket(log_offset_pairs, pad=(0, 0))
         src_t = torch.tensor([s for s, _ in log_offset_pairs], dtype=torch.long)
@@ -407,7 +513,7 @@ def _stock_calls(runner, crossings: list[tuple[int, int, int]], window: int) -> 
     return calls
 
 
-def calls_equal(a: list, b: list) -> bool:
+def calls_equal(a: list[_HostCall], b: list[_HostCall]) -> bool:
     """Compares call names, order, operand dtypes, shapes, values, pool buffers and
     output lengths."""
     if len(a) != len(b):
@@ -420,20 +526,22 @@ def calls_equal(a: list, b: list) -> bool:
                 return False
         if (ra is None) != (rb is None):
             return False
-        if ra is not None and (
-            len(ra) != len(rb) or any(p is not q for p, q in zip(ra, rb))
+        if (
+            ra is not None
+            and rb is not None
+            and (len(ra) != len(rb) or any(p is not q for p, q in zip(ra, rb)))
         ):
             return False
     return True
 
 
-def describe_calls(calls: list) -> str:
+def describe_calls(calls: list[_HostCall]) -> str:
     return " ".join(
         f"{name}{[x.tolist() for x in ops]}" for name, ops, _raws, _n in calls
     )
 
 
-def dispatch(runner, calls: list) -> None:
+def dispatch(runner: _RunnerLike, calls: list[_HostCall]) -> None:
     """Uploads each call's operands and makes the call, queueing the selected copies."""
     rm = _runner_module()
     offsets = runner.mamba_slot_read_offsets
@@ -458,17 +566,19 @@ def dispatch(runner, calls: list) -> None:
 
 
 def _rank() -> int:
-    if _S["rank"] is None:
+    rank = _S["rank"]
+    if rank is None:
         try:
             from vllm.distributed import parallel_state
 
-            _S["rank"] = int(parallel_state.get_tensor_model_parallel_rank())
+            rank = int(parallel_state.get_tensor_model_parallel_rank())
         except Exception:
-            _S["rank"] = -1
-    return _S["rank"]
+            rank = -1
+        _S["rank"] = rank
+    return rank
 
 
-def stage(runner, crossings: list[tuple[int, int, int]]) -> bool:
+def stage(runner: _RunnerLike, crossings: list[tuple[int, int, int]]) -> bool:
     """Stages the crossings' seed copies, or returns False off the checkpoint path."""
     window = runner._mamba_ckpt_window
     if runner.mamba_slot_read_offsets is None or window <= 1:

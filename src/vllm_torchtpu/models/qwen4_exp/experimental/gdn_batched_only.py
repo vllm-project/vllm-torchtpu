@@ -23,16 +23,34 @@ every compile key unchanged, and off, the pooled GDN call is the same as
 without the knob.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Protocol
+
 from . import envs
 
 ENV = "VLLM_TPU_GDN_DECODE_BATCHED_ONLY"
+
+
+class _InputBatchLike(Protocol):
+    num_reqs: int
+    req_ids: Sequence[str]
+
+
+class _SchedulerOutputLike(Protocol):
+    num_scheduled_tokens: Mapping[str, int]
 
 
 def enabled() -> bool:
     return envs.env_strict_bool(ENV)()
 
 
-def check_step(input_batch, scheduler_output, num_windowed_reqs: int) -> None:
+def check_step(
+    input_batch: _InputBatchLike,
+    scheduler_output: _SchedulerOutputLike,
+    num_windowed_reqs: int,
+) -> None:
     """Rejects a step the BATCHED kernel alone cannot compute.
 
     ``input_batch`` is ordered [decode][verify][prefill/mixed] and its first

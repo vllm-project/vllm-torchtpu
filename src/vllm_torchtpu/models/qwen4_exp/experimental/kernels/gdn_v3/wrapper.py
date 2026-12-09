@@ -834,14 +834,20 @@ LEAN_GLUE_PIECES = ("no_ckpt", "zero_fill", "ba_packed")
 # VLLM_TPU_QSA_SELECTED_SELECTS (kernels/qsa_glue_keys.py).
 ROWS_GLUE_ENV = "VLLM_TPU_DECODE_ROWS_GLUE"
 # Padded row counts traced with the one-concatenate gate operand (log once each).
-_GATE_GLUE_TRACED: set = set()
+_GATE_GLUE_TRACED: set[int] = set()
 
 
 def rows_glue() -> bool:
     return envs.env_strict_bool(ROWS_GLUE_ENV)()
 
 
-def pack_gate_inputs(b, a, batch_padding_size, num_v_padding_size, padded_batch_size):
+def pack_gate_inputs(
+    b: jax.Array,
+    a: jax.Array,
+    batch_padding_size: int,
+    num_v_padding_size: int,
+    padded_batch_size: int,
+) -> jax.Array:
     """Builds GDN's packed gate operand ``[padded_batch_size, 1, 2 * width]``.
 
     Each row holds b's lanes then a's, both padded to the lane multiple, and

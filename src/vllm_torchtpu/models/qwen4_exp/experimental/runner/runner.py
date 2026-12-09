@@ -4499,6 +4499,7 @@ class Qwen38Runner(TPUModelRunner):
         if on is None:
             on = self._gdn_batched_only_on = gdn_batched_only.enabled()
         return on
+
     def _pd_consumer_defer(self) -> bool:
         """VLLM_TPU_PD_CONSUMER_DEFER engaged on this runner
         (runner/consumer_defer.py). Decided once, at the first step that asks,

@@ -19,14 +19,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.request import RequestStatus
-
 from tests.distributed.test_tpu_connector import (
     _make_raiden_scheduler,
     _scheduler_output,
 )
 from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_pd import cache_groups
+from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.request import RequestStatus
+
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _Stage3TransferGroup
 from vllm_torchtpu.models.qwen4_exp.experimental.pd import (

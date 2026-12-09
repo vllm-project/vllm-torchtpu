@@ -26,7 +26,10 @@ from typing import Any
 
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
+    KVConnectorWorkerMetadata,
+)
 from vllm.distributed.parallel_state import get_ep_group, get_pp_group, get_tp_group
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
@@ -73,7 +76,7 @@ except ImportError:
             return False
 
         @staticmethod
-        def reserved(req_meta) -> None:
+        def reserved(req_meta: object) -> None:
             return None
 
     kvl_inwait = _NoOpKvlInwait  # type: ignore[assignment]
@@ -559,7 +562,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             self._landed_on_all_ranks, self._failed_on_some_rank = carried, []
         return meta
 
-    def build_connector_worker_meta(self):
+    def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         """QWEN4_EXP_PD_LOCAL_ADMISSION: this rank's pass digests since its last
         reply."""
         worker = self.connector_worker
@@ -838,7 +841,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             )
         return sending, recving
 
-    def _poll_finished(self, engine) -> None:
+    def _poll_finished(self, engine: object) -> None:
         if (
             kvl_inwait.ACTIVE
             and kvl_inwait.poll_skipped()
@@ -1068,7 +1071,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
 
     # --- QWEN4_EXP_PD_LOCAL_ADMISSION (admit_local.py) -----------------------
 
-    def _engage_local_admission(self, staging) -> None:
+    def _engage_local_admission(self, staging: admit_local._StagingLike) -> None:
         """Engine start, every rank of a staged consumer: refuses a
         configuration that releases at a rank's own time or keeps a collective,
         else engages."""
@@ -1095,7 +1098,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
     def _stage3_local_admission(self) -> bool:
         return bool(self.__dict__.get("_admit_local"))
 
-    def _stage3_local_pass_done(self, admission) -> None:
+    def _stage3_local_pass_done(self, admission: object) -> None:
         self._admit_pass += 1
         staging = self._staging
         read = None
@@ -1132,7 +1135,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         rank = int(self.tp_rank)
         return {p: {rank: pair} for p, pair in held.items()}
 
-    def _admit_drop(self, destination_req_id, uuid: int) -> None:
+    def _admit_drop(self, destination_req_id: str, uuid: int) -> None:
         """Holds a load's pages after a failed terminal at this rank's own time.
 
         The pages stay reserved until the engine names the load. Idempotent;
@@ -1268,6 +1271,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             draft_cached = staging.__dict__.setdefault("draft_cached", {})
             draft_cached.clear()
             draft_cached.update(saved[4])
+
     def _stage3_finish_destination(self, destination_req_id, ok) -> None:
         staging = getattr(self, "_staging", None)
         if staging is None:

@@ -45,8 +45,11 @@ model-owned staging (``pd_staging.StagedConsumer``); a no-op on a producer:
 from __future__ import annotations
 
 import zlib
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Protocol
 
 import numpy as np
+import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
 
 from vllm_torchtpu import envs as shared_envs  # experimental-env-read: shared
@@ -59,6 +62,39 @@ ANCHOR_EVERY = 256
 # The free-map digest's per-page keys; the same on every rank.
 _FREE_KEY_SEED = 0x51A6ED
 
+_PagesByOwner = Mapping[object, Sequence[int]]
+
+
+class _StagingLike(Protocol):
+    free: torch.Tensor
+    reservations: Mapping[object, _PagesByOwner]
+    _take_pages: Callable[[object, object, object, object], _PagesByOwner | None]
+    _mark_free: Callable[[Iterable[int] | np.ndarray], object]
+    reserve: Callable[..., bool]
+    release: Callable[[object], object]
+
+    def quarantined_pages(self) -> int: ...
+
+
+class _WorkerLike(Protocol):
+    _staging: _StagingLike
+    _admit_to_drop: Sequence[object]
+    _pending_repacks: Mapping[object, object]
+    _stage3_submitted_loads: Mapping[object, object]
+    _stage3_destination_waits: Mapping[object, object]
+    _stage3_tp_submits: Mapping[object, object]
+    tp_rank: int
+    _admit_pass: int
+    _admit_drops: int
+
+
+class _ParallelConfigLike(Protocol):
+    tensor_parallel_size: int | None
+
+
+class _VllmConfigLike(Protocol):
+    parallel_config: _ParallelConfigLike
+
 
 def enabled() -> bool:
     return bool(
@@ -66,7 +102,7 @@ def enabled() -> bool:
     )
 
 
-def refusals(worker) -> list[str]:
+def refusals(worker: _WorkerLike) -> list[str]:
     """Why the switch cannot run with this configuration (empty: it can).
 
     Every listed mode releases at a rank's own time, keeps a per-load
@@ -94,13 +130,13 @@ def refusals(worker) -> list[str]:
     return why
 
 
-def _take_array(pages) -> np.ndarray:
+def _take_array(pages: _PagesByOwner) -> np.ndarray:
     return np.asarray(
         [p for owner_pages in pages.values() for p in owner_pages], dtype=np.int64
     )
 
 
-def track_free_map(staging) -> None:
+def track_free_map(staging: _StagingLike) -> None:
     """Keeps a running 64-bit digest of ``staging``'s free map and a CRC per
     reservation.
 
@@ -115,11 +151,14 @@ def track_free_map(staging) -> None:
     st = staging.__dict__
     if st.get("_free_keys") is not None:
         return
-    st["_take_crcs"] = {}
+    take_crcs: dict[object, int | None] = {}
+    st["_take_crcs"] = take_crcs
     take_pages, mark_free = staging._take_pages, staging._mark_free
     reserve, release = staging.reserve, staging.release
 
-    def _take_pages(free, owners, counts, reduced_free):
+    def _take_pages(
+        free: object, owners: object, counts: object, reduced_free: object
+    ) -> _PagesByOwner | None:
         pages = take_pages(free, owners, counts, reduced_free)
         if pages is not None:
             take = _take_array(pages)
@@ -131,14 +170,14 @@ def track_free_map(staging) -> None:
             st["_last_take_crc"] = zlib.crc32(np.ascontiguousarray(take).tobytes())
         return pages
 
-    def _mark_free(pages):
+    def _mark_free(pages: Iterable[int] | np.ndarray) -> object:
         idx = np.asarray(pages, dtype=np.int64)
         changed = idx[staging.free.numpy()[idx] == 0]
         if len(changed):
             st["_free_hash"] ^= int(np.bitwise_xor.reduce(st["_free_keys"][changed]))
         return mark_free(pages)
 
-    def _reserve(uuid, *args, **kwargs):
+    def _reserve(uuid: object, *args: object, **kwargs: object) -> bool:
         new = uuid not in staging.reservations
         st.pop("_last_take_crc", None)
         ok = reserve(uuid, *args, **kwargs)
@@ -146,7 +185,7 @@ def track_free_map(staging) -> None:
             st["_take_crcs"][uuid] = st.pop("_last_take_crc", None)
         return ok
 
-    def _release(uuid):
+    def _release(uuid: object) -> object:
         crc = st["_take_crcs"].pop(uuid, None)
         quarantine = st.get("quarantine")
         before = len(quarantine) if quarantine is not None else 0
@@ -161,7 +200,7 @@ def track_free_map(staging) -> None:
     start_free_hash(staging)
 
 
-def start_free_hash(staging) -> None:
+def start_free_hash(staging: _StagingLike) -> None:
     """Reads the whole free map into the running digest."""
     st = staging.__dict__
     keys = st.get("_free_keys")
@@ -177,14 +216,18 @@ def start_free_hash(staging) -> None:
     st["_free_hash"] = full_free_hash(staging)
 
 
-def full_free_hash(staging) -> int:
+def full_free_hash(staging: _StagingLike) -> int:
     """The free-map digest read from the whole map (the running digest's
     anchor)."""
     keys = staging.__dict__["_free_keys"]
     return int(np.bitwise_xor.reduce(keys[staging.free.numpy() != 0]))
 
 
-def state_digest(staging, waits: dict, free_hash: int | None = None) -> int:
+def state_digest(
+    staging: _StagingLike,
+    waits: Mapping[object, tuple[object, float, *tuple[object, ...]]],
+    free_hash: int | None = None,
+) -> int:
     """CRC32 of the admission state a rank holds after a pass.
 
     The free map (``free_hash``, else its running digest, else its bytes),
@@ -232,7 +275,7 @@ class AdmitDigests(KVConnectorWorkerMetadata):
     def __bool__(self) -> bool:
         return bool(self.digests or self.drift)
 
-    def aggregate(self, other) -> AdmitDigests:
+    def aggregate(self, other: object) -> AdmitDigests:
         merged = {p: dict(r) for p, r in self.digests.items()}
         for p, ranks in getattr(other, "digests", {}).items():
             slot = merged.setdefault(p, {})
@@ -301,12 +344,12 @@ class DigestChecker:
                 )
 
 
-def world_size(vllm_config) -> int:
+def world_size(vllm_config: _VllmConfigLike) -> int:
     parallel = vllm_config.parallel_config
     return int(parallel.tensor_parallel_size or 1)
 
 
-def drained(worker) -> bool:
+def drained(worker: _WorkerLike) -> bool:
     """Whether no load holds admission state on this rank."""
     staging = worker._staging
     return not (
@@ -319,7 +362,7 @@ def drained(worker) -> bool:
     )
 
 
-def state_line(worker, why: str) -> str:
+def state_line(worker: _WorkerLike, why: str) -> str:
     staging = worker._staging
     return (
         f"q38 ADMIT-LOCAL state rank={int(worker.tp_rank)} why={why} "

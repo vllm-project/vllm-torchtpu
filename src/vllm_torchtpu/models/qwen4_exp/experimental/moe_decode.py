@@ -77,6 +77,7 @@ compares a signature across the EP group and raises on any mismatch.
 
 import functools
 import os
+from collections.abc import Sequence
 from typing import Any, cast
 
 import jax
@@ -719,7 +720,7 @@ def _mesh_device_ids(mesh) -> tuple[int, ...]:
     return tuple(int(unordered[e]) for e in _ep_mesh_order(unordered))
 
 
-def ar2d_partners(device_ids) -> tuple[tuple[int, int, int], ...]:
+def ar2d_partners(device_ids: Sequence[int]) -> tuple[tuple[int, int, int], ...]:
     """AR2D's partner device ids (mate, x, y) at each EP mesh index."""
     # kernel._ar2d_exchange pairs mesh index ``me`` with ``me ^ 1``, ``me ^ 2``
     # and ``me ^ 4``; ``device_ids`` are the global TPU device ids in mesh
@@ -728,7 +729,7 @@ def ar2d_partners(device_ids) -> tuple[tuple[int, int, int], ...]:
     return tuple((ids[me ^ 1], ids[me ^ 2], ids[me ^ 4]) for me in range(len(ids)))
 
 
-def ar2d_partner_problem(device_ids) -> str | None:
+def ar2d_partner_problem(device_ids: Sequence[int]) -> str | None:
     """Why AR2D's partners are not the chip mate and two ICI neighbours, or
     None when they are."""
     # Device ``d`` is core ``d % 2`` of chip ``d // 2``. Chip ``c`` of the

@@ -744,8 +744,10 @@ def test_engage_refuses_a_producer(fresh, monkeypatch):
     ao.attach(_engine(s))
     assert ao._state["engine"] is None
     assert lines == [
-        "ADMIT_OFF not engaged: not a KV consumer; "
-        "admissions run in schedule() as before"
+        (
+            "ADMIT_OFF not engaged: not a KV consumer; "
+            "admissions run in schedule() as before"
+        )
     ], lines
 
 
@@ -861,8 +863,10 @@ def test_engine_core_logs_the_engagement_line(fresh, monkeypatch):
     eng = object.__new__(EngineCoreProc)
     EngineCoreProc.__init__(eng)
     assert lines == [
-        "ADMIT_OFF engaged: remote-KV admissions run in the engine core's token wait "
-        "(up to 4 between schedules, after 2.0 ms; KV load pacing cap 0)"
+        (
+            "ADMIT_OFF engaged: remote-KV admissions run in the engine core's "
+            "token wait (up to 4 between schedules, after 2.0 ms; KV load pacing cap 0)"
+        )
     ], lines
     assert ao._state["engine"] is eng
 
