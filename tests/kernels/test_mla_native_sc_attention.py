@@ -1204,6 +1204,15 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             {"mixed_live_gather": True},
             {"mixed_live_gather": True, "mixed_live_widths": (256,)},
             {"mixed_live_gather": True, "mixed_live_widths": (128, 256)},
+            {"mixed_live_gather": True, "mixed_live_widths": (192, 256, 384)},
+            {"mixed_live_gather": True, "mixed_live_widths": (128, 192, 256, 384)},
+            {
+                "mixed_live_gather": True,
+                "mixed_live_widths": (192, 256, 384),
+                "mixed_body_levers": (
+                    sparse_mla.MIXED_BODY_DEFAULT + sparse_mla.MIXED_KERNEL_V2_LEVERS
+                ),
+            },
             # TPU_DCP_MLA_MIXED_BODY: each body lever alone and the default set.
             *(
                 {

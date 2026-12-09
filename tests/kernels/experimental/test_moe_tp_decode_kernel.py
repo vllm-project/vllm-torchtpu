@@ -75,8 +75,9 @@ BODY_CASE = (16, 7)
 # fast=True (TPU_MOE_TP_DECODE_FAST) on the plain-TP path (one ring item per
 # expert): bitwise against fast=False.
 FAST_CASES = ((16, 0), (16, 16), (32, 12))
-# A token count the kernel does not admit: the op body's psum path.
-CHAIN_ROWS = 128
+# A token count the kernel does not admit (above its largest ROW_BUCKETS
+# size, 192): the op body's psum path.
+CHAIN_ROWS = 256
 # (rows, n_valid) between two kernel sizes, through the op body with
 # TPU_MOE_TP_DECODE_PAD_ROWS: the kernel runs on the next size (32, 64). 48:36
 # is a batch-9 decode step (9 requests x 4 tokens) in a 48-token bucket.
@@ -95,6 +96,11 @@ TOLERANCE = dict(rel_l2=0.06, cos=0.998)
 # 0 to 5e-5 (a few elements one bf16 ulp apart); one scale per row of the
 # routed x instead of per 512 columns gives 0.19 on the outlier case.
 EXPECTED_REL_L2 = 1e-3
+# The base kernel against the references above 64 rows (the extended row
+# buckets): h = 1024, 32 experts at top-4, 4 ranks.
+FLAGS = dict(h=1024, e=32, i=128, fs=128, topk=4)
+FLAG_RANKS = 4
+FLAG_ROWS = (64, 96, 112, 128)
 
 
 def _tpu7x():
@@ -154,7 +160,7 @@ def test_expert_range_kernel_name(monkeypatch):
 
 @pytest.mark.parametrize(
     "rows, admitted",
-    [(16, True), (32, True), (64, True), (8, False), (48, False), (128, False)],
+    [(16, True), (32, True), (64, True), (128, True), (8, False), (48, False)],
 )
 def test_admits_the_decode_buckets_at_glm52_shapes(monkeypatch, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
@@ -414,6 +420,7 @@ def test_op_body_runs_the_kernel_with_n_valid_from_the_padding_mask(on_16_device
 def test_op_body_psums_the_usual_path_at_other_token_counts(on_16_devices_b):
     # The usual path is stubbed with ones on real rows: the psum over 16 ranks
     # gives exactly 16 there and 0 on padded rows.
+    assert CHAIN_ROWS not in kernel.ROW_BUCKETS
     assert on_16_devices_b["body_chain_exact"]
 
 
@@ -514,6 +521,7 @@ def test_expert_range_op_body_psums_the_ep_path(ep_on_16_devices):
     # body at 16 rows, against the same path at 16 rows.
     # (Padded rows are not zero on this path: the shared expert runs on them,
     # as in production; only the kernel zeroes them.)
+    assert CHAIN_ROWS not in kernel.ROW_BUCKETS
     case = ep_on_16_devices["body_chain"]
     assert case["ranks_identical"], case
     assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
@@ -521,6 +529,52 @@ def test_expert_range_op_body_psums_the_ep_path(ep_on_16_devices):
     case = ep_on_16_devices["body_kernel_vs_chain"]
     assert case["rel_l2_vs_chain"] <= TOLERANCE["rel_l2"], case
     assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
+
+
+def _run_flag_workers():
+    """The reference worker once per row count, in parallel processes on
+    FLAG_RANKS CPU devices each; their merged results."""
+    flags = os.environ.get("XLA_FLAGS", "")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={FLAG_RANKS}"
+        " --xla_allow_excess_precision=false",
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, __file__, "flags", str(rows)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for rows in FLAG_ROWS
+    ]
+    merged = {"reference": {}}
+    for proc in procs:
+        out, err = proc.communicate(timeout=3000)
+        lines = [ln for ln in out.splitlines() if ln.startswith("RESULT ")]
+        assert proc.returncode == 0 and lines, out[-3000:] + err[-3000:]
+        for key, value in json.loads(lines[-1][len("RESULT ") :]).items():
+            merged[key].update(value)
+    return merged
+
+
+@pytest.fixture(scope="module")
+def flags_on_4_devices():
+    return _run_flag_workers()
+
+
+@pytest.mark.parametrize("rows", FLAG_ROWS)
+def test_base_kernel_matches_the_references_at_flag_shapes(flags_on_4_devices, rows):
+    # The kernel the flags are compared against, at every flag row count:
+    # against the f32 reference and against _expected (its roundings).
+    case = flags_on_4_devices["reference"][str(rows)]
+    assert case["nan"] == 0, case
+    assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
+    assert case["cos"] >= TOLERANCE["cos"], case
+    assert case["expected_rel_l2"] <= EXPECTED_REL_L2, case
 
 
 # ---------------------------------------------------------------------------
@@ -1246,10 +1300,86 @@ def _ep_worker():
     print("RESULT " + json.dumps(result))
 
 
+def _flags_worker(rows):
+    """The base kernel against the references at one row count, on
+    FLAG_RANKS CPU devices (random routing, every row valid)."""
+    from jax._src.pallas.mosaic import tpu_info
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    pltpu.get_tpu_info = _tpu7x
+    tpu_info.get_tpu_info = _tpu7x
+    c, n = FLAGS, FLAG_RANKS
+    devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
+    assert len(devices) == n, devices
+    mesh = Mesh(np.asarray(devices), ("d",))
+    keys = jax.random.split(jax.random.key(3), n + 3)
+    ranks = [_rank_weights(keys[r], c) for r in range(n)]
+    stacked = [jnp.concatenate(ws, axis=0) for ws in zip(*ranks, strict=True)]
+    gate = jax.random.normal(keys[-1], (c["e"], c["h"])) / math.sqrt(c["h"])
+    rank_ids = jnp.arange(n, dtype=jnp.int32).reshape(n, 1)
+    specs = (P("d"), P("d"), P(), P(), P("d")) + (P("d"),) * 8
+
+    def body(x, scores, b, n_valid, rank, *weights):
+        return kernel.moe_tp_decode(
+            x,
+            scores,
+            b,
+            n_valid[0],
+            rank.reshape(()),
+            *weights,
+            routed_scale=ROUTED_SCALE,
+            topk=c["topk"],
+            n_ranks=n,
+            fast=True,
+        )
+
+    run = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+        )
+    )
+    x = jax.random.normal(keys[-3], (rows, c["h"])).astype(jnp.bfloat16)
+    rng = np.random.default_rng(0)
+    bias = jnp.asarray(rng.uniform(-0.05, 0.05, (c["e"],)).astype(np.float32))
+    scores = jax.nn.sigmoid(x.astype(jnp.float32) @ gate.T)
+    ops = (
+        jnp.tile(x, (n, 1)),
+        jnp.tile(scores, (n, 1)),
+        bias,
+        jnp.asarray([rows], jnp.int32),
+        rank_ids,
+        *stacked,
+    )
+    ops = [
+        jax.device_put(a, NamedSharding(mesh, sp))
+        for a, sp in zip(ops, specs, strict=True)
+    ]
+    base, _ = _interpret(run, *ops)
+    got = base.reshape(n, rows, c["h"])[0].astype(np.float64)
+    want = _reference(x, scores, bias, rows, ranks, c).astype(np.float64)
+    exp = _expected(x, scores, bias, rows, ranks, c).astype(np.float64)
+    result = {
+        "reference": {
+            str(rows): dict(
+                nan=int(np.isnan(got).sum()),
+                rel_l2=float(np.linalg.norm(got - want) / np.linalg.norm(want)),
+                cos=float(
+                    np.vdot(got, want) / (np.linalg.norm(got) * np.linalg.norm(want))
+                ),
+                expected_rel_l2=float(np.linalg.norm(got - exp) / np.linalg.norm(exp)),
+            )
+        }
+    }
+    print("RESULT " + json.dumps(result))
+
+
 if __name__ == "__main__":
     # Around everything: pallas_call reads the mode when it is built.
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
         if sys.argv[1:] == ["ep"]:
             _ep_worker()
+        elif sys.argv[1:2] == ["flags"]:
+            _flags_worker(int(sys.argv[2]))
         else:
             _worker(sys.argv[1])

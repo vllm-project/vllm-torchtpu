@@ -29,8 +29,10 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     BITS_NEG_INF,
+    bitmask_a2a_fits,
     rank_major_merge_fits,
     sparsecore_topk,
+    sparsecore_topk_dcp_bitmask,
     sparsecore_topk_dcp_merge,
 )
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk_dcp import sparsecore_topk_dcp
@@ -42,6 +44,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 )
 from vllm_torchtpu.kernels.experimental.small_collectives import (
     all_gather as small_collectives_all_gather,
+)
+from vllm_torchtpu.kernels.experimental.small_collectives import (
+    indexer_a2a as small_indexer_a2a,
 )
 
 try:
@@ -1462,7 +1467,6 @@ def _effective_row_lengths(
         "enable_early_exit",
         "kv_layout",
         "chunk_tokens",
-        "lane_gather_axis",
         "cp_size",
         "interleave_size",
         "return_scores",
@@ -1497,7 +1501,6 @@ def streamindex_topk(
     enable_early_exit: bool = False,
     kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_tokens: int | None = None,
-    lane_gather_axis: str | None = None,
     cp_size: int = 1,
     cp_rank: jax.Array | int = 0,
     interleave_size: int = 1,
@@ -1556,9 +1559,6 @@ def streamindex_topk(
         `max_num_tokens`, runs a single unpipelined pass. Defaults to None: the
         size that wins depends on the workload and the KV layout, so the caller
         picks it.
-      lane_gather_axis: all-gather each chunk's top-k over this mesh axis
-        instead of once at the end, and return every lane's rows, lane-major
-        (TPU_DCP_INDEXER_LANE_SPLIT_CHUNK_GATHER).
       cp_size: number of context-parallel ranks the compressed KV cache is sharded
         over. 1 (default) means no sharding and the whole CP path compiles away.
         When > 1, `cache_kv` / `page_indices` describe only this rank's shard, and
@@ -1729,6 +1729,24 @@ def streamindex_topk(
         _, page_size_per_kv_packing, kv_packing, _ = cache_kv.shape
         page_size = page_size_per_kv_packing * kv_packing
     pages_per_seq = page_indices.shape[0] // max_num_seqs
+
+    # On small packed decode buckets (T <= 8, e.g. c8) with local contexts up
+    # to 256k keys/rank (pages_per_seq <= 1024), 16 KV pages per block halves
+    # ring fill/drain latency versus 32 pages with bit-identical scores.
+    if (
+        decode_pack
+        and decode_ring > 0
+        and num_kv_pages_per_blocks[2] == 32
+        and q.shape[0] <= 8
+        and kv_layout == KVLayout.SEQ_ALONG_LANE
+        and page_size >= 256
+        and pages_per_seq <= 1024
+    ):
+        num_kv_pages_per_blocks = (
+            num_kv_pages_per_blocks[0],
+            num_kv_pages_per_blocks[1],
+            16,
+        )
 
     for bkv_p in num_kv_pages_per_blocks:
         bkv_sz = page_size * bkv_p
@@ -2091,7 +2109,6 @@ def streamindex_topk(
         passes = tuple((spec, _meta(spec)) for spec in _pass_specs(decode_batch_end))
         topk_idxs = []
         topk_scores_list = []
-        lane_parts = []
         tied = ()
         for m in range(num_chunks):
             # Group g holds chunk g's SparseCore top-k and chunk g+1's TensorCore
@@ -2190,21 +2207,11 @@ def streamindex_topk(
                     return_scores=False,
                 )
             topk_idxs.append(chunk_topk_idxs)
-            if lane_gather_axis is not None:
-                lane_parts.append(
-                    lax.all_gather(
-                        chunk_topk_idxs[:, :k], lane_gather_axis, axis=0, tiled=False
-                    )
-                )
 
-        extra = (tied,) if final_sc_tie else ()
-        if lane_gather_axis is not None:
-            # [chunk, lane, row, k] -> every lane's rows, lane-major.
-            out = jnp.stack(lane_parts).transpose(1, 0, 2, 3).reshape(-1, k)
-            return (out, *extra) if extra else out
         out = topk_idxs[0] if len(topk_idxs) == 1 else jnp.concatenate(topk_idxs)
         out = out[:max_num_tokens, :k]
 
+        extra = (tied,) if final_sc_tie else ()
         if cp_size == 1 and not return_scores:
             return (out, *extra) if extra else out
 
@@ -2243,8 +2250,6 @@ def streamindex_topk(
 
     if not enable_early_exit:
         return _common_path(None)
-    if lane_gather_axis is not None:
-        raise ValueError("lane_gather_axis needs enable_early_exit=False")
     if final_sc_tie:
         raise ValueError("final_sc_tie needs enable_early_exit=False")
     return jax.lax.cond(
@@ -2285,12 +2290,13 @@ SMALL_AG_MAX_TOKENS = 8
         "global_scheduling_group_id",
         "overlap_fn",
         "merge_overlap_fn",
+        "overlap_in_specs",
+        "merge_overlap_in_specs",
+        "overlap_out_specs",
         "overlap_pin_max_tokens",
         "flat_merge",
         "small_all_gather",
-        "lane_split",
-        "lane_local",
-        "chunk_gather",
+        "a2a_small_coll",
         "decode_pack",
         "decode_ring",
         "shared_meta",
@@ -2328,15 +2334,17 @@ def streamindex_topk_dcp(
     overlap_fn=None,
     overlap_args: tuple = (),
     merge_overlap_fn=None,
+    merge_overlap_args: tuple = (),
+    overlap_in_specs: tuple | None = None,
+    merge_overlap_in_specs: tuple | None = None,
+    overlap_out_specs: Any = None,
     overlap_pin_max_tokens: int | None = None,
     flat_merge: bool | None = None,
     small_all_gather: bool | None = None,
+    a2a_small_coll: bool | None = None,
     decode_pack: bool = False,
     decode_ring: int = 0,
     shared_meta: bool = False,
-    lane_split: bool = False,
-    lane_local: bool = False,
-    chunk_gather: bool = False,
 ) -> jax.Array | tuple[jax.Array, Any]:
     """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
 
@@ -2420,16 +2428,6 @@ def streamindex_topk_dcp(
       decode_pack: forwarded to `streamindex_topk`; see there. Same result.
       decode_ring: forwarded to `streamindex_topk`; see there. Same result.
       shared_meta: forwarded to `streamindex_topk`; see there. Same result.
-      lane_split: each lane (the mesh axis beside `dcp_axis_name`, whose ranks
-        hold replicas of the same shards) scores only its share of the tokens;
-        an all-gather over the lanes restores the token axis. Needs
-        `dcp_lane_ids` and the hist or all-to-all merge. Same result.
-      lane_local: with `lane_split`, skip the lane all-gather: each rank
-        returns only its lane's rows, `[padded_num_tokens / lanes, k]` local
-        (TPU_DCP_MLA_TOKEN_SPLIT).
-      chunk_gather: with `lane_split` and the hist merge, all-gather each
-        top-k chunk's rows over the lanes instead of once at the end
-        (TPU_DCP_INDEXER_LANE_SPLIT_CHUNK_GATHER).
       global_scheduling_group_id: XLA scheduling group of the cross-rank
         SparseCore merge (stage 2), which the layer's independent TensorCore
         work joins from outside this op (`TPU_IDX_TOPK_SCHED_GROUPS`). None =
@@ -2439,20 +2437,25 @@ def streamindex_topk_dcp(
         one element instead of an `all_to_all` of an iota. Same result.
       overlap_fn: optional TensorCore work, independent of the top-k, to run while the
         TensorCore would otherwise idle on the SparseCore calls.
-        `overlap_fn(*overlap_args)` (replicated args; result replicated) is pinned
-        between the local top-k's input scores and the candidate all-gather by
-        `optimization_barrier`s -- the only window it can then land in is the local
-        SparseCore call's. Only `overlap_args[0]` (the activation) goes through the
-        first barrier; the rest (weights) are passed as they are, since a barrier on a
-        parameter makes XLA copy it. `merge_overlap_fn(result)`, if given, is pinned the
-        same way between the all-gather and the merge's consumers, i.e. under the merge
-        call. The barriers only add ordering edges: the top-k and the work compute the
-        same values as apart. XLA scheduling groups (`_scheduling_group_id`) cannot do
-        this: `legalize-scheduling-annotations` strips groups that hold a SparseCore
-        kernel (it is not yet an async op there). With chunking or the a2a merge the
-        work runs unpinned.
-      overlap_args: tuple of replicated arrays `overlap_fn` takes.
+        `overlap_fn(*overlap_args)` is pinned between the local top-k's input
+        scores and the candidate exchange by `optimization_barrier`s -- the only
+        window it can then land in is the local SparseCore call's. Only
+        `overlap_args[0]` (the activation) goes through the first barrier; the
+        rest (weights) are passed as they are, since a barrier on a parameter
+        makes XLA copy it. `merge_overlap_fn(result, *merge_overlap_args)`, if
+        given, is pinned the same way between the candidate exchange and the
+        merge's consumers, i.e. under the merge call. The barriers only add
+        ordering edges: the top-k and the work compute the same values as apart.
+      overlap_args: tuple of arrays `overlap_fn` takes.
       merge_overlap_fn: see `overlap_fn`.
+      merge_overlap_args: optional extra arrays passed into `merge_overlap_fn`
+        through `shard_map` without passing through the local top-k barrier.
+      overlap_in_specs: optional `PartitionSpec`s for `overlap_args` (defaults
+        to replicated).
+      merge_overlap_in_specs: optional `PartitionSpec`s for `merge_overlap_args`
+        (defaults to replicated).
+      overlap_out_specs: optional `PartitionSpec` pytree for the second output
+        returned alongside `local_topk` (defaults to replicated).
       overlap_pin_max_tokens: pin only buckets of at most this many tokens
         (the decode buckets, whose TensorCore idles on the SparseCore calls);
         larger ones run the work unpinned. None pins every bucket.
@@ -2468,10 +2471,15 @@ def streamindex_topk_dcp(
         a mesh with a lane axis of size > 1 the torch bridge must pass
         `dcp_lane_ids`. None reads `TPU_DCP_INDEXER_SMALL_AG`. Same
         bytes, so the same result.
+      a2a_small_coll: with `a2a_merge` on eligible buckets
+        (`supports_indexer_score_all_to_all`), run both the score `all_to_all`
+        and the slot `all_gather` as Pallas remote-DMA small collectives over
+        flat 1-D HBM buffers instead of XLA collectives. Same bytes, same
+        result.
       dcp_lane_ids: optional i32[dcp_size] sharded over `dcp_axis_name`,
         each shard holding its index on the mesh's other (lane) axis
-        (`dcp_lane_operand`): the small all-gather's peer addresses under the
-        torch bridge, where `lax.axis_index` is refused. Read only by it.
+        (`dcp_lane_operand`): the small collectives' peer addresses under the
+        torch bridge, where `lax.axis_index` is refused.
 
     Returns:
       With `overlap_fn`, a pair `(local_topk, overlap_out)`. Otherwise:
@@ -2510,43 +2518,51 @@ def streamindex_topk_dcp(
 
     if overlap_fn is None and merge_overlap_fn is not None:
         raise ValueError("merge_overlap_fn needs overlap_fn")
-    if flat_merge is None:
-        from vllm_torchtpu import envs
+    if merge_overlap_args and merge_overlap_fn is None:
+        raise ValueError("merge_overlap_args needs merge_overlap_fn")
+    from vllm_torchtpu import envs as _envs
 
-        flat_merge = envs.TPU_SC_TOPK_DCP_MERGE_FLAT
+    if flat_merge is None:
+        flat_merge = _envs.TPU_SC_TOPK_DCP_MERGE_FLAT
     flat_merge = (
         bool(flat_merge) and not a2a_merge and rank_major_merge_fits(q.shape[0])
     )
     if small_all_gather is None:
-        from vllm_torchtpu import envs
-
-        small_all_gather = envs.TPU_DCP_INDEXER_SMALL_AG
+        small_all_gather = _envs.TPU_DCP_INDEXER_SMALL_AG
     small_all_gather = (
         bool(small_all_gather) and flat_merge and q.shape[0] <= SMALL_AG_MAX_TOKENS
     )
-    from vllm_torchtpu import envs as _envs
-
+    a2a_small_coll = (
+        bool(a2a_small_coll)
+        and a2a_merge
+        and small_indexer_a2a.supports_indexer_score_all_to_all(
+            q.shape[0],
+            dcp_size,
+            k,
+        )
+    )
+    bitmask_a2a = (
+        a2a_merge
+        and not hist_merge
+        and _envs.TPU_DCP_INDEXER_BITMASK_A2A
+        and bitmask_a2a_fits(q.shape[0] // dcp_size, dcp_size, k)
+    )
     small_ag_hbm = _envs.TPU_SMALL_COLL_HBM_OPERAND
+    small_ag_mode = (
+        "pairs"
+        if (
+            _envs.TPU_SMALL_ALL_GATHER_CHIP_PAIRS
+            and dcp_size >= 4
+            and dcp_size % 2 == 0
+        )
+        else "oneshot"
+    )
     lane_axes = tuple(a for a in mesh.axis_names if a != dcp_axis_name)
-    if small_all_gather and len(lane_axes) > 1:
+    if (small_all_gather or a2a_small_coll) and len(lane_axes) > 1:
         raise ValueError(
-            f"small_all_gather takes at most one axis beside {dcp_axis_name!r},"
+            f"small collectives take at most one axis beside {dcp_axis_name!r},"
             f" got mesh axes {mesh.axis_names}"
         )
-    num_lanes = math.prod(mesh.shape[a] for a in lane_axes)
-    lane_split = bool(lane_split) and num_lanes > 1
-    if lane_split:
-        if len(lane_axes) != 1 or dcp_lane_ids is None:
-            raise ValueError("lane_split needs one lane axis and dcp_lane_ids.")
-        if not (hist_merge or a2a_merge) or small_all_gather:
-            raise ValueError("lane_split needs the hist or all-to-all merge.")
-        if q.shape[0] % (num_lanes * dcp_size) != 0:
-            raise ValueError(
-                f"padded_num_tokens={q.shape[0]} must be divisible by"
-                f" lanes * dcp_size={num_lanes * dcp_size}."
-            )
-    # Pin only where each stage is one SparseCore call: an unchunked local
-    # top-k (as `streamindex_topk` decides it) and the all-gather merge.
     pin = (
         overlap_fn is not None
         and (overlap_pin_max_tokens is None or q.shape[0] <= overlap_pin_max_tokens)
@@ -2556,13 +2572,8 @@ def streamindex_topk_dcp(
             or q.shape[0] == chunk_tokens
         )
     )
-
-    if lane_split and pin:
-        raise ValueError("lane_split cannot pin the overlap work to the local top-k.")
-    if lane_local and not lane_split:
-        raise ValueError("lane_local needs lane_split over more than one lane.")
-    # The hist merge's chunks already hold this rank's share of the top-k.
-    chunk_gather = chunk_gather and lane_split and hist_merge and not lane_local
+    ov_leaves = tuple(overlap_args) if overlap_fn is not None else ()
+    mov_leaves = tuple(merge_overlap_args) if merge_overlap_fn is not None else ()
 
     def _local(
         q,
@@ -2574,19 +2585,19 @@ def streamindex_topk_dcp(
         distribution,
         *extra,
     ):
-        # Trailing operands: this shard's rank (TPU_DCP_RANK_OPERAND), then the
-        # overlap work's arguments (TPU_INDEXER_QB_OVERLAP).
+        # Trailing operands: this shard's rank (TPU_DCP_RANK_OPERAND), lane,
+        # overlap_fn's arguments, then merge_overlap_fn's extra arguments.
         n_rank = 0 if dcp_rank_ids is None else 1
         n_lane = 0 if dcp_lane_ids is None else 1
+        n_ov = len(ov_leaves)
         rank_ids = extra[:n_rank]
         lane_ids = extra[n_rank : n_rank + n_lane]
-        ov_args = extra[n_rank + n_lane :]
+        ov_args = extra[n_rank + n_lane : n_rank + n_lane + n_ov]
+        mov_args = extra[n_rank + n_lane + n_ov :]
         if rank_ids:
             dcp_rank = rank_ids[0][0]
         else:
             dcp_rank = cp_rank_as_data(dcp_axis_name, dcp_size)
-        # The small all-gather's lane index, as data where it is given; a
-        # size-1 lane axis is index 0; otherwise the kernel reads the axis.
         lane_axis = lane_axes[0] if lane_axes else None
         lane = None
         if lane_axis is not None:
@@ -2600,16 +2611,6 @@ def streamindex_topk_dcp(
             # exported call (which then takes one operand fewer than the op
             # hands it). Adds zero.
             dcp_rank = dcp_rank + jnp.int32(0) * lane_ids[0][0]
-        if lane_split:
-            # This lane's share of the tokens; the KV shard is the same on every lane.
-            assert lane is not None
-            size = q.shape[0] // num_lanes
-            start = lane[0] * size
-            q = lax.dynamic_slice_in_dim(q, start, size, 0)
-            indexer_weights = lax.dynamic_slice_in_dim(indexer_weights, start, size, 0)
-            seq_lens, cu_q_lens = metadata.lane_slice_q_metadata(
-                seq_lens, cu_q_lens, start, size
-            )
         local_page_indices = jnp.mod(page_indices, jnp.int32(cache_kv.shape[0]))
 
         local = streamindex_topk(
@@ -2641,7 +2642,6 @@ def streamindex_topk_dcp(
             decode_ring=decode_ring,
             shared_meta=shared_meta,
             dcp_axis_name=dcp_axis_name if hist_merge else None,
-            lane_gather_axis=lane_axis if chunk_gather else None,
         )
         scores = None
         if pin:
@@ -2656,26 +2656,37 @@ def streamindex_topk_dcp(
             else:
                 idxs, scores = local
             ov_in = tuple(ov_args)
-        if flat_merge and scores is not None:
+        if (flat_merge or a2a_small_coll or bitmask_a2a) and scores is not None:
             # Flat from here on, so the overlap barrier below holds the local
             # kernel's own [T * k] output rather than a 2-D relayout of it.
             scores = scores.reshape(-1)
 
+        merge_pinned_a2a = a2a_merge and pin and merge_overlap_fn is not None
         ov = None
+        merged_early = False
         if overlap_fn is not None:
             ov = overlap_fn(*ov_in)
             if pin and not hist_merge:
+                # For large decode buckets (T >= 64, e.g. c48/c54), local
+                # SparseCore top-k exceeds q_b_proj alone: run absorb_q
+                # (merge_overlap_fn) under local top-k too so the TensorCore
+                # stays busy instead of stalling on SC and overhanging Stage 4.
+                if bitmask_a2a and merge_pinned_a2a and q.shape[0] >= 64:
+                    ov = (
+                        merge_overlap_fn(ov, *mov_args)
+                        if mov_args
+                        else merge_overlap_fn(ov)
+                    )
+                    merged_early = True
                 # The candidate exchange, and so the merge, waits for the work.
                 scores, ov = lax.optimization_barrier((scores, ov))
 
         def _ret(topk, merge_pinned=False):
-            if lane_split and not chunk_gather and not lane_local:
-                topk = lax.all_gather(topk, lane_axis, axis=0, tiled=True)
             if overlap_fn is None:
                 return topk
-            if merge_overlap_fn is None:
+            if merge_overlap_fn is None or merged_early:
                 return topk, ov
-            out = merge_overlap_fn(ov)
+            out = merge_overlap_fn(ov, *mov_args) if mov_args else merge_overlap_fn(ov)
             if merge_pinned:
                 topk, out = lax.optimization_barrier((topk, out))
             return topk, out
@@ -2685,11 +2696,115 @@ def streamindex_topk_dcp(
             return _ret(idxs)
 
         if a2a_merge:
+            # Not hist_merge (returned above), so the local top-k returned scores.
+            assert scores is not None
+            tokens_per_core = q.shape[0] // dcp_size
+            rank_1d = jnp.reshape(dcp_rank, (1,))
+            merge_pinned = pin and merge_overlap_fn is not None
+            if bitmask_a2a:
+                mask_words = k // 32
+                slot_words = align_to(tokens_per_core * mask_words, 1024)
+                # Stage 1. Rank-major flat all-to-all (zero VMEM/HBM transpose).
+                if a2a_small_coll:
+                    scores_1d = small_indexer_a2a.small_indexer_score_all_to_all(
+                        scores,
+                        num_cores=dcp_size,
+                        tokens_per_core=tokens_per_core,
+                        k=k,
+                        axis=dcp_axis_name,
+                        rank=rank_1d,
+                        lane_axis=lane_axis,
+                        lane=lane,
+                        hbm_operand=small_ag_hbm,
+                        rank_major_out=True,
+                    )
+                else:
+                    scores_1d = lax.all_to_all(
+                        scores,
+                        dcp_axis_name,
+                        split_axis=0,
+                        concat_axis=0,
+                        tiled=True,
+                    )
+                if merge_pinned and not merged_early:
+                    _, ov = lax.optimization_barrier((scores_1d[:128], ov))
+                # Stage 2. Exact global top-k emitting 2048-bit lane-packed
+                # winner bitmasks per rank directly to HBM.
+                masks_1d = sparsecore_topk_dcp_bitmask(
+                    scores_1d,
+                    k,
+                    num_rows=tokens_per_core,
+                    dcp_size=dcp_size,
+                    slot_words=slot_words,
+                    scheduling_group_id=global_scheduling_group_id,
+                )
+                # For smaller decode buckets (T < 64, e.g. c16/c32), overlap
+                # absorb_q with Stage 2 SC top-k instead of hanging after Stage 3.
+                if merge_pinned and not merged_early:
+                    ov = (
+                        merge_overlap_fn(ov, *mov_args)
+                        if mov_args
+                        else merge_overlap_fn(ov)
+                    )
+                    merged_early = True
+                    masks_1d, ov = lax.optimization_barrier((masks_1d, ov))
+                # Stage 3. Exchange 32x-smaller bitmasks via all-to-all.
+                if a2a_small_coll:
+                    recv_masks = small_indexer_a2a.small_indexer_score_all_to_all(
+                        masks_1d,
+                        num_cores=dcp_size,
+                        tokens_per_core=1,
+                        k=slot_words,
+                        axis=dcp_axis_name,
+                        rank=rank_1d,
+                        lane_axis=lane_axis,
+                        lane=lane,
+                        collective_id=small_indexer_a2a.MASK_COLLECTIVE_ID,
+                        hbm_operand=small_ag_hbm,
+                        rank_major_out=True,
+                    )
+                else:
+                    recv_masks = lax.all_to_all(
+                        masks_1d,
+                        dcp_axis_name,
+                        split_axis=0,
+                        concat_axis=0,
+                        tiled=True,
+                    )
+                # Stage 4. Sequential bitmask compaction (no random gather).
+                return _ret(
+                    dcp_sc_compact.pack_owned_winners_bitmask(
+                        recv_masks,
+                        idxs,
+                        dcp_size=dcp_size,
+                        tokens_per_core=tokens_per_core,
+                        slot_words=slot_words,
+                    ),
+                    merge_pinned=False,
+                )
             # Stage 1. Rank `j` collects every rank's scores for token block
             # `j`: [T, k] -> [T / dcp, dcp * k], rank-major like the gather.
-            scores = lax.all_to_all(
-                scores, dcp_axis_name, split_axis=0, concat_axis=1, tiled=True
-            )
+            if a2a_small_coll:
+                scores_1d = small_indexer_a2a.small_indexer_score_all_to_all(
+                    scores,
+                    num_cores=dcp_size,
+                    tokens_per_core=tokens_per_core,
+                    k=k,
+                    axis=dcp_axis_name,
+                    rank=rank_1d,
+                    lane_axis=lane_axis,
+                    lane=lane,
+                    hbm_operand=small_ag_hbm,
+                )
+                if merge_pinned and not merged_early:
+                    _, ov = lax.optimization_barrier((scores_1d[:128], ov))
+                scores = scores_1d.reshape(tokens_per_core, dcp_size * k)
+            else:
+                scores = lax.all_to_all(
+                    scores, dcp_axis_name, split_axis=0, concat_axis=1, tiled=True
+                )
+                if merge_pinned and not merged_early:
+                    _, ov = lax.optimization_barrier((scores[:1, :128], ov))
             # Stage 2. This block's exact global top-k. Full width as the row
             # length: -inf entries (unfilled local slots, padding tokens) are
             # never selected, so they need no masking.
@@ -2704,8 +2819,24 @@ def streamindex_topk_dcp(
             # Stage 3. Every rank's merged block back, in token order: [T, k]
             # slots. A slot names its source rank and that rank's own list, so
             # the owner filter resolves it against this rank's `idxs` as is.
-            slots = lax.all_gather(slots, dcp_axis_name, axis=0, tiled=True)
-            return _ret(dcp_sc_compact.pack_owned_winners(slots, idxs, dcp_rank))
+            if a2a_small_coll:
+                slots_1d = small_collectives_all_gather.small_all_gather(
+                    slots.reshape(-1),
+                    num_cores=dcp_size,
+                    axis=dcp_axis_name,
+                    rank=rank_1d,
+                    lane_axis=lane_axis,
+                    lane=lane,
+                    hbm_operand=small_ag_hbm,
+                    mode=small_ag_mode,
+                )
+                slots = slots_1d.reshape(q.shape[0], k)
+            else:
+                slots = lax.all_gather(slots, dcp_axis_name, axis=0, tiled=True)
+            return _ret(
+                dcp_sc_compact.pack_owned_winners(slots, idxs, dcp_rank),
+                merge_pinned,
+            )
 
         # Stage 1. All-gather the scores; the indices stay home. Flat, the
         # gather is rank-major over whole [T * k] lists, which the merge reads
@@ -2719,6 +2850,7 @@ def streamindex_topk_dcp(
                 lane_axis=lane_axis,
                 lane=lane,
                 hbm_operand=small_ag_hbm,
+                mode=small_ag_mode,
             )
         else:
             scores = lax.all_gather(
@@ -2751,7 +2883,17 @@ def streamindex_topk_dcp(
         )
 
     replicated = P()
-    ov_leaves = tuple(overlap_args) if overlap_fn is not None else ()
+    eff_ov_in = (
+        tuple(overlap_in_specs)
+        if overlap_in_specs is not None
+        else (replicated,) * len(ov_leaves)
+    )
+    eff_mov_in = (
+        tuple(merge_overlap_in_specs)
+        if merge_overlap_in_specs is not None
+        else (replicated,) * len(mov_leaves)
+    )
+    eff_ov_out = replicated if overlap_out_specs is None else overlap_out_specs
     return jax.shard_map(
         _local,
         mesh=mesh,
@@ -2765,10 +2907,11 @@ def streamindex_topk_dcp(
             replicated,  # distribution
             *((P(dcp_axis_name),) if dcp_rank_ids is not None else ()),  # rank ids
             *((P(dcp_axis_name),) if dcp_lane_ids is not None else ()),  # lane ids
-            *(replicated for _ in ov_leaves),  # overlap_args
+            *eff_ov_in,  # overlap_args
+            *eff_mov_in,  # merge_overlap_args
         ),
         out_specs=(
-            P(dcp_axis_name) if overlap_fn is None else (P(dcp_axis_name), replicated)
+            P(dcp_axis_name) if overlap_fn is None else (P(dcp_axis_name), eff_ov_out)
         ),
         check_vma=False,
     )(
@@ -2782,4 +2925,5 @@ def streamindex_topk_dcp(
         *((dcp_rank_ids,) if dcp_rank_ids is not None else ()),
         *((dcp_lane_ids,) if dcp_lane_ids is not None else ()),
         *ov_leaves,
+        *mov_leaves,
     )

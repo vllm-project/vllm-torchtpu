@@ -1783,6 +1783,16 @@ class TestFp4MoERequantization:
         with pytest.raises(ValueError, match="prebuild_fused_moe_ep refused"):
             method_refused.process_weights_after_loading(layer_refused)
 
+        # 3) Same refusal with the FP4-block512 TP decode kernel on: that kernel
+        #    serves the unpacked FP4 layer, so the layer loads without a fused op.
+        monkeypatch.setenv("USE_MOE_TP_DECODE_NVFP4_KERNEL", "1")
+        layer_nvfp4, method_nvfp4 = self._routed_layer_and_method(
+            monkeypatch, use_ep=True
+        )
+        method_nvfp4.process_weights_after_loading(layer_nvfp4)
+        assert layer_nvfp4.w13_weight.dtype == torch.float4_e2m1fn_x2
+        assert getattr(method_nvfp4, fused_moe_ep.FUSED_MOE_EP_OP_ATTR) is None
+
     def test_force_fp8_mtp_layer_skips_fused_ep_prebuild(self, monkeypatch):
         from vllm_torchtpu.layers.adapter import fused_moe_ep
         from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
@@ -2055,3 +2065,51 @@ class TestMoERequantizationChunks:
         monkeypatch.setattr(fp8_mod, "_REQUANT_CHUNK_BYTES", chunk_bytes)
         chunked = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
         self._same(whole, chunked)
+
+
+def test_fp4_moe_tp_subblock_w2_clamps_block_size(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+    if not hasattr(torch, "float4_e2m1fn_x2"):
+        pytest.skip("torch.float4_e2m1fn_x2 not available")
+
+    seen = []
+
+    def fake_quantize(w_kmajor, block, pack=True):
+        seen.append((tuple(w_kmajor.shape), block, pack))
+        e, k, n = w_kmajor.shape
+        return (
+            torch.zeros((e, k // 2, n), dtype=torch.uint8),
+            torch.ones((e, k // block, 1, n), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(fp8_mod, "quantize_native_fp4_kmajor", fake_quantize)
+    monkeypatch.setattr(fp8_mod.envs, "USE_MOE_FUSED_EP_KERNEL", False)
+
+    # TP16 w2: [E, H=6144, I=128] -> clamps block_size 512 -> 128
+    w2 = torch.randn(4, 6144, 128, dtype=torch.float32)
+    w_q, w_s = fp8_mod._quantize_and_format_single_moe_weight(
+        w2,
+        name="w2",
+        quant_dtype=torch.float4_e2m1fn_x2,
+        block_size=512,
+        activation="silu",
+    )
+    assert seen == [((4, 128, 6144), 128, True)]
+    assert w_q.shape == (4, 64, 6144) and w_q.dtype == torch.uint8
+    assert w_s.shape == (4, 1, 1, 6144) and w_s.dtype == torch.float32
+
+    # A 128-aligned contracting dim that does not divide block_size (384 vs 512)
+    # still raises ValueError.
+    with pytest.raises(ValueError, match="not divisible by block_size"):
+        fp8_mod._quantize_and_format_single_moe_weight(
+            torch.randn(4, 6144, 384, dtype=torch.float32),
+            name="w2",
+            quant_dtype=torch.float4_e2m1fn_x2,
+            block_size=512,
+            activation="silu",
+        )
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

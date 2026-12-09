@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -70,15 +71,15 @@ class SpeculativeDecodingManager:
             tuple[torch.Tensor, torch.Event | None, list[str]] | None
         ) = None
         self.spec_token_ids: dict[str, list[int]] = {}
-        # Content-keyed cache for get_spec_decode_metadata: 7 of its 8 device
-        # tensors are pure functions of (num_draft_tokens,
-        # cu_num_scheduled_tokens, padded_num_reqs), which repeat every decode
-        # step at steady state. Only draft_token_ids carries per-step values.
-        self._meta_cache_key: tuple | None = None
-        self._meta_cache: SpecDecodeMetadata | None = None
-        # (logits_indices, target_logits_indices, padded_logits_length) from
-        # the cached build — needed to re-extract draft_token_ids on a hit.
-        self._meta_cache_np: tuple[np.ndarray, np.ndarray, int] | None = None
+        # Content-keyed bounded LRU for get_spec_decode_metadata: 6 of its 7
+        # device tensors are pure functions of (num_draft_tokens,
+        # cu_num_scheduled_tokens, padded_num_reqs), which repeat or oscillate
+        # across steady-state decode steps. Only draft_token_ids carries
+        # per-step values and is never retained on the cached template.
+        self._meta_lru: OrderedDict[
+            tuple, tuple[SpecDecodeMetadata, np.ndarray, int]
+        ] = OrderedDict()
+        self._meta_lru_maxsize: int = 8
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if self._staged_draft_copy is not None:
@@ -242,16 +243,15 @@ class SpeculativeDecodingManager:
             cu_num_scheduled_tokens.tobytes(),
             padded_num_reqs,
         )
-        if cache_key == self._meta_cache_key:
-            assert self._meta_cache is not None
-            assert self._meta_cache_np is not None
-            logits_indices, target_logits_indices, padded_logits_length = (
-                self._meta_cache_np
-            )
+        lru_entry = self._meta_lru.get(cache_key)
+        if lru_entry is not None:
+            self._meta_lru.move_to_end(cache_key)
+            cached_meta, draft_token_pos, padded_logits_length = lru_entry
             # draft_token_ids depends on this step's input_ids_cpu content —
-            # always re-extracted and re-transferred.
+            # always re-extracted and re-transferred, reusing precomputed
+            # draft_token_pos = logits_indices[target_logits_indices + 1].
             all_token_ids = self.runner.input_ids_cpu.numpy()
-            draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
+            draft_token_ids = all_token_ids[draft_token_pos]
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
             return SpecDecodeMetadata(
@@ -262,46 +262,69 @@ class SpeculativeDecodingManager:
                         self.runner.device, non_blocking=True
                     )
                 ),
-                draft_lengths=self._meta_cache.draft_lengths,
-                draft_lengths_cpu=self._meta_cache.draft_lengths_cpu,
-                target_logits_indices=self._meta_cache.target_logits_indices,
-                bonus_logits_indices=self._meta_cache.bonus_logits_indices,
-                final_logits_indices=self._meta_cache.final_logits_indices,
-                segment_ids=self._meta_cache.segment_ids,
-                group_indices=self._meta_cache.group_indices,
+                draft_lengths=cached_meta.draft_lengths,
+                draft_lengths_cpu=cached_meta.draft_lengths_cpu,
+                target_logits_indices=cached_meta.target_logits_indices,
+                bonus_logits_indices=cached_meta.bonus_logits_indices,
+                final_logits_indices=cached_meta.final_logits_indices,
+                segment_ids=cached_meta.segment_ids,
+                group_indices=cached_meta.group_indices,
                 deferred_draft_token_ids_cpu=(
                     padded_draft_token_ids if defer_draft_token_ids else None
                 ),
             )
 
+        num_reqs = num_draft_tokens.shape[0]
         # [num_reqs]
         num_sampled_tokens = num_draft_tokens + 1
 
         # Step 1. cu_num_sampled_tokens
         cu_num_sampled_tokens = np.cumsum(num_sampled_tokens)
+        sampled_starts = cu_num_sampled_tokens - num_sampled_tokens
 
         arange_cpu_np = self.runner.arange_np
-
-        arange = np.concatenate([arange_cpu_np[:n] for n in num_sampled_tokens])
-
-        # Step 2. logits_indices for all tokens (draft + target)
-        logits_indices = np.repeat(
-            cu_num_scheduled_tokens - num_sampled_tokens, num_sampled_tokens
-        )
-
-        # Step 3. actual indices in the input batch
-        logits_indices += arange
+        total_sampled = int(cu_num_sampled_tokens[-1]) if num_reqs else 0
+        if total_sampled > 0:
+            arange_full = (
+                arange_cpu_np[:total_sampled]
+                if total_sampled <= arange_cpu_np.shape[0]
+                else np.arange(total_sampled, dtype=arange_cpu_np.dtype)
+            )
+            arange = arange_full - np.repeat(sampled_starts, num_sampled_tokens)
+            # Step 2 & 3. logits_indices for all tokens (draft + target)
+            logits_indices = (
+                np.repeat(
+                    cu_num_scheduled_tokens - num_sampled_tokens,
+                    num_sampled_tokens,
+                )
+                + arange
+            )
+        else:
+            logits_indices = np.empty(0, dtype=np.int32)
 
         # Compute the bonus logits indices.
         bonus_logits_indices = cu_num_sampled_tokens - 1
 
-        # Compute the target logits indices
-        target_logits_indices = np.repeat(
-            cu_num_sampled_tokens - num_sampled_tokens, num_draft_tokens
+        # Compute the target logits indices and within-request group indices
+        # without per-request Python list comprehensions.
+        cu_draft = (
+            np.cumsum(num_draft_tokens) if num_reqs else np.empty(0, dtype=np.int64)
         )
-
-        arange_draft = np.concatenate([arange_cpu_np[:n] for n in num_draft_tokens])
-        target_logits_indices += arange_draft
+        total_draft = int(cu_draft[-1]) if num_reqs else 0
+        if total_draft > 0:
+            draft_starts = cu_draft - num_draft_tokens
+            arange_d_full = (
+                arange_cpu_np[:total_draft]
+                if total_draft <= arange_cpu_np.shape[0]
+                else np.arange(total_draft, dtype=arange_cpu_np.dtype)
+            )
+            arange_draft = arange_d_full - np.repeat(draft_starts, num_draft_tokens)
+            target_logits_indices = (
+                np.repeat(sampled_starts, num_draft_tokens) + arange_draft
+            )
+        else:
+            arange_draft = np.empty(0, dtype=np.int32)
+            target_logits_indices = np.empty(0, dtype=np.int32)
 
         # The host indexing just below and the async device path both read
         # logits_indices[target_logits_indices + 1], the bonus slot must stay
@@ -315,8 +338,13 @@ class SpeculativeDecodingManager:
         )
 
         # Compute the draft token ids for validation.
+        draft_token_pos = (
+            logits_indices[target_logits_indices + 1]
+            if total_draft > 0
+            else np.empty(0, dtype=np.int32)
+        )
         all_token_ids = self.runner.input_ids_cpu.numpy()
-        draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
+        draft_token_ids = all_token_ids[draft_token_pos]
 
         # Padding
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
@@ -334,7 +362,7 @@ class SpeculativeDecodingManager:
         )
 
         padded_num_draft_tokens = np.zeros(padded_num_reqs, dtype=np.int32)
-        padded_num_draft_tokens[: num_draft_tokens.shape[0]] = num_draft_tokens
+        padded_num_draft_tokens[:num_reqs] = num_draft_tokens
 
         padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
         padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
@@ -344,27 +372,57 @@ class SpeculativeDecodingManager:
             target_logits_indices
         )
 
-        segment_ids = np.repeat(
-            np.arange(num_draft_tokens.shape[0], dtype=np.int64), num_draft_tokens
-        )
-        group_indices = (
-            np.concatenate([np.arange(n, dtype=np.int32) for n in num_draft_tokens])
-            if num_draft_tokens.any()
-            else np.array([], dtype=np.int32)
-        )
+        segment_ids = np.repeat(np.arange(num_reqs, dtype=np.int64), num_draft_tokens)
 
-        padded_segment_ids = np.full(
-            padded_logits_length, num_draft_tokens.shape[0], dtype=np.int64
-        )
+        padded_segment_ids = np.full(padded_logits_length, num_reqs, dtype=np.int64)
         padded_segment_ids[: segment_ids.shape[0]] = segment_ids
 
         padded_group_indices = np.zeros(padded_logits_length, dtype=np.int32)
-        padded_group_indices[: group_indices.shape[0]] = group_indices
+        padded_group_indices[: arange_draft.shape[0]] = arange_draft
 
         # CPU -> TPU copy.
         device = self.runner.device
 
-        metadata = SpecDecodeMetadata(
+        # draft_lengths_cpu aliases the caller's array; copy so a later caller
+        # mutation can't diverge the cache from its key.
+        draft_lengths_cpu_copy = num_draft_tokens.copy()
+        draft_lengths_t = torch.from_numpy(padded_num_draft_tokens).to(
+            device, non_blocking=True
+        )
+        target_logits_indices_t = torch.from_numpy(padded_target_logits_indices).to(
+            device, non_blocking=True
+        )
+        bonus_logits_indices_t = torch.from_numpy(padded_bonus_logits_indices).to(
+            device, non_blocking=True
+        )
+        final_logits_indices_t = torch.from_numpy(padded_logits_indices).to(
+            device, non_blocking=True
+        )
+        segment_ids_t = torch.from_numpy(padded_segment_ids).to(
+            device, non_blocking=True
+        )
+        group_indices_t = torch.from_numpy(padded_group_indices).to(
+            device, non_blocking=True
+        )
+        cached_template = SpecDecodeMetadata(
+            draft_token_ids=None,
+            draft_lengths=draft_lengths_t,
+            draft_lengths_cpu=draft_lengths_cpu_copy,
+            target_logits_indices=target_logits_indices_t,
+            bonus_logits_indices=bonus_logits_indices_t,
+            final_logits_indices=final_logits_indices_t,
+            segment_ids=segment_ids_t,
+            group_indices=group_indices_t,
+            deferred_draft_token_ids_cpu=None,
+        )
+        if len(self._meta_lru) >= self._meta_lru_maxsize:
+            self._meta_lru.popitem(last=False)
+        self._meta_lru[cache_key] = (
+            cached_template,
+            draft_token_pos,
+            padded_logits_length,
+        )
+        return SpecDecodeMetadata(
             draft_token_ids=(
                 None
                 if defer_draft_token_ids
@@ -372,37 +430,14 @@ class SpeculativeDecodingManager:
                     device, non_blocking=True
                 )
             ),
-            draft_lengths=torch.from_numpy(padded_num_draft_tokens).to(
-                device, non_blocking=True
-            ),
-            draft_lengths_cpu=num_draft_tokens,
-            target_logits_indices=torch.from_numpy(padded_target_logits_indices).to(
-                device, non_blocking=True
-            ),
-            bonus_logits_indices=torch.from_numpy(padded_bonus_logits_indices).to(
-                device, non_blocking=True
-            ),
-            final_logits_indices=torch.from_numpy(padded_logits_indices).to(
-                device, non_blocking=True
-            ),
-            segment_ids=torch.from_numpy(padded_segment_ids).to(
-                device, non_blocking=True
-            ),
-            group_indices=torch.from_numpy(padded_group_indices).to(
-                device, non_blocking=True
-            ),
+            draft_lengths=draft_lengths_t,
+            draft_lengths_cpu=draft_lengths_cpu_copy,
+            target_logits_indices=target_logits_indices_t,
+            bonus_logits_indices=bonus_logits_indices_t,
+            final_logits_indices=final_logits_indices_t,
+            segment_ids=segment_ids_t,
+            group_indices=group_indices_t,
             deferred_draft_token_ids_cpu=(
                 padded_draft_token_ids if defer_draft_token_ids else None
             ),
         )
-        # draft_lengths_cpu aliases the caller's array; copy so a later caller
-        # mutation can't diverge the cache from its key.
-        metadata.draft_lengths_cpu = num_draft_tokens.copy()
-        self._meta_cache_key = cache_key
-        self._meta_cache = metadata
-        self._meta_cache_np = (
-            logits_indices,
-            target_logits_indices,
-            padded_logits_length,
-        )
-        return metadata

@@ -45,6 +45,10 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 SUMMARY_EVERY_REQUESTS = 256
+# Stashed on `Request` by `request_block_hasher` when VLLM_TPU_PROMPT_TOKEN_ARRAY
+# is also enabled so `prompt_token_array.attach()` reuses the int32 buffer
+# instead of scanning a 130K-token Python list a second time.
+PREPACKED_INT32_ATTR = "_tpu_packed_int32_array"
 
 
 @dataclass
@@ -65,6 +69,26 @@ def packed(token_ids: list[int], blocks: int, block_size: int) -> bytes:
     ids.fromlist(token_ids)
     del ids[blocks * block_size :]
     return ids.tobytes()
+
+
+def _packed_with_int32(
+    token_ids: list[int], blocks: int, block_size: int
+) -> tuple[bytes, array | None]:
+    """Pack ``token_ids`` once into signed int32 when possible.
+
+    For non-negative token ids below 2**31, signed ``array('i')`` has the exact
+    same 4-byte little-endian representation as ``array('I')``, letting
+    ``prompt_token_array.attach()`` reuse the full buffer with zero extra scan.
+    """
+    try:
+        ids_i = array("i")
+        ids_i.fromlist(token_ids)
+    except OverflowError:
+        return packed(token_ids, blocks, block_size), None
+    n_toks = blocks * block_size
+    if n_toks == len(ids_i):
+        return ids_i.tobytes(), ids_i
+    return memoryview(ids_i)[:n_toks].tobytes(), ids_i
 
 
 def longest_extended(
@@ -219,9 +243,12 @@ def reusing_block_hasher(
     recent prompt."""
     from vllm.v1.core import kv_cache_utils
 
+    from vllm_torchtpu import envs
+
     recent = RecentHashedPrompts(capacity)
     counts = ReuseCounts()
     block_bytes = block_size * array("I").itemsize
+    share_prompt_array = bool(envs.VLLM_TPU_PROMPT_TOKEN_ARRAY)
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
         prompt = request.prompt_token_ids
@@ -236,7 +263,12 @@ def reusing_block_hasher(
         if blocks == 0:
             return []
         token_ids = request.all_token_ids
-        tokens = packed(prompt, blocks, block_size)
+        if share_prompt_array and type(prompt) is list:
+            tokens, prepacked = _packed_with_int32(prompt, blocks, block_size)
+            if prepacked is not None:
+                setattr(request, PREPACKED_INT32_ATTR, (prompt, prepacked))
+        else:
+            tokens = packed(prompt, blocks, block_size)
         first_keys, _ = kv_cache_utils.generate_block_hash_extra_keys(
             request, 0, block_size, 0
         )

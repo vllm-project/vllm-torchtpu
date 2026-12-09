@@ -170,6 +170,14 @@ def test_supports():
     wq, ws = _w(1024, 6144)
     assert fp8_skinny.supports(16, wq, ws)
     assert not fp8_skinny.supports(17, wq, ws)
+    for tp8_k, tp8_n, want in (
+        (2048, 6144, ("n", 1024, 3)),
+        (1536, 6144, ("n", 2048, 3)),
+        (6144, 3072, ("k", 1024, 3)),
+    ):
+        wt, st = _w(tp8_k, tp8_n)
+        assert fp8_skinny.supports(16, wt, st)
+        assert fp8_skinny.pick_config(tp8_k, tp8_n) == want
     w2, s2 = _w(512, 640)  # correct, but untuned: stays on XLA
     assert not fp8_skinny.supports(16, w2, s2)
     assert not fp8_skinny.supports(16, wq[:, :2624], ws[:2624])  # pad N at load first
@@ -268,7 +276,8 @@ def test_scale_dma_lowers_scale_to_hbm(k, n):
 
 
 def test_scale_dma_applies():
-    assert fp8_skinny.scale_dma_applies(1024, 6144)  # o_proj
+    assert fp8_skinny.scale_dma_applies(1024, 6144)  # o_proj (TP16)
+    assert fp8_skinny.scale_dma_applies(2048, 6144)  # o_proj (TP8)
     assert not fp8_skinny.scale_dma_applies(2048, 16384)  # q_b: copy hidden
     assert not fp8_skinny.scale_dma_applies(6144, 1536)  # gate_up: not a bitcast
     assert not fp8_skinny.scale_dma_applies(6144, 2688)  # q_a + kv_a

@@ -39,6 +39,8 @@ logger = init_logger(__name__)
 
 MODES = ("", "drafter", "all")
 _OP: Any = None
+_LOCAL_ARGMAX_OP: Any = None
+_VERIFY_STATS_OP: Any = None
 
 
 def get_lm_head_op() -> Any:
@@ -50,7 +52,9 @@ def get_lm_head_op() -> Any:
 
         from vllm_torchtpu.kernels import lm_head_hbm
 
-        op = pallas.jax_op("pallas::lm_head_hbm_logits", lm_head_hbm.lm_head_logits)
+        op = pallas.jax_op(
+            "pallas::lm_head_hbm_logits", lm_head_hbm.lm_head_adapter_logits
+        )
         op.register_fake(
             lambda x, w: torch.empty(
                 x.shape[0], w.shape[0], dtype=x.dtype, device=x.device
@@ -60,6 +64,56 @@ def get_lm_head_op() -> Any:
     return _OP
 
 
+def get_lm_head_local_argmax_op() -> Any:
+    """The torch op `(x [m, k] bf16, w [n, k] bf16, meta [2] i32) -> [m, 2] f32`
+    over `lm_head_hbm.lm_head_local_argmax_pair`. Built at load outside traces."""
+    global _LOCAL_ARGMAX_OP
+    if _LOCAL_ARGMAX_OP is None:
+        from torch_tpu._internal import pallas
+
+        from vllm_torchtpu.kernels import lm_head_hbm
+
+        op = pallas.jax_op(
+            "pallas::lm_head_hbm_local_argmax",
+            lm_head_hbm.lm_head_local_argmax_pair,
+        )
+        op.register_fake(
+            lambda x, w, meta: torch.empty(
+                x.shape[0], 2, dtype=torch.float32, device=x.device
+            )
+        )
+        _LOCAL_ARGMAX_OP = op
+    return _LOCAL_ARGMAX_OP
+
+
+def get_lm_head_verify_stats_op() -> Any:
+    """The torch op `(x [m, k] bf16, w [n, k] bf16, divisor [m] f32, meta [>=2] i32)`
+    -> `(logits_pad [m, n_pad256(n)] bf16, stats [m, 4] f32)`. Built outside traces."""
+    global _VERIFY_STATS_OP
+    if _VERIFY_STATS_OP is None:
+        from torch_tpu._internal import pallas
+
+        from vllm_torchtpu.kernels import lm_head_hbm
+
+        op = pallas.jax_op(
+            "pallas::lm_head_hbm_verify_stats",
+            lm_head_hbm.lm_head_verify_logits_and_stats,
+        )
+        op.register_fake(
+            lambda x, w, divisor, meta: (
+                torch.empty(
+                    x.shape[0],
+                    lm_head_hbm.n_pad256(w.shape[0]),
+                    dtype=x.dtype,
+                    device=x.device,
+                ),
+                torch.empty(x.shape[0], 4, dtype=torch.float32, device=x.device),
+            )
+        )
+        _VERIFY_STATS_OP = op
+    return _VERIFY_STATS_OP
+
+
 class HbmLmHeadMethod(UnquantizedEmbeddingMethod):
     """`UnquantizedEmbeddingMethod` whose logits come from the HBM-streaming kernel
     (decode row counts) or the same XLA dot as before (other row counts). The
@@ -67,9 +121,38 @@ class HbmLmHeadMethod(UnquantizedEmbeddingMethod):
 
     lm_head_hbm = True
 
-    def __init__(self, op: Any) -> None:
+    def __init__(
+        self, op: Any, local_argmax_op: Any = None, verify_stats_op: Any = None
+    ) -> None:
         super().__init__()
         self._op = op
+        self._local_argmax_op = local_argmax_op
+        self._verify_stats_op = verify_stats_op
+
+    def apply_local_argmax(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        meta: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute `[rows, 2]` f32 `(local_max, global_id)` directly from HBM-streamed
+        weights without materializing `[rows, vocab/tp]` logits in HBM."""
+        assert self._local_argmax_op is not None
+        x2 = x.reshape(-1, x.shape[-1])
+        return self._local_argmax_op(x2, layer.weight, meta)
+
+    def apply_with_verify_stats(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        divisor: torch.Tensor,
+        meta: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `(logits_pad [rows, n_pad256] bf16, stats [rows, 4] f32)` in one
+        HBM-streamed weight pass."""
+        assert self._verify_stats_op is not None
+        x2 = x.reshape(-1, x.shape[-1])
+        return self._verify_stats_op(x2, layer.weight, divisor, meta)
 
     def apply(
         self,
@@ -137,10 +220,14 @@ def install_lm_head_hbm(
         logger.info("TPU_LM_HEAD_HBM=%s: not installed (%s).", mode, why)
         return 0
     assert head is not None  # _refusal(None) is a reason
+    local_argmax_op = get_lm_head_local_argmax_op() if op is None else None
+    verify_stats_op = get_lm_head_verify_stats_op() if op is None else None
     op = op if op is not None else get_lm_head_op()
     n, k = head.weight.shape
     if mode == "all":
-        head.quant_method = HbmLmHeadMethod(op)
+        head.quant_method = HbmLmHeadMethod(
+            op, local_argmax_op=local_argmax_op, verify_stats_op=verify_stats_op
+        )
         shared = (
             0
             if draft_model is None
@@ -164,7 +251,7 @@ def install_lm_head_hbm(
         logger.info("TPU_LM_HEAD_HBM=drafter: no draft model; not installed.")
         return 0
     proxy = copy.copy(head)  # shares _parameters / _buffers / _modules: same weight
-    proxy.quant_method = HbmLmHeadMethod(op)
+    proxy.quant_method = HbmLmHeadMethod(op, local_argmax_op=local_argmax_op)
     count = _rebind_draft_heads(draft_model, head, proxy)
     if count == 0:
         logger.info(

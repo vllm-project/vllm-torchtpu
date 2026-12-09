@@ -144,3 +144,215 @@ def test_vspace_operand_kernel_matches_reference(scaled):
         )
     ).astype(np.float32)
     np.testing.assert_allclose(bf, got, rtol=1e-2, atol=1e-3)
+
+
+class _ReplayGroup:
+    """Records each rank's all-gather shards on a first pass over the ranks,
+    returns every rank's recorded shards on a second; reduce_scatter returns
+    this rank's operand unreduced."""
+
+    def __init__(self, rank, shards, replay):
+        self.world_size, self.rank = D, rank
+        self.shards, self.replay, self.calls = shards, replay, 0
+
+    def all_gather(self, tensor, dim=0):
+        call, self.calls = self.calls, self.calls + 1
+        if not self.replay:
+            self.shards.setdefault(call, {})[self.rank] = tensor.clone()
+            return torch.cat([tensor] * D, dim=dim)
+        return torch.cat([self.shards[call][r] for r in range(D)], dim=dim)
+
+    def reduce_scatter(self, tensor, dim=0):
+        return tensor
+
+
+def _operands(monkeypatch, row_pairs, merge, rows, roll=False):
+    """Every rank's V-space reduce-scatter operand and the gathered shards."""
+    monkeypatch.setattr(
+        cp_mla.envs, "TPU_DCP_MERGE_LSE_ROW_PAIRS", row_pairs, raising=False
+    )
+    g = torch.Generator().manual_seed(rows)
+    lses = torch.randn(D, rows, H, generator=g) * 3 + 4
+    lses[torch.rand(D, rows, H, generator=g) < 0.08] = float("-inf")
+    outputs = torch.randn(D, rows, H, C, generator=g).to(torch.bfloat16)
+    vspace = (torch.randn(H, C, V, generator=g).to(torch.bfloat16), None)
+    shards: dict = {}
+    for rank in range(D):
+        merge(
+            outputs[rank],
+            lses[rank],
+            _ReplayGroup(rank, shards, False),
+            2,
+            None,
+            vspace=vspace,
+        )
+    if roll:
+        # Positive control: every shard's rows moved by one.
+        shards = {
+            k: {r: torch.roll(x, 1, dims=1) for r, x in v.items()}
+            for k, v in shards.items()
+        }
+    got = [
+        merge(
+            outputs[r], lses[r], _ReplayGroup(r, shards, True), 2, None, vspace=vspace
+        )
+        for r in range(D)
+    ]
+    return got, sorted({tuple(v[0].shape) for v in shards.values()})
+
+
+@pytest.mark.parametrize(
+    "path, pieces",
+    [("per_chunk", 0), ("gathered_once", 0), ("gathered_once", 2)],
+)
+def test_row_paired_lse_gather_gives_the_row_major_operand_bit_for_bit(
+    monkeypatch, path, pieces
+):
+    merge = {
+        "per_chunk": cp_mla._merge_chunked,
+        "gathered_once": cp_mla._merge_chunked_lse_gathered,
+    }[path]
+    for k, val in {
+        "TPU_DCP_MERGE_CHUNKED_LSE_AG": False,
+        "TPU_DCP_MLA_MERGE_PIECES": pieces,
+        "TPU_DCP_MERGE_RS_BF16": 1,
+    }.items():
+        monkeypatch.setattr(cp_mla.envs, k, val, raising=False)
+    rows = 32
+    want, want_shards = _operands(monkeypatch, False, merge, rows)
+    got, shards = _operands(monkeypatch, True, merge, rows)
+    assert all(s[-1] == H for s in want_shards)
+    assert all(s[-1] == 2 * H for s in shards)  # [1, rows / 2, 2H]: no padded lane
+    for a, b in zip(want, got):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+    rolled, _ = _operands(monkeypatch, True, merge, rows, roll=True)
+    assert not torch.equal(want[0].float(), rolled[0].float())
+
+
+def test_row_paired_lse_gather_needs_an_even_row_count():
+    group = _ReplayGroup(0, {}, False)
+    with pytest.raises(NotImplementedError, match="even row count"):
+        cp_mla._gather_lse_row_pairs(torch.zeros(7, H), group)
+
+
+class _TwoRankEchoGroup:
+    def all_gather(self, x, dim=0):
+        return torch.cat([x, x + 1], dim=dim)
+
+
+def test_row_paired_lse_gather_compiles_with_a_symbolic_row_count():
+    def gather(lse):
+        return cp_mla._gather_lse_row_pairs(lse, _TwoRankEchoGroup())
+
+    compiled = torch.compile(gather, fullgraph=True, dynamic=True, backend="eager")
+    for rows in (8, 12):
+        lse = torch.randn(rows, H)
+        torch.testing.assert_close(compiled(lse), gather(lse))
+
+
+def _built_lse_reduce_scatter(monkeypatch, op, cap, world=16):
+    monkeypatch.setattr(cp_mla, "_LSE_RS_OPS", {False: op, True: op})
+    monkeypatch.setattr(cp_mla, "_LSE_RS_WORLD", world)
+    monkeypatch.setattr(cp_mla, "_DCP_RANK", torch.zeros(1, dtype=torch.int32))
+    monkeypatch.setattr(
+        cp_mla.envs, "TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", cap, raising=False
+    )
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_RS_BF16", 1, raising=False)
+
+
+@pytest.mark.parametrize("world", [8, 16])
+@pytest.mark.parametrize(
+    "tokens, chunks, cap, applies",
+    [
+        (512, 2, 2048, True),
+        (1024, 2, 2048, True),
+        (2048, 2, 2048, True),
+        (4096, 8, 2048, False),  # over the cap
+        (4096, 8, 0, False),  # more attention chunks than the op takes
+        (4096, 4, 0, True),
+    ],
+)
+def test_lse_reduce_scatter_takes_buckets_up_to_the_cap(
+    monkeypatch, world, tokens, chunks, cap, applies
+):
+    _built_lse_reduce_scatter(monkeypatch, None, cap, world=world)
+    assert cp_mla.lse_rs_applies(tokens, chunks, 64, 512, 256, 2) is applies
+
+
+@pytest.mark.parametrize("rs_bf16", [0, 2])
+def test_lse_reduce_scatter_takes_only_the_bf16_reduce_scatter_merge(
+    monkeypatch, rs_bf16
+):
+    """The kernel rounds every partial sum to bf16, as the merge of
+    TPU_DCP_MERGE_RS_BF16=1 does; the f32 merge and the all-to-all merge keep
+    their own arithmetic."""
+    _built_lse_reduce_scatter(monkeypatch, None, 2048)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_RS_BF16", rs_bf16)
+    assert not cp_mla.lse_rs_applies(2048, 2, 64, 512, 256, 2)
+
+
+def test_lse_reduce_scatter_takes_only_bf16_partials(monkeypatch):
+    """A float32 attention output keeps the chunked merge: the kernel reads 2
+    bf16 heads from each 32-bit word."""
+    _built_lse_reduce_scatter(monkeypatch, None, 2048)
+    monkeypatch.setattr(cp_mla, "lse_rs_applies", lambda *a: True)
+    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: None)
+    monkeypatch.setattr(cp_mla, "_merge_chunks", lambda tokens: 2)
+    monkeypatch.setattr(cp_mla, "_retain_rank", lambda x: x)
+    taken = []
+    monkeypatch.setattr(
+        cp_mla, "_merge_lse_rs", lambda *a: taken.append("lse_rs") or "lse_rs"
+    )
+    monkeypatch.setattr(
+        cp_mla, "_merge_chunked", lambda *a, **k: taken.append("chunked") or "chunked"
+    )
+    w_uv = torch.zeros(H, C, V, dtype=torch.bfloat16)
+    lse = torch.zeros(T, H)
+    for dtype in (torch.float32, torch.bfloat16):
+        output = torch.zeros(T, H, C, dtype=dtype)
+        cp_mla.merge_lse_partials_scatter_heads_vspace(output, lse, w_uv, None)
+    assert taken == ["chunked", "lse_rs"]
+
+
+def test_lse_reduce_scatter_needs_its_ops_built(monkeypatch):
+    _built_lse_reduce_scatter(monkeypatch, None, 2048)
+    monkeypatch.setattr(cp_mla, "_LSE_RS_OPS", {})
+    assert not cp_mla.lse_rs_applies(2048, 2, 64, 512, 256, 2)
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+def test_lse_reduce_scatter_gets_each_attention_chunk_as_an_operand(
+    monkeypatch, scaled
+):
+    """The op takes the 2 attention chunks, the last repeated to fill its 4
+    operands, W_UV (and its scale per head and V column), the f32
+    log-sum-exps and the rank; its heads-major result comes back token-major."""
+    calls = []
+    heads_out = H // D
+
+    def op(*args):
+        calls.append(args)
+        return (
+            torch.arange(heads_out * T * V, dtype=torch.float32)
+            .reshape(heads_out, T, V)
+            .to(torch.bfloat16)
+        )
+
+    _built_lse_reduce_scatter(monkeypatch, op, 2048)
+    rng = np.random.default_rng(3)
+    output = torch.from_numpy(rng.standard_normal((T, H, C)).astype(np.float32))
+    lse = torch.from_numpy(rng.standard_normal((T, H)).astype(np.float32))
+    w_uv = torch.zeros(H, C, V)
+    w_scale = torch.arange(H, dtype=torch.float32).reshape(H, 1) if scaled else None
+    got = cp_mla._merge_lse_rs(output, lse, w_uv, w_scale, 2)
+
+    (args,) = calls
+    half = T // 2
+    for part, rows in zip(args[:4], (0, half, half, half)):
+        assert torch.equal(part, output[rows : rows + half])
+    assert args[4] is w_uv
+    if scaled:
+        assert torch.equal(args[5], w_scale.expand(H, V))
+    assert args[-2].dtype == torch.float32 and torch.equal(args[-2], lse)
+    assert got.dtype == output.dtype
+    assert torch.equal(got, op().transpose(0, 1).to(output.dtype))

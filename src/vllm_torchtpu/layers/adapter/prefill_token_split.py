@@ -54,10 +54,11 @@ from vllm_torchtpu.kernels.experimental import rotated_collectives
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
     gather_rows,
     own_rows,
+    rotated_scatter_rows,
     scatter_rows,
     token_chunks,
 )
-from vllm_torchtpu.layers.adapter import small_all_reduce_op
+from vllm_torchtpu.layers.adapter import rmsnorm, small_all_reduce_op
 from vllm_torchtpu.layers.adapter.linear_common import PrequantSlot
 from vllm_torchtpu.logger import init_logger
 
@@ -104,7 +105,7 @@ def _rotated_gather(x, rank, table, axis, ranks):
     """This core's rows x of every core, one rotated all-gather per combine
     chunk; a shape the kernel does not take keeps XLA's all-gather."""
     chunk = x.shape[0] // token_chunks(x.shape[0] * ranks)
-    if not rotated_collectives.all_gather_supports(chunk, x.shape[1]):
+    if not rotated_collectives.all_gather_supports(chunk, x.shape[1], cores=ranks):
         return gather_rows(x, axis)
     return rotated_collectives.all_gather_chunks(
         x, rank, jnp.asarray(table), axis=axis, chunk=chunk
@@ -123,12 +124,7 @@ def rotated_fn(mesh, kind: str, places):
     )
 
     def scatter(x, rank):
-        chunk = x.shape[0] // token_chunks(x.shape[0])
-        if not rotated_collectives.reduce_scatter_supports(chunk, x.shape[1]):
-            return scatter_rows(x, axis)
-        return rotated_collectives.reduce_scatter_chunks(
-            x, rank, jnp.asarray(table), axis=axis, chunk=chunk
-        )
+        return rotated_scatter_rows(x, rank, table, axis)
 
     def gather(x, rank):
         return _rotated_gather(x, rank, table, axis, ranks)
@@ -204,8 +200,10 @@ def quantized_gather_fn(mesh, places, projections: int = 1):
         chunk = rows // token_chunks(rows * ranks)
         block_width = rest_width + 2 + (-(rest_width + 2) % rotated_collectives.LANES)
         if not (
-            rotated_collectives.all_gather_supports(chunk, width, weights[0][0].dtype)
-            and rotated_collectives.all_gather_supports(chunk, block_width)
+            rotated_collectives.all_gather_supports(
+                chunk, width, weights[0][0].dtype, cores=ranks
+            )
+            and rotated_collectives.all_gather_supports(chunk, block_width, cores=ranks)
         ):
             block = _rotated_gather(padded([q, rest], rows), rank, table, axis, ranks)
             return (
@@ -303,6 +301,257 @@ def _quantized_gather_op(mesh, places, projections: int):
     return op
 
 
+def quantized_gather_absorb_fn(
+    mesh,
+    places=None,
+    projections: int = 1,
+    *,
+    prequant_gather: bool = True,
+    flat_out: bool = False,
+):
+    """TPU_PREFILL_FUSED_QB_ABSORB: gather the split latents and fuse the first
+    projection (`q_b_proj`) into `absorb_q_head` (`fused_qb_absorb`), returning
+    `(ql_nope, q_pe, [q_index,] rest)` directly without materializing the full
+    `[T, H * head_dim]` bf16 q tensor in HBM.
+
+    Supports both rotated all-gather (`places` provided) and XLA `gather_rows`
+    (`places is None`), and both pre-gather FP8 quantization (`prequant_gather`
+    True, `TPU_PREFILL_LATENT_GATHER_FP8=1`) and post-gather quantization
+    (`prequant_gather` False, `TPU_PREFILL_FUSED_QB_ABSORB=1` standalone)."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        HEAD_TAIL_LANES,
+        absorb_q_head,
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor,
+        xla_prequantized_matmul,
+    )
+
+    axis = mesh.axis_names[0]
+    ranks = int(mesh.size)
+    table = (
+        rotated_collectives.peer_table(places, "all_gather")
+        if places is not None
+        else None
+    )
+
+    def padded(columns, rows):
+        used = sum(c.shape[1] for c in columns)
+        pad = -used % rotated_collectives.LANES
+        if pad:
+            columns = [*columns, jnp.zeros((rows, pad), jnp.bfloat16)]
+        return jnp.concatenate(columns, axis=1)
+
+    def local(q, rest, *operands):
+        if table is not None:
+            weights = list(zip(operands[:-2:2], operands[1:-2:2]))
+            w_uk_t, rank = operands[-2].astype(jnp.bfloat16), operands[-1]
+        else:
+            weights = list(zip(operands[:-1:2], operands[1:-1:2]))
+            w_uk_t, rank = operands[-1].astype(jnp.bfloat16), None
+        w_qb, s_qb = weights[0]
+        extra_weights = weights[1:]
+        rows, width = q.shape
+        rest_width = rest.shape[1]
+        chunk = rows // token_chunks(rows * ranks)
+        block_width = rest_width + 2 + (-(rest_width + 2) % rotated_collectives.LANES)
+        if (
+            prequant_gather
+            and table is not None
+            and rotated_collectives.all_gather_supports(
+                chunk, width, w_qb.dtype, cores=ranks
+            )
+            and rotated_collectives.all_gather_supports(chunk, block_width, cores=ranks)
+        ):
+            q_q, q_scale = quantize_tensor(q, w_qb.dtype)
+            block = padded([rest, _bf16_parts(q_scale)], rows)
+            gathered_q, block = rotated_collectives.all_gather_many_chunks(
+                (q_q, block), rank, jnp.asarray(table), axis=axis, chunk=chunk
+            )
+            scale = _from_bf16_parts(block[:, rest_width : rest_width + 2])
+            if chunk < rows:
+                gathered_q, scale = jax.lax.optimization_barrier((gathered_q, scale))
+            rest_out = block[:, :rest_width]
+        elif prequant_gather and table is None:
+            q_q, q_scale = quantize_tensor(q, w_qb.dtype)
+            gathered_q = gather_rows(q_q, axis)
+            scale = gather_rows(q_scale, axis)
+            rest_out = gather_rows(rest, axis)
+        else:
+            if table is not None:
+                block = _rotated_gather(
+                    padded([q, rest], rows), rank, table, axis, ranks
+                )
+                q_full = block[:, :width]
+                rest_out = block[:, width : width + rest_width]
+            else:
+                joined = gather_rows(jnp.concatenate([q, rest], axis=1), axis)
+                q_full = joined[:, :width]
+                rest_out = joined[:, width : width + rest_width]
+            gathered_q, scale = quantize_tensor(q_full, w_qb.dtype)
+        if can_use_fused_qb_absorb(
+            gathered_q, scale, w_qb, s_qb, w_uk_t, flat_out=flat_out
+        ):
+            ql_nope, q_pe = fused_qb_absorb(
+                gathered_q, scale, w_qb, s_qb, w_uk_t, flat_out=flat_out
+            )
+        else:
+            q_proj = xla_prequantized_matmul(
+                gathered_q, scale, w_qb, s_qb, jnp.bfloat16
+            )
+            ql_nope, q_pe = absorb_q_head(q_proj, w_uk_t)
+            if flat_out:
+                ql_nope = ql_nope.reshape(ql_nope.shape[0], -1)
+                q_pe = q_pe.reshape(q_pe.shape[0], -1)
+        return (
+            ql_nope,
+            q_pe,
+            *(
+                xla_prequantized_matmul(gathered_q, scale, w_q, w_s, jnp.bfloat16)
+                for w_q, w_s in extra_weights
+            ),
+            rest_out,
+        )
+
+    specs = (P(axis),) * ((4 if table is not None else 3) + 2 * projections)
+    out_specs = (P(axis),) * (projections + 2)
+    sharded = jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=out_specs,
+        check_vma=False,
+    )
+
+    def fn(*args: jax.Array) -> tuple[jax.Array, ...]:
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    return fn, specs, out_specs, lambda n: n * ranks, HEAD_TAIL_LANES
+
+
+def _quantized_gather_absorb_op(
+    mesh,
+    places,
+    projections: int,
+    *,
+    prequant_gather: bool = True,
+    flat_out: bool = False,
+):
+    """The torch op of `quantized_gather_absorb_fn`."""
+    run, specs, out_specs, rows, pe_lanes = quantized_gather_absorb_fn(
+        mesh,
+        places,
+        projections,
+        prequant_gather=prequant_gather,
+        flat_out=flat_out,
+    )
+    has_rank = places is not None
+    suffix = (
+        ("" if has_rank else "_xla")
+        + ("" if prequant_gather else "_bf16ag")
+        + ("_flat" if flat_out else "")
+    )
+    if projections == 1 and has_rank:
+
+        def fn(
+            q: jax.Array,
+            rest: jax.Array,
+            w_q: jax.Array,
+            w_s: jax.Array,
+            w_uk_t: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return cast(
+                tuple[jax.Array, jax.Array, jax.Array],
+                run(q, rest, w_q, w_s, w_uk_t, rank),
+            )
+
+        name = f"pallas::prefill_token_split_quantized_gather_absorb{suffix}"
+    elif projections == 1:
+
+        def fn(
+            q: jax.Array,
+            rest: jax.Array,
+            w_q: jax.Array,
+            w_s: jax.Array,
+            w_uk_t: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return cast(
+                tuple[jax.Array, jax.Array, jax.Array],
+                run(q, rest, w_q, w_s, w_uk_t),
+            )
+
+        name = f"pallas::prefill_token_split_quantized_gather_absorb{suffix}"
+    elif has_rank:
+        assert projections == 2
+
+        def fn(
+            q: jax.Array,
+            rest: jax.Array,
+            w_q: jax.Array,
+            w_s: jax.Array,
+            w_q_2: jax.Array,
+            w_s_2: jax.Array,
+            w_uk_t: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return cast(
+                tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+                run(q, rest, w_q, w_s, w_q_2, w_s_2, w_uk_t, rank),
+            )
+
+        name = f"pallas::prefill_token_split_quantized_gather_absorb_2{suffix}"
+    else:
+        assert projections == 2
+
+        def fn(
+            q: jax.Array,
+            rest: jax.Array,
+            w_q: jax.Array,
+            w_s: jax.Array,
+            w_q_2: jax.Array,
+            w_s_2: jax.Array,
+            w_uk_t: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return cast(
+                tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+                run(q, rest, w_q, w_s, w_q_2, w_s_2, w_uk_t),
+            )
+
+        name = f"pallas::prefill_token_split_quantized_gather_absorb_2{suffix}"
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_specs,
+    )
+
+    def _fake(q, rest, *operands):
+        w_uk_idx = -2 if has_rank else -1
+        w_uk_t = operands[w_uk_idx]
+        t = rows(q.shape[0])
+        heads, _, rank_dim = w_uk_t.shape
+        extra = [q.new_empty((t, w_q.shape[1])) for w_q in operands[2:w_uk_idx:2]]
+        o_shape = (t, heads * rank_dim) if flat_out else (t, heads, rank_dim)
+        pe_shape = (t, heads * pe_lanes) if flat_out else (t, heads, pe_lanes)
+        return (
+            q.new_empty(o_shape),
+            q.new_empty(pe_shape),
+            *extra,
+            rest.new_empty((rows(rest.shape[0]), rest.shape[1])),
+        )
+
+    op.register_fake(_fake)
+    return op
+
+
 def fused_projection_fn(mesh, places):
     """TPU_PREFILL_FUSED_OPROJ_RS: the JAX function (x, w_q, w_s, rank) over
     the MoE op's mesh -> this core's rows of the sum over the cores of the
@@ -320,21 +569,44 @@ def fused_projection_fn(mesh, places):
     table = rotated_collectives.peer_table(places, "reduce_scatter")
 
     def local(x, w_q, w_s, rank):
-        chunk = x.shape[0] // token_chunks(x.shape[0])
+        nchunks = token_chunks(x.shape[0])
+        chunk = x.shape[0] // nchunks
         if chunk < envs.TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS or not (
             rotated_collectives.matmul_reduce_scatter_supports(
-                chunk, x.shape[1], w_q.shape[1], w_q.dtype
+                chunk, x.shape[1], w_q.shape[1], w_q.dtype, cores=ranks
             )
         ):
             partial = xla_quantized_matmul(x, w_q, w_s)
-            if rotated_collectives.reduce_scatter_supports(chunk, partial.shape[1]):
-                return rotated_collectives.reduce_scatter_chunks(
-                    partial, rank, jnp.asarray(table), axis=axis, chunk=chunk
-                )
-            return scatter_rows(partial, axis)
+            return rotated_scatter_rows(partial, rank, table, axis)
+        fast = bool(envs.TPU_PREFILL_FUSED_OPROJ_RS_FAST)
+        if (
+            fast
+            and x.dtype == jnp.bfloat16
+            and x.shape[0] % chunk == 0
+            and rotated_collectives.matmul_reduce_scatter_bf16_supports(
+                chunk, x.shape[1], w_q.shape[1], w_q.dtype, cores=ranks
+            )
+        ):
+            return rotated_collectives.matmul_reduce_scatter_bf16_chunks(
+                x,
+                w_q,
+                w_s,
+                rank,
+                jnp.asarray(table),
+                axis=axis,
+                chunk=chunk,
+            )
         x_q, x_scale = quantize_tensor(x, w_q.dtype)
         return rotated_collectives.matmul_reduce_scatter_chunks(
-            x_q, x_scale, w_q, w_s, rank, jnp.asarray(table), axis=axis, chunk=chunk
+            x_q,
+            x_scale,
+            w_q,
+            w_s,
+            rank,
+            jnp.asarray(table),
+            axis=axis,
+            chunk=chunk,
+            fast=fast,
         )
 
     specs = (P(axis), P(axis), P(axis), P(axis))
@@ -456,17 +728,20 @@ class TokenSplit:
         moe_slot: PrequantSlot,
         rank_path: str,
         places=None,
+        rank_attr: str = "_moe_tp_decode_rank",
     ):
         """`rank_path`: the attribute path from the first split layer to the
         MoE stage that holds this core's index in `mesh` as int32 [1, 1] data
         (the MoE op's rank operand). The split reads the buffer through that
-        path, so the graph lifts it under the name the MoE layer gives it and
-        buckets with and without the split share their compiled pieces.
-        `places` ((chip coords, core on chip) per mesh index) turns on the
-        rotated reduce-scatter and all-gather; they read the core's index from
-        small_all_reduce_op's rank buffer, which o_proj's path already lifts."""
+        path (`rank_attr`), so the graph lifts it under the name the MoE layer
+        gives it and buckets with and without the split share their compiled
+        pieces. `places` ((chip coords, core on chip) per mesh index) turns on
+        the rotated reduce-scatter and all-gather; they read the core's index
+        from small_all_reduce_op's rank buffer, which o_proj's path already
+        lifts."""
         self.ranks = int(mesh.size)
         self.rank_path = rank_path
+        self.rank_attr = rank_attr
         self.first_layer = first_layer
         self.edge = edge
         self.moe_slot = moe_slot
@@ -479,10 +754,33 @@ class TokenSplit:
             self._rotated_gather = _rotated_op(mesh, "gather", places)
         self.fused_projection = self.rotated and envs.TPU_PREFILL_FUSED_OPROJ_RS
         self.quantized_gather = self.rotated and envs.TPU_PREFILL_LATENT_GATHER_FP8
+        self.fused_qb_absorb = bool(envs.TPU_PREFILL_FUSED_QB_ABSORB)
+        self.fused_qb_absorb_flat = self.fused_qb_absorb and bool(
+            envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q
+        )
         if self.quantized_gather:
             self._quantized_gather = {
                 n: _quantized_gather_op(mesh, places, n) for n in (1, 2)
             }
+        if self.fused_qb_absorb:
+            prequant_gather = bool(envs.TPU_PREFILL_LATENT_GATHER_FP8)
+            self._quantized_gather_absorb = {
+                n: _quantized_gather_absorb_op(
+                    mesh, places, n, prequant_gather=prequant_gather
+                )
+                for n in (1, 2)
+            }
+            if self.fused_qb_absorb_flat:
+                self._quantized_gather_absorb_flat = {
+                    n: _quantized_gather_absorb_op(
+                        mesh,
+                        places,
+                        n,
+                        prequant_gather=prequant_gather,
+                        flat_out=True,
+                    )
+                    for n in (1, 2)
+                }
         if self.fused_projection:
             self._fused_projection = _fused_projection_op(mesh, places)
 
@@ -493,7 +791,7 @@ class TokenSplit:
         stage = layer
         for name in self.rank_path.split("."):
             stage = getattr(stage, name)
-        return stage._moe_tp_decode_rank
+        return getattr(stage, self.rank_attr)
 
     def own_rows(self, x: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
         return self._own(x, rank)
@@ -529,6 +827,39 @@ class TokenSplit:
             torch.cat(parts, dim=-1),
             *(w for p in projections for w in (p.weight, p.weight_scale)),
             small_all_reduce_op._RANK,
+        )
+        rest = rest.narrow(0, 0, tokens)
+        return (
+            *(p.narrow(0, 0, tokens) for p in projected),
+            *rest.split(widths, dim=-1),
+        )
+
+    def gather_quantized_absorb_columns(
+        self,
+        tokens: int,
+        projections,
+        w_uk_t: torch.Tensor,
+        q: torch.Tensor,
+        *parts,
+        flat_out: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        """`gather_quantized_columns` with the first projection (`q_b_proj`)
+        fused into `absorb_q_head`, returning `(ql_nope, q_pe, [q_index,] *parts)`."""
+        widths = [part.shape[-1] for part in parts]
+        rank_args = (
+            (small_all_reduce_op._RANK,) if getattr(self, "rotated", True) else ()
+        )
+        ops = (
+            self._quantized_gather_absorb_flat
+            if flat_out
+            else self._quantized_gather_absorb
+        )
+        *projected, rest = ops[len(projections)](
+            q,
+            torch.cat(parts, dim=-1),
+            *(w for p in projections for w in (p.weight, p.weight_scale)),
+            w_uk_t,
+            *rank_args,
         )
         rest = rest.narrow(0, 0, tokens)
         return (
@@ -576,8 +907,6 @@ def _layer_forward(layer, positions, hidden_states, residual, split: TokenSplit)
 def split_model_forward(model, positions, hidden_states, split: TokenSplit):
     """DeepseekV2Model.forward's layers and final norm from the embedding,
     with the residual stream split from `split.first_layer` on."""
-    from vllm_torchtpu.layers.adapter import rmsnorm
-
     tokens = positions.shape[0]
     torch._check(tokens % split.ranks == 0)
     residual = None
@@ -741,14 +1070,17 @@ def _arm_quantized_gather(backbone) -> None:
 
 def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     """Give the target model's DeepseekV2Model a TokenSplit when every MoE
-    layer runs moe_tp_decode's stage-A prefill kernel, the attention is the
-    TPU MLA wrapper and every bucket the split serves divides into the MoE's
-    chunk blocks; otherwise log why and keep today's path. Same decision on
-    every rank (it reads only the model and the config)."""
+    layer runs moe_tp_decode's or moe_tp_decode_nvfp4's stage-A prefill kernel,
+    the attention is the TPU MLA wrapper and every bucket the split serves
+    divides into the MoE's chunk blocks; otherwise log why and keep today's
+    path. Same decision on every rank (it reads only the model and the config)."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
     from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
 
     from vllm_torchtpu.layers.adapter.moe_tp_decode import arm_token_split_op
+    from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+        arm_token_split_op as arm_nvfp4_token_split_op,
+    )
 
     backbones = [m for m in model.modules() if isinstance(m, DeepseekV2Model)]
     if len(backbones) != 1:
@@ -770,6 +1102,8 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     if reason is None:
         for runner in runners:
             op = arm_token_split_op(runner.routed_experts, slot)
+            if op is None:
+                op = arm_nvfp4_token_split_op(runner.routed_experts, slot)
             if op is None:
                 reason = "a MoE layer has no moe_tp_decode stage-A prefill kernel"
                 break
@@ -804,10 +1138,16 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     assert first is not None
     stage = runners[0].routed_experts
     rank_path = next(n for n, m in backbone.layers[first].named_modules() if m is stage)
+    rank_attr = (
+        "_moe_tp_decode_nvfp4_rank"
+        if hasattr(stage, "_moe_tp_decode_nvfp4_rank")
+        and not hasattr(stage, "_moe_tp_decode_rank")
+        else "_moe_tp_decode_rank"
+    )
     places = _rotated_places(mesh) if envs.TPU_PREFILL_ROTATED_COLLECTIVES else None
-    split = TokenSplit(mesh, first, edge, slot, rank_path, places)
+    split = TokenSplit(mesh, first, edge, slot, rank_path, places, rank_attr=rank_attr)
     setattr(backbone, TOKEN_SPLIT_ATTR, split)
-    if split.quantized_gather:
+    if split.quantized_gather or split.fused_qb_absorb:
         _arm_quantized_gather(backbone)
     logger.info(
         "TPU_PREFILL_SEQ_PARALLEL: buckets above %d tokens split the residual "
