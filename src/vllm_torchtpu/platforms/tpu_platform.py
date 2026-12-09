@@ -1231,6 +1231,7 @@ class TpuPlatform(Platform):
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.QWEN3_NEXT_DEINTERLEAVE_QGATE_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
