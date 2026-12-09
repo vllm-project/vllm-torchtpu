@@ -27,5 +27,18 @@ PLANS = {
         "quantization": "fp8",
         "expert_store_dtype": "mxfp4",
         "variant": "default",
-    }
+    },
+    "tp16_ep16": {
+        "accelerator": "tpu7x",
+        "topology": "2x2x2",
+        "tp": 16,
+        "dp": 1,
+        "ep": 16,
+        "pp": 1,
+        "enable_expert_parallel": True,
+        "kv_cache_dtype": "auto",
+        "quantization": "fp8",
+        "expert_store_dtype": "mxfp4",
+        "variant": "default",
+    },
 }
