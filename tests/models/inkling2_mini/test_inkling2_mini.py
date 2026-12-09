@@ -127,6 +127,14 @@ def test_text_config_rejects_unsupported_loops(loop_config, match):
         Inkling2LoopTextConfig(**{**RELEASED_TEXT_CONFIG, "loop_config": loop_config})
 
 
+@pytest.mark.parametrize(
+    "field", ["swa_num_attention_heads", "swa_num_key_value_heads", "swa_head_dim"]
+)
+def test_text_config_rejects_other_sliding_window_heads(field):
+    with pytest.raises(ValueError, match="swa_"):
+        Inkling2LoopTextConfig(**{**RELEASED_TEXT_CONFIG, field: 64})
+
+
 def test_mm_config_checks_architecture():
     with pytest.raises(ValueError, match="architectures"):
         Inkling2LoopMMConfig(**{**RELEASED_CONFIG, "architectures": ["Other"]})
