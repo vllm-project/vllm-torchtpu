@@ -640,9 +640,11 @@ class Inkling2LoopModel(nn.Module):
             Inkling2DecoderLayer(vllm_config, idx, prefix=f"{prefix}.layers.{idx}")
             for idx in range(config.num_hidden_layers)
         )
+        # The decoder layer of each visit, in execution order.
+        self.visit_layer_ids = tuple(config.visit_layer_ids)
         self.visits = nn.ModuleList(
             Inkling2VisitCaches(vllm_config, f"{prefix}.visits.{visit}", layer_id)
-            for visit, layer_id in enumerate(config.visit_layer_ids)
+            for visit, layer_id in enumerate(self.visit_layer_ids)
         )
         self.norm = Inkling2RMSNorm(hidden, self.eps)
         self.output_query = _parameter((1, hidden), torch.float32, _load_query)
@@ -677,37 +679,32 @@ class Inkling2LoopModel(nn.Module):
                 self.config.log_scaling_alpha,
             )
         layers = cast(Sequence[Inkling2DecoderLayer], self.layers)
-        visits = iter(cast(Sequence[Inkling2VisitCaches], self.visits))
+        visits = cast(Sequence[Inkling2VisitCaches], self.visits)
         core = self.config.loop_core_layers
-
-        def run(
-            layer_ids: Iterable[int],
-            h: torch.Tensor,
-            blocks: list[torch.Tensor],
-            message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None,
-        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-            for i in layer_ids:
-                messages = None
-                if message_source is not None:
-                    assert self.message_queries is not None
-                    messages = attn_res.block_attn_res(
-                        *message_source, self.message_queries[i - core.start], self.eps
-                    )
-                out = layers[i](h, blocks, tau, next(visits), messages)
-                if layers[i].is_block_boundary:
-                    blocks = [*blocks, h]
-                h = out
-            return h, blocks
-
-        h, blocks = run(range(core.start), inputs_embeds, [])
-        pre_loop = h, blocks
-        h, blocks = run(core, *pre_loop)
-        for _ in range(1, self.config.num_loop_passes):
-            # The previous pass's blocks past its first core block (whose
-            # input, the prelude's output, every pass shares) and its output.
-            message_source = blocks[len(pre_loop[1]) + 1 :], h
-            h, blocks = run(core, *pre_loop, message_source)
-        h, blocks = run(range(core.stop, self.config.num_hidden_layers), h, blocks)
+        h, blocks = inputs_embeds, []
+        pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
+        message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None
+        for visit, i in enumerate(self.visit_layer_ids):
+            if i == core.start and core:
+                if pre_loop is None:
+                    pre_loop = h, blocks
+                else:
+                    # Pass >= 1 restarts from the prelude's output and reads
+                    # the previous pass: its blocks past its first core block
+                    # (whose input, the prelude's output, every pass shares)
+                    # and its output.
+                    message_source = blocks[len(pre_loop[1]) + 1 :], h
+                    h, blocks = pre_loop
+            messages = None
+            if message_source is not None and i in core:
+                assert self.message_queries is not None
+                messages = attn_res.block_attn_res(
+                    *message_source, self.message_queries[i - core.start], self.eps
+                )
+            out = layers[i](h, blocks, tau, visits[visit], messages)
+            if layers[i].is_block_boundary:
+                blocks = [*blocks, h]
+            h = out
         (final,) = attn_res.block_attn_res(blocks, h, self.output_query, self.eps)
         return self.norm(final, h.dtype)
 

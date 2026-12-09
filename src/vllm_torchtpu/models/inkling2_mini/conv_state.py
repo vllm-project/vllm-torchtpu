@@ -15,8 +15,6 @@
 
 from __future__ import annotations
 
-import enum
-
 import torch
 from torch import nn
 from vllm.config import VllmConfig
@@ -28,8 +26,11 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.inkling2_mini.ops import sconv
 
 
-class ConvStream(enum.IntEnum):
-    """The four short convolutions of a layer, in pool channel order."""
+class ConvStream:
+    """The four short convolutions of a layer, in pool channel order.
+
+    Plain ints, not an IntEnum: torch 2.13's Dynamo recurses on
+    ``IntEnum.__index__`` when one indexes a tuple in traced code."""
 
     KEY = 0
     VALUE = 1
@@ -105,7 +106,7 @@ class Inkling2ConvState(nn.Module, MambaBase):
         self,
         x: torch.Tensor,
         taps: torch.Tensor,
-        stream: ConvStream,
+        stream: int,
         dyn_taps: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``stream``'s causal short conv of ``x`` ``[T, C]`` (taps ``[K, C]``
