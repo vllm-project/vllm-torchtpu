@@ -54,6 +54,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter import moe_routing, moe_skip_policy, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
@@ -277,7 +278,10 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     def supports_internal_mk(self) -> bool:
         # We need to take control of collective communication (AllGather/ReduceScatter)
         # to pipeline them with MoE computation when chunking is enabled.
-        return enable_pipelined_collective_and_compute()
+        # An armed fused EP kernel exchanges inside its own program.
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+        return enable_pipelined_collective_and_compute() or fused_moe_ep_supported(self)
 
     def _select_monolithic(self):
         return self._forward_monolithic_tpu
@@ -379,6 +383,32 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             # Skipping filters by the valid-row count, passed as row_info.
             has_row_info=self._skip_padded_tokens,
         )
+        # Fused EP kernel for bf16 experts (MOE_FUSED_EP_BF16). Same per-layer
+        # arming contract as the fp8 method: the op is recorded on this method.
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            FUSED_MOE_EP_OP_ATTR,
+            prebuild_fused_moe_ep,
+            register_bf16_scale_placeholder,
+            register_score_bias_buffer,
+        )
+
+        _ep_op = None
+        # Only with the opt-in. Prebuild makes every refusal (expert biases
+        # included) and logs it; the bf16 form reads no scales, so none are
+        # passed. The placeholder buffer is staged only for an armed layer.
+        if envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_BF16:
+            _ep_op = prebuild_fused_moe_ep(
+                layer,
+                topk=layer.moe_config.experts_per_token,
+                renormalize=layer.renormalize,
+                activation=activation_str,
+                weight_format="bf16",
+                weights=(layer.w13_weight, layer.w2_weight, None, None),
+            )
+        setattr(self, FUSED_MOE_EP_OP_ATTR, _ep_op)
+        if _ep_op is not None:
+            register_bf16_scale_placeholder(layer)
+            register_score_bias_buffer(layer)
 
     def _forward_monolithic_tpu(
         self,
@@ -393,6 +423,26 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         assert activation_str is not None, (
             "[moe] process_weights_after_loading did not run for this layer"
         )
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            bf16_scale_placeholder,
+            fused_moe_ep,
+            fused_moe_ep_supported,
+            score_bias_operand,
+        )
+
+        if fused_moe_ep_supported(self):
+            ph = bf16_scale_placeholder(layer)
+            return fused_moe_ep(
+                self,
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                ph,
+                ph,
+                router_logits,
+                score_bias_operand(layer),
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE

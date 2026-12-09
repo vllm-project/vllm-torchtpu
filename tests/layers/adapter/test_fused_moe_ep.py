@@ -1326,3 +1326,218 @@ def test_fused_scale_buffers_are_fresh_bases_aliased_by_the_parameters():
         assert buf in dict(layer.named_buffers())
         assert isinstance(weight, torch.nn.Parameter) and not weight.requires_grad
         assert weight.shape == ref.shape and weight.data_ptr() == table.data_ptr()
+
+
+def _bf16_layer(experts=4, hidden=8, inter=16):
+    layer = _layer(experts=experts, hidden=hidden, inter=inter)
+    layer.w13_weight = torch.zeros(experts, hidden, 2 * inter, dtype=torch.bfloat16)
+    layer.w2_weight = torch.zeros(experts, inter, hidden, dtype=torch.bfloat16)
+    del layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+    # A SimpleNamespace stands in for the module: a buffer is an attribute.
+    layer.register_buffer = lambda name, t, persistent=True: setattr(layer, name, t)
+    return layer
+
+
+def _prebuild_bf16(layer, **kwargs):
+    # As the unquantized method calls it: the bf16 form reads no scales.
+    weights = (layer.w13_weight, layer.w2_weight, None, None)
+    return _prebuild(layer, weight_format="bf16", weights=weights, **kwargs)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_bf16_requires_explicit_opt_in(enabled):
+    seen = []
+    with patch.object(envs, "MOE_FUSED_EP_BF16", enabled):
+        op = _prebuild_bf16(
+            _bf16_layer(), build_op=lambda *args, **kw: seen.append(args) or "op"
+        )
+        # The opt-in is bf16 only; fp8 fused EP keeps its behavior either way.
+        assert _prebuild(_layer()) == "op"
+    assert op == ("op" if enabled else None)
+    if enabled:
+        assert seen[0][_WEIGHT_FORMAT_ARG] == "bf16"
+
+
+def test_bf16_placeholder_is_one_f32_scale_per_local_expert():
+    layer = _bf16_layer(experts=4)
+    ph = bridge.register_bf16_scale_placeholder(layer)
+    assert bridge.bf16_scale_placeholder(layer) is ph
+    assert ph.shape == (4, 1) and ph.dtype == torch.float32
+
+
+@pytest.mark.parametrize("weight", ["w13_weight", "w2_weight"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_bf16_form_refuses_other_weight_dtypes(weight, dtype):
+    layer = _bf16_layer()
+    setattr(layer, weight, getattr(layer, weight).to(dtype))
+    with patch.object(envs, "MOE_FUSED_EP_BF16", True):
+        assert _prebuild_bf16(layer) is None
+
+
+def test_bf16_op_drops_the_placeholder_scales_before_the_kernel(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.fused_moe import v2
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    closures = []
+
+    def build(name, fn, **kwargs):
+        closures.append(fn)
+        return Mock()
+
+    monkeypatch.setattr(bridge, "jax_op", build)
+    kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(v2, "fused_ep_moe_v2", kernel)
+    bridge._build_op(None, 2, True, "silu", None, False, weight_format="bf16")
+    x = jnp.ones((8, 8), dtype=jnp.bfloat16)
+    ph = jnp.ones((4, 1), dtype=jnp.float32)
+    w1 = jnp.zeros((4, 8, 32), dtype=jnp.bfloat16)
+    w2 = jnp.zeros((4, 16, 8), dtype=jnp.bfloat16)
+    rank = jnp.zeros((1, 1), dtype=jnp.int32)
+    assert closures[-1](x, w1, w2, ph, ph, jnp.zeros((8, 8)), rank) is x
+    args = kernel.call_args.args
+    assert args[1] is w1 and args[2] is w2
+    assert args[3] is None and args[4] is None
+    assert kernel.call_args.kwargs["weight_format"] == v2.WeightFormat.BF16
+
+
+def _unquantized_method_and_layer(monkeypatch, has_bias):
+    """A real `VllmUnquantizedFusedMoEMethod` and a layer it loads, with
+    `process_weights_after_loading` reaching the real prebuild (its
+    distributed lookups stubbed as in `_prebuild`).
+
+    Checkpoint layout: w13 [E, 2I, H] and w2 [E, H, I]; the load transposes
+    both. H = I = 128 so the load adds no padding.
+    """
+    from vllm_torchtpu.layers.adapter.quantization import unquantized
+
+    experts, hidden, inter = 4, 128, 128
+
+    class _Experts(SimpleNamespace):
+        pass
+
+    monkeypatch.setattr(unquantized, "RoutedExperts", _Experts)
+    monkeypatch.setattr(unquantized, "prebuild_fused_moe_kernel", lambda **kw: None)
+    monkeypatch.setattr(
+        unquantized.moe_routing, "register_experts_start_buffer", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        unquantized.moe_routing, "validate_linear_ep_placement", lambda *a: None
+    )
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    for name, value in (
+        ("build_ep_mesh", mesh),
+        ("ep_mesh_index", 0),
+        ("ep_rank_order", None),
+        ("ep_token_replica_groups", ((0,), (1,))),
+        ("_max_node_tokens", 4096),
+        ("_smem_capacity_bytes", 1024 * 1024),
+    ):
+        monkeypatch.setattr(bridge, name, lambda *a, _v=value, **k: _v)
+    built = []
+    monkeypatch.setattr(
+        bridge, "_build_op", lambda *a, **k: built.append((a, k)) or "op"
+    )
+
+    layer = _Experts(**vars(_layer(experts=experts, hidden=hidden, inter=inter)))
+    del layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+    layer.w13_weight = torch.nn.Parameter(
+        torch.zeros(experts, 2 * inter, hidden, dtype=torch.bfloat16),
+        requires_grad=False,
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.zeros(experts, hidden, inter, dtype=torch.bfloat16),
+        requires_grad=False,
+    )
+    layer.renormalize = True
+    layer.register_buffer = lambda name, t, persistent=True: setattr(layer, name, t)
+    layer._experts_start = torch.zeros((), dtype=torch.int32)
+    layer.moe_config.is_sequence_parallel = True
+    if has_bias:
+        layer.w13_bias = torch.nn.Parameter(
+            torch.zeros(experts, 2 * inter), requires_grad=False
+        )
+        layer.w2_bias = torch.nn.Parameter(
+            torch.zeros(experts, hidden), requires_grad=False
+        )
+
+    method = object.__new__(unquantized.VllmUnquantizedFusedMoEMethod)
+    method.moe = SimpleNamespace(has_bias=has_bias)
+    method._skip_padded_tokens = False
+    method._tpu_topk_weights_float32 = False
+
+    def set_activation(layer):
+        method._tpu_activation_str = "silu"
+        return "silu"
+
+    method._set_tpu_activation = set_activation
+    return unquantized, method, layer, built
+
+
+@pytest.mark.parametrize(
+    "flag,has_bias,armed",
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
+def test_unquantized_method_arms_and_dispatches_bf16_fused_ep(
+    monkeypatch, flag, has_bias, armed
+):
+    """Load and forward through the real method: off without the flag, refused
+    by prebuild (and so logged) for expert biases, armed otherwise. Only an
+    armed layer stages the placeholder and calls `fused_moe_ep`, with the
+    layer's sequence-parallel setting; the rest take the grouped matmul."""
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_BF16", flag)
+    unquantized, method, layer, built = _unquantized_method_and_layer(
+        monkeypatch, has_bias
+    )
+    method.process_weights_after_loading(layer)
+
+    assert bridge.fused_moe_ep_supported(method) is armed
+    assert hasattr(layer, bridge.FUSED_MOE_EP_BF16_SCALE_ATTR) is armed
+    assert len(built) == int(armed)
+    if armed:
+        assert built[0][0][_WEIGHT_FORMAT_ARG] == "bf16"
+
+    fused, gmm = [], []
+    monkeypatch.setattr(
+        bridge,
+        "fused_moe_ep",
+        lambda owner, x, *args, **kwargs: fused.append((args, kwargs)) or x,
+    )
+    monkeypatch.setattr(
+        unquantized, "fused_moe_gmm", lambda **kw: gmm.append(kw) or kw["hidden_states"]
+    )
+    monkeypatch.setattr(
+        unquantized, "enable_pipelined_collective_and_compute", lambda: False
+    )
+    monkeypatch.setattr(
+        unquantized.moe_routing,
+        "route",
+        lambda *args, **kwargs: (
+            torch.ones(2, 2, dtype=torch.bfloat16),
+            torch.zeros(2, 2, dtype=torch.int32),
+        ),
+    )
+    x = torch.ones(2, 128, dtype=torch.bfloat16)
+    assert method._forward_monolithic_tpu(layer, x, torch.ones(2, 8)) is x
+    assert (len(fused), len(gmm)) == ((1, 0) if armed else (0, 1))
+    if armed:
+        args, kwargs = fused[0]
+        ph = bridge.bf16_scale_placeholder(layer)
+        assert args[0] is layer.w13_weight and args[1] is layer.w2_weight
+        assert args[2] is ph and args[3] is ph
+        assert kwargs["is_sequence_parallel"] is True
+
+
+@pytest.mark.parametrize(
+    "armed,pipelined", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_unquantized_communication_ownership(armed, pipelined):
+    from vllm_torchtpu.layers.adapter.quantization import unquantized
+
+    method = object.__new__(unquantized.VllmUnquantizedFusedMoEMethod)
+    setattr(method, bridge.FUSED_MOE_EP_OP_ATTR, "op" if armed else None)
+    with patch.object(
+        unquantized, "enable_pipelined_collective_and_compute", return_value=pipelined
+    ):
+        assert method.supports_internal_mk == (armed or pipelined)

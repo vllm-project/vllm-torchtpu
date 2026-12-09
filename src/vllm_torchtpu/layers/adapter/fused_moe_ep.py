@@ -64,6 +64,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
     U32_SUBLANE_TILE,
     token_gather_smem_bytes,
+    weight_form,
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
@@ -222,10 +223,15 @@ def _build_op(
     routing_kw = dict(
         scoring_fn=scoring_fn, routed_scaling_factor=routed_scaling_factor
     )
+    _form_has_scales = weight_form(WeightFormat(weight_format)).has_scales
 
     # Any: the layer, route or compute result depending on bias_kw's stage;
     # each wrapper below declares the one it returns.
     def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw) -> Any:
+        if not _form_has_scales:
+            # bf16: the op keeps its seven-operand signature, so the caller
+            # passes placeholder scale operands; the kernel takes none.
+            w1_scale = w2_scale = None
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
@@ -412,7 +418,6 @@ def _build_split_ops(
 ):
     """`_SortedGatherOp` for the closure `call` was built for."""
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat
-    from vllm_torchtpu.kernels.fused_moe.v2.host import weight_form
     from vllm_torchtpu.kernels.fused_moe.v2.layer import _exchange_layout
     from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import replica_wire_rows
 
@@ -755,6 +760,29 @@ def register_score_bias_buffer(layer) -> torch.Tensor | None:
     return staged
 
 
+FUSED_MOE_EP_BF16_SCALE_ATTR = "_tpu_fused_bf16_scale_placeholder"
+
+
+def register_bf16_scale_placeholder(layer) -> torch.Tensor:
+    """A [local_experts, 1] f32 stand-in for the scale operands of the bf16 form.
+
+    The op's signature is fixed at seven operands; the bf16 form carries no
+    weight scales, so `call` drops these before the kernel. Staged once at load
+    so the traced forward does not allocate one per layer per step.
+    """
+    ph = torch.ones(
+        (layer.w13_weight.shape[0], 1),
+        dtype=torch.float32,
+        device=layer.w13_weight.device,
+    )
+    layer.register_buffer(FUSED_MOE_EP_BF16_SCALE_ATTR, ph, persistent=False)
+    return ph
+
+
+def bf16_scale_placeholder(layer) -> torch.Tensor:
+    return getattr(layer, FUSED_MOE_EP_BF16_SCALE_ATTR)
+
+
 def score_bias_operand(layer) -> torch.Tensor | None:
     """The staged bias for this layer, or None. Safe inside a traced forward."""
     return getattr(layer, FUSED_MOE_EP_SCORE_BIAS_ATTR, None)
@@ -866,6 +894,8 @@ def prebuild_fused_moe_ep(
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         return None
     if weight_format == "fp4" and not envs.MOE_FUSED_EP_ENABLE_W4A8:
+        return None
+    if weight_format == "bf16" and not envs.MOE_FUSED_EP_BF16:
         return None
 
     # The experts have to actually be expert-parallel. vLLM builds an EP group
@@ -1114,6 +1144,9 @@ def fused_moe_ep_unsupported_reason(
             return "w1_scale is not the per-output-channel form the kernel takes"
         if _squeeze_channel_scale(w2_scale, local_experts, hidden) is None:
             return "w2_scale is not the per-output-channel form the kernel takes"
+    elif weight_format == "bf16":
+        if w1.dtype != torch.bfloat16 or w2.dtype != w1.dtype:
+            return "the kernel's bf16 form takes bfloat16 expert weights"
     else:
         return f"unsupported fused EP weight format {weight_format!r}"
     # The kernel takes expert biases (`has_w1_bias`/`has_w2_bias`) but this
