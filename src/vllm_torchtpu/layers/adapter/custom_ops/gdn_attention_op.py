@@ -31,6 +31,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
@@ -179,6 +180,19 @@ def gdn_attention_core_tpu(
     return new_conv_state, new_recurrent_state, output
 
 
+def _pool_is_seq_along_lane(vllm_config: VllmConfig) -> bool:
+    """Whether the unified pool is SEQ_ALONG_LANE (HND) pages.
+
+    Reads the resolved KV cache layout, not `VLLM_KV_CACHE_LAYOUT`: the
+    platform pins SEQ_ALONG_LANE for `--kv-cache-dtype fp4_per_token_head`
+    without the env var.
+    """
+    return vllm_config.cache_config.get_resolved_kv_cache_layout() in (
+        VllmKVCacheLayout.LBHNC,
+        VllmKVCacheLayout.BLHNC,
+    )
+
+
 def gdn_attention_pooled_core_tpu(
     mixed_qkv: jax.Array,
     b: jax.Array,
@@ -204,6 +218,7 @@ def gdn_attention_pooled_core_tpu(
     d_v: int,
     kernel_size: int,
     pool_block_tokens: int,
+    seq_along_lane: bool,
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
@@ -233,6 +248,7 @@ def gdn_attention_pooled_core_tpu(
         recurrent_state_dtype=recurrent_state_dtype,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
+        seq_along_lane=seq_along_lane,
     )
 
 
@@ -729,6 +745,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
         recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        seq_along_lane = _pool_is_seq_along_lane(vllm_config)
         # Speculative decoding: verify windows run in the GDN kernel's SPEC
         # mode with one state checkpoint per window position kept inside
         # the request's state block; rejected drafts are rolled back by
@@ -792,6 +809,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 pool_block_tokens=vllm_config.cache_config.block_size,
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
+                seq_along_lane=seq_along_lane,
             )
             if not block_major:
                 return result
@@ -854,6 +872,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
         recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        seq_along_lane = _pool_is_seq_along_lane(vllm_config)
 
         def wrapped_fn(
             hidden_states: jax.Array,
@@ -896,6 +915,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_v=d_v,
                 kernel_size=kernel_size,
                 pool_block_tokens=vllm_config.cache_config.block_size,
+                seq_along_lane=seq_along_lane,
                 pcp_size=pcp_size,
                 interleave_size=interleave_size,
                 recurrent_state_dtype=recurrent_state_dtype,

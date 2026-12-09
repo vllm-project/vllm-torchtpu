@@ -281,8 +281,6 @@ _NATIVE_TPU_COMPILE_ENV_VARS = (
     "XLA_FLAGS",
 )
 
-_VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
-
 _RUNTIME_CACHE_KEY_PATHS = (
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
@@ -479,11 +477,6 @@ def compute_tpu_compilation_hash(
         "libtpu": get_libtpu_cache_key(),
         "env": _tpu_compile_env_factors(),
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
-        # vLLM env vars that pick a different TPU program without changing
-        # vLLM's config hash. The pooled GDN op compares the raw
-        # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while
-        # vLLM resolves HND and LBHNC to one layout.
-        "vllm_env": {name: os.getenv(name) for name in _VLLM_TPU_COMPILE_ENV_VARS},
         "parallel": {
             "effective_data_parallel_size": utils.get_dp_size(
                 vllm_config.parallel_config

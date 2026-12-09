@@ -27,7 +27,7 @@ from vllm_torchtpu.gdn_pool_layout import (
     unified_kv_layout_enabled_for_architecture,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
-from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD, per_token_fp4_scale_dtype
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -313,15 +313,18 @@ def _hybrid_mamba_state_layout(
 
 def _tpu_attention_raw_payload_bytes_per_token(vllm_config: VllmConfig) -> int:
     model_config = vllm_config.model_config
-    dtype_size = torch.empty(
-        (), dtype=_resolve_tpu_cache_dtype(vllm_config)
-    ).element_size()
-    return (
-        model_config.get_num_kv_heads(vllm_config.parallel_config)
-        * 2
-        * model_config.get_head_size()
-        * dtype_size
-    )
+    head_size = model_config.get_head_size()
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype == FP4_PER_TOKEN_HEAD:
+        # Two FP4 values per byte plus one per-token scale per K/V head row.
+        scale_bytes = torch.empty((), dtype=per_token_fp4_scale_dtype()).element_size()
+        head_bytes = head_size // 2 + scale_bytes
+    else:
+        dtype_size = torch.empty(
+            (), dtype=_resolve_tpu_cache_dtype(vllm_config)
+        ).element_size()
+        head_bytes = head_size * dtype_size
+    return model_config.get_num_kv_heads(vllm_config.parallel_config) * 2 * head_bytes
 
 
 class _TpuBlockSlotDerivation(TypedDict):

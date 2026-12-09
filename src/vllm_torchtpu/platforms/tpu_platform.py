@@ -1221,40 +1221,9 @@ class TpuPlatform(Platform):
                 and vllm_config.model_config.get_head_size() == 64
             ):
                 raise NotImplementedError(
-                    "--kv-cache-dtype fp4_per_token_head needs the batched RPA "
-                    "kernel, which has no head_dim==64 variant. Use "
-                    "--kv-cache-dtype fp8 or auto for this model."
-                )
-            # Spec decode is not currently supported because the draft model's attention
-            # layers can have the same KV pool but with a different head_dim. However,
-            # because the head_dim of the existing model KV entries is not the exact
-            # head_dim, but rather, a packed and padded version, and so it's impossible
-            # to retrieve the original head_dim to know how much to pad the draft
-            # output. So, we fail closed until the pool's logical head width is passed
-            # down explicitly.
-            # TODO: support speculative decoding with fp4_per_token_head.
-            if vllm_config.speculative_config is not None:
-                raise NotImplementedError(
-                    "--kv-cache-dtype fp4_per_token_head does not support speculative "
-                    "decoding yet. Remove --speculative-config or use "
-                    "--kv-cache-dtype fp8 or auto."
-                )
-            # The unified KV pool stores hybrid models' GDN
-            # state in rows exactly one attention token wide and needs that
-            # width in whole 512-byte granules (gdn_pool_layout.GRANULE_BYTES).
-            # A per-token FP4 row is head_dim / 2 plus the scale bytes, padded
-            # (320 bytes for Qwen3.5 at TP=8), so it does not fit. The
-            # compact-mamba layout keeps GDN state out of the attention pages.
-            if (
-                vllm_config.model_config is not None
-                and vllm_config.model_config.is_hybrid
-                and unified_kv_layout_enabled(vllm_config)
-            ):
-                raise NotImplementedError(
-                    "--kv-cache-dtype fp4_per_token_head does not fit the unified "
-                    "KV pool of hybrid models. Set "
-                    "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 and pass "
-                    "--no-enable-prefix-caching --block-size 256."
+                    "--kv-cache-dtype fp4_per_token_head does not support models "
+                    "with head_dim 64 (the batched RPA kernel has no head_dim 64 "
+                    "variant). Use --kv-cache-dtype fp8 or auto for this model."
                 )
             supported = [VllmKVCacheLayout.LBHNC.name]
         layout = resolve_kv_cache_layout(vllm_config, [supported])

@@ -82,7 +82,7 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     SparseMLAKVCacheSpec,
 )
 from vllm_torchtpu.kernels.mla.v2 import kernel as mla_v2_kernel
-from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD, per_token_fp4_scale_dtype
 from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp_mla_attention
 from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
@@ -192,14 +192,6 @@ def _is_per_token_fp4_kv_cache_dtype(cache_dtype: str | torch.dtype) -> bool:
     return cache_dtype.lower().strip() in (FP4_PER_TOKEN_HEAD, "uint8")
 
 
-# Determines the dtype of the scale factors themselves, based on the value of
-# the TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE env variable. By default, it's bf16
-def _per_token_scale_dtype() -> torch.dtype:
-    """Dtype of the per-token FP4 KV scales (TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE)."""
-    name = str(envs.TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE).lower()
-    return torch.float32 if name in ("float32", "fp32") else torch.bfloat16
-
-
 def _per_token_fp4_kv_cache_shape(
     num_blocks: int,
     block_size: int,
@@ -214,9 +206,11 @@ def _per_token_fp4_kv_cache_shape(
     """
     if head_size == 64:
         raise NotImplementedError(
-            "--kv-cache-dtype fp4_per_token_head needs the batched RPA kernel, "
-            "which has no head_dim==64 variant. Use --kv-cache-dtype fp8 or auto."
+            "--kv-cache-dtype fp4_per_token_head does not support head_dim 64 "
+            "(the batched RPA kernel has no head_dim 64 variant). Use "
+            "--kv-cache-dtype fp8 or auto."
         )
+
     return rpa_batched_wrapper.get_kv_cache_shape(
         total_num_pages=num_blocks,
         page_size=block_size,
@@ -1031,7 +1025,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
                 block_size,
                 num_kv_heads,
                 head_size,
-                pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[_per_token_scale_dtype()],
+                pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[per_token_fp4_scale_dtype()],
             )
         # Resolve the layout last: the dtype-less probe and hd64 callers
         # do not need a current vLLM config.
@@ -1172,6 +1166,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # scales ride inside each K/V row of the SEQ_ALONG_LANE pool.
         self._per_token_fp4 = _is_per_token_fp4_kv_cache_dtype(kv_cache_dtype)
         self._per_token_scale_dtype: torch.dtype | None = None
+        self._per_token_fp4_row: tuple[int, ...] = ()
         if self._per_token_fp4:
             if not self._pool_is_seq_along_lane:
                 raise NotImplementedError(
@@ -1179,7 +1174,19 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     "CUSTOM and the HND (SEQ_ALONG_LANE) KV cache layout; got "
                     f"{type(self).__name__} with {self.kv_layout}."
                 )
-            self._per_token_scale_dtype = _per_token_scale_dtype()
+            self._per_token_scale_dtype = per_token_fp4_scale_dtype()
+            # The (words, packing) head-width axes of this layer's own FP4 page:
+            # head_size // 2 packed bytes plus the scale bytes, padded. `forward`
+            # checks the pool it writes into against them (see there).
+            self._per_token_fp4_row = tuple(
+                _per_token_fp4_kv_cache_shape(
+                    1,
+                    1,
+                    num_kv_heads,
+                    head_size,
+                    pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[self._per_token_scale_dtype],
+                )[-3:-1]
+            )
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
@@ -1340,6 +1347,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # for fp4, and instead only set the scale_dtype as a static argument.
             if self._per_token_fp4:
                 assert self._per_token_scale_dtype is not None
+                # The runner rebinds a tp=1 speculative draft under a tp>1
+                # target to the local kernel, which reads neither the
+                # SEQ_ALONG_LANE pool nor per-token scales. Refuse it rather
+                # than silently swap it back to the sharded per-token entry.
+                if "kv_layout" not in inspect.signature(kernel_entry).parameters:
+                    raise NotImplementedError(
+                        "--kv-cache-dtype fp4_per_token_head needs the batched RPA "
+                        f"kernel, but this layer is bound to {kernel_entry.__name__} "
+                        "(the runner binds it to a tp=1 speculative draft under a "
+                        "tp>1 target). Set the draft's tensor parallel size equal "
+                        "to the target's, or use --kv-cache-dtype fp8 or auto."
+                    )
                 kernel_entry = _pallas_rpa_kernel_batched_per_token
                 scale_kwargs = dict(
                     per_token_scale_dtype=pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[
@@ -1867,12 +1886,33 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # A layer writing its own native page is never padded, even when the
         # page is wider than head_size (the head_dim=64 page packs K and V along
         # its last axis). Only a page defined by another spec is padded.
-        native_page = PallasAttentionBackend.get_kv_cache_shape(
-            1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
-        )[2:]
-        pad_size = kv_page_head_padding(
-            tuple(kv_cache.shape[-3:]), native_page, pool_head_dim, self.head_size
-        )
+        if self._per_token_fp4:
+            # A per-token FP4 row is head_size // 2 packed bytes plus scale
+            # bytes, so `pool_head_dim` above counts bytes, not elements, and
+            # cannot say how far to pad a narrower layer (a speculative draft)
+            # writing into a wider layer's page. Pad nothing and require the
+            # pool's head-width axes to be this layer's own; the 4-D shared
+            # pool is refused in `_pallas_rpa_kernel_impl`.
+            if kv_cache.ndim != 4 and (
+                tuple(kv_cache.shape[-3:-1]) != self._per_token_fp4_row
+            ):
+                raise NotImplementedError(
+                    "--kv-cache-dtype fp4_per_token_head: this attention layer "
+                    f"(head_size {self.head_size}) writes into a KV pool whose "
+                    f"rows have head-width axes {tuple(kv_cache.shape[-3:-1])}, "
+                    f"not its own {self._per_token_fp4_row}. Layers of differing "
+                    "head_dim sharing one pool (for example a speculative draft "
+                    "sharing the target's pool) are not supported yet. Use "
+                    "--kv-cache-dtype fp8 or auto."
+                )
+            pad_size = 0
+        else:
+            native_page = PallasAttentionBackend.get_kv_cache_shape(
+                1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
+            )[2:]
+            pad_size = kv_page_head_padding(
+                tuple(kv_cache.shape[-3:]), native_page, pool_head_dim, self.head_size
+            )
         if pad_size:
             query = torch.nn.functional.pad(query, (0, pad_size))
             key = torch.nn.functional.pad(key, (0, pad_size))

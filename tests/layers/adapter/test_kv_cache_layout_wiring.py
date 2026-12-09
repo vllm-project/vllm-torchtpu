@@ -607,7 +607,7 @@ def test_shape_needs_no_config_for_the_probe_and_hd64(monkeypatch):
 # The bound kernel must read the layout the layer allocated
 
 
-def _batched_impl():
+def _batched_impl(kv_cache_dtype: str = "bfloat16"):
     from vllm_torchtpu.layers.adapter.attention import (
         PallasBatchedRPAAttentionBackendImpl,
     )
@@ -619,7 +619,7 @@ def _batched_impl():
         num_kv_heads=1,
         alibi_slopes=None,
         sliding_window=None,
-        kv_cache_dtype="bfloat16",
+        kv_cache_dtype=kv_cache_dtype,
     )
 
 
@@ -674,6 +674,62 @@ def test_hnd_binds_kv_layout_into_the_batched_kernel_entry(hnd, monkeypatch):
     assert impl._pool_is_seq_along_lane
     bound = _build_rpa_kernel(impl, monkeypatch)
     assert bound.keywords["kv_layout"] is KVLayout.SEQ_ALONG_LANE
+
+
+def test_fp4_per_token_head_binds_the_spec_decode_verify_width(hnd, monkeypatch):
+    """A speculative verify pass (K+1 query tokens per decode request) runs the
+    per-token FP4 entry with its decode tile widened to K+1."""
+    from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
+
+    impl = _batched_impl(FP4_PER_TOKEN_HEAD)
+    impl.decode_query_size = 4
+    bound = _build_rpa_kernel(impl, monkeypatch)
+    assert bound.func.__name__ == "_pallas_rpa_kernel_batched_per_token"
+    assert bound.keywords["decode_query_size"] == 4
+    assert bound.keywords["kv_layout"] is KVLayout.SEQ_ALONG_LANE
+
+
+def test_fp4_per_token_head_refuses_the_local_draft_kernel(hnd, monkeypatch):
+    """A tp=1 draft under a tp>1 target is rebound to `_pallas_rpa_kernel_local`,
+    which cannot read per-token FP4 pages; it must not be silently swapped back
+    to the sharded per-token entry."""
+    from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
+    from vllm_torchtpu.layers.adapter.attention import _pallas_rpa_kernel_local
+
+    impl = _batched_impl(FP4_PER_TOKEN_HEAD)
+    impl._kernel_entry = _pallas_rpa_kernel_local
+    impl._kernel_op_prefix = "pallas::rpa_kernel_local"
+    with pytest.raises(NotImplementedError, match="tp=1 speculative draft"):
+        _build_rpa_kernel(impl, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("pool_head_size", "refused"), [(128, False), (256, True), (512, True)]
+)
+def test_fp4_per_token_head_refuses_a_pool_of_another_head_width(
+    hnd, pool_head_size, refused
+):
+    """A per-token FP4 row counts packed bytes plus scale bytes, so a narrower
+    layer (a speculative draft) cannot derive how far to pad into a wider
+    layer's page. It must refuse, never pad by the byte width."""
+    from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasBatchedRPAAttentionBackend,
+    )
+
+    impl = _batched_impl(FP4_PER_TOKEN_HEAD)
+    pool_shape = PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+        2, 16, 1, pool_head_size, cache_dtype_str=FP4_PER_TOKEN_HEAD
+    )
+    kv_cache = torch.zeros(pool_shape, dtype=torch.uint8)
+    tokens = 3
+    query = torch.zeros(tokens, 2 * 128, dtype=torch.bfloat16)
+    key = torch.zeros(tokens, 128, dtype=torch.bfloat16)
+    if refused:
+        with pytest.raises(NotImplementedError, match="writes into a KV pool"):
+            impl.forward(None, query, key, key.clone(), kv_cache, None)
+    else:
+        assert tuple(pool_shape[-3:-1]) == impl._per_token_fp4_row
 
 
 def test_default_layout_accepts_a_layout_blind_kernel_entry(nhd, monkeypatch):

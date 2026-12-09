@@ -141,25 +141,6 @@ class TestTpuCompilerCache:
         assert base != different_kv
         assert no_kv_base == no_kv_diff
 
-    def test_tpu_hash_covers_vllm_kv_cache_layout(self, monkeypatch):
-        """vLLM resolves HND and LBHNC to one layout (one config hash), but the
-        pooled GDN op reads the raw value and builds a different program."""
-        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
-
-        def layout_hash(value):
-            if value is None:
-                monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
-            else:
-                monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", value)
-            return compute_tpu_compilation_hash(self._config())
-
-        with patch(
-            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
-            return_value=[],
-        ):
-            hashes = {layout_hash(v) for v in (None, "HND", "LBHNC")}
-        assert len(hashes) == 3
-
     def test_tpu_hash_covers_gdn_prefill_checkpoint_gate_only(self):
         """The hash follows prefill_checkpoint_enabled, not its raw inputs."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash

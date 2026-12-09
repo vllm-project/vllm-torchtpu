@@ -84,6 +84,7 @@ def test_pooled_wrapper_passes_checkpoint_operands_after_the_spec_ones(
         d_v=4,
         kernel_size=4,
         pool_block_tokens=4,
+        seq_along_lane=False,
         mesh=_model_mesh(),
         prefill_ckpt_offsets=offsets,
         prefill_ckpt_indices=ids,
@@ -115,6 +116,7 @@ def test_pooled_wrapper_without_checkpoints_keeps_its_operands(monkeypatch):
         d_v=4,
         kernel_size=4,
         pool_block_tokens=4,
+        seq_along_lane=False,
         mesh=_model_mesh(),
     )
 
@@ -156,6 +158,7 @@ def test_pooled_local_hands_checkpoint_operands_to_the_kernel(monkeypatch):
         d_v=4,
         kernel_size=4,
         pool_block_tokens=4,
+        seq_along_lane=False,
     )
 
     assert seen["kwargs"]["prefill_ckpt_offsets"] is offsets
@@ -221,6 +224,7 @@ def test_pcp_projection_wrapper_hands_checkpoint_operands_to_the_kernel(
         d_v=4,
         kernel_size=4,
         pool_block_tokens=4,
+        seq_along_lane=False,
         pcp_size=1,
         interleave_size=4,
         mesh=mesh,
