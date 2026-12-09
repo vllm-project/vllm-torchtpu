@@ -565,8 +565,13 @@ class SelectPrTestsTest(unittest.TestCase):
         # classify sends a changed file under tests/ only to the unit-test
         # steps, so no selectable integration step may run one: not in its
         # commands, the manifests they submit, or the scripts they call.
+        # Scripts are followed by full path (scripts/vllm/integration/...,
+        # examples/...) and by name, as helpers in the same directory are
+        # called (${script_dir}/<name>, $HERE/<name>). A test file is caught
+        # by path (tests/...) or by module (import tests.foo).
         config = sp.load_config(_REPO_ROOT)
-        tests_path = re.compile(r"(?<![\w.-])tests/")
+        tests_ref = re.compile(r"(?<![\w.-])tests(?:/|\.[A-Za-z_])")
+        script_ref = re.compile(r"(?:scripts/vllm/integration|examples)/[\w./\-]+")
 
         def code(text: str) -> str:
             return re.sub(r"(^|\s)#.*", "", text, flags=re.M)
@@ -577,34 +582,34 @@ class SelectPrTestsTest(unittest.TestCase):
             for s in _pipeline_steps(lane)
         }
         for key in config.integration_steps:
-            text = code(_commands(steps[key]))
-            for name in _MANIFEST_RE.findall(text):
+            sources = {"command": code(_commands(steps[key]))}
+            for name in _MANIFEST_RE.findall(sources["command"]):
                 found = list((_REPO_ROOT / ".buildkite").rglob(name))
                 self.assertTrue(found, f"manifest {name} not found")
-                text += " " + code(found[0].read_text(encoding="utf-8"))
-            seen: set[str] = set()
-            todo = set(_INTEGRATION_SCRIPT_RE.findall(text))
+                sources[name] = code(found[0].read_text(encoding="utf-8"))
+            todo = {s for text in sources.values() for s in script_ref.findall(text)}
             while todo:
                 script = todo.pop()
                 path = _REPO_ROOT / script
-                if script in seen or not path.is_file():
+                if script in sources or not path.is_file():
                     continue
-                seen.add(script)
                 body = code(path.read_text(encoding="utf-8"))
-                text += " " + body
-                todo |= set(_INTEGRATION_SCRIPT_RE.findall(body))
+                sources[script] = body
+                todo |= set(script_ref.findall(body))
                 todo |= {
-                    s
-                    for s in config.integration_scripts
-                    if pathlib.PurePath(s).name in body
+                    str(p.relative_to(_REPO_ROOT))
+                    for p in path.parent.iterdir()
+                    if p.is_file() and p.name in body
                 }
-            match = tests_path.search(text)
-            self.assertIsNone(
-                match,
-                f"{key} runs {text[match.start() : match.start() + 80]!r}"
-                if match
-                else key,
-            )
+            for source, text in sources.items():
+                match = tests_ref.search(text)
+                self.assertIsNone(
+                    match,
+                    f"{key}: {source} names "
+                    f"{text[match.start() : match.start() + 80]!r}"
+                    if match
+                    else key,
+                )
 
 
 if __name__ == "__main__":
