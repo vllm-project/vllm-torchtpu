@@ -4205,6 +4205,7 @@ def prepare_outputs(
         "out_vmem",
         "q_vmem",
         "gather_window_cache",
+        "gather_live_writes",
         "out_pieces_order",
         "turboquant",
         "turboquant_pipeline",
@@ -4274,6 +4275,7 @@ def sparse_ragged_paged_attention(
     out_vmem: int = 0,
     q_vmem: bool = False,
     gather_window_cache: bool = False,
+    gather_live_writes: bool = False,
     out_pieces_order: str = "barrier",
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
@@ -4480,6 +4482,10 @@ def sparse_ragged_paged_attention(
         `native_sc_gather.WINDOW_ROWS` cache rows into Spmem once, serves
         the 16-slot streams whose live keys all lie there from that copy and
         skips streams without a live key. Every live key's bytes are unchanged.
+      gather_live_writes: TPU_PREFILL_GATHER_LIVE_WRITES. With the window
+        cache, each gathered atom writes only its streams that hold a live
+        key (none: nothing); the rows left unwritten are past the token's
+        kv_len, which the attention zeroes and masks.
       out_vmem: TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS. The attention call's scoped
         VMEM in bytes (0 = off). With `return_lse`, `lse_lane_dense` and
         `lse_mask_empty` on a single chunk, and without `lse_in_kernel`
@@ -5115,6 +5121,7 @@ def sparse_ragged_paged_attention(
             out_vmem=out_vmem,
             q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
+            gather_live_writes=window_cache and gather_live_writes,
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
             turboquant_fuse_qk=turboquant and turboquant_fuse_qk,
@@ -5350,6 +5357,7 @@ def sparse_attention_chunk(
     out_vmem: int = 0,
     q_vmem: bool = False,
     gather_window_cache: bool = False,
+    gather_live_writes: bool = False,
     order_dep: jax.Array | None = None,
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
@@ -5465,6 +5473,14 @@ def sparse_attention_chunk(
         _, num_q_heads, out_head_dim = q.shape
     head_dim = out_head_dim
     split_q = q_pe is not None
+    if (
+        gather_live_writes
+        and "zu" in group_levers
+        and not ("pv512" in group_levers and split_q)
+    ):
+        # "zu" zeroes only the NOPE rows past kv_len; without split-q "pv512"
+        # the PV also reads their rope rows, which live writes leave unwritten.
+        raise ValueError("gather_live_writes with 'zu' needs split-q and 'pv512'")
     # Per-head width of a flat 2-D q_pe (its pre-roped `[q_pe | 0]` block).
     pe_width = (
         None
@@ -6136,6 +6152,7 @@ def sparse_attention_chunk(
                 live_kwargs = dict(num_live_indices=group_num_live, linear_indices=True)
                 if gather_window_cache:
                     live_kwargs["window_cache"] = True
+                    live_kwargs["live_writes"] = gather_live_writes
             else:
                 live_tokens = batch_end - start_pos
                 token_windows = jnp.where(

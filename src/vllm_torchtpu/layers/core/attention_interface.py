@@ -1930,7 +1930,10 @@ def sparse_mla_attention_dcp(
                 else {}
             ),
             **(
-                {"gather_window_cache": True}
+                {
+                    "gather_window_cache": True,
+                    "gather_live_writes": envs.TPU_PREFILL_GATHER_LIVE_WRITES,
+                }
                 if envs.TPU_PREFILL_GATHER_WINDOW_CACHE
                 and not decode_bucket
                 else {}

@@ -689,6 +689,7 @@ def _window_kernel(
     write_sem_ref: Any,
     nope_out_vmem_ref: Any = None,
     live_vmem_ref: Any = None,
+    live_streams_ref: Any = None,
     core_axis_name: str,
     subcore_axis_name: str,
     num_owners: int,
@@ -700,6 +701,7 @@ def _window_kernel(
     rope_words: int,
     packed_out: bool,
     nope_words: int = 128,
+    live_writes: bool = False,
 ):
     """The gather with the window cache: same rows on every live slot.
 
@@ -711,6 +713,12 @@ def _window_kernel(
     on one semaphore fault or hang the SparseCore. A skipped stream's slots
     keep finite rows (zeroed at entry, then earlier atoms' rows), which the
     attention masks as past kv_len.
+
+    With `live_writes` an atom writes only the rows of its streams with a
+    live slot (a token's live slots lead its list, so they are a prefix of
+    its streams), and an atom with none writes nothing: the unwritten rows
+    are past kv_len. Each slot's stream count rides in `live_streams_ref`
+    from the write's start to its drain, which rebuilds the same copies.
     """
     subcore = lax.axis_index(subcore_axis_name)
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
@@ -790,29 +798,76 @@ def _window_kernel(
     def wait_atom(atom, slot):
         each_read(atom, slot, lambda cp: cp.wait())
 
-    def writes(atom, slot):
+    def writes(atom, slot, live_streams=streams):
+        """The atom's write copies, for its first `live_streams` streams."""
         block = (
             owner + lax.shift_right_logical(atom, batch_shift) * num_owners
         ) * atoms_per_batch + (atom & last_atom)
         nope_src = (
             nope_out_vmem_ref.at[slot] if narrow_nope else nope_vmem_ref.at[slot]
         )
+        n_nope = nope_rows * live_streams // streams
+        # Stream s is quads 4s..4s+3 (`pack_rope`); packed row p holds quads p
+        # and p + PACKED_OUT_ROWS, so two streams fill every packed row.
+        if not packed_out:
+            n_rope = rope_rows * live_streams // streams
+        elif live_streams == 1:
+            n_rope = PACKED_OUT_ROWS // 2
+        else:
+            n_rope = rope_rows
         return (
             pltpu.make_async_copy(
-                nope_src,
-                nope_out_hbm_ref.at[pl.ds(block * nope_rows, nope_rows)],
+                nope_src.at[pl.ds(0, n_nope)],
+                nope_out_hbm_ref.at[pl.ds(block * nope_rows, n_nope)],
                 write_sem_ref.at[slot],
             ),
             pltpu.make_async_copy(
-                rope_out_vmem_ref.at[slot],
-                rope_out_hbm_ref.at[pl.ds(block * rope_rows, rope_rows)],
+                rope_out_vmem_ref.at[slot, pl.ds(0, n_rope)],
+                rope_out_hbm_ref.at[pl.ds(block * rope_rows, n_rope)],
                 write_sem_ref.at[slot],
             ),
         )
 
+    def live_stream_count(atom):
+        count = jnp.int32(0)
+        for stream in range(streams):
+            count += (stream_rows(atom, stream)[0] >= 0).astype(jnp.int32)
+        return count
+
+    def each_write(atom, slot, count, act):
+        """`act` on the write copies of `count` live streams (live_writes)."""
+        for k in range(1, streams + 1):
+
+            @pl.when(count == k)
+            def _(k=k):
+                for cp in writes(atom, slot, k):
+                    act(cp)
+
+    def pack_and_write(atom, slot):
+        def pack():
+            if narrow_nope:
+                pack_nope(slot)
+            pack_rope(slot)
+
+        if not live_writes:
+            pack()
+            for cp in writes(atom, slot):
+                cp.start()
+            return
+        count = live_stream_count(atom)
+        live_streams_ref[pl.ds(slot * NUM_LANES, NUM_LANES)] = jnp.full(
+            (NUM_LANES,), count, jnp.int32
+        )
+        pl.when(count > 0)(pack)
+        each_write(atom, slot, count, lambda cp: cp.start())
+
     def drain(atom, slot):
-        for cp in writes(atom, slot):
-            cp.wait()
+        if not live_writes:
+            for cp in writes(atom, slot):
+                cp.wait()
+            return
+        count = live_streams_ref[pl.ds(slot * NUM_LANES, NUM_LANES)][0]
+        each_write(atom, slot, count, lambda cp: cp.wait())
 
     def pack_nope(slot):
         low_16 = jnp.uint32(0x0000FFFF)
@@ -940,11 +995,7 @@ def _window_kernel(
                     start_atom(ahead, ahead_slot)
 
                 wait_atom(atom, slot)
-                if narrow_nope:
-                    pack_nope(slot)
-                pack_rope(slot)
-                for cp in writes(atom, slot):
-                    cp.start()
+                pack_and_write(atom, slot)
             return carry
 
         lax.fori_loop(0, own_batches * (atoms_per_batch // buffers), step, 0)
@@ -972,6 +1023,7 @@ def _window_gather(
     packed_out: bool,
     live: bool,
     nope_words: int = 128,
+    live_writes: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`dsa_gather_native_sc(window_cache=True)`'s kernel call; `operands` are
     the cache views, the flat index list with the window pieces past
@@ -1007,6 +1059,8 @@ def _window_gather(
         )
     if live:
         scratch_types["live_vmem_ref"] = vmem((2 * NUM_LANES,), jnp.int32)
+    if live_writes:
+        scratch_types["live_streams_ref"] = vmem((buffers * NUM_LANES,), jnp.int32)
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,
         num_subcores=num_subcores,
@@ -1026,6 +1080,7 @@ def _window_gather(
         rope_words=rope_words,
         packed_out=packed_out,
         nope_words=nope_words,
+        live_writes=live_writes,
     )
 
     def body(*refs, **scr):
@@ -1055,6 +1110,7 @@ def _window_gather(
             f"{'_live' if live else ''}"
             f"{'_packedrope' if rope_words == PACKED_ROPE_WORDS else ''}"
             f"{'_packedout' if packed_out else ''}"
+            f"{'_lw' if live_writes else ''}"
         ),
     )(*operands)
 
@@ -1333,6 +1389,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
         "early_dma",
         "packed_out",
         "window_cache",
+        "live_writes",
         "nope_words",
         "read_ring",
     ),
@@ -1359,6 +1416,7 @@ def dsa_gather_native_sc(
     early_dma: bool = False,
     packed_out: bool = False,
     window_cache: bool = False,
+    live_writes: bool = False,
     nope_words: int = 128,
     read_ring: int = 0,
 ) -> tuple[jax.Array, ...]:
@@ -1596,6 +1654,8 @@ def dsa_gather_native_sc(
             ).reshape(-1)
         )
         row_kwargs = dict(row_atoms=row_atoms, rows_per_batch=rows_per_batch)
+    if live_writes and not window_cache:
+        raise ValueError("live_writes needs window_cache")
     if window_cache:
         if (
             not linear_indices
@@ -1620,6 +1680,7 @@ def dsa_gather_native_sc(
             packed_out=packed_out,
             live=live,
             nope_words=nope_words,
+            live_writes=live_writes,
         )
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,

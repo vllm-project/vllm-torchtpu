@@ -292,6 +292,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_TQ_PIPELINE: bool = False
     TPU_SPARSE_MLA_TQ_FUSE_QK: bool = False
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
+    TPU_PREFILL_GATHER_LIVE_WRITES: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
     TPU_NODE_ID: int = 0
@@ -1401,6 +1402,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFILL_GATHER_WINDOW_CACHE": env_bool(
         "TPU_PREFILL_GATHER_WINDOW_CACHE", default=False
     ),
+    # With TPU_PREFILL_GATHER_WINDOW_CACHE: each gathered atom (one token's
+    # 64 slots) writes only the rows of its 16-slot streams that hold a live
+    # key, and an atom with none writes nothing. The attention zeroes and
+    # masks every row past the token's kv_len, so the rows left unwritten
+    # never reach a result.
+    "TPU_PREFILL_GATHER_LIVE_WRITES": env_bool("TPU_PREFILL_GATHER_LIVE_WRITES"),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),
     # TPU accelerator type (e.g., "v5litepod-16", "v4-8")
