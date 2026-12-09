@@ -215,6 +215,7 @@ steps:
             tests/entrypoints/test_detok_prime_suffix.py
             tests/entrypoints/test_renderer_workers.py
             tests/entrypoints/test_delta_prompt_ids.py
+            tests/executors/test_tpu_multiproc_executor.py
             tests/core/test_dp_prompt_backlog.py
             tests/core/test_dp_prefix_affinity.py
             tests/core/test_dp_prefix_affinity_backlog_guard.py

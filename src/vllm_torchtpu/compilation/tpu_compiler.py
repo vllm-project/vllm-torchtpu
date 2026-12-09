@@ -162,6 +162,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # API-server renderer pool size; ModelConfig.compute_hash() keeps the
     # value it replaced (renderer_workers.py).
     "VLLM_TPU_RENDERER_NUM_WORKERS",
+    # Engine core to workers: resumed requests' token lists cut to the ids
+    # the runner reads; the same inputs reach the same programs.
+    "VLLM_TPU_TRIM_RESUMED_TOKEN_IDS",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, offload retry and drain limits, a weight-load sync cadence, a
     # debug log switch, and the local-rank offsets, which move a worker to a

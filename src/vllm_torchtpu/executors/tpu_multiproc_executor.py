@@ -4,12 +4,52 @@
 Splits H2D Pallas kernel prewarm into one collective_rpc call per power-of-2
 shape so each shape gets its own 60-second shm_broadcast window (~4s per shape)
 instead of all 14 shapes sharing a single window and timing out.
+
+It also cuts resumed requests' token lists to the ids the workers read
+(`_trim_resumed_token_ids`).
 """
 
+from vllm.config import VllmConfig
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def _trim_resumed_token_ids(scheduler_output: SchedulerOutput) -> None:
+    """Cut each resumed request's `all_token_ids` list to the ids workers read.
+
+    A running request the previous step did not schedule (e.g. a long prefill
+    held back for a step) arrives with its whole token list, prompt included:
+    ~100k ints pickled one by one and unpickled by every worker before its
+    step starts. The runner's only reader keeps `ids[-num_output_tokens:]`, and
+    reads nothing when the request has no output yet.
+    """
+    cached = scheduler_output.scheduled_cached_reqs
+    if not cached.all_token_ids:
+        return
+    num_output = dict(zip(cached.req_ids, cached.num_output_tokens))
+    for req_id, ids in cached.all_token_ids.items():
+        n = num_output.get(req_id)
+        if n is not None:
+            # ids[-0:] is the whole list, hence the explicit empty case.
+            cached.all_token_ids[req_id] = ids[-n:] if n > 0 else []
+
+
+def _may_trim_resumed_token_ids(vllm_config: VllmConfig) -> bool:
+    """Whether the runner is the only worker-side reader of `all_token_ids`.
+
+    vLLM sends the lists for KV connectors (e.g. LMCache reads them whole on
+    the worker), so a configured connector keeps them whole.
+    """
+    return (
+        envs.VLLM_TPU_TRIM_RESUMED_TOKEN_IDS and vllm_config.kv_transfer_config is None
+    )
 
 
 class TpuMultiprocExecutor(MultiprocExecutor):
@@ -19,6 +59,14 @@ class TpuMultiprocExecutor(MultiprocExecutor):
 
         _patch_multiproc_worker_global_rank_env()
         super()._init_executor()
+        self._trim_resumed_ids = _may_trim_resumed_token_ids(self.vllm_config)
+        if self._trim_resumed_ids:
+            logger.info("Resumed requests' token lists go to the workers trimmed.")
+
+    def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
+        if self._trim_resumed_ids:
+            _trim_resumed_token_ids(scheduler_output)
+        return super().execute_model(scheduler_output, non_block)
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         specs = super().get_kv_cache_specs()

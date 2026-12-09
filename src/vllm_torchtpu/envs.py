@@ -205,6 +205,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DELTA_PROMPT_IDS: bool = False
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_RENDERER_NUM_WORKERS: int = 0
+    VLLM_TPU_TRIM_RESUMED_TOKEN_IDS: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
@@ -1339,6 +1340,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_RENDERER_NUM_WORKERS": env_nonnegative_int(
         "VLLM_TPU_RENDERER_NUM_WORKERS", 0
     ),
+    # Engine core: send a resumed request's token list to the workers cut to
+    # the ids the runner reads (tpu_multiproc_executor.py). Same inputs built.
+    "VLLM_TPU_TRIM_RESUMED_TOKEN_IDS": env_bool("VLLM_TPU_TRIM_RESUMED_TOKEN_IDS"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:

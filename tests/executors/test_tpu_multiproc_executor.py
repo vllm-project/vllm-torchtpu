@@ -220,3 +220,115 @@ def test_ray_executor_raises_on_real_disagreement():
         pytest.raises(ValueError, match="workers disagree"),
     ):
         executor.get_kv_cache_specs()
+
+
+def _cached_reqs(token_lists, num_output_tokens, scheduled_last_step=()):
+    """CachedRequestData as the scheduler builds it: `all_token_ids` holds a
+    copy of the whole list for each request the previous step did not run."""
+    from vllm.v1.core.sched.output import CachedRequestData
+
+    req_ids = list(token_lists)
+    return CachedRequestData(
+        req_ids=req_ids,
+        resumed_req_ids=set(),
+        new_token_ids=[],
+        all_token_ids={
+            r: list(ids)
+            for r, ids in token_lists.items()
+            if r not in scheduled_last_step
+        },
+        new_block_ids=[None] * len(req_ids),
+        num_computed_tokens=[len(ids) for ids in token_lists.values()],
+        num_output_tokens=[num_output_tokens[r] for r in req_ids],
+    )
+
+
+def _runner_reads(cached):
+    """What GPUModelRunner._update_states reads from `all_token_ids` for a
+    request missing from the persistent batch (async scheduling)."""
+    reads = {}
+    for i, req_id in enumerate(cached.req_ids):
+        n = cached.num_output_tokens[i]
+        if req_id in cached.all_token_ids and n > 0:
+            reads[req_id] = cached.all_token_ids[req_id][-n:]
+    return reads
+
+
+def test_trim_keeps_exactly_what_the_runner_reads():
+    from vllm_torchtpu.executors.tpu_multiproc_executor import _trim_resumed_token_ids
+
+    prompt = list(range(100_000, 220_000))
+    token_lists = {
+        "held-prefill": prompt,
+        "resumed-decode": prompt + [7, 8, 9],
+        "short-with-placeholders": [1, 2],
+        "ran-last-step": prompt + [5],
+    }
+    # 5 output slots for a 2-token list: the runner's slice is the whole list.
+    num_output = {
+        "held-prefill": 0,
+        "resumed-decode": 3,
+        "short-with-placeholders": 5,
+        "ran-last-step": 1,
+    }
+    whole = _cached_reqs(token_lists, num_output, scheduled_last_step={"ran-last-step"})
+    trimmed = _cached_reqs(
+        token_lists, num_output, scheduled_last_step={"ran-last-step"}
+    )
+    scheduler_output = MagicMock(scheduled_cached_reqs=trimmed)
+
+    _trim_resumed_token_ids(scheduler_output)
+
+    assert _runner_reads(trimmed) == _runner_reads(whole)
+    assert trimmed.all_token_ids == {
+        "held-prefill": [],
+        "resumed-decode": [7, 8, 9],
+        "short-with-placeholders": [1, 2],
+    }
+
+
+def test_trim_shrinks_the_broadcast_payload():
+    import pickle
+
+    from vllm_torchtpu.executors.tpu_multiproc_executor import _trim_resumed_token_ids
+
+    cached = _cached_reqs({"held-prefill": list(range(118_000))}, {"held-prefill": 0})
+    before = len(pickle.dumps(cached))
+    _trim_resumed_token_ids(MagicMock(scheduled_cached_reqs=cached))
+
+    assert before > 300_000
+    assert len(pickle.dumps(cached)) < 1_000
+
+
+@pytest.mark.parametrize(
+    "enabled, kv_transfer_config, expected",
+    [(False, None, False), (True, None, True), (True, MagicMock(), False)],
+)
+def test_trim_only_when_enabled_and_no_kv_connector(
+    monkeypatch, enabled, kv_transfer_config, expected
+):
+    from vllm_torchtpu.executors import tpu_multiproc_executor as executor_module
+
+    monkeypatch.setenv("VLLM_TPU_TRIM_RESUMED_TOKEN_IDS", "1" if enabled else "0")
+    vllm_config = MagicMock(kv_transfer_config=kv_transfer_config)
+
+    assert executor_module._may_trim_resumed_token_ids(vllm_config) is expected
+
+
+@pytest.mark.parametrize("trim", [False, True])
+def test_execute_model_trims_before_the_broadcast(trim):
+    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
+    executor._trim_resumed_ids = trim
+    cached = _cached_reqs({"held-prefill": [1, 2, 3]}, {"held-prefill": 0})
+    scheduler_output = MagicMock(scheduled_cached_reqs=cached)
+    broadcast = []  # the lists as the parent's execute_model sends them
+
+    def send(output, non_block):
+        broadcast.append(dict(output.scheduled_cached_reqs.all_token_ids))
+        return "output"
+
+    with patch.object(MultiprocExecutor, "execute_model", side_effect=send) as mock:
+        assert executor.execute_model(scheduler_output) == "output"
+
+    mock.assert_called_once_with(scheduler_output, False)
+    assert broadcast == [{"held-prefill": [] if trim else [1, 2, 3]}]
