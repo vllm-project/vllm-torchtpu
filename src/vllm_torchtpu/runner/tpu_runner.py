@@ -136,6 +136,7 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     _synthetic_verify_rows_rng_impl,
     initial_rng_counter,
     random_rejection_sample_keyed,
+    row_block_op,
     synthetic_sample_and_assemble,
     synthetic_sample_and_assemble_keyed,
     synthetic_sample_and_assemble_rng,
@@ -6593,6 +6594,11 @@ class TPUModelRunner(GPUModelRunner):
                 self.model, self._dp_lockstep_enabled()
             )
         self._synthetic_row_rank = self._synthetic_row_split_rank()
+        if self._synthetic_row_rank is not None:
+            from vllm.distributed import get_tensor_model_parallel_world_size
+
+            # The uniforms' row block in synthetic_sample_rows_and_assemble.
+            row_block_op(get_tensor_model_parallel_world_size())
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).

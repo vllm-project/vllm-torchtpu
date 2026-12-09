@@ -13,6 +13,7 @@
 # limitations under the License.
 """Torch-based rejection sampler for speculative decoding on TPU."""
 
+import functools
 from typing import TYPE_CHECKING
 
 import torch
@@ -954,6 +955,29 @@ def _synthetic_sample_and_assemble_impl(
     )
 
 
+@functools.cache
+def row_block_op(tp: int):
+    """``x [rows, ...] -> x[rank * rows // tp : (rank + 1) * rows // tp]`` as one
+    JAX dynamic slice: reads only this rank's block. In torch, the block index
+    of ``x.reshape(tp, rows // tp, ...)`` relays out the whole tensor first
+    (the [32, vocab] f32 uniforms: 44 us per step at b20). Built eagerly
+    (`tpu_runner.load_model`): Dynamo cannot build a jax_op."""
+    import jax
+    from torch_tpu._internal import pallas
+
+    def _block(x: jax.Array, rank: jax.Array) -> jax.Array:
+        per_rank = x.shape[0] // tp
+        return jax.lax.dynamic_slice_in_dim(
+            x, rank.reshape(-1)[0] * per_rank, per_rank, axis=0
+        )
+
+    op = pallas.jax_op(f"pallas::row_block_tp{tp}", _block)
+    op.register_fake(
+        lambda x, rank: x.new_empty((x.shape[0] // tp, *x.shape[1:]))
+    )
+    return op
+
+
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
 def synthetic_sample_rows_and_assemble(
     logit_rows: torch.Tensor,
@@ -994,7 +1018,7 @@ def synthetic_sample_rows_and_assemble(
         rows(temperatures),
         rows(top_k),
         rows(top_p),
-        rows(recover_u),
+        row_block_op(recover_u.shape[0] // per_rank)(recover_u, rank),
         topk_candidates,
         apply_topk_topp,
         None,
