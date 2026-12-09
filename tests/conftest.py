@@ -470,6 +470,7 @@ def fp8_moe_runner_kit(monkeypatch):
             self.num_expert_group = 1
             self.topk_group = 1
             self.custom_routing_function = None
+            self.capture_fn = None
             self.routed_scaling_factor = 1.0
             self.expert_placement_strategy = "linear"
             f8 = torch.float8_e4m3fn
