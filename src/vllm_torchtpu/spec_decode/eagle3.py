@@ -1194,8 +1194,10 @@ class Eagle3Proposer:
         self._mtp_fused_draft_sizes = frozenset(loop_sizes)
         logger.info(
             "Applied TPU patch: MtpFusedDraft - a two-pass chunk's draft steps "
-            "0..%d and their LM heads run as one compiled program.",
+            "0..%d and their LM heads run as one compiled program; with the "
+            "KV-only pass inside at step-0 rows T -> loop buckets p %s.",
             K - 1,
+            {T: sorted(sizes) for T, (_, sizes) in sorted(fold.items())},
         )
 
     def _fused_draft_fold_pairs(self, loop_sizes: list[int]) -> dict[int, set[int]]:
