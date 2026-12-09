@@ -6141,6 +6141,10 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp = self._sampler_applies_topk_topp()
         apply_top_k = self._sampler_applies_top_k()
         self._note_real_verify_variant(topk_candidates, apply_topk_topp, apply_top_k)
+        if envs.TPU_SPEC_FULL_VERIFY_KERNEL:
+            self._log_full_verify_kernel_once(
+                target_logits, topk_candidates, md.draft_token_ids.shape[0]
+            )
         out, self._synthetic_rng_counter = self._compiled_call(
             "random_rejection_sample_keyed",
             random_rejection_sample_keyed,
