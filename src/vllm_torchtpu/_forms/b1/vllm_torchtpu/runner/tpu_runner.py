@@ -1438,6 +1438,9 @@ class TPUModelRunner(GPUModelRunner):
         self._w0_e_step = False
         # Whether the megakernel slot holds an object with a per-step decide.
         self._w0_decides = False
+        # W0 serve mode: rank 0 reports each sampled step to the engine core
+        # on its reply (``W0.take_report``, core/w0_core.py).
+        self._w0_reports = False
 
         # Hand-off between stages (TPU_PP_HANDOFF); built in capture_model,
         # where every stage reaches the same point.
@@ -6289,12 +6292,16 @@ class TPUModelRunner(GPUModelRunner):
         host_phases.mark("sample_req_loop")
         next_tokens_tpu = None
         copy_state = None
+        # W0 serve mode: rank 0's report on this step; its summary is copied
+        # with the tokens and read on the output thread.
+        w0_report = self._megakernel.take_report(self) if self._w0_reports else None
         if combined_selected_tokens:
             with self._stage_timing.stage("sampled_token_d2h"):
                 copy_state = AsyncTPUCopyState.from_device_chunks(
                     combined_selected_tokens,
                     combined_selected_tokens_real_lens,
                     spec_logprobs=spec_logprobs_chunks,
+                    w0_report=w0_report,
                 )
 
         # The previous step's sampled-token copy completes only behind this
@@ -6611,6 +6618,8 @@ class TPUModelRunner(GPUModelRunner):
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
             )
+            if w0_report is not None and copy_state is None:
+                model_runner_output.w0 = w0_report.finish()
 
             async_output = AsyncTPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
@@ -6818,6 +6827,7 @@ class TPUModelRunner(GPUModelRunner):
         # Duck-typed: the Qwen3.8 and Qwen3.5 megakernel drivers decide in
         # try_forward and have no per-step hook.
         self._w0_decides = bool(getattr(self._megakernel, "decides_steps", False))
+        self._w0_reports = bool(getattr(self._megakernel, "reports", False))
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:

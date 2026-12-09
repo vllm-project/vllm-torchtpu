@@ -71,6 +71,8 @@ import copy
 import dataclasses
 import functools
 import gc
+import json
+import os
 import time
 import traceback
 from collections.abc import MutableSequence, Sequence
@@ -137,6 +139,32 @@ ENTRY_SEQ_BITS = 16
 ENTRY_WORD_BITS = 62
 # Entry agreements whose host time the counters line reads (the last ones).
 ENTRY_TIMES_KEPT = 4096
+# Under serve mode a serving shadow step's outcomes after entry that disarm,
+# agreed once at its end (``W0._agree_shadow``, Flash Ruling 211 L979): the
+# drain's classes (``watch``), the dry run's bound, a failed verdict, any other.
+SHADOW_CLASSES = ("watch", "dry_bound", "verdict", "other")
+
+# A served step's per-rank fault summary, int32[SUMMARY_LANES] (``serve_summary``):
+# lanes 0-7 the program's meta words (ex.meta row 0: the dropped, timeout,
+# marker and fill-over lanes among them where the sidecar's meta_caps names
+# them), then ex.fin not live, every judged live row non-finite, the live rows
+# flagged non-finite (diagnostic), the planted class and "inputs invalid" (no
+# live row with a finite entry stream).
+SUMMARY_LANES = 16
+S_FIN, S_NONFINITE, S_ROWFINITE, S_PLANT, S_INVALID = 8, 9, 10, 12, 13
+# A planted served-step fault (``VLLM_TPU_W0_PLANT_FAULT``) rides the plant
+# operand as [PLANT_FAULT + class code, lane, value, 0]: run-time data, the
+# step model's graph the same with and without it.
+PLANT_FAULT = 16
+FAULT_CLASSES = (
+    "dropped",
+    "timeout",
+    "meta",
+    "fill_over",
+    "fin",
+    "nonfinite",
+    "rowfinite",
+)
 
 
 def unsaved_in_place(spec) -> list[str]:
@@ -557,6 +585,57 @@ def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
     return (got["out_mixed"], got["out_streams"], rows, *got["others"])
 
 
+def serve_summary(meta, fin, x, live_rows, plant, fin_live=None) -> torch.Tensor:
+    """This rank's fault summary of a step (``SUMMARY_LANES``), on the device:
+    reductions and elementwise selects only, so the graph is the same on every
+    rank and for every plant value. ``live_rows`` is int32[1]; a judged row is
+    a live row whose entry stream (``x``) is finite (Flash Ruling 210 L968)."""
+    dev = x.device
+    i32 = torch.int32
+    zero = torch.zeros(1, dtype=i32, device=dev)
+    head = (
+        torch.zeros(8, dtype=i32, device=dev)
+        if meta is None
+        else meta.reshape(-1)[:8].to(i32)
+    )
+    rows = torch.arange(x.shape[0], dtype=i32, device=dev)
+    live = rows < live_rows
+    judged = live & torch.isfinite(x).reshape(x.shape[0], -1).all(dim=1)
+    n_judged = judged.to(i32).sum(dtype=i32).reshape(1)
+    fin_bad = nonfinite = flagged_live = zero
+    if fin is not None:
+        f = fin.reshape(fin.shape[0], -1)
+        n = min(int(f.shape[0]), int(x.shape[0]))
+        flag, lv, jd = f[:n, 0], live[:n], judged[:n]
+        flagged = flag != 0
+        nonfinite = ((n_judged > 0) & ~(jd & ~flagged).any().reshape(1)).to(i32)
+        flagged_live = (lv & flagged).to(i32).sum(dtype=i32).reshape(1)
+        bad = ((flag != 0) & (flag != 1)).any() | (flagged & ~lv).any()
+        if fin_live is not None and int(f.shape[1]) > fin_live.lane:
+            col = f[:n, fin_live.lane]
+            if fin_live.form == "live_count":
+                bad = bad | (col[0:1] != live_rows).any()
+            else:
+                bad = bad | (col != lv.to(col.dtype)).any()
+        fin_bad = bad.reshape(1).to(i32)
+    out = torch.cat(
+        [head, fin_bad, nonfinite, flagged_live, zero, zero, (n_judged == 0).to(i32)]
+        + [zero] * (SUMMARY_LANES - S_INVALID - 1)
+    )
+    lanes = torch.arange(SUMMARY_LANES, dtype=i32, device=dev)
+    fault = plant[0:1] >= PLANT_FAULT
+    out = torch.where(fault & (lanes == plant[1:2]), plant[2:3], out)
+    return torch.where(fault & (lanes == S_PLANT), plant[0:1] - PLANT_FAULT, out)
+
+
+def gather_summary(row: torch.Tensor) -> torch.Tensor:
+    """Every rank's summary row, [TP ranks, SUMMARY_LANES] in TP rank order,
+    gathered inside the step's executable."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    return tensor_model_parallel_all_gather(row.reshape(1, -1), 0)
+
+
 def _hold_weights(module, w0) -> None:
     """The program's packed weights as the module's parameters (the same
     tensors, no copy)."""
@@ -584,8 +663,9 @@ def _step_model_cls():
         """The served step: stock front, table fill, the program, the sink's
         rows into ``sink`` (the engine's on served steps, a private buffer
         on shadow steps). Returns the program's mixed rows and streams, its
-        entry streams (for the shadow steps' stock program), its sink rows
-        and its other outputs."""
+        entry streams (for the shadow steps' stock program), its sink rows,
+        its other outputs and every rank's fault summary (``serve_summary``,
+        gathered: rank 0's report on a served step reads it)."""
 
         def __init__(self, *, vllm_config, prefix: str = "", backbone, w0) -> None:
             super().__init__()
@@ -628,7 +708,16 @@ def _step_model_cls():
             mixed, streams, rows, *others = program_part(
                 self, w0, x, tables, plant, sink, host_pack, update_rows_
             )
-            return (mixed, streams, x, rows, *others)
+            got = dict(zip(w0.other_roles, others))
+            summary = serve_summary(
+                got.get("meta"),
+                got.get("rowfinite"),
+                x,
+                tables["live_rows"],
+                plant,
+                w0.watch.fin_live,
+            )
+            return (mixed, streams, x, rows, *others, gather_summary(summary))
 
     return W0StepModel
 
@@ -1161,6 +1250,84 @@ def disjoint_spans(
     return ""
 
 
+def check_serve_form(program, host_pack) -> tuple:
+    """Refuses serve mode on a program whose steps a served step cannot run
+    as the serve design has it: one taking host-filled operands (a served
+    step builds no host table; the device fill, Flash Ruling 211 L974), or
+    one whose fill spec carries no Compare capacity constants (the core's
+    check, L975). Returns the core's capacity description."""
+    if host_pack is not None:
+        raise RuntimeError(
+            f"{ENV}=serve refused: the program takes {len(host_pack.entries)} "
+            "host-filled operands; a served step fills its tables on the device"
+        )
+    fill = program.fill or {}
+    consts = {
+        c: ((fill.get("qsa") or {}).get(c) or {}).get("capacity")
+        for c in program.qsa_kinds
+    }
+    if not consts or not all(consts.values()):
+        raise RuntimeError(
+            f"{ENV}=serve refused: the fill spec carries no capacity constants "
+            f"for QSA kinds {sorted(consts)} (the core's capacity check)"
+        )
+    return ("compare", program.conf.root, consts)
+
+
+def marker_paths(key: str) -> list[str]:
+    """The markers of program ``key`` under ``VLLM_TPU_W0_MARKER_DIR``."""
+    import glob
+
+    root = envs.VLLM_TPU_W0_MARKER_DIR
+    return sorted(glob.glob(os.path.join(root, f"w0-marker-{key}-r*.json")))
+
+
+def parse_fault(raw: str) -> tuple[int, str, int]:
+    """``VLLM_TPU_W0_PLANT_FAULT``: ``<rank>:<class>:<served step>``."""
+    rank, cls, step = raw.split(":")
+    if cls not in FAULT_CLASSES or int(step) <= 0:
+        raise ValueError(
+            f"VLLM_TPU_W0_PLANT_FAULT {raw!r}: expected <rank>:<class>:<served "
+            f"step>, class one of {FAULT_CLASSES}, step from 1"
+        )
+    return int(rank), cls, int(step)
+
+
+@dataclasses.dataclass
+class ReportState:
+    """Rank 0's report on one step: taken on the main thread when its tokens
+    are sampled (``W0.take_report``), finished on the output thread once the
+    summary's copy, issued with the tokens' copy, has landed."""
+
+    w0: Any
+    seq: int | None
+    ran: bool
+    armed: bool
+    summary: Any = None
+    capacity: tuple | None = None
+    summary_cpu: Any = None
+
+    def start_copy(self) -> None:
+        if self.summary is not None:
+            self.summary_cpu = self.summary.to("cpu", non_blocking=True)
+            self.summary = None
+
+    def finish(self):
+        from vllm_torchtpu.core.w0_core import W0Report
+
+        if self.summary is not None:
+            self.summary_cpu = self.summary.cpu()
+        faults, lines = {}, []
+        if self.summary_cpu is not None:
+            rows = np.asarray(self.summary_cpu).reshape(-1, SUMMARY_LANES)
+            faults, lines = self.w0.summary_faults(self.seq, rows)
+        for line in lines:
+            logger.warning("q38 W0 %s", line)
+        return W0Report(
+            self.seq, self.ran, self.armed, faults, tuple(lines), self.capacity
+        )
+
+
 @dataclasses.dataclass
 class Pending:
     kind: str
@@ -1172,6 +1339,9 @@ class Pending:
     # A shadow step's previous-step rejected drafts subtracted from each
     # request's context (``W0._true_context``), empty where none was.
     rejected: tuple = ()
+    # Serve mode: the core's flag on the step's scheduler output, None or
+    # ("serve" | "shadow", sequence number) (core/w0_core.py).
+    flag: tuple | None = None
 
 
 @dataclasses.dataclass
@@ -1233,6 +1403,34 @@ class W0:
     # The program's capacity check of a step's live contexts (set at bind,
     # ``Program.capacity``); None checks nothing.
     capacity_check: Any = None
+    # Serve mode (core/w0_core.py decides the serving steps): the last flagged
+    # step's sequence number and whether every rank ran the program on it, and
+    # the gathered summary of the last served step (device), for rank 0's
+    # report (``take_report``).
+    last: tuple = (None, False)
+    summary: Any = None
+    # The program rank of each gathered summary row (``gather_summary``: TP
+    # rank order).
+    summary_order: tuple[int, ...] = ()
+    # A serving shadow step's refusals after entry, held for the agreement at
+    # its end (``_agree_shadow``); None outside one.
+    late: list | None = None
+    # This rank's planted served-step fault (the plant operand) and the served
+    # step that carries it (``VLLM_TPU_W0_PLANT_FAULT``).
+    fault: Any = None
+    fault_step: int | None = None
+    # (lane, bits by name) of the program's fill-over word in its meta words,
+    # None without one.
+    fill_over: tuple | None = None
+    # ("compare", snapshot root, {QSA kind: constants}): the core's capacity
+    # check, on rank 0's first serving report.
+    capacity_desc: tuple | None = None
+    capacity_sent: bool = False
+
+    @property
+    def reports(self) -> bool:
+        """Whether rank 0 reports each step to the core (serve mode)."""
+        return self.mode == "serve"
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1482,6 +1680,8 @@ class W0:
             mesh_order=self.mesh_order,
         )
         pspec = program.spec
+        self._load_phase = "marker"
+        self.check_markers(pspec.export_key)
         self._load_phase = "mesh"
         check_mesh_order(self.mesh_order, program.rank_order)
         self.watch.refusal = program.cap_refusal
@@ -1572,6 +1772,13 @@ class W0:
             )
         host = pspec.filled(w0_interface.FILL_HOST)
         self.host_pack = w0_tables.HostPack(host) if host else None
+        # The fill-over word, parsed by the program from its sidecar's
+        # meta_caps (stage 2's ``Program.fill_over``; absent before it).
+        self.fill_over = getattr(program, "fill_over", None)
+        if self.mode == "serve":
+            self._load_phase = "serve"
+            self.capacity_desc = check_serve_form(program, self.host_pack)
+            self._load_phase = "bind"
         self.gdn_prefixes = [layers[i].linear_attn.prefix for i in binding.gdn_layers]
         qsa0 = layers[binding.qsa_layers[0]].self_attn
         self.main_cache_name = qsa0.main_cache_name
@@ -1598,6 +1805,8 @@ class W0:
         }
         self.plants["stale"] = self.plants[None]
         self.plant_off = self.plants[None]
+        self.summary_order = tuple(range(int(tp.world_size)))
+        self.fault, self.fault_step = self.fault_plant(int(tp.rank_in_group), device)
         # The sink buffer of shadow steps: the step model writes the program's
         # sink rows there, never into the engine's sink, which the stock
         # program writes on those steps. Allocation only; nothing reads it.
@@ -2070,6 +2279,7 @@ class W0:
         bucket to an eligible step."""
         runner._w0_e_step = False
         self.pending = None
+        self.last = (None, False)
         if not self.active:
             return
         num_reqs = int(runner.input_batch.num_reqs)
@@ -2087,11 +2297,19 @@ class W0:
             hooks=debug_hooks_on(),
             max_tokens=int(runner.max_num_tokens),
         )
-        if kind == "E":
+        phase = "serving" if runner.__dict__.get("warmup_done", False) else "warmup"
+        # Serve mode: the core's flag, set by its schedule() wrapper on the
+        # object every rank receives (absent where the core did not stamp it).
+        flag = getattr(scheduler_output, "w0", None) if self.mode == "serve" else None
+        routed = self.mode == "serve" and phase == "serving"
+        if kind == "E" and (flag is not None or not routed):
             runner._dp_target_bucket = int(runner.max_num_tokens)
             runner._w0_e_step = True
-        phase = "serving" if runner.__dict__.get("warmup_done", False) else "warmup"
-        self.pending = Pending(kind, reason, num_reqs, phase, ctx, tuple(req_ids))
+        if flag is not None:
+            self.last = (flag[1], False)
+        self.pending = Pending(
+            kind, reason, num_reqs, phase, ctx, tuple(req_ids), flag=flag
+        )
 
     def _count(self, phase: str, key: str) -> None:
         c = self.counts[phase]
@@ -2113,6 +2331,16 @@ class W0:
         d, self.pending = self.pending, None
         if d is None:
             return False, None
+        if self.mode == "serve" and d.phase == "serving":
+            return self._serve_route(
+                runner,
+                input_ids,
+                positions,
+                inputs_embeds,
+                intermediate_tensors,
+                model_kwargs,
+                d,
+            )
         if d.kind != "E":
             self._count(d.phase, f"stock:{d.reason}")
             return False, None
@@ -2246,6 +2474,321 @@ class W0:
         self._count(d.phase, "served")
         return True, (outs[0], outs[1])
 
+    # Serve mode (Flash Ruling 211, design w0servedesign2) ----------------------
+
+    def _serve_route(self, runner, input_ids, positions, embeds, inter, kw, d):
+        """A serving step under serve mode, as the core flagged it: None is
+        stock's; a flagged step every rank leaves to stock at a check of
+        shared inputs or agreed state (rank 0 then reports it did not run),
+        else a served or a shadow step. An exception past that point cannot
+        be stood down on this rank alone (its peers are in the program's
+        collectives): it leaves a marker and raises (Flash Ruling 211 L976)."""
+        flag = d.flag
+        if flag is None:
+            self._count(d.phase, "stock:core" if d.kind == "E" else f"stock:{d.reason}")
+            return False, None
+        why = (
+            f"stock:{d.reason}"
+            if d.kind != "E"
+            else "stock:other"
+            if embeds is not None or inter is not None or kw is None
+            else "stock:bucket"
+            if int(input_ids.shape[0]) != int(runner.max_num_tokens)
+            else "stock:hash_differ"
+            if self.hash_state == "differ"
+            else "stock:disarmed"
+            if self.entry_off is not None or self.watch.disarmed is not None
+            else None
+        )
+        if why:
+            self._count(d.phase, why)
+            return False, None
+        self.eligible[d.phase] += 1
+        try:
+            if flag[0] == "shadow":
+                hit, out = self._serve_shadow(runner, input_ids, positions, kw, d)
+            else:
+                hit, out = self._served(input_ids, positions, kw, d)
+        except Exception as e:
+            self.write_marker(f"{flag[0]}_error", e)
+            raise
+        self.last = (flag[1], hit)
+        return hit, out
+
+    def _serve_inputs(self, d: Pending, kw) -> dict:
+        """The step model's inputs past the forward's own on a served step:
+        none (the fill-form program lays its "step" operands from the forward
+        context inside the step model; ``check_serve_form`` refused a program
+        with host-filled ones at arm)."""
+        return {"host_pack": None}
+
+    def _served(self, input_ids, positions, kw, d: Pending):
+        """A "serve" step: the step model alone, with no rank-local refusal,
+        host collective, host table, watch push or read-back (S2); its
+        gathered summary goes to rank 0's report (S3)."""
+        self.program_steps += 1
+        plant = self.fault if self.fault_step == self.served + 1 else self.plant_off
+        outs = self._step(
+            input_ids, positions, kw, plant, self.sink, **self._serve_inputs(d, kw)
+        )
+        self.served += 1
+        self.summary = outs[-1]
+        self._count(d.phase, "served")
+        return True, (outs[0], outs[1])
+
+    def _serve_shadow(self, runner, input_ids, positions, kw, d: Pending):
+        """A "shadow" step: today's shadow step, stock serving it, with every
+        outcome after entry that disarms agreed once at its end (Flash Ruling
+        211 L979): the step after it, already flagged, then finds the same
+        state on every rank."""
+        try:
+            out = self._shadow_step(runner, input_ids, positions, kw, d)
+        finally:
+            late, self.late = self.late, None
+        if out is None:
+            return False, None
+        self._agree_shadow(late or [])
+        self._count(d.phase, "shadow")
+        return True, out
+
+    def _agree_shadow(self, late: list) -> None:
+        """The end of a serving shadow step under serve mode: one class-word
+        agreement (``_agree_entry``'s form over ``SHADOW_CLASSES``) of this
+        rank's first refusal after entry; any rank's turns W0 off for the
+        process on every rank (``entry_off``), and raises under strict."""
+        mine = late[0][0] if late else None
+        cls = None if mine is None else mine if mine in SHADOW_CLASSES else "watch"
+        votes, desync = self._agree_entry(cls, SHADOW_CLASSES)
+        if not votes and not desync:
+            return
+        refused = ", ".join(f"rank {r} {c}" for r, c in sorted(votes.items()))
+        if desync:
+            refused += f"{'; ' if refused else ''}ranks at different agreement counts"
+        self.entry_off = f"refused after serving shadow step {self.shadows}: {refused}"
+        self.watch.disarm_for(self.entry_off)
+        if mine is None:
+            self.refusals["other_rank"] = self.refusals.get("other_rank", 0) + 1
+        if _rank(self.tp) <= 0:
+            logger.error(
+                "q38 W0 SHADOW REFUSED (agreement %d): %s (this rank: %s); W0 off "
+                "for the process on every rank; stock serves every later step",
+                self.entry_agreements - 1,
+                refused,
+                late[0][1] if late else "none",
+            )
+        if self.schedule.strict:
+            self.strict_error = self.strict_error or f"{ENV} strict, {self.entry_off}"
+            raise RuntimeError(self.strict_error)
+
+    def armed_state(self) -> bool:
+        return (
+            self.active
+            and self.not_loaded is None
+            and self.watch.disarmed is None
+            and self.entry_off is None
+            and self.hash_state != "differ"
+        )
+
+    def take_report(self, runner) -> ReportState | None:
+        """Rank 0's report state for the step being sampled (serving phase);
+        None on every other rank. The capacity constants ride the first."""
+        seq, ran = self.last
+        summary, self.summary = self.summary, None
+        self.last = (None, False)
+        if _rank(self.tp) > 0 or not runner.__dict__.get("warmup_done", False):
+            return None
+        cap = None
+        if not self.capacity_sent:
+            cap, self.capacity_sent = self.capacity_desc, True
+        return ReportState(self, seq, ran, self.armed_state(), summary, cap)
+
+    def summary_faults(self, seq, rows: np.ndarray) -> tuple[dict, list]:
+        """Rank 0's reading of a served step's gathered summary, the watch's
+        rules over each rank's row (Flash Ruling 211 L978): {program rank:
+        class} and the lines to log. The liveness reads the marker lane where
+        the program declares one; a row with no judged live row ("inputs
+        invalid") is read for the timeout, cap, fill-over and marker lanes
+        only. Lane 10 alone refuses nothing."""
+        w = self.watch
+        faults, lines = {}, []
+        seen = set()
+        for m, row in enumerate(rows):
+            rank = self.summary_order[m] if m < len(self.summary_order) else m
+            words, invalid = row[:8], bool(row[S_INVALID])
+            cls = why = None
+            if w.timeout_lane is not None and row[w.timeout_lane]:
+                cls, why = (
+                    "timeout",
+                    f"{int(row[w.timeout_lane])} timed-out polls since bind",
+                )
+            elif w.refusal is not None and w.refusal.dropped(words):
+                cls, why = "dropped", w.refusal.dropped(words)
+            elif self.fill_over is not None and row[self.fill_over[0]]:
+                word = int(row[self.fill_over[0]])
+                names = [n for n, b in self.fill_over[1].items() if word & int(b)]
+                cls, why = "fill_over", f"fill-over word {word} {names}"
+            elif dead := w0_check.meta_not_live(
+                words, w.marker is None and not invalid, w.marker, bounds=not invalid
+            ):
+                cls, why = "meta", f"meta not live: {dead}"
+            elif not invalid and row[S_FIN]:
+                cls, why = "fin", "ex.fin unlike the live rows' prediction"
+            elif not invalid and row[S_NONFINITE]:
+                cls, why = "nonfinite", "every judged live row non-finite"
+            planted = int(row[S_PLANT])
+            note = (
+                f" (planted {FAULT_CLASSES[planted - 1]})"
+                if 0 < planted <= len(FAULT_CLASSES)
+                else ""
+            )
+            if cls is not None:
+                faults[rank] = cls
+                seen.add(cls)
+                lines.append(f"SERVED FAULT step {seq}: rank {rank} {cls}: {why}{note}")
+            if row[S_ROWFINITE]:
+                lines.append(
+                    f"ROWFINITE served step {seq}: rank {rank}: "
+                    f"{int(row[S_ROWFINITE])} live rows flagged non-finite "
+                    f"(diagnostic){note}"
+                )
+            if rank == 0:
+                w.meta_steps += 1
+                w.overflow_steps += bool(row[w0_check.META_OVERCAP])
+                w.max_entries = max(w.max_entries, int(row[w0_check.META_ENTRIES]))
+                w.max_sorted = max(w.max_sorted, int(row[w0_check.META_SORTED]))
+                w.rowfinite_steps += bool(row[S_ROWFINITE])
+                w.rowfinite_rows += int(row[S_ROWFINITE])
+        w.timeout_steps += "timeout" in seen
+        w.overcap_steps += "dropped" in seen
+        w.meta_dead_steps += "meta" in seen
+        w.fin_dead_steps += "fin" in seen
+        w.nonfinite_steps += "nonfinite" in seen
+        return faults, lines
+
+    def fault_lane(self, cls: str) -> tuple[int, int]:
+        """(summary lane, value) that plants a served-step fault of ``cls``,
+        in the form this program's words state it."""
+        w = self.watch
+        if cls == "dropped":
+            if w.refusal is not None and w.refusal.dropped_lane is None:
+                return w0_check.META_ENTRIES, w.refusal.slots_cap + 1
+            lane = w.refusal.dropped_lane if w.refusal is not None else None
+            return (w0_check.META_DROPPED if lane is None else lane), 1
+        if cls == "timeout" and w.timeout_lane is not None:
+            return w.timeout_lane, 1
+        if cls == "meta":
+            if w.marker is not None:
+                return w.marker[0], w.marker[1] + 1
+            return w0_check.META_ENTRIES, w0_check.SLOTS_CAP + 1
+        if cls == "fill_over" and self.fill_over is not None:
+            return self.fill_over[0], int(min(self.fill_over[1].values()))
+        lanes = {
+            "fin": (S_FIN, 1),
+            "nonfinite": (S_NONFINITE, 1),
+            "rowfinite": (S_ROWFINITE, 3),
+        }
+        if cls not in lanes:
+            raise ValueError(
+                f"{ENV}: the program states no lane for a planted {cls} fault"
+            )
+        return lanes[cls]
+
+    def fault_plant(self, rank: int, device) -> tuple[Any, int | None]:
+        """This rank's planted served-step fault (``VLLM_TPU_W0_PLANT_FAULT``)
+        as a plant operand, and the served step that carries it."""
+        raw = envs.VLLM_TPU_W0_PLANT_FAULT
+        if not raw:
+            return None, None
+        at, cls, step = parse_fault(raw)
+        if at != rank:
+            return None, None
+        lane, value = self.fault_lane(cls)
+        logger.warning(
+            "q38 W0 test switch (rank %d): served step %d carries a planted %s "
+            "fault (summary lane %d = %d)",
+            rank,
+            step,
+            cls,
+            lane,
+            value,
+        )
+        code = PLANT_FAULT + FAULT_CLASSES.index(cls) + 1
+        return w0_standin._upload_i32([code, lane, value, 0], device), step
+
+    def write_marker(self, cls: str, e: BaseException) -> str | None:
+        """Leaves this rank's marker before it raises on a step it cannot
+        stand down from alone (Flash Ruling 211 L976): one JSON file a rank,
+        ``w0-marker-<key>-r<rank>.json`` under ``VLLM_TPU_W0_MARKER_DIR``,
+        written whole (a temporary file renamed over it, flushed and synced).
+        Returns its path, None where it could not be written."""
+        rank = _rank(self.tp)
+        key = self.program.spec.export_key
+        root = envs.VLLM_TPU_W0_MARKER_DIR
+        path = os.path.join(root, f"w0-marker-{key}-r{rank}.json")
+        body = {
+            "class": cls,
+            "rank": rank,
+            "step": self.last[0],
+            "key": key,
+            "time": time.time(),
+            "error": f"{type(e).__name__}: {e}",
+        }
+        try:
+            os.makedirs(root, exist_ok=True)
+            tmp = f"{path}.tmp{os.getpid()}"
+            with open(tmp, "w") as fh:
+                json.dump(body, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            fd = os.open(root, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as err:
+            logger.error("q38 W0 MARKER NOT WRITTEN (rank %d): %s; %s", rank, err, body)
+            return None
+        logger.error(
+            "q38 W0 MARKER (%s, rank %d, W0 step %s): %s; %s; a process that starts "
+            "and finds it does not load W0 until it is removed",
+            cls,
+            rank,
+            body["step"],
+            body["error"],
+            path,
+        )
+        return path
+
+    def check_markers(self, key: str) -> None:
+        """At arm, before the bind: a marker of this program left by an
+        earlier process keeps W0 not loaded on every rank (raised here; the
+        load agreement makes it every rank's); under strict it is logged and
+        ignored. A restart does not clear it."""
+        found = marker_paths(key)
+        if not found:
+            return
+        marks = []
+        for path in found:
+            try:
+                with open(path) as fh:
+                    marks.append((float(json.load(fh).get("time", 0)), path))
+            except (OSError, ValueError, AttributeError):
+                marks.append((float("inf"), path))
+        path = min(marks)[1]
+        try:
+            with open(path) as fh:
+                m = json.load(fh)
+            what = f"{m.get('class')}, rank {m.get('rank')}, step {m.get('step')}"
+        except (OSError, ValueError, AttributeError) as err:
+            what = f"unreadable ({err})"
+        # The earliest marker is the cause; a peer's later one sits beside it.
+        why = f"marker: {what} ({path}; {len(found)} marker files)"
+        if self.schedule.strict:
+            logger.warning("q38 W0 %s; ignored under strict", why)
+            return
+        raise RuntimeError(why)
+
     def _entered(self, d: Pending, prepare) -> tuple[bool, Any]:
         """Whether every rank enters the program on this step, decided the same
         on every rank before any rank enters (Flash Ruling 208 L962): this
@@ -2273,7 +2816,9 @@ class W0:
         self._stay_out(d, cls, err, votes, desync)
         return False, None
 
-    def _agree_entry(self, cls: str | None) -> tuple[dict[int, str], bool]:
+    def _agree_entry(
+        self, cls: str | None, classes: tuple[str, ...] = ENTRY_CLASSES
+    ) -> tuple[dict[int, str], bool]:
         """Every rank's refusal class before entry, the same on every rank:
         one bitwise-OR all-reduce over the TP CPU group (gloo) of a word
         holding each rank's class code at its own bits, the low bits of the
@@ -2282,7 +2827,8 @@ class W0:
         refused, whether the ranks are at different counts). One rank alone
         (no TP group of more than one) is its own agreement. A word shorter
         than the group (one int64 at 8 ranks) all-reduces in fewer gloo
-        transfers than a vector a rank."""
+        transfers than a vector a rank. ``classes`` names the codes (the
+        end of a serving shadow step agrees over ``SHADOW_CLASSES``)."""
         seq = self.entry_agreements
         self.entry_agreements += 1
         tp = self.tp
@@ -2293,7 +2839,7 @@ class W0:
         import torch.distributed as dist
 
         t0 = time.perf_counter_ns()
-        code = 0 if cls is None else ENTRY_CLASSES.index(cls) + 1
+        code = 0 if cls is None else classes.index(cls) + 1
         low = (1 << ENTRY_SEQ_BITS) - 1
         at = ENTRY_CODE_BITS * world
         bits = (
@@ -2312,7 +2858,7 @@ class W0:
         self.entry_ns.append(time.perf_counter_ns() - t0)
         mask = (1 << ENTRY_CODE_BITS) - 1
         votes = {
-            r: ENTRY_CLASSES[c - 1]
+            r: classes[c - 1]
             for r in range(world)
             if (c := (got >> (ENTRY_CODE_BITS * r)) & mask)
         }
@@ -2329,7 +2875,14 @@ class W0:
         another rank's refuses under the drain's class as ``_drain`` does, and
         every other rank not yet disarmed refuses as ``other_rank``. Rank 0
         logs the agreement."""
-        process = desync or any(c not in STEP_CLASSES for c in votes.values())
+        # Under serve mode a serving step's spans refusal is the process's
+        # (Flash Ruling 211 L979): the step after it is already flagged.
+        steps = {
+            c: v
+            for c, v in STEP_CLASSES.items()
+            if not (c == "spans" and self.mode == "serve" and d.phase == "serving")
+        }
+        process = desync or any(c not in steps for c in votes.values())
         refused = ", ".join(f"rank {r} {c}" for r, c in sorted(votes.items()))
         if desync:
             refused += f"{'; ' if refused else ''}ranks at different agreement counts"
@@ -2343,8 +2896,8 @@ class W0:
                 "every later step" if process else "the step",
             )
         if not process:
-            step_cls = next(c for c in STEP_CLASSES if c in votes.values())
-            self._count(d.phase, STEP_CLASSES[step_cls])
+            step_cls = next(c for c in steps if c in votes.values())
+            self._count(d.phase, steps[step_cls])
             return
         self.entry_off = f"refused before entry: {refused}"
         if cls == "error":
@@ -2421,8 +2974,10 @@ class W0:
 
     def _any_rank(self, seen: bool) -> bool:
         """Whether any TP rank saw ``seen`` (a max over the TP CPU group; the
-        ranks must disarm together, the program's call is collective)."""
-        if self.tp is None or int(self.tp.world_size) == 1:
+        ranks must disarm together, the program's call is collective). Inside
+        a serving shadow step under serve mode this rank's own value: the step
+        agrees once at its end (``_agree_shadow``)."""
+        if self.late is not None or self.tp is None or int(self.tp.world_size) == 1:
             return seen
         import torch.distributed as dist
 
@@ -2474,6 +3029,8 @@ class W0:
         entered, sp = self._entered(d, lambda: self._shadow_prepare(d, positions, kw))
         if not entered:
             return None
+        if self.mode == "serve" and d.phase == "serving":
+            self.late = []
         pages, rb_pages, rb_before = sp.pages, sp.rb_pages, sp.rb_before
         indices, read, host_pack = sp.indices, sp.read, sp.host_pack
         kv, keys, key_dev = self.kv, self.keys, sp.key_dev
@@ -3118,6 +3675,8 @@ class W0:
         both non-finite."""
         if d.phase == "serving":
             self.verdicts.append((self.shadows, verdict.passed, planted))
+        if self.late is not None and not verdict.passed and not planted:
+            self.late.append(("verdict", "; ".join(verdict.reasons)))
         counts = w0_check.gate3_counts(inputs, verdict.passed)
         if not planted:
             self.watch.count_gate3(d.phase, counts)
@@ -3412,6 +3971,10 @@ class W0:
         self.refusals[cls] = self.refusals.get(cls, 0) + 1
         before = self.watch.disarmed
         self.watch.disarm_for(why)
+        if self.late is not None:
+            # Held for the agreement at the end of the serving shadow step.
+            self.late.append((cls, why))
+            return
         if self.schedule.strict:
             # The runner's spec warm-up logs a failed batch and goes on, so the
             # warm-up raises the first one again at its end.

@@ -114,6 +114,10 @@ class AsyncTPUCopyState:
     _spec_logprobs_tpu: list[LogprobsTensors] | None = None
     # The chunks live in reused pinned buffers (VLLM_TPU_PINNED_TOKEN_COPY).
     pinned: bool = False
+    # W0 serve mode: rank 0's report on the step (runner/w0_step.py
+    # ``ReportState``), its summary copied with the tokens, finished in
+    # ``AsyncTPUModelRunnerOutput.get_output`` onto the reply.
+    w0_report: Any = None
     # VLLM_TPU_SERIALIZE_COPY_WAIT: the worker's async-output thread
     # (get_output) and its main thread (the deferred previous-results wait)
     # can wait on the same state at once; the lock lets only one synchronize.
@@ -127,8 +131,12 @@ class AsyncTPUCopyState:
         chunks_tpu: list[torch.Tensor],
         chunk_real_lens: list[int],
         spec_logprobs: list[SpecLogprobsChunk] | None = None,
+        w0_report: Any = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
+        if w0_report is not None:
+            # Issued before the ready event below, which then covers it.
+            w0_report.start_copy()
         pinned = envs.VLLM_TPU_PINNED_TOKEN_COPY
         if pinned:
             chunks_cpu = [_pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu]
@@ -151,6 +159,7 @@ class AsyncTPUCopyState:
             pinned=pinned,
             spec_logprobs=spec_logprobs or None,
             _spec_logprobs_tpu=spec_logprobs_tpu,
+            w0_report=w0_report,
         )
 
     def fence_pending_device_work(self) -> None:
@@ -251,6 +260,8 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             return self._model_runner_output
 
         self.copy_state.wait()
+        if self.copy_state.w0_report is not None:
+            self._model_runner_output.w0 = self.copy_state.w0_report.finish()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []
