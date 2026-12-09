@@ -274,7 +274,10 @@ def _hook_moe(rec: _Recorder, moe: Ernie55MoE, p: str) -> None:
 
     def shared(m, args, out):
         if rec.tensors is not None:
-            rec.put(f"{p}.moe.shared_out", tensor_model_parallel_all_reduce(out))
+            # vLLM's all-reduce is in place: reduce a copy, or the runner's own
+            # reduction of this partial output would count it tp_size times.
+            reduced = tensor_model_parallel_all_reduce(out.clone())
+            rec.put(f"{p}.moe.shared_out", reduced)
 
     moe.gate.register_forward_hook(gate)
     moe.fc1_latent_proj.register_forward_hook(

@@ -278,8 +278,12 @@ class DsV4KVCacheAllocator:
             host_shape = tuple(csa_nope_hosts[0].shape)
         else:
             overlay_page_bytes = max(
-                per_layer_spec(name).page_size_bytes
-                for name in [*state_layer_names, *sum(swa_layer_groups, [])]
+                (
+                    per_layer_spec(name).page_size_bytes
+                    for name in [*state_layer_names, *sum(swa_layer_groups, [])]
+                ),
+                # No overlays: no host is ever requested.
+                default=0,
             )
             row_bytes = csa_cache_layout.ROW_WORDS * 4
             assert overlay_page_bytes % row_bytes == 0, overlay_page_bytes
