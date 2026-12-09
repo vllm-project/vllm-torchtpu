@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     QWEN4_EXP_PD_FAST_ADMIT: bool = False
     VLLM_TPU_PD_GATHER_BULK: bool = False
     VLLM_TPU_PD_STAGING_FOLD: bool = False
+    VLLM_TPU_PD_REPACK_GROUP: int = 1
     QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR: int = 1
     TPU_KV_CACHE_GROUP_SIZE_RULE: str = "gcd"
     QWEN4_EXP_PREFILL_SP_MIN_TOKENS: int = 1024
@@ -2105,6 +2106,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pad or bitcast of the landed rows; the same bytes land. Exactly "1" is on.
     # Its repack ops carry "_fold" names (tpu_compiler._TPU_COMPILE_ENV_IGNORED).
     "VLLM_TPU_PD_STAGING_FOLD": lambda: os.getenv("VLLM_TPU_PD_STAGING_FOLD") == "1",
+    # q38 w0repack: 64-row tiles that each grid step of the staged Qwen4Exp
+    # decode's landing gather and fold writer starts before it waits on any
+    # (pd_staging._tile_row_gather_grouped, _write_u8_rows_grouped); the same
+    # bytes land. 1 (the default) keeps one tile per step and the kernels as
+    # they are without it. Needs VLLM_TPU_PD_GATHER_BULK=1 and
+    # VLLM_TPU_PD_STAGING_FOLD=1. Its repack ops carry "_g<n>" names
+    # (tpu_compiler._TPU_COMPILE_ENV_IGNORED).
+    "VLLM_TPU_PD_REPACK_GROUP": env_int("VLLM_TPU_PD_REPACK_GROUP", 1),
     # > 0: alternate the batched admission off / on every this many connector
     # passes, off first; every rank counts the same passes, so all flip
     # together (an in-job A/B on the same engines). Overrides the switch.

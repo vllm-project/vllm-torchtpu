@@ -415,6 +415,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # the pool (q38 SV-GATHER PD-STAGING-FOLD): only the repack programs change,
     # and their ops carry "_fold" names and their own kernels.
     "VLLM_TPU_PD_STAGING_FOLD",
+    # Tiles per grid step of the staged decode's landing gather and fold writer
+    # (q38 w0repack): only the repack programs change, and their ops carry
+    # "_g<n>" names and their own kernels.
+    "VLLM_TPU_PD_REPACK_GROUP",
     # Stage-3 load submit after the forward dispatch (same submits).
     "QWEN4_EXP_PD_DEFER_LOAD_SUBMIT",
     # When a landed load's staged repack is dispatched (after the forward
