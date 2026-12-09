@@ -401,3 +401,57 @@ def test_tpu_rpa_v3_multi_tile_fp32_softmax_accuracy(
     assert float(np.mean(err)) < 5e-4
     assert float(np.max(err)) < 3e-3
 
+
+@pytest.mark.parametrize(
+    ("q_dtype", "q_scale", "expected"),
+    [
+        (jnp.bfloat16, None, True),
+        (jnp.bfloat16, 0.5, False),
+        (jnp.float8_e4m3fn, None, False),
+        (jnp.float8_e5m2, None, False),
+        (jnp.float32, None, False),
+    ],
+)
+def test_rpa_v3_downcast_p_guard(
+    q_dtype: jnp.dtype,
+    q_scale: float | None,
+    expected: bool,
+) -> None:
+    """P downcast to bfloat16 must engage only for unquantized bfloat16 Q."""
+    assert rpa_v3._should_downcast_p_to_bf16(q_dtype, q_scale) is expected
+
+
+def test_rpa_v3_exp2_log2e_online_softmax_equivalence() -> None:
+    """Verify exp2(log2e * s) + FP32 rowsum + bf16 P + FP32 PV matches FP32 exp."""
+    rng = np.random.default_rng(7)
+    q = jnp.asarray(rng.standard_normal((16, 128), dtype=np.float32) * 0.5, dtype=jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((256, 128), dtype=np.float32) * 0.5, dtype=jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((256, 128), dtype=np.float32) * 0.5, dtype=jnp.bfloat16)
+    sm_scale = 128**-0.5
+
+    # Exact FP32 reference using natural exp.
+    s_ref = jnp.matmul(q.astype(jnp.float32), k.astype(jnp.float32).T) * sm_scale
+    m_ref = jnp.max(s_ref, axis=-1, keepdims=True)
+    p_ref = jnp.exp(s_ref - m_ref)
+    out_ref = (p_ref @ v.astype(jnp.float32)) / jnp.sum(p_ref, axis=-1, keepdims=True)
+
+    # Multi-tile online softmax mirroring rpa_v3 CL2 (exp2 + _LOG2E + FP32 rowsum + bf16 P + FP32 PV).
+    m = jnp.full((16, 1), -jnp.inf, dtype=jnp.float32)
+    l = jnp.zeros((16, 1), dtype=jnp.float32)
+    acc = jnp.zeros((16, 128), dtype=jnp.float32)
+    for start in range(0, 256, 64):
+        s = jnp.matmul(q, k[start : start + 64].T, preferred_element_type=jnp.float32)
+        s = s * (sm_scale * rpa_v3._LOG2E)
+        m_curr = jnp.maximum(m, jnp.max(s, axis=-1, keepdims=True))
+        p = jnp.exp2(s - m_curr)
+        p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=jnp.float32)
+        alpha = jnp.exp2(m - m_curr)
+        l = alpha * l + p_rowsum
+        p_bf16 = p.astype(jnp.bfloat16)
+        pv = jnp.matmul(p_bf16, v[start : start + 64], preferred_element_type=jnp.float32)
+        acc = alpha * acc + pv
+        m = m_curr
+    out_cl2 = (acc / l).astype(jnp.bfloat16)
+    err = np.abs(np.asarray(out_cl2, dtype=np.float32) - np.asarray(out_ref, dtype=np.float32))
+    assert float(np.mean(err)) < 5e-4
+    assert float(np.max(err)) < 3e-3
