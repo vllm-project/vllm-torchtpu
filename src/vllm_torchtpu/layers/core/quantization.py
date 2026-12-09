@@ -70,8 +70,8 @@ def _safe_inverse_scale(scale: torch.Tensor) -> torch.Tensor:
     """Return 1 / scale, or 0 where that reciprocal overflows to +-inf.
 
     That covers zero-scale (all-zero) blocks, which stay exact zeros, and
-    blocks whose absmax is tiny enough to give a float32 subnormal scale:
-    1 / scale overflows there, and a zero element times inf is NaN.
+    blocks whose absmax gives a float32 subnormal scale small enough that
+    1 / scale overflows, where a zero element times inf would be NaN.
     """
     inverse = 1.0 / scale
     return torch.where(torch.isinf(inverse), torch.zeros_like(inverse), inverse)

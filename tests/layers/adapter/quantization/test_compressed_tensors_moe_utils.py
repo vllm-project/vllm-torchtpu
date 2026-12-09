@@ -21,6 +21,7 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     requantize_int4_to_fp4_weights,
     requantize_int4_weights,
 )
+from vllm_torchtpu.layers.core.quantization import unpack_uint8_to_fp4
 
 _NIBBLE_SHIFTS = torch.arange(8, dtype=torch.int32) * 4
 
@@ -108,25 +109,34 @@ class TestGetTpuCpuWeightLoaderHook(unittest.TestCase):
         self.assertEqual(scratch.data[1, 8:16, :].mean().item(), 3.0)
 
 
-def test_requantize_int4_subnormal_block_scale_quantizes_to_zeros():
-    signed, packed, scale = _tiny_and_normal_blocks()
+class TestRequantizeInt4SubnormalBlockScale(unittest.TestCase):
+    def test_int4_block_quantizes_to_zeros(self):
+        signed, packed, scale = _tiny_and_normal_blocks()
 
-    out, new_scale = requantize_int4_weights(packed, scale, 32, 32)
+        out, new_scale = requantize_int4_weights(packed, scale, 32, 32)
 
-    assert torch.isfinite(new_scale).all()
-    assert torch.equal(_unpack_int4(out)[0], torch.zeros(32, dtype=torch.int32))
-    assert torch.equal(_unpack_int4(out)[1], signed[1])
+        self.assertTrue(torch.isfinite(new_scale).all())
+        unpacked = _unpack_int4(out)
+        self.assertTrue(torch.equal(unpacked[0], torch.zeros(32, dtype=torch.int32)))
+        self.assertTrue(torch.equal(unpacked[1], signed[1]))
 
+    def test_int4_to_fp4_block_keeps_zeros(self):
+        signed, packed, scale = _tiny_and_normal_blocks()
 
-def test_requantize_int4_to_fp4_subnormal_block_scale_keeps_zeros():
-    _, packed, scale = _tiny_and_normal_blocks()
+        out, fp4_scale = requantize_int4_to_fp4_weights(packed, scale, 32, 32)
 
-    out, fp4_scale = requantize_int4_to_fp4_weights(packed, scale, 32, 32)
-
-    assert torch.isfinite(fp4_scale).all()
-    # Zero elements times an overflowed 1 / scale were NaN, which mapped to
-    # the largest FP4 code instead of zero.
-    assert not out.view(torch.uint8)[0].any()
+        self.assertTrue(torch.isfinite(fp4_scale).all())
+        # Zero elements times an overflowed 1 / scale were NaN, which mapped
+        # to the largest FP4 code instead of zero.
+        self.assertFalse(out.view(torch.uint8)[0].any())
+        # The normal block still round-trips within one FP4 step.
+        dequantized = unpack_uint8_to_fp4(out.view(torch.uint8)[1]) * fp4_scale[1]
+        torch.testing.assert_close(
+            dequantized,
+            signed[1].float() * scale[1],
+            rtol=0,
+            atol=fp4_scale[1].item(),
+        )
 
 
 if __name__ == "__main__":

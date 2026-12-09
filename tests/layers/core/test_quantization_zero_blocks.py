@@ -163,3 +163,6 @@ def test_quantize_tensor_block_scales_with_subnormal_scale_stay_finite(value):
     assert torch.isfinite(quantized.float()).all()
     assert torch.isfinite(scale).all()
     assert torch.equal(quantized[0, 1:].float(), torch.zeros(7))
+    # The normal row round-trips within FP8 tolerance, one scale per block.
+    dequantized = quantized[1].float().reshape(2, 4) * scale[1].reshape(2, 1)
+    torch.testing.assert_close(dequantized.reshape(8), tensor[1], rtol=0.07, atol=0.0)
