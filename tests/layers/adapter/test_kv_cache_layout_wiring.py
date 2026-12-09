@@ -687,6 +687,18 @@ def test_default_layout_accepts_a_layout_blind_kernel_entry(nhd, monkeypatch):
     assert "kv_layout" not in bound.keywords
 
 
+def test_hnd_shape_on_tpu8t_aligns_head_dim_to_16_sublanes(hnd, monkeypatch):
+    from vllm_torchtpu.tpu_info import get_chip_version
+
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "v8t-16")
+    get_chip_version.cache_clear()
+    try:
+        assert BATCHED.get_kv_cache_shape(7, 128, 2, 96, FP8) == (7, 4, 32, 4, 128)
+        assert BATCHED.get_kv_cache_shape(7, 128, 2, 80, BF16) == (7, 4, 48, 2, 128)
+    finally:
+        get_chip_version.cache_clear()
+
+
 def _build_mixed_shared_pool(
     *,
     num_blocks: int,

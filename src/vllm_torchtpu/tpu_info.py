@@ -34,6 +34,7 @@ GCE_TPU_ACCELERATOR_ENDPOINT = (
 GCE_TPU_HEADERS = {"Metadata-Flavor": "Google"}
 
 
+@functools.cache
 def get_tpu_metadata(key: str = "") -> str:
     try:
         accelerator_type_request = requests.get(

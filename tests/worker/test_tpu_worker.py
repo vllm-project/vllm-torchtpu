@@ -243,9 +243,14 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
             return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
         ),
         patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._validate_chip_version"
+        ) as mock_validate_chip,
         patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
     ):
         worker.init_device()
+
+    mock_validate_chip.assert_called_once_with()
 
     if expect_cleared:
         assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
@@ -1291,6 +1296,48 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
     tpu_worker._release_free_host_heap()
     assert calls == [0]
+
+
+def test_validate_chip_version_accepts_matching_device(monkeypatch):
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu import tpu_info
+    from vllm_torchtpu.worker import tpu_worker
+
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "v8t-16")
+    monkeypatch.setattr(
+        tpu_worker.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(chip_version=pltpu.ChipVersion.TPU_8T),
+    )
+    tpu_info.get_chip_version.cache_clear()
+    try:
+        tpu_worker._validate_chip_version()
+    finally:
+        tpu_info.get_chip_version.cache_clear()
+
+
+def test_validate_chip_version_rejects_mismatch_naming_accelerator_type(monkeypatch):
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu import tpu_info, tpu_vfio
+    from vllm_torchtpu.worker import tpu_worker
+
+    monkeypatch.delenv("TPU_ACCELERATOR_TYPE", raising=False)
+    monkeypatch.setattr(tpu_vfio, "detect_vfio_tpu_type", lambda: None)
+    monkeypatch.setattr(tpu_info, "get_tpu_metadata", lambda key="": None)
+    monkeypatch.setattr(
+        tpu_worker.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(chip_version=pltpu.ChipVersion.TPU_8T),
+    )
+    tpu_info.get_chip_version.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="TPU_ACCELERATOR_TYPE") as exc_info:
+            tpu_worker._validate_chip_version()
+        assert "tpu8t-8" in str(exc_info.value)
+    finally:
+        tpu_info.get_chip_version.cache_clear()
 
 
 if __name__ == "__mp_main__":

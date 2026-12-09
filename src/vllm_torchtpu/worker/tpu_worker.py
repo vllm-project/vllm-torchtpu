@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
+from jax.experimental.pallas import tpu as pltpu
 from torch._dynamo.utils import counters as dynamo_counters
 from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
@@ -58,6 +59,7 @@ from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.tpu_info import get_chip_version, get_tpu_type
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
@@ -178,6 +180,22 @@ def _drop_traced_module_refs() -> None:
                 del attrs[name]
                 dropped += 1
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
+
+
+def _validate_chip_version() -> None:
+    """Verify host-resolved ChipVersion matches the initialized TPU device."""
+    resolved = get_chip_version()
+    actual = pltpu.get_tpu_info().chip_version
+    if resolved != actual:
+        example_prefix = (
+            actual.value if actual.value.startswith("v") else f"tpu{actual.value}"
+        )
+        raise RuntimeError(
+            f"Host-resolved TPU chip version ({resolved.value!r}, from "
+            f"tpu_type={get_tpu_type()!r}) does not match the initialized "
+            f"TPU device ({actual.value!r}). Set TPU_ACCELERATOR_TYPE to match "
+            f"the attached TPU hardware (e.g. '{example_prefix}-8')."
+        )
 
 
 class TPUWorker(WorkerBase):
@@ -587,6 +605,7 @@ class TPUWorker(WorkerBase):
             profiler_rank=self.profile_rank,
             profiler_world_size=self.profile_world_size,
         )
+        _validate_chip_version()
         logger.info(
             "Init worker | "
             "rank=%s | "

@@ -246,3 +246,40 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+@pytest.mark.parametrize(
+    ("kv_dtype", "head_dim", "tpu7x_words", "tpu8t_words", "packing"),
+    [
+        # TPU_8T has 16 sublanes vs TPU_7X's 8:
+        # fp8 (pack=4): 96 aligns to 64 -> 128 (32 words) vs 32 -> 96 (24 words).
+        (jnp.float8_e4m3fn, 96, 24, 32, 4),
+        # bf16 (pack=2): 80 aligns to 32 -> 96 (48 words) vs 16 -> 80 (40 words).
+        (jnp.bfloat16, 80, 40, 48, 2),
+    ],
+)
+def test_get_kv_cache_shape_tpu8t_aligns_seq_along_lane_to_16_sublanes(
+    kv_dtype, head_dim, tpu7x_words, tpu8t_words, packing
+):
+    from jax.experimental.pallas import tpu as pltpu
+
+    shape_7x = wrapper.get_kv_cache_shape(
+        total_num_pages=4,
+        page_size=128,
+        actual_num_kv_heads=2,
+        actual_head_dim=head_dim,
+        kv_dtype=kv_dtype,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        chip_version=pltpu.ChipVersion.TPU_7X,
+    )
+    shape_8t = wrapper.get_kv_cache_shape(
+        total_num_pages=4,
+        page_size=128,
+        actual_num_kv_heads=2,
+        actual_head_dim=head_dim,
+        kv_dtype=kv_dtype,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        chip_version=pltpu.ChipVersion.TPU_8T,
+    )
+    assert shape_7x == (4, 4, tpu7x_words, packing, 128)
+    assert shape_8t == (4, 4, tpu8t_words, packing, 128)

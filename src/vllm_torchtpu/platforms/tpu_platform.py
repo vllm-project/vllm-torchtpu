@@ -113,8 +113,9 @@ logger = init_logger(__name__)
 #     devices, so key == X*Y*Z*T, twice the chip count.
 #   - Hierarchical BoardFly (TPU v8i): 4 chips per board,
 #     up to 8 boards per group, up to 32 groups per slice, so key == C*B*G.
-#   - 3D Torus (TPU v8t): one core per chip exposed as a single device,
-#     so key == X*Y*Z.
+#   - 3D Torus (TPU v8t): one core per chip exposed as a single device, and
+#     torch_tpu's TpuSpec::V8t() defines 3-tuple X,Y,Z topologies with no
+#     trailing T core dimension, so key == X*Y*Z.
 #
 # Multi-host TPU slice mesh topologies for 2D Torus architectures.
 TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
@@ -127,28 +128,51 @@ TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
     256: "16,16,1",
 }
 
-# Multi-host TPU slice mesh topologies for TPU v4 / v5p (4 devices per host).
-TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
-    8: "2,2,2,2",
-    16: "2,2,4,2",
-    32: "2,4,4,2",
-    64: "4,4,4,2",
-    128: "4,4,8,2",
-    256: "4,8,8,2",
-}
+# Canonical (chips, "X,Y,Z") progression shared across 3D Torus TPU families.
+_TPU_3D_TORUS_CHIP_MESHES: tuple[tuple[int, str], ...] = (
+    (1, "1,1,1"),
+    (2, "1,2,1"),
+    (4, "2,2,1"),
+    (8, "2,2,2"),
+    (16, "2,2,4"),
+    (32, "2,4,4"),
+    (64, "4,4,4"),
+    (128, "4,4,8"),
+    (256, "4,8,8"),
+)
+
+
+def _build_3d_torus_topology_map(
+    *,
+    devices_per_chip: int,
+    t_dim: int | None,
+    min_chips: int,
+    max_chips: int = 256,
+) -> dict[int, str]:
+    suffix = f",{t_dim}" if t_dim is not None else ""
+    return {
+        chips * devices_per_chip: f"{xyz}{suffix}"
+        for chips, xyz in _TPU_3D_TORUS_CHIP_MESHES
+        if min_chips <= chips <= max_chips
+    }
+
+
+# Multi-host TPU slice mesh topologies for TPU v4 / v5p (4 megacore devices per
+# host; trailing T=2 counts the two cores fused per megacore device).
+TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP = _build_3d_torus_topology_map(
+    devices_per_chip=1,
+    t_dim=2,
+    min_chips=8,
+)
 
 # TPU slice mesh topologies for TPU v7x / Ironwood, which exposes both cores
-# of a chip as separate devices (two devices per chip): one 2x2x1 host
+# of a chip as separate devices (two devices per chip, T=2): one 2x2x1 host
 # (8 devices) plus the multi-host meshes above at twice their device counts.
-TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP = {
-    8: "2,2,1,2",
-    16: "2,2,2,2",
-    32: "2,2,4,2",
-    64: "2,4,4,2",
-    128: "4,4,4,2",
-    256: "4,4,8,2",
-    512: "4,8,8,2",
-}
+TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP = _build_3d_torus_topology_map(
+    devices_per_chip=2,
+    t_dim=2,
+    min_chips=4,
+)
 
 # Multi-host TPU slice mesh topologies for TPU v8i, which uses a hierarchical
 # BoardFly topology: (Chips per Board) x (Boards per Group) x (Groups per Slice),
@@ -170,21 +194,19 @@ TPU_8I_MULTIHOST_TOPOLOGY_MAP = {
     1024: "4,8,32",
 }
 
-# TPU slice mesh topologies for TPU v8t (3D Torus X,Y,Z with 1 device per
-# chip: single-host 1/2/4-chip slices plus multi-host meshes).
-TPU_8T_MULTIHOST_TOPOLOGY_MAP = {
-    1: "1,1,1",
-    2: "1,2,1",
-    4: "2,2,1",
-    8: "2,2,2",
-    16: "2,2,4",
-    32: "2,4,4",
-    64: "4,4,4",
-}
+# TPU slice mesh topologies for TPU v8t (1..64 chips). Unlike v4/v5p/v7x, v8t
+# has one TensorCore per chip and torch_tpu's TpuSpec::V8t() specifies 3-tuple
+# X,Y,Z bounds without a trailing T core dimension.
+TPU_8T_MULTIHOST_TOPOLOGY_MAP = _build_3d_torus_topology_map(
+    devices_per_chip=1,
+    t_dim=None,
+    min_chips=1,
+    max_chips=64,
+)
 
 # TPU generations with a 2D Torus interconnect (3-tuple mesh geometry: X,Y,T).
-# TPU v4, v5p, and v7 (Ironwood) use 3D Torus interconnects
-# (4-tuple mesh geometry: X,Y,Z,T).
+# TPU v4, v5p, and v7 (Ironwood) use 4-tuple 3D Torus geometry (X,Y,Z,T);
+# TPU v8t uses 3-tuple 3D Torus geometry (X,Y,Z) with no T field.
 _TPU_2D_TORUS_GENERATIONS = ("v5e", "v6e")
 
 # 3D Torus generations that expose two devices per chip. The device name

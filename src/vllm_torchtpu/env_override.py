@@ -109,6 +109,14 @@ _TPU_VMEM_BYTES_PER_TENSOR_CORE = {
     # 64 MiB per tensor core.
     "tpu7x": 67108864,
     "v7x": 67108864,
+    # TPU v8i (accelerator-type prefixes "tpu8i" / "v8i"):
+    # 192 MiB per tensor core.
+    "tpu8i": 201326592,
+    "v8i": 201326592,
+    # TPU v8t (accelerator-type prefixes "tpu8t" / "v8t"):
+    # 128 MiB per tensor core.
+    "tpu8t": 134217728,
+    "v8t": 134217728,
 }
 
 

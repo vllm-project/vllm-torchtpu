@@ -1399,6 +1399,7 @@ class TestTpuPlatform:
 
         # Test TPU v8t 3D Torus (1 device per chip) lookup.
         assert get_tpu_multihost_topology(1, device_name="TPU v8t") == "1,1,1"
+        assert get_tpu_multihost_topology(2, device_name="TPU v8t") == "1,2,1"
         assert get_tpu_multihost_topology(4, device_name="TPU v8t") == "2,2,1"
         assert get_tpu_multihost_topology(8, device_name="TPU8t") == "2,2,2"
         assert get_tpu_multihost_topology(16, device_name="TPU v8t") == "2,2,4"

@@ -327,21 +327,28 @@ def test_get_kv_cache_spec_is_idempotent():
     assert _kv_cache_spec(mgr, layers) == _kv_cache_spec(mgr, layers)
 
 
+@pytest.mark.parametrize("accelerator_type", ["v6e-8", "v8i-8", "v8t-16"])
 def test_non_tpu7x_chip_keeps_padded_layout_and_logs_why(
+    accelerator_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "v6e-8")
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", accelerator_type)
     get_chip_version.cache_clear()
-    mgr = _make_manager()
-    with patch("vllm_torchtpu.kv_cache_spec_normalizer.logger.info_once") as info_once:
-        specs = _kv_cache_spec(mgr, _layers())
-    assert _is_padded_baseline(specs)
-    assert mgr.runner._hybrid_uniform_page_size_bytes == _page_bytes(256, SWA)
-    reasons = [
-        c.args for c in info_once.call_args_list if "is off because" in c.args[0]
-    ]
-    assert len(reasons) == 1
-    assert "CUSTOM backend" in reasons[0][1]
+    try:
+        mgr = _make_manager()
+        with patch(
+            "vllm_torchtpu.kv_cache_spec_normalizer.logger.info_once"
+        ) as info_once:
+            specs = _kv_cache_spec(mgr, _layers())
+        assert _is_padded_baseline(specs)
+        assert mgr.runner._hybrid_uniform_page_size_bytes == _page_bytes(256, SWA)
+        reasons = [
+            c.args for c in info_once.call_args_list if "is off because" in c.args[0]
+        ]
+        assert len(reasons) == 1
+        assert "CUSTOM backend" in reasons[0][1]
+    finally:
+        get_chip_version.cache_clear()
 
 
 @pytest.mark.parametrize(
