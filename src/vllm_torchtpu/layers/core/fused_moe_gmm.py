@@ -1496,6 +1496,11 @@ _fold_logged: set[tuple[int, int]] = set()
 # run unfolded (same values) unless TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS
 # raises the bucket; those then keep at most _large_fold_rcap() rows in VMEM.
 _FOLD_MAX_TOKENS = 256
+# Smallest decode bucket the fold serves: below it the dense permute and
+# combine it removes cost less than the in-kernel gather and combine it adds
+# (tpu7x, MiniMax M3 EP8 shapes: +0.9 us at T=48, +4.5 us at T=64, -2.1 us at
+# T=96, -11.5 us at T=192 per call).
+_FOLD_MIN_TOKENS = 96
 
 
 def _fold_max_tokens() -> int:
@@ -1527,7 +1532,7 @@ def _stream_fold_plan(
     rows = num_tokens * topk
     if (
         stream is None
-        or num_tokens > _fold_max_tokens()
+        or not _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
         or tc_shared
         or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"

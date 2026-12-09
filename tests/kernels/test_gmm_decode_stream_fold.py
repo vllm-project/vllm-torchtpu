@@ -143,12 +143,12 @@ def test_fold_rcap():
     assert r3 is not None and r4 is not None and r4 <= r3
 
 
-@pytest.mark.parametrize("num_tokens,bounded", [(128, True), (48, False)])
+@pytest.mark.parametrize("num_tokens,bounded", [(128, True), (96, False)])
 def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens, bounded):
     """fused_moe_func with TPU_MOE_DECODE_STREAM_FOLD_COMBINE on an EP one-hot
     step routes through the folded kernel (CPU: interpret, TPU-only gates
     patched) and returns each token's weighted local expert outputs, also
-    for a bucket the bounded one-hot kernels refuse (T=48: dense permute)."""
+    for a bucket the bounded one-hot kernels refuse (T=96: dense permute)."""
     import functools
 
     from vllm_torchtpu.layers.core import fused_moe_gmm as M
@@ -227,7 +227,8 @@ def test_fold_plan_token_gate(monkeypatch):
 
     assert plan(128) == (1536, 3, 512)
     assert plan(256) == (1536, 3, 1024)
-    assert plan(192) == (1536, 3, 768) and plan(48) == (1536, 3, 256)
+    assert plan(192) == (1536, 3, 768) and plan(96) == (1536, 3, 384)
+    assert plan(64) is None and plan(48) is None  # the dense ops cost less
     assert plan(384) is None and plan(512) is None
     # Opt-in larger buckets keep a 512-row cap (2-branch cond above it);
     # the default buckets are unchanged.
