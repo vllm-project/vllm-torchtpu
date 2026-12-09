@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 PKG = SRC / "vllm_torchtpu"
 PROXY = ROOT / "examples" / "disagg" / "toy_proxy_server.py"
-NAMED = ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3", "b1f", "b3f", "q38fpk", "q38fx", "b1h0", "b3fa", "q38fh1", "hixf", "q38fxp", "q38fxe", "b3fe", "hixs", "hixsd", "b1h0eh", "b1feh", "b3feh", "q38fxeh", "b3e", "q38fxpg")
+NAMED = ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3", "b1f", "b3f", "q38fpk", "q38fx", "b1h0", "b3fa", "q38fh1", "hixf", "q38fxp", "q38fxe", "b3fe", "hixs", "hixsd", "b1hcovl", "b1h0eh", "b1feh", "b3feh", "q38fxeh", "b3e", "q38fxpg")
 PROXY_FORMS = ("w3", "k", "opener", "exosimg", "legacy")
 _PROBE = "import vllm_torchtpu as v; print('Q38PATH', v.__path__[0])"
 
