@@ -4996,3 +4996,31 @@ def test_compose_releases_the_device_before_the_bind(monkeypatch):
         eng._compose(runner, 0.0)
     assert order == ["stock_warm", "hold", "release", "bind"]
     assert eng.warm["release"] == {"landed": True}
+
+
+def test_serving_hbm_reads_the_peak_since_ready_under_the_account(monkeypatch):
+    from vllm_torchtpu.worker import hbm_account
+
+    monkeypatch.setattr(hbm_account, "enabled", lambda: True)
+    monkeypatch.setattr(
+        hbm_account,
+        "allocator_stats",
+        lambda: {
+            "limit": 100,
+            "allocated": 90,
+            "reserved": 1,
+            "peak_allocated": 95,
+            "peak_in_use": 94,
+            "in_use": 89,
+        },
+    )
+    assert mk_engine._serving_hbm() == {
+        "allocated": 90,
+        "reserved": 1,
+        "peak_allocated": 95,
+        "peak_in_use": 94,
+        "limit": 100,
+        "free_at_peak": 5,
+    }
+    monkeypatch.setattr(hbm_account, "enabled", lambda: False)
+    assert mk_engine._serving_hbm() == {}

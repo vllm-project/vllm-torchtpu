@@ -2577,6 +2577,9 @@ class MkEngine:
             deal = self._deal_status()
             if deal:
                 rec["share_deal"] = deal
+            hbm = _serving_hbm()
+            if hbm:
+                rec["hbm"] = hbm
             logger.info("MK_COUNTS %s", json.dumps(rec, sort_keys=True))
 
     def _deal_status(self) -> dict[str, Any]:
@@ -3064,6 +3067,23 @@ def release_device_hold(device: Any) -> dict:
         out["after"] = stats()
     except Exception as e:  # noqa: BLE001
         out["after"] = {"error": repr(e)[:200]}
+    return out
+
+
+def _serving_hbm() -> dict:
+    """The allocator's bytes now and at their peak since the worker's ready
+    snapshot reset the peaks (TPU_HBM_ACCOUNT), with the free bytes at that
+    peak: the served steps' high-water mark, programs they load again
+    included. Empty without the account."""
+    from vllm_torchtpu.worker import hbm_account
+
+    if not hbm_account.enabled():
+        return {}
+    s = hbm_account.allocator_stats()
+    keys = ("allocated", "reserved", "peak_allocated", "peak_in_use", "limit")
+    out = {k: s[k] for k in keys if s.get(k) is not None}
+    if "limit" in out and "peak_allocated" in out:
+        out["free_at_peak"] = out["limit"] - out["peak_allocated"]
     return out
 
 
