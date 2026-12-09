@@ -1377,15 +1377,15 @@ def validate_block_sizes(
         bkv_csz = block_sizes["bkv_csz"]
     else:
         bq_sz, bkv_sz, bq_csz, bkv_csz = block_sizes
-    if not (bq_csz > 0 and bq_sz % bq_csz == 0):
+    if not (0 < bq_csz <= bq_sz and bq_sz % bq_csz == 0):
         raise ValueError(
-            f"{prefix} {bq_csz=} and {bq_sz=} must satisfy (0 < bq_csz and bq_sz"
-            " % bq_csz == 0)."
+            f"{prefix} {bq_csz=} and {bq_sz=} must satisfy (0 < bq_csz <= bq_sz"
+            " and bq_sz % bq_csz == 0)."
         )
-    if not (bkv_csz > 0 and bkv_sz % bkv_csz == 0):
+    if not (0 < bkv_csz <= bkv_sz and bkv_sz % bkv_csz == 0):
         raise ValueError(
-            f"{prefix} {bkv_csz=} and {bkv_sz=} must satisfy (0 < bkv_csz and"
-            " bkv_sz % bkv_csz == 0)."
+            f"{prefix} {bkv_csz=} and {bkv_sz=} must satisfy (0 < bkv_csz <= bkv_sz"
+            " and bkv_sz % bkv_csz == 0)."
         )
     if bkv_sz % page_size != 0:
         raise ValueError(f"{prefix} {bkv_sz=} must be divisible by {page_size=}.")
