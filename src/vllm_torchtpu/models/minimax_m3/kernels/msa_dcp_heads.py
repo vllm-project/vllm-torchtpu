@@ -341,7 +341,9 @@ _LSE_FREE_MAX_BOUND = 80.0
 # `scale_partials` blocks of 32 heads up to 512 bf16 rows (decode), else 8:
 # 2 x 2 x [Bh, T, D] bf16 buffers within the scoped VMEM.
 _SCALE_WIDE_MAX_TOKENS = 512
-_SCALE_MAX_TOKENS = 2048
+# The lse-free merge takes decode-sized steps only (the decode leg's batches,
+# where it was measured); larger (prefill) steps keep the gather merge.
+_SCALE_MAX_TOKENS = 512
 
 
 def lse_free_merge_applies(out: jax.Array) -> bool:
