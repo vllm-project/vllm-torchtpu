@@ -27,12 +27,15 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from command_stubs import (  # noqa: E402
+from command_stubs import (
     agent_calls,
     docker_calls,
     meta_sets,
     read_calls,
     write_stub,
+)
+from command_stubs import (  # noqa: E402
+    git as _git,
 )
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -46,26 +49,6 @@ _COPIED = (
     "pyproject.toml",
 )
 _GAR = "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu"
-
-
-def _git(repo: pathlib.Path, *args: str) -> str:
-    # No GIT_* from the caller and no global config (say commit.gpgsign).
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-        env={
-            **env,
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "t",
-            "GIT_AUTHOR_EMAIL": "t@example.com",
-            "GIT_COMMITTER_NAME": "t",
-            "GIT_COMMITTER_EMAIL": "t@example.com",
-        },
-    ).stdout.strip()
 
 
 def _checkout(repo: pathlib.Path) -> str:
