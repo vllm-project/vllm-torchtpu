@@ -181,6 +181,15 @@ def test_ring_keeps_the_sink_rows_draft_step0_read(tmp_path, monkeypatch):
     ring.after_draft(drafter, 10, rows)
     ring.steps[-1]["draft_rows"] = torch.empty(0).to("meta")  # never lands
     assert ring.snapshot()["steps"][-1]["draft"]["rows"] == "not copied"
+    # A step whose copies are still pending at the stall (its event's query
+    # is False) reads "not landed"; one whose event is done keeps its rows.
+    pending = SimpleNamespace(query=lambda: False)
+    ring.steps[-1]["draft_event"] = pending
+    ring.steps[-1]["flags_event"] = pending
+    last = ring.snapshot()["steps"][-1]
+    assert last["draft"] == "not landed" and last["flags_landed"] is False
+    ring.steps[-2]["draft_event"] = SimpleNamespace(query=lambda: True)
+    assert isinstance(ring.snapshot()["steps"][-2]["draft"], list)
     root = logging.getLogger("vllm")
     for h in [h for h in root.handlers if isinstance(h, w0_ring._Landings)]:
         root.removeHandler(h)

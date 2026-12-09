@@ -33,9 +33,12 @@ had when the step was dispatched:
   request, VLLM_TPU_QSA_DRAFT_SHARED_SELECTION) and of the sink row index
   each request read (``last_token_indices``); at the stall each request's
   ``draft`` entry is [row, row // ``SINK_BLOCK_ROWS``, selected entries >= 0,
-  their min, their max, a digest of the row]. These
-  copies follow draft step 0 on the device, so they stay unread when the
-  device stopped before it finished.
+  their min, their max, a digest of the row]. These copies wait for draft
+  step 0 on the device, and a host copy that has not landed holds whatever
+  its buffer held: an event recorded after them (``TpuEvent``, all pending
+  host copies) is queried at the stall, and a step whose copies are still
+  pending reads ``draft`` "not landed". The post-dispatch flag copies carry
+  the same check (``flags_landed``).
 
 Raiden stage-3 landings are taken from the KV connector's log events
 (``raiden_stage3_receiver_complete``, ``Raiden Stage 3 reshard``) with their
@@ -132,6 +135,26 @@ def _read_now(t: Any, view) -> Any:
     th.start()
     th.join(READ_TIMEOUT_S)
     return box[0] if box else f"not read in {READ_TIMEOUT_S} s"
+
+
+def _copy_event() -> Any:
+    """An event over the host copies pending now, or None off TPU."""
+    try:
+        from torch_tpu._internal.stream.streams import TpuEvent
+
+        return TpuEvent().record()
+    except Exception:  # noqa: BLE001 - no TPU device (tests, CPU hosts)
+        return None
+
+
+def _landed(ev: Any) -> Any:
+    """Whether the copies an event covers have landed; None without one."""
+    if ev is None:
+        return None
+    try:
+        return bool(ev.query())
+    except Exception as e:  # noqa: BLE001 - a stall dump, never the serving path
+        return f"query failed: {e}"
 
 
 def _summary(x: Any) -> Any:
@@ -250,6 +273,7 @@ class StepRing:
         rec["draft_n"] = n
         rec["draft_rows"] = rows[:n].to("cpu", non_blocking=True, copy=True)
         rec["draft_sel"] = carry[:n].to("cpu", non_blocking=True, copy=True)
+        rec["draft_event"] = _copy_event()
 
     def after_dispatch(self) -> None:
         """Issues the host copies of the last record's flag words (after the
@@ -260,6 +284,7 @@ class StepRing:
                 n: t.to("cpu", non_blocking=True, copy=True)
                 for n, t in rec["flags"].items()
             }
+            rec["flags_event"] = _copy_event()
 
     def snapshot(self) -> dict:
         steps = []
@@ -267,6 +292,7 @@ class StepRing:
         for k, rec in enumerate(recs):
             r = dict(rec)
             dev = r.pop("flags_dev", {})
+            r["flags_landed"] = _landed(r.pop("flags_event", None))
             if k == len(recs) - 1:
                 r["flags_stall"] = {
                     n: _read_now(t, _entry_words) for n, t in dev.items()
@@ -284,7 +310,12 @@ class StepRing:
                 n: _read(t, _nonzero) for n, t in rec["flags_entry"].items()
             }
             r["flags"] = {n: _read(t) for n, t in rec["flags"].items()}
-            if "draft_rows" in rec:
+            landed = _landed(r.pop("draft_event", None))
+            if "draft_rows" in rec and landed is False:
+                for key in ("draft_rows", "draft_sel"):
+                    r.pop(key)
+                r["draft"] = "not landed"
+            elif "draft_rows" in rec:
                 rows = _read(rec["draft_rows"], lambda a: a)
                 sel = _read(rec["draft_sel"], lambda a: a)
                 for key in ("draft_rows", "draft_sel"):
