@@ -572,19 +572,24 @@ def test_check_refuses_a_long_context_step_on_the_batched_kernel(monkeypatch):
         TPUModelRunner._check_attention_schedule(runner, 1, step, 0)
 
 
-def _batched_layer(monkeypatch, decode_query_size=1):
-    """One attention layer on the batched kernel, whose verify window is
+def _batched_layer(monkeypatch, decode_query_size=1, sliding_windows=(None,)):
+    """Attention layers on the batched kernel, one per entry of
+    ``sliding_windows`` (None for full attention), whose verify window is
     ``decode_query_size``, and TPU7x's chip info for the kernel's own
     schedule_capacity."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
-    impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
-    impl._pcp_streaming, impl.dcp_world_size = False, 1
-    impl.rpa_kernel_bundled, impl.head_size = None, 256
-    impl.decode_query_size = decode_query_size
+    layers = {}
+    for i, window in enumerate(sliding_windows):
+        impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+        impl._pcp_streaming, impl.dcp_world_size = False, 1
+        impl.rpa_kernel_bundled, impl.head_size = None, 256
+        impl.decode_query_size = decode_query_size
+        impl.sliding_window = window
+        layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
-        lambda _config, _layer_type: {"layer.0": SimpleNamespace(impl=impl)},
+        lambda _config, _layer_type: layers,
     )
 
 
@@ -620,6 +625,40 @@ def test_a_batched_layer_refuses_only_a_step_past_its_hbm_schedule(monkeypatch):
     runner.seq_lens_np = seq_lens + np.array([0, 1], dtype=np.int32)
     with pytest.raises(RuntimeError, match=f"needs {pairs + 1} .* holds {pairs} "):
         TPUModelRunner._check_attention_schedule(runner, 2, q_lens, 0)
+
+
+def test_a_sliding_window_layer_does_not_bound_the_step(monkeypatch):
+    """A layer under a 4,096-token sliding window runs the batched kernel,
+    but the window bounds the KV blocks the kernel schedules for each q
+    block, so the runner does not count its steps over the whole block
+    table. A step whose count over the table is past the capacity runs when
+    every layer has the window, and the kernel's worst case for the bucket
+    under the window fits its schedule. With one full-attention layer in the
+    model, that layer bounds the step, and the same step is refused."""
+    window = 4096
+    _batched_layer(monkeypatch, sliding_windows=(window,))
+    runner = _capacity_runner()
+    runner.max_num_tokens = 131072
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    # One request's step of max_num_tokens at the end of a full block table.
+    q_lens = np.array([runner.max_num_tokens], dtype=np.int32)
+    runner.seq_lens_np = np.array([2079 * 128], dtype=np.int32)
+    assert runner._attention_schedule_capacity() is None
+    TPUModelRunner._check_attention_schedule(runner, 1, q_lens, 0)
+
+    _batched_layer(monkeypatch, sliding_windows=(window, None))
+    runner._attention_runs_batched_kernel = None
+    pairs, bq, bkv = runner._attention_schedule_capacity()["mixed"]
+    assert schedule_pairs(q_lens, runner.seq_lens_np, bq, bkv) > pairs
+    # The windowed layer's worst case in this bucket: each of its rows and
+    # bq-token blocks over the most KV blocks a window spans
+    # (worst_case_schedule_chunks).
+    q_blocks = runner.num_reqs_max_model_len + runner.max_num_tokens // bq
+    assert q_blocks * (-(-(window + bq - 2) // bkv) + 1) <= pairs
+    with pytest.raises(RuntimeError, match=f"holds {pairs} "):
+        TPUModelRunner._check_attention_schedule(runner, 1, q_lens, 0)
 
 
 @pytest.mark.parametrize(
