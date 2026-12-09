@@ -211,6 +211,7 @@ if TYPE_CHECKING:
     TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS: int = 0
     TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS: int = 0
+    TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q: int = 0
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
     USE_MOE_FUSED_EP_KERNEL: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
@@ -1904,6 +1905,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # steps on large prefill chunks; same bits.
     "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS": env_int(
         "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS", 0
+    ),
+    # MiniMax M3 4-bit caches under DCP with one KV head per group (head-major
+    # q): steps of at least this many tokens rotate q (`msa_fp4.rotate_queries`)
+    # inside the fused qk norm + rope kernel, and the scoring op skips its own
+    # rotation pass. 0 (default) off. Raised past the decode-sized windows
+    # (index split, fused decode); off with index reuse or the early query
+    # gather. Same bits.
+    "TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q": env_int(
+        "TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q", 0
     ),
     # MoE router with a score-correction bias: calls of at least this many
     # rows (a multiple of 128) pick the top-k of scores + bias and gather the

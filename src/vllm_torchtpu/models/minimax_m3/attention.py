@@ -495,6 +495,20 @@ class MiniMaxM3SparseAttention(nn.Module):
             eps,
             self.q_head_major,
         )
+        # TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q: the steps the attention op
+        # takes rotated q on (`ops.msa._get_msa_dcp_fp4_op`) get it from a
+        # variant of the kernel that rotates it.
+        self.takes_rotated_q = getattr(self.msa_op, "takes_rotated_q", None)
+        self.norm_rope_rot_op = None
+        if self.q_head_major and self.takes_rotated_q is not None:
+            self.norm_rope_rot_op = get_qk_norm_rope_op(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                eps,
+                self.q_head_major,
+                rotate_q=True,
+            )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -574,6 +588,10 @@ class MiniMaxM3SparseAttention(nn.Module):
             qkv = _step_rows([self._qkv(p) for p in hidden_states])
         elif qkv is None:
             qkv = self._qkv(hidden_states)
+        norm_rope_op = self.norm_rope_op
+        rot_op = getattr(self, "norm_rope_rot_op", None)
+        if rot_op is not None and self.takes_rotated_q(qkv.shape[0]):
+            norm_rope_op = rot_op
         q, k, v, index_q, index_k = norm_rope_heads(
             qkv,
             positions,
@@ -582,7 +600,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.head_dim,
             (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
             self.rotary_emb,
-            self.norm_rope_op,
+            norm_rope_op,
             getattr(self, norm_hoist.QK_TABLE, None),
         )
         num_tokens = qkv.shape[0]
