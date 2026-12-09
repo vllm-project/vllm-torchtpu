@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
 from vllm_torchtpu.kernels import pool_adapters
@@ -129,10 +130,13 @@ OLMO = _Geometry(
     beta_scale=2.0,
     split_rows=16,
 )
-# The same KDA head at TP4: two KDA heads and two KV heads per rank, so the
-# RPA pool's third dim (KV head groups) is 2 and must not be read as tokens
-# per row. 2048 B per token; the state takes 512 + 16 tokens.
-OLMO_TP4 = dataclasses.replace(OLMO, num_heads=2, row_heads=(2,))
+# OLMo's KDA head shape with two KDA heads, on an RPA pool with two KV-head
+# groups per rank (`row_heads=(2,)`, 2048 B per token), as a model with more
+# KV heads per rank would have. Not an OLMo 3.5 TP split (its four KV heads
+# leave one per rank at TP4); it covers an RPA pool whose third dim is not 1,
+# which the op must not read as tokens per row. The state takes 512 + 16
+# tokens.
+OLMO_2KV = dataclasses.replace(OLMO, num_heads=2, row_heads=(2,))
 
 LOWER_BOUND = None
 EPS = 1e-5
@@ -373,7 +377,7 @@ def _run_pooled(
         ([1, 5, 3], [9, 5, 11], 1, None, OLMO),
         ([1, 1], [4, 7], 2, None, OLMO),
         ([6, 2], [6, 2], 0, None, OLMO),
-        ([1, 5, 3], [9, 5, 11], 1, None, OLMO_TP4),
+        ([1, 5, 3], [9, 5, 11], 1, None, OLMO_2KV),
     ],
     ids=[
         "mixed",
@@ -383,7 +387,7 @@ def _run_pooled(
         "olmo-mixed",
         "olmo-decode-only",
         "olmo-prefill-fresh",
-        "olmo-tp4-mixed",
+        "olmo-2kv-mixed",
     ],
 )
 def test_pooled_kda_matches_dense_bitwise(
@@ -397,8 +401,8 @@ def test_pooled_kda_matches_dense_bitwise(
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
     ("conv_shard_heads", "geo"),
-    [(None, KIMI), (1, KIMI), (None, OLMO), (None, OLMO_TP4)],
-    ids=["one-shard", "rank-blocked", "olmo", "olmo-tp4"],
+    [(None, KIMI), (1, KIMI), (None, OLMO), (None, OLMO_2KV)],
+    ids=["one-shard", "rank-blocked", "olmo", "olmo-2kv"],
 )
 def test_pooled_kda_fp8_pool_keeps_fp32_conv(conv_shard_heads, geo):
     """An fp8 KV pool changes the pool's packing, not the KDA state. Conv
@@ -555,7 +559,7 @@ def test_pooled_kda_rejects_invalid_speculative_metadata(
 
 
 @pytest.mark.parametrize(
-    "geo", [KIMI, OLMO, OLMO_TP4], ids=["kimi", "olmo", "olmo-tp4"]
+    "geo", [KIMI, OLMO, OLMO_2KV], ids=["kimi", "olmo", "olmo-2kv"]
 )
 def test_pooled_kda_rejects_oversized_state(geo):
     inputs = _inputs(np.random.default_rng(0), [2], [2], geo)
@@ -579,9 +583,9 @@ def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads():
     """The Stage-3 rank-blocked conv layout assumes equal key and value head
     widths. With wide value heads and more than one shard the op raises
     before it touches the pool."""
-    inputs = _inputs(np.random.default_rng(0), [2], [2], OLMO_TP4)
+    inputs = _inputs(np.random.default_rng(0), [2], [2], OLMO_2KV)
     pool = jnp.zeros(
-        (OLMO_TP4.num_blocks, OLMO_TP4.block_size, *OLMO_TP4.pool_row()),
+        (OLMO_2KV.num_blocks, OLMO_2KV.block_size, *OLMO_2KV.pool_row()),
         dtype=jnp.bfloat16,
     )
     with pytest.raises(NotImplementedError, match="equal key and value head"):
@@ -590,9 +594,9 @@ def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads():
             pool,
             [1],
             jnp.asarray([0, 1, 1], dtype=jnp.int32),
-            pool_block_tokens=OLMO_TP4.pool_block_tokens(),
+            pool_block_tokens=OLMO_2KV.pool_block_tokens(),
             conv_shard_heads=1,
-            geo=OLMO_TP4,
+            geo=OLMO_2KV,
         )
 
 
@@ -610,6 +614,44 @@ def test_pooled_kda_rejects_unknown_pool_rank(row):
             pool_block_tokens=OLMO.pool_block_tokens(),
             geo=OLMO,
         )
+
+
+def _builder_vllm_config(layout):
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=544, get_resolved_kv_cache_layout=lambda: layout
+        )
+    )
+
+
+def test_build_pooled_op_rejects_the_hnd_kv_layout(monkeypatch):
+    """The HND layout puts tokens on the pool's last axis, which the region
+    math would misread, so the op raises at trace time instead."""
+    built = {}
+
+    class _FakeJaxOp:
+        def __init__(self, name, fn, donate_argnums):
+            built.update(fn=fn)
+
+        def register_fake(self, fn):
+            pass
+
+    def fake_core(*args, **kwargs):
+        raise AssertionError("the HND layout must be rejected before the core")
+
+    monkeypatch.setattr(kda_attention_op.pallas, "jax_op", _FakeJaxOp)
+    monkeypatch.setattr(kda_attention_op, "_pooled_kda_core", fake_core)
+    monkeypatch.setattr(
+        kda_attention_op.tpu_envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", False
+    )
+    kda_attention_op.build_kimi_pooled_kda_op(
+        "model.layers.0.mixer",
+        lower_bound=None,
+        eps=EPS,
+        vllm_config=_builder_vllm_config(VllmKVCacheLayout.LBHNC),
+    )
+    with pytest.raises(NotImplementedError, match="HND KV cache layout"):
+        built["fn"](*[None] * 13)
 
 
 @pytest.mark.parametrize(
@@ -637,7 +679,7 @@ def test_build_pooled_op_forwards_beta_scale(monkeypatch, beta_scale, suffix):
     monkeypatch.setattr(
         kda_attention_op.tpu_envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", False
     )
-    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=544))
+    vllm_config = _builder_vllm_config(VllmKVCacheLayout.LBNHC)
     kda_attention_op.build_kimi_pooled_kda_op(
         "model.layers.0.mixer",
         lower_bound=None,
@@ -656,7 +698,7 @@ def test_build_pooled_op_forwards_beta_scale(monkeypatch, beta_scale, suffix):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "geo", [KIMI, OLMO, OLMO_TP4], ids=["kimi", "olmo", "olmo-tp4"]
+    "geo", [KIMI, OLMO, OLMO_2KV], ids=["kimi", "olmo", "olmo-2kv"]
 )
 def test_pooled_kda_manager_block_split(geo):
     """Manager ids on a pool born at kernel-block granularity (split > 1).
@@ -734,7 +776,9 @@ def test_pooled_kda_manager_block_split(geo):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("geo", [KIMI, OLMO], ids=["kimi", "olmo"])
+@pytest.mark.parametrize(
+    "geo", [KIMI, OLMO, OLMO_2KV], ids=["kimi", "olmo", "olmo-2kv"]
+)
 def test_pooled_kda_multistep_state_evolution(geo):
     """State must round-trip the pool across a chunked prefill and decodes.
 

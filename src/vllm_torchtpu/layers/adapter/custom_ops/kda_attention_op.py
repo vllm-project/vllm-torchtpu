@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 from vllm.config import VllmConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
@@ -654,6 +655,17 @@ def build_kimi_pooled_kda_op(
     ) -> tuple[jax.Array, jax.Array]:
         # Explicit annotated signature: pallas.jax_op's _verify_signature
         # rejects unannotated *args.
+        # The op addresses the pool as (blocks, tokens, ...): the HND layout
+        # (LBHNC, `VLLM_KV_CACHE_LAYOUT=HND` with the batched RPA backend)
+        # puts tokens on the last axis, which the region math would misread.
+        if (
+            vllm_config.cache_config.get_resolved_kv_cache_layout()
+            is VllmKVCacheLayout.LBHNC
+        ):
+            raise NotImplementedError(
+                "Pooled KDA does not support the HND KV cache layout; set "
+                "VLLM_KV_CACHE_LAYOUT=NHD or run without the unified KV pool."
+            )
         return _pooled_kda_core(
             mixed_qkv,
             raw_gate,
