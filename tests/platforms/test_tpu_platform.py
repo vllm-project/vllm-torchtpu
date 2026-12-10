@@ -1392,6 +1392,11 @@ class TestTpuPlatform:
                 assert len(dims) == expected_ndim
                 assert math.prod(dims) == world_size
 
+        # The trailing dimension of a v7x mesh is the two cores of a chip, each
+        # exposed as its own device, so it is always 2.
+        for topo in TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP.values():
+            assert int(topo.split(",")[-1]) == 2
+
         # Test ValueError on unsupported device counts
         with pytest.raises(ValueError, match="Cannot find topology for 10 devices"):
             get_tpu_multihost_topology(10, device_name="TPU v6e")
