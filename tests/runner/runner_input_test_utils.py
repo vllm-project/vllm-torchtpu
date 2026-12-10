@@ -198,6 +198,11 @@ def _make_runner(
     runner._check_attention_schedule = types.MethodType(
         TPUModelRunner._check_attention_schedule, runner
     )
+    # No drafter, so the check counts no drafter call.
+    runner.drafter = None
+    runner._draft_attention_calls = types.MethodType(
+        TPUModelRunner._draft_attention_calls, runner
+    )
     # Spec-decode mamba rollback is inactive in these PCP layout tests; the
     # runner leaves the read-offset buffer unset (None) unless speculative
     # decoding is enabled, so _prepare_inputs / dummy_run skip the windowed

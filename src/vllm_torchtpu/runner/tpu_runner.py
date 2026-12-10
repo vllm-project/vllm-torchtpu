@@ -773,7 +773,9 @@ def _group_uses_rpa_smem_page_table(
 
 
 class TPUModelRunner(GPUModelRunner):
-    drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
+    # None until the speculative config loads one, and for a runner built
+    # without __init__.
+    drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None = None
     rejection_sampler: RejectionSampler | None
     model: torch.nn.Module
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -1174,7 +1176,7 @@ class TPUModelRunner(GPUModelRunner):
         # returns for it.
         self._draft_attention_capacity: dict[
             tuple[int, int, int],
-            list[tuple[str, str, int, int, bool, tuple[int, int, int]]],
+            list[tuple[str, str, int, int, bool, bool, tuple[int, int, int]]],
         ] = {}
         self._refresh_smem_request_caps()
 
@@ -7625,11 +7627,12 @@ class TPUModelRunner(GPUModelRunner):
 
     def _draft_attention_calls(
         self, use_max_model_len: bool = True
-    ) -> list[tuple[str, str, int, int, bool, tuple[int, int, int]]]:
+    ) -> list[tuple[str, str, int, int, bool, bool, tuple[int, int, int]]]:
         """The drafter's own batched attention calls in the context bucket
         that can need more pairs than the kernel's schedule holds: (what,
         kernel mode, queries per row, KV tokens past the row's tokens after
-        the step, causal, (pairs, bq, bkv)) for each.
+        the step, whether the drafter caps the row's KV at max_model_len,
+        causal, (pairs, bq, bkv)) for each.
 
         These calls build their own metadata rather than run on the target
         step's, and put every request of the chunk in one kernel mode, so the
@@ -7638,16 +7641,24 @@ class TPUModelRunner(GPUModelRunner):
         - a DFlash or DSpark draft forward
           (DFlashProposer._build_draft_attn_metadata): a row of block_size
           queries at the block_size positions after the request's last
-          verified token, in DECODE when the draft layers' kernels have that
-          fixed-length stage for a block and in MIXED otherwise, padded to
-          as many sequences as its token bucket holds blocks, so it is sized
-          at each draft bucket's sequence count;
+          verified token, its KV capped at max_model_len (the drafter clamps
+          its seq_lens there), in DECODE when the draft layers' kernels have
+          that fixed-length stage for a block and in MIXED otherwise, padded
+          to as many sequences as its token bucket holds blocks, so it is
+          sized at each draft bucket's sequence count. Only the chunk's
+          requests are counted: the bucket's padding rows (block_size queries
+          over block_size KV tokens each) follow them in the kernel's
+          schedule, which drops steps from its end, so they cannot displace
+          a request's steps;
         - the draft steps after the first of an Eagle or MTP draft
           (Eagle3Proposer._loop_step_attn_inputs): a one-token DECODE row per
-          request, at most K - 1 positions past its tokens.
+          request, at most K - 1 positions past its tokens. The Eagle loop
+          does not clamp its seq_lens, and a step can end a request one token
+          short of max_model_len, so with K >= 3 a row can reach K - 2 tokens
+          past max_model_len; its KV is not capped.
         Each is sized with the batched layers and, as for layers of several
         shapes, takes the fewest pairs and the smallest tiles."""
-        drafter = getattr(self, "drafter", None)
+        drafter = self.drafter
         if not isinstance(drafter, (DFlashProposer, Eagle3Proposer)):
             return []
         bucket_seqs, pages_per_seq, page_size = self._attention_kernel_shapes(
@@ -7677,18 +7688,22 @@ class TPUModelRunner(GPUModelRunner):
             seqs = sorted(
                 {bucket // block for bucket in drafter.draft_forward_buckets()}
             )
-            planned.append(("draft forward", mode, block, block, seqs))
+            planned.append(("draft forward", mode, block, block, True, seqs))
         elif batched and isinstance(drafter, Eagle3Proposer):
             k = drafter.speculative_config.num_speculative_tokens
             extra = k - 1 if drafter.advance_draft_positions else 0
             if k > 1:
-                planned.append(("later draft steps", "decode", 1, extra, [bucket_seqs]))
+                planned.append(
+                    ("later draft steps", "decode", 1, extra, False, [bucket_seqs])
+                )
         causal = all(impl.use_causal_mask for impl in batched)
         # A chunk holds at most min(bucket_seqs, max_num_tokens) requests,
-        # each attending to at most the whole block table.
+        # each ending within the block table; a capped row attends to at
+        # most the whole table, an uncapped one to at most its extra tokens
+        # past it.
         rows = min(bucket_seqs, self.max_num_tokens)
         table = pages_per_seq * page_size
-        for what, mode, q, extra, seqs in planned:
+        for what, mode, q, extra, capped, seqs in planned:
             sized = []
             for num_seqs in seqs:
                 capacity = self._attention_schedule_capacity(
@@ -7701,7 +7716,7 @@ class TPUModelRunner(GPUModelRunner):
                 min(c[1] for c in sized),
                 min(c[2] for c in sized),
             )
-            most = rows * cdiv(q, bq) * cdiv(table, bkv)
+            most = rows * cdiv(q, bq) * cdiv(table + (0 if capped else extra), bkv)
             logger.info(
                 "Batched attention schedule capacity of the %s: %s %s "
                 "(pairs, query tile, KV tile) for %d-query rows at %d "
@@ -7719,7 +7734,7 @@ class TPUModelRunner(GPUModelRunner):
                 "is skipped" if most <= pairs else "runs",
             )
             if most > pairs:
-                calls.append((what, mode, q, extra, causal, (pairs, bq, bkv)))
+                calls.append((what, mode, q, extra, capped, causal, (pairs, bq, bkv)))
         self._draft_attention_capacity[key] = calls
         return calls
 
@@ -7739,14 +7754,12 @@ class TPUModelRunner(GPUModelRunner):
         its sequence, as the kernel schedules that layer. The drafter's own
         calls on the batched kernel are counted too, each with every request
         in its one mode (_draft_attention_calls), at the most KV tokens it can
-        attend to, up to max_model_len."""
+        attend to: up to max_model_len for a call whose drafter caps it
+        there, past it for one that does not."""
         capacity = self._attention_schedule_capacity(
             use_max_model_len, binding_only=True
         )
-        draft = []
-        drafter = getattr(self, "drafter", None)
-        if isinstance(drafter, (DFlashProposer, Eagle3Proposer)):
-            draft = self._draft_attention_calls(use_max_model_len)
+        draft = self._draft_attention_calls(use_max_model_len)
         if (capacity is None and not draft) or num_reqs <= 0:
             return
         from vllm_torchtpu.core.pp_chunks import schedule_pairs
@@ -7766,29 +7779,49 @@ class TPUModelRunner(GPUModelRunner):
                             kv_lens[lo:hi],
                             self._attention_causal,
                             capacity[mode],
+                            False,
                         )
                     )
-        for what, mode, q, extra, causal, draft_capacity in draft:
+        for what, mode, q, extra, capped, causal, draft_capacity in draft:
+            kv = kv_lens + extra
             calls.append(
                 (
                     f"{mode} attention in its {what}",
                     np.full(num_reqs, q),
-                    np.minimum(kv_lens + extra, self.max_model_len),
+                    np.minimum(kv, self.max_model_len) if capped else kv,
                     causal,
                     draft_capacity,
+                    True,
                 )
             )
-        for what, q, kv, causal, (pairs, bq, bkv) in calls:
+        for what, q, kv, causal, (pairs, bq, bkv), drafted in calls:
             need = schedule_pairs(q, kv, bq, bkv, causal=causal)
             if need > pairs:
+                if drafted:
+                    advice = (
+                        "This call has a row for every request of the step, "
+                        "each at its full context, so run fewer long-context "
+                        "requests per step: a smaller --max-num-seqs"
+                        + (
+                            " (which also drops the draft forward's largest buckets)"
+                            if isinstance(self.drafter, DFlashProposer)
+                            else ""
+                        )
+                        + " or a shorter --max-model-len. A smaller "
+                        "--max-num-batched-tokens helps only as far as it "
+                        "schedules fewer requests per step."
+                    )
+                else:
+                    advice = (
+                        "Use a smaller --max-num-batched-tokens or fewer "
+                        "long-context requests per step."
+                    )
                 raise RuntimeError(
                     f"This step's {what} needs {need} (query "
                     f"block, KV block) pairs but the batched attention "
                     f"kernel's schedule holds {pairs} (tiles {bq}x{bkv}); "
                     "running it would drop the steps past it, which give "
-                    "wrong attention output and skip KV cache writes. Use a "
-                    "smaller --max-num-batched-tokens or fewer long-context "
-                    "requests per step."
+                    f"wrong attention output and skip KV cache writes. {advice}"
                 )
 
     def _add_pipeline_chunk_buckets(self) -> None:
