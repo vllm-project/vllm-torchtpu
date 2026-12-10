@@ -4692,9 +4692,19 @@ class TestTPURaidenConnectorWorker:
                     assert worker._load_block_ids["dst-late"] == [11, 12]
         assert facade.start_transfer.call_count == 1
 
-    @pytest.mark.parametrize("kernel_page", [None, 128])
+    @pytest.mark.parametrize(
+        "payload,kernel_page",
+        [
+            # No fingerprint registered.
+            (None, None),
+            # A fingerprint that pins no kernel page (a head-along-sublane cache).
+            ({"schema": "qwen35-fa-raw-layout-fingerprint-v1"}, None),
+            ({"fa_kernel_page_tokens": 128}, 128),
+            ({"fa_kernel_page_tokens": 256}, 256),
+        ],
+    )
     def test_stage3_layout_mismatch_log_names_the_fingerprints_to_compare(
-        self, kernel_page
+        self, payload, kernel_page
     ):
         """On an engine whose fingerprint pins its seq-along-lane kernel page
         (fa_kernel_page_tokens), the hint also names that page and the
@@ -4702,10 +4712,7 @@ class TestTPURaidenConnectorWorker:
         worker = _make_raiden_worker(
             is_producer=False, tp_rank=0, tp_size=1, block_size=1024
         )
-        if kernel_page is not None:
-            worker._raiden_layout_fingerprint_payload = {
-                "fa_kernel_page_tokens": kernel_page
-            }
+        worker._raiden_layout_fingerprint_payload = payload
         self._park_missing_registration_load(
             worker,
             [
@@ -4725,7 +4732,8 @@ class TestTPURaidenConnectorWorker:
         assert "before receiver arming" in message
         assert "compare layout_fingerprint" in message
         pinned = kernel_page is not None
-        assert ("at 128 tokens (fa_kernel_page_tokens)" in message) is pinned
+        assert ("tokens (fa_kernel_page_tokens)" in message) is pinned
+        assert (f"at {kernel_page} tokens" in message) is pinned
         assert ("tpu_kv_transfer.kernel_page_tokens" in message) is pinned
 
     def test_stage3_missing_registration_then_cancelled_does_not_retry(self):
