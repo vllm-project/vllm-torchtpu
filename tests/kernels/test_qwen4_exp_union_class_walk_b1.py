@@ -360,25 +360,56 @@ def test_class_walk_matches_the_plain_walk(kernels, sub, compact, ring):
 
 
 def test_wrong_touch_mapping_fails(kernels, monkeypatch):
-    # Planted control: touch codes that name the next sub-group instead of the touched one
-    # attend rows to keys they never selected and skip keys they did: the check must fail.
-    step = _step(3, (640, 300), (2000, 5000))
-    plain = _walk(step)
-    jax.clear_caches()
-    good = ud._touch_codes
+    # Planted control on the walk kernel alone (no fos=2 guard, which would re-run rows
+    # that lose all their keys): touch codes that name the next sub-group instead of the
+    # touched one attend rows to keys they never selected and skip keys they did.
+    step = _step(3, (640,), (5000,), tokens=640)
+    q, _, blocks, lengths, table, pool, _ = step
+    groups_cap = table.shape[1] * PAGE // RATIO
+    bits, ubits, usize, vlengths = union_bits_plan(
+        blocks, lengths, group=GROUP, union_cap=CAP, groups_cap=groups_cap, ratio=RATIO
+    )
+    page_rows = jnp.asarray(np.asarray(table).reshape(-1, GROUP, table.shape[1])[:, 0])
+    common = dict(group=GROUP, union_cap=CAP, kv_tile=KV_TILE, ratio=RATIO, lean=True, fast_walk=True,
+                  line_matmul=True, lean_gathered=True, mask_view=True, vguard_lean=True, bf16_softmax=True,
+                  fos=2, lean_tile=True)
+    rows_i, ids_i = ud.union_gather_list_reference(ubits, usize, page_rows, ratio=RATIO, page_size=PAGE,
+                                                   union_cap=CAP, kv_tile=KV_TILE)
+    tiles_i = ud.union_gather_reference(pool, bits, rows_i, ids_i, ratio=RATIO, line_matmul=True)
+    plain = np.asarray(ud.union_walk_kernel(q, None, None, usize, vlengths, pool, None, gathered=tiles_i, **common))
+
+    def class_walk():
+        ubits_cls, coded, touch = ud.subgroup_plan(bits, lengths, group=GROUP, subgroups=SUB, ratio=RATIO,
+                                                   union_cap=CAP, groups_cap=groups_cap, kv_tile=KV_TILE)
+        rows_c, ids_c = ud.subgroup_list(ubits_cls, usize, page_rows, listed="reference", ratio=RATIO,
+                                         page_size=PAGE, union_cap=CAP, kv_tile=KV_TILE,
+                                         classes=len(ud.subgroup_classes(NSUB)))
+        tiles_c = ud.union_gather_reference(pool, bits, rows_c, ids_c, ratio=RATIO, line_matmul=True)
+        return np.asarray(ud.union_walk_kernel(q, None, None, usize, coded, pool, None, gathered=tiles_c,
+                                               subgroups=SUB, subgroup_touch=touch, **common))
+
+    good = class_walk()
+    original = ud._touch_codes
 
     def shifted(nsub):
-        codes = good(nsub).copy()
+        codes = original(nsub).copy()
         for mask in range(1, 1 << nsub):
             rot = ((mask << 1) | (mask >> (nsub - 1))) & ((1 << nsub) - 1)
-            codes[mask] = good(nsub)[rot]
+            codes[mask] = original(nsub)[rot]
         return codes
 
     monkeypatch.setattr(ud, "_touch_codes", shifted)
-    cw = _walk(step, subgroups=SUB)
-    moved, drift, perr, cerr = _compare(step, plain, cw)
-    print(f"planted wrong touch codes: {moved:.2e} moved, drift {drift:.2e}, f64 {cerr} vs {perr}")
-    assert not _within(moved, drift, perr, cerr), (moved, drift, perr, cerr)
+    bad = class_walk()
+    live = np.asarray(lengths) > 0
+    a, b, c = (x[live].astype(np.float32) for x in (good, bad, plain))
+    rms = np.sqrt(np.mean(c.astype(np.float64) ** 2, axis=-1, keepdims=True)) + 1e-30
+
+    def drift(x):
+        return float((np.abs(x - c) / np.maximum(np.maximum(np.abs(x), np.abs(c)), rms)).max())
+
+    print(f"kernel alone: class walk drift {drift(a):.2e}, planted wrong touch codes drift {drift(b):.2e}")
+    assert drift(a) <= 2.0**-5
+    assert not np.isfinite(b).all() or drift(b) > 0.25
 
 
 def test_guard_rerun_is_the_plain_rerun(kernels):

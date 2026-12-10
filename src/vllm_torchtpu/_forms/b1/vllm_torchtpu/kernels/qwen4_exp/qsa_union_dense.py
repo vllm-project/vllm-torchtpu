@@ -1281,22 +1281,22 @@ def _walk_kernel(
                 # the touched sub-groups, ascending (all of them on the n == nsub path: static indices)
                 subs = (list(range(nsub)) if n == nsub
                         else [lax.shift_right_logical(code, 4 * (j + 1)) & 15 for j in range(n)])
-                vis = [vis_ref[s] != 0 for s in subs]
+                # one mask, one select / exp and one P.V over the n sub-groups' rows: no per-sub-group pieces
+                vis = vis_ref[...] if n == nsub else jnp.stack([vis_ref[s] for s in subs])
+                vis = vis.reshape(n, 1, subgroups, kv_tile) != 0
                 for head, (k, v) in enumerate(key_values):
-                    rows_q = [qs_ref[head, s] for s in subs]
+                    rows_q = (qs_ref[head].reshape(n * sub_rows, head_dim) if n == nsub
+                              else jnp.concatenate([qs_ref[head, s] for s in subs], axis=0))
                     with sc("qk"):
-                        score = lax.dot(rows_q[0] if n == 1 else jnp.concatenate(rows_q, axis=0), k,
-                                        dimension_numbers=(([1], [1]), ([], [])), preferred_element_type=jnp.float32)
-                    probs = []
+                        score = lax.dot(rows_q, k, dimension_numbers=(([1], [1]), ([], [])),
+                                        preferred_element_type=jnp.float32)
+                    s16 = score.reshape(n, q_heads_per_kv, subgroups, kv_tile).astype(jnp.bfloat16)
+                    p16 = jnp.exp(jnp.where(vis, s16, ninf16).reshape(n * sub_rows, kv_tile))
                     for j, s in enumerate(subs):
-                        part = score[j * sub_rows:(j + 1) * sub_rows].reshape(q_heads_per_kv, subgroups, kv_tile)
-                        p16 = jnp.exp(jnp.where(vis[j][None, :, :], part.astype(jnp.bfloat16),
-                                                ninf16).reshape(sub_rows, kv_tile))
-                        mass_ref[s, head, :] = mass_ref[s, head, :] + jnp.sum(p16.astype(jnp.float32), axis=1)
-                        probs.append(p16)
+                        mass_ref[s, head, :] = mass_ref[s, head, :] + jnp.sum(
+                            p16[j * sub_rows:(j + 1) * sub_rows].astype(jnp.float32), axis=1)
                     with sc("pv"):
-                        weighted = lax.dot(probs[0] if n == 1 else jnp.concatenate(probs, axis=0), v,
-                                           dimension_numbers=(([1], [0]), ([], [])),
+                        weighted = lax.dot(p16, v, dimension_numbers=(([1], [0]), ([], [])),
                                            preferred_element_type=jnp.float32)
                     for j, s in enumerate(subs):
                         accumulator_ref[s, head, :, :] = (accumulator_ref[s, head, :, :]
@@ -2553,9 +2553,17 @@ def subgroup_plan(bits, lengths, *, group, subgroups, ratio, union_cap, groups_c
             term = sub[..., s] if mask >> s & 1 else ~sub[..., s]
             word = term if word is None else word & term
         classes.append(word)
-    counts = [lax.population_count(c).astype(jnp.int32) for c in classes]
-    sizes = jnp.stack([jnp.sum(c, axis=1) for c in counts], axis=1)  # [ngroups, classes]
+    stacked = jnp.stack(classes, axis=1)  # [ngroups, classes, words]
+    nclasses = len(order)
+    counts = lax.population_count(stacked).astype(jnp.int32)
+    sizes = jnp.sum(counts, axis=2)  # [ngroups, classes]
     offsets = jnp.cumsum(sizes, axis=1) - sizes
+    # Each class's set bits before each word: one matmul with a strictly upper-triangular 0/1 matrix (counts <= 32 and
+    # sums < 2^24 are exact with BF16 operands and f32 accumulation), not a cumsum per class.
+    tri = (lax.broadcasted_iota(jnp.int32, (words, words), 0)
+           < lax.broadcasted_iota(jnp.int32, (words, words), 1)).astype(jnp.bfloat16)
+    before = lax.dot(counts.reshape(-1, words).astype(jnp.bfloat16), tri,
+                     preferred_element_type=jnp.float32).astype(jnp.int32).reshape(-1)
     tokens = lengths.shape[0]
     live = lengths > 0
     tail, tail_len = lengths // ratio, lengths % ratio
@@ -2564,14 +2572,18 @@ def subgroup_plan(bits, lengths, *, group, subgroups, ratio, union_cap, groups_c
     flat = owner * words + inside // 32
     bit = (inside % 32).astype(jnp.uint32)
     below = (jnp.uint32(1) << bit) - jnp.uint32(1)
-    rank = jnp.full((tokens,), -1, jnp.int32)
-    for k, (c, cnt) in enumerate(zip(classes, counts)):
-        before = (jnp.cumsum(cnt, axis=1, dtype=jnp.int32) - cnt).reshape(-1)
-        word = jnp.take(c.reshape(-1), flat, mode="clip")
-        hit = (lax.shift_right_logical(word, bit) & jnp.uint32(1)) != 0
-        r = (offsets[:, k][owner] + jnp.take(before, flat, mode="clip")
-             + lax.population_count(word & below).astype(jnp.int32))
-        rank = jnp.where(hit, r, rank)
+    # A row's tail group's class: which sub-groups' words hold its bit (0: the group is not in the union).
+    at = jnp.take(sub.reshape(ngroups * words, nsub), flat, axis=0, mode="clip")  # [T, nsub]
+    mask = jnp.sum((lax.shift_right_logical(at, bit[:, None]) & jnp.uint32(1)).astype(jnp.int32)
+                   << jnp.arange(nsub, dtype=jnp.int32)[None, :], axis=1)
+    index_of = np.full(16, -1, np.int32)
+    index_of[np.asarray(order)] = np.arange(nclasses, dtype=np.int32)
+    cls = jnp.take(jnp.asarray(index_of), mask)
+    pick = owner * nclasses + jnp.maximum(cls, 0)
+    cflat = pick * words + inside // 32
+    word = jnp.take(stacked.reshape(-1), cflat, mode="clip")
+    rank = jnp.where(cls >= 0, jnp.take(offsets.reshape(-1), pick, mode="clip") + jnp.take(before, cflat, mode="clip")
+                     + lax.population_count(word & below).astype(jnp.int32), -1)
     partial = live & (tail_len > 0) & (tail < groups_cap) & (rank >= 0)
     coded = jnp.where(partial, jnp.minimum(rank, union_cap) * ratio + tail_len, jnp.where(live, _NO_TAIL * ratio, 0))
     gpt = kv_tile // ratio
@@ -2581,7 +2593,7 @@ def subgroup_plan(bits, lengths, *, group, subgroups, ratio, union_cap, groups_c
     masks = lax.reduce(jnp.where(meets, jnp.asarray(order, jnp.int32)[None, None, :], 0), np.int32(0), lax.bitwise_or,
                        (2,))
     touch = jnp.take(jnp.asarray(_touch_codes(nsub)), masks)
-    ubits_cls = lax.bitcast_convert_type(jnp.concatenate(classes, axis=1), jnp.int32)
+    ubits_cls = lax.bitcast_convert_type(stacked.reshape(ngroups, nclasses * words), jnp.int32)
     return ubits_cls, coded.astype(jnp.int32), touch.astype(jnp.int32)
 
 
