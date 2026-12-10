@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import inspect
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,8 +19,10 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+from vllm_torchtpu.spec_decode.utils import sample_draft_tokens
 
 
 class _FakeHFConfig:
@@ -295,6 +298,44 @@ def test_probabilistic_hbm_reserve_counts_q_noise_and_gathered_q(probabilistic):
     assert p.probabilistic_hbm_reserve_bytes() == expected
 
 
+@pytest.mark.parametrize(
+    "sync,graphs", [(True, ["greedy", "logits", "sample"]), (False, ["greedy"])]
+)
+def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
+    monkeypatch, sync, graphs
+):
+    # Precompile (sync) runs the greedy graph, its logits variant and the
+    # sampling program, or the first sampled step compiles while serving;
+    # the lockstep replay (not sync) runs the greedy graph only.
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
+    p.runner.mesh = None
+    p.runner._dp_num_tokens_across_dp = lambda num_tokens: None
+    p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
+    monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
+    calls = []
+
+    def forward(input_ids, positions, block_size, *, return_logits=False):
+        calls.append("logits" if return_logits else "greedy")
+        tokens = torch.zeros((input_ids.shape[0] // block_size, K), dtype=torch.int64)
+        if return_logits:
+            return tokens, None, torch.zeros((input_ids.shape[0], V))
+        return tokens, None
+
+    def sample(logits, input_ids, block_size, temperatures, uniform):
+        calls.append("sample")
+        rows = logits.shape[0] // block_size
+        return torch.zeros((rows, K), dtype=torch.int64), torch.zeros((rows, K, V))
+
+    p._dflash_forward_and_sample = forward
+    p._markov_sample_probs = sample
+    p._dummy_draft_forward(
+        num_tokens=2 * p.block_size, use_max_model_len=True, sync=sync
+    )
+    assert calls == graphs
+    assert p._draft_probs is None  # a warmup forward records no q
+
+
 def test_propose_resets_q():
     p = _probabilistic_proposer(num_reqs=1, all_greedy=False)
     p._draft_probs = [torch.zeros(1)]
@@ -557,6 +598,64 @@ def test_replicated_drafter_under_tp_drafts_greedily(
     assert p.use_confidence_head is not probabilistic
     log.warning.assert_called_once()
     assert warning in log.warning.call_args.args[0]
+
+
+class _ChainDraft(_FakeDraft):
+    """A Markov bias that favors the token after the previous one, so every
+    step depends on the token sampled before it."""
+
+    def markov_bias(self, markov_embed):
+        prev = markov_embed[:, 0].long()
+        return 2.0 * torch.nn.functional.one_hot((prev + 1) % self.vocab, self.vocab)
+
+
+@pytest.mark.parametrize("sample_from_anchor", [True, False])
+def test_markov_sample_probs_samples_each_step_from_the_previous_sample(
+    sample_from_anchor,
+):
+    K, V, rows = 3, 8, 4
+    p = _make_proposer(
+        {
+            "dspark_noise_token_id": 7,
+            "sample_from_anchor": sample_from_anchor,
+            **_LAYER_IDS,
+        },
+        num_speculative_tokens=K,
+    )
+    p.draft_model = draft = _ChainDraft(vocab=V)
+    block = p.block_size
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(rows * block, V, generator=gen)
+    input_ids = torch.randint(0, V, (rows * block,), generator=gen)
+    # Rows at T 0.5, 1, 2 and 0 (greedy).
+    temperatures = torch.tensor([[0.5], [1.0], [2.0], [0.0]])
+    uniform = torch.rand(K, rows, V, generator=gen)
+
+    sample = inspect.unwrap(DSparkProposer._markov_sample_probs)
+    tokens, q = sample(p, logits, input_ids, block, temperatures, uniform)
+
+    assert tokens.shape == (rows, K) and q.shape == (rows, K, V)
+    logits_3d = logits.view(rows, block, V)
+    sample_start = 0 if sample_from_anchor else 1
+    prev = input_ids.view(rows, block)[:, 0]
+    sampled_off_argmax = False
+    for step in range(K):
+        step_logits = logits_3d[:, sample_start + step] + draft.markov_bias(
+            draft.markov_embed(prev)
+        )
+        expected_tokens, expected_q = sample_draft_tokens(
+            step_logits, temperatures, uniform[step]
+        )
+        assert torch.equal(tokens[:, step], expected_tokens), step
+        assert torch.allclose(q[:, step], expected_q), step
+        if step < K - 1:
+            sampled_off_argmax |= bool(
+                (expected_tokens != step_logits.argmax(dim=-1))[:-1].any()
+            )
+        prev = tokens[:, step]
+    # A sampled row drew a non-argmax token that a later step reads, so a
+    # chain fed its greedy token would differ.
+    assert sampled_off_argmax
 
 
 def test_draft_step_scores_each_slot_from_its_hidden_and_previous_token():
