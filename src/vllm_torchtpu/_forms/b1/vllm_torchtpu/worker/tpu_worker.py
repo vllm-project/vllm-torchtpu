@@ -23,6 +23,7 @@ from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_world_group,
     init_distributed_environment,
 )
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -39,6 +40,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.parallel_requirements import requires_dp_collectives
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.worker import host_release
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -806,6 +808,9 @@ class TPUWorker(WorkerBase):
 
         patch_registry.apply("model_load", model_config=self.model_config)
         self.model_runner.load_model()
+        # VLLM_TPU_WARMUP_HOST_RELEASE: before initialize_from_config, where the
+        # KV connectors allocate their host staging.
+        host_release.after_load(self.rank)
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
@@ -819,8 +824,14 @@ class TPUWorker(WorkerBase):
         set_torch_threads_for_runtime()
         # The warmed worker holds a large static heap (model, compiled
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
-        # from scanning those objects mid-step.
-        freeze_gc_heap()
+        # from scanning those objects mid-step. Under
+        # VLLM_TPU_WARMUP_HOST_RELEASE what warm-up no longer needs goes first.
+        host_release.after_warmup(
+            self.rank,
+            self.local_rank,
+            freeze_gc_heap,
+            get_world_group().barrier,
+        )
         maybe_attach_gc_debug_callback()
         # q38 SV-KVGC WORKER-GC (runner/gc_worker.py): the generation-2 policy
         # and its per-rank line (inert unless VLLM_TPU_GC_WORKER[_LOG]).

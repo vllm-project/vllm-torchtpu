@@ -485,6 +485,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER: bool = False
     VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION: bool = False
     VLLM_TPU_LOG_POST_WARMUP_COMPILES: bool = False
+    VLLM_TPU_WARMUP_HOST_RELEASE: bool = False
+    VLLM_TPU_WARMUP_DROP_FILES: str = ""
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_WEIGHT_DIGEST_RANKS: str = ""
     VLLM_TPU_HOST_COPY_CHECK: bool = False
@@ -3273,6 +3275,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(
         "VLLM_TPU_LOG_POST_WARMUP_COMPILES", default=False
     ),
+    # Workers (q38 exostier, worker/host_release.py): after load_model and at
+    # the end of warm-up, drop what loading and compiling leave on the host
+    # (the expert stager's pool, torch's compile-artifact record, aot_autograd's
+    # traced-module references) and return the allocator's free pages to the
+    # OS. Host-only.
+    "VLLM_TPU_WARMUP_HOST_RELEASE": env_bool(
+        "VLLM_TPU_WARMUP_HOST_RELEASE", default=False
+    ),
+    # Workers (worker/host_release.py): colon-separated directories whose
+    # regular files (lock files excepted) local rank 0 deletes once every rank
+    # has warmed up, before the offload tiers register. "" is off. Host-only.
+    "VLLM_TPU_WARMUP_DROP_FILES": env_str("VLLM_TPU_WARMUP_DROP_FILES", ""),
     # After warmup, pin each worker's threads near its chip: "numa" (its
     # chip's NUMA node) or "slice" (own physical cores on that node, keeping
     # VLLM_TPU_CPU_PIN_RESERVE cores per node free). See worker/cpu_pinning.py.

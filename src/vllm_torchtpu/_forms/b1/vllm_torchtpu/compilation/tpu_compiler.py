@@ -524,6 +524,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PLE_HOST_PREFETCH_CHECK",
     # Engine core loop phase log (core/engine_phases.py).
     "VLLM_TPU_ENGINE_PHASES",
+    # Startup-only host memory release and compile-cache file drop after
+    # warm-up (q38 exostier, worker/host_release.py): every program is
+    # compiled before either runs.
+    "VLLM_TPU_WARMUP_HOST_RELEASE",
+    "VLLM_TPU_WARMUP_DROP_FILES",
     "VLLM_TPU_KVL_INWAIT",
     # Repack planning in a planner process and the late rank's poll defer
     # (q38 r3 LANDOFF, runner/kvl_offthread.py): host only, every program and
