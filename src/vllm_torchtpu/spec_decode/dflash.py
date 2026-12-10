@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import copy
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import numpy as np
 import torch
@@ -176,6 +176,17 @@ def _draft_has_moe_layers(draft_model: torch.nn.Module) -> bool:
     if is_mixture_of_experts(draft_model):
         return True
     return any(isinstance(m, MoERunner) for m in draft_model.modules())
+
+
+@runtime_checkable
+class _RowShardedAuxTarget(Protocol):
+    def shard_aux_hidden_states(self) -> None: ...
+    def aux_hidden_state_rows(self, num_tokens: int) -> int: ...
+
+
+@runtime_checkable
+class _RowShardedAuxDraft(Protocol):
+    takes_row_sharded_aux: bool
 
 
 class DFlashProposer:
@@ -339,11 +350,12 @@ class DFlashProposer:
         self._load_draft_model()
         # A draft that projects aux states row by row may take them row-sharded
         # over TP from a target that can hand them over so.
-        shard_aux = getattr(target_model, "shard_aux_hidden_states", None)
-        if shard_aux is not None and getattr(
-            type(self.draft_model), "takes_row_sharded_aux", False
+        if (
+            isinstance(target_model, _RowShardedAuxTarget)
+            and isinstance(self.draft_model, _RowShardedAuxDraft)
+            and self.draft_model.takes_row_sharded_aux
         ):
-            shard_aux()
+            target_model.shard_aux_hidden_states()
             self._target_aux_rows = target_model.aux_hidden_state_rows
 
         all_attn_layers = get_layers_from_vllm_config(

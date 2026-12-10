@@ -565,6 +565,8 @@ def _gather_rows_e4m3(
     dynamic_arg_dims={"input_ids": 0, "positions": 0, "inputs_embeds": 0}
 )
 class MiniMaxM3Model(nn.Module):
+    sp_mode: str = "off"
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_text_config
@@ -642,7 +644,7 @@ class MiniMaxM3Model(nn.Module):
         it returns full rows, which such a drafter takes too.)"""
         if (
             self.aux_rows_sharded
-            and getattr(self, "sp_mode", "off") == "full"
+            and self.sp_mode == "full"
             and _sp_tokens(num_tokens, self.tp_size)
         ):
             return num_tokens // self.tp_size

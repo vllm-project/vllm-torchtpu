@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permute, moe_routing
+from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
 
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
@@ -116,10 +117,13 @@ class MiniMaxM3MLP(nn.Module):
         """`activation`'s e4m3 gate_up weight and scale as views (quant
         `e4m3_weights`), or None when it does not contract e4m3 rows as e4m3."""
         proj = self.gate_up_proj
-        e4m3_weights = getattr(proj.quant_method, "e4m3_weights", None)
-        if e4m3_weights is None or proj.weight.dtype != torch.float8_e4m3fn:
+        qm = proj.quant_method
+        if (
+            not isinstance(qm, MiniMaxM3Mxfp8LinearMethod)
+            or proj.weight.dtype != torch.float8_e4m3fn
+        ):
             return None
-        return e4m3_weights(proj)
+        return qm.e4m3_weights(proj)
 
     def activation(
         self,
@@ -135,12 +139,12 @@ class MiniMaxM3MLP(nn.Module):
                 self.gate_up_proj, *x, weights=gate_up_w
             )
         elif isinstance(x, tuple):
-            e4m3_apply = getattr(self.gate_up_proj.quant_method, "apply_e4m3_rows", None)
-            if e4m3_apply is None:
+            qm = self.gate_up_proj.quant_method
+            if not isinstance(qm, MiniMaxM3Mxfp8LinearMethod):
                 gate_up, _ = self.gate_up_proj((x[0].float() * x[1]).to(torch.bfloat16))
             else:
                 # gate_up_proj is bias-free and keeps the linear's forward = apply.
-                gate_up = e4m3_apply(self.gate_up_proj, *x)
+                gate_up = qm.apply_e4m3_rows(self.gate_up_proj, *x)
         else:
             rows = self.__dict__.get("_e4m3_rows")
             if rows is not None and rows[0].shape[0] == x.shape[0]:
