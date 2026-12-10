@@ -29,13 +29,14 @@ expert weights and their scales, and the shard's first expert.
 """
 
 import functools
-from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels import router_topk
 
 # The most rows per call the kernel is built for; moe_lowtok and the routed-ids
 # cap (fused_moe_gmm.set_lowtok_max_tokens) refuse more.
@@ -50,7 +51,7 @@ _TABLE_LANES = 512
 _MIN_HOT_SCAN = 32
 
 _ROW_TILE = 8  # sublane row alignment (avoids padding T=8,16 to 32)
-_NEG = -3.0e38  # router scores at or below this never win a pass
+_NEG = router_topk.NEG  # router scores at or below this never win a pass
 _LANE = 128
 _VMEM_FRACTION = 0.75
 _VMEM_MARGIN = 1.50  # over declared scratch and operands, for compiler tiles
@@ -296,37 +297,34 @@ def _stream(
     out_ref[...] = acc[...].astype(out_ref.dtype)
 
 
-def _select_topk(scores, topk, *, from_logits: bool = False):
+def _select_topk(
+    scores, topk, *, from_logits: bool = False, topk_weights_dtype=jnp.bfloat16
+):
     """The served router as a routing table over global expert ids.
 
-    `topk` max-and-mask passes over the softmax scores or raw router logits,
-    weights renormalized and rounded through bf16. Ties go to the lowest id
-    at every row count: each pass takes the row max, then the lowest id equal
-    to it. A single argmax would leave the tie to Mosaic's reduction order,
-    which on TPU does not keep the lowest id.
+    `topk` max-and-mask passes over the softmax scores or raw router logits
+    (router_topk.topk_passes: ties go to the lowest id at every row count, as
+    each pass takes the row max, then the lowest id equal to it; a single
+    argmax would leave the tie to Mosaic's reduction order, which on TPU does
+    not keep the lowest id). The weights are renormalized over the picks and
+    rounded through bf16 when `topk_weights_dtype` is bf16; float32 keeps
+    them (router_topk.round_topk_weights).
     """
-    lane = jax.lax.broadcasted_iota(jnp.int32, scores.shape, 1)
     scores_f32 = scores.astype(jnp.float32) if from_logits else scores
-    x0 = jnp.where(scores_f32 > _NEG, scores_f32, _NEG)
-    x = x0
-    masked = jnp.finfo(jnp.float32).min
-    wsum = jnp.zeros((x.shape[0], 1), jnp.float32)
-    m0 = None
-    for r in range(topk):
-        m = jnp.max(x, axis=1, keepdims=True)
-        # The other ids fill with the last one, so the min never picks an id
-        # below the max.
-        idx = jnp.min(jnp.where(x == m, lane, x.shape[1] - 1), axis=1, keepdims=True)
-        if from_logits:
-            if r == 0:
-                m0 = m
-            wsum = wsum + jnp.where(m > _NEG, jnp.exp(m - cast("jax.Array", m0)), 0.0)
-        else:
+    picks, picked = router_topk.topk_passes(scores_f32, topk)
+    x0 = router_topk.clamp_scores(scores_f32)
+    wsum = jnp.zeros((x0.shape[0], 1), jnp.float32)
+    if from_logits:
+        m0 = picks[0][0]
+        for m, _ in picks:
+            wsum = wsum + jnp.where(m > _NEG, jnp.exp(m - m0), 0.0)
+        num = jnp.exp(x0 - m0)
+    else:
+        for m, _ in picks:
             wsum = wsum + m
-        x = jnp.where(lane == idx, masked, x)
-    num = jnp.exp(x0 - cast("jax.Array", m0)) if from_logits else x0
-    wt = jnp.where((x == masked) & (wsum > 0), num / wsum, 0.0)
-    return wt.astype(jnp.bfloat16).astype(jnp.float32)
+        num = x0
+    wt = jnp.where(picked & (wsum > 0), num / wsum, 0.0)
+    return router_topk.round_topk_weights(wt, topk_weights_dtype)
 
 
 def _kernel(
@@ -348,12 +346,18 @@ def _kernel(
     w13_parts,
     topk,
     from_logits=False,
+    topk_weights_dtype=jnp.bfloat16,
 ):
     if topk is None:
         wtab_ref = route_ref
     else:
         wtab_ref, *scratch = scratch
-        wtab_ref[...] = _select_topk(route_ref[...], topk, from_logits=from_logits)
+        wtab_ref[...] = _select_topk(
+            route_ref[...],
+            topk,
+            from_logits=from_logits,
+            topk_weights_dtype=topk_weights_dtype,
+        )
     # Lanes some row routes to; `collect` keeps the ones in this shard's gid.
     hit = jnp.any(wtab_ref[...] != 0, axis=0, keepdims=True)
     hits_v[...] = jnp.where(hit, 1, 0).astype(jnp.int32)
@@ -408,6 +412,7 @@ def _kernel_copies(
     owned,
     offsets,
     from_logits=False,
+    topk_weights_dtype=jnp.bfloat16,
 ):
     """Scores entry with hot-expert copy slots and greedy holder assignment."""
     rows, lanes = scores_ref.shape
@@ -416,7 +421,12 @@ def _kernel_copies(
     o_gid, o_hot, o_hprim, o_hcopy, o_slot = offsets
     my_rank = tab_s[0] // owned
 
-    wt = _select_topk(scores_ref[...], topk, from_logits=from_logits)
+    wt = _select_topk(
+        scores_ref[...],
+        topk,
+        from_logits=from_logits,
+        topk_weights_dtype=topk_weights_dtype,
+    )
     wtab_ref[...] = wt
     hit = jnp.any(wt != 0, axis=0, keepdims=True)
     prim = prim_ref[...]
@@ -648,7 +658,14 @@ def routing_table(topk_ids_local, topk_weights, n_experts):
 
 @functools.partial(
     jax.jit,
-    static_argnames=("topk", "ranks", "owned", "has_copies", "from_logits"),
+    static_argnames=(
+        "topk",
+        "ranks",
+        "owned",
+        "has_copies",
+        "from_logits",
+        "topk_weights_dtype",
+    ),
 )
 def moe_lowtok(
     x,
@@ -668,6 +685,7 @@ def moe_lowtok(
     owned=64,
     has_copies=False,
     from_logits=False,
+    topk_weights_dtype=jnp.bfloat16,
 ):
     """This shard's MoE output for a few tokens.
 
@@ -680,6 +698,9 @@ def moe_lowtok(
     kernel assigns each hit copied expert to the less-loaded holder; the rank
     then comes from the packed tables (`pack_tables`' `experts_start`) and the
     `experts_start` argument is not read. At most MOE_LOWTOK_MAX_TOKENS rows.
+    With `topk`, `topk_weights_dtype` is the routing weights' dtype: bf16 (the
+    default) rounds them through bf16, f32 keeps them, as fused_moe_func keeps
+    its top-k weights in f32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32.
     """
     tokens, hidden = x.shape
     if tokens > MOE_LOWTOK_MAX_TOKENS:
@@ -691,6 +712,11 @@ def moe_lowtok(
         raise ValueError(
             "moe_lowtok: from_logits=True needs topk (the kernel runs the top-k "
             "on the router logits); pass a routing table with from_logits=False"
+        )
+    if jnp.dtype(topk_weights_dtype) not in (jnp.bfloat16, jnp.float32):
+        raise ValueError(
+            "moe_lowtok: topk_weights_dtype is bfloat16 or float32, got "
+            f"{jnp.dtype(topk_weights_dtype)}"
         )
     n_experts, inter, w13_parts, rows = _layout(x, w13)
     route_cols = route.shape[1]
@@ -768,6 +794,7 @@ def moe_lowtok(
                 owned=owned,
                 offsets=(o_gid, o_hot, o_hprim, o_hcopy, o_slot),
                 from_logits=from_logits,
+                topk_weights_dtype=topk_weights_dtype,
             ),
             out_shape=jax.ShapeDtypeStruct((rows, hidden), x.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -805,6 +832,7 @@ def moe_lowtok(
             w13_parts=w13_parts,
             topk=topk,
             from_logits=from_logits,
+            topk_weights_dtype=topk_weights_dtype,
         ),
         out_shape=jax.ShapeDtypeStruct((rows, hidden), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(

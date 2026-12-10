@@ -318,23 +318,29 @@ def _tied_router_input(rows, from_logits, seed):
     return jnp.asarray(x, jnp.bfloat16 if from_logits else jnp.float32)
 
 
-def _lowest_id_table(x, from_logits):
-    """The documented rule on the host: a stable sort keeps lower ids first."""
+def _lowest_id_table(x, from_logits, round_bf16=True):
+    """The documented rule on the host: a stable sort keeps lower ids first.
+    The weights are rounded through bf16 unless `round_bf16` is False."""
     c = np.asarray(jnp.asarray(x).astype(jnp.float32))
     ids = np.argsort(-c, axis=1, kind="stable")[:, :ROUTER_TOPK]
     top = np.take_along_axis(c, ids, axis=1).astype(np.float64)
     w = np.exp(top - top[:, :1]) if from_logits else top
     table = np.zeros(c.shape, np.float32)
     np.put_along_axis(table, ids, w / w.sum(axis=1, keepdims=True), axis=1)
+    if not round_bf16:
+        return ids, table
     return ids, np.asarray(jnp.asarray(table).astype(jnp.bfloat16), np.float32)
 
 
-def _select_topk_call(x, from_logits, interpret):
+def _select_topk_call(x, from_logits, interpret, topk_weights_dtype=jnp.bfloat16):
     rows = x.shape[0]
 
     def body(s_ref, o_ref):
         o_ref[...] = kernel._select_topk(
-            s_ref[...], ROUTER_TOPK, from_logits=from_logits
+            s_ref[...],
+            ROUTER_TOPK,
+            from_logits=from_logits,
+            topk_weights_dtype=topk_weights_dtype,
         )
 
     block = pl.BlockSpec((rows, ROUTER_EXPERTS), lambda i: (0, 0))
@@ -374,6 +380,76 @@ def test_select_topk_ties_go_to_the_lowest_id(rows, from_logits, interpreted):
     got = np.asarray(_select_topk_call(x, from_logits, interpreted))
     np.testing.assert_array_equal(got != 0, want != 0)
     np.testing.assert_allclose(got, want, rtol=1e-2, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
+@pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
+def test_select_topk_rounds_the_weights_only_when_they_are_bf16(from_logits, dtype):
+    """The in-kernel router rounds its weights through bf16 for bf16 top-k
+    weights and keeps the renormalized float32 values for float32
+    (TPU_MOE_TOPK_WEIGHTS_FLOAT32), as fused_moe_func does with routed ids."""
+    _needs("cpu")
+    x = _tied_router_input(8, from_logits, seed=77 + from_logits)
+    _, want = _lowest_id_table(x, from_logits, round_bf16=dtype == jnp.bfloat16)
+    got = np.asarray(_select_topk_call(x, from_logits, True, dtype))
+    in_bf16 = np.asarray(jnp.asarray(got).astype(jnp.bfloat16).astype(jnp.float32))
+    np.testing.assert_array_equal(got != 0, want != 0)
+    if dtype == jnp.bfloat16:
+        np.testing.assert_array_equal(got, in_bf16)
+        np.testing.assert_allclose(got, want, rtol=1e-2, atol=0)
+    else:
+        assert not np.array_equal(got, in_bf16)
+        np.testing.assert_allclose(got, want, rtol=2e-6, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
+@pytest.mark.parametrize("entry", ["scores", "logits", "copies"])
+def test_the_router_entries_pass_the_top_k_weight_dtype_to_the_router(
+    interpret, monkeypatch, entry, dtype
+):
+    """Each entry that routes in the kernel hands its static
+    topk_weights_dtype to the router; the routed-ids entry has no router."""
+    seen = []
+    select_topk = kernel._select_topk
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs["topk_weights_dtype"])
+        return select_topk(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "_select_topk", recording)
+    if entry == "copies":
+        args = _copies_args()
+        call = functools.partial(
+            kernel.moe_lowtok,
+            topk=10,
+            ranks=8,
+            owned=64,
+            has_copies=True,
+            topk_weights_dtype=dtype,
+        )
+    else:
+        x, w13, w2, s13, s2 = _shapes(4, 512, 256, 8)
+        route_dtype = jnp.bfloat16 if entry == "logits" else jnp.float32
+        route = jax.ShapeDtypeStruct((4, 160), route_dtype)
+        args = (x, route, w13, s13, w2, s2, jax.ShapeDtypeStruct((), jnp.int32))
+        call = functools.partial(
+            kernel.moe_lowtok,
+            topk=4,
+            from_logits=entry == "logits",
+            topk_weights_dtype=dtype,
+        )
+    assert jax.eval_shape(call, *args).shape == (4, 512)
+    assert seen == [dtype]
+
+
+def test_the_kernel_refuses_a_top_k_weight_dtype_it_does_not_round_to(interpret):
+    x, w13, w2, s13, s2 = _shapes(4, 512, 256, 8)
+    scores = jax.ShapeDtypeStruct((4, 160), jnp.float32)
+    call = functools.partial(kernel.moe_lowtok, topk=4, topk_weights_dtype=jnp.float16)
+    with pytest.raises(ValueError, match="bfloat16 or float32, got float16"):
+        jax.eval_shape(
+            call, x, scores, w13, s13, w2, s2, jax.ShapeDtypeStruct((), jnp.int32)
+        )
 
 
 def _shapes(m, h, i, e):
