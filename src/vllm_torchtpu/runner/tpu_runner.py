@@ -5424,10 +5424,21 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.num_computed_tokens_cpu_tensor[start_index:end_index]
             + num_scheduled_tokens_cpu
         )
+        # vLLM's build_pooling_cursor uploads the chunk's token offsets from a
+        # host tensor it frees on return unless it is handed them on the
+        # device, so build them here and stage the upload; the next recorded
+        # fence covers it, as for the static pooler's inputs. vLLM checks the
+        # offsets against `device`, the hidden states' device.
+        query_start_loc = torch.zeros(
+            len(num_scheduled_tokens_np) + 1, dtype=torch.int64
+        )
+        torch.cumsum(num_scheduled_tokens_cpu, dim=0, out=query_start_loc[1:])
+        query_start_loc_dev = stage_h2d_upload(self, query_start_loc)
         pooling_metadata.build_pooling_cursor(
             num_scheduled_tokens_np=num_scheduled_tokens_np,
             seq_lens_cpu=seq_lens_cpu,
-            device=self.device,
+            device=unpadded_hidden_states.device,
+            query_start_loc_gpu=query_start_loc_dev,
         )
         pooler_output = cast(VllmModelForPooling, self.model).pooler(
             hidden_states=unpadded_hidden_states,

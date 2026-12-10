@@ -938,3 +938,44 @@ def test_runner_pool_chunk_stages_static_pool_uploads():
     staged = [host for host, _ in runner._unfenced_h2d_sources]
     assert [t.dtype for t in staged] == [torch.int32, torch.int32, torch.bool]
     assert staged[0].tolist() == [5, 9] + [9] * 6
+
+
+@pytest.mark.parametrize("pooling_type", ["LAST", "MEAN"])
+def test_runner_pool_chunk_stages_the_eager_cursor_upload(monkeypatch, pooling_type):
+    """On the eager path, `_pool_chunk` builds the chunk's token offsets and
+    stages their upload, handing vLLM's `build_pooling_cursor` the device copy;
+    otherwise vLLM uploads them from a host tensor it frees on return. The
+    pooled rows are the same."""
+    runner_mod = _import_runner()
+    seen = {}
+    build_cursor = PoolingMetadata.build_pooling_cursor
+
+    def recording_build_cursor(self, *args, **kwargs):
+        seen.update(kwargs)
+        return build_cursor(self, *args, **kwargs)
+
+    monkeypatch.setattr(PoolingMetadata, "build_pooling_cursor", recording_build_cursor)
+    pooler = _embed_pooler(pooling_type)
+    runner = _fake_pool_chunk_runner(runner_mod, None, pooler, [3, 4], [0, 0])
+    sched = SimpleNamespace(
+        num_scheduled_tokens=dict(zip(runner.input_batch.req_ids, [3, 4]))
+    )
+    hidden = _padded_hidden([3, 4], 16)
+
+    rows = runner_mod.TPUModelRunner._pool_chunk(
+        runner, sched, hidden, 0, 2, 16, 8, None, None
+    )
+
+    staged = [host for host, _ in runner._unfenced_h2d_sources]
+    assert len(staged) == 1
+    assert staged[0].dtype == torch.int64
+    assert staged[0].tolist() == [0, 3, 7]
+    # On CPU an upload returns its host tensor: the cursor's offsets are it.
+    assert seen["query_start_loc_gpu"] is staged[0]
+    if pooling_type == "LAST":
+        pooled = [hidden[2], hidden[6]]
+    else:
+        pooled = [hidden[0:3].mean(dim=0), hidden[3:7].mean(dim=0)]
+    for row, want in zip(rows, pooled):
+        ref = torch.nn.functional.normalize(want.float(), dim=-1)
+        torch.testing.assert_close(row.float().cpu(), ref, atol=1e-6, rtol=1e-5)

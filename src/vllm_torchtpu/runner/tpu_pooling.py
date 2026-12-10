@@ -36,7 +36,6 @@ from vllm.model_executor.layers.pooler.seqwise.methods import (
 )
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
@@ -106,14 +105,17 @@ class TPUMeanPool(SequencePoolingMethod):
             if num_seqs == 0:
                 return hidden_states.new_empty((0, hidden_size), dtype=torch.float32)
 
-            if isinstance(prompt_lens_cpu, torch.Tensor):
-                prompt_lens = prompt_lens_cpu.to(
-                    device=hidden_states.device, dtype=torch.int64, non_blocking=True
-                )
-            else:
-                prompt_lens = async_tensor_h2d(
-                    prompt_lens_cpu, device=hidden_states.device, dtype=torch.int64
-                )
+            # Every request schedules its whole prompt here, so its length is
+            # its token count in the cursor. The cursor's token indices are
+            # already on the device (the runner stages their upload), so the
+            # lengths are computed there rather than uploaded from the
+            # per-call host prompt_lens, which a non-blocking upload would
+            # read after this call returns.
+            prompt_lens = (
+                pooling_cursor.last_token_indices_gpu
+                - pooling_cursor.first_token_indices_gpu
+                + 1
+            ).to(torch.int64)
             segment_ids = torch.repeat_interleave(
                 torch.arange(num_seqs, device=hidden_states.device, dtype=torch.long),
                 prompt_lens,
