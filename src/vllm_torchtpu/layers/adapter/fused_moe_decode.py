@@ -74,7 +74,11 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode as _kernel_body,
 )
-from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+    _quantized_matmul_jax,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     resolve_onehot_permute_threshold,
@@ -91,6 +95,9 @@ FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
 _QM_STATIC_DISPATCH_ATTR = "_fused_moe_decode_qm_static_dispatch"
 RUNNER_ARMED_ATTR = "_fused_moe_decode_armed"
 RUNNER_MAX_TOKENS_ATTR = "_fused_moe_decode_runner_max_tokens"
+# Whether the armed layer's shared expert is FP8 with scales (else bf16), as
+# arming decided it; the forward reads the scales only when it is.
+RUNNER_SHARED_QUANTIZED_ATTR = "_fused_moe_decode_shared_quantized"
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
 _OPS: dict[tuple, Any] = {}
@@ -328,7 +335,7 @@ def _build_op(
     )
 
     def per_rank(*operands: jax.Array) -> jax.Array:
-        a = dict(zip(names, operands))
+        a = dict(zip(names, operands, strict=True))
         return local(
             a["rank"],
             a["x"],
@@ -399,9 +406,8 @@ def _shared_slice(runner) -> tuple | None:
     """This rank's shared-expert tensors in the kernel's layout, or None. The
     gate weight (last entry) is None for an ungated shared expert, and both
     scales are None for a bf16 one."""
-    from vllm_torchtpu.layers.adapter.linear_common import (
-        KEEP_VLLM_LAYOUT_ATTR,
-        WEIGHT_FLIPPED_ATTR,
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
     )
 
     shared = getattr(runner, "_shared_experts", None)
@@ -432,14 +438,18 @@ def _shared_slice(runner) -> tuple | None:
     if shared_w1 is None or shared_w2 is None:
         return None
     if shared_w1_scale is None and shared_w2_scale is None:
-        # A bf16 shared expert (VllmUnquantizedLinearMethod, e.g. a bf16
-        # checkpoint with QUANTIZE_ON_LOAD_PREFIXES=experts): no scales, and
-        # the weights flipped to K-major ([in, out]) at load.
+        # A bf16 shared expert (e.g. a bf16 checkpoint with
+        # QUANTIZE_ON_LOAD_PREFIXES=experts): VllmUnquantizedLinearMethod, whose
+        # math the GMM fallback copies, with no scales and the weights flipped
+        # to K-major ([in, out]) at load.
         if (
             shared_w1.dtype != torch.bfloat16
             or shared_w2.dtype != torch.bfloat16
             or not all(
-                getattr(lin, WEIGHT_FLIPPED_ATTR, False)
+                isinstance(
+                    getattr(lin, "quant_method", None), VllmUnquantizedLinearMethod
+                )
+                and getattr(lin, WEIGHT_FLIPPED_ATTR, False)
                 and not getattr(lin, KEEP_VLLM_LAYOUT_ATTR, False)
                 for lin in (gate_up, down)
             )
@@ -739,6 +749,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         # so VllmMoERunner.forward dispatches m <= max_tokens to the kernel and
         # m > max_tokens to the unmodified stock MoERunner path.
         object.__setattr__(runner, RUNNER_MAX_TOKENS_ATTR, max_tokens)
+        object.__setattr__(runner, RUNNER_SHARED_QUANTIZED_ATTR, shared_quantized)
         object.__setattr__(runner, RUNNER_ARMED_ATTR, True)
         armed += 1
     # Every rank logs: the evidence that all ranks armed the same layers.
@@ -842,11 +853,13 @@ def fused_moe_decode_runner_forward(
         router_logits, _ = runner.gate(hidden_states)
 
     mlp = runner._shared_experts._layer
-    # A bf16 shared expert has no weight_scale (None, left out of the op).
+    # A bf16 shared expert, as arming found it, has no scales (None, left
+    # out of the op).
+    shared_quantized = getattr(runner, RUNNER_SHARED_QUANTIZED_ATTR, True)
     shared_w1 = mlp.gate_up_proj.weight
-    shared_w1_scale = getattr(mlp.gate_up_proj, "weight_scale", None)
+    shared_w1_scale = mlp.gate_up_proj.weight_scale if shared_quantized else None
     shared_w2 = mlp.down_proj.weight
-    shared_w2_scale = getattr(mlp.down_proj, "weight_scale", None)
+    shared_w2_scale = mlp.down_proj.weight_scale if shared_quantized else None
     gate = getattr(mlp, "expert_gate", None)
     shared_gate_weight = None if gate is None else gate.weight
     hidden_states = _anchor_tensors_for_trace(

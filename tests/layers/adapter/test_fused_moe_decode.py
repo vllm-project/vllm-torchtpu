@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """CPU tests for the fused-MoE-decode adapter: per-rank op token-cap dispatch
-and real `_build_op` ungated wrapper parity, layer admission (GLM-5.2,
+and real `_build_op` wrapper parity, layer admission (GLM-5.2,
 activation/dtype/routing/collective/padding guards), `arm_runner_models`, and
 trace-time static bucket dispatch with `shape_variants` placeholder parity.
 No TPU needed: the kernels are stubs."""
@@ -88,13 +88,21 @@ class DeepseekV2MLP(torch.nn.Module):
         self.calls = 0
         if bf16:
             # VllmUnquantizedLinearMethod after load: bf16 [in, out], no scale.
+            from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+                VllmUnquantizedLinearMethod,
+            )
+
             flipped = {"_tpu_weight_flipped": True}
+            method = VllmUnquantizedLinearMethod()
             self.gate_up_proj = SimpleNamespace(
-                weight=torch.zeros((h, 2 * i_s), dtype=torch.bfloat16), **flipped
+                weight=torch.zeros((h, 2 * i_s), dtype=torch.bfloat16),
+                quant_method=method,
+                **flipped,
             )
             self.down_proj = SimpleNamespace(
                 weight=torch.zeros((i_s, h), dtype=torch.bfloat16),
                 reduce_results=False,
+                quant_method=method,
                 **flipped,
             )
         else:
@@ -301,9 +309,10 @@ def test_glm_fallback_scales_routed_only(monkeypatch):
 
 
 def test_bf16_shared_expert_admission(monkeypatch):
-    """A bf16 shared expert (no scales, K-major) beside FP8 routed experts is
-    admitted with None scales. Declined: weights left in vLLM's [out, in]
-    layout, a non-bf16 unscaled weight, non-bf16 activations, and a shared
+    """A bf16 shared expert (VllmUnquantizedLinearMethod, no scales, K-major)
+    beside FP8 routed experts is admitted with None scales. Declined, on
+    either linear: another quant method, weights left in vLLM's [out, in]
+    layout, a non-bf16 unscaled weight; and non-bf16 activations, or a shared
     expert with only one scale."""
     import vllm.distributed
 
@@ -319,20 +328,59 @@ def test_bf16_shared_expert_admission(monkeypatch):
     assert shared[0].dtype == shared[2].dtype == torch.bfloat16
     assert expert_parallel and routed_scale == 2.5
 
-    unflipped = DeepseekV2MLP(512, 128, bf16=True)
-    unflipped.down_proj._tpu_weight_flipped = False
-    assert bridge._admit(_glm_runner(unflipped), 2) is None
-    kept = DeepseekV2MLP(512, 128, bf16=True)
-    setattr(kept.gate_up_proj, KEEP_VLLM_LAYOUT_ATTR, True)
-    assert bridge._admit(_glm_runner(kept), 2) is None
-    f32 = DeepseekV2MLP(512, 128, bf16=True)
-    f32.gate_up_proj.weight = f32.gate_up_proj.weight.float()
-    assert bridge._admit(_glm_runner(f32), 2) is None
+    for proj in ("gate_up_proj", "down_proj"):
+        unflipped = DeepseekV2MLP(512, 128, bf16=True)
+        getattr(unflipped, proj)._tpu_weight_flipped = False
+        assert bridge._admit(_glm_runner(unflipped), 2) is None, proj
+        kept = DeepseekV2MLP(512, 128, bf16=True)
+        setattr(getattr(kept, proj), KEEP_VLLM_LAYOUT_ATTR, True)
+        assert bridge._admit(_glm_runner(kept), 2) is None, proj
+        f32 = DeepseekV2MLP(512, 128, bf16=True)
+        lin = getattr(f32, proj)
+        lin.weight = lin.weight.float()
+        assert bridge._admit(_glm_runner(f32), 2) is None, proj
+        other_method = DeepseekV2MLP(512, 128, bf16=True)
+        getattr(other_method, proj).quant_method = object()
+        assert bridge._admit(_glm_runner(other_method), 2) is None, proj
     one_scale = DeepseekV2MLP(512, 128, bf16=True)
     one_scale.down_proj.weight_scale = torch.ones(512)
     assert bridge._admit(_glm_runner(one_scale), 2) is None
     fp32_act = _glm_runner(DeepseekV2MLP(512, 128, bf16=True), dtype=torch.float32)
     assert bridge._admit(fp32_act, 2) is None
+
+
+@pytest.mark.parametrize("shared_bf16", [False, True])
+def test_check_vmem_forwards_shared_dtype(monkeypatch, shared_bf16):
+    """_check_vmem sizes a bf16 shared expert as bf16 (shared_dtype forwarded
+    to vmem_bytes) and refuses a cap that needs more VMEM than the TPU has."""
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    calls = []
+
+    def fake_vmem_bytes(*args, shared_dtype=None):
+        calls.append((args, shared_dtype))
+        return 100
+
+    monkeypatch.setattr(bridge, "vmem_bytes", fake_vmem_bytes)
+    monkeypatch.setattr(
+        pltpu, "get_tpu_info", lambda: SimpleNamespace(vmem_capacity_bytes=100)
+    )
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros((4, 512, 256), dtype=torch.float8_e4m3fn)
+    )
+    bridge._check_vmem(64, layer, 128, 2, shared_bf16)
+    assert calls == [
+        (
+            (64, 512, 128, 128, 4, 2, jnp.dtype(jnp.float8_e4m3fn)),
+            jnp.bfloat16 if shared_bf16 else None,
+        )
+    ]
+    monkeypatch.setattr(
+        pltpu, "get_tpu_info", lambda: SimpleNamespace(vmem_capacity_bytes=99)
+    )
+    with pytest.raises(ValueError, match="FUSED_MOE_DECODE_KERNEL_MAX_TOKENS=64"):
+        bridge._check_vmem(64, layer, 128, 2, shared_bf16)
 
 
 @pytest.mark.parametrize("gated", [False, True])
@@ -380,15 +428,18 @@ def test_bf16_shared_fallback(monkeypatch, gated):
     np.testing.assert_allclose(got, x + shared, rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("shared_gated", [False, True])
 @pytest.mark.parametrize("shared_quantized", [True, False])
 @pytest.mark.parametrize("expert_parallel", [False, True])
 @pytest.mark.parametrize("tokens", [4, 6])
-def test_build_op_ungated_matches_layer_below_and_above_cap(
-    monkeypatch, tokens, expert_parallel, shared_quantized
+def test_build_op_matches_layer_below_and_above_cap(
+    monkeypatch, tokens, expert_parallel, shared_quantized, shared_gated
 ):
-    """Real `_build_op(..., shared_gated=False)` builds a sharded `jax_op` of
-    12 operands (10 with a bf16 shared expert, which has no scales) that
-    matches `_layer` below and above `max_tokens` on a 1-device mesh."""
+    """Real `_build_op` builds a sharded `jax_op` for all four operand
+    signatures: 12 operands, plus the replicated shared-expert gate when gated
+    (13), minus the two shared scales for a bf16 shared expert (10 or 11). It
+    forwards every operand, the gate included, and matches `_layer` below and
+    above `max_tokens` on a 1-device mesh."""
     from unittest.mock import Mock
 
     import jax.numpy as jnp
@@ -422,7 +473,7 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
         expert_start,
         routed_scale,
     ):
-        assert sg_ is None
+        assert (sg_ is None) is (not shared_gated)
         assert (sw1s_ is None) is (sw2s_ is None) is (not shared_quantized)
         assert ti_.dtype == jnp.int32
         assert n_ranks == 1
@@ -441,6 +492,7 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
             + 23.0 * (0.0 if sw2s_ is None else jnp.sum(sw2s_))
             + 29.0 * jnp.sum(tw_)
             + 31.0 * jnp.sum(ti_.astype(jnp.float32))
+            + 37.0 * (0.0 if sg_ is None else jnp.sum(sg_))
         )
         return x_ * routed_scale + scalar
 
@@ -474,13 +526,16 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
         topk=2,
         expert_parallel=expert_parallel,
         max_tokens=4,
-        shared_gated=False,
+        shared_gated=shared_gated,
         routed_scale=2.5,
         shared_quantized=shared_quantized,
     )
     spec = PartitionSpec(EP_AXIS_NAME)
-    assert captured["kwargs"]["input_partition_specs"] == (spec,) * (
-        12 if shared_quantized else 10
+    names = bridge._op_operands(shared_gated, shared_quantized)
+    assert len(names) == 10 + 2 * shared_quantized + shared_gated
+    # Per-rank operands are sharded; the gate is replicated.
+    assert captured["kwargs"]["input_partition_specs"] == tuple(
+        PartitionSpec() if n == "shared_gate_weight" else spec for n in names
     )
     assert captured["kwargs"]["output_partition_specs"] == spec
 
@@ -496,6 +551,8 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
     shared_w2_scale = jnp.asarray(rng.normal(size=(H,)).astype(np.float32))
     if not shared_quantized:
         shared_w1_scale = shared_w2_scale = None
+    gate = jnp.asarray(rng.normal(size=(1, H)).astype(np.float32))
+    shared_gate_weight = gate if shared_gated else None
     tw = jnp.asarray(rng.normal(size=(tokens, 2)).astype(np.float32))
     ti = jnp.asarray(rng.integers(0, 4, size=(tokens, 2), dtype=np.int64))
     rank = jnp.asarray([[3, 192]], dtype=jnp.int32)
@@ -512,6 +569,7 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
             shared_w1_scale,
             shared_w2,
             shared_w2_scale,
+            shared_gate_weight,
             tw,
             ti,
             rank,
@@ -519,7 +577,7 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
         if a is not None
     )
     sig = inspect.signature(captured["fn"])
-    assert tuple(sig.parameters) == bridge._op_operands(False, shared_quantized)
+    assert tuple(sig.parameters) == names
 
     def ref_layer(x_):
         return bridge._layer(
@@ -533,14 +591,14 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
             shared_w1_scale,
             shared_w2,
             shared_w2_scale,
-            None,
+            shared_gate_weight,
             tw,
             ti.astype(jnp.int32),
             n_ranks=1,
             topk=2,
             expert_parallel=expert_parallel,
             max_tokens=4,
-            shared_gated=False,
+            shared_gated=shared_gated,
             routed_scale=2.5,
         )
 
@@ -1156,6 +1214,7 @@ def _build_static_dispatch_runner(
     )
     object.__setattr__(runner, bridge.RUNNER_ARMED_ATTR, True)
     object.__setattr__(runner, bridge.RUNNER_MAX_TOKENS_ATTR, max_tokens)
+    object.__setattr__(runner, bridge.RUNNER_SHARED_QUANTIZED_ATTR, not shared_bf16)
     return runner
 
 
@@ -1215,9 +1274,12 @@ def _patch_cpu_moe_runtime(monkeypatch, *, all_reduce_calls: list | None = None)
     )
 
 
-def test_arm_preserves_shared_experts_and_scaling(monkeypatch, caplog):
+@pytest.mark.parametrize("shared_bf16", [False, True])
+def test_arm_preserves_shared_experts_and_scaling(monkeypatch, caplog, shared_bf16):
     """Arming a VllmMoERunner with dp=1, pcp=1 keeps shared experts and
-    routed_scaling_factor intact so m > max_tokens runs unmodified MoERunner."""
+    routed_scaling_factor intact so m > max_tokens runs unmodified MoERunner.
+    A bf16 shared expert reaches the cross-rank signature, the VMEM check and
+    the op as unquantized."""
     import logging
 
     import vllm.distributed
@@ -1231,9 +1293,12 @@ def test_arm_preserves_shared_experts_and_scaling(monkeypatch, caplog):
         bridge, "build_ep_mesh", lambda: SimpleNamespace(shape={EP_AXIS_NAME: 2})
     )
     monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
-    monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: None)
+    vmem_calls, signatures = [], []
+    monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: vmem_calls.append(a))
     monkeypatch.setattr(
-        bridge, "_check_same_arming_on_every_rank", lambda *a, **k: None
+        bridge,
+        "_check_same_arming_on_every_rank",
+        lambda signature, what: signatures.append(signature),
     )
     monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
     built_calls = []
@@ -1243,7 +1308,7 @@ def test_arm_preserves_shared_experts_and_scaling(monkeypatch, caplog):
         lambda *a, **k: built_calls.append((a, k)) or _DECODE_UNGATED_OP,
     )
 
-    runner = _glm_runner(DeepseekV2MLP(512, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128, bf16=shared_bf16))
     qm = runner._quant_method
     model = torch.nn.Module()
     model.add_module("runner", runner)
@@ -1263,6 +1328,13 @@ def test_arm_preserves_shared_experts_and_scaling(monkeypatch, caplog):
     assert runner._fused_output_is_reduced is False
     assert runner.picks_experts_in_route is True
     assert built_calls[0][0][5] is False  # shared_gated=False
+    # _build_op(mesh, n_ranks, topk, ep, max_tokens, gated, scale, quantized)
+    assert built_calls[0][0][7] is (not shared_bf16)
+    assert [a[4] for a in vmem_calls] == [shared_bf16]  # _check_vmem shared_bf16
+    # (layer, expert parallel, gated, routed scale, shared FP8)
+    assert signatures[0][1][0][4] is (not shared_bf16)
+    assert getattr(runner, bridge.RUNNER_SHARED_QUANTIZED_ATTR) is (not shared_bf16)
+    assert f"shared FP8 [{not shared_bf16}]" in caplog.text
 
 
 def test_static_dispatch_eager_routing_and_live_weight_update(monkeypatch):
