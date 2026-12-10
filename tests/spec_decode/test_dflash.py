@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -39,13 +40,14 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_torchtpu.layers.adapter import attention as attention_adapter
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.platforms.tpu_platform import _get_token_paddings
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
-from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer, TpuContextKVFromAuxList
 from vllm_torchtpu.spec_decode.eagle3 import DraftChunkInputs
 
 
@@ -145,6 +147,70 @@ def test_load_model_vocab_weights_follow_tp_layout(draft_tp, target_tp, monkeypa
         )
         assert draft.lm_head is not target.lm_head
         assert torch.equal(draft.lm_head.weight, target.lm_head.weight)
+
+
+@pytest.mark.parametrize(
+    "draft_tp, target_tp, draft_filter",
+    [
+        (1, 8, False),
+        (8, 8, True),
+        (1, 1, True),
+    ],
+)
+def test_replicated_draft_load_disables_ep_weight_filter(
+    monkeypatch, draft_tp, target_tp, draft_filter
+):
+    """A draft replicated below target TP (draft_tp=1, target_tp>1) forces tp=1
+    while parallel_config stays at target TP, so loading must disable
+    enable_ep_weight_filter on the active draft config without mutating the
+    target config. Sharded drafts and target_tp=1 drafts keep the filter."""
+    proposer = _make_proposer(draft_tp=draft_tp, target_tp=target_tp)
+    proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
+    proposer.vllm_config.load_config = object()
+    active_config = [None]
+    observed = {}
+
+    @contextlib.contextmanager
+    def _fake_set_current_vllm_config(cfg):
+        prev = active_config[0]
+        active_config[0] = cfg
+        try:
+            yield
+        finally:
+            active_config[0] = prev
+
+    class _Loader:
+        def load_model(self, *, vllm_config, model_config):
+            observed["current_vllm_config"] = active_config[0]
+            observed["arg_vllm_config"] = vllm_config
+            return object()
+
+    monkeypatch.setattr(dflash_module, "get_model_loader", lambda _cfg: _Loader())
+    monkeypatch.setattr(
+        dflash_module, "set_model_tag", lambda _tag: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dflash_module, "set_current_vllm_config", _fake_set_current_vllm_config
+    )
+    monkeypatch.setattr(
+        dflash_module,
+        "set_vllm_model_wrapper_context",
+        lambda **_kw: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        dflash_module, "_force_draft_tp1", lambda: contextlib.nullcontext()
+    )
+
+    proposer._load_draft_model()
+
+    # Both model loaders read enable_ep_weight_filter via get_current_vllm_config().
+    assert observed["current_vllm_config"] is not None
+    assert observed["current_vllm_config"] is observed["arg_vllm_config"]
+    assert (
+        observed["current_vllm_config"].parallel_config.enable_ep_weight_filter
+        is draft_filter
+    )
+    assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
 
 
 def test_propose_empty_batch():
@@ -362,8 +428,9 @@ def _add_request(scheduler: Scheduler, request_id: str, num_prompt_tokens: int):
     [
         # TPU block drafter: vLLM charges it no drafting slots.
         ("dspark", 40),
-        # PARD has no TPU block drafter and keeps its K-slot charge.
-        ("draft_model", 40 - NUM_SPEC_TOKENS),
+        # A draft model has no TPU block drafter and keeps vLLM's one-slot
+        # charge for its unsliced input token.
+        ("draft_model", 40 - 1),
     ],
 )
 def test_tpu_block_drafter_slots_go_to_prefill(method, expected_prefill):
@@ -552,6 +619,81 @@ def test_tpu_precompute_context_kv_uses_explicit_tpu_hook(device):
     assert result is expected
     tpu_hook.assert_called_once_with(hidden_states, positions, metadata)
     upstream_hook.assert_not_called()
+
+
+class _AuxListDrafter(TpuContextKVFromAuxList):
+    def __init__(self, result):
+        self.model = SimpleNamespace()
+        self.result = result
+        self.calls = []
+
+    def tpu_precompute_and_store_context_kv(
+        self, hidden_states, positions, draft_md_tuple
+    ):
+        self.calls.append((hidden_states, positions, draft_md_tuple))
+        return self.result
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_tpu_precompute_context_kv_passes_aux_list_to_opted_in_drafter(container):
+    proposer = _make_proposer(draft_tp=1)
+    aux = container([torch.randn(3, 8), torch.randn(3, 8)])
+    positions = torch.arange(3)
+    metadata = (SimpleNamespace(),)
+    expected = torch.randn(3, 4)
+    drafter = _AuxListDrafter(expected)
+    proposer.draft_model = drafter
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    result = fn_eager(proposer, aux, positions, metadata)
+
+    assert result is expected
+    [(hidden_states, got_positions, got_metadata)] = drafter.calls
+    assert isinstance(hidden_states, list)
+    assert len(hidden_states) == 2
+    assert all(h is a for h, a in zip(hidden_states, aux, strict=True))
+    assert got_positions is positions
+    assert got_metadata is metadata
+
+
+def test_tpu_precompute_context_kv_wraps_single_tensor_for_opted_in_drafter():
+    proposer = _make_proposer(draft_tp=1)
+    hidden = torch.randn(3, 8)
+    positions = torch.arange(3)
+    metadata = (SimpleNamespace(),)
+    expected = torch.randn(3, 4)
+    drafter = _AuxListDrafter(expected)
+    proposer.draft_model = drafter
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    result = fn_eager(proposer, hidden, positions, metadata)
+
+    assert result is expected
+    [(hidden_states, _, _)] = drafter.calls
+    assert isinstance(hidden_states, list)
+    assert len(hidden_states) == 1 and hidden_states[0] is hidden
+
+
+def test_tpu_precompute_context_kv_concatenates_aux_for_other_drafters():
+    proposer = _make_proposer(draft_tp=1)
+    aux = [torch.randn(3, 8), torch.randn(3, 8)]
+    positions = torch.arange(3)
+    metadata = (SimpleNamespace(),)
+    expected = torch.randn(3, 4)
+    tpu_hook = mock.Mock(return_value=expected)
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(), tpu_precompute_and_store_context_kv=tpu_hook
+    )
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    result = fn_eager(proposer, aux, positions, metadata)
+
+    assert result is expected
+    tpu_hook.assert_called_once()
+    (hidden_states, got_positions, got_metadata) = tpu_hook.call_args.args
+    assert torch.equal(hidden_states, torch.cat(aux, dim=-1))
+    assert got_positions is positions
+    assert got_metadata is metadata
 
 
 def _make_chunk(
@@ -873,6 +1015,21 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
     assert mask == [True] * 8
 
 
+def test_dummy_kv_update_names_its_one_request():
+    """Row 0 holds every dummy token, so the distribution names one request;
+    naming `num_reqs` would point RPA at rows past the ones a small token
+    bucket keeps."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer.vllm_config.model_config.get_hidden_size = lambda: 4
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=torch.empty(1, 1)))
+    )
+
+    _, md = proposer._dummy_kv_update_inputs(num_tokens=8, num_reqs=16, num_blocks=4)
+
+    assert md.request_distribution.tolist() == [0, 0, 1]
+
+
 def test_build_draft_layer_metadata_rejects_an_unresolved_layer():
     """An unnamed draft layer must raise, not borrow another group's metadata.
 
@@ -1034,3 +1191,203 @@ def test_compiled_input_builders_compile_no_program_per_request_count(device, bu
     assert programs() == before, (
         f"{builder} builder compiled a program per request count"
     )
+
+
+def _fake_attn_impl(
+    cls,
+    decode_query_size,
+    *,
+    kernel_entry=None,
+    built=True,
+    chunk_prefill_size=None,
+    head_size=128,
+):
+    # The fields `fixed_length_stage` reads, as `initialize_kernel` leaves them.
+    impl = cls.__new__(cls)
+    impl.decode_query_size = decode_query_size
+    impl.rpa_kernel = object() if built else None
+    impl.chunk_prefill_size = chunk_prefill_size
+    impl.head_size = head_size
+    impl._pcp_streaming = False
+    if kernel_entry is not None:
+        impl._kernel_entry = kernel_entry
+    return impl
+
+
+def _set_draft_impls(proposer, impls):
+    layers = [
+        SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(impl=impl)))
+        for impl in impls
+    ]
+    proposer.draft_model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+
+
+def _batched(decode_query_size, **kwargs):
+    return _fake_attn_impl(
+        attention_adapter.PallasBatchedRPAAttentionBackendImpl,
+        decode_query_size,
+        **kwargs,
+    )
+
+
+def test_draft_forward_takes_decode_stage_on_batched_rpa():
+    proposer = _make_proposer()  # K = 4, so 5 queries per request.
+    assert proposer.block_size == 5
+    _set_draft_impls(proposer, [_batched(5), _batched(5)])
+    qsl, rd = proposer._get_static_attn_tensors(3)
+    assert qsl.tolist() == [0, 5, 10, 15]
+    assert rd.tolist() == [3, 3, 3]
+
+
+@pytest.mark.parametrize(
+    "impls",
+    [
+        # RPA v3: its DECODE stage takes one query per request.
+        [_fake_attn_impl(attention_adapter.PallasAttentionBackendImpl, 1)],
+        # One RPA v3 (e.g. hd64-rerouted) layer is enough to keep MIXED.
+        [_batched(5), _fake_attn_impl(attention_adapter.PallasAttentionBackendImpl, 1)],
+        # Replicated draft: the runner moves it to the local RPA v3 kernel.
+        [_batched(1, kernel_entry=attention_adapter._pallas_rpa_kernel_local)],
+        # DECODE tile narrower or wider than the draft block (e.g. dense-layout
+        # DSpark, whose block is K).
+        [_batched(4)],
+        [_batched(6)],
+        # DCP builds separate kernels and no layer-major one.
+        [_batched(5, built=False)],
+        [],
+    ],
+    ids=[
+        "rpa_v3",
+        "one_rpa_v3_layer",
+        "replicated_local",
+        "narrow_tile",
+        "wide_tile",
+        "no_layer_major_kernel",
+        "no_layers",
+    ],
+)
+def test_draft_forward_stays_mixed_without_a_matching_decode_tile(impls):
+    proposer = _make_proposer()
+    _set_draft_impls(proposer, impls)
+    assert proposer._draft_fixed_length_stage() is None
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == [0, 0, 3]
+
+
+def test_draft_forward_stays_mixed_without_a_loaded_draft_model():
+    # Stage routing is an optimization: with no draft model loaded (e.g. a
+    # proposer driven directly in tests), the draft forward keeps MIXED.
+    proposer = _make_proposer()
+    assert proposer.draft_model is None
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == [0, 0, 3]
+
+
+def _v3(chunk_prefill_size, **kwargs):
+    return _fake_attn_impl(
+        attention_adapter.PallasAttentionBackendImpl,
+        1,
+        chunk_prefill_size=chunk_prefill_size,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "impls",
+    [
+        [_v3(5), _v3(5)],
+        # The runner rebinds a replicated draft to the local RPA v3 kernel.
+        [
+            _batched(
+                1,
+                kernel_entry=attention_adapter._pallas_rpa_kernel_local,
+                chunk_prefill_size=5,
+            )
+        ],
+    ],
+    ids=["v3_sharded", "replicated_local"],
+)
+def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
+    proposer = _make_proposer()  # K = 4, so 5 queries per request.
+    _set_draft_impls(proposer, impls)
+    assert proposer._draft_fixed_length_stage() == "prefill"
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == [0, 3, 3]
+
+
+@pytest.mark.parametrize(
+    "impls",
+    [
+        # The kernel was built without the stage: RPA v3 would skip the rows.
+        [_v3(None)],
+        # Built with a stage of the wrong length.
+        [_v3(4)],
+        [_v3(6)],
+        # One layer without the stage is enough to keep MIXED.
+        [_v3(5), _v3(None)],
+        # hd64 layers get no PREFILL stage yet.
+        [_v3(5, head_size=64)],
+        [_v3(5, built=False)],
+        # A layer that wants DECODE next to one that wants PREFILL.
+        [_batched(5), _v3(5)],
+    ],
+    ids=[
+        "not_built",
+        "short_stage",
+        "long_stage",
+        "one_layer_without",
+        "hd64",
+        "no_layer_major_kernel",
+        "decode_and_prefill_mix",
+    ],
+)
+def test_draft_forward_stays_mixed_without_a_matching_prefill_stage(impls):
+    proposer = _make_proposer()
+    _set_draft_impls(proposer, impls)
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == [0, 0, 3]
+
+
+@pytest.mark.parametrize(
+    "verify_len, stage_size, draft_dist",
+    [(None, 5, [0, 3, 3]), (5, 5, [0, 3, 3]), (6, 6, [0, 0, 3])],
+    ids=["no_static_verify", "verify_len_matches_block", "verify_len_differs"],
+)
+def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
+    monkeypatch, verify_len, stage_size, draft_dist
+):
+    # The context-KV update runs the draft kernels on the target's verify
+    # metadata, whose PREFILL segment then holds the verify windows: the stage
+    # takes their length, and the one-block draft forward falls back to MIXED
+    # when the lengths differ.
+    monkeypatch.setattr(dflash_module, "static_verify_q_len", lambda _: verify_len)
+    proposer = _make_proposer()  # K = 4, so 5 queries per request.
+    draft, target = _make_vocab_models()
+    impl = _v3(None, built=False)
+    seen = {}
+
+    def initialize_kernel(_layer):
+        seen["chunk_prefill_size"] = impl.chunk_prefill_size
+        impl.rpa_kernel = object()
+
+    impl.initialize_kernel = initialize_kernel
+    attn = SimpleNamespace(impl=impl)
+    draft.model.layers = [SimpleNamespace(self_attn=SimpleNamespace(attn=attn))]
+    draft.get_draft_attn_causal = lambda: [False]
+
+    def load_draft_model():
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    monkeypatch.setattr(
+        spec_decode_utils, "gather_sharded_weight", _fake_gather_sharded_weight
+    )
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.dflash.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    assert seen == {"chunk_prefill_size": stage_size}
+    assert impl.use_causal_mask is False
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == draft_dist
