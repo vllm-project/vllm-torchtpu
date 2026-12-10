@@ -83,7 +83,7 @@ def _bf16_bits_from_words(words: np.ndarray) -> np.ndarray:
 def _make_cache(
     num_blocks: int,
     page_stride_records: int,
-    row_offset_records: int,
+    record_offset: int,
     *,
     page_tokens: int = PAGE_TOKENS,
     as_3d: bool = False,
@@ -92,14 +92,14 @@ def _make_cache(
     rng = np.random.default_rng(seed)
     rows_per_record = RECORD_BYTES // 512
     if as_3d:
-        assert row_offset_records == 0
+        assert record_offset == 0
         raw = rng.integers(
             -(1 << 30),
             1 << 30,
             (num_blocks, page_stride_records * rows_per_record, 128),
         )
     else:
-        total_records = num_blocks * page_stride_records + row_offset_records
+        total_records = num_blocks * page_stride_records + record_offset
         raw = rng.integers(-(1 << 30), 1 << 30, (total_records * rows_per_record, 128))
     # Avoid NaN and denormal bf16 bit patterns: f32 round-trips canonicalize NaN
     # payloads and TPU flushes denormals to zero (exponent forced into [1, 127]).
@@ -110,7 +110,7 @@ def _make_cache(
         (num_blocks, page_tokens, HEAD_DIM),
         torch.bfloat16,
         page_stride_records * RECORD_BYTES,
-        row_offset_records * RECORD_BYTES,
+        record_offset * RECORD_BYTES,
     )
     return PagedCacheRows(raw_t, layout, null_block=True), raw
 
@@ -120,7 +120,7 @@ def _expected_bits(
     table: np.ndarray,
     window_base: np.ndarray,
     page_stride_records: int,
-    row_offset_records: int,
+    record_offset: int,
     *,
     page_tokens: int = PAGE_TOKENS,
     window: int = WINDOW,
@@ -137,7 +137,7 @@ def _expected_bits(
                 continue
             record = (
                 table[seq, col] * page_stride_records
-                + row_offset_records
+                + record_offset
                 + pos % page_tokens
             )
             out[seq, offset] = _bf16_bits_from_words(words[record])
@@ -146,7 +146,7 @@ def _expected_bits(
 
 
 @pytest.mark.parametrize(
-    ("page_stride_records", "row_offset_records", "as_3d"),
+    ("page_stride_records", "record_offset", "as_3d"),
     [
         (PAGE_TOKENS, 0, False),
         (PAGE_TOKENS, 0, True),
@@ -156,12 +156,12 @@ def _expected_bits(
 def test_should_match_record_oracle_when_gathering_paged_windows(
     stub_window_op: list[tuple[torch.Tensor, tuple[int, ...], torch.Tensor]],
     page_stride_records: int,
-    row_offset_records: int,
+    record_offset: int,
     as_3d: bool,
 ) -> None:
     num_blocks = 64
     cache, raw = _make_cache(
-        num_blocks, page_stride_records, row_offset_records, as_3d=as_3d
+        num_blocks, page_stride_records, record_offset, as_3d=as_3d
     )
     rng = np.random.default_rng(1)
     table = rng.permutation(np.arange(1, num_blocks))[: 5 * 12].reshape(5, 12)
@@ -175,7 +175,7 @@ def test_should_match_record_oracle_when_gathering_paged_windows(
     assert stub_window_op[-1][0] is cache.raw
     assert int(stub_window_op[-1][2][1, 3].item()) == -1
     expected, valid = _expected_bits(
-        raw, table, window_base, page_stride_records, row_offset_records
+        raw, table, window_base, page_stride_records, record_offset
     )
     got_bits = got.view(torch.int16).numpy().view(np.uint16)
     assert got.shape == (5, WINDOW, HEAD_DIM)

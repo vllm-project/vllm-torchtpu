@@ -1469,8 +1469,8 @@ def test_should_roundtrip_3d_shared_mla_pools_on_tpu7x() -> None:
     assert l2_bt is not None and l8_bt is not None
     assert l2_bt[0, 0].item() != l8_bt[0, 0].item()
 
-    l2_rows = l2_pcr.row_indices(slots_b1)
-    l8_rows = l8_pcr.row_indices(slots_b1)
+    l2_rows = l2_pcr.record_indices(slots_b1)
+    l8_rows = l8_pcr.record_indices(slots_b1)
     gnope_l2 = dsv41_gather_cache_rows(l2_pcr.raw, l2_rows)
     gnope_l8 = dsv41_gather_cache_rows(l8_pcr.raw, l8_rows)
     assert not torch.equal(gnope_l2.cpu(), gnope_l8.cpu())
