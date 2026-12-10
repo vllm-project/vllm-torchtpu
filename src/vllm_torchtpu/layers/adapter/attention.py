@@ -924,6 +924,21 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return PallasAttentionBackend.get_kv_cache_shape(
                 num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
             )
+        return PallasBatchedRPAAttentionBackend.get_seq_along_lane_kv_cache_shape(
+            num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
+        )
+
+    @staticmethod
+    def get_seq_along_lane_kv_cache_shape(
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str | torch.dtype,
+    ) -> tuple[int, ...]:
+        """The SEQ_ALONG_LANE page shape whatever layout is resolved, for a
+        caller that compares layouts before one is (not for hd64, whose
+        kernel takes only HEAD_ALONG_SUBLANE pages)."""
         torch_dtype = _resolve_kv_cache_dtype(cache_dtype_str)
         # Resolve the chip here rather than in the kernel: the scheduler
         # process calls this and owns no chip, so the wrapper must not query a
@@ -934,7 +949,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             actual_num_kv_heads=num_kv_heads,
             actual_head_dim=head_size,
             kv_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP[torch_dtype],
-            kv_layout=kv_layout,
+            kv_layout=batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
             chip_version=get_chip_version(),
         )
 

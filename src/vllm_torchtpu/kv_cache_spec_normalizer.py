@@ -17,7 +17,7 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import SchedulerConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionType, MultipleOf
@@ -168,6 +168,21 @@ def subpage_page_sizes_packable(page_sizes: Collection[int]) -> bool:
     into one pool: two or more distinct sizes, each dividing the largest."""
     sizes = set(page_sizes)
     return len(sizes) > 1 and all(max(sizes) % size == 0 for size in sizes)
+
+
+def subpage_packing_config_allows(
+    scheduler_config: SchedulerConfig, unified_kv_layout: bool
+) -> bool:
+    """Whether the deployment lets the runner ask
+    `resolve_subpage_packing_block_size` to pack. That needs the hybrid KV
+    cache manager on, and the per-layer KV caches rather than the unified
+    pool, which binds one geometry to every attention layer.
+
+    `disable_hybrid_kv_cache_manager` is still None when the platform asks.
+    vLLM resolves it after `check_and_update_config`, and None resolves to
+    on unless a KV connector or chunked local attention turns it off.
+    """
+    return not (scheduler_config.disable_hybrid_kv_cache_manager or unified_kv_layout)
 
 
 def _subpage_packing_blocker(

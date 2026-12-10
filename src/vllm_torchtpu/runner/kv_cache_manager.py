@@ -85,6 +85,7 @@ from vllm_torchtpu.kv_cache_spec_normalizer import (
     _is_deepseek_v32_indexer_spec,
     normalize_kv_cache_specs_for_tpu,
     resolve_subpage_packing_block_size,
+    subpage_packing_config_allows,
 )
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
@@ -347,11 +348,12 @@ class KVCacheManager:
                 cast("type[PallasAttentionBackend]", backend_cls),
                 block_size,
             )
-            if hma_enabled
+            if subpage_packing_config_allows(
+                self.runner.scheduler_config, self.runner._unified_kv_layout
+            )
             and has_attention
             and not has_mamba
             and not any(is_cache_for_ds_v4(m) for m in layers.values())
-            and not self.runner._unified_kv_layout
             and backend_cls is not None
             else None
         )

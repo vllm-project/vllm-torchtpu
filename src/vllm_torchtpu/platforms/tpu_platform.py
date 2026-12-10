@@ -17,6 +17,7 @@
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import importlib.util
+import math
 import os
 import time
 import uuid
@@ -810,14 +811,61 @@ def _head_along_sublane_page_sizes(vllm_config: VllmConfig) -> set[int]:
     }
 
 
+def _seq_along_lane_page_sizes(vllm_config: VllmConfig) -> set[int]:
+    """Bytes per token of each attention layer geometry's SEQ_ALONG_LANE
+    page, at the resolved KV cache dtype, sized by the shape the CUSTOM
+    backend allocates."""
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasBatchedRPAAttentionBackend,
+    )
+    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
+
+    model_config = vllm_config.model_config
+    assert model_config is not None
+    cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
+    return {
+        math.prod(
+            PallasBatchedRPAAttentionBackend.get_seq_along_lane_kv_cache_shape(
+                1, 1, heads, head_size, cache_dtype
+            )
+        )
+        * cache_dtype.itemsize
+        for heads, head_size in _attention_layer_geometries(
+            model_config, vllm_config.parallel_config
+        )
+    }
+
+
+def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
+    """`_padded_kv_heads_per_rank`, or None where SEQ_ALONG_LANE pages would
+    not shrink the largest per-token page.
+
+    Without sub-page packing the runner pads every attention layer's page up
+    to the largest, so only the largest page sets the KV cache capacity. At
+    TP2, Gemma-4-26B's global pages pad on heads, yet they match its sliding
+    pages (2048 bytes per token at FP8); SEQ_ALONG_LANE pages would shrink
+    the global pages only, so the capacity would not grow.
+    """
+    heads = _padded_kv_heads_per_rank(vllm_config)
+    if heads is None:
+        return None
+    if max(_seq_along_lane_page_sizes(vllm_config)) >= max(
+        _head_along_sublane_page_sizes(vllm_config)
+    ):
+        return None
+    return heads
+
+
 def _subpage_packing_would_serve(vllm_config: VllmConfig) -> bool:
     """Whether batched RPA's sub-page packing would pool this model's
     attention pages on HEAD_ALONG_SUBLANE pages.
 
-    Decided as the KV cache spec normalizer decides it: the layers' page sizes
-    must differ and each divide the largest (`subpage_page_sizes_packable`),
-    and nothing else may turn packing off. Gemma-4-26B at TP8 qualifies; at
-    TP2 its sliding and global pages come out the same size, so it does not.
+    Decided as the runner and the KV cache spec normalizer decide it. The
+    hybrid KV cache manager is on and the unified pool is off
+    (`subpage_packing_config_allows`), the layers' page sizes differ and each
+    divide the largest (`subpage_page_sizes_packable`), and no
+    `_subpage_packing_blocker` applies. Gemma-4-26B at TP8 qualifies; at TP2
+    its sliding and global pages come out the same size, so it does not.
     The normalizer also needs both sliding-window and full-attention layers;
     the arch config has no per-layer window, and layers whose geometry
     differs are those two kinds in the models that reach here. SEQ_ALONG_LANE
@@ -828,6 +876,7 @@ def _subpage_packing_would_serve(vllm_config: VllmConfig) -> bool:
 
     from vllm_torchtpu.kv_cache_spec_normalizer import (
         _subpage_packing_blocker,
+        subpage_packing_config_allows,
         subpage_page_sizes_packable,
     )
     from vllm_torchtpu.layers.adapter.attention import (
@@ -836,6 +885,10 @@ def _subpage_packing_would_serve(vllm_config: VllmConfig) -> bool:
 
     model_config = vllm_config.model_config
     if model_config is None or model_config.is_hybrid:
+        return False
+    if not subpage_packing_config_allows(
+        vllm_config.scheduler_config, unified_kv_layout_enabled(vllm_config)
+    ):
         return False
     if not subpage_page_sizes_packable(_head_along_sublane_page_sizes(vllm_config)):
         return False
@@ -860,9 +913,10 @@ def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
         stage with K+1 query tokens per request. On HEAD_ALONG_SUBLANE pages
         each of those queries re-reads the request's KV pages; SEQ_ALONG_LANE
         pages stream them once through the triple-buffered KV DMA pipeline.
-      - "unpadded": `_padded_kv_heads_per_rank` says this config's KV pages
-        would be padded on HEAD_ALONG_SUBLANE; SEQ_ALONG_LANE does not pad on
-        heads. Not for a model that sub-page packing serves.
+      - "unpadded": `_padded_kv_heads_costing_capacity` says this config's
+        KV pages would be padded on HEAD_ALONG_SUBLANE, and SEQ_ALONG_LANE
+        pages, which do not pad on heads, would shrink the largest page. Not
+        for a model that sub-page packing serves.
 
     The checks below are grouped in two parts:
       - Hard blockers that apply no matter the reason: they keep a config off
@@ -906,10 +960,11 @@ def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
 
     spec = vllm_config.speculative_config
     if spec is None:
-        # No speculation: only the unpadded reason can apply. A model that
-        # sub-page packing serves keeps HEAD_ALONG_SUBLANE pages, since
-        # SEQ_ALONG_LANE pages would turn packing off.
-        if _padded_kv_heads_per_rank(vllm_config) is None:
+        # No speculation: only the unpadded reason can apply, and only where
+        # it grows the KV cache. A model that sub-page packing serves keeps
+        # HEAD_ALONG_SUBLANE pages, since SEQ_ALONG_LANE pages would turn
+        # packing off.
+        if _padded_kv_heads_costing_capacity(vllm_config) is None:
             return None
         if _subpage_packing_would_serve(vllm_config):
             return None
@@ -1491,7 +1546,9 @@ class TpuPlatform(Platform):
             supported = _move_seq_along_lane_first(supported)
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         padded_heads = (
-            _padded_kv_heads_per_rank(vllm_config) if no_explicit_layout else None
+            _padded_kv_heads_costing_capacity(vllm_config)
+            if no_explicit_layout
+            else None
         )
         if layout is VllmKVCacheLayout.LBHNC and seq_along_lane_reason == "verify":
             assert vllm_config.speculative_config is not None
@@ -1516,10 +1573,10 @@ class TpuPlatform(Platform):
             and no_explicit_layout
             and padded_heads is not None
         ):
-            # No layout was set and the pages pad: the backend offers no
-            # SEQ_ALONG_LANE pages, or _seq_along_lane_reason returned None (a
-            # hard blocker, a speculative method not measured on them such as
-            # EAGLE3, or a model that sub-page packing serves).
+            # No layout was set and the padding costs KV cache. Either the
+            # backend offers no SEQ_ALONG_LANE pages, or _seq_along_lane_reason
+            # returned None (a hard blocker, a speculative method not measured
+            # on them such as EAGLE3, or a model that sub-page packing serves).
             logger.info_once(
                 "KV cache pages (kv_cache_dtype=%s, %d KV heads per rank) are "
                 "padded on HEAD_ALONG_SUBLANE (NHD) pages. %s",
