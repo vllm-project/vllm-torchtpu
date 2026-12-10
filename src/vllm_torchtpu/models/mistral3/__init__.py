@@ -13,6 +13,19 @@
 # limitations under the License.
 """Mistral 3 checkpoints (`Mistral3ForConditionalGeneration`) on TPU (see README.md).
 
-Not listed in `MODEL_DIRECTORIES`: vLLM registers the architecture itself, and
-this directory adds no registration or config hook.
+vLLM registers the architecture itself; `register()` adds only the config hook
+in `config.py`, imported inside the function so plugin load stays import-free.
 """
+
+# Ministral 3's Hugging Face config.json, as the multimodal wrapper and as a
+# text-only checkpoint.
+_ARCHITECTURES = ("Mistral3ForConditionalGeneration", "Ministral3ForCausalLM")
+
+
+def register() -> None:
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.models.mistral3.config import TPUMistral3Config
+
+    for architecture in _ARCHITECTURES:
+        MODELS_CONFIG_MAP[architecture] = TPUMistral3Config
