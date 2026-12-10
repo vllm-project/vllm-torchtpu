@@ -146,9 +146,14 @@ class TpuGateLinear(GateLinear):
             and self.bias is None
             and self.weight.dtype == torch.bfloat16
         ):
+            # Full-environment pyrefly types upstream's `bias` as never None
+            # (LinearBase registers a None bias), so it narrows this branch to
+            # Never.
             if plain_method:
+                # pyrefly: ignore[bad-assignment]
                 self._tpu_fp32_accumulated_router_gemm_capable = True
             else:
+                # pyrefly: ignore[bad-assignment]
                 self._warn_fp32_accum_non_plain_method = True
                 self._maybe_warn_fp32_accum_non_plain_method()
         if self.bias is not None or self.weight.dtype != torch.float32:
