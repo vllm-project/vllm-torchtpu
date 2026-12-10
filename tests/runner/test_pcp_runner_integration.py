@@ -686,7 +686,6 @@ def _make_attention_capacity_runner(monkeypatch, pcp_size):
     from jax.experimental.pallas import tpu as pltpu
     from vllm.config import CacheConfig
 
-    from vllm_torchtpu.layers.adapter import native_fp8_scope
     from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 
     # Run the real capacity arithmetic using JAX's static chip specification;
@@ -695,9 +694,6 @@ def _make_attention_capacity_runner(monkeypatch, pcp_size):
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
     impl = MagicMock(spec=PallasAttentionBackendImpl)
     impl.runs_batched_rpa_schedule.return_value = pcp_size == 1
-    # A target layer with every native fp8 mode off, as the runner reads it
-    # for a layer on the batched kernel.
-    impl.attention_modes, impl.is_attention_draft = native_fp8_scope.OFF, False
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
         lambda _config, _layer_type: {"layer.0": SimpleNamespace(impl=impl)},

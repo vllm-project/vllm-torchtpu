@@ -1306,11 +1306,9 @@ class TPUModelRunner(GPUModelRunner):
         # The DECODE query tile of those layers (their speculative verify
         # window), set with the flag above.
         self._attention_decode_query_size = 1
-        # The (q heads, KV heads, head size, tuned tiles, decode lanes,
-        # native fp8 decode modes) of those layers, set with the flag above.
-        self._attention_layer_shapes: list[
-            tuple[int, int, int, bool, int | None, rpa_configs.NativeFp8]
-        ] = []
+        # The (q heads, KV heads, head size, tuned tiles, decode lanes) of
+        # those layers, set with the flag above.
+        self._attention_layer_shapes: list[tuple[int, int, int, bool, int | None]] = []
         # Whether all of those layers are causal, set with the flag above. A
         # non-causal one pairs every query block with every KV block.
         self._attention_causal = True
@@ -7543,9 +7541,6 @@ class TPUModelRunner(GPUModelRunner):
                         impl.head_size,
                         impl.tuned_tiles,
                         impl.decode_lanes,
-                        native_fp8_scope.effective(
-                            impl.attention_modes, impl.is_attention_draft
-                        ).native_fp8,
                     )
                     for impl in batched
                 },
@@ -7607,7 +7602,6 @@ class TPUModelRunner(GPUModelRunner):
                     head_dim,
                     tuned_tiles,
                     lanes,
-                    native_fp8,
                 ) in self._attention_layer_shapes
             ]
             capacity = {
@@ -7641,9 +7635,9 @@ class TPUModelRunner(GPUModelRunner):
                 "Batched attention schedule capacity per step: decode %s, "
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
                 "pages of %d tokens, layers of (q heads, kv heads, head dim, "
-                "tuned tiles, decode lanes, native fp8) %s, decode query size "
-                "%d, all causal %s; a step needs at most decode %d, mixed %d "
-                "pairs, so the per-step count %s",
+                "tuned tiles, decode lanes) %s, decode query size %d, all "
+                "causal %s; a step needs at most decode %d, mixed %d pairs, "
+                "so the per-step count %s",
                 capacity["decode"],
                 capacity["mixed"],
                 num_seqs,
