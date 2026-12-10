@@ -31,6 +31,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.top_k_top_p import (
     blocked_argmax,
+    first_argmax_ids,
     top_k_top_p_candidate_logits,
 )
 
@@ -63,6 +64,20 @@ def test_blocked_argmax_matches_argmax(seed, coarse):
     logits[1] = 0.0  # all tied: first index
     logits[2, 5] = logits[2, VOCAB - 3] = logits[2].max() + 1  # tie across blocks
     assert torch.equal(blocked_argmax(logits), torch.argmax(logits, dim=-1))
+
+
+def test_first_argmax_ids_takes_the_smallest_tied_vocab_id():
+    # Entries gathered out of vocab order: the tied maxima's smallest vocab id
+    # wins, not the first position (a full-vocab argmax's tie rule).
+    values = torch.tensor(
+        [
+            [1.0, 3.0, 2.0, 3.0, 3.0],
+            [0.5, 0.5, 0.5, 0.5, 0.5],
+            [4.0, 1.0, 2.0, 3.0, 0.0],
+        ]
+    )
+    ids = torch.tensor([[7, 900, 3, 41, 260], [512, 9, 300, 8, 77], [6, 1, 2, 3, 4]])
+    assert first_argmax_ids(values, ids).tolist() == [41, 8, 6]
 
 
 @pytest.mark.parametrize("coarse", [False, True])
@@ -99,7 +114,11 @@ def test_candidate_target_dist_matches_full_vocab(seed, coarse):
     draft = torch.randint(0, VOCAB, (rows,), generator=g)
     draft[::3] = argmax[::3]
     draft[1] = -1
+    # Keep token 0 (the clamped placeholder) among the candidates, so only the
+    # valid-draft mask keeps it in the recovery distribution.
+    logits[1, 0] = logits[1].max()
     recover_u = torch.rand(rows, VOCAB, generator=g)
+    recover_u[1, 0] = 1.0  # ... where it then wins the recovery draw
     args = (draft, logits, temperatures, top_k, top_p, recover_u, NUM_BLOCKS)
     got = _candidate_target_dist(*args)
     want = _full_vocab_target_dist(*args)

@@ -17,7 +17,8 @@ sequence-parallel half metadata, the k-major conv weight
 (VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR) and the step kernel metadata limits check
 (VLLM_TPU_GDN_STEP_KERNEL_METADATA)."""
 
-import inspect
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -141,17 +142,81 @@ def test_step_kernel_metadata_needs_scheduler_limits(monkeypatch, max_tokens, ma
         _Layer._build_pooled_gdn_op(layer, kernel_metadata="step")
 
 
+class _CapturedJaxOp:
+    def __init__(self, name, fn, **kwargs):
+        self.name, self.fn = name, fn
+
+    def register_fake(self, fake):
+        pass
+
+
 @pytest.mark.parametrize(
     "layer_cls", [op.VllmGatedDeltaNetAttention, gdn.Qwen4ExpGatedDeltaNetAttention]
 )
-def test_prepare_input_is_static_with_the_shared_signature(layer_cls):
-    # The shared op calls it off the class (no layer bound), as `run` does.
-    assert isinstance(
-        inspect.getattr_static(layer_cls, "_prepare_pooled_gdn_input"), staticmethod
+def test_built_op_prepares_input_for_verify_windows(monkeypatch, layer_cls):
+    num_spec, num_seqs = 3, 5
+    built = []
+    monkeypatch.setattr(op, "_shared_gdn_ops", {})
+    monkeypatch.setattr(
+        op.pallas,
+        "jax_op",
+        lambda name, fn, **kw: built.append(_CapturedJaxOp(name, fn)) or built[-1],
     )
-    assert inspect.signature(layer_cls._prepare_pooled_gdn_input) == inspect.signature(
-        op.VllmGatedDeltaNetAttention._prepare_pooled_gdn_input
+    core_calls = []
+    monkeypatch.setattr(
+        op,
+        "gdn_attention_pooled_core_tpu",
+        lambda prepared, *args, **kwargs: core_calls.append((prepared, kwargs))
+        or ("pool", "out"),
     )
+    prepare_calls = []
+    monkeypatch.setattr(
+        gdn,
+        "prepare_gdn_input",
+        lambda qkv, capacity, mesh: prepare_calls.append((qkv, capacity, mesh))
+        or "prepared",
+    )
+    mesh = object()
+    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=64))
+    monkeypatch.setattr(
+        op,
+        "get_vllm_model_wrapper_context",
+        lambda: SimpleNamespace(vllm_config=vllm_config, mesh=mesh),
+    )
+    layer = layer_cls.__new__(layer_cls)
+    for name, value in dict(
+        num_v_heads=8,
+        tp_size=1,
+        num_k_heads=4,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        get_state_dtype=lambda: (torch.bfloat16, torch.float32),
+        _pooled_conv_state_dtype=torch.bfloat16,
+        num_spec=num_spec,
+    ).items():
+        object.__setattr__(layer, name, value)
+
+    impl = layer._build_pooled_gdn_op()
+    (jax_op,) = built
+    assert list(op._shared_gdn_ops.values()) == [jax_op]
+    mixed_qkv, seq_lens = object(), torch.zeros(num_seqs)
+    operands = [object() for _ in range(11)]
+    assert jax_op.fn(mixed_qkv, *operands[:10], seq_lens) == ("pool", "out")
+    ((prepared, kwargs),) = core_calls
+    assert kwargs["mesh"] is mesh and kwargs["num_spec_tokens"] == num_spec
+    if layer_cls is op.VllmGatedDeltaNetAttention:
+        assert prepared is mixed_qkv and prepare_calls == []
+    else:
+        assert prepared == "prepared"
+        assert prepare_calls == [(mixed_qkv, num_seqs * (num_spec + 1), mesh)]
+
+    # The shared cached op outlives any one layer, so it must not hold one.
+    layer_ref = weakref.ref(layer)
+    del layer
+    gc.collect()
+    assert layer_ref() is None
+    assert impl is not None and jax_op.fn is not None
 
 
 def test_base_prepare_input_keeps_the_projection():
