@@ -53,7 +53,18 @@ from vllm_torchtpu.roofline import (
     unpadded_strict_resource_buckets,
 )
 from vllm_torchtpu.roofline import constants as rf_constants
-from vllm_torchtpu.roofline.collectives import CollectiveConfig, make, submesh_for_group
+from vllm_torchtpu.roofline.collectives import (
+    CollectiveConfig,
+    CutPlacementOptions,
+    LinkCutLoad,
+    _valid_submesh_factorizations,
+    collective_axis_cut_bytes,
+    eval_link_subset_bound_s,
+    make,
+    min_collective_cut_bound_s,
+    outer_submesh_for_group,
+    submesh_for_group,
+)
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
 from vllm_torchtpu.roofline.memory import compute_w_attn, compute_w_ffn
 from vllm_torchtpu.roofline.modules import (
@@ -65,7 +76,7 @@ from vllm_torchtpu.roofline.modules import (
     routed_moe_min_unpack_vector_flops,
 )
 from vllm_torchtpu.roofline.occupancy import ep_busiest_experts
-from vllm_torchtpu.roofline.step import combine_modules
+from vllm_torchtpu.roofline.step import _topo_plan_units, combine_modules
 
 DOC_DTYPES = Dtypes(kv=2.0, w_aux=1.0)
 EXAMPLE_FP8_DTYPES = Dtypes()
@@ -1985,3 +1996,332 @@ def test_routed_moe_min_unpack_vector_flops_matches_module_layout() -> None:
     )
     assert vec_s_zero_chip == pytest.approx(vec_s_zero_native, rel=1e-12)
     assert vec_s_full_chip > vec_s_full_native
+
+
+def test_pp_p2p_contention_preserves_floor_le_serial() -> None:
+    """Verify concurrent pp_p2p keeps coll_bound_s <= chain_s and floor <= serial."""
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    parallel = Parallel(tp=1, dp=4, ep=1, pp=2, moe="tp_slice")
+    shape = StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=4096)
+    floor = step_floor(
+        bundle.geometry,
+        chip,
+        parallel,
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    assert floor.coll_bound_s <= floor.chain_s
+    assert floor.hard_floor_s <= floor.serial_estimate_s
+
+    payload_bytes = float(128 * 1024 * 1024)
+    p2p_coll = make(
+        "pp_p2p",
+        "p2p",
+        payload_bytes,
+        2,
+        CollectiveConfig("one_shot", chip.cores_per_chip),
+    )
+    mod = ModuleCost(
+        name="p2p_only",
+        hbm_bytes=0.0,
+        fp8_flops=0.0,
+        bf16_flops=0.0,
+        collectives=(p2p_coll,),
+        unique_collectives=((p2p_coll, 1),),
+    )
+    isolated = combine_modules((mod,), chip, topology=topo, parallel=parallel)
+    assert isolated.coll_bound_s <= isolated.chain_s
+    assert isolated.hard_floor_s <= isolated.serial_estimate_s
+    conc_two = 2
+    t_single = torus_collective_s(
+        "p2p", payload_bytes, (1, 2, 1, 1), chip, topo, concurrent_groups_per_chip=1
+    )
+    t_double = torus_collective_s(
+        "p2p",
+        payload_bytes,
+        (1, 2, 1, 1),
+        chip,
+        topo,
+        concurrent_groups_per_chip=conc_two,
+    )
+    assert t_double > t_single
+
+
+def test_collective_placement_caps_intra_chip_at_ranks_per_chip() -> None:
+    """Verify ranks_per_chip < cores_per_chip forbids intra-chip D2D cut placement."""
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    shape = StepShape(batch=4, rows_per_seq=1, context=1024)
+    floor_rpc1 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=2, ranks_per_chip=1),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    floor_rpc2 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=2, ranks_per_chip=2),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    min_ici_over_d2d_ratio = 2.0
+    assert floor_rpc1.link_load.d2d_bytes == 0.0
+    assert floor_rpc1.coll_bound_s > floor_rpc2.coll_bound_s * min_ici_over_d2d_ratio
+    assert floor_rpc1.coll_bound_s <= floor_rpc1.chain_s
+    assert floor_rpc2.coll_bound_s <= floor_rpc2.chain_s
+
+    floor_pp_rpc1 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=2, pp=2, ranks_per_chip=1),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    assert floor_pp_rpc1.link_load.d2d_bytes == 0.0
+    assert floor_pp_rpc1.coll_bound_s <= floor_pp_rpc1.chain_s
+
+    floor_mesh_rpc1 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=2, ranks_per_chip=1, mesh_axes=(2, 2, 1, 1)),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    assert floor_mesh_rpc1.link_load.d2d_bytes == 0.0
+    assert floor_mesh_rpc1.coll_bound_s <= floor_mesh_rpc1.chain_s
+
+
+def test_collective_placement_caps_intra_chip_without_topology() -> None:
+    """Verify topology=None enforces ranks_per_chip cap over explicit mesh_axes."""
+    chip = CHIPS["tpu7x"]
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    shape = StepShape(batch=4, rows_per_seq=1, context=1024)
+    parallel = Parallel(tp=2, ranks_per_chip=1, mesh_axes=(2, 2, 1, 1))
+    floor = step_floor(
+        bundle.geometry,
+        chip,
+        parallel,
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=None),
+    )
+    assert floor.link_load.d2d_bytes == 0.0
+    assert floor.coll_bound_s <= floor.chain_s
+    assert submesh_for_group(4, None, 1, (2, 2, 1, 1)) == (1, 4, 1, 1)
+    _, cut_submesh = min_collective_cut_bound_s(
+        "ar",
+        1024.0,
+        4,
+        chip,
+        CutPlacementOptions(ranks_per_chip=1, topology=None, mesh_axes=(2, 2, 1, 1)),
+    )
+    assert cut_submesh == (1, 4, 1, 1)
+
+
+def _link_loads_approx_equal(
+    actual: LinkCutLoad,
+    expected: LinkCutLoad,
+    *,
+    rel: float = 1e-12,
+    abs_tol: float = 1e-18,
+) -> bool:
+    """Return whether all fields of two LinkCutLoad records match within tol."""
+    return (
+        actual.d2d_bytes == pytest.approx(expected.d2d_bytes, rel=rel, abs=abs_tol)
+        and actual.vertex_mask_bytes
+        == pytest.approx(expected.vertex_mask_bytes, rel=rel, abs=abs_tol)
+        and actual.edge_mask_bytes
+        == pytest.approx(expected.edge_mask_bytes, rel=rel, abs=abs_tol)
+        and actual.isolated_cut_s
+        == pytest.approx(expected.isolated_cut_s, rel=rel, abs=abs_tol)
+        and len(actual.partition_axis_bisect) == len(expected.partition_axis_bisect)
+        and all(
+            ak == ek and ab == pytest.approx(eb, rel=rel, abs=abs_tol)
+            for (ak, ab), (ek, eb) in zip(
+                actual.partition_axis_bisect, expected.partition_axis_bisect
+            )
+        )
+    )
+
+
+def test_uniform_group_link_load_matches_per_item_add() -> None:
+    """Verify uniform-kind off-chip group matches per-item cut + LinkCutLoad.add."""
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["4x4x4"]
+    parallel = Parallel(tp=4, dp=1, ranks_per_chip=1)
+    c_small = make("attn_ar", "ar", 100.0e6, 4, CollectiveConfig("one_shot", 1))
+    c_large = make("mlp_ar", "ar", 200.0e6, 4, CollectiveConfig("one_shot", 1))
+    entries = ((c_small, 3), (c_large, 1))
+    mod = ModuleCost(
+        name="uniform_ar",
+        hbm_bytes=0.0,
+        fp8_flops=0.0,
+        bf16_flops=0.0,
+        collectives=(c_small, c_small, c_small, c_large),
+        unique_collectives=entries,
+    )
+    sig_key = tuple(
+        (c.name, c.kind, c.group, c.hops, c.offchip, cnt) for c, cnt in entries
+    )
+    fixed_specs, uniform_plans, mixed_plans = _topo_plan_units(
+        sig_key, chip, topo, parallel, 1
+    )
+    assert not fixed_specs
+    assert len(uniform_plans) == 1
+    assert not mixed_plans
+
+    floor = combine_modules((mod,), chip, topology=topo, parallel=parallel)
+    candidates = _valid_submesh_factorizations(4, (1, *topo.chip_axes))
+    direct_results: list[tuple[float, LinkCutLoad]] = []
+    for cand in candidates:
+        opts = CutPlacementOptions(
+            topology=topo,
+            ranks_per_chip=1,
+            concurrent_groups_per_chip=1,
+            partition_key="tp",
+        )
+        load = (
+            collective_axis_cut_bytes(c_small.kind, c_small.payload, cand, chip, opts)
+            .scaled(3.0)
+            .add(
+                collective_axis_cut_bytes(
+                    c_large.kind, c_large.payload, cand, chip, opts
+                )
+            )
+        )
+        direct_results.append((eval_link_subset_bound_s(load, chip, topo), load))
+    best_bound_s = min(bound for bound, _ in direct_results)
+    optimal_loads = [
+        load
+        for bound, load in direct_results
+        if bound == pytest.approx(best_bound_s, rel=1e-12)
+    ]
+    expected_iso_s = 0.75 * 3.0 * c_small.payload / chip.ici_link_bw
+    assert best_bound_s == pytest.approx(expected_iso_s, rel=1e-12)
+    assert floor.link_load.isolated_cut_s == pytest.approx(expected_iso_s, rel=1e-12)
+    assert floor.coll_bound_s == pytest.approx(best_bound_s, rel=1e-12)
+    assert any(_link_loads_approx_equal(floor.link_load, opt) for opt in optimal_loads)
+
+
+def test_mixed_group_link_load_matches_per_item_add() -> None:
+    """Verify mixed-kind group link load matches per-item cut + LinkCutLoad.add."""
+    chip = CHIPS["tpu7x"]
+    cases = (
+        (TOPOLOGIES["4x4x4"], Parallel(tp=4, dp=1, ranks_per_chip=1), 1),
+        (TOPOLOGIES["2x2x2"], Parallel(tp=4, dp=4, ranks_per_chip=2), 2),
+    )
+    for topo, parallel, ranks_per_chip in cases:
+        c_ar = make(
+            "attn_ar", "ar", 100.0e6, 4, CollectiveConfig("one_shot", ranks_per_chip)
+        )
+        c_ag = make(
+            "mlp_ag", "ag", 150.0e6, 4, CollectiveConfig("one_shot", ranks_per_chip)
+        )
+        c_rs = make(
+            "mlp_rs", "rs", 80.0e6, 4, CollectiveConfig("one_shot", ranks_per_chip)
+        )
+        entries = ((c_ar, 1), (c_ag, 2), (c_rs, 1))
+        mod = ModuleCost(
+            name="mixed_tp",
+            hbm_bytes=0.0,
+            fp8_flops=0.0,
+            bf16_flops=0.0,
+            collectives=(c_ar, c_ag, c_ag, c_rs),
+            unique_collectives=entries,
+        )
+        sig_key = tuple(
+            (c.name, c.kind, c.group, c.hops, c.offchip, cnt) for c, cnt in entries
+        )
+        fixed_specs, uniform_plans, mixed_plans = _topo_plan_units(
+            sig_key, chip, topo, parallel, ranks_per_chip
+        )
+        assert not fixed_specs
+        assert not uniform_plans
+        assert len(mixed_plans) == 1
+
+        floor = combine_modules((mod,), chip, topology=topo, parallel=parallel)
+        max_intra = min(topo.cores_per_chip, ranks_per_chip)
+        candidates = _valid_submesh_factorizations(4, (max_intra, *topo.chip_axes))
+        pool_cores = parallel.tp * parallel.dp * parallel.pp * parallel.pcp
+        num_groups = max(1, pool_cores // 4) if pool_cores >= topo.num_cores else 1
+        direct_results: list[tuple[float, LinkCutLoad]] = []
+        for cand in candidates:
+            intra, ax, ay, az = cand
+            off_chip = ax * ay * az > 1
+            conc = (
+                min(num_groups, max(1, ranks_per_chip // max(1, intra)))
+                if off_chip and num_groups > 1
+                else 1
+            )
+            opts = CutPlacementOptions(
+                topology=topo,
+                ranks_per_chip=ranks_per_chip,
+                concurrent_groups_per_chip=conc,
+                partition_key="tp",
+            )
+            agg = LinkCutLoad()
+            for coll, count in entries:
+                agg = agg.add(
+                    collective_axis_cut_bytes(
+                        coll.kind, coll.payload, cand, chip, opts
+                    ).scaled(float(count))
+                )
+            direct_results.append((eval_link_subset_bound_s(agg, chip, topo), agg))
+        best_bound_s = min(bound for bound, _ in direct_results)
+        optimal_loads = [
+            load
+            for bound, load in direct_results
+            if bound == pytest.approx(best_bound_s, rel=1e-12)
+        ]
+        assert floor.coll_bound_s == pytest.approx(best_bound_s, rel=1e-12)
+        assert any(
+            _link_loads_approx_equal(floor.link_load, opt) for opt in optimal_loads
+        )
+        assert floor.coll_bound_s <= floor.chain_s
+        assert floor.hard_floor_s <= floor.serial_estimate_s
+
+
+def test_collective_placement_cap_with_single_rank_inner_group() -> None:
+    """Verify ranks_per_chip cap decides placement when inner group is 1 rank."""
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    shape = StepShape(batch=4, rows_per_seq=1, context=1024)
+
+    assert outer_submesh_for_group(2, 1, topo, ranks_per_chip=1) == (1, 2, 1, 1)
+    assert outer_submesh_for_group(2, 1, topo, ranks_per_chip=2) == (2, 1, 1, 1)
+    assert submesh_for_group(2, topo, ranks_per_chip=1) == (1, 2, 1, 1)
+    _, cut_submesh = min_collective_cut_bound_s(
+        "ar",
+        1024.0,
+        2,
+        chip,
+        CutPlacementOptions(topology=topo, ranks_per_chip=1),
+    )
+    assert cut_submesh[0] == 1
+
+    floor_rpc1 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=1, dp=1, pp=2, ranks_per_chip=1),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    floor_rpc2 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=1, dp=1, pp=2, ranks_per_chip=2),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    min_ici_over_d2d_ratio = 2.0
+    assert floor_rpc1.link_load.d2d_bytes == 0.0
+    assert any(v > 0.0 for v in floor_rpc1.link_load.vertex_mask_bytes)
+    assert floor_rpc2.link_load.d2d_bytes > 0.0
+    assert floor_rpc1.coll_bound_s > floor_rpc2.coll_bound_s * min_ici_over_d2d_ratio
+    assert floor_rpc1.coll_bound_s <= floor_rpc1.chain_s
+    assert floor_rpc2.coll_bound_s <= floor_rpc2.chain_s

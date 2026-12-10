@@ -280,8 +280,9 @@ def _ref_dsa_indexer_strict_flops(
     if geometry.index_n_heads <= 0 or geometry.index_head_dim <= 0:
         return 0.0, 0.0
     decode_rows, cached_prefix, eff_prefill, _ = _step_rows(shape, parallel.pcp)
+    kv_split_div = float(max(1, parallel.kv_split))
     idx_dec = (
-        float(decode_rows * shape.context)
+        float(decode_rows * shape.context) / kv_split_div
         if (shape.context > geometry.index_topk and decode_rows > 0)
         else 0.0
     )
@@ -289,13 +290,14 @@ def _ref_dsa_indexer_strict_flops(
         _ref_causal_capped_pairs(
             cached_prefix, eff_prefill * parallel.pcp, parallel.pcp, 0
         )
+        / kv_split_div
         if (
             eff_prefill > 0
             and cached_prefix + eff_prefill * parallel.pcp > geometry.index_topk
         )
         else 0.0
     )
-    strict_idx_h = max(1, geometry.index_n_heads // parallel.tp)
+    strict_idx_h = float(geometry.index_n_heads) / float(max(1, parallel.tp))
     idx_flops = (
         (idx_dec + idx_pre)
         * MATMUL_FLOP_PER_MAC
@@ -379,8 +381,17 @@ def _ref_mla_or_dsa(
         if (is_sparse and geometry.index_topk > 0 and shape.context > 0)
         else shape.context
     )
-    kv_tokens = float(shape.batch * att_ctx) / parallel.kv_split + float(
-        float(cached_prefix) / float(max(1, parallel.pcp)) + float(eff_prefill)
+    # First query of a prefill chunk sees cached_prefix + 1 tokens, capped at topk.
+    pre_cached = (
+        min(cached_prefix, geometry.index_topk)
+        if (is_sparse and geometry.index_topk > 0 and eff_prefill > 0)
+        else cached_prefix
+    )
+    kv_tokens = float(shape.batch * att_ctx) / float(max(1, parallel.kv_split)) + (
+        float(pre_cached) / float(max(1, parallel.pcp * parallel.kv_split))
+        + float(eff_prefill) / float(max(1, parallel.kv_split))
+        if eff_prefill > 0
+        else 0.0
     )
     kv_bytes = n_layers * kv_tokens * float(kv_lora + rope_d) * dtypes.kv
     if is_sparse and geometry.index_head_dim > 0:
@@ -775,7 +786,16 @@ def test_reference_calculator_matches_per_layer_family() -> None:
         ),
     )
     for label, mod_name, geometry, parallel, shape, dtypes, exp in cases:
-        mods = {m.name: m for m in pass_costs(geometry, parallel, shape, dtypes)}
+        mods = {
+            m.name: m
+            for m in pass_costs(
+                geometry,
+                parallel,
+                shape,
+                dtypes,
+                mxu_m_tile=CHIPS["tpu7x"].mxu_m_tile,
+            )
+        }
         module = mods[mod_name]
         assert module.strict_hbm_bytes == pytest.approx(exp.hbm_bytes, rel=_REL_TOL), (
             label
@@ -786,3 +806,87 @@ def test_reference_calculator_matches_per_layer_family() -> None:
         assert module.strict_bf16_flops == pytest.approx(
             exp.bf16_flops, rel=_REL_TOL
         ), label
+
+
+def test_dsa_indexer_reference_scales_with_kv_split() -> None:
+    """Verify DSA indexer strict FLOPs and reference oracle scale by kv_split."""
+    geom_dsa = replace(
+        _BASE_GEOMETRY,
+        layer_types=("dsa", "dsa"),
+        q_lora_rank=1024,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        index_n_heads=8,
+        index_head_dim=64,
+        index_topk=256,
+    )
+    dt_dsa = Dtypes(w_dense=1.0, kv=1.0, act="a8")
+    cases = (
+        (
+            "dsa_cached_prefill_kv_split4_pcp1",
+            Parallel(tp=4, pcp=1, kv_split=4),
+            StepShape(
+                batch=0,
+                rows_per_seq=0,
+                context=0,
+                prefill_tokens=1024,
+                prefix_hit_rate=0.5,
+            ),
+        ),
+        (
+            "dsa_mixed_kv_split4_pcp2",
+            Parallel(tp=4, pcp=2, kv_split=4),
+            StepShape(
+                batch=2,
+                rows_per_seq=1,
+                context=2048,
+                prefill_tokens=1024,
+                prefix_hit_rate=0.5,
+            ),
+        ),
+        (
+            "dsa_decode_kv_split4_pcp2",
+            Parallel(tp=4, pcp=2, kv_split=4),
+            StepShape(
+                batch=2,
+                rows_per_seq=1,
+                context=2048,
+                prefill_tokens=0,
+                prefix_hit_rate=0.0,
+            ),
+        ),
+    )
+    for label, parallel, shape in cases:
+        mods = {
+            m.name: m
+            for m in pass_costs(
+                geom_dsa,
+                parallel,
+                shape,
+                dt_dsa,
+                mxu_m_tile=CHIPS["tpu7x"].mxu_m_tile,
+            )
+        }
+        exp = _ref_mla_or_dsa(geom_dsa, parallel, shape, dt_dsa, is_sparse=True)
+        module = mods["dsa"]
+        assert module.strict_fp8_flops == pytest.approx(exp.fp8_flops, rel=_REL_TOL), (
+            label
+        )
+        assert module.strict_bf16_flops == pytest.approx(
+            exp.bf16_flops, rel=_REL_TOL
+        ), label
+        assert module.strict_hbm_bytes == pytest.approx(exp.hbm_bytes, rel=_REL_TOL), (
+            label
+        )
+
+    mixed_shape = cases[1][2]
+    fp8_kv1, _ = _ref_dsa_indexer_strict_flops(
+        geom_dsa, Parallel(tp=4, pcp=2, kv_split=1), mixed_shape, 2.0
+    )
+    fp8_kv4, _ = _ref_dsa_indexer_strict_flops(
+        geom_dsa, Parallel(tp=4, pcp=2, kv_split=4), mixed_shape, 2.0
+    )
+    assert fp8_kv1 > 0.0
+    assert fp8_kv4 == pytest.approx(fp8_kv1 / 4.0, rel=_REL_TOL)
