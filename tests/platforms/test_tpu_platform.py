@@ -1704,6 +1704,28 @@ def test_check_and_update_config_accepts_a_config_without_a_model(
     assert vllm_config.compilation_config.splitting_ops == []
 
 
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_configures_features_before_activation(
+    mock_prepare_env, monkeypatch
+):
+    """model_features.configure gets this config before the activation
+    patches, so patches gated on a shared feature see it."""
+    calls = []
+    monkeypatch.setattr(
+        tpu_platform.model_features,
+        "configure",
+        lambda cfg: calls.append(("configure", cfg)),
+    )
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kw: calls.append(("apply", stage))
+    )
+    with _device_left_unset():
+        vllm_config = VllmConfig()
+    calls.clear()
+    TpuPlatform.check_and_update_config(vllm_config)
+    assert calls[:2] == [("configure", vllm_config), ("apply", "platform_activation")]
+
+
 @pytest.mark.parametrize("splitting_ops", [None, [], ["test::host_boundary"]])
 @pytest.mark.parametrize("kernel_iteration", [False, True])
 @patch("vllm_torchtpu.patch_registry.apply")

@@ -23,6 +23,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -34,7 +35,6 @@ from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
     _force_draft_tp1,
     _maybe_pad_dim0,
-    _static_shape_args,
 )
 
 from .proposer_test_utils import make_proposer
@@ -3095,7 +3095,7 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
 
     seen: list[frozenset | None] = []
 
-    @_static_shape_args
+    @static_shape_args_owned
     def region(a, b, *, c):
         for t in (a, b, c):
             seen.append(getattr(t, "_dynamo_dynamic_indices", None))
@@ -3112,9 +3112,10 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
     assert seen == [None, None, None], (
         f"a dynamic-dim mark reached the compiled region: {seen}"
     )
-    # Aliased, not copied, and the caller's own marks are left intact so the
-    # model's next forward still sees what it marked.
-    assert out.data_ptr() == marked.data_ptr()
+    # Aliased, not copied (the caller gets its own tensor back), and the
+    # caller's own marks are left intact so the model's next forward still
+    # sees what it marked.
+    assert out is marked
     assert getattr(marked, "_dynamo_dynamic_indices", None) == {0}
     assert getattr(marked_kw, "_dynamo_dynamic_indices", None) == {0}
 
@@ -3122,7 +3123,7 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
 def test_static_shape_args_passes_non_tensors_through():
     """Ints, None and other non-tensor args must survive unchanged."""
 
-    @_static_shape_args
+    @static_shape_args_owned
     def region(t, step_idx, flag=None):
         return t, step_idx, flag
 
