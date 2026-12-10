@@ -85,11 +85,13 @@ ix_engine_url() { echo "${IX_ENGINE_URL:-$(ix_server_url)}"; }
 # _ix_curl_api <curl args...>: run curl with an optional bearer header from
 # IX_API_KEY. Empty or InferenceX's EMPTY placeholder sends no Authorization
 # header. Callers that keep a gateway token private from child processes set
-# IX_API_KEY without exporting it.
+# IX_API_KEY without exporting it; passing the header on stdin (-H @-) keeps
+# the token out of curl's command line (ps / /proc/<pid>/cmdline). Callers must
+# not also read request data from stdin.
 _ix_curl_api() {
     local token="${IX_API_KEY:-}"
     if [ -n "$token" ] && [ "$token" != "EMPTY" ]; then
-        curl -H "Authorization: Bearer ${token}" "$@"
+        curl -H @- "$@" <<< "Authorization: Bearer ${token}"
     else
         curl "$@"
     fi

@@ -22,6 +22,8 @@ import importlib.util
 import json
 import os
 import pathlib
+import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -436,6 +438,87 @@ def test_sweep_lib_bearer_auth_for_server_alive_and_queue_depth(make_gateway):
     )
     assert with_auth.returncode == 0, _output(with_auth)
     assert with_auth.stdout.strip() == "1"
+
+
+def test_sweep_lib_passes_bearer_token_on_stdin_not_argv(tmp_path, make_gateway):
+    secret = "sweep-lib-stdin-secret"
+    real_curl = shutil.which("curl")
+    assert real_curl is not None
+    gw = _make_eval_gateway(
+        make_gateway,
+        required_api_key=secret,
+        metrics_reply=(200, b"vllm:num_requests_running 2\n"),
+    )
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log_file = tmp_path / "curl_calls.jsonl"
+    shim_py = tmp_path / "curl_shim.py"
+    shim_py.write_text(
+        "import json, os, pathlib, subprocess, sys\n"
+        "stdin_data = sys.stdin.read()\n"
+        f"log = pathlib.Path({str(log_file)!r})\n"
+        "with log.open('a', encoding='utf-8') as f:\n"
+        "    f.write(\n"
+        "        json.dumps(\n"
+        "            {\n"
+        "                'argv': sys.argv[1:],\n"
+        "                'stdin': stdin_data,\n"
+        "                'has_ix_api_key_env': 'IX_API_KEY' in os.environ,\n"
+        "            }\n"
+        "        )\n"
+        "        + '\\n'\n"
+        "    )\n"
+        f"proc = subprocess.run([{real_curl!r}, *sys.argv[1:]], "
+        "input=stdin_data, text=True)\n"
+        "sys.exit(proc.returncode)\n",
+        encoding="utf-8",
+    )
+    curl_wrapper = fake_bin / "curl"
+    curl_wrapper.write_text(
+        "#!/bin/bash\n"
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(shim_py))} "$@"\n',
+        encoding="utf-8",
+    )
+    curl_wrapper.chmod(curl_wrapper.stat().st_mode | stat.S_IXUSR)
+
+    env = {
+        **{k: v for k, v in os.environ.items() if k != "IX_API_KEY"},
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+    }
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'IX_SERVER_URL="{gw.url}"; source "{_SWEEP_LIB}" && '
+            'IX_API_KEY="EMPTY" && ! server_alive && '
+            f'IX_API_KEY="{secret}" && server_alive && '
+            "d=$(ix_engine_queue_depth) && "
+            'echo "$d"',
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, _output(proc)
+    assert proc.stdout.strip() == "2"
+
+    calls = [
+        json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(calls) == 3
+    empty_call, alive_call, queue_call = calls
+    assert empty_call["stdin"] == ""
+    assert all(secret not in arg for arg in empty_call["argv"]), empty_call["argv"]
+    assert "-H" not in empty_call["argv"]
+    assert not empty_call["has_ix_api_key_env"]
+    for authed_call in (alive_call, queue_call):
+        assert all(secret not in arg for arg in authed_call["argv"]), authed_call[
+            "argv"
+        ]
+        assert authed_call["stdin"] == f"Authorization: Bearer {secret}\n"
+        assert not authed_call["has_ix_api_key_env"]
 
 
 @pytest.mark.parametrize("suite", ["bogus", "mmlu_pro"])
@@ -1009,9 +1092,7 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
         env,
     )
     assert kimi_proc.returncode == 0, _output(kimi_proc)
-    assert (
-        kimi_results_dir / "gate" / "results_kimi_tool_call_schema.json"
-    ).exists()
+    assert (kimi_results_dir / "gate" / "results_kimi_tool_call_schema.json").exists()
 
 
 def test_agentx_eval_client_keeps_server_max_model_len_and_warns_on_mismatch(
