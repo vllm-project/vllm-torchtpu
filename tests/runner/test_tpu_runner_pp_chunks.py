@@ -506,6 +506,7 @@ def _attention_layers(monkeypatch, batched, capacity=None):
         impl.num_heads, impl.num_kv_heads, impl.head_size = 32, 2, 256
         impl.use_causal_mask = True
         impl.tuned_tiles, impl.decode_lanes = False, None
+        impl.attention_modes, impl.is_attention_draft = native_fp8_scope.OFF, False
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -877,10 +878,11 @@ def test_the_check_takes_the_layers_tuned_tiles_and_decode_lanes(monkeypatch):
 
 
 def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
-    """Two batched layers of one shape, one with the tuned tiles and 4
-    decode lanes, are each sized with their own options and the step's
-    token count; the capacity takes the fewest pairs and the smallest
-    tiles of the two, and each layer's own plan is kept."""
+    """Two batched target layers of one shape, one with the tuned tiles, 4
+    decode lanes and a native fp8 PV matmul, are each sized with their own
+    options and the step's token count; the capacity takes the fewest pairs
+    and the smallest tiles of the two, and each layer's own plan is kept."""
+    native = rpa_batched.configs.NativeFp8(pv=rpa_batched.configs.Fp8Operand.ROW)
     impls = {}
     for i, (tuned, lanes) in enumerate([(False, None), (True, 4)]):
         impl = MagicMock(spec=PallasAttentionBackendImpl)
@@ -889,17 +891,31 @@ def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
         impl.num_heads, impl.num_kv_heads, impl.head_size = 16, 1, 256
         impl.use_causal_mask = True
         impl.tuned_tiles, impl.decode_lanes = tuned, lanes
+        impl.attention_modes = (
+            native_fp8_scope.AttentionModes(native_fp8=native)
+            if tuned
+            else native_fp8_scope.OFF
+        )
+        impl.is_attention_draft = False
         impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
         lambda _config, _layer_type: impls,
     )
     sized = []
+    native_fp8_of = {}
 
     def schedule_capacity(
-        *, mode, tuned_tiles=False, decode_batch_size=8, total_q_tokens=0, **kwargs
+        *,
+        mode,
+        tuned_tiles=False,
+        decode_batch_size=8,
+        total_q_tokens=0,
+        native_fp8=None,
+        **kwargs,
     ):
         sized.append((mode.name, tuned_tiles, decode_batch_size, total_q_tokens))
+        native_fp8_of[(mode.name, tuned_tiles)] = native_fp8
         return (1000, 256, 512) if tuned_tiles else (2000, 512, 256)
 
     monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
@@ -911,6 +927,14 @@ def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
         ("MIXED", False, 8, 4096),
         ("MIXED", True, 4, 4096),
     ]
+    # Each target layer is sized with its own decode modes, in both modes.
+    off = rpa_batched.configs.NATIVE_FP8_OFF
+    assert native_fp8_of == {
+        ("DECODE", False): off,
+        ("MIXED", False): off,
+        ("DECODE", True): native,
+        ("MIXED", True): native,
+    }
     assert capacity == {"decode": (1000, 256, 256), "mixed": (1000, 256, 256)}
     plans = [(1000, 256, 512), (2000, 512, 256)]
     assert runner._attention_schedule_plans() == {"decode": plans, "mixed": plans}
@@ -933,6 +957,7 @@ def test_a_step_is_counted_against_each_layers_own_plan(monkeypatch):
         impl.num_heads, impl.num_kv_heads, impl.head_size = 6, 1, 256
         impl.use_causal_mask = True
         impl.tuned_tiles, impl.decode_lanes = tuned, None
+        impl.attention_modes, impl.is_attention_draft = native_fp8_scope.OFF, False
         impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -978,6 +1003,7 @@ def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
     impl.num_heads, impl.num_kv_heads, impl.head_size = 16, 1, 256
     impl.use_causal_mask = False
     impl.tuned_tiles, impl.decode_lanes = True, 4
+    impl.attention_modes, impl.is_attention_draft = native_fp8_scope.OFF, False
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
         lambda _config, _layer_type: {"layer.0": SimpleNamespace(impl=impl)},
@@ -1008,14 +1034,14 @@ def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
 
 def test_the_check_takes_the_layers_native_fp8_modes(monkeypatch):
     """A target layer whose kernel runs a SPLIT native fp8 QK matmul takes a
-    smaller DECODE KV tile: at 16 q / 1 KV head of 256 with an fp8 HND cache
-    and 4-token verify windows on TPU7x, 2,816 against the 3,072 of native
-    fp8 off. The runner sizes its check with the layer's modes, as its
-    kernel runs them, and refuses a step of verify rows at the end of
-    524,288-token tables that this tile cannot hold but the count with
-    native fp8 off would pass; one row fewer runs. A draft layer runs every
-    mode off, so the same modes on it leave the capacity as with them
-    off."""
+    smaller DECODE KV tile: at 16 q / 1 KV head of 256 with an fp8 cache in
+    the SEQ_ALONG_LANE layout and 4-token verify windows on TPU7x, 2,816
+    against the 3,072 of native fp8 off. The runner sizes its check with
+    the layer's modes, as its kernel runs them, and refuses a step of
+    verify rows at the end of 524,288-token tables that this tile cannot
+    hold but the count with native fp8 off would pass; one row fewer runs.
+    A draft layer runs every mode off, so the same modes on it leave the
+    capacity as with them off."""
     modes = native_fp8_scope.AttentionModes(
         native_fp8=rpa_batched.configs.NativeFp8(
             qk=rpa_batched.configs.Fp8Operand.SPLIT
@@ -1101,6 +1127,7 @@ def _shaped_layers(monkeypatch, layers):
         impl.num_heads, impl.num_kv_heads, impl.head_size = shape
         impl.use_causal_mask = True
         impl.tuned_tiles, impl.decode_lanes = False, None
+        impl.attention_modes, impl.is_attention_draft = native_fp8_scope.OFF, False
         impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
