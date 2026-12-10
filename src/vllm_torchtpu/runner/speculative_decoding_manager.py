@@ -303,10 +303,12 @@ class SpeculativeDecodingManager:
           A SpecDecodeMetadata object containing the necessary indices for
           speculative decoding.
         """
+        full_bucket = getattr(self.runner, "_w0_e_step", False)
         cache_key = (
             num_draft_tokens.tobytes(),
             cu_num_scheduled_tokens.tobytes(),
             padded_num_reqs,
+            full_bucket,
         )
         if cache_key == self._meta_cache_key:
             assert self._meta_cache is not None
@@ -392,6 +394,8 @@ class SpeculativeDecodingManager:
         padded_logits_length = _get_padded_token_len(
             self.runner.num_tokens_paddings, logits_indices.shape[0]
         )
+        if full_bucket:
+            padded_logits_length = int(self.runner.max_num_tokens)
 
         padded_logits_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_logits_indices[: logits_indices.shape[0]] = logits_indices

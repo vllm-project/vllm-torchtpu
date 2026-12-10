@@ -394,6 +394,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             return self._model_runner_output
 
         self.copy_state.wait()
+        if self.copy_state.w0_report is not None:
+            # pyrefly: ignore[missing-attribute]
+            self._model_runner_output.w0 = self.copy_state.w0_report.finish()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []
