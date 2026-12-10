@@ -101,8 +101,7 @@ def _prepare_worker_env() -> dict[str, str]:
     env.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
     env.setdefault("VLLM_USE_AOT_COMPILE", "0")
     env.setdefault("TPU_SKIP_MDS_QUERY", "true")
-    # vllm_torchtpu.tpu_info does not yet honor TPU_SKIP_MDS_QUERY for every
-    # lookup, so provide the single-host metadata explicitly as well.
+    # With MDS queries skipped, provide single-host metadata explicitly.
     env.setdefault("TPU_ACCELERATOR_TYPE", "tpu7x")
     env.setdefault("TPU_NAME", "pcp-entry-barrier-ut")
     env.setdefault("TPU_WORKER_ID", "0")
