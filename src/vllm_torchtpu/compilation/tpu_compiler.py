@@ -315,6 +315,19 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PRECOMPILE_PEER_REPLAY",
     "TPU_PRECOMPILE_PEER_WAIT_S",
     "TPU_PRECOMPILE_TRACE_FIRST",
+    # q38 W0 (runner/w0_step.py): host routing, external program selection
+    # (already encoded in the W0 custom-op closure name), dry-run wall bound,
+    # serve-mode markers, fault/failure test switches, and unwalked override.
+    # None of these change any stock compiled executable.
+    "VLLM_TPU_W0",
+    "VLLM_TPU_W0_PROGRAM",
+    "TPU_MK_PROGRAM_ROOT",
+    "VLLM_TPU_W0_DRY_BOUND_MS",
+    "VLLM_TPU_W0_PLANT_COMPILE_FAILURE",
+    "VLLM_TPU_W0_MARKER_DIR",
+    "VLLM_TPU_W0_PLANT_FAULT",
+    "VLLM_TPU_W0_MIN_LIVE",
+    "VLLM_TPU_W0_SERVE_UNWALKED",
     # KV-transfer wiring: transport selector, ports, staging leases, and
     # Stage-3 timeouts/probes. Same reasoning as the Raiden group above.
     # Every registry entry not named here joins the cache key, so omitting
@@ -1703,6 +1716,8 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         paths = self._peer_paths(key, allowed_dirs=allowed)
         while not paths and time.monotonic() < deadline:
+            if self.prefix in _PUBLISHED_FAILURES:
+                self._raise_if_published(key, fingerprint, allowed_dirs=allowed)
             failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
             if failed is not None:
                 logger.info(
