@@ -204,7 +204,7 @@ class _MlpScratchRefs:
     w2_slots: jax.Array
     w2_scale_slots: jax.Array
     inter: jax.Array
-    partial_out: jax.Array
+    partial_out: jax.Array | None
     metadata: MetadataRef
     semaphores: jax.Array
 
@@ -356,18 +356,23 @@ def _mlp_vmem_bytes(
     w2_num_blocks: int,
     *,
     scale_sublane_tiling: int,
+    stage_rows: int | None = None,
 ) -> int:
-    """Estimate combined VMEM bytes for ``gmm_v2_mlp`` scratch and tile buffers.
+    """Estimate combined VMEM bytes for ``gmm_v2_mlp`` or ``gmm_v2_mlp_scatter``.
 
     Includes sublane padding on the rank-4 FP32 scale slots (whose singleton
     axis ``-2`` pads up to ``scale_sublane_tiling`` sublanes in VMEM) and the
-    streamed FP32 matmul block accumulator scratch.
+    streamed FP32 matmul block accumulator scratch. When ``stage_rows`` is
+    provided, replaces ``partial_out`` and the pipeline output tile buffers
+    with the double-buffered scatter/owner-tail stage and accounts for the
+    concatenated output staging buffer.
 
     Args:
         cfgs: Candidate fused MLP configuration.
         w1_num_blocks: Number of block-scale groups along ``w1`` K.
         w2_num_blocks: Number of block-scale groups along ``w2`` K.
         scale_sublane_tiling: Hardware VMEM sublane tiling for FP32 arrays.
+        stage_rows: Optional rows per double-buffered scatter stage slot.
 
     Returns:
         Combined VMEM allocation footprint in bytes.
@@ -415,11 +420,16 @@ def _mlp_vmem_bytes(
     stream_cols = max(_GATE_UP_FACTOR * tpu_info.num_lanes, tpu_info.mxu_column_size)
     acc_bytes = cfgs.tile_m * stream_cols * fp32_bytes
     inter_bytes = cfgs.tile_m * cfgs.size_inter * up.out_dtype.itemsize
-    partial_out_bytes = size_lhs_sublane * size_n * down.out_dtype.itemsize
     lhs_tile_bytes = (
         _DOUBLE_BUFFER * cfgs.tile_m * dims.size_k * up.lhs_cfgs.dtype.itemsize
     )
-    out_tile_bytes = _DOUBLE_BUFFER * cfgs.tile_m * size_n * down.out_dtype.itemsize
+    if stage_rows is not None:
+        acc_bytes = max(acc_bytes, cfgs.tile_m * size_n * down.out_dtype.itemsize)
+        output_bytes = _DOUBLE_BUFFER * stage_rows * size_n * down.out_dtype.itemsize
+    else:
+        partial_out_bytes = size_lhs_sublane * size_n * down.out_dtype.itemsize
+        out_tile_bytes = _DOUBLE_BUFFER * cfgs.tile_m * size_n * down.out_dtype.itemsize
+        output_bytes = partial_out_bytes + out_tile_bytes
     return (
         w1_slots_bytes
         + w1_scale_slots_bytes
@@ -427,39 +437,19 @@ def _mlp_vmem_bytes(
         + w2_scale_slots_bytes
         + acc_bytes
         + inter_bytes
-        + partial_out_bytes
         + lhs_tile_bytes
-        + out_tile_bytes
+        + output_bytes
     )
 
 
-def make_mlp_configs(
+def _build_mlp_configs(
     lhs: _ArrayOrStruct,
     weights: MlpWeights,
     group_sizes: _ArrayOrStruct,
     group_offset: _ArrayOrStruct,
     options: MlpOptions,
 ) -> MlpConfigs | None:
-    """Build configs for ``gmm_v2_mlp``, or return None if unsupported.
-
-    Unpadded activation row counts are aligned to the LHS sublane block size
-    internally so ``make_mlp_configs`` and ``mlp_supported`` agree on every
-    input shape. Both projections keep the tiles ``gmm_v2`` picks for them; the
-    fused kernel requires a single K and N tile for each projection, block
-    scales applied after matmul, unquantized activations, no bias, no global
-    scale, no packed RHS unpacking, and a combined scratch + tile VMEM
-    footprint within the effective VMEM budget.
-
-    Args:
-        lhs: Routed activations or shape/dtype spec ``[size_m, size_k]``.
-        weights: Gate/up and down weights with 4-D FP32 block scales.
-        group_sizes: Group sizes array or spec ``[size_lhs_group]``.
-        group_offset: Starting group offset array or spec ``[1]``.
-        options: Static execution, partitioning, and tiling options.
-
-    Returns:
-        A validated ``MlpConfigs`` instance, or None when unsupported.
-    """
+    """Build and layout-validate ``MlpConfigs`` before VMEM budget admission."""
     if (
         not _mlp_options_valid(options)
         or not _mlp_shapes_valid(lhs, weights, group_sizes, options)
@@ -545,6 +535,40 @@ def make_mlp_configs(
         cfgs, num_lanes=num_lanes, matmul_col_size=matmul_col_size
     ):
         return None
+    return cfgs
+
+
+def make_mlp_configs(
+    lhs: _ArrayOrStruct,
+    weights: MlpWeights,
+    group_sizes: _ArrayOrStruct,
+    group_offset: _ArrayOrStruct,
+    options: MlpOptions,
+) -> MlpConfigs | None:
+    """Build configs for ``gmm_v2_mlp``, or return None if unsupported.
+
+    Unpadded activation row counts are aligned to the LHS sublane block size
+    internally so ``make_mlp_configs`` and ``mlp_supported`` agree on every
+    input shape. Both projections keep the tiles ``gmm_v2`` picks for them; the
+    fused kernel requires a single K and N tile for each projection, block
+    scales applied after matmul, unquantized activations, no bias, no global
+    scale, no packed RHS unpacking, and a combined scratch + tile VMEM
+    footprint within the effective VMEM budget.
+
+    Args:
+        lhs: Routed activations or shape/dtype spec ``[size_m, size_k]``.
+        weights: Gate/up and down weights with 4-D FP32 block scales.
+        group_sizes: Group sizes array or spec ``[size_lhs_group]``.
+        group_offset: Starting group offset array or spec ``[1]``.
+        options: Static execution, partitioning, and tiling options.
+
+    Returns:
+        A validated ``MlpConfigs`` instance, or None when unsupported.
+    """
+    cfgs = _build_mlp_configs(lhs, weights, group_sizes, group_offset, options)
+    if cfgs is None or weights.w1_scale is None or weights.w2_scale is None:
+        return None
+    tpu_info = pltpu.get_tpu_info()
     effective_vmem_limit = _mlp_vmem_limit_bytes(options, tpu_info.vmem_capacity_bytes)
     scale_sublane_tiling = tpu_info.get_sublane_tiling(jnp.float32)
     required_vmem = _mlp_vmem_bytes(
@@ -1039,6 +1063,35 @@ class _MlpIndexMaps:
         return (pl.ds(row_start, row_end - row_start), 0, 0)
 
 
+def _mlp_tile_metadata(
+    metadata_ref: MetadataRef,
+    gm_id: jax.Array,
+    num_gm: jax.Array,
+    size_lhs_sublane: int,
+) -> tuple[jax.Array, _MlpTileWindow, _MlpGroupFlow]:
+    """Decode active row window and group-transition flags for gm tile ``gm_id``."""
+    group_id = metadata_ref.gm_id_to_group_id[gm_id]
+    prev_group_id = metadata_ref.gm_id_to_group_id[jnp.maximum(gm_id - 1, 0)]
+    is_new_group = jnp.logical_or(gm_id == 0, prev_group_id != group_id)
+    has_next = gm_id + 1 < num_gm
+    next_group_id = metadata_ref.gm_id_to_group_id[jnp.minimum(gm_id + 1, num_gm - 1)]
+    fetch_next = jnp.logical_and(has_next, next_group_id != group_id)
+    m_start = metadata_ref.gm_id_to_m_offset[gm_id]
+    m_end = metadata_ref.gm_id_to_m_offset[gm_id + 1]
+    m_offset = m_start - m_start % size_lhs_sublane
+    window = _MlpTileWindow(
+        m_start_local=m_start - m_offset,
+        m_end_local=m_end - m_offset,
+    )
+    group_flow = _MlpGroupFlow(
+        group_id=group_id,
+        next_group_id=next_group_id,
+        is_new_group=is_new_group,
+        fetch_next=fetch_next,
+    )
+    return m_offset, window, group_flow
+
+
 def _mlp_kernel_main(
     scalar_refs: _MlpScalarRefs,
     input_refs: _MlpInputRefs,
@@ -1051,6 +1104,10 @@ def _mlp_kernel_main(
     up, down = cfgs.up, cfgs.down
     dims = up.dims
     size_lhs_sublane = dims.size_lhs_sublane
+    partial_out_ref = scratch_refs.partial_out
+    if partial_out_ref is None:
+        msg = "_mlp_kernel_main requires partial_out scratch buffer"
+        raise ValueError(msg)
     refs = _MlpTransferRefs(inputs=input_refs, scratch=scratch_refs)
 
     # Start loading the first non-empty local group's weights before scanning
@@ -1075,28 +1132,8 @@ def _mlp_kernel_main(
     def body(tiled_lhs_ref: jax.Array, tiled_out_ref: jax.Array) -> None:
         """Process one gm tile through pipelined gate/up and down projections."""
         gm_id = pl.program_id(0)
-        metadata_ref = scratch_refs.metadata
-        group_id = metadata_ref.gm_id_to_group_id[gm_id]
-        prev_group_id = metadata_ref.gm_id_to_group_id[jnp.maximum(gm_id - 1, 0)]
-        is_new_group = jnp.logical_or(gm_id == 0, prev_group_id != group_id)
-        has_next = gm_id + 1 < num_gm
-        next_group_id = metadata_ref.gm_id_to_group_id[
-            jnp.minimum(gm_id + 1, num_gm - 1)
-        ]
-        fetch_next = jnp.logical_and(has_next, next_group_id != group_id)
-
-        m_start = metadata_ref.gm_id_to_m_offset[gm_id]
-        m_end = metadata_ref.gm_id_to_m_offset[gm_id + 1]
-        m_offset = m_start - m_start % size_lhs_sublane
-        window = _MlpTileWindow(
-            m_start_local=m_start - m_offset,
-            m_end_local=m_end - m_offset,
-        )
-        group_flow = _MlpGroupFlow(
-            group_id=group_id,
-            next_group_id=next_group_id,
-            is_new_group=is_new_group,
-            fetch_next=fetch_next,
+        _m_offset, window, group_flow = _mlp_tile_metadata(
+            scratch_refs.metadata, gm_id, num_gm, size_lhs_sublane
         )
         ctx = _MlpStepContext(refs=refs, window=window, cfgs=cfgs)
         bucket_idx = _mlp_compute_bucket_idx(window.m_end_local, cfgs.bucket_sizes)
@@ -1109,7 +1146,7 @@ def _mlp_kernel_main(
         )
         _mlp_finalize_out_sublanes(
             tiled_out_ref,
-            scratch_refs.partial_out,
+            partial_out_ref,
             gm_id,
             window.m_end_local,
             size_lhs_sublane,
