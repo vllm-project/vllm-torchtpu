@@ -395,3 +395,72 @@ def test_core_counters_line_every_knob(monkeypatch, caplog):
         for _ in range(3):
             c._note("serve")
     assert not [r for r in caplog.records if "q38 W0 CORE steps" in r.getMessage()]
+
+
+# The token form and the drafts part beside the ring and two programs ---------------
+
+
+def _token_backbone():
+    from vllm_torchtpu.runner.w0_step import FIRST_LAYER
+
+    ple = SimpleNamespace(
+        _cs=(4, 2, 0), hidden_size=2560, hc_count=4, conv_state_len=3, prefix="ple"
+    )
+    layers = [SimpleNamespace(ple=None) for _ in range(FIRST_LAYER + 1)]
+    layers[FIRST_LAYER] = SimpleNamespace(ple=ple)
+    return SimpleNamespace(layers=layers, host_ple_index=None)
+
+
+def test_token_form_refused_beside_two_programs_or_the_ring():
+    """The token form arms for the one 64-slot program; as a DualW0 program,
+    at 32 slots or with the spare-rows ring it refuses by name. Control: the
+    one 64-slot program without the ring arms."""
+    from vllm_torchtpu.runner.w0_check import Schedule
+
+    def w0(label="", slots=None):
+        w = object.__new__(w0_step.W0)
+        w.schedule = Schedule(first=0, every=0, readback=0)
+        w.label, w.slots = label, slots
+        return w
+
+    prog = SimpleNamespace(
+        fin_entry=2, entry_role="rowfinite", spec=SimpleNamespace(gdn_ring=None)
+    )
+    rows = w0()._token_form(_token_backbone(), prog)
+    assert rows > 0
+    with pytest.raises(RuntimeError, match="one 64-slot program, not 32-slot"):
+        w0("32-slot", 32)._token_form(_token_backbone(), prog)
+    with pytest.raises(RuntimeError, match="one 64-slot program, not 64-slot"):
+        w0("64-slot", 64)._token_form(_token_backbone(), prog)
+    ring = SimpleNamespace(
+        fin_entry=2, entry_role="rowfinite", spec=SimpleNamespace(gdn_ring=object())
+    )
+    with pytest.raises(RuntimeError, match="spare-rows GDN ring is not checked"):
+        w0()._token_form(_token_backbone(), ring)
+
+
+def test_drafts_part_refused_with_the_ring_or_two_programs(tmp_path, monkeypatch):
+    """A program file naming a drafts part: with the spare-rows ring or as a
+    DualW0 program the bind refuses by name; the program's own file is read,
+    not VLLM_TPU_W0_PROGRAM. Control: the one program without the ring goes
+    on to load the part (here failing on the empty sidecar, not refused)."""
+    pf = tmp_path / "w0-x.json"
+    conf = {"root": "r", "rev": "v", "plan": "p", "step": "s", "module": "m.json"}
+    pf.write_text(json.dumps({**conf, "drafts_module": "d.json"}))
+    monkeypatch.setenv("TPU_MK_PROGRAM_ROOT", str(tmp_path))
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0_PROGRAM", "")
+
+    def w0(label=""):
+        w = object.__new__(w0_step.W0)
+        w.program_file, w.label = str(pf), label
+        return w
+
+    ring = SimpleNamespace(spec=SimpleNamespace(gdn_ring=object()), side={})
+    plain = SimpleNamespace(spec=SimpleNamespace(gdn_ring=None), side={})
+    with pytest.raises(RuntimeError, match="drafts part with the spare-rows GDN ring"):
+        w0()._bind_drafts(None, ring, None, None)
+    with pytest.raises(RuntimeError, match=r"two programs \(64-slot\)"):
+        w0("64-slot")._bind_drafts(None, plain, None, None)
+    with pytest.raises(Exception) as e:
+        w0()._bind_drafts(None, plain, None, None)
+    assert "is not built" not in str(e.value)
