@@ -349,13 +349,9 @@ def _status_name(label):
     return re.sub(r"[^a-z0-9]+", "-", name).strip("-")
 
 
-def _leaf_steps(path):
+def _leaf_steps(gens, path):
     """The steps of a pipeline file, stamped for VERIFIED_TPU_GENERATION as
-    bootstrap.py uploads them."""
-    if "tpu_generations" not in sys.modules:
-        unittest.addModuleCleanup(sys.modules.pop, "tpu_generations", None)
-    with mock.patch.object(sys, "path", [str(_BUILDKITE / "scripts"), *sys.path]):
-        gens = importlib.import_module("tpu_generations")
+    bootstrap.py uploads them (gens is the tpu_generations module)."""
     steps = yaml.safe_load((_REPO / path).read_text())["steps"]
     gens.stamp_tpu_generation(steps, gens.VERIFIED_TPU_GENERATION)
     pending = list(steps)
@@ -372,8 +368,15 @@ class TestStepNamesFromPipelines(unittest.TestCase):
     as bootstrap.py stamps them (tpu_generations.stamp_tpu_generation), so
     renaming a step there fails here rather than changing the gate silently."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        if "tpu_generations" not in sys.modules:
+            cls.addClassCleanup(sys.modules.pop, "tpu_generations", None)
+        with mock.patch.object(sys, "path", [str(_BUILDKITE / "scripts"), *sys.path]):
+            cls.gens = importlib.import_module("tpu_generations")
+
     def _kinds(self, path):
-        for item in _leaf_steps(path):
+        for item in _leaf_steps(self.gens, path):
             yield item, ci_gate.step_kind(_status_name(item["label"]))
 
     def test_nightly_unit_test_steps_count_and_pr_ones_dont(self) -> None:

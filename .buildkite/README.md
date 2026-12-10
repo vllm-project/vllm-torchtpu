@@ -49,9 +49,11 @@ passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
 gate reads each step's own GitHub status, so `vllm-torchtpu-functional` and
 `vllm-torchtpu-performance` need **Create a status for each job** turned on in
 their Buildkite GitHub settings, as `vllm-torchtpu-ci` has; without it a green
-pair fails the gate. Those three pipelines are not created in Buildkite yet. `vllm-torchtpu-nightly-image`
-(`pipeline_nightly_image.yml`) runs alongside `vllm-torchtpu-release` until the
-nightly-image cut-over in `.buildkite/release/README.md` completes.
+pair fails the gate. `vllm-torchtpu-functional`, `vllm-torchtpu-performance`
+and `vllm-torchtpu-nightly` are not created in Buildkite yet.
+`vllm-torchtpu-nightly-image` (`pipeline_nightly_image.yml`) runs alongside
+`vllm-torchtpu-release` until the nightly-image cut-over in
+`.buildkite/release/README.md` completes.
 
 ## Lanes, labels, and scheduling
 
