@@ -107,6 +107,66 @@ def invert_unit_lower_doubling(
     )
 
 
+def invert_unit_lower_recursive(
+    t: jax.Array, identity: jax.Array, bf16: bool = False
+) -> jax.Array:
+    """Inverse of the unit lower triangular [heads, chunk, chunk] `t` by
+    recursive block inversion on the MXU.
+
+    X holds the inverses of t's diagonal blocks of size s; a level doubles s:
+    within each block pair, X21 = -X22 t21 X11, i.e. X <- X - X (M X) with M
+    the t21 parts. Every intermediate is an entry of t^-1, so nothing grows
+    past the inverse itself (the power series (I + L)(I + L^2)... of
+    `invert_unit_lower_doubling` does not have that property). The 2 x 2
+    diagonal blocks start as 2I - t. With an even head count, heads run in
+    pairs side by side in lanes with block-diagonal weights.
+    """
+    heads, chunk, _ = t.shape
+    dims = (((2,), (1,)), ((0,), (0,)))
+    paired = heads % 2 == 0
+    if paired:
+
+        def pack(x):
+            pairs = x.reshape(heads // 2, 2, chunk, chunk)
+            return jnp.concatenate([pairs[:, 0], pairs[:, 1]], axis=-1)
+
+        t = pack(t)
+        lane_count = 2 * chunk
+    else:
+        lane_count = chunk
+    row = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, lane_count), 1)
+    col = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, lane_count), 2) % chunk
+    weight_dtype = jnp.bfloat16 if bf16 else t.dtype
+
+    def weight(x):
+        if not paired:
+            return x
+        x = x.astype(weight_dtype)
+        zero = jnp.zeros((), weight_dtype)
+        left = jax.lax.broadcasted_iota(jnp.int32, (1, 1, lane_count), 2) < chunk
+        return jnp.concatenate(
+            [jnp.where(left, x, zero), jnp.where(left, zero, x)], axis=1
+        )
+
+    eye = (row == col).astype(t.dtype)
+    x = jnp.where(row // 2 == col // 2, 2 * eye - t, 0.0)
+    size = 2
+    while size < chunk:
+        # t21 of each 2 * size block pair: the lower-left size x size part.
+        lower_left = jnp.logical_and(
+            row // (2 * size) == col // (2 * size), (row // size) > (col // size)
+        )
+        m = jnp.where(lower_left, t, 0.0)
+        mx = _chunk_dot(m, weight(x), dims, bf16).astype(t.dtype)
+        x = x - _chunk_dot(x, weight(mx), dims, bf16).astype(t.dtype)
+        size *= 2
+    if not paired:
+        return x
+    return jnp.stack([x[..., :chunk], x[..., chunk:]], axis=1).reshape(
+        heads, chunk, chunk
+    )
+
+
 # NOTE: Fork of recurrent_scan_v2.py but applied various optimizations.
 def invert_triangular_matrix(t: jax.Array, block_size=16) -> jax.Array:
     """Compute invert matrix of a given triauglar matrix."""
@@ -325,6 +385,11 @@ def _chunked_gdn_heads(
     # [num_v_heads, chunk, chunk]
     if opts.stub == "tinv":
         t_inv = t
+    elif opts.tinv_recursive:
+        identity = jnp.where(gates["identity_mask"], 1.0, 0.0).astype(
+            cfg.dtypes.compute
+        )
+        t_inv = invert_unit_lower_recursive(t, identity, bf16)
     elif opts.tinv_doubling:
         identity = jnp.where(gates["identity_mask"], 1.0, 0.0).astype(
             cfg.dtypes.compute

@@ -224,8 +224,12 @@ class ChunkedOpts:
     program.
     """
 
-    # The unit lower triangular solve as the MXU product (I - L)(I + L^2)...
+    # The unit lower triangular solve as the MXU product (I + L)(I + L^2)...
+    # Its powers of L grow past the inverse and cancel in bf16: wrong on
+    # correlated keys (tests/kernels/test_gdn_prefill_chunked_opts.py).
     tinv_doubling: bool = False
+    # The solve by recursive block inversion on the MXU (stable).
+    tinv_recursive: bool = False
     # (beta k) k^T as diag(beta) (k k^T): one k k^T dot per kq head.
     shared_kkt: bool = False
     # Conv state of a full tile from its static last rows; the masked row
@@ -252,6 +256,7 @@ class ChunkedOpts:
 
         opts = cls(
             tinv_doubling=envs.VLLM_TPU_GDN_PREFILL_TINV_MODE == "doubling",
+            tinv_recursive=envs.VLLM_TPU_GDN_PREFILL_TINV_MODE == "recursive",
             shared_kkt=envs.VLLM_TPU_GDN_PREFILL_SHARED_KKT,
             lazy_conv_state=envs.VLLM_TPU_GDN_PREFILL_LAZY_CONV_STATE,
             bf16_dots=envs.VLLM_TPU_GDN_PREFILL_DOT_PRECISION == "bf16",

@@ -91,6 +91,21 @@ class EnvScope:
                 os.environ[k] = v
 
 
+def correlate(case, repeat):
+    """Rows repeated in runs of `repeat` tokens (equal keys within a run), the
+    write gate b near 1 and slow decay: the chunk's T = I + A has A entries
+    near 1 below the diagonal, the regime real repeated text reaches."""
+    tokens = case["proj"].shape[0]
+    idx = (jnp.arange(tokens) // repeat) * repeat
+    return dict(
+        case,
+        proj=case["proj"][idx],
+        b=jnp.abs(case["b"][idx]) + 3.0,
+        a=case["a"][idx] - 4.0,
+        a_log=case["a_log"] - 3.0,
+    )
+
+
 def make_case(key, lens, flags, context=90000, scale=1.0):
     """Inputs of one PER_SEQ call: len(lens) sequences; sequence i resumes from a
     state of `context` earlier tokens when flags[i]."""
@@ -285,6 +300,12 @@ def main():
     p.add_argument("--parity-tokens", type=int, default=1000)
     p.add_argument("--compile-only", action="store_true")
     p.add_argument("--parity-tags", default="", help="comma list; empty: every variant")
+    p.add_argument(
+        "--parity-repeat",
+        type=int,
+        default=0,
+        help="parity rows repeated in runs of this many tokens (correlate())",
+    )
     p.add_argument("--profile", default="")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -310,6 +331,8 @@ def main():
         None if args.compile_only else make_case(jax.random.key(1), par_lens, par_flags)
     )
     ref = None
+    if par_case is not None and args.parity_repeat:
+        par_case = correlate(par_case, args.parity_repeat)
     if par_case is not None and pl_len > 0:
         ref = jax.jit(lambda c: reference(c, par_lens, par_flags))(par_case)
         ref = jax.tree.map(np.asarray, ref)

@@ -882,10 +882,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool("VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"),
     # GDN v3 prefill, PER_SEQ chunked tile only (config.ChunkedOpts; each
     # option is part of the kernel metadata, so it keys the compile cache).
-    # "doubling": the unit lower triangular solve as the MXU product
-    # (I - L)(I + L^2)(I + L^4)... in place of the block-2 forward substitution.
+    # The unit lower triangular solve in place of the block-2 forward
+    # substitution: "recursive" is recursive block inversion on the MXU;
+    # "doubling" is the MXU product (I + L)(I + L^2)(I + L^4)..., whose powers
+    # of L cancel in bf16 and give wrong inverses on correlated keys (kept for
+    # the record, not for serving).
     "VLLM_TPU_GDN_PREFILL_TINV_MODE": env_with_choices(
-        "VLLM_TPU_GDN_PREFILL_TINV_MODE", "", ["", "doubling"]
+        "VLLM_TPU_GDN_PREFILL_TINV_MODE", "", ["", "doubling", "recursive"]
     ),
     # (beta k) k^T as diag(beta) (k k^T): one k k^T dot per kq head.
     "VLLM_TPU_GDN_PREFILL_SHARED_KKT": env_bool("VLLM_TPU_GDN_PREFILL_SHARED_KKT"),

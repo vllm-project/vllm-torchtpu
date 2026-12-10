@@ -252,20 +252,58 @@ def test_chunked_opts_from_env(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("heads", [4, 5])
-def test_doubling_inverse(heads):
-    """Paired (even head count) and unpaired doubling solves invert T."""
-    chunk = 16
-    rng = np.random.default_rng(heads)
-    lower = np.tril(rng.normal(size=(heads, chunk, chunk)) * 0.3, -1)
-    t = jnp.asarray(lower + np.eye(chunk), jnp.float32)
-    identity = jnp.broadcast_to(jnp.eye(chunk, dtype=jnp.float32), t.shape)
+def _unit_lower(kind, c, heads, chunk=64, seed=0):
+    rng = np.random.default_rng(seed)
+    if kind == "const":
+        lower = np.tril(np.full((chunk, chunk), c), -1)
+    else:
+        lower = np.tril(rng.uniform(0.0, c, (chunk, chunk)), -1)
+    t = (np.eye(chunk) + lower).astype(np.float32)
+    return np.broadcast_to(t, (heads, chunk, chunk)).copy()
+
+
+def _solve(fn, t):
+    identity = jnp.broadcast_to(jnp.eye(t.shape[-1], dtype=jnp.float32), t.shape)
     with jax.default_matmul_precision("highest"):
-        got = jax.jit(
-            lambda x: compute_gdn.invert_unit_lower_doubling(x, identity, False)
-        )(t)
+        return np.asarray(jax.jit(lambda x: fn(x, identity, False))(jnp.asarray(t)))
+
+
+@pytest.mark.parametrize("heads", [4, 5])
+@pytest.mark.parametrize(
+    "kind,c", [("const", 0.3), ("const", 0.8), ("const", 1.0), ("uniform", 1.0)]
+)
+def test_recursive_inverse_on_correlated_keys(heads, kind, c):
+    """Recursive block inversion (paired and unpaired heads) stays at the
+    inverse's own scale where keys are correlated (A entries up to 1)."""
+    t = _unit_lower(kind, c, heads)
+    exact = np.linalg.inv(t[0].astype(np.float64))
+    got = _solve(compute_gdn.invert_unit_lower_recursive, t)
+    scale = max(1.0, np.abs(exact).max())
     np.testing.assert_allclose(
-        np.asarray(got), np.linalg.inv(np.asarray(t)), rtol=1e-4, atol=1e-4
+        got, np.broadcast_to(exact, got.shape), atol=1e-4 * scale
+    )
+
+
+def test_doubling_inverse_breaks_on_correlated_keys():
+    """Why VLLM_TPU_GDN_PREFILL_TINV_MODE=doubling is not served: its powers of
+    L grow far past the inverse and cancel, even with f32 operands."""
+    t = _unit_lower("const", 0.5, 2)
+    exact = np.linalg.inv(t[0].astype(np.float64))
+    got = _solve(compute_gdn.invert_unit_lower_doubling, t)
+    assert np.abs(exact).max() <= 1.0
+    assert np.abs(got[0] - exact).max() > 1.0
+
+
+def _correlated(args, repeat=8):
+    """Rows repeated in runs of `repeat` tokens, b high and slow decay (the
+    bench's correlate())."""
+    idx = (jnp.arange(_T) // repeat) * repeat
+    return dict(
+        args,
+        qkv=args["qkv"][idx],
+        b=(jnp.abs(args["b"][idx].astype(jnp.float32)) + 3.0).astype(args["b"].dtype),
+        a=(args["a"][idx].astype(jnp.float32) - 4.0).astype(args["a"].dtype),
+        a_log=args["a_log"] - 3.0,
     )
 
 
@@ -305,7 +343,7 @@ def test_mxu_conv_matches_compact_rows(monkeypatch, value_level_loads):
 
 
 _STACK = dict(
-    VLLM_TPU_GDN_PREFILL_TINV_MODE="doubling",
+    VLLM_TPU_GDN_PREFILL_TINV_MODE="recursive",
     VLLM_TPU_GDN_PREFILL_SHARED_KKT="1",
     VLLM_TPU_GDN_PREFILL_DOT_PRECISION="bf16",
 )
@@ -314,7 +352,7 @@ _STACK = dict(
 @pytest.mark.parametrize(
     "n_kq,n_v,opts",
     [
-        (_N_KQ, _N_V, dict(VLLM_TPU_GDN_PREFILL_TINV_MODE="doubling")),
+        (_N_KQ, _N_V, dict(VLLM_TPU_GDN_PREFILL_TINV_MODE="recursive")),
         (_N_KQ, _N_V, _STACK),
         (
             _N_KQ,
@@ -330,12 +368,36 @@ _STACK = dict(
         # Head groups of two value heads (one kq head each).
         (2, 4, dict(_STACK, VLLM_TPU_GDN_PREFILL_HEAD_GROUP="2")),
     ],
-    ids=["doubling", "stack", "lean", "odd_heads", "head_groups"],
+    ids=["recursive", "stack", "lean", "odd_heads", "head_groups"],
 )
 def test_rounding_options_close(monkeypatch, value_level_loads, n_kq, n_v, opts):
     args, states, static = _case(n_kq=n_kq, n_v=n_v, seed=4)
     expected = _interpret(monkeypatch, args, states, static)
     got = _interpret(monkeypatch, args, states, static, **opts)
+    _assert_close(got, expected, "vs served path")
+    r_out, r_conv, r_rec = _reference(args, states, static)
+    ref = (
+        (
+            np.concatenate([states["conv_state"][:1], r_conv]),
+            np.concatenate([states["recurrent_state"][:1], r_rec]),
+        ),
+        r_out,
+    )
+    _assert_close(got, ref, "vs reference")
+
+
+def test_lean_on_correlated_rows(monkeypatch, value_level_loads):
+    """The lean variant (recursive solve) against the served path and the
+    reference where every 8 tokens repeat (equal keys, b high, slow decay)."""
+    args, states, static = _case(seed=6)
+    args = _correlated(args)
+    lean = dict(
+        _STACK,
+        VLLM_TPU_GDN_PREFILL_MXU_CONV="1",
+        VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP="1",
+    )
+    expected = _interpret(monkeypatch, args, states, static)
+    got = _interpret(monkeypatch, args, states, static, **lean)
     _assert_close(got, expected, "vs served path")
     r_out, r_conv, r_rec = _reference(args, states, static)
     ref = (
