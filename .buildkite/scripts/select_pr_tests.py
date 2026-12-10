@@ -239,11 +239,16 @@ def matches(path: str, entry: str) -> bool:
     return path.startswith(entry) if entry.endswith("/") else path == entry
 
 
+_PY_FILE_RE = re.compile(r"[\w./\-]*\w\.py")
+
+
 def _imported_names(tree: ast.AST) -> set[str]:
     """Every module or name an import statement in `tree` names, split on dots.
 
     Reads only import statements (and `importlib.import_module("...")`), so
-    a module named in a comment or docstring does not count.
+    a module named in a comment or docstring does not count. A string that is
+    just a `.py` path (a test run by filename, such as `pytest test_x.py` in a
+    subprocess or `spec_from_file_location`) counts as its file's stem.
     """
     names: set[str] = set()
     for node in ast.walk(tree):
@@ -254,6 +259,12 @@ def _imported_names(tree: ast.AST) -> set[str]:
             if node.module:
                 names.update(node.module.split("."))
             names.update(alias.name for alias in node.names)
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _PY_FILE_RE.fullmatch(node.value.strip())
+        ):
+            names.add(pathlib.PurePath(node.value.strip()).stem)
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, (ast.Attribute, ast.Name))

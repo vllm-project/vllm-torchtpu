@@ -166,11 +166,19 @@ class SelectPrTestsTest(unittest.TestCase):
                 # A file that does not parse is read word by word instead.
                 "tests/foo/test_base6.py": "TOL = 1e-3\n",
                 "tests/foo/test_broken.py": "def (:\n    test_base6\n",
+                # Run by filename from another test (subprocess pytest).
+                "tests/foo/test_base7.py": "def test_x(): ...\n",
+                "tests/foo/test_runner7.py": (
+                    "import subprocess\n"
+                    'MODULE = "test_base7.py"\n'
+                    'subprocess.run(["pytest", MODULE, "tests/foo/test_gone.py"])\n'
+                ),
                 # Named only in prose: not an import.
                 "tests/foo/test_named.py": "def test_x(): ...\n",
                 "tests/foo/test_prose.py": (
                     '"""Like test_named and test_speculative_decoding."""\n'
                     "# see test_named\n"
+                    'NOTE = "see test_named.py for details"\n'
                     "def test_y(): ...\n"
                 ),
             }
@@ -265,6 +273,9 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/test_base4.py",
             "tests/foo/test_base5.py",
             "tests/foo/test_base6.py",
+            "tests/foo/test_base7.py",
+            # Deleted, but another test still runs it by filename.
+            "tests/foo/test_gone.py",
             "tests/conftest.py",
             "examples/disagg/launch.sh",
             ".buildkite/ci_paths.yaml",
@@ -570,8 +581,10 @@ class SelectPrTestsTest(unittest.TestCase):
         # called (${script_dir}/<name>, $HERE/<name>). A test file is caught
         # by path (tests/...) or by module (import tests.foo).
         config = sp.load_config(_REPO_ROOT)
-        tests_ref = re.compile(r"(?<![\w.-])tests(?:/|\.[A-Za-z_])")
-        script_ref = re.compile(r"(?:scripts/vllm/integration|examples)/[\w./\-]+")
+        tests_ref = re.compile(
+            r"(?<![\w.-])tests(?:/|\.[A-Za-z_])|\bfrom\s+tests\s+import\b"
+        )
+        script_ref = re.compile(r"(?:scripts/vllm/integration|examples)/[\w./\-]*\w")
 
         def code(text: str) -> str:
             return re.sub(r"(^|\s)#.*", "", text, flags=re.M)
