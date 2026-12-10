@@ -1367,6 +1367,29 @@ def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_bloc
     return selected
 
 
+def _run_split_words(candidates, *, replicas, topk, axis, interpret, run):
+    """Every rank's candidate words ``[dcp, 3 * topk // 2, T / replicas]`` of
+    this rank's KV head for the tokens its row split attends (`replica_rows`
+    of runs of ``run``): the candidates all-to-all of `_own_selection`, with
+    the shares dealt in runs. None where the send kernel does not tile."""
+    send = msa_dcp.send_candidate_words(candidates, topk, replicas, interpret, run=run)
+    if send is None:
+        return None
+    return jax.lax.all_to_all(send, axis, 0, 0, tiled=True)
+
+
+def _run_split_selection(own, *, dcp, replicas, topk, axis, interpret, run):
+    """`_own_selection` from `_run_split_words`' ``own``: each replica merges
+    its runs and the replicas all-gather them back into token order."""
+    selected = msa_dcp.merge_candidate_words(own, topk, interpret)
+    groups = [list(range(h * replicas, (h + 1) * replicas))
+              for h in range(dcp // replicas)]  # fmt: skip
+    selected = jax.lax.all_gather(selected, axis, axis_index_groups=groups)
+    runs = selected.shape[1] // run
+    selected = selected.reshape(replicas, runs, run, topk).transpose(1, 0, 2, 3)
+    return selected.reshape(replicas * runs * run, topk)
+
+
 HP_DECODE_MERGE_A2A_ENV = "TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A"
 _hp_decode_merge_a2a_logged = False
 
@@ -1529,8 +1552,20 @@ def pairs_or_tiles(
     )
 
 
+def _row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
+    """Rows per replica turn of `_attend_row_split` (rs8: runs of 8)."""
+    if (
+        msa_fp4.k29_glue("rs8")
+        and block_q < 8
+        and 8 % block_q == 0
+        and num_tokens % (replicas * 8) == 0
+    ):
+        return 8
+    return block_q
+
+
 def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
-                      replicas, block_q, axis, dcp, q_sent=False):
+                      replicas, block_q, axis, dcp, q_sent=False, keys_split=False):
     """``attend`` (head-major out ``[Hl, T, D]``) with the rows split across
     the ``replicas`` ranks of this rank's KV head instead of the query
     heads: replica ``j`` takes the query tiles ``i`` with ``i % replicas ==
@@ -1550,10 +1585,12 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
 
     `q_sent`: ``q`` holds the queries in the send layout
     (`msa_fp4.rotate_queries_send`, runs of `Q_SEND_RUN` rows), built ahead
-    of the step's KV all-gather."""
+    of the step's KV all-gather.
+
+    `keys_split`: ``keys`` holds this replica's rows only (`replica_rows`)."""
     num_tokens, num_q_heads, head_dim = q.shape
     if msa_fp4.k29_glue("rs8"):
-        if block_q < 8 and 8 % block_q == 0 and num_tokens % (replicas * 8) == 0:
+        if _row_split_run(block_q, num_tokens, replicas) != block_q:
             block_q = 8
             msa_fp4.k29_route("rs8", True, q.shape)
         else:
@@ -1573,9 +1610,10 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
 
     def mine(x):
         # Rows of tiles i % replicas == j: [tiles * block_q, ...].
-        x = x.reshape(tiles, replicas, block_q, *x.shape[1:])
-        x = jax.lax.dynamic_index_in_dim(x, j, axis=1, keepdims=False)
-        return x.reshape(tiles * block_q, *x.shape[2:])
+        return msa_dcp.replica_rows(x, j, replicas, block_q)
+
+    if keys_split and keys.shape[0] != tiles * block_q:
+        raise ValueError(f"split keys {keys.shape} for {tiles} tiles of {block_q} rows")
 
     if q_sent:
         # [dst replica, Hl, tiles, block_q, D] -> [src replica, ...].
@@ -1590,7 +1628,8 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
         recv = jnp.moveaxis(recv, 0, 2)
     # Query heads replica-major: [tiles * block_q, replicas * Hl, D].
     q_rows = recv.reshape(tiles * block_q, replicas * num_q_heads, head_dim)
-    out, _ = attend(q_rows, kv, mine(keys), mine(local), mine(limit), page_table)
+    keys = keys if keys_split else mine(keys)
+    out, _ = attend(q_rows, kv, keys, mine(local), mine(limit), page_table)
     # out [replicas * Hl, tiles * block_q, D] -> back to the heads' owners.
     send = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
     recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
@@ -1712,28 +1751,39 @@ def _head_parallel_attend(
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
     def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part,
-                     rows_q=None):
+                     rows_q=None, words=None):
         # `rows_q`: token-major queries for this round in place of `q` (as
         # the step left it, e.g. after the exchange's barrier).
+        # `words` (``(own, run)``, `_run_split_words`, with ``selected``
+        # None): the row split call's keys straight from the merge kernel.
         sent = q_sent and rows_q is None
         q_round = q if rows_q is None else rows_q
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
         pages = round_pages(plan, part)
-        sel_block = jnp.maximum(selected, 0)
-
-        def slot(base, block):
-            # Logical block l = base + block // dcp of rank block % dcp.
-            logical = base + block // dcp
-            j = logical % replicas
-            return (j * dcp + block % dcp) * part + logical // replicas
+        slots = dict(dcp=dcp, replicas=replicas, part=part)
 
         mine = valid & (_per_token(seq_id, in_round) > 0)
         tok_base = _per_token(seq_id, base)
-        keys = jnp.where(
-            mine[:, None] & (selected >= 0), slot(tok_base[:, None], sel_block), -1
-        )
-        local = jnp.where(mine, slot(tok_base, own_block), -1)
+        if words is None:
+            sel_block = jnp.maximum(selected, 0)
+            keys = jnp.where(
+                mine[:, None] & (selected >= 0),
+                msa_dcp.buffer_slot(tok_base[:, None], sel_block, **slots),
+                -1,
+            )
+        else:
+            own, run = words
+            j = jnp.reshape(rank, (-1,))[0] % replicas
+            slot_base = jnp.where(mine, tok_base, -1)
+            keys = msa_dcp.merge_candidate_words(
+                own,
+                topk,
+                interpret,
+                slot_base=msa_dcp.replica_rows(slot_base, j, replicas, run),
+                slots=slots,
+            )
+        local = jnp.where(mine, msa_dcp.buffer_slot(tok_base, own_block, **slots), -1)
         kv, sc = _exchange_pages(
             kv_cache,
             scale_cache,
@@ -1790,9 +1840,12 @@ def _head_parallel_attend(
                     axis=axis,
                     dcp=dcp,
                     q_sent=sent,
+                    keys_split=words is not None,
                 )
-            if sent:
-                raise ValueError("queries in the send layout need a row split call")
+            if sent or words is not None:
+                raise ValueError(
+                    "queries in the send layout or run-split keys need a row split call"
+                )
             return attend(q, kv, keys, local, limit, page_table)[0]
 
         if not merge:
@@ -1800,8 +1853,8 @@ def _head_parallel_attend(
             # its output in place; rows outside the round see no page and
             # come back zero (cheap empty tiles).
             return call(q_round, keys, local, limit, sent)
-        if sent:
-            raise ValueError("windowed rounds take token-major queries")
+        if sent or words is not None:
+            raise ValueError("windowed rounds take token-major queries and all keys")
 
         def window_body(i, acc):
             start = jnp.minimum(lo + i * window, num_tokens - window)
@@ -1816,12 +1869,13 @@ def _head_parallel_attend(
 
         return jax.lax.fori_loop(0, -(-(hi - lo) // window), window_body, acc)
 
-    def more_rounds_from(first, acc, selected):
+    def more_rounds_from(first, acc, selection):
         # Further rounds sit under a cond: a while loop that reads the cache
         # makes XLA copy the whole cache ahead of it (0.45 ms per layer at
-        # c64).
+        # c64). `selection()` gives every token's selection, inside the cond.
         def more_rounds(state):
             q_rows = q_send_token_major(q, replicas) if q_sent else q
+            selected = selection()
 
             def body(s):
                 plan = plan_round(s[0])
@@ -1875,7 +1929,7 @@ def _head_parallel_attend(
         def full(selected):
             plan = plan_round(first)
             acc = attend_round(plan, None, merge=False, selected=selected)
-            return more_rounds_from(plan[4], acc, selected)
+            return more_rounds_from(plan[4], acc, lambda: selected)
 
         acc = jax.lax.switch(branch, [rung(r) for r in rungs] + [full], selected)
         return acc if between is None else (acc, extra)
@@ -1972,15 +2026,43 @@ def _head_parallel_attend(
             candidates = indexer[0](*indexer[1], scheduling_group_id=None)
         if between is not None:
             extra = between(q, candidates)
-    selected = _own_selection(
-        candidates,
-        dcp=dcp,
-        replicas=replicas,
-        topk=topk,
-        axis=axis,
-        interpret=interpret,
-        max_blocks=width * dcp,
-    )
+    words = None
+    block_q = hp_prefill_kernel_kwargs()["block_q"]
+    if (
+        replicas > 1
+        and hp_row_split()
+        and num_tokens % (replicas * block_q) == 0
+        and topk % 2 == 0
+        and width * dcp <= msa_dcp.CANDIDATE_WORD_MAX_BLOCKS
+    ):
+        # The first round's row split attends runs of tokens per replica:
+        # each replica merges the candidates of its own runs, so its keys
+        # need no all-gather of the selections (only further rounds, which
+        # attend every row, gather them).
+        run = _row_split_run(block_q, num_tokens, replicas)
+        own = _run_split_words(
+            candidates, replicas=replicas, topk=topk, axis=axis, interpret=interpret,
+            run=run,
+        )  # fmt: skip
+        if own is not None:
+            words = (own, run)
+    if words is None:
+        selected = _own_selection(
+            candidates,
+            dcp=dcp,
+            replicas=replicas,
+            topk=topk,
+            axis=axis,
+            interpret=interpret,
+            max_blocks=width * dcp,
+        )
+        selection = lambda: selected  # noqa: E731
+    else:
+        selected = None
+        selection = functools.partial(
+            _run_split_selection, words[0], dcp=dcp, replicas=replicas, topk=topk,
+            axis=axis, interpret=interpret, run=words[1],
+        )  # fmt: skip
     acc = attend_round(
         plan,
         None,
@@ -1988,8 +2070,9 @@ def _head_parallel_attend(
         selected=selected,
         future=future,
         deps=() if future is None or extra is None else (extra,),
+        words=words,
     )
-    acc = more_rounds_from(plan[4], acc, selected)
+    acc = more_rounds_from(plan[4], acc, selection)
     return acc if between is None else (acc, extra)
 
 

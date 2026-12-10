@@ -68,7 +68,10 @@ _E2E = textwrap.dedent(
         seq_lens = np.array([8, nblk * S, nblk * S - 100], np.int32); cu = np.array([0, 8, 56, TREAL], np.int32)
         hp = np.array([False, True, True])
     need = per * nreq
+    # The selections are given: no candidate exchange (`_own_selection` or
+    # the row split's `_run_split_words`).
     H._own_selection = lambda candidates, **kw: candidates
+    H._run_split_words = lambda *a, **kw: None
     def run(factor, ladder):
         envs.TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR = factor
         envs.TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER = ladder

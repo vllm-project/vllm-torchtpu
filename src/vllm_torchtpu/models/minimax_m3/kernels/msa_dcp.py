@@ -1316,39 +1316,100 @@ def candidate_words(candidates: jax.Array, topk: int) -> jax.Array:
     return jnp.concatenate([scores, pairs], axis=-1)
 
 
+def _head_words(lists: jax.Array, g: int, topk: int) -> jax.Array:
+    """Head ``g``'s `candidate_words` of lists with the tokens on lanes:
+    ``[G * 2 * topk, Bt]`` f32 -> ``[3 * topk // 2, Bt]`` int32."""
+    half = topk // 2
+    base = g * 2 * topk
+    scores = jax.lax.bitcast_convert_type(lists[base : base + topk], jnp.int32)
+    ids = lists[base + topk : base + 2 * topk].astype(jnp.int32)
+    pairs = (ids[:half] & 0xFFFF) | (ids[half:] << 16)
+    return jnp.concatenate([scores, pairs], axis=0)
+
+
 def _send_words_kernel(c_ref, o_ref, *, topk: int):
     """`candidate_words` of a block of tokens' lists, every head, slot-major:
     ``c_ref [Bt, G * 2 * topk]`` f32 -> ``o_ref [G, 1, 3 * topk // 2, Bt]``."""
-    half = topk // 2
     lists = c_ref[...].T  # [G * 2 * topk, Bt]
     for g in range(o_ref.shape[0]):
-        base = g * 2 * topk
-        scores = jax.lax.bitcast_convert_type(lists[base : base + topk], jnp.int32)
-        ids = lists[base + topk : base + 2 * topk].astype(jnp.int32)
-        pairs = (ids[:half] & 0xFFFF) | (ids[half:] << 16)
-        o_ref[g, 0] = jnp.concatenate([scores, pairs], axis=0)
+        o_ref[g, 0] = _head_words(lists, g, topk)
+
+
+def _send_words_runs_kernel(c_ref, o_ref, *, topk: int):
+    """`_send_words_kernel` with the block's tokens dealt to the shares in
+    runs: ``c_ref [Bt / (S * run), S, run, lanes]`` -> ``o_ref [G, S, 3 *
+    topk // 2, Bt / S]``, share ``j`` holding runs ``j, j + S, ...``."""
+    n, split, run, lanes = c_ref.shape
+    for j in range(split):
+        lists = c_ref[:, j].reshape(n * run, lanes).T  # [lanes, Bt / S]
+        for g in range(o_ref.shape[0]):
+            o_ref[g, j] = _head_words(lists, g, topk)
 
 
 # Tokens per block of `send_candidate_words`.
 _SEND_WORDS_TOKENS = (512, 256, 128)
+# Run-dealt sends take bigger blocks: the kernel's cost is mostly per grid
+# step (anvil tpu7x, 8192 tokens: 512 / 2048 / 4096-token blocks 9.0 / 5.0 /
+# 4.5 us per call).
+_SEND_WORDS_RUN_TOKENS = (4096, 2048, 1024, 512, 256, 128)
 
 
 def send_candidate_words(
-    candidates: jax.Array, topk: int, split: int, interpret: bool = False
+    candidates: jax.Array,
+    topk: int,
+    split: int,
+    interpret: bool = False,
+    *,
+    run: int = 0,
 ) -> jax.Array | None:
     """Every head's `candidate_words` of the packed lists ``[T, G * 2 * topk]``
     for an all-to-all to the heads' owners: ``[G * split, 3 * topk // 2, T /
-    split]`` int32, head ``g``'s share ``j`` of the tokens (consecutive) at
-    ``g * split + j``, tokens on lanes. One pass, where XLA transposed the
-    rows and then sliced, converted and regrouped them in five more. None
-    where no token block tiles a share."""
+    split]`` int32, head ``g``'s share ``j`` of the tokens at ``g * split +
+    j``, tokens on lanes. Share ``j`` is the ``j``-th consecutive ``T /
+    split`` tokens, or with ``run``, the runs of ``run`` tokens ``i`` with
+    ``i % split == j`` (`replica_rows`' rows). One pass, where XLA
+    transposed the rows and then sliced, converted and regrouped them in
+    five more. None where no token block tiles a share."""
     num_tokens, lanes = candidates.shape
     num_heads = lanes // (2 * topk)
     part = num_tokens // split
-    block_t = next((b for b in _SEND_WORDS_TOKENS if part % b == 0), None)
-    if block_t is None or part * split != num_tokens:
-        return None
     width = 3 * topk // 2
+    if part * split != num_tokens:
+        return None
+    if run:
+        # A block's share of the tokens is the output block's lane dim: whole
+        # 128-lane tiles, or the whole share.
+        block_t = next(
+            (b for b in _SEND_WORDS_RUN_TOKENS
+             if num_tokens % b == 0 and b % (split * run) == 0
+             and ((b // split) % 128 == 0 or b == num_tokens)),
+            None,
+        )  # fmt: skip
+        # A run is whole (8, 128) tiles of the f32 lists: the kernel's reshape
+        # of the runs into rows is then free.
+        if block_t is None or run % 8:
+            return None
+        out = pl.pallas_call(
+            functools.partial(_send_words_runs_kernel, topk=topk),
+            grid=(num_tokens // block_t,),
+            in_specs=[
+                pl.BlockSpec(
+                    (block_t // (split * run), split, run, lanes),
+                    lambda i: (i, 0, 0, 0),
+                )
+            ],
+            out_specs=pl.BlockSpec(
+                (num_heads, split, width, block_t // split), lambda i: (0, 0, 0, i)
+            ),
+            out_shape=jax.ShapeDtypeStruct((num_heads, split, width, part), jnp.int32),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            interpret=interpret,
+            name="minimax_m3_msa_dcp_send_words",
+        )(candidates.reshape(num_tokens // (split * run), split, run, lanes))
+        return out.reshape(num_heads * split, width, part)
+    block_t = next((b for b in _SEND_WORDS_TOKENS if part % b == 0), None)
+    if block_t is None:
+        return None
     blocks = part // block_t
     out = pl.pallas_call(
         functools.partial(_send_words_kernel, topk=topk),
@@ -1365,10 +1426,31 @@ def send_candidate_words(
     return out.reshape(num_heads * split, width, part)
 
 
-def _merge_words_kernel(c_ref, o_ref, *, topk: int):
+def replica_rows(x: jax.Array, j, replicas: int, run: int) -> jax.Array:
+    """Rows ``[T / replicas, ...]`` of ``x [T, ...]`` in the runs of ``run``
+    rows ``i`` with ``i % replicas == j``, in order."""
+    x = x.reshape(x.shape[0] // (replicas * run), replicas, run, *x.shape[1:])
+    x = jax.lax.dynamic_index_in_dim(x, j, axis=1, keepdims=False)
+    return x.reshape(-1, *x.shape[2:])
+
+
+def buffer_slot(base, block, *, dcp: int, replicas: int, part: int):
+    """Slot in a head-parallel round's page buffer of block ``block`` (a
+    global block id, >= 0) of a request whose blocks start at logical block
+    ``base`` (>= 0) of the round: logical block ``l = base + block // dcp``
+    of rank ``block % dcp``, held by replica ``l % replicas`` at its row ``l
+    // replicas`` of that rank's ``part`` rows."""
+    logical = base + block // dcp
+    j = logical % replicas
+    return (j * dcp + block % dcp) * part + logical // replicas
+
+
+def _merge_words_kernel(c_ref, *refs, topk: int, slots: dict | None = None):
     """`_merge_kernel_t` of one head's candidate words, slot-major: ``c_ref
     [dcp, 3 * topk // 2, Bt]`` (tokens on lanes, the candidates all-to-all's
-    own layout, so no block is transposed), ``o_ref [Bt, topk]``."""
+    own layout, so no block is transposed), ``o_ref [Bt, topk]``. With
+    `slots`, ``refs`` is ``(base_ref [1, Bt], o_ref)`` and each pick is
+    written as its `buffer_slot` (-1 for no pick or a negative base)."""
     dcp = c_ref.shape[0]
     s, b = [], []
     for r in range(dcp):
@@ -1377,30 +1459,50 @@ def _merge_words_kernel(c_ref, o_ref, *, topk: int):
         b += [jax.lax.shift_right_arithmetic(pairs << 16, 16)]
         b += [jax.lax.shift_right_arithmetic(pairs, 16)]
     s, b = jnp.concatenate(s, axis=0), jnp.concatenate(b, axis=0)
-    o_ref[...] = _merge_lists_t(s, b, topk).T
+    picks = _merge_lists_t(s, b, topk)  # [topk, Bt]
+    *base_ref, o_ref = refs
+    if slots is not None:
+        base = base_ref[0][...]
+        key = buffer_slot(base, jnp.maximum(picks, 0), **slots)
+        picks = jnp.where((base >= 0) & (picks >= 0), key, -1)
+    o_ref[...] = picks.T
 
 
 def merge_candidate_words(
-    words: jax.Array, topk: int, interpret: bool = False
+    words: jax.Array,
+    topk: int,
+    interpret: bool = False,
+    *,
+    slot_base: jax.Array | None = None,
+    slots: dict | None = None,
 ) -> jax.Array:
     """`merge_candidates` of one head's `candidate_words` from every rank,
-    slot-major ``[dcp, 3 * topk // 2, T]`` -> selection ``[T, topk]``."""
+    slot-major ``[dcp, 3 * topk // 2, T]`` -> selection ``[T, topk]``.
+
+    `slot_base` ``[T]`` int32 with `slots` (`buffer_slot`'s ``dcp,
+    replicas, part``): each pick as its `buffer_slot` from the token's
+    base, -1 for no pick or a negative base, computed on the picks while
+    they are lane-dense."""
     dcp, width, num_tokens = words.shape
-    block_t = min(
-        _MERGE_BLOCK_TOKENS, -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
-    )
-    pad = -num_tokens % block_t
-    w = jnp.pad(words, ((0, 0), (0, 0), (0, pad)))
+    # Even blocks of at most `_MERGE_WORDS_BLOCK_TOKENS`, in whole lane tiles.
+    blocks = -(-num_tokens // _MERGE_WORDS_BLOCK_TOKENS)
+    block_t = -(-num_tokens // (blocks * _TRANSPOSED_ROWS)) * _TRANSPOSED_ROWS
+    pad = blocks * block_t - num_tokens
+    operands = [jnp.pad(words, ((0, 0), (0, 0), (0, pad)))]
+    in_specs = [pl.BlockSpec((dcp, width, block_t), lambda i: (0, 0, i))]
+    if slot_base is not None:
+        operands.append(jnp.pad(slot_base, (0, pad), constant_values=-1)[None])
+        in_specs.append(pl.BlockSpec((1, block_t), lambda i: (0, i)))
     out = pl.pallas_call(
-        functools.partial(_merge_words_kernel, topk=topk),
+        functools.partial(_merge_words_kernel, topk=topk, slots=slots),
         grid=((num_tokens + pad) // block_t,),
-        in_specs=[pl.BlockSpec((dcp, width, block_t), lambda i: (0, 0, i))],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((block_t, topk), lambda i: (i, 0)),
         out_shape=jax.ShapeDtypeStruct((num_tokens + pad, topk), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
         name="minimax_m3_msa_dcp_merge_words",
-    )(w)
+    )(*operands)
     return out[:num_tokens]
 
 
@@ -1446,6 +1548,12 @@ if _KERNEL_MERGE_MIN_CANDIDATES != 64:
         _KERNEL_MERGE_MIN_CANDIDATES,
     )
 _MERGE_BLOCK_TOKENS = 256
+# Tokens per block of `merge_candidate_words`. The picks are a chain of
+# dependent reductions, so wider blocks (more independent lanes per chain)
+# win despite their spills (anvil tpu7x, a 4096-token merge: 256 / 512 / 1024
+# tokens per block 15.0 / 13.7 / 13.0 us per call; 128-token chunks held in
+# vregs 20.5 us).
+_MERGE_WORDS_BLOCK_TOKENS = 1024
 # Steps of `_TRANSPOSED_ROWS` up to this many tokens merge as one row block of
 # whole transposed tiles: the call's cost follows its padded rows, so T=192
 # no longer takes the lane-major kernel (15.0 -> 5.0 us standalone) and 288..384
