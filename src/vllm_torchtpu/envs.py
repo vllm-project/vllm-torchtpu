@@ -297,6 +297,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_UNCAPPED_BODY: str = ""
+    TPU_SPARSE_MLA_GATHER_BUFFERS: int = 0
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS: int = 128
     TPU_SPARSE_MLA_TQ_PIPELINE: bool = False
     TPU_SPARSE_MLA_TQ_FUSE_QK: bool = False
@@ -1385,6 +1386,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # forced MXU/VPU dependency, two tokens per softmax), or a comma list of
     # those lever names. Empty = off.
     "TPU_SPARSE_MLA_UNCAPPED_BODY": env_str("TPU_SPARSE_MLA_UNCAPPED_BODY", ""),
+    # Uncapped non-DCP sparse MLA chunks: atom slots of the SparseCore
+    # gather's multi-buffered fill (`dsa_gather_native_sc(gather_buffers=)`),
+    # so N - 1 atoms' row reads are in flight per vector subcore instead of the
+    # pipelined gather's one. Same rows gathered. 0 = the pipelined gather.
+    "TPU_SPARSE_MLA_GATHER_BUFFERS": env_nonnegative_int(
+        "TPU_SPARSE_MLA_GATHER_BUFFERS", 0
+    ),
     # TurboQuant (turboquant_4bit_nc) sparse MLA on prefill / mixed buckets
     # (more than FUSED_PREP_MAX_TOKENS tokens): each attention grid step runs
     # its tokens as one unrolled software pipeline (token b's 4-bit unpack, QK

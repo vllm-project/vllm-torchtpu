@@ -1125,7 +1125,8 @@ def sparse_mla_attention(
                 else {
                     "uncapped_body_levers": _uncapped_body_levers(
                         envs.TPU_SPARSE_MLA_UNCAPPED_BODY
-                    )
+                    ),
+                    "sparsecore_gather_buffers": envs.TPU_SPARSE_MLA_GATHER_BUFFERS,
                 }
             ),
         )
