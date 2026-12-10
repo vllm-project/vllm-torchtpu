@@ -2855,7 +2855,6 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
-        _block_table_uploads=OrderedDict(),
         _token_padding_state=None,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
@@ -3098,8 +3097,6 @@ class TestInputStagingFence:
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
-        # Dummy walks always upload and leave no block table for reuse.
-        assert not runner._block_table_uploads
 
         # With through_handoff=True, the fence must be recorded before
         # _pp_handoff.start_forward so the next wait never blocks on the receive.
@@ -3513,6 +3510,30 @@ def _assert_same_tensors(actual, expected):
     for got, want in zip(actual, expected, strict=True):
         assert got.dtype == want.dtype and got.shape == want.shape
         assert torch.equal(got, want)
+
+
+@pytest.fixture
+def h2d_uploads(monkeypatch):
+    """Counts host-to-device uploads, the `Tensor.to(device, non_blocking=True)`
+    calls, in `.count`. Each one returns a fresh copy, as a real transfer does,
+    so an upload never aliases the host tensor it came from (a CPU
+    `.to("cpu")` would).
+    """
+    counter = SimpleNamespace(count=0)
+    real_to = torch.Tensor.to
+
+    def to(tensor, *args, **kwargs):
+        if (
+            kwargs.get("non_blocking")
+            and args
+            and isinstance(args[0], (torch.device, str))
+        ):
+            counter.count += 1
+            return real_to(tensor, *args, **kwargs).clone()
+        return real_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    return counter
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])

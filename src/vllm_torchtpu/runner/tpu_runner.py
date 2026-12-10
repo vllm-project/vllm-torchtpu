@@ -1256,9 +1256,6 @@ class TPUModelRunner(GPUModelRunner):
         # host-bytes key -> ((temps, top_k, top_p) device tensors, host
         # sources), least recently used first
         self._sampling_param_uploads: OrderedDict[tuple, tuple] = OrderedDict()
-        # walk layout -> (host copy of the uploaded buffer, staged device
-        # tensor) of the last block-table uploads, least recently used first
-        self._block_table_uploads: OrderedDict[tuple, tuple] = OrderedDict()
         self._stage_timing = RunnerStageTiming(profiler_rank)
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
