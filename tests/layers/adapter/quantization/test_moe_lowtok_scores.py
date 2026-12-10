@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.layers.adapter import fused_moe_ep
 from vllm_torchtpu.layers.adapter.quantization import fp8
@@ -64,6 +65,14 @@ def make_layer(experts=64, hidden=512, inter=256, use_ep=True):
 
 def method(owner=None):
     return SimpleNamespace(_use_adaptive_fused_moe=owner == "adaptive", owner=owner)
+
+
+@pytest.fixture(autouse=True)
+def _tpu7x(monkeypatch):
+    """The kernel's admission reads the chip (an FP8 x FP8 matmul); the tests
+    see a TPU7x, the chip the rule arms the kernel on."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
 
 
 @pytest.fixture(autouse=True)
@@ -346,6 +355,52 @@ def test_in_op_row_cap_dispatches_lowtok_or_fused_moe_func(
         )
 
 
+@pytest.mark.parametrize("has_copies", [False, True])
+@pytest.mark.parametrize("float32", [False, True])
+def test_the_kernel_gets_the_top_k_weight_dtype_fused_moe_func_uses(
+    monkeypatch, float32, has_copies
+):
+    """Within the cap the kernel rounds its routing weights through bf16 only
+    when fused_moe_func would carry bf16 top-k weights: under
+    TPU_MOE_TOPK_WEIGHTS_FLOAT32 it keeps them in float32."""
+    monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "1" if float32 else "0")
+    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 64)
+    monkeypatch.setattr(scores, "moe_lowtok", Mock(return_value="lowtok"))
+    x = jnp.zeros((4, 8), dtype=jnp.bfloat16)
+    s = jnp.zeros((4, 512), dtype=jnp.float32)
+    w13 = jnp.zeros((68, 8, 16), dtype=jnp.float8_e4m3fn)
+    w2 = jnp.zeros((68, 8, 8), dtype=jnp.float8_e4m3fn)
+    s13 = jnp.ones((68, 1, 1, 16), dtype=jnp.float32)
+    s2 = jnp.ones((68, 1, 1, 8), dtype=jnp.float32)
+    tables = (
+        (
+            jnp.zeros((1024,), dtype=jnp.int32),
+            jnp.zeros((512,), dtype=jnp.int32),
+            jnp.full((512,), -1, dtype=jnp.int32),
+            jnp.zeros((512, 128), dtype=jnp.bfloat16),
+        )
+        if has_copies
+        else ()
+    )
+    assert (
+        scores._moe_scores_fn(
+            x,
+            s,
+            w13,
+            w2,
+            s13,
+            s2,
+            jnp.int32(0),
+            *tables,
+            topk=10,
+            has_copies=has_copies,
+        )
+        == "lowtok"
+    )
+    dtype = scores.moe_lowtok.call_args.kwargs["topk_weights_dtype"]
+    assert jnp.dtype(dtype) == (jnp.float32 if float32 else jnp.bfloat16)
+
+
 def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch):
     """Above the cap the routing weights reach fused_moe_func in float32, as
     the softmax computes them, so fused_moe_func's own cast decides their dtype
@@ -506,21 +561,46 @@ def test_copy_enabled_placement_arms_60_backbone_plus_1_mtp_draft_layer(
     assert line.startswith("moe_lowtok: 61/61 MoE layers armed (scores 61, ids 0)")
 
 
-def test_only_a_512_expert_layer_gets_the_copy_tables(enabled, monkeypatch):
-    """The copy-aware op's slot, holder and hot tables are 512 lanes wide
-    (kernel.slot_table, pack_tables, hot_onehot), so only a placed layer of
-    exactly 512 experts gets it. A copies layer of 768 experts (96 primaries
-    and 4 copies per rank at EP8) keeps the routed-ids entry instead."""
-    monkeypatch.setattr(scores.expert_placement, "has_copies", lambda: True)
-    monkeypatch.setattr(scores.expert_placement, "placed", lambda name: True)
-    monkeypatch.setattr(scores.expert_placement, "slots", lambda: 100)
-    monkeypatch.setattr(scores.expert_placement, "global_count", lambda: 768)
-    monkeypatch.setattr(scores.expert_placement, "shards", lambda: 8)
-    monkeypatch.setattr(scores, "_build_copies_op", Mock(name="copies_op"))
+def test_a_768_expert_copies_layer_gets_tables_of_its_width(
+    enabled, monkeypatch, tmp_path
+):
+    """The copy tables take the layer's global expert count, so a placed
+    copies layer of 768 experts (96 primaries and 4 copies per rank at EP8)
+    gets the copy-aware op with 768-wide holder and hot tables."""
+    import json
+
+    from vllm_torchtpu.kernels.experimental.moe_lowtok import table_offsets
+
+    table = {
+        "experts": 768,
+        "shards": 8,
+        "copies_per_rank": 4,
+        "layers": {
+            "0": [
+                list(range(r * 96, (r + 1) * 96))
+                + [((r + 1) % 8) * 96 + j for j in range(4)]
+                for r in range(8)
+            ]
+        },
+    }
+    pfile = tmp_path / "copies768.json"
+    pfile.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(pfile))
+    monkeypatch.setattr(scores.expert_placement, "_target_layers", lambda: 60)
+    copies_op = Mock(name="copies_op")
+    monkeypatch.setattr(scores, "_build_copies_op", Mock(return_value=copies_op))
     layer = make_layer(experts=100)
+    layer.layer_name = "language_model.model.layers.0.mlp.experts"
     layer.global_num_experts = 768
-    assert scores.prebuild(method(), layer, "silu") is None
-    scores._build_copies_op.assert_not_called()
+    layer.moe_config.ep_rank = 2
+    assert scores.prebuild(method(), layer, "silu") is copies_op
+    scores._build_copies_op.assert_called_once_with(10, 8, 96)
+    assert layer._lowtok_prim.shape == (768,)
+    assert layer._lowtok_copy.shape == (768,)
+    assert layer._lowtok_hot1h.shape == (768, 128)
+    length = table_offsets(100, 128, num_global_experts=768)[-1]
+    assert layer._lowtok_tables.shape == (length,)
+    assert layer._lowtok_tables[0].item() == 2 * 96
 
 
 @pytest.mark.parametrize("rows, lowtok", [(64, True), (65, False)])
@@ -568,6 +648,7 @@ def test_in_op_row_cap_dispatches_copy_aware_lowtok_or_fused_moe_func(
             "owned": 64,
             "has_copies": True,
             "from_logits": True,
+            "topk_weights_dtype": jnp.bfloat16,
         }
         scores.fused_moe_func.assert_not_called()
     else:

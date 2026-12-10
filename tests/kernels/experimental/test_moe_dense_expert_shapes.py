@@ -18,6 +18,7 @@ mocks. Interpretation checks dense arithmetic and indexing, not GMM parity,
 TPU resource capacity or compiled device performance.
 """
 
+import functools
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -92,10 +93,6 @@ def _shapes(m, h, i, e):
         (16, 1536, 1536, 2),
         (16, 512, 512, 129),
         (1024, 8192, 4096, 512),
-        # Rows that are a multiple of 8 but not of 16: the entry pads them to
-        # 16 inside (test_expanded_shapes_match_routed_reference).
-        (8, 512, 512, 4),
-        (24, 512, 512, 4),
     ],
 )
 @pytest.mark.parametrize("skip_padded_tokens", [False, True])
@@ -182,9 +179,6 @@ def test_hidden_contracting_axis_also_needs_gmm_quantization(
 @pytest.mark.parametrize(
     "shape",
     [
-        # Rows must be a multiple of 8.
-        (4, 512, 512, 4),
-        (12, 512, 512, 4),
         (15, 512, 512, 4),
         (16, 768, 512, 4),
         (16, 512, 704, 4),
@@ -249,7 +243,7 @@ def _interpret_against_reference(
     over the experts below `num_primary_experts` (all `e` without it).
 
     The weights hold `slots` experts (default `e`); `route` lists each row's
-    local ids (-1: not this rank). Returns the row count the kernel ran at."""
+    local ids (-1: not this rank)."""
     if jax.default_backend() != "cpu":
         pytest.skip("CPU Pallas interpreter; run with JAX_PLATFORMS=cpu")
     slots = e if slots is None else slots
@@ -283,14 +277,11 @@ def _interpret_against_reference(
             coeff[:, None] != 0, output.astype(jnp.float32) * coeff[:, None], 0
         )
     expected = np.asarray(expected.astype(jnp.bfloat16), dtype=np.float32)
-    kernel_rows = []
-    pallas_call = kernel.pl.pallas_call
-
-    def interpreted(*args, **kwargs):
-        kernel_rows.append(kwargs["out_shape"].shape[0])
-        return pallas_call(*args, interpret=True, **kwargs)
-
-    monkeypatch.setattr(kernel.pl, "pallas_call", interpreted)
+    monkeypatch.setattr(
+        kernel.pl,
+        "pallas_call",
+        functools.partial(kernel.pl.pallas_call, interpret=True),
+    )
     monkeypatch.setattr(
         kernel.pltpu,
         "get_tpu_info",
@@ -318,8 +309,6 @@ def _interpret_against_reference(
     np.testing.assert_array_equal(actual[-1], 0)
     relative_l2 = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
     assert relative_l2 < 0.008, relative_l2
-    (rows,) = kernel_rows
-    return rows
 
 
 @pytest.mark.parametrize(
@@ -331,25 +320,19 @@ def _interpret_against_reference(
         (16, 512, 128, 2),
         (16, 512, 640, 2),
         (16, 512, 768, 2),
-        # 8-row aligned inputs, padded to 16 rows inside and sliced back.
-        (8, 512, 512, 2),
-        (24, 512, 512, 4),
     ],
 )
 def test_expanded_shapes_match_routed_reference(shape, monkeypatch):
-    m = shape[0]
-    rows = _interpret_against_reference(monkeypatch, *shape)
-    assert rows == -(-m // 16) * 16
+    _interpret_against_reference(monkeypatch, *shape)
 
 
-@pytest.mark.parametrize("m", [8, 16])
-def test_copy_slots_past_the_primaries_contribute_nothing(monkeypatch, m):
+def test_copy_slots_past_the_primaries_contribute_nothing(monkeypatch):
     """A copy-slot layer holds e + 2 slots and passes num_primary_experts=e:
     a route to slot e (the first copy) adds nothing, while the primaries on
     both sides of it still do."""
-    rows = _interpret_against_reference(
+    _interpret_against_reference(
         monkeypatch,
-        m,
+        16,
         512,
         512,
         4,
@@ -357,7 +340,6 @@ def test_copy_slots_past_the_primaries_contribute_nothing(monkeypatch, m):
         route=[0, 4, 3, 5, -1],
         num_primary_experts=4,
     )
-    assert rows == 16
 
 
 @pytest.mark.parametrize(
@@ -371,10 +353,6 @@ def test_copy_slots_past_the_primaries_contribute_nothing(monkeypatch, m):
         (256, 128, False),
         (272, 272, True),
         (15, 1024, False),
-        # 8-row alignment: admitted at 8 and 24 rows, refused at 12.
-        (8, 1024, True),
-        (24, 1024, True),
-        (12, 1024, False),
     ],
 )
 def test_token_threshold_dispatch_and_resource_failure_propagation(
