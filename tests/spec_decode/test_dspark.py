@@ -405,20 +405,32 @@ def test_requests_past_the_buffer_keep_no_q():
     assert p.gather_draft_probs(["r8"], np.array([1]), 4) is not None
 
 
-def test_buckets_past_the_reserved_rows_draft_greedily(monkeypatch):
+@pytest.mark.parametrize(
+    "bucket,sampled",
+    [
+        # 32 // 3 = 10 rows, the most the HBM reserve counted: sampled.
+        (32, True),
+        # 64 // 3 = 21 rows > 10: greedy only.
+        (64, False),
+    ],
+)
+def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampled):
     # initialize_kv_cache can raise the request caps after the HBM reserve
     # counted 10-row chunks. A larger draft bucket then drafts greedily, in
-    # precompile and in a live step, so the reserve still covers what drafting holds.
+    # precompile and in a live step, so the reserve still covers what
+    # drafting holds; a bucket at the counted rows still samples.
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=24, K=K, V=V, max_num_reqs=24)
     p.probabilistic_hbm_reserve_bytes()
-    p.runner.num_reqs_max_model_len = 24  # 72 draft tokens: a 64-token bucket
-    assert 64 in p.draft_forward_buckets()
+    p.runner.num_reqs_max_model_len = 24  # 72 draft tokens
+    assert max(p.draft_forward_buckets()) == 72  # 24 rows
     p._dp_lockstep_sharded = lambda: False
     p.runner.mesh = None
     p.runner._dp_num_tokens_across_dp = lambda num_tokens: None
     p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
     monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
+    warn = mock.MagicMock()
+    monkeypatch.setattr(dspark_module.logger, "warning_once", warn)
     calls = []
 
     def forward(input_ids, positions, block_size, *, return_logits=False):
@@ -428,22 +440,42 @@ def test_buckets_past_the_reserved_rows_draft_greedily(monkeypatch):
             return tokens, None, torch.zeros((input_ids.shape[0], V))
         return tokens, None
 
+    def sample(logits, input_ids, block_size, temperatures, uniform):
+        calls.append("sample")
+        rows = logits.shape[0] // block_size
+        return torch.zeros((rows, K), dtype=torch.int64), torch.zeros((rows, K, V))
+
+    writes = []
+    monkeypatch.setattr(
+        dspark_module,
+        "write_draft_probs_rows",
+        lambda buffer, rows, start: writes.append((rows.shape[0], start.tolist())),
+    )
     p._dflash_forward_and_sample = forward
-    p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
-    no_write = mock.MagicMock(side_effect=AssertionError)
-    monkeypatch.setattr(dspark_module, "write_draft_probs_rows", no_write)
-    # 64 // 3 = 21 rows > 10: precompile warms only the greedy graph.
-    p._dummy_draft_forward(num_tokens=64, use_max_model_len=True, sync=True)
-    assert calls == ["greedy"]
-    # A live chunk at that bucket keeps no q.
-    chunk = SimpleNamespace(start_index=0, num_reqs=20)
-    ids = torch.zeros(21 * p.block_size, dtype=torch.int32)
+    p._markov_sample_probs = sample
+    rows = bucket // p.block_size
+    p._dummy_draft_forward(num_tokens=bucket, use_max_model_len=True, sync=True)
+    precompile = ["greedy", "logits", "sample"] if sampled else ["greedy"]
+    assert calls == precompile
+    assert writes == ([(rows, [0])] if sampled else [])
+    # A live chunk at that bucket: rows - 1 requests pad to it.
+    chunk = SimpleNamespace(start_index=0, num_reqs=rows - 1)
+    ids = torch.zeros(rows * p.block_size, dtype=torch.int32)
     p._prepare_draft_sampling(chunk, ids, p.block_size)
-    assert p._pending_sampling_inputs is None
+    assert (p._pending_sampling_inputs is not None) == sampled
     out, _ = p._run_draft_forward(ids, ids, p.block_size, chunk)
     p._finish_draft_forward(out, chunk)
-    assert calls == ["greedy", "greedy"]
-    assert p._draft_probs_rows == {}
+    if sampled:
+        assert calls == precompile + ["logits", "sample"]
+        assert writes == [(rows, [0])] * 2
+        assert p._draft_probs_rows == {f"r{r}": r for r in range(rows - 1)}
+        warn.assert_not_called()
+    else:
+        assert calls == precompile + ["greedy"]
+        assert writes == []
+        assert p._draft_probs_rows == {}
+        # The fallback says so, with the reserved and the largest row counts.
+        warn.assert_called_with(mock.ANY, 10, 24, 10)
 
 
 def test_warmup_draft_probs_gathers_at_the_verify_length():

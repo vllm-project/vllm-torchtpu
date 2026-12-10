@@ -267,6 +267,15 @@ class DSparkProposer(DFlashProposer):
             # Past the rows the HBM reserve counted (see `_max_draft_rows`):
             # draft greedily, which keeps no q or noise; the drafts verify
             # one-hot, which stays exact.
+            logger.warning_once(
+                "DSpark probabilistic drafting reserved HBM for %d-row draft "
+                "chunks, and the request caps later raised the largest draft "
+                "bucket to %d rows; buckets past %d rows draft greedily "
+                "(still exact, with lower acceptance).",
+                self._max_draft_rows(),
+                max(self.draft_forward_buckets()) // self.block_size,
+                self._max_draft_rows(),
+            )
             return False
         if warmup:
             return True
