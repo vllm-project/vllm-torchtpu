@@ -443,6 +443,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
     substitute: the result is a dtype view, and a model loaded that way halted
     at its first warmup step in torch_tpu's `tt_jit_execute_as_strided`
     programs.
+
+    TODO(dongruizi): a plain clone once the pinned torch_tpu has the fix for
+    https://github.com/google-pytorch/torch_tpu/issues/7425.
     """
     out = torch.clone(t, memory_format=torch.contiguous_format)
     if out.device.type == "tpu":
