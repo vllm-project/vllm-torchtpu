@@ -38,9 +38,15 @@ Hugging Face one, whose `chat_template.jinja` answers directly by default
 vLLM maps `params.json` to `PixtralForConditionalGeneration` around
 `MistralLarge3ForCausalLM`, a `DeepseekV3ForCausalLM` (MLA, MoE with a
 shared expert, Llama 4 query scaling), and serves it unchanged: nothing here
-is registered, and `model.py` only names those classes. On TPU, MLA runs on
-the shared MLA attention path (`kernels/mla`), the FP8 linears and experts
-load through the TPU `fp8` quantization config
+is registered, and `model.py` only names those classes. `params.json` sets
+`yarn.apply_scale: false`, so the MLA softmax scale stays
+`qk_head_dim ** -0.5` (vLLM's `deepseek_llama_scaling`); Hugging Face
+transformers' `Mistral4` multiplies it by YaRN's `mscale ** 2` (2.2x), which
+fits the checkpoint worse (higher float64 next-token loss on natural text and
+lower GSM8K).
+
+On TPU, MLA runs on the shared MLA attention path (`kernels/mla`), the FP8
+linears and experts load through the TPU `fp8` quantization config
 (`layers/adapter/quantization/fp8.py`), and YaRN RoPE uses the TPU rotary
 embedding path.
 
