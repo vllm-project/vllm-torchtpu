@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config as streamidx_config,
 )
+from vllm_torchtpu.kv_cache_compat import KVCacheLayerEntry, make_mla_entry
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
     VllmDeepseekCompressor,
 )
@@ -195,6 +196,23 @@ class VllmDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             KVLayout.SEQ_ALONG_LANE,
         )
         return MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=sublane_groups * packing,
+            dtype=torch.uint8,
+            tokens_per_state=min(self.compress_ratio, block_size),
+            alignment=None,
+        )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
+        block_size = self.cache_config.block_size
+        _, sublane_groups, packing, _ = get_kv_cache_shape(
+            1,
+            compressor_config.SAL_PAGE_SIZE,
+            128,
+            KVLayout.SEQ_ALONG_LANE,
+        )
+        return make_mla_entry(
             block_size=block_size,
             num_kv_heads=1,
             head_size=sublane_groups * packing,

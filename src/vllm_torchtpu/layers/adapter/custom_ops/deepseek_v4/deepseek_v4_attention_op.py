@@ -23,7 +23,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWABackend,
     DeepseekV4SWACache,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_torchtpu.kernels.deepseek_v4.core_attention.mla import (
     mla_ragged_paged_attention,
@@ -33,6 +33,11 @@ from vllm_torchtpu.kernels.deepseek_v4.core_attention.mla_swa import (
 )
 from vllm_torchtpu.kernels.deepseek_v4.core_attention.sparse_mla import (
     sparse_ragged_paged_attention,
+)
+from vllm_torchtpu.kv_cache_compat import (
+    KVCacheLayerEntry,
+    make_sliding_window_mla_entry,
+    unwrap_layer_spec,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import align_to
@@ -324,14 +329,14 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             return block_size
         return min(block_size, window_size)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def _build_swa_entry(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
         # Update self.block_size so the returned spec and the Pallas kernel's
         # logical_page_size in attention.py agree on the final runtime block size.
         self.block_size = self._swa_block_size(
             vllm_config.cache_config.block_size, self.window_size
         )
         # `mla_swa` keeps the SWA entries as raw bf16, packed as uint8.
-        return SlidingWindowMLASpec(
+        return make_sliding_window_mla_entry(
             block_size=self.block_size,
             num_kv_heads=1,
             head_size=1024,
@@ -340,3 +345,9 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             cache_dtype_str=self.cache_config.cache_dtype,
             alignment=None,
         )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
+        return self._build_swa_entry(vllm_config)
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        return unwrap_layer_spec(self._build_swa_entry(vllm_config))
