@@ -1311,6 +1311,7 @@ def schedule_capacity(
     decode_batch_size: int = 8,
     tuned_tiles: bool = False,
     total_q_tokens: int = 0,
+    native_fp8: configs.NativeFp8 = configs.NATIVE_FP8_OFF,
 ) -> tuple[int, int, int]:
     """(pairs, bq, bkv): how many (query block, KV block) pairs one ``mode``
     call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
@@ -1321,16 +1322,27 @@ def schedule_capacity(
     non-causal call plans the same tiles and, wherever a step can overflow,
     holds the same pairs; it only schedules more of them for a step.
 
-    ``decode_batch_size`` and ``tuned_tiles`` are ragged_paged_attention's
-    arguments of those names, and a caller passes the values the layer's
-    kernel runs with: both change the tiles and the decode lanes, and so
-    the pairs. ``total_q_tokens`` is the most query tokens a call holds.
-    Only the tuned tiles read it: they clamp the MIXED bq to it, aligned to
-    the MXU width. A call of fewer tokens can take a smaller bq, but then
-    each of its sequences fits one q block at either bq, so it schedules
-    the pairs counted with this one; a call of more tokens takes at least
-    this bq, and no more pairs. 0, the default, plans the smallest bq the
-    clamp gives.
+    ``decode_batch_size``, ``tuned_tiles`` and ``native_fp8`` are
+    ragged_paged_attention's arguments of those names, and a caller passes
+    the values the layer's kernel runs with: each changes the tiles or the
+    decode lanes, and so the pairs. A SPLIT native fp8 operand doubles the
+    DECODE matmuls' LHS, so the DECODE KV tile can be smaller. A call with
+    per-token KV scales, which change the tiles too, is not covered; the
+    attention layers do not pass them to this kernel.
+
+    Only the tuned tiles read ``total_q_tokens``: they clamp the MIXED bq
+    to it, aligned to the MXU width. Pass at least the most query tokens
+    of any call the plan is for. A call of no more tokens takes this bq,
+    or a smaller one that holds all of its tokens, so each of its
+    sequences fits one q block at either bq and it schedules the pairs
+    counted with this one. A call of more tokens can take a larger bq that
+    this one does not divide, and a causal sequence of it can then need
+    more pairs than counted: on TPU7x, at 6 q / 1 KV head of 256 with an
+    fp8 cache, a plan at 512 tokens (bq 512) counts 3 pairs for 1,000
+    tokens behind 1, which a call of 1,024 tokens (bq 768) schedules in 4.
+    0, the default, plans one MXU width, which divides the bq of every
+    call while the page size is a power of two: it counts no fewer pairs
+    than a call schedules, and more for a call with a larger bq.
 
     The schedule kernel packs one pair per lane of every step, so the HBM
     schedule holds max_schedule_size_multiplier * max_steps_ub * batch_size
@@ -1359,6 +1371,7 @@ def schedule_capacity(
         dtype_out=jnp.dtype(dtype_q),
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
+        native_fp8=native_fp8,
     )
     decode, mixed = calculate_block_sizes(
         model_cfgs,
