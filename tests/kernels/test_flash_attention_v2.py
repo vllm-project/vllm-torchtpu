@@ -25,6 +25,14 @@ from vllm_torchtpu.kernels.flash_attention.v2 import (
     flash_attention,
     is_supported_by_flash_attention_v2,
 )
+from vllm_torchtpu.kernels.flash_attention.v2.config import (
+    BF16_BYTES,
+    EXPLICIT_VMEM_BYTES,
+    KV_ROWS,
+    KV_STREAMS,
+    NATIVE_FOLDS2_VMEM_MARGIN_BYTES,
+    IOPlan,
+)
 
 
 def _reference(
@@ -144,6 +152,14 @@ def _require_tpu_v7x() -> None:
             "normal",
             {"causal": False, "tuning": TuningConfig(io_layout="native")},
         ),
+        (
+            256,
+            16,
+            16,
+            (512, 1024, 1024),
+            "normal",
+            {"causal": True, "tuning": TuningConfig(io_layout="native")},
+        ),
         # GQA + window + soft_cap + sink
         (
             128,
@@ -250,7 +266,13 @@ def test_is_supported_by_flash_attention_v2():
         num_heads=16, num_kv_heads=16, head_dim=64, q_dtype=jnp.bfloat16
     )
     assert is_supported_by_flash_attention_v2(
-        num_heads=16, num_kv_heads=4, head_dim=256, q_dtype="torch.bfloat16"
+        num_heads=16, num_kv_heads=4, head_dim=256, q_dtype=jnp.dtype(jnp.bfloat16)
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=64, q_dtype="torch.bfloat16"
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=64, q_dtype=None
     )
     assert not is_supported_by_flash_attention_v2(
         num_heads=16, num_kv_heads=16, head_dim=0, q_dtype=jnp.bfloat16
@@ -259,16 +281,34 @@ def test_is_supported_by_flash_attention_v2():
         num_heads=16, num_kv_heads=16, head_dim=257, q_dtype=jnp.bfloat16
     )
     assert not is_supported_by_flash_attention_v2(
-        num_heads=16, num_kv_heads=16, head_dim=64, kv_head_dim=128
+        num_heads=16,
+        num_kv_heads=16,
+        head_dim=64,
+        kv_head_dim=128,
+        q_dtype=jnp.bfloat16,
     )
     assert not is_supported_by_flash_attention_v2(
         num_heads=16, num_kv_heads=16, head_dim=64, q_dtype=jnp.float32
     )
     assert not is_supported_by_flash_attention_v2(
-        num_heads=16, num_kv_heads=16, head_dim=64, k_dtype=jnp.float32
+        num_heads=16,
+        num_kv_heads=16,
+        head_dim=64,
+        q_dtype=jnp.bfloat16,
+        k_dtype=jnp.float32,
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16,
+        num_kv_heads=16,
+        head_dim=64,
+        q_dtype=jnp.bfloat16,
+        v_dtype=jnp.float32,
     )
     assert not is_supported_by_flash_attention_v2(
         num_heads=15, num_kv_heads=4, head_dim=64, q_dtype=jnp.bfloat16
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=0, num_kv_heads=16, head_dim=64, q_dtype=jnp.bfloat16
     )
     assert not is_supported_by_flash_attention_v2(
         num_heads=16, num_kv_heads=0, head_dim=64, q_dtype=jnp.bfloat16
@@ -276,15 +316,7 @@ def test_is_supported_by_flash_attention_v2():
 
 
 def test_native_folds2_vmem_budget_leaves_compiler_headroom():
-    from vllm_torchtpu.kernels.flash_attention.v2.config import (
-        BF16_BYTES,
-        EXPLICIT_VMEM_BYTES,
-        KV_ROWS,
-        KV_STREAMS,
-        NATIVE_FOLDS2_VMEM_MARGIN_BYTES,
-        IOPlan,
-    )
-
+    # Verifies IOPlan slot arithmetic under the reduced folds == 2 VMEM budget.
     plan = IOPlan.create(
         8192,
         16,
