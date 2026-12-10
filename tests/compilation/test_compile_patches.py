@@ -226,7 +226,7 @@ class TestCompilePrefixIsolation:
         warnings = [text for level, text in logged if level == "warning"]
         assert len(warnings) == 1
         assert self._fallback(_Wrapped, 1) in warnings[0]
-        assert "self.prefix" in warnings[0]
+        assert "Set self.prefix on the module for a stable cache name" in warnings[0]
 
     def test_fallback_names_repeat_after_a_restart(self, install):
         runs = []
