@@ -75,5 +75,8 @@ def test_prefill_gate_op_matches_served_torch_code(tokens):
             "max_steps": int(steps.max()),
         }
     print("PLEPF-TORCH " + json.dumps(rec), flush=True)
-    assert rec["gated"]["rows_differing"] < 0.3 and rec["gated"]["max_steps"] <= 32
-    assert rec["normed"]["max_steps"] <= 4
+    # Measured on tpu7x (torch_tpu 0.2.0, libtpu 0.0.50): gated 8e-5 of rows,
+    # normed 1.3% of rows and 3e-5 of elements, at most 2 bf16 steps.
+    assert rec["gated"]["rows_differing"] < 0.01 and rec["gated"]["max_steps"] <= 2
+    assert rec["normed"]["elements_differing"] < 0.001
+    assert rec["normed"]["max_steps"] <= 2

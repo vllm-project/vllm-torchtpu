@@ -65,7 +65,12 @@ def build_decode_op():
 @functools.cache
 def build_prefill_gate_op(eps: float, tm: int):
     """VLLM_TPU_PLE_PREFILL_GATE: (gated, normed) of (hidden, key, value, weights)."""
-    fn = functools.partial(ple_gate, eps=eps, tm=tm)
+
+    def fn(
+        hidden: jax.Array, key: jax.Array, value: jax.Array, weights: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return ple_gate(hidden, key, value, weights, eps=eps, tm=tm)
+
     op = pallas.jax_op(f"qwen4_exp::ple_prefill_gate_t{tm}", fn)
 
     @op.register_fake
