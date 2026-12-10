@@ -704,18 +704,20 @@ def ring_words(
     """The words after a W0 ring step's verify (P6): depth 0 where the request
     folded or is not a live row, else d + r + 1 (the step appended its log's r
     rows and position 0's row), from the pre-step word ``pre`` = (d << 2) | r;
-    the verify's read offsets ``offsets`` in the low two bits."""
-    d = torch.bitwise_right_shift(pre, 2)
-    r = torch.bitwise_and(pre, 3)
+    the verify's read offsets ``offsets`` in the low two bits. Words are not
+    negative, so the shifts are written as exact divisions and products by 4,
+    elementwise ops the read-offset programs already lower."""
+    d = torch.div(pre, 4, rounding_mode="floor")
+    r = pre - 4 * d
     depth = torch.where((fold != 0) | ~valid, 0, d + r + 1).to(pre.dtype)
-    return torch.bitwise_or(torch.bitwise_left_shift(depth, 2), offsets.to(pre.dtype))
+    return 4 * depth + offsets.to(pre.dtype)
 
 
 def ring_range(pre: torch.Tensor, c: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     """int32[1]: live rows whose pre-step depth is outside [c, 4c] for their
     host counter c (P8): a depth lost or left behind by any site that writes
     the word. 0 on every correct step."""
-    d = torch.bitwise_right_shift(pre, 2)
+    d = torch.div(pre, 4, rounding_mode="floor")
     c = c.to(d.dtype)
     bad = valid & ((d < c) | (d > 4 * c))
     return bad.sum(dtype=torch.int32).reshape(1)
@@ -811,6 +813,8 @@ def fold_words(
     its page of every program GDN layer (``pages`` [Lg, R], every W0 group);
     the other requests' words written back as they were (pad slots' pages are
     the null block, whose word is 0)."""
-    new = torch.where(fold != 0, torch.bitwise_and(word, 3), word)
+    new = torch.where(
+        fold != 0, word - 4 * torch.div(word, 4, rounding_mode="floor"), word
+    )
     idx = pages.reshape(-1).long()
     read_offsets.index_put_((idx,), new.repeat(pages.shape[0]).to(read_offsets.dtype))
