@@ -181,8 +181,8 @@
 /tests/models/olmo35/ @sierraisland @wenxindongwork
 
 # Models: Qwen3.5 MoE
-/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn
-/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn
+/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
+/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
 
 # Models: Qwen4 Experimental
 /src/vllm_torchtpu/models/qwen4_exp/ @kyuyeunk @BirdsOfAFthr
