@@ -30,6 +30,7 @@ import os
 import pickle
 import re
 import shutil
+import socket
 import threading
 import time
 import uuid
@@ -132,6 +133,72 @@ def wait_for_peer_artifact(timeout_s: float, allowed_dirs: set[str] | None = Non
     finally:
         _peer_wait.timeout_s = prev_timeout
         _peer_wait.allowed_dirs = prev_allowed
+
+
+# Model tags whose failed compile the compiling rank publishes next to the
+# artifact, so a rank waiting for that artifact stops at once instead of
+# waiting out TPU_PRECOMPILE_PEER_WAIT_S (q38 W0, runner/w0_step.py). The value
+# is the message a planted failure raises on this rank in place of the backend
+# (a test switch), or None. Every other tag waits as it always has.
+_PUBLISHED_FAILURES: dict[str, str | None] = {}
+# The failure marker sits at the artifact's own path plus this suffix.
+FAILED_SUFFIX = ".compile_failed"
+_FAILURE_CHARS = 4000
+# The failed compile of a published tag this process met last, by tag.
+_compile_failures: dict[str, "CompileFailure"] = {}
+_ignored_markers: set[str] = set()
+
+
+def _this_rank() -> int:
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
+    return int(os.environ.get("LOCAL_RANK", "-1"))
+
+
+@dataclasses.dataclass(frozen=True)
+class CompileFailure:
+    """A failed compile of an artifact of a published tag: this rank's own, or
+    the one the compiling rank published (``peer``), with its class and
+    error. ``path`` is the marker ("" where none was written)."""
+
+    prefix: str
+    key: str
+    rank: int
+    cls: str
+    error: str
+    path: str
+    peer: bool
+
+
+class PeerCompileFailed(RuntimeError):
+    """The rank compiling this artifact published that its compile failed."""
+
+    def __init__(self, failure: CompileFailure):
+        super().__init__(
+            f"rank {failure.rank}'s compile of {failure.prefix} ({failure.key}) "
+            f"failed, published at {failure.path}: {failure.error}"
+        )
+        self.failure = failure
+
+
+def publish_compile_failures(prefix: str, plant: str | None = None) -> None:
+    """Has a failed compile of model tag ``prefix`` published by the rank that
+    ran it, so the ranks waiting for that artifact stop at once with its
+    reason. ``plant``: this rank's compiles of the tag raise it in place of
+    the backend (a test switch)."""
+    _PUBLISHED_FAILURES[prefix] = plant
+
+
+def take_compile_failure(prefixes) -> CompileFailure | None:
+    """The failed compile of one of ``prefixes`` this process met last (its
+    own, or the one a peer published), cleared."""
+    for prefix in prefixes:
+        failure = _compile_failures.pop(prefix, None)
+        if failure is not None:
+            return failure
+    return None
 
 
 def replay_peer_group(
@@ -245,6 +312,19 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PRECOMPILE_PEER_REPLAY",
     "TPU_PRECOMPILE_PEER_WAIT_S",
     "TPU_PRECOMPILE_TRACE_FIRST",
+    # q38 W0 (runner/w0_step.py): host routing, external program selection
+    # (already encoded in the W0 custom-op closure name), dry-run wall bound,
+    # serve-mode markers, fault/failure test switches, and unwalked override.
+    # None of these change any stock compiled executable.
+    "VLLM_TPU_W0",
+    "VLLM_TPU_W0_PROGRAM",
+    "TPU_MK_PROGRAM_ROOT",
+    "VLLM_TPU_W0_DRY_BOUND_MS",
+    "VLLM_TPU_W0_PLANT_COMPILE_FAILURE",
+    "VLLM_TPU_W0_MARKER_DIR",
+    "VLLM_TPU_W0_PLANT_FAULT",
+    "VLLM_TPU_W0_MIN_LIVE",
+    "VLLM_TPU_W0_SERVE_UNWALKED",
     # KV-transfer wiring: transport selector, ports, staging leases, and
     # Stage-3 timeouts/probes. Same reasoning as the Raiden group above.
     # Every registry entry not named here joins the cache key, so omitting
@@ -1058,6 +1138,7 @@ class TpuCompilerAdaptor(CompilerInterface):
     def __init__(self):
         self.cache_dir: str | None = None
         self._disable_cache = False
+        self.prefix = ""
         # compute_tpu_compilation_hash of this run, set by compile_factors, which
         # vLLM calls before compiling. Part of the artifact store key.
         self._tpu_hash: str | None = None
@@ -1076,6 +1157,7 @@ class TpuCompilerAdaptor(CompilerInterface):
     ) -> None:
         self.cache_dir = cache_dir
         self._disable_cache = disable_cache
+        self.prefix = prefix
 
     def compile_factors(self, vllm_config: VllmConfig) -> CompileFactors:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
@@ -1254,8 +1336,13 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
+        # q38 W0 (runner/w0_step.py): name W0 HLO modules by model tag so XLA
+        # dumps can match them with --xla_dump_hlo_module_re=model_w0.
+        backend_kwargs: dict[str, Any] = {}
+        if self.prefix.startswith("model_w0"):
+            backend_kwargs["options"] = {"custom_module_name": self.prefix}
         with torch._guards.tracing(tracing_ctx), code_layout_options(size):
-            compiled_fn = _tpu_backend(graph, example_inputs)
+            compiled_fn = _tpu_backend(graph, example_inputs, **backend_kwargs)
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does
@@ -1345,8 +1432,21 @@ class TpuCompilerAdaptor(CompilerInterface):
         `orig_graph` is the caller's untouched graph, copied again only if a
         fallback recompile is needed.
         """
-        with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
+        if self.prefix in _PUBLISHED_FAILURES:
+            try:
+                plant = _PUBLISHED_FAILURES[self.prefix]
+                if plant is not None:
+                    raise RuntimeError(plant)
+                with executable_reload.track_compilation() as compile_tracker:
+                    compiled_fn, entry = self._run_backend(
+                        graph, example_inputs, size=size
+                    )
+            except Exception as e:
+                self._publish_failure(key, fingerprint, e)
+                raise
+        else:
+            with executable_reload.track_compilation() as compile_tracker:
+                compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1693,6 +1793,8 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         paths = self._peer_paths(key, allowed_dirs=allowed)
         while not paths and time.monotonic() < deadline:
+            if self.prefix in _PUBLISHED_FAILURES:
+                self._raise_if_published(key, fingerprint, allowed_dirs=allowed)
             failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
             if failed is not None:
                 logger.info(
@@ -1721,6 +1823,121 @@ class TpuCompilerAdaptor(CompilerInterface):
                 return compiled_fn, path
             seen_inodes.add(inode)
         return None
+
+    def _publish_failure(
+        self, key: str | None, fingerprint: str | None, e: Exception
+    ) -> None:
+        """Record this rank's failed compile of a published tag and write a
+        peer-visible JSON marker at ``<artifact>.compile_failed`` when caching
+        with a graph fingerprint."""
+        error = f"{type(e).__name__}: {e}"[:_FAILURE_CHARS]
+        rank = _this_rank()
+        path = ""
+        if fingerprint is not None and key is not None and self.cache_dir is not None:
+            path = os.path.join(self.cache_dir, key + FAILED_SUFFIX)
+            marker = {
+                "prefix": self.prefix,
+                "key": key,
+                "class": "compile",
+                "error": error,
+                "fingerprint": fingerprint,
+                "rank": rank,
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "process_start": _PROCESS_START,
+                "written": time.time(),
+            }
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(tmp, "w") as f:
+                    json.dump(marker, f)
+                os.replace(tmp, path)
+                logger.error(
+                    "[TpuCompilerAdaptor] Compile of %s (%s) failed on rank %d; "
+                    "published to the ranks waiting for it at %s: %s",
+                    self.prefix,
+                    key,
+                    rank,
+                    path,
+                    error,
+                )
+            except Exception as w:
+                logger.warning(
+                    "[TpuCompilerAdaptor] Could not publish the failed compile of "
+                    "%s (%s) at %s, its peers wait up to %.0f s: %s",
+                    self.prefix,
+                    key,
+                    path,
+                    envs.TPU_PRECOMPILE_PEER_WAIT_S,
+                    w,
+                )
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                path = ""
+        _compile_failures[self.prefix] = CompileFailure(
+            prefix=self.prefix,
+            key=key or "",
+            rank=rank,
+            cls="compile",
+            error=error,
+            path=path,
+            peer=False,
+        )
+
+    def _raise_if_published(
+        self,
+        key: str,
+        fingerprint: str,
+        allowed_dirs: set[str] | None = None,
+    ) -> None:
+        """Raise ``PeerCompileFailed`` if another rank on this host published a
+        matching compile-failure marker for ``key`` during this process."""
+        for path in self._peer_paths(key + FAILED_SUFFIX, allowed_dirs=allowed_dirs):
+            try:
+                with open(path) as f:
+                    m = json.load(f)
+                written, host, fp = float(m["written"]), m["host"], m["fingerprint"]
+            except Exception:
+                continue  # being replaced, or not a marker: read again next poll
+            why = None
+            if written < _PROCESS_START:
+                why = (
+                    f"written at {written:.0f}, before this process started "
+                    f"({_PROCESS_START:.0f})"
+                )
+            elif host != socket.gethostname():
+                why = f"written on host {host}"
+            elif fp != fingerprint:
+                why = f"for another graph ({fp} vs {fingerprint})"
+            if why is not None:
+                if path not in _ignored_markers:
+                    _ignored_markers.add(path)
+                    logger.warning(
+                        "[TpuCompilerAdaptor] Ignoring failure marker %s: %s",
+                        path,
+                        why,
+                    )
+                continue
+            failure = CompileFailure(
+                prefix=self.prefix,
+                key=key,
+                rank=int(m["rank"]),
+                cls=str(m["class"]),
+                error=str(m["error"]),
+                path=path,
+                peer=True,
+            )
+            _compile_failures[self.prefix] = failure
+            logger.error(
+                "[TpuCompilerAdaptor] Rank %d published its failed compile of %s "
+                "(%s); not waiting for the artifact: %s",
+                failure.rank,
+                self.prefix,
+                key,
+                failure.error,
+            )
+            raise PeerCompileFailed(failure)
 
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:
