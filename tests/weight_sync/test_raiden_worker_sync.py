@@ -564,6 +564,14 @@ def test_raiden_weight_transfer_engine_session_abort_and_ptr_drift_recovery() ->
         ws_inst.h2d.assert_called_once_with()
         engine.finish_weight_update()
 
+        # Invalid parallelism=0 fails before tearing down the existing binding.
+        prev_shutdowns = ws_inst.shutdown.call_count
+        with pytest.raises(ValueError, match="parallelism"):
+            engine.init_transfer_engine(
+                engine.parse_init_info({"job_name": "rollout", "parallelism": 0})
+            )
+        assert ws_inst.shutdown.call_count == prev_shutdowns
+
         engine.shutdown()
         assert not engine.has_incomplete_weight_update
 

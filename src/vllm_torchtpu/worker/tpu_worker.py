@@ -1019,9 +1019,6 @@ class TPUWorker(WorkerBase):
             from vllm_torchtpu.platforms.tpu_platform import (
                 _register_tpu_weight_transfer_engines,
             )
-            from vllm_torchtpu.weight_sync.raiden_worker_sync import (
-                RaidenWeightTransferEngine,
-            )
 
             # Spawned worker processes do not re-run check_and_update_config(),
             # so ensure TPU engines are registered in this process's factory.
@@ -1033,13 +1030,9 @@ class TPUWorker(WorkerBase):
                 wt_device,
                 self.model_runner.get_model(),
             )
-            if not isinstance(engine, RaidenWeightTransferEngine):
-                raise NotImplementedError(
-                    f"Unsupported TPU weight transfer engine "
-                    f"{type(engine).__name__!r}; only RaidenWeightTransferEngine "
-                    "is supported on TPU."
-                )
-            self.weight_transfer_engine = engine
+            self.weight_transfer_engine = self._ensure_raiden_weight_transfer_engine(
+                engine, shutdown_on_error=True
+            )
         # Switch to the serving thread count right after weight loading so
         # profile_run(), initialize_kv_cache(), and capture_model() all trace
         # under the runtime GLOBAL_STATE guard.
@@ -1180,24 +1173,32 @@ class TPUWorker(WorkerBase):
     # Upstream vLLM WeightTransferEngine lifecycle hooks
     # ------------------------------------------------------------------
 
-    def _require_weight_transfer_engine(self) -> "RaidenWeightTransferEngine":
+    @staticmethod
+    def _ensure_raiden_weight_transfer_engine(
+        engine: Any, *, shutdown_on_error: bool = False
+    ) -> "RaidenWeightTransferEngine":
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
             RaidenWeightTransferEngine,
         )
 
-        engine = self.weight_transfer_engine
-        if engine is None:
-            raise RuntimeError(
-                "Weight transfer not configured. "
-                "Please set weight_transfer_config to enable weight transfer."
-            )
         if not isinstance(engine, RaidenWeightTransferEngine):
+            if shutdown_on_error:
+                engine.shutdown()
             raise NotImplementedError(
                 f"Unsupported TPU weight transfer engine "
                 f"{type(engine).__name__!r}; only RaidenWeightTransferEngine "
                 "is supported on TPU."
             )
         return engine
+
+    def _require_weight_transfer_engine(self) -> "RaidenWeightTransferEngine":
+        engine = self.weight_transfer_engine
+        if engine is None:
+            raise RuntimeError(
+                "Weight transfer not configured. "
+                "Please set weight_transfer_config to enable weight transfer."
+            )
+        return self._ensure_raiden_weight_transfer_engine(engine)
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         """Initialize the configured ``WeightTransferEngine`` on this worker."""

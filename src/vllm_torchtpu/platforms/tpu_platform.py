@@ -1193,7 +1193,7 @@ class TpuPlatform(Platform):
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts
-        # (deferred import keeps weight_sync/torch out of early platform load).
+        # (deferred import keeps weight_sync out of early platform load).
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
             get_raiden_sync_config,
         )

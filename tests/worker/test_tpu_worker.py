@@ -1417,6 +1417,7 @@ class TestRaidenRLWeightSync:
             pytest.raises(NotImplementedError, match="RaidenWeightTransferEngine"),
         ):
             worker.load_model()
+        other_engine.shutdown.assert_called_once_with()
 
         # Delegators also reject non-Raiden engines instead of failing open.
         worker.weight_transfer_engine = other_engine
@@ -1429,20 +1430,21 @@ class TestRaidenRLWeightSync:
         with pytest.raises(NotImplementedError, match="RaidenWeightTransferEngine"):
             worker.get_weight_transfer_checksums()
 
-    @pytest.mark.parametrize("rank, expected_uuid", [(0, 30), (1, 40)])
+    @pytest.mark.parametrize("rank, expected_uuid", [(0, 50), (1, 60)])
     def test_update_weights_list_indexes_by_dp_offset_and_rank(
         self, rank: int, expected_uuid: int
     ):
         cfg, worker = self._make_raiden_worker(tp_size=2)
         cfg.parallel_config.data_parallel_index = 1
-        cfg.parallel_config.world_size = 2
+        # Distinct from tp_size=2 so indexing by tp_size instead of world_size fails.
+        cfg.parallel_config.world_size = 4
         worker.rank = rank
         fake_sync = MagicMock()
         fake_sync.auto_h2d = False
         worker.weight_transfer_engine._sync = fake_sync
 
         worker.start_weight_update()
-        worker.update_weights([{"uuid": 10}, {"uuid": 20}, {"uuid": 30}, {"uuid": 40}])
+        worker.update_weights([{"uuid": 10 * (i + 1)} for i in range(8)])
         fake_sync.h2d.assert_called_once_with(uuid=expected_uuid)
         worker.finish_weight_update()
 
@@ -1782,11 +1784,13 @@ class TestRaidenRLWeightSync:
             worker.shutdown()
 
         fake_sync.shutdown.assert_called_once()
+        worker.model_runner.close_routed_experts.assert_called_once_with()
         mock_base_shutdown.assert_called_once_with()
         assert worker.weight_transfer_engine is None
         assert worker.has_incomplete_weight_update() is False
 
-        # Shutdown still calls super().shutdown() when engine.shutdown() raises.
+        # Shutdown still calls close_routed_experts() and super().shutdown()
+        # when engine.shutdown() raises.
         _, err_worker = self._make_raiden_worker(tp_size=1)
         err_sync = MagicMock()
         err_sync.shutdown.side_effect = RuntimeError("native close failed")
@@ -1797,6 +1801,7 @@ class TestRaidenRLWeightSync:
             pytest.raises(RuntimeError, match="native close failed"),
         ):
             err_worker.shutdown()
+        err_worker.model_runner.close_routed_experts.assert_called_once_with()
         super_shutdown.assert_called_once_with()
         assert err_worker.weight_transfer_engine is None
 

@@ -912,11 +912,13 @@ class RaidenWeightTransferEngine(
 
         raiden_cfg = get_raiden_sync_config(self.vllm_config)
         if init_info.parallelism is not None:
-            if isinstance(init_info.parallelism, bool) or not isinstance(
-                init_info.parallelism, int
+            if (
+                isinstance(init_info.parallelism, bool)
+                or not isinstance(init_info.parallelism, int)
+                or init_info.parallelism < 1
             ):
                 raise ValueError(
-                    "init_info.parallelism must be an integer, "
+                    "init_info.parallelism must be a positive integer, "
                     f"got {init_info.parallelism!r}."
                 )
             eff_parallelism = init_info.parallelism
