@@ -184,6 +184,26 @@ class TestTpuCompilerCache:
 
         assert division != reciprocal
 
+    def test_tpu_hash_covers_the_few_token_moe_row_cap(self, monkeypatch):
+        """A model rule arms the few-token MoE kernel's row cap at weight load
+        without changing the config, and the fused MoE op is built with that
+        cap, so a program traced under one cap must not be found under
+        another's key."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.layers.core import fused_moe_gmm
+
+        def key(cap):
+            monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", cap)
+            return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            off, armed, other = key(0), key(448), key(256)
+            assert len({off, armed, other}) == 3
+            assert key(448) == armed
+
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
