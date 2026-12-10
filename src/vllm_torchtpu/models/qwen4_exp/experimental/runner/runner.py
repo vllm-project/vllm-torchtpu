@@ -136,6 +136,7 @@ from vllm_torchtpu.runner import (
 )
 from vllm_torchtpu.runner import (
     distributed_sampling,
+    glue_fold,
     greedy_top_tokens,
     hostdiet,
     kvl_inwait,
@@ -1603,6 +1604,11 @@ class Qwen38Runner(TPUModelRunner):
             compute_num_rejected,
         )
 
+        use_glue = shared_envs.VLLM_TPU_GLUE_FOLD  # experimental-env-read: glue fold
+        if use_glue:
+            folded = glue_fold.glue_assemble(self, drafts, next_tokens_per_chunk, state)
+            if folded is not None:
+                return folded
         assert drafts is not None, (
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
@@ -1647,6 +1653,10 @@ class Qwen38Runner(TPUModelRunner):
             )
             if draft_asm is not None:
                 draft_asm.check_tail(src, num_rejected)
+            if use_glue:
+                glue_fold.glue_park_rejected(
+                    self, num_rejected, (nt_chunk, md0.draft_lengths)
+                )
             return (
                 [src],
                 {r: r for r in range(num_reqs)},
@@ -1659,6 +1669,7 @@ class Qwen38Runner(TPUModelRunner):
         num_draft_per_req: dict[int, int] = {}
         req_offset = 0
         padded_req_offset = 0
+        any_trimmed = False
         # Uniform `1+K` source span per request: req position `p` maps to source
         # `[p*(1+K) .. p*(1+K)+K]`, and `req_id_to_index_copy` stores `p` (the
         # index builder multiplies by the stride). All chunks carry their next
@@ -1677,6 +1688,8 @@ class Qwen38Runner(TPUModelRunner):
             scheduled = self._scheduled_draft_counts(
                 req_offset, num_reqs, chunk_padded_num_reqs, md
             )
+            if scheduled is not None:
+                any_trimmed = True
             if md is not None:
                 if scheduled is None:
                     scheduled = fit_rows(md.draft_lengths, chunk_padded_num_reqs)
@@ -1702,6 +1715,16 @@ class Qwen38Runner(TPUModelRunner):
         spec_num_rejected = (
             torch.cat(num_rejected_chunks) if num_rejected_chunks else None
         )
+        if (
+            use_glue
+            and spec_num_rejected is not None
+            and len(num_rejected_chunks) == 1
+            and md0 is not None
+            and not any_trimmed
+        ):
+            glue_fold.glue_park_rejected(
+                self, spec_num_rejected, (next_tokens_per_chunk[0], md0.draft_lengths)
+            )
         if (
             draft_asm is not None
             and len(next_tokens_tpu_chunks) == 1
@@ -3051,14 +3074,23 @@ class Qwen38Runner(TPUModelRunner):
                     )
                 else:
                     postfwd_pending = None
-                    seq_lens, self.position_ids = (
-                        compiled_subtract_num_rejected_tokens(
+                    if shared_envs.VLLM_TPU_GLUE_FOLD:  # experimental-env-read: glue
+                        seq_lens, self.position_ids = glue_fold.glue_subtract(
+                            self,
                             seq_lens,
                             self.position_ids,
                             self._pre_async_results.spec_decode_num_rejected_tokens,
                             *subtract_idx,
                         )
-                    )
+                    else:
+                        seq_lens, self.position_ids = (
+                            compiled_subtract_num_rejected_tokens(
+                                seq_lens,
+                                self.position_ids,
+                                self._pre_async_results.spec_decode_num_rejected_tokens,
+                                *subtract_idx,
+                            )
+                        )
         else:
             postfwd_pending = None
 
@@ -3760,10 +3792,22 @@ class Qwen38Runner(TPUModelRunner):
                         spec_decode_metadata.final_logits_indices,
                         spec_decode_metadata.target_logits_indices,
                     )
+                use_glue = shared_envs.VLLM_TPU_GLUE_FOLD  # experimental-env-read: glue
+                if use_glue and not fuse_extract:
+                    self._glue_pre_md = (
+                        spec_decode_metadata
+                        if self.scheduler_config.async_scheduling
+                        and self._is_async_drafter
+                        and spec_decode_metadata is not None
+                        and target_num_chunks == 1
+                        else None
+                    )
                 input_ids = self._apply_async_token_substitution(
                     self.input_ids, cur_input_indices, pre_next_tokens_indices
                 )
                 self.__dict__.pop("_subst_extract_req", None)
+                if use_glue:
+                    self.__dict__.pop("_glue_pre_md", None)
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
             # rejection sampler's draft_token_ids from the device.
@@ -3782,6 +3826,11 @@ class Qwen38Runner(TPUModelRunner):
                 elif self._pending_substitution is not None:
                     # VLLM_TPU_SUBST_IN_STEP_INPUTS: set from the adapter's
                     # input program below.
+                    pass
+                elif (
+                    shared_envs.VLLM_TPU_GLUE_FOLD  # experimental-env-read: glue fold
+                    and self.__dict__.pop("_glue_pre_done", False)
+                ):
                     pass
                 else:
                     extract_args = (
@@ -4752,9 +4801,20 @@ class Qwen38Runner(TPUModelRunner):
                             else self._fused_row_offsets
                         )
                     else:
-                        read_offsets = self._update_mamba_slot_read_offsets(
-                            mamba_indices, next_tokens, num_reqs
+                        use_glue = (
+                            shared_envs.VLLM_TPU_GLUE_FOLD  # experimental-env-read: gl
                         )
+                        read_offsets = (
+                            glue_fold.glue_post_verify(
+                                self, mamba_indices, next_tokens, num_reqs, md, state
+                            )
+                            if use_glue
+                            else None
+                        )
+                        if read_offsets is None:
+                            read_offsets = self._update_mamba_slot_read_offsets(
+                                mamba_indices, next_tokens, num_reqs
+                            )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus

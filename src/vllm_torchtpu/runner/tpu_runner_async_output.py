@@ -520,6 +520,31 @@ def subtract_num_rejected_tokens(
     return seq_lens, positions
 
 
+def subtract_num_rejected_rows(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Subtracts the rejected counts of the previous verify's padded rows.
+
+    ``subtract_num_rejected_tokens`` on ``compute_num_rejected`` of the rows.
+    ``next_tokens`` ``[rows, K+1]`` and ``num_draft`` ``[rows]`` keep the
+    verify's padded row count, so a compiled form of this function is keyed on
+    request and token buckets only. Rows past the live requests carry counts
+    that no index selects.
+    """
+    return subtract_num_rejected_tokens(
+        seq_lens,
+        positions,
+        compute_num_rejected(next_tokens, num_draft),
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
 def extract_draft_token_ids(
     input_ids: torch.Tensor,
     logits_indices: torch.Tensor,

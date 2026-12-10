@@ -520,6 +520,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_HD_REQVEC",
     "VLLM_TPU_HD_STAGE_CPU",
     "VLLM_TPU_L6_SEED_SPEC",
+    # Async spec integer glue fold (runner/glue_fold.py): selects between the
+    # four folded helper programs and stock ops; no model program changes.
+    "VLLM_TPU_GLUE_FOLD",
+    "VLLM_TPU_GLUE_FOLD_CHECK",
     "VLLM_TPU_PEER_REPLAY_CLAIMS",
     "VLLM_TPU_PEER_REPLAY_GROUPS",
     "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK",
