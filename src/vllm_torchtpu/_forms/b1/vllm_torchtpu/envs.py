@@ -478,6 +478,7 @@ if TYPE_CHECKING:
     VLLM_TPU_WEIGHT_DIGEST_RANKS: str = ""
     VLLM_TPU_HOST_COPY_CHECK: bool = False
     VLLM_TPU_HOST_PHASES: int = 0
+    VLLM_TPU_ENVS_FREEZE: bool = False
     VLLM_TPU_HOST_SWITCH_US: int = 0
     VLLM_TPU_HOST_AB_PERIOD_MS: int = 0
     VLLM_TPU_HOSTADMIT_PROBE: str = ""
@@ -3260,6 +3261,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log each rank's per-step host time by runner phase every N steps
     # (0 = off); runner/host_phases.py.
     "VLLM_TPU_HOST_PHASES": env_nonnegative_int("VLLM_TPU_HOST_PHASES", 0),
+    # Each knob's value is read once when the worker finishes its warm-up (and
+    # when the engine core finishes __init__) and kept as a module attribute, so
+    # a read in the serving loop is an attribute lookup instead of an
+    # os.environ read and parse (freeze_envs). os.environ changes after that
+    # point are not seen. 0 (default) = every read goes to os.environ.
+    "VLLM_TPU_ENVS_FREEZE": env_bool("VLLM_TPU_ENVS_FREEZE", default=False),
     # q38 SV-KNOB GIL-SW (core/host_knobs.py): the interpreter's thread switch
     # interval in microseconds for the engine core and the workers (0 = off;
     # 1..100000), and its in-process A/B windows in ms (0 = off; must divide
@@ -3673,6 +3680,26 @@ def __getattr__(name: str) -> Any:
     if name in environment_variables:
         return environment_variables[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def freeze_envs() -> tuple[int, int]:
+    """Keeps every knob's current value as a module attribute (VLLM_TPU_ENVS_FREEZE).
+
+    A module attribute shadows the module ``__getattr__``, so later reads skip
+    os.environ. A knob whose parser raises on the current value stays lazy and
+    raises where it is read, as without the freeze. Returns (frozen, left lazy).
+    """
+    mod = sys.modules[__name__]
+    frozen = lazy = 0
+    for name, read in environment_variables.items():
+        try:
+            value = read()
+        except Exception:
+            lazy += 1
+            continue
+        setattr(mod, name, value)
+        frozen += 1
+    return frozen, lazy
 
 
 def enable_envs_cache() -> None:

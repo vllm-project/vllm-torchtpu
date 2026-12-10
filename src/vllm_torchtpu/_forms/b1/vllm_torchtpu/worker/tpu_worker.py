@@ -853,6 +853,9 @@ class TPUWorker(WorkerBase):
             from vllm_torchtpu.worker import cpu_pinning
 
             cpu_pinning.apply(self.rank, self.local_rank)
+        from vllm_torchtpu.core import envs_freeze
+
+        envs_freeze.freeze(f"worker rank {self.rank}")
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

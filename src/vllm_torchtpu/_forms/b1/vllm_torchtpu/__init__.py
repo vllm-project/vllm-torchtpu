@@ -732,6 +732,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu.core.host_knobs import patch_engine_core_for_host_knobs
 
     patch_engine_core_for_host_knobs()
+    from vllm_torchtpu.core.envs_freeze import patch_engine_core as patch_engine_core_envs_freeze
+
+    patch_engine_core_envs_freeze()
 
     from vllm.v1.engine.core import EngineCoreProc
 
