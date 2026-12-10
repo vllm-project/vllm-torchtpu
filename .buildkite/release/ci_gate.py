@@ -24,9 +24,9 @@ vouches for a release, checked in this order:
    nightly unit-test step passed on v7x in that build, and the newest
    buildkite/vllm-torchtpu-performance status is success with a heavy perf
    step passed on v7x in that build. The nightly aggregator
-   (vllm-torchtpu-nightly) triggers exactly these two builds, so its runs
-   count through them; its own status is not trusted on its own, since it
-   checks no steps.
+   (vllm-torchtpu-nightly, main only) triggers exactly these two builds, so
+   its runs count through them for a commit of main; its own status is not
+   trusted on its own, since it checks no steps.
 2. The newest buildkite/vllm-torchtpu-ci status is success with both a nightly
    unit-test step and a heavy perf step passed on v7x in that build (the
    pipeline those two split from).
@@ -155,13 +155,13 @@ def check(sha, all_statuses):
     if reason.startswith(f"no {CONTEXT} build"):
         reason = (
             f"no {CONTEXT} build of {sha}. Run a full build first: "
-            "vllm-torchtpu-nightly (or vllm-torchtpu-functional and "
-            "vllm-torchtpu-performance), or vllm-torchtpu-ci with NIGHTLY=1, "
-            "on this commit."
+            "vllm-torchtpu-functional and vllm-torchtpu-performance, or "
+            "vllm-torchtpu-ci with NIGHTLY=1 and no CI_SUITE, on this commit."
         )
     elif "didn't pass on v7x" in reason:
         reason += (
-            " Run it again with NIGHTLY=1 so the release is tested by the full suite."
+            " Run it again with NIGHTLY=1 and no CI_SUITE, so the release is"
+            " tested by the full suite."
         )
     return None, " ".join([*reasons, reason])
 

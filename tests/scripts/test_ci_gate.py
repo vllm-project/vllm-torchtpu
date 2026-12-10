@@ -80,7 +80,10 @@ class TestCiGate(unittest.TestCase):
         for names, missing in (
             ([HEAVY], ci_gate.UNIT_TESTS),
             ([UNIT], ci_gate.HEAVY_PERF),
-            (["v7x-integration-nightly-dsv4-offload-correctness"], ci_gate.UNIT_TESTS),
+            (
+                ["v7x-integration-nightly-dsv4-offload-correctness"],
+                f"{ci_gate.UNIT_TESTS} and {ci_gate.HEAVY_PERF}",
+            ),
             (["v7x-perf-slash-eval-general-suite", UNIT], ci_gate.HEAVY_PERF),
         ):
             with self.subTest(names=names):
@@ -89,8 +92,8 @@ class TestCiGate(unittest.TestCase):
                 ]
                 url, reason = ci_gate.check(SHA, statuses)
                 self.assertIsNone(url)
-                self.assertIn(f"but {missing}", reason)
-                self.assertIn("Run it again with NIGHTLY=1", reason)
+                self.assertIn(f"but {missing} didn't pass", reason)
+                self.assertIn("Run it again with NIGHTLY=1 and no CI_SUITE", reason)
 
     def test_neither_kind_lists_both(self) -> None:
         statuses = [build(10, "success"), step(10, "unit-tests-cpu-pr", "success")]
@@ -335,17 +338,27 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
 
 
 def _status_name(label):
-    """A step label as Buildkite names its GitHub status: lowercase, "/" as
-    "slash", "." as "dot", other runs of punctuation as one "-". Checked
-    against real vllm-torchtpu-ci statuses, e.g. "Perf: Nightly Qwen3.5-397B
-    1P1D P/D benchmark" posts v7x-perf-nightly-qwen3-dot-5-397b-1p1d-p-slash-d-
-    benchmark."""
-    name = label.lower().replace("/", " slash ").replace(".", " dot ")
+    """A stamped step label as Buildkite names its GitHub status: its first 50
+    characters, lowercase, "/" as "slash", "." as "dot", other runs of
+    punctuation as one "-". Checked against real vllm-torchtpu-ci statuses:
+    "v7x Perf: Nightly Qwen3.5-397B 1P1D P/D benchmark" posts
+    v7x-perf-nightly-qwen3-dot-5-397b-1p1d-p-slash-d-benchmark, and
+    "v7x Integration: Nightly dsv4-pd-disagg-correctness" posts
+    v7x-integration-nightly-dsv4-pd-disagg-correctnes."""
+    name = label[:50].lower().replace("/", " slash ").replace(".", " dot ")
     return re.sub(r"[^a-z0-9]+", "-", name).strip("-")
 
 
 def _leaf_steps(path):
-    pending = list(yaml.safe_load((_REPO / path).read_text())["steps"])
+    """The steps of a pipeline file, stamped for VERIFIED_TPU_GENERATION as
+    bootstrap.py uploads them."""
+    if "tpu_generations" not in sys.modules:
+        unittest.addModuleCleanup(sys.modules.pop, "tpu_generations", None)
+    with mock.patch.object(sys, "path", [str(_BUILDKITE / "scripts"), *sys.path]):
+        gens = importlib.import_module("tpu_generations")
+    steps = yaml.safe_load((_REPO / path).read_text())["steps"]
+    gens.stamp_tpu_generation(steps, gens.VERIFIED_TPU_GENERATION)
+    pending = list(steps)
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
@@ -356,12 +369,12 @@ def _leaf_steps(path):
 
 class TestStepNamesFromPipelines(unittest.TestCase):
     """The gate's step matching agrees with the labels in the pipeline files,
-    as bootstrap.py stamps them for v7x (tpu_generations.label_prefix), so
+    as bootstrap.py stamps them (tpu_generations.stamp_tpu_generation), so
     renaming a step there fails here rather than changing the gate silently."""
 
     def _kinds(self, path):
         for item in _leaf_steps(path):
-            yield item, ci_gate.step_kind(_status_name("v7x " + item["label"]))
+            yield item, ci_gate.step_kind(_status_name(item["label"]))
 
     def test_nightly_unit_test_steps_count_and_pr_ones_dont(self) -> None:
         nightly = 0
