@@ -357,3 +357,31 @@ def test_tpu_schedule_exact_chunk_boundary_matches_closed_form():
     )
     expected_v = np.broadcast_to(last_v_pattern, (num_seqs, head_dim))
     np.testing.assert_array_equal(written_v, expected_v)
+
+
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_decode_only_emits_no_mixed_stage(kv_layout: configs.KVLayout):
+    """decode_only drops the MIXED kernel and its schedule, keeps DECODE as is."""
+    inputs = _make_dummy_inputs(kv_layout=kv_layout)
+
+    def pallas_calls(**kwargs):
+        with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
+            closed = jax.make_jaxpr(
+                functools.partial(
+                    wrapper.ragged_paged_attention, kv_layout=kv_layout, **kwargs
+                )
+            )(*inputs)
+        return _find_pallas_eqns(closed.jaxpr)
+
+    full = pallas_calls()
+    decode_only = pallas_calls(decode_only=True)
+
+    def names(eqns):
+        return [e.params.get("name", "") for e in eqns]
+
+    assert [n[:5] for n in names(full) if n.startswith("RPA")] == ["RPAd-", "RPAm-"]
+    assert [n[:5] for n in names(decode_only) if n.startswith("RPA")] == ["RPAd-"]
+    assert names(decode_only).count("rpa_metadata_schedule") == 1
+    full_decode = next(e for e in full if e.params["name"].startswith("RPAd-"))
+    only_decode = next(e for e in decode_only if e.params["name"].startswith("RPAd-"))
+    assert str(full_decode.params["jaxpr"]) == str(only_decode.params["jaxpr"])
