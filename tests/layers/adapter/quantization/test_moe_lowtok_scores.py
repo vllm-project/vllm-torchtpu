@@ -609,6 +609,8 @@ def test_in_op_row_cap_dispatches_copy_aware_lowtok_or_fused_moe_func(
 ):
     monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 64)
     monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", "sort")
+    # The kwargs below expect bf16 routing weights, whatever the shell sets.
+    monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "0")
     monkeypatch.setattr(scores, "moe_lowtok", Mock(return_value="lowtok_copies"))
     monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm_copies"))
     x = jnp.zeros((rows, 8), dtype=jnp.bfloat16)
