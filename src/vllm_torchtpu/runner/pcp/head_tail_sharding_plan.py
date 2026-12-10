@@ -396,7 +396,8 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
 
     def _rep_window_size(self, target_num_reqs: int) -> int:
         """Decode window rows: `min(target_num_reqs, max_num_seqs)` rounded up
-        to a multiple of `dcp_size` (`streamindex_topk_dcp` requires it).
+        to a multiple of `dcp_size` (`streamindex_topk_dcp` requires it when
+        `a2a_merge` is true).
 
         `target_num_reqs` is the local request bucket, where a split prefill
         counts as two requests; decodes are not split, so a step holds at most
