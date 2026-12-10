@@ -202,6 +202,9 @@ def test_pick_rows_take_whole_large_tiles():
     assert msa_dcp._pick_rows(768, True, 1024, t) == {}  # fold slots would not divide
     assert msa_dcp._pick_rows(1024, False, 1024, t) == {}  # token-major scores
     assert msa_dcp._pick_rows(1024, True, 4096, t) == {}  # buffers past the VMEM budget
-    # Only steps past the measured bucket boundary take whole tiles.
-    assert msa_dcp._pick_rows(1024, True, 1024, 6144) == {}
-    assert msa_dcp._pick_rows(1024, True, 1024, 4096) == {}
+    # Only steps past the measured bucket boundary take whole tiles, except
+    # the dense pick's 1024-row tiles.
+    assert msa_dcp._pick_rows(512, True, 1024, 6144) == {}
+    assert msa_dcp._pick_rows(1024, True, 1024, 6144) == {"block_rows": 1024}
+    assert msa_dcp._pick_rows(1024, True, 1024, 1024) == {"block_rows": 1024}
+    assert msa_dcp._pick_rows(1024, True, 1000, 1024) == {}  # no streamed pick

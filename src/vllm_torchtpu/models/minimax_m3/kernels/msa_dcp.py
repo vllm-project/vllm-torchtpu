@@ -1535,7 +1535,9 @@ def _class_picks(
 # which has no per-pick reductions.
 _MAX_PICK_ROWS = 1024
 # Steps of more tokens than this take the whole-tile row blocks: measured at
-# 8192-token steps only, so smaller prefill buckets keep the default blocks.
+# 8192-token steps only, so smaller prefill buckets keep the default blocks,
+# except `_DENSE_ROWS`-row tiles (`_candidates_kernel_dense`), whole at every
+# bucket.
 _WHOLE_TILE_PICK_MIN_TOKENS = 6144
 
 
@@ -1548,11 +1550,19 @@ def _pick_rows(
     than `_WHOLE_TILE_PICK_MIN_TOKENS` tokens, when the tile is a multiple
     of the default block whose fold slots (`_candidates_kernel_t`) divide
     the default block's and the streamed pick's two f32 column buffers fit
-    in half its VMEM limit; else the default."""
+    in half its VMEM limit; else the default.
+
+    `_DENSE_ROWS`-row tiles over whole `_FOLD_SLOTS`-column steps are whole
+    at every step: a prefill class's live tiles then stream into
+    `_candidates_kernel_dense` (`local_candidates` decides that; a class of
+    one tile would pick unstreamed, still correct)."""
     default = msa_select.DEFAULT_BLOCK_ROWS
     whole = (
         transposed
-        and num_tokens > _WHOLE_TILE_PICK_MIN_TOKENS
+        and (
+            num_tokens > _WHOLE_TILE_PICK_MIN_TOKENS
+            or (block_q == _DENSE_ROWS and num_cols % _FOLD_SLOTS == 0)
+        )
         and default < block_q <= _MAX_PICK_ROWS
         and block_q % default == 0
         and (_FOLD_SLOTS * default) % block_q == 0
