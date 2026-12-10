@@ -31,6 +31,7 @@ from vllm.config import (
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.utils import WeightsMapper
 
+import vllm_torchtpu.models.vllm.deepseek_v4.attention as dsv4_attention_mod
 import vllm_torchtpu.models.vllm.deepseek_v4.model as model_mod
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_attention_op import (  # noqa: E501
     VllmDeepseekSparseSWABackend,
@@ -402,3 +403,54 @@ def test_mla_attention_rope_wrappers_gather_positions():
     assert torch.equal(q_calls[0], expected)
     assert torch.equal(kv_calls[0], expected)
     assert torch.equal(o_calls[0], expected)
+
+
+def test_mla_attention_rope_and_o_proj_op_builders_and_fakes(monkeypatch):
+    """qnorm_rope_op, kv_rope_op, and o_proj_op register 2/2/4-arg specs and fakes."""
+
+    class _FakeJaxOp:
+        def __init__(self, name, fn, **kwargs):
+            self.name, self.fn, self.kwargs = name, fn, kwargs
+            self.fake = None
+
+        def register_fake(self, fake):
+            self.fake = fake
+
+    monkeypatch.setattr(dsv4_attention_mod, "_pallas_op_cache", {})
+    monkeypatch.setattr(dsv4_attention_mod.pallas, "jax_op", _FakeJaxOp)
+    monkeypatch.setattr(dsv4_attention_mod, "get_pallas_op_mesh", lambda: None)
+
+    attn = VllmDeepseekV4MLAAttention.__new__(VllmDeepseekV4MLAAttention)
+    nn.Module.__init__(attn)
+    attn.prefix = "model.layers.0.self_attn"
+    attn.eps = 1e-6
+    attn.n_local_heads = 8
+    attn.n_local_groups = 1
+    attn.head_dim = 128
+    object.__setattr__(attn, "mla_attn", attn)
+    attn.wo_a = SimpleNamespace(
+        weight=torch.zeros((1, 1), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(1),
+    )
+    attn.rotary_emb = SimpleNamespace(rotary_dim=64)
+
+    q_op = attn.qnorm_rope_op
+    kv_op = attn.kv_rope_op
+    o_op = attn.o_proj_op
+
+    assert len(q_op.kwargs["input_partition_specs"]) == 2
+    assert len(kv_op.kwargs["input_partition_specs"]) == 2
+    assert len(o_op.kwargs["input_partition_specs"]) == 4
+
+    q = torch.empty(4, 8, 128, dtype=torch.bfloat16)
+    kv = torch.empty(4, 128, dtype=torch.bfloat16)
+    cos_sin = torch.empty(4, 64, dtype=torch.float32)
+    wo_a = torch.empty(1024, 32, dtype=torch.float8_e4m3fn)
+    wo_a_scale = torch.empty(32, dtype=torch.float32)
+
+    q_out = q_op.fake(q, cos_sin)
+    assert q_out.shape == q.shape and q_out.dtype == q.dtype
+    kv_out = kv_op.fake(kv, cos_sin)
+    assert kv_out.shape == kv.shape and kv_out.dtype == kv.dtype
+    o_out = o_op.fake(q, cos_sin, wo_a, wo_a_scale)
+    assert o_out.shape == (4, 32) and o_out.dtype == q.dtype

@@ -194,7 +194,7 @@ class VllmDeepseekV4MLAAttention(
             torch.cuda.Event = orig_cuda_event
 
         # Keep the precomputed table until DeepseekV4ScalingRotaryEmbedding
-        # gains an in-graph spec; the Pallas ops now read per-token cos_sin.
+        # gains an in-graph spec; the Pallas ops read per-token cos_sin.
         rope_in_graph.require_cos_sin_table(self.rotary_emb)
         rope_in_graph.require_cos_sin_table(self.indexer_rotary_emb)
 

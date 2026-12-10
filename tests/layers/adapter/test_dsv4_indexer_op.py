@@ -21,6 +21,7 @@ import pytest
 import torch
 from jax import export
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+from jax.sharding import PartitionSpec as P
 from vllm.config import DeviceConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -143,7 +144,7 @@ def test_knob_turns_the_static_pass_off_but_never_on(monkeypatch):
 
 class _FakeJaxOp:
     def __init__(self, name, fn, **kwargs):
-        self.name, self.fn = name, fn
+        self.name, self.fn, self.kwargs = name, fn, kwargs
 
     def register_fake(self, fn):
         pass
@@ -174,6 +175,9 @@ def test_unchunked_layers_share_one_indexer_op(monkeypatch):
     first = build_first()
     assert build_second() is first
     assert first.fn.keywords["scheduling_group_slot"] is None
+    specs = first.kwargs["input_partition_specs"]
+    assert len(specs) == 8
+    assert specs[1] == P(None, None)
 
 
 def _group_ids(fn):

@@ -448,6 +448,7 @@ def test_q_send_rope_ops_and_their_fakes(monkeypatch):
     assert q.neighbor_mesh_index.tolist() == [3]
     assert q.chiplet_index.tolist() == [1]
     assert q._rope.fn.keywords == {"eps": 1e-6}
+    assert len(q._rope.kwargs["input_partition_specs"]) == 4
     half = NUM_HEADS // 2
     q_half = torch.empty(2, NUM_TOKENS, half * HEAD_DIM)
     qh, neighbor = q._send.fake(q_half, q.neighbor_mesh_index, q.chiplet_index)
