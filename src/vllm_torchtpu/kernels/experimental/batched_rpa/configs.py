@@ -85,7 +85,8 @@ class ModelConfigs:
         sliding_window: Size of the sliding attention window.
         causal: If False, every query attends to all of its sequence's KV
             positions, including later ones in the same step (e.g. DFlash
-            draft blocks).
+            draft blocks). With a sliding window, a query at position q sees
+            keys with |q - k| < sliding_window within [0, kv_len).
     """
 
     num_q_heads: int
@@ -338,7 +339,10 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     (NEW_TOKENS_ONLY), which visits only the blocks of the sequence's new
     tokens (under context parallelism those are global positions, so they
     can span more blocks than the rank-local block table holds), and except
-    under a sliding window, which bounds the blocks of every q block."""
+    under a causal sliding window, which bounds the blocks of every q block.
+    A non-causal window bounds only the first of them: a non-causal q block
+    visits every KV block from its window's start to the sequence's end
+    (schedule.py's get_end_k_idx), so it counts the whole block table."""
     # A sequence without new tokens has no q block (schedule.py's seq_loop),
     # so a call of total_q_tokens tokens has at most that many sequences
     # with one, whatever num_seqs its bucket pads to.
@@ -839,12 +843,13 @@ class RpaConfigs:
                     "Context Parallel does not support sliding window right now"
                 )
 
+        if self.model.sliding_window is not None and self.model.sliding_window <= 0:
+            raise ValueError(
+                f"Expected sliding_window > 0, got {self.model.sliding_window}."
+            )
+
         # Non-causal attention: features whose non-causal semantics are undefined.
         if not self.model.causal:
-            if self.model.sliding_window is not None:
-                raise NotImplementedError(
-                    "Non-causal attention does not support sliding window."
-                )
             if self.serve.cp_group_size is not None:
                 raise NotImplementedError(
                     "Non-causal attention does not support Context Parallel."
