@@ -14,6 +14,7 @@
 """Host-only tests for HybridStateRetention free-queue reordering and
 cross-turn Mamba boundary + partial-tail LRU retention."""
 
+import functools
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -23,21 +24,32 @@ from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
+    get_mamba_prefill_checkpoint_position,
 )
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core import hybrid_retention
 from vllm_torchtpu.core.hybrid_retention import (
+    HybridRetentionMambaManager,
+    HybridRetentionMambaSpec,
     HybridStateRetention,
     _ConvLRUEntry,
+    register_hybrid_retention_mamba_spec,
+    retention_kv_cache_config,
     retention_wanted,
 )
 from vllm_torchtpu.core.scheduler_utils import is_waiting_status
+from vllm_torchtpu.models.qwen3_5.retention import SAFE_TAIL_OFFSET
+
+# Every retention in this file runs with Qwen3.5's safe-tail offset (4).
+_retention = functools.partial(HybridStateRetention, safe_tail_offset=SAFE_TAIL_OFFSET)
 
 BS = 256  # attention / mamba block size
 HB = 128  # hash block size (fine-grained partial hits)
@@ -96,6 +108,8 @@ class FreeQueue:
 
 
 class Pool:
+    num_hash_lookahead_tokens = 0
+
     def __init__(self):
         self.free_block_queue = FreeQueue()
         self.cached = {}  # (hash_idx, gid) -> block
@@ -133,13 +147,19 @@ class Pool:
         return True
 
 
+class _FakeRetentionMambaManager(HybridRetentionMambaManager):
+    """A HybridRetentionMambaManager with only the attributes the retention
+    reads (vLLM's constructor is not run): the type retention requires of the
+    Mamba groups, for tests whose pool and hits are stand-ins."""
+
+    def __init__(self, **attrs):
+        self.retention = None
+        self.drop_eagle_checkpoint_block = False
+        self.__dict__.update(attrs)
+
+
 def _mamba_manager(**attrs):
-    """Mamba manager stand-in with the two methods the retention hooks wrap."""
-    return SimpleNamespace(
-        _cache_partial_tail_block=lambda request, num_tokens, *args, **kwargs: None,
-        allocate_new_blocks=lambda request_id, num_tokens, num_tokens_main_model: [],
-        **attrs,
-    )
+    return _FakeRetentionMambaManager(**attrs)
 
 
 def _no_blocks_needed(**kwargs):
@@ -181,7 +201,14 @@ class FakeAttnManager:
     pass
 
 
-def _setup(prompt=1000, osl=600, mamba=True, max_conversations=None, bs=BS):
+def _setup(
+    prompt=1000,
+    osl=600,
+    mamba=True,
+    max_conversations=None,
+    bs=BS,
+    max_pinned_blocks=None,
+):
     pool = Pool()
     attn_mgr = SimpleNamespace(block_size=bs, req_to_blocks={}, dcp_world_size=1)
     mamba_mgr = _mamba_manager(block_size=bs, req_to_blocks={}, dcp_world_size=1)
@@ -195,6 +222,7 @@ def _setup(prompt=1000, osl=600, mamba=True, max_conversations=None, bs=BS):
         single_type_managers=managers,
         block_pool=pool,
         _cache_hit_alignment_tokens=HB,
+        scheduler_block_size=bs,
         get_num_blocks_to_allocate=_no_blocks_needed,
     )
     kvm = SimpleNamespace(
@@ -218,7 +246,9 @@ def _setup(prompt=1000, osl=600, mamba=True, max_conversations=None, bs=BS):
     pool.cached[(prompt // HB - 1, 1)] = state
     other = Block(200, block_hash=("x", 0))  # someone else's cached block
     pool.free_block_queue.q = [state, other]  # state is OLD (freed at prefill end)
-    ret = HybridStateRetention(kvm, max_conversations=max_conversations)
+    ret = _retention(
+        kvm, max_conversations=max_conversations, max_pinned_blocks=max_pinned_blocks
+    )
     return ret, pool, req, attn, state, other
 
 
@@ -238,7 +268,7 @@ def test_spec_groups_are_found_by_type_not_by_name():
     assert r.enabled and r.mamba_groups
     groups = r.coordinator.attention_groups
     groups[1] = groups[1]._replace(spec=lookalike())
-    assert not HybridStateRetention(r.kvm).enabled
+    assert not _retention(r.kvm).enabled
 
 
 def test_pin_then_release_puts_state_after_attention_and_demotes_output():
@@ -527,62 +557,6 @@ def test_compact_prior_turn_retains_full_block_and_frees_partial_tail():
     assert r.num_pinned_blocks() == 2
 
 
-def test_mamba_manager_cache_partial_tail_hook_with_safe_tail_offset():
-    pool = Pool()
-    attn_mgr = SimpleNamespace(block_size=640, req_to_blocks={}, dcp_world_size=1)
-    partial_blk = Block(701, block_hash=("p", 2688 // HB - 1))
-
-    class HookableMambaMgr:
-        def __init__(self):
-            self.block_size = 640
-            self.dcp_world_size = 1
-            self.req_to_blocks = {"r_safe": [Block(700)] * 4 + [partial_blk]}
-            self._partial_hit_reqs = {}
-
-        def _cache_partial_tail_block(self, request, num_tokens):
-            latest = (request.num_prompt_tokens // HB) * HB
-            if num_tokens != latest:
-                return None
-            self._partial_hit_reqs[request.request_id] = (4, partial_blk)
-            return ("hash", num_tokens)
-
-        def allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model):
-            return []
-
-    mamba_mgr = HookableMambaMgr()
-    groups = [
-        SpecGroup(_attn_spec(), [0], FakeAttnManager, False),
-        SpecGroup(_mamba_spec(), [1], FakeMambaManager, False),
-    ]
-    coord = SimpleNamespace(
-        attention_groups=groups,
-        single_type_managers=[attn_mgr, mamba_mgr],
-        block_pool=pool,
-        _cache_hit_alignment_tokens=HB,
-        get_num_blocks_to_allocate=_no_blocks_needed,
-    )
-    kvm = SimpleNamespace(
-        coordinator=coord, enable_caching=True, allocate_slots=_never_allocates
-    )
-    r = HybridStateRetention(kvm)
-    assert r.enabled
-
-    # prompt=2817 (2817 % 128 == 1 < 4) -> safe fine boundary is 2688, tainted
-    # boundary is 2816.
-    req = SimpleNamespace(
-        request_id="r_safe",
-        num_prompt_tokens=2817,
-        num_tokens=2817,
-        num_computed_tokens=2688,
-        block_hashes=list(range(2817 // HB)),
-    )
-    assert mamba_mgr._cache_partial_tail_block(req, 2688) == ("hash", 2688)
-    assert req.num_prompt_tokens == 2817  # restored after hook
-    assert r._tracked_blocks["r_safe"][(1, 2688)] == (partial_blk, 2688)
-    # Tainted 2816 boundary is ignored and does not overwrite 2688.
-    assert mamba_mgr._cache_partial_tail_block(req, 2816) is None
-
-
 # ---------------------------------------------------------------- fork
 # candidate and fork key decisions use cache state only, never the request id.
 
@@ -702,6 +676,7 @@ def test_fork_candidate_off_without_smart_fork():
 
 class _GuardPool:
     num_gpu_blocks = 8000
+    num_hash_lookahead_tokens = 0
 
     def __init__(self, free: int):
         self.free = free
@@ -725,7 +700,7 @@ class _GuardPool:
 
 
 class _GuardKVM:
-    """KVCacheManager stand-in with vLLM 0.33's two allocate_slots refusals."""
+    """KVCacheManager stand-in with vLLM's two allocate_slots refusals."""
 
     def __init__(self, free: int, need: int):
         self.pool = _GuardPool(free)
@@ -739,6 +714,7 @@ class _GuardKVM:
             attention_groups=groups,
             single_type_managers=[SimpleNamespace(block_size=640), self.mamba_mgr],
             block_pool=self.pool,
+            scheduler_block_size=640,
             get_num_blocks_to_allocate=self._need,
         )
         self.enable_caching = True
@@ -774,7 +750,7 @@ class _GuardKVM:
 
 def _guarded(free: int, need: int, n_convs: int = 10, blocks_per_conv: int = 5):
     kvm = _GuardKVM(free, need)
-    ret = HybridStateRetention(kvm, max_conversations=256)
+    ret = _retention(kvm, max_conversations=256)
     assert ret.enabled
     for i in range(n_convs):
         blocks = [
@@ -870,7 +846,7 @@ def test_retention_is_for_a_kv_producer():
 
 
 def test_default_bounds():
-    ret = HybridStateRetention(SimpleNamespace(enable_caching=False, coordinator=None))
+    ret = _retention(SimpleNamespace(enable_caching=False, coordinator=None))
     assert (ret.max_conversations, ret.max_pinned_blocks) == (96, 360)
     assert (ret.smart_fork, ret.safe_tail_offset) == (True, 4)
     assert ret._get_keep_prior_turns() == 1
@@ -882,23 +858,6 @@ def test_only_waiting_and_preempted_requests_are_waiting():
     assert waiting == {RequestStatus.WAITING, RequestStatus.PREEMPTED}
 
 
-def test_partial_tail_hook_passes_vllm_arguments_through():
-    """vLLM 0.33's MambaManager._cache_partial_tail_block takes the retention
-    interval as a third argument; the retention hook must pass it on."""
-    kvm = _GuardKVM(free=100, need=1)
-    seen = []
-
-    def cache_partial(request, num_tokens, retention_interval):
-        seen.append((num_tokens, retention_interval))
-
-    kvm.mamba_mgr._cache_partial_tail_block = cache_partial
-    ret = HybridStateRetention(kvm)
-    assert ret.enabled
-    req = SimpleNamespace(request_id="r", num_prompt_tokens=1000)
-    kvm.mamba_mgr._cache_partial_tail_block(req, 896, 0)
-    assert seen == [(896, 0)]
-
-
 _HOOK_TARGETS = [
     ("pool", "get_new_blocks", "BlockPool.get_new_blocks"),
     ("pool", "reset_prefix_cache", "BlockPool.reset_prefix_cache"),
@@ -908,12 +867,6 @@ _HOOK_TARGETS = [
         "KVCacheCoordinator.get_num_blocks_to_allocate",
     ),
     ("kvm", "allocate_slots", "KVCacheManager.allocate_slots"),
-    (
-        "mamba_mgr",
-        "_cache_partial_tail_block",
-        "MambaManager (group 1)._cache_partial_tail_block",
-    ),
-    ("mamba_mgr", "allocate_new_blocks", "MambaManager (group 1).allocate_new_blocks"),
 ]
 
 
@@ -934,11 +887,10 @@ def test_missing_vllm_method_turns_retention_off_with_a_warning(
         "pool": kvm.pool,
         "coordinator": kvm.coordinator,
         "kvm": kvm,
-        "mamba_mgr": kvm.mamba_mgr,
     }
     setattr(owners[owner], missing, None)
     before = {(key, name): getattr(owners[key], name) for key, name, _ in _HOOK_TARGETS}
-    ret = HybridStateRetention(kvm, max_conversations=256)
+    ret = _retention(kvm, max_conversations=256)
     assert not ret.enabled
     assert len(warnings) == 1 and named in warnings[0]
     # Nothing is installed: every target keeps what it had, no guard or hook
@@ -947,7 +899,63 @@ def test_missing_vllm_method_turns_retention_off_with_a_warning(
         assert getattr(owners[key], name) == value, name
     for obj in owners.values():
         assert not getattr(obj, "_hybrid_retention_guarded", False)
-        assert not getattr(obj, "_hybrid_retention_hooked", False)
+    assert kvm.mamba_mgr.retention is None
+
+
+def test_a_stock_mamba_manager_turns_retention_off_with_a_warning(monkeypatch):
+    """Without HybridRetentionMambaManager on a Mamba group nothing records the
+    partial-tail blocks, so retention stays off and installs nothing."""
+    warnings = []
+    monkeypatch.setattr(
+        hybrid_retention.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+    kvm = _GuardKVM(free=100, need=1)
+    kvm.coordinator.single_type_managers[1] = SimpleNamespace(block_size=640)
+    pool_get = kvm.pool.get_new_blocks
+    ret = _retention(kvm)
+    assert not ret.enabled
+    assert len(warnings) == 1
+    assert "groups 1 do not use HybridRetentionMambaManager" in warnings[0]
+    assert kvm.pool.get_new_blocks == pool_get
+    assert not getattr(kvm.pool, "_hybrid_retention_guarded", False)
+
+
+def test_retention_kv_cache_config_swaps_only_align_mamba_specs():
+    groups = [
+        KVCacheGroupSpec(["full"], _attn_spec()),
+        KVCacheGroupSpec(["mamba"], _mamba_spec()),
+        KVCacheGroupSpec(
+            ["mamba_none"],
+            MambaSpec(block_size=BS, shapes=(1, 1), dtypes=(torch.float32,)),
+        ),
+    ]
+    cfg = KVCacheConfig(num_blocks=10, kv_cache_tensors=[], kv_cache_groups=groups)
+    out = retention_kv_cache_config(cfg)
+    assert [type(g.kv_cache_spec) for g in out.kv_cache_groups] == [
+        FullAttentionSpec,
+        HybridRetentionMambaSpec,
+        MambaSpec,
+    ]
+    # Same fields (the workers' MambaSpec describes the same memory), and the
+    # caller's config is left as it was.
+    retained = out.kv_cache_groups[1].kv_cache_spec
+    assert vars(retained) == vars(groups[1].kv_cache_spec)
+    assert type(cfg.kv_cache_groups[1].kv_cache_spec) is MambaSpec
+    assert out.num_blocks == cfg.num_blocks
+    assert KVCacheSpecRegistry.get_manager_class(retained) is (
+        HybridRetentionMambaManager
+    )
+    assert KVCacheSpecRegistry.get_uniform_type_base_spec(retained) is MambaSpec
+
+
+def test_safe_tail_offset_is_required():
+    """The offset is the model's chat template's, so a caller must name it."""
+    kvm = SimpleNamespace(enable_caching=False, coordinator=None)
+    with pytest.raises(TypeError, match="safe_tail_offset"):
+        HybridStateRetention(kvm)
+    assert HybridStateRetention(kvm, safe_tail_offset=0).safe_tail_offset == 0
 
 
 def test_compacted_prior_turn_is_evicted_before_the_oldest_conversation():
@@ -963,7 +971,16 @@ def test_compacted_prior_turn_is_evicted_before_the_oldest_conversation():
 _REAL_BS = 16
 
 
-def _real_manager(num_blocks: int):
+@pytest.fixture(autouse=True)
+def _retention_spec_registered():
+    """Registers HybridRetentionMambaSpec as TpuPlatform does. vLLM's built-in
+    specs are loaded first: a registration into the empty registry would keep
+    them from ever loading. Registering twice is a no-op."""
+    KVCacheSpecRegistry.get_manager_class(_attn_spec())
+    register_hybrid_retention_mamba_spec()
+
+
+def _real_manager(num_blocks: int, retention: bool = True):
     cfg = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
@@ -973,7 +990,7 @@ def _real_manager(num_blocks: int):
         ],
     )
     return KVCacheManager(
-        cfg,
+        retention_kv_cache_config(cfg) if retention else cfg,
         max_model_len=4096,
         scheduler_block_size=_REAL_BS,
         hash_block_size=_REAL_BS,
@@ -1062,14 +1079,15 @@ def test_retention_on_the_pinned_vllm_kv_cache_manager():
 
     # Without retention the boundary state, released at the first decode step,
     # is the oldest cached free block: the first one pressure evicts.
-    control = _real_manager(48)
+    control = _real_manager(48, retention=False)
+    assert type(control.coordinator.single_type_managers[1]) is MambaManager
     state = _run_turn(control, None, "turn0", prompt, decode_tokens=40)
     victim, _, (_, hit, _) = _evict_one_and_look_up(control, prompt)
     assert victim is state and hit == 0
 
     mgr = _real_manager(48)
     pool = mgr.block_pool
-    ret = HybridStateRetention(mgr)
+    ret = _retention(mgr)
     state = _run_turn(mgr, ret, "turn0", prompt, decode_tokens=40)
     victim, nxt, (blocks, hit, _) = _evict_one_and_look_up(mgr, prompt)
     # The same pressure leaves the pinned state, and the next turn's hit ends
@@ -1078,11 +1096,11 @@ def test_retention_on_the_pinned_vllm_kv_cache_manager():
     assert blocks.blocks[1][-1] is state
     assert state.ref_cnt == 1 and ret.num_pinned_blocks() == 1
     assert [e.blocks for e in ret._conv_lru.values()] == [[state]]
-    # The hooks wrap vLLM's own instances.
+    # vLLM built the Mamba group's manager from the registered spec, and the
+    # guards wrap vLLM's own instances.
     mamba = mgr.coordinator.single_type_managers[1]
+    assert type(mamba) is HybridRetentionMambaManager and mamba.retention is ret
     for owner, name in (
-        (mamba, "_cache_partial_tail_block"),
-        (mamba, "allocate_new_blocks"),
         (pool, "get_new_blocks"),
         (pool, "reset_prefix_cache"),
         (mgr.coordinator, "get_num_blocks_to_allocate"),
@@ -1105,3 +1123,501 @@ def test_retention_on_the_pinned_vllm_kv_cache_manager():
     assert ret.num_pinned_blocks() == 1
     assert mgr.reset_prefix_cache()
     assert ret.num_pinned_blocks() == 0 and not ret._conv_lru
+
+
+# ------------------------------------------- the review's semantics fixes
+
+
+class _Tail(NamedTuple):
+    eff: int
+    fine: int
+    full: int
+    fork: int
+
+
+def _tail(prompt: int, drop: bool, bs: int, hb: int = HB, lookahead: int = 0) -> _Tail:
+    """The checkpoints the retention should use, derived here from vLLM's
+    get_mamba_prefill_checkpoint_position (not from the module under test):
+    the safe prompt drops the last SAFE_TAIL_OFFSET tokens when a longer
+    prompt ends that close above a hash or Mamba block boundary; the hash-block
+    checkpoint is vLLM's own unless that covers a token past the safe prompt."""
+
+    def pos(n: int, unit: int) -> int:
+        return get_mamba_prefill_checkpoint_position(n, unit, drop, lookahead)
+
+    in_window = prompt % hb < SAFE_TAIL_OFFSET or prompt % bs < SAFE_TAIL_OFFSET
+    eff = (
+        prompt - SAFE_TAIL_OFFSET if in_window and prompt > SAFE_TAIL_OFFSET else prompt
+    )
+    raw_fine = pos(prompt, hb)
+    fine = raw_fine if raw_fine <= eff else pos(eff, hb)
+    full = pos(eff, bs)
+    return _Tail(eff, fine, full, full - bs)
+
+
+def test_retention_guard_skips_eviction_that_cannot_cover_the_shortfall():
+    # 200 needed, 100 free, 50 retained: evicting every entry still leaves the
+    # request refused, so nothing is evicted.
+    kvm, ret = _guarded(free=100, need=200)
+    ret.begin_step()
+    assert kvm.allocate_slots(_waiting_req(), 640) is None
+    assert len(ret._conv_lru) == 10 and ret.num_pinned_blocks() == 50
+    assert ret.alloc_none == {**dict.fromkeys(ret.alloc_none, 0), "no_blocks": 1}
+    assert ret.alloc_none_evicted["no_blocks"] == 0
+    # 150 needed: the 50 retained blocks cover the shortfall, so all go.
+    assert kvm.allocate_slots(_waiting_req(), 640) is None
+    kvm.need = 150
+    assert kvm.allocate_slots(_waiting_req(), 640) == "blocks"
+    assert not ret._conv_lru and ret.alloc_none_evicted["no_blocks"] == 10
+
+
+def _running_pin(ret, rid: str, n: int) -> list:
+    blocks = [SimpleNamespace(ref_cnt=1, is_null=False) for _ in range(n)]
+    ret._pinned[rid] = (blocks, 640)
+    return blocks
+
+
+def test_retention_guard_releases_running_pins_before_a_refusal():
+    # No retained entry is left, and the 5 blocks a running request's pin
+    # holds cover the 3 missing: the pin is released instead of a refusal.
+    kvm, ret = _guarded(free=100, need=103, n_convs=0)
+    blocks = _running_pin(ret, "a", 5)
+    ret.begin_step()
+    assert kvm.allocate_slots(_waiting_req(), 640) == "blocks"
+    assert not ret._pinned and "a" in ret._gave_up
+    assert all(b.ref_cnt == 0 for b in blocks)
+    assert ret.alloc_none_evicted["no_blocks"] == 1
+    # Retained entries go before running pins.
+    kvm, ret = _guarded(free=100, need=103, n_convs=1)
+    _running_pin(ret, "a", 5)
+    assert kvm.allocate_slots(_waiting_req(), 640) == "blocks"
+    assert not ret._conv_lru and list(ret._pinned) == ["a"]
+
+
+def test_pool_guard_releases_running_pins():
+    kvm, ret = _guarded(free=100, need=1, n_convs=0)
+    _running_pin(ret, "a", 5)
+    assert ret.num_pinned_blocks() == 5
+    assert len(kvm.pool.get_new_blocks(105)) == 105
+    assert not ret._pinned and ret.num_pinned_blocks() == 0
+
+
+def test_running_pins_count_against_the_cap():
+    # A retained conversation fills the 1-block cap; pinning a running
+    # request's released boundary state evicts it to make room.
+    r, pool, req, attn, state, _ = _setup(max_pinned_blocks=1)
+    old = Block(900, block_hash=("old", 0))
+    old.ref_cnt = 1
+    r._conv_lru[("c", 0)] = _ConvLRUEntry(
+        conv_key=("c", 0),
+        req_id="old",
+        first_hash=None,
+        boundary_idx=0,
+        boundary_hash=None,
+        blocks=[old],
+        hit=128,
+    )
+    r.pin_running([req])
+    assert r._pinned["r"][0] == [state] and state.ref_cnt == 1
+    assert not r._conv_lru and old.ref_cnt == 0
+    assert r.num_pinned_blocks() == 1
+
+
+def test_running_pin_waits_for_room_under_the_cap():
+    # Two running requests, each with a released boundary state, and a
+    # 1-block cap: the second is not pinned, and gives up after three tries.
+    r, pool, req, attn, state, _ = _setup(max_pinned_blocks=1)
+    req2 = SimpleNamespace(**{**vars(req), "request_id": "r2"})
+    req2.block_hashes = [("r2", i) for i in range(len(req.block_hashes))]
+    state2 = Block(101, block_hash=("s2", 0))
+    pool.cached[(req2.block_hashes[1000 // HB - 1], 1)] = state2
+    pool.free_block_queue.q.append(state2)
+    for _ in range(3):
+        r.pin_running([req, req2])
+    assert list(r._pinned) == ["r"] and state2.ref_cnt == 0
+    assert r.num_pinned_blocks() == 1 and "r2" in r._gave_up
+
+
+def test_max_pinned_blocks_zero_keeps_nothing():
+    r, pool, req, attn, state, _ = _setup(max_pinned_blocks=0)
+    r.pin_running([req])
+    assert not r._pinned and state.ref_cnt == 0
+    snap = r.snapshot_attention_blocks(req)
+    _scheduler_free(pool, attn)
+    r.on_request_freed(req, snap)
+    assert not r._conv_lru and not r._fork_lru
+    assert state.ref_cnt == 0 and r.num_pinned_blocks() == 0
+    assert r._n_conv_retained == 0 and r._n_fork_retained == 0
+
+
+def test_lowering_the_cap_to_zero_evicts_every_retained_entry():
+    kvm, ret = _guarded(free=100, need=1, n_convs=3)
+    ret.max_pinned_blocks = 0
+    ret._enforce_pinned_block_cap()
+    assert not ret._conv_lru and ret.num_pinned_blocks() == 0
+
+
+def test_fork_checkpoint_is_not_taken_as_this_turns_boundary():
+    # prompt 3201, safe prompt 3197 (EAGLE block drop off): full boundary 2560,
+    # fork checkpoint 1920. Only the fork checkpoint is cached: it is kept as
+    # a fork anchor, not as this turn's conversation entry.
+    r, pool, req, attn, raw_tail, _ = _setup(prompt=3201, osl=200, bs=640)
+    del pool.cached[(3201 // HB - 1, 1)]
+    pool.free_block_queue.remove(raw_tail)
+    tail = _tail(3201, drop=False, bs=640)
+    assert (tail.eff, tail.full, tail.fork) == (3197, 2560, 1920)
+    fork = Block(301, block_hash=("s_fork", 1920 // HB - 1))
+    pool.cached[(1920 // HB - 1, 1)] = fork
+    pool.free_block_queue.q.append(fork)
+    assert not r._is_own_boundary(req, 1920)
+    assert r._probe_own_states(req) == ([], 0)
+    snap = r.snapshot_attention_blocks(req)
+    _scheduler_free(pool, attn)
+    r.on_request_freed(req, snap)
+    assert not r._conv_lru
+    assert [(e.hit, e.blocks) for e in r._fork_lru.values()] == [(1920, [fork])]
+    assert fork.ref_cnt == 1
+
+
+@pytest.mark.parametrize("drop", [False, True], ids=["drop_off", "drop_on"])
+def test_prompt_tail_is_vllms_checkpoint_position(drop):
+    """prompt_tail gives vLLM's checkpoint positions (with the safe prompt
+    where vLLM's own covers a rewritten token), for every prompt length up to
+    8 Mamba blocks, with the EAGLE block drop off and on."""
+    r, *_ = _setup(prompt=1000, osl=0, bs=640)
+    r.coordinator.single_type_managers[1].drop_eagle_checkpoint_block = drop
+    for prompt in range(1, 8 * 640 + 1):
+        got = r.prompt_tail(prompt)
+        want = _tail(prompt, drop, bs=640)
+        assert (got.eff, got.fine, got.full, got.fork) == want, prompt
+
+
+@pytest.mark.parametrize("drop", [False, True], ids=["drop_off", "drop_on"])
+def test_own_boundary_rule_separates_own_checkpoints_from_the_fork(drop):
+    """For every prompt length from 2 to 8 Mamba blocks, this turn's full and
+    fine checkpoints count as its own and its fork checkpoint does not."""
+    r, *_ = _setup(prompt=1000, osl=0, bs=640)
+    r.coordinator.single_type_managers[1].drop_eagle_checkpoint_block = drop
+    for prompt in range(2 * 640, 8 * 640 + 1):
+        tail = _tail(prompt, drop, bs=640)
+        req = SimpleNamespace(num_prompt_tokens=prompt)
+        if tail.full >= 640:
+            assert r._is_own_boundary(req, tail.full), prompt
+        assert r._is_own_boundary(req, tail.fine), prompt
+        assert not r._is_own_boundary(req, tail.fork), prompt
+        assert tail.fork <= prompt - SAFE_TAIL_OFFSET - (2 if drop else 1) * 640
+
+
+# (EAGLE block drop, prompt, full boundary, partial tail). With the drop on,
+# 2200 tokens checkpoint at 2048 and keep the full block at 1280, one Mamba
+# block below the block 2048 ends in.
+@pytest.mark.parametrize(
+    ("drop", "prompt", "full_at", "tail_at"),
+    [(False, 800, 640, 768), (True, 2200, 1280, 2048)],
+    ids=["drop_off", "drop_on"],
+)
+def test_promoted_root_anchor_has_the_key_of_a_fork_anchor_at_its_boundary(
+    drop, prompt, full_at, tail_at
+):
+    # A root turn with a partial tail.
+    r, pool, req, attn, raw_tail, _ = _setup(prompt=prompt, osl=200, bs=640)
+    r.coordinator.single_type_managers[1].drop_eagle_checkpoint_block = drop
+    assert (_tail(prompt, drop, bs=640).full, _tail(prompt, drop, bs=640).fine) == (
+        full_at,
+        tail_at,
+    )
+    del pool.cached[(prompt // HB - 1, 1)]
+    pool.free_block_queue.remove(raw_tail)
+    full = Block(601, block_hash=("s_full", full_at // HB - 1))
+    partial = Block(602, block_hash=("s_tail", tail_at // HB - 1))
+    pool.cached[(full_at // HB - 1, 1)] = full
+    pool.cached[(tail_at // HB - 1, 1)] = partial
+    pool.free_block_queue.q[:0] = [full, partial]
+    r.pin_running([req])
+    snap = r.snapshot_attention_blocks(req)
+    _scheduler_free(pool, attn)
+    r.on_request_freed(req, snap)
+    (entry,) = r._conv_lru.values()
+    assert (entry.hit, entry.is_root, entry.full_blocks) == (tail_at, True, (full,))
+    del r._conv_lru[entry.conv_key]
+    assert r._promote_entry_to_fork_lru(entry)
+    # The key a sibling's fork anchor at the same boundary gets.
+    idx = full_at // HB - 1
+    sibling_key = ("fork_hash", idx, req.block_hashes[idx])
+    assert list(r._fork_lru) == [sibling_key]
+    assert (entry.full_hit, entry.full_boundary_hash) == (full_at, sibling_key[2])
+    assert r._fork_lru[sibling_key].blocks == [full] and partial.ref_cnt == 0
+    # ... so a sibling's anchor at that boundary replaces the promoted one.
+    sibling = SimpleNamespace(request_id="sib", block_hashes=req.block_hashes)
+    sibling_state = Block(700, block_hash=("s_sib", idx))
+    pool.free_block_queue.q.append(sibling_state)
+    r._store_in_fork_lru(sibling, [sibling_state], full_at)
+    assert list(r._fork_lru) == [sibling_key]
+    assert r._fork_lru[sibling_key].blocks == [sibling_state]
+    assert full.ref_cnt == 0 and sibling_state.ref_cnt == 1
+
+
+# ---------------------------- vLLM's MambaManager with a finer hash block
+
+_FINE_BS = 64  # Mamba and attention block
+_FINE_HB = 16  # hash block
+
+
+def _fine_manager(
+    drop: bool,
+    retention: bool = True,
+    checkpoint_blocks: int = 0,
+    lookahead: int = 0,
+):
+    """vLLM's hybrid KVCacheManager with hash blocks finer than the Mamba
+    block, ``--prefix-cache-retention-interval 0``, the EAGLE block drop on or
+    off (``drop``) and ``lookahead`` hash lookahead tokens (which vLLM runs
+    with the drop off)."""
+    mamba = MambaSpec(
+        block_size=_FINE_BS,
+        shapes=(1, 1),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        num_prefill_checkpoint_blocks=checkpoint_blocks,
+        prefill_checkpoint_alignment=1 if checkpoint_blocks else None,
+    )
+    cfg = KVCacheConfig(
+        num_blocks=400,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["full"], _attn_spec(_FINE_BS), is_eagle_group=drop),
+            KVCacheGroupSpec(["mamba"], mamba),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    mgr = KVCacheManager(
+        retention_kv_cache_config(cfg) if retention else cfg,
+        max_model_len=8192,
+        scheduler_block_size=_FINE_BS,
+        hash_block_size=_FINE_HB,
+        enable_caching=True,
+        use_eagle=drop,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    assert mgr.coordinator.single_type_managers[1].drop_eagle_checkpoint_block is drop
+    assert mgr.block_pool.num_hash_lookahead_tokens == lookahead
+    return mgr
+
+
+def _fine_request(request_id: str, token_ids, lookahead: int = 0):
+    init_none_hash(sha256)
+    sampling_params = SamplingParams(max_tokens=256)
+    sampling_params.update_from_generation_config({}, eos_token_id=100_000)
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=list(token_ids),
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(_FINE_HB, sha256, lookahead),
+    )
+
+
+def _prefill(mgr, ret, req, budget: int = 128) -> tuple[set, list]:
+    """Prefill ``req`` in chunks the way vLLM's align-mode split ends them: at
+    most ``budget`` tokens, block-aligned unless it is the last chunk, and
+    stopped at vLLM's own tail checkpoint and at a block-floored junction;
+    with a retention, its ``prepare_prefill_split`` runs before the split and
+    its ``adjust_prefill_split`` after it, as the pipeline chunk scheduler
+    calls them. Returns (retention stops seen, chunk ends)."""
+    prompt = req.num_prompt_tokens
+    mamba = mgr.coordinator.single_type_managers[1]
+    vllm_tail = get_mamba_prefill_checkpoint_position(
+        prompt,
+        _FINE_HB,
+        mamba.drop_eagle_checkpoint_block,
+        mgr.block_pool.num_hash_lookahead_tokens,
+    )
+    stops_seen: set = set()
+    ends = []
+    start = req.num_computed_tokens
+    while start < prompt:
+        n = prompt - start
+        if ret is not None:
+            ret.prepare_prefill_split(req, start, n)
+        end = min(start + budget, prompt)
+        if end < prompt and end // _FINE_BS * _FINE_BS > start:
+            end = end // _FINE_BS * _FINE_BS
+        junction = req.shared_prefix_boundary
+        floored = start + (junction - start) // _FINE_BS * _FINE_BS
+        stops = [vllm_tail, floored if start < junction < end else 0]
+        end = min((s for s in stops if start < s < end), default=end)
+        if ret is not None:
+            stops_seen.update(ret.prefill_checkpoint_stops(req, start))
+            end = start + ret.adjust_prefill_split(req, start, end - start)
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, end - start) is not None
+        req.num_computed_tokens = end
+        ends.append(end)
+        start = end
+    return stops_seen, ends
+
+
+def _decode_and_free(mgr, ret, req, decode_tokens: int) -> None:
+    for i in range(decode_tokens):
+        req.append_output_token_ids(5000 + i)
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+        if ret is not None:
+            ret.pin_running([req])
+    attn = None if ret is None else ret.snapshot_attention_blocks(req)
+    mgr.free(req)
+    if ret is not None:
+        ret.on_request_freed(req, attn)
+
+
+def _cached_mamba_states(mgr, req) -> set:
+    """Token counts at which vLLM's MambaManager has the request's state, as
+    the next step's lookups see them: the TPU same-step prefix-hit patch
+    (installed process-wide once a test activates the platform) hides blocks
+    cached in the current step until the next one starts."""
+    mamba = mgr.coordinator.single_type_managers[1]
+    mgr.new_step_starts()
+    found = set()
+    for length in range(_FINE_HB, req.num_prompt_tokens + 1, _FINE_HB):
+        _, hit = type(mamba).find_longest_cache_hit(
+            req.block_hashes,
+            length,
+            [1],
+            mgr.block_pool,
+            mamba.kv_cache_spec,
+            False,
+            mamba.cache_hit_alignment_tokens,
+        )
+        if hit == length:
+            found.add(length)
+    return found
+
+
+def _next_turn_hit(mgr, tokens) -> int:
+    """The prefix hit of the next turn: the prompt without the 4 tokens the
+    chat template rewrites, then new tokens."""
+    nxt = _fine_request(
+        "next",
+        tokens[:-SAFE_TAIL_OFFSET] + list(range(9000, 9100)),
+        mgr.block_pool.num_hash_lookahead_tokens,
+    )
+    mgr.new_step_starts()
+    return mgr.get_computed_blocks(nxt)[1]
+
+
+# (EAGLE block drop, hash lookahead tokens): vLLM runs a lookahead only with
+# the drop off; 5 lookahead tokens move its checkpoint below the prompt's last
+# hash block for 292 tokens.
+_MODES = {"drop_off": (False, 0), "drop_on": (True, 0), "lookahead5": (False, 5)}
+
+
+# 258 ends 2 tokens into a Mamba block, 290 two tokens into a hash block
+# (both in the safe-tail window); 292 and 300 are outside it.
+@pytest.mark.parametrize("prompt", [258, 290, 292, 300])
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_safe_tail_on_vllms_mamba_manager_with_a_finer_hash_block(mode, prompt):
+    drop, lookahead = _MODES[mode]
+    tokens = list(range(1000, 1000 + prompt))
+    control = _fine_manager(drop, retention=False, lookahead=lookahead)
+    creq = _fine_request("t0", tokens, lookahead)
+    _prefill(control, None, creq)
+    control_states = _cached_mamba_states(control, creq)
+    _decode_and_free(control, None, creq, 2 * _FINE_BS)
+    control_hit = _next_turn_hit(control, tokens)
+
+    mgr = _fine_manager(drop, lookahead=lookahead)
+    ret = _retention(mgr)
+    assert ret.enabled
+    tail = _tail(prompt, drop, _FINE_BS, _FINE_HB, lookahead)
+    req = _fine_request("t0", tokens, lookahead)
+    stops, _ = _prefill(mgr, ret, req)
+    states = _cached_mamba_states(mgr, req)
+    # Every chunk end retention asks for is a state vLLM keeps ...
+    assert stops and stops <= states, (stops, states)
+    # ... and retention loses no state vLLM keeps without it, up to the
+    # safe prompt.
+    assert {s for s in control_states if s <= tail.eff} <= states
+    assert tail.fine in states and tail.fine <= tail.eff
+
+    _decode_and_free(mgr, ret, req, 2 * _FINE_BS)
+    # The conversation entry holds the safe tail's state; the next turn hits at
+    # least as far as without retention, and at least at the full boundary
+    # when that is below the raw prompt's last full block.
+    (entry,) = ret._conv_lru.values()
+    assert entry.hit == tail.fine
+    assert all(b.ref_cnt == 1 for b in entry.blocks)
+    hit = _next_turn_hit(mgr, tokens)
+    assert hit >= control_hit
+    if tail.full < prompt // _FINE_BS * _FINE_BS:
+        assert hit >= tail.full
+    if prompt == 258 and not lookahead:
+        # The safe prompt ends a Mamba block lower: only retention's state
+        # there lets the next turn hit at all.
+        assert control_hit == 0 and hit == tail.full
+
+
+@pytest.mark.parametrize(
+    ("drop", "prompt", "checkpoint_blocks", "expected_position"),
+    [
+        # Partial tail: the chunk ends at the safe tail inside a Mamba block;
+        # vLLM keys the block it ends in, and a copy-on-write moves the key.
+        (False, 290, 0, 272),
+        # Block-aligned boundary: with the EAGLE drop vLLM's own tail
+        # checkpoint for 274 tokens is 256, the end of Mamba block 3.
+        (True, 274, 0, 256),
+        # Internal checkpoint: vLLM keys its reserved block at its own position
+        # (288 for a 290-token prompt), whatever the chunk end is.
+        (False, 290, 1, 288),
+    ],
+    ids=["partial_tail", "block_aligned", "internal_checkpoint"],
+)
+def test_tracked_block_is_the_block_vllm_keyed(
+    drop, prompt, checkpoint_blocks, expected_position
+):
+    mgr = _fine_manager(drop, checkpoint_blocks=checkpoint_blocks)
+    ret = _retention(mgr)
+    mamba = mgr.coordinator.single_type_managers[1]
+    req = _fine_request("t0", range(1000, 1000 + prompt))
+    if checkpoint_blocks:
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, prompt) is not None
+        req.num_computed_tokens = prompt
+        assert mamba._checkpoints["t0"][0] == expected_position
+    else:
+        _prefill(mgr, ret, req)
+    ((key, (block, position)),) = ret._tracked_blocks["t0"].items()
+    assert key == (1, expected_position) and position == expected_position
+    # The tracked block is the one vLLM's cache returns at that position, from
+    # the next step on (see _cached_mamba_states).
+    assert block.block_hash_num_tokens == expected_position
+    mgr.new_step_starts()
+    hit_blocks, hit = type(mamba).find_longest_cache_hit(
+        req.block_hashes,
+        expected_position,
+        [1],
+        mgr.block_pool,
+        mamba.kv_cache_spec,
+        False,
+        mamba.cache_hit_alignment_tokens,
+    )
+    assert hit == expected_position and hit_blocks[0][-1] is block
+
+
+def test_a_passed_vllm_junction_moves_to_the_fork_checkpoint():
+    """vLLM sets ``shared_prefix_boundary`` from a lookup (here at 128 tokens,
+    where an attention-only shared prefix ends). Once the prefill has passed
+    it, retention moves it to the fork checkpoint, so vLLM's cache_blocks
+    keeps that state under retention interval 0."""
+    mgr = _fine_manager(drop=False)
+    ret = _retention(mgr)
+    req = _fine_request("t0", range(1000, 1600))
+    tail = _tail(600, drop=False, bs=_FINE_BS, hb=_FINE_HB)
+    assert (tail.full, tail.fork) == (576, 512)
+    req.shared_prefix_boundary = 128
+    stops, ends = _prefill(mgr, ret, req)
+    assert 128 in ends and tail.fork in ends
+    assert req.shared_prefix_boundary >= tail.fork
+    assert {128, tail.fork} <= _cached_mamba_states(mgr, req)
+    _decode_and_free(mgr, ret, req, 2 * _FINE_BS)
+    assert [e.hit for e in ret._fork_lru.values()] == [tail.fork]
