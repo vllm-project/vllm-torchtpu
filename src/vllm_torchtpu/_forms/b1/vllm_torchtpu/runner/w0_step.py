@@ -2461,11 +2461,13 @@ class W0:
 
         return body
 
-    def _stash_served(self, outs, kw) -> None:
-        """A served step's inputs of its drafts (``served_step``): part 0's
+    def _stash_served(self, outs, kw, d: Pending) -> None:
+        """A serving step's inputs of its drafts (``served_step``): part 0's
         streams and sink rows, the step's contexts and padding mask, and the
-        MTP layer's block-table rows from the step's forward context."""
-        if self.drafts is None:
+        MTP layer's block-table rows from the step's forward context. Warm-up
+        steps keep the stock drafter: their rows read a pool no request wrote
+        (non-finite entry streams), which the drafts part is not given."""
+        if self.drafts is None or d.phase != "serving":
             return
         from vllm.forward_context import get_forward_context
 
@@ -2519,9 +2521,29 @@ class W0:
                 device_seed=None,
             )
             streams, sink, ctx, valid, table, seq_lens = got
+            first = self.drafts_calls == 0
+            if first:
+                t0 = time.perf_counter()
+                logger.warning(
+                    "q38 W0 DRAFTS first call (rank %d): part %s on a served step "
+                    "of %d requests",
+                    _rank(self.tp),
+                    self.drafts.key,
+                    int(runner.input_batch.num_reqs),
+                )
             drafts, meta = self.drafts_step(
                 streams, sink, tokens, last, rejected, ctx, valid, table, seq_lens
             )
+            if first:
+                from vllm_torchtpu.utils import synchronize_tensors
+
+                synchronize_tensors([drafts, meta])
+                logger.warning(
+                    "q38 W0 DRAFTS first call done (rank %d) in %.1f s (compile "
+                    "and run)",
+                    _rank(self.tp),
+                    time.perf_counter() - t0,
+                )
         except Exception as e:
             self.write_marker("drafts_error", e)
             raise
@@ -3276,7 +3298,7 @@ class W0:
             self.sink,
             host,
         )
-        self._stash_served(outs, model_kwargs)
+        self._stash_served(outs, model_kwargs, d)
         self._watch_push(d, outs)
         self._served_inputs(d, outs[2])
         self.served += d.phase == "serving"
@@ -3343,7 +3365,7 @@ class W0:
         outs = self._step(
             input_ids, positions, kw, plant, self.sink, **self._serve_inputs(d, kw)
         )
-        self._stash_served(outs, kw)
+        self._stash_served(outs, kw, d)
         self.served += 1
         self.summary = outs[-1]
         self._count(d.phase, "served")

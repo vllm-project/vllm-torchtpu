@@ -318,6 +318,7 @@ def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
     runner = SimpleNamespace(
         _async_drafter=drafter, input_batch=SimpleNamespace(num_reqs=3)
     )
+    w.tp = None
     w.drafts_step = lambda *a: (
         seen.setdefault("step", a) and torch.arange(12).reshape(R, 3),
         torch.zeros(8, 128),
@@ -426,3 +427,13 @@ def test_bind_lays_every_argument_bf16_weights_included(tmp_path):
     packed["win:draft"] = np.ones((8, 8), np.float32)
     with pytest.raises(wo.W0BindError, match="win:draft"):
         wd.bind(p, **kw)
+
+
+def test_warmup_steps_keep_the_stock_drafter(tmp_path):
+    """A warm-up served step stashes nothing for the drafts part (its rows
+    read a pool no request wrote); a serving one does."""
+    calls = []
+    w, _ = _w0_with_drafts(tmp_path, calls)
+    w.served_step = None
+    w._stash_served(None, None, SimpleNamespace(phase="warmup"))
+    assert w.served_step is None
