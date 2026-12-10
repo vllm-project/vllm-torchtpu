@@ -31,6 +31,11 @@ Tables (names as Compare's laid list where it has them, cmp-w0iface 2.5):
                               window
     live_rows_d int32[1]      the live rows at a draft pass's shape (one row
                               a request): live
+    ple_read    int32[R]      a program from the token ids: the PLE group's
+                              checkpoint page each request resumes from
+                              (``ple_speculative_state``'s read ids)
+    ple_ckpt    int32[R, W]   its checkpoint page of each verify position
+                              (the group's ``mamba_ckpt_indices``)
 
 ``live_rows`` and ``live_rows_d`` are Compare's ``decode.LIVE_ROWS`` /
 ``LIVE_ROWS_D`` under ``live_reqs``, which the program's pad-row zeroing
@@ -81,6 +86,7 @@ def fill_tables(
     requests: int,
     rpt: int = 1,
     period: int = 1,
+    ple_state: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
     """The engine-filled tables above.
 
@@ -88,7 +94,9 @@ def fill_tables(
     order) its ``mamba_state_indices`` [>= requests]; ``read_offsets``: the
     runner's slot-indexed ``mamba_slot_read_offsets``. A layer's read offset
     of request ``s`` is ``read_offsets[page]`` at its page, as the stock GDN
-    kernel reads it."""
+    kernel reads it. ``ple_state``: the PLE group's (read ids [>= requests],
+    checkpoint pages [>= requests, >= window]) (``model.ple_speculative_state``)
+    for a program from the token ids, else None."""
     out = live_tables(context_lens, valid_tokens, window, requests)
     live = out["live"]
     req = torch.arange(requests, dtype=torch.int32, device=live.device)
@@ -109,6 +117,12 @@ def fill_tables(
             "gdn_ntiles": (tiles + period - 1) // period * period,
         }
     )
+    if ple_state is not None:
+        read_ids, ckpt = ple_state
+        read_ids = read_ids[:requests].to(torch.int32)
+        ckpt = ckpt[:requests, :window].to(torch.int32)
+        out["ple_read"] = torch.where(keep, read_ids, 0)
+        out["ple_ckpt"] = torch.where(keep[:, None], ckpt, 0)
     return out
 
 
@@ -134,6 +148,9 @@ PLANT_NONE = 0
 PLANT_OPERAND = 1  # in.streams: the request's first row negated
 PLANT_TABLE = 2  # the request's read offset one off (gdn_unf and gdn_read)
 PLANT_ADDRESS = 3  # gdn_page[layer, request] = gdn_page[layer, other]
+PLANT_MISSING = 4  # gdn_page[layer, request] = 0: the page left out
+# A program from the token ids carries the operand plant on its n-gram row
+# ids: the request's first row's first id one row on (a wrong PLE lookup).
 
 
 def entry_rows(
@@ -148,11 +165,37 @@ def entry_rows(
     return torch.where(hit, -x, x)
 
 
+def token_rows(
+    input_ids: torch.Tensor,
+    ple_ids: torch.Tensor,
+    live: torch.Tensor,
+    window: int,
+    plant: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``emb_tokens`` and ``ple_ids`` of a program from the token ids: ids past
+    the live rows 0 and their n-gram rows -1 (read and written nowhere);
+    under the operand plant the planted request's first row's first n-gram
+    row id one row on."""
+    rows = torch.arange(input_ids.shape[0], dtype=torch.int32, device=input_ids.device)
+    keep = rows < live * window
+    tokens = torch.where(keep, input_ids.to(torch.int32), 0)
+    ids = torch.where(keep[:, None], ple_ids.to(torch.int32), -1)
+    col = torch.arange(ids.shape[1], dtype=torch.int32, device=ids.device)[None, :]
+    hit = (
+        (plant[0] == PLANT_OPERAND)
+        & (rows[:, None] == plant[1:2] * window)
+        & (col == 0)
+        & (ids >= 0)
+    )
+    return tokens, torch.where(hit, ids + 1, ids)
+
+
 def plant_tables(
     tables: dict[str, torch.Tensor], plant: torch.Tensor, window: int
 ) -> dict[str, torch.Tensor]:
-    """The tables with the table or address plant applied (unchanged for any
-    other kind): small elementwise selects, the same graph for every kind."""
+    """The tables with the table, address or missing-page plant applied
+    (unchanged for any other kind): small elementwise selects, the same graph
+    for every kind."""
     page, read = tables["gdn_page"], tables["gdn_read"]
     lg, reqs = page.shape
     layer = torch.arange(lg, dtype=torch.int32, device=page.device)[:, None]
@@ -163,10 +206,11 @@ def plant_tables(
     # on the host, which the step model's fullgraph capture refuses.
     other = page.index_select(1, plant[3:4].long().clamp(0, reqs - 1))
     hit = (plant[0] == PLANT_ADDRESS) & at_req & (layer == plant[2])
+    missing = (plant[0] == PLANT_MISSING) & at_req & (layer == plant[2])
     out = dict(tables)
     out["gdn_read"] = off
     out["gdn_unf"] = off[0]
-    out["gdn_page"] = torch.where(hit, other, page)
+    out["gdn_page"] = torch.where(missing, 0, torch.where(hit, other, page))
     return out
 
 
@@ -556,3 +600,298 @@ def ordered(
     if missing:
         raise KeyError(f"W0 tables not filled: {missing}")
     return [tables[n] for n in names]
+
+
+# The spare-rows GDN page ring (addendum 2b P3 / P6 / P7 / P8 with note 1 and
+# erratum 1; Compare's fill rule "gdn_ring", cmp-gdnring's
+# data/gdn-ring-fill-spec.md). A request's ring depth d (committed rows not
+# yet folded into its state rows) and read offset r ride the read-offset word
+# of every W0 GDN group, (d << 2) | r; the host keeps a counter c a request
+# (W0 steps since its last fold, F or reset) and picks the fold flags from it.
+
+# Rows of a ring step's host operand, int32 [GDN_RING_ROWS, requests]: the
+# fold flags, each tile's compact fold places, each request's counter before
+# the step (the range check's reference, P8).
+GDN_RING_ROWS = 3
+RING_FOLD, RING_TFOLD, RING_C = 0, 1, 2
+
+
+def ring_flags(
+    c: Sequence[int],
+    n: int,
+    rpt: int,
+    cap: int,
+    *,
+    open_slots: int = 2,
+    c_fold: int = 3,
+    shadow: bool = False,
+) -> np.ndarray:
+    """int32[cap]: a ring step's fold flags (note 1 section 2). In each tile of
+    ``rpt`` request slots the ``open_slots`` live requests with the largest
+    counter ``c`` are flagged whatever their counter, ties by slot, and every
+    other at ``c_fold`` or more; on a shadow step every live request; 0 past
+    the ``n`` live requests. Vectorized: it runs on the host every W0 step."""
+    if not 0 <= n <= cap or len(c) < n or cap % rpt:
+        raise ValueError(f"W0 ring: {n} live requests, {len(c)} counters, {cap} slots")
+    fold = np.zeros(cap, np.int32)
+    if shadow:
+        fold[:n] = 1
+        return fold
+    nt = -(-n // rpt)
+    # Pad slots hold -1: they sort after every live request and never fold.
+    t = np.full(nt * rpt, -1, np.int64)
+    t[:n] = np.asarray(c[:n], np.int64)
+    t = t.reshape(nt, rpt)
+    top = np.argsort(-t, axis=1, kind="stable")[:, :open_slots]
+    f = t >= c_fold
+    np.put_along_axis(f, top, True, axis=1)
+    fold[: nt * rpt] = (f & (t >= 0)).reshape(-1)
+    return fold
+
+
+def ring_tfold(fold: np.ndarray, n: int, rpt: int, cap: int) -> np.ndarray:
+    """int32[cap]: tile t's entry ``t * rpt + f`` is the place in the tile of
+    its f-th folding request, compact from f = 0 in request order, then the
+    sentinel ``rpt``. The kernel's tile guard reads entry 2 and each slot its
+    own entry, so a sentinel before a place skips that fold (erratum 1 E2)."""
+    tfold = np.full(cap, rpt, np.int32)
+    nt = -(-n // rpt)
+    f = np.zeros(nt * rpt, bool)
+    f[:n] = np.asarray(fold[:n]) != 0
+    f = f.reshape(nt, rpt)
+    order = np.argsort(~f, axis=1, kind="stable")
+    k = f.sum(axis=1)
+    places = np.where(np.arange(rpt)[None, :] < k[:, None], order, rpt)
+    tfold[: nt * rpt] = places.reshape(-1)
+    return tfold
+
+
+def tfold_faults(fold: np.ndarray, tfold: np.ndarray, n: int, rpt: int) -> list[str]:
+    """The tiles whose fold places are not ``ring_tfold`` of the flags: a
+    sentinel before a place, a place out of order, or a count unlike the
+    tile's flags. Empty for a compact fill."""
+    want = ring_tfold(np.asarray(fold), n, rpt, len(tfold))
+    bad = []
+    for t0 in range(0, n, rpt):
+        got = [int(x) for x in tfold[t0 : t0 + rpt]]
+        exp = [int(x) for x in want[t0 : t0 + rpt]]
+        if got != exp:
+            bad.append(f"tile {t0 // rpt}: places {got}, flags give {exp}")
+    return bad
+
+
+def ring_operand(
+    c: Sequence[int], n: int, rule, cap: int, *, shadow: bool = False
+) -> np.ndarray:
+    """A ring step's host operand, int32 [GDN_RING_ROWS, cap], for the ``n``
+    live requests with counters ``c`` in the step's row order and ``rule``
+    (w0_interface.GdnRing): ``ring_flags`` and ``ring_tfold`` in one pass over
+    each tile (it runs on the host every W0 step; a pass of plain integers
+    costs a third of the array form at 64 requests)."""
+    rpt, open_slots, c_fold = rule.rpt, rule.open, rule.c_fold
+    if shadow or open_slots != 2:
+        fold = ring_flags(
+            c, n, rpt, cap, open_slots=open_slots, c_fold=c_fold, shadow=shadow
+        )
+        out = np.zeros((GDN_RING_ROWS, cap), np.int32)
+        out[RING_FOLD], out[RING_TFOLD] = fold, ring_tfold(fold, n, rpt, cap)
+        out[RING_C, :n] = np.asarray(c[:n], np.int32)
+        return out
+    if not 0 <= n <= cap or len(c) < n or cap % rpt:
+        raise ValueError(f"W0 ring: {n} live requests, {len(c)} counters, {cap} slots")
+    c = [int(v) for v in c[:n]]
+    fold = [0] * cap
+    tfold = [rpt] * cap
+    for t0 in range(0, n, rpt):
+        tile = c[t0 : t0 + rpt]
+        # The two largest counters of the tile, the lower slot first on a tie.
+        a = b = -1
+        for i, v in enumerate(tile):
+            if a < 0 or v > tile[a]:
+                a, b = i, a
+            elif b < 0 or v > tile[b]:
+                b = i
+        k = 0
+        for i, v in enumerate(tile):
+            if i in (a, b) or v >= c_fold:
+                fold[t0 + i] = 1
+                tfold[t0 + k] = i
+                k += 1
+    out = np.zeros((GDN_RING_ROWS, cap), np.int32)
+    out[RING_FOLD], out[RING_TFOLD] = fold, tfold
+    out[RING_C, :n] = c
+    return out
+
+
+class RingCounter:
+    """The host counter c of each request (P3): W0 ring steps dispatched for it
+    without a fold since its last fold, its last F, or its word's reset. A
+    request leaves the record at finish, preemption or reset (its word is
+    cleared); one not scheduled keeps its counter and its ring."""
+
+    def __init__(self) -> None:
+        self.c: dict[str, int] = {}
+
+    def keep(self, live, seeded) -> None:
+        """Drops every request not in ``live`` (the runner's requests) or not
+        in ``seeded`` (requests whose read-offset words the runner has not
+        cleared since they took their state: a new or resumed owner's word is
+        cleared before its first forward, so its counter starts at 0)."""
+        for r in [r for r in self.c if r not in live or r not in seeded]:
+            del self.c[r]
+
+    def counters(self, req_ids: Sequence[str]) -> list[int]:
+        return [self.c.get(r, 0) for r in req_ids]
+
+    def commit(self, req_ids: Sequence[str], fold: np.ndarray) -> None:
+        """A served ring step: 0 for a request that folded, else one more."""
+        c = self.c
+        for r, f in zip(req_ids, np.asarray(fold).tolist()):
+            c[r] = 0 if f else c.get(r, 0) + 1
+
+    def pending(self, req_ids: Sequence[str]) -> list[int]:
+        """The rows of ``req_ids`` whose counter is above 0 (rings to fold
+        before a step W0 does not take, P7)."""
+        return [i for i, r in enumerate(req_ids) if self.c.get(r, 0) > 0]
+
+    def folded(self, req_ids: Sequence[str]) -> None:
+        """After F: every request of the chunk at 0."""
+        for r in req_ids:
+            self.c.pop(r, None)
+
+
+def ring_tables(
+    word: torch.Tensor, ring: torch.Tensor, live: torch.Tensor, rpt: int
+) -> dict[str, torch.Tensor]:
+    """The ring's step tables as the program takes them: ``gdn_word`` each
+    request's word at its page of the program's first GDN layer (every W0
+    group holds the same word, P6; 0 past the live count, as the fill reads
+    it), ``gdn_fold`` and ``gdn_tfold`` from the step's host operand ``ring``,
+    0 and the sentinel ``rpt`` past the live count whatever the operand
+    holds there. Traced inside the step model."""
+    req = torch.arange(word.shape[0], dtype=torch.int32, device=word.device)
+    fold = torch.where(req < live, ring[RING_FOLD], 0)
+    tfold = torch.where(req // rpt * rpt < live, ring[RING_TFOLD], rpt)
+    return {"gdn_word": word, "gdn_fold": fold, "gdn_tfold": tfold}
+
+
+def ring_words(
+    pre: torch.Tensor, offsets: torch.Tensor, fold: torch.Tensor, valid: torch.Tensor
+) -> torch.Tensor:
+    """The words after a W0 ring step's verify (P6): depth 0 where the request
+    folded or is not a live row, else d + r + 1 (the step appended its log's r
+    rows and position 0's row), from the pre-step word ``pre`` = (d << 2) | r;
+    the verify's read offsets ``offsets`` in the low two bits. Words are not
+    negative, so the shifts are written as exact divisions and products by 4,
+    elementwise ops the read-offset programs already lower."""
+    d = torch.div(pre, 4, rounding_mode="floor")
+    r = pre - 4 * d
+    depth = torch.where((fold != 0) | ~valid, 0, d + r + 1).to(pre.dtype)
+    return 4 * depth + offsets.to(pre.dtype)
+
+
+def ring_range(pre: torch.Tensor, c: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """int32[1]: live rows whose pre-step depth is outside [c, 4c] for their
+    host counter c (P8): a depth lost or left behind by any site that writes
+    the word. 0 on every correct step."""
+    d = torch.div(pre, 4, rounding_mode="floor")
+    c = c.to(d.dtype)
+    bad = valid & ((d < c) | (d > 4 * c))
+    return bad.sum(dtype=torch.int32).reshape(1)
+
+
+def ring_differences(
+    got: dict[str, np.ndarray],
+    *,
+    depth: Sequence[int],
+    read: Sequence[int],
+    c: Sequence[int],
+    n: int,
+    rule,
+    shadow: bool = False,
+) -> list[str]:
+    """The ring tables a device fill laid (``got``: gdn_word, gdn_fold,
+    gdn_tfold, each int32 over the request slots) against the host's for the
+    ``n`` live requests: the words (d << 2) | r of ``depth`` and ``read``, the
+    flags of the counters ``c`` (``ring_flags``) and their compact places, 0
+    and the sentinel past the live count. Each table that differs, with its
+    first differing slots."""
+    cap = len(got["gdn_fold"])
+    want_fold = ring_flags(
+        c, n, rule.rpt, cap, open_slots=rule.open, c_fold=rule.c_fold, shadow=shadow
+    )
+    want = {
+        "gdn_word": np.zeros(cap, np.int32),
+        "gdn_fold": want_fold,
+        "gdn_tfold": ring_tfold(want_fold, n, rule.rpt, cap),
+    }
+    want["gdn_word"][:n] = [(int(d) << 2) | int(r) for d, r in zip(depth[:n], read[:n])]
+    out = []
+    for name in rule.tables:
+        a = np.asarray(got[name]).reshape(-1)[:cap]
+        b = want[name]
+        idx = np.flatnonzero(a != b)
+        if idx.size:
+            first = idx[:4].tolist()
+            out.append(
+                f"{name}: {idx.size} slots differ, first {first}: got "
+                f"{a[first].tolist()}, host {b[first].tolist()}"
+            )
+    return out
+
+
+def fold_tables(
+    gdn_state_indices: Sequence[torch.Tensor],
+    read_offsets: torch.Tensor,
+    n: int,
+    ring: torch.Tensor,
+    *,
+    requests: int,
+    rpt: int,
+    period: int,
+) -> dict[str, torch.Tensor]:
+    """F's tables for a chunk of ``n`` requests W0 does not take (2b P7): each
+    program GDN layer's page of each request (``gdn_page`` [Lg, requests], 0
+    past ``n`` and past a layer's own width), the counts of one wave (at least
+    one period of tiles), and the ring tables from the word at the first
+    layer's page and the chunk's host operand ``ring`` (its flags the
+    requests whose counter is above 0)."""
+    if not 0 <= n <= requests:
+        raise ValueError(f"W0 ring: F over {n} requests of {requests} slots")
+    dev = read_offsets.device
+    req = torch.arange(requests, dtype=torch.int32, device=dev)
+    keep = req < n
+    rows = []
+    for s in gdn_state_indices:
+        s = s[:requests].to(torch.int32)
+        rows.append(torch.nn.functional.pad(s, (0, requests - s.shape[0])))
+    pages = torch.where(keep[None, :], torch.stack(rows), 0)
+    word = read_offsets.to(torch.int32)[pages[0].long()]
+    word = torch.where(keep, word, 0)
+    live = torch.full((1,), n, dtype=torch.int32, device=dev)
+    tiles = max(-(-n // rpt), 1)
+    out = {
+        "gdn_page": pages,
+        "gdn_nreq": live,
+        "gdn_req0": torch.zeros_like(live),
+        "gdn_ntiles": torch.full_like(live, -(-tiles // period) * period),
+    }
+    out.update(ring_tables(word, ring, live, rpt))
+    return out
+
+
+def fold_words(
+    read_offsets: torch.Tensor,
+    pages: torch.Tensor,
+    word: torch.Tensor,
+    fold: torch.Tensor,
+) -> None:
+    """After F (2b P7): each folded request's word at depth 0 (``word & 3``) at
+    its page of every program GDN layer (``pages`` [Lg, R], every W0 group);
+    the other requests' words written back as they were (pad slots' pages are
+    the null block, whose word is 0)."""
+    new = torch.where(
+        fold != 0, word - 4 * torch.div(word, 4, rounding_mode="floor"), word
+    )
+    idx = pages.reshape(-1).long()
+    read_offsets.index_put_((idx,), new.repeat(pages.shape[0]).to(read_offsets.dtype))

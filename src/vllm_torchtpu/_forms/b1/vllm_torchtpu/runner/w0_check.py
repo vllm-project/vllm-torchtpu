@@ -57,6 +57,9 @@ CTX_MARKS = (32_768, 100_000)
 # page. The end-state compare detects binding faults; composition rests on
 # Compare's bit-for-bit walk of the snap that serves.
 PLANT_KINDS = ("operand", "table", "address", "stale")
+# A program from the token ids: the operand plant is a wrong PLE lookup id
+# (its n-gram rows), and a fifth leaves layer 0's page of a request out.
+TOKEN_PLANT_KINDS = (*PLANT_KINDS, "missing")
 
 
 # Schedules ------------------------------------------------------------------------
@@ -66,8 +69,8 @@ PLANT_KINDS = ("operand", "table", "address", "stale")
 class Schedule:
     """Shadow steps among eligible steps (0-based count ``k``): the first
     ``first``, then every ``every``-th (k = every, 2 * every, ...); from the
-    ``plant``-th shadow step (1-based; 0 = none) four shadow steps carry one
-    planted binding fault each (``PLANT_KINDS``); read-back on every
+    ``plant``-th shadow step (1-based; 0 = none) the shadow steps carry one
+    planted binding fault each (``kinds``); read-back on every
     ``readback``-th served step (1-based)."""
 
     first: int = SHADOW_FIRST
@@ -81,17 +84,19 @@ class Schedule:
     # 1: a refusal at or after arm raises (validation legs fail loudly); 0:
     # it disarms W0 and stock serves (Flash Ruling 193 L902).
     strict: int = 0
+    # The planted kinds in order (the bind sets the token form's).
+    kinds: tuple[str, ...] = PLANT_KINDS
 
     def shadow(self, k: int) -> bool:
         return k < self.first or (self.every > 0 and k % self.every == 0)
 
     def planted(self, shadow_index: int) -> str | None:
         """The binding fault planted on shadow step ``shadow_index``: the
-        ``plant``-th and the three after it carry one kind each."""
+        ``plant``-th and the ones after it carry one kind each (``kinds``)."""
         i = shadow_index - self.plant
-        if self.plant <= 0 or not 0 <= i < len(PLANT_KINDS):
+        if self.plant <= 0 or not 0 <= i < len(self.kinds):
             return None
-        return PLANT_KINDS[i]
+        return self.kinds[i]
 
     def readback_due(self, served: int) -> bool:
         return self.readback > 0 and served > 0 and served % self.readback == 0
@@ -972,6 +977,15 @@ class StepWatch:
     # not 0 disarms (``FILL_OVER``); None reads no such lane.
     fill_over: tuple[int, dict[str, int]] | None = None
     fill_over_steps: int = 0
+    # The meta lane counting the step's clamped QSA spans (requests whose
+    # landed slots passed the span table, summed over the rank's QSA layers):
+    # counted and logged with its step, never a refusal. None reads no such
+    # lane. The counts: steps with a clamp, the clamps summed (over every rank
+    # on a served step, this rank's on a shadow step) and the most in a step.
+    span_clamp: int | None = None
+    span_clamp_steps: int = 0
+    span_clamp_total: int = 0
+    span_clamp_max: int = 0
     # The timeout lane at the last step read, None before one.
     last_timeout: int | None = None
     # A serving shadow step's dry run over its wall-time bound (Flash Ruling
@@ -1187,6 +1201,23 @@ class StepWatch:
             )
         return "; ".join(parts)
 
+    def add_span_clamp(self, n: int) -> None:
+        """Counts a step whose span-clamp lane read ``n`` (> 0)."""
+        self.span_clamp_steps += 1
+        self.span_clamp_total += n
+        self.span_clamp_max = max(self.span_clamp_max, n)
+
+    def span_clamp_line(self) -> str:
+        """The leg's span-clamp counts, or that the program has no such lane."""
+        if self.span_clamp is None:
+            return "the program states no span-clamp lane"
+        return (
+            f"meta row 0 lane {self.span_clamp}: steps with clamped QSA spans "
+            f"{self.span_clamp_steps} of {self.meta_steps} read, clamps "
+            f"{self.span_clamp_total} (requests x QSA layers, summed over the "
+            f"ranks on served steps), most in a step {self.span_clamp_max}"
+        )
+
     def judge(
         self, step: int, phase: str, req_ids, window: int, judged, refusals=()
     ) -> None:
@@ -1263,6 +1294,19 @@ class StepWatch:
                             f"({', '.join(named)}): the step's device fill met a "
                             "table limit on a step the engine let enter; the program "
                             "is disarmed for the rest of the run"
+                        )
+                if self.span_clamp is not None:
+                    lane = self.span_clamp
+                    clamped = int(words[lane])
+                    lines[-1] += f"; span-clamp lane {lane} = {clamped}"
+                    if clamped:
+                        self.add_span_clamp(clamped)
+                        lines.append(
+                            f"SPAN CLAMP {phase} step {step}: meta[{lane}] = "
+                            f"{clamped} requests x QSA layers on this rank had landed "
+                            "slots past the span table (those slots left out); "
+                            f"{len(req_ids)} live requests, {live} live rows; "
+                            "counted, not refused"
                         )
                 if self.timeout_lane is not None:
                     self.last_timeout = int(words[self.timeout_lane])

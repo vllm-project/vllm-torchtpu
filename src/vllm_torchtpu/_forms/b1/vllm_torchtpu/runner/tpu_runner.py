@@ -139,7 +139,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.runner import greedy_top_tokens, vocab_shard_verify
+from vllm_torchtpu.runner import greedy_top_tokens, vocab_shard_verify, w0_tables
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
@@ -280,12 +280,20 @@ def _update_read_offsets_impl(
     groups: list[torch.Tensor],
     next_tokens: torch.Tensor,
     num_reqs: torch.Tensor,
+    ring: tuple | None = None,
 ) -> None:
     """Post-verify read-offset scatter for every mamba group in one program.
     Each of `groups` is a [width] slot tensor; `next_tokens` the rejection
     sampler output ([>= num_reqs, K+1], INVALID_TOKEN_ID-padded); `num_reqs`
     a 0-d tensor, so it enters as a value, not a shape. Rows past it take
-    offset 0 (their slots are the null block)."""
+    offset 0 (their slots are the null block).
+
+    After a q38 W0 step with the spare-rows GDN ring, `ring` is (the step's
+    host operand int32 [3, R], the range check's count int32 [1], the groups
+    holding the word as a tuple of bools over `groups`): those groups take the
+    packed word (d' << 2) | r' from their pre-step word (addendum 2b P6), the
+    others plain r', and the count adds the live rows whose pre-step depth is
+    outside [c, 4c] (P8)."""
     width = groups[0].shape[0]
     rows = next_tokens.shape[0]
     if rows >= width:
@@ -300,7 +308,19 @@ def _update_read_offsets_impl(
         read_offsets.dtype
     )
     indices = torch.cat(groups, dim=0).long() if len(groups) > 1 else groups[0].long()
-    read_offsets.index_put_((indices,), offsets.repeat(len(groups)))
+    if ring is None:
+        read_offsets.index_put_((indices,), offsets.repeat(len(groups)))
+        return
+    tab, viol, mask = ring
+    tab = tab[:, :width]
+    if tab.shape[1] < width:
+        tab = torch.nn.functional.pad(tab, (0, width - tab.shape[1]))
+    pre = read_offsets[groups[mask.index(True)].long()]
+    word = w0_tables.ring_words(pre, offsets, tab[w0_tables.RING_FOLD], valid)
+    viol.add_(w0_tables.ring_range(pre, tab[w0_tables.RING_C], valid))
+    read_offsets.index_put_(
+        (indices,), torch.cat([word if m else offsets for m in mask], dim=0)
+    )
 
 
 def _spec_seed_rows_impl(
@@ -1441,11 +1461,20 @@ class TPUModelRunner(GPUModelRunner):
         # q38 ix M-host (runner/w0_standin.py) and W0 (runner/w0_step.py): True
         # while the step is an E step, which runs in the full token bucket.
         self._w0_e_step = False
+        # The E step's (token bucket, request pad): the full bucket, or a W0
+        # 32-slot program's 128 rows and 32 requests (``W0.decide``).
+        self._w0_e_bucket: tuple[int, int] = (
+            int(self.max_num_tokens),
+            int(self.max_num_reqs),
+        )
         # Whether the megakernel slot holds an object with a per-step decide.
         self._w0_decides = False
         # W0 serve mode: rank 0 reports each sampled step to the engine core
         # on its reply (``W0.take_report``, core/w0_core.py).
         self._w0_reports = False
+        # W0 with a cut key's drafts part: a served step's drafts come from it
+        # (``W0.propose_drafts``).
+        self._w0_drafts = False
 
         # Hand-off between stages (TPU_PP_HANDOFF); built in capture_model,
         # where every stage reaches the same point.
@@ -3870,6 +3899,9 @@ class TPUModelRunner(GPUModelRunner):
         padded_num_reqs = _get_padded_num_reqs_with_upper_limit(
             num_reqs, self.max_num_reqs
         )
+        if self._w0_e_step:
+            # A W0 step's tables are laid at its program's request slots.
+            padded_num_reqs = max(padded_num_reqs, self._w0_e_bucket[1])
 
         layout_plan = sequence_layout_planner.prepare_real(
             runner=self,
@@ -4701,6 +4733,9 @@ class TPUModelRunner(GPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
+        if envs.VLLM_TPU_DECHOST_SPIN_US:
+            _dechost_spin(envs.VLLM_TPU_DECHOST_SPIN_US)
+            host_phases.mark("dechost_spin")
         num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
             scheduler_output
         )
@@ -4857,6 +4892,9 @@ class TPUModelRunner(GPUModelRunner):
             # A recycled slot/block still carries the previous request's read
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
+            # The chunk's rows of the batch, for q38 W0's fold before a chunk it
+            # does not take (the GDN ring's F).
+            self._w0_chunk = (start_index, num_reqs)
             if hostdiet.MARKS:
                 host_phases.mark("ssr_reset")
 
@@ -5370,6 +5408,25 @@ class TPUModelRunner(GPUModelRunner):
         its state block (the checkpoint of its last accepted token).
         """
         if self.mamba_slot_read_offsets is None or not indices_per_group:
+            return
+        ring = _w0_ring_args(self, list(indices_per_group))
+        if ring is not None:
+            if next_tokens is None:
+                raise RuntimeError(
+                    "q38 W0 ring: a ring step's read-offset update without a verify"
+                )
+            fn = (
+                _update_read_offsets_compiled
+                if self.mamba_slot_read_offsets.device.type == "tpu"
+                else _update_read_offsets_impl
+            )
+            fn(
+                self.mamba_slot_read_offsets,
+                list(indices_per_group),
+                next_tokens,
+                self._num_reqs_tensor(num_reqs),
+                ring,
+            )
             return
         if (
             next_tokens is not None
@@ -6438,14 +6495,27 @@ class TPUModelRunner(GPUModelRunner):
         ):
             if is_spec_step:
                 with self._stage_timing.stage("draft_propose"):
-                    eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
-                        sampled_token_ids=None,
-                        discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
-                        num_rejected_tokens_np=None,
-                        scheduler_output=scheduler_output,
-                        return_device=is_async,
-                        next_tokens_per_chunk=next_tokens_per_chunk,
-                    )
+                    # q38 W0: a served step's drafts from the cut key's drafts
+                    # part (None on every other step).
+                    if self._w0_drafts:
+                        eagle3_drafts = self._megakernel.propose_drafts(
+                            self,
+                            scheduler_output,
+                            next_tokens_per_chunk,
+                            discard_sampled_tokens_req_indices,
+                            is_async,
+                        )
+                    if eagle3_drafts is None:
+                        manager = self.spec_decode_manager
+                        discard = discard_sampled_tokens_req_indices
+                        eagle3_drafts = manager.propose_draft_token_ids(
+                            sampled_token_ids=None,
+                            discard_sampled_tokens_req_indices=discard,
+                            num_rejected_tokens_np=None,
+                            scheduler_output=scheduler_output,
+                            return_device=is_async,
+                            next_tokens_per_chunk=next_tokens_per_chunk,
+                        )
             else:
                 # Seed = the just-sampled tokens, kept on-device (no D2H):
                 # propose takes the sync seed path but reads the seed from
@@ -6904,6 +6974,7 @@ class TPUModelRunner(GPUModelRunner):
         # try_forward and have no per-step hook.
         self._w0_decides = bool(getattr(self._megakernel, "decides_steps", False))
         self._w0_reports = bool(getattr(self._megakernel, "reports", False))
+        self._w0_drafts = callable(getattr(self._megakernel, "propose_drafts", None))
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:
@@ -10256,11 +10327,13 @@ def _glue_post_verify_impl(
     next_tokens: torch.Tensor,
     num_reqs: torch.Tensor,
     draft_lengths: torch.Tensor,
+    ring: tuple | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`_update_read_offsets_impl`, then `compute_num_rejected` and the bonus
-    column of `assemble_spec_next_tokens` for the chunk's
-    ``draft_lengths.shape[0]`` rows (the stock assembler's rows)."""
-    _update_read_offsets_impl(read_offsets, groups, next_tokens, num_reqs)
+    """`_update_read_offsets_impl` (with a W0 ring step's `ring`), then
+    `compute_num_rejected` and the bonus column of `assemble_spec_next_tokens`
+    for the chunk's ``draft_lengths.shape[0]`` rows (the stock assembler's
+    rows)."""
+    _update_read_offsets_impl(read_offsets, groups, next_tokens, num_reqs, ring)
     rows = draft_lengths.shape[0]
     nt = next_tokens[:rows]
     num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1)
@@ -10387,6 +10460,33 @@ def _glue_check_report(runner: Any) -> None:
     runner._glue_check_n = {}
 
 
+def _w0_ring_args(runner: Any, groups: list[torch.Tensor]) -> tuple | None:
+    """The last served W0 ring step's (host operand, range-check count) and
+    the groups of ``groups`` holding the word, taken once (q38 W0
+    ``_ring_served`` parks them for this step's read-offset update); None
+    after any other step. Raises where the groups holding the word are not
+    exactly the program layers' tensors (a depth would be lost or written into
+    a plain-r group)."""
+    post = runner.__dict__.pop("_w0_ring_post", None)
+    if post is None:
+        return None
+    tab, viol, ids = post
+    mask = tuple(id(g) in ids for g in groups)
+    if sum(mask) != len(ids):
+        raise RuntimeError(
+            f"q38 W0 ring: {sum(mask)} of the read-offset update's {len(groups)} "
+            f"groups are the program's {len(ids)} GDN layers' state indices"
+        )
+    return tab, viol, mask
+
+
+def _dechost_spin(us: int) -> None:
+    """Holds the calling thread busy for ``us`` microseconds (VLLM_TPU_DECHOST_SPIN_US)."""
+    end = time.perf_counter_ns() + us * 1000
+    while time.perf_counter_ns() < end:
+        pass
+
+
 @torch.no_grad()
 def _glue_post_verify(
     runner: Any, mamba_indices: Any, next_tokens: torch.Tensor, num_reqs: int, md: Any, state: Any
@@ -10410,6 +10510,7 @@ def _glue_post_verify(
     draft_lengths = fit_rows(md.draft_lengths, rows)
     groups = list(mamba_indices)
     num_reqs_t = runner._num_reqs_tensor(num_reqs)
+    ring = _w0_ring_args(runner, groups)
     check = _glue_check_on(runner)
     if check:
         ref_offsets = runner.mamba_slot_read_offsets.clone()
@@ -10419,13 +10520,23 @@ def _glue_post_verify(
         else _glue_post_verify_impl
     )
     rejected, bonus = fn(
-        runner.mamba_slot_read_offsets, groups, next_tokens, num_reqs_t, draft_lengths
+        runner.mamba_slot_read_offsets,
+        groups,
+        next_tokens,
+        num_reqs_t,
+        draft_lengths,
+        ring,
     )
     runner._glue_post_extras = (next_tokens, rejected, bonus, rows)
     if check:
         from vllm_torchtpu.runner.tpu_runner_async_output import compute_num_rejected
 
-        _update_read_offsets_impl(ref_offsets, groups, next_tokens, num_reqs_t)
+        ref_ring = None
+        if ring is not None:
+            ref_ring = (ring[0], torch.zeros_like(ring[1]), ring[2])
+        _update_read_offsets_impl(
+            ref_offsets, groups, next_tokens, num_reqs_t, ref_ring
+        )
         ref_rej = compute_num_rejected(next_tokens, draft_lengths)
         nt = next_tokens[:rows]
         ref_bonus = nt.gather(

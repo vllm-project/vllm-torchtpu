@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.distributed import tensor_model_parallel_all_gather
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     TEMPERATURE_EPS,
     _random_rejection_sample_impl,
@@ -601,8 +602,13 @@ def step_eligible(
     if input_batch.all_greedy or input_batch.max_num_logprobs is not None:
         return False
     num_reqs = input_batch.num_reqs
-    temps = input_batch.temperature_cpu_tensor[:num_reqs]
-    top_k = input_batch.top_k_cpu_tensor[:num_reqs]
+    if envs.VLLM_TPU_HOST_LEAN:
+        # The same test on the numpy views of the same buffers.
+        temps = input_batch.temperature_cpu[:num_reqs]
+        top_k = input_batch.top_k_cpu[:num_reqs]
+    else:
+        temps = input_batch.temperature_cpu_tensor[:num_reqs]
+        top_k = input_batch.top_k_cpu_tensor[:num_reqs]
     sampled = temps > SAMPLING_EPS
     if bool((sampled & ((top_k < 1) | (top_k >= width))).any()):
         return False

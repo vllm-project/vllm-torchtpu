@@ -27,6 +27,19 @@ bottomup/compose/step_serve.py):
 Operand roles:
 
     streams      in.streams: the streams after layer 1's PLE, pad rows zeroed
+                 (a program from layer 1, ``Binding.start_layer`` 1)
+    tokens       emb_tokens: the step's input ids, int32 [rows] on every rank,
+                 rows past the live rows 0 (a program from the token ids,
+                 ``start_layer`` 0: the embedding, layer 0 and layer 1's PLE
+                 inside it)
+    ple_ids      ple_ids: layer 1's PLE n-gram table rows of every row, int32
+                 [rows, heads] on every rank (``Qwen4ExpPooledPLE.
+                 local_lookup_ids``: global row ids, -1 past the step's
+                 tokens), before any DP gather
+    embed        the engine's vocabulary-parallel embedding table, the rank's
+                 share, read in place
+    ple_table    layer 1's PLE storage table (the rank's compact FP8 rows),
+                 read in place
     pool         the engine's unified KV pool, f8e4m3fn [pool_pages, 512, 1,
                  4, 256], plain (never aliased or donated): Compare's call
                  form takes it once and its entry lays it at every pool
@@ -44,7 +57,8 @@ Operand roles:
                  the QSA owners' block tables, the context lengths)
     bind         an input of the program's device fill laid once at bind from
                  the engine's constants (the QSA rotary rows as the fill reads
-                 them, the KV scales)
+                 them, the KV scales), or an engine tensor read in place
+                 (``ENGINE_BIND``: the PLE table's scale)
     static       the rank's static tables packed into one int32 operand,
                  made once at bind
     weight       packed non-expert weight, made once at bind
@@ -67,6 +81,10 @@ Output roles:
                  most entries and sorted rows a layer took
     rowfinite    the live rows rowfinite selected out of the step (Compare's
                  ex.fin [rows, 128], lane 0 a flag a row; L616)
+    entry        a program from the token ids: ex.ent [rows, 128], the lane
+                 ``Program.fin_entry`` names 1 on each row whose layer-1
+                 entry streams are non-finite (where the program returns the
+                 flags apart from ex.fin)
     word         any other output (a small word that keeps the call live, a
                  per-span digest)
 
@@ -105,7 +123,19 @@ ROLES = (
     "plant",
     "zero",
     "bind",
+    "tokens",
+    "ple_ids",
+    "embed",
+    "ple_table",
 )
+# Per-step row operands the step model lays (one each, or ``streams`` alone).
+ROW_ROLES = ("streams", "tokens", "ple_ids")
+# Engine tensors read in place, by role: the operand's ``what`` names the
+# tensor (``W0.engine_tensor``); never copied.
+IN_PLACE_ROLES = ("embed", "ple_table")
+# Bind operands that are engine tensors read in place (by ``what``), not made
+# by ``Program.bind_arrays``.
+ENGINE_BIND = ("ple_scale",)
 # Who fills a per-step operand (roles ``table`` and ``step``): the engine's
 # device fill inside the step model (runner/w0_tables.py), or the program's
 # host builder every step, all of a step's host operands packed into one
@@ -123,7 +153,7 @@ FILL_FORWARD = "forward"
 # constants: the rotary rows and the KV scales (``Program.bind_arrays``).
 FORWARD_INPUTS = ("ctx", "pairs", "keys", "rings")
 BIND_INPUTS = ("rope", "scales")
-OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "meta", "rowfinite", "word")
+OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "meta", "rowfinite", "entry", "word")
 ROW_OUTPUT_ROLES = ("out_streams", "out_mixed", "sink")
 # The engine's unified KV pool: f8e4m3fn [pages, page tokens, 1, 4, 256].
 POOL_PAGE = (512, 1, 4, 256)
@@ -144,6 +174,8 @@ FILLED_TABLES = (
     "gdn_nreq",
     "live_rows",
     "live_rows_d",
+    "ple_read",
+    "ple_ckpt",
 )
 # Design 4.2's pad contracts and Compare's engine guarantees (cmp-w0iface 5).
 PAD_CONTRACTS = (
@@ -182,6 +214,9 @@ class Binding:
     # The engine's pool pages a rank: every pool operand is laid at that many
     # pages (Compare's ``pool_pages``), so the engine binds its one tensor.
     pool_pages: int
+    # The program's first layer: 1 takes the streams after layer 1's PLE, 0
+    # takes the token ids (the embedding, layer 0 and layer 1's PLE inside).
+    start_layer: int = 1
 
     @property
     def pool_shape(self) -> tuple[int, ...]:
@@ -189,7 +224,12 @@ class Binding:
 
     @property
     def program_layers(self) -> tuple[int, ...]:
-        return tuple(range(1, self.num_layers))
+        return tuple(range(self.start_layer, self.num_layers))
+
+    @property
+    def token_form(self) -> bool:
+        """The program starts from the token ids."""
+        return self.start_layer == 0
 
     @property
     def gdn_layers(self) -> tuple[int, ...]:
@@ -216,7 +256,9 @@ class OperandSlot:
     dtype: Any  # torch dtype; None when the engine's tensor decides
     fill: str = ""  # FILL_DEVICE, FILL_HOST or FILL_FORWARD (table, step)
     # The device fill input a step or bind operand is (FORWARD_INPUTS,
-    # BIND_INPUTS); "" for every other operand.
+    # BIND_INPUTS), the engine tensor an in-place operand reads, or the engine
+    # table a device-filled table of another name takes (its fill rule's);
+    # "" for every other operand.
     what: str = ""
 
 
@@ -278,6 +320,25 @@ class GdnFill:
 
 
 @dataclasses.dataclass(frozen=True)
+class GdnRing:
+    """The spare-rows GDN page ring of a program at ``m`` > 1 (addendum 2b with
+    note 1 and erratum 1; Compare's fill rule ``gdn_ring``): the tables it
+    takes in place of ``gdn_unf`` (``tables``: the packed word ``(d << 2) |
+    r``, the fold flags and each tile's compact fold places), the core's
+    requests a tile (``rpt``, also the tile's sentinel place), the fold slots
+    a tile runs unguarded (``open``), the counter at which a request always
+    folds (``c_fold``), and the page rows the ring writes (``region``, the GDN
+    write class's "ring" region)."""
+
+    m: int
+    rpt: int
+    open: int
+    region: tuple[int, int]
+    c_fold: int = 3
+    tables: tuple[str, ...] = ("gdn_word", "gdn_fold", "gdn_tfold")
+
+
+@dataclasses.dataclass(frozen=True)
 class HostStep:
     """What a program's host builder reads for one step: the live requests,
     their context lengths, and the engine's block tables of the QSA owners
@@ -322,6 +383,8 @@ class ProgramSpec:
     # The operands the module writes in place, with their roles (Compare's
     # derived write set; Flash Ruling 141 L670); None when it states none.
     in_place: tuple[tuple[str, str], ...] | None = None
+    # The spare-rows GDN ring (``gdn_m`` > 1); None at m 1.
+    gdn_ring: GdnRing | None = None
 
     def walked(self) -> bool:
         """The program was lowered from the snap the walk passed."""
@@ -385,6 +448,12 @@ class Program(Protocol):
     # which shadow steps run and compare with the host builder at the true
     # context; None for a program without one.
     fill_export: Any
+    # The lane holding 1 on each row whose layer-1 entry streams are
+    # non-finite (a program from the token ids; the summary's entry judgement,
+    # Flash Ruling 210 L968's input), of the output of role ``entry_role``
+    # (ex.fin's "rowfinite", or "entry"); None for a program that takes them.
+    fin_entry: int | None
+    entry_role: str
 
     def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]: ...
 
@@ -438,13 +507,22 @@ def expert_names(
     return out
 
 
-def collect_expert_tensors(model: Any, binding: Binding) -> dict[str, torch.Tensor]:
-    """The routed experts' stored tensors of layers 1-47 by operand name, as
-    the parameters themselves (read in place, never copied)."""
+def collect_expert_tensors(
+    model: Any, binding: Binding, details: dict[str, tuple[int, str]] | None = None
+) -> dict[str, torch.Tensor]:
+    """The routed experts' stored tensors of the program's layers by operand
+    name, as the parameters themselves (read in place, never copied): by
+    each operand's (model layer, Compare prefix) where the program states
+    them (``details``), else by ``expert_names``."""
     layers = model.model.layers
+    if details is None:
+        named = expert_names(binding.program_layers, binding.layer_types)
+    else:
+        attrs = {prefix: attr for attr, prefix in EXPERT_TENSORS}
+        named = [(int(li), attrs[what], name) for name, (li, what) in details.items()]
     return {
         name: getattr(layers[i].mlp.experts.routed_experts, attr)
-        for i, attr, name in expert_names(binding.program_layers, binding.layer_types)
+        for i, attr, name in named
     }
 
 
@@ -548,6 +626,21 @@ DOUBLE_POOLS = ("gdn_pool", "qsa_pool", "qsai_cpool")
 DOUBLE_PROBE = 8
 
 
+# The double's ex.fin lane of the entry flags (a program from the token ids).
+DOUBLE_FIN_ENTRY = 2
+
+
+def double_token_streams(tokens, vtab, vocab0, *, hc: int):
+    """The token form double's entry streams: each row's embedding row where
+    the rank's share holds it (zero elsewhere; the double sums nothing over
+    ranks), repeated over the ``hc`` streams."""
+    local = tokens - vocab0
+    owned = (local >= 0) & (local < vtab.shape[0])
+    rows = jnp.take(vtab, jnp.clip(local, 0, vtab.shape[0] - 1), axis=0)
+    rows = jnp.where(owned[:, None], rows, jnp.zeros_like(rows))
+    return jnp.tile(rows, (1, hc))
+
+
 def _double_local(
     *args,
     names: tuple[str, ...],
@@ -562,12 +655,19 @@ def _double_local(
     the outputs in ``outputs`` order. ``probe`` echoes what the bound
     operands held: the live count (gdn_nreq), the host table's first entry,
     gdn_ntiles, the first page, the static rank, the zero word, the plant's
-    and the scratch flag's first words."""
+    and the scratch flag's first words; in the token form the first token,
+    the first n-gram row id, the first PLE read and checkpoint pages, the
+    first page, the static rank, the PLE scale's bits and the PLE table's
+    first byte."""
     a = dict(zip(names, args, strict=True))
     for n in DOUBLE_POOLS:
         a[n] = a["pool"]
     static = unpack_static(a["serve:static"], layout)
     live = a["gdn_nreq"][:1]
+    if "emb_tokens" in a:
+        a["in.streams"] = double_token_streams(
+            a["emb_tokens"], a["emb_vtab"], static["vocab0"][0], hc=hc
+        )
     probe = sum(_probe(a[n]) for n in DOUBLE_POOLS) + _probe(a["qsa_trq"])
     for n in names:
         if n.startswith(("w13:", "w2:", "s13:", "s2:")):
@@ -585,8 +685,22 @@ def _double_local(
     )
     mixed = (mixed.astype(jnp.float32) + probe * 0.0).astype(mixed.dtype)
     past = jnp.full((1, sel.shape[1]), SINK_UNWRITTEN, jnp.int32)
-    words = jnp.stack(
-        [
+    fin = jnp.zeros((streams.shape[0], 128), jnp.int32)
+    if "emb_tokens" in a:
+        words = [
+            a["emb_tokens"][0],
+            a["ple_ids"][0, 0],
+            a["ple_read"][0],
+            a["ple_ckpt"][0],
+            a["gdn_page"][0],
+            static["rank"][0],
+            lax.bitcast_convert_type(a["ple_scale"].reshape(-1)[0], jnp.int32),
+            a["ple_table"][0, 0].astype(jnp.int32),
+        ]
+        entry = ~jnp.all(jnp.isfinite(a["in.streams"].astype(jnp.float32)), axis=1)
+        fin = fin.at[:, DOUBLE_FIN_ENTRY].set(entry.astype(jnp.int32))
+    else:
+        words = [
             a["gdn_nreq"][0],
             a["qsa_req"][0],
             a["gdn_ntiles"][0],
@@ -596,13 +710,12 @@ def _double_local(
             a["plant:t0"].reshape(-1)[0],
             a["qsai_tcflag"][0],
         ]
-    ).astype(jnp.int32)
     got = {
         "out.streams": streams,
         "out.mixed": mixed,
         "qsa.sink": jnp.concatenate([sel, past], axis=0),
-        "probe": words,
-        "ex.fin": jnp.zeros((streams.shape[0], 128), jnp.int32),
+        "probe": jnp.stack(words).astype(jnp.int32),
+        "ex.fin": fin,
         "ex.meta": jnp.zeros((8, 128), jnp.int32),
     }
     return tuple(got[n] for n in outputs)
@@ -629,19 +742,63 @@ class TestDoubleProgram:
     rank_order = None
     fill_over = None
     fill_export = None
+    fin_entry = None
+    entry_role = "rowfinite"
     capacity_form = "none (the test double's tables hold any context)"
 
     def __init__(
-        self, binding: Binding, *, page_rows: int, ssm_rows: int, conv_rows: int
+        self,
+        binding: Binding,
+        *,
+        page_rows: int,
+        ssm_rows: int,
+        conv_rows: int,
+        vocab_local: int = 16,
+        ple_rows: int = 32,
+        ple_heads: int = 4,
     ):
         b = binding
         lg = len(b.gdn_layers)
         bf, i32, f32 = torch.bfloat16, torch.int32, torch.float32
+        self.vocab_local = vocab_local
         flat, self.layout = pack_static(self._static_tables(b, 0))
         words = int(flat.size)
         dev, host = FILL_DEVICE, FILL_HOST
+        if b.token_form:
+            # The token form: the ids and the n-gram row ids in, the embedding
+            # share, the PLE table and its scale read in place, the PLE step
+            # tables filled on the device.
+            self.fin_entry = DOUBLE_FIN_ENTRY
+            entry = [
+                OperandSlot("emb_tokens", "tokens", (b.rows,), i32),
+                OperandSlot("ple_ids", "ple_ids", (b.rows, ple_heads), i32),
+                OperandSlot(
+                    "emb_vtab",
+                    "embed",
+                    (vocab_local, b.hidden),
+                    bf,
+                    what="model.embed_tokens.weight",
+                ),
+                OperandSlot(
+                    "ple_table",
+                    "ple_table",
+                    (ple_rows, 128),
+                    torch.uint8,
+                    what="model.layers.1.ple",
+                ),
+                OperandSlot("ple_scale", "bind", (1,), f32, what="ple_scale"),
+            ]
+            tables = [
+                OperandSlot("ple_read", "table", (b.requests,), i32, dev),
+                OperandSlot("ple_ckpt", "table", (b.requests * b.window,), i32, dev),
+            ]
+        else:
+            entry = [
+                OperandSlot("in.streams", "streams", (b.rows, b.hc * b.hidden), bf)
+            ]
+            tables = []
         ops = [
-            OperandSlot("in.streams", "streams", (b.rows, b.hc * b.hidden), bf),
+            *entry,
             OperandSlot("pool", "pool", b.pool_shape, POOL_DTYPE),
             OperandSlot("serve:static", "static", (words,), i32),
             OperandSlot("gdn_ntiles", "table", (2,), i32, dev),
@@ -650,6 +807,7 @@ class TestDoubleProgram:
             OperandSlot("gdn_unf", "table", (b.requests,), i32, dev),
             OperandSlot("gdn_page", "table", (lg * b.requests,), i32, dev),
             OperandSlot("positions", "table", (b.rows,), i32, dev),
+            *tables,
             OperandSlot("qsa_req", "table", (b.requests,), i32, host),
             OperandSlot("qsa_trq", "step", (b.requests, 4), f32, host),
             OperandSlot("norm", "weight", (b.hidden,), bf),
@@ -685,17 +843,20 @@ class TestDoubleProgram:
             in_place=(),
         )
 
-    @staticmethod
-    def _static_tables(b: Binding, rank: int) -> dict[str, np.ndarray]:
+    def _static_tables(self, b: Binding, rank: int) -> dict[str, np.ndarray]:
         """The selection template M-host's sink reads, the program's layer ids
-        and the rank (a table that differs by rank, as Compare's do)."""
+        and the rank (a table that differs by rank, as Compare's do); in the
+        token form the rank's first vocabulary row too."""
         from vllm_torchtpu.runner.w0_standin import load_template
 
-        return {
+        out = {
             "rel_table": load_template(),
             "layers": np.asarray(b.program_layers, np.int32),
             "rank": np.asarray([rank], np.int32),
         }
+        if b.token_form:
+            out["vocab0"] = np.asarray([rank * self.vocab_local], np.int32)
+        return out
 
     def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]:
         """The norm (the final mixer's first parameter's leading values, or

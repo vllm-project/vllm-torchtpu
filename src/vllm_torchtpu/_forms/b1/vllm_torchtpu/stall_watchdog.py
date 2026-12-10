@@ -11,7 +11,8 @@ the logs. With N > 0:
 - each worker watches its own steps: when requests are still live in its
   batch but no step has started for N seconds, it dumps its stacks once per
   stall, and rank 0 also signals its parent (engine core) and grandparent
-  (API server) so their stacks land in the same log.
+  (API server) so their stacks land in the same log; then it calls the hooks
+  registered with ``on_stall`` (runner/w0_ring.py writes its step record).
 """
 
 import faulthandler
@@ -30,6 +31,22 @@ _live_reqs = 0
 # Set once warmup is over: warmup's real-path requests legitimately pause on
 # compiles for tens of seconds.
 _armed = False
+# Called with the stall's idle seconds once per stall, after the stack dump.
+_on_stall: list = []
+
+
+def on_stall(fn) -> None:
+    """Registers ``fn(idle_s)`` to run once per stall after the stack dump."""
+    _on_stall.append(fn)
+
+
+def run_stall_hooks(idle: float) -> None:
+    """Every registered hook; one that raises is logged and the rest run."""
+    for fn in list(_on_stall):
+        try:
+            fn(idle)
+        except Exception:  # noqa: BLE001 - a diagnostic, never the serving path
+            logger.exception("STALL hook %r failed", fn)
 
 
 def _seconds() -> float:
@@ -53,8 +70,11 @@ def install_signal_dump() -> None:
     except (AttributeError, ValueError, RuntimeError):
         return
     # Plugins load before vLLM configures logging; print so the line shows.
-    print(f"Stall watchdog: SIGUSR2 dumps the stacks of pid {os.getpid()}",
-          file=sys.stderr, flush=True)
+    print(
+        f"Stall watchdog: SIGUSR2 dumps the stacks of pid {os.getpid()}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def arm() -> None:
@@ -111,6 +131,7 @@ def _watch(limit: float, rank: int) -> None:
             _live_reqs,
         )
         faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        run_stall_hooks(idle)
         if rank == 0:
             pid = os.getpid()
             for _ in range(2):
@@ -134,5 +155,7 @@ def start(rank: int) -> None:
         target=_watch, args=(limit, rank), name="stall-watchdog", daemon=True
     ).start()
     logger.info(
-        "Stall watchdog on: rank %d dumps stacks after %.0f s without a step", rank, limit
+        "Stall watchdog on: rank %d dumps stacks after %.0f s without a step",
+        rank,
+        limit,
     )
