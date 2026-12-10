@@ -193,8 +193,8 @@ class VllmDeepseekV4MLAAttention(
             dsv4_attention.DeepseekV4SWACache = orig_swa_cache
             torch.cuda.Event = orig_cuda_event
 
-        # The Pallas rope, indexer, compressor and o-projection ops take the
-        # table as an operand.
+        # Keep the precomputed table until DeepseekV4ScalingRotaryEmbedding
+        # gains an in-graph spec; the Pallas ops now read per-token cos_sin.
         rope_in_graph.require_cos_sin_table(self.rotary_emb)
         rope_in_graph.require_cos_sin_table(self.indexer_rotary_emb)
 
@@ -486,8 +486,6 @@ class VllmDeepseekV4MLAAttention(
         op_name = f"pallas::deepseek_v4_qnorm_rope_e{_name_float(eps)}"
         op = _pallas_op_cache.get(op_name)
         if op is None:
-            # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
-            # pyrefly: ignore[no-matching-overload]
             op = pallas.jax_op(
                 op_name,
                 functools.partial(_qnorm_rope_jax, eps=eps),
@@ -512,8 +510,6 @@ class VllmDeepseekV4MLAAttention(
         op_name = "pallas::deepseek_v4_kv_rope"
         op = _pallas_op_cache.get(op_name)
         if op is None:
-            # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
-            # pyrefly: ignore[no-matching-overload]
             op = pallas.jax_op(
                 op_name,
                 _rope_jax,
@@ -769,8 +765,6 @@ class VllmDeepseekV4MLAAttention(
         op_name = f"pallas::deepseek_v4_o_proj_d{head_dim}"
         op = _pallas_op_cache.get(op_name)
         if op is None:
-            # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
-            # pyrefly: ignore[no-matching-overload]
             op = pallas.jax_op(
                 op_name,
                 functools.partial(_o_proj_jax, head_dim=head_dim),
@@ -849,7 +843,7 @@ class VllmDeepseekV4MLAAttention(
             f"heads per group, got {heads_per_group}."
         )
 
-        # Lane/rotation constraints of the kernel and its cos/sin gather.
+        # Lane/rotation constraints of the kernel and its cos/sin expansion.
         assert self.head_dim % 128 == 0, (
             f"{self.prefix}.wo_a: head_dim {self.head_dim} is not a multiple "
             "of the 128-lane width."

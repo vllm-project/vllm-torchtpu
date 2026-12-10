@@ -372,13 +372,15 @@ def test_mla_attention_rope_wrappers_gather_positions():
     attn.n_local_heads = 8
     attn.n_local_groups = 1
     attn.head_dim = 128
-    attn.q_lora_rank = 4
     object.__setattr__(attn, "mla_attn", attn)
     attn.wo_a = SimpleNamespace(
         weight=torch.zeros((1, 1), dtype=torch.float8_e4m3fn),
         weight_scale=torch.ones(1),
     )
     attn.wo_b = lambda z: z
+    # Verify _assert_o_proj_supported reads rotary_dim, not cos_sin_cache.shape.
+    attn.rotary_emb = SimpleNamespace(rotary_dim=rotary_dim)
+    attn._assert_o_proj_supported()
     attn.rotary_emb = SimpleNamespace(cos_sin_cache=table, rotary_dim=rotary_dim)
 
     q_calls, kv_calls, o_calls = [], [], []
@@ -391,10 +393,9 @@ def test_mla_attention_rope_wrappers_gather_positions():
     object.__setattr__(
         attn,
         "_o_proj_op_instance",
-        lambda o, cs, *_a: o_calls.append(cs) or o[:, 0, :4],
+        lambda o, cs, w, s: o_calls.append(cs) or o[:, 0, :4],
     )
 
-    attn._assert_o_proj_supported()
     attn.qnorm_rope(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)
     attn.kv_rope(torch.zeros(num_tokens, 128, dtype=torch.bfloat16), positions)
     attn._o_proj(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)

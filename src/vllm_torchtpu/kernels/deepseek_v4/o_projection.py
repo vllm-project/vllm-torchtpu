@@ -43,13 +43,16 @@ def expand_cos_sin(
     cos_sin: jax.Array,  # [T, rotary_dim] float32
     *,
     inverse: bool = False,
-    out_dtype: jax.typing.DTypeLike = jnp.float32,
 ) -> jax.Array:
-    """Expands per-token ``[T, rotary_dim]`` cos/sin to ``[T, 2 * LANE]``.
+    """Expands per-token ``[T, rotary_dim]`` cos/sin to ``[T, 2 * LANE]`` fp32.
 
-    Same layout as ``rope._cos_sin_lanes``. That function's ``lax.gather`` is a
-    VREG permute inside Pallas, but XLA lowers it to an HBM gather outside
-    Pallas, so this uses repeat and pad.
+    The first ``LANE`` columns hold ``cos``: ``LANE - rotary_dim`` leading NoPE
+    lanes padded with ``1.0``, followed by each of the ``rotary_dim // 2``
+    cosine frequencies repeated twice for GPT-J pairs. The next ``LANE``
+    columns hold ``sin`` in the same layout, left-padded with ``0.0`` and
+    negated when ``inverse=True``. Uses ``jnp.repeat`` and ``jnp.pad`` rather
+    than ``lax.gather`` so XLA does not emit an HBM gather fusion outside
+    Pallas.
     """
     assert cos_sin.ndim == 2
     rotary_dim = cos_sin.shape[1]
@@ -63,7 +66,7 @@ def expand_cos_sin(
     if nope > 0:
         cos = jnp.pad(cos, ((0, 0), (nope, 0)), constant_values=1.0)
         sin = jnp.pad(sin, ((0, 0), (nope, 0)), constant_values=0.0)
-    return jnp.concatenate([cos, sin], axis=-1).astype(out_dtype)
+    return jnp.concatenate([cos, sin], axis=-1).astype(jnp.float32)
 
 
 def _rope_heads(

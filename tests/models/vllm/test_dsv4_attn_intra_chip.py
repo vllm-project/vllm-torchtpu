@@ -63,8 +63,6 @@ class _FakeJaxOp:
 
 def _load_module(monkeypatch):
     """Load attn_intra_chip.py by path, without the TPU-only package imports."""
-    from vllm_torchtpu import rope_in_graph
-
     stubs = {
         name: types.ModuleType(name)
         for name in (
@@ -89,8 +87,6 @@ def _load_module(monkeypatch):
             "torch.tpu",
         )
     }
-    stubs["vllm_torchtpu"].rope_in_graph = rope_in_graph
-    stubs["vllm_torchtpu.rope_in_graph"] = rope_in_graph
     stubs["vllm_torchtpu.kernels.deepseek_v4.collective_ids"].Q_SEND_COLLECTIVE_ID = 4
     # `from package import module` reads the module off the (stubbed) package.
     kernels = stubs["vllm_torchtpu.kernels.deepseek_v4"]
@@ -379,13 +375,41 @@ def test_fused_o_fetch_finds_neighbor_and_chiplet_index(monkeypatch):
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(aic, "fused_reverse_rope_wo_a_projection_o_fetch", lambda: None)
-    op = types.SimpleNamespace(register_fake=lambda fn: None)
-    monkeypatch.setattr(aic, "pallas", types.SimpleNamespace(jax_op=lambda *a, **k: op))
     group = types.SimpleNamespace(rank_in_group=1)
     fetch = aic._FusedOFetch(group, "cpu", HEAD_DIM)
     # Device 1's neighbor is device 0, at index 3 of the mesh.
     assert fetch.neighbor_mesh_index.tolist() == [3]
     assert fetch.chiplet_index.tolist() == [1]
+    assert len(fetch._op.kwargs["input_partition_specs"]) == 6
+
+    o = torch.empty(NUM_TOKENS, NUM_HEADS // 2, HEAD_DIM, dtype=torch.bfloat16)
+    cos_sin_all = torch.empty(2 * NUM_TOKENS, HEAD_DIM, dtype=torch.float32)
+    wo_a = torch.empty(HEAD_DIM, 16, dtype=torch.float8_e4m3fn)
+    wo_a_scale = torch.empty(16, dtype=torch.float32)
+    fake_out = fetch._op.fake(
+        o,
+        cos_sin_all,
+        wo_a,
+        wo_a_scale,
+        fetch.neighbor_mesh_index,
+        fetch.chiplet_index,
+    )
+    assert fake_out.shape == (2 * NUM_TOKENS, wo_a.shape[1])
+    assert fake_out.dtype == o.dtype
+
+    forwarded = []
+    fetch._op = lambda *args: forwarded.append(args) or "z"
+    assert fetch(o, cos_sin_all, wo_a, wo_a_scale) == "z"
+    assert forwarded == [
+        (
+            o,
+            cos_sin_all,
+            wo_a,
+            wo_a_scale,
+            fetch.neighbor_mesh_index,
+            fetch.chiplet_index,
+        )
+    ]
 
 
 def _half_count_layer(aic):
@@ -491,7 +515,7 @@ def test_project_q_rope_sends_both_chiplets_rows(monkeypatch):
     )
     calls = []
     layer.__dict__["_q_send_rope"] = lambda *a: calls.append(a) or "q"
-    qr, pos = torch.randn(NUM_TOKENS, Q_LORA_RANK), torch.arange(NUM_TOKENS)
+    qr, pos = torch.randn(NUM_TOKENS, Q_LORA_RANK), torch.tensor([5, 0, 17])
     assert layer._project_q_rope(qr, pos) == "q"
     ((q_half, cos_sin),) = calls
     # [2, T, W]: chiplet 0's tokens, then chiplet 1's; the current chiplet's heads.

@@ -265,8 +265,6 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
         attn_data_axis = None
         attn_head_axis = "model"
         batch_axis = BATCH_AXIS
-        # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
-        # pyrefly: ignore[no-matching-overload]
         indexer_jax_op = pallas.jax_op(
             op_name,
             wrapped_fn,

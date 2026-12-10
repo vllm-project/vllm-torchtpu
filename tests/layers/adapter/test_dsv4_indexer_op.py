@@ -21,6 +21,8 @@ import pytest
 import torch
 from jax import export
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+from vllm.config import DeviceConfig, VllmConfig
+from vllm.forward_context import set_forward_context
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_torchtpu import envs
@@ -209,9 +211,6 @@ def test_chunked_layers_get_their_own_op_and_groups(monkeypatch):
 
 def test_indexer_forward_looks_up_cos_sin():
     """VllmDeepseekV4Indexer.forward looks up per-token cos_sin at positions."""
-    from vllm.config import DeviceConfig, VllmConfig
-    from vllm.forward_context import set_forward_context
-
     num_tokens, rotary_dim = 6, 8
     positions = torch.tensor([0, 3, 4, 7, 11, 15], dtype=torch.int32)
     table = torch.randn(32, rotary_dim)
@@ -230,7 +229,9 @@ def test_indexer_forward_looks_up_cos_sin():
     object.__setattr__(
         indexer,
         "indexer_op",
-        lambda *args: captured.append(args[1]) or torch.zeros(num_tokens, 4),
+        lambda q, cs, weights, kv, seq_lens, block_tables, q_start_loc, req_dist: (
+            captured.append(cs) or torch.zeros(num_tokens, 4)
+        ),
     )
 
     attn_meta = {
