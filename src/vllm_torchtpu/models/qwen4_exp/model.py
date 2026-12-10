@@ -155,13 +155,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefix=f"{prefix}.ple",
                 vllm_config=vllm_config,
                 state_spec_layer=self.linear_attn,
-                window_shape=(
-                    self.ple.conv_state_len,
-                    config.hidden_size * config.hc_count,
-                ),
-                window_dtype=self.ple.conv1d.weight.dtype,
-                context_len=self.ple.ple_embedding.ngram_size - 1,
-                eos_token_id=self.ple.ple_embedding.eos_token_id,
             )
         else:
             self.ple = None
@@ -206,10 +199,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             if self.input_is_sharded:
                 hidden_states = sp_all_gather(hidden_states, num_tokens=num_tokens)
 
-            ple_inputs, prev_windows = self.ple_cache.read(hidden_states, input_ids)
-            ple_out = ple_layer(hidden_states, ple_inputs, prev_windows)
-            self.ple_cache.write(ple_inputs, prev_windows, ple_out)
-            hidden_states = hidden_states + ple_out.output
+            hidden_states = ple_layer(hidden_states, input_ids, self.ple_cache)
 
         # Step 2.1: HC for attention layer.
         block_input, residuals = self.attn_hyper_connection.mix(hidden_states)
