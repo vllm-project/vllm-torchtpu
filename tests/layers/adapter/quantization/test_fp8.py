@@ -821,21 +821,45 @@ def _runtime_params(layer):
     )
 
 
-def test_fp8_online_experts_dummy_load(make_fp8_experts, monkeypatch):
-    """A dummy load allocates on meta, then vLLM quantizes the layer on its own."""
+_FP8_EXPERTS_CONFIGS = [
+    pytest.param(
+        {"is_checkpoint_fp8_serialized": False},
+        torch.bfloat16,
+        id="online",
+    ),
+    pytest.param(
+        {"is_checkpoint_fp8_serialized": True, "weight_block_size": [128, 128]},
+        torch.float8_e4m3fn,
+        id="serialized_block_quant",
+    ),
+    pytest.param(
+        {"is_checkpoint_fp8_serialized": True, "weight_block_size": None},
+        torch.float8_e4m3fn,
+        id="serialized_per_tensor",
+    ),
+]
+
+
+@pytest.mark.parametrize("config_kwargs, _expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+def test_fp8_experts_dummy_load(
+    make_fp8_experts, monkeypatch, config_kwargs, _expected_eager_dtype
+):
+    """A dummy load allocates on meta, then vLLM processes the layer on its own."""
     from vllm.config.load import LoadConfig
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 
     calls = _stub_moe_kernel_setup(monkeypatch)
     layer = make_fp8_experts(
-        VllmFp8Config(is_checkpoint_fp8_serialized=False),
+        VllmFp8Config(**config_kwargs),
         256,
         tp_size=1,
         tp_rank=0,
         load_format="dummy",
     )
     assert layer.quant_method.uses_meta_device
-    assert layer.w13_weight.is_meta and layer.w2_weight.is_meta
+    params = list(layer.parameters())
+    assert params
+    assert all(p.is_meta for p in params)
 
     DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(layer, None)
 
@@ -854,23 +878,27 @@ def test_fp8_online_experts_dummy_load(make_fp8_experts, monkeypatch):
         assert got is ref
 
 
-def test_fp8_online_experts_real_load_is_eager(make_fp8_experts):
-    """A real checkpoint keeps eager BF16 allocation (quantized after loading)."""
+@pytest.mark.parametrize("config_kwargs, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+def test_fp8_experts_real_load_is_eager(
+    make_fp8_experts, config_kwargs, expected_eager_dtype
+):
+    """A real checkpoint keeps eager allocation (processed after loading)."""
     layer = make_fp8_experts(
-        VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
+        VllmFp8Config(**config_kwargs), 256, tp_size=1, tp_rank=0
     )
     assert not layer.quant_method.uses_meta_device
     assert not layer.w13_weight.is_meta
-    assert layer.w13_weight.dtype == torch.bfloat16
+    assert layer.w13_weight.dtype == expected_eager_dtype
 
 
-def test_fp8_online_experts_load_eagerly_with_expert_placement(
-    make_fp8_experts, monkeypatch
+@pytest.mark.parametrize("config_kwargs, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+def test_fp8_experts_load_eagerly_with_expert_placement(
+    make_fp8_experts, monkeypatch, config_kwargs, expected_eager_dtype
 ):
     """TPU_EXPERT_PLACEMENT needs the whole checkpoint before any processing."""
     monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "placement.json")
     layer = make_fp8_experts(
-        VllmFp8Config(is_checkpoint_fp8_serialized=False),
+        VllmFp8Config(**config_kwargs),
         256,
         tp_size=1,
         tp_rank=0,
@@ -878,88 +906,7 @@ def test_fp8_online_experts_load_eagerly_with_expert_placement(
     )
     assert not layer.quant_method.uses_meta_device
     assert not layer.w13_weight.is_meta
-    assert layer.w13_weight.dtype == torch.bfloat16
-
-
-@pytest.mark.parametrize(
-    "weight_block_size",
-    [[128, 128], None],
-    ids=["block_quant", "per_tensor"],
-)
-def test_fp8_serialized_experts_dummy_load(
-    make_fp8_experts, monkeypatch, weight_block_size
-):
-    """Serialized FP8 checkpoints also use meta-device layerwise dummy loading."""
-    from vllm.config.load import LoadConfig
-    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
-
-    calls = _stub_moe_kernel_setup(monkeypatch)
-    layer = make_fp8_experts(
-        VllmFp8Config(
-            is_checkpoint_fp8_serialized=True,
-            weight_block_size=weight_block_size,
-        ),
-        256,
-        tp_size=1,
-        tp_rank=0,
-        load_format="dummy",
-    )
-    assert layer.quant_method.uses_meta_device
-    scale_name = layer.quant_method.weight_scale_name
-    for attr in ("w13_weight", "w2_weight", f"w13_{scale_name}", f"w2_{scale_name}"):
-        assert getattr(layer, attr).is_meta
-
-    DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(layer, None)
-
-    assert layer.w13_weight.dtype == torch.float8_e4m3fn
-    assert layer.w2_weight.dtype == torch.float8_e4m3fn
-    for param in _runtime_params(layer):
-        assert not param.is_meta
-        assert param.float().isfinite().all()
-    assert calls == [layer]
-
-    # The model-wide call after loading leaves the processed layer alone.
-    quantized = _runtime_params(layer)
-    layer.quant_method.process_weights_after_loading(layer)
-    assert calls == [layer]
-    for got, ref in zip(_runtime_params(layer), quantized):
-        assert got is ref
-
-
-def test_fp8_serialized_experts_real_load_is_eager(make_fp8_experts):
-    """A real FP8 checkpoint keeps eager allocation."""
-    layer = make_fp8_experts(
-        VllmFp8Config(
-            is_checkpoint_fp8_serialized=True,
-            weight_block_size=[128, 128],
-        ),
-        256,
-        tp_size=1,
-        tp_rank=0,
-    )
-    assert not layer.quant_method.uses_meta_device
-    assert not layer.w13_weight.is_meta
-    assert layer.w13_weight.dtype == torch.float8_e4m3fn
-
-
-def test_fp8_serialized_experts_load_eagerly_with_expert_placement(
-    make_fp8_experts, monkeypatch
-):
-    """TPU_EXPERT_PLACEMENT keeps eager allocation even for serialized dummy loads."""
-    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "placement.json")
-    layer = make_fp8_experts(
-        VllmFp8Config(
-            is_checkpoint_fp8_serialized=True,
-            weight_block_size=[128, 128],
-        ),
-        256,
-        tp_size=1,
-        tp_rank=0,
-        load_format="dummy",
-    )
-    assert not layer.quant_method.uses_meta_device
-    assert not layer.w13_weight.is_meta
-    assert layer.w13_weight.dtype == torch.float8_e4m3fn
+    assert layer.w13_weight.dtype == expected_eager_dtype
 
 
 class FakeQuant:

@@ -941,8 +941,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     ):
         if not hasattr(layer, "has_bias") and hasattr(layer, "moe_config"):
             layer.has_bias = layer.moe_config.has_bias
-        if self.quant_config.is_checkpoint_fp8_serialized:
-            with torch.device("meta") if self.uses_meta_device else nullcontext():
+        with torch.device("meta") if self.uses_meta_device else nullcontext():
+            if self.quant_config.is_checkpoint_fp8_serialized:
                 Fp8MoEMethod.create_weights(
                     self,
                     layer,
@@ -992,26 +992,25 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     set_weight_attrs(w13_weight_scale, attrs)
                     set_weight_attrs(w2_weight_scale, attrs)
 
-            for param in [
-                getattr(layer, "w13_weight", None),
-                getattr(layer, "w2_weight", None),
-                getattr(layer, "w13_weight_scale", None),
-                getattr(layer, "w2_weight_scale", None),
-                getattr(layer, "w13_weight_scale_inv", None),
-                getattr(layer, "w2_weight_scale_inv", None),
-            ]:
-                if (
-                    param is not None
-                    and getattr(param, "weight_loader", None) is None
-                    and hasattr(layer, "weight_loader")
-                ):
-                    param.weight_loader = layer.weight_loader
-        else:
-            from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                VllmUnquantizedFusedMoEMethod,
-            )
+                for param in [
+                    getattr(layer, "w13_weight", None),
+                    getattr(layer, "w2_weight", None),
+                    getattr(layer, "w13_weight_scale", None),
+                    getattr(layer, "w2_weight_scale", None),
+                    getattr(layer, "w13_weight_scale_inv", None),
+                    getattr(layer, "w2_weight_scale_inv", None),
+                ]:
+                    if (
+                        param is not None
+                        and getattr(param, "weight_loader", None) is None
+                        and hasattr(layer, "weight_loader")
+                    ):
+                        param.weight_loader = layer.weight_loader
+            else:
+                from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+                    VllmUnquantizedFusedMoEMethod,
+                )
 
-            with torch.device("meta") if self.uses_meta_device else nullcontext():
                 VllmUnquantizedFusedMoEMethod.create_weights(
                     self,
                     layer,
