@@ -397,13 +397,14 @@ def _seeded_layer(model):
 
 @pytest.mark.parametrize("first_layer", [True, False])
 @pytest.mark.parametrize("last_layer", [True, False])
+@pytest.mark.parametrize("num_chunks", [1, 2])
 def test_sequence_parallel_forward_matches_upstream(
-    tiny_text_model, monkeypatch, first_layer, last_layer
+    tiny_text_model, monkeypatch, first_layer, last_layer, num_chunks
 ):
     model, config, vllm_config = tiny_text_model
     world = 2
     layer, gen = _seeded_layer(model)
-    tokens, h = 8, config.hidden_size
+    tokens, h = 16, config.hidden_size
     positions = torch.arange(tokens)
     hidden = torch.randn(tokens, h, generator=gen)
     residual = None if first_layer else torch.randn(tokens, h, generator=gen)
@@ -417,6 +418,7 @@ def test_sequence_parallel_forward_matches_upstream(
     monkeypatch.setattr(
         dense_sequence_parallel, "tensor_model_parallel_all_gather", group.all_gather
     )
+    monkeypatch.setattr(patch_module, "ordered_after", lambda x, dep: x)
     # The FP8 quantize + matmul ops are TPU-only; the bf16 linear stands in.
     monkeypatch.setattr(
         dense_sequence_parallel,
@@ -424,18 +426,28 @@ def test_sequence_parallel_forward_matches_upstream(
         lambda linear, x, n: linear(dense_sequence_parallel.all_gather_tokens(x, n))[0],
     )
     _shard_row_parallel(layer, world)
-    shard = tokens // world
+    # A rank's shard: its rows of each chunk, in chunk order.
+    piece = tokens // (num_chunks * world)
+    shards = [
+        torch.cat(
+            [
+                torch.arange(piece) + c * (tokens // num_chunks) + rank * piece
+                for c in range(num_chunks)
+            ]
+        )
+        for rank in range(world)
+    ]
     results: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def run(rank: int) -> None:
         group.local.rank = rank
         rank_layer = _sp_rank_view(layer, rank, last_layer)
-        rows = slice(rank * shard, (rank + 1) * shard)
+        rows = shards[rank]
         h_in = hidden if first_layer else hidden[rows]
         r_in = None if first_layer else residual[rows]
         with set_current_vllm_config(vllm_config), torch.no_grad():
             results[rank] = patch_module._sequence_parallel_forward(
-                rank_layer, positions, h_in, r_in
+                rank_layer, positions, h_in, r_in, num_chunks
             )
 
     threads = [threading.Thread(target=run, args=(r,)) for r in range(world)]
@@ -450,12 +462,15 @@ def test_sequence_parallel_forward_matches_upstream(
             assert all(torch.equal(g, got[0]) for g in got)
             got = got[0]
         else:
-            got = torch.cat([results[r][i] for r in range(world)])
+            got = torch.empty_like(w)
+            for r in range(world):
+                got[shards[r]] = results[r][i]
         torch.testing.assert_close(got, w, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("num_chunks", [1, 2])
 def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
-    tiny_text_model, monkeypatch
+    tiny_text_model, monkeypatch, num_chunks
 ):
     """The sequence-parallel bucket's trace and the other buckets' traces must
     lift the same graph inputs in the same order (see shape_variants)."""
@@ -468,6 +483,7 @@ def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
     layer.register_buffer(
         "_tpu_sp_tp_rank", torch.tensor([0], dtype=torch.int32), persistent=False
     )
+    monkeypatch.setattr(patch_module, "ordered_after", lambda x, dep: x)
     # Single-process stand-ins with the collectives' shapes.
     monkeypatch.setattr(
         parallel_state._TP, "all_reduce", lambda x: x * world, raising=False
@@ -486,6 +502,9 @@ def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
         dense_sequence_parallel,
         "quantize_all_gather_linear",
         lambda linear, x, n: linear(dense_sequence_parallel.all_gather_tokens(x, n))[0],
+    )
+    monkeypatch.setattr(
+        patch_module, "_sequence_parallel_chunks", lambda layer, n: num_chunks
     )
     lifted = {}
 
@@ -592,6 +611,17 @@ def test_model_runs_sequence_parallel_on_every_layer_or_none(
     assert layers[0]._tpu_sp_tp_rank.tolist() == [0]
 
 
+@pytest.mark.parametrize(
+    "tokens, tp_size, chunks",
+    [(8192, 8, 2), (4096, 8, 1), (8192, 16, 1), (8200, 8, 1), (16384, 16, 2)],
+)
+def test_sequence_parallel_chunks(tokens, tp_size, chunks):
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(o_proj=SimpleNamespace(tp_size=tp_size))
+    )
+    assert patch_module._sequence_parallel_chunks(layer, tokens) == chunks
+
+
 def test_sequence_parallel_decision_starts_with_each_models_first_layer(
     tiny_text_model, monkeypatch
 ):
@@ -622,3 +652,27 @@ def test_sequence_parallel_decision_starts_with_each_models_first_layer(
     first, second = build(0, 1), build(0, 1)
     assert first[0]._tpu_sp is first[1]._tpu_sp is not second[0]._tpu_sp
     assert first[0]._tpu_sp is not stage[0]._tpu_sp
+
+
+def test_ordered_after_traces_on_meta_tensors():
+    """The op is built before tracing; Dynamo must trace a call to it, not
+    its construction (which raised in the compiled forward)."""
+    from vllm_torchtpu.layers.adapter.custom_ops import optimization_barrier_op
+
+    optimization_barrier_op.register_ordered_after_op()
+    x = torch.empty((8, 4), dtype=BF16, device="meta")
+    dep = torch.empty((2, 4), dtype=BF16, device="meta")
+    out = optimization_barrier_op.ordered_after(x, dep)
+    assert (out.shape, out.dtype, out.device.type) == (x.shape, BF16, "meta")
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        optimization_barrier_op.ordered_after, backend=backend, fullgraph=True
+    )
+    compiled(x, dep)
+    assert len(graphs) == 1

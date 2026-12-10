@@ -40,3 +40,29 @@ def optimization_barrier_op() -> Any:
 def optimization_barrier(x: torch.Tensor) -> torch.Tensor:
     """Block XLA fusion passes from fusing across ``x``."""
     return optimization_barrier_op()(x)
+
+
+# Built by `register_ordered_after_op` outside tracing: Dynamo traces into a
+# cached builder instead of returning its cached op.
+_ordered_after_ops: dict[str, Any] = {}
+
+
+def register_ordered_after_op() -> None:
+    """Build the ``pallas::ordered_after`` custom op; call it at layer init,
+    before a compiled forward uses ``ordered_after``."""
+    if _ordered_after_ops:
+        return
+
+    def _ordered_after(x: jax.Array, dep: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return jax.lax.optimization_barrier((x, dep))
+
+    op = pallas.jax_op("pallas::ordered_after", _ordered_after)
+    op.register_fake(lambda x, dep: (torch.empty_like(x), torch.empty_like(dep)))
+    _ordered_after_ops["op"] = op
+
+
+def ordered_after(x: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
+    """``x``, which XLA may use only once ``dep`` is computed: orders an op on
+    ``x`` after ``dep``'s producer, and keeps XLA from combining two
+    collectives that this makes dependent."""
+    return _ordered_after_ops["op"](x, dep)[0]
