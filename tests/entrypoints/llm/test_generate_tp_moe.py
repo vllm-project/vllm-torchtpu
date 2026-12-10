@@ -21,11 +21,14 @@ module-scoped fixture conflicts with single-device tests.
 Run with: pytest tests/entrypoints/llm/test_generate_tp_moe.py -v
 """
 
+import os
+
 import numpy as np
 import pytest
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.vllm.qwen3_5_patch import _overlap_min_tokens
 
 pytestmark = pytest.mark.multichip
@@ -36,6 +39,17 @@ QWEN35_MOE_MODEL_NAME = "Qwen/Qwen3.5-35B-A3B-FP8"
 # The FP8 all-gather threshold grows with TP, so TP2 keeps the bucket above it
 # at 4096 tokens, the smallest at TP > 1.
 QWEN35_OVERLAP_TP_SIZE = 2
+
+# TPU launch env that TpuPlatform sets for the first LLM in a process and
+# reuses after, so a test at a different TP must clear and restore it.
+_TPU_LAUNCH_ENV_KEYS = (
+    "TORCH_TPU_TOPOLOGY",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "WORLD_SIZE",
+)
 
 MOE_PROMPTS = [
     "The capital of France is",
@@ -219,6 +233,10 @@ def test_qwen35_moe_generate_with_fp8_overlap_across_threshold(
     the small one, so both traces produce tokens.
     """
     tp_size = QWEN35_OVERLAP_TP_SIZE
+    if not (tpu_info.get_tpu_type() or "").startswith("tpu7x"):
+        # About 17.5 GB of FP8 weights a chip at TP2 leaves no KV cache room
+        # on a 32 GB v6e chip.
+        pytest.skip("Qwen3.5-35B-A3B-FP8 at TP2 needs v7x HBM")
     if _get_local_tpu_chip_count() < tp_size:
         pytest.skip(f"needs {tp_size} TPU chips")
     monkeypatch.setenv("TPU_ATTN_MOE_OVERLAP", "1")
@@ -229,20 +247,27 @@ def test_qwen35_moe_generate_with_fp8_overlap_across_threshold(
     min_tokens = _overlap_min_tokens(hidden_size=2048, tp_size=tp_size, element_size=2)
     max_num_seqs = 8
 
-    llm = LLM(
-        model=QWEN35_MOE_MODEL_NAME,
-        tensor_parallel_size=tp_size,
-        max_num_batched_tokens=min_tokens,
-        max_num_seqs=max_num_seqs,
-        max_model_len=min_tokens // max_num_seqs,
-        compilation_config={"compile_sizes": [16, min_tokens]},
-        # Qwen3.5 declares a vision modality; serve the text model only.
-        language_model_only=True,
-        limit_mm_per_prompt={"image": 0, "video": 0},
-        gpu_memory_utilization=0.6,
-        seed=0,
-    )
+    # The TP8 tests earlier in this file leave an 8-device TORCH_TPU_TOPOLOGY
+    # set; clear it for this TP2 engine and restore it after, so neither side
+    # sees the other's topology.
+    saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
+    for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+        os.environ.pop(k, None)
+    llm = None
     try:
+        llm = LLM(
+            model=QWEN35_MOE_MODEL_NAME,
+            tensor_parallel_size=tp_size,
+            max_num_batched_tokens=min_tokens,
+            max_num_seqs=max_num_seqs,
+            max_model_len=min_tokens // max_num_seqs,
+            compilation_config={"compile_sizes": [16, min_tokens]},
+            # Qwen3.5 declares a vision modality; serve the text model only.
+            language_model_only=True,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            gpu_memory_utilization=0.6,
+            seed=0,
+        )
         thresholds = llm.collective_rpc(_sharded_residual_min_tokens)
         outputs = llm.generate(
             MOE_PROMPTS,
@@ -251,8 +276,14 @@ def test_qwen35_moe_generate_with_fp8_overlap_across_threshold(
             ),
         )
     finally:
-        del llm
+        if llm is not None:
+            del llm
         cleanup_dist_env_and_memory()
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
     _print_generation_outputs("Qwen3.5 MoE FP8 overlap", outputs)
 
     # Both flags reached the workers, with the threshold the sizes straddle.
