@@ -49,6 +49,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.megakernel_runtime.qwen38_glue_cuts import glue_cut
 
 try:
     from transformers import Qwen4ExpTextConfig
@@ -114,6 +115,39 @@ def head_vocab_sizes(
     return sizes[ple_layer_index * ngram_heads :]
 
 
+# VLLM_TPU_GLUE_CUTS=plelookupsel: the torch-side per-request reads are traced once for
+# all the buckets of a program, so they choose by the table size only: selects up to
+# this many requests.
+SELECT_MAX_REQUESTS = 16
+
+
+def request_rows(
+    table: torch.Tensor, request: torch.Tensor, column: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``table[request]`` (``table[request, column]``) for in-range per-token
+    indices. VLLM_TPU_GLUE_CUTS=plelookupsel: compare-selects over up to
+    ``SELECT_MAX_REQUESTS`` rows (gathers from larger tables), which fuse with
+    their consumers. Exactly one entry is picked either way."""
+    num_reqs = table.shape[0]
+    if not glue_cut("plelookupsel") or num_reqs > SELECT_MAX_REQUESTS:
+        return table[request] if column is None else table[request, column]
+    hit = request[:, None] == torch.arange(
+        num_reqs, dtype=request.dtype, device=request.device
+    )
+    rows = _pick(hit.view(hit.shape + (1,) * (table.dim() - 1)), table.unsqueeze(0))
+    if column is None:
+        return rows
+    columns = torch.arange(rows.shape[1], dtype=column.dtype, device=column.device)
+    return _pick(column[:, None] == columns, rows)
+
+
+def _pick(hit: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """The one entry of ``values`` per row that ``hit`` marks along dim 1."""
+    if values.dtype == torch.bool:
+        return (hit & values).any(dim=1)
+    return torch.where(hit, values, 0).sum(dim=1, dtype=values.dtype)
+
+
 def token_requests(
     query_start_loc: torch.Tensor, num_tokens: int, *, compare: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -134,6 +168,10 @@ def token_requests(
     """
     num_reqs = query_start_loc.numel() - 1
     query_start_loc = query_start_loc.to(torch.int32)
+    # VLLM_TPU_GLUE_CUTS=plelookupsel: the comparison up to SELECT_MAX_REQUESTS
+    # requests in every program (it counts the same starts), and the offsets by select.
+    if glue_cut("plelookupsel") and 0 < num_reqs <= SELECT_MAX_REQUESTS:
+        compare = True
     if compare:
         positions = torch.arange(
             num_tokens, dtype=torch.int32, device=query_start_loc.device
@@ -143,7 +181,7 @@ def token_requests(
             .sum(-1, dtype=torch.int32)
             .clamp(max=num_reqs - 1)
         )
-        return request, positions - query_start_loc[request]
+        return request, positions - request_rows(query_start_loc[:num_reqs], request)
     starts = query_start_loc[1:num_reqs].clamp(max=num_tokens)
     # Keep the overflow slot inside a tensor op: a symbolic `num_tokens + 1`
     # would otherwise escape as a scalar output across the host PLE boundary.
@@ -194,9 +232,9 @@ def ngram_ids(
     blocks = []
     for shift in range(1, context_len + 1):
         from_step = F.pad(tokens, (shift, 0))[:num_tokens]
-        from_context = context[
-            request, (context_len - shift + chunk_pos).clamp(0, context_len - 1)
-        ]
+        from_context = request_rows(
+            context, request, (context_len - shift + chunk_pos).clamp(0, context_len - 1)
+        )
         if narrow_context:
             from_context = from_context.long()
         token = torch.where(chunk_pos >= shift, from_step, from_context)

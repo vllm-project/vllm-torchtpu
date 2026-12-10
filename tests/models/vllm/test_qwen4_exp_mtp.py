@@ -319,8 +319,15 @@ def test_predictor_fuses_upstream_inputs_and_returns_both_streams(monkeypatch):
     assert seen["positions"].dtype == torch.int64
 
 
-def test_ple_checkpoint_addressing_follows_read_offsets():
+@pytest.mark.parametrize("select", [False, True])
+def test_ple_checkpoint_addressing_follows_read_offsets(monkeypatch, select):
+    from vllm_torchtpu import envs
     from vllm_torchtpu.models.vllm.qwen4_exp.model import ple_speculative_state
+
+    # VLLM_TPU_GLUE_CUTS=plelookupsel: the read column by compare-select.
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_GLUE_CUTS", "plelookupsel" if select else "", raising=False
+    )
 
     assert ple_speculative_state(NS(mamba_ckpt_indices=None)) is None
     offsets = torch.zeros(32, dtype=torch.int32)
@@ -336,7 +343,7 @@ def test_ple_checkpoint_addressing_follows_read_offsets():
         )
     )
     assert read.tolist() == [12, 23, 5, 0]
-    assert ckpt.dtype == torch.int32
+    assert read.dtype == ckpt.dtype == torch.int32
     assert windowed.tolist() == [True, True, False, False]
 
 

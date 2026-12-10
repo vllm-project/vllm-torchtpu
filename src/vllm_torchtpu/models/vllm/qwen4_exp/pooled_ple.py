@@ -23,7 +23,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
 )
 
 from .parallel import PLEParallel
-from .ple import PLEInputs, Qwen4ExpPLELayer, token_requests
+from .ple import PLEInputs, Qwen4ExpPLELayer, request_rows, token_requests
 from .ple_offload import host_lookup, host_lookup_finish, host_lookup_start
 from .ple_storage import HostPLETable, ResidentPLETable, SharedPLEOptions
 
@@ -272,7 +272,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         request, _ = token_requests(inputs.query_start_loc, num_tokens, compare=lean)
         valid = (
             torch.arange(num_tokens, device=hidden_states.device) < valid_tokens
-        ) & (state_indices[request] >= 0)
+        ) & (request_rows(state_indices, request) >= 0)
         output = torch.where(valid[:, None], gated + conv, 0)
         if sequence_parallel:
             from . import sequence_parallel as sp

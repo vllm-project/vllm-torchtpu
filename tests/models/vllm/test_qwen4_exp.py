@@ -56,6 +56,7 @@ from vllm_torchtpu.models.vllm.qwen4_exp.ple import (
     head_vocab_sizes,
     layer_multipliers,
     ngram_ids,
+    request_rows,
     token_requests,
 )
 
@@ -404,21 +405,67 @@ def test_hash_buffers_match_checkpoint_and_upstream(
     ],
     ids=["empty_requests_and_padding", "start_past_bucket"],
 )
+@pytest.mark.parametrize("select", [True, False], ids=["select", "gather"])
 def test_token_requests(
+    monkeypatch,
     query_start_loc: list[int],
     num_tokens: int,
     expected_request: list[int],
     expected_chunk_pos: list[int],
+    select: bool,
 ) -> None:
+    _plelookupsel(monkeypatch, select)
     request, chunk_pos = token_requests(torch.tensor(query_start_loc), num_tokens)
     assert request.tolist() == expected_request
     assert chunk_pos.tolist() == expected_chunk_pos
 
 
+def _plelookupsel(monkeypatch, on: bool) -> None:
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_GLUE_CUTS", "plelookupsel" if on else "", raising=False
+    )
+
+
+def test_token_requests_select_matches_cumsum(monkeypatch) -> None:
+    """VLLM_TPU_GLUE_CUTS=plelookupsel: random padded batches, starts past the
+    bucket included."""
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(200):
+        num_reqs = int(torch.randint(1, 20, (1,), generator=generator))
+        num_tokens = int(torch.randint(1, 40, (1,), generator=generator))
+        lens = torch.randint(0, 6, (num_reqs,), generator=generator)
+        query_start_loc = torch.cat([torch.zeros(1, dtype=torch.long), lens.cumsum(0)])
+        _plelookupsel(monkeypatch, True)
+        selected = token_requests(query_start_loc, num_tokens)
+        _plelookupsel(monkeypatch, False)
+        gathered = token_requests(query_start_loc, num_tokens)
+        for a, b in zip(selected, gathered, strict=True):
+            assert a.dtype == b.dtype and torch.equal(a, b)
+
+
+def test_request_rows_select_matches_indexing(monkeypatch) -> None:
+    _plelookupsel(monkeypatch, True)
+    generator = torch.Generator().manual_seed(1)
+    request = torch.randint(0, 5, (11,), generator=generator, dtype=torch.int32)
+    column = torch.randint(0, 2, (11,), generator=generator)
+    context = torch.randint(-(2**62), 2**62, (5, 2), generator=generator)
+    slots = torch.randint(-1, 9, (5,), generator=generator, dtype=torch.int32)
+    for table in (context, slots, slots >= 0):
+        rows = request_rows(table, request)
+        assert rows.dtype == table.dtype and torch.equal(rows, table[request])
+    assert torch.equal(request_rows(context, request, column), context[request, column])
+
+
+@pytest.mark.parametrize("select", [True, False], ids=["select", "gather"])
 @pytest.mark.parametrize("chunks", list(_CHUNKS.values()), ids=list(_CHUNKS))
-def test_ngram_ids_match_reference_for_any_chunking(chunks) -> None:
+def test_ngram_ids_match_reference_for_any_chunking(
+    monkeypatch, chunks, select
+) -> None:
     """Hashing each chunk with the two tokens before it gives the same ids as
     hashing the whole sequence, at the released checkpoint's sizes."""
+    _plelookupsel(monkeypatch, select)
     vocab_size, eos, heads_per_ngram = 248320, 248044, 8
     multipliers = torch.tensor(layer_multipliers(vocab_size, 3, 0, 1234))
     sizes = torch.tensor(head_vocab_sizes(20_000_000, 2 * heads_per_ngram, 0))
