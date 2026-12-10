@@ -209,6 +209,7 @@ from vllm_torchtpu.runner import (
     chunk_processors,
     distributed_sampling,
     gc_worker,
+    glue_fold,
     greedy_top_tokens,
     hostdiet,
     newreq_refresh,
@@ -4383,6 +4384,19 @@ class TPUModelRunner(GPUModelRunner):
                     np.arange(len(input_ids), dtype=np.int32),
                 )
             ):
+                if (
+                    envs.VLLM_TPU_GLUE_FOLD
+                    and self.__dict__.get("_glue_pre_md") is not None
+                    and self._pre_async_results.next_tokens_tpu.numel()
+                    >= len(input_ids)
+                ):
+                    return glue_fold.glue_pre(
+                        self,
+                        input_ids,
+                        None,
+                        None,
+                        self.__dict__.pop("_glue_pre_md"),
+                    )
                 next_tpu = self._pre_async_results.next_tokens_tpu.flatten().to(
                     input_ids.dtype
                 )
@@ -4455,6 +4469,13 @@ class TPUModelRunner(GPUModelRunner):
                 padded_token_in_tpu_pre_next_tokens_indices
             ).to(self.device, non_blocking=True)
 
+        glue_md = (
+            self.__dict__.pop("_glue_pre_md", None) if envs.VLLM_TPU_GLUE_FOLD else None
+        )
+        if glue_md is not None:
+            return glue_fold.glue_pre(
+                self, input_ids, cur_input_indices, pre_next_tokens_indices, glue_md
+            )
         return _substitute_placeholder_token(
             input_ids,
             cur_input_indices,
@@ -5099,6 +5120,10 @@ class TPUModelRunner(GPUModelRunner):
             compute_num_rejected,
         )
 
+        if envs.VLLM_TPU_GLUE_FOLD:
+            folded = glue_fold.glue_assemble(self, drafts, next_tokens_per_chunk, state)
+            if folded is not None:
+                return folded
         assert drafts is not None, (
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
@@ -5120,6 +5145,7 @@ class TPUModelRunner(GPUModelRunner):
         num_draft_per_req: dict[int, int] = {}
         req_offset = 0
         padded_req_offset = 0
+        any_trimmed = False
         # Uniform `1+K` source span per request: req position `p` maps to source
         # `[p*(1+K) .. p*(1+K)+K]`, and `req_id_to_index_copy` stores `p` (the
         # index builder multiplies by the stride). All chunks carry their next
@@ -5138,6 +5164,8 @@ class TPUModelRunner(GPUModelRunner):
             scheduled = self._scheduled_draft_counts(
                 req_offset, num_reqs, chunk_padded_num_reqs, md
             )
+            if scheduled is not None:
+                any_trimmed = True
             if md is not None:
                 if scheduled is None:
                     scheduled = fit_rows(md.draft_lengths, chunk_padded_num_reqs)
@@ -5212,6 +5240,7 @@ class TPUModelRunner(GPUModelRunner):
         num_draft_per_req: dict[int, int] = {}
         req_offset = 0
         padded_req_offset = 0
+        all_zero_rej = True
         for sel, n, drafts_chunk in zip(
             combined_selected_tokens, combined_real_lens, drafts_per_chunk
         ):
@@ -5228,6 +5257,8 @@ class TPUModelRunner(GPUModelRunner):
             scheduled = self._scheduled_draft_counts(
                 req_offset, n, chunk_padded_num_reqs, None
             )
+            if scheduled is not None:
+                all_zero_rej = False
             num_rejected_chunks.append(
                 torch.zeros(chunk_padded_num_reqs, dtype=torch.int32, device=src.device)
                 if scheduled is None
@@ -5245,6 +5276,8 @@ class TPUModelRunner(GPUModelRunner):
             if num_rejected_chunks
             else None
         )
+        if envs.VLLM_TPU_GLUE_FOLD and spec_num_rejected is not None and all_zero_rej:
+            glue_fold.glue_park_rejected(self, spec_num_rejected, None)
         return (
             next_tokens_tpu_chunks,
             next_token_indices,
@@ -5700,7 +5733,12 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 else:
                     assert seq_lens is not None
-                    seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
+                    subtract_fn = (
+                        functools.partial(glue_fold.glue_subtract, self)
+                        if envs.VLLM_TPU_GLUE_FOLD
+                        else compiled_subtract_num_rejected_tokens
+                    )
+                    seq_lens, self.position_ids = subtract_fn(
                         seq_lens, self.position_ids, num_rejected, *subtract_idx
                     )
         assert seq_lens is not None
@@ -9383,9 +9421,17 @@ class TPUModelRunner(GPUModelRunner):
                     if owned_offsets is not None:
                         read_offsets = owned_offsets
                     else:
-                        read_offsets = self._update_mamba_slot_read_offsets(
-                            mamba_indices, next_tokens, num_reqs
+                        read_offsets = (
+                            glue_fold.glue_post_verify(
+                                self, mamba_indices, next_tokens, num_reqs, md, state
+                            )
+                            if envs.VLLM_TPU_GLUE_FOLD
+                            else None
                         )
+                        if read_offsets is None:
+                            read_offsets = self._update_mamba_slot_read_offsets(
+                                mamba_indices, next_tokens, num_reqs
+                            )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus
@@ -11780,6 +11826,18 @@ class TPUModelRunner(GPUModelRunner):
                 len(extract),
             )
 
+    def _precompile_glue_subtract(self) -> None:
+        """Warm the GLUE_FOLD subtract at every operand shape it can receive."""
+        if not (
+            envs.VLLM_TPU_GLUE_FOLD
+            and self.scheduler_config.async_scheduling
+            and self.speculative_config is not None
+        ):
+            return
+        with self._precompile_timed("glue_fold subtract"):
+            calls = glue_fold.glue_subtract_warm(self)
+        logger.info("glue_fold subtract: %d operand shapes", calls)
+
     def _precompile_spec_logprobs(self) -> None:
         """Warm the logprobs graphs of a spec-decode verify step.
 
@@ -13004,6 +13062,7 @@ class TPUModelRunner(GPUModelRunner):
                 if self.__dict__.get("_vfy") is not None:
                     self._vfy_precompile()
                 self._precompile_spec_logprobs()
+                self._precompile_glue_subtract()
                 self._precompile_async_spec_glue()
                 with self._precompile_timed("model hooks"):
                     model_hooks(self).precompile(self)
