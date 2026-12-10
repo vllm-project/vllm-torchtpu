@@ -219,6 +219,56 @@ def _layer(copies=False):
     return SimpleNamespace(_lowtok_has_copies=copies)
 
 
+@pytest.fixture
+def recorded_build(monkeypatch):
+    """The real _build_op on a DP4 x TP2 layout, with the EP mesh, the program
+    and the registration recorded: (program calls, registered names)."""
+    monkeypatch.setattr(op, "_OPS", {})
+    monkeypatch.setattr(op, "_DP", 4)
+    monkeypatch.setattr(op, "_TP", 2)
+    monkeypatch.setattr(
+        op, "build_ep_mesh", lambda: SimpleNamespace(devices=list(range(8)))
+    )
+    monkeypatch.setattr(op, "Mesh", lambda devices, axis_names: object())
+    monkeypatch.setattr(op.moe_lowtok_scores, "armed_max_tokens", lambda: 448)
+    programs, names = [], []
+
+    def program(mesh, topk, cap):
+        programs.append((topk, cap))
+        return Mock(name="program")
+
+    def register(name, fn, **kwargs):
+        names.append(name)
+        return Mock(name=name)
+
+    monkeypatch.setattr(op, "program", program)
+    monkeypatch.setattr(op, "sharded_jax_op", register)
+    return programs, names
+
+
+def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
+    """Under TPU_MOE_TOPK_WEIGHTS_FLOAT32 the program keeps its routing
+    weights in float32, which is another program: _build_op registers it
+    under its own name and its own key, so the bf16 op is never reused for it
+    nor it for the bf16 op; each is built once."""
+    programs, names = recorded_build
+    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
+    bf16 = op._build_op(TOPK)
+    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", True)
+    f32 = op._build_op(TOPK)
+    assert f32 is not bf16
+    assert names == [
+        f"pallas::moe_lowtok_fused_k{TOPK}",
+        f"pallas::moe_lowtok_fused_k{TOPK}_wf32",
+    ]
+    assert programs == [(TOPK, 448), (TOPK, 448)]
+    assert op._build_op(TOPK) is f32
+    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
+    assert op._build_op(TOPK) is bf16
+    assert len(names) == 2
+    assert {(TOPK, False): bf16, (TOPK, True): f32} == op._OPS
+
+
 def test_serves_a_replicated_step_of_a_scores_layer(monkeypatch, replicated):
     monkeypatch.setattr(op, "_ARMED", True)
     assert op.serves(_layer(), object(), is_sequence_parallel=True) is True

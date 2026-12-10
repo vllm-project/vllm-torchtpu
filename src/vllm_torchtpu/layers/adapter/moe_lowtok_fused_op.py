@@ -28,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import torch
 from jax import lax
@@ -47,11 +48,13 @@ from vllm_torchtpu.layers.adapter import (
     token_padding,
 )
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
+from vllm_torchtpu.layers.core.fused_moe_gmm import _get_topk_weights_dtype
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-_OPS: dict[int, torch.library.CustomOpDef] = {}
+# Keyed on (top-k, float32 top-k weights): the two weight dtypes are two programs.
+_OPS: dict[tuple[int, bool], torch.library.CustomOpDef] = {}
 # The program's operand and result specs: rows by DP engine; the experts'
 # weights, scales and experts_start, and the core's index, by core.
 _OUT_SPEC = PartitionSpec(fused_collectives.DP_AXIS)
@@ -161,6 +164,11 @@ def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
     fused kernel; a larger one takes the served path inside the op: XLA's DP
     all-gather, ``moe_lowtok_scores.moe_scores_fn``, XLA's DP reduce-scatter
     and TP all-reduce. Returns each engine's rows summed over every rank.
+
+    The fused kernel's routing weights take fused_moe_gmm's top-k weight
+    dtype for the rows (float32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32, else the
+    rows' dtype), the rule ``moe_scores_fn`` follows for the unfused kernel
+    and ``fused_moe_func`` above the cap.
     """
     dp_axis, tp_axis = fused_collectives.DP_AXIS, fused_collectives.TP_AXIS
     dp, tp = mesh.shape[dp_axis], mesh.shape[tp_axis]
@@ -169,6 +177,7 @@ def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
         start = experts_start[0]
         rows_l = x.shape[0]
         if 0 < dp * rows_l <= cap:
+            topk_weights_dtype = _get_topk_weights_dtype(x.dtype)
             # The rows travel as per-row FP8 wherever the kernel takes them.
             return fused_collectives.moe_lowtok_fused(
                 x,
@@ -183,10 +192,16 @@ def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
                 dp=dp,
                 tp=tp,
                 dispatch_fp8=fused_collectives.fp8_dispatch_fits(rows_l),
+                topk_weights_dtype=topk_weights_dtype,
             )
         # Above the cap: the served path, inside the op.
         xg = lax.all_gather(x, dp_axis, axis=0, tiled=True)
         lg = lax.all_gather(scores, dp_axis, axis=0, tiled=True)
+        # Without num_primary_experts: a layer the op serves has no copy
+        # slots (serves() refuses one with copy tables, and the scores entry
+        # gives any other layer a scores op only when its slots times the EP
+        # size are the global experts), so the bound the scores op passes,
+        # if any, is every local slot, which is what None means.
         out = moe_lowtok_scores.moe_scores_fn(
             xg, lg, w13, w2, s13, s2, start, topk=topk
         )
@@ -215,7 +230,11 @@ def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
 
 
 def _build_op(topk: int) -> torch.library.CustomOpDef:
-    op = _OPS.get(topk)
+    # The routing weights' dtype the program takes for the op's bf16 rows,
+    # by the same rule: bf16 and float32 are two programs, two names, two keys.
+    weights_f32 = jnp.dtype(_get_topk_weights_dtype(jnp.bfloat16)) == jnp.float32
+    key = (topk, weights_f32)
+    op = _OPS.get(key)
     if op is not None:
         return op
     mesh = build_ep_mesh()
@@ -229,14 +248,14 @@ def _build_op(topk: int) -> torch.library.CustomOpDef:
         return torch.empty_like(x)
 
     op = sharded_jax_op(
-        f"pallas::moe_lowtok_fused_k{topk}",
+        f"pallas::moe_lowtok_fused_k{topk}" + ("_wf32" if weights_f32 else ""),
         program(mesh2, topk, moe_lowtok_scores.armed_max_tokens()),
         mesh=mesh2,
         input_partition_specs=_IN_SPECS,
         output_partition_specs=_OUT_SPEC,
         fake=fake,
     )
-    _OPS[topk] = op
+    _OPS[key] = op
     return op
 
 

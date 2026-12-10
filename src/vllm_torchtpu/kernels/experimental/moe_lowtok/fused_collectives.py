@@ -530,6 +530,7 @@ def _kernel(
     tp,
     dispatch_fp8,
     gather_entries,
+    topk_weights_dtype,
 ):
     d, t = rank_s[0], rank_s[1]
     _kernel_body(
@@ -545,6 +546,7 @@ def _kernel(
         tp=tp,
         dispatch_fp8=dispatch_fp8,
         gather_entries=gather_entries,
+        topk_weights_dtype=topk_weights_dtype,
     )
 
 
@@ -568,6 +570,7 @@ def _kernel_body(
     tp,
     dispatch_fp8,
     gather_entries,
+    topk_weights_dtype,
 ):
     scratch = list(scratch)
 
@@ -635,7 +638,9 @@ def _kernel_body(
 
     wait_bytes_of(lg_all.at[pl.ds(0, (dp - 1) * rows_l)], dsem.at[1])
 
-    wtab[...] = select_topk(lg_all[...], topk, from_logits=True)
+    wtab[...] = select_topk(
+        lg_all[...], topk, from_logits=True, topk_weights_dtype=topk_weights_dtype
+    )
     hit = jnp.any(wtab[...] != 0, axis=0, keepdims=True)
     hits_v[...] = jnp.where(hit, 1, 0).astype(jnp.int32)
     hcopy = pltpu.make_async_copy(hits_v, hits_s, hsem.at[0])
@@ -800,7 +805,7 @@ def vmem_budget(scratch_bytes, operand_bytes):
 
 @functools.partial(
     jax.jit,
-    static_argnames=("topk", "dp", "tp", "dispatch_fp8"),
+    static_argnames=("topk", "dp", "tp", "dispatch_fp8", "topk_weights_dtype"),
 )
 def moe_lowtok_fused(
     x,
@@ -816,6 +821,7 @@ def moe_lowtok_fused(
     dp,
     tp,
     dispatch_fp8=False,
+    topk_weights_dtype=jnp.bfloat16,
 ):
     """The routed-expert sum of this engine's rows, with the collectives in the kernel.
 
@@ -835,7 +841,10 @@ def moe_lowtok_fused(
     check below requires. `dispatch_fp8` pushes
     the rows quantized per row to fp8 with their scale (half the bytes, the
     same values the kernel computes from bf16 rows); it needs row blocks of
-    whole fp8 tiles (`fp8_dispatch_fits`).
+    whole fp8 tiles (`fp8_dispatch_fits`). `topk_weights_dtype` is the
+    routing weights' dtype, as in moe_lowtok: bf16 (the default) rounds them
+    through bf16, float32 keeps them (the scores entry's choice under
+    TPU_MOE_TOPK_WEIGHTS_FLOAT32).
     """
     if tp != TP_PAIR:
         raise ValueError(
@@ -926,6 +935,7 @@ def moe_lowtok_fused(
             tp=tp,
             dispatch_fp8=dispatch_fp8,
             gather_entries=gather_entries,
+            topk_weights_dtype=topk_weights_dtype,
         ),
         out_shape=jax.ShapeDtypeStruct((out_rows, hidden), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
