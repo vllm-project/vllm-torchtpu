@@ -616,6 +616,7 @@ class _VictimAsync:
         sched = self.sched
         manager = sched._raiden_manager
         min_age, groups = sched._victim_min_age, sched._victim_groups
+        chunk_tokens = sched.__dict__.get("_victim_chunk_tokens") or {}
         freed_at = self.tap.freed_at
         for pool in list(self.pools.values()):
             queue = pool.free_block_queue
@@ -638,7 +639,14 @@ class _VictimAsync:
                     continue
                 group = get_group_id(block_hash)
                 freed = freed_at.get(block.block_id)
-                if group not in groups or freed is None or step - freed < min_age:
+                if (
+                    group not in groups
+                    or freed is None
+                    or step - freed < min_age
+                    or victim.partial_block(
+                        getattr(block, "block_hash_num_tokens", None), chunk_tokens.get(group)
+                    )
+                ):
                     # Not stored when an allocation evicts it either
                     # (victim.select_victims): left where it is.
                     block = block.next_free_block
@@ -836,6 +844,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # ago has no write pending on any stage.
         self._victim_min_age = pp + 2
         self._victim_groups = {g.group_idx for g in self.config.kv_group_configs}
+        # Chunk sizes only matter under a finer hash unit (partial blocks).
+        self._victim_chunk_tokens = {
+            g.group_idx: g.tokens_per_chunk
+            for g in self.config.kv_group_configs
+            if getattr(g, "hashes_per_chunk", 1) > 1
+        }
         self._victim_tap = victim.VictimTap()
         victim.patch_block_pool_victims()
         victim.activate(self._victim_tap)
@@ -1018,7 +1032,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         block before its bytes reach the host."""
         tap = self._victim_tap
         keep, counts = victim.select_victims(
-            tap.take(), self._victim_ref(), self._victim_min_age, self._victim_groups
+            tap.take(),
+            self._victim_ref(),
+            self._victim_min_age,
+            self._victim_groups,
+            self.__dict__.get("_victim_chunk_tokens"),
         )
         tel = self.telemetry
         for name, n in counts.items():

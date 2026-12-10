@@ -17,7 +17,10 @@ This patch, for hybrids with more than one prefix-cacheable token group:
 
 - takes the local hit as the shortest per-group hit over every
   prefix-cacheable non-Mamba group (each is downward-closed and aligned to
-  the scheduler block, so the minimum is a boundary every one of them holds);
+  the hit unit, the scheduler block or a finer --prefix-match-unit, so the
+  minimum is a boundary every one of them holds; a hit inside a block is the
+  offload connector's no-load case, ``_patch_vllm_offload_fine_prefix_alignment``,
+  and falls back to the state-reconciled lookup);
 - adopts no recurrent-state blocks unless every state group holds a state
   exactly at that boundary (then the hit is convergent and reported as
   such); otherwise the connector's load supplies the state;
