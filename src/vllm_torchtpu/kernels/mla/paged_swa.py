@@ -73,6 +73,9 @@ def _publish_swa_sc(raw, records, values, page_size, planned=None):
         return raw
     banks = raw if isinstance(raw, tuple) else (raw,)
     capacity = sum(bank.shape[0] for bank in banks) // 2
+    if planned is None and records.size <= TC_PUBLISH_MAX_RECORDS:
+        ids, words, masks = _pack_native(records, _bf16(values), capacity, page_size)
+        return _publish_packed_tc(banks, ids, words, masks, raw)
     info = pltpu.get_tpu_info().sparse_core
     assert info is not None
     lanes, cores = info.num_lanes, info.num_cores * info.num_subcores
@@ -411,6 +414,86 @@ def _publish_planned(banks, values, plan, group, shift, page_size, capacity, inf
     )(plan.rows, plan.masks, bits, owners)
     result = tuple(jax.freeze(owner) for owner in owners)
     return result if isinstance(raw, tuple) else result[0]
+
+
+# Up to this many records an unplanned publish read-modify-writes its rows
+# from the TensorCore. A program that runs a SparseCore kernel pays a fixed
+# SparseCore start and drain (~8 + ~7 us measured on tpu7x per program); the
+# DSpark draft-KV program's only SparseCore work is this publish at decode.
+TC_PUBLISH_MAX_RECORDS = 64
+
+
+def _publish_packed_tc(banks, ids, words, masks, raw, interpret=False):
+    """`_publish_packed` on the TensorCore: each pair's four rows DMA in and
+    out of VMEM as one block, merged as the SparseCore writer merges them."""
+    num_rows = ids.size
+    if masks.shape[0] != num_rows or num_rows % 4:
+        raise ValueError("TensorCore SWA publish takes whole pairs of rows")
+    starts = [0]
+    for bank in banks:
+        if bank.shape[0] % 4:
+            raise ValueError("SWA word pool banks hold whole pairs of rows")
+        starts.append(starts[-1] + bank.shape[0])
+
+    def kernel(ids_ref, words_ref, masks_ref, *refs):
+        owners = refs[len(banks) : 2 * len(banks)]
+        rows, sem = refs[2 * len(banks) :]
+
+        def start_all(to_rows):
+            # `_pack_native` gives a pair's rows 4 * pair + [0, 4), or -1.
+            def body(pair, started):
+                row = ids_ref[4 * pair]
+                for bank, owner in enumerate(owners):
+                    local = row - starts[bank]
+                    hit = (local >= 0) & (row < starts[bank + 1])
+
+                    @pl.when(hit)
+                    def _(owner=owner, local=local):
+                        pool_rows = owner.at[pl.ds(local, 4)]
+                        vmem_rows = rows.at[pl.ds(4 * pair, 4)]
+                        src, dst = (
+                            (pool_rows, vmem_rows)
+                            if to_rows
+                            else (vmem_rows, pool_rows)
+                        )
+                        pltpu.make_async_copy(src, dst, sem).start()
+
+                    started += hit.astype(jnp.int32)
+                return started
+
+            return jax.lax.fori_loop(0, num_rows // 4, body, jnp.int32(0))
+
+        def wait_all(count):
+            # Every copy moves four 128-word rows: any such descriptor waits.
+            @pl.loop(0, count)
+            def _(_):
+                block = pl.ds(0, 4)
+                pltpu.make_async_copy(owners[0].at[block], rows.at[block], sem).wait()
+
+        wait_all(start_all(to_rows=True))
+        rows[...] = (rows[...] & ~masks_ref[...]) | words_ref[...]
+        wait_all(start_all(to_rows=False))
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    owners = pl.pallas_call(
+        kernel,
+        out_shape=tuple(jax.ShapeDtypeStruct(b.shape, b.dtype) for b in banks),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[vmem, vmem] + [hbm] * len(banks),
+            out_specs=tuple(hbm for _ in banks),
+            scratch_shapes=[
+                pltpu.VMEM((num_rows, 128), jnp.int32),
+                pltpu.SemaphoreType.DMA(()),
+            ],
+        ),
+        input_output_aliases={3 + b: b for b in range(len(banks))},
+        name="publish_swa_word_pool_tc",
+        interpret=interpret,
+    )(ids, words, masks, *banks)
+    return owners if isinstance(raw, tuple) else owners[0]
 
 
 def _publish_packed(banks, ids, words, masks, info, raw):

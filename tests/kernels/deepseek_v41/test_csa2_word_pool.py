@@ -10,13 +10,18 @@ from vllm_torchtpu.kernels.mla.paged_swa import swa_word_pages, write_swa_word_p
 
 
 @pytest.mark.parametrize("banked", [False, True])
-def test_publish_shared_word_pool(banked):
+@pytest.mark.parametrize("wide", [False, True])
+def test_publish_shared_word_pool(banked, wide):
+    """``wide`` publishes more records than the TensorCore writer takes, so
+    the SparseCore writer runs."""
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore publication requires TPU")
     page_size, rows = 64, 16384
     rng = np.random.default_rng(17)
     original = rng.integers(-(1 << 31), 1 << 31, (rows, 128), dtype=np.int32)
     records = np.array([-1, 0, 63, 64, 65, 67, 70, rows // 4, rows // 2 - 1], np.int32)
+    if wide:
+        records = np.concatenate((records, 100 + np.arange(64, dtype=np.int32)))
     values = np.asarray(
         jnp.asarray(rng.standard_normal((len(records), 512)), jnp.bfloat16)
     )
@@ -46,6 +51,9 @@ def test_publish_shared_word_pool(banked):
     pages = view(updated)
     for bank in pages if banked else (pages,):
         assert bank.shape[1:] == (2 * page_size, 128)
+
+
+_CASES = ["decode", "null_page", "bounds", "duplicates", "random"]
 
 
 def _plan_records(case, capacity, rng):
@@ -132,6 +140,30 @@ def test_publish_plan_matches_shifted_native(monkeypatch, case, shift):
         _emulate_planned(pool, plan, 1, shift, values, page_size, capacity),
         _emulate_publish(pool, *native),
     )
+
+
+@pytest.mark.parametrize("case", _CASES)
+@pytest.mark.parametrize("banked", [False, True])
+def test_tensorcore_publish_matches_native(case, banked):
+    """The TensorCore writer of small unplanned publishes merges the packed
+    rows exactly as the SparseCore writer does, across bank boundaries."""
+    from vllm_torchtpu.kernels.mla import paged_swa
+
+    capacity, page_size = 4096, 64
+    rng = np.random.default_rng([_CASES.index(case), 7])
+    records = _plan_records(case, capacity, rng)
+    assert records.size <= paged_swa.TC_PUBLISH_MAX_RECORDS
+    bits = rng.integers(0, 1 << 16, (records.size, 512), dtype=np.uint16)
+    values = jnp.asarray(bits.view(jnp.bfloat16))
+    pool = rng.integers(-(1 << 31), 1 << 31, (2 * capacity, 128), dtype=np.int32)
+    native = paged_swa._pack_native(jnp.asarray(records), values, capacity, page_size)
+    raw = jnp.asarray(pool)
+    banks = (raw[:capacity], raw[capacity:]) if banked else (raw,)
+    updated = paged_swa._publish_packed_tc(
+        banks, *native, banks if banked else raw, interpret=True
+    )
+    actual = np.concatenate(updated) if banked else np.asarray(updated)
+    np.testing.assert_array_equal(actual, _emulate_publish(pool, *native))
 
 
 @pytest.mark.parametrize(
