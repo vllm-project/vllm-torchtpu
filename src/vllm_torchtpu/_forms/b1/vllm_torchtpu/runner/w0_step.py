@@ -1783,6 +1783,13 @@ class W0:
     drafts: Any = None
     served_step: tuple | None = None
     drafts_calls: int = 0
+    # The drafts calls' summed audit counts (w0_drafts.AUDIT) on the device,
+    # and the bounds and meta lanes they are audited against.
+    drafts_audit: Any = None
+    drafts_pool_pages: int = 0
+    drafts_vocab: int = 0
+    drafts_marker: tuple | None = None
+    drafts_fill_over: tuple | None = None
 
     @property
     def reports(self) -> bool:
@@ -2367,7 +2374,12 @@ class W0:
         if not envs.VLLM_TPU_W0_PROGRAM:
             return
         from vllm_torchtpu.runner import w0_drafts
-        from vllm_torchtpu.runner.w0_program import ProgramFile, program_root
+        from vllm_torchtpu.runner.w0_program import (
+            ProgramFile,
+            fill_over_of,
+            marker_of,
+            program_root,
+        )
 
         conf = ProgramFile.read(envs.VLLM_TPU_W0_PROGRAM, program_root())
         if not conf.drafts_module:
@@ -2402,6 +2414,10 @@ class W0:
         self.drafts_main = attn.main_cache_name
         self.drafts_prefix = attn.prefix
         self.drafts = prog
+        self.drafts_pool_pages = int(self.pool.shape[0])
+        self.drafts_vocab = int(runner.model_config.get_vocab_size())
+        self.drafts_marker = marker_of(prog.meta_caps)
+        self.drafts_fill_over = fill_over_of(prog.meta_caps)
         self.drafts_step = _compile(self._drafts_body(), "q38_w0_drafts")
         logger.info(
             "q38 W0 drafts part %s (%s, snapshot %s at %s): paired with %s; process "
@@ -2423,12 +2439,22 @@ class W0:
         """The drafts call of a served step: the step inputs laid from the
         step's contexts, padding mask and the MTP layer's block-table rows
         (rows past the live count the null block 0), the seeds at the part's
-        slots, the op over the operand list; returns its outputs."""
+        slots, both audited (``w0_drafts.clean_inputs``), the op over the
+        operand list, its drafts audited (``w0_drafts.clean_outputs``);
+        returns the drafts, the meta rows and the call's audit counts
+        (int32 [len(w0_drafts.AUDIT)])."""
         from vllm_torchtpu.runner import w0_drafts
 
         prog, ops, op = self.drafts, self.drafts_ops, self.drafts_op
         window, requests = self.k + 1, self.program.spec.binding.requests
         shapes = {o.name: o.shape for o in prog.operands}
+        bounds = {
+            "pool_pages": self.drafts_pool_pages,
+            "vocab": self.drafts_vocab,
+            "window": window,
+            "k": self.k,
+        }
+        lanes = {"marker": self.drafts_marker, "fill_over": self.drafts_fill_over}
 
         def body(streams, sink, tokens, last, rejected, ctx, valid, table, seq_lens):
             t = w0_tables.live_tables(ctx, valid, window, requests)
@@ -2440,16 +2466,20 @@ class W0:
             )
             req = torch.arange(requests, dtype=torch.int32, device=rows.device)
             rows = torch.where((req < t["live"])[:, None], rows, 0)
+            rows, tokens, last, rejected, before = w0_drafts.clean_inputs(
+                rows,
+                tokens.to(torch.int32),
+                w0_drafts.fit_slots(last, requests, True),
+                w0_drafts.fit_slots(rejected, requests, False),
+                t["live"],
+                **bounds,
+            )
             steps = {
                 "live_rows": w0_tables.fit(t["live_rows"], shapes["live_rows"][0]),
                 "qsa_fill_ctx": t["ctx"],
                 "dqsa_fill_pairs": rows.reshape(kv_shape),
             }
-            seeds = {
-                "dr.tokens": tokens.to(torch.int32),
-                "dr.last": w0_drafts.fit_slots(last, requests, True),
-                "dr.rejected": w0_drafts.fit_slots(rejected, requests, False),
-            }
+            seeds = {"dr.tokens": tokens, "dr.last": last, "dr.rejected": rejected}
             args = w0_drafts.call_args(
                 prog,
                 ops,
@@ -2457,7 +2487,12 @@ class W0:
                 seeds=seeds,
                 steps=steps,
             )
-            return tuple(op(args))
+            drafts, meta = op(args)
+            drafts, after = w0_drafts.clean_outputs(
+                drafts, meta, t["live"], vocab=bounds["vocab"], **lanes
+            )
+            call = torch.ones(1, dtype=torch.int32, device=before.device)
+            return drafts, meta, torch.cat([call, before, after])
 
         return body
 
@@ -2531,18 +2566,26 @@ class W0:
                     self.drafts.key,
                     int(runner.input_batch.num_reqs),
                 )
-            drafts, meta = self.drafts_step(
+            drafts, meta, audit = self.drafts_step(
                 streams, sink, tokens, last, rejected, ctx, valid, table, seq_lens
             )
+            if self.drafts_audit is None:
+                self.drafts_audit = audit.clone()
+            else:
+                self.drafts_audit.add_(audit)
             if first:
                 from vllm_torchtpu.utils import synchronize_tensors
 
-                synchronize_tensors([drafts, meta])
+                synchronize_tensors([drafts, meta, audit])
+                d = drafts[: int(runner.input_batch.num_reqs)]
                 logger.warning(
                     "q38 W0 DRAFTS first call done (rank %d) in %.1f s (compile "
-                    "and run)",
+                    "and run): audit %s, drafts in [%d, %d]",
                     _rank(self.tp),
                     time.perf_counter() - t0,
+                    self.drafts_audit_counts(),
+                    int(d.min()),
+                    int(d.max()),
                 )
         except Exception as e:
             self.write_marker("drafts_error", e)
@@ -2550,6 +2593,15 @@ class W0:
         self.drafts_calls += 1
         self.drafts_meta = meta
         return drafts[: int(runner.input_batch.num_reqs)]
+
+    def drafts_audit_counts(self) -> dict[str, int]:
+        """The drafts calls' summed audit counts by ``w0_drafts.AUDIT`` name
+        (a host read of the device sums; empty before the first call)."""
+        from vllm_torchtpu.runner import w0_drafts
+
+        if self.drafts_audit is None:
+            return {}
+        return dict(zip(w0_drafts.AUDIT, (int(v) for v in self.drafts_audit.cpu())))
 
     def _token_form(self, backbone, program) -> int:
         """Arms a program from the token ids: it needs its ex.fin entry lane,
@@ -5291,12 +5343,16 @@ class W0:
         )
         logger.info("q38 W0 INPUTS (%s): %s", when, self.watch.inputs_line())
         if self.drafts is not None:
-            logger.info(
+            audit = self.drafts_audit_counts()
+            flagged = any(v for n, v in audit.items() if n != "calls")
+            (logger.warning if flagged else logger.info)(
                 "q38 W0 DRAFTS (%s): part %s drafted %d served steps; the stock "
-                "drafter drafted every other step",
+                "drafter drafted every other step; audit %s%s",
                 when,
                 self.drafts.key,
                 self.drafts_calls,
+                audit,
+                " (entries out of range replaced by 0)" if flagged else "",
             )
 
 

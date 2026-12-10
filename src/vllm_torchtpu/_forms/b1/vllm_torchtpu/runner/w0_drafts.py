@@ -41,6 +41,11 @@ It returns ``dr.drafts`` [slots, 3] (every rank the same) and ``ex.meta``
 [8, 128]. Stock steps (and shadow steps) keep the stock drafter: both write
 the MTP layer's KV pages at the same positions in the same layout, so the two
 interchange step to step.
+
+Every call is audited on the device (``AUDIT``, ``clean_inputs``,
+``clean_outputs``): an entry outside its range reaches neither the part nor
+the next step's verify (an out-of-range id or page there is an out-of-bounds
+DMA, which halts the TPU), and the counts are summed for the drafts log line.
 """
 
 from __future__ import annotations
@@ -73,6 +78,22 @@ STEP_INPUTS = {
 # the MTP layer's KV scales.
 BIND_INPUTS = {"dr.embed": "embed", "dr.fill_rope": "rope", "dr.fill_scales": "scales"}
 OUTPUTS = {"dr.drafts": "drafts", "ex.meta": "meta"}
+# A drafts call's audit counts in order: the call; the live slots' entries
+# outside their range, each replaced by 0 before the call (block-table entries
+# outside the pool, seed ids outside the vocabulary, last rows outside the
+# step's rows, rejected counts past K) or after it (draft ids outside the
+# vocabulary); the call's meta row 0 missing its marker value, or raising a
+# fill-over bit (either one replaces every draft of the call by 0).
+AUDIT = (
+    "calls",
+    "pages",
+    "tokens",
+    "last",
+    "rejected",
+    "drafts",
+    "marker",
+    "fill_over",
+)
 ROLES = (
     "carried",
     "seed",
@@ -589,6 +610,78 @@ def fit_slots(t: torch.Tensor, slots: int, pad_last: bool) -> torch.Tensor:
         return t[:slots]
     fill = t[-1:].expand(slots - n) if pad_last else t.new_zeros(slots - n)
     return torch.cat([t, fill])
+
+
+def clean_inputs(
+    rows: torch.Tensor,
+    tokens: torch.Tensor,
+    last: torch.Tensor,
+    rejected: torch.Tensor,
+    live: torch.Tensor,
+    *,
+    pool_pages: int,
+    vocab: int,
+    window: int,
+    k: int,
+) -> tuple[torch.Tensor, ...]:
+    """The call's block-table rows [slots, entries] and seeds (``dr.tokens``
+    [slots x window], ``dr.last`` and ``dr.rejected`` [slots]) with every
+    entry outside its range replaced by 0, then the counts of those among the
+    ``live`` slots' entries (``AUDIT``'s pages, tokens, last, rejected) as
+    int32 [4]. Traced in the drafts call."""
+    slot = torch.arange(last.shape[0], device=last.device) < live
+    row = torch.arange(tokens.shape[0], device=tokens.device) < live * window
+    named = (
+        ("pages", rows),
+        ("tokens", tokens),
+        ("last", last),
+        ("rejected", rejected),
+    )
+    bad = {
+        "pages": (rows < 0) | (rows >= pool_pages),
+        "tokens": (tokens < 0) | (tokens >= vocab),
+        "last": (last < 0) | (last >= tokens.shape[0]),
+        "rejected": (rejected < 0) | (rejected > k),
+    }
+    counts = torch.stack(
+        [
+            (bad["pages"] & slot[: rows.shape[0], None]).sum(),
+            (bad["tokens"] & row).sum(),
+            (bad["last"] & slot).sum(),
+            (bad["rejected"] & slot).sum(),
+        ]
+    ).to(torch.int32)
+    clean = [torch.where(bad[n], torch.zeros_like(t), t) for n, t in named]
+    return (*clean, counts)
+
+
+def clean_outputs(
+    drafts: torch.Tensor,
+    meta: torch.Tensor,
+    live: torch.Tensor,
+    *,
+    vocab: int,
+    marker: tuple[int, int] | None,
+    fill_over: tuple[int, dict] | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The part's drafts [slots, K] with every id outside the vocabulary
+    replaced by 0, and every draft of the call when its meta row 0 misses the
+    marker value or raises a fill-over bit; then the counts (``AUDIT``'s
+    drafts among the ``live`` slots, marker and fill_over 1 for such a call)
+    as int32 [3]. ``marker`` is (lane, value), ``fill_over`` (lane, bits):
+    ``w0_program.marker_of`` / ``fill_over_of`` of the sidecar's meta_caps.
+    Traced in the drafts call."""
+    slot = torch.arange(drafts.shape[0], device=drafts.device) < live
+    bad = (drafts < 0) | (drafts >= vocab)
+    row0 = meta.reshape(-1, meta.shape[-1])[0]
+    no = torch.zeros((), dtype=torch.bool, device=drafts.device)
+    missed = row0[marker[0]] != marker[1] if marker is not None else no
+    over = row0[fill_over[0]] != 0 if fill_over is not None else no
+    counts = torch.stack(
+        [(bad & slot[:, None]).sum(), missed.to(torch.int64), over.to(torch.int64)]
+    ).to(torch.int32)
+    drafts = torch.where(bad | missed | over, torch.zeros_like(drafts), drafts)
+    return drafts, counts
 
 
 def call_args(

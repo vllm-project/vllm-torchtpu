@@ -259,6 +259,7 @@ def _w0_with_drafts(tmp_path, calls):
         o.name: o.name for o in p.operands if o.role not in ("carried", "seed", "step")
     }
     w.drafts_ops = wd.DraftOps(fixed=fixed, uploaded=0)
+    w.drafts_pool_pages, w.drafts_vocab = 100, 1000
 
     def op(args):
         calls.append(args)
@@ -278,7 +279,7 @@ def test_drafts_body_lays_the_step_inputs_and_seeds(tmp_path):
     # The MTP group's flat block table, 4 rows of 3 entries.
     table = torch.arange(1, 13, dtype=torch.int32)
     seq_lens = torch.zeros(4, dtype=torch.int32)
-    drafts, _ = body(
+    drafts, _, audit = body(
         "S",
         "K",
         torch.arange(ROWS, dtype=torch.int64),
@@ -290,6 +291,7 @@ def test_drafts_body_lays_the_step_inputs_and_seeds(tmp_path):
         seq_lens,
     )
     assert drafts.shape == (R, 3)
+    assert audit.tolist() == [1, 0, 0, 0, 0, 0, 0, 0]
     (args,) = calls
     a = dict(zip([o.name for o in p.operands], args))
     assert a["out.streams"] == "S" and a["qsa.sink"] == "K"
@@ -322,6 +324,7 @@ def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
     w.drafts_step = lambda *a: (
         seen.setdefault("step", a) and torch.arange(12).reshape(R, 3),
         torch.zeros(8, 128),
+        torch.tensor([1, 0, 0, 0, 0, 2, 0, 0], dtype=torch.int32),
     )
     # A step it did not serve: the stock drafter drafts.
     w.served_step = None
@@ -332,6 +335,84 @@ def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
     assert seen["args"] == ("C", [2], "N")
     assert seen["step"] == ("S", "K", "T", "L", "J", "C", "V", "B", "Q")
     assert w.served_step is None and w.drafts_calls == 1
+    w.served_step = ("S", "K", "C", "V", "B", "Q")
+    w.propose_drafts(runner, "SO", ["N"], [2], True)
+    assert w.drafts_audit_counts() == dict(zip(wd.AUDIT, [2, 0, 0, 0, 0, 4, 0, 0]))
+
+
+def test_inputs_out_of_range_reach_no_call_and_are_counted():
+    # Two live slots of four, window 4 (rows 0-7 live), K 3, 100 pages,
+    # vocabulary 1000.
+    rows = torch.tensor([[5, 100], [-1, 7], [200, 0], [3, 4]], dtype=torch.int32)
+    tokens = torch.tensor(
+        [1, 2, 1000, 4, 5, -3, 7, 8, 5000, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32
+    )
+    last = torch.tensor([3, 16, 99, 7], dtype=torch.int32)
+    rejected = torch.tensor([4, -1, 9, 0], dtype=torch.int32)
+    live = torch.tensor(2, dtype=torch.int32)
+    r, t, la, rj, counts = wd.clean_inputs(
+        rows, tokens, last, rejected, live, pool_pages=100, vocab=1000, window=4, k=3
+    )
+    # Every bad entry is replaced; the counts are the live slots' alone.
+    assert r.tolist() == [[5, 0], [0, 7], [0, 0], [3, 4]]
+    assert t.tolist() == [1, 2, 0, 4, 5, 0, 7, 8] + [0] * 8
+    assert la.tolist() == [3, 0, 0, 7]
+    assert rj.tolist() == [0, 0, 0, 0]
+    assert counts.tolist() == [2, 2, 1, 2]
+
+
+def test_drafts_out_of_range_or_unmarked_never_reach_the_verify():
+    live = torch.tensor(2, dtype=torch.int32)
+    drafts = torch.tensor([[1, 1000, 3], [-2, 5, 6], [7000, 8, 9]], dtype=torch.int32)
+    meta = torch.zeros(8, 128, dtype=torch.int32)
+    meta[0, 5] = 1447833687
+    marker, fill_over = (5, 1447833687), (6, {"requests": 1, "kv_entries": 2})
+    d, counts = wd.clean_outputs(
+        drafts, meta, live, vocab=1000, marker=marker, fill_over=fill_over
+    )
+    assert d.tolist() == [[1, 0, 3], [0, 5, 6], [0, 8, 9]]
+    assert counts.tolist() == [2, 0, 0]
+    # A call that misses its marker, or raises a fill-over bit, drafts nothing.
+    for lane, value, want in ((5, 7, [2, 1, 0]), (6, 2, [2, 0, 1])):
+        m = meta.clone()
+        m[0, lane] = value
+        d, counts = wd.clean_outputs(
+            drafts, m, live, vocab=1000, marker=marker, fill_over=fill_over
+        )
+        assert d.abs().sum() == 0 and counts.tolist() == want
+
+
+def test_drafts_body_audits_a_planted_bad_page_and_draft(tmp_path):
+    calls = []
+    w, p = _w0_with_drafts(tmp_path, calls)
+
+    def op(args):
+        calls.append(args)
+        out = torch.full((R, 3), 9, dtype=torch.int32)
+        out[1, 2] = 4000
+        return [out, torch.zeros(8, 128)]
+
+    w.drafts_op = op
+    body = w._drafts_body()
+    valid = torch.zeros(ROWS, dtype=torch.int32)
+    valid[: 2 * 4] = 1
+    table = torch.tensor([1, 2, 3, 4, 500, 6, 7, 8, 9, 10, 11, 12], dtype=torch.int32)
+    drafts, _, audit = body(
+        "S",
+        "K",
+        torch.arange(ROWS, dtype=torch.int64),
+        torch.tensor([3, 7], dtype=torch.int64),
+        torch.tensor([1, 0, 0, 0, 0, 0], dtype=torch.int32),
+        torch.tensor([10, 20, 30, 40], dtype=torch.int32),
+        valid,
+        table,
+        torch.zeros(4, dtype=torch.int32),
+    )
+    (args,) = calls
+    a = dict(zip([o.name for o in p.operands], args))
+    assert a["dqsa_fill_pairs"].tolist()[0][1] == [4, 0, 6, 0, 0]
+    assert drafts[1].tolist() == [9, 9, 0]
+    assert audit.tolist() == [1, 1, 0, 0, 0, 1, 0, 0]
 
 
 def test_served_step_drafts_refuse_without_one_chunk(tmp_path, monkeypatch):
