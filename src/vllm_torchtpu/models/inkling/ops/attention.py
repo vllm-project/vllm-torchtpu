@@ -46,7 +46,10 @@ one page gather per key range and no per-segment loop. Every segment reads
 
 Small-table lookups avoid scatters and element gathers (see ``ragged.py``), and
 the score and value matmuls contract over the interleaved (K, V) rows of the
-gathered pages, since slicing K or V out costs a relayout copy on TPU.
+gathered pages, since slicing K or V out costs a relayout copy on TPU. With
+several KV heads and grouped queries XLA miscompiles the interleaved value
+matmul on TPU when two of them are summed or accumulated (the global layers'
+near band plus far keys), so there the value matmul reads V sliced out.
 """
 
 from __future__ import annotations
@@ -282,9 +285,19 @@ def rel_paged_attention(
         """``softmax-weights @ values`` as fp32 ``[S, Hq, C, D]``."""
         probs = (jnp.exp(logits - top[..., None]) / denom[..., None]).astype(kv.dtype)
         probs = probs.reshape(num_segments, num_kv_heads, group, chunk, -1)
-        out = jnp.einsum(
-            "sngck,sknjd->sngcjd", probs, kv, preferred_element_type=jnp.float32
-        )[..., 1, :]
+        if num_kv_heads > 1 and group > 1:
+            # Several KV heads with grouped queries: XLA on TPU miscompiles the
+            # interleaved form when two products are summed or accumulated.
+            out = jnp.einsum(
+                "sngck,sknd->sngcd",
+                probs,
+                kv[..., 1, :],
+                preferred_element_type=jnp.float32,
+            )
+        else:
+            out = jnp.einsum(
+                "sngck,sknjd->sngcjd", probs, kv, preferred_element_type=jnp.float32
+            )[..., 1, :]
         return out.reshape(num_segments, num_q_heads, chunk, head_dim)
 
     if sliding_window is not None:
