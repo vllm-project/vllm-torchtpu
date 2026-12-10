@@ -412,6 +412,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE: bool = False
     TPU_MINIMAX_M3_NORM_STACK: bool = False
+    TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2938,6 +2939,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # weights and q/k tables are stacked into one tensor per shape, read by row
     # (`norm_hoist.stack`): one graph input instead of one per layer. Same values.
     "TPU_MINIMAX_M3_NORM_STACK": env_bool("TPU_MINIMAX_M3_NORM_STACK", default=False),
+    # _prepare_inputs on steady spec decode: the staged block tables are reused
+    # by a key on the live rows (before the padded buffer is built), and the
+    # request distribution upload is reused while its values repeat. Same
+    # device values.
+    "TPU_HOST_PREP_REUSE": env_bool("TPU_HOST_PREP_REUSE", default=False),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
     # dense XLA ranking (`msa_dcp.merge_head_candidates`). 32 moves DCP 2

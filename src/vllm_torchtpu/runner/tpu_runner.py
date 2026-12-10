@@ -3858,9 +3858,7 @@ class TPUModelRunner(GPUModelRunner):
                 ).to(self.device, non_blocking=True)
 
             if self.mamba_slot_read_offsets is None:
-                request_distribution = self._request_distribution_cpu.to(
-                    self.device, non_blocking=True
-                )
+                request_distribution = self._upload_request_distribution()
             else:
                 # Replaced below by a view of the combined RPA + GDN upload;
                 # uploading it here as well would be thrown away.
@@ -4017,6 +4015,15 @@ class TPUModelRunner(GPUModelRunner):
             for _, release_cb in self._fenced_h2d_sources:
                 release_cb()
             self._fenced_h2d_sources.clear()
+
+    def _upload_request_distribution(self) -> torch.Tensor:
+        """The device copy of `_request_distribution_cpu`; TPU_HOST_PREP_REUSE
+        reuses the previous upload while the values repeat (steady spec decode)."""
+        if envs.TPU_HOST_PREP_REUSE:
+            return self._upload_unless_unchanged(
+                "request_distribution", self._request_distribution_cpu
+            )
+        return self._request_distribution_cpu.to(self.device, non_blocking=True)
 
     def _upload_unless_unchanged(self, slot: str, host: torch.Tensor) -> torch.Tensor:
         """`host.to(self.device)`, reusing `slot`'s previous upload when the

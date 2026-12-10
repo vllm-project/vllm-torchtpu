@@ -536,6 +536,100 @@ class TestAttentionMetadataBuilderPlumbing:
         assert len(runner._unfenced_h2d_sources) == n + 1
         assert not torch.equal(third, first)
 
+    def _prep_walk(self, runner, num_reqs, start=0, padded=4, dummy=False):
+        ctx = AttentionMetadataBuilderContext(
+            num_reqs=num_reqs,
+            start_index=start,
+            use_max_model_len=True,
+            seq_lens=torch.ones(padded, dtype=torch.int32),
+            query_start_loc=torch.arange(padded + 1, dtype=torch.int32),
+            request_distribution=torch.tensor([num_reqs] * 3, dtype=torch.int32),
+            position_ids_override=torch.zeros(1) if dummy else None,
+        )
+        stage_block_table_uploads(runner, ctx, padded)
+        return ctx.staged_block_tables
+
+    def _prep_runner(self, monkeypatch, prep, num_groups=1):
+        from vllm_torchtpu import envs
+
+        monkeypatch.setattr(envs, "TPU_REUSE_UNCHANGED_BLOCK_TABLES", True, raising=False)
+        monkeypatch.setattr(envs, "TPU_HOST_PREP_REUSE", prep, raising=False)
+        runner = self._make_runner_mock(num_groups=num_groups)
+        runner._staged_block_tables_reuse = {}
+        runner._staged_block_tables_fast = {}
+        self._make_attn_groups(
+            runner, [self._make_builder(runner, g) for g in range(num_groups)]
+        )
+        return runner
+
+    def test_prep_reuse_hit_skips_the_buffer(self, monkeypatch):
+        """TPU_HOST_PREP_REUSE: a repeat walk returns the same device tensor
+        without building a host buffer; a live-row change or a new row count
+        uploads again; a padding-row change does not (padding stays zero)."""
+        runner = self._prep_runner(monkeypatch, True)
+        table = runner.input_batch.block_table[0].get_cpu_tensor()
+        first = self._prep_walk(runner, 2)[0]
+        n = len(runner._unfenced_h2d_sources)
+        assert self._prep_walk(runner, 2)[0].data_ptr() == first.data_ptr()
+        assert len(runner._unfenced_h2d_sources) == n
+        table[3, 0] += 7  # a row past num_reqs: padding in the staged buffer
+        assert self._prep_walk(runner, 2)[0].data_ptr() == first.data_ptr()
+        table[1, 0] += 1  # a live row
+        changed = self._prep_walk(runner, 2)[0]
+        assert len(runner._unfenced_h2d_sources) == n + 1
+        assert not torch.equal(changed, first)
+        self._prep_walk(runner, 3)
+        assert len(runner._unfenced_h2d_sources) == n + 2
+
+    @pytest.mark.parametrize("broken", [False, True])
+    @pytest.mark.parametrize("num_groups", [1, 3])
+    def test_prep_reuse_matches_the_full_staging(self, monkeypatch, num_groups, broken):
+        """Random walks (row counts, starts, edits to live and padding rows,
+        dummy walks): the fast key hands back exactly what the full staging
+        builds. Negative control: a key without the live rows is caught."""
+        import vllm_torchtpu.layers.core.attention_metadata as am
+
+        if broken:
+            orig = am._fast_reuse_lookup
+
+            class _NoRows:
+                def __init__(self, t):
+                    self.t = t
+
+                def get_cpu_tensor(self):
+                    return self.t[:0]
+
+            def lookup(runner, ctx, entries, padded):
+                return orig(runner, ctx, [(g, _NoRows(b.get_cpu_tensor()), t) for g, b, t in entries], padded)
+
+            monkeypatch.setattr(am, "_fast_reuse_lookup", lookup)
+        fast = self._prep_runner(monkeypatch, True, num_groups)
+        tables = [fast.input_batch.block_table[g].get_cpu_tensor() for g in range(num_groups)]
+        g = torch.Generator().manual_seed(num_groups)
+        mismatches = 0
+        for step in range(40):
+            r = int(torch.randint(0, 4, (1,), generator=g))
+            if r == 0:  # edit a live or padding row of one group
+                t = tables[int(torch.randint(0, num_groups, (1,), generator=g))]
+                t[int(torch.randint(0, t.shape[0], (1,), generator=g)), 0] += 1
+            num_reqs = 1 + int(torch.randint(0, 2, (1,), generator=g))
+            start = int(torch.randint(0, 2, (1,), generator=g))
+            dummy = step % 13 == 12
+            got = self._prep_walk(fast, num_reqs, start=start, dummy=dummy)
+            ref_runner = self._make_runner_mock(num_groups=num_groups)
+            self._make_attn_groups(
+                ref_runner, [self._make_builder(ref_runner, x) for x in range(num_groups)]
+            )
+            for x in range(num_groups):
+                ref_runner.input_batch.block_table[x].get_cpu_tensor().copy_(tables[x])
+            monkeypatch.setattr(am.envs, "TPU_HOST_PREP_REUSE", False, raising=False)
+            monkeypatch.setattr(am.envs, "TPU_REUSE_UNCHANGED_BLOCK_TABLES", False, raising=False)
+            want = self._prep_walk(ref_runner, num_reqs, start=start, dummy=dummy)
+            monkeypatch.setattr(am.envs, "TPU_HOST_PREP_REUSE", True, raising=False)
+            monkeypatch.setattr(am.envs, "TPU_REUSE_UNCHANGED_BLOCK_TABLES", True, raising=False)
+            mismatches += sum(not torch.equal(got[k], want[k]) for k in want)
+        assert (mismatches > 0) == broken, mismatches
+
     @pytest.mark.parametrize("num_groups", [1, 3])
     def test_each_staged_walk_owns_its_host_buffer(self, num_groups):
         """TorchTPU reads a non-blocking H2D source until the copy drains, so a
