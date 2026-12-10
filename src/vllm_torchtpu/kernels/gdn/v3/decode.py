@@ -191,7 +191,7 @@ def decode_kernel(
             s = g * group + i
 
             @pl.when((meta.reads_state if ring_in else meta.active)[s] > 0)
-            def _():
+            def _(*, s=s, i=i):
                 block = (meta.read_block if ring_in else meta.write_block)[s]
                 row = slot * group + i
                 for hbm, ring, offset in (
@@ -206,7 +206,7 @@ def decode_kernel(
     for g in range(depth):
 
         @pl.when(g < num_groups)
-        def _():
+        def _(*, g=g):
             group_dmas(g, True, "start")
 
     out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
@@ -281,7 +281,7 @@ def decode_kernel(
         for i, (row, out) in enumerate(results):
 
             @pl.when(meta.active[g * group + i] > 0)
-            def _():
+            def _(*, row=row, out=out):
                 out_ref[row] = out
 
         group_dmas(g, False, "start")
@@ -292,7 +292,7 @@ def decode_kernel(
     for k in range(num_out):
 
         @pl.when(num_groups - num_out + k >= 0)
-        def _():
+        def _(*, k=k):
             group_dmas(num_groups - num_out + k, False, "wait")
 
 
