@@ -80,17 +80,17 @@ def _vllm_config(
     )
 
 
-@pytest.fixture(autouse=True)
-def _layer_model_config(monkeypatch):
-    """Layers built with __new__ skip __init__, which sets model_config. They
-    get a GDN model outside the Qwen3.5 MoE architectures (the shared kernel
-    and contiguous b and a halves) unless the test sets its own."""
-    monkeypatch.setattr(
-        VllmGatedDeltaNetAttention,
-        "model_config",
-        SimpleNamespace(architecture="Qwen3NextForCausalLM"),
-        raising=False,
-    )
+def _gdn_layer():
+    """A GDN layer built without __init__, for the tests that run forward.
+
+    Each test sets the projections and head sizes that `_project_inputs`
+    reads. This sets the attribute `split_ba` reads, `disable_tp_for_ba_proj`,
+    to the value `__init__` gives it on TPU (False), where `split_ba` returns
+    the two chunk views of `ba`.
+    """
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.disable_tp_for_ba_proj = False
+    return attn
 
 
 def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
@@ -809,7 +809,7 @@ class TestVllmGatedDeltaNetAttention:
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context"
     )
     def test_forward_cuda_lora(self, mock_get_forward_context):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -898,7 +898,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_uses_canonical_projection_for_interleaved_checkpoint(
         self, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -996,7 +996,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_uses_compact_mamba_state_indices(self, mock_get_forward_context):
         """Compact mamba: when attn_metadata.mamba_state_indices is set, the op
         passes it through verbatim and ignores block_tables[:, 0]."""
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1051,12 +1051,6 @@ class TestVllmGatedDeltaNetAttention:
         core_args = attn.gdn_op.call_args[0]
         assert torch.all(core_args[9] == torch.tensor([3, 1], dtype=torch.int32))
 
-    # The Qwen3.5 MoE architectures hand the other GDN ops chunk views of b and
-    # a; the PCP prefill runs the shared kernel, so it still gets contiguous
-    # halves.
-    @pytest.mark.parametrize(
-        "architecture", [None, "Qwen3_5MoeForConditionalGeneration"]
-    )
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context"
     )
@@ -1065,17 +1059,15 @@ class TestVllmGatedDeltaNetAttention:
         return_value=1,
     )
     def test_forward_uses_native_gdn_pcp_op_for_pcp_prefill(
-        self, _mock_rank, mock_get_forward_context, architecture
+        self, _mock_rank, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 1
         attn.head_v_dim = 16
         attn.num_v_heads = 4
         attn.tp_size = 1
         attn.prefix = "test_layer"
         attn.gqa_interleaved_layout = True
-        if architecture is not None:
-            attn.model_config = SimpleNamespace(architecture=architecture)
 
         attn.conv1d = MagicMock()
         attn.conv1d.weight = torch.randn(1)
@@ -1196,7 +1188,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_non_pcp_spec_verify_still_requires_slot_offsets(
         self, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 1
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1331,6 +1323,8 @@ class TestVllmGatedDeltaNetAttention:
         assert core_args[2] is qkvz_weight_scale
         assert torch.equal(core_args[3], b_local)
         assert torch.equal(core_args[4], a_local)
+        # The PCP prefill ops keep contiguous halves; a chunk of ba is not.
+        assert core_args[3].is_contiguous() and core_args[4].is_contiguous()
         assert core_args[5] is attn.kv_cache[0]
         assert core_args[10] is metadata.mamba_state_indices
         assert core_args[11] is metadata.query_start_loc
@@ -1348,7 +1342,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_pcp_prefill_requires_initialized_pcp_op(
         self, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1410,7 +1404,7 @@ class TestVllmGatedDeltaNetAttention:
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context"
     )
     def test_forward_cuda_non_lora_no_gqa(self, mock_get_forward_context):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1712,7 +1706,7 @@ def test_spec_declares_no_prefill_checkpoint_block_when_gated_off(
 
 
 def _pooled_forward_attn(kv_cache):
-    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn = _gdn_layer()
     attn.num_spec = 0
     attn.head_v_dim = 16
     attn.num_v_heads = 4
@@ -1806,6 +1800,62 @@ def test_split_pool_forward_rejects_prefill_checkpoints(mock_get_forward_context
     with pytest.raises(AssertionError, match="unified KV pool"):
         attn.forward(torch.randn(2, 64))
     attn.gdn_op.assert_not_called()
+
+
+@pytest.mark.parametrize("projection", ["in_proj_qkv", "in_proj_qkvz"])
+@pytest.mark.parametrize("pool", ["split", "unified"])
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_forward_hands_the_gdn_op_chunk_views_of_b_and_a(
+    mock_get_forward_context, pool, projection
+):
+    """Both input projections hand the dense op (split pool) and the pooled
+    op (unified pool) the b and a halves of in_proj_ba's output as chunk
+    views: no copy of either half."""
+    attn = _gdn_layer()
+    attn.num_spec = 0
+    attn.prefix = "test_layer"
+    attn._pcp_streaming_configured = False
+    attn.num_k_heads, attn.num_v_heads, attn.tp_size = 2, 4, 1
+    attn.head_k_dim = attn.head_v_dim = 16
+    attn.value_dim = 64
+    attn.conv1d = SimpleNamespace(weight=torch.randn(1), bias=None)
+    attn.A_log = torch.randn(1)
+    attn.dt_bias = torch.randn(1)
+    if pool == "split":
+        attn.kv_cache = (torch.zeros(4, 3, 8), torch.zeros(4, 2, 2, 2))
+    else:
+        attn.kv_cache = (torch.zeros(4, 12, 2),)
+    attn.gdn_op = MagicMock(return_value=torch.zeros(2, 4, 16))
+    attn.gdn_pooled_op = MagicMock(return_value=torch.zeros(2, 4, 16))
+    attn._apply_output_projection = lambda out, _z, _num_tokens: out
+    # q and k (2 kq heads of 16), v (4 value heads of 16), then z.
+    if projection == "in_proj_qkv":
+        attn.in_proj_qkv = MagicMock(return_value=(torch.randn(2, 128), None))
+        attn.in_proj_z = MagicMock(return_value=(torch.randn(2, 64), None))
+    else:
+        attn.in_proj_qkvz = MagicMock(return_value=(torch.randn(2, 192), None))
+    ba = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    attn.in_proj_ba = MagicMock(return_value=(ba, None))
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(None, None)}
+    )
+
+    attn.forward(torch.randn(2, 64))
+
+    getattr(attn, projection).assert_called_once()
+    op, other_op = (
+        (attn.gdn_op, attn.gdn_pooled_op)
+        if pool == "split"
+        else (attn.gdn_pooled_op, attn.gdn_op)
+    )
+    other_op.assert_not_called()
+    b, a = op.call_args.args[1:3]
+    assert torch.equal(b, ba[:, :4]) and torch.equal(a, ba[:, 4:])
+    # Each half starts inside ba's own memory and is not contiguous, which a
+    # copy of the half would be.
+    for half, offset in ((b, 0), (a, 4)):
+        assert half.data_ptr() == ba.data_ptr() + offset * ba.element_size()
+        assert not half.is_contiguous()
 
 
 def test_pooled_op_threads_prefill_checkpoint_operands_to_the_core(
