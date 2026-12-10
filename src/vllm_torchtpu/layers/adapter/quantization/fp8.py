@@ -1416,7 +1416,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         out = self.apply_monolithic_external_dispatch(
             layer, gathered_x, gathered_logits
         )
-        out = moe_lowtok_fused_op.retain(ep.combine(out, sequence_parallel_flag))
+        # The fused side reads the small collectives' rank buffer. Where the
+        # EP combine and the TP all-reduce do not (DP x TP2: neither group is
+        # the mesh), this side must read it too, or the warmup cannot hand a
+        # bucket from one side's trace to the other's.
+        out = small_all_reduce_op.retain(ep.combine(out, sequence_parallel_flag))
+        out = moe_lowtok_fused_op.retain(out)
         return retain_fused_ep_graph_inputs(out)
 
     def apply_monolithic_external_dispatch(
