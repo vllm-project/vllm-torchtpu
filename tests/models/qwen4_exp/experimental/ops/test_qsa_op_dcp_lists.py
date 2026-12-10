@@ -22,9 +22,7 @@ group's ranks in rank order. A few passes settle chained gathers.
 import pytest
 import torch
 
-pytest.importorskip("torch_tpu")
-
-from vllm_torchtpu.models.qwen4_exp.experimental.ops import qsa_op  # noqa: E402
+from vllm_torchtpu.models.qwen4_exp.experimental.ops import qsa_op
 
 
 class _FakeGroups:
@@ -83,7 +81,9 @@ def test_gathered_lists_token_order(monkeypatch, packed, pairs):
         vals, pos = _lists(rank, rows, k)
         return qsa_op._gathered_lists(vals, pos, group, size, tokens)
 
-    for vals_out, pos_out in fake.run(world, fn):
+    results = fake.run(world, fn)
+    assert fake.calls == (1 if packed else 2)  # packed: one all_gather per rank
+    for vals_out, pos_out in results:
         assert vals_out.shape == pos_out.shape == (size, tokens, k)
         assert vals_out.dtype == torch.float32 and pos_out.dtype == torch.int32
         for d in range(size):

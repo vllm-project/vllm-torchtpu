@@ -21,12 +21,10 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from vllm.models.qwen4_exp.common.hyperconnection import GroupedGemmaRMSNorm
 
-pytest.importorskip("torch_tpu")
-
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple_gate import (  # noqa: E402
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple_gate import (
     normalized_gate_dot,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.ops import ple_op  # noqa: E402
+from vllm_torchtpu.models.qwen4_exp.experimental.ops import ple_op
 
 _STREAMS, _HIDDEN, _TOKENS = 4, 128, 5
 
@@ -83,10 +81,17 @@ def test_fused_dispatch_matches_the_torch_path(monkeypatch):
         key, query, norm_key, norm_query
     )
     monkeypatch.setitem(ple_op._OPTIONS, "VLLM_TPU_PLE_FUSED_GATE", True)
-    monkeypatch.setattr(ple_op, "build_normalized_gate_dot_op", _interpret_op)
+    ran = []
+
+    def recording_op(streams):
+        op = _interpret_op(streams)
+        return lambda *args: ran.append(streams) or op(*args)
+
+    monkeypatch.setattr(ple_op, "build_normalized_gate_dot_op", recording_op)
     got = ple_op.build_normalized_gate_dot_dispatch(_STREAMS, _HIDDEN)(
         key, query, norm_key, norm_query
     )
+    assert ran == [_STREAMS]  # the fused kernel ran, not the Torch dot
     assert got.shape == want.shape and got.dtype == want.dtype
     torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=0.25)
 

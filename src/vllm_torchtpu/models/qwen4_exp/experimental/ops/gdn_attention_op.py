@@ -942,8 +942,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         mixed_qkv: jax.Array,
         seq_lens: jax.Array,
         mesh: jax.sharding.Mesh,
+        num_spec_tokens: int,
     ) -> jax.Array | Conv1DInput:
-        """Keep the ordinary projection input unchanged."""
+        """Keep the ordinary projection input unchanged. Subclasses override it
+        as a staticmethod with the same signature: the shared op calls it off
+        the class, without a layer."""
         return mixed_qkv
 
     def _build_pooled_gdn_op(
@@ -1027,7 +1030,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             # pool adapters index flat kernel blocks along dim 0; both reshapes
             # compile to zero-copy bitcasts on the donated buffer.
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
-            prepared_qkv = prepare_input(mixed_qkv, seq_lens, mesh)
+            prepared_qkv = prepare_input(mixed_qkv, seq_lens, mesh, num_spec_tokens)
             result = gdn_attention_pooled_core_tpu(
                 prepared_qkv,
                 b,
