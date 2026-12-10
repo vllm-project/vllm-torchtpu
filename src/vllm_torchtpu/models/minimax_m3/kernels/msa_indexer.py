@@ -804,7 +804,7 @@ def _kernel_v3(
     work_ref,  # [groups] tile << _TILE_SHIFT | page group within the request
     tile_seq_ref,  # [tiles] request of each tile
     block_tables_ref,  # [max_num_seqs * pages_per_seq]
-    seq_pages_ref,  # [max_num_seqs] pages of each request
+    seq_pages_ref,  # [max_num_seqs] pages of each request ([tiles] per tile)
     # In
     q_ref,  # [Bq, D]
     cache_ref,  # [pages, S / p, p, D] index cache, left in HBM
@@ -830,6 +830,8 @@ def _kernel_v3(
     max_chunk=0,
     dyn_slot=False,
     issue_chunks=_DMA_ISSUE_CHUNKS,
+    pages_per_tile=False,
+    max_num_seqs=0,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -846,6 +848,10 @@ def _kernel_v3(
 
     A folded 4-bit page (`msa_fp4.scales_in_page`) is ``S / 8`` word rows of
     int4 keys and one row of f32 slot scales (`_chunk_maxima_t`).
+
+    `pages_per_tile`: `seq_pages_ref` holds each tile's pages (fewer than its
+    request's when its rows see fewer, `_class_scores`' `visible_lens`), and
+    `max_num_seqs` sizes the block-table rows.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -854,7 +860,7 @@ def _kernel_v3(
     page_size = _page_tokens(rows, cache_ref.dtype)
     chunk = _v3_chunk(pages_per_step, block_q, page_size, max_chunk)
     num_keys = page_table_lib.num_keys(block_tables_ref)
-    pages_per_seq = num_keys // seq_pages_ref.shape[0]
+    pages_per_seq = num_keys // (max_num_seqs or seq_pages_ref.shape[0])
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     # The pages as 32-bit words: a dense VMEM layout, so each key vreg is one
     # load (a packed [S / p, p, D] page tiles VMEM in (p, D) tiles).
@@ -863,9 +869,11 @@ def _kernel_v3(
     def group(w):
         """(first block-table entry, live pages) of work item `w`."""
         entry = work_ref[w]
-        seq = tile_seq_ref[entry >> _TILE_SHIFT] & _SEQ_MASK
+        tile = entry >> _TILE_SHIFT
+        seq = tile_seq_ref[tile] & _SEQ_MASK
         first = (entry & _GROUP_MASK) * pages_per_step
-        return seq * pages_per_seq + first, jnp.maximum(seq_pages_ref[seq] - first, 1)
+        pages = seq_pages_ref[tile if pages_per_tile else seq]
+        return seq * pages_per_seq + first, jnp.maximum(pages - first, 1)
 
     # A group's pages in one half of a packed table: one half test per group.
     run_safe = page_table_lib.run_safe(block_tables_ref, pages_per_seq, pages_per_step)
@@ -1416,12 +1424,19 @@ def _class_scores(
     scale_row=None,
     q_pad=None,
     fp8_q=False,
+    visible_lens=None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
     them as ``[tiles * block_q, P]`` instead, so a token's scores are one row.
     The query rows are padded by ``q_pad >= block_q`` rows (default
-    `block_q`): classes sharing it share one padded copy."""
+    `block_q`): classes sharing it share one padded copy.
+
+    `visible_lens(seq, row)` (kernel v3, transposed scores): the length, in
+    `seq_lens`' units, that row ``row`` (counted from request ``seq``'s first
+    query row) sees. Each tile then scores only the pages its last row sees;
+    the pages past them hold no scores, as pages past a row's own page hold
+    scores it must not see either way."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -1453,11 +1468,20 @@ def _class_scores(
         jnp.clip(tile_row0, 0, num_tokens // _ROW_ALIGN * _ROW_ALIGN) << _ROW_SHIFT
     ) | tile_seq
 
-    # Work list: every page group of every tile's request.
+    # Work list: every page group of every tile's request (that its rows see).
     seq_pages = -(-seq_lens // page_size)
+    tile_pages = lookup(seq_pages, tile_seq)
+    pages_per_tile = visible_lens is not None and kernel == "v3" and not token_major
+    if pages_per_tile:
+        last_row = jnp.minimum(
+            tile_row0 + block_q, lookup(cu_q_lens[1:], tile_seq)
+        ) - (1 + lookup(cu_q_lens[:-1], tile_seq))
+        tile_pages = jnp.minimum(
+            tile_pages, -(-visible_lens(tile_seq, last_row) // page_size)
+        )
     groups_per_tile = jnp.where(
         jnp.arange(max_tiles) < num_tiles,
-        jnp.maximum(-(-lookup(seq_pages, tile_seq) // pages_per_step), 1),
+        jnp.maximum(-(-tile_pages // pages_per_step), 1),
         0,
     )
     group_ends = jnp.cumsum(groups_per_tile)
@@ -1600,7 +1624,9 @@ def _class_scores(
             noclamp=dopt.noclamp,
             full_bodies=dopt.full,
             tail=dopt.tail,
-            every_count=dopt.every_count,
+            # fp8 prefill tiles: a body per scored chunk count, so a group's
+            # last chunks past its live pages are not scored.
+            every_count=dopt.every_count or v3_fp8_q,
             even_counts=dopt.even_counts,
             token_scores=dopt.token_scores,
             defer=dopt.defer,
@@ -1611,6 +1637,8 @@ def _class_scores(
             max_chunk=popt.chunk,
             dyn_slot="ds" in k20 or dopt.dyn_slot,
             issue_chunks=pages_per_step // chunk if dopt.spread else _DMA_ISSUE_CHUNKS,
+            pages_per_tile=pages_per_tile,
+            max_num_seqs=max_num_seqs,
         )
         ring_scratch = [
             pltpu.VMEM(
@@ -1632,7 +1660,8 @@ def _class_scores(
         else:
             kernel_fn = functools.partial(_kernel_v3, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
-            operands = (work, tile_info, table, seq_pages, q_rows, index_cache)
+            pages = tile_pages if pages_per_tile else seq_pages
+            operands = (work, tile_info, table, pages, q_rows, index_cache)
         scores_t = pl.pallas_call(
             kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1780,13 +1809,15 @@ def class_plan(
     small_spare_tiles: int = 0,
     small_rows_multiple: int = 1,
     shared_q_pad: bool = True,
+    visible_lens: Callable | None = None,
 ) -> _ClassPlan:
     """`block_scores`' tile classes, unscored (arguments as `block_scores`).
     The small class's score rows hold at least `small_spare_tiles` tiles past
     the most it can use, rounded up to a multiple of `small_rows_multiple`
     rows (rows nothing writes). `shared_q_pad=False`: each class pads its own
     copy of the queries by its own tile rows, for a caller that scores the
-    large class only conditionally."""
+    large class only conditionally. `visible_lens`: the large class's tiles
+    score only the pages their rows see (`_class_scores`)."""
     num_tokens, num_heads, _ = index_q.shape
     if num_heads != 1:
         raise NotImplementedError(
@@ -1899,6 +1930,7 @@ def class_plan(
         # fp8 queries on the prefill tiles only: the decode tiles are bound by
         # the key stream into the MXU, not its rate, and gain nothing.
         fp8_q=fp8_q,
+        visible_lens=visible_lens,
     )
     return _ClassPlan(
         small=small,

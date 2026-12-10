@@ -1586,6 +1586,7 @@ def _class_candidates(
     scale_cache: jax.Array | None,
     scale_row: int | None,
     scheduling_group_id: int | None = None,
+    causal: tuple[int, jax.Array, int] | None = None,
 ) -> jax.Array:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
     head-major) of a prefill-sized step: each `msa_indexer` tile class picks
@@ -1603,6 +1604,10 @@ def _class_candidates(
 
     `scheduling_group_id`: the large class's scoring and picks join that XLA
     scheduling group (the caller's asynchronous call overlaps them).
+
+    `causal` ``(block_size, rank, dcp)``: the large class's tiles score only
+    this rank's pages their last token sees (`local_seq_lens` of its
+    position); the picks mask every page past a token's own either way.
     """
     num_tokens, num_heads, head_dim = index_q.shape
     if msa_indexer._ROW_ALIGN % num_heads:
@@ -1612,6 +1617,15 @@ def _class_candidates(
         )
     folded = index_q.reshape(num_heads * num_tokens, 1, head_dim)
     folded_cu = num_heads * cu_q_lens
+    q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+    visible_lens = None
+    if causal is not None:
+        block_size, rank, dcp = causal
+
+        def visible_lens(seq, row):
+            pos = msa_indexer.lookup(seq_lens - q_lens, seq) + row // num_heads
+            return local_seq_lens(pos + 1, block_size=block_size, rank=rank, dcp=dcp)
+
     plan = msa_indexer.class_plan(
         folded,
         index_cache,
@@ -1624,8 +1638,8 @@ def _class_candidates(
         scale_row=scale_row,
         interpret=interpret,
         fp8_q=msa_indexer.fp8_queries_enabled(),
+        visible_lens=visible_lens,
     )
-    q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
 
@@ -2011,6 +2025,7 @@ def candidates_dcp(
             scale_cache=scale_cache,
             scale_row=scale_row,
             scheduling_group_id=scheduling_group_id,
+            causal=(block_size, rank, dcp),
         )
         return packed
     if num_heads == 1:
