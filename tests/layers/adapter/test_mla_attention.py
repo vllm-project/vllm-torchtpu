@@ -844,18 +844,91 @@ def test_streamidx_op_is_shared_by_layers_with_one_kernel_config(monkeypatch):
     assert re.fullmatch(r"pallas::streamidx_topk_\d+", names[0])
     # Everything the kernel closes over is in the key. A new captured value has
     # to be added to the key, and here.
-    assert set(kernels[0].__code__.co_freevars) == {
+    assert kernels[0].__code__.co_freevars == ("_streamidx_topk_impl",)
+    impl = kernels[0].__closure__[0].cell_contents
+    assert set(impl.__code__.co_freevars) == {
+        "qb_overlap_fn",
         "chunk_tokens",
         "kv_cache_mode",
         "small_bucket",
         "skip_empty_decode",
         "skip_empty_decode_chunked",
         "mixed_bkvp",
+        "mixed_bq",
         "decode_pack",
         "decode_ring",
         "shared_meta",
         "topk",
     }
+
+
+@pytest.mark.parametrize("hbm_pin", [False, True])
+def test_streamidx_qb_op_runs_q_b_under_the_top_k(monkeypatch, hbm_pin):
+    """TPU_INDEXER_QB_OVERLAP without DCP: the q_b variant hands
+    streamindex_topk the q_b layer's own function (hbm-pinned when its site
+    is) on `(x, w_q, w_s)` and returns `(topk, q)`."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.layers.adapter import linear_common
+
+    names, kernels, ops = [], [], []
+
+    def jax_op(name, fn, **kwargs):
+        names.append(name)
+        kernels.append(fn)
+        ops.append(MagicMock())
+        return ops[-1]
+
+    calls = []
+
+    def fake_streamindex_topk(q, *args, overlap_fn=None, overlap_args=(), **kw):
+        calls.append((overlap_fn, overlap_args))
+        return jnp.zeros((q.shape[0], 4), jnp.int32), "q"
+
+    monkeypatch.setattr(mla_attention_op.pallas, "jax_op", jax_op)
+    monkeypatch.setattr(mla_attention_op, "streamindex_topk", fake_streamindex_topk)
+    monkeypatch.setattr(
+        mla_attention_op,
+        "_resolve_indexer_kv_cache_mode",
+        lambda cache, k, mode: ("coalesced", "has"),
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "coalesced_kv_append", lambda cache, *a, **kw: cache
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "_indexer_block_sizes", lambda *a, **kw: (1, 1)
+    )
+    monkeypatch.setattr(
+        envs, "TPU_FP8_SKINNY_HBM_PIN_SITES", "q_b_proj" if hbm_pin else ""
+    )
+    indexer = SimpleNamespace(
+        topk_tokens=4,
+        k_cache=SimpleNamespace(prefix="model.layers.3.self_attn.indexer.k_cache"),
+        _shared_meta=False,
+    )
+    op = VllmTPUSparseAttnIndexer._build_streamidx_op(indexer, qb_overlap=True)
+
+    assert re.fullmatch(r"pallas::streamidx_topk_qb_\d+", names[0])
+    qb = ("x", "w", "s")
+    q_bytes = jnp.zeros((2, 1, 128), jnp.uint8)
+    seq_lens = jnp.zeros((1,), jnp.int32)
+    cache, topk, q = kernels[0](
+        q_bytes, None, "cache", None, seq_lens, None, None, None, *qb
+    )
+    assert (cache, topk.shape, q) == ("cache", (2, 4), "q")
+    want_fn = (
+        linear_common._fp8_linear_pallas_hbm_pinned_jax
+        if hbm_pin
+        else linear_common._fp8_linear_pallas_jax
+    )
+    assert calls == [(want_fn, qb)]
+
+    new_cache, topk_t, q_t = torch.ones(3), torch.zeros(2, 4), torch.ones(2, 8)
+    ops[0].return_value = (new_cache, topk_t, q_t)
+    cache_t = torch.zeros(3)
+    got = op(None, None, cache_t)
+    assert got == (topk_t, q_t)
+    assert torch.equal(cache_t, new_cache)
 
 
 @pytest.mark.parametrize(
