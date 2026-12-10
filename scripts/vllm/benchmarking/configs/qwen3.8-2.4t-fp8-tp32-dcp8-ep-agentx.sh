@@ -15,7 +15,8 @@
 
 # shellcheck disable=SC2034  # Variables are sourced by run_benchmarks.sh and agentx_sweep.sh
 # AgentX serving recipe for Qwen3.8-2.4T-A95B-FP8 with TP=32, DCP=8, DP=1, and
-# EP=32 (256k context, prefix caching enabled).
+# EP=32 (256k context, prefix caching, routing MoE with remote scatter,
+# sequence parallelism, and MTP draft length 3).
 #
 # How to activate an opt-in optimization:
 #   1. Add its env var (export KEY="VALUE") or CLI flag (in EXTRA_SERVE_ARGS)
@@ -54,7 +55,7 @@ export VLLM_ENGINE_READY_TIMEOUT_S="18000"
 AGENTX_CONC_LIST="32 64"
 AGENTX_MODEL_PREFIX="qwen38"
 AGENTX_PRECISION="fp8"
-AGENTX_SPEC_METHOD="none"
+AGENTX_SPEC_METHOD="mtp"
 # Matches --decode-context-parallel-size 8 so InferenceX labels DCP=8, not 1.
 AGENTX_PREFILL_DCP_SIZE="8"
 
@@ -68,15 +69,13 @@ EVAL_TOLERANCE="0.02"
 
 # Active serving and kernel optimization flags (each overrides envs.py or vLLM
 # defaults). Remove each line once its path becomes default-on for this setup.
-# Enable fused expert-parallel MoE v2 kernel.
-export USE_MOE_FUSED_EP_KERNEL="1"
-# Shard MoE v2 routing plan across EP ranks.
-export MOE_FUSED_EP_V2_SHARDED_PLAN="1"
+# Enable routing MoE kernel (mutually exclusive with USE_MOE_FUSED_EP_KERNEL).
+export TPU_USE_ROUTING_MOE="1"
 # Keep SparseCore MoE off until validated at TP32/DCP8.
 export USE_MOE_SPARSE_CORE="0"
-# Sequence-parallelize MoE tokens across TP32 ranks.
+# Sequence-parallelize MoE tokens across TP32 ranks (required by remote scatter).
 export TPU_MOE_SEQUENCE_PARALLEL="1"
-# Skip padded tokens in the fused EP MoE dispatch.
+# Skip padded tokens in MoE dispatch.
 export TPU_MOE_SKIP_PADDED_TOKENS="1"
 # Enable (k, n) layout for GDN in_proj_qkvz.
 export TPU_GDN_QKVZ_KERNEL_LAYOUT="1"
@@ -88,9 +87,11 @@ export LIBTPU_INIT_ARGS="--xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_
 
 # Required on Ray multi-host runs so non-VLLM_* exports reach remote workers
 # instead of being silently dropped.
-export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="USE_MOE_FUSED_EP_KERNEL,MOE_FUSED_EP_V2_SHARDED_PLAN,USE_MOE_SPARSE_CORE,TPU_MOE_SEQUENCE_PARALLEL,TPU_MOE_SKIP_PADDED_TOKENS,TPU_GDN_QKVZ_KERNEL_LAYOUT,LIBTPU_INIT_ARGS"
+export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="TPU_USE_ROUTING_MOE,USE_MOE_SPARSE_CORE,TPU_MOE_SEQUENCE_PARALLEL,TPU_MOE_SKIP_PADDED_TOKENS,TPU_GDN_QKVZ_KERNEL_LAYOUT,LIBTPU_INIT_ARGS"
 
 # Compact no-space JSON so run_benchmarks.sh and multihost_lib.sh word-split cleanly.
 # Tool-call and reasoning parsers support AgentX tool turns and GSM8K probes;
-# online FP8 omits *.mlp.shared_expert.down_proj on TP32 (local K=64 < 512).
-EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:+$EXTRA_SERVE_ARGS }--block-size 128 --decode-context-parallel-size 8 --enable-prompt-tokens-details --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 --additional-config {\"tpu_online_fp8\":{\"enabled\":true,\"weight_scheme\":\"per_block\",\"weight_block_size\":[1,512],\"targets\":[\"*.self_attn.qkv_proj\",\"*.self_attn.o_proj\",\"*.linear_attn.in_proj_*\",\"*.linear_attn.out_proj\",\"*.mlp.shared_expert.gate_up_proj\"]}}"
+# MTP draft length 3 accelerates decode; tpu_moe_remote_scatter requires
+# TPU_MOE_SEQUENCE_PARALLEL=1 at DP=1; online FP8 omits *.mlp.shared_expert.down_proj
+# on TP32 (local K=64 < 512).
+EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:+$EXTRA_SERVE_ARGS }--block-size 128 --decode-context-parallel-size 8 --enable-prompt-tokens-details --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 --speculative-config {\"method\":\"mtp\",\"num_speculative_tokens\":3} --additional-config {\"tpu_moe_remote_scatter\":true,\"tpu_online_fp8\":{\"enabled\":true,\"weight_scheme\":\"per_block\",\"weight_block_size\":[1,512],\"targets\":[\"*.self_attn.qkv_proj\",\"*.self_attn.o_proj\",\"*.linear_attn.in_proj_*\",\"*.linear_attn.out_proj\",\"*.mlp.shared_expert.gate_up_proj\"]}}"
