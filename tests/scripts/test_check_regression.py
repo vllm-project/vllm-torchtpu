@@ -21,6 +21,7 @@ import pathlib
 import re
 import sys
 
+import jax.numpy as jnp
 import pytest
 
 _SCRIPT = (
@@ -4219,3 +4220,17 @@ def test_cli_perf_combined_baseline_roofline_and_gpu_gates(
     if expected_rc == 0:
         assert err == ""
         assert out.endswith("PASS: all gated metrics within tolerance.\n")
+
+
+def test_sparse_mla_page_size_rejects_bf16() -> None:
+    """Verify CPU sparse MLA page-size helper rejects non-8-bit dtypes."""
+    block_size = 64
+    head_size = 576
+    fp8_bytes = generate_roofline_targets._sparse_mla_kv_page_size_bytes_cpu(
+        block_size, head_size, jnp.float8_e4m3fn
+    )
+    assert fp8_bytes > 0
+    with pytest.raises(ValueError, match="8-bit"):
+        generate_roofline_targets._sparse_mla_kv_page_size_bytes_cpu(
+            block_size, head_size, jnp.bfloat16
+        )

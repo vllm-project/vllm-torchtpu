@@ -3564,7 +3564,7 @@ def test_top_k_preserves_frontier_roles_and_html_bounds() -> None:
 
 
 def test_pools_only_undecided_and_zero_decode_oom() -> None:
-    """Check pools-only bound_families sets any_not_ruled_out from pool verdicts."""
+    """Check pools-only bound_families verdicts and real zero-decode OOM handling."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     chip = rf_pkg.CHIPS["tpu7x"]
     scenario = rf_pkg.build_example_scenario(
@@ -3587,14 +3587,37 @@ def test_pools_only_undecided_and_zero_decode_oom() -> None:
     ]
     assert dec_not_ruled
 
+    oom_scenario = make_scenario(
+        "emit-zero-dec", isl=8192, osl=1024, concurrencies=(1,)
+    )
+    oom_plan = rf_pkg.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        oom_scenario,
+        rf_pkg.SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            include_pairs=False,
+            hbm_utilization=0.40,
+            prefill_topology="2x2x2",
+            decode_topology="2x2x1",
+        ),
+    )
+    assert oom_plan.prefill_pools
+    assert not oom_plan.decode_pools
+    oom_payload = rf_pkg.build_solve_payload(oom_plan, chip=chip, dtypes=bundle.dtypes)
+    assert oom_payload["decode_pools"] == ()
+    assert oom_payload["recommended"] is None
+
 
 def test_concurrency_top_k_undecided_margin_vs_rank1() -> None:
-    """Check concurrency_top_k computes real margin_vs_rank1_pct for undecided rows."""
+    """Check concurrency_top_k margin_vs_rank1_pct on genuine undecided rows."""
     bundle = load_locked_bundle("glm_5_2_fp8.json")
     chip = rf_pkg.CHIPS["tpu7x"]
     scenario = rf_pkg.build_example_scenario(
         "coding-agent",
-        overrides=rf_pkg.ScenarioOverrides(concurrencies=(1, 16, 128), tpot_slo_ms=5.0),
+        overrides=rf_pkg.ScenarioOverrides(concurrencies=(1, 16, 128), tpot_slo_ms=2.5),
     )
     plan = rf_pkg.solve_serving_plan(
         bundle.geometry,
@@ -3603,17 +3626,10 @@ def test_concurrency_top_k_undecided_margin_vs_rank1() -> None:
         scenario,
         rf_pkg.SolveOptions(mode="mixed", max_chips=4),
     )
-    if not any(
-        rf_pkg.schema.effective_slo_verdict(pt) == rf_pkg.SLO_VERDICT_UNDECIDED
+    assert any(
+        rf_pkg.schema.effective_slo_verdict(pt) == SLO_VERDICT_UNDECIDED
         for pt in plan.candidates
-    ):
-        updated = [
-            replace(pt, slo_verdict=rf_pkg.SLO_VERDICT_UNDECIDED)
-            if not pt.slo_met
-            else pt
-            for pt in plan.candidates
-        ]
-        plan = replace(plan, candidates=tuple(updated))
+    )
     payload = rf_pkg.build_solve_payload(
         plan, chip=chip, dtypes=bundle.dtypes, top_k=None
     )

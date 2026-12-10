@@ -38,6 +38,8 @@ from vllm_torchtpu.roofline.constants import (
     DEFAULT_ICI_LINK_BW,
     WRAPPED_LANES_PER_AXIS,
 )
+from vllm_torchtpu.roofline.modules import Collective, Parallel
+from vllm_torchtpu.roofline.step import _unit_coll_bound_load
 
 
 def test_torus_wraparound_and_mesh_packing() -> None:
@@ -459,3 +461,53 @@ def test_multi_collective_link_cut_load_sound_across_submeshes_and_partitions() 
     assert eval_link_subset_bound_s(
         ar_2x2.add(ag_2x2), chip, topo_2x2x1
     ) == pytest.approx(2.25e-9, rel=eps)
+
+
+def test_torus_collective_cut_bound_scales_with_concurrent_groups() -> None:
+    """Verify cut-bound a2a/push collectives scale cut bound by concurrent groups."""
+    chip = CHIPS["tpu7x"]
+    topology = TOPOLOGIES["2x2x2"]
+    submesh = (2, 2, 2, 2)
+    payload_bytes = 1.0e9
+    hops_2x2x2 = 3
+    conc_two = 2
+    rel_tol = 1e-12
+    lat_1p = hops_2x2x2 * chip.ici_hop_latency_s
+    for kind in ("a2a", "push"):
+        t_conc1 = torus_collective_s(
+            kind, payload_bytes, submesh, chip, topology, concurrent_groups_per_chip=1
+        )
+        t_conc2 = torus_collective_s(
+            kind,
+            payload_bytes,
+            submesh,
+            chip,
+            topology,
+            concurrent_groups_per_chip=conc_two,
+        )
+        expected_conc2 = lat_1p + float(conc_two) * collective_cut_bound_s(
+            kind, payload_bytes, submesh, chip, topology
+        )
+        assert t_conc2 == pytest.approx(expected_conc2, rel=rel_tol)
+        assert t_conc2 > t_conc1
+
+
+def test_unit_coll_bound_load_ignores_mesh_axes_exceeding_ranks_per_chip() -> None:
+    """Verify _unit_coll_bound_load ignores c_axes exceeding ranks_per_chip."""
+    _, load = _unit_coll_bound_load(
+        Collective(
+            name="tp_ar",
+            kind="ar",
+            payload=1.0,
+            group=2,
+            wire_bytes=1.0,
+            hops=1,
+            offchip=True,
+        ),
+        CHIPS["tpu7x"],
+        TOPOLOGIES["2x2x1"],
+        Parallel(tp=2, dp=4, ranks_per_chip=1, mesh_axes=(2, 2, 2, 1)),
+        1,
+    )
+    assert load.d2d_bytes == 0.0
+    assert any(v > 0.0 for v in load.vertex_mask_bytes)
