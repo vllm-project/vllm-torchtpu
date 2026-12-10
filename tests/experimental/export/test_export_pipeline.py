@@ -3389,3 +3389,137 @@ def test_a_row_parallel_layer_selects_its_input_slice_by_a_per_rank_constant() -
         pytest.raises(NotImplementedError, match="adds a bias"),
     ):
         universal_adapter._patch_row_parallel_input_split(model)
+
+
+def test_tensor_layouts_sharded_scalar_buffer() -> None:
+    params = {
+        "rank_scalar": SimpleNamespace(shape=(), dtype="i32", sharding="model"),
+        "rank_scalar_list": SimpleNamespace(shape=(), dtype="i32", sharding=["model"]),
+    }
+    layouts = exporter._tensor_layouts(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        params,
+        frozenset(),
+        {"data": 1, "model": 8},
+    )
+    for name in ("rank_scalar", "rank_scalar_list"):
+        layout = layouts[name]
+        assert layout.shape == [8]
+        assert layout.sharding == ["model"]
+        assert layout.lowered_shape == (1,)
+        assert layout.reshape == ()
+
+
+def test_params_read_by_forward_unions_buckets_and_case_branches() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4, 16),
+    )
+    branch_a = object()
+    branch_b = object()
+    model = SimpleNamespace(
+        export_config=cfg,
+        state_specs=lambda: [],
+        forward_case_variants=lambda b: (lambda *a: a[0], [branch_a, branch_b])
+        if b == 4
+        else None,
+    )
+    params_map = {
+        "lm_head.weight": api.ShapeDtypeStruct((32, 16), "bf16"),
+        "w_small_a": api.ShapeDtypeStruct((16,), "bf16"),
+        "w_small_b": api.ShapeDtypeStruct((16,), "bf16"),
+        "w_large": api.ShapeDtypeStruct((16,), "bf16"),
+        "w_unused": api.ShapeDtypeStruct((16,), "bf16"),
+    }
+    n_user = exporter._NUM_USER_INPUTS
+
+    def fake_lower(target, *, bucket_size, **kwargs):
+        del kwargs
+        if bucket_size == 4 and target is branch_a:
+            arg_idx = n_user + 0  # w_small_a
+        elif bucket_size == 4 and target is branch_b:
+            arg_idx = n_user + 1  # w_small_b
+        else:
+            arg_idx = n_user + 2  # w_large
+        args = ", ".join(f"%arg{i}: tensor<i32>" for i in range(n_user + 4))
+        return (
+            f"module {{\n  func.func public @main({args}) -> tensor<i32> {{\n"
+            f"    return %arg{arg_idx} : tensor<i32>\n  }}\n}}\n"
+        )
+
+    with mock.patch.object(
+        tpu_lowering, "lower_torch_forward_to_mlir", side_effect=fake_lower
+    ):
+        kept = exporter._params_read_by_forward(model, params_map)  # type: ignore[arg-type]
+
+    assert set(kept) == {"lm_head.weight", "w_small_a", "w_small_b", "w_large"}
+
+
+def test_draft_hooks_intermediates_override_and_mamba_state_indices() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4,),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    )
+
+    def mtp_draft(
+        input_ids,
+        positions,
+        block_tables,
+        kv_lens,
+        query_start_loc,
+        req_dist,
+        last_token_indices,
+        mamba_state_indices,
+    ):
+        return mamba_state_indices
+
+    model = SimpleNamespace(
+        export_config=cfg,
+        forward_extra_outputs=lambda: [("extra_feat", 8)],
+        drafter_intermediates=lambda: ("hidden_states", "extra_feat"),
+        extra_user_inputs=lambda: [("mamba_state_indices", (4,)), ("ignored", (4,))],
+        mtp_draft=mtp_draft,
+    )
+    drafter = exporter._DRAFTERS["mtp"]
+    inter = exporter._draft_intermediates(model, drafter, bucket_size=4)  # type: ignore[arg-type]
+    assert [name for name, _ in inter] == ["hidden_states", "extra_feat"]
+
+    user_inputs = exporter._draft_user_inputs(model, bucket_size=4)  # type: ignore[arg-type]
+    names = [name for name, _ in user_inputs]
+    assert "mamba_state_indices" in names
+    assert "ignored" not in names
+
+
+def test_parse_xla_flag_tokens_and_compile_options_hooks() -> None:
+    parsed = exporter._parse_xla_flag_tokens(
+        [
+            "--xla_tpu_foo=true",
+            "--xla_tpu_bar=42",
+            "--xla_tpu_flag",
+            "--non_xla_ignored=1",
+        ]
+    )
+    assert parsed == {
+        "xla_tpu_foo": True,
+        "xla_tpu_bar": 42,
+        "xla_tpu_flag": True,
+    }
