@@ -38,6 +38,11 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.telemetry import ipc
 from vllm_torchtpu.telemetry.lru import BoundedLRU
+from vllm_torchtpu.telemetry.recall_wait import (
+    RECALL_TELEMETRY_PARAM_KEY,
+    pop_recall_telemetry_from_output,
+    recall_payload_to_span_attributes,
+)
 from vllm_torchtpu.telemetry.token_breakdown import (
     SessionTurnTracker,
     TokenBreakdown,
@@ -358,13 +363,27 @@ def extract_agent_headers(
 def extract_kv_transfer_attributes(
     *,
     kv_transfer_params: Mapping[str, Any] | None = None,
+    recall_telemetry: Mapping[str, Any] | None = None,
     num_external_computed_tokens: int = 0,
-) -> dict[str, int]:
-    """Extract external KV offload span attributes when present."""
-    attrs: dict[str, int] = {}
+) -> dict[str, int | float | str]:
+    """Extract external KV offload and recall-wait span attributes."""
+    attrs: dict[str, int | float | str] = {}
     ext = max(0, int(num_external_computed_tokens or 0))
     if ext > 0:
         attrs["vllm.kv_cache.external_computed_tokens"] = ext
+
+    embedded_recall = (
+        kv_transfer_params.get(RECALL_TELEMETRY_PARAM_KEY)
+        if isinstance(kv_transfer_params, Mapping)
+        else None
+    )
+    resolved_recall = (
+        recall_telemetry
+        if recall_telemetry is not None
+        else (embedded_recall if isinstance(embedded_recall, Mapping) else None)
+    )
+    if resolved_recall is not None:
+        attrs.update(recall_payload_to_span_attributes(resolved_recall))
 
     if not kv_transfer_params:
         return attrs
@@ -856,6 +875,12 @@ class AgenticTelemetryService:
         out_tokens = tuple(_extract_output_token_ids(req_state, engine_core_output))
         kv_params = getattr(engine_core_output, "kv_transfer_params", None)
         kv_params_copy = dict(kv_params) if isinstance(kv_params, Mapping) else None
+        raw_recall = getattr(req_state, "_agentic_recall_telemetry", None)
+        if raw_recall is None and kv_params_copy is not None:
+            embedded = kv_params_copy.pop(RECALL_TELEMETRY_PARAM_KEY, None)
+            if isinstance(embedded, Mapping):
+                raw_recall = embedded
+        recall_copy = dict(raw_recall) if isinstance(raw_recall, Mapping) else None
         raw_stats = getattr(req_state, "stats", None)
         stats_copy = (
             SimpleNamespace(
@@ -883,6 +908,7 @@ class AgenticTelemetryService:
             stats=stats_copy,
             _agentic_external_cached_tokens=ext_cached,
             _agentic_dp_rank=dp_rank,
+            _agentic_recall_telemetry=recall_copy,
         )
         snap_out = SimpleNamespace(
             request_id=req_id,
@@ -1167,6 +1193,7 @@ class AgenticTelemetryService:
 
         kv_attrs = extract_kv_transfer_attributes(
             kv_transfer_params=getattr(engine_core_output, "kv_transfer_params", None),
+            recall_telemetry=getattr(req_state, "_agentic_recall_telemetry", None),
             num_external_computed_tokens=ext_computed,
         )
         attrs.update(kv_attrs)
@@ -1472,6 +1499,42 @@ def patch_engine_core_client(
         sync_cls._tpu_agentic_dp_patch = True
 
 
+def patch_recall_telemetry_strip(output_processor_cls: Any = None) -> None:
+    """Install a lightweight fail-closed strip wrapper on ``OutputProcessor``.
+
+    Runs unconditionally on API server startup even when
+    ``VLLM_TPU_AGENTIC_TELEMETRY=0``, so private ``_tpu_agentic_recall``
+    entries attached by an engine with the flag enabled can never leak into
+    HTTP ``RequestOutput.kv_transfer_params`` responses.
+    """
+    if output_processor_cls is None:
+        import vllm.v1.engine.output_processor as output_processor_mod
+
+        output_processor_cls = output_processor_mod.OutputProcessor
+
+    if output_processor_cls.__dict__.get("_tpu_agentic_output_patch", False):
+        return
+    if output_processor_cls.__dict__.get("_tpu_agentic_recall_strip_patch", False):
+        return
+
+    orig_process_outputs = output_processor_cls.process_outputs
+
+    @functools.wraps(orig_process_outputs)
+    def _strip_recall_process_outputs(
+        self: Any,
+        engine_core_outputs: list[Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        for out in engine_core_outputs:
+            pop_recall_telemetry_from_output(out)
+        return orig_process_outputs(self, engine_core_outputs, *args, **kwargs)
+
+    output_processor_cls._tpu_agentic_orig_process_outputs = orig_process_outputs
+    output_processor_cls.process_outputs = _strip_recall_process_outputs
+    output_processor_cls._tpu_agentic_recall_strip_patch = True
+
+
 def patch_output_processor(
     output_processor_cls: Any = None,
     output_processor_mod: Any = None,
@@ -1488,7 +1551,9 @@ def patch_output_processor(
 
     orig_add_request = getattr(output_processor_cls, "add_request", None)
     orig_abort_requests = getattr(output_processor_cls, "abort_requests", None)
-    orig_process_outputs = output_processor_cls.process_outputs
+    orig_process_outputs = output_processor_cls.__dict__.get(
+        "_tpu_agentic_orig_process_outputs", output_processor_cls.process_outputs
+    )
     orig_do_tracing = output_processor_cls.do_tracing
     cached_instrument_fn: Any = None
     cached_supports_end_time: bool = False
@@ -1584,6 +1649,15 @@ def patch_output_processor(
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        # Always strip private recall payloads first, outside the telemetry
+        # try-block, so an early exception or error output can never leak
+        # `_tpu_agentic_recall` into HTTP RequestOutput.kv_transfer_params.
+        stripped_recalls: list[tuple[Any, dict[str, Any]]] = []
+        for out in engine_core_outputs:
+            recall_payload = pop_recall_telemetry_from_output(out)
+            if recall_payload is not None:
+                stripped_recalls.append((out, recall_payload))
+
         svc: AgenticTelemetryService | None = None
         candidates_without_tracing: list[tuple[str | None, Any, Any]] = []
         errored_req_ids: list[str] = []
@@ -1592,6 +1666,13 @@ def patch_output_processor(
             use_async = svc.is_async
             req_states = getattr(self, "request_states", {})
             tracing_enabled = getattr(self, "tracing_enabled", False)
+
+            for out, recall_payload in stripped_recalls:
+                req_id = getattr(out, "request_id", None)
+                req_state = req_states.get(req_id)
+                if req_state is not None:
+                    with contextlib.suppress(AttributeError):
+                        req_state._agentic_recall_telemetry = recall_payload
 
             for out in engine_core_outputs:
                 req_id = getattr(out, "request_id", None)
@@ -1878,9 +1959,25 @@ def sync_block_size_from_config(vllm_config: Any) -> None:
 
 
 def install_agentic_telemetry_patches() -> None:
-    """Install or refresh telemetry hooks when ``VLLM_TPU_AGENTIC_TELEMETRY=1``."""
+    """Install or refresh telemetry hooks when ``VLLM_TPU_AGENTIC_TELEMETRY=1``.
+
+    When the flag is off, installs only the lightweight fail-closed strip
+    wrapper on ``OutputProcessor.process_outputs`` so private recall wire
+    payloads from a differently configured engine can never leak into HTTP
+    responses.
+    """
     global _PATCHES_LOGGED
     if not envs.VLLM_TPU_AGENTIC_TELEMETRY:
+        # Intentional exception to default-off early return: strip private
+        # `_tpu_agentic_recall` wire payloads fail-closed if the engine has
+        # telemetry enabled while the API server does not.
+        try:
+            patch_recall_telemetry_strip()
+        except ImportError as exc:
+            logger.warning_once(
+                "Skipping recall strip patch; OutputProcessor unavailable: %s",
+                exc,
+            )
         return
 
     ipc.ensure_server_token()

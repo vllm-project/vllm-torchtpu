@@ -13,12 +13,14 @@
 # limitations under the License.
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.telemetry.recall_wait import attach_recall_telemetry
 
 logger = init_logger(__name__)
 
@@ -135,3 +137,44 @@ class TPUMultiConnector(MultiConnector):
                 )
             index = child_index
         return index
+
+    def _pop_child_recall_telemetry(self, request_id: str) -> dict[str, Any] | None:
+        """Pop offload recall telemetry before upstream MultiConnector checks params.
+
+        Popping the private recall telemetry payload from a
+        ``TPURaidenOffloadingConnector`` child before ``super()`` lets P/D
+        disagg params and offload recall telemetry merge without mutating child
+        dicts in place.
+        """
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+            TPURaidenOffloadingScheduler,
+        )
+
+        for c in self._connectors:
+            if isinstance(c, TPURaidenOffloadingConnector) and isinstance(
+                c.connector_scheduler, TPURaidenOffloadingScheduler
+            ):
+                return c.connector_scheduler.pop_request_recall_telemetry(
+                    request_id,
+                    include_payload=tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY,
+                )
+        return None
+
+    def request_finished(
+        self, request: Any, blocks: list[int]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        recall = self._pop_child_recall_telemetry(request.request_id)
+        delay_free, params = super().request_finished(request, blocks)
+        if recall is not None:
+            params = attach_recall_telemetry(params, recall)
+        return delay_free, params
+
+    def request_finished_all_groups(
+        self, request: Any, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        recall = self._pop_child_recall_telemetry(request.request_id)
+        delay_free, params = super().request_finished_all_groups(request, block_ids)
+        if recall is not None:
+            params = attach_recall_telemetry(params, recall)
+        return delay_free, params

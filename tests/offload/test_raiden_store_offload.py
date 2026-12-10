@@ -1126,11 +1126,14 @@ class TestSchedulerFenceFlow(unittest.TestCase):
 
     def _make_scheduler(self, manager, num_workers=2):
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.telemetry.recall_wait import RequestRecallWaitTracker
 
         sched = object.__new__(TPURaidenOffloadingScheduler)
         sched.config = SimpleNamespace(num_workers=num_workers)
         sched._raiden_manager = manager
         sched._fence_pending = {}
+        sched._recall_tracker = RequestRecallWaitTracker()
+        sched._cached_hit_source_splits = {}
         return sched
 
     def _stock_meta(self, store_jobs=None, load_jobs=None, jobs_to_flush=None):
@@ -1369,6 +1372,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
 
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.telemetry.recall_wait import RequestRecallWaitTracker
 
         class _TestTPURaidenOffloadingScheduler(TPURaidenOffloadingScheduler):
             def __getattr__(self, name):
@@ -1399,6 +1403,8 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched.manager = manager
         sched._raiden_manager = manager
         sched._fence_pending = {}
+        sched._recall_tracker = RequestRecallWaitTracker()
+        sched._cached_hit_source_splits = {}
         sched._req_status = {}
         sched._jobs = {}
         sched._job_counter = 0
@@ -5566,6 +5572,260 @@ class TestPrepareLoadKeySources(unittest.TestCase):
                 mixed: ((host, 2), (p2p, 1), (disk, 1)),
             },
         )
+
+
+class TestRecallWaitConnectorWiring(unittest.TestCase):
+    """End-to-end real connector/scheduler wiring for opt-in recall telemetry."""
+
+    BLOCK = 16
+
+    def test_real_connector_recall_lifecycle_flag_on_and_off(self):
+        """Drive lookup -> admit -> submit -> poll -> schedule -> stats -> finish."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            KVConnectorBase_V1,
+            SupportsHMA,
+        )
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+            TPUMultiConnector,
+        )
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+            TPURaidenOffloadingScheduler,
+        )
+        from vllm_torchtpu.telemetry.recall_wait import RECALL_TELEMETRY_PARAM_KEY
+
+        class _HmaPdConnector(KVConnectorBase_V1, SupportsHMA):
+            pass
+
+        cases = (
+            # (flag_on, through_multi, use_all_groups)
+            (False, False, False),
+            (True, False, False),
+            (True, False, True),
+            (False, True, False),
+            (True, True, False),
+            (True, True, True),
+        )
+        for flag_on, through_multi, use_all_groups in cases:
+            clock = [100.000]
+            with (
+                self.subTest(
+                    flag_on=flag_on,
+                    through_multi=through_multi,
+                    use_all_groups=use_all_groups,
+                ),
+                patch.dict(
+                    os.environ,
+                    {"VLLM_TPU_AGENTIC_TELEMETRY": "1" if flag_on else "0"},
+                ),
+                patch(
+                    "vllm_torchtpu.telemetry.recall_wait.time.monotonic",
+                    side_effect=lambda c=clock: c[0],
+                ),
+            ):
+                store = FakeKVCacheStore()
+                manager = make_manager(store)
+                spec, vllm_config, kv_cache_config = _make_scheduler_args(
+                    manager, block_size=self.BLOCK
+                )
+                offload = object.__new__(TPURaidenOffloadingConnector)
+                offload._kv_cache_config = kv_cache_config
+                offload.connector_scheduler = TPURaidenOffloadingScheduler(
+                    spec, vllm_config, kv_cache_config
+                )
+                offload.connector_worker = None
+                offload.owns_raiden_telemetry_drain = False
+
+                connector = offload
+                if through_multi:
+                    pd_child = MagicMock(spec=_HmaPdConnector)
+                    pd_child.get_num_new_matched_tokens.return_value = (0, False)
+                    pd_child.build_connector_meta.return_value = MagicMock()
+                    pd_child.request_finished.return_value = (
+                        True,
+                        {"do_remote_decode": True, "remote_host": "10.0.0.9"},
+                    )
+                    pd_child.request_finished_all_groups.return_value = (
+                        True,
+                        {"do_remote_decode": True, "remote_host": "10.0.0.9"},
+                    )
+                    connector = object.__new__(TPUMultiConnector)
+                    connector._connectors = [pd_child, offload]
+                    connector._requests_to_connector = {}
+                    connector._extra_async_saves = {}
+                    connector._all_support_hma = True
+
+                req = _make_hashed_request(
+                    f"req-{int(flag_on)}-{int(through_multi)}-{int(use_all_groups)}",
+                    2 * self.BLOCK + 1,
+                    self.BLOCK,
+                )
+                connector.on_new_request(req)
+                host_key, disk_key = (
+                    make_offload_key(bh, 0) for bh in req.block_hashes
+                )
+                seed_host_entries(store, host_key)
+                seed_storage_entries(store, disk_key)
+
+                # 1. Lookup at t=100.000, admit at t=100.020 (skip
+                #    get_external_cache_hit_sources to verify tier tokens
+                #    populate when log_stats=False).
+                clock[0] = 100.000
+                ext_tokens, load_async = connector.get_num_new_matched_tokens(req, 0)
+                self.assertEqual(ext_tokens, 2 * self.BLOCK)
+                self.assertTrue(load_async)
+                clock[0] = 100.020
+                blocks = [KVCacheBlock(bid) for bid in (10, 11, 12)]
+                connector.update_state_after_alloc(
+                    req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
+                )
+
+                # 2. Step 1 at t=100.050: submit load job to FakeKVCacheStore
+                #    (50 ms lookup-to-submit wait proves lookup hook ran).
+                clock[0] = 100.050
+                connector.build_connector_meta(SchedulerOutput.make_empty())
+                self.assertTrue(store._loading)
+                self.assertTrue(store._remote_reading)
+                store.complete_load(list(store._loading))
+                store.complete_remote_read(list(store._remote_reading))
+
+                # 3. Step 2 at t=100.065: poll finished load job (15 ms load).
+                clock[0] = 100.065
+                meta2 = offload.build_connector_meta(SchedulerOutput.make_empty())
+                self.assertIn(req.request_id, meta2.finished_load_jobs.values())
+
+                # 4. Step 3 at t=100.080: reschedule closes blocked window (80 ms).
+                clock[0] = 100.080
+                sched_out_3 = SchedulerOutput.make_empty()
+                sched_out_3.num_scheduled_tokens = {req.request_id: 1}
+                offload.build_connector_meta(sched_out_3)
+
+                # 5. Drain stats via real get_kv_connector_stats().
+                stats = offload.get_kv_connector_stats()
+                if flag_on:
+                    self.assertIsNotNone(stats)
+                    assert stats is not None
+                    load_samples = stats.data["recall_load_samples"]
+                    blocked_samples = stats.data["recall_blocked_samples"]
+                    self.assertEqual(len(load_samples), 1)
+                    self.assertEqual(load_samples[0][:2], ["disk", "ok"])
+                    self.assertAlmostEqual(load_samples[0][2], 0.015, places=6)
+                    self.assertEqual(len(blocked_samples), 1)
+                    self.assertEqual(blocked_samples[0][:2], ["disk", "ok"])
+                    self.assertAlmostEqual(blocked_samples[0][2], 0.080, places=6)
+                else:
+                    if stats is not None:
+                        self.assertFalse(stats.data.get("recall_load_samples"))
+                        self.assertFalse(stats.data.get("recall_blocked_samples"))
+
+                # 6. Finish via real request_finished / request_finished_all_groups.
+                if use_all_groups:
+                    delay_free, params = connector.request_finished_all_groups(
+                        req, ([10, 11, 12],)
+                    )
+                else:
+                    delay_free, params = connector.request_finished(req, [10, 11, 12])
+                self.assertIsInstance(delay_free, bool)
+
+                if flag_on:
+                    self.assertIsNotNone(params)
+                    assert params is not None
+                    self.assertIn(RECALL_TELEMETRY_PARAM_KEY, params)
+                    recall = params[RECALL_TELEMETRY_PARAM_KEY]
+                    self.assertEqual(recall["recall_tier"], "disk")
+                    self.assertEqual(recall["recall_outcome"], "ok")
+                    self.assertAlmostEqual(recall["recall_load_ms"], 15.0, places=3)
+                    self.assertAlmostEqual(recall["recall_blocked_ms"], 80.0, places=3)
+                    self.assertEqual(recall["dram_tokens"], self.BLOCK)
+                    self.assertEqual(recall["ssd_tokens"], self.BLOCK)
+                    if through_multi:
+                        self.assertTrue(params["do_remote_decode"])
+                        self.assertEqual(params["remote_host"], "10.0.0.9")
+                elif through_multi:
+                    self.assertEqual(
+                        params, {"do_remote_decode": True, "remote_host": "10.0.0.9"}
+                    )
+                else:
+                    self.assertIsNone(params)
+
+    def test_flag_on_cached_hit_source_split_and_miss_clears_matched(self):
+        """Flag-on lookup miss clears matched_ts and get_external_cache_hit_sources
+        reuses cached splits only when num_external_tokens matches."""
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingScheduler,
+        )
+
+        with patch.dict(os.environ, {"VLLM_TPU_AGENTIC_TELEMETRY": "1"}):
+            store = FakeKVCacheStore()
+            manager = make_manager(store)
+            spec, vllm_config, kv_cache_config = _make_scheduler_args(
+                manager, block_size=self.BLOCK
+            )
+            sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+
+            # 1) Lookup miss after a prior matched timestamp must clear it.
+            req_miss = _make_hashed_request("req-miss", 2 * self.BLOCK + 1, self.BLOCK)
+            sched.on_new_request(req_miss)
+            sched._recall_tracker.on_recall_matched(req_miss.request_id, now=50.0)
+            self.assertIsNotNone(
+                sched._recall_tracker._matched_ts.peek(req_miss.request_id)
+            )
+            ext_miss, async_miss = sched.get_num_new_matched_tokens(req_miss, 0)
+            self.assertEqual((ext_miss, async_miss), (0, False))
+            self.assertIsNone(
+                sched._recall_tracker._matched_ts.peek(req_miss.request_id)
+            )
+
+            # 2) Lookup hit -> update_state_after_alloc caches the split, so
+            #    get_external_cache_hit_sources pops it without recomputing.
+            req = _make_hashed_request(
+                "req-cache-split", 2 * self.BLOCK + 1, self.BLOCK
+            )
+            sched.on_new_request(req)
+            host_key, disk_key = (make_offload_key(bh, 0) for bh in req.block_hashes)
+            seed_host_entries(store, host_key)
+            seed_storage_entries(store, disk_key)
+            ext_tokens, load_async = sched.get_num_new_matched_tokens(req, 0)
+            self.assertEqual((ext_tokens, load_async), (2 * self.BLOCK, True))
+            blocks = [KVCacheBlock(bid) for bid in (10, 11, 12)]
+            sched.update_state_after_alloc(
+                req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
+            )
+            self.assertIn(req.request_id, sched._cached_hit_source_splits)
+
+            with patch.object(
+                sched,
+                "_compute_external_cache_hit_sources",
+                wraps=sched._compute_external_cache_hit_sources,
+            ) as spy:
+                split = sched.get_external_cache_hit_sources(req, ext_tokens)
+                self.assertEqual(
+                    split,
+                    {CacheHitSource.HOST: self.BLOCK, CacheHitSource.DISK: self.BLOCK},
+                )
+                self.assertEqual(spy.call_count, 0)
+                self.assertNotIn(req.request_id, sched._cached_hit_source_splits)
+
+                # 3) Mismatched num_external_tokens ignores stale cached split
+                #    and falls back to _compute_external_cache_hit_sources.
+                sched._cached_hit_source_splits[req.request_id] = (
+                    ext_tokens + self.BLOCK,
+                    {CacheHitSource.P2P: ext_tokens + self.BLOCK},
+                )
+                recomputed = sched.get_external_cache_hit_sources(req, ext_tokens)
+                self.assertEqual(
+                    recomputed,
+                    {CacheHitSource.HOST: self.BLOCK, CacheHitSource.DISK: self.BLOCK},
+                )
+                self.assertEqual(spy.call_count, 1)
 
 
 if __name__ == "__main__":
