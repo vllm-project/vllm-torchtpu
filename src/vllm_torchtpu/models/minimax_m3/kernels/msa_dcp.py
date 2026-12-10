@@ -180,6 +180,50 @@ def _candidates_kernel(
     block_out_ref[...] = jnp.concatenate(picked_blocks, axis=1)
 
 
+def _stream_block(widths_ref, scores_ref, s_ref, sem, *, rows, chunk, step):
+    """Row block ``program_id(0)``'s first ``widths_ref[i]`` columns of the
+    HBM ``scores_ref [columns, R]``, copied (chunks, then steps) into slot
+    ``i % 2`` of ``s_ref [2, columns, rows]`` (DMA semaphores `sem`), which
+    it returns; the next block's columns are copied into the other slot
+    meanwhile (sequential grid)."""
+    i, slot = pl.program_id(0), pl.program_id(0) % 2
+
+    def copies(block, slot, op):
+        n_chunks = widths_ref[block] // chunk
+        n_steps = widths_ref[block] % chunk // step
+
+        def copy(base, size):
+            op(
+                pltpu.make_async_copy(
+                    scores_ref.at[pl.ds(base, size), pl.ds(block * rows, rows)],
+                    s_ref.at[slot, pl.ds(base, size)],
+                    sem.at[slot],
+                )
+            )
+
+        def chunk_copy(j, carry):
+            copy(pl.multiple_of(j * chunk, chunk), chunk)
+            return carry
+
+        def step_copy(j, carry):
+            copy(pl.multiple_of(n_chunks * chunk + j * step, step), step)
+            return carry
+
+        jax.lax.fori_loop(0, n_chunks, chunk_copy, 0)
+        jax.lax.fori_loop(0, n_steps, step_copy, 0)
+
+    @pl.when(i == 0)
+    def _():
+        copies(i, slot, lambda c: c.start())
+
+    @pl.when(i + 1 < pl.num_programs(0))
+    def _():
+        copies(i + 1, 1 - slot, lambda c: c.start())
+
+    copies(i, slot, lambda c: c.wait())
+    return s_ref.at[slot]
+
+
 def _candidates_kernel_t(
     rank_ref,
     widths_ref,
@@ -236,43 +280,9 @@ def _candidates_kernel_t(
     rows = pos_ref.shape[1]
     src, dst = scores_ref, s_ref
     if stream:
-        i, slot = pl.program_id(0), pl.program_id(0) % 2
-
-        def copies(block, slot, op):
-            # The block's first widths[block] columns, chunks then steps.
-            n_chunks = widths_ref[block] // chunk
-            n_steps = widths_ref[block] % chunk // step
-
-            def copy(base, size):
-                op(
-                    pltpu.make_async_copy(
-                        scores_ref.at[pl.ds(base, size), pl.ds(block * rows, rows)],
-                        s_ref.at[slot, pl.ds(base, size)],
-                        sem[0].at[slot],
-                    )
-                )
-
-            def chunk_copy(j, carry):
-                copy(pl.multiple_of(j * chunk, chunk), chunk)
-                return carry
-
-            def step_copy(j, carry):
-                copy(pl.multiple_of(n_chunks * chunk + j * step, step), step)
-                return carry
-
-            jax.lax.fori_loop(0, n_chunks, chunk_copy, 0)
-            jax.lax.fori_loop(0, n_steps, step_copy, 0)
-
-        @pl.when(i == 0)
-        def _():
-            copies(i, slot, lambda c: c.start())
-
-        @pl.when(i + 1 < pl.num_programs(0))
-        def _():
-            copies(i + 1, 1 - slot, lambda c: c.start())
-
-        copies(i, slot, lambda c: c.wait())
-        src = dst = s_ref.at[slot]
+        src = dst = _stream_block(
+            widths_ref, scores_ref, s_ref, sem[0], rows=rows, chunk=chunk, step=step
+        )
     num_visible = pos_ref[...] // block_size + 1  # [1, rows]
     # Each fold slot keeps the max of its columns and the first column
     # holding it; the slots of a chunk's sub-slices fold independently.
@@ -376,6 +386,101 @@ _NO_COLUMN = 2**30
 # transposed (`_candidates_kernel_t`, `_merge_kernel_t`); smaller decode
 # blocks would fill few lanes of each vreg.
 _TRANSPOSED_ROWS = 128
+
+# Streamed row blocks of this many rows (one f32 vreg) pick with
+# `_candidates_kernel_dense`.
+_DENSE_SUBLANES, _DENSE_LANES = 8, 128
+_DENSE_ROWS = _DENSE_SUBLANES * _DENSE_LANES
+
+
+def _candidates_kernel_dense(
+    rank_ref,
+    widths_ref,
+    scores_ref,
+    pos_ref,
+    score_out_ref,
+    block_out_ref,
+    s_ref,
+    sem,
+    *,
+    block_size,
+    topk,
+    init_blocks,
+    local_blocks,
+    dcp,
+    chunk,
+    step,
+    num_blocks,
+):
+    """`_candidates_kernel_t`'s streamed picks of a `_DENSE_ROWS`-row block
+    in one pass over its columns instead of `topk`.
+
+    A column's scores for the block's rows are one ``[8, 128]`` vreg (row
+    ``128 * g + l`` at ``[g, l]``, as ``pos_ref``), so every row keeps its
+    own top-k as `topk` vreg pairs (score, block), sorted, and each column
+    inserts into them elementwise: a strictly greater score moves the
+    entries it beats down a level, so ties keep the lower block (columns run
+    in increasing order). The picks then need no cross-sublane reduction:
+    in `_candidates_kernel_t` each pick's fold reductions and loop setup
+    were a fixed cost per pick and row block.
+
+    ``widths_ref [3 * num_blocks]``: each block's copied width (a multiple
+    of `step`, `_stream_block`), its scanned width (a multiple of 8), and
+    its count of leading pairs of column groups (``2 * 8`` columns) that
+    every row of the block sees and none of them forces."""
+    rank = rank_ref[0]
+    i = pl.program_id(0)
+    rows = score_out_ref.shape[1]
+    sub, lanes = pos_ref.shape
+    s = _stream_block(
+        widths_ref, scores_ref, s_ref, sem, rows=rows, chunk=chunk, step=step
+    )
+    num_visible = pos_ref[...] // block_size + 1
+    first_local = num_visible - local_blocks
+
+    def insert(lists, x, block):
+        vals, blocks = lists
+        gt = [x > v for v in vals]
+        new_vals, new_blocks = [], []
+        for level in range(topk):
+            v = jnp.where(gt[level], x, vals[level])
+            b = jnp.where(gt[level], block, blocks[level])
+            if level:
+                v = jnp.where(gt[level - 1], vals[level - 1], v)
+                b = jnp.where(gt[level - 1], blocks[level - 1], b)
+            new_vals.append(v)
+            new_blocks.append(b)
+        return tuple(new_vals), tuple(new_blocks)
+
+    def group(j, lists, masked=True):
+        base = pl.multiple_of(j * sub, sub)
+        cols = s[pl.ds(base, sub), :].reshape(sub, sub, lanes)
+        for c in range(sub):
+            block = (base + c) * dcp + rank
+            x = cols[c]
+            if masked:
+                x = jnp.where(block >= first_local, msa_select._FORCED_LOCAL_SCORE, x)
+                if init_blocks:
+                    x = jnp.where(block < init_blocks, msa_select._FORCED_INIT_SCORE, x)
+                x = jnp.where(block < num_visible, x, _NEG_INF)
+            lists = insert(lists, x, block)
+        return lists
+
+    def clear_pair(j, lists):
+        return group(2 * j + 1, group(2 * j, lists, False), False)
+
+    empty = (
+        (jnp.full((sub, lanes), _NEG_INF, jnp.float32),) * topk,
+        (jnp.full((sub, lanes), -1, jnp.int32),) * topk,
+    )
+    num_groups = widths_ref[num_blocks + i] // sub
+    # The leading pairs of column groups that every row sees, none of them
+    # forced, insert unmasked, two groups per loop step.
+    clear_pairs = jnp.minimum(widths_ref[2 * num_blocks + i], num_groups // 2)
+    lists = jax.lax.fori_loop(0, clear_pairs, clear_pair, empty)
+    vals, blocks = jax.lax.fori_loop(2 * clear_pairs, num_groups, group, lists)
+    score_out_ref[...] = jnp.stack(vals).reshape(topk, rows)
+    block_out_ref[...] = jnp.stack(blocks).reshape(topk, rows)
 
 
 def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
@@ -507,17 +612,7 @@ def local_candidates(
         # Prefill row blocks stream their widths' columns in (sequential
         # grid, no partial last block).
         stream = step != chunk and live_rows is not None and pad == 0
-        kernel = functools.partial(
-            _candidates_kernel_t,
-            chunk=chunk,
-            pretransposed=pretransposed,
-            step=step,
-            stream=stream,
-            **params,
-        )
-        operands = (rank_array(rank), row_widths, s, p.T)
         widths_spec = [pl.BlockSpec(memory_space=pltpu.SMEM)]
-        pos_spec = pl.BlockSpec((1, block_rows), lambda i: (0, i))
         out_spec = pl.BlockSpec((topk, block_rows), lambda i: (0, i))
         out_dims = (topk, num_tokens + pad)
         scratch = [pltpu.VMEM((num_cols, block_rows), jnp.float32)]
@@ -526,6 +621,47 @@ def local_candidates(
                 pltpu.VMEM((2, num_cols, block_rows), jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),
             ]
+        if stream and block_rows == _DENSE_ROWS:
+            # Each block scans only the columns its rows see (`needed`, set
+            # above: a streamed pick has more than _MIN_CANDIDATE_TOKENS
+            # rows), in whole sublane groups (the copied widths stay whole
+            # steps). This rank's columns below `clear_cols` hold blocks that
+            # every row of the block sees and none forces.
+            scan_widths = jnp.minimum(
+                -(-needed // _DENSE_SUBLANES) * _DENSE_SUBLANES, num_cols
+            )
+            first_pos = jnp.min(p.reshape(num_blocks, block_rows), axis=1)
+            unforced = first_pos // block_size + 1 - local_blocks
+            clear_cols = jnp.maximum(-(-(unforced - rank_array(rank)[0]) // dcp), 0)
+            clear_pairs = clear_cols // (2 * _DENSE_SUBLANES)
+            if init_blocks:
+                clear_pairs = jnp.zeros_like(clear_pairs)
+            kernel = functools.partial(
+                _candidates_kernel_dense,
+                chunk=chunk,
+                step=step,
+                num_blocks=num_blocks,
+                **params,
+            )
+            widths = jnp.concatenate([row_widths, scan_widths, clear_pairs])
+            operands = (
+                rank_array(rank),
+                widths.astype(jnp.int32),
+                s,
+                pos.reshape(-1, _DENSE_LANES),
+            )
+            pos_spec = pl.BlockSpec((_DENSE_SUBLANES, _DENSE_LANES), lambda i: (i, 0))
+        else:
+            kernel = functools.partial(
+                _candidates_kernel_t,
+                chunk=chunk,
+                pretransposed=pretransposed,
+                step=step,
+                stream=stream,
+                **params,
+            )
+            operands = (rank_array(rank), row_widths, s, p.T)
+            pos_spec = pl.BlockSpec((1, block_rows), lambda i: (0, i))
     else:
         stream = False
         kernel = functools.partial(_candidates_kernel, **params)
@@ -1390,11 +1526,13 @@ def _class_picks(
 
 
 # Row block of a prefill tile class's picks: the large tiles' rows (a whole
-# tile per block) up to this many. Per block the pick pays a fixed cost (its
-# 16 picks' cross-sublane reductions, the column copy-in) that wider blocks
-# spread over more rows: served large-class shape (1024 x 67584 f32 scores,
-# 33 live tiles, 8K-token chunk), 256 -> 1024 rows 219.5 -> 129.4 us at 167K
-# context and 120.6 -> 51.3 us at 19K (anvil tpu7x, identical picks).
+# tile per block) up to this many. Per block `_candidates_kernel_t` pays a
+# fixed cost (its 16 picks' cross-sublane reductions, the column copy-in)
+# that wider blocks spread over more rows: served large-class shape (1024 x
+# 67584 f32 scores, 33 live tiles, 8K-token chunk), 256 -> 1024 rows 219.5 ->
+# 129.4 us at 167K context and 120.6 -> 51.3 us at 19K (anvil tpu7x,
+# identical picks). 1024-row blocks pick with `_candidates_kernel_dense`,
+# which has no per-pick reductions.
 _MAX_PICK_ROWS = 1024
 # Steps of more tokens than this take the whole-tile row blocks: measured at
 # 8192-token steps only, so smaller prefill buckets keep the default blocks.

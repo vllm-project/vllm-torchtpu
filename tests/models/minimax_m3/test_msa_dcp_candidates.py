@@ -116,6 +116,61 @@ def test_live_rows_pick_only_live_blocks(live, block_rows):
         np.testing.assert_array_equal(np.asarray(g)[:live], w)
 
 
+@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 1), (2, 0), (0, 3)])
+@pytest.mark.parametrize("rank,dcp", [(0, 2), (7, 8)])
+@pytest.mark.parametrize("live", [1024, 2500])
+def test_dense_rows_pick_like_the_reference(init_blocks, local_blocks, rank, dcp, live):
+    """Streamed 1024-row blocks pick in one insertion pass per row
+    (`_candidates_kernel_dense`): the same picks, ties included."""
+    scores, pos = _inputs(3072, 384, dcp=dcp, seed=rank + 10 * live + init_blocks)
+    kw = dict(init_blocks=init_blocks, local_blocks=local_blocks, rank=rank, dcp=dcp)
+    got = msa_dcp.local_candidates(
+        jnp.asarray(scores.T),
+        jnp.asarray(pos),
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        block_rows=msa_dcp._DENSE_ROWS,
+        live_rows=jnp.int32(live),
+        interpret=True,
+        **kw,
+    )
+    for g, w in zip(got, _reference(scores[:live], pos[:live], **kw)):
+        np.testing.assert_array_equal(np.asarray(g)[:live], w)
+
+
+@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 1), (1, 1), (0, 0)])
+@pytest.mark.parametrize("prefix", [0, 300_000])
+def test_dense_rows_skip_masks_of_columns_every_row_sees(
+    init_blocks, local_blocks, prefix
+):
+    """A prefill chunk (4 head rows per token) at a long context: the column
+    groups every row of a block sees, none of them forced, insert unmasked;
+    the picks match."""
+    dcp, rank, num_cols, num_tokens = 8, 5, 384, 4096
+    rng = np.random.default_rng(prefix)
+    scores = (np.round(rng.standard_normal((num_tokens, num_cols)) * 4) / 4).astype(
+        np.float32
+    )
+    pos = (prefix + np.arange(num_tokens) // 4).astype(np.int32)
+    visible_cols = -(-(pos // BLOCK_SIZE + 1) // dcp)
+    scores = np.where(
+        np.arange(num_cols)[None] >= visible_cols[:, None] + 1, np.nan, scores
+    )
+    kw = dict(init_blocks=init_blocks, local_blocks=local_blocks, rank=rank, dcp=dcp)
+    got = msa_dcp.local_candidates(
+        jnp.asarray(scores.T),
+        jnp.asarray(pos),
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        block_rows=msa_dcp._DENSE_ROWS,
+        live_rows=jnp.int32(num_tokens),
+        interpret=True,
+        **kw,
+    )
+    for g, w in zip(got, _reference(scores, pos, **kw)):
+        np.testing.assert_array_equal(np.asarray(g), w)
+
+
 def test_reference_catches_a_wrong_tie_break():
     """Control: the comparison sees a pick that breaks ties to the higher
     block."""
