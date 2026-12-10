@@ -176,6 +176,10 @@
 /src/vllm_torchtpu/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
 /tests/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
 
+# Models: Mistral 3
+/src/vllm_torchtpu/models/mistral3/ @mhchin777
+/tests/models/mistral3/ @mhchin777
+
 # Models: OLMo 3.5
 /src/vllm_torchtpu/models/olmo35/ @sierraisland @wenxindongwork
 /tests/models/olmo35/ @sierraisland @wenxindongwork
