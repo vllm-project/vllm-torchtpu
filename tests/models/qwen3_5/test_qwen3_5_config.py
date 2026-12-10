@@ -21,6 +21,7 @@ from vllm.config import VllmConfig
 
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.models.qwen3_5 import register
+from vllm_torchtpu.worker import cpu_pinning
 
 
 def _vllm_config(architecture: str, additional_config: dict) -> SimpleNamespace:
@@ -68,17 +69,19 @@ def test_hook_runs_upstream_hook_and_turns_on_the_host_options(architecture):
     options = compile_options.get(vllm_config)
     assert options.fast_compiled_call is True
     assert options.lean_aot_forward is True
+    assert cpu_pinning.enabled(vllm_config) is True
 
 
 @pytest.mark.usefixtures("registered")
-def test_hook_keeps_the_users_tpu_compile_values():
+def test_hook_keeps_the_users_values():
     vllm_config = _vllm_config(
         "Qwen3_5MoeForConditionalGeneration",
         {
             compile_options.SECTION: {
                 "fast_compiled_call": False,
                 "lean_aot_forward": False,
-            }
+            },
+            cpu_pinning.KEY: False,
         },
     )
 
@@ -87,6 +90,7 @@ def test_hook_keeps_the_users_tpu_compile_values():
     options = compile_options.get(vllm_config)
     assert options.fast_compiled_call is False
     assert options.lean_aot_forward is False
+    assert cpu_pinning.enabled(vllm_config) is False
 
 
 @pytest.mark.usefixtures("registered")
