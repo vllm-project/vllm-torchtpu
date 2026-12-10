@@ -539,3 +539,20 @@ def test_apply_default_mk_env_sets_export_alignment_defaults(
     assert os.environ["TPU_SAMPLER_TOPK_CANDIDATES"] == "128"
     assert os.environ["RAGGED_GATHER_REDUCE_VERSION"] == "v3"
     assert os.environ["ONEHOT_MOE_PERMUTE_THRESHOLD"] == "2048"
+
+
+def test_apply_default_mk_env_does_not_trigger_overlap_fp8_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.experimental.export import qwen4_exp_adapter
+    from vllm_torchtpu.models.vllm import qwen3_5_patch
+
+    monkeypatch.delenv("TPU_ATTN_MOE_OVERLAP", raising=False)
+    monkeypatch.delenv("TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", raising=False)
+
+    qwen4_exp_adapter.apply_default_mk_env()
+
+    assert envs.TPU_ATTN_MOE_OVERLAP is False
+    assert envs.TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER is False
+    assert qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(None) is None
