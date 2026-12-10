@@ -81,6 +81,16 @@ def test_released_config_parses():
     assert text.logits_mup_width_multiplier == 24.0
 
 
+def test_generation_stops_on_the_checkpoint_eos():
+    """The checkpoint has no generation_config.json and its tokenizer no EOS:
+    vLLM falls back to the config's top-level eos_token_id (a stop token)."""
+    from transformers import GenerationConfig
+
+    config = InklingMMConfig(**RELEASED_CONFIG)
+    assert GenerationConfig.from_model_config(config).eos_token_id == 200006
+    assert getattr(config.get_text_config(), "eos_token_id", None) is None
+
+
 # --- Config hook -------------------------------------------------------------
 
 
