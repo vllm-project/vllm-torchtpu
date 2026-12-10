@@ -1954,7 +1954,9 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
             self.decode_query_size = spec.num_speculative_tokens + 1
 
     def _supports_rpa_decode_only(self) -> bool:
-        return not _uses_hd64_rpa_kernel(self.head_size)
+        return self._kernel_entry is _pallas_rpa_kernel_batched and not (
+            _uses_hd64_rpa_kernel(self.head_size)
+        )
 
     def fixed_length_stage(self, q_len: int) -> Literal["decode", "prefill"] | None:
         """Batched RPA's DECODE stage takes exactly `decode_query_size` queries

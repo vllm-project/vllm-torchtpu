@@ -692,13 +692,12 @@ def _patch_vllm_compile_all_ranges() -> None:
             if id(cm) in seen_managers:
                 continue
             seen_managers.add(id(cm))
-            cache_file_path = getattr(cm, "cache_file_path", None)
-            if cache_file_path is not None and callable(
-                getattr(cm, "save_to_file", None)
-            ):
-                by_path.setdefault(cache_file_path, []).append(cm)
+            # vLLM's CompilerManager leaves cache_file_path as None when
+            # compile caching is disabled (VLLM_DISABLE_COMPILE_CACHE=1).
+            if cm.cache_file_path is not None:
+                by_path.setdefault(cm.cache_file_path, []).append(cm)
         for managers in by_path.values():
-            if not any(getattr(cm, "is_cache_updated", False) for cm in managers):
+            if not any(cm.is_cache_updated for cm in managers):
                 continue
             merged = {}
             for cm in managers:

@@ -8927,62 +8927,6 @@ class TPUModelRunner(GPUModelRunner):
             pipeline_parallel_size=self.parallel_config.pipeline_parallel_size,
         )
 
-    def _precompile_backbone_pass(
-        self,
-        token_paddings: Sequence[int],
-        *,
-        trace_first: bool,
-        allowed_sizes: frozenset[int] | None = None,
-        cache_tag: str | None = None,
-        prefix_suffix: str = "",
-        rpa_decode_only: bool = False,
-    ) -> shape_variants.BucketExecutables:
-        """Run one backbone warmup pass over `token_paddings` and return its session."""
-        with shape_variants.warmup(
-            allowed_sizes=allowed_sizes,
-            cache_tag=cache_tag,
-        ) as buckets:
-            with (
-                shape_variants.trace_only() if trace_first else contextlib.nullcontext()
-            ) as deferred:
-                for num_tokens in token_paddings:
-                    logger.info(
-                        "  -- num_tokens: %d%s",
-                        num_tokens,
-                        " (decode-only)" if rpa_decode_only else "",
-                    )
-                    if buckets.needs_retrace(num_tokens):
-                        shape_variants.retrace(
-                            self.model,
-                            self.vllm_config,
-                            num_tokens,
-                            prefix_suffix=prefix_suffix,
-                        )
-                    self._backbone_dummy_runs(
-                        num_tokens, rpa_decode_only=rpa_decode_only
-                    )
-                if buckets.refused:
-                    # A refusal that no trace picked up leaves a raising
-                    # closure in the live graph, which would surface as a
-                    # failed request. Fail the start instead, where it can be
-                    # read.
-                    raise shape_variants.ShapeSpecializationError(
-                        "warmup left token buckets uncompiled: "
-                        f"{sorted(buckets.refused)}"
-                    )
-            if deferred is not None:
-                started = time.perf_counter()
-                deferred.compile()
-                logger.info(
-                    "Deferred precompile of %d traces took %.1f s",
-                    buckets.traces + 1,
-                    time.perf_counter() - started,
-                )
-        if trace_first:
-            for num_tokens in token_paddings:
-                self._backbone_dummy_runs(num_tokens, rpa_decode_only=rpa_decode_only)
-        return buckets
-
     def _precompile_backbone(self) -> None:
         """Compile the backbone for every token bucket.
 
@@ -9018,11 +8962,14 @@ class TPUModelRunner(GPUModelRunner):
                 vllm_config=self.vllm_config,
                 decode_buckets=decode_buckets,
                 trace_first=trace_first,
-                run_pass=self._precompile_backbone_pass,
+                run_bucket=lambda n: self._backbone_dummy_runs(n, rpa_decode_only=True),
             )
 
-        mixed_session = self._precompile_backbone_pass(
+        mixed_session = shape_variants.warmup_pass(
+            self.model,
+            self.vllm_config,
             self._backbone_token_paddings(),
+            self._backbone_dummy_runs,
             trace_first=trace_first,
         )
         if decode_buckets:

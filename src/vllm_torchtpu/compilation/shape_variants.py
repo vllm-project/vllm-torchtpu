@@ -48,6 +48,7 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import time
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -206,7 +207,9 @@ class BucketExecutables:
 
     Keyed by the compile cache directory -- one per compiled module and rank --
     and vLLM's own per-(subgraph, bucket) artifact key. Compile-time only:
-    :func:`warmup` creates it and drops it, and nothing reads it while serving.
+    :func:`warmup` activates it for the warmup scope and clears the active
+    session on exit, :func:`warmup_pass` returns the closed session to its
+    caller, and nothing reads it while serving.
     Handing the object over rather than reloading the pickled artifact keeps one
     executable, and so one HBM program region, per bucket.
     """
@@ -700,6 +703,64 @@ def refusing_runnable(key: str) -> Callable[..., Any]:
     return _UncompiledRunnable(
         f"{key} belongs to a replaced trace and was never compiled there"
     )
+
+
+def warmup_pass(
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    token_paddings: Sequence[int],
+    run_bucket: Callable[[int], Any],
+    *,
+    trace_first: bool = False,
+    allowed_sizes: frozenset[int] | None = None,
+    cache_tag: str | None = None,
+    prefix_suffix: str = "",
+) -> BucketExecutables:
+    """Run one warmup pass over ``token_paddings`` and return its session.
+
+    Iterates through ``token_paddings``, retracing ``model`` whenever a bucket
+    was refused by earlier traces, calls ``run_bucket(num_tokens)`` for each
+    bucket, and rejects any refused bucket left uncompiled at the end of the
+    pass. With ``trace_first=True``, compiles are deferred until every trace
+    is captured, compiled together, and then ``run_bucket`` runs a second pass
+    over ``token_paddings`` against the compiled executables.
+    """
+    with warmup(allowed_sizes=allowed_sizes, cache_tag=cache_tag) as buckets:
+        with trace_only() if trace_first else contextlib.nullcontext() as deferred:
+            for num_tokens in token_paddings:
+                logger.info(
+                    "  -- num_tokens: %d%s",
+                    num_tokens,
+                    f" ({cache_tag})" if cache_tag else "",
+                )
+                if buckets.needs_retrace(num_tokens):
+                    retrace(
+                        model,
+                        vllm_config,
+                        num_tokens,
+                        prefix_suffix=prefix_suffix,
+                    )
+                run_bucket(num_tokens)
+            if buckets.refused:
+                # A refusal that no trace picked up leaves an
+                # _UncompiledRunnable in the live graph, which would surface as
+                # a failed request. Fail the start instead, where it can be
+                # read.
+                raise ShapeSpecializationError(
+                    f"warmup left token buckets uncompiled: {sorted(buckets.refused)}"
+                )
+        if deferred is not None:
+            started = time.perf_counter()
+            deferred.compile()
+            logger.info(
+                "Deferred precompile of %d traces took %.1f s",
+                buckets.traces + 1,
+                time.perf_counter() - started,
+            )
+    if trace_first:
+        for num_tokens in token_paddings:
+            run_bucket(num_tokens)
+    return buckets
 
 
 def _placeholder_runnable(

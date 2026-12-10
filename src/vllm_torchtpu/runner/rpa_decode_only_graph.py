@@ -127,17 +127,19 @@ def precompile_decode_only_overlay(
     vllm_config: VllmConfig,
     decode_buckets: Sequence[int],
     trace_first: bool,
-    run_pass: Callable[..., shape_variants.BucketExecutables],
+    run_bucket: Callable[[int], Any],
 ) -> dict[tuple[str, int, int], tuple[Callable[..., Any], tuple]]:
     """Compile the decode-only variant pass and restore the base compile wrapper."""
     shape_variants.retrace(model, vllm_config, prefix_suffix=DECODE_ONLY_PREFIX_SUFFIX)
-    decode_session = run_pass(
+    decode_session = shape_variants.warmup_pass(
+        model,
+        vllm_config,
         decode_buckets,
+        run_bucket,
         trace_first=trace_first,
         allowed_sizes=frozenset(decode_buckets),
         cache_tag=DECODE_ONLY_CACHE_TAG,
         prefix_suffix=DECODE_ONLY_PREFIX_SUFFIX,
-        rpa_decode_only=True,
     )
     decode_runnables = shape_variants.collect_variant_runnables(
         decode_session, prefix_suffix=DECODE_ONLY_PREFIX_SUFFIX

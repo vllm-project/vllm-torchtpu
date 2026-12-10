@@ -342,20 +342,27 @@ def test_set_subpage_split_clears_stale_decode_only_op(
 
 @pytest.mark.usefixtures("_cpu_vllm_config")
 @pytest.mark.parametrize(
-    ("flag", "cls", "head_size"),
+    ("flag", "cls", "head_size", "rebind_local"),
     [
-        ("0", PallasBatchedRPAAttentionBackendImpl, 128),
-        ("1", PallasBatchedRPAAttentionBackendImpl, 64),
-        ("1", PallasAttentionBackendImpl, 128),
+        ("0", PallasBatchedRPAAttentionBackendImpl, 128, False),
+        ("1", PallasBatchedRPAAttentionBackendImpl, 64, False),
+        ("1", PallasBatchedRPAAttentionBackendImpl, 128, True),
+        ("1", PallasAttentionBackendImpl, 128, False),
     ],
 )
 def test_ineligible_layers_do_not_build_decode_only_op(
-    monkeypatch: pytest.MonkeyPatch, flag: str, cls, head_size: int
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    cls,
+    head_size: int,
+    rebind_local: bool,
 ):
-    """Flag off, hd64, and default RPA impl build only the mixed op."""
+    """Flag off, hd64, replicated-draft local entry, and default RPA build mixed."""
     built = _install_fake_jax_op(monkeypatch)
     monkeypatch.setenv("TPU_RPA_DECODE_ONLY_GRAPH", flag)
     impl = _make_impl(cls, head_size=head_size)
+    if rebind_local:
+        impl._kernel_entry = attn_module._pallas_rpa_kernel_local
     layer = cast(Any, SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0))
 
     with set_vllm_model_wrapper_context(mesh=cast(Any, None)):
@@ -691,6 +698,38 @@ def test_dp_coordinated_step_propagates_rpa_mixed(monkeypatch, mixed_ranks, expe
 
 
 @pytest.mark.parametrize(
+    ("has_decode_only_graph", "dp_step_has_rpa_mixed", "expected"),
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, True),
+        (True, True, False),
+    ],
+)
+def test_run_dp_dummy_chunk_propagates_rpa_decode_only(
+    has_decode_only_graph: bool,
+    dp_step_has_rpa_mixed: bool,
+    expected: bool,
+):
+    """_run_dp_dummy_chunk selects the same graph as active EP-lockstep DP ranks."""
+    calls: list[dict[str, Any]] = []
+    runner = SimpleNamespace(
+        num_reqs_max_model_len=8,
+        max_num_blocks_per_req=4,
+        _has_rpa_decode_only_graph=has_decode_only_graph,
+        _dp_step_has_rpa_mixed=dp_step_has_rpa_mixed,
+        _dummy_run=lambda *args, **kwargs: calls.append(
+            {"args": args, "kwargs": kwargs}
+        ),
+    )
+    TPUModelRunner._run_dp_dummy_chunk(cast(Any, runner), 16)
+    assert len(calls) == 1
+    assert calls[0]["args"] == (16, 8, 4)
+    assert calls[0]["kwargs"]["dp_lockstep"] is True
+    assert calls[0]["kwargs"]["rpa_decode_only"] is expected
+
+
+@pytest.mark.parametrize(
     (
         "scheduled",
         "computed",
@@ -773,8 +812,10 @@ def test_execute_model_rpa_decode_only_gate(
     runner._dp_coordinated_step = _dp_step
     runner._readmit_trimmed_drafts = lambda *_a: None
     runner.phase_based_profiler = None
+    runner.model_adapter = None
     runner._is_async_drafter = False
     runner._greedy_top_tokens_this_step = lambda: False
+    runner._distributed_sampling_step_eligible = lambda: False
     runner.maybe_setup_kv_connector = lambda *_a, **_kw: None
     runner._prepare_inputs = types.MethodType(TPUModelRunner._prepare_inputs, runner)
     runner._flush_mamba_state_seed_copies = lambda: None
