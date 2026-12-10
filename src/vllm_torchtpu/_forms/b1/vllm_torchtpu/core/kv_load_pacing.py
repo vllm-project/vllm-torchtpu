@@ -19,11 +19,21 @@ check; on the decode every such request starts a load (a local prefix hit
 never covers the whole transfer), and a pass that fails to allocate for one
 stops scanning anyway.
 
-The cap changes nothing else: loading requests still do not count toward
-``max_num_seqs``, loads start only in passes that have a free running slot
-(as without the cap), and requests whose load has landed, preempted
-requests and requests without remote-KV parameters are scheduled as before.
-N = 0 leaves the scheduler unpatched.
+The cap also bounds how many requests the decode holds KV for beyond its
+running slots: a load starts only while the running requests plus the
+waiting ones that hold KV (a load in flight, or landed and waiting for a
+slot) number fewer than ``max_num_seqs + LOOKAHEAD``. Without that bound,
+every pass with a free running slot starts loads for the waiting queue
+until the KV pool is full; a running request that then cannot grow is
+preempted, comes back from its local prefix with a prefill chunk, and
+VLLM_TPU_GDN_DECODE_BATCHED_ONLY refuses that step (2P1D legs with 96 and
+124 seats, KV 99.8% at 70-120 running and 100-140 waiting). admit_off's
+in-wait admissions check the same bound (``load_room``).
+
+Loads start only in passes that have a free running slot (as without the
+cap), and requests whose load has landed, preempted requests and requests
+without remote-KV parameters are scheduled as before. N = 0 leaves the
+scheduler unpatched.
 """
 
 import inspect
@@ -35,9 +45,14 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _PATCH_FLAG = "_tpu_kv_load_pacing_patch"
-# Per-Scheduler [cap, requests let through in the current pass], in the
-# instance __dict__; created by the first schedule() call.
+# Per-Scheduler [cap, requests let through in the current pass, waiting
+# requests holding KV], in the instance __dict__; created by the first
+# schedule() call.
 _STATE = "_tpu_kv_load_pacing"
+# Requests the decode may hold KV for beyond max_num_seqs: about one second
+# of landings at 2P1D rates (8-12 a second), so a freed slot finds a landed
+# request.
+LOOKAHEAD = 16
 
 
 def _scheduler_cap(scheduler, cap: int) -> int:
@@ -66,6 +81,29 @@ def starts_remote_load(request) -> bool:
     )
 
 
+def held_requests(scheduler) -> int:
+    """Waiting requests that hold KV blocks: a remote load in flight, or a
+    landed load waiting for a running slot."""
+    from vllm.v1.request import RequestStatus
+
+    loading = RequestStatus.WAITING_FOR_REMOTE_KVS
+    # skipped_waiting: the queue vLLM's scan re-queues loading requests into;
+    # absent from vLLM versions that keep them in ``waiting``.
+    queues = (scheduler.waiting, getattr(scheduler, "skipped_waiting", ()))
+    return sum(
+        1 for q in queues for r in q if r.status == loading or r.num_computed_tokens
+    )
+
+
+def load_room(scheduler, held: int | None = None) -> bool:
+    """Whether one more remote load keeps the running and KV-holding waiting
+    requests under ``max_num_seqs + LOOKAHEAD``."""
+    if held is None:
+        held = held_requests(scheduler)
+    limit = scheduler.scheduler_config.max_num_seqs + LOOKAHEAD
+    return len(scheduler.running) + held < limit
+
+
 def patch_kv_load_pacing() -> None:
     cap = envs.VLLM_TPU_KV_LOAD_STARTS_PER_STEP
     if not cap:
@@ -89,8 +127,9 @@ def patch_kv_load_pacing() -> None:
     def schedule(self, *args, **kwargs):
         state = self.__dict__.get(_STATE)
         if state is None:
-            state = self.__dict__[_STATE] = [_scheduler_cap(self, cap), 0]
+            state = self.__dict__[_STATE] = [_scheduler_cap(self, cap), 0, 0]
         state[1] = 0
+        state[2] = held_requests(self) if state[0] else 0
         return original_schedule(self, *args, **kwargs)
 
     @wraps(original_handle)
@@ -100,9 +139,10 @@ def patch_kv_load_pacing() -> None:
         state = self.__dict__.get(_STATE)
         if not state or not state[0] or not starts_remote_load(request):
             return True
-        if state[1] >= state[0]:
+        if state[1] >= state[0] or not load_room(self, state[2]):
             return False
         state[1] += 1
+        state[2] += 1
         return True
 
     for fn in (schedule, _handle_blocked_waiting_request):
@@ -110,7 +150,9 @@ def patch_kv_load_pacing() -> None:
     Scheduler.schedule = schedule
     Scheduler._handle_blocked_waiting_request = _handle_blocked_waiting_request
     logger.info(
-        "Applied TPU patch: a schedule pass starts at most %d remote KV loads "
-        "(VLLM_TPU_KV_LOAD_STARTS_PER_STEP).",
+        "Applied TPU patch: a schedule pass starts at most %d remote KV loads, "
+        "and loads start while running + KV-holding waiting requests < "
+        "max_num_seqs + %d (VLLM_TPU_KV_LOAD_STARTS_PER_STEP).",
         cap,
+        LOOKAHEAD,
     )

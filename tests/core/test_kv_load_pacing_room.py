@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The KV-holding bound of core/kv_load_pacing.py: held_requests and load_room."""
+
+from types import SimpleNamespace
+
+import pytest
+
+try:
+    from vllm_torchtpu.core import kv_load_pacing as klp
+except ImportError:
+    pytest.skip("needs Q38_FORM=b1", allow_module_level=True)
+from vllm.v1.request import RequestStatus
+
+
+def _req(status=RequestStatus.WAITING, computed=0):
+    return SimpleNamespace(status=status, num_computed_tokens=computed)
+
+
+def _sched(running, waiting, skipped=(), seqs=96):
+    return SimpleNamespace(
+        running=[object()] * running,
+        waiting=list(waiting),
+        skipped_waiting=list(skipped),
+        scheduler_config=SimpleNamespace(max_num_seqs=seqs),
+    )
+
+
+def test_held_counts_loads_in_flight_and_landed_waiting_requests():
+    loading = RequestStatus.WAITING_FOR_REMOTE_KVS
+    s = _sched(
+        10,
+        [_req(), _req(computed=64189), _req(loading)],
+        skipped=[_req(loading), _req(loading), _req()],
+    )
+    assert klp.held_requests(s) == 4
+
+
+def test_held_reads_waiting_alone_without_a_skipped_queue():
+    s = SimpleNamespace(
+        running=[],
+        waiting=[_req(RequestStatus.WAITING_FOR_REMOTE_KVS), _req()],
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+    )
+    assert klp.held_requests(s) == 1
+
+
+@pytest.mark.parametrize(
+    "running,held,room",
+    [(96, 15, True), (96, 16, False), (80, 31, True), (80, 32, False)],
+)
+def test_room_is_seats_plus_lookahead(running, held, room):
+    s = _sched(running, [])
+    assert klp.LOOKAHEAD == 16
+    assert klp.load_room(s, held) is room
+
+
+def test_room_counts_the_queues_when_not_given():
+    loading = RequestStatus.WAITING_FOR_REMOTE_KVS
+    s = _sched(100, [_req(loading)] * 11, seqs=96)
+    assert klp.load_room(s)
+    s = _sched(100, [_req(loading)] * 12, seqs=96)
+    assert not klp.load_room(s)
