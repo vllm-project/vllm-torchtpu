@@ -252,6 +252,17 @@ def _quant_kernel(*refs, eps: float, emit_y: bool, q_max: float):
     q_ref[...] = jnp.clip(yf / scale, -q_max, q_max).astype(q_ref.dtype)
 
 
+def _shared_row_scale(amax, q_max: float):
+    """``quantize_block``'s scale from the f32 row ``amax``."""
+    scale = amax / jnp.float32(q_max)
+    return jnp.where(scale == 0, jnp.float32(1.0), scale)
+
+
+def _shared_row_quant(y, scale, q_max: float, dtype):
+    """``quantize_block``'s convert of ``y`` at its row ``scale``."""
+    return jnp.clip(y.astype(jnp.float32) / scale, -q_max, q_max).astype(dtype)
+
+
 def _sliced_quant_kernel(
     *refs, eps: float, emit_y: bool, q_max: float, slice_rows: int
 ):
@@ -276,12 +287,12 @@ def _sliced_quant_kernel(
             peak = _row_peak(peak, jnp.abs(y.astype(jnp.float32)))
         assert peak is not None
         amax = jnp.max(peak, axis=-1, keepdims=True)
-        scale = amax / jnp.float32(q_max)
-        scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+        scale = _shared_row_scale(amax, q_max)
         s_ref[rows, :] = scale
         for cols in groups:
-            yf = y_ref[y_rows, cols].astype(jnp.float32)
-            q_ref[rows, cols] = jnp.clip(yf / scale, -q_max, q_max).astype(q_ref.dtype)
+            q_ref[rows, cols] = _shared_row_quant(
+                y_ref[y_rows, cols], scale, q_max, q_ref.dtype
+            )
 
     _for_each_slice(x_ref.shape[0], slice_rows, body)
 
@@ -450,11 +461,6 @@ def _moe_quant_kernel(
             q32[pl.ds(t * wpr + k, rows // 4, stride=lane_blocks)] = b[t]
 
 
-def _shared_row_quant(y, scale, q_max: float, dtype):
-    """``quantize_block``'s convert of bf16 ``y`` at its row ``scale``."""
-    return jnp.clip(y.astype(jnp.float32) / scale, -q_max, q_max).astype(dtype)
-
-
 def _sliced_moe_quant_kernel(
     *refs, eps: float, q_max: float, slice_rows: int, router: bool, shared: bool
 ):
@@ -515,7 +521,7 @@ def _sliced_moe_quant_kernel(
         inv = jnp.where(usable, 1.0 / jnp.where(usable, moe_scale, 1.0), 0.0)
         s_ref[rows, :] = moe_scale
         if shared:
-            shared_scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+            shared_scale = _shared_row_scale(amax, q_max)
             ss_ref[rows, :] = shared_scale
         first = start * wpr
         for k, cols in enumerate(groups):

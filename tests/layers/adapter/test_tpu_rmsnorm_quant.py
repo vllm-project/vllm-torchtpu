@@ -170,3 +170,82 @@ def test_both_rows_branches_lift_the_same_named_inputs(vllm_config_context):
     print("PLACEHOLDERS 1024:", names[1024])
     assert strip(names[16]) == strip(names[1024])
     assert not any("prequant" in n for n in names[1024])
+
+
+class _OneCoreRunner(torch.nn.Module):
+    """The MoERunner attributes arm_prequant_moe reads: the routed experts and
+    the shared expert it runs (``shared_experts._layer``)."""
+
+    def __init__(self, shared):
+        super().__init__()
+        self.routed_experts = torch.nn.Module()
+        self.shared_experts = type("SharedExperts", (), {"_layer": shared})()
+        self.gate = None
+
+
+class _OneCoreMoELayer(torch.nn.Module):
+    """A TP1 MoE decoder layer whose routed experts the one-core op armed."""
+
+    def __init__(self):
+        super().__init__()
+        self.post_attention_layernorm = _norm()
+        self.mlp = torch.nn.Module()
+        shared = torch.nn.Module()
+        shared.gate_up_proj = _Linear()
+        self.mlp.shared_experts = shared
+        self.mlp.runner = _OneCoreRunner(shared)
+
+
+@pytest.fixture
+def one_core_armed(monkeypatch):
+    """arm_prequant_moe over one _OneCoreMoELayer whose op's gate is T > 1024."""
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    from vllm_torchtpu.layers.adapter import (
+        moe_prefill_one_core,
+        moe_tp_decode,
+        moe_tp_decode_nvfp4,
+    )
+
+    monkeypatch.setenv("TPU_FUSED_ADD_RMSNORM_SLICES", "2")
+    monkeypatch.setattr(moe_runner, "MoERunner", _OneCoreRunner)
+    monkeypatch.setattr(moe_tp_decode, "arm_prequant_op", lambda experts: None)
+    monkeypatch.setattr(moe_tp_decode_nvfp4, "arm_prequant_op", lambda experts: None)
+    monkeypatch.setattr(moe_prefill_one_core, "arm_prequant_op", lambda experts: 1024)
+    layer = _OneCoreMoELayer()
+    assert tpu_rmsnorm.arm_prequant_moe(layer) == 1
+    return layer
+
+
+def test_one_core_layer_pairs_the_moe_op_and_the_shared_expert(
+    vllm_config_context, one_core_armed
+):
+    """Above the op's gate the norm fills both slots and the shared expert's
+    output is bit-identical to the linear quantizing y itself; at or below it
+    neither slot is filled. (The rows' bits: tests/kernels.)"""
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import PREQUANT_MOE_ATTR
+
+    layer = one_core_armed
+    ln, lin = layer.post_attention_layernorm, layer.mlp.shared_experts.gate_up_proj
+    assert ln._prequant_moe_cut_over == 1024
+    assert ln._router_slot is None, "the one-core layer keeps the XLA gate"
+    shared_slot = ln._prequant_shared_slot
+    assert getattr(lin, PREQUANT_ATTR) is shared_slot
+    moe_slot = getattr(layer.mlp.runner.routed_experts, PREQUANT_MOE_ATTR)
+    torch.manual_seed(13)
+    for rows in (1024, 4096):
+        x = (0.7 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+        r = (4 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+        y, _ = ln(x, r)
+        if rows <= 1024:
+            assert moe_slot.value is None and shared_slot.value is None
+            continue
+        x_q, x_scale = moe_slot.value
+        moe_slot.value = None
+        assert x_q.shape == (rows, H // 128, 128) and x_scale.shape == (rows,)
+        got = lin(y)
+        assert shared_slot.value is None, "the shared expert must take its rows"
+        ref = lin(y)  # slot empty: the linear quantizes y itself
+        d = (got.cpu().view(torch.int16) != ref.cpu().view(torch.int16)).sum()
+        print(f"ONE-CORE rows={rows} shared_out_mismatch={int(d)}")
+        assert int(d) == 0
