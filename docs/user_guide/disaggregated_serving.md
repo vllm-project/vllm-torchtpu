@@ -103,8 +103,11 @@ with a KV transfer config, this backend and this layout; any other engine logs a
 warning and keeps vLLM's page. An engine that applies it refuses at startup a
 page outside its list and, with prefill context parallelism, a page that
 `--cp-kv-cache-interleave-size` does not divide; a prefill (`kv_producer`)
-engine with prefill context parallelism also needs the page equal to that size,
-so the engine above takes a page of 128 with `--cp-kv-cache-interleave-size 128`.
+engine with prefill context parallelism also needs the page equal to that size.
+The command above sets neither the page nor the interleave size and keeps the
+default layout; to pin a page of 128 on that engine, run it with
+`VLLM_KV_CACHE_LAYOUT=HND`, `--cp-kv-cache-interleave-size 128` and the setting
+below.
 On a hybrid model such as Qwen3.5 the platform rounds the block size up to a
 multiple of the pinned page: a page of 256 turns a 640-token TP8 decode block
 into 768 tokens, so each block and GDN state slot grows by 20%, while 128 keeps

@@ -35,15 +35,25 @@ class _Dataclass(Protocol):
     __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[Any]]]
 
 
+def _is_choice(value: Any, literal: Any) -> bool:
+    """Whether ``value`` is one of the values of the ``Literal`` ``literal``."""
+    # `True == 1` and `1 == True`, so compare the type as well.
+    return any(type(value) is type(c) and value == c for c in get_args(literal))
+
+
+def _type_name(alt: Any) -> str:
+    if get_origin(alt) is Literal:
+        return f"one of {list(get_args(alt))}"
+    return getattr(alt, "__name__", repr(alt))
+
+
 def _check_value(section: str, key: str, value: Any, expected: Any) -> None:
     origin = get_origin(expected)
     if origin is Literal:
-        choices = get_args(expected)
-        # `True == 1` and `1 == True`, so compare the type as well.
-        if not any(type(value) is type(c) and value == c for c in choices):
+        if not _is_choice(value, expected):
             raise ValueError(
                 f"additional_config[{section!r}][{key!r}] must be one of "
-                f"{list(choices)}, got {value!r}"
+                f"{list(get_args(expected))}, got {value!r}"
             )
         return
     if origin in (typing.Union, types.UnionType):
@@ -51,6 +61,9 @@ def _check_value(section: str, key: str, value: Any, expected: Any) -> None:
     else:
         alternatives = (expected,)
     for alt in alternatives:
+        # A `Literal[...] | None` field: the Literal is one of the alternatives.
+        if get_origin(alt) is Literal and _is_choice(value, alt):
+            return
         if alt is type(None) and value is None:
             return
         if alt is bool and type(value) is bool:
@@ -62,7 +75,7 @@ def _check_value(section: str, key: str, value: Any, expected: Any) -> None:
             return
         if alt is str and isinstance(value, str):
             return
-    names = " | ".join(getattr(a, "__name__", repr(a)) for a in alternatives)
+    names = " | ".join(_type_name(a) for a in alternatives)
     raise ValueError(
         f"additional_config[{section!r}][{key!r}] must be {names}, got "
         f"{type(value).__name__} {value!r}"

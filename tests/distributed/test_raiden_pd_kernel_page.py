@@ -31,6 +31,7 @@ from unittest.mock import Mock
 import pytest
 from vllm.v1.worker.utils import select_common_block_size
 
+from tests.layers.adapter.kv_cache_layout_test_utils import kv_layout_vllm_config
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 from vllm_torchtpu.layers.adapter import attention
@@ -61,44 +62,28 @@ def _engine(
     pcp=1,
     section=None,
 ):
-    """A current vLLM config for one engine: the KV cache layout resolved as
-    the runner resolves it, a KV transfer config with ``kv_role`` (None: no
-    KV transfer) and an explicit ``tpu_kv_transfer`` section (None:
-    absent)."""
-    from vllm import envs as vllm_envs
-    from vllm.config import (
-        DeviceConfig,
-        KVTransferConfig,
-        VllmConfig,
-        set_current_vllm_config,
-    )
-    from vllm.config.attention import AttentionConfig
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
-    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+    """A current vLLM config for one engine (``kv_layout_vllm_config``): the
+    KV cache layout resolved as the runner resolves it, a KV transfer config
+    with ``kv_role`` (None: no KV transfer) and an explicit
+    ``tpu_kv_transfer`` section (None: absent)."""
+    from vllm.config import KVTransferConfig
 
     from vllm_torchtpu import patch_registry
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
-    was_cached = vllm_envs._is_envs_cache_enabled()
-    vllm_envs.disable_envs_cache()
-    try:
-        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", layout)
-        # Building a VllmConfig runs the platform's check_and_update_config.
-        # That applies the platform patches for the rest of the process (one
-        # replaces torch_tpu's Pallas shape conversion, which later tests rely
-        # on) and edits the TorchTPU bootstrap environment. The page selection
-        # needs neither, so stub both, as the platform tests do, and let
-        # monkeypatch restore the one variable the check pops.
-        monkeypatch.setattr(patch_registry, "apply", lambda *args, **kwargs: None)
-        monkeypatch.setattr(
-            TpuPlatform, "_prepare_singlehost_tpu_env", lambda *args, **kwargs: None
-        )
-        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
-        config = VllmConfig(
-            device_config=DeviceConfig(device="cpu"),
-            attention_config=AttentionConfig(backend=AttentionBackendEnum.CUSTOM),
-        )
-        resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    # Building a VllmConfig runs the platform's check_and_update_config. That
+    # applies the platform patches for the rest of the process (one replaces
+    # torch_tpu's Pallas shape conversion, which later tests rely on) and edits
+    # the TorchTPU bootstrap environment. The page selection needs neither, so
+    # stub both, as the platform tests do, and let monkeypatch restore the one
+    # variable the check pops (the helper undoes monkeypatch on exit).
+    monkeypatch.setattr(patch_registry, "apply", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        TpuPlatform, "_prepare_singlehost_tpu_env", lambda *args, **kwargs: None
+    )
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+
+    def configure(config):
         config.parallel_config.prefill_context_parallel_size = pcp
         if kv_role is not None:
             config.kv_transfer_config = KVTransferConfig(
@@ -106,12 +91,9 @@ def _engine(
             )
         if section is not None:
             config.additional_config["tpu_kv_transfer"] = section
-        with set_current_vllm_config(config):
-            yield config
-    finally:
-        monkeypatch.undo()
-        if was_cached:
-            vllm_envs.enable_envs_cache()
+
+    with kv_layout_vllm_config(monkeypatch, layout, configure) as config:
+        yield config
 
 
 def _kernel_page(monkeypatch, block, **engine):
@@ -285,9 +267,12 @@ def test_a_page_the_kernel_lacks_is_refused(monkeypatch):
         ("kv_producer", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
         ("kv_producer", 128, 256, "differs from cp_kv_cache_interleave_size=128"),
         ("kv_producer", 256, 256, None),
-        # An offloading engine runs no seq-on-lane transfer, only the kernel.
+        # kv_both stands in for the role of an offloading child connector
+        # (_engine builds a TPURaidenConnector config either way), which runs
+        # no seq-on-lane transfer, so only the kernel's rule applies.
         ("kv_both", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
         ("kv_both", 128, 512, None),
+        ("kv_both", 0, 128, "cp_kv_cache_interleave_size must be positive, got 0"),
     ],
 )
 def test_a_pcp_page_the_pcp_kernel_or_transfer_rejects_is_refused(
@@ -328,11 +313,20 @@ def test_malformed_setting_is_refused(section, match):
     assert kv_transfer_page_option(SimpleNamespace(additional_config={})) is None
 
 
-@pytest.mark.parametrize("page", [512, 4096])
+@pytest.mark.parametrize("page", [512, 4096, 8192])
 def test_pcp_engine_honours_a_page_only_its_list_has(monkeypatch, page):
-    """A PCP engine's page list goes up to 4096 tokens; a page past 256 is
-    honoured there."""
-    with _engine(
-        monkeypatch, kv_role="kv_producer", pcp=4, section={"kernel_page_tokens": page}
-    ):
-        assert BATCHED.get_supported_kernel_block_sizes() == [page]
+    """A PCP engine's page list goes up to 4096 tokens: the startup check
+    admits a page past 256 there, which the engine then runs, and refuses a
+    page past 4096. The prefill engine's interleave equals the page, as its
+    seq-on-lane transfer needs."""
+    section = {"kernel_page_tokens": page}
+    with _engine(monkeypatch, kv_role="kv_producer", pcp=4, section=section) as config:
+        config.parallel_config.cp_kv_cache_interleave_size = page
+        layout = config.cache_config.get_resolved_kv_cache_layout()
+        if page > 4096:
+            pages = r"\[128, 256, 512, 1024, 2048, 4096\]"
+            with pytest.raises(ValueError, match=f"supported pages: {pages}"):
+                attention.check_kv_transfer_page(config, layout, BATCHED)
+        else:
+            attention.check_kv_transfer_page(config, layout, BATCHED)
+            assert BATCHED.get_supported_kernel_block_sizes() == [page]

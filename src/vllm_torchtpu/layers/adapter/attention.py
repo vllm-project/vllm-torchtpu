@@ -364,7 +364,13 @@ def check_kv_transfer_page(
     # (pcp_streaming_rpa/wrapper.py), and a PCP producer's seq-on-lane Raiden
     # transfer needs the page equal to it (seq_on_lane.lower_fa_spans_sol).
     interleave = parallel.cp_kv_cache_interleave_size
-    if interleave <= 0 or page % interleave:
+    if interleave <= 0:
+        raise ValueError(
+            f"cp_kv_cache_interleave_size must be positive, got {interleave}; "
+            f"the PCP streaming kernel needs a page ({setting}={page}) that the "
+            "interleave size divides."
+        )
+    if page % interleave:
         raise ValueError(
             f"{setting}={page} is not a multiple of cp_kv_cache_interleave_size="
             f"{interleave}; the PCP streaming kernel needs a page that the "

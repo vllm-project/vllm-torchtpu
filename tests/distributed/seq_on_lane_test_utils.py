@@ -22,7 +22,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 from .raiden_test_utils import FakeTensor
 
 # The physical layout (minor-to-major order, tiles, element bits) of a v7x
-# seq-on-lane fp8 FA pool, as measured (probes/seq-on-lane-layout, 2026-08-22).
+# seq-on-lane fp8 FA pool, as measured on a v7x chip on 2026-08-22.
 SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
 
 # Qwen3.5-397B's GDN heads (16 key and 64 value heads of dim 128) on one rank
