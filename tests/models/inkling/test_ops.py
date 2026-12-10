@@ -28,6 +28,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling import reference
 from tests.models.inkling.attention_reference import segment_loop_attention
+from vllm_torchtpu.models.inkling.kernels import short_conv as conv_kernel
 from vllm_torchtpu.models.inkling.kernels.rel_bias import relative_bias
 from vllm_torchtpu.models.inkling.ops import attention, ragged, sconv
 
@@ -338,10 +339,16 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
     return rows
 
 
-def test_short_conv_mixed_batch() -> None:
+@pytest.mark.parametrize(
+    "channels,num_tokens", [(16, 32), (128, 48)], ids=["xla", "kernel"]
+)
+def test_short_conv_mixed_batch(channels: int, num_tokens: int) -> None:
+    """XLA path, and the Pallas kernel over 16-row blocks that requests
+    cross."""
     rng = np.random.default_rng(0)
-    channels, chan_offset, width, num_slots = 16, 8, 40, 12
-    reqs, max_num_seqs, num_tokens = _CONV_REQS, 10, 32
+    chan_offset, num_slots = 8, 12
+    width = chan_offset + channels + 16
+    reqs, max_num_seqs = _CONV_REQS, 10
     slots = rng.permutation(num_slots)[: len(reqs)]
     state_indices = np.zeros(max_num_seqs, np.int32)  # padded rows alias slot 0
     state_indices[: len(reqs)] = slots
@@ -367,7 +374,9 @@ def test_short_conv_mixed_batch() -> None:
             pool[slots[i], :, ch] = np.asarray(_bf16(rng, (_KERNEL - 1, channels)))
 
     y, new_pool = jax.jit(
-        functools.partial(sconv.ragged_short_conv, chan_offset=chan_offset)
+        functools.partial(
+            sconv.ragged_short_conv, chan_offset=chan_offset, interpret=True
+        )
     )(
         jnp.asarray(x), jnp.asarray(pool), jnp.asarray(taps),
         jnp.asarray(state_indices), jnp.asarray(qsl), jnp.asarray(dist),
@@ -381,20 +390,25 @@ def test_short_conv_mixed_batch() -> None:
     )
 
 
-def test_short_conv_two_steps_equal_one() -> None:
+@pytest.mark.parametrize("channels", [16, 128], ids=["xla", "kernel"])
+def test_short_conv_two_steps_equal_one(channels: int) -> None:
     """State carried across steps of 1/2/3/>3 tokens reproduces one long step."""
     rng = np.random.default_rng(1)
-    channels, num_slots = 16, 4
+    num_slots = 4
     splits = [(1, 1), (2, 1), (3, 2), (5, 4)]  # (first, second) query lengths
     lengths = [a + b for a, b in splits]
     seqs = [np.asarray(_bf16(rng, (n, channels))) for n in lengths]
     taps = jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32)
     slots = jnp.asarray([2, 0, 3, 1], jnp.int32)
-    conv = jax.jit(functools.partial(sconv.ragged_short_conv, chan_offset=0))
+    conv = jax.jit(
+        functools.partial(sconv.ragged_short_conv, chan_offset=0, interpret=True)
+    )
 
     def step(reqs: list[Req], parts: list[slice], pool: jax.Array):
         qsl, seq_lens, dist = _metadata(reqs, len(reqs))
         x = np.concatenate([s[p] for s, p in zip(seqs, parts, strict=True)])
+        # Padding rows, to the kernel's 16-row tiles.
+        x = np.pad(x, ((0, -len(x) % 16), (0, 0)))
         return conv(
             jnp.asarray(x), pool, taps, slots, jnp.asarray(qsl),
             jnp.asarray(dist), jnp.asarray(seq_lens),
@@ -424,6 +438,33 @@ def test_short_conv_two_steps_equal_one() -> None:
     np.testing.assert_array_equal(
         np.asarray(pool_b).view(np.uint16), np.asarray(pool_one).view(np.uint16)
     )
+
+
+def test_short_conv_kernel_matches_xla_path() -> None:
+    """The Pallas kernel and the XLA path agree to the last bf16 bit (fp32
+    contraction may differ) on a ragged batch across 32-row blocks."""
+    rng = np.random.default_rng(4)
+    num_tokens, channels, max_num_seqs = 256, 256, 12
+    reqs = [Req(int(c), int(n)) for c, n in zip(
+        rng.integers(0, 9, 10), [1, 1, 2, 3, 40, 70, 7, 1, 31, 50], strict=True
+    )]  # fmt: skip
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    _, qsl_c, query_lens = sconv.clip_query_start_loc(jnp.asarray(qsl), dist)
+    total = jnp.minimum(qsl_c[-1], num_tokens)
+    seq_ids = ragged.token_sequence_ids(qsl_c, num_tokens)
+    offset = jnp.arange(num_tokens) - ragged.lookup(qsl_c[:-1], seq_ids)
+    x = _bf16(rng, (num_tokens, channels))
+    window = _bf16(rng, (max_num_seqs * (_KERNEL - 1), channels))
+    taps = jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32)
+    expected = sconv._shifted_sum(x, window, taps, seq_ids, offset, total)
+    actual = conv_kernel.short_conv(
+        x, window.astype(jnp.float32), taps, qsl_c[:-1], qsl_c[1:], total[None],
+        interpret=True,
+    )  # fmt: skip
+    ulps = np.asarray(actual).view(np.int16).astype(np.int32) - np.asarray(
+        expected
+    ).view(np.int16)
+    assert np.abs(ulps).max() <= 1
 
 
 def test_taps_by_lag() -> None:

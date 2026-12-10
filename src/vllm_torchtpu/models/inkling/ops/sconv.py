@@ -36,6 +36,7 @@ import torch
 from torch.tpu import pallas
 
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
+from vllm_torchtpu.models.inkling.kernels import short_conv as conv_kernel
 from vllm_torchtpu.models.inkling.ops.ragged import lookup, one_hot, token_sequence_ids
 
 # One-hot row selections stay exact for an fp32 pool too.
@@ -58,6 +59,7 @@ def ragged_short_conv(
     seq_lens: jax.Array,
     *,
     chan_offset: int,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Returns ``(y [T, C] in x.dtype, updated pool)``.
 
@@ -70,6 +72,7 @@ def ragged_short_conv(
       request_distribution: ``[3]``, active request count at index 2.
       seq_lens: ``[max_num_seqs]`` lengths including this step's tokens.
       chan_offset: first pool channel of this stream.
+      interpret: run the Pallas kernel on the host, for tests without a TPU.
     """
     num_tokens, channels = x.shape
     kernel_size = taps.shape[0]
@@ -108,25 +111,18 @@ def ragged_short_conv(
         precision=_EXACT,
     )
     window_rows = window.reshape(max_num_seqs * history, channels)
-    weights = taps.astype(jnp.float32)
-    acc = x.astype(jnp.float32)
-    for lag in range(kernel_size):
-        from_x = jnp.pad(x, ((lag, 0), (0, 0)))[:num_tokens]
-        # Row history - lag + offset of the window precedes the request's first
-        # token by lag - offset rows; it is read only while offset < lag.
-        state_row = jnp.where(
-            offset < lag, sequence_ids * history + history - lag + offset, -1
+    if conv_kernel.supports(num_tokens, channels, kernel_size):
+        y = conv_kernel.short_conv(
+            x,
+            window_rows.astype(jnp.float32),
+            taps.astype(jnp.float32),
+            qsl[:-1],
+            qsl[1:],
+            total_tokens[None],
+            interpret=interpret,
         )
-        from_state = jnp.dot(
-            one_hot(state_row, max_num_seqs * history, pool.dtype),
-            window_rows,
-            precision=_EXACT,
-        ).astype(x.dtype)
-        shifted = jnp.where((offset >= lag)[:, None], from_x, from_state).astype(
-            jnp.float32
-        )
-        acc = acc + weights[lag] * shifted
-    y = jnp.where((token < total_tokens)[:, None], acc, 0).astype(x.dtype)
+    else:
+        y = _shifted_sum(x, window_rows, taps, sequence_ids, offset, total_tokens)
 
     # The last `history` inputs of [window, x] for each request.
     row = jnp.arange(history, dtype=jnp.int32)
@@ -146,6 +142,41 @@ def ragged_short_conv(
         jnp.where(owned[:, None, None], updated, stream)
     )
     return y, pool
+
+
+def _shifted_sum(
+    x: jax.Array,
+    window_rows: jax.Array,
+    taps: jax.Array,
+    sequence_ids: jax.Array,
+    offset: jax.Array,
+    total_tokens: jax.Array,
+) -> jax.Array:
+    """XLA form of ``kernels/short_conv.py`` for shapes it does not tile."""
+    num_tokens = x.shape[0]
+    kernel_size = taps.shape[0]
+    history = kernel_size - 1
+    num_rows = window_rows.shape[0]
+    weights = taps.astype(jnp.float32)
+    acc = x.astype(jnp.float32)
+    for lag in range(kernel_size):
+        from_x = jnp.pad(x, ((lag, 0), (0, 0)))[:num_tokens]
+        # Row history - lag + offset of the window precedes the request's first
+        # token by lag - offset rows; it is read only while offset < lag.
+        state_row = jnp.where(
+            offset < lag, sequence_ids * history + history - lag + offset, -1
+        )
+        from_state = jnp.dot(
+            one_hot(state_row, num_rows, window_rows.dtype),
+            window_rows,
+            precision=_EXACT,
+        ).astype(x.dtype)
+        shifted = jnp.where((offset >= lag)[:, None], from_x, from_state).astype(
+            jnp.float32
+        )
+        acc = acc + weights[lag] * shifted
+    token = jnp.arange(num_tokens, dtype=jnp.int32)
+    return jnp.where((token < total_tokens)[:, None], acc, 0).astype(x.dtype)
 
 
 def inkling_short_conv(
