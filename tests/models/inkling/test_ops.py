@@ -273,6 +273,41 @@ def test_attention_matches_segment_loop(window: int | None) -> None:
     np.testing.assert_allclose(_f64(out), _f64(ref_out), atol=8e-3, rtol=8e-3)
 
 
+@pytest.mark.parametrize("window", [16, None], ids=["sliding", "global"])
+def test_attention_value_matmul_forms_agree(window: int | None) -> None:
+    """Interpret-mode equivalence of the two value-matmul forms: one KV head
+    (interleaved) and the same head twice (V sliced out, the form for several
+    KV heads with grouped queries) give the same output. The TPU miscompile
+    the sliced form avoids shows only in on-device runs."""
+    rng = np.random.default_rng(5)
+    reqs = [Req(40, 1), Req(0, 30), Req(70, 20)]
+    qsl, seq_lens, dist = _metadata(reqs, 4)
+    num_tokens, page_size, pages_per_seq = 64, 16, 8
+    num_pages = 4 * pages_per_seq + 1
+    tables = rng.permutation(np.arange(1, num_pages)).astype(np.int32)
+    q = _bf16(rng, (num_tokens, 4, _HEAD_DIM))
+    k = _bf16(rng, (num_tokens, 1, _HEAD_DIM))
+    v = _bf16(rng, (num_tokens, 1, _HEAD_DIM))
+    rel = _bf16(rng, (num_tokens, 4, _D_REL))
+    proj = _bf16(rng, (_D_REL, 24))
+    cache = _bf16(rng, (num_pages, page_size, 1, 2, _HEAD_DIM))
+    fn = jax.jit(
+        functools.partial(
+            attention.rel_paged_attention, sm_scale=0.1, sliding_window=window,
+            interpret=True,
+        )
+    )  # fmt: skip
+    meta = tuple(jnp.asarray(a) for a in (tables, seq_lens, qsl, dist))
+    one, _ = fn(q, k, v, rel, proj, cache, *meta)
+    two, _ = fn(
+        q, jnp.repeat(k, 2, 1), jnp.repeat(v, 2, 1), rel, proj,
+        jnp.repeat(cache.reshape(num_pages, page_size, 1, 2 * _HEAD_DIM), 2, 2)
+        .reshape(num_pages, page_size, 2, 2, _HEAD_DIM),
+        *meta,
+    )  # fmt: skip
+    np.testing.assert_allclose(_f64(two), _f64(one), atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("rows", [1, 8])
 def test_relative_bias(rows: int) -> None:
     """bias[s, h, c, k] = rel[s, h, c] . proj[:, shift[s] + c - k], 0 outside."""
