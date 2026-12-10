@@ -29,6 +29,10 @@ from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 from vllm_torchtpu import patch_registry
 from vllm_torchtpu.distributed import dcp
+from vllm_torchtpu.platforms.dcp_validation import (
+    DcpStaticSupportValidator,
+    admissible_dcp_sizes,
+)
 
 
 def _parallel(tp: int, dcp_size: int) -> ParallelConfig:
@@ -117,6 +121,70 @@ def test_dcp_group_spans_kv_heads(arch, tp, dcp_size, spans) -> None:
         model_config=_model(arch), parallel_config=_parallel(tp, dcp_size)
     )
     assert dcp.dcp_group_spans_kv_heads(config) is spans
+
+
+def _dcp_config(arch: str, tp: int, dcp_size: int, heads: int, kv_heads: int):
+    # The config fields the platform's DCP admission reads.
+    return SimpleNamespace(
+        model_config=_model(arch, heads, kv_heads),
+        parallel_config=_parallel(tp, dcp_size),
+    )
+
+
+@pytest.mark.parametrize(
+    "tp,kv_heads,dcp_size,q_heads",
+    [
+        # Qwen3.5-397B's shape (2 KV heads) at TP8 and DCP8, which the
+        # platform's DCP admission refuses for an unregistered architecture.
+        (8, 2, 8, 32),
+        (16, 2, 16, 32),
+        # 3 TP replicas per KV head: a group of 6 holds 2 whole heads.
+        (12, 4, 6, 48),
+        # TP equal to the KV heads: every rank holds its own head.
+        (4, 4, 4, 32),
+    ],
+)
+def test_registered_architecture_may_span_kv_heads(tp, kv_heads, dcp_size, q_heads):
+    """A registered architecture runs a DCP group wider than a KV head's TP
+    replicas with its own kernel, so the platform's DCP admission leaves to
+    this module every such layout its check admits. The same layout is still
+    refused for an architecture that is not registered."""
+    ModelConfig.verify_with_parallel_config(
+        _model("ArchA", q_heads, kv_heads), _parallel(tp, dcp_size)
+    )
+    spanning = _dcp_config("ArchA", tp, dcp_size, q_heads, kv_heads)
+    assert dcp.dcp_group_spans_kv_heads(spanning)
+    config = DcpStaticSupportValidator.validate_platform_config(spanning)
+    assert config.dcp_size == dcp_size
+    assert dcp_size not in admissible_dcp_sizes(tp, kv_heads)
+    with pytest.raises(ValueError, match="must share one KV head"):
+        DcpStaticSupportValidator.validate_platform_config(
+            _dcp_config("ArchB", tp, dcp_size, q_heads, kv_heads)
+        )
+
+
+@pytest.mark.parametrize(
+    "tp,kv_heads,dcp_size,q_heads",
+    [
+        # Within one KV head's TP replicas, yet across two heads' ranks.
+        (6, 2, 2, 12),
+        (12, 4, 2, 48),
+        (12, 2, 4, 48),
+    ],
+)
+def test_registered_architecture_keeps_the_head_rule_within_a_heads_replicas(
+    tp, kv_heads, dcp_size, q_heads
+):
+    """A DCP group no wider than a KV head's TP replicas runs the stock
+    kernels even for a registered architecture, and vLLM's check admits it,
+    so the platform's head rule still refuses one that holds two heads."""
+    ModelConfig.verify_with_parallel_config(
+        _model("ArchA", q_heads, kv_heads), _parallel(tp, dcp_size)
+    )
+    config = _dcp_config("ArchA", tp, dcp_size, q_heads, kv_heads)
+    assert not dcp.dcp_group_spans_kv_heads(config)
+    with pytest.raises(ValueError, match="register_kv_head_spanning_dcp_architectures"):
+        DcpStaticSupportValidator.validate_platform_config(config)
 
 
 def _initialize_stock_dcp_kernel(monkeypatch, arch: str, dcp_size: int) -> list:
