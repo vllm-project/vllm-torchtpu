@@ -20,7 +20,11 @@ import numpy as np
 import pytest
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
-from vllm_torchtpu.kernels.flash_attention_v2 import TuningConfig, flash_attention
+from vllm_torchtpu.kernels.flash_attention.v2 import (
+    TuningConfig,
+    flash_attention,
+    is_supported_by_flash_attention_v2,
+)
 
 
 def _reference(
@@ -230,3 +234,33 @@ def test_device_target(kind):
         else:
             with pytest.raises(ValueError, match="requires a TPU v7x target"):
                 jax.eval_shape(flash_attention, qkv, qkv, qkv, cu, cu)
+
+
+def test_is_supported_by_flash_attention_v2():
+    assert is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=64, q_dtype=jnp.bfloat16
+    )
+    assert is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=4, head_dim=256, q_dtype="torch.bfloat16"
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=0, q_dtype=jnp.bfloat16
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=257, q_dtype=jnp.bfloat16
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=64, kv_head_dim=128
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=64, q_dtype=jnp.float32
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=16, head_dim=64, k_dtype=jnp.float32
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=15, num_kv_heads=4, head_dim=64, q_dtype=jnp.bfloat16
+    )
+    assert not is_supported_by_flash_attention_v2(
+        num_heads=16, num_kv_heads=0, head_dim=64, q_dtype=jnp.bfloat16
+    )
