@@ -278,6 +278,25 @@ class GdnFill:
 
 
 @dataclasses.dataclass(frozen=True)
+class GdnRing:
+    """The spare-rows GDN page ring of a program at ``m`` > 1 (addendum 2b with
+    note 1 and erratum 1; Compare's fill rule ``gdn_ring``): the tables it
+    takes in place of ``gdn_unf`` (``tables``: the packed word ``(d << 2) |
+    r``, the fold flags and each tile's compact fold places), the core's
+    requests a tile (``rpt``, also the tile's sentinel place), the fold slots
+    a tile runs unguarded (``open``), the counter at which a request always
+    folds (``c_fold``), and the page rows the ring writes (``region``, the GDN
+    write class's "ring" region)."""
+
+    m: int
+    rpt: int
+    open: int
+    region: tuple[int, int]
+    c_fold: int = 3
+    tables: tuple[str, ...] = ("gdn_word", "gdn_fold", "gdn_tfold")
+
+
+@dataclasses.dataclass(frozen=True)
 class HostStep:
     """What a program's host builder reads for one step: the live requests,
     their context lengths, and the engine's block tables of the QSA owners
@@ -322,6 +341,8 @@ class ProgramSpec:
     # The operands the module writes in place, with their roles (Compare's
     # derived write set; Flash Ruling 141 L670); None when it states none.
     in_place: tuple[tuple[str, str], ...] | None = None
+    # The spare-rows GDN ring (``gdn_m`` > 1); None at m 1.
+    gdn_ring: GdnRing | None = None
 
     def walked(self) -> bool:
         """The program was lowered from the snap the walk passed."""

@@ -211,16 +211,21 @@ def check_spec(
     for its rows per layer pair, the compressed-key class without a
     ``key_source``; any other class but GDN), GDN regions off
     served's page geometry, a GDN fill whose layers or request slots are not
-    the engine's, and serving a program that is not a walked package allowed
-    to serve."""
+    the engine's, a GDN m other than 1 without the spare-rows ring (or a ring
+    whose rows are not the write class's "ring" region past served's rows), and
+    serving a program that is not a walked package allowed to serve."""
     from vllm_torchtpu.runner import w0_interface
 
     if spec.write_form != w0_interface.WRITE_FORM_PLAIN_REF:
         raise RuntimeError(
             f"{ENV}: write form {spec.write_form!r}; this build binds plain_ref"
         )
-    if spec.gdn_m != 1:
-        raise RuntimeError(f"{ENV}: GDN at m {spec.gdn_m}; this build binds m 1")
+    ring = spec.gdn_ring
+    if spec.gdn_m != 1 and (ring is None or ring.m != spec.gdn_m):
+        raise RuntimeError(
+            f"{ENV}: GDN at m {spec.gdn_m} without the spare-rows ring; this build "
+            "binds m 1 or the spare-rows ring"
+        )
 
     def saved(c) -> bool:
         if c.name == "qsa_keys":
@@ -261,6 +266,16 @@ def check_spec(
         not 0 <= lo < hi <= cls.span_rows for _, lo, hi in cls.regions
     ):
         bad.append(f"rows {cls.span_rows}, regions {cls.regions}")
+    if ring is not None:
+        served_end = max(hi for name, _, hi in cls.regions if name != "ring")
+        if regions.get("ring") != ring.region or not (
+            served_end <= ring.region[0] < ring.region[1] <= cls.span_rows
+        ):
+            bad.append(
+                f"ring {ring.region}: not the class's ring region "
+                f"{regions.get('ring')} past served's rows (to {served_end}) and "
+                f"within {cls.span_rows}"
+            )
     if bad:
         raise RuntimeError(
             f"{ENV}: the GDN write class is off served's page geometry: "
@@ -274,6 +289,11 @@ def check_spec(
             f"{ENV}: the GDN fill's layers {tuple(g.layers)} / request slots "
             f"{g.req_cap} are not the engine's {binding.gdn_layers} / "
             f"{binding.requests}"
+        )
+    if ring is not None and (ring.rpt != g.rpt or binding.requests % ring.rpt):
+        raise RuntimeError(
+            f"{ENV}: the ring's tile of {ring.rpt} requests is not the GDN fill's "
+            f"{g.rpt} or does not divide {binding.requests} request slots"
         )
     roles = {o.role for o in spec.outputs}
     if mode == "serve" and not {"meta", "rowfinite"} <= roles:
@@ -291,6 +311,31 @@ def check_spec(
             raise RuntimeError(msg)
         logger.warning("q38 W0 SERVE UNWALKED (%s=1): %s; serving it anyway", UNWALKED_ENV, msg)
     return cls
+
+
+def check_ring(spec, program, mode: str, schedule: Schedule) -> None:
+    """A program with the spare-rows ring against what this build binds for it
+    (addendum 2b): F stored beside it (2b P7: every chunk W0 does not take folds
+    its scheduled requests' rings first, so every stock reader sees served's
+    page), and no shadow step (2b section 7's dry run with every flag set, the
+    ring region's compare and F between the dry run and stock are not built
+    here: shadow mode and a serve schedule with shadow steps are refused)."""
+    if spec.gdn_ring is None:
+        return
+    bad = []
+    if program.fold_export is None:
+        bad.append(
+            "no F (the program file's 'fold', the fold-only program stored beside "
+            "the ring step): a stock step would read states that lag by the ring"
+        )
+    if mode != "serve" or schedule.first or schedule.every:
+        bad.append(
+            f"mode {mode!r} with shadow steps first={schedule.first} "
+            f"every={schedule.every}: the ring's shadow steps (2b section 7) are not "
+            "built; serve with shadow_first=0;shadow_every=0"
+        )
+    if bad:
+        raise RuntimeError(f"{ENV}: the spare-rows GDN ring: " + "; ".join(bad))
 
 
 # A benchmark leg may serve a program Compare's walk has not passed; every
@@ -733,6 +778,7 @@ def _step_model_cls():
             plant,
             sink,
             host_pack=None,
+            ring=None,
         ):
             w0 = self._w0
             x = front(
@@ -747,7 +793,7 @@ def _step_model_cls():
                 main_block_table=main_block_table,
                 compressed_block_table=compressed_block_table,
             )
-            tables = w0.fill(positions, context_lens, valid_tokens)
+            tables = w0.fill(positions, context_lens, valid_tokens, ring)
             mixed, streams, rows, *others = program_part(
                 self, w0, x, tables, plant, sink, host_pack, update_rows_
             )
@@ -1139,6 +1185,101 @@ def build_fill_op(fill, mesh, axis: str, ranks: int):
     return op, name
 
 
+def build_fold_op(fold, mesh, axis: str, ranks: int):
+    """F (runner/w0_program.py ``FoldExport``) as one torch op over the EP mesh
+    in ``build_program_op``'s form: its single argument the inputs in F's call
+    order, every input and output the rank's block on dim 0. The pool is
+    written by plain ref, as the step's program writes it."""
+    from jax.sharding import PartitionSpec
+
+    from vllm_torchtpu.kernels.closure_op_name import closure_op_name
+    from vllm_torchtpu.megakernel_runtime.exported_bridge import (
+        make_typed_step_wrapper,
+        sharded_jax_callable,
+    )
+
+    outs = fold.outputs
+    n_in, n_out = len(fold.inputs), len(outs)
+    key = (
+        mesh,
+        axis,
+        fold.key,
+        tuple(fold.inputs),
+        tuple((o.name, o.shape, str(o.dtype)) for o in outs),
+    )
+    name = closure_op_name("q38_w0::fold", key)
+    typed = make_typed_step_wrapper(
+        name.replace("::", "_"), fold.jax_fn(axis, ranks), n_in, n_out
+    )
+    pspec = PartitionSpec(axis)
+    call = sharded_jax_callable(
+        name.replace("q38_w0::", "q38_w0::call_"),
+        typed,
+        mesh=mesh,
+        input_partition_specs=(pspec,) * n_in,
+        output_partition_specs=(pspec,) * n_out,
+    )
+
+    @torch.library.custom_op(name, mutates_args=())
+    def op(args: list[torch.Tensor]) -> list[torch.Tensor]:
+        return list(call(*args))
+
+    @op.register_fake
+    def _(args):
+        return [args[0].new_empty(o.shape, dtype=o.dtype) for o in outs]
+
+    return op, name
+
+
+@dataclasses.dataclass
+class RingCounts:
+    """A leg's spare-rows ring counts (note 1 section 4, 2b section 8's
+    serving counts): served ring steps; folds a step (sum, largest); folds past
+    a tile's open slots (sum, largest a step) and tiles whose guard was taken;
+    steps with more than 3 taken tile guards; F runs, the requests they folded
+    and the steps W0 left to stock with nothing to fold; ring steps whose
+    read-offset update did not take the ring (each a lost depth)."""
+
+    steps: int = 0
+    folds: int = 0
+    folds_max: int = 0
+    past_open: int = 0
+    past_open_max: int = 0
+    tiles_taken: int = 0
+    steps_over3: int = 0
+    f_runs: int = 0
+    f_rows: int = 0
+    stock_clean: int = 0
+    update_missed: int = 0
+
+    def add_step(self, fold, n: int, rpt: int, open_slots: int) -> None:
+        f = [int(x) for x in fold[:n]]
+        tiles = [sum(f[t : t + rpt]) for t in range(0, n, rpt)]
+        past = sum(max(0, k - open_slots) for k in tiles)
+        taken = sum(k > open_slots for k in tiles)
+        self.steps += 1
+        self.folds += sum(f)
+        self.folds_max = max(self.folds_max, sum(f))
+        self.past_open += past
+        self.past_open_max = max(self.past_open_max, past)
+        self.tiles_taken += taken
+        self.steps_over3 += taken > 3
+
+    def line(self, viol: int | None) -> str:
+        per = max(self.steps, 1)
+        return (
+            f"ring steps {self.steps}; folds a step mean {self.folds / per:.3f} "
+            f"largest {self.folds_max}; past the open slots a step mean "
+            f"{self.past_open / per:.4f} largest {self.past_open_max} (note 1: a "
+            f"mean above 0.5 goes to the lead); taken tile guards {self.tiles_taken}, "
+            f"steps with more than 3 {self.steps_over3}; F runs {self.f_runs} "
+            f"({self.f_rows} requests folded), stock steps with no ring to fold "
+            f"{self.stock_clean}; range check (P8) rows outside [c, 4c] "
+            f"{'unread' if viol is None else viol}; ring updates missed "
+            f"{self.update_missed}"
+        )
+
+
 # Shadow and read-back programs ------------------------------------------------
 
 
@@ -1446,6 +1587,9 @@ class Pending:
     # Serve mode: the core's flag on the step's scheduler output, None or
     # ("serve" | "shadow", sequence number) (core/w0_core.py).
     flag: tuple | None = None
+    # A ring program's host operand for an eligible step (int32 [3, requests],
+    # ``w0_tables.ring_operand``), None otherwise.
+    ring: Any = None
 
 
 @dataclasses.dataclass
@@ -1542,6 +1686,15 @@ class W0:
     capacity_sent: bool = False
     # The fewest live requests of a step W0 takes (``VLLM_TPU_W0_MIN_LIVE``).
     min_live: int = _MAX_REQS // 2 + 1
+    # The spare-rows GDN ring (set at bind; ``spec.gdn_ring``): the ring's rule,
+    # the host counters (P3), F's op over the EP mesh (P7), the range check's
+    # device count (P8) and the leg's ring counts (``RingCounts``). None at m 1.
+    ring: Any = None
+    ring_c: Any = None
+    fold_op: Any = None
+    fold_static: dict = {}
+    ring_viol: Any = None
+    ring_counts: Any = None
 
     @property
     def reports(self) -> bool:
@@ -1853,6 +2006,7 @@ class W0:
             program.kv_source,
             program.key_source,
         )
+        check_ring(pspec, program, self.mode, self.schedule)
         self.program = program
         device = runner.device
         from vllm_torchtpu.runner.w0_weights import EngineTensors
@@ -1931,6 +2085,10 @@ class W0:
         self.entry_tokens = max(1, main_kv_dcp()) * 512
         self.binding = binding
         self.program_op, self.op_name = build_program_op(program, mesh, self.axis)
+        if pspec.gdn_ring is not None:
+            self._load_phase = "ring"
+            self._bind_ring(program, layers, binding, device)
+            self._load_phase = "bind"
         # Plant operands by kind (w0_tables.PLANT_*): request 0, the first GDN
         # layer of the program, request 1 as the address plant's other page.
         # The stale-page plant is a pool copy before the step (no operand).
@@ -2062,6 +2220,60 @@ class W0:
             self.min_live,
             _MAX_REQS,
         )
+
+    def _bind_ring(self, program, layers, binding, device) -> None:
+        """The spare-rows ring's state on this rank: its rule, the host counters,
+        F's op and the range check's device count. Refused where a stock GDN
+        layer before the program (layer 0) shares a read-offset group with a
+        program layer: its word must stay plain r (P6)."""
+        self.ring = program.spec.gdn_ring
+        self.ring_c = w0_tables.RingCounter()
+        self.ring_counts = RingCounts()
+        self.ring_viol = torch.zeros(1, dtype=torch.int32, device=device)
+        self.fold = program.fold_export
+        self.fold_op, self.fold_name = build_fold_op(
+            self.fold, self.mesh, self.axis, binding.tp
+        )
+        self.fold_shapes = {o.name: tuple(o.shape) for o in program.spec.operands}
+        # F's own static pack, laid once (its store's, not the step's).
+        self.fold_static = {}
+        if self.fold.static is not None:
+            pack = self.fold.static_pack(int(self.tp.rank_in_group))
+            self.fold_static[self.fold.static[0]] = torch.from_numpy(pack).to(device)
+        missing = [
+            n
+            for n in self.fold.inputs
+            if n not in self.ops.pools
+            and n not in self.fold_static
+            and n not in self.fold_shapes
+        ]
+        if missing:
+            raise RuntimeError(
+                f"{ENV}: F takes {missing}, which the step does not bind"
+            )
+        self.stock_gdn_prefixes = [
+            layers[i].linear_attn.prefix
+            for i in range(FIRST_LAYER)
+            if binding.layer_types[i] == "linear_attention"
+        ]
+        if int(self.tp.rank_in_group) == 0:
+            logger.info(
+                "q38 W0 RING armed: m %d, %d requests a tile, %d open fold slots, a "
+                "request folds at counter %d at the latest, ring rows %s; words "
+                "(d << 2) | r in the %d program GDN layers' read-offset entries, "
+                "plain r in layer(s) %s; F %s (inputs %s, outputs %s) runs before "
+                "every chunk W0 does not take whose requests hold a ring",
+                self.ring.m,
+                self.ring.rpt,
+                self.ring.open,
+                self.ring.c_fold,
+                self.ring.region,
+                len(self.gdn_prefixes),
+                self.stock_gdn_prefixes,
+                self.fold.key,
+                list(self.fold.inputs),
+                [(o.name, o.shape) for o in self.fold.outputs],
+            )
 
     def _publish_compile_failures(self) -> None:
         """The step model's program is compiled once a host, by the rank that
@@ -2457,7 +2669,12 @@ class W0:
 
     # The table fill, traced into the step model -------------------------------
 
-    def fill(self, positions, context_lens, valid_tokens) -> dict[str, torch.Tensor]:
+    def fill(
+        self, positions, context_lens, valid_tokens, ring=None
+    ) -> dict[str, torch.Tensor]:
+        """The step's tables (``w0_tables.fill_tables``), with a ring program's
+        ring tables from the word the fill reads at each request's page and
+        the step's host operand ``ring`` (``w0_tables.ring_tables``)."""
         from vllm.forward_context import get_forward_context
 
         md = get_forward_context().attn_metadata
@@ -2474,6 +2691,12 @@ class W0:
             rpt=g.rpt,
             period=g.period,
         )
+        if self.ring is not None:
+            tables.update(
+                w0_tables.ring_tables(
+                    tables["gdn_unf"], ring, tables["live"], self.ring.rpt
+                )
+            )
         tables.update(self.forward_tables(md, tables["ctx"]))
         return tables
 
@@ -2502,6 +2725,9 @@ class W0:
         self.last = (None, False)
         if not self.active:
             return
+        if self.ring is not None:
+            self._ring_keep(runner)
+            runner._w0_chunk = None
         num_reqs = int(runner.input_batch.num_reqs)
         req_ids = runner.input_batch.req_ids[:num_reqs]
         sched = scheduler_output.num_scheduled_tokens
@@ -2528,8 +2754,159 @@ class W0:
             runner._w0_e_step = True
         if flag is not None:
             self.last = (flag[1], False)
+        ring = None
+        if self.ring is not None and kind == "E":
+            # P3 on the step's final row order (decide runs after the batch's
+            # condense and reorder).
+            ring = w0_tables.ring_operand(
+                self.ring_c.counters(req_ids),
+                num_reqs,
+                self.ring,
+                self.binding.requests,
+            )
         self.pending = Pending(
-            kind, reason, num_reqs, phase, ctx, tuple(req_ids), flag=flag
+            kind, reason, num_reqs, phase, ctx, tuple(req_ids), flag=flag, ring=ring
+        )
+
+    # The spare-rows ring (addendum 2b P3 / P6 / P7 / P8) -------------------------
+
+    def _ring_keep(self, runner) -> None:
+        """Before a step: the last served ring step's read-offset update must
+        have taken the ring (``tpu_runner`` pops ``_w0_ring_post``; one left
+        means its requests' depths were lost: counted, logged, raised under
+        ``strict``); counters of requests gone or reset are dropped."""
+        post = runner.__dict__.pop("_w0_ring_post", None)
+        if post is not None:
+            self.ring_counts.update_missed += 1
+            msg = (
+                f"{ENV}: a served ring step's read-offset update did not take the "
+                "ring (its requests' depths were not advanced)"
+            )
+            if self.schedule.strict:
+                raise RuntimeError(msg)
+            logger.error("q38 W0 RING UPDATE MISSED: %s", msg)
+        self.ring_c.keep(runner.requests, runner._mamba_offset_seeded)
+
+    def _ring_kw(self, d: Pending) -> dict:
+        """The step model's ring operand for a ring program's step (uploaded),
+        else nothing."""
+        if self.ring is None:
+            return {}
+        if d.ring is None:
+            raise RuntimeError(f"{ENV}: a ring step without its host operand")
+        return {"ring": torch.from_numpy(d.ring).to(self._runner.device)}
+
+    def _ring_ids(self) -> frozenset:
+        """The program GDN layers' state-index tensors of this step (the
+        forward context's, the same objects the runner's read-offset update
+        takes as groups): the groups whose entries hold the word."""
+        from vllm.forward_context import get_forward_context
+
+        md = get_forward_context().attn_metadata
+        ids = frozenset(id(md[p].mamba_state_indices) for p in self.gdn_prefixes)
+        shared = [
+            p for p in self.stock_gdn_prefixes if id(md[p].mamba_state_indices) in ids
+        ]
+        if shared:
+            raise RuntimeError(
+                f"{ENV}: stock GDN layer(s) {shared} share a read-offset group with "
+                "a program layer; their word must stay plain r (P6)"
+            )
+        return ids
+
+    def _ring_served(self, d: Pending, kw: dict) -> None:
+        """After a served ring step: the counters (P3), the step's fold counts,
+        and the post-verify update's ring (P6, P8): the step's host operand,
+        the range check's count and the word groups, which ``tpu_runner`` pops
+        in this step's read-offset update."""
+        if not kw:
+            return
+        fold = d.ring[w0_tables.RING_FOLD]
+        self.ring_c.commit(d.req_ids, fold)
+        self.ring_counts.add_step(fold, d.num_reqs, self.ring.rpt, self.ring.open)
+        self._runner._w0_ring_post = (kw["ring"], self.ring_viol, self._ring_ids())
+
+    def _fold_before_stock(self, runner) -> None:
+        """2b P7: before a chunk W0 does not take, F folds the rings of its
+        requests whose counter is above 0 (each holds d >= c > 0 rows), their
+        words go to depth 0 and their counters to 0. F takes those requests
+        alone, compacted into its first slots (fewer pages read). Requests
+        outside the chunk keep their rings."""
+        if not self.ring_c.c:
+            return
+        chunk = runner.__dict__.get("_w0_chunk")
+        if chunk is None:
+            raise RuntimeError(
+                f"{ENV}: a forward outside the runner's chunk loop while requests "
+                "hold rings: no chunk to fold"
+            )
+        start, n = chunk
+        req_ids = list(runner.input_batch.req_ids[start : start + n])
+        rows = self.ring_c.pending(req_ids)
+        if not rows:
+            self.ring_counts.stock_clean += 1
+            return
+        from vllm.forward_context import get_forward_context
+
+        cap, rpt, k = self.binding.requests, self.ring.rpt, len(rows)
+        fold = np.zeros(cap, np.int32)
+        fold[:k] = 1
+        tab = np.zeros((w0_tables.GDN_RING_ROWS, cap), np.int32)
+        tab[w0_tables.RING_FOLD] = fold
+        tab[w0_tables.RING_TFOLD] = w0_tables.ring_tfold(fold, k, rpt, cap)
+        counters = self.ring_c.counters(req_ids)
+        tab[w0_tables.RING_C, :k] = [counters[i] for i in rows]
+        md = get_forward_context().attn_metadata
+        at = torch.tensor(rows, dtype=torch.long, device=runner.device)
+        self._fold_call(
+            [md[p].mamba_state_indices.index_select(0, at) for p in self.gdn_prefixes],
+            md[self.gdn_prefixes[0]].mamba_slot_read_offsets,
+            k,
+            torch.from_numpy(tab).to(runner.device),
+        )
+        self.ring_c.folded(req_ids)
+        self.ring_counts.f_runs += 1
+        self.ring_counts.f_rows += len(rows)
+
+    def _fold_call(self, indices, read_offsets, n: int, ring) -> None:
+        """F over ``n`` requests (``w0_tables.fold_tables``), then the folded
+        requests' words at depth 0 (``w0_tables.fold_words``)."""
+        g = self.program.spec.gdn_fill
+        tables = w0_tables.fold_tables(
+            indices,
+            read_offsets,
+            n,
+            ring,
+            requests=self.binding.requests,
+            rpt=g.rpt,
+            period=g.period,
+        )
+        args = []
+        for name in self.fold.inputs:
+            if name in self.ops.pools:
+                args.append(self.ops.pools[name])
+            elif name in self.fold_static:
+                args.append(self.fold_static[name])
+            else:
+                args.append(w0_tables.fit(tables[name], self.fold_shapes[name][0]))
+        self.fold_last = self.fold_op(args)
+        w0_tables.fold_words(
+            read_offsets, tables["gdn_page"], tables["gdn_word"], tables["gdn_fold"]
+        )
+
+    def _fold_warm(self, runner) -> None:
+        """F once with no request (no flag, null pages), so its program is
+        compiled before the first serving switch to stock."""
+        cap, rpt = self.binding.requests, self.ring.rpt
+        tab = np.zeros((w0_tables.GDN_RING_ROWS, cap), np.int32)
+        tab[w0_tables.RING_TFOLD] = rpt
+        zeros = torch.zeros(cap, dtype=torch.int32, device=runner.device)
+        read = runner.mamba_slot_read_offsets
+        self._fold_call(
+            [zeros] * len(self.gdn_prefixes),
+            read,
+            0,
+            torch.from_numpy(tab).to(runner.device),
         )
 
     def _count(self, phase: str, key: str) -> None:
@@ -2541,6 +2918,30 @@ class W0:
     # Forward ---------------------------------------------------------------------
 
     def try_forward(
+        self,
+        runner,
+        input_ids,
+        positions,
+        inputs_embeds,
+        intermediate_tensors,
+        model_kwargs=None,
+    ):
+        """The step through W0 (``_try_forward``); with the spare-rows ring, a
+        chunk left to stock first has its requests' rings folded (2b P7), on
+        every rank alike (the counters follow the same agreed steps)."""
+        hit, out = self._try_forward(
+            runner,
+            input_ids,
+            positions,
+            inputs_embeds,
+            intermediate_tensors,
+            model_kwargs,
+        )
+        if not hit and self.fold_op is not None:
+            self._fold_before_stock(runner)
+        return hit, out
+
+    def _try_forward(
         self,
         runner,
         input_ids,
@@ -2579,6 +2980,9 @@ class W0:
         k = self.eligible[d.phase]
         self.eligible[d.phase] += 1
         shadow = self.schedule.shadow(k) if d.phase == "serving" else k % 2 == 0
+        # A ring program serves every eligible step (its shadow steps are not
+        # built, ``check_ring``).
+        shadow = shadow and self.ring is None
         if self.mode == "shadow" and not shadow:
             self._count(d.phase, "stock:not_shadow")
             return False, None
@@ -2680,6 +3084,7 @@ class W0:
         if not entered:
             return False, None
         pages, before, host = got
+        ring = self._ring_kw(d)
         outs = self._step(
             input_ids,
             positions,
@@ -2687,7 +3092,9 @@ class W0:
             self.plant_off,
             self.sink,
             host,
+            **ring,
         )
+        self._ring_served(d, ring)
         self._watch_push(d, outs)
         self._served_inputs(d, outs[2])
         self.served += d.phase == "serving"
@@ -2751,9 +3158,17 @@ class W0:
         gathered summary goes to rank 0's report (S3)."""
         self.program_steps += 1
         plant = self.fault if self.fault_step == self.served + 1 else self.plant_off
+        ring = self._ring_kw(d)
         outs = self._step(
-            input_ids, positions, kw, plant, self.sink, **self._serve_inputs(d, kw)
+            input_ids,
+            positions,
+            kw,
+            plant,
+            self.sink,
+            **self._serve_inputs(d, kw),
+            **ring,
         )
+        self._ring_served(d, ring)
         self.served += 1
         self.summary = outs[-1]
         self._count(d.phase, "served")
@@ -3142,7 +3557,7 @@ class W0:
         if before is None:
             self._refuse(refusal, self.watch.disarmed)
 
-    def _step(self, input_ids, positions, kw, plant, sink, host_pack=None):
+    def _step(self, input_ids, positions, kw, plant, sink, host_pack=None, **ring):
         with self._contexts(self._runner, TAG):
             return self.step_model(
                 input_ids=input_ids,
@@ -3150,6 +3565,7 @@ class W0:
                 plant=plant,
                 sink=sink,
                 host_pack=host_pack,
+                **ring,
                 **kw,
             )
 
@@ -4334,6 +4750,15 @@ class W0:
             small = int(runner.num_tokens_paddings[0])
             for r in range(reqs // 2 + 1, reqs + 1):
                 runner._warmup_spec_batch(r, small, short=True, **kw)
+        if self.fold_op is not None and self.not_loaded is None:
+            try:
+                self._fold_warm(runner)
+            except Exception as e:
+                self._step_failed("warmup", e)
+            # The warm-up's requests are gone and their pages hold no request's
+            # data: their counters and a last step's parked update go with them.
+            self.ring_c.c.clear()
+            runner.__dict__.pop("_w0_ring_post", None)
         counts = dict(sorted(self.counts["warmup"].items()))
         logger.info("q38 W0 warm-up steps %s", counts)
         if _rank(self.tp) <= 0:
@@ -4637,6 +5062,11 @@ class W0:
             self.entry_off,
         )
         logger.info("q38 W0 INPUTS (%s): %s", when, self.watch.inputs_line())
+        if self.ring_counts is not None:
+            viol = None
+            with contextlib.suppress(Exception):
+                viol = int(self.ring_viol.cpu()[0])
+            logger.info("q38 W0 RING (%s): %s", when, self.ring_counts.line(viol))
 
 
 def _host(t: torch.Tensor, rows: int) -> np.ndarray:

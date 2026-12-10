@@ -104,9 +104,17 @@ GDN_STEP_TABLES = ("gdn_ntiles", "gdn_req0", "gdn_nreq", "gdn_unf", "gdn_page")
 # them every step (w0_tables.fill_tables: live x window, and live).
 LIVE_STEP_TABLES = ("live_rows", "live_rows_d")
 LIVE_RULES = {"live_rows": "live_rows", "live_rows_d": "live_reqs"}
+# The spare-rows GDN ring's step tables (Compare's ``step_serve._STEP_GDN_RING``
+# under its spare form, rule "gdn_ring"): the engine fills them from its
+# per-request fold counter and the read-offset word (addendum 2b P3 / P6;
+# runner/w0_tables.py ``ring_tables``).
+GDN_RING_TABLES = ("gdn_word", "gdn_fold", "gdn_tfold")
 # Fill rules of Compare's fill spec the engine's device fill implements
 # (runner/w0_tables.py); every other per-step operand is host-filled.
-DEVICE_RULES = ("gdn_fill", *LIVE_RULES.values())
+DEVICE_RULES = ("gdn_fill", "gdn_ring", *LIVE_RULES.values())
+# The inputs F, the ring's fold-only program (2b P7), may take: the engine's
+# pool and the GDN step tables the engine fills for a chunk W0 does not take.
+FOLD_INPUTS = ("gdn_page", "gdn_ntiles", "gdn_req0", "gdn_nreq", *GDN_RING_TABLES)
 ROW_OUTPUTS = {
     "out.streams": "out_streams",
     "out.mixed": "out_mixed",
@@ -200,6 +208,8 @@ class ProgramFile:
     walk_snap: str | None = None
     module: str | None = None
     walk_order: tuple[int, ...] | None = None
+    # F's sidecar (``<key>.json`` beside ``<key>.mlirbc``) for a ring module.
+    fold: str | None = None
 
     @classmethod
     def read(cls, path: str, root: str | None = None) -> ProgramFile:
@@ -223,6 +233,7 @@ class ProgramFile:
             d.get("walk_snap"),
             at(d.get("module")),
             tuple(int(r) for r in d["walk_order"]) if d.get("walk_order") else None,
+            at(d.get("fold")),
         )
 
 
@@ -340,6 +351,7 @@ class StepServeProgram:
     packer_uploads = 0
     rank_order: tuple[int, ...] | None = None
     fill_export: FillExport | None = None
+    fold_export: FoldExport | None = None
 
     @classmethod
     def load(
@@ -565,6 +577,16 @@ class StepServeProgram:
         self.rank_order = tuple(int(r) for r in order)
         if conf.module:
             key = self.check_export(conf.module, export_key, operands)
+        gdn_ring = gdn_ring_of(serve.cfg.get("gdn", {}), gdn_fill, writes, self.form)
+        if conf.fold is not None:
+            if self.side is None or gdn_ring is None:
+                raise W0ProgramError(
+                    f"the program file names F ({conf.fold}) for a step without the "
+                    "spare-rows ring's stored module"
+                )
+            self.fold_export = FoldExport.read(
+                conf.fold, self.side, len(self.ranks), self.static_pack
+            )
         self.spec = wi.ProgramSpec(
             binding=binding,
             write_form=wi.WRITE_FORM_PLAIN_REF,
@@ -581,6 +603,7 @@ class StepServeProgram:
             gdn_fill=gdn_fill,
             walk_order=conf.walk_order,
             in_place=derived_in_place(self.side),
+            gdn_ring=gdn_ring,
         )
 
     # The stored module ---------------------------------------------------------------
@@ -1644,6 +1667,164 @@ class FillExport:
             raise W0ProgramError(
                 f"the stored fill export {self.key}'s kernels: " + "; ".join(bad)
             )
+
+    def jax_fn(self, axis: str, ranks: int):
+        call = stored_call(self.module, self.side, axis, ranks)
+
+        def fn(*args):
+            return tuple(call(*args))
+
+        return fn
+
+
+def gdn_ring_of(gdn: dict, fill: wi.GdnFill | None, writes, form) -> wi.GdnRing | None:
+    """The spare-rows ring of a step whose GDN config holds ``m`` > 1 under
+    ``ring_at`` "spare" (None at m 1, or for another ring form, which the
+    engine refuses at arm): its tile from the fill spec's ``gdn`` record, its
+    open fold slots, and its page rows from the GDN write class's "ring"
+    region. Raises where the call form lacks one of its tables or still takes
+    ``gdn_unf``, or the write class names no ring region."""
+    m = int(gdn.get("m", 1))
+    if m <= 1 or gdn.get("ring_at") != "spare":
+        return None
+    args = {arg for arg, _, _ in form}
+    bad = [f"no {n}" for n in GDN_RING_TABLES if n not in args]
+    if "gdn_unf" in args:
+        bad.append("gdn_unf, which the spare form does not take")
+    if fill is None:
+        bad.append("no gdn record in the fill spec")
+    (cls,) = [w for w in writes if w["class"] == "gdn"] or [None]
+    region = None
+    if cls is not None:
+        region = next((r for r in cls.get("regions") or () if r[0] == "ring"), None)
+    if region is None:
+        bad.append("no ring region in the GDN write class")
+    if bad:
+        raise W0ProgramError(
+            f"the step's GDN ring (m {m}, spare rows) is not the form the engine "
+            "fills: " + "; ".join(bad)
+        )
+    return wi.GdnRing(
+        m=m,
+        rpt=int(fill.rpt),
+        open=int(gdn.get("fold_open", 0)),
+        region=(int(region[1]), int(region[2])),
+        c_fold=m - 1,
+    )
+
+
+class FoldExport:
+    """F, the spare-rows ring's fold-only program (2b P7), stored alone (its
+    sidecar ``<key>.json``, ``<key>.mlirbc`` and its own static packs
+    ``<key>.static.npy`` beside it): for each request whose ``gdn_fold`` is
+    set it folds ring rows [0, d) into the state rows of each GDN layer's
+    page, written in place through its pool operand as the step writes it; it
+    writes no other row and no word. Its inputs are the engine's pool, its own
+    static pack and the GDN step tables (``FOLD_INPUTS``), each table as the
+    ring step's call form takes it; it returns at least one small output."""
+
+    def __init__(self, key, module, side, inputs, outputs, static=None) -> None:
+        self.key = key
+        self.module = module
+        self.side = side
+        self.inputs = inputs
+        self.outputs = outputs
+        # (its static pack's argument, words a rank) where it takes one.
+        self.static = static
+
+    def static_pack(self, rank: int) -> np.ndarray:
+        """TP rank ``rank``'s static pack as F's store wrote it
+        (``<key>.static.npy``: one row a TP rank, or rank 0's alone)."""
+        path = os.path.splitext(self.module)[0] + ".static.npy"
+        packs = np.load(path)
+        pack = packs if packs.ndim == 1 else packs[rank]
+        if packs.ndim == 1 and rank != 0:
+            raise W0ProgramError(
+                f"{path} holds rank 0's static pack alone, not rank {rank}'s"
+            )
+        if self.static is None or int(pack.size) != self.static[1]:
+            raise W0ProgramError(
+                f"{path}: rank {rank}'s pack of {int(pack.size)} words, F's call form "
+                f"takes {self.static}"
+            )
+        return np.asarray(pack, np.int32)
+
+    @classmethod
+    def read(cls, sidecar: str, side: dict, ranks: int, static_pack: str) -> FoldExport:
+        """F's sidecar checked against the ring step's ``side``: made for this
+        key, taking only the pool and ``FOLD_INPUTS`` (and the static pack) at
+        the step's call-form shapes in the step's rank order, with its module
+        beside it and at least one output."""
+        module = os.path.splitext(sidecar)[0] + ".mlirbc"
+        for f in (sidecar, module):
+            if not os.path.exists(f):
+                raise W0ProgramError(f"F's stored file {f} is missing")
+        with open(sidecar) as fh:
+            fside = json.load(fh)
+        calls = {c["arg"]: c for c in side["inputs"]["call_form"]}
+        pools = {
+            c["arg"] for c in side["inputs"]["call_form"] if c.get("role") == "pool"
+        }
+        bad = []
+        if fside.get("fold_of") != side["key"]:
+            bad.append(f"made for {fside.get('fold_of')!r}, not {side['key']!r}")
+        got = [c["arg"] for c in fside["inputs"]["call_form"]]
+        static = None
+        for c in fside["inputs"]["call_form"]:
+            arg = c["arg"]
+            if arg not in (*FOLD_INPUTS, static_pack) and arg not in pools:
+                bad.append(f"input {arg!r} is not the pool or a GDN step table")
+                continue
+            if arg == static_pack:
+                # F's own pack: its layout and words, not the step's.
+                static = (arg, int(c["shape"][0]))
+                npy = os.path.splitext(module)[0] + ".static.npy"
+                if not os.path.exists(npy):
+                    bad.append(f"its static pack {npy} is missing")
+                continue
+            m = calls.get(arg)
+            if m is None or (list(m["shape"]), str(m["dtype"])) != (
+                list(c["shape"]),
+                str(c["dtype"]),
+            ):
+                bad.append(
+                    f"{arg}: {c['shape']} {c['dtype']}, the step's "
+                    + ("none" if m is None else f"{m['shape']} {m['dtype']}")
+                )
+        if not any(a in pools for a in got):
+            bad.append("no pool input")
+        order = fside["inputs"].get("rank_order") or fside.get("rank_order") or []
+        if list(order) != list(side["inputs"].get("rank_order") or []):
+            bad.append(
+                f"rank order {order}, the step's {side['inputs'].get('rank_order')}"
+            )
+        outs = [str(n) for n in fside.get("outputs") or ()]
+        avals = list(fside.get("out_avals") or ())
+        if any(n.endswith("@") or n in pools for n in outs):
+            bad.append(
+                f"outputs {outs}: the pool returned (aliased); the engine takes F's "
+                "pool written in place through its input, as the step writes it"
+            )
+        slots = []
+        if not outs or len(avals) != len(outs):
+            bad.append(
+                f"outputs {outs} with {len(avals)} out_avals: needs one at least"
+            )
+        for n, (shape, dtype) in zip(outs, avals):
+            shape = tuple(int(d) for d in shape)
+            if not shape or shape[0] % ranks:
+                bad.append(f"output {n} {shape}: not {ranks} ranks' blocks")
+                continue
+            slots.append(
+                wi.OutputSlot(n, (shape[0] // ranks, *shape[1:]), torch_dtype(dtype))
+            )
+        if bad:
+            raise W0ProgramError(
+                f"F's sidecar {sidecar} is not the ring step's fold program: "
+                + "; ".join(bad)
+            )
+        key = str(fside.get("key") or os.path.basename(os.path.splitext(sidecar)[0]))
+        return cls(key, module, fside, tuple(got), tuple(slots), static)
 
     def jax_fn(self, axis: str, ranks: int):
         call = stored_call(self.module, self.side, axis, ranks)

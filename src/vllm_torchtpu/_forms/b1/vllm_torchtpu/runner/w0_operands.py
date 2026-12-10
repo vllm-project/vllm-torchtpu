@@ -240,11 +240,13 @@ def check_fills(program: Any) -> None:
     (``FORWARD_INPUTS``), and host-filled operands need the program's host
     builder."""
     spec = program.spec
+    # A ring program's ring tables (runner/w0_tables.py ``ring_tables``).
+    filled = FILLED_TABLES + (() if spec.gdn_ring is None else spec.gdn_ring.tables)
     bad = []
     for o in spec.operands:
         if o.role not in ("table", "step"):
             continue
-        if o.fill == FILL_DEVICE and (o.role == "step" or o.name not in FILLED_TABLES):
+        if o.fill == FILL_DEVICE and (o.role == "step" or o.name not in filled):
             bad.append(f"{o.name}: no device fill in the engine")
         elif o.fill == FILL_FORWARD and (
             o.role != "step" or o.what not in FORWARD_INPUTS
