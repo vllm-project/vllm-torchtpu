@@ -151,8 +151,9 @@ def _edge_kv_lens(num_seqs, page, window):
             (2, 4, 5),
             {"chunk_prefill_size": 64},
         ),
-        # A ragged decode batch: the sliding-window decode stage prefetches a
-        # ring of sequences with default blocks, and not with small ones.
+        # A ragged decode batch: the sliding-window decode stage takes its
+        # sequences in groups (the last one partial) with default blocks, and
+        # one at a time with small ones.
         ((1,) * 20, _edge_kv_lens(20, _PAGE, 128), (20, 20, 20), {}),
         (
             (1,) * 20,

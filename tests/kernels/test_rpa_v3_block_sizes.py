@@ -54,16 +54,52 @@ def test_tpu7x_decode_computes_the_kv_block_in_chunks(monkeypatch, max_num_pages
         assert bs["bkv_csz"] == 2048
 
 
+# One window block of MiMo-V2 SWA at TP8: 256 tokens x (K, V) x head dim 256, bf16.
+_MIMO_BLOCK_BYTES = 256 * 2 * 256 * 2
+
+
 @pytest.mark.parametrize("page_size", [16, 128])
-def test_only_one_block_sliding_window_decode_prefetches_a_ring(page_size):
+def test_only_one_block_sliding_window_decode_takes_sequence_groups(page_size):
     window = 128
     one_block = rpa.align_to(window + page_size, page_size)
-    ring = functools.partial(rpa.kv_buffer_count, sliding_window=window)
-    assert ring(rpa.RpaCase.DECODE, page_size=page_size, bkv_sz=one_block) > 2
+    group = functools.partial(
+        rpa.seq_group_size,
+        sliding_window=window,
+        page_size=page_size,
+        kv_block_bytes=_MIMO_BLOCK_BYTES,
+    )
+    assert group(rpa.RpaCase.DECODE, bq_sz=1, bkv_sz=one_block, bkv_csz=one_block) > 1
     # A window that can straddle two blocks, a block larger than the window
-    # needs, other stages, or no window.
-    assert ring(rpa.RpaCase.DECODE, page_size=page_size, bkv_sz=8 * one_block) == 2
-    assert ring(rpa.RpaCase.DECODE, page_size=page_size, bkv_sz=window) == 2
-    assert ring(rpa.RpaCase.MIXED, page_size=page_size, bkv_sz=one_block) == 2
-    assert ring(rpa.RpaCase.PREFILL, page_size=page_size, bkv_sz=one_block) == 2
-    assert rpa.kv_buffer_count(rpa.RpaCase.DECODE, None, page_size, one_block) == 2
+    # needs, a block computed in several chunks, several queries per bq, other
+    # stages, or no window.
+    for case, bq_sz, bkv_sz, bkv_csz in (
+        (rpa.RpaCase.DECODE, 1, 8 * one_block, one_block),
+        (rpa.RpaCase.DECODE, 1, window, window),
+        (rpa.RpaCase.DECODE, 1, one_block, page_size),
+        (rpa.RpaCase.DECODE, 2, one_block, one_block),
+        (rpa.RpaCase.MIXED, 1, one_block, one_block),
+        (rpa.RpaCase.PREFILL, 1, one_block, one_block),
+    ):
+        assert group(case, bq_sz=bq_sz, bkv_sz=bkv_sz, bkv_csz=bkv_csz) == 1
+    assert (
+        rpa.seq_group_size(
+            rpa.RpaCase.DECODE, None, page_size, 1, one_block, one_block, 1
+        )
+        == 1
+    )
+
+
+def test_sequence_groups_shrink_to_fit_their_kv_buffers():
+    # Window 4096, page 128, bf16, head dim 128, 2 KV heads (stride 3): ~6 MiB
+    # per block, so even two groups of two do not fit and the stage
+    # double-buffers single sequences.
+    window, page = 4096, 128
+    bkv = rpa.align_to(window + page, page)
+    case = rpa.RpaCase.DECODE
+    big = bkv * 3 * 2 * 128 * 2
+    assert rpa.seq_group_size(case, window, page, 1, bkv, bkv, big) == 1
+    budget = rpa._DECODE_SEQ_GROUP_KV_VMEM_BYTES
+    for block_bytes in (_MIMO_BLOCK_BYTES, budget // 8, budget // 5, budget // 2):
+        g = rpa.seq_group_size(case, window, page, 1, bkv, bkv, block_bytes)
+        assert g == 1 or 2 * g * block_bytes <= budget
+        assert g >= 1 and (g == rpa._DECODE_SEQ_GROUP or 4 * g * block_bytes > budget)
