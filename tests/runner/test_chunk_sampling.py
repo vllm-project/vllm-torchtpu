@@ -270,6 +270,21 @@ def _two_request_verify_md(drafts: tuple[int, int]):
     )
 
 
+def _verify(runner, logits, md, start, end, *, all_greedy=False):
+    return runner._sample_spec_verify_chunk(
+        logits,
+        md,
+        None,
+        SimpleNamespace(scheduled_spec_decode_tokens={}),
+        start,
+        end,
+        all_greedy,
+        torch.Generator().manual_seed(0),
+        False,
+        {},
+    )
+
+
 def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
     """Probabilistic DSpark drafting: each verify chunk hands its own
     requests to the drafter's gather_draft_probs, and the q it returns is the
@@ -313,22 +328,8 @@ def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
     drafter.gather_draft_probs = gather_draft_probs
     runner.drafter = drafter
 
-    def verify(logits, md, start, end):
-        return runner._sample_spec_verify_chunk(
-            logits,
-            md,
-            None,
-            SimpleNamespace(scheduled_spec_decode_tokens={}),
-            start,
-            end,
-            False,
-            torch.Generator().manual_seed(0),
-            False,
-            {},
-        )
-
-    out0 = verify(logits0, _two_request_verify_md((30, 31)), 0, 2)
-    out1 = verify(logits1, _verify_md([32]), 2, 3)
+    out0 = _verify(runner, logits0, _two_request_verify_md((30, 31)), 0, 2)
+    out1 = _verify(runner, logits1, _verify_md([32]), 2, 3)
 
     assert gathers == [(["r0", "r1"], [1, 1], 4), (["r2"], [1], 4)]
     calls = runner.rejection_sampler.call_args_list
@@ -340,9 +341,33 @@ def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
 
     # The same chunk verified as one-hot (no q) rejects r0's draft.
     drafter.probabilistic = False
-    out0 = verify(logits0, _two_request_verify_md((30, 31)), 0, 2)
+    out0 = _verify(runner, logits0, _two_request_verify_md((30, 31)), 0, 2)
     assert calls[-1].kwargs["draft_probs"] is None
     assert out0[:2].tolist() == [[40, -1], [31, 51]]
+
+
+def test_all_greedy_spec_verify_chunk_gathers_no_draft_probs() -> None:
+    """A step whose batch is all greedy after a probabilistic draft step (its
+    sampled requests finished) verifies as one-hot, so it gathers no q."""
+    runner = _runner(all_greedy=True, spec_k=1)
+    runner.input_batch.req_ids = ["r0", "r1"]
+    sampler = runner.rejection_sampler
+    runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+    runner.rejection_sampler.synthetic_mode = False
+    drafter = object.__new__(DSparkProposer)
+    drafter.probabilistic = True
+    drafter.gather_draft_probs = MagicMock(return_value=torch.zeros(4, 128))
+    runner.drafter = drafter
+    logits = torch.full((4, 128), -20.0)
+    logits[0, 30] = logits[1, 50] = logits[2, 31] = logits[3, 51] = 10.0
+
+    out = _verify(
+        runner, logits, _two_request_verify_md((30, 31)), 0, 2, all_greedy=True
+    )
+
+    drafter.gather_draft_probs.assert_not_called()
+    assert runner.rejection_sampler.call_args.kwargs["draft_probs"] is None
+    assert out[:2].tolist() == [[30, 50], [31, 51]]
 
 
 # Per-chunk processor hooks (``chunk_processors``).

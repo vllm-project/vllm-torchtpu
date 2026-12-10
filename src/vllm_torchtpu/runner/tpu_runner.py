@@ -5991,7 +5991,7 @@ class TPUModelRunner(GPUModelRunner):
                 device=logits.device,
                 generator=sampling_generator,
             )
-        temperatures = top_k = top_p = recover_u = None
+        temperatures = top_k = top_p = recover_u = draft_probs = None
         topk_candidates = 0
         apply_topk_topp = True
         if do_sampling:
@@ -6004,6 +6004,9 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = torch.rand_like(
                 target_logits, dtype=torch.float32, generator=sampling_generator
             )
+            # Greedy verification ignores q, so an all-greedy chunk after a
+            # probabilistic draft step skips the upload and full-vocab gather.
+            draft_probs = self._gather_spec_draft_probs(md, cur_start_idx, cur_end_idx)
         next_tokens = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -6021,7 +6024,7 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates=topk_candidates,
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
-            draft_probs=self._gather_spec_draft_probs(md, cur_start_idx, cur_end_idx),
+            draft_probs=draft_probs,
         )
         for proc in processors:
             proc.finish(next_tokens)
