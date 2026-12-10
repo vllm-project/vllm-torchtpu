@@ -62,14 +62,12 @@ KVLayout = config.KVLayout
 DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 DCP_AXIS_NAME = "dcp"
-# Packed decode body options (TPU_STREAMIDX_DECODE_PACK). interior_skip: blocks
-# every row sees whole skip the valid/causal mask (it would select everything).
-# buffer_count: KV ring depth of a packed pass (at least); the packed body is
-# short enough that a deeper lookahead still pays (−3…−4.5 % at 47k–67k keys
-# per rank, bkvp 32, v7x).
+# Packed decode body options (TPU_STREAMIDX_DECODE_PACK). buffer_count: KV ring
+# depth of a packed pass (at least); the packed body is short enough that a
+# deeper lookahead still pays (−3…−4.5 % at 47k–67k keys per rank, bkvp 32, v7x).
 # tail_min_keys: the fewest keys a half block may hold for a request's last block
 # to be scored as one (0: every block whole).
-_DECODE_PACK_OPTS = {"interior_skip": True, "buffer_count": 6, "tail_min_keys": 4096}
+_DECODE_PACK_OPTS = {"buffer_count": 6, "tail_min_keys": 4096}
 # Score blocks of the packed body's manual ring (TPU_STREAMIDX_DECODE_RING):
 # step i fills one while step i - 1's is copied out and step i - 2's lands.
 _DECODE_RING_SCORE_SLOTS = 3
@@ -681,10 +679,7 @@ def kernel(
         """
         if p_id is None:
             p_id = pl.program_id(0)
-        batch_start_seq_idx = seq_tile(p_id)
-        bq_idx = bq_block(p_id)
         bkv_idx = bkv_block(p_id)
-        cp_rank = cp_rank_ref[0]
         tiles_half = num_lane_tiles_bkv // 2
         rows8 = 2 * bq_sz
 
@@ -710,12 +705,6 @@ def kernel(
                 w2_ref[pl.ds(r, 1), :] = w[r // 2 : r // 2 + 1, :]
 
         rows = seq_along_lane_block_rows(bkv_vmem)
-        seq_len = seq_lens_ref[batch_start_seq_idx]
-        kv_len = seq_len >> shift_comp
-        q_s = cu_q_lens_ref[batch_start_seq_idx]
-        q_l = cu_q_lens_ref[batch_start_seq_idx + 1] - q_s
-        block_start = bq_idx * bq_sz + jnp.maximum(0, start_end_seq_idx_ref[2] - q_s)
-        pos0 = seq_len - q_l + block_start
         scores_rows = scores_vmem.reshape(bq_sz * num_sublanes_bkv, 128)
 
         def head_sum(th):
@@ -746,18 +735,6 @@ def kernel(
             )
             return acc * scale2
 
-        def masked(acc, th):
-            row = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
-            k_local = (
-                bkv_idx * bkv_sz
-                + lax.broadcasted_iota(jnp.int32, acc.shape, 1)
-                + jnp.where((row & 1) == 1, th * 128, 0)
-            )
-            k_span = cp_local_to_global(k_local, cp_rank, cp_size, interleave_c)
-            q_pos = pos0 + (row >> 1)
-            mask = jnp.logical_and(k_span < kv_len, k_span <= (q_pos >> shift_comp))
-            return jnp.where(mask, acc, -jnp.inf)
-
         def store(score_rows, vals, th):
             # Row 2t + s of lane tile j -> score row (2t + s) * th + j.
             for jj in range(th):
@@ -765,40 +742,25 @@ def kernel(
                     vals[:, jj * 128 : (jj + 1) * 128], jnp.int32
                 )
 
+        # Positions a row cannot see (past its sequence, or causally after its
+        # token) are stored unmasked: the SparseCore top-k reads each score row
+        # only up to its `row_lengths` entry, which is exactly that bound
+        # (`_effective_row_lengths`), so a mask would change no word it reads.
         def full_step():
             acc = head_sum(tiles_half)
             if before_store is not None:
                 before_store()
-            if _DECODE_PACK_OPTS["interior_skip"]:
-                # Every key of a block before the last one a row can see is
-                # visible to all rows: the mask would select `acc` everywhere.
-                last_key = cp_local_to_global(
-                    (bkv_idx + 1) * bkv_sz - 1, cp_rank, cp_size, interleave_c
-                )
-                interior = jnp.logical_and(
-                    last_key < kv_len, last_key <= (pos0 >> shift_comp)
-                )
-
-                @pl.when(interior)
-                def _():
-                    store(scores_rows, acc, tiles_half)
-
-                @pl.when(jnp.logical_not(interior))
-                def _():
-                    store(scores_rows, masked(acc, tiles_half), tiles_half)
-
-            else:
-                store(scores_rows, masked(acc, tiles_half), tiles_half)
+            store(scores_rows, acc, tiles_half)
 
         if scores_half is None:
             full_step()
             return
 
         def half_step():
-            # The block's first half, as if it were the whole block (never an
-            # interior one), at half the token pitch.
+            # The block's first half, as if it were the whole block, at half the
+            # token pitch.
             th = tiles_half // 2
-            vals = masked(head_sum(th), th)
+            vals = head_sum(th)
             if before_store is not None:
                 before_store()
             store(scores_half.reshape(bq_sz * 2 * th, 128), vals, th)

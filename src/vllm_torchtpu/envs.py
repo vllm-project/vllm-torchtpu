@@ -2374,9 +2374,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MTP -- with the packed body: the query block goes to the MXU as a
     # block-diagonal [8H, 2D] matrix against the KV block's two halves stacked
     # on the contraction, so each head's scores fill whole f32 tiles (half the
-    # head-reduction vector ops, no odd-head relayout), interior KV blocks skip
-    # the mask, scores leave by strided stores, and the KV block is gathered
-    # page-major (one contiguous copy per page) with a 6-deep ring.
+    # head-reduction vector ops, no odd-head relayout), positions past a row's
+    # top-k row length stay unmasked, scores leave by strided stores, and the
+    # KV block is gathered page-major (one contiguous copy per page) with a
+    # 6-deep ring.
     # Bit-identical indices and scores. SEQ_ALONG_LANE index cache only; other
     # passes are unchanged. Pairs with TPU_STREAMIDX_SMALL_BUCKET_BKVP=32
     # (GLM-5.2 DCP8, 9k-67k keys per rank: -10...-48 % per call).
