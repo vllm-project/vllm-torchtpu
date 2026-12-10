@@ -522,6 +522,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_PROGRAM_32: str = ""
     VLLM_TPU_W0_MIN_LIVE_32: int = 8
     VLLM_TPU_W0_OPERAND_GUARD: int = 0
+    VLLM_TPU_W0_LPT_SHARDS: int = 0
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3498,6 +3499,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # digest of them with the other ranks; a mismatch leaves the step to stock
     # on every rank (counted; W0 stays on). 0: off.
     "VLLM_TPU_W0_OPERAND_GUARD": env_int("VLLM_TPU_W0_OPERAND_GUARD", 0),
+    # q38 W0: before a step the program takes, swap whole requests of the batch
+    # so their contexts balance over this many contiguous shards of the
+    # program's request slots (the program's index parts: 2 at decode TP8
+    # DCP4; runner/w0_order.py). 0: off, the batch order as it stands.
+    "VLLM_TPU_W0_LPT_SHARDS": env_int("VLLM_TPU_W0_LPT_SHARDS", 0),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

@@ -1244,7 +1244,8 @@ class RingCounts:
     a tile's open slots (sum, largest a step) and tiles whose guard was taken;
     steps with more than 3 taken tile guards; F runs, the requests they folded
     and the steps W0 left to stock with nothing to fold; of those F runs, the
-    ones before the other program's step (``DualW0``) and their requests; ring
+    ones on steps the other program of a ``DualW0`` was picked for and their
+    requests; ring
     steps whose read-offset update did not take the ring (each a lost depth)."""
 
     steps: int = 0
@@ -1282,9 +1283,9 @@ class RingCounts:
             f"{self.past_open / per:.4f} largest {self.past_open_max} (note 1: a "
             f"mean above 0.5 goes to the lead); taken tile guards {self.tiles_taken}, "
             f"steps with more than 3 {self.steps_over3}; F runs {self.f_runs} "
-            f"({self.f_rows} requests folded; before the other program's steps "
-            f"{self.other_runs} runs, {self.other_rows} requests), stock steps with "
-            f"no ring to fold {self.stock_clean}; range check (P8) rows outside [c, 4c] "
+            f"({self.f_rows} requests folded; on steps the other program was picked "
+            f"for {self.other_runs} runs, {self.other_rows} requests), stock steps "
+            f"with no ring to fold {self.stock_clean}; range check (P8) rows outside [c, 4c] "
             f"{'unread' if viol is None else viol}; ring updates missed "
             f"{self.update_missed}"
         )
@@ -1561,6 +1562,8 @@ class ReportState:
     summary_cpu: Any = None
     # Why every rank left the flagged step to stock with W0 kept on.
     declined: str | None = None
+    # The served step's (live requests, largest context), None for another.
+    live: tuple | None = None
 
     def start_copy(self) -> None:
         if self.summary is not None:
@@ -1575,7 +1578,7 @@ class ReportState:
         faults, lines = {}, []
         if self.summary_cpu is not None:
             rows = np.asarray(self.summary_cpu).reshape(-1, SUMMARY_LANES)
-            faults, lines = self.w0.summary_faults(self.seq, rows)
+            faults, lines = self.w0.summary_faults(self.seq, rows, live=self.live)
         for line in lines:
             logger.warning("q38 W0 %s", line)
         return W0Report(
@@ -1703,6 +1706,13 @@ class W0:
     # check, on rank 0's first serving report.
     capacity_desc: tuple | None = None
     capacity_sent: bool = False
+    # The last served step's (live requests, largest context) for rank 0's
+    # report (``take_report``), None after any other step.
+    summary_live: tuple | None = None
+    # ``VLLM_TPU_W0_LPT_SHARDS``: the request shards an eligible step's batch
+    # is balanced over and the leg's counts (``w0_order.OrderCounts``); None
+    # leaves the batch order as it stands.
+    order: Any = None
     # The fewest live requests of a step W0 takes (``VLLM_TPU_W0_MIN_LIVE``).
     min_live: int = _MAX_REQS // 2 + 1
     # The spare-rows GDN ring (set at bind; ``spec.gdn_ring``): the ring's rule,
@@ -1811,6 +1821,18 @@ class W0:
             self.min_live = (min_live or min_live_of)()
         except ValueError as e:
             why.append(str(e))
+        parts = int(envs.VLLM_TPU_W0_LPT_SHARDS)
+        if parts:
+            slots = self._slots(runner)
+            if parts < 2 or slots % parts:
+                why.append(
+                    f"VLLM_TPU_W0_LPT_SHARDS={parts}: not 2 or more shards that "
+                    f"divide the program's {slots} request slots"
+                )
+            else:
+                from vllm_torchtpu.runner import w0_order
+
+                self.order = w0_order.OrderCounts(parts)
         if why:
             msg = f"{ENV}={envs.VLLM_TPU_W0!r} set but W0 cannot arm: {'; '.join(why)}"
             if self.schedule.strict:
@@ -2033,6 +2055,7 @@ class W0:
         self.watch.timeout_lane = program.timeout_lane
         self.watch.marker = program.marker
         self.watch.fill_over = program.fill_over
+        self.watch.span_clamp = getattr(program, "span_clamp", None)
         self.capacity_check = program.capacity
         from vllm_torchtpu.runner.w0_program import (
             check_live_tables,
@@ -2287,6 +2310,13 @@ class W0:
                 if program.fill_over is None
                 else f"meta row 0 lane {program.fill_over[0]} bits "
                 f"{program.fill_over[1]}"
+            )
+            + "; span-clamp lane "
+            + (
+                "none"
+                if self.watch.span_clamp is None
+                else f"meta row 0 lane {self.watch.span_clamp} (counted and logged, "
+                "not refused)"
             ),
             self.min_live,
             binding.requests,
@@ -2839,6 +2869,8 @@ class W0:
             runner._w0_e_bucket = (rows, rows // (self.k + 1))
         if flag is not None:
             self.last = (flag[1], False)
+        if self.order is not None and runner._w0_e_step and phase == "serving":
+            req_ids, ctx = self._balance_order(runner, num_reqs, ctx)
         ring = None
         if self.ring is not None and kind == "E":
             # P3 on the step's final row order (decide runs after the batch's
@@ -2852,6 +2884,28 @@ class W0:
         self.pending = Pending(
             kind, reason, num_reqs, phase, ctx, tuple(req_ids), flag=flag, ring=ring
         )
+
+    def _balance_order(self, runner, num_reqs: int, ctx: list) -> tuple:
+        """``VLLM_TPU_W0_LPT_SHARDS``: the batch's requests swapped whole
+        (``InputBatch.swap_states``, as the runner's own reorder before this
+        point) so their contexts balance over the program's request shards
+        (``w0_order.balance``); the step's request ids and contexts in the
+        order the step runs. Every rank computes the same swaps from the same
+        batch."""
+        from vllm_torchtpu.runner import w0_order
+
+        t0 = time.perf_counter_ns()
+        slots, parts = self._slots(runner), self.order.parts
+        before = w0_order.shard_loads(ctx, slots, parts)
+        swaps = w0_order.balance(ctx, slots, parts)
+        batch = runner.input_batch
+        for i, j in swaps:
+            batch.swap_states(i, j)
+        if swaps:
+            ctx = [int(c) for c in batch.num_computed_tokens_cpu[:num_reqs]]
+        after = w0_order.shard_loads(ctx, slots, parts)
+        self.order.add(before, after, len(swaps), time.perf_counter_ns() - t0)
+        return batch.req_ids[:num_reqs], ctx
 
     # The spare-rows ring (addendum 2b P3 / P6 / P7 / P8) -------------------------
 
@@ -3281,6 +3335,7 @@ class W0:
             rec.after_dispatch()
         self.served += 1
         self.summary = outs[-1]
+        self.summary_live = (d.num_reqs, max(d.ctx[: d.num_reqs], default=0))
         self._count(d.phase, "served")
         return True, (outs[0], outs[1])
 
@@ -3343,6 +3398,7 @@ class W0:
         seq, ran = self.last
         summary, self.summary = self.summary, None
         declined, self.declined = self.declined, None
+        live, self.summary_live = self.summary_live, None
         self.last = (None, False)
         if _rank(self.tp) > 0 or not runner.__dict__.get("warmup_done", False):
             return None
@@ -3352,19 +3408,54 @@ class W0:
             if self.capacity_desc is not None:
                 cap = {self.slots or _MAX_REQS: self.capacity_desc}
         return ReportState(
-            self, seq, ran, self.armed_state(), summary, cap, declined=declined
+            self,
+            seq,
+            ran,
+            self.armed_state(),
+            summary,
+            cap,
+            declined=declined,
+            live=live,
         )
 
-    def summary_faults(self, seq, rows: np.ndarray) -> tuple[dict, list]:
+    def summary_faults(
+        self, seq, rows: np.ndarray, live: tuple | None = None
+    ) -> tuple[dict, list]:
         """Rank 0's reading of a served step's gathered summary, the watch's
         rules over each rank's row (Flash Ruling 211 L978): {program rank:
         class} and the lines to log. The liveness reads the marker lane where
         the program declares one; a row with no judged live row ("inputs
         invalid") is read for the timeout, cap, fill-over and marker lanes
-        only. Lane 10 alone refuses nothing."""
+        only. Lane 10 alone refuses nothing, nor does the span-clamp lane: a
+        step where any rank's is not 0 is counted and logged with every rank's
+        count and the step's request slots (``live``: its live requests and
+        largest context)."""
         w = self.watch
         faults, lines = {}, []
         seen = set()
+        if w.span_clamp is not None and len(rows):
+            by_rank = {
+                (self.summary_order[m] if m < len(self.summary_order) else m): int(
+                    row[w.span_clamp]
+                )
+                for m, row in enumerate(rows)
+            }
+            clamped = sum(by_rank.values())
+            if clamped:
+                w.add_span_clamp(clamped)
+                slots = self.slots or _MAX_REQS
+                reqs = (
+                    "live requests not recorded"
+                    if live is None
+                    else f"{live[0]} live of {slots} request slots, largest context "
+                    f"{live[1]}"
+                )
+                lines.append(
+                    f"SPAN CLAMP served step {seq}: {clamped} requests x QSA layers "
+                    f"had landed slots past the span table (those slots left out), "
+                    f"by rank {dict(sorted(by_rank.items()))} (meta row 0 lane "
+                    f"{w.span_clamp}); {reqs}; counted, not refused"
+                )
         for m, row in enumerate(rows):
             rank = self.summary_order[m] if m < len(self.summary_order) else m
             words, invalid = row[:8], bool(row[S_INVALID])
@@ -5191,6 +5282,20 @@ class W0:
             f", {self.label} program" if self.label else "",
             self.watch.inputs_line(),
         )
+        if self.watch.span_clamp is not None:
+            logger.info(
+                "q38 W0 SPAN CLAMP (%s%s): %s",
+                when,
+                f", {self.label} program" if self.label else "",
+                self.watch.span_clamp_line(),
+            )
+        if self.order is not None:
+            logger.info(
+                "q38 W0 BATCH ORDER (%s%s): %s",
+                when,
+                f", {self.label} program" if self.label else "",
+                self.order.line(),
+            )
         if self.ring_counts is not None:
             viol = None
             with contextlib.suppress(Exception):

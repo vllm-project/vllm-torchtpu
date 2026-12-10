@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: Apache-2.0
+"""q38 W0 with the combined part-0 keys: the span-clamp lane (ex.meta row 0
+lane 7, ``span_clamp_lane`` v1) parsed from the sidecar, counted and logged on
+served and shadow steps and never refused (runner/w0_program.py,
+runner/w0_check.py, runner/w0_step.py); the context-balanced batch order over
+the program's request shards (``VLLM_TPU_W0_LPT_SHARDS``, runner/w0_order.py);
+and a ``DualW0`` whose 64-slot program holds the spare-rows GDN ring folding
+its rings before a step the 32-slot program is picked for. Each check carries
+a control that must read the other way."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from tests.runner.test_w0_dual import _dual, _step
+from tests.runner.test_w0_serve import MESH_ORDER, WORLD, _row, _so, _w0
+from vllm_torchtpu.runner import w0_check, w0_order, w0_step
+from vllm_torchtpu.runner import w0_program as wp
+
+CLAMP_FORM = {
+    "form": "span_clamp_lane",
+    "lane": 7,
+    "version": 1,
+    "meaning": "requests whose landed slots passed the QSA span table's capacity",
+}
+
+# The span-clamp lane ---------------------------------------------------------------
+
+
+def test_sidecar_span_clamp_lane_parsed_and_declared():
+    """The combined keys' meta caps (dropped, timeout, marker, fill-over and
+    span-clamp lanes) parse; lane 7 is a declared lane its writer must hold.
+    Controls: version 2, two span-clamp lanes, and the form unknown to a
+    reader without it refuse by name."""
+    caps = [
+        {"form": "dropped_lane", "lane": 3},
+        {"form": "timeout_lane", "lane": 4},
+        {"form": "marker_lane", "lane": 5, "value": 1447833687},
+        {"form": "fill_over_lane", "lane": 6, "bits": {"requests": 1}},
+        CLAMP_FORM,
+    ]
+    assert wp.span_clamp_of(caps) == 7
+    assert wp.span_clamp_of(caps[:4]) is None
+    # The lane forms are not cap forms: the cap test is the dropped lane's.
+    assert wp.cap_refusal_of(caps).dropped_lane == 3
+    prog = SimpleNamespace(span_clamp=7, side={})
+    assert ("ex.meta", 7, "the span-clamp lane") in wp.declared_lanes(prog)
+    assert wp.lanes_unwritten(prog, []) == [
+        "the span-clamp lane (ex.meta lane 7): no writer named"
+    ]
+    with pytest.raises(wp.W0ProgramError, match="version 2"):
+        wp.span_clamp_of([{**CLAMP_FORM, "version": 2}])
+    with pytest.raises(wp.W0ProgramError, match="2 span-clamp lanes"):
+        wp.span_clamp_of([CLAMP_FORM, {**CLAMP_FORM, "lane": 8}])
+    with pytest.raises(wp.W0ProgramError, match="is not known"):
+        wp.span_clamp_of([{"form": "span_clamp_lanes", "lane": 7}])
+
+
+def _clamp_w0():
+    w = _w0(0)
+    w.watch.span_clamp = 7
+    w.slots = 64
+    return w
+
+
+def test_served_summary_counts_a_clamp_and_refuses_nothing():
+    """A served step whose rank 5 reads lane 7 = 3 and rank 2 = 1: no fault,
+    one SPAN CLAMP line with the count by rank and the step's request slots,
+    and the leg's counts. Control: the same rows with lane 7 at 0 log and
+    count nothing; a program stating no span-clamp lane reads none."""
+    w = _clamp_w0()
+    off = w.plant_off
+    sets = {5: [(7, 3)], 2: [(7, 1)]}
+    rows = torch.stack(
+        [_row(MESH_ORDER[m], 160, off, sets.get(MESH_ORDER[m], ())) for m in range(WORLD)]
+    ).numpy()
+    faults, lines = w.summary_faults(9, rows, live=(40, 121892))
+    assert faults == {}
+    (line,) = [x for x in lines if x.startswith("SPAN CLAMP")]
+    assert "served step 9: 4 requests x QSA layers" in line
+    assert "2: 1" in line and "5: 3" in line
+    assert "40 live of 64 request slots, largest context 121892" in line
+    assert "not refused" in line
+    assert (w.watch.span_clamp_steps, w.watch.span_clamp_total) == (1, 4)
+    assert w.watch.span_clamp_max == 4
+    assert "steps with clamped QSA spans 1 of 1 read, clamps 4" in (
+        w.watch.span_clamp_line()
+    )
+    clean = torch.stack([_row(MESH_ORDER[m], 160, off) for m in range(WORLD)]).numpy()
+    faults, lines = w.summary_faults(10, clean, live=(40, 1))
+    assert faults == {} and not [x for x in lines if "SPAN CLAMP" in x]
+    assert w.watch.span_clamp_steps == 1
+    plain = _w0(0)
+    faults, lines = plain.summary_faults(11, rows, live=(40, 1))
+    assert faults == {} and not [x for x in lines if "SPAN CLAMP" in x]
+    assert plain.watch.span_clamp_steps == 0
+    assert plain.watch.span_clamp_line() == "the program states no span-clamp lane"
+
+
+def test_served_step_report_carries_its_live_requests():
+    """Through a 64-slot served step and rank 0's report: the step's live
+    requests and largest context ride the report, and its summary's lane 7
+    is counted when the report is read. Control: the next unserved step's
+    report carries none."""
+    d = _dual()
+    big = d.big
+    big.watch.span_clamp = 7
+    row = torch.zeros(1, w0_step.SUMMARY_LANES, dtype=torch.int32)
+    row[0, 0], row[0, 1], row[0, 5], row[0, 7] = 10, 100, 1447833687, 6
+    big._step = lambda *a, **k: ("m", "s", "x", "sel", row)
+    hit, _, rep = _step(d, 40, ("serve", 1, 64))
+    assert hit and rep.live == (40, 100)
+    w0rep = rep.finish()
+    assert w0rep.faults == {} and any("SPAN CLAMP served step 1: 6" in x for x in w0rep.lines)
+    assert big.watch.span_clamp_steps == 1
+    _, _, rep = _step(d, 40, None)
+    assert rep.live is None
+
+
+def test_shadow_drain_counts_a_clamp_without_disarming():
+    """A shadow step's meta words with lane 7 = 2: the META line names the
+    lane, a SPAN CLAMP line follows, nothing is seen that disarms. Control:
+    lane 7 at 0 appends the lane and counts nothing."""
+    w = w0_check.StepWatch(span_clamp=7)
+    meta = np.zeros(128, np.int32)
+    meta[0], meta[1], meta[7] = 10, 100, 2
+    w.pending.append((1, "serving", ("a", "b"), 4, meta, None))
+    lines = w.drain(lambda t: t)
+    assert "span-clamp lane 7 = 2" in lines[0]
+    assert any(x.startswith("SPAN CLAMP serving step 1: meta[7] = 2") for x in lines)
+    assert w.seen is None and w.span_clamp_steps == 1
+    w2 = w0_check.StepWatch(span_clamp=7)
+    meta[7] = 0
+    w2.pending.append((2, "serving", ("a",), 4, meta, None))
+    lines = w2.drain(lambda t: t)
+    assert "span-clamp lane 7 = 0" in lines[0] and len(lines) == 1
+    assert w2.span_clamp_steps == 0
+
+
+# The balanced batch order ----------------------------------------------------------
+
+
+def test_shard_counts_follow_slot_position():
+    """Shards are the program's slots split by position (index_bounds): 40
+    live requests in 64 slots and 2 shards are 32 and 8. Control: slots that
+    do not split refuse."""
+    assert w0_order.shard_counts(40, 64, 2) == [32, 8]
+    assert w0_order.shard_counts(64, 64, 2) == [32, 32]
+    assert w0_order.shard_counts(20, 32, 2) == [16, 4]
+    assert w0_order.shard_counts(10, 32, 2) == [10, 0]
+    with pytest.raises(ValueError):
+        w0_order.shard_counts(10, 64, 3)
+
+
+def _no_improving_swap(w, slots, parts):
+    """Whether no single swap between the heaviest and lightest occupied
+    shards moves their loads nearer each other."""
+    counts = w0_order.shard_counts(len(w), slots, parts)
+    starts = np.cumsum([0, *counts])
+    shards = [w[starts[p] : starts[p + 1]] for p in range(parts) if counts[p]]
+    if len(shards) < 2:
+        return True
+    loads = [int(np.sum(s)) for s in shards]
+    hi, lo = shards[int(np.argmax(loads))], shards[int(np.argmin(loads))]
+    gap = max(loads) - min(loads)
+    delta = np.subtract.outer(np.asarray(hi), np.asarray(lo))
+    return not np.any((delta > 0) & (delta < gap))
+
+
+class _Batch:
+    """The input batch's request order: ids, contexts and each request's
+    rows (4 a request) as swap_states moves them."""
+
+    def __init__(self, ctx):
+        n = len(ctx)
+        self.num_reqs = n
+        self.req_ids = [f"q{i}" for i in range(n)]
+        self.num_computed_tokens_cpu = np.asarray(ctx, np.int64)
+        self.rows = np.arange(4 * n).reshape(n, 4)
+        self.swaps = []
+
+    def swap_states(self, i, j):
+        self.swaps.append((i, j))
+        self.req_ids[i], self.req_ids[j] = self.req_ids[j], self.req_ids[i]
+        c = self.num_computed_tokens_cpu
+        c[i], c[j] = c[j], c[i]
+        self.rows[[i, j]] = self.rows[[j, i]]
+
+
+def test_balance_moves_whole_requests_across_shards_only():
+    """64 requests, the long ones in shard 0: the swaps cross shards, every
+    request's rows stay together and its own, requests not swapped keep their
+    slots, each shard keeps 32 requests, the busiest shard's contexts drop to
+    within one request of half and no improving swap remains. Control: the
+    order as given leaves shard 0 holding all the long contexts."""
+    rng = np.random.default_rng(3)
+    ctx = np.concatenate([rng.integers(90_000, 150_000, 32), rng.integers(500, 4_000, 32)])
+    before = w0_order.shard_loads(ctx, 64, 2)
+    assert before[0] > 20 * before[1]
+    swaps = w0_order.balance(ctx, 64, 2)
+    b = _Batch(ctx)
+    for i, j in swaps:
+        assert i < 32 <= j
+        b.swap_states(i, j)
+    moved = {k for s in swaps for k in s}
+    for k in range(64):
+        rid = int(b.req_ids[k][1:])
+        assert list(b.rows[k]) == [4 * rid + t for t in range(4)]
+        if k not in moved:
+            assert rid == k
+    after = w0_order.shard_loads(b.num_computed_tokens_cpu, 64, 2)
+    assert sum(after) == sum(before)
+    assert max(after) - sum(after) / 2 <= ctx.max()
+    assert _no_improving_swap(b.num_computed_tokens_cpu, 64, 2)
+    # Balanced already: no swap.
+    assert w0_order.balance(b.num_computed_tokens_cpu, 64, 2) == []
+
+
+def test_balance_partial_shards_and_random_batches():
+    """40 live in 64 slots (shards of 32 and 8): the long requests go to the
+    8-request shard until no swap helps; random batches of every size end
+    with no improving swap and the busiest shard no heavier. Control: one
+    occupied shard (12 live of 32 slots in 2 shards) swaps nothing."""
+    rng = np.random.default_rng(7)
+    for _ in range(200):
+        slots = int(rng.choice([32, 64]))
+        parts = int(rng.choice([2, 4]))
+        n = int(rng.integers(1, slots + 1))
+        ctx = rng.integers(100, 160_000, n)
+        before = max(w0_order.shard_loads(ctx, slots, parts))
+        b = _Batch(ctx)
+        for i, j in w0_order.balance(ctx, slots, parts):
+            b.swap_states(i, j)
+        assert max(w0_order.shard_loads(b.num_computed_tokens_cpu, slots, parts)) <= before
+        if parts == 2:
+            assert _no_improving_swap(b.num_computed_tokens_cpu, slots, parts)
+        assert sorted(b.req_ids) == sorted(f"q{i}" for i in range(n))
+    ctx = np.asarray([100] * 32 + [100_000] * 8)
+    b = _Batch(ctx)
+    for i, j in w0_order.balance(ctx, 64, 2):
+        b.swap_states(i, j)
+    loads = w0_order.shard_loads(b.num_computed_tokens_cpu, 64, 2)
+    assert loads == [28 * 100 + 4 * 100_000, 4 * 100 + 4 * 100_000]
+    assert w0_order.balance(rng.integers(1, 10**5, 12), 32, 2) == []
+
+
+def _order_runner(ctx):
+    return SimpleNamespace(
+        input_batch=_Batch(ctx),
+        supports_mm_inputs=False,
+        max_num_tokens=256,
+        max_num_reqs=64,
+        _dp_target_bucket=None,
+        _w0_e_step=False,
+        warmup_done=True,
+    )
+
+
+def test_decide_balances_a_flagged_step_and_counts_it():
+    """VLLM_TPU_W0_LPT_SHARDS=2: a flagged 48-live step's batch is swapped
+    before the step's request ids and contexts are taken, which follow the
+    batch's new order; the leg's counts read one step reordered. Controls:
+    an unflagged step (stock's) and a W0 without the knob leave the batch
+    order as it stands."""
+    ctx = [120_000 - 1000 * i for i in range(32)] + [2_000] * 16
+    w = _w0(0)
+    w.slots = 64
+    w.order = w0_order.OrderCounts(2)
+    so = _so(ctx)
+    so.w0 = ("serve", 1, 64)
+    runner = _order_runner(ctx)
+    w.decide(runner, so, 1)
+    b = runner.input_batch
+    assert runner._w0_e_step and b.swaps
+    assert w.pending.req_ids == tuple(b.req_ids[:48])
+    assert w.pending.ctx == [int(c) for c in b.num_computed_tokens_cpu[:48]]
+    loads = w0_order.shard_loads(b.num_computed_tokens_cpu, 64, 2)
+    assert max(loads) < max(w0_order.shard_loads(ctx, 64, 2))
+    assert w.order.steps == 1 and w.order.reordered == 1
+    assert w.order.swaps == len(b.swaps)
+    assert "steps balanced 1, reordered 1" in w.order.line()
+    so2 = _so(ctx)
+    so2.w0 = None
+    runner2 = _order_runner(ctx)
+    w.decide(runner2, so2, 1)
+    assert not runner2.input_batch.swaps and w.order.steps == 1
+    plain = _w0(0)
+    plain.slots = 64
+    runner3 = _order_runner(ctx)
+    plain.decide(runner3, so, 1)
+    assert runner3._w0_e_step and not runner3.input_batch.swaps
+    assert plain.pending.req_ids == tuple(f"q{i}" for i in range(48))
+
+
+# The dual programs with the ring ---------------------------------------------------
+
+
+def test_dual_ring_program_folds_before_the_other_programs_step():
+    """The 64-slot program holds the ring: a step the 32-slot program is
+    picked for (flagged, or stock's by live count) first has the ring
+    program's counters kept and its rings folded, counted as the other
+    program's; a step the ring program serves folds nothing outside its own
+    path. Control: a dual whose programs hold no ring folds nothing."""
+    d = _dual()
+    calls = []
+    big = d.big
+    big.fold_op = object()
+    big._fold_before_stock = lambda runner, other=False: calls.append(("fold", other))
+    big._ring_keep = lambda runner: calls.append("keep")
+    big.ring = object()
+    hit, _, _ = _step(d, 24, ("serve", 1, 32))
+    assert hit and calls == ["keep", ("fold", True)]
+    calls.clear()
+    hit, _, _ = _step(d, 6, None)
+    assert not hit and calls == ["keep", ("fold", True)]
+    calls.clear()
+    big.ring = None
+    hit, _, _ = _step(d, 40, ("serve", 2, 64))
+    assert hit and calls == []
+    plain = _dual()
+    hit, _, _ = _step(plain, 24, ("serve", 1, 32))
+    assert hit and plain.big.fold_op is None and plain.small.fold_op is None
+
+
+def test_ring_counts_line_names_the_other_programs_folds():
+    """The RING line reads the F runs on steps the other program was picked
+    for beside all F runs. Control: a fold before stock is not counted
+    there."""
+    c = w0_step.RingCounts()
+    c.f_runs, c.f_rows, c.other_runs, c.other_rows = 5, 40, 3, 30
+    line = c.line(0)
+    assert "F runs 5 (40 requests folded; on steps the other program was picked " in line
+    assert "for 3 runs, 30 requests)" in line
