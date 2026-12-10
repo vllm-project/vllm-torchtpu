@@ -231,9 +231,12 @@ class MonoProgram(Protocol):
     `view` is the adapter's read-only `RunnerView`; `fwd` its per-step
     `ForwardView`. Optional methods (looked up with `getattr`):
     `warmup_session()` (a context manager around warmup),
-    `check_compiled_ir(debug, bucket)`, `attach_draft(drafter)` /
-    `detach_draft()`, `on_warmup_done()` (called once per bind, after the
-    worker finishes its whole warmup).
+    `check_compiled_ir(debug, bucket)`, `attach_draft(drafter)` (after a
+    bind every rank agreed on, before warmup; only with a drafter) /
+    `detach_draft()` (on a bind decline), `on_warmup_done()` (called once per
+    bind, after the worker finishes its whole warmup), `hbm_reserve_bytes(view)`
+    (the HBM its compiled steps and `bind` buffers take, which the KV-cache
+    budget sets aside; 0 without it).
     `decide` may return `None` for a step it doesn't see (no metadata): stock,
     not counted in the step mix.
     """

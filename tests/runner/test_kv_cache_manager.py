@@ -311,6 +311,7 @@ def _build_mock_cpu_runner(
     runner.pcp_manager = None
     runner.lora_slot_write_hbm_bytes.return_value = 0
     runner.pp_handoff_hbm_reserve_bytes.return_value = 0
+    runner.megakernel_hbm_reserve_bytes.return_value = 0
     # Dummy values. post_profile_hbm_reserves reads them to size the
     # routed-experts reserve, which is 0 because capture is off.
     runner.num_tokens_paddings = []
@@ -673,6 +674,29 @@ class TestKVCacheManager:
         )
 
         assert self.runner.kv_cache_manager._available_kv_cache_hbm() == peer
+
+    def test_available_kv_cache_hbm_leaves_room_for_the_megakernel(self, monkeypatch):
+        """The megakernel compiles its steps and allocates its bind buffers at
+        capture_model, after the KV cache is sized: a program that reports N
+        bytes takes N bytes off the KV budget."""
+        budget = utils.HbmBudget(
+            total_limit=0, total_used=0, cap=0, available=7 * utils.GBYTES
+        )
+        monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+        runner = self.runner
+        runner.megakernel_hbm_reserve_bytes = (
+            TPUModelRunner.megakernel_hbm_reserve_bytes.__get__(runner)
+        )
+        runner._megakernel = None
+        assert runner.post_profile_hbm_reserves().megakernel == 0
+        assert runner.kv_cache_manager._available_kv_cache_hbm() == 7 * utils.GBYTES
+        seen = []
+        runner._megakernel = SimpleNamespace(
+            hbm_reserve_bytes=lambda r: seen.append(r) or utils.GBYTES
+        )
+        assert runner.post_profile_hbm_reserves().megakernel == utils.GBYTES
+        assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
+        assert seen == [runner, runner]
 
     @patch(
         "vllm_torchtpu.runner.tpu_runner.PallasAttentionBackend.get_kv_cache_page_size_bytes",

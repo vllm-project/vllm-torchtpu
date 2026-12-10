@@ -61,6 +61,7 @@ def fake_runner(
     return_routed_experts: bool = False,
     megakernel_forward: bool = True,
     model_adapter: Any = None,
+    drafter: Any = None,
     **extra: Any,
 ) -> SimpleNamespace:
     """A CPU runner stand-in; `extra` sets (or overrides) any attribute.
@@ -143,6 +144,7 @@ def fake_runner(
         supports_mm_inputs=bool(supports_mm_inputs),
         megakernel_forward=bool(megakernel_forward),
         model_adapter=model_adapter,
+        drafter=drafter,
         lora_config=lora_config,
         _pp_is_first=True,
         _pp_is_last=True,

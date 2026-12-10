@@ -6987,7 +6987,15 @@ class TPUModelRunner(GPUModelRunner):
                     self.max_num_reqs, self.num_reqs_max_model_len
                 ),
             ),
+            megakernel=self.megakernel_hbm_reserve_bytes(),
         )
+
+    def megakernel_hbm_reserve_bytes(self) -> int:
+        """HBM the megakernel's compiled steps and bind buffers take, which the
+        KV cache budget must leave free; 0 without a megakernel."""
+        if self._megakernel is None:
+            return 0
+        return self._megakernel.hbm_reserve_bytes(self)
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()

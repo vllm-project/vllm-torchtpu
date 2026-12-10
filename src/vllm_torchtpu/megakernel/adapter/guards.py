@@ -17,6 +17,7 @@ config, before `create`. Config and local device facts only: no collective."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from vllm_torchtpu import _OFFLOADING_CONNECTORS
@@ -130,6 +131,12 @@ def detect_parallelism(runner: RunnerProtocol, tp_size: int) -> list[str]:
     return [kind for kind, on in flags if on]
 
 
+# `requires` keys checked at bind instead of before `create`: vLLM can still
+# change them after `load_model` (`update_block_size_for_backend` runs after
+# it returns).
+BIND_REQUIRES = frozenset({"block_size"})
+
+
 def _requires_value(runner: RunnerProtocol, key: str) -> str:
     """The server's value for a `requires` key, as a lowercase string."""
     section, _, attr = REQUIRES_KEYS[key].partition(".")
@@ -144,7 +151,7 @@ def check_spec(
 ) -> EligibilityResult | None:
     """Enforce a spec's declarative fields before `create`: `chips`,
     `tp_sizes`, `collective_domain`, `parallelism`, `features`, then
-    `requires`. Returns the first
+    `requires` (except `BIND_REQUIRES`). Returns the first
     named decline (`None` if all pass). Reads config and local device facts
     only, identical on every rank: no collective."""
     tp_size = view.tp_size
@@ -181,7 +188,17 @@ def check_spec(
     el = check_runner_features(runner, spec.features)
     if el is not None:
         return el
-    for key, want in sorted(spec.requires.items()):
+    return check_requires(
+        runner, {k: v for k, v in spec.requires.items() if k not in BIND_REQUIRES}
+    )
+
+
+def check_requires(
+    runner: RunnerProtocol, requires: Mapping[str, str]
+) -> EligibilityResult | None:
+    """The first `requires` setting the server doesn't match, as a named
+    decline (`None` if all match). Config only: no collective."""
+    for key, want in sorted(requires.items()):
         got = _requires_value(runner, key)
         if got != want.lower():
             msg = (

@@ -48,7 +48,9 @@ from vllm_torchtpu.megakernel.adapter.fingerprint import (
     source_hash,
 )
 from vllm_torchtpu.megakernel.adapter.guards import (
+    BIND_REQUIRES,
     _runner_backbone,
+    check_requires,
     check_runner_features,
     check_spec,
     detect_parallelism,
@@ -284,8 +286,11 @@ class ProgramDriver(StepRouting):
         codes: Sequence[str] = DECLINE_VOTE_CODES,
         backbone: Any = None,
         domain: str = DOMAIN_TP,
+        bind_requires: Mapping[str, str] | None = None,
     ) -> None:
         self.program, self.view = program, view
+        # The spec's `requires` settings checked at bind (`BIND_REQUIRES`).
+        self._bind_requires = dict(bind_requires or {})
         self._domain = domain
         self.tp_rank = tp_rank
         self._display_name = str(getattr(program, "display_name", "") or "megakernel")
@@ -409,6 +414,9 @@ class ProgramDriver(StepRouting):
             codes=codes,
             backbone=_runner_backbone(runner),
             domain=domain,
+            bind_requires={
+                k: v for k, v in plugin.requires.items() if k in BIND_REQUIRES
+            },
         )
 
     @staticmethod
@@ -483,9 +491,11 @@ class ProgramDriver(StepRouting):
             else contextlib.nullcontext()
         )
         with ctx:
-            decline: EligibilityResult | None = None
+            # `cache_config.block_size` is final only now (see `BIND_REQUIRES`).
+            decline = check_requires(runner, self._bind_requires)
             try:
-                self.bind(runner)
+                if decline is None:
+                    self.bind(runner)
             except MegakernelLayoutError as exc:
                 decline = (
                     exc.result
@@ -533,7 +543,26 @@ class ProgramDriver(StepRouting):
                         domain=self._domain,
                     )
                 return
+            # A serving driver gets the drafter (created by `load_model`),
+            # before the warmup runs any step.
+            attach = getattr(self.program, "attach_draft", None)
+            if callable(attach) and runner.drafter is not None:
+                attach(runner.drafter)
             self.warmup(runner)
+
+    def hbm_reserve_bytes(self, runner: Any) -> int:
+        """HBM the program's compiled steps and `bind` buffers take (its
+        optional `hbm_reserve_bytes(view)`, else 0). The runner sizes the KV
+        cache before `bind`, so the KV budget sets these bytes aside."""
+        fn = getattr(self.program, "hbm_reserve_bytes", None)
+        if not callable(fn):
+            return 0
+        n = int(fn(RunnerView(runner, tp_rank=self.tp_rank)))
+        if n < 0:
+            raise MegakernelPluginError(
+                f"{self._display_name}: hbm_reserve_bytes returned {n}, not >= 0"
+            )
+        return n
 
     def on_warmup_done(self, runner: Any) -> None:
         """The worker's warmup is over (after `capture_model`, i.e. after the

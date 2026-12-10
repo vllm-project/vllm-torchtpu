@@ -715,10 +715,10 @@ class TPUWorker(WorkerBase):
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
-        # holds HBM only while it runs, and the buffered pipeline hand-off
-        # allocates its buffers after profile_run too. vLLM's normal
-        # accounting misses those bytes, so subtract them from the KV-cache
-        # budget.
+        # holds HBM only while it runs, and the buffered pipeline hand-off and
+        # the megakernel allocate their buffers after profile_run too. vLLM's
+        # normal accounting misses those bytes, so subtract them from the
+        # KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
@@ -743,6 +743,7 @@ class TPUWorker(WorkerBase):
         lora_slot_write_hbm_gb = round(reserves.lora_slot_write / utils.GBYTES, 2)
         pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
+        megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -753,6 +754,7 @@ class TPUWorker(WorkerBase):
             "lora_slot_write_hbm_gb=%rGiB | "
             "pp_handoff_hbm_reserve_gb=%rGiB | "
             "routed_experts_hbm_reserve_gb=%rGiB | "
+            "megakernel_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -762,6 +764,7 @@ class TPUWorker(WorkerBase):
             lora_slot_write_hbm_gb,
             pp_handoff_hbm_reserve_gb,
             routed_experts_hbm_reserve_gb,
+            megakernel_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -783,7 +786,8 @@ class TPUWorker(WorkerBase):
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
                 f"{lora_slot_write_hbm_gb=}GiB, "
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
-                f"{routed_experts_hbm_reserve_gb=}GiB) exceeds "
+                f"{routed_experts_hbm_reserve_gb=}GiB, "
+                f"{megakernel_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
