@@ -78,11 +78,16 @@ _RMW_GROUP = 8
 # copied once a call (`scale_tab`): a scale-page copy per block cost 0.8 %
 # more.
 _RING = 2 * _UNIT
+# A sort key: (page key << `_token_bits` | token) << 7 | (visible slots - 1),
+# an unsigned 32-bit word held as int32 with its sign bit flipped (`_SIGN`), so
+# signed order is unsigned order and no pair is `_NO_PAIR`, the unsigned
+# maximum. 7 bits hold visible slots 1..128, leaving 25 bits for (page key,
+# token) (`_PAIR_FIELDS`): 16,384 keys (1M-context DCP4 round-factor-2 buffers)
+# fit a 1,024-token window.
 _NO_PAIR = jnp.iinfo(jnp.int32).max
-# A sort key: (page key << `_token_bits` | token) << 7 | (visible slots - 1):
-# 7 bits hold visible slots 1..128, leaving 24 bits for (page key, token) so
-# 1M-context rounds (4096 keys @ window 2048, or 8192 keys @ window 1024) fit.
+_SIGN = jnp.iinfo(jnp.int32).min
 _LIMIT_BITS = 7
+_PAIR_FIELDS = (2**32 - 1) >> _LIMIT_BITS
 # A pair word: its token | its visible slots << 16.
 _TOKEN_BITS = 16
 # A block word: its page key | its pairs << 24.
@@ -422,9 +427,10 @@ def _token_bits(window):
 
 def _work_kernel(x_ref, blocks_ref, words_ref, stats_ref, *, token_bits):
     """One window's pair keys (``(key << token_bits | token) << _LIMIT_BITS |
-    visible slots``, `_NO_PAIR` none), n = R * 128 of them, sorted and turned
-    into `_work`'s block and pair words, plus its blocks of each width (lanes
-    ``0 .. len(_WIDTHS) - 1`` of ``stats_ref``) and its valid pairs (lane 127).
+    visible slots - 1``, sign-flipped, `_NO_PAIR` none), n = R * 128 of them,
+    sorted and turned into `_work`'s block and pair words, plus its blocks of
+    each width (lanes ``0 .. len(_WIDTHS) - 1`` of ``stats_ref``) and its valid
+    pairs (lane 127).
 
     Pair i is held at row i % R (tile i % R // 8, sublane i % 8), lane i // R:
     the bitonic sort's most frequent partner distances (the low bits of i) are
@@ -494,8 +500,10 @@ def _work_kernel(x_ref, blocks_ref, words_ref, stats_ref, *, token_bits):
 
     idx = [v * _SUBLANES + sub + rows * lane for v in range(num)]
     valid = [x != _NO_PAIR for x in tiles]
+    key_shift = token_bits + _LIMIT_BITS
     key = [
-        jnp.where(ok, x >> (token_bits + _LIMIT_BITS), 0) for x, ok in zip(tiles, valid)
+        jnp.where(ok, jax.lax.shift_right_logical(x ^ _SIGN, key_shift), 0)
+        for x, ok in zip(tiles, valid)
     ]
 
     def row(x, r):  # sublane r of x on every sublane
@@ -616,9 +624,8 @@ def _work(keys, local_key, local_limit, window, page_size, interpret=False):
     token_bits = _token_bits(window)
     ok_pair = (keys >= 0) & (limit > 0)
     limit_m1 = jnp.maximum(limit - 1, 0)
-    pair = jnp.where(
-        ok_pair, (keys << token_bits | tok) << _LIMIT_BITS | limit_m1, _NO_PAIR
-    )
+    pair = (keys << token_bits | tok) << _LIMIT_BITS | limit_m1
+    pair = jnp.where(ok_pair, pair ^ _SIGN, _NO_PAIR)
     length = window * topk
     # The kernel unrolls its sort over every tile of the window: sized for
     # `WINDOW` x top-16 (32,768 pairs, 128 KiB a window in VMEM).
@@ -691,9 +698,8 @@ def _max_window(
         - _WIDTHS[-1] * (num_heads + 8) * head_dim * 4
     )
     # Halved, not trimmed, for the key (a step's tokens split into whole
-    # windows), down to 512 tokens so 1M DCP4 round-factor-2 buffers (16,384
-    # keys) still fit the 24-bit (page, token) field beside the 7-bit limit.
-    keys = ((_NO_PAIR >> _LIMIT_BITS) - 1) // max(num_keys, 1)
+    # windows), down to 512 tokens.
+    keys = _PAIR_FIELDS // max(num_keys, 1)
     while 1 << _token_bits(window) > keys and window > 512:
         window //= 2
     align = 128 if return_lse else 8
@@ -727,7 +733,7 @@ def supports(
         and page_size <= 1 << _LIMIT_BITS
         and _WIDTHS[-1] <= head_dim
         and num_keys <= _KEY_MASK
-        and num_keys << _token_bits(window) < _NO_PAIR >> _LIMIT_BITS
+        and num_keys << _token_bits(window) <= _PAIR_FIELDS
     )
 
 
