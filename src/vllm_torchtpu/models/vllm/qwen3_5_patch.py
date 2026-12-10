@@ -178,6 +178,8 @@ def _overlap_forward(
             # Done in every backbone trace, not only the FP8 one: the check
             # changes the backbone subgraph's inputs, and the warmup can only
             # hand a bucket between traces whose inputs match.
+            # TODO(#4420): once the hand-over ignores SymInt order,
+            # this no longer has to run in every trace.
             torch_check(
                 hidden_states.shape[0] == num_tokens,
                 lambda: "hidden_states and positions token counts must match",
