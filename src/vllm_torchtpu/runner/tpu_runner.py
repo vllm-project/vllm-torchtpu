@@ -6801,6 +6801,11 @@ class TPUModelRunner(GPUModelRunner):
         if groups > 1:
             from vllm_torchtpu.runner.layered_prefill import LayeredPrefill
 
+            if _find_topk_indices_buffer(model) is not None:
+                raise ValueError(
+                    "Layered prefill cannot retain a shared sparse-attention "
+                    "index table across intervening decode steps."
+                )
             self.layered_prefill = LayeredPrefill(
                 model, groups, self.model_config.enforce_eager
             )
