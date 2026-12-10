@@ -119,6 +119,8 @@ class DSparkProposer(DFlashProposer):
         # The buffer row the next chunk's q starts at: the requests the
         # step's earlier chunks drafted.
         self._draft_probs_next_row = 0
+        # See `_max_draft_rows`.
+        self._max_draft_rows_seen: int | None = None
         # (temperatures [rows, 1], uniform [K, rows, vocab]) for the next
         # draft forward, built by `_prepare_draft_sampling`.
         self._pending_sampling_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -341,8 +343,10 @@ class DSparkProposer(DFlashProposer):
         )
         if chunk is not None:
             self._record_draft_probs(chunk, draft_probs)
-        else:
-            # A precompile forward: compile this bucket's buffer write.
+        elif draft_probs.shape[0] <= self._draft_probs_buffer().shape[0]:
+            # A precompile forward: compile this bucket's buffer write. A
+            # bucket too large for the buffer (see `_max_draft_rows`) never
+            # writes, so it needs no program.
             self._write_draft_probs(0, draft_probs)
         return draft_tokens_chunk
 
@@ -379,8 +383,21 @@ class DSparkProposer(DFlashProposer):
         )
 
     def _max_draft_rows(self) -> int:
-        """Rows of one chunk's q at the largest draft bucket."""
-        return max(self.draft_forward_buckets()) // self.block_size
+        """Rows of one chunk's q at the largest draft bucket, as first
+        computed.
+
+        The HBM reserve reads it before the KV cache exists, and
+        initialize_kv_cache can still raise the request caps the draft
+        buckets come from (`_refresh_smem_request_caps`, e.g. under DCP).
+        Keeping the first value keeps the buffer at the size the reserve
+        counted; a chunk that would not fit then keeps no q and verifies
+        one-hot (see `_record_draft_probs`).
+        """
+        if self._max_draft_rows_seen is None:
+            self._max_draft_rows_seen = (
+                max(self.draft_forward_buckets()) // self.block_size
+            )
+        return self._max_draft_rows_seen
 
     def _draft_probs_buffer(self) -> torch.Tensor:
         """The q buffer `[max_num_reqs + rows, K, vocab]`, `rows` as in

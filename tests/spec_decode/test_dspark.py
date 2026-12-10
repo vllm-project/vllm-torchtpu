@@ -236,6 +236,9 @@ def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False, max_num_reqs=1
 def test_run_draft_forward_samples_and_records_q_per_chunk():
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=3, K=K, V=V)
+    # Distinct temperatures, one of them greedy, so each chunk must read
+    # its own requests'.
+    p.runner.input_batch.temperature_cpu_tensor = torch.tensor([0.5, 0.0, 1.5])
     block_size = p.block_size  # dense layout: K
     # Two chunks: requests [0, 2) and [2, 3); row buckets 4 and 2.
     chunks = [
@@ -272,12 +275,12 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
     # Each chunk's temperature upload, then its q's start row, holds its
     # host source until the runner's next input-staging fence.
     staged = [host.tolist() for host, _ in p.runner._unfenced_h2d_sources]
-    assert staged == [[[0.5], [0.5], [0.0], [0.0]], [0], [[0.5], [0.0]], [2]]
+    assert staged == [[[0.5], [0.0], [0.0], [0.0]], [0], [[1.5], [0.0]], [2]]
 
     # Live rows carry the request temperature, padding rows draft greedily;
     # the noise is [K, rows, V] so every Markov step reads a contiguous slice.
-    assert calls[0] == (4, [0.5, 0.5, 0.0, 0.0], (K, 4, V))
-    assert calls[1] == (2, [0.5, 0.0], (K, 2, V))
+    assert calls[0] == (4, [0.5, 0.0, 0.0, 0.0], (K, 4, V))
+    assert calls[1] == (2, [1.5, 0.0], (K, 2, V))
     # Each chunk's q starts at the requests drafted before it; chunk 1
     # overwrites chunk 0's padding rows.
     probs = [
@@ -378,6 +381,10 @@ def test_probabilistic_hbm_reserve_counts_buffer_q_noise_and_gathered_q(
     )
     assert p.probabilistic_hbm_reserve_bytes() == expected
     if probabilistic:
+        # initialize_kv_cache raising the request caps after the reserve
+        # does not grow the buffer past what the reserve counted.
+        p.runner.num_reqs_max_model_len = max_num_reqs
+        p.runner.num_reqs_most_model_len = max_num_reqs
         assert p._draft_probs_buffer().shape == (max_num_reqs + rows, K, V)
 
 

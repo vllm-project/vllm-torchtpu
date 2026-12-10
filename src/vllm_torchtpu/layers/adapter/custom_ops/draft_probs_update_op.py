@@ -24,12 +24,12 @@ from vllm_torchtpu.compilation.decorators import tpu_compile
 # slot write (lora_slot_update_op) does. An eager write into a slice of the
 # buffer runs as its own program with no input/output alias, which allocates
 # a second buffer and copies all of it, and it builds the offset in as a
-# constant, so each slot would compile its own program.
+# constant, so each start row would compile its own program.
 def _compute_draft_probs_update(
     buffer: jax.Array, rows: jax.Array, start: jax.Array
 ) -> jax.Array:
-    # buffer: the q buffer [slots * rows_per_slot, K, vocab].
-    # rows: one chunk's q [rows, K, vocab], rows <= rows_per_slot.
+    # buffer: the q buffer [max_num_reqs + max_draft_rows, K, vocab].
+    # rows: one chunk's q [rows, K, vocab], rows <= max_draft_rows.
     # start: [1] int32, the buffer row the chunk's first row goes to.
     return jax.lax.dynamic_update_slice_in_dim(buffer, rows, start[0], axis=0)
 
