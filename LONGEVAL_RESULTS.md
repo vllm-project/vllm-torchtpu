@@ -1,6 +1,6 @@
-# Accuracy and reasoning tokens: nvfp4 vs fp8 KV cache
+# Accuracy and reasoning tokens: fp4 (per-token) vs fp8 KV cache
 
-`nvfp4` below is the per-token FP4 KV cache, now `--kv-cache-dtype fp4_per_token_head` (it was named `nvfp4` at the commit measured).
+fp4 (per-token) below is the FP4 KV cache with one scale per token and KV head, `--kv-cache-dtype fp4_per_token_head` (it was named `nvfp4` at the commit measured).
 
 PR commit `69ee73cd0`, batched RPA (`--attention-backend CUSTOM`); fp8 also uses `VLLM_KV_CACHE_LAYOUT=HND` so both share the SEQ_ALONG_LANE layout. One v7x 2x2x1 host per run. Better value in **bold**.
 
@@ -8,7 +8,7 @@ PR commit `69ee73cd0`, batched RPA (`--attention-backend CUSTOM`); fp8 also uses
 
 **Disclaimer: the AIME 2026 (32K budget) results are capped by the 32,768-token generation limit. Requests that hit it (out of 240 per job: 8 runs × 30 problems):**
 
-| Model | nvfp4 | fp8 |
+| Model | fp4 (per-token) | fp8 |
 |---|---|---|
 | Qwen3-30B-A3B | 41 / 240 | 20 / 240 |
 | Qwen3.5-122B-A10B | 42 / 240 | 36 / 240 |
@@ -18,7 +18,7 @@ PR commit `69ee73cd0`, batched RPA (`--attention-backend CUSTOM`); fp8 also uses
 
 ## Final Data Table
 
-| Model | Benchmark | Accuracy nvfp4 | Accuracy fp8 | Reasoning tok/req nvfp4 | Reasoning tok/req fp8 | Hit max tokens nvfp4 | Hit max tokens fp8 |
+| Model | Benchmark | Accuracy fp4 (per-token) | Accuracy fp8 | Reasoning tok/req fp4 (per-token) | Reasoning tok/req fp8 | Hit max tokens fp4 (per-token) | Hit max tokens fp8 |
 |---|---|---|---|---|---|---|---|
 | Qwen3-30B-A3B | AIME 2026 (32K budget) | 60.0% | **70.8%** | 17,872 | **14,304** | 41 / 240 | **20** / 240 |
 | Qwen3-30B-A3B | AIME 2026 (native context) | 60.4% | **72.1%** | 18,680 | **14,858** | 28 / 240 | **10** / 240 |
