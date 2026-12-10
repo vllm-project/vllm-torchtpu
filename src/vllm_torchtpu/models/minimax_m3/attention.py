@@ -21,6 +21,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
+    divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
@@ -28,6 +29,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     MinimaxM3QKVParallelLinearWithIndexer,
     RowParallelLinear,
 )
@@ -282,6 +284,54 @@ def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
     return x.view(n, tp, rows // tp, -1).transpose(0, 1).reshape(n * rows, -1)
 
 
+class MinimaxM3GroupKVQKVParallelLinear(MinimaxM3QKVParallelLinearWithIndexer):
+    """`MinimaxM3QKVParallelLinearWithIndexer` whose ``k``, ``v`` and
+    ``index_q`` hold all ``group_kv_heads`` KV heads of this rank's DCP group
+    (global heads ``g * group_kv_heads ..`` for TP rank ``r``, ``g = r //
+    replicas``), in place of the rank's own KV head
+    (TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ). The group's ``replicas`` consecutive
+    ranks load the same heads, as one KV head's replicas do in the parent;
+    the per-rank layout is ``[q | k | v | index_q | index_k]`` with
+    ``group_kv_heads`` heads in each of k, v and index_q."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        head_size: int,
+        total_num_heads: int,
+        total_num_kv_heads: int,
+        group_kv_heads: int,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        # The parent's __init__ with the group's heads per rank; it builds
+        # the column-parallel weight from these sizes directly.
+        tp_size = get_tensor_model_parallel_world_size()
+        self.hidden_size = hidden_size
+        self.head_size = head_size
+        self.v_head_size = head_size
+        self.total_num_heads = total_num_heads
+        self.total_num_kv_heads = total_num_kv_heads
+        self.total_num_index_heads = total_num_kv_heads
+        self.index_head_size = head_size
+        self.num_heads = divide(total_num_heads, tp_size)
+        self.num_kv_heads = self.num_index_heads = group_kv_heads
+        # The parent's weight loaders read rows of rank // replicas.
+        self.num_kv_head_replicas = divide(tp_size * group_kv_heads, total_num_kv_heads)
+        q = self.num_heads * head_size
+        kv = group_kv_heads * head_size
+        self.output_sizes = [q * tp_size, *(kv * tp_size,) * 3, head_size * tp_size]
+        ColumnParallelLinear.__init__(
+            self,
+            input_size=hidden_size,
+            output_size=sum(self.output_sizes),
+            bias=False,
+            gather_output=False,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+
 class MiniMaxM3SparseAttention(nn.Module):
     """GQA attention over the KV blocks the lightning indexer selects.
 
@@ -303,27 +353,59 @@ class MiniMaxM3SparseAttention(nn.Module):
         sparse_cfg = config.sparse_attention_config
         self.total_num_heads = config.num_attention_heads
         self.num_heads = self.total_num_heads // tp_size
-        self.num_kv_heads = max(1, config.num_key_value_heads // tp_size)
         self.head_dim = config.head_dim
         self.index_head_dim = sparse_cfg["sparse_index_dim"]
         assert sparse_cfg["sparse_num_index_heads"] == config.num_key_value_heads
         assert self.index_head_dim == self.head_dim
         assert sparse_cfg["sparse_score_type"] == "max", sparse_cfg
+        # Decode context parallelism: the ranks sharing this KV head split its
+        # context by whole sparse blocks (`kernels.msa_dcp`).
+        vllm_config = get_current_vllm_config()
+        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        # TP ranks per KV head; a DCP group wider than that spans several KV
+        # heads, and each rank stores all of their rows for its blocks.
+        self.kv_head_replicas = max(1, tp_size // config.num_key_value_heads)
+        self.dcp_kv_heads = max(1, self.dcp_size // self.kv_head_replicas)
+        # KV heads this rank projects: its own, or with
+        # TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ all of its DCP group's.
+        group_kv = envs.TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ and self.dcp_kv_heads > 1
+        if group_kv and envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS:
+            raise NotImplementedError(
+                "TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ does not combine with "
+                "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS (its exchange takes "
+                "one index head per rank)."
+            )
+        self.num_kv_heads = (
+            self.dcp_kv_heads
+            if group_kv
+            else max(1, config.num_key_value_heads // tp_size)
+        )
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         scaling = self.head_dim**-0.5
 
-        self.qkv_proj = MinimaxM3QKVParallelLinearWithIndexer(
-            config.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            config.num_key_value_heads,
-            sparse_cfg["sparse_num_index_heads"],
-            self.index_head_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
+        if group_kv:
+            self.qkv_proj = MinimaxM3GroupKVQKVParallelLinear(
+                config.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                config.num_key_value_heads,
+                self.dcp_kv_heads,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+        else:
+            self.qkv_proj = MinimaxM3QKVParallelLinearWithIndexer(
+                config.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                config.num_key_value_heads,
+                sparse_cfg["sparse_num_index_heads"],
+                self.index_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             config.hidden_size,
@@ -355,19 +437,11 @@ class MiniMaxM3SparseAttention(nn.Module):
                 f"per rank (tensor parallel size {config.num_key_value_heads}), "
                 f"got {tp_size}."
             )
-        # Decode context parallelism: the ranks sharing this KV head split its
-        # context by whole sparse blocks (`kernels.msa_dcp`).
-        vllm_config = get_current_vllm_config()
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         if self.dcp_size > 1 and self.index_shards > 1:
             raise NotImplementedError(
                 f"additional_config.{SHARD_INDEX_CACHE_KEY} does not combine with "
                 "--decode-context-parallel-size."
             )
-        # TP ranks per KV head; a DCP group wider than that spans several KV
-        # heads, and each rank stores all of their rows for its blocks.
-        self.kv_head_replicas = max(1, tp_size // config.num_key_value_heads)
-        self.dcp_kv_heads = max(1, self.dcp_size // self.kv_head_replicas)
         dtype = cache_dtype(cache_config)
         self.kv_cache = MiniMaxM3Cache(
             2 * self.head_dim * self.dcp_kv_heads, dtype, prefix=f"{prefix}.attn"

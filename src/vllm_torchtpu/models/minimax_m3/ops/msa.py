@@ -561,6 +561,13 @@ def gather_group_kv(
     return _gather_group_rows((k, v, index_q), group, dcp, kv_head_replicas, dcp_rank)
 
 
+def _projected_group_rows(rows: torch.Tensor, dcp: int, kv_head_replicas: int) -> bool:
+    """Whether rows ``[T, h, D]`` already hold every KV head of the DCP group
+    (TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: this rank's qkv_proj projected them),
+    so there is nothing to gather."""
+    return rows.shape[1] == dcp // kv_head_replicas > 1
+
+
 def _gather_group_rows(
     tensors: tuple[torch.Tensor, ...],
     group: Any,
@@ -570,6 +577,8 @@ def _gather_group_rows(
 ) -> tuple[torch.Tensor, ...]:
     """`gather_group_kv` of any ``n`` rows ``[T, 1, D]`` (a Shared layer of
     MSA index reuse gathers only its ``k``/``v``)."""
+    if _projected_group_rows(tensors[0], dcp, kv_head_replicas):
+        return tensors
     num_tokens, _, head_dim = tensors[0].shape
     n = len(tensors)
     rows = torch.cat(tensors, dim=1)  # [T, n, D]
@@ -606,6 +615,8 @@ def gather_group_kv_head_major(
     nothing is relaid out before the scoring op (`gather_group_kv` returns
     three token-major ``[T, G, D]`` copies of a ``[.., 3, 128]``-padded
     gather). Same values bit for bit."""
+    if _projected_group_rows(k, dcp, kv_head_replicas):
+        return torch.cat((k, v, index_q), dim=-1).transpose(0, 1).contiguous()
     num_tokens, _, head_dim = k.shape
     reps = kv_head_replicas
     if num_tokens % reps:

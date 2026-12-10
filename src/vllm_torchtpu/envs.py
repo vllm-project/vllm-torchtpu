@@ -451,6 +451,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
+    TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
@@ -3269,6 +3270,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ~0.18 ms per layer at c64 DCP8 8K steps). Default off.
     "TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR": env_bool(
         "TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR", default=False
+    ),
+    # MiniMax M3 MSA DCP over several KV heads (G per DCP group): every
+    # rank's qkv_proj projects the K/V/index-query rows of all G KV heads of
+    # its DCP group, not only its own (+3 * (G - 1) * head_dim columns), so
+    # those rows need no all-gather over the group before the cache writes
+    # and the scoring (`ops.msa.gather_group_kv`). Default off.
+    "TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ": env_bool(
+        "TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ", default=False
     ),
     # MiniMax M3 DCP attention over several KV heads (`msa_dcp_heads`): steps
     # of at most this many rows merge the ranks' partials by one all-to-all

@@ -55,7 +55,9 @@ def _xla(x, w, s):
 
 
 @pytest.mark.parametrize(
-    "rows,k,n", [(128, 256, 768), (96, 512, 256), (160, 384, 1024)]
+    # 640: two whole 256-column blocks and a 128-column tail.
+    "rows,k,n",
+    [(128, 256, 768), (96, 512, 256), (160, 384, 1024), (96, 512, 640)],
 )
 def test_widen_matmul_matches_xla_dot(rows, k, n):
     x, w, s, _ = _case(rows, k, n, rows)
@@ -67,7 +69,9 @@ def test_widen_matmul_matches_xla_dot(rows, k, n):
     )
 
 
-@pytest.mark.parametrize("rows,k,n", [(128, 256, 768), (160, 384, 1024)])
+@pytest.mark.parametrize(
+    "rows,k,n", [(128, 256, 768), (160, 384, 1024), (128, 256, 640)]
+)
 def test_widen_norm_matmul_matches_norm_then_dot(rows, k, n):
     """The in-kernel normalization rounds the rows as GemmaRMSNorm's
     multiplies do (layers/adapter/ir_ops.py), then contracts them."""
@@ -90,6 +94,7 @@ def test_widen_norm_matmul_matches_norm_then_dot(rows, k, n):
         (384, 6144, 1536, True),
         (512, 6144, 1536, False),
         (100, 6144, 1536, False),  # not a whole number of normalization steps
+        (192, 6144, 1920, True),  # TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ at DCP4
     ],
 )
 def test_widen_norm_matmul_vmem_fit(rows, k, n, fits):
@@ -163,16 +168,17 @@ def _tpu7x_topology():
 
 
 @pytest.mark.parametrize("rows", [128, 384])
-def test_widen_kernels_compile_for_tpu7x(rows):
+@pytest.mark.parametrize("n", [1536, 1920])
+def test_widen_kernels_compile_for_tpu7x(rows, n):
     """Mosaic lowers both kernels deviceless for tpu7x at the TP8 qkv_proj
-    shape."""
+    shapes (1920 columns: TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ at DCP4)."""
     from jax.sharding import NamedSharding
     from jax.sharding import PartitionSpec as P
 
     topo = _tpu7x_topology()
     mesh = jax.sharding.Mesh(np.array(topo.devices[:1]), ("x",))
     sh = NamedSharding(mesh, P())
-    k, n = 6144, 1536
+    k = 6144
     x = jax.ShapeDtypeStruct((rows, k), jnp.bfloat16, sharding=sh)
     inv = jax.ShapeDtypeStruct((rows,), jnp.float32, sharding=sh)
     g = jax.ShapeDtypeStruct((k,), jnp.float32, sharding=sh)
