@@ -1323,6 +1323,8 @@ class TestVllmGatedDeltaNetAttention:
         assert core_args[2] is qkvz_weight_scale
         assert torch.equal(core_args[3], b_local)
         assert torch.equal(core_args[4], a_local)
+        # The PCP prefill ops keep contiguous halves; a chunk of ba is not.
+        assert core_args[3].is_contiguous() and core_args[4].is_contiguous()
         assert core_args[5] is attn.kv_cache[0]
         assert core_args[10] is metadata.mamba_state_indices
         assert core_args[11] is metadata.query_start_loc
