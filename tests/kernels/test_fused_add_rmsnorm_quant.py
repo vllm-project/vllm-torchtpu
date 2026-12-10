@@ -138,6 +138,87 @@ def test_tpu_prequantized_matmul_bitexact(rows, n_out):
     assert got.dtype == ref.dtype == jnp.bfloat16 and n_bad == 0
 
 
+# ------------------------------------------- MoE + shared-expert outputs
+
+
+@jax.jit
+def _moe_rows(y):
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
+        _quantize_rows,
+    )
+
+    return _quantize_rows(y, FP8)
+
+
+@pytest.mark.parametrize("cell", list(CELLS))
+def test_tpu_quant_moe_shared_bitexact(cell):
+    """The one-core MoE layer's norm: y, the MoE kernel's rows and the shared
+    expert's rows vs the Pallas norm then ``_quantize_rows`` and
+    ``quantize_tensor`` on its y, each its own program."""
+    _require_tpu()
+    kw = dict(CELLS[cell])
+    rows = kw.pop("rows")
+    x, r, w = _inputs(rows, seed=rows + 3, **kw)
+    got = jax.block_until_ready(K.fused_add_rms_norm_quant_moe_shared(x, r, w, eps=EPS))
+    y0, res0 = K.fused_add_rms_norm(x, r, w, eps=EPS)
+    ref = (y0, *_moe_rows(y0), *_quant(y0), res0)
+    names = ("y", "x_q", "x_scale", "y_q", "y_scale", "res")
+    for name, a, b in zip(names, got, ref):
+        assert a.shape == b.shape and a.dtype == b.dtype, (name, a.shape, b.shape)
+    mm = {n: int((_bits(a) != _bits(b)).sum()) for n, a, b in zip(names, got, ref)}
+    print(f"BITEXACT moe+shared {cell} mismatches={mm}")
+    assert all(v == 0 for v in mm.values()), mm
+
+
+def _row_quant_body(y_ref, q_ref, s_ref):
+    y = y_ref[...]
+    q_max = float(jnp.finfo(FP8).max)
+    scale = jnp.max(jnp.abs(y), axis=-1, keepdims=True).astype(jnp.float32) / q_max
+    scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+    s_ref[...] = scale
+    q_ref[...] = K._shared_row_quant(y, scale, q_max, q_ref.dtype)
+
+
+def _every_bf16_rows():
+    """Per row an amax (all 128 mantissas at 32 exponents) and every bf16 value
+    from it down 18 binades, both signs: every fp8 rounding case of the row,
+    the midpoints included."""
+    rows = np.empty((4096, HIDDEN), np.uint16)
+    for i in range(4096):
+        amax = ((100 + i // 128) << 7) | (i % 128)
+        mags = np.arange(max(amax - 18 * 128, 1), amax + 1, dtype=np.uint16)
+        row = np.full((HIDDEN,), amax, np.uint16)
+        row[: 2 * len(mags)] = np.concatenate([mags, mags | 0x8000])
+        rows[i] = row
+    return jax.lax.bitcast_convert_type(jnp.asarray(rows), jnp.bfloat16)
+
+
+def test_tpu_shared_row_quant_every_bf16():
+    """The kernel's convert vs ``quantize_tensor`` on every bf16 value."""
+    _require_tpu()
+    from jax.experimental import pallas as pl
+
+    y = _every_bf16_rows()
+    spec = pl.BlockSpec((256, HIDDEN), lambda i: (i, 0))
+    q, s = jax.jit(
+        pl.pallas_call(
+            _row_quant_body,
+            grid=(y.shape[0] // 256,),
+            in_specs=[spec],
+            out_specs=[spec, pl.BlockSpec((256, 1), lambda i: (i, 0))],
+            out_shape=[
+                jax.ShapeDtypeStruct(y.shape, FP8),
+                jax.ShapeDtypeStruct((y.shape[0], 1), jnp.float32),
+            ],
+        )
+    )(y)
+    q0, s0 = _quant(y)
+    n_q = int((_bits(q) != _bits(q0)).sum())
+    n_s = int((_bits(s) != _bits(s0)).sum())
+    print(f"ROW-QUANT every bf16: q mismatches={n_q} scale mismatches={n_s}")
+    assert n_q == 0 and n_s == 0
+
+
 # ---------------------------------------------------------------- faults
 
 

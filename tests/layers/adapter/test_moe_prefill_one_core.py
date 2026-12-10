@@ -372,6 +372,69 @@ def test_forward_calls_the_op_with_the_gmm_operands(kernel, captured_jax_op):
 
 
 # ==============================================================================
+# TPU_FUSED_ADD_RMSNORM_QUANT_MOE: rows quantized by the paired norm
+# ==============================================================================
+
+
+def test_prequant_body_gives_the_kernel_the_norms_rows(kernel, gmm):
+    """Above the gate the kernel gets the norm's (x_q, x_scale) and quantizes
+    nothing itself; at or below it the GMM path runs on x, as the plain op."""
+    statics = mod._gmm_statics(topk=TOPK, activation="silu")
+    body = functools.partial(mod._op_body_prequant, gate_edge=1024, **statics)
+    for tokens in (512, 1024, 2048, 4096):
+        x, w1, w2, s1, s2, tw, ids, es = _operands(tokens)
+        x_q = jnp.zeros((tokens, 8), jnp.float8_e4m3fn)
+        x_scale = jnp.zeros((tokens,), jnp.float32)
+        out = body(x, x_q, x_scale, w1, w2, s1, s2, tw, ids, es)
+        if tokens > 1024:
+            assert out == ("one_core", tokens)
+            args, kwargs = kernel.calls[-1]
+            assert all(a is b for a, b in zip(args, (x, w1, w2, s1, s2, tw, ids)))
+            assert kwargs.keys() == {"x_q", "x_scale"}
+            assert kwargs["x_q"] is x_q and kwargs["x_scale"] is x_scale
+        else:
+            assert out == ("gmm", tokens)
+            args, kwargs = gmm[-1]
+            assert args[0] is x and args[9] is es and kwargs == statics
+    assert len(kernel.calls) == 2 and len(gmm) == 2
+
+
+@needs_fp4
+def test_forward_takes_and_clears_the_norms_slot(kernel, captured_jax_op):
+    from vllm_torchtpu.layers.adapter.linear_common import PrequantSlot
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import PREQUANT_MOE_ATTR
+
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer(quant_method=qm)
+    assert mod.arm_prequant_op(layer) is None  # not armed: nothing to pair
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    assert mod.arm_prequant_op(layer) == envs.bucket_gate_edge(
+        envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS
+    )
+    seen = []
+    getattr(qm, mod._OP_ATTR).fn = lambda *args: seen.append(("plain", args)) or "a"
+    getattr(qm, mod._OP_PREQUANT_ATTR).fn = lambda *args: (
+        seen.append(("prequant", args)) or "b"
+    )
+    slot = PrequantSlot()
+    setattr(layer, PREQUANT_MOE_ATTR, slot)
+    x = torch.zeros((4, H), dtype=torch.bfloat16)
+    tw = torch.zeros((4, TOPK), dtype=torch.bfloat16)
+    ids = torch.zeros((4, TOPK), dtype=torch.int32)
+    rows = (torch.zeros((4, H // 128, 128)), torch.zeros((4,)))
+    slot.value = rows
+    assert mod.moe_prefill_one_core(qm, layer, x, tw, ids) == "b"
+    assert slot.value is None
+    kind, args = seen[-1]
+    assert kind == "prequant" and args[0] is x
+    assert args[1] is rows[0] and args[2] is rows[1]
+    assert args[3] is layer.w13_weight and args[8] is ids
+    # An empty slot (a bucket the norm did not fill) takes the plain op.
+    assert mod.moe_prefill_one_core(qm, layer, x, tw, ids) == "a"
+    assert seen[-1][0] == "plain"
+
+
+# ==============================================================================
 # apply_monolithic
 # ==============================================================================
 
