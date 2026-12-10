@@ -761,6 +761,14 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def may_load_async(self, request: "Request") -> bool:
+        # vLLM's default answers from `do_remote_prefill`, which the producer
+        # sets. Starting Stage-3 loads while the batch is full
+        # (--max-num-inflight-kv-loads) is not validated on TPU, and inline
+        # loads are not async at all, so keep these requests in the regular
+        # waiting queue.
+        return False
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
