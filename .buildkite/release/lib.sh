@@ -13,7 +13,8 @@
 # limitations under the License.
 # shellcheck shell=bash
 
-# Shared by the vllm-torchtpu-release steps. Sourced, not run.
+# Shared by the vllm-torchtpu-release steps and the CI image scripts
+# (publish_nightly_images.sh, setup_docker_env.sh). Sourced, not run.
 
 # Where the staged images go before anyone approves, and where approved images
 # are copied to. GAR is internal; Docker Hub is what users pull.

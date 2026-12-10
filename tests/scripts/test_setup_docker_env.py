@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import sys
@@ -46,7 +47,7 @@ with log_path.open("a", encoding="utf-8") as fh:
 
 _AGENT_BODY = """
 if args[:3] == ["meta-data", "get", "VLLM_COMMIT_HASH"]:
-    print("vllmsha123")
+    print({vllm_commit!r})
 elif args[:3] == ["meta-data", "get", "TORCHTPU_NIGHTLY_LEG"]:
     meta_leg = {meta_leg!r}
     if meta_leg:
@@ -122,6 +123,13 @@ def _curl_urls(calls: list[dict[str, object]]) -> list[str]:
     ]
 
 
+# The vLLM ref pinned in pyproject.toml, which an LKG image of this commit has.
+_PINNED_VLLM = re.search(
+    r"vllm @ git\+https://github\.com/vllm-project/vllm\.git@([A-Za-z0-9.-]+)",
+    (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+).group(1)
+
+
 class TestSetupDockerEnv(unittest.TestCase):
     """Verify non-canary reuse and single-leg canary overrides."""
 
@@ -134,13 +142,16 @@ class TestSetupDockerEnv(unittest.TestCase):
         extra_env: dict[str, str] | None = None,
         base_digest: str = "",
         base_revision: str = "deadbeef",
+        vllm_commit: str = "vllmsha123",
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
             _write_stub(
-                bin_dir, "buildkite-agent", _AGENT_BODY.format(meta_leg=meta_leg)
+                bin_dir,
+                "buildkite-agent",
+                _AGENT_BODY.format(meta_leg=meta_leg, vllm_commit=vllm_commit),
             )
             _write_stub(
                 bin_dir,
@@ -447,6 +458,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                     manifest_rc=0,
                     extra_env={"BASE_IMAGE_OVERRIDE": override},
                     base_digest=digest,
+                    vllm_commit=_PINNED_VLLM,
                 )
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 # Even a digest reference is resolved, so a missing one fails;
@@ -537,6 +549,21 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertIn("Run the canary at the image's commit", proc.stderr)
                 self.assertEqual(_docker_calls(calls, "build"), [])
                 self.assertEqual(_docker_calls(calls, "push"), [])
+
+    def test_base_image_override_needs_the_pinned_vllm(self) -> None:
+        # The image has this commit's pinned vLLM; a build asking for another
+        # (VLLM_COMMIT_HASH_OVERRIDE) would credit the pinned one's results to it.
+        proc, calls = self._run(
+            meta_leg="torch-tpu",
+            manifest_rc=0,
+            extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+            base_digest="sha256:" + "0" * 64,
+            vllm_commit="0123456789abcdef0123456789abcdef01234567",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(f"has the pinned vLLM {_PINNED_VLLM}", proc.stderr)
+        self.assertEqual(_docker_calls(calls, "build"), [])
+        self.assertEqual(_docker_calls(calls, "push"), [])
 
     def test_base_image_override_keeps_prod_and_omni_per_commit(self) -> None:
         # A canary's -prod (NIGHTLY=1) and -omni builds ignore the override and
