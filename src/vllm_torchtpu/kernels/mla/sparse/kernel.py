@@ -4172,6 +4172,7 @@ def prepare_outputs(
         "sparsecore_gather_wait_mode",
         "sparsecore_gather_pipelined",
         "sparsecore_gather_early_dma",
+        "sparsecore_gather_ring_buffers",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4235,6 +4236,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
+    sparsecore_gather_ring_buffers: int = 0,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4315,6 +4317,10 @@ def sparse_ragged_paged_attention(
       sparsecore_gather_early_dma: Native SparseCore gather: start the
         live-vector, first index block and KV write destination DMAs before
         the `kv_write` phase (`dsa_gather_native_sc(early_dma=...)`).
+      sparsecore_gather_ring_buffers: Non-DCP native SparseCore gather of
+        chunks that do not take the small-chunk live gather: atoms in flight
+        per subcore (`dsa_gather_native_sc(ring_buffers=...)`) where the
+        resolved atoms per batch allow it; 0 = the pipelined gather. Same rows.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -5041,6 +5047,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
             sparsecore_gather_early_dma=sparsecore_gather_early_dma,
+            sparsecore_gather_ring_buffers=sparsecore_gather_ring_buffers,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -5290,6 +5297,7 @@ def sparse_attention_chunk(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
+    sparsecore_gather_ring_buffers: int = 0,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -6208,6 +6216,21 @@ def sparse_attention_chunk(
                     num_live_indices=num_valid_indices,
                     live_multiple=kernel_batch_size * topk,
                 )
+            if (
+                sparsecore_gather_ring_buffers
+                and not is_dcp_mode
+                and not sparsecore_gather_early_dma
+                and not (small_chunk and small_chunk_live_gather)
+                # Measured and tested on fp8 NoPE rows only (not TurboQuant's).
+                and nope_words == 128
+                and native_sc_gather.ring_gather_supported(
+                    native_sc_gather.live_vec_geometry(chunk_size * topk, gather_atoms)[
+                        2
+                    ],
+                    sparsecore_gather_ring_buffers,
+                )
+            ):
+                live_kwargs["ring_buffers"] = sparsecore_gather_ring_buffers
             gathered_nope_buffer, gathered_rope_buffer = (
                 native_sc_gather.dsa_gather_native_sc(
                     cache_kv_nope,

@@ -13,6 +13,8 @@
 # limitations under the License.
 """Byte-exact TPU test for the combined native-SC gather."""
 
+import itertools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -252,6 +254,62 @@ class NativeScGatherTest(absltest.TestCase):
                 group_live = slot_live[:: native_sc_gather.ROPE_PACKING]
                 np.testing.assert_array_equal(
                     np.asarray(rope)[group_live], expected_rope[group_live]
+                )
+
+    def test_ring_gather_matches_the_pipelined_gather(self):
+        """``ring_buffers``: the same rows in the same output slots as the
+        pipelined gather, for each index pattern, rope output layout and
+        live bound (rows past a partial live bound are not compared)."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        pages, page_size = 64, 1024
+        cache_tokens = pages * page_size
+        query_tokens, topk = 64, 2048
+        count = query_tokens * topk
+        rng = np.random.default_rng(20261210)
+        nope_u8 = rng.integers(0, 256, (pages, page_size, 4, 128), np.uint8)
+        rope_u8 = rng.integers(0, 256, (pages, page_size, 64), np.uint8)
+        nope_i32 = jnp.asarray(native_sc_cache_layout.pack_nope(nope_u8))
+        rope_i32 = jnp.asarray(native_sc_cache_layout.pack_rope_packed(rope_u8))
+        patterns = {
+            "uniform_unsorted": rng.integers(0, cache_tokens, count, dtype=np.int32),
+            "repeated": np.full(count, 37, np.int32),
+            "strided": (np.arange(count, dtype=np.int32) * 257) % cache_tokens,
+        }
+        lives = (count, 5 * topk + 1000)
+        for (name, flat), packed_out, live, (atoms, buffers) in itertools.product(
+            patterns.items(), (False, True), lives, ((16, 4), (16, 8), (32, 4))
+        ):
+            with self.subTest(
+                name=name, packed_out=packed_out, live=live, atoms=atoms, ring=buffers
+            ):
+                kw = dict(
+                    out_size=count,
+                    atoms_per_batch=atoms,
+                    packed_rope=True,
+                    packed_out=packed_out,
+                    num_live_indices=jnp.int32(live),
+                    live_multiple=1,
+                )
+                indices = jnp.asarray(flat.reshape(query_tokens, topk))
+                want = native_sc_gather.dsa_gather_native_sc(
+                    nope_i32, rope_i32, indices, **kw
+                )
+                got = native_sc_gather.dsa_gather_native_sc(
+                    nope_i32, rope_i32, indices, ring_buffers=buffers, **kw
+                )
+                rows = live // native_sc_gather.OCCURRENCES_PER_ATOM
+                rows *= native_sc_gather.OCCURRENCES_PER_ATOM
+                keys_per_rope_row = native_sc_gather.ROPE_PACKING * (
+                    2 if packed_out else 1
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(got[0])[:rows], np.asarray(want[0])[:rows]
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(got[1])[: rows // keys_per_rope_row],
+                    np.asarray(want[1])[: rows // keys_per_rope_row],
                 )
 
     def test_live_vec_geometry_steps_down_by_gcd(self):
