@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_torchtpu.compilation import compile_options
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,9 +35,11 @@ if TYPE_CHECKING:
 
 def apply_defaults(vllm_config: VllmConfig) -> None:
     """Direct dispatch of the runner's compiled helper programs
-    (``compile_options.CompileOptions.fast_compiled_call``): at 4 concurrent
-    decodes the step's host loop, not the device, sets the decode period."""
+    (``compile_options.CompileOptions.fast_compiled_call``) and worker CPU
+    pinning (``cpu_pinning``): at 4 concurrent decodes the step's host loop,
+    not the device, sets the decode period."""
     additional = cast("dict[str, Any]", vllm_config.additional_config)
+    additional.setdefault(cpu_pinning.KEY, True)
     section = additional.setdefault(compile_options.SECTION, {})
     # Any other type is the user's, and compile_options.get rejects it.
     if isinstance(section, dict):
