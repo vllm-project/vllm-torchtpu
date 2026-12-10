@@ -13,6 +13,10 @@
 # limitations under the License.
 """DeepSeek-V4.1 model modules for TPU."""
 
+from .attention import (
+    DeepseekV41Attention,
+    SWACache,
+)
 from .cache import (
     ROPE_COMPANION_DIVISOR,
     ROPE_WORDS,
@@ -52,6 +56,7 @@ __all__ = [
     "AttentionBackend",
     "CompressorStateCache",
     "DeepseekCompressor",
+    "DeepseekV41Attention",
     "DeepseekV41Indexer",
     "DsV41CacheMixin",
     "Engram",
@@ -60,6 +65,7 @@ __all__ = [
     "PagedCacheRows",
     "ParallelEngramEmbedding",
     "RawCachePool",
+    "SWACache",
     "TpuDPSharedEngramStorage",
     "TpuSparseAttnIndexer",
     "dequant_fp8_rows",
