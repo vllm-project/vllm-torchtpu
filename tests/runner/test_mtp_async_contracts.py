@@ -91,6 +91,7 @@ def make_runner(device, monkeypatch, k):
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
+    runner._subst_index_upload = None
     # Real upstream batch operations and CPU token buffers. The kernels being
     # checked (offset reset / source assembly / substitution / D2H) use TPU.
     runner.input_batch = InputBatch(
@@ -338,6 +339,7 @@ def substitution_runner(device, k):
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
+    runner._subst_index_upload = None
     return runner
 
 

@@ -1237,6 +1237,12 @@ class TPUModelRunner(GPUModelRunner):
         # Last upload per `_upload_unless_unchanged` slot:
         # (key, device tensor, host source).
         self._h2d_reuse: dict[str, tuple[tuple, torch.Tensor, torch.Tensor]] = {}
+        # Last token-substitution index upload: (key of the unpadded index
+        # arrays, device tensors, padded host sources); see
+        # `_apply_async_token_substitution`.
+        self._subst_index_upload: (
+            tuple[tuple, tuple[torch.Tensor, ...], tuple[np.ndarray, ...]] | None
+        ) = None
 
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
@@ -2916,47 +2922,17 @@ class TPUModelRunner(GPUModelRunner):
                 if len(next_tpu) >= len(input_ids):
                     return next_tpu[: len(input_ids)]
 
-            # Fast path 2: Cache persistent device indices to eliminate per-step
-            # H2D uploads
-            # Avoids Eager XLA overhead by relying on the compiled kernel + cached
-            # index tensors
-            subst_key = (
-                len(input_ids),
-                tuple(token_in_tpu_cur_input_indices),
-                tuple(token_in_tpu_pre_next_tokens_indices),
-            )
-            if (
-                getattr(self, "_cached_subst_key", None) == subst_key
-                and hasattr(self, "_cached_cur_input_indices")
-                and hasattr(self, "_cached_pre_next_tokens_indices")
-            ):
-                cur_input_indices = self._cached_cur_input_indices
-                pre_next_tokens_indices = self._cached_pre_next_tokens_indices
-            else:
-                idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-                _missing_mask = np.ones(len(input_ids), dtype=bool)
-                _missing_mask[token_in_tpu_cur_input_indices] = False
-                missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-                padded_token_in_tpu_cur_input_indices = np.concatenate(
-                    (token_in_tpu_cur_input_indices, missing_values)
-                )
-
-                padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                    token_in_tpu_pre_next_tokens_indices,
-                    (0, idx_pad_len),
-                    mode="constant",
-                    constant_values=-1,
-                )
-
-                cur_input_indices = torch.from_numpy(
-                    padded_token_in_tpu_cur_input_indices
-                ).to(self.device, non_blocking=True)
-                pre_next_tokens_indices = torch.from_numpy(
-                    padded_token_in_tpu_pre_next_tokens_indices
-                ).to(self.device, non_blocking=True)
-                self._cached_subst_key = subst_key
-                self._cached_cur_input_indices = cur_input_indices
-                self._cached_pre_next_tokens_indices = pre_next_tokens_indices
+        # In steady decode the index arrays repeat step after step: reuse their
+        # last upload while they do. The entry keeps the host arrays alive for
+        # the non-blocking copies.
+        subst_key = (
+            len(input_ids),
+            token_in_tpu_cur_input_indices.tobytes(),
+            token_in_tpu_pre_next_tokens_indices.tobytes(),
+        )
+        cached = self._subst_index_upload
+        if cached is not None and cached[0] == subst_key:
+            cur_input_indices, pre_next_tokens_indices = cached[1]
         else:
             idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
             _missing_mask = np.ones(len(input_ids), dtype=bool)
@@ -2979,6 +2955,14 @@ class TPUModelRunner(GPUModelRunner):
             pre_next_tokens_indices = torch.from_numpy(
                 padded_token_in_tpu_pre_next_tokens_indices
             ).to(self.device, non_blocking=True)
+            self._subst_index_upload = (
+                subst_key,
+                (cur_input_indices, pre_next_tokens_indices),
+                (
+                    padded_token_in_tpu_cur_input_indices,
+                    padded_token_in_tpu_pre_next_tokens_indices,
+                ),
+            )
 
         return _substitute_placeholder_token(
             input_ids,
