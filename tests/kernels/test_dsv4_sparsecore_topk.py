@@ -475,8 +475,14 @@ def _sampled_bound_case(b, n, longest, p, kind, rng):
     below the rest of a part that starts on a sample chunk; "constant" makes every
     key equal, so all of them pass the bound (more survivors than a subcore keeps);
     "sample_high" puts the first tenth of the sample far above everything, so
-    fewer than k keys pass. The last two must take the fallback."""
-    base = "random" if kind in ("sample_low", "sample_high", "constant") else kind
+    fewer than k keys pass. The last two must take the fallback. "mixed" puts
+    "constant" rows on every third wave of P = 2 groups and "sample_high" on every
+    fifth row: waves that fall back sit between waves whose survivors are
+    selected while the next part lands, and single groups fall back inside
+    them."""
+    base = (
+        "random" if kind in ("sample_low", "sample_high", "constant", "mixed") else kind
+    )
     scores, row_lengths = _short_rows_case(b, n, longest, p, base, rng)
     col = np.arange(longest)
     sampled = (col // LANES) % sc_module.FILTER_SAMPLE_STRIDE == 0
@@ -486,6 +492,11 @@ def _sampled_bound_case(b, n, longest, p, kind, rng):
         scores[:, :longest][:, sampled & (col < longest // 10)] += 100.0
     elif kind == "constant":
         scores[:, :longest] = 1.0
+    elif kind == "mixed":
+        rows = np.arange(b)
+        high = rows % 5 == 0
+        scores[np.ix_(high, sampled & (col < longest // 10))] += 100.0
+        scores[(rows // 16) % 3 == 1, :longest] = 1.0
     return scores, row_lengths
 
 
@@ -493,7 +504,15 @@ def _sampled_bound_case(b, n, longest, p, kind, rng):
 @pytest.mark.parametrize("b,n,longest,p", SAMPLED_BOUND_ROWS)
 @pytest.mark.parametrize(
     "kind",
-    ["random", "heavy_ties", "strict_desc", "sample_low", "sample_high", "constant"],
+    [
+        "random",
+        "heavy_ties",
+        "strict_desc",
+        "sample_low",
+        "sample_high",
+        "constant",
+        "mixed",
+    ],
 )
 def test_sampled_bound_is_bitwise_the_whole_row(b, n, longest, p, kind):
     """Selecting on the keys at or above the sampled bound returns exactly what
