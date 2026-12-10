@@ -215,6 +215,59 @@ def validate_log_plan(
                 raise ValueError(f"log rows [{lo}, {hi}) overlap {other}")
 
 
+@dataclasses.dataclass(frozen=True)
+class ChunkedOpts:
+    """Variants of the PER_SEQ chunked tile (VLLM_TPU_GDN_PREFILL_*).
+
+    All defaults give the served kernel. Set on a PER_SEQ chunked GDN config
+    only, and part of the kernel metadata, so a variant compiles to its own
+    program.
+    """
+
+    # The unit lower triangular solve as the MXU product (I + L)(I + L^2)...
+    # Its powers of L grow past the inverse and cancel in bf16: wrong on
+    # correlated keys (tests/kernels/test_gdn_prefill_chunked_opts.py).
+    tinv_doubling: bool = False
+    # The solve by recursive block inversion on the MXU (stable).
+    tinv_recursive: bool = False
+    # (beta k) k^T as diag(beta) (k k^T): one k k^T dot per kq head.
+    shared_kkt: bool = False
+    # Conv state of a full tile from its static last rows; the masked row
+    # select only on a sequence's partial last tile.
+    lazy_conv_state: bool = False
+    # bf16 operands for the chunk's dots (f32 accumulation).
+    bf16_dots: bool = False
+    # > 0: value heads in groups of this many, one group after another.
+    head_group: int = 0
+    # 2D bf16 rows only: conv taps gathered by one one-hot MXU product
+    # (wrapper._mxu_conv_inner_kernel).
+    mxu_conv: bool = False
+    # Forward and backward gate exps on the [chunk, heads] rows, transposed
+    # after (same values).
+    dense_gate_exp: bool = False
+    # Attribution stand-ins, never served: "chunked" (no chunk algebra, the
+    # state passes through), "conv" (no conv taps), "tinv" (T in place of
+    # T^-1). Wrong numerics by design.
+    stub: str = ""
+
+    @classmethod
+    def from_env(cls) -> "ChunkedOpts | None":
+        from vllm_torchtpu import envs
+
+        opts = cls(
+            tinv_doubling=envs.VLLM_TPU_GDN_PREFILL_TINV_MODE == "doubling",
+            tinv_recursive=envs.VLLM_TPU_GDN_PREFILL_TINV_MODE == "recursive",
+            shared_kkt=envs.VLLM_TPU_GDN_PREFILL_SHARED_KKT,
+            lazy_conv_state=envs.VLLM_TPU_GDN_PREFILL_LAZY_CONV_STATE,
+            bf16_dots=envs.VLLM_TPU_GDN_PREFILL_DOT_PRECISION == "bf16",
+            head_group=envs.VLLM_TPU_GDN_PREFILL_HEAD_GROUP,
+            mxu_conv=envs.VLLM_TPU_GDN_PREFILL_MXU_CONV,
+            dense_gate_exp=envs.VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP,
+            stub=envs.VLLM_TPU_GDN_BENCH_STUB,
+        )
+        return None if opts == cls() else opts
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class GDNConfig:
@@ -273,6 +326,9 @@ class GDNConfig:
     # per-sequence MXU products unchanged). Left out of the kernel metadata
     # while False.
     g1_body: bool = False
+    # PER_SEQ chunked tile variants (`ChunkedOpts`); None is the served
+    # kernel. Left out of the kernel metadata while None.
+    chunked_opts: ChunkedOpts | None = None
 
     @property
     def chunk_size(self) -> int:
@@ -435,6 +491,8 @@ class GDNConfig:
             cfgs_dict.pop("ba_packed", None)
         if not self.g1_body:
             cfgs_dict.pop("g1_body", None)
+        if self.chunked_opts is None:
+            cfgs_dict.pop("chunked_opts", None)
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -491,7 +549,7 @@ class GDNConfig:
             scratches["act_scratch_ref"] = pltpu.VMEM(
                 (8 + self.qkv_2d_aligned_chunk, self.dim_size), jnp.float32
             )
-        elif self.qkv_2d:
+        elif self.qkv_2d and not (self.chunked_opts and self.chunked_opts.mxu_conv):
             # f32 rows of the chunk, cast from the 2D bf16 tile; also where
             # the post-conv activations are staged for the head loads.
             scratches["act_scratch_ref"] = pltpu.VMEM(

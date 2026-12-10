@@ -18,6 +18,42 @@ import jax.numpy as jnp
 from vllm_torchtpu.kernels.gdn.v3 import config
 
 
+def causal_conv1d_out(
+    lhs: jax.Array,  # [seq, prev_kernel_size + chunk, q, dim_size]
+    conv_weight: jax.Array,  # [kernel_size, 1, dim_size]
+    conv_bias: jax.Array | None,  # [dim_size]
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """The conv output rows of `causal_conv1d`, the same arithmetic, without
+    the conv-state select."""
+    assert lhs.ndim == 4
+    out_list = []
+    for c_idx in range(cfg.chunk_size):
+        out = jnp.zeros((cfg.seq_tile_size, 1, cfg.dim_size), jnp.float32)
+        end_idx = c_idx + cfg.prev_kernel_size
+        start_idx = 1 + end_idx - cfg.kernel_size
+        for k in range(cfg.kernel_size):
+            out += lhs[:, start_idx + k] * conv_weight[k : k + 1]
+        if conv_bias is not None:
+            out += conv_bias.reshape(1, 1, -1)
+        out_list.append(out)
+    return jnp.stack(out_list, axis=1)
+
+
+def conv_state_rows(
+    lhs: jax.Array, real_size: jax.Array, cfg: config.GDNConfig
+) -> jax.Array:
+    """Conv state of one sequence after `real_size` tokens of its chunk: rows
+    [real_size, real_size + prev_kernel_size) of `lhs` ([prev_kernel_size +
+    chunk, q, dim_size]), selected row by row as `causal_conv1d` does."""
+    state = lhs[cfg.chunk_size : cfg.chunk_size + cfg.prev_kernel_size]
+    for c_idx in range(1, cfg.chunk_size):
+        state = jnp.where(
+            c_idx == real_size, lhs[c_idx : c_idx + cfg.prev_kernel_size], state
+        )
+    return state
+
+
 def causal_conv1d(
     real_sizes: jax.Array,  # [seq]
     lhs: jax.Array,  # [seq, chunk, q, dim_size]

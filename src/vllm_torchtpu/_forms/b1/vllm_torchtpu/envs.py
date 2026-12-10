@@ -166,6 +166,14 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_PREFILL_BF16_QKV_2D: bool = False
     VLLM_TPU_GDN_PREFILL_DENSE_CONV: bool = False
     VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ: bool = False
+    VLLM_TPU_GDN_PREFILL_TINV_MODE: str = ""
+    VLLM_TPU_GDN_PREFILL_SHARED_KKT: bool = False
+    VLLM_TPU_GDN_PREFILL_LAZY_CONV_STATE: bool = False
+    VLLM_TPU_GDN_PREFILL_DOT_PRECISION: str = ""
+    VLLM_TPU_GDN_PREFILL_HEAD_GROUP: int = 0
+    VLLM_TPU_GDN_PREFILL_MXU_CONV: bool = False
+    VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP: bool = False
+    VLLM_TPU_GDN_BENCH_STUB: str = ""
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     VLLM_TPU_QSA_DECODE_QUERY_BLOCK: int = 0
     VLLM_TPU_QSA_TOPK_STATS: int = 0
@@ -886,6 +894,49 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the PER_SEQ kernel DMA the q|k|v columns from it, instead of copying the
     # [tokens, qkv] slice out at the op boundary (as_strided.qkv_ref).
     "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool("VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"),
+    # GDN v3 prefill, PER_SEQ chunked tile only (config.ChunkedOpts; each
+    # option is part of the kernel metadata, so it keys the compile cache).
+    # The unit lower triangular solve in place of the block-2 forward
+    # substitution: "recursive" is recursive block inversion on the MXU;
+    # "doubling" is the MXU product (I + L)(I + L^2)(I + L^4)..., whose powers
+    # of L cancel in bf16 and give wrong inverses on correlated keys (kept for
+    # the record, not for serving).
+    "VLLM_TPU_GDN_PREFILL_TINV_MODE": env_with_choices(
+        "VLLM_TPU_GDN_PREFILL_TINV_MODE", "", ["", "doubling", "recursive"]
+    ),
+    # (beta k) k^T as diag(beta) (k k^T): one k k^T dot per kq head.
+    "VLLM_TPU_GDN_PREFILL_SHARED_KKT": env_bool("VLLM_TPU_GDN_PREFILL_SHARED_KKT"),
+    # The conv state of a full tile is its static last rows; the per-row
+    # masked select runs only on a sequence's partial last tile.
+    "VLLM_TPU_GDN_PREFILL_LAZY_CONV_STATE": env_bool(
+        "VLLM_TPU_GDN_PREFILL_LAZY_CONV_STATE"
+    ),
+    # "bf16": the chunk's dots take bf16 operands (f32 accumulation).
+    "VLLM_TPU_GDN_PREFILL_DOT_PRECISION": env_with_choices(
+        "VLLM_TPU_GDN_PREFILL_DOT_PRECISION", "", ["", "bf16"]
+    ),
+    # > 0: the chunk's value heads run in groups of this many, one group after
+    # another (a multiple of the value heads per kq head, below the head count).
+    "VLLM_TPU_GDN_PREFILL_HEAD_GROUP": env_nonnegative_int(
+        "VLLM_TPU_GDN_PREFILL_HEAD_GROUP", 0
+    ),
+    # With VLLM_TPU_GDN_PREFILL_BF16_QKV_2D: the PER_SEQ chunked tile gathers
+    # its conv taps from the DMA'd bf16 rows with one one-hot MXU product (the
+    # row shifts of the four taps, the 16-row DMA offset and the conv state
+    # rows), so heads are lane ranges of token-dense rows; no unpack branches,
+    # compact staging or strided head loads.
+    "VLLM_TPU_GDN_PREFILL_MXU_CONV": env_bool("VLLM_TPU_GDN_PREFILL_MXU_CONV"),
+    # The chunk's forward and backward gate exps on the [chunk, heads] rows
+    # before the per-head transposes, not on the per-head columns (one lane
+    # in use); same values.
+    "VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP": env_bool(
+        "VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP"
+    ),
+    # Attribution stand-ins of the PER_SEQ chunked tile for the GDN prefill
+    # microbench (config.ChunkedOpts.stub); never served.
+    "VLLM_TPU_GDN_BENCH_STUB": env_with_choices(
+        "VLLM_TPU_GDN_BENCH_STUB", "", ["", "chunked", "conv", "tinv"]
+    ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.
