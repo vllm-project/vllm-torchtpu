@@ -694,8 +694,12 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 np.asarray(lse).view(np.uint32), np.asarray(ref_lse).view(np.uint32)
             )
 
-    def _split_q_lse_case(self, query_tokens, seq_q, rng):
+    def _split_q_lse_case(self, query_tokens, seq_q, rng, late_overflow=False):
         """A DCP-shaped problem: 64 heads, per-row live counts incl. empty rows.
+
+        With `late_overflow`, no row of the first request holds more than 512
+        live entries, and row 1 of the second request holds 1500 (window 2 of
+        a 512 cap), so only a later request reaches past window 0.
 
         Returns the problem, the glued top-k (a rank owning none of a row's
         top-k is handed key 0, as `sparse_mla_attention_dcp` does), `owns`,
@@ -734,6 +738,10 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         rng.shuffle(counts)
         counts[0] = 0  # an empty row in every bucket
         counts[1] = 1025  # and an overflow row
+        if late_overflow:
+            first = seq_q[0]
+            counts[:first] = np.minimum(counts[:first], 512)
+            counts[first + 1] = 1500
         live = np.arange(topk)[None, :] < counts[:, None]
         topk_idx = jnp.where(jnp.asarray(live), problem["topk"], -1)
         owns = jnp.any(topk_idx >= 0, axis=-1)
@@ -752,9 +760,18 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         return problem, topk_idx, owns, counts, page_table, cu_q_lens, distribution
 
     @parameterized.parameters(
-        (16, (4,)), (16, (4, 4)), (16, (4, 4, 4, 1)), (32, (4, 4, 4, 4, 4))
+        (16, (4,), False),
+        (16, (4, 4), False),
+        (16, (4, 4, 4, 1), False),
+        (32, (4, 4, 4, 4, 4), False),
+        # The only rows past window 0 are in later requests, so a live-window
+        # bound taken over the first request (or first grid step) is caught.
+        (16, (4, 4), True),
+        (32, (4, 4, 4, 4, 4), True),
     )
-    def test_mask_in_kernel_and_fused_prep_bit_identical(self, query_tokens, seq_q):
+    def test_mask_in_kernel_and_fused_prep_bit_identical(
+        self, query_tokens, seq_q, late_overflow
+    ):
         """TPU_DCP_MLA_MASK_IN_KERNEL / TPU_DCP_MLA_FUSED_PREP (decode buckets).
 
         `lse_mask_empty` takes the raw top-k (no dummy key, no owns mask) and
@@ -767,8 +784,11 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             self.skipTest("SparseCore cache-layout attention requires a TPU")
         rng = np.random.default_rng(20261010)
         problem, topk_glued, owns, counts, page_table, cu_q_lens, distribution = (
-            self._split_q_lse_case(query_tokens, seq_q, rng)
+            self._split_q_lse_case(query_tokens, seq_q, rng, late_overflow)
         )
+        if late_overflow:
+            first = seq_q[0]
+            self.assertTrue((counts[:first] <= 512).all() and counts[first + 1] > 1024)
         topk_raw = jnp.where(owns[:, None], topk_glued, -1)
         q_nope = problem["q"][..., :NOPE_DIM]
         q_pe = problem["q"][..., NOPE_DIM:]
