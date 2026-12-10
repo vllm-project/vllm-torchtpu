@@ -227,7 +227,7 @@ class BucketExecutables:
         self.traces = 0
         self.allowed_sizes = allowed_sizes
         self.cache_tag = cache_tag
-        self.backends: list[tuple[int, Any]] = []
+        self.backends: list[tuple[int, object, Any]] = []
 
     def get(
         self, cache_dir: str | None, key: str, graph: fx.GraphModule
@@ -303,7 +303,7 @@ def skipped_runnable(key: str, size: int | None, tag: str | None) -> Callable[..
 def register_backend(backend: Any) -> None:
     """Record a PiecewiseBackend instantiated during an active warmup session."""
     if _session is not None:
-        _session.backends.append((_session.traces, backend))
+        _session.backends.append((_session.traces, bucket_filter.current(), backend))
 
 
 def collect_variant_runnables(
@@ -313,7 +313,7 @@ def collect_variant_runnables(
 ) -> dict[tuple[str, int, int], tuple[Callable[..., Any], tuple]]:
     """Collect compiled `(base_prefix, subgraph_idx, size)` variant entries."""
     collected: dict[tuple[str, int, int], tuple[Callable[..., Any], tuple]] = {}
-    for _, backend in session.backends:
+    for _, _, backend in session.backends:
         assert backend.graph is not None, (
             "collect_variant_runnables requires an FX graph (mega-AOT is unsupported)"
         )
@@ -341,9 +341,16 @@ def attach_decode_only_runnables(
     decode_runnables: dict[tuple[str, int, int], tuple[Callable[..., Any], tuple]],
 ) -> int:
     """Attach decode-only runnables onto live PiecewiseBackends with sig check."""
+    # Track the latest trace per routed compiled module (bucket_filter.current();
+    # None when unrouted) so a partial retrace keeps other modules' live
+    # backends eligible, matching compile_deferred.
+    live_trace: dict[object, int] = {}
+    for trace_idx, module, _backend in session.backends:
+        live_trace[module] = max(live_trace.get(module, -1), trace_idx)
+
     attached = 0
-    for trace_idx, backend in session.backends:
-        if trace_idx != session.traces:
+    for trace_idx, module, backend in session.backends:
+        if trace_idx != live_trace[module]:
             continue
         assert backend.graph is not None, (
             "attach_decode_only_runnables requires an FX graph "

@@ -532,8 +532,61 @@ def test_piecewise_backend_init_registers_in_shape_variants_session(
     inst = object.__new__(PiecewiseBackend)
     with shape_variants.warmup() as session:
         PiecewiseBackend.__init__(inst)
-        assert session.backends == [(0, inst)]
+        assert session.backends == [(0, None, inst)]
     assert recorded == [inst]
+
+
+def test_attach_decode_only_runnables_survives_partial_retrace(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A bucket_filter partial retrace keeps non-retraced modules' backends live."""
+    sig = (("x", (16, 4), torch.bfloat16),)
+    monkeypatch.setattr(shape_variants, "_signature", lambda _g: sig)
+    monkeypatch.setattr(
+        shape_variants, "_decode_only_runnables", weakref.WeakKeyDictionary()
+    )
+
+    class _StubBackend:
+        def __init__(self, prefix: str, size: int) -> None:
+            self.graph = object()
+            self.vllm_backend = SimpleNamespace(prefix=prefix)
+            self.piecewise_compile_index = 0
+            self.range_entries = {
+                size: SimpleNamespace(
+                    compile_range=SimpleNamespace(
+                        start=size, end=size, is_single_size=lambda: True
+                    ),
+                    compiled=True,
+                )
+            }
+
+    mod_a, mod_b = object(), object()
+    backend_a = _StubBackend("mod_a", 16)
+    backend_b_stale = _StubBackend("mod_b", 32)
+    backend_b_live = _StubBackend("mod_b", 32)
+
+    session = shape_variants.BucketExecutables()
+    session.traces = 1
+    session.backends = [
+        (0, mod_a, backend_a),
+        (0, mod_b, backend_b_stale),
+        (1, mod_b, backend_b_live),
+    ]
+
+    def fn_a(*_a: Any, **_k: Any) -> str:
+        return "decode_a"
+
+    def fn_b(*_a: Any, **_k: Any) -> str:
+        return "decode_b"
+
+    attached = shape_variants.attach_decode_only_runnables(
+        session,
+        {("mod_a", 0, 16): (fn_a, sig), ("mod_b", 0, 32): (fn_b, sig)},
+    )
+    assert attached == 2
+    assert shape_variants._decode_only_runnables.get(backend_a) == {16: fn_a}
+    assert shape_variants._decode_only_runnables.get(backend_b_live) == {32: fn_b}
+    assert backend_b_stale not in shape_variants._decode_only_runnables
 
 
 # ---------------------------------------------------------------------------
