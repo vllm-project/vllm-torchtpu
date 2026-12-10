@@ -14,6 +14,7 @@
 """The HBM schedule is sized for the shape's worst case, and the schedule
 kernel never writes past it (rpa_kernel reads it with bounds checks off)."""
 
+import dataclasses
 import inspect
 from types import SimpleNamespace
 from unittest import mock
@@ -174,6 +175,88 @@ def test_a_window_bound_q_block_gets_a_schedule_for_all_its_steps(monkeypatch):
     )
     assert int(jax.device_get(out.actual_steps)[0]) == steps
     assert configs.worst_case_schedule_chunks(cfgs) == 2
+
+
+def test_a_non_causal_window_q_block_visits_every_kv_block_after_its_start(
+    monkeypatch,
+):
+    """Runs the schedule kernel in Pallas TPU interpret mode on TPU7x's chip
+    info: 8 non-causal MIXED sequences of 1,024 new tokens under a 4-token
+    window, with 128-token query and KV blocks. The window is symmetric, but
+    the schedule visits every KV block from the one holding a q block's
+    first window start to the sequence's last (get_end_k_idx): q block j
+    visits blocks max(0, j - 1) to 7, also the blocks after its queries, 43
+    steps a sequence and 344 in all, in that order. The worst case counts
+    every q block over the whole block table (5 chunks of 128 steps), which
+    holds them all. The causal window bound gives 2 chunks (so does the
+    serving value, doubled for a non-causal MIXED pass), and the steps past
+    256 would be dropped."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    num_seqs, q_len, window, blk, page, pages_per_seq = 8, 1024, 4, 128, 16, 64
+    serve = configs.ServingConfigs(
+        num_seqs=num_seqs,
+        page_size=page,
+        total_q_tokens=num_seqs * q_len,
+        num_page_indices=num_seqs * pages_per_seq,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.bfloat16),
+        dtype_out=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        # Size the schedule by the worst case (or the serving value of one
+        # chunk, doubled), in chunks of the fewest steps (one lane group).
+        max_schedule_size_multiplier=1,
+        smem_fraction_limit_for_schedule_generation=1e-3,
+    )
+    cfgs = configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=blk, bq_c_sz=blk, bkv_sz=blk, batch_size=1),
+        model=configs.ModelConfigs(
+            num_q_heads=2,
+            num_kv_heads=1,
+            head_dim=128,
+            mask_value=-1e30,
+            sm_scale=1.0,
+            soft_cap=None,
+            sliding_window=window,
+            causal=False,
+        ),
+        serve=serve,
+        mode=configs.RpaCase.MIXED,
+        vmem_limit_bytes=64 << 20,
+    )
+    blocks = q_len // blk
+    # q block j's first query is token j * blk; its window starts window - 1
+    # tokens before it.
+    visits = [
+        (j, k)
+        for j in range(blocks)
+        for k in range(max(0, j * blk - window + 1) // blk, blocks)
+    ]
+    steps = num_seqs * len(visits)
+    assert cfgs.max_steps_ub == 128 and steps == 344
+    i32 = lambda x: jnp.asarray(x, jnp.int32)  # noqa: E731
+    out = schedule.generate_rpa_metadata(
+        i32(np.arange(num_seqs + 1) * q_len),  # cu_q_lens
+        i32(np.zeros(num_seqs)),  # q_offsets: no cached tokens
+        i32(np.zeros(num_seqs)),  # kv_cache_lens
+        i32(np.full(num_seqs, q_len)),  # kv_new_lens
+        i32([0, 0, num_seqs]),  # distribution: all MIXED
+        jnp.arange(num_seqs * pages_per_seq, dtype=jnp.int32),  # page_indices
+        cfgs,
+        interpret=pltpu.InterpretParams(),
+    )
+    assert int(jax.device_get(out.actual_steps)[0]) == steps
+    got = [
+        np.asarray(jax.device_get(idx.data)).reshape(-1)[:steps].tolist()
+        for idx in (out.s_idx, out.q_idx, out.k_idx)
+    ]
+    want = [(s, j, k) for s in range(num_seqs) for j, k in visits]
+    assert list(zip(*got)) == want
+    assert configs.worst_case_schedule_chunks(cfgs) == 5
+    causal = dataclasses.replace(
+        cfgs, model=dataclasses.replace(cfgs.model, causal=True)
+    )
+    assert configs.worst_case_schedule_chunks(causal) == 2 and steps > 2 * 128
 
 
 @pytest.mark.parametrize(

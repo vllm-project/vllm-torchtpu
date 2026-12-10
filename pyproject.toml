@@ -41,8 +41,9 @@ dependencies = [
     # import name is `tpu_sync`. The wheel bundles one extension per
     # supported torch ABI and dispatches to the variant matching the
     # installed torch at import time. Published to PyPI as nightly .dev
-    # pre-releases, so it needs no registry source below.
-    "tpu-sync-torch==0.1.1.dev20261130082033",
+    # pre-releases, so it needs no registry source below. Currently published
+    # for x86_64 only.
+    "tpu-sync-torch==0.1.1.dev20261130082033; platform_machine == 'x86_64'",
     # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
     # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.
     #
