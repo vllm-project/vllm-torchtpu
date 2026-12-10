@@ -58,11 +58,9 @@ LoRA, pipeline or context parallelism, prompt embeddings.
   output: a profile could arm the kernel that way.
 
 Experimental work lives in `experimental/`, which nothing outside it imports.
-Select an experimental profile at launch, never with a new environment
-variable:
-
-    vllm serve <checkpoint> --additional-config '{"model_plan": {"profile": "<name>"}}'
-
-Profiles are listed in `experimental/profiles.py`. Promote a profile by moving
-its variant into `variants.py`, adding its plan to `plans.py` and committing
-the plan's snapshot; `onboard check-model` must pass before review.
+`experimental/variants.py` lists the variants of each slot (`attention`,
+`short_conv`: the `ops/` paths) and `experimental/profiles.py` the profiles
+(`baseline`, the default). Nothing reads a profile at launch yet: the
+baseline is what runs. Promote a profile by moving its variants into
+`variants.py`, adding its plan to `plans.py` and committing the plan's
+snapshot; `onboard check-model` must pass before review.

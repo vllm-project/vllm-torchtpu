@@ -19,7 +19,8 @@
 matmul against the reversed, zero-padded ``rel_proj`` followed by one strided
 ``pltpu.roll`` (row ``c`` moved by ``c`` more than row 0, the relative shift of
 Transformer-XL) and one uniform roll by the segment offset, in VMEM; in XLA
-the row-dependent shift lowers to loops over flattened copies.
+the row-dependent shift lowers to loops over flattened copies. The bias keeps
+the fp32 accumulator of the bf16 inputs, where transformers rounds it to bf16.
 """
 
 from __future__ import annotations

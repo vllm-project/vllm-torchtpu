@@ -498,6 +498,8 @@ class InklingMoE(nn.Module):
             reduce_results=False,
             prefix=f"{prefix}.experts",
         )
+        # Also under TPU_USE_ROUTING_MOE, whose kernel would otherwise reduce.
+        self.experts.moe_config.skip_final_all_reduce = True
         self.shared_experts = InklingSharedExperts(
             vllm_config, f"{prefix}.shared_experts"
         )
