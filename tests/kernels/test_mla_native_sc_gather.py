@@ -120,6 +120,63 @@ class NativeScGatherTest(absltest.TestCase):
                     np.asarray(gathered_rope)[:groups], expected_rope[:groups]
                 )
 
+    def test_multi_buffered_gather_matches_the_pipelined_one(self):
+        """``gather_buffers``: the multi-buffered fill gathers the same bytes as
+        the pipelined gather, padded or packed rope, with or without a live
+        bound."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        pages, page_size = 64, 256
+        query_tokens, topk = 64, 2048
+        count = query_tokens * topk
+        rng = np.random.default_rng(20261210)
+        nope = jnp.asarray(
+            native_sc_cache_layout.pack_nope(
+                rng.integers(0, 256, (pages, page_size, 4, 128), np.uint8)
+            )
+        )
+        rope = jnp.asarray(
+            native_sc_cache_layout.pack_rope_packed(
+                rng.integers(0, 256, (pages, page_size, 64), np.uint8)
+            )
+        )
+        indices = jnp.asarray(
+            rng.integers(0, pages * page_size, (query_tokens, topk), dtype=np.int32)
+        )
+        # Every batch live (no tail guard), then a ragged count whose last
+        # owner round is partial (the per-owner tail guard).
+        ragged = 37 * topk + 1000
+        lives = (
+            (count, {}),
+            (count, dict(num_live_indices=jnp.int32(count), live_multiple=16 * topk)),
+            (ragged, dict(num_live_indices=jnp.int32(ragged), live_multiple=1)),
+        )
+        for buffers in (4, 8):
+            for packed_out in (False, True):
+                for live_rows, live_kwargs in lives:
+                    with self.subTest(
+                        buffers=buffers, packed_out=packed_out, live=live_kwargs
+                    ):
+                        kw = dict(
+                            out_size=count,
+                            packed_rope=True,
+                            packed_out=packed_out,
+                            **live_kwargs,
+                        )
+                        want = native_sc_gather.dsa_gather_native_sc(
+                            nope, rope, indices, **kw
+                        )
+                        got = native_sc_gather.dsa_gather_native_sc(
+                            nope, rope, indices, gather_buffers=buffers, **kw
+                        )
+                        keys_per_rope_row = 8 if packed_out else 4
+                        rows = (live_rows, live_rows // keys_per_rope_row)
+                        for w, g, n in zip(want, got, rows):
+                            np.testing.assert_array_equal(
+                                np.asarray(g)[:n], np.asarray(w)[:n]
+                            )
+
     def test_live_bounded_gather_is_byte_exact_on_live_rows(self):
         """The decode bucket (16 tokens x topk 2048) with a traced live count.
 
