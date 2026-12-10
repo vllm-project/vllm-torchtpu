@@ -236,7 +236,8 @@ stage() {
   [[ "${rc}" -eq 0 ]] || failed+=("${name}")
 }
 
-# 120 lines is ~4.2k tokens: eight whole blocks at TP8, four at TP4, so the
+# 120 lines is ~4.2k tokens (4,189 at TP8): seven whole 528-token blocks at
+# TP8 (3,696 cached tokens on the warm pass), three at TP4, so the
 # warm pass resumes from a KDA state several boundaries in. The contamination
 # smoke's default 340 ledger lines are about as long; the multiturn smoke
 # sizes its own first turn to 4.75 blocks of HIT_BLOCK_SIZE.

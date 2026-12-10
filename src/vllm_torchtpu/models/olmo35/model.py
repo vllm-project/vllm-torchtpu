@@ -170,8 +170,8 @@ def olmo35_kda(vllm_config: VllmConfig, prefix: str) -> KdaAttention:
     head size, low-rank gates of the value head size, a biased output gate
     and beta in [0, 2).
 
-    TPUOlmo35Config rejects the unified pool and speculative decoding when
-    vLLM builds the config, before any layer is constructed.
+    TPUOlmo35Config rejects speculative decoding when vLLM builds the
+    config, before any layer is constructed.
     """
     config = _config(vllm_config)
     return KdaAttention(
