@@ -126,6 +126,7 @@ def _kernel(
     weight_dtype,
     rows=None,
     ib=None,
+    prologue=None,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -133,7 +134,11 @@ def _kernel(
 
     Scalar prefetch (SMEM):
       active_ref [E] int32: 1 where at least one token routes to local expert e.
-      rank_ref [1] int32: this rank's mesh index.
+        With `prologue` (the folded call), None: prologue() returns an
+        object indexed the same way, after it has written coeff_ref and
+        shared_gate_ref.
+      rank_ref [1] int32: this rank's mesh index (the folded call: [2], then
+        its first expert's global id).
     Inputs in VMEM:
       x_ref [m, h] bf16: hidden states.
       coeff_ref [m, E padded to 128] f32: route weight of token t for local
@@ -206,6 +211,8 @@ def _kernel(
     ]
     for copy in shared_copies:
         copy.start()
+    if prologue is not None:
+        active_ref = prologue()
 
     def compact(e, count):
         # Branch-free: slot `count` is overwritten until an active expert
@@ -481,14 +488,13 @@ class _ActiveBits:
 def _folded_kernel(
     rank_ref,
     x_ref,
-    tw_ref,
-    ti_ref,
     *refs,
     m,
     experts,
     expert_parallel,
     routed_scale,
     gated,
+    route=None,
     **kwargs,
 ):
     """_kernel behind the routing prologue (`_routing_prologue`), so the call
@@ -497,63 +503,84 @@ def _folded_kernel(
 
     Scalar prefetch: rank_ref [2] int32: this rank's mesh index and, with
     expert parallelism, its first expert's global id.
-    Inputs in VMEM: x_ref [m, h] bf16; tw_ref [m, k] f32 route weights,
-    already rounded to the activation dtype; ti_ref
-    [m, k] int32 global expert ids; with `gated`, gate_ref [1, h]: w_g, the
-    shared expert's gate is sigmoid(x . w_g). The weights in HBM, output and scratch
-    are _kernel's, then coeff [m, E padded to 128] f32 and shared gate [m, 128]
-    f32.
+    Inputs in VMEM: x_ref [m, h] bf16; then the routes: tw_ref [m, k] f32
+    route weights, already rounded to the activation dtype, and ti_ref [m, k]
+    int32 global expert ids; or, with `route` = (k, renormalize),
+    logits_ref [m, n] router logits over all n experts. With `gated`, gate_ref
+    [1, h]: w_g, the shared expert's gate is sigmoid(x . w_g). The weights in
+    HBM, output and scratch are _kernel's, then coeff [m, E padded to 128] f32
+    and shared gate [m, 128] f32.
 
-    Each value is the one _routing_prologue computes, by the same f32 ops
-    (every route adds its weight to +0: a row routes to an expert at most
-    once), and the gate is the same MXU dot as XLA's, so the output is bitwise
-    the unfolded call's.
+    From top-k routes each value is the one _routing_prologue computes, by
+    the same f32 ops (every route adds its weight to +0: a row routes to an
+    expert at most once), and the gate is an MXU dot like XLA's, so the
+    output is the unfolded call's (the gate up to its last bit). From logits
+    the routes are _routes_from_logits' (_routes_from_bf16_logits').
+
+    The prologue runs after _kernel has signalled the barrier and started the
+    shared expert's weight transfers.
     """
+    if route is None:
+        tw_ref, ti_ref, *refs = refs
+    else:
+        logits_ref, *refs = refs
     gate_ref, refs = (refs[0], refs[1:]) if gated else (None, refs)
     hbm, out_ref, scratch = refs[:8], refs[8], refs[9:]
     *scratch, coeff_ref, shared_gate_ref = scratch
     f32 = jnp.float32
-    epad = coeff_ref.shape[1]
-    lanes = lax.broadcasted_iota(jnp.int32, (m, epad), 1)
-    ids = ti_ref[...]
-    if expert_parallel:
-        ids = ids - rank_ref[1]
-    w = tw_ref[...]
-    if routed_scale != 1.0:
-        w = w * f32(routed_scale)
-    coeff = jnp.zeros((m, epad), f32)
-    for r in range(ids.shape[1]):
-        coeff = coeff + jnp.where(
-            (ids[:, r : r + 1] == lanes) & (lanes < experts), w[:, r : r + 1], 0.0
-        )
-    coeff_ref[...] = coeff
 
-    # The active mask as scalars: a vector reduces to a scalar, a vector
-    # element cannot be read as one.
-    act = jnp.max(jnp.where(coeff != 0, 1.0, 0.0), axis=0, keepdims=True)
-    lane = lax.broadcasted_iota(jnp.int32, (1, epad), 1)
-    groups = []
-    for j in range(-(-experts // 16)):
-        inside = (lane >= 16 * j) & (lane < 16 * j + 16)
-        bit = jnp.left_shift(jnp.int32(1), jnp.where(inside, lane - 16 * j, 0))
-        groups.append(
-            jnp.sum(jnp.where(inside, act * bit.astype(f32), 0.0)).astype(jnp.int32)
-        )
-
-    if gated:
-        # w_g repeated over 128 rows, so the MXU returns the gate already
-        # broadcast over lanes (an N=1 dot does not lower).
-        wg = jnp.broadcast_to(gate_ref[...].astype(x_ref.dtype), (128, x_ref.shape[1]))
-        shared_gate_ref[...] = jax.nn.sigmoid(
-            lax.dot_general(
-                x_ref[...], wg, (((1,), (1,)), ((), ())), preferred_element_type=f32
+    def prologue():
+        epad = coeff_ref.shape[1]
+        lanes = lax.broadcasted_iota(jnp.int32, (m, epad), 1)
+        if route is None:
+            ids, w = ti_ref[...], tw_ref[...]
+            weights = [w[:, r : r + 1] for r in range(w.shape[1])]
+            ids = [ids[:, r : r + 1] for r in range(w.shape[1])]
+        else:
+            routes = (
+                _routes_from_bf16_logits
+                if logits_ref.dtype == jnp.bfloat16 and logits_ref.shape[1] <= 8192
+                else _routes_from_logits
             )
-        )
-    else:
-        shared_gate_ref[...] = jnp.ones((m, 128), f32)
+            weights, ids = routes(logits_ref[...], *route, x_ref.dtype)
+        coeff = jnp.zeros((m, epad), f32)
+        for w, e in zip(weights, ids):
+            if expert_parallel:
+                e = e - rank_ref[1]
+            if routed_scale != 1.0:
+                w = w * f32(routed_scale)
+            coeff = coeff + jnp.where((e == lanes) & (lanes < experts), w, 0.0)
+        coeff_ref[...] = coeff
+
+        if gated:
+            # w_g repeated over 128 rows, so the MXU returns the gate already
+            # broadcast over lanes (an N=1 dot does not lower).
+            wg = jnp.broadcast_to(
+                gate_ref[...].astype(x_ref.dtype), (128, x_ref.shape[1])
+            )
+            shared_gate_ref[...] = jax.nn.sigmoid(
+                lax.dot_general(
+                    x_ref[...], wg, (((1,), (1,)), ((), ())), preferred_element_type=f32
+                )
+            )
+        else:
+            shared_gate_ref[...] = jnp.ones((m, 128), f32)
+
+        # The active mask as scalars: a vector reduces to a scalar, a vector
+        # element cannot be read as one.
+        act = jnp.max(jnp.where(coeff != 0, 1.0, 0.0), axis=0, keepdims=True)
+        lane = lax.broadcasted_iota(jnp.int32, (1, epad), 1)
+        groups = []
+        for j in range(-(-experts // 16)):
+            inside = (lane >= 16 * j) & (lane < 16 * j + 16)
+            bit = jnp.left_shift(jnp.int32(1), jnp.where(inside, lane - 16 * j, 0))
+            groups.append(
+                jnp.sum(jnp.where(inside, act * bit.astype(f32), 0.0)).astype(jnp.int32)
+            )
+        return _ActiveBits(groups)
 
     _kernel(
-        _ActiveBits(groups),
+        None,
         rank_ref,
         x_ref,
         coeff_ref,
@@ -563,8 +590,85 @@ def _folded_kernel(
         *scratch,
         m=m,
         experts=experts,
+        prologue=prologue,
         **kwargs,
     )
+
+
+# Clamp floor of the router's top-k (kernels/router_topk.py): below any
+# softmax score and above the mask of a selected column.
+_ROUTE_NEG = -3.0e38
+
+
+def _routes_from_bf16_logits(logits, topk, renormalize, dtype):
+    """_routes_from_logits for BF16 logits over n <= 8192 experts, the same
+    routes with one cross-lane f32 max per route instead of two. The top-k
+    picks on the logits (the softmax is monotonic). A BF16 logit's 16 bits,
+    mapped to an order-preserving unsigned integer, and below them
+    (2^b - 1 - expert id), b bits, form a key under 2^29; added to the bits of
+    1.0f it is a normal positive f32 that orders as the key. Keys are
+    distinct: the larger logit wins and equal logits go to the lowest id, as
+    kernels/router_topk.py breaks ties."""
+    f32, i32 = jnp.float32, jnp.int32
+    n = logits.shape[1]
+    b = max(1, (n - 1).bit_length())
+    x = logits.astype(f32) + 0.0  # -0 -> +0: equal logits must tie
+    bits = lax.bitcast_convert_type(x, i32)
+    order = jnp.where(bits < 0, bits ^ jnp.int32(0x7FFFFFFF), bits)
+    hi = lax.shift_right_arithmetic(order, 16) + 32768  # 0 .. 65535
+    iota = lax.broadcasted_iota(i32, x.shape, 1)
+    low = jnp.int32((1 << b) - 1)
+    one = jnp.int32(0x3F800000)
+    key = lax.bitcast_convert_type(one + ((hi << b) | (low - iota)), f32)
+    ids = []
+    for _ in range(topk):
+        best = jnp.max(key, axis=1, keepdims=True)
+        code = (lax.bitcast_convert_type(best, i32) - one) & low
+        ids.append(low - code)
+        key = jnp.where(key == best, 0.0, key)
+    top = jnp.max(x, axis=1, keepdims=True)
+    e = jnp.exp(x - top)
+    p = e / jnp.sum(e, axis=1, keepdims=True)
+    weights = [
+        jnp.sum(jnp.where(iota == idx, p, 0.0), axis=1, keepdims=True) for idx in ids
+    ]
+    if renormalize:
+        total = jnp.maximum(sum(weights[1:], weights[0]), 1e-20)
+        weights = [v / total for v in weights]
+    valid = top == top
+    weights = [jnp.where(valid, v.astype(dtype).astype(f32), 0.0) for v in weights]
+    return weights, ids
+
+
+def _routes_from_logits(logits, topk, renormalize, dtype):
+    """Softmax over the experts, top-k by repeated max-and-mask (ties to the
+    lowest id), renormalized when asked and rounded to `dtype`: the router of
+    moe_routing.select_experts with kernels/router_topk.py, over logits [m, n].
+    Returns k route weights [m, 1] f32 and k global expert ids [m, 1] int32.
+    A row of NaN logits (a padded row) routes with weight 0."""
+    f32 = jnp.float32
+    x = logits.astype(f32)
+    n = x.shape[1]
+    top = jnp.max(x, axis=1, keepdims=True)
+    e = jnp.exp(x - top)
+    p = e / jnp.sum(e, axis=1, keepdims=True)
+    p = jnp.where(p > _ROUTE_NEG, p, _ROUTE_NEG)
+    iota = lax.broadcasted_iota(jnp.int32, p.shape, 1)
+    weights, ids = [], []
+    for _ in range(topk):
+        v = jnp.max(p, axis=1, keepdims=True)
+        idx = jnp.min(jnp.where(p == v, iota, n - 1), axis=1, keepdims=True)
+        weights.append(v)
+        ids.append(idx)
+        p = jnp.where(iota == idx, jnp.finfo(f32).min, p)
+    if renormalize:
+        total = jnp.maximum(sum(weights[1:], weights[0]), 1e-20)
+        weights = [v / total for v in weights]
+    # Any row with a NaN logit routes nowhere, as a padded row does: a real
+    # row's NaN is dropped here, where the XLA router would carry it out.
+    valid = top == top
+    weights = [jnp.where(valid, v.astype(dtype).astype(f32), 0.0) for v in weights]
+    return weights, ids
 
 
 def _weight_ring_depth(h, i, weight_dtype):
@@ -730,9 +834,10 @@ def fused_moe_decode(
         plan_weight_ring picks it for experts too large to stream whole.
       fold: build the route-weight table, the active mask and the shared-gate
         broadcast inside the kernel (_folded_kernel) instead of as separate
-        XLA ops ahead of it. Bitwise the same output. `rank` then holds two
-        int32: this rank's mesh index and, with expert parallelism
-        (`expert_start="rank"`), its first expert's global id. Needs the
+        XLA ops ahead of it. The same output (gated: up to the gate's last
+        bit). `rank` then holds two int32: this rank's mesh index and, with
+        expert parallelism (`expert_start="rank"`), its first expert's
+        global id. Needs the
         all-reduce output (no scatter_rows).
 
     The weights' dtype (FP8 in production) is also the dtype the kernel
@@ -740,6 +845,105 @@ def fused_moe_decode(
     per row per 512 columns), so both matmuls run in it with FP32
     accumulation. The hidden size must be a multiple of 512.
     """
+    return _fused_moe_decode(
+        rank,
+        hidden,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        shared_gate_weight,
+        (topk_weights, topk_ids),
+        n_ranks=n_ranks,
+        expert_start=expert_start,
+        scatter_rows=scatter_rows,
+        routed_scale=routed_scale,
+        i_block=i_block,
+        fold=fold,
+    )
+
+
+def fused_moe_decode_from_logits(
+    rank,
+    hidden,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    shared_w1,
+    shared_w1_scale,
+    shared_w2,
+    shared_w2_scale,
+    shared_gate_weight,
+    router_logits,
+    *,
+    topk,
+    renormalize,
+    n_ranks,
+    expert_start=None,
+    routed_scale=1.0,
+    i_block=None,
+):
+    """fused_moe_decode(fold=True) with the router in the kernel too: from
+    router_logits [tokens, n] over all n experts, a softmax, the top `topk`
+    by repeated max-and-mask with ties to the lowest id, and the route weights
+    renormalized to sum 1 when `renormalize`, as moe_routing.select_experts
+    routes with kernels/router_topk.py. A row of NaN logits (a padded row)
+    routes nowhere. The route weights can differ from that XLA router's in
+    the last bit (exp and the sums are not bitwise the same). The experts
+    picked are the same for BF16 logits (the top-k runs on them); for wider
+    logits, the softmax's last bit can swap two near-tied experts."""
+    return _fused_moe_decode(
+        rank,
+        hidden,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        shared_gate_weight,
+        (router_logits,),
+        n_ranks=n_ranks,
+        expert_start=expert_start,
+        scatter_rows=False,
+        routed_scale=routed_scale,
+        i_block=i_block,
+        fold=True,
+        route=(topk, renormalize),
+    )
+
+
+def _fused_moe_decode(
+    rank,
+    hidden,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    shared_w1,
+    shared_w1_scale,
+    shared_w2,
+    shared_w2_scale,
+    shared_gate_weight,
+    routes,
+    *,
+    n_ranks,
+    expert_start,
+    scatter_rows,
+    routed_scale,
+    i_block,
+    fold,
+    route=None,
+):
+    """fused_moe_decode's body. `routes` is (topk_weights, topk_ids), or with
+    `route` = (k, renormalize), (router_logits,)."""
     tokens, h = hidden.shape
     if h % _Q_BLOCK:
         raise ValueError(f"hidden size {h} must be a multiple of {_Q_BLOCK}")
@@ -750,8 +954,11 @@ def fused_moe_decode(
     pad = (-tokens) % 16
     if pad:
         hidden = jnp.pad(hidden, ((0, pad), (0, 0)))
-        topk_weights = jnp.pad(topk_weights, ((0, pad), (0, 0)))
-        topk_ids = jnp.pad(topk_ids, ((0, pad), (0, 0)))
+        # Padded rows route nowhere: weight 0, or NaN logits.
+        routes = tuple(
+            jnp.pad(r, ((0, pad), (0, 0)), constant_values=jnp.nan if route else 0)
+            for r in routes
+        )
     m = tokens + pad
     if fold:
         if rows is not None:
@@ -759,6 +966,7 @@ def fused_moe_decode(
         if expert_start not in (None, "rank"):
             raise ValueError('fold takes expert_start from rank: pass "rank"')
     else:
+        topk_weights, topk_ids = routes
         if expert_start is not None:
             topk_ids = topk_ids - expert_start
         gate = None
@@ -823,14 +1031,19 @@ def fused_moe_decode(
             expert_parallel=expert_start is not None,
             routed_scale=routed_scale,
             gated=shared_gate_weight is not None,
+            route=route,
             **kernel_kwargs,
         )
         num_scalar_prefetch = 1
         scalars = [rank.reshape(-1).astype(jnp.int32)]
-        # Rounded to the activation dtype where the GMM path rounds them, in
-        # f32: a [m, k] bf16 operand loads with its rows out of order.
-        weights = topk_weights.astype(hidden.dtype).astype(jnp.float32)
-        vmem_operands = [hidden, weights, topk_ids]
+        if route is None:
+            # Rounded to the activation dtype where the GMM path rounds them,
+            # in f32: a [m, k] bf16 operand loads with its rows out of order.
+            topk_weights, topk_ids = routes
+            weights = topk_weights.astype(hidden.dtype).astype(jnp.float32)
+            vmem_operands = [hidden, weights, topk_ids]
+        else:
+            vmem_operands = [hidden, *routes]
         if shared_gate_weight is not None:
             vmem_operands.append(shared_gate_weight.reshape(1, -1))
         fold_scratch = [
@@ -874,6 +1087,7 @@ def fused_moe_decode(
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
+        f"{'_route' if route else ''}"
         f"-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}",
     )(

@@ -451,9 +451,12 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
 class _Runner:
     """The parts of the TPU runner arm_runner_models reads."""
 
-    def __init__(self, drafter):
+    def __init__(self, drafter, capture=False):
         self.model = torch.nn.Linear(1, 1)
         self.drafter = drafter
+        self.vllm_config = SimpleNamespace(
+            aux_output_config=SimpleNamespace(enabled=capture)
+        )
 
     @property
     def _async_drafter(self):
@@ -468,7 +471,9 @@ def _record_arms(monkeypatch):
     monkeypatch.setattr(
         bridge,
         "arm_fused_moe_decode",
-        lambda model, what="model": armed.append((model, what)) or 1,
+        lambda model, what="model", route_in_kernel=True: (
+            armed.append((model, what, route_in_kernel)) or 1
+        ),
     )
     return armed
 
@@ -484,7 +489,7 @@ def test_arm_runner_models_without_a_draft_model(monkeypatch, drafter):
     armed = _record_arms(monkeypatch)
     runner = _Runner(drafter)
     assert bridge.arm_runner_models(runner) == 1
-    assert armed == [(runner.model, "target model")]
+    assert armed == [(runner.model, "target model", True)]
 
 
 def test_arm_runner_models_arms_the_draft_model(monkeypatch):
@@ -493,8 +498,23 @@ def test_arm_runner_models_arms_the_draft_model(monkeypatch):
     runner = _Runner(drafter)
     assert bridge.arm_runner_models(runner) == 2
     assert armed == [
-        (runner.model, "target model"),
-        (drafter.draft_model, "draft model"),
+        (runner.model, "target model", True),
+        (drafter.draft_model, "draft model", True),
+    ]
+
+
+def test_arm_runner_models_keeps_xla_router_under_routed_experts_capture(
+    monkeypatch,
+):
+    """--enable-return-routed-experts binds its capturer to moe_routing.route
+    after arming: no layer, target or draft, may route in the kernel."""
+    armed = _record_arms(monkeypatch)
+    drafter = SimpleNamespace(draft_model=torch.nn.Linear(1, 1))
+    runner = _Runner(drafter, capture=True)
+    assert bridge.arm_runner_models(runner) == 2
+    assert armed == [
+        (runner.model, "target model", False),
+        (drafter.draft_model, "draft model", False),
     ]
 
 
@@ -504,7 +524,7 @@ def test_arm_runner_models_skips_a_draft_that_is_the_target(monkeypatch):
     runner = _Runner(None)
     runner.drafter = SimpleNamespace(draft_model=runner.model)
     assert bridge.arm_runner_models(runner) == 1
-    assert armed == [(runner.model, "target model")]
+    assert armed == [(runner.model, "target model", True)]
 
 
 def test_admit_tp1_single_rank(monkeypatch):
@@ -1527,6 +1547,102 @@ def test_static_dispatch_routing_matches_stock_moe_runner(
         )
     assert torch.equal(decode_routing[0][0], exp_ids)
     assert torch.equal(decode_routing[0][1], exp_weights)
+
+
+@pytest.mark.parametrize("skip_padded", [False, True])
+def test_static_dispatch_routing_in_kernel_passes_logits(monkeypatch, skip_padded):
+    """A layer armed to route in the kernel hands the op the prepared router
+    logits instead of top-k routes, with padded rows as NaN under
+    TPU_MOE_SKIP_PADDED_TOKENS, and does not run the XLA router."""
+    from contextlib import nullcontext
+
+    import vllm.distributed.parallel_state as vllm_ps
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner as vllm_mr
+
+    from vllm_torchtpu.distributed import pcp as tpu_pcp
+    from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+
+    monkeypatch.setattr(
+        bridge, "_RANK_BUFFER", torch.tensor([[0, 0]], dtype=torch.int32)
+    )
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded)
+    monkeypatch.setattr(vllm_mr, "tensor_model_parallel_all_reduce", lambda x: x)
+    monkeypatch.setattr(
+        vllm_mr.MoERunner, "_sequence_parallel_context", lambda self: nullcontext()
+    )
+    if skip_padded:
+        state = token_padding.TokenPaddingState.create(32, torch.device("cpu"))
+        state.update(10, 16)
+        monkeypatch.setattr(token_padding, "_padding_state", state)
+        monkeypatch.setattr(vllm_ps, "get_dp_group", lambda: None)
+        monkeypatch.setattr(tpu_pcp, "get_pcp_group", lambda: None)
+    monkeypatch.setattr(
+        moe_routing, "route", lambda *a, **k: pytest.fail("XLA router ran")
+    )
+
+    runner = _build_static_dispatch_runner(gated=True, ep=False, max_tokens=16)
+    seen: list[torch.Tensor] = []
+
+    def _capture_decode_op(*args):
+        # args = (*base_args, shared_gate_weight, router_logits, rank)
+        seen.append(args[-2].clone())
+        return args[0]
+
+    qm = runner._quant_method
+    setattr(qm, bridge.FUSED_MOE_DECODE_OP_ATTR, _capture_decode_op)
+    setattr(qm, bridge.FUSED_MOE_DECODE_ROUTES_ATTR, True)
+    runner.router = SimpleNamespace(prepare_monolithic_logits=lambda r: r.flip(-1))
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn((16, 8), generator=gen, dtype=torch.float32)
+    logits = torch.randn((16, 4), generator=gen, dtype=torch.float32)
+    runner(x, logits)
+
+    assert len(seen) == 1
+    got, want = seen[0], logits.flip(-1)
+    real = 10 if skip_padded else 16
+    assert torch.equal(got[:real], want[:real])
+    assert torch.isnan(got[real:]).all()
+
+
+def test_kernel_routing_admits_plain_softmax_rowmax_only(monkeypatch):
+    """The kernel routes a layer only when select_experts would run a plain
+    softmax and the rowmax top-k; it returns the layer's renormalize flag."""
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    monkeypatch.setattr(moe_routing, "_SIMULATION_STRATEGY", None)
+
+    def plain(**over):
+        layer = SimpleNamespace(
+            custom_routing_function=None,
+            scoring_func="softmax",
+            e_score_correction_bias=None,
+            use_grouped_topk=False,
+            num_expert_group=1,
+            topk_group=1,
+            hash_indices_table=None,
+            routed_scaling_factor=1.0,
+            capture_fn=None,
+            renormalize=True,
+        )
+        for k, v in over.items():
+            setattr(layer, k, v)
+        return layer
+
+    assert bridge._kernel_routing(plain()) is True
+    assert bridge._kernel_routing(plain(renormalize=False)) is False
+    for over in (
+        {"custom_routing_function": lambda **_: None},
+        {"scoring_func": "sigmoid"},
+        {"e_score_correction_bias": torch.zeros(4)},
+        {"use_grouped_topk": True, "num_expert_group": 4, "topk_group": 2},
+        {"hash_indices_table": torch.zeros(4)},
+        {"routed_scaling_factor": 2.5},
+        {"capture_fn": lambda ids: None},
+    ):
+        assert bridge._kernel_routing(plain(**over)) is None, over
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    assert bridge._kernel_routing(plain()) is None
 
 
 def test_upstream_forward_signature_canary(monkeypatch):
