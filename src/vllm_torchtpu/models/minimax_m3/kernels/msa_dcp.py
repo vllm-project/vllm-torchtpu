@@ -1187,8 +1187,12 @@ def _prefill_candidates(scores, pos, *, depth, min_ctx=0, live_rows=None, **kw):
     ):
         return local_candidates(scores, pos, live_rows=live_rows, **kw)
 
+    # The picker options `_class_candidates` passes are `local_candidates`'
+    # own: the slot kernel streams its own blocks.
+    slot_kw = {k: v for k, v in kw.items() if k not in ("block_rows", "scores_in_hbm")}
+
     def slot(s, p, lr):
-        return prefill_slot_candidates(s, p, depth=depth, live_rows=lr, **kw)
+        return prefill_slot_candidates(s, p, depth=depth, live_rows=lr, **slot_kw)
 
     if min_ctx <= 0:
         return slot(scores, pos, live_rows)
@@ -1467,9 +1471,7 @@ _MAX_PICK_ROWS = 1024
 _WHOLE_TILE_PICK_MIN_TOKENS = 6144
 
 
-def _pick_rows(
-    block_q: int, transposed: bool, num_cols: int, num_tokens: int
-) -> dict:
+def _pick_rows(block_q: int, transposed: bool, num_cols: int, num_tokens: int) -> dict:
     """`local_candidates`' `block_rows` for a tile class of `block_q`-row
     tiles over `num_cols` score columns in a `num_tokens`-token step: a
     whole tile per row block for pretransposed classes in steps of more
@@ -1824,7 +1826,7 @@ def candidates_dcp(
     than ``max_num_seqs`` such requests scores per tile class, with no
     conditional (`msa_indexer.is_prefill_step`). `scheduling_group_id`: an
     XLA scheduling group for the large tile class's scoring and picks
-    (`_class_candidates`); prefill-sized steps only."""
+    (`_class_candidates`); ignored on steps below the prefill bound."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -1853,10 +1855,10 @@ def candidates_dcp(
         max_num_seqs,
         None if decode_rows is None else num_heads * decode_rows,
     )
-    if scheduling_group_id is not None and not prefill:
-        raise ValueError(
-            f"a scheduling group needs a prefill-sized step, got {num_tokens} tokens"
-        )
+    if not prefill:
+        # A scheduling group only orders the prefill picks against the page
+        # exchange: a head-parallel step below the prefill bound has none.
+        scheduling_group_id = None
     if prefill:
         if return_scores:
             raise ValueError("return_scores: decode steps only")

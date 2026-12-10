@@ -90,7 +90,31 @@ def test_group_reaches_the_lowered_hlo():
     assert '_scheduling_group_id = "3"' in texts[1]
 
 
-def test_group_needs_a_prefill_sized_step():
+def test_group_is_ignored_below_the_prefill_bound():
     iq, idx, meta, sc = _step(2, [8, 8, 8, 8])  # 32 rows: a decode-sized step
-    with pytest.raises(ValueError, match="prefill-sized"):
-        _candidates(2, 3)(iq, idx, *meta, scale_cache=sc)
+    outs = [
+        np.asarray(_candidates(2, group)(iq, idx, *meta, scale_cache=sc))
+        for group in (None, 3)
+    ]
+    np.testing.assert_array_equal(outs[1].view(np.uint32), outs[0].view(np.uint32))
+
+
+def test_group_with_the_prefill_slot_lever(monkeypatch):
+    """TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS routes the transposed class
+    picks to `prefill_slot_candidates`, which takes none of the
+    `local_candidates`-only options `_class_candidates` passes."""
+    iq, idx, meta, sc = _step(2, [200, 8, 8, 8])
+    ref = np.asarray(_candidates(2, None)(iq, idx, *meta, scale_cache=sc))
+    calls = []
+    slot = msa_dcp.prefill_slot_candidates
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return slot(*args, **kwargs)
+
+    monkeypatch.setattr(msa_dcp, "prefill_slot_candidates", spy)
+    monkeypatch.setenv("TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS", "6")
+    for group in (None, 3):
+        out = np.asarray(_candidates(2, group)(iq, idx, *meta, scale_cache=sc))
+        np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
+    assert calls and not any("block_rows" in c or "scores_in_hbm" in c for c in calls)
