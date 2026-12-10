@@ -14,11 +14,25 @@
 """MiniMax M3 model directory (see README.md).
 
 Import-free, so that `models.register_model_directories()` can call
-`register` at plugin load in every process, before vLLM selects a model. It
-calls it once `minimax_m3` is listed in `models.MODEL_DIRECTORIES` (the model
-entry, #3260).
+`register` at plugin load in every process, before vLLM selects a model.
 """
+
+ARCHITECTURES = (
+    "MiniMaxM3SparseForCausalLM",
+    # The released checkpoint declares the vision-language architecture; the
+    # text-only model serves it.
+    "MiniMaxM3SparseForConditionalGeneration",
+)
+_MODEL = "vllm_torchtpu.models.minimax_m3.model:MiniMaxM3SparseForCausalLM"
 
 
 def register() -> None:
-    """Nothing to register yet: the model entry fills this in."""
+    """Register the MiniMax M3 architectures and their config hook."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.models.minimax_m3.config import TPUMiniMaxM3Config
+
+    for arch in ARCHITECTURES:
+        ModelRegistry.register_model(arch, _MODEL)
+        MODELS_CONFIG_MAP[arch] = TPUMiniMaxM3Config

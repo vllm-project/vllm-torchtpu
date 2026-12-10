@@ -1,4 +1,4 @@
-# MiniMax-M3.1-Flash Tests (`tests/models/minimax_m3`)
+# MiniMax M3 Tests (`tests/models/minimax_m3`)
 
 Unit, kernel-numerics, and layer-level tests for
 `src/vllm_torchtpu/models/minimax_m3/`.
