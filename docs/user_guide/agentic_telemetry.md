@@ -55,6 +55,13 @@ spans emit only per-request cache counts:
 | `gen_ai.usage.mutation_offset_token_idx` | `prefix_mutation_loss > 0` | Block-aligned token index where the prompt diverged from the session's prior turn. |
 | `vllm.usage.attribution_degraded` | After an async queue drop for the session | `true` on the next turn after an earlier turn's async completion event dropped; the revisit-hop rule is skipped for that turn so unchanged evicted history is preserved against the older prior. |
 | `vllm.kv_cache.external_computed_tokens` | External KV hit > 0 | Tokens satisfied from an external KV tier (Host DRAM, peer DRAM, storage, or remote P/D prefill). |
+| `vllm.kv_cache.recall_load_ms` | Offload KV recall ran | Per-request sum (ms) of step-polled offload load durations (`submit_load_job()` to `poll_finished_jobs()`) in `TPURaidenOffloadingConnector`. |
+| `vllm.kv_cache.recall_blocked_ms` | Offload KV recall completed | Per-request sum (ms) of scheduler blocked durations from recall admission (including deferred-load wait and worker echo) until next scheduled (or error termination on failed load). |
+| `vllm.kv_cache.recall_tier` | Offload KV recall ran | Outermost offload tier involved across the request's recall loads (`host`, `p2p`, `disk`, or `external_unspecified`, via `CacheHitSource.outermost`). |
+| `vllm.kv_cache.recall_outcome` | Offload KV recall ran | `ok` when all recall loads completed, or `failed` if any recall load failed. |
+| `vllm.kv_cache.dram_tokens` | Host DRAM offload hit | Host DRAM offload tokens recalled for the request. |
+| `vllm.kv_cache.p2p_tokens` | Peer DRAM offload hit | Tokens recalled from a peer engine or store node via the global registry. |
+| `vllm.kv_cache.ssd_tokens` | Storage tier offload hit | Storage/SSD offload tokens recalled for the request. |
 
 ## Privacy & Bounded Host Overhead
 
@@ -77,6 +84,29 @@ spans emit only per-request cache counts:
   per-process Prometheus counter
   `vllm:agentic_telemetry_dropped_events_total{replica_id, reason}` (`reason` in
   `queue_full`, `token_budget`, `prefill_deferred`).
+
+## KV Offload Recall Wait Metrics
+
+When `VLLM_TPU_AGENTIC_TELEMETRY=1` with `TPURaidenOffloadingConnector`, two
+Prometheus histograms (in seconds) are also exposed over vLLM's
+`KVConnectorStats` ZMQ channel (no `/dev/shm` files; works across single-host
+and multi-node DP):
+
+- `vllm:tpu_kv_recall_load_seconds{tier, outcome}`: one sample per completed
+  recall load, measuring step-polled `submit_load_job()` to
+  `poll_finished_jobs()` duration (rounded to scheduler step boundaries, not raw
+  DMA kernel time).
+- `vllm:tpu_kv_recall_blocked_seconds{tier, outcome}`: one sample per completed
+  recall cycle, measuring total scheduler blocked duration from recall admission
+  (including deferred-load wait and worker completion echo) until next scheduled
+  (or error termination on a failed load).
+
+On `llm_request` OTel spans, `vllm.kv_cache.recall_load_ms` and
+`vllm.kv_cache.recall_blocked_ms` report the per-request sum across recall loads
+in milliseconds. Even when `VLLM_TPU_AGENTIC_TELEMETRY=0` on the API server, a
+lightweight fail-closed wrapper on `OutputProcessor.process_outputs` strips the
+internal `_tpu_agentic_recall` wire key so it can never reach
+HTTP responses.
 
 ## TPU Bucket Padding Metrics
 

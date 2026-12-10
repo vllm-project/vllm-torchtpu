@@ -111,9 +111,14 @@ from vllm_torchtpu.offload.raiden_store import (
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
 )
+from vllm_torchtpu.telemetry.recall_wait import (
+    RequestRecallWaitTracker,
+    attach_recall_telemetry,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -233,6 +238,30 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        self._recall_tracker = RequestRecallWaitTracker()
+        self._cached_hit_source_splits: dict[
+            str, tuple[int, dict[CacheHitSource, int]]
+        ] = {}
+
+    def drain_recall_wait_samples(
+        self,
+    ) -> tuple[list[list[Any]], list[list[Any]]]:
+        """Drain buffered `(load_samples, blocked_samples)` in seconds."""
+        if not tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY:
+            return [], []
+        return (
+            self._recall_tracker.drain_load_samples(),
+            self._recall_tracker.drain_blocked_samples(),
+        )
+
+    def pop_request_recall_telemetry(
+        self, req_id: str, *, include_payload: bool
+    ) -> dict[str, Any] | None:
+        """Pop completed per-request recall wait telemetry on request finish."""
+        self._cached_hit_source_splits.pop(req_id, None)
+        return self._recall_tracker.pop_request_telemetry(
+            req_id, include_payload=include_payload
+        )
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -241,17 +270,43 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(src_spec, RaidenLoadStoreSpec)
         return src_spec
 
-    def get_external_cache_hit_sources(
+    def get_num_new_matched_tokens(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        max_num_new_tokens: int | None = None,
+    ) -> tuple[int | None, bool]:
+        ext_tokens, load_kv_async = super().get_num_new_matched_tokens(
+            request, num_computed_tokens, max_num_new_tokens
+        )
+        if tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY:
+            if load_kv_async and ext_tokens:
+                self._recall_tracker.on_recall_matched(request.request_id)
+            else:
+                self._recall_tracker.clear_recall_matched(request.request_id)
+        return ext_tokens, load_kv_async
+
+    def update_state_after_alloc(
+        self,
+        request: Request,
+        blocks: KVCacheBlocks,
+        num_external_tokens: int,
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if num_external_tokens > 0 and tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY:
+            self._recall_tracker.on_recall_admitted(request.request_id)
+            split = self._compute_external_cache_hit_sources(
+                request, num_external_tokens
+            )
+            self._recall_tracker.record_hit_sources(request.request_id, split)
+            self._cached_hit_source_splits[request.request_id] = (
+                num_external_tokens,
+                split,
+            )
+
+    def _compute_external_cache_hit_sources(
         self, request: Request, num_external_tokens: int
     ) -> dict[CacheHitSource, int]:
-        """Split the request's external prefix-cache hit by source tier.
-
-        vLLM's scheduler records the result in
-        `vllm:prompt_tokens_cached_by_source` when it admits a non-preempted
-        request, right after `update_state_after_alloc` populates the load spec
-        from `prepare_load`. For example, a 1536-token hit with 768 tokens in
-        host DRAM and 768 on disk returns `{HOST: 768, DISK: 768}`.
-        """
         if num_external_tokens == 0:
             return {}
         src_spec = self._load_spec(request.request_id)
@@ -280,9 +335,33 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
         return split_external_hit(tokens_by_source, num_external_tokens)
 
+    def get_external_cache_hit_sources(
+        self, request: Request, num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        """Split the request's external prefix-cache hit by source tier.
+
+        vLLM's scheduler records the result in
+        `vllm:prompt_tokens_cached_by_source` when it admits a non-preempted
+        request, right after `update_state_after_alloc` populates the load spec
+        from `prepare_load`. For example, a 1536-token hit with 768 tokens in
+        host DRAM and 768 on disk returns `{HOST: 768, DISK: 768}`.
+        """
+        if num_external_tokens == 0:
+            return {}
+        cached = self._cached_hit_source_splits.pop(request.request_id, None)
+        if cached is not None and cached[0] == num_external_tokens:
+            return cached[1]
+        return self._compute_external_cache_hit_sources(request, num_external_tokens)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        self._cached_hit_source_splits.clear()
+        track_recall = tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY
+        if track_recall and self._recall_tracker.has_awaiting_reschedule():
+            self._recall_tracker.on_requests_scheduled(
+                scheduler_output.num_scheduled_tokens
+            )
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
 
@@ -322,6 +401,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 job.req_id,
                 pinned=src_spec.pinned,
             )
+            if track_recall:
+                self._recall_tracker.on_load_submitted(
+                    job_id=job_id,
+                    req_id=job.req_id,
+                    key_sources=src_spec.key_sources,
+                )
 
         # Handle jobs_to_flush (source blocks are about to be recycled):
         # - Cancel fence-pending stores before they start.
@@ -357,6 +442,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 finished_loads[finished_job.job_id] = finished_job.req_id
                 if not finished_job.success:
                     failed_load_req_ids.add(finished_job.req_id)
+                if track_recall:
+                    self._recall_tracker.on_load_finished(
+                        job_id=finished_job.job_id,
+                        req_id=finished_job.req_id,
+                        success=finished_job.success,
+                    )
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
@@ -510,6 +601,33 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             return self.connector_scheduler.take_events()
         return []
+
+    def _attach_request_recall_telemetry(
+        self,
+        request: Request,
+        delay_free: bool,
+        params: dict[str, Any] | None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        if isinstance(self.connector_scheduler, TPURaidenOffloadingScheduler):
+            recall = self.connector_scheduler.pop_request_recall_telemetry(
+                request.request_id,
+                include_payload=tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY,
+            )
+            if recall is not None:
+                params = attach_recall_telemetry(params, recall)
+        return delay_free, params
+
+    def request_finished(
+        self, request: Request, block_ids: list[int]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        delay_free, params = super().request_finished(request, block_ids)
+        return self._attach_request_recall_telemetry(request, delay_free, params)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        delay_free, params = super().request_finished_all_groups(request, block_ids)
+        return self._attach_request_recall_telemetry(request, delay_free, params)
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(
@@ -670,7 +788,18 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         )
         if self.connector_scheduler is not None:
             base_stats = self.connector_scheduler.get_stats()
-            return RaidenOffloadingConnectorStats.from_base_stats(base_stats, samples)
+            if isinstance(self.connector_scheduler, TPURaidenOffloadingScheduler):
+                load_samples, blocked_samples = (
+                    self.connector_scheduler.drain_recall_wait_samples()
+                )
+            else:
+                load_samples, blocked_samples = None, None
+            return RaidenOffloadingConnectorStats.from_base_stats(
+                base_stats,
+                samples,
+                recall_load_samples=load_samples,
+                recall_blocked_samples=blocked_samples,
+            )
         if self.connector_worker is not None:
             return RaidenOffloadingConnectorStats.from_base_stats(None, samples)
         return None
