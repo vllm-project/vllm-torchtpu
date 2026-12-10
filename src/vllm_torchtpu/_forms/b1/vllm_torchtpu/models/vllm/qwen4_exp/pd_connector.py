@@ -57,7 +57,7 @@ from .pd import (
     suffix_pages,
 )
 from .pd_identity import canonical_rank_identity
-from .pd_manifest import build_transfer_manifest, measure_transfer_layout
+from .pd_manifest import build_transfer_manifest, measure_transfer_layout, merged_key_pages
 
 logger = init_logger(__name__)
 
@@ -879,8 +879,18 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 warn_draft_groups(cache.native_config.kv_cache_groups, "producer")
             self._qwen_route = self._producer_route(cache.layout)
             self._qwen_shared = self._producer_shared(self._qwen_route)
+            # Routed: merged keys go as whole key-region pages (tpu_sync's
+            # bounded host staging leases whole pages).
+            key_pages = self._qwen_route is not None and bool(
+                getattr(cache.layout, "merged_compressed", False)
+            )
             manifest = build_transfer_manifest(
-                cache.native_config, cache.materialized, cache.layout
+                cache.native_config, cache.materialized, cache.layout, key_pages=key_pages
+            )
+            self._qwen_key_pages = (
+                merged_key_pages(cache.native_config.num_blocks, cache.layout)
+                if key_pages
+                else None
             )
             verify_storage_binding(
                 manifest, self.named_kv_caches, runner.kv_cache_raw_tensors
@@ -1672,11 +1682,15 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         from . import pd_route
         from .pd_staging import owner_kind
 
+        from .pd_manifest import is_key_page_pool
+
         route = self._qwen_route
         if compressed_bytes is not None and compressed_bytes != (
             route.pairs_per_src_page * pd_route.ROW_BYTES
         ):
             raise ValueError("routed compressed keys need one pair row per 2*ratio tokens")
+        key_pages = self.__dict__.get("_qwen_key_pages")
+        owners = {name for group in plan.groups for name in group.layer_names}
         registrations = []
         for pool, group_index in plan.pool_groups():
             ids = pages[group_index]
@@ -1684,6 +1698,33 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 ids = translate(group_index, ids)
             kind = owner_kind(pool.layer_name)
             shared = getattr(self, "_qwen_shared", None)
+            if key_pages is not None and is_key_page_pool(pool, owners):
+                if translate is not None or (shared is not None and shared.shared(num_tokens)):
+                    raise ValueError(
+                        "Qwen PD key pages take neither a stage page map nor shared keys"
+                    )
+                block_ids, routed = pd_route.key_page_spans(ids, key_pages, route)
+                spans = tuple(
+                    PoolByteSpan(
+                        src_block_ordinal=src,
+                        src_offset_bytes=src_off,
+                        dst_block_index=0,
+                        dst_offset_bytes=dst_off,
+                        size_bytes=size,
+                        dst_unit_ordinal=unit,
+                    )
+                    for src, src_off, dst_off, size, unit in routed
+                )
+                registrations.append(
+                    PoolSpanRegistration(
+                        tag=pool.tag,
+                        block_ids=block_ids,
+                        spans=spans,
+                        declared_bytes=sum(span.size_bytes for span in spans),
+                        dst_space_version=1,
+                    )
+                )
+                continue
             if kind == "compressed" and shared is not None and shared.shared(num_tokens):
                 # QWEN4_EXP_PD_SHARED_COMPRESSED: page b of the pair space to
                 # rank b % TP only (the decode all-gathers at landing).
@@ -1932,8 +1973,15 @@ class QwenPagePlan:
         pages = handoff_block_ids(
             self.groups, tables, committed_tokens=num_tokens, computed_tokens=num_tokens
         )
+        from .pd_manifest import is_key_page_pool
+
+        owners = {name for group in self.groups for name in group.layer_names}
         occupied: set[tuple[int, int]] = set()
         for pool, group_index in self.pool_groups():
+            if is_key_page_pool(pool, owners):
+                # Key-region pages: several IDs share one page, each at its own
+                # offset (pd_manifest.MergedKeyPages); the spans name them.
+                continue
             ids = pages[group_index]
             if translate is not None:
                 ids = translate(group_index, ids)

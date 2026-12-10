@@ -208,6 +208,26 @@ def producer_spans(kind: str, num_tokens: int, num_src_pages: int, g: RouteGeome
     raise ValueError(f"no routed spans for cache kind {kind}")
 
 
+def key_page_spans(ids, key_pages, g: RouteGeometry):
+    """Merged producer keys as whole key-region pages (``pd_manifest.MergedKeyPages``):
+    ``(block ids, spans)`` for one layer's key pool. The block ids are the distinct
+    region pages ``ids`` touch; block ``ids[i]``'s keys are one page's pair rows at
+    its byte offset there, landing where an unmerged producer's page ``i`` lands
+    (``producer_spans("compressed", ...)``)."""
+    n = g.pairs_per_src_page * ROW_BYTES
+    if key_pages.key_bytes != n:
+        raise ValueError(
+            f"merged key blocks of {key_pages.key_bytes} B, routed pair rows of {n} B"
+        )
+    pages: dict[int, int] = {}
+    spans: list[Span] = []
+    for i, block in enumerate(ids):
+        page, offset = key_pages.locate(int(block))
+        ordinal = pages.setdefault(page, len(pages))
+        spans.append((ordinal, offset, i * n, n, None))
+    return tuple(pages), spans
+
+
 # --- decode repack source rows ----------------------------------------------------
 
 
