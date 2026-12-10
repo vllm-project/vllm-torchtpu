@@ -327,6 +327,77 @@ def _chunk_inter_direct(
     return out, state
 
 
+def _chunk_dot(lhs: jax.Array, rhs: jax.Array, dims, bf16: bool) -> jax.Array:
+    """Batched MXU dot of the chunked path with f32 accumulation; bf16 casts
+    the operands first (ChunkedOpts.bf16_dots)."""
+    if bf16:
+        lhs = lhs.astype(jnp.bfloat16)
+        rhs = rhs.astype(jnp.bfloat16)
+    return jax.lax.dot_general(
+        lhs, rhs, dimension_numbers=dims, preferred_element_type=jnp.float32
+    )
+
+
+def invert_unit_lower_recursive(
+    t: jax.Array, identity: jax.Array, bf16: bool = False
+) -> jax.Array:
+    """Inverse of the unit lower triangular [heads, chunk, chunk] `t` by
+    recursive block inversion on the MXU.
+
+    X holds the inverses of t's diagonal blocks of size s; a level doubles s:
+    within each block pair, X21 = -X22 t21 X11, i.e. X <- X - X (M X) with M
+    the t21 parts. Every intermediate is an entry of t^-1, so nothing grows
+    past the inverse itself. The 2 x 2 diagonal blocks start as 2I - t. With
+    an even head count, heads run in pairs side by side in lanes with
+    block-diagonal weights.
+    """
+    del identity
+    heads, chunk, _ = t.shape
+    dims = (((2,), (1,)), ((0,), (0,)))
+    paired = heads % 2 == 0
+    if paired:
+
+        def pack(x):
+            pairs = x.reshape(heads // 2, 2, chunk, chunk)
+            return jnp.concatenate([pairs[:, 0], pairs[:, 1]], axis=-1)
+
+        t = pack(t)
+        lane_count = 2 * chunk
+    else:
+        lane_count = chunk
+    row = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, lane_count), 1)
+    col = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, lane_count), 2) % chunk
+    weight_dtype = jnp.bfloat16 if bf16 else t.dtype
+
+    def weight(x):
+        if not paired:
+            return x
+        x = x.astype(weight_dtype)
+        zero = jnp.zeros((), weight_dtype)
+        left = jax.lax.broadcasted_iota(jnp.int32, (1, 1, lane_count), 2) < chunk
+        return jnp.concatenate(
+            [jnp.where(left, x, zero), jnp.where(left, zero, x)], axis=1
+        )
+
+    eye = (row == col).astype(t.dtype)
+    x = jnp.where(row // 2 == col // 2, 2 * eye - t, 0.0)
+    size = 2
+    while size < chunk:
+        # t21 of each 2 * size block pair: the lower-left size x size part.
+        lower_left = jnp.logical_and(
+            row // (2 * size) == col // (2 * size), (row // size) > (col // size)
+        )
+        m = jnp.where(lower_left, t, 0.0)
+        mx = _chunk_dot(m, weight(x), dims, bf16).astype(t.dtype)
+        x = x - _chunk_dot(x, weight(mx), dims, bf16).astype(t.dtype)
+        size *= 2
+    if not paired:
+        return x
+    return jnp.stack([x[..., :chunk], x[..., chunk:]], axis=1).reshape(
+        heads, chunk, chunk
+    )
+
+
 def fused_transpose_broadcast(x: jax.Array, src_dim: int, dst_dim: int) -> jax.Array:
     """Perform 1D transpose where results are broadcasted along src_dim."""
     assert x.shape[dst_dim] == 1
@@ -346,12 +417,13 @@ def _chunk_gates(
     gating_log: jax.Array,  # [num_chunks, chunk, aligned_num_v_heads]
     beta: jax.Array,  # [num_chunks, chunk, aligned_num_v_heads]
     cfg: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Per-head decay cumsum, its row form and beta for stacked chunks.
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Per-head decay cumsum, its row form, beta, and dense cumsum rows.
 
     Returns [num_chunks * num_v_heads, chunk, 1] cumsum,
-    [num_chunks * num_v_heads, 1, chunk] cumsum and
-    [num_chunks * num_v_heads, chunk, 1] beta, chunk-major over heads.
+    [num_chunks * num_v_heads, 1, chunk] cumsum,
+    [num_chunks * num_v_heads, chunk, 1] beta (chunk-major over heads), and
+    [num_chunks, chunk, aligned_num_v_heads] dense cumsum before transpose.
     """
     num_chunks, chunk = gating_log.shape[0], gating_log.shape[1]
 
@@ -362,6 +434,7 @@ def _chunk_gates(
         g_cum_sum_list.append(g_cum_sum_list[-1] + gating_log[:, row : row + 1])
     # [num_chunks, chunk, aligned_num_v_heads]
     g_cum_sum_log = jnp.concat(g_cum_sum_list, axis=1)
+    g_dense = g_cum_sum_log
 
     if num_chunks > 1:
         # Heads sit on the (128-lane padded) last axis: take each real head's
@@ -390,7 +463,7 @@ def _chunk_gates(
 
         # [num_v_heads, 1, chunk]
         g_cum_sum_log_t = fused_transpose_broadcast(g_cum_sum_log, src_dim=1, dst_dim=2)
-    return g_cum_sum_log, g_cum_sum_log_t, beta_large
+    return g_cum_sum_log, g_cum_sum_log_t, beta_large, g_dense
 
 
 def _chunk_intra(
@@ -401,8 +474,11 @@ def _chunk_intra(
     g_cum_sum_log_t: jax.Array,  # [heads_v, 1, chunk]
     beta_large: jax.Array,  # [heads_v, chunk, 1]
     cfg: config.GDNConfig,
+    g_dense: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """State-independent part of a chunk; heads may stack several chunks."""
+    opts = cfg.chunked_opts
+    bf16 = opts is not None and opts.bf16_dots
 
     # NOTE: Repeat along non lane/sublane dim is free.
     q_repeat = jnp.repeat(q_large, cfg.v_per_kq_head, axis=0)
@@ -411,10 +487,21 @@ def _chunk_intra(
     # [heads_v, chunk, chunk]
     g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t
     gating_map = jnp.exp(g_cum_sum_diff_log)
-    # [heads_v, chunk, 1]
-    gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
-    # [heads_v, chunk, 1]
-    gating_forward = jnp.exp(g_cum_sum_log)
+    if opts is not None and opts.dense_gate_exp and g_dense is not None:
+        # The exps on the [chunk, lanes] rows, then the per-head transposes:
+        # the same values as on the columns, where one lane is in use.
+        g_last = g_dense[:, cfg.chunk_size - 1 :]
+        gating_backward = fused_transpose_broadcast(
+            jnp.exp(-(g_dense - g_last)), src_dim=2, dst_dim=0
+        )[: cfg.num_v_heads]
+        gating_forward = fused_transpose_broadcast(
+            jnp.exp(g_dense), src_dim=2, dst_dim=0
+        )[: cfg.num_v_heads]
+    else:
+        # [heads_v, chunk, 1]
+        gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
+        # [heads_v, chunk, 1]
+        gating_forward = jnp.exp(g_cum_sum_log)
     # [heads_v, 1, 1]
     gating_last = gating_forward[:, -1:]
 
@@ -431,17 +518,27 @@ def _chunk_intra(
     k_beta_repeat = k_repeat * beta_large
 
     # [heads_v, chunk, chunk]
-    beta_k_k_t = jax.lax.dot(
-        k_beta_repeat,
-        k_repeat,
-        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    ).astype(cfg.dtypes.compute)
+    if opts is not None and opts.shared_kkt:
+        # (beta k) k^T = diag(beta) (k k^T): one dot per kq head, the rows
+        # scaled per value head.
+        kk_t = _chunk_dot(k_large, k_large, (((2,), (2,)), ((0,), (0,))), bf16)
+        beta_k_k_t = jnp.repeat(
+            kk_t.astype(cfg.dtypes.compute), cfg.v_per_kq_head, axis=0
+        )
+        beta_k_k_t = beta_k_k_t * beta_large
+    else:
+        beta_k_k_t = _chunk_dot(
+            k_beta_repeat, k_repeat, (((2,), (2,)), ((0,), (0,))), bf16
+        ).astype(cfg.dtypes.compute)
     gating_beta_k_k_t = gating_map_masked * beta_k_k_t
     t = jnp.where(identity_mask, 1, gating_beta_k_k_t)
 
     # [heads_v, chunk, chunk]
-    t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
+    if opts is not None and opts.tinv_recursive:
+        identity = jnp.where(identity_mask, 1.0, 0.0).astype(cfg.dtypes.compute)
+        t_inv = invert_unit_lower_recursive(t, identity, bf16)
+    else:
+        t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
 
     # [heads_v, chunk, v_head_dim]
     v_beta_large = v_large * beta_large
@@ -452,11 +549,8 @@ def _chunk_intra(
     # along lane dim is free - making this optimization strictly beneficial.
     # [heads_v, chunk, v_head_dim + kq_head_dim]
     merged_v_k = jnp.concat([v_beta_large, k_beta_gating], axis=-1)
-    merged_uw = jax.lax.dot(
-        t_inv,
-        merged_v_k,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
+    merged_uw = _chunk_dot(
+        t_inv, merged_v_k, (((2,), (1,)), ((0,), (0,))), bf16
     ).astype(cfg.dtypes.compute)
 
     # [heads_v, chunk, v_head_dim]
@@ -468,12 +562,9 @@ def _chunk_intra(
     k_repeat_gating = k_repeat * gating_backward
 
     # [heads_kq, chunk, chunk]
-    out_qk = jax.lax.dot(
-        q_large,
-        k_large,
-        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    ).astype(cfg.dtypes.compute)
+    out_qk = _chunk_dot(q_large, k_large, (((2,), (2,)), ((0,), (0,))), bf16).astype(
+        cfg.dtypes.compute
+    )
     # NOTE: must perform repeat after matmul to reduce required compute.
     # [heads_v, chunk, chunk]
     out_qk = jnp.repeat(out_qk, cfg.v_per_kq_head, axis=0)
@@ -494,17 +585,15 @@ def _chunk_inter(
     cfg: config.GDNConfig,
 ) -> tuple[jax.Array, jax.Array]:
     """State-dependent part of one chunk."""
+    bf16 = cfg.chunked_opts is not None and cfg.chunked_opts.bf16_dots
 
     # NOTE: Concatenate lhs with same rhs to leverage weight
     # stationary architecture.
     # [num_v_heads, 2 * chunk, kq_head_dim]
     merged_w_q = jnp.concat([w, q_large_gating], axis=1)
     # [num_v_heads, 2 * chunk, v_head_dim]
-    merged_ws_out_updated = jax.lax.dot(
-        merged_w_q,
-        state_prev,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
+    merged_ws_out_updated = _chunk_dot(
+        merged_w_q, state_prev, (((2,), (1,)), ((0,), (0,))), bf16
     )
 
     # NOTE: Splitting along non sublane/lane dim is free.
@@ -515,24 +604,14 @@ def _chunk_inter(
     u_ws = u - ws
 
     # [num_v_heads, kq_head_dim, v_head_dim]
-    state_new = jax.lax.dot(
-        k_repeat_gating,
-        u_ws,
-        dimension_numbers=(((1,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
+    state_new = _chunk_dot(k_repeat_gating, u_ws, (((1,), (1,)), ((0,), (0,))), bf16)
 
     # [num_v_heads, kq_head_dim, v_head_dim]
     state_updated = state_prev * gating_last
     state = state_updated + state_new
 
     # [num_v_heads, chunk, v_head_dim]
-    out_new = jax.lax.dot(
-        out_qk,
-        u_ws,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
+    out_new = _chunk_dot(out_qk, u_ws, (((2,), (1,)), ((0,), (0,))), bf16)
     out = out_updated + out_new
 
     return out, state
@@ -549,7 +628,9 @@ def chunked_gdn_per_seq(
 ) -> tuple[jax.Array, jax.Array]:
     """Perform chunked GDN over input [num_heads, chunk, head_dim]."""
 
-    g_cum_sum_log, g_cum_sum_log_t, beta_large = _chunk_gates(gating_log, beta, cfg)
+    g_cum_sum_log, g_cum_sum_log_t, beta_large, g_dense = _chunk_gates(
+        gating_log, beta, cfg
+    )
     if cfg.direct_solve:
         beta_t = fused_transpose_broadcast(beta_large, src_dim=1, dst_dim=2)
         parts = _chunk_intra_direct(
@@ -559,7 +640,14 @@ def chunked_gdn_per_seq(
             q_large, k_large, v_large, beta_large, *parts, state_prev, cfg
         )
     parts = _chunk_intra(
-        q_large, k_large, v_large, g_cum_sum_log, g_cum_sum_log_t, beta_large, cfg
+        q_large,
+        k_large,
+        v_large,
+        g_cum_sum_log,
+        g_cum_sum_log_t,
+        beta_large,
+        cfg,
+        g_dense=g_dense,
     )
     return _chunk_inter(*parts, state_prev, cfg)
 
@@ -589,7 +677,7 @@ def chunked_gdn_per_seq_pair(
     q0, q1 = halves(q_large)
     k0, k1 = halves(k_large)
     v0, v1 = halves(v_large)
-    g_cum_sum_log, g_cum_sum_log_t, beta_large = _chunk_gates(
+    g_cum_sum_log, g_cum_sum_log_t, beta_large, _ = _chunk_gates(
         jnp.concat(halves(gating_log), axis=0),
         jnp.concat(halves(beta), axis=0),
         cfg,

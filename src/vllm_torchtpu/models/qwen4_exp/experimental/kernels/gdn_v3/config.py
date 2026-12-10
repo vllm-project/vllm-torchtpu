@@ -231,6 +231,42 @@ def validate_log_plan(
                 raise ValueError(f"log rows [{lo}, {hi}) overlap {other}")
 
 
+@dataclasses.dataclass(frozen=True)
+class ChunkedOpts:
+    """Variants of the PER_SEQ chunked tile (VLLM_TPU_GDN_PREFILL_*).
+
+    All defaults give the served kernel. Set on a PER_SEQ chunked GDN config
+    only, and part of the kernel metadata, so a variant compiles to its own
+    program.
+    """
+
+    # The unit lower triangular solve by recursive block inversion on the MXU.
+    tinv_recursive: bool = False
+    # (beta k) k^T as diag(beta) (k k^T): one k k^T dot per kq head.
+    shared_kkt: bool = False
+    # bf16 operands for the chunk's dots (f32 accumulation).
+    bf16_dots: bool = False
+    # 2D bf16 rows only: conv taps gathered by one one-hot MXU product
+    # (wrapper._mxu_conv_inner_kernel).
+    mxu_conv: bool = False
+    # Forward and backward gate exps on the [chunk, heads] rows, transposed
+    # after (same values).
+    dense_gate_exp: bool = False
+
+    @classmethod
+    def from_env(cls) -> "ChunkedOpts | None":
+        from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+        opts = cls(
+            tinv_recursive=envs.VLLM_TPU_GDN_PREFILL_TINV_MODE == "recursive",
+            shared_kkt=envs.VLLM_TPU_GDN_PREFILL_SHARED_KKT,
+            bf16_dots=envs.VLLM_TPU_GDN_PREFILL_DOT_PRECISION == "bf16",
+            mxu_conv=envs.VLLM_TPU_GDN_PREFILL_MXU_CONV,
+            dense_gate_exp=envs.VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP,
+        )
+        return None if opts == cls() else opts
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class GDNConfig:
@@ -310,6 +346,9 @@ class GDNConfig:
     # VLLM_TPU_GDN_DIRECT_SOLVE: solve triangular RHS directly instead of
     # inverting L. Left out of the kernel metadata while False.
     direct_solve: bool = False
+    # PER_SEQ chunked tile variants (`ChunkedOpts`); None is the served
+    # kernel. Left out of the kernel metadata while None.
+    chunked_opts: ChunkedOpts | None = None
 
     # Output rows zeroed per DMA by the in-kernel zero-fill.
     ZERO_OUT_ROWS: ClassVar[int] = ZERO_FILL_ROWS
@@ -525,6 +564,8 @@ class GDNConfig:
             cfgs_dict.pop("ba_packed", None)
         if not self.direct_solve:
             cfgs_dict.pop("direct_solve", None)
+        if self.chunked_opts is None:
+            cfgs_dict.pop("chunked_opts", None)
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -629,7 +670,7 @@ class GDNConfig:
                 ),
                 pltpu.VMEM((self.kernel_size + 1, rows, num_lanes), jnp.float32),
             )
-        if self.qkv_2d:
+        if self.qkv_2d and not (self.chunked_opts and self.chunked_opts.mxu_conv):
             # f32 rows of the chunk, cast from the 2D bf16 tile; also where
             # the post-conv activations are staged for the head loads.
             scratches["act_scratch_ref"] = pltpu.VMEM(
