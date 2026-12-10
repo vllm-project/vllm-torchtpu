@@ -436,9 +436,10 @@ def _expert_placement_copy_factors() -> dict[str, Any] | None:
 
 def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
     """Hash TPU-specific factors used by both AOT and piecewise caches."""
-    # Deferred: tpu_info imports Pallas and the quantize helpers import JAX,
-    # which this module otherwise avoids.
+    # Deferred: tpu_info imports Pallas, and the quantize helpers and the
+    # grouped MoE import JAX, which this module otherwise avoids.
     from vllm_torchtpu.kernels.quantized_matmul import util as quantized_matmul_util
+    from vllm_torchtpu.layers.core import fused_moe_gmm
     from vllm_torchtpu.tpu_info import get_libtpu_cache_key
 
     cache_config = vllm_config.cache_config
@@ -476,6 +477,10 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         # Read when the quantize kernels are traced, and set by a model's
         # numerics rule rather than by the config, so hash its value.
         "quantize_reciprocal_scale": quantized_matmul_util.RECIPROCAL_SCALE,
+        # The few-token MoE kernel's row cap: a model rule arms it at weight
+        # load, outside the config, and the fused MoE op is built with it, so
+        # a program traced under one cap must not be found under another's key.
+        "moe_lowtok_max_tokens": fused_moe_gmm.armed_lowtok_max_tokens(),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
             "max_num_batched_tokens": scheduler_config.max_num_batched_tokens,
