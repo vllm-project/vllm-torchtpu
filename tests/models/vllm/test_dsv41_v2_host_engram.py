@@ -277,8 +277,9 @@ def test_capture_dummy_run_ignores_stale_prompt_and_disables_prefetch():
         ),
     )
 
-    # Idle DP lockstep dummy run: hashes clean zeros on CPU with no next_prompt.
-    captured = capture_host_engram_inputs(runner, 1)
+    # Idle DP lockstep dummy run (forward_model passes num_reqs=0): hashes
+    # cached clean zeros on CPU with no next_prompt.
+    captured = capture_host_engram_inputs(runner, 0)
     assert captured is not None
     assert captured.all_prompt is False
     assert captured.can_hash_on_host is True
@@ -287,27 +288,20 @@ def test_capture_dummy_run_ignores_stale_prompt_and_disables_prefetch():
     assert torch.all(captured.positions == 0)
     assert torch.all(captured.query_start_loc == 0)
     assert torch.all(captured.lookback_token_ids == -1)
+    assert capture_host_engram_inputs(runner, 0) is captured
 
-    # Profiling / non-lockstep dummy run (no query_start_loc_cpu): stay on device.
+    # Profiling / non-lockstep dummy run (no query_start_loc_cpu, num_reqs=0):
+    # must stay on device rather than falling through to chunk_num_reqs <= 0.
     runner._attn_metadata_builder_ctx.query_start_loc_cpu = None
-    assert capture_host_engram_inputs(runner, 1) is None
+    assert capture_host_engram_inputs(runner, 0) is None
 
     # All-zero query_start_loc_cpu outside _dummy_run also avoids stale prompt state.
     runner._in_dummy_run = False
     runner._attn_metadata_builder_ctx.query_start_loc_cpu = (0, 0, 0, 0, 0)
     empty_qsl = capture_host_engram_inputs(runner, 1)
-    assert empty_qsl is not None
-    assert empty_qsl.all_prompt is False
-    assert empty_qsl.can_hash_on_host is True
-    assert empty_qsl.next_prompt is None
+    assert empty_qsl is captured
 
     # Zero-request capture outside _dummy_run also avoids stale prompt prefetch.
     runner._attn_metadata_builder_ctx.query_start_loc_cpu = None
     zero_req = capture_host_engram_inputs(runner, 0)
-    assert zero_req is not None
-    assert zero_req.all_prompt is False
-    assert zero_req.can_hash_on_host is True
-    assert zero_req.next_prompt is None
-    assert torch.all(zero_req.input_ids == 0)
-    assert torch.all(zero_req.query_start_loc == 0)
-    assert torch.all(zero_req.lookback_token_ids == -1)
+    assert zero_req is captured

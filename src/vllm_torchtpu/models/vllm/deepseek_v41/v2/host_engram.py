@@ -178,8 +178,21 @@ def _resolve_decode_lookback_cpu(
 
 
 def _zero_host_engram_inputs(runner) -> HostEngramInputs:
-    """Host hash inputs matching an idle/empty dummy forward step."""
-    return HostEngramInputs(
+    """Cached host hash inputs matching an idle/empty dummy forward step."""
+    key = (
+        runner.input_ids_cpu.shape,
+        runner.input_ids_cpu.dtype,
+        runner.positions_cpu.shape,
+        runner.positions_cpu.dtype,
+        runner.query_start_loc_cpu.shape,
+        runner.query_start_loc_cpu.dtype,
+        runner.lookback_token_ids.cpu.shape,
+        runner.lookback_token_ids.cpu.dtype,
+    )
+    cached = getattr(runner, "_zero_host_engram_inputs_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    inputs = HostEngramInputs(
         input_ids=torch.zeros_like(runner.input_ids_cpu),
         positions=torch.zeros_like(runner.positions_cpu),
         query_start_loc=torch.zeros_like(runner.query_start_loc_cpu),
@@ -187,6 +200,8 @@ def _zero_host_engram_inputs(runner) -> HostEngramInputs:
         all_prompt=False,
         host_ready=True,
     )
+    runner._zero_host_engram_inputs_cache = (key, inputs)
+    return inputs
 
 
 def capture_host_engram_inputs(runner, num_reqs: int) -> HostEngramInputs | None:
@@ -203,15 +218,17 @@ def capture_host_engram_inputs(runner, num_reqs: int) -> HostEngramInputs | None
         and len(ctx_qsl_cpu) > 0
         and int(ctx_qsl_cpu[-1]) == 0
     )
-    if getattr(runner, "_in_dummy_run", False) is True:
-        # Idle DP lockstep dummy runs publish all-zero host metadata and own
-        # zero requests: hash matching zeros on CPU to avoid a blocking D2H
-        # hash download while never reading stale input_batch state or
-        # scheduling next-prompt prefetching. Warmup/profiling dummy runs
-        # leave query_start_loc_cpu unset and stay on the device path.
-        return _zero_host_engram_inputs(runner) if is_empty_qsl else None
+    # Pre-serving warmup runs already returned None above while
+    # _last_sequence_layout_plan is None (including dp_lockstep=True warmups).
+    # Once serving has started, an all-zero query_start_loc_cpu (such as an
+    # idle DP lockstep dummy) hashes cached zeros on CPU to avoid a blocking
+    # D2H hash download without reading stale input_batch state or scheduling
+    # next_prompt prefetching. Profiling and non-lockstep dummy runs leave
+    # query_start_loc_cpu unset and return None to stay on the device path.
     if is_empty_qsl:
         return _zero_host_engram_inputs(runner)
+    if getattr(runner, "_in_dummy_run", False) is True:
+        return None
     start_index = int(getattr(ctx, "start_index", getattr(plan, "start_index", 0)))
     chunk_num_reqs = min(
         num_reqs,

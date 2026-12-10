@@ -5746,7 +5746,7 @@ class TPUModelRunner(GPUModelRunner):
                     inputs.append(self._pp_topk_buffer)
                 synchronize_tensors(inputs)
             started = time.perf_counter()
-            prev_in_dummy_run = getattr(self, "_in_dummy_run", False)
+            prev_in_dummy_run = self._in_dummy_run
             self._in_dummy_run = True
             try:
                 out, _ = self.forward_model(
@@ -7488,11 +7488,7 @@ class TPUModelRunner(GPUModelRunner):
             # Request-sized history retains its fixed shape across token buckets.
             # Dummy/idle runs do not execute self.input_batch, so pass 0
             # requests rather than reading stale request rows from a prior step.
-            lookback_num_reqs = (
-                0
-                if getattr(self, "_in_dummy_run", False) is True
-                else self.input_batch.num_reqs
-            )
+            lookback_num_reqs = 0 if self._in_dummy_run else self.input_batch.num_reqs
             kwargs["lookback_token_ids"] = self._prepare_lookback_token_ids(
                 lookback_num_reqs
             )

@@ -2576,9 +2576,11 @@ class TestInputStagingFence:
         )
 
         def forward_model(**kw):
-            # The fence must already cover this run's uploads.
+            # The fence must already cover this run's uploads, and _in_dummy_run
+            # must be True throughout the forward call.
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
             assert runner._unfenced_h2d_sources == []
+            assert runner._in_dummy_run is True
             return torch.zeros((4, 8), dtype=torch.float32), None
 
         runner = SimpleNamespace(
@@ -2591,6 +2593,7 @@ class TestInputStagingFence:
             block_size=16,
             uses_mrope=False,
             supports_mm_inputs=False,
+            _in_dummy_run=False,
             _pp_is_first=True,
             _pp_wave=None,
             _pp_topk_buffer=None,
@@ -2658,6 +2661,7 @@ class TestInputStagingFence:
                 runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
             )
             # Only this run's staged table is still held, by its own fence.
+            assert runner._in_dummy_run is False
             assert runner._unfenced_h2d_sources == []
             assert len(runner._fenced_h2d_sources) == 1
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
@@ -2683,6 +2687,19 @@ class TestInputStagingFence:
             runner, num_tokens=16, num_reqs=4, num_blocks=4, through_handoff=True
         )
         assert handoff_checked == [16]
+        assert runner._in_dummy_run is False
+
+        # _in_dummy_run must still be reset if forward_model raises.
+        def failing_forward_model(**kw):
+            assert runner._in_dummy_run is True
+            raise RuntimeError("boom")
+
+        runner.forward_model = failing_forward_model
+        with pytest.raises(RuntimeError, match="boom"):
+            TPUModelRunner._dummy_run(
+                runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+            )
+        assert runner._in_dummy_run is False
 
 
 class TestAsyncSpecDecodeTokenAccounting:

@@ -538,6 +538,15 @@ def test_next_prompt_guards_out_of_bounds_metadata(prompt_inputs):
     module, current, runner = prompt_inputs
     assert module.next_prompt_inputs(runner, 0, current) is None
     assert module.next_prompt_inputs(runner, -1, current) is None
+    # Positions tensor shorter than token capacity.
+    short_pos = module.HostEngramInputs(
+        current.input_ids,
+        current.positions[:2],
+        current.query_start_loc,
+        current.lookback_token_ids,
+        True,
+    )
+    assert module.next_prompt_inputs(runner, 2, short_pos) is None
     # Query table too short for num_reqs.
     short_qsl = module.HostEngramInputs(
         current.input_ids,
@@ -547,6 +556,15 @@ def test_next_prompt_guards_out_of_bounds_metadata(prompt_inputs):
         True,
     )
     assert module.next_prompt_inputs(runner, 2, short_qsl) is None
+    # Lookback table shorter than num_reqs.
+    short_lb = module.HostEngramInputs(
+        current.input_ids,
+        current.positions,
+        current.query_start_loc,
+        current.lookback_token_ids[:1],
+        True,
+    )
+    assert module.next_prompt_inputs(runner, 2, short_lb) is None
     # input_batch shorter than num_reqs.
     shrunk_runner = types.SimpleNamespace(
         input_batch=types.SimpleNamespace(
