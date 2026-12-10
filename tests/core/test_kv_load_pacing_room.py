@@ -35,6 +35,17 @@ def test_held_counts_loads_in_flight_and_landed_waiting_requests():
     assert klp.held_requests(s) == 4
 
 
+def test_held_reads_the_kv_holding_queue():
+    loading = RequestStatus.WAITING_FOR_REMOTE_KVS
+    s = SimpleNamespace(
+        running=[],
+        waiting=[_req()],
+        kv_holding_waiting=[_req(loading)] * 3 + [_req(computed=10)],
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+    )
+    assert klp.held_requests(s) == 4
+
+
 def test_held_reads_waiting_alone_without_a_skipped_queue():
     s = SimpleNamespace(
         running=[],

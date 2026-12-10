@@ -87,9 +87,14 @@ def held_requests(scheduler) -> int:
     from vllm.v1.request import RequestStatus
 
     loading = RequestStatus.WAITING_FOR_REMOTE_KVS
-    # skipped_waiting: the queue vLLM's scan re-queues loading requests into;
-    # absent from vLLM versions that keep them in ``waiting``.
-    queues = (scheduler.waiting, getattr(scheduler, "skipped_waiting", ()))
+    # The queue vLLM's scan moves a loading request into is kv_holding_waiting
+    # in the release admit_off mirrors and skipped_waiting in later ones; each
+    # vLLM has one of the two.
+    queues = (
+        scheduler.waiting,
+        getattr(scheduler, "kv_holding_waiting", ()),
+        getattr(scheduler, "skipped_waiting", ()),
+    )
     return sum(
         1 for q in queues for r in q if r.status == loading or r.num_computed_tokens
     )
