@@ -27,6 +27,7 @@ out = fused_moe_decode(
     scatter_rows=False,   # True for DP attention, see below
     routed_scale=1.0,     # scales the routed experts only (GLM-5.2: 2.5)
     i_block=None,         # force blocked mode with this width (tests)
+    fold=False,           # build the kernel's routing inputs in-kernel, see below
 )  # -> [T, H] bf16, all-reduced, identical on every rank
    #    scatter_rows=True: [T / n_ranks, H], this rank's rows only
 ```
@@ -115,9 +116,18 @@ arms only with TP attention (DP 1).
   order. The route weight zeroes the rows the expert does not own. At decode
   sizes this is cheaper than sorting, permuting and combining. Nothing
   intermediate goes to HBM.
-- **Active-expert compaction.** XLA builds a dense `[T, E]` route-weight table
-  and an active mask. The kernel compacts the active expert ids into SMEM and
-  visits only those.
+- **Active-expert compaction.** A dense `[T, E]` route-weight table and an
+  active mask are built from the top-k routes, in XLA or, with `fold=True`,
+  inside the kernel (the mask reaches the scalar unit as 16-bit groups, each
+  a vector sum). The kernel compacts the active expert ids into SMEM, starts
+  their weight transfers and visits only those.
+- **Folded routing inputs.** At decode the XLA prologue (route-weight table,
+  active mask, shared-gate dot and broadcast) is a chain of small ops ahead of
+  the kernel. `fold=True` takes the router's top-k weights and ids and the
+  gate weight `[1, H]` as they are and builds the same values in the kernel,
+  the gate with the same MXU dot; the output is bitwise the unfolded call's.
+  `rank` then holds `(mesh index, first expert)`, read with
+  `expert_start="rank"`. The serving adapter always folds.
 - **Weight ring.** Each active expert's `w1/w2` slices stream from HBM through
   a ring of VMEM slots. Ring depth is between 3 and 6, picked by VMEM size. The
   ring is primed while the shared expert computes. Expert `j+1`'s first matmul
