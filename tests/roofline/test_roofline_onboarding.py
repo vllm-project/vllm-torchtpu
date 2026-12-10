@@ -11,18 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Onboarding audit, key-tracker, param-count, PP memory, and inspect CLI tests."""
+"""Onboarding audit, key-tracker, param-count, PP memory, and doc tests."""
 
 from __future__ import annotations
 
+import argparse
 import copy
+import inspect
 import json
+import re
+from collections.abc import Mapping
 from dataclasses import replace as dc_replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
 
+from tests.roofline import render_docs_tables
 from tests.roofline.conftest import (
     LOCKED_FIXTURE_FILES,
     load_locked_bundle,
@@ -32,31 +38,37 @@ from tests.roofline.conftest import (
 from vllm_torchtpu.roofline import (
     CHIPS,
     INSPECT_SCHEMA,
+    SUPPORTED_MODELS,
+    ChipOverrides,
+    ChipSpec,
     ConfigAudit,
     Dtypes,
     FloorOptions,
-    KeyTracker,
+    HfConfigDiff,
     ModelGeometry,
+    ModelSpec,
     Parallel,
     ParamBreakdown,
     SeqKvLayout,
+    SliceTopology,
     SpecShape,
     audit_hf_config,
     cli,
     count_layer_types,
     dtypes_from_hf_config,
     from_hf_config,
+    load_hf_config_with_identity,
     offloaded_host_table_params,
     param_counts,
     pass_costs,
     pp_stage_layer_scale,
+    resolve_model_identity,
+    scale_pp_stage_floor,
     spec_cycle_floor,
+    supports,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-    from pathlib import Path
 from vllm_torchtpu.roofline import geometry as geometry_mod
+from vllm_torchtpu.roofline.chips import chip_catalog, from_jax
 from vllm_torchtpu.roofline.constants import (
     BF16_BYTES,
     FP8_BYTES,
@@ -64,13 +76,12 @@ from vllm_torchtpu.roofline.constants import (
     NON_GATED_MATMUL_COUNT,
     NVFP4_BYTES,
     UNIT_GIGA,
+    VALID_CHIP_PROVENANCE,
 )
 from vllm_torchtpu.roofline.geometry import (
     _MODEL_TYPE_TO_SPEC,
-    SUPPORTED_MODELS,
     UnsupportedArchitectureError,
     _from_hf_config_dry_run,
-    resolve_model_identity,
 )
 from vllm_torchtpu.roofline.hf_loader import _is_mtp_ignored_entry
 from vllm_torchtpu.roofline.memory import (
@@ -85,6 +96,9 @@ from vllm_torchtpu.roofline.modules import (
     resolve_mtp_dtypes,
 )
 from vllm_torchtpu.roofline.solver import is_valid_gdn_degree
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _KDA_EXPECTED_LAYERS = 6
 _KDA_EXPECTED_GQA = 2
@@ -101,6 +115,7 @@ _TWO_LAYER_COUNT = 2
 _CONTEXT_1024 = 1024
 _PP_FOUR = 4
 _TP_EIGHT = 8
+_EXPECTED_LOCKED_MODELS = 7
 
 
 def _mla_dense_8layer_cfg() -> dict[str, object]:
@@ -757,7 +772,6 @@ def test_audit_hf_config_locked_fixtures_tier0_and_param_parity(
 
 def test_inspect_zero_drift_key_tracker_flags_unmapped_structural_key() -> None:
     """Verify KeyTracker catches unknown structural keys and isolates vision_config."""
-    assert KeyTracker.__name__ == "KeyTracker"
     base_cfg = load_locked_config("glm_5_2_fp8.json")
     clean_audit = audit_hf_config(base_cfg)
     assert clean_audit.onboarding_tier == "tier0_ready"
@@ -1213,3 +1227,363 @@ def test_audit_hf_config_checks_sparse_attention_config(
     assert "sparse_attention_config.novel_top_sparse_key" in (
         top_audit.unmapped_structural_keys
     )
+
+
+_GENERATED_TABLES_START = "<!-- BEGIN GENERATED: roofline-doc-tables -->"
+_GENERATED_TABLES_END = "<!-- END GENERATED -->"
+_DOC_FLAG_PATTERN = re.compile(r"(?<![A-Za-z0-9_-])--[a-z][a-z0-9-]+")
+_HELPER_SCRIPT_CHECK_PATTERN = re.compile(r"\S+\.py\s+--check\b")
+_TEST_FILE_PATTERN = re.compile(r"\btest_[a-z0-9_]+\.py\b")
+
+
+def _repo_root_with_docs_or_skip() -> Path:
+    """Return repo root or skip when docs/ is excluded from packaged images."""
+    repo_root = Path(__file__).resolve().parents[2]
+    docs_dir = repo_root / "docs"
+    if not docs_dir.is_dir():
+        pytest.skip("docs/ directory is absent in packaged container builds.")
+    return repo_root
+
+
+def _read_onboarding_doc_or_skip() -> str:
+    """Read roofline_onboarding.md or skip when docs/ is absent."""
+    repo_root = _repo_root_with_docs_or_skip()
+    doc_path = repo_root / "docs" / "user_guide" / "roofline_onboarding.md"
+    return doc_path.read_text(encoding="utf-8")
+
+
+def _collect_parser_long_flags(parser: argparse.ArgumentParser) -> set[str]:
+    """Collect every registered --long-option across parser and all subparsers."""
+    flags: set[str] = set()
+    actions = getattr(parser, "_actions", ())
+    for action in actions:
+        for option in action.option_strings:
+            if option.startswith("--"):
+                flags.add(option)
+        choices = getattr(action, "choices", None)
+        if isinstance(choices, Mapping):
+            for subparser in choices.values():
+                if isinstance(subparser, argparse.ArgumentParser):
+                    flags.update(_collect_parser_long_flags(subparser))
+    return flags
+
+
+def test_onboarding_doc_provenance_flags_populate_supplied_values(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify Layer-2 diffs, raw HF override round-trip, and supplied_values."""
+    q35_path = Path(__file__).resolve().parent / "fixtures" / "qwen3_5_397b_fp8.json"
+    base_argv = [
+        "solve",
+        "--config",
+        str(q35_path),
+        "--mode",
+        "mixed",
+        "--max-chips",
+        "4",
+        "--isl",
+        "4096",
+        "--osl",
+        "512",
+        "--prefix-hit-rate",
+        "0.5",
+        "--accept-len",
+        "1.0",
+        "--think-time-s",
+        "0.0",
+        "--concurrency",
+        "16",
+    ]
+    assert cli.main([*base_argv, "--json"]) == 0
+    default_payload = json.loads(capsys.readouterr().out)
+    default_diffs = default_payload["provenance"]["hf_config_diffs"]
+    assert default_diffs == default_payload["dtypes"]["hf_config_diffs"]
+    assert {diff["field"]: diff["effective"] for diff in default_diffs} == {
+        "kv_dtype": "fp8",
+        "state_dtype": "bf16",
+    }
+    assert all(diff["source"] == "tpu_serving_bound" for diff in default_diffs)
+
+    assert (
+        cli.main([*base_argv, "--kv-dtype", "bf16", "--state-dtype", "fp32", "--json"])
+        == 0
+    )
+    raw_hf_payload = json.loads(capsys.readouterr().out)
+    assert raw_hf_payload["dtypes"]["kv_dtype"] == "bf16"
+    assert raw_hf_payload["dtypes"]["kv_source"] == "flag"
+    assert raw_hf_payload["dtypes"]["state_dtype"] == "float32"
+    assert raw_hf_payload["dtypes"]["state_source"] == "flag"
+    assert raw_hf_payload["provenance"]["hf_config_diffs"] == []
+    assert raw_hf_payload["dtypes"]["hf_config_diffs"] == []
+
+    rc = cli.main(
+        [
+            *base_argv,
+            "--hbm-reserve-gb",
+            "8",
+            "--collective-latency-us",
+            "5",
+            "--moe-activation",
+            "pigeonhole",
+            "--kv-offload-gb",
+            "64",
+            "--dcn-gbit-per-s",
+            "200",
+            "--weight-dtype",
+            "bf16",
+            "--expert-weight-dtype",
+            "nvfp4",
+            "--aux-dtype",
+            "fp8",
+            "--kv-dtype",
+            "bf16",
+            "--state-dtype",
+            "fp32",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    weight_diffs = {
+        diff["field"]: (diff["effective"], diff["source"])
+        for diff in payload["provenance"]["hf_config_diffs"]
+    }
+    assert weight_diffs == {
+        "w_dense_dtype": ("bf16", "flag"),
+        "w_expert_dtype": ("nvfp4", "flag"),
+        "w_aux_dtype": ("fp8", "flag"),
+    }
+    # Per RFC #2461, --expert-weight-dtype fp8 (1.0 B) overrides native fp8_block
+    # (1.000244 B) while matching --kv-dtype/--state-dtype remain no-ops.
+    assert (
+        cli.main(
+            [
+                *base_argv,
+                "--expert-weight-dtype",
+                "fp8",
+                "--kv-dtype",
+                "bf16",
+                "--state-dtype",
+                "fp32",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    fp8_override_payload = json.loads(capsys.readouterr().out)
+    override_diffs = {
+        diff["field"]: (diff["hf_config"], diff["effective"], diff["source"])
+        for diff in fp8_override_payload["provenance"]["hf_config_diffs"]
+    }
+    assert override_diffs == {"w_expert_dtype": ("fp8_block", "fp8", "flag")}
+    supplied_flags = {
+        entry["flag"] for entry in payload["provenance"]["supplied_values"]
+    }
+    expected_flags = {
+        "--hbm-reserve-gb",
+        "--collective-latency-us",
+        "--moe-activation",
+        "--kv-offload-gb",
+        "--dcn-gbit-per-s",
+        "--weight-dtype",
+        "--expert-weight-dtype",
+        "--aux-dtype",
+        "--kv-dtype",
+        "--state-dtype",
+    }
+    assert expected_flags.issubset(supplied_flags)
+    assert "--hbm-utilization" not in supplied_flags
+    active_assumptions = {
+        row["name"]: row["value"] for row in payload["solver_assumptions"]
+    }
+    assert "hbm_utilization" not in active_assumptions
+    assert active_assumptions["hbm_reserve_gb"] == pytest.approx(8.0)
+    assert active_assumptions["collective_latency_us"] == pytest.approx(5.0)
+    assert active_assumptions["ep_uniform_routing"] == "pigeonhole"
+
+    assert cli.main([*base_argv, "--hbm-utilization", "0.90", "--json"]) == 0
+    util_payload = json.loads(capsys.readouterr().out)
+    util_flags = {
+        entry["flag"] for entry in util_payload["provenance"]["supplied_values"]
+    }
+    assert "--hbm-utilization" in util_flags
+    util_assumptions = {
+        row["name"]: row["value"] for row in util_payload["solver_assumptions"]
+    }
+    assert util_assumptions["hbm_utilization"] == pytest.approx(0.90)
+
+    doc_text = _read_onboarding_doc_or_skip()
+    for flag in (*expected_flags, "--hbm-utilization", "--aux-dtype"):
+        assert flag in doc_text
+
+
+def test_onboarding_doc_tables_match_generator() -> None:
+    """Verify onboarding tables match render_docs_tables across all 7 models."""
+    assert render_docs_tables.main(["--check"]) == 0
+    doc_text = _read_onboarding_doc_or_skip()
+    rendered = render_docs_tables.render_doc_tables()
+    anchor = "## Supported Basis Models"
+    expected_block = rendered[rendered.index(anchor) :].strip()
+    start_idx = doc_text.index(_GENERATED_TABLES_START) + len(_GENERATED_TABLES_START)
+    end_idx = doc_text.index(_GENERATED_TABLES_END, start_idx)
+    actual_block = doc_text[start_idx:end_idx].strip()
+    assert actual_block == expected_block
+    assert len(LOCKED_FIXTURE_FILES) == _EXPECTED_LOCKED_MODELS
+    for fixture_name in LOCKED_FIXTURE_FILES:
+        assert fixture_name in actual_block
+        assert Path(fixture_name).stem in actual_block
+
+
+def test_onboarding_doc_flags_exist_in_cli_parser() -> None:
+    """Verify every CLI flag referenced in roofline_onboarding exists in cli parser."""
+    doc_text = _read_onboarding_doc_or_skip()
+    registered_flags = _collect_parser_long_flags(cli.build_parser())
+    cleaned_doc = _HELPER_SCRIPT_CHECK_PATTERN.sub("", doc_text)
+    documented_flags = set(_DOC_FLAG_PATTERN.findall(cleaned_doc))
+    assert documented_flags
+    unknown_flags = sorted(documented_flags - registered_flags)
+    assert not unknown_flags, (
+        f"Documented flags missing from CLI parser: {unknown_flags}"
+    )
+    required_guide_flags = {
+        "--mode",
+        "--pairs",
+        "--max-instances",
+        "--top-k",
+        "--reference-layout",
+        "--html",
+        "--max-num-batched-tokens",
+        "--prefill-draft",
+        "--hbm-reserve-gb",
+        "--hbm-utilization",
+        "--aux-dtype",
+        "--kv-dtype",
+        "--draft-kv-dtype",
+        "--state-dtype",
+        "--execution",
+        "--host-table-residency",
+        "--draft-config",
+    }
+    assert required_guide_flags.issubset(documented_flags)
+
+
+def test_onboarding_doc_symbols_and_nav_contracts() -> None:
+    """Verify documented symbols, canonical IDs, test filenames, and docs nav."""
+    documented_callables = (
+        supports,
+        from_hf_config,
+        audit_hf_config,
+        resolve_model_identity,
+        load_hf_config_with_identity,
+        scale_pp_stage_floor,
+        dtypes_from_hf_config,
+        from_jax,
+        chip_catalog,
+    )
+    assert all(
+        {"config", "model_or_path", "geometry", "name"}
+        & set(inspect.signature(fn).parameters)
+        or fn is chip_catalog
+        for fn in documented_callables
+    )
+    documented_types = (
+        ConfigAudit,
+        ChipOverrides,
+        ChipSpec,
+        SliceTopology,
+        ModelGeometry,
+        Dtypes,
+        HfConfigDiff,
+        ModelSpec,
+    )
+    assert all(hasattr(cls, "__dataclass_fields__") for cls in documented_types)
+    expected_canonical = {
+        "qwen3_5_moe",
+        "glm_moe_dsa",
+        "deepseek_v41",
+        "minimax_m3_vl",
+        "qwen4_exp",
+    }
+    assert expected_canonical == set(SUPPORTED_MODELS)
+    tpu7x = CHIPS["tpu7x"]
+    assert tpu7x.supports_fp8_matmul is True
+    assert tpu7x.supports_int8_matmul is False
+    assert tpu7x.supports_int4_matmul is False
+    assert "serving_bound" in inspect.signature(dtypes_from_hf_config).parameters
+    assert tuple(inspect.signature(from_jax).parameters) == (
+        "name",
+        "version",
+        "overrides",
+    )
+    assert set(VALID_CHIP_PROVENANCE) == {
+        "public_spec",
+        "jax_tpu_info",
+        "measured_microbench",
+        "projected",
+    }
+    doc_text = _read_onboarding_doc_or_skip()
+    for symbol_name in (
+        *expected_canonical,
+        "supports",
+        "from_hf_config",
+        "audit_hf_config",
+        "ConfigAudit",
+        "resolve_model_identity",
+        "load_hf_config_with_identity",
+        "SUPPORTED_MODELS",
+        "CHIPS",
+        "scale_pp_stage_floor",
+        "dtypes_from_hf_config",
+        "serving_bound=False",
+        "hf_config_diffs",
+        "HfConfigDiff",
+        "from_jax",
+        "chip_catalog",
+        "ChipOverrides",
+        "ChipSpec",
+        "supports_fp8_matmul",
+        "supports_int8_matmul",
+        "supports_int4_matmul",
+        "SliceTopology",
+        "ModelGeometry",
+        "Dtypes",
+        "ModelSpec",
+        "VALID_CHIP_PROVENANCE",
+        "PAIR_INSTANCES_CAPPED",
+        "resident_batch_cap",
+        "--draft-kv-dtype",
+        "chip.hbm_bytes",
+        "hf_loader.py",
+        "step.py",
+        "partition.py",
+        "test_roofline_grid_invariants.py",
+        "knee_batch",
+        "# Dtypes:",
+        "# Settings:",
+        "# Recommended:",
+    ):
+        assert symbol_name in doc_text
+    for stale_symbol in (
+        "_DEFAULT_TPU_CAPS",
+        "TPU_7X",
+        "test_roofline_invariants.py",
+        "chip.hbm_bytes / chip.cores_per_chip",
+    ):
+        assert stale_symbol not in doc_text
+
+    tests_dir = Path(__file__).resolve().parent
+    referenced_tests = set(_TEST_FILE_PATTERN.findall(doc_text))
+    assert referenced_tests
+    missing_tests = sorted(
+        name for name in referenced_tests if not (tests_dir / name).is_file()
+    )
+    assert not missing_tests, f"Missing test files cited in doc: {missing_tests}"
+
+    repo_root = _repo_root_with_docs_or_skip()
+    readme_text = (repo_root / "docs" / "README.md").read_text(encoding="utf-8")
+    assert "user_guide/roofline_onboarding.md" in readme_text
+    mkdocs_path = repo_root / "mkdocs.yml"
+    if mkdocs_path.is_file():
+        assert "user_guide/roofline_onboarding.md" in mkdocs_path.read_text(
+            encoding="utf-8"
+        )

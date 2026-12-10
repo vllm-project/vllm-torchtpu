@@ -40,6 +40,8 @@ vLLM TorchTPU is the integration of **TorchTPU** and **vLLM**. It is a vLLM plat
 
     [:octicons-arrow-right-24: TPU v7x Serving Recipes](deployment/v7x_recipes.md)
 
+    [:octicons-arrow-right-24: Roofline Model & Hardware Onboarding](user_guide/roofline_onboarding.md)
+
 - :material-code-tags:{ .lg .middle } __I Want to Contribute__
 
     Contribute code, dive into inference examples, and follow the submission flow.
