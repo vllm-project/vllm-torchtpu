@@ -148,3 +148,27 @@ def test_selector_must_take_the_variants_arguments() -> None:
         case_compose.compose_by_selector(
             [variant, variant], _lowered(lambda x: x.sum().astype(jnp.int32), x)
         )
+
+
+def test_compose_by_selector_subset_args_and_bounds_check() -> None:
+    x, k = jnp.zeros((4, 8), jnp.float32), jnp.zeros((4,), jnp.int32)
+    v0 = _lowered(lambda x, k: x * 2.0, x, k)
+    v1 = _lowered(lambda x, k: x + 1.0, x, k)
+    sel = _lowered(lambda k: (k.min() > 0).astype(jnp.int32), k)
+
+    merged = case_compose.compose_by_selector([v0, v1], sel, selector_args=[1])
+    backend = jax.extend.backend.get_backend("cpu")
+    exe = backend.compile_and_load(
+        merged, xc.DeviceList(tuple(jax.devices("cpu")[:1])), xc.CompileOptions()
+    )
+    dev = jax.devices("cpu")[0]
+    xs = jnp.arange(32, dtype=jnp.float32).reshape(4, 8)
+    for kv, expected in [(0, xs * 2.0), (5, xs + 1.0)]:
+        ks = jnp.full((4,), kv, jnp.int32)
+        out = exe.execute_sharded(
+            [jax.device_put(xs, dev), jax.device_put(ks, dev)]
+        ).disassemble_into_single_device_arrays()
+        np.testing.assert_array_equal(np.asarray(out[0][0]), np.asarray(expected))
+
+    with pytest.raises(ValueError, match="out of range"):
+        case_compose.compose_by_selector([v0, v1], sel, selector_args=[2])
