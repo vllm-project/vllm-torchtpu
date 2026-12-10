@@ -277,6 +277,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED: bool = False
     TPU_STREAMIDX_MIXED_KV_PAGES: int | None = None
+    TPU_STREAMIDX_MIXED_BQ: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -2424,6 +2425,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_STREAMIDX_MIXED_KV_PAGES": env_positive_int_or_none(
         "TPU_STREAMIDX_MIXED_KV_PAGES"
     ),
+    # Queries per block of that MIXED pass, for the same buckets. Unset keeps
+    # the default 128. 256 halves the KV blocks each query block re-reads and
+    # the grid steps: GLM-5.2 PP8 prefill (DCP1), 4096-token bucket, 97k/123k
+    # keys, with TPU_STREAMIDX_MIXED_KV_PAGES=16: -10.5%/-11.0% per indexer
+    # call (score + SparseCore top-k); scores bit-identical.
+    "TPU_STREAMIDX_MIXED_BQ": env_positive_int_or_none("TPU_STREAMIDX_MIXED_BQ"),
     # DCP indexer top-k, all-gather merge, T <= 32 tokens: all-gather each
     # rank's candidate scores flat ([T * k] -> [dcp * T * k], rank-major) and
     # let the SparseCore merge read each row's dcp pieces in place, instead of
