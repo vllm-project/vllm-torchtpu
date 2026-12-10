@@ -431,6 +431,14 @@ class Float32LogitsModel:
         return (hidden_states @ self.lm_head).float()
 
 
+class Bfloat16LogitsModel(Float32LogitsModel):
+    """bfloat16 hidden states in, bfloat16 logits out."""
+
+    def compute_logits(self, hidden_states):
+        assert hidden_states.dtype == torch.bfloat16
+        return hidden_states @ self.lm_head
+
+
 class DtypeRecordingVerifier:
     """A rejection sampler that records the dtype of the target logits it
     verifies on and of its temperatures (None on the greedy path)."""
@@ -479,31 +487,38 @@ def test_slot_temperature_follows_the_logits_dtype_the_warmup_records(
     )
 
 
+@pytest.mark.parametrize(
+    ("model_cls", "logits_dtype"),
+    [(Float32LogitsModel, torch.float32), (Bfloat16LogitsModel, torch.bfloat16)],
+    ids=["float32", "bfloat16"],
+)
 def test_sampling_warmups_compile_for_the_logits_dtype_the_warmup_records(
-    monkeypatch,
+    monkeypatch, model_cls, logits_dtype
 ):
     """The sampler programs, the rejection sampler's included, warm after
-    compute_selected_logits, on `_dummy_logits`. With float32 logits from
-    bfloat16 hidden states their dummy logits and temperatures are float32,
-    the dtypes of a served step's logits and of the temperatures
+    compute_selected_logits, on `_dummy_logits`. Their dummy logits and
+    temperatures are in the logits dtype it records: float32 when a model
+    computes float32 logits from bfloat16 hidden states, and bfloat16, not a
+    fixed float32, when its logits stay bfloat16. Those are the dtypes of a
+    served step's logits and of the temperatures
     `_build_padded_sampling_params` stages, so the first step finds the
     programs the warmup compiled."""
     runner = make_runner(monkeypatch, hidden_dtype=torch.bfloat16, logits_dtype=None)
     # Before the warmup records a dtype: the hidden states' dtype.
     assert runner._dummy_logits(8).dtype == torch.bfloat16
-    runner.model = Float32LogitsModel()
-    runner.model_config.get_hidden_size = lambda: Float32LogitsModel.hidden_size
+    runner.model = model_cls()
+    runner.model_config.get_hidden_size = lambda: model_cls.hidden_size
     runner.num_tokens_paddings = [16]
     runner._precompile_timed = lambda *_args: contextlib.nullcontext()
-    hidden = torch.zeros((16, Float32LogitsModel.hidden_size), dtype=torch.bfloat16)
+    hidden = torch.zeros((16, model_cls.hidden_size), dtype=torch.bfloat16)
     indices = torch.zeros(num_reqs_padding(runner, 1), dtype=torch.int32)
     with torch.compiler.set_stance("force_eager"):
         runner._precompile_compute_selected_logits()
         logits = runner.compute_selected_logits(hidden, indices)
-    assert runner._dummy_logits(8).dtype == runner._logits_dtype == torch.float32
+    assert runner._dummy_logits(8).dtype == runner._logits_dtype == logits_dtype
     temperatures, _, _ = runner._build_padded_sampling_params(0, 0, logits)
     served = (logits.dtype, temperatures.dtype)
-    assert served == (torch.float32, torch.float32)
+    assert served == (logits_dtype, logits_dtype)
     warmed, gathered = set(), set()
 
     def sample(dummy_logits, dummy_temperatures, *_args, **_kwargs):
