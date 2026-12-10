@@ -20,6 +20,7 @@ during inference.
 """
 
 import functools
+import math
 from enum import Enum
 from typing import Any, cast
 
@@ -37,6 +38,23 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import (
     get_tpu_version,
     next_power_of_2,
 )
+
+# A block computed as one KV chunk and one q chunk (DECODE's default) runs at the
+# smallest of up to this many evenly spaced chunk sizes that covers its valid keys,
+# so the compute follows the context instead of the block size. Each size traces
+# its own copy of the attention body, so the count is divided among the KV heads to
+# bound code size.
+KV_COMPUTE_LADDER_STEPS = 8
+
+
+def get_kv_compute_ladder(
+    bkv_csz: int, row_align: int, num_kv_heads: int = 1
+) -> tuple[int, ...]:
+    """The static chunk sizes a single-chunk block picks from, ascending; each a
+    multiple of `row_align` (page and packed-tile aligned) except `bkv_csz`."""
+    num_steps = max(KV_COMPUTE_LADDER_STEPS // num_kv_heads, 1)
+    step = align_to(max(bkv_csz // num_steps, 1), row_align)
+    return tuple(range(step, bkv_csz, step)) + (bkv_csz,)
 
 
 class RpaCase(Enum):
@@ -454,21 +472,25 @@ def _ragged_paged_attention_kernel_loop(
 
     def flash_attention_step1_qk_softmax(
         q,  # [actual_bq_csz * num_q_heads_per_kv_head, head_dim]
-        k,  # [bkv_csz, head_dim]
-        v,  # [bkv_csz, head_dim]
+        k,  # [csz, head_dim], csz <= bkv_csz
+        v,  # [csz, head_dim]
         l_ref,  # [actual_bq_csz * num_q_heads_per_kv_head, 128]
         m_ref,  # [actual_bq_csz * num_q_heads_per_kv_head, 128]
         *,
         processed_q_len,
         processed_kv_len,
         effective_kv_len,
+        valid_kv_prefix=0,
     ):
+        """`valid_kv_prefix`: the leading rows of k/v the caller knows are valid;
+        only the rows past it need the invalid-kv mask on v."""
         assert len(q.shape) == 2
         assert q.shape[0] % num_q_heads_per_kv_head == 0
         assert q.shape[1] == head_dim
         actual_bq_csz = q.shape[0] // num_q_heads_per_kv_head
-        assert k.shape == (bkv_csz, head_dim)
-        assert v.shape == (bkv_csz, head_dim)
+        assert k.shape == v.shape
+        assert k.shape[0] <= bkv_csz and k.shape[1] == head_dim
+        assert 0 <= valid_kv_prefix < k.shape[0]
         assert l_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert m_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert k.dtype == v.dtype
@@ -507,7 +529,10 @@ def _ragged_paged_attention_kernel_loop(
             lax.broadcasted_iota(jnp.int32, s.shape, 0) // num_q_heads_per_kv_head
         ).astype(int_ty)
         k_span = processed_kv_len_int + lax.broadcasted_iota(int_ty, s.shape, 1)
-        v_span = processed_kv_len_int + lax.broadcasted_iota(int_ty, v.shape, 0)
+        v_tail = v[valid_kv_prefix:]
+        v_span = (processed_kv_len + valid_kv_prefix).astype(
+            int_ty
+        ) + lax.broadcasted_iota(int_ty, v_tail.shape, 0)
 
         mask = None
         if use_causal_mask:
@@ -516,7 +541,12 @@ def _ragged_paged_attention_kernel_loop(
 
         if not skip_kv_mask:
             mask = mask_and(mask, k_span < effective_kv_len_int)
-            v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
+            v_tail = jnp.where(v_span < effective_kv_len_int, v_tail, 0.0)
+            v = (
+                jnp.concatenate([v[:valid_kv_prefix], v_tail], axis=0)
+                if valid_kv_prefix
+                else v_tail
+            )
 
         if sliding_window is not None:
             mask = mask_and(mask, q_span < k_span + sliding_window)
@@ -538,16 +568,16 @@ def _ragged_paged_attention_kernel_loop(
         return p, v, exp_m_diff
 
     def flash_attention_step2_pv(
-        p,  # [actual_bq_csz * num_q_heads_per_kv_head, bkv_csz]
-        v,  # [bkv_csz, head_dim]
+        p,  # [actual_bq_csz * num_q_heads_per_kv_head, csz]
+        v,  # [csz, head_dim]
         exp_m_diff,  # [actual_bq_csz * num_q_heads_per_kv_head, 128]
         o_ref,  # [actual_bq_csz * num_q_heads_per_kv_head, head_dim]
     ):
         assert len(p.shape) == 2
         assert p.shape[0] % num_q_heads_per_kv_head == 0
-        assert p.shape[1] == bkv_csz
+        assert p.shape[1] <= bkv_csz
         actual_bq_csz = p.shape[0] // num_q_heads_per_kv_head
-        assert v.shape == (bkv_csz, head_dim)
+        assert v.shape == (p.shape[1], head_dim)
         assert exp_m_diff.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert o_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, head_dim)
         pv = jnp.matmul(p, v, preferred_element_type=jnp.float32).astype(out_dtype)
@@ -1008,15 +1038,14 @@ def _ragged_paged_attention_kernel_loop(
                 )
                 effective_bkv_sz = jnp.maximum(effective_bkv_sz, 0)
 
-                num_loops = cdiv(effective_bkv_sz, bkv_csz)
-
-                @pl.loop(0, num_loops, unroll=False)
-                def attention_loop(idx):
+                # The pl.loop body over chunks of bkv_csz, or one ladder chunk
+                # of csz at idx 0.
+                def attention_loop(idx, csz=bkv_csz, valid_kv_prefix=0):
                     prev_lm_slice = None
                     prev_p = None
                     prev_v = None
                     prev_exp_m_diff = None
-                    bkv_start = idx * bkv_csz
+                    bkv_start = idx * csz
 
                     for bq_start in range(0, actual_bq_sz, actual_bq_csz):
                         for kv_head_idx in range(actual_num_kv_heads):
@@ -1024,7 +1053,7 @@ def _ragged_paged_attention_kernel_loop(
                                 bkv_sem_idx,
                                 kv_head_idx,
                                 bkv_start,
-                                bkv_csz,
+                                csz,
                             )
                             bq_c = load_bq(
                                 bq_sem_idx, kv_head_idx, bq_start, actual_bq_csz
@@ -1053,6 +1082,7 @@ def _ragged_paged_attention_kernel_loop(
                                     processed_q_len=processed_q_len + bq_start,
                                     processed_kv_len=processed_kv_len + bkv_start,
                                     effective_kv_len=effective_kv_len,
+                                    valid_kv_prefix=valid_kv_prefix,
                                 )
                             )
                             if prev_lm_slice is not None:
@@ -1075,6 +1105,30 @@ def _ragged_paged_attention_kernel_loop(
                         prev_exp_m_diff,
                         acc_ref.at[*prev_lm_slice],
                     )
+
+                # Pages, and v's packed sublane tile for the mask slice.
+                ladder_align = math.lcm(page_size, 8 * kv_packing)
+                if (
+                    bkv_csz == bkv_sz
+                    and bkv_csz % ladder_align == 0
+                    and actual_bq_csz == actual_bq_sz
+                    and not skip_kv_mask
+                ):
+                    # One chunk covers the block (DECODE's default): compute
+                    # only the smallest ladder size that holds its valid keys,
+                    # whose rows below the next smaller size are all valid.
+                    ladder = get_kv_compute_ladder(
+                        bkv_csz, ladder_align, actual_num_kv_heads
+                    )
+                    for lo, csz in zip((0, *ladder[:-1]), ladder):
+                        pl.when(
+                            jnp.logical_and(
+                                effective_bkv_sz > lo, effective_bkv_sz <= csz
+                            )
+                        )(functools.partial(attention_loop, 0, csz, lo))
+                else:
+                    num_loops = cdiv(effective_bkv_sz, bkv_csz)
+                    pl.loop(0, num_loops, unroll=False)(attention_loop)
 
             # Load acc and calculate final output.
             acc = acc_ref[...]
