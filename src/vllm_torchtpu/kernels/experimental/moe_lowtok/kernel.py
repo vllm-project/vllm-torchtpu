@@ -294,7 +294,9 @@ def _stream(
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
-            acc[...] += (o * s2_buf[0]) * row_scale
+            # A row that does not route to this expert takes nothing from it,
+            # not even a non-finite output: NaN * 0 is NaN.
+            acc[...] += jnp.where(w != 0, (o * s2_buf[0]) * row_scale, 0.0)
 
         return advance(e_idx, part, 1)
 

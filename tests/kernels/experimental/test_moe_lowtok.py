@@ -212,6 +212,23 @@ def test_interpreted_ids_entry_matches_reference(interpret, tokens):
     _assert_close(_ids_call(*ops), _reference(*ops), 2.5e-2)
 
 
+def test_interpreted_nonfinite_expert_adds_nothing_to_rows_that_skip_it(interpret):
+    """A hit expert whose output is not finite adds nothing to the rows that
+    do not route to it: the down step skips rows whose routing weight is 0,
+    since NaN * 0 is NaN."""
+    x, ids, weights, w13, s13, w2, s2 = _ids_operands(41, 16, 8, 512, 256, 4)
+    ids = np.asarray(ids).copy()
+    # Rows 0..7 never route to expert 3; rows 8..15 route to it first.
+    ids[ids == 3] = -1
+    ids[8:, 0] = 3
+    ids = jnp.asarray(ids, jnp.int32)
+    poisoned = w13.at[3].set(jnp.nan)
+    got = np.asarray(_ids_call(x, ids, weights, poisoned, s13, w2, s2), np.float32)
+    assert np.isnan(got[8:]).all()
+    want = _reference(x, ids, weights, w13, s13, w2, s2)
+    _assert_close(got[:8], np.asarray(want, np.float32)[:8], 2.5e-2)
+
+
 @pytest.mark.parametrize("n_global", [512, 160])
 def test_interpreted_scores_entry_matches_router_then_reference(interpret, n_global):
     experts, hidden, inter, topk, start = 8, 512, 256, 4, 16
