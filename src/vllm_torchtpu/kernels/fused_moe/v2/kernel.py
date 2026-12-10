@@ -2964,10 +2964,9 @@ def build_act_scale_slab(**kwargs):
 # run of a shard -- g_local * ep = e_total of them -- one at a time, each in at
 # least one 128-lane chunk, so its cost follows e_total. The sort + lookup it
 # replaces sorts all T * topk pairs on every shard, so theirs follows T * topk.
-# Empirically calibrated break-even for large MoE shapes (for example, top-10
-# of 512 experts): below this threshold the sort + lookup path is faster, and
-# at or above it the run copy wins. Because the lookup and the copy's sender
-# sort work on a shard's own pairs, ep shifts the break-even slightly too.
+# Cutoff calibrated on a single 32-shard, top-10-of-512 MoE shape; other
+# shapes have not been evaluated. Because the lookup and the copy's sender
+# sort work on a shard's own pairs, ep shifts the crossover point slightly too.
 SLAB_RUN_COPY_MIN_PAIRS_PER_EXPERT = 160
 
 

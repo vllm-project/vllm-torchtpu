@@ -1046,13 +1046,13 @@ def local_slab_rows(routing, me, *, shard_stride):
 # TensorCore almost nothing. Every alternative is TensorCore work there: a
 # scatter-set (about 3x the add's wall), the scale-slab lookup kernel and the
 # token-gather sort (+0.36 ms a layer between them at 16k tokens, measured on
-# v7x, EP8). When a chip has at most TENSORCORE_TABLES_MAX_SC_SUBCORES
-# SparseCore subcores and XLA offloads neither scatter form, both run on the
-# TensorCore one element at a time; there the token-gather table is a sort,
-# the scale slab a lookup through it, and any scatter left (past the sort's or
-# the lookup's limits) a set, which skips the add's read-back. A chip without
-# a SparseCore keeps the adds too: the TensorCore builds have not been
-# measured there.
+# v7x, EP8). On chips with small SparseCores (at most 4 total subcores,
+# versus 32-64 on the full-SparseCore chips above) where XLA offloads
+# neither scatter form, both run on the TensorCore one element at a time;
+# there the token-gather table is a sort, the scale slab a lookup through it,
+# and any scatter left (past the sort's or the lookup's limits) a set, which
+# skips the add's read-back. A chip without a SparseCore keeps the adds too:
+# the TensorCore builds have not been measured there.
 TENSORCORE_TABLES_MAX_SC_SUBCORES = 4
 
 
@@ -1934,13 +1934,14 @@ TILE_M = 128
 # for. What decides it is how full the experts are: a step takes the taller
 # tile from PREFILL_TILE_MIN_ROWS_PER_EXPERT routed rows per expert on
 # average (tokens * topk / experts, the tokens counted after the replica
-# split). Empirically tuned cutoff: fuller experts benefit from the taller
-# tile, while sparser steps are slower with it and stay at TILE_M. The rule is
-# per step, not per phase: a decode step whose experts are as full takes the
-# taller tile too. A full-batch decode step holds a few dozen rows per expert
-# and is bound by streaming the weights, so it stays at TILE_M. A step stays at
-# TILE_M too off the chips and weight formats below, or where its taller build
-# would lose weight slots or not fit VMEM (taller_tile_applies).
+# split). Cutoff calibrated at 160 vs. 320 routed rows per expert on a
+# single top-10-of-512 MoE shape; values between 160 and 320 and other
+# shapes have not been evaluated. The rule is per step, not per phase: a
+# decode step whose experts are as full takes the taller tile too. A
+# full-batch decode step holds a few dozen rows per expert and is bound by
+# streaming the weights, so it stays at TILE_M. A step stays at TILE_M too off
+# the chips and weight formats below, or where its taller build would lose
+# weight slots or not fit VMEM (taller_tile_applies).
 PREFILL_TILE_M = 256
 PREFILL_TILE_MIN_ROWS_PER_EXPERT = 320
 # Chips and weight formats where the taller tile is validated; the kernel's

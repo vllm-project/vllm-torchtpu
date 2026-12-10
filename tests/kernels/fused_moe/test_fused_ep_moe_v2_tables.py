@@ -648,7 +648,7 @@ def test_token_gather_sort_keys_stop_at_the_int32_bound():
     "tokens,pays", [(1536, False), (4096, False), (8192, True), (16384, True)]
 )
 def test_slab_run_copy_pays_at_qwen38s_measured_steps(tokens, pays):
-    """At Qwen3.8's shape (top-10 of 512) the gate picks the steps measured to gain."""
+    """At a top-10-of-512 shape, the gate selects steps at or above the cutoff."""
     assert kernel.slab_run_copy_pays(tokens, 10, e_total=512) is pays
 
 
