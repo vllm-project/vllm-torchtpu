@@ -155,6 +155,7 @@ from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner import host_phases
 from vllm_torchtpu.runner import gc_worker  # q38 SV-KVGC WORKER-GC (VLLM_TPU_GC_WORKER, default off)
 from vllm_torchtpu.runner import hostdiet  # q38 SV-HOSTDIET (VLLM_TPU_HD_*, default off)
+from vllm_torchtpu.runner.ple_prefetch import PLEHostPrefetch
 from vllm_torchtpu.runner.gc_at_waits import event_pending
 from vllm_torchtpu.runner import pam_incr
 from vllm_torchtpu.runner import inbuild_seed  # q38 ix-r3 INBUILD (VLLM_TPU_INBUILD)
@@ -1392,6 +1393,10 @@ class TPUModelRunner(GPUModelRunner):
         # (input_ids_cpu, positions_cpu, seq_lens_cpu, ...); the next chunk
         # waits on it before rewriting them.
         self._input_staging_fence: Any = None
+        # VLLM_TPU_PLE_HOST_PREFETCH: the first stage's host PLE prefetch, looked
+        # up at the first step (the layers register at model load); False
+        # until then.
+        self._ple_prefetch: PLEHostPrefetch | None | bool = False
         self._cached_query_start_loc: torch.Tensor | None = None
         self._cached_logits_indices: torch.Tensor | None = None
         self._cached_request_distribution: torch.Tensor | None = None
@@ -4215,6 +4220,57 @@ class TPUModelRunner(GPUModelRunner):
             layout_plan,
         )
 
+    def _maybe_prefetch_ple(
+        self,
+        input_ids: torch.Tensor | None,
+        cur_input_indices,
+        spec_decode_metadata,
+        chunk_mm_inputs,
+        start_index: int,
+        num_reqs: int,
+    ) -> bool:
+        """Gathers and uploads this forward's host PLE rows from host token
+        ids (VLLM_TPU_PLE_HOST_PREFETCH); returns whether it did. Called
+        before the input staging fence is recorded, so the next chunk's wait
+        on that fence covers the rows' upload too."""
+        if self._ple_prefetch is False:
+            self._ple_prefetch = (
+                PLEHostPrefetch.find(self.vllm_config) if self._pp_is_first else None
+            )
+        prefetch = self._ple_prefetch
+        if prefetch is None or not isinstance(prefetch, PLEHostPrefetch):
+            return False
+        layout_plan = self._last_sequence_layout_plan
+        if (
+            input_ids is None
+            or len(cur_input_indices) > 0
+            or spec_decode_metadata is not None
+            or chunk_mm_inputs is not None
+            or layout_plan is None
+            or layout_plan.kind is not SequenceLayoutKind.ALL
+        ):
+            prefetch.skipped += 1
+            return False
+        prefetch.prepare(
+            self, start_index, num_reqs, int(input_ids.shape[0]), self.device
+        )
+        return True
+
+    def _ple_prefetch_taken(self) -> None:
+        """Drops an offered PLE prefetch the forward did not take, so no later
+        forward can read it."""
+        from vllm_torchtpu.models.vllm.qwen4_exp import ple_offload
+
+        prefetch = self._ple_prefetch
+        assert isinstance(prefetch, PLEHostPrefetch)
+        if ple_offload.drop_prefetch(prefetch.prefix):
+            prefetch.skipped += 1
+            logger.warning_once(
+                "VLLM_TPU_PLE_HOST_PREFETCH: a forward did not take its "
+                "prefetched PLE rows (%s)",
+                prefetch.prefix,
+            )
+
     def _record_input_staging_fence(self) -> None:
         """Fence the uploads issued from the reusable host staging tensors.
 
@@ -4873,6 +4929,10 @@ class TPUModelRunner(GPUModelRunner):
                     chunk_embeds = []
                 chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
 
+            ple_prefetched = self._maybe_prefetch_ple(
+                input_ids, cur_input_indices, spec_decode_metadata,
+                chunk_mm_inputs, start_index, num_reqs,
+            )
             self._record_input_staging_fence()
             if self._pp_is_first:
                 input_ids, inputs_embeds = self._get_model_inputs(
@@ -4986,6 +5046,8 @@ class TPUModelRunner(GPUModelRunner):
                 if hostdiet.MARKS:
                     host_phases.mark("fd_model")
             host_phases.mark("forward_dispatch")
+            if ple_prefetched:
+                self._ple_prefetch_taken()
             if envs.VLLM_TPU_QSA_SEL_DUMP:
                 from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 

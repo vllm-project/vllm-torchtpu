@@ -459,6 +459,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_HOST_TIMING: bool = False
     VLLM_TPU_PLE_HOST_OVERLAP: bool = False
     VLLM_TPU_PLE_HOST_OVERLAP_CHECK: int = 0
+    VLLM_TPU_PLE_HOST_PREFETCH: bool = False
+    VLLM_TPU_PLE_HOST_PREFETCH_CHECK: int = 0
     VLLM_TPU_FUSED_ASYNC_DRAFT_SEED: bool = True
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
     VLLM_TPU_PAM_INCR: bool = False
@@ -3165,6 +3167,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Verify the first N overlapped ids copies against a blocking copy.
     "VLLM_TPU_PLE_HOST_OVERLAP_CHECK": env_nonnegative_int(
         "VLLM_TPU_PLE_HOST_OVERLAP_CHECK", 0
+    ),
+    # Host PLE on the first pipeline stage: a step whose inputs are host tokens
+    # hashes its n-gram ids on the host, gathers and uploads the rows before
+    # the forward is dispatched, and the PLE layer takes them without the ids
+    # copy (runner/ple_prefetch.py). Host-only.
+    "VLLM_TPU_PLE_HOST_PREFETCH": env_bool("VLLM_TPU_PLE_HOST_PREFETCH"),
+    # Compare the first N prefetched id tensors with the device's ids; a
+    # mismatch turns the prefetch off.
+    "VLLM_TPU_PLE_HOST_PREFETCH_CHECK": env_nonnegative_int(
+        "VLLM_TPU_PLE_HOST_PREFETCH_CHECK", 0
     ),
     # Log one WARNING per torch.compile compile after warmup (runner/compile_watch.py).
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(

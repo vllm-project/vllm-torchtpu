@@ -518,6 +518,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # host only, every program and input is the same.
     "VLLM_TPU_GC_WORKER",
     "VLLM_TPU_GC_WORKER_LOG",
+    # Host PLE rows gathered before dispatch and their id check
+    # (runner/ple_prefetch.py): the PLE layer reads the same rows.
+    "VLLM_TPU_PLE_HOST_PREFETCH",
+    "VLLM_TPU_PLE_HOST_PREFETCH_CHECK",
     "VLLM_TPU_KVL_INWAIT",
     # Repack planning in a planner process and the late rank's poll defer
     # (q38 r3 LANDOFF, runner/kvl_offthread.py): host only, every program and
