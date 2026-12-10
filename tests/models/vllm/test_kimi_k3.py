@@ -1933,6 +1933,7 @@ def test_sp_moe_rejects_column_sharded_latent_projections(
 ) -> None:
     import vllm.model_executor.parameter as parameter_module
 
+    from vllm_torchtpu import envs
     from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import (
         IntraChipColumnParallelLinear,
     )
@@ -1951,12 +1952,33 @@ def test_sp_moe_rejects_column_sharded_latent_projections(
     )
     replicated = nn.Identity()
 
-    model = kimi_moe.KimiMoE.__new__(kimi_moe.KimiMoE)
-    nn.Module.__init__(model)
-    model.prefill_group = SimpleNamespace()
-    model.routed_expert_down_proj = sharded if sharded_proj == "down" else replicated
-    model.routed_expert_up_proj = sharded if sharded_proj == "up" else replicated
+    def _fake_latent_moe_init(self, **_kwargs) -> None:
+        nn.Module.__init__(self)
+        self.routed_expert_down_proj = sharded if sharded_proj == "down" else replicated
+        self.routed_expert_up_proj = sharded if sharded_proj == "up" else replicated
+        self.experts = SimpleNamespace(
+            routed_experts=SimpleNamespace(
+                quant_method=SimpleNamespace(apply_with_routing=lambda *_a, **_kw: None)
+            )
+        )
 
+    monkeypatch.setattr(kimi_moe.LatentMoE, "__init__", _fake_latent_moe_init)
+    monkeypatch.setattr(
+        kimi_moe, "FusedPrefillCollectives", lambda prefix: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        kimi_moe, "get_intra_chip_group", lambda: SimpleNamespace(world_size=2)
+    )
+    config = KimiLinearConfig(
+        hidden_size=4,
+        num_experts=2,
+        num_experts_per_token=1,
+        moe_intermediate_size=4,
+        num_shared_experts=0,
+        routed_expert_hidden_size=4,
+    )
+
+    monkeypatch.setattr(envs, "TPU_K3_SP_PREFILL", True)
     with pytest.raises(
         ValueError,
         match=(
@@ -1966,7 +1988,11 @@ def test_sp_moe_rejects_column_sharded_latent_projections(
             r"sequence-parallel MoE \(TPU_K3_SP_PREFILL\)\."
         ),
     ):
-        model._forward_expert_parallel(torch.ones(1, 4), True)
+        kimi_moe.KimiMoE(config, quant_config=None, prefix="moe")
+
+    monkeypatch.setattr(envs, "TPU_K3_SP_PREFILL", False)
+    model = kimi_moe.KimiMoE(config, quant_config=None, prefix="moe")
+    assert model.prefill_group is None
 
 
 def test_sp_prefill_trace_accepts_dynamic_token_dimension():

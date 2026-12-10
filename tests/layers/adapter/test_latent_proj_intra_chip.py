@@ -265,6 +265,18 @@ def _capture_warnings(monkeypatch, mod) -> list[str]:
     return warnings
 
 
+def _capture_infos(monkeypatch, mod) -> list[str]:
+    infos: list[str] = []
+    monkeypatch.setattr(
+        mod.logger._resolve(),
+        "info",
+        lambda message, *args, **_kwargs: infos.append(
+            message % args if args else message
+        ),
+    )
+    return infos
+
+
 @pytest.mark.parametrize(
     "flag,group,output_size,expect_warning,why",
     [
@@ -387,6 +399,8 @@ class _RecordedSharded:
     """Stands in for the sharded layer, whose constructor needs a real TP group."""
 
     def __init__(self, input_size, output_size, *, bias, quant_config, prefix, group):
+        self.input_size = input_size
+        self.output_size = output_size
         self.shard_group = group
 
 
@@ -433,24 +447,54 @@ def test_tp_flag_shards_over_tp_group(monkeypatch):
     )
 
     assert isinstance(layer, _RecordedSharded)
+    assert layer.input_size == 32
+    assert layer.output_size == 16
     assert layer.shard_group is tp_group
     assert warnings == []
 
 
-def test_both_flags_on_without_intra_chip_group_shards_over_tp_silently(monkeypatch):
-    """When both flags are on and no intra-chip group exists, TP sharding wins
-    without emitting a false intra-chip fallback warning."""
+def test_both_flags_on_without_intra_chip_group_shards_over_tp_with_info(monkeypatch):
+    """When both flags are on and TP sharding applies, TP wins, logs once at
+    INFO, and avoids a spurious intra-chip fallback warning."""
     from vllm_torchtpu.layers.adapter import latent_proj_intra_chip as mod
 
     tp_group = _FakeGroup(16, rank_in_group=3)
     _patch_tp_state(monkeypatch, mod, initialized=True, group=tp_group)
+    infos = _capture_infos(monkeypatch, mod)
 
     layer, warnings = _make_projection(
         monkeypatch, mod, tp_flag=True, intra_chip_flag=True, chip_group=None
     )
 
     assert isinstance(layer, _RecordedSharded)
+    assert layer.input_size == 32
+    assert layer.output_size == 16
     assert layer.shard_group is tp_group
+    assert warnings == []
+    assert any(
+        "Both TPU_LATENT_PROJ_TP and TPU_LATENT_PROJ_INTRA_CHIP_TP are set" in msg
+        for msg in infos
+    )
+
+
+def test_both_flags_on_tp1_falls_back_to_intra_chip_without_replicated_warning(
+    monkeypatch,
+):
+    """When both flags are on with TP=1 on a 2-core chip, intra-chip sharding
+    applies without emitting a misleading 'leaving replicated' TP warning."""
+    from vllm_torchtpu.layers.adapter import latent_proj_intra_chip as mod
+
+    chip_group = _FakeGroup(2, rank_in_group=1)
+    _patch_tp_state(monkeypatch, mod, initialized=True, group=_FakeGroup(1))
+
+    layer, warnings = _make_projection(
+        monkeypatch, mod, tp_flag=True, intra_chip_flag=True, chip_group=chip_group
+    )
+
+    assert isinstance(layer, _RecordedSharded)
+    assert layer.input_size == 32
+    assert layer.output_size == 16
+    assert layer.shard_group is chip_group
     assert warnings == []
 
 
@@ -469,6 +513,8 @@ def test_tp_flag_indivisible_output_falls_back_to_replicated(monkeypatch):
     )
 
     assert isinstance(layer, _RecordedReplicated)
+    assert layer.input_size == 32
+    assert layer.output_size == 16
     assert len(warnings) == 1
     assert "TP ranks" in warnings[0]
 
@@ -484,6 +530,8 @@ def test_intra_chip_flag_uses_chip_group_when_tp_flag_is_off(monkeypatch):
     )
 
     assert isinstance(layer, _RecordedSharded)
+    assert layer.input_size == 32
+    assert layer.output_size == 16
     assert layer.shard_group is chip_group
     assert warnings == []
 

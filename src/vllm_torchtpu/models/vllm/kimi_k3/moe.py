@@ -106,6 +106,19 @@ class KimiMoE(LatentMoE):
             self.experts.routed_experts.quant_method, "apply_with_routing"
         ):
             raise ValueError("K3 SP prefill requires the native MXFP4 MoE backend")
+        self._validate_latent_projection_sp_compat()
+
+    def _validate_latent_projection_sp_compat(self) -> None:
+        if envs.TPU_K3_SP_PREFILL and (
+            isinstance(self.routed_expert_down_proj, IntraChipColumnParallelLinear)
+            or isinstance(self.routed_expert_up_proj, IntraChipColumnParallelLinear)
+        ):
+            raise ValueError(
+                "Column-sharded latent MoE projections "
+                "(TPU_LATENT_PROJ_TP / TPU_LATENT_PROJ_INTRA_CHIP_TP) "
+                "require replicated token inputs and are incompatible with "
+                "sequence-parallel MoE (TPU_K3_SP_PREFILL)."
+            )
 
     def forward(
         self, hidden_states: torch.Tensor, sequence_parallel: bool = False
@@ -118,16 +131,6 @@ class KimiMoE(LatentMoE):
         self, hidden_states: torch.Tensor, sequence_parallel: bool
     ) -> torch.Tensor:
         """Run EP experts with sharded or replicated tokens, then add shared experts."""
-        if sequence_parallel and (
-            isinstance(self.routed_expert_down_proj, IntraChipColumnParallelLinear)
-            or isinstance(self.routed_expert_up_proj, IntraChipColumnParallelLinear)
-        ):
-            raise ValueError(
-                "Column-sharded latent MoE projections "
-                "(TPU_LATENT_PROJ_TP / TPU_LATENT_PROJ_INTRA_CHIP_TP) "
-                "require replicated token inputs and are incompatible with "
-                "sequence-parallel MoE (TPU_K3_SP_PREFILL)."
-            )
         group = self.prefill_group
         assert group is not None
         router_logits, _ = self.gate(hidden_states)

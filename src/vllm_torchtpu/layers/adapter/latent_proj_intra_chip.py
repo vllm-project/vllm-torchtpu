@@ -155,6 +155,31 @@ def _multi_rank_tp_group() -> GroupCoordinator | None:
     return group
 
 
+def _resolve_tp_shard_group(
+    output_size: int,
+) -> tuple[GroupCoordinator | None, tuple[str, tuple[object, ...]] | None]:
+    """Return ``(tp_group, None)`` or ``(None, (msg, args))`` when TP declines."""
+    if not envs.TPU_LATENT_PROJ_TP:
+        return None, None
+
+    group = _multi_rank_tp_group()
+    if group is None:
+        return None, (
+            "TPU_LATENT_PROJ_TP is set but there is no multi-rank TP group; "
+            "leaving the latent projections replicated.",
+            (),
+        )
+
+    if output_size % group.world_size != 0:
+        return None, (
+            "Latent projection output %d does not divide across %d TP ranks; "
+            "leaving it replicated.",
+            (output_size, group.world_size),
+        )
+
+    return group, None
+
+
 def tp_shard_group_or_none(output_size: int) -> GroupCoordinator | None:
     """The TP group to shard ``output_size`` across under ``TPU_LATENT_PROJ_TP``.
 
@@ -164,26 +189,10 @@ def tp_shard_group_or_none(output_size: int) -> GroupCoordinator | None:
     flag is off, no multi-rank TP group exists, or ``output_size`` is not
     evenly divisible by ``tp_group.world_size``.
     """
-    if not envs.TPU_LATENT_PROJ_TP:
-        return None
-
-    group = _multi_rank_tp_group()
-    if group is None:
-        logger.warning_once(
-            "TPU_LATENT_PROJ_TP is set but there is no multi-rank TP group; "
-            "leaving the latent projections replicated."
-        )
-        return None
-
-    if output_size % group.world_size != 0:
-        logger.warning_once(
-            "Latent projection output %d does not divide across %d TP ranks; "
-            "leaving it replicated.",
-            output_size,
-            group.world_size,
-        )
-        return None
-
+    group, warning = _resolve_tp_shard_group(output_size)
+    if warning is not None:
+        msg, args = warning
+        logger.warning_once(msg, *args)
     return group
 
 
@@ -197,10 +206,21 @@ def make_latent_projection(
 ) -> ReplicatedLinear | IntraChipColumnParallelLinear:
     """The sharded projection when a shard group applies, else the replicated one."""
     # Check TP sharding first: if both flags are set on a single-core chip,
-    # sharding over TP avoids a spurious intra-chip fallback warning.
-    group = tp_shard_group_or_none(output_size)
-    if group is None:
+    # sharding over TP avoids a spurious intra-chip fallback warning. Defer any
+    # TP "leaving replicated" warning until intra-chip sharding also declines.
+    tp_group, tp_warning = _resolve_tp_shard_group(output_size)
+    if tp_group is not None:
+        if envs.TPU_LATENT_PROJ_INTRA_CHIP_TP:
+            logger.info_once(
+                "Both TPU_LATENT_PROJ_TP and TPU_LATENT_PROJ_INTRA_CHIP_TP are "
+                "set; sharding latent MoE projections across the full TP group."
+            )
+        group = tp_group
+    else:
         group = shard_group_or_none(output_size)
+        if group is None and tp_warning is not None:
+            msg, args = tp_warning
+            logger.warning_once(msg, *args)
     if group is None:
         return ReplicatedLinear(
             input_size,
