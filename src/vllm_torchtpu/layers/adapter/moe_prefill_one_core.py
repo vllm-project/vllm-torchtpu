@@ -45,6 +45,10 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _OP_ATTR = "_moe_prefill_one_core_op"
+# TPU_FUSED_ADD_RMSNORM_QUANT_MOE: the op that takes the paired norm's fp8 rows,
+# built from the (gate_edge, statics) admission recorded under _STATICS_ATTR.
+_OP_PREQUANT_ATTR = "_moe_prefill_one_core_op_prequant"
+_STATICS_ATTR = "_moe_prefill_one_core_statics"
 # The kernel's admission does not depend on the token count beyond T > 0 (its
 # VMEM plan uses the static maximum tile), so one probe size serves all buckets.
 _ADMISSION_PROBE_TOKENS = 4096
@@ -165,15 +169,75 @@ def _op_body(
     )
 
 
-def _get_op(gate_edge: int, gmm_statics: dict[str, Any]):
+def _op_body_prequant(
+    x: jax.Array,
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    *,
+    gate_edge: int,
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype: jnp.dtype | None,
+    skip_padded_tokens: bool,
+    onehot_sortfree: bool | None,
+) -> jax.Array:
+    """``_op_body`` on rows quantized upstream: ``(x_q, x_scale)`` are
+    ``_quantize_rows(x)`` bit for bit (the paired norm's kernel), so the
+    one-core branch skips its own quantization. The GMM branch reads ``x``."""
+    tokens = x.shape[0]
+    if tokens <= gate_edge:
+        return _op_body(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            gate_edge=gate_edge,
+            topk=topk,
+            activation=activation,
+            use_ep=use_ep,
+            use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            rhs_quant_dtype=rhs_quant_dtype,
+            skip_padded_tokens=skip_padded_tokens,
+            onehot_sortfree=onehot_sortfree,
+        )
+    _note_trace(tokens, gate_edge)
+    return _prefill_kernel().fused_moe_prefill_nvfp4_one_core(
+        x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, x_q=x_q, x_scale=x_scale
+    )
+
+
+def _get_op(gate_edge: int, gmm_statics: dict[str, Any], prequant: bool = False):
     global _op_counter
-    key = (gate_edge, tuple(sorted(gmm_statics.items(), key=lambda kv: kv[0])))
+    key = (
+        gate_edge,
+        prequant,
+        tuple(sorted(gmm_statics.items(), key=lambda kv: kv[0])),
+    )
     op = _OPS.get(key)
     if op is not None:
         return op
     op = pallas.jax_op(
-        f"pallas::fused_moe_prefill_one_core_{_op_counter}",
-        functools.partial(_op_body, gate_edge=gate_edge, **gmm_statics),
+        f"pallas::fused_moe_prefill_one_core{'_prequant' * prequant}_{_op_counter}",
+        functools.partial(
+            _op_body_prequant if prequant else _op_body,
+            gate_edge=gate_edge,
+            **gmm_statics,
+        ),
     )
     _op_counter += 1
 
@@ -263,8 +327,22 @@ def arm_moe_prefill_one_core(quant_method: Any, layer: Any, *, activation: str) 
         topk=layer.moe_config.experts_per_token, activation=activation
     )
     setattr(quant_method, _OP_ATTR, _get_op(gate_edge, statics))
+    setattr(quant_method, _STATICS_ATTR, (gate_edge, statics))
     _admission["armed"] += 1
     return True
+
+
+def arm_prequant_op(layer: Any) -> int | None:
+    """``TPU_FUSED_ADD_RMSNORM_QUANT_MOE``: build (at load, outside Dynamo) the
+    op of an armed layer that takes its norm's fp8 rows. Returns the token
+    count above which it runs the one-core kernel on them, or ``None`` when
+    the layer is not armed."""
+    method = layer.quant_method
+    if not moe_prefill_one_core_supported(method):
+        return None
+    gate_edge, statics = getattr(method, _STATICS_ATTR)
+    setattr(method, _OP_PREQUANT_ATTR, _get_op(gate_edge, statics, prequant=True))
+    return gate_edge
 
 
 def _log_admission() -> None:
@@ -305,12 +383,32 @@ def moe_prefill_one_core(
 ) -> torch.Tensor:
     """The routed experts of an armed layer, for the runner to scale and add to
     the shared expert, as ``fused_moe_gmm``'s output is."""
-    op = getattr(quant_method, _OP_ATTR)
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import PREQUANT_MOE_ATTR
+
     experts_start = getattr(layer, "_experts_start", None)
     if experts_start is None:
         # The GMM branch runs with use_ep False and never reads it, but the op
         # needs a tensor to keep a fixed arity, as fused_moe_gmm does.
         experts_start = torch.zeros((), dtype=torch.int32, device=x.device)
+    # TPU_FUSED_ADD_RMSNORM_QUANT_MOE: the norm that produced `x` left this
+    # op's own row quantization of it, on the one-core buckets.
+    slot = getattr(layer, PREQUANT_MOE_ATTR, None)
+    prequant = None if slot is None else slot.value
+    if prequant is not None:
+        assert slot is not None
+        slot.value = None
+        return getattr(quant_method, _OP_PREQUANT_ATTR)(
+            x,
+            *prequant,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+            topk_weights,
+            topk_ids,
+            experts_start,
+        )
+    op = getattr(quant_method, _OP_ATTR)
     return op(
         x,
         layer.w13_weight,

@@ -3415,7 +3415,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # convert passes (#1935 trial 4). Bit-identical to the kernel's own
     # quantization. Only where the Pallas norm already runs and its rows
     # threshold is at or above the layer's prefill cut-over; buckets where the
-    # stage-A build does not serve (blocked mode) quantize as before.
+    # stage-A build does not serve (blocked mode) quantize as before. A layer
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE armed is paired on its one-core buckets
+    # (T above its gate), and the norm also emits its shared expert's
+    # quantize_tensor rows; its gate keeps the XLA matmul on y.
     "TPU_FUSED_ADD_RMSNORM_QUANT_MOE": env_bool("TPU_FUSED_ADD_RMSNORM_QUANT_MOE"),
     # With TPU_FUSED_ADD_RMSNORM: how the Pallas norm bodies walk a 256-row tile.
     # 0 = each step over the whole tile at once (two f32 tile arrays spill to
