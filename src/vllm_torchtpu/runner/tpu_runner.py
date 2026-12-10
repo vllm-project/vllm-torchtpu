@@ -868,6 +868,8 @@ class TPUModelRunner(GPUModelRunner):
         # Pipeline parallelism: this worker runs one stage's layer slice.
         # Stages before the last hand their hidden states to the next stage
         # instead of sampling; stages after the first take them as input.
+        self.layered_prefill = None
+        self._prefill_batch = None
         self._pp_is_first, self._pp_is_last = pp_rank_flags(vllm_config.parallel_config)
         self._mtp_prefill_only = self._prefill_only_mtp(
             vllm_config.parallel_config, self._pcp_enabled, self._mtp_enabled
@@ -1939,6 +1941,21 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
         self.num_xla_graphs += new_compiled_graphs
+
+    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
+        if (
+            self.layered_prefill is not None
+            and self._pp_handoff is not None
+            and getattr(scheduler_output, "layer_group_idx", None) is None
+        ):
+            # Decode transfers carry rows without request IDs. Local prefill
+            # completions may leave the two ranks in different row orders.
+            for dest, req_id in enumerate(scheduler_output.num_scheduled_tokens):
+                src = self.input_batch.req_id_to_index[req_id]
+                if src != dest:
+                    self.input_batch.swap_states(src, dest)
+        else:
+            super()._may_reorder_batch(scheduler_output)
 
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
@@ -4603,6 +4620,8 @@ class TPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: IntermediateTensors | None = None,
+        *,
+        joint_sampling: bool = False,
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput | None:
         if self.execute_model_state is not None:
             raise RuntimeError(
@@ -4686,10 +4705,13 @@ class TPUModelRunner(GPUModelRunner):
         )
         if readmitted is not None:
             scheduler_output, num_decode_reqs, num_windowed_reqs = readmitted
-        if self._pp_handoff is not None and not self._pp_is_first:
+        layer_group_idx = getattr(scheduler_output, "layer_group_idx", None)
+        layered = self.layered_prefill if layer_group_idx is not None else None
+        pp_handoff = self._pp_handoff if layered is None else None
+        if pp_handoff is not None and not self._pp_is_first:
             # Post this step's receives first, so the previous stage can send
             # while this one prepares its inputs.
-            self._pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
+            pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
 
         # Run the multimodal (vision) encoder. vLLM's base
         # GPUModelRunner.execute_model does this; our override must do it
@@ -4779,9 +4801,13 @@ class TPUModelRunner(GPUModelRunner):
             tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
         ] = []
         is_draft_model = self._is_async_drafter
-        top_tokens = self._greedy_top_tokens_this_step()
+        # A shared sampling pass needs a common logits representation even
+        # when only one of its two batches requests grammar or logprobs.
+        top_tokens = not joint_sampling and self._greedy_top_tokens_this_step()
         can_use_distributed = (
-            not top_tokens and self._distributed_sampling_step_eligible()
+            not joint_sampling
+            and not top_tokens
+            and self._distributed_sampling_step_eligible()
         )
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
@@ -4904,12 +4930,14 @@ class TPUModelRunner(GPUModelRunner):
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
             intermediate_tensors = None
-            if self._pp_handoff is not None:
-                intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
+            if pp_handoff is not None:
+                intermediate_tensors = pp_handoff.start_forward(num_tokens_padded)
                 self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
 
             trace_kwargs: dict[str, Any] = {}
             if TraceAnnotation.is_enabled():
+                if layered is not None:
+                    trace_kwargs["layer_group_idx"] = layer_group_idx
                 trace_kwargs.update(
                     extract_request_ids_for_tracing(
                         self.input_batch.req_ids, start_index, num_reqs
@@ -4980,7 +5008,21 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 self._stage_timing.stage("main_forward"),
             ):
-                if model_kwargs is None:
+                if layered is not None:
+                    assert input_ids is not None
+                    hidden_states = layered.execute_group(
+                        scheduler_output,
+                        self.input_batch.req_ids[start_index:end_index],
+                        input_ids,
+                        self.position_ids,
+                        self._pp_is_first,
+                    )
+                    aux_hidden_states = None
+                    if hidden_states is None:
+                        start_index = end_index
+                        chunk_index += 1
+                        continue
+                elif model_kwargs is None:
                     hidden_states, aux_hidden_states = self.forward_model(
                         input_ids=input_ids,
                         positions=self.position_ids,
@@ -5021,16 +5063,16 @@ class TPUModelRunner(GPUModelRunner):
             if not self._pp_is_last:
                 # The next stage continues this chunk; logits and sampling
                 # happen on the last stage.
-                assert self._pp_handoff is not None
-                self._pp_handoff.end_forward(
+                assert pp_handoff is not None
+                pp_handoff.end_forward(
                     self._pp_outgoing_tensors(hidden_states.tensors, num_tokens_padded),
                     num_tokens_padded,
                 )
                 start_index = end_index
                 chunk_index += 1
                 continue
-            if self._pp_handoff is not None:
-                self._pp_handoff.end_forward(None, num_tokens_padded)
+            if pp_handoff is not None:
+                pp_handoff.end_forward(None, num_tokens_padded)
             # The last stage returns the final hidden states, not
             # IntermediateTensors.
             hidden_states = cast(torch.Tensor, hidden_states)
@@ -5168,6 +5210,8 @@ class TPUModelRunner(GPUModelRunner):
             start_index = end_index
             chunk_index += 1
 
+        if layered is not None and not logits_list:
+            return EMPTY_MODEL_RUNNER_OUTPUT
         if not self._pp_is_last:
             self._pp_pending_scheduler_output = scheduler_output
             self._pp_pending_kv_save_nan_check = nan_check
@@ -6753,6 +6797,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         validate_online_fp8(model, self.vllm_config.quant_config)
         self.model = model
+        groups = getattr(self.scheduler_config, "num_layer_groups", 1)
+        if groups > 1:
+            from vllm_torchtpu.runner.layered_prefill import LayeredPrefill
+
+            self.layered_prefill = LayeredPrefill(
+                model, groups, self.model_config.enforce_eager
+            )
         if self.model_adapter is not None:
             self.model_adapter.bind_model(model)
         if self.lora_config is not None:
@@ -10211,6 +10262,13 @@ class TPUModelRunner(GPUModelRunner):
             raise ValueError("kernel_block_sizes is required on TPU")
         super().may_reinitialize_input_batch(kv_cache_config)
         install_kernel_block_tables(self.input_batch.block_table, kernel_block_sizes)
+        if getattr(self.scheduler_config, "num_layer_groups", 1) > 1:
+            # Prefill revisits the same requests across groups. A separate
+            # batch keeps decode rows, prompt IDs and page tables persistent.
+            self._prefill_batch = self._new_input_batch()
+            install_kernel_block_tables(
+                self._prefill_batch.block_table, kernel_block_sizes
+            )
         if self.input_batch.block_table:
             self.max_num_blocks_per_req = self.input_batch.block_table[
                 0

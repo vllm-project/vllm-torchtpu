@@ -95,6 +95,7 @@ from vllm.sequence import IntermediateTensors
 from vllm_torchtpu.distributed.pp_engine import buffered_extra_steps
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
+from vllm_torchtpu.utils import fresh_buffer
 
 if TYPE_CHECKING:
     from torch_tpu._internal.stream.streams import TpuEvent
@@ -107,6 +108,7 @@ RESIDUAL = "residual"
 
 # Tags are C ints; transfer numbers wrap well before they would overflow one.
 _TAG_SPAN = 1 << 30
+_TPU_LANES = 128
 
 _LIBTPU_REQUIREMENT = (
     "The pipeline hand-off needs a libtpu whose transfers between hosts "
@@ -214,7 +216,8 @@ def hbm_reserve_bytes(
 def _first_and_last(x: torch.Tensor) -> tuple[float, float]:
     """Reads a received tensor's first and last element on the host; the
     runtime runs the read after the data has landed."""
-    return float(x[0, 0].item()), float(x[-1, -1].item())
+    flat = x.reshape(-1)
+    return float(flat[0].item()), float(flat[-1].item())
 
 
 class PPBuffered:
@@ -261,6 +264,12 @@ class PPBuffered:
         # so the order matches across stages.
         self.carried = (HIDDEN_STATES, *extras)
         self.template = dict(template)
+        self._hidden_width = template[HIDDEN_STATES][0][0]
+        # A PJRT copy requires the same physical layout at both ends. For
+        # widths that do not fill a TPU lane tile, XLA can choose opposite
+        # minor dimensions for the sum and the receive buffer. Pack those
+        # activations as a vector with a single dimension order.
+        self._pack_hidden = self._hidden_width % _TPU_LANES != 0
         self.device = device
         self.max_rows = int(max_rows)
         self.depth = int(depth)
@@ -322,6 +331,11 @@ class PPBuffered:
     def _tag(self, transfer: int, index: int) -> int:
         return (transfer * len(self.carried) + index) % _TAG_SPAN
 
+    def _wire_shape(self, key: str, rows: int) -> tuple[int, ...]:
+        if self._pack_hidden and key == HIDDEN_STATES:
+            return (rows * self._hidden_width,)
+        return (rows, *self.template[key][0])
+
     def _post(self, transfer: int, rows: int) -> tuple[torch.Tensor, ...]:
         """Posts the receives of one transfer of ``rows`` rows and returns
         the tensors they land in."""
@@ -335,8 +349,11 @@ class PPBuffered:
             )
         received = []
         for index, key in enumerate(self.carried):
-            shape, dtype = self.template[key]
-            tensor = torch.empty((rows, *shape), dtype=dtype, device=self.device)
+            tensor = torch.empty(
+                self._wire_shape(key, rows),
+                dtype=self.template[key][1],
+                device=self.device,
+            )
             # The returned work does not wait for the data; the forward that
             # reads the tensor runs after it lands.
             dist.irecv(tensor, src=self.prev, tag=self._tag(transfer, index))
@@ -387,7 +404,7 @@ class PPBuffered:
             if self.next is not None:
                 sent = tuple(
                     torch.full(
-                        (rows, *self.template[key][0]),
+                        self._wire_shape(key, rows),
                         self.global_rank + 1,
                         dtype=self.template[key][1],
                         device=self.device,
@@ -548,6 +565,10 @@ class PPBuffered:
                 f"{posted_rows} rows"
             )
         tensors = dict(zip(self.carried, received))
+        if self._pack_hidden:
+            tensors[HIDDEN_STATES] = fresh_buffer(
+                tensors[HIDDEN_STATES].reshape(rows, self._hidden_width)
+            )
         # The residual is zero: the sum arrived as the hidden states.
         zero = self._zero_residuals.get(rows)
         if zero is None:
@@ -591,6 +612,8 @@ class PPBuffered:
                 f"PP buffered rank {self.rank}: forward {self._current} of {rows} "
                 f"rows hands on {wrong}"
             )
+        if self._pack_hidden:
+            outgoing = (fresh_buffer(total.reshape(-1)), *outgoing[1:])
         _flush(outgoing)
         self._queue_send(self._current, outgoing, _fence())
 

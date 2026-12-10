@@ -1133,6 +1133,11 @@ class TpuPlatform(Platform):
         )
         from vllm_torchtpu.compilation import helper_cache
 
+        layer_groups = getattr(vllm_config.scheduler_config, "num_layer_groups", 1)
+        if layer_groups > 1:
+            from vllm_torchtpu.runner.layered_prefill import validate_layered_prefill
+
+            validate_layered_prefill(vllm_config, layer_groups)
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
@@ -1266,7 +1271,8 @@ class TpuPlatform(Platform):
             )
 
             patch_executor_for_pp_buffered(vllm_config)
-            _configure_pipeline_chunks(vllm_config)
+            if layer_groups == 1:
+                _configure_pipeline_chunks(vllm_config)
 
         from vllm.config import CompilationMode
 

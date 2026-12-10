@@ -106,7 +106,10 @@ from vllm.v1.worker.utils import (
 )
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import build_logitsprocs
+from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import (
+    LogitsProcessors,
+    build_logitsprocs,
+)
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor.interface import (
     LogitsProcessor,
 )
@@ -289,30 +292,15 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.parallel_config.cp_kv_cache_interleave_size
         )
         # Capture warmup providers registered by the initial placeholder InputBatch
-        self.input_batch = InputBatch(
-            max_num_reqs=self.max_num_reqs,
-            # We need to use the encoder length for encoder-decoder
-            # because of KV cache for cross-attention.
-            max_model_len=max(self.max_model_len, self.max_encoder_len),
-            max_num_batched_tokens=self.max_num_tokens,
-            device=self.device,
-            vocab_size=self.model_config.get_vocab_size(),
-            block_sizes=[placeholder_block_size],
-            max_num_blocks_per_req=[placeholder_max_num_blocks],
-            num_spec_tokens=self.num_spec_tokens,
-            logitsprocs=build_logitsprocs(
+        self.input_batch = self._new_input_batch(
+            build_logitsprocs(
                 self.vllm_config,
                 self.device,
                 PIN_MEMORY,
                 self.is_pooling_model,
                 custom_logitsprocs,
             ),
-            # We currently don't know whether a particular custom logits processor
-            # uses output token ids so we set this conservatively.
-            logitsprocs_need_output_token_ids=bool(custom_logitsprocs),
-            is_pooling_model=self.is_pooling_model,
-            cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
-            use_replayssm=self.cache_config.use_replayssm,
+            need_output_ids=bool(custom_logitsprocs),
         )
 
         # Separate cuda stream for overlapping transfer of sampled token ids from
@@ -1494,26 +1482,34 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             )
             # Capture warmup providers registered after final KV-cache geometry is known
             with self.jit_warmup_registry.activate():  # type: ignore[attr-defined]
-                self.input_batch = InputBatch(
-                    max_num_reqs=self.max_num_reqs,
-                    max_model_len=max_model_len,
-                    max_num_batched_tokens=self.max_num_tokens,
-                    device=self.device,
-                    vocab_size=self.model_config.get_vocab_size(),
-                    block_sizes=block_sizes,
-                    max_num_blocks_per_req=max_num_blocks,
-                    num_spec_tokens=self.num_spec_tokens,
-                    logitsprocs=self.input_batch.logitsprocs,
-                    logitsprocs_need_output_token_ids=self.input_batch.logitsprocs_need_output_token_ids,
-                    is_pooling_model=self.is_pooling_model,
-                    cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
-                    use_replayssm=self.cache_config.use_replayssm,
-                    slot_mapping_modes=slot_mapping_modes,
+                self.input_batch = self._new_input_batch(
+                    self.input_batch.logitsprocs,
+                    self.input_batch.logitsprocs_need_output_token_ids,
                 )
 
         assert self._init_block_sizes == block_sizes, (
             f"InputBatch block_sizes {self._init_block_sizes} != "
             f"kv_cache block_sizes {block_sizes}"
+        )
+
+    def _new_input_batch(
+        self, logitsprocs: LogitsProcessors | None = None, need_output_ids: bool = False
+    ) -> InputBatch:
+        return InputBatch(
+            max_num_reqs=self.max_num_reqs,
+            max_model_len=max(self.max_model_len, self.max_encoder_len),
+            max_num_batched_tokens=self.max_num_tokens,
+            device=self.device,
+            vocab_size=self.model_config.get_vocab_size(),
+            block_sizes=self._init_block_sizes,
+            max_num_blocks_per_req=self._init_max_num_blocks,
+            num_spec_tokens=self.num_spec_tokens,
+            logitsprocs=logitsprocs,
+            logitsprocs_need_output_token_ids=need_output_ids,
+            is_pooling_model=self.is_pooling_model,
+            cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
+            use_replayssm=self.cache_config.use_replayssm,
+            slot_mapping_modes=self._init_slot_mapping_modes,
         )
 
     @contextmanager
