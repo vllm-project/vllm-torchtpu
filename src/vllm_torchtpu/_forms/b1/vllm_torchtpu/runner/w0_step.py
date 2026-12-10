@@ -91,7 +91,7 @@ from torch import nn
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import w0_check, w0_standin, w0_tables
+from vllm_torchtpu.runner import w0_check, w0_guard, w0_ring, w0_standin, w0_tables
 from vllm_torchtpu.runner.w0_check import Schedule
 
 logger = init_logger(__name__)
@@ -309,7 +309,9 @@ def check_spec(
         )
         if not serve_unwalked():
             raise RuntimeError(msg)
-        logger.warning("q38 W0 SERVE UNWALKED (%s=1): %s; serving it anyway", UNWALKED_ENV, msg)
+        logger.warning(
+            "q38 W0 SERVE UNWALKED (%s=1): %s; serving it anyway", UNWALKED_ENV, msg
+        )
     return cls
 
 
@@ -375,7 +377,9 @@ def check_walk_order(mode: str, walk_order, mesh_order) -> None:
         )
         if not serve_unwalked():
             raise RuntimeError(msg)
-        logger.warning("q38 W0 SERVE UNWALKED (%s=1): %s; serving it anyway", UNWALKED_ENV, msg)
+        logger.warning(
+            "q38 W0 SERVE UNWALKED (%s=1): %s; serving it anyway", UNWALKED_ENV, msg
+        )
 
 
 def check_placement(order, rank: int, mesh_index) -> None:
@@ -489,6 +493,8 @@ def classify(
     )
     if kind in ("E", "Lo"):
         kind = "E" if len(rows) >= min_live else "Lo"
+    if kind == "E" and len(rows) * (k + 1) > max_tokens:
+        return "stock", "slots"
     if kind == "Lo":
         return "stock", "low_rows"
     if kind == "E" and any(int(c) <= 0 for c in context_lens):
@@ -1237,8 +1243,9 @@ class RingCounts:
     serving counts): served ring steps; folds a step (sum, largest); folds past
     a tile's open slots (sum, largest a step) and tiles whose guard was taken;
     steps with more than 3 taken tile guards; F runs, the requests they folded
-    and the steps W0 left to stock with nothing to fold; ring steps whose
-    read-offset update did not take the ring (each a lost depth)."""
+    and the steps W0 left to stock with nothing to fold; of those F runs, the
+    ones before the other program's step (``DualW0``) and their requests; ring
+    steps whose read-offset update did not take the ring (each a lost depth)."""
 
     steps: int = 0
     folds: int = 0
@@ -1250,6 +1257,8 @@ class RingCounts:
     f_runs: int = 0
     f_rows: int = 0
     stock_clean: int = 0
+    other_runs: int = 0
+    other_rows: int = 0
     update_missed: int = 0
 
     def add_step(self, fold, n: int, rpt: int, open_slots: int) -> None:
@@ -1273,8 +1282,9 @@ class RingCounts:
             f"{self.past_open / per:.4f} largest {self.past_open_max} (note 1: a "
             f"mean above 0.5 goes to the lead); taken tile guards {self.tiles_taken}, "
             f"steps with more than 3 {self.steps_over3}; F runs {self.f_runs} "
-            f"({self.f_rows} requests folded), stock steps with no ring to fold "
-            f"{self.stock_clean}; range check (P8) rows outside [c, 4c] "
+            f"({self.f_rows} requests folded; before the other program's steps "
+            f"{self.other_runs} runs, {self.other_rows} requests), stock steps with "
+            f"no ring to fold {self.stock_clean}; range check (P8) rows outside [c, 4c] "
             f"{'unread' if viol is None else viol}; ring updates missed "
             f"{self.update_missed}"
         )
@@ -1546,8 +1556,11 @@ class ReportState:
     ran: bool
     armed: bool
     summary: Any = None
-    capacity: tuple | None = None
+    # {program request slots: the core's capacity description}.
+    capacity: dict | None = None
     summary_cpu: Any = None
+    # Why every rank left the flagged step to stock with W0 kept on.
+    declined: str | None = None
 
     def start_copy(self) -> None:
         if self.summary is not None:
@@ -1566,7 +1579,13 @@ class ReportState:
         for line in lines:
             logger.warning("q38 W0 %s", line)
         return W0Report(
-            self.seq, self.ran, self.armed, faults, tuple(lines), self.capacity
+            self.seq,
+            self.ran,
+            self.armed,
+            faults,
+            tuple(lines),
+            self.capacity,
+            self.declined,
         )
 
 
@@ -1695,15 +1714,53 @@ class W0:
     fold_static: dict = {}
     ring_viol: Any = None
     ring_counts: Any = None
+    # The program's request slots and rows (slots x the window: the token
+    # bucket its steps run in), None for the runner's (``_bucket``), and the
+    # model tag its step model compiles under (its stock, front and call
+    # programs under the tag plus "_stock", "_front", "_call"). The programs
+    # of ``DualW0`` state their own.
+    slots: int | None = None
+    rows: int | None = None
+    tag: str = TAG
+    # The program file (``VLLM_TPU_W0_PROGRAM`` for the one program).
+    program_file: str = ""
+    # "32-slot" or "64-slot" where the process serves two programs.
+    label: str = ""
+    # The operands of the program bound first in the process: equal packed
+    # weights and bind operands are its tensors (``w0_operands.bind``).
+    share: Any = None
+    # The operand guard's state (``w0_guard``, made at its first step) and
+    # why every rank left the last flagged step to stock with W0 kept on.
+    guard: Any = None
+    declined: str | None = None
 
     @property
     def reports(self) -> bool:
         """Whether rank 0 reports each step to the core (serve mode)."""
         return self.mode == "serve"
 
-    def __init__(self, runner: Any) -> None:
+    def __init__(
+        self,
+        runner: Any,
+        *,
+        slots: int | None = None,
+        program_file: str | None = None,
+        tag: str = TAG,
+        min_live: Any = None,
+        label: str = "",
+    ) -> None:
+        """``min_live``: a function giving the fewest live requests
+        (``w0_core.min_live_of`` when None), raising ValueError on a bad
+        knob."""
         mode, schedule = mode_and_schedule()
         self.mode = mode
+        self.slots = slots
+        self.rows = None if slots is None else slots * (_K + 1)
+        self.tag = tag
+        self.label = label
+        self.program_file = (
+            envs.VLLM_TPU_W0_PROGRAM if program_file is None else program_file
+        )
         self.schedule = schedule
         self.k = _K
         self.active = False
@@ -1751,7 +1808,7 @@ class W0:
         from vllm_torchtpu.core.w0_core import min_live_of
 
         try:
-            self.min_live = min_live_of()
+            self.min_live = (min_live or min_live_of)()
         except ValueError as e:
             why.append(str(e))
         if why:
@@ -1762,6 +1819,16 @@ class W0:
                 "init", msg, "W0 allocated nothing on the device", _rank(None)
             )
 
+    def _rows(self, runner) -> int:
+        """The rows of the program's steps: its own, or the runner's token
+        bucket."""
+        return int(runner.max_num_tokens) if self.rows is None else int(self.rows)
+
+    def _slots(self, runner) -> int:
+        """The program's request slots: its own, or the runner's request
+        count."""
+        return int(runner.max_num_reqs) if self.slots is None else int(self.slots)
+
     # Arming -------------------------------------------------------------------
 
     def _binding(self, runner):
@@ -1770,8 +1837,8 @@ class W0:
         t = runner.model_config.hf_text_config
         sink_owner = self.sink_owner
         return Binding(
-            rows=int(runner.max_num_tokens),
-            requests=int(runner.max_num_reqs),
+            rows=self._rows(runner),
+            requests=self._slots(runner),
             window=self.k + 1,
             hidden=int(t.hidden_size),
             hc=int(t.hc_count),
@@ -1893,6 +1960,8 @@ class W0:
         check_placement(self.mesh_order, int(tp.rank_in_group), ep_mesh_index())
         self.layout = mesh_layout(mesh, self.mesh_order)
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
+        # The served steps' host record for a stall (on with the watchdog).
+        w0_ring.install(int(tp.rank_in_group))
         self._runner = runner
         self.async_spec = bool(
             runner.scheduler_config.async_scheduling and runner.speculative_config
@@ -1951,7 +2020,7 @@ class W0:
             conv_rows=conv_rows,
             mesh=mesh,
             axis=self.axis,
-            program_file=envs.VLLM_TPU_W0_PROGRAM,
+            program_file=self.program_file,
             mesh_order=self.mesh_order,
         )
         pspec = program.spec
@@ -2047,17 +2116,19 @@ class W0:
             rank=int(tp.rank_in_group),
             tensors=tensors,
             constants=(self.kv_scales, self.rope_rows),
+            share=self.share,
         )
         free_after = hbm_free(device)
         if free_before is not None and free_after is not None:
             self.bind_bytes = free_before - free_after
             logger.info(
                 "q38 W0 HBM at bind (rank %d): free %.2f GiB before, %.2f GiB after; "
-                "the bind holds %.2f GiB",
+                "the bind holds %.2f GiB%s",
                 int(tp.rank_in_group),
                 free_before / 2**30,
                 free_after / 2**30,
                 (free_before - free_after) / 2**30,
+                f" ({self.label} program)" if self.label else "",
             )
         self.weights_info = tensors.info()
         self.other_roles = [
@@ -2159,7 +2230,7 @@ class W0:
                 "program call as programs of their own, timed apart; a second "
                 "executable (%s) holds the program, so the one-executable check "
                 "of resource gate B is for a run without this option",
-                CALL_TAG,
+                f"{self.tag}_call",
             )
         logger.info(
             "q38 W0 armed: mode %s, schedule %s; program %s (package %s, REV %s, "
@@ -2169,7 +2240,7 @@ class W0:
             "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
             "pool %s; sink %s; GDN page rows: state %d, conv %d; counters' "
             "liveness %s; capacity %s (a step it refuses is stock's on every rank); "
-            "QSA tables %s; live %d to %d requests (VLLM_TPU_W0_MIN_LIVE)",
+            "QSA tables %s; live %d to %d requests%s",
             self.mode,
             dataclasses.asdict(self.schedule),
             type(program).__name__,
@@ -2218,7 +2289,11 @@ class W0:
                 f"{program.fill_over[1]}"
             ),
             self.min_live,
-            _MAX_REQS,
+            binding.requests,
+            f"; program {self.label}, {binding.rows} rows, model tag {self.tag}, "
+            f"shared with the first program {list(self.ops.shared)}"
+            if self.label
+            else " (VLLM_TPU_W0_MIN_LIVE)",
         )
 
     def _bind_ring(self, program, layers, binding, device) -> None:
@@ -2284,7 +2359,9 @@ class W0:
         hold the program publish; every stock program waits as before."""
         from vllm_torchtpu.compilation import tpu_compiler
 
-        self.failure_tags = (TAG, CALL_TAG) if self.schedule.pieces else (TAG,)
+        self.failure_tags = (
+            (self.tag, f"{self.tag}_call") if self.schedule.pieces else (self.tag,)
+        )
         rank = int(self.tp.rank_in_group)
         plant = None
         if rank == envs.VLLM_TPU_W0_PLANT_COMPILE_FAILURE:
@@ -2306,25 +2383,26 @@ class W0:
         self._publish_compile_failures()
         cfg = copy.copy(runner.vllm_config)
         cc = copy.copy(runner.vllm_config.compilation_config)
-        cc.compile_sizes = [int(runner.max_num_tokens)]
+        cc.compile_sizes = [int(self.binding.rows)]
         object.__setattr__(cfg, "compilation_config", cc)
         self.cfg = cfg
-        with self._contexts(runner, TAG):
+        tag = self.tag
+        with self._contexts(runner, tag):
             self.step_model = _step_model_cls()(
-                vllm_config=cfg, prefix=TAG, backbone=runner.model.model, w0=self
+                vllm_config=cfg, prefix=tag, backbone=runner.model.model, w0=self
             )
-        with self._contexts(runner, STOCK_TAG):
+        with self._contexts(runner, f"{tag}_stock"):
             self.stock_model = _stock_model_cls()(
-                vllm_config=cfg, prefix=STOCK_TAG, backbone=runner.model.model
+                vllm_config=cfg, prefix=f"{tag}_stock", backbone=runner.model.model
             )
         if self.schedule.pieces:
-            with self._contexts(runner, FRONT_TAG):
+            with self._contexts(runner, f"{tag}_front"):
                 self.front_model = _front_model_cls()(
-                    vllm_config=cfg, prefix=FRONT_TAG, backbone=runner.model.model
+                    vllm_config=cfg, prefix=f"{tag}_front", backbone=runner.model.model
                 )
-            with self._contexts(runner, CALL_TAG):
+            with self._contexts(runner, f"{tag}_call"):
                 self.call_model = _call_model_cls()(
-                    vllm_config=cfg, prefix=CALL_TAG, w0=self
+                    vllm_config=cfg, prefix=f"{tag}_call", w0=self
                 )
         from vllm_torchtpu.kernels import q38_w0_pool as kp
 
@@ -2338,10 +2416,15 @@ class W0:
 
         from vllm_torchtpu.kernels.closure_op_name import closure_op_name
 
+        # A second program's ops (other fake shapes over the same kernels)
+        # are named apart from the first's.
+        own = () if self.tag == TAG else (self.tag,)
+
         def op(name, local, n_in, n_out, fake, **static):
             o = jax_op(
                 closure_op_name(
-                    f"pallas::q38_w0_{name}", (mesh, axis, sorted(static.items()))
+                    f"pallas::q38_w0_{name}",
+                    (mesh, axis, sorted(static.items()), *own),
                 ),
                 kp.sharded(local, mesh, axis, n_in, n_out, f8_pool=True, **static),
                 donate_argnums=pool_op_donates(local),
@@ -2741,7 +2824,7 @@ class W0:
             embeds=bool(runner.supports_mm_inputs),
             context_lens=ctx,
             hooks=debug_hooks_on(),
-            max_tokens=int(runner.max_num_tokens),
+            max_tokens=self._rows(runner),
             min_live=self.min_live,
         )
         phase = "serving" if runner.__dict__.get("warmup_done", False) else "warmup"
@@ -2750,8 +2833,10 @@ class W0:
         flag = getattr(scheduler_output, "w0", None) if self.mode == "serve" else None
         routed = self.mode == "serve" and phase == "serving"
         if kind == "E" and (flag is not None or not routed):
-            runner._dp_target_bucket = int(runner.max_num_tokens)
+            rows = self._rows(runner)
+            runner._dp_target_bucket = rows
             runner._w0_e_step = True
+            runner._w0_e_bucket = (rows, rows // (self.k + 1))
         if flag is not None:
             self.last = (flag[1], False)
         ring = None
@@ -2826,12 +2911,13 @@ class W0:
         self.ring_counts.add_step(fold, d.num_reqs, self.ring.rpt, self.ring.open)
         self._runner._w0_ring_post = (kw["ring"], self.ring_viol, self._ring_ids())
 
-    def _fold_before_stock(self, runner) -> None:
+    def _fold_before_stock(self, runner, other: bool = False) -> None:
         """2b P7: before a chunk W0 does not take, F folds the rings of its
         requests whose counter is above 0 (each holds d >= c > 0 rows), their
         words go to depth 0 and their counters to 0. F takes those requests
         alone, compacted into its first slots (fewer pages read). Requests
-        outside the chunk keep their rings."""
+        outside the chunk keep their rings. ``other``: the chunk goes to the
+        other program of a ``DualW0``, which reads plain states as stock does."""
         if not self.ring_c.c:
             return
         chunk = runner.__dict__.get("_w0_chunk")
@@ -2844,7 +2930,7 @@ class W0:
         req_ids = list(runner.input_batch.req_ids[start : start + n])
         rows = self.ring_c.pending(req_ids)
         if not rows:
-            self.ring_counts.stock_clean += 1
+            self.ring_counts.stock_clean += not other
             return
         from vllm.forward_context import get_forward_context
 
@@ -2867,6 +2953,9 @@ class W0:
         self.ring_c.folded(req_ids)
         self.ring_counts.f_runs += 1
         self.ring_counts.f_rows += len(rows)
+        if other:
+            self.ring_counts.other_runs += 1
+            self.ring_counts.other_rows += len(rows)
 
     def _fold_call(self, indices, read_offsets, n: int, ring) -> None:
         """F over ``n`` requests (``w0_tables.fold_tables``), then the folded
@@ -2974,7 +3063,7 @@ class W0:
             self._count(d.phase, "stock:other")
             return False, None
         rows = int(input_ids.shape[0])
-        if rows != int(runner.max_num_tokens):
+        if rows != self._rows(runner):
             self._count(d.phase, "stock:bucket")
             return False, None
         k = self.eligible[d.phase]
@@ -3123,7 +3212,7 @@ class W0:
             else "stock:other"
             if embeds is not None or inter is not None or kw is None
             else "stock:bucket"
-            if int(input_ids.shape[0]) != int(runner.max_num_tokens)
+            if int(input_ids.shape[0]) != self._rows(runner)
             else "stock:hash_differ"
             if self.hash_state == "differ"
             else "stock:disarmed"
@@ -3156,8 +3245,27 @@ class W0:
         """A "serve" step: the step model alone, with no rank-local refusal,
         host collective, host table, watch push or read-back (S2); its
         gathered summary goes to rank 0's report (S3)."""
+        rec = w0_ring.RING
+        limit = envs.VLLM_TPU_W0_OPERAND_GUARD
+        if (
+            limit
+            and self.slots is not None
+            and self.slots < _MAX_REQS
+            and d.num_reqs <= limit
+        ):
+            if self.guard is None:
+                self.guard = w0_guard.Guard()
+            why = w0_guard.run(self, d, kw)
+            if why is not None:
+                self.declined = "operands"
+                if rec is not None:
+                    rec.record(self, d, declined=why)
+                self._count(d.phase, "stock:operands")
+                return False, None
         self.program_steps += 1
         plant = self.fault if self.fault_step == self.served + 1 else self.plant_off
+        if rec is not None:
+            rec.record(self, d)
         ring = self._ring_kw(d)
         outs = self._step(
             input_ids,
@@ -3169,6 +3277,8 @@ class W0:
             **ring,
         )
         self._ring_served(d, ring)
+        if rec is not None:
+            rec.after_dispatch()
         self.served += 1
         self.summary = outs[-1]
         self._count(d.phase, "served")
@@ -3232,13 +3342,18 @@ class W0:
         None on every other rank. The capacity constants ride the first."""
         seq, ran = self.last
         summary, self.summary = self.summary, None
+        declined, self.declined = self.declined, None
         self.last = (None, False)
         if _rank(self.tp) > 0 or not runner.__dict__.get("warmup_done", False):
             return None
         cap = None
         if not self.capacity_sent:
-            cap, self.capacity_sent = self.capacity_desc, True
-        return ReportState(self, seq, ran, self.armed_state(), summary, cap)
+            self.capacity_sent = True
+            if self.capacity_desc is not None:
+                cap = {self.slots or _MAX_REQS: self.capacity_desc}
+        return ReportState(
+            self, seq, ran, self.armed_state(), summary, cap, declined=declined
+        )
 
     def summary_faults(self, seq, rows: np.ndarray) -> tuple[dict, list]:
         """Rank 0's reading of a served step's gathered summary, the watch's
@@ -3558,7 +3673,7 @@ class W0:
             self._refuse(refusal, self.watch.disarmed)
 
     def _step(self, input_ids, positions, kw, plant, sink, host_pack=None, **ring):
-        with self._contexts(self._runner, TAG):
+        with self._contexts(self._runner, self.tag):
             return self.step_model(
                 input_ids=input_ids,
                 positions=positions,
@@ -3770,7 +3885,7 @@ class W0:
         self._log_page0(d, sp, rb)
         t = time.perf_counter_ns()
         with (
-            self._contexts(runner, STOCK_TAG),
+            self._contexts(runner, f"{self.tag}_stock"),
             _ple_held_off(runner.model.model.layers[FIRST_LAYER]),
         ):
             mixed_s, streams_s = self.stock_model(
@@ -4376,12 +4491,12 @@ class W0:
         from vllm_torchtpu.utils import synchronize_tensors
 
         t = time.perf_counter_ns()
-        with self._contexts(self._runner, FRONT_TAG):
+        with self._contexts(self._runner, f"{self.tag}_front"):
             x = self.front_model(input_ids=input_ids, positions=positions, **kw)
         synchronize_tensors([x])
         times["front"] = (t, time.perf_counter_ns())
         t = time.perf_counter_ns()
-        with self._contexts(self._runner, CALL_TAG):
+        with self._contexts(self._runner, f"{self.tag}_call"):
             mixed, streams, rows, *others = self.call_model(
                 x=x,
                 plant=plant,
@@ -4731,25 +4846,29 @@ class W0:
 
     # Warm-up --------------------------------------------------------------------
 
+    def warm_counts(self, runner: Any) -> range:
+        """The request counts of the warm-up's E batches: more than half the
+        request slots up to all of them (33 to 64), or ``min_live`` to 32 for
+        the 32-slot program."""
+        slots = self._slots(runner)
+        if self.slots is not None and self.slots < _MAX_REQS:
+            return range(self.min_live, slots + 1)
+        return range(slots // 2 + 1, slots + 1)
+
     def warmup(self, runner: Any) -> None:
-        """After the spec-decode warm-up: W0 on, E batches at every count from
-        33 to 64 requests (a step model call and a shadow step at 256 rows,
-        and the read-back), then the executable hash."""
+        """After the spec-decode warm-up: W0 on, E batches at every count of
+        ``warm_counts`` (a step model call and a shadow step at the program's
+        rows, and the read-back), then the executable hash."""
         if self.not_loaded is not None:
             return
-        from vllm_torchtpu.runner import tpu_runner as tr
-
-        kw = tr._warmup_sampling_kwargs(runner._shard_head_owner is not None)[-1]
         self.active = True
-        with (
-            tr._suspend_kv_transfer_group(),
-            runner._precompile_timed("W0"),
-            tr._spec_warmup_steps(runner),
-        ):
-            reqs = int(runner.max_num_reqs)
-            small = int(runner.num_tokens_paddings[0])
-            for r in range(reqs // 2 + 1, reqs + 1):
-                runner._warmup_spec_batch(r, small, short=True, **kw)
+        warmup_batches(runner, self.warm_counts(runner))
+        self.after_warmup(runner)
+
+    def after_warmup(self, runner: Any) -> None:
+        """The warm-up's end: F compiled (a ring program), the counts, the last
+        step's words drained, the timeouts and reset flags, the executable hash
+        and the HBM line."""
         if self.fold_op is not None and self.not_loaded is None:
             try:
                 self._fold_warm(runner)
@@ -4760,9 +4879,12 @@ class W0:
             self.ring_c.c.clear()
             runner.__dict__.pop("_w0_ring_post", None)
         counts = dict(sorted(self.counts["warmup"].items()))
-        logger.info("q38 W0 warm-up steps %s", counts)
+        lab = f" ({self.label} program)" if self.label else ""
+        logger.info("q38 W0 warm-up steps %s%s", counts, lab)
         if _rank(self.tp) <= 0:
-            logger.info("q38 W0 INPUTS (after warm-up): %s", self.watch.inputs_line())
+            logger.info(
+                "q38 W0 INPUTS (after warm-up%s): %s", lab, self.watch.inputs_line()
+            )
         if self.strict_error is not None:
             raise RuntimeError(self.strict_error)
         if self.not_loaded is not None:
@@ -4935,7 +5057,7 @@ class W0:
         state, value, hashes, files = w0_check.executable_hash(
             root,
             rank,
-            TAG,
+            self.tag,
             functools.partial(
                 w0_check.gather_strings,
                 group=self.tp.cpu_group,
@@ -4948,7 +5070,7 @@ class W0:
             logger.info(
                 "q38 W0 EXECUTABLE HASH %s: %s; snap REV %s, walked snap %s (%s), "
                 "package %s, export key %s, EP mesh order %s (program's %s) (per "
-                "rank %s; %d artifact files on rank 0)",
+                "rank %s; %d artifact files on rank 0; model tag %s)",
                 state.upper(),
                 value,
                 spec.rev,
@@ -4960,6 +5082,7 @@ class W0:
                 self.program.rank_order,
                 hashes,
                 files,
+                self.tag,
             )
         # Flash L870, on every pod (Ruling 193 L897): the ranks past the first
         # replay rank 0's artifact (a hard link to its file), so the step model
@@ -4968,7 +5091,7 @@ class W0:
         import json
 
         inodes = w0_check.gather_strings(
-            json.dumps(w0_check.artifact_inodes(root, rank, TAG)),
+            json.dumps(w0_check.artifact_inodes(root, rank, self.tag)),
             group=self.tp.cpu_group,
             world=int(self.tp.world_size),
         )
@@ -4981,7 +5104,7 @@ class W0:
                 "past the first (0: every rank links one compiled file); ranks with "
                 "their own compile %s",
                 artifacts,
-                TAG,
+                self.tag,
                 len(inodes),
                 extra,
                 own,
@@ -5022,7 +5145,7 @@ class W0:
             "largest expert-list entries %d, sorted rows %d (rank 0); refusals by "
             "class %s (strict %d); not loaded %s; disarmed %s; entry agreements "
             "%d (host us p50 / p99 / max %s over the last %d), refused for the "
-            "process %s",
+            "process %s%s",
             when,
             self.mode,
             dict(sorted(self.counts["serving"].items())),
@@ -5060,13 +5183,238 @@ class W0:
             w0_check.percentiles([ns / 1e3 for ns in self.entry_ns]),
             len(self.entry_ns),
             self.entry_off,
+            f"; program {self.label} ({self.tag})" if self.label else "",
         )
-        logger.info("q38 W0 INPUTS (%s): %s", when, self.watch.inputs_line())
+        logger.info(
+            "q38 W0 INPUTS (%s%s): %s",
+            when,
+            f", {self.label} program" if self.label else "",
+            self.watch.inputs_line(),
+        )
         if self.ring_counts is not None:
             viol = None
             with contextlib.suppress(Exception):
                 viol = int(self.ring_viol.cpu()[0])
             logger.info("q38 W0 RING (%s): %s", when, self.ring_counts.line(viol))
+
+
+class DualW0:
+    """Two programs in one process (``VLLM_TPU_W0_PROGRAM_32`` set): the
+    32-slot key serves steps of ``VLLM_TPU_W0_MIN_LIVE_32`` to 32 live
+    requests in the 128-row bucket, the 64-slot key steps of 33 to 64 in the
+    256-row bucket. Each is a W0 of its own (model tags, operands, shadow
+    programs, watch, counters); the 32-slot one is bound second and takes
+    the 64-slot one's packed weights and bind operands where their digests
+    are equal. A serving step goes to the program whose request slots the
+    core's flag names (core/w0_core.py), any other step by its live count.
+    Both load or neither does; after warm-up a program that is not armed
+    keeps the other out too (``entry_off``), so rank 0's report reads armed
+    only while both are and the core's turn-off ends both. A program with the
+    spare-rows GDN ring keeps its counters on every step and folds its
+    requests' rings before a chunk the other program takes, as before stock
+    (the other program reads plain states)."""
+
+    takes_model_kwargs = True
+    decides_steps = True
+
+    def __init__(self, runner: Any) -> None:
+        from vllm_torchtpu.core.w0_core import SMALL_SLOTS, min_live_32_of
+
+        self.big = W0(
+            runner, slots=_MAX_REQS, min_live=lambda: SMALL_SLOTS + 1, label="64-slot"
+        )
+        self.small = W0(
+            runner,
+            slots=SMALL_SLOTS,
+            program_file=envs.VLLM_TPU_W0_PROGRAM_32,
+            tag=f"{TAG}_s{SMALL_SLOTS}",
+            min_live=min_live_32_of,
+            label=f"{SMALL_SLOTS}-slot",
+        )
+        self.programs = (self.small, self.big)
+        self.cur: W0 | None = None
+        self.capacity_sent = False
+        self.warm = False
+
+    @property
+    def reports(self) -> bool:
+        return self.big.reports
+
+    def bind_and_warmup(self, runner: Any) -> None:
+        """The 64-slot program's bind, then the 32-slot one's sharing its
+        equal weights and bind operands; a program that did not load leaves
+        the other not loaded too (the same on every rank: each bind's
+        failure is agreed over the ranks)."""
+        free_start = hbm_free(runner.device)
+        self.big.bind_and_warmup(runner)
+        if self.big.not_loaded is None:
+            self.small.share = self.big.ops
+            self.small.bind_and_warmup(runner)
+        failed = [w for w in self.programs if w.not_loaded is not None]
+        if failed:
+            o = failed[0]
+            assert o.not_loaded is not None
+            for w in self.programs:
+                if w.not_loaded is not None:
+                    continue
+                w._load_failed(
+                    "other_program",
+                    f"the {o.label} program did not load ({o.not_loaded[0]}: "
+                    f"{o.not_loaded[1]}); both programs load or neither does",
+                    "it was not bound"
+                    if "ops" not in w.__dict__
+                    else "HBM not reported"
+                    if w.bind_bytes is None
+                    else f"its bind stays allocated ({w.bind_bytes / 2**30:.2f} GiB)",
+                    _rank(w.tp),
+                )
+            return
+        free_end = hbm_free(runner.device)
+        shared = self.small.ops.shared
+        nbytes = sum(
+            t.numel() * t.element_size()
+            for n, t in {**self.small.ops.weights, **self.small.ops.bound}.items()
+            if n in shared
+        )
+        logger.info(
+            "q38 W0 DUAL bind (rank %d): 64-slot %s, 32-slot %s; the 32-slot "
+            "program takes %d of its %d weights and bind operands from the 64-slot "
+            "one (%.2f GiB not laid twice); HBM free %s before the binds, %s after",
+            _rank(self.big.tp),
+            w0_operands_line(self.big),
+            w0_operands_line(self.small),
+            len(shared),
+            len(self.small.ops.weights) + len(self.small.ops.bound),
+            nbytes / 2**30,
+            "not reported" if free_start is None else f"{free_start / 2**30:.2f} GiB",
+            "not reported" if free_end is None else f"{free_end / 2**30:.2f} GiB",
+        )
+
+    def _pick(self, runner: Any, scheduler_output: Any) -> W0:
+        flag = (
+            getattr(scheduler_output, "w0", None) if self.big.mode == "serve" else None
+        )
+        if flag is not None:
+            return self.small if flag[2] == self.small.slots else self.big
+        live = int(runner.input_batch.num_reqs)
+        return self.small if live <= self.small._slots(runner) else self.big
+
+    def decide(self, runner: Any, scheduler_output: Any, num_chunks: int) -> None:
+        w = self._pick(runner, scheduler_output)
+        for x in self.programs:
+            if x is not w:
+                x.pending, x.last = None, (None, False)
+                if x.active and x.ring is not None:
+                    x._ring_keep(runner)
+                    runner._w0_chunk = None
+        self.cur = w
+        if self.warm:
+            self._hold_together()
+        w.decide(runner, scheduler_output, num_chunks)
+
+    def _hold_together(self) -> None:
+        """After warm-up: a program that is not armed (refused, disarmed,
+        hash differs) keeps the other out of every later step."""
+        off = [x for x in self.programs if not x.armed_state()]
+        if not off:
+            return
+        o = off[0]
+        why = o.entry_off or o.watch.disarmed or o.not_loaded or o.hash_state
+        for x in self.programs:
+            if x.entry_off is None and x.armed_state():
+                x.entry_off = (
+                    f"the {o.label} program is not armed ({why}); both programs "
+                    "stand down"
+                )
+                x.watch.disarm_for(x.entry_off)
+                if _rank(x.tp) <= 0:
+                    logger.error("q38 W0 DUAL (%s program): %s", x.label, x.entry_off)
+
+    def try_forward(
+        self,
+        runner,
+        input_ids,
+        positions,
+        inputs_embeds,
+        intermediate_tensors,
+        model_kwargs=None,
+    ):
+        for x in self.programs:
+            if x is not self.cur and x.fold_op is not None:
+                x._fold_before_stock(runner, other=self.cur is not None)
+        if self.cur is None:
+            return False, None
+        return self.cur.try_forward(
+            runner,
+            input_ids,
+            positions,
+            inputs_embeds,
+            intermediate_tensors,
+            model_kwargs,
+        )
+
+    def take_report(self, runner) -> ReportState | None:
+        """Rank 0's report from the program that ran the step, armed only
+        while both programs are; the first carries both capacity
+        descriptions."""
+        w = self.cur or self.big
+        rep = w.take_report(runner)
+        for x in self.programs:
+            if x is not w:
+                x.last, x.summary = (None, False), None
+        if rep is None:
+            return None
+        rep.armed = all(x.armed_state() for x in self.programs)
+        rep.capacity = None
+        if not self.capacity_sent:
+            self.capacity_sent = True
+            descs = {x.slots: x.capacity_desc for x in self.programs}
+            if all(v is not None for v in descs.values()):
+                rep.capacity = descs
+        return rep
+
+    def warmup(self, runner: Any) -> None:
+        """Both programs on, E batches at every count either program takes
+        (each step to its program by live count), then each program's
+        warm-up end; a program that ends unarmed keeps the other out."""
+        if any(w.not_loaded is not None for w in self.programs):
+            return
+        for w in self.programs:
+            w.active = True
+        counts = sorted({r for w in self.programs for r in w.warm_counts(runner)})
+        warmup_batches(runner, counts)
+        self.cur = None
+        for w in self.programs:
+            if w.not_loaded is None:
+                w.after_warmup(runner)
+        self.warm = True
+        self._hold_together()
+
+
+def w0_operands_line(w: W0) -> str:
+    from vllm_torchtpu.runner import w0_operands
+
+    return f"{w0_operands.hbm_line(w.ops, w._runner.model)}, the bind " + (
+        "HBM not reported"
+        if w.bind_bytes is None
+        else f"{w.bind_bytes / 2**30:.2f} GiB by the free count"
+    )
+
+
+def warmup_batches(runner: Any, counts) -> None:
+    """The warm-up's E batches, one a request count of ``counts`` (each a
+    prefill and its short decode), with the KV transfer group suspended."""
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    kw = tr._warmup_sampling_kwargs(runner._shard_head_owner is not None)[-1]
+    with (
+        tr._suspend_kv_transfer_group(),
+        runner._precompile_timed("W0"),
+        tr._spec_warmup_steps(runner),
+    ):
+        small = int(runner.num_tokens_paddings[0])
+        for r in counts:
+            runner._warmup_spec_batch(r, small, short=True, **kw)
 
 
 def _host(t: torch.Tensor, rows: int) -> np.ndarray:
@@ -5077,7 +5425,7 @@ def _host(t: torch.Tensor, rows: int) -> np.ndarray:
     )
 
 
-def maybe_create(runner: Any) -> W0 | None:
+def maybe_create(runner: Any) -> W0 | DualW0 | None:
     """W0 when the switch is set, else None. A set switch that cannot arm
     gives a W0 that is not loaded (stock serves every step) unless ``strict``
     raises; a switch that does not parse gives None unless it names
@@ -5098,4 +5446,6 @@ def maybe_create(runner: Any) -> W0 | None:
         return None
     if mode == "off":
         return None
+    if envs.VLLM_TPU_W0_PROGRAM_32:
+        return DualW0(runner)
     return W0(runner)

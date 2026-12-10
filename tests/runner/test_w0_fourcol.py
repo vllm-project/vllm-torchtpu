@@ -568,7 +568,7 @@ def test_capacity_refusal_is_agreed_and_the_next_step_enters(check):
 
     core = w0_core.Core(Schedule(first=0, every=0, readback=0))
     core.armed = True
-    core.capacity = wp_gcap() if check else (lambda ctx: "")
+    core.capacity = {64: wp_gcap() if check else (lambda ctx: "")}
     flags = []
     for ctx in (BATCH, BATCH[:63] + [32_768]):
         ids = [f"r{j}" for j in range(len(ctx))]

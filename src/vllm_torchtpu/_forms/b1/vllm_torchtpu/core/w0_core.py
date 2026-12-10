@@ -6,15 +6,21 @@ engine-core side, inert unless ``VLLM_TPU_W0`` names serve:
 
 * S1, the decision: a post-wrapper on ``Scheduler.schedule`` stamps
   ``scheduler_output.w0`` with None or ``("serve" | "shadow", seq)`` from the
-  scheduler output's own fields: ``VLLM_TPU_W0_MIN_LIVE`` (33 unset) to 64
-  requests, each 4 rows with 3 drafts,
+  scheduler output's own fields: a live count inside one program's range
+  (``programs_of``: ``VLLM_TPU_W0_MIN_LIVE`` (33 unset) to 64 requests for
+  the one 64-slot program; with ``VLLM_TPU_W0_PROGRAM_32`` set,
+  ``VLLM_TPU_W0_MIN_LIVE_32`` (8 unset) to 32 for the 32-slot program and 33
+  to 64 for the 64-slot one), each request 4 rows with 3 drafts,
   every context (the output's ``num_computed_tokens``, taken before
-  ``_update_after_schedule`` counted the step) above 0 and within the program's
-  capacity (Compare's permutation-invariant ``qsa_fill.capacity`` over the
-  constants rank 0's first report carries), no encoder input, W0 armed and not
-  off. Of the eligible steps the first ``shadow_first``, then every
-  ``shadow_every``-th, are shadow steps (``w0_check.Schedule``). The executor
-  hands the object to every worker, so every rank reads the same flag.
+  ``_update_after_schedule`` counted the step) above 0 and within that
+  program's capacity (Compare's permutation-invariant ``qsa_fill.capacity``
+  over the constants of each program rank 0's first report carries; a step
+  its program refuses is stock's, never another program's), no encoder input,
+  W0 armed and not off. The flag's third element is the program's request
+  slots. Of the eligible steps the first ``shadow_first``, then every
+  ``shadow_every``-th, are shadow steps (``w0_check.Schedule``), counted over
+  every program. The executor hands the object to every worker, so every
+  rank reads the same flag.
 * S4, the action: a pre / post wrapper on ``Scheduler.update_from_output``
   reads rank 0's report (``model_runner_output.w0``, a ``W0Report``). On a
   "serve" step a missing report, another sequence number or a rank's fault fails
@@ -26,7 +32,8 @@ engine-core side, inert unless ``VLLM_TPU_W0`` names serve:
   ``FINISHED_ERROR``, each with one output carrying finish reason ERROR. A
   "serve" step every rank stayed out of ("did not run"), a faulted or disarmed
   shadow step, or a report reading disarmed serves stock's tokens and fails
-  nothing. Any of them turns W0 off: every later scheduler output carries None.
+  nothing. Any of them turns W0 off, every program at once: every later
+  scheduler output carries None.
   The step already in flight under a batch queue of 2 is judged on its own
   report.
 
@@ -55,6 +62,8 @@ logger = init_logger(__name__)
 # The live requests a step may hold: from ``VLLM_TPU_W0_MIN_LIVE`` (33 unset:
 # more than half the 256-row bucket) to the program's 64 slots.
 MAX_LIVE = 64
+# The second program's request slots (``VLLM_TPU_W0_PROGRAM_32``).
+SMALL_SLOTS = 32
 ROWS = 4
 DRAFTS = 3
 LOG_EVERY = 4096
@@ -81,15 +90,28 @@ class W0Report:
     number of the step it executed (None for an unflagged step); ``ran``: every
     rank ran the program; ``armed``: W0's agreed state after the step;
     ``faults``: {program rank: class} from the summary; ``capacity``:
-    ("compare", snapshot root, {kind: constants}) on rank 0's first serving
-    reply."""
+    {program request slots: ("compare", snapshot root, {kind: constants})}
+    on rank 0's first serving reply."""
 
     seq: int | None
     ran: bool
     armed: bool
     faults: dict = dataclasses.field(default_factory=dict)
     lines: tuple = ()
-    capacity: tuple | None = None
+    capacity: dict | None = None
+    # Why every rank left the flagged step to stock by a check that keeps W0
+    # on (the operand guard), None otherwise.
+    declined: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ProgramRange:
+    """The live requests a program serves (``min_live`` to ``max_live``) and
+    its request slots."""
+
+    min_live: int
+    max_live: int
+    slots: int
 
 
 def source_sha256(fn) -> str:
@@ -121,10 +143,41 @@ def min_live_of() -> int:
     return n
 
 
-def program_for(live: int, min_live: int) -> int | None:
-    """The program a step of ``live`` requests runs, by its request slots, or
-    None: the 64-slot program from ``min_live`` up."""
-    return MAX_LIVE if min_live <= live <= MAX_LIVE else None
+def min_live_32_of() -> int:
+    """``VLLM_TPU_W0_MIN_LIVE_32``: the fewest live requests of a 32-slot
+    program step (1 to 32)."""
+    n = int(envs.VLLM_TPU_W0_MIN_LIVE_32)
+    if not 1 <= n <= SMALL_SLOTS:
+        raise ValueError(f"VLLM_TPU_W0_MIN_LIVE_32 {n}: expected 1 to {SMALL_SLOTS}")
+    return n
+
+
+def programs_of() -> tuple[ProgramRange, ...]:
+    """The programs and their live ranges: the 64-slot program from
+    ``VLLM_TPU_W0_MIN_LIVE``; with ``VLLM_TPU_W0_PROGRAM_32`` set, the 32-slot
+    program from ``VLLM_TPU_W0_MIN_LIVE_32`` to 32 and the 64-slot one from 33."""
+    if not envs.VLLM_TPU_W0_PROGRAM_32:
+        return (ProgramRange(min_live_of(), MAX_LIVE, MAX_LIVE),)
+    return (
+        ProgramRange(min_live_32_of(), SMALL_SLOTS, SMALL_SLOTS),
+        ProgramRange(SMALL_SLOTS + 1, MAX_LIVE, MAX_LIVE),
+    )
+
+
+def program_for(live: int, programs: Sequence[ProgramRange]) -> int | None:
+    """The request slots of the program a step of ``live`` requests runs, or
+    None when no program's range holds it."""
+    for p in programs:
+        if p.min_live <= live <= p.max_live:
+            return p.slots
+    return None
+
+
+def ranges_line(programs: Sequence[ProgramRange]) -> str:
+    return ", ".join(
+        f"live {p.min_live} to {p.max_live} on the {p.slots}-slot program"
+        for p in programs
+    )
 
 
 def capacity_check(desc):
@@ -153,14 +206,21 @@ def capacity_check(desc):
 class Core:
     """W0's state in the engine core: armed (on the first report reading
     armed), off with a reason, the eligible-step count of the shadow schedule,
-    the step sequence number, the capacity check and the counters."""
+    the step sequence number, each program's capacity check and the counters
+    (decisions by program where there are two)."""
 
-    def __init__(self, schedule: w0_check.Schedule, min_live: int = 33) -> None:
+    def __init__(
+        self,
+        schedule: w0_check.Schedule,
+        min_live: int = 33,
+        programs: Sequence[ProgramRange] | None = None,
+    ) -> None:
         self.schedule = schedule
-        self.min_live = min_live
+        self.programs = tuple(programs or (ProgramRange(min_live, MAX_LIVE, MAX_LIVE),))
         self.armed = False
         self.off: str | None = None
-        self.capacity: Callable[[Sequence[int]], str] | None = None
+        # {program request slots: its capacity check}.
+        self.capacity: dict[int, Callable[[Sequence[int]], str]] = {}
         self.eligible = 0
         self.seq = 0
         self.decisions: dict[str, int] = {}
@@ -190,15 +250,17 @@ class Core:
             logger.error("q38 W0 OFF (core): %s; every later step is stock's", why)
             self.log_counts("off")
 
+    def _label(self, key: str, program: int) -> str:
+        return key if len(self.programs) == 1 else f"{key}:{program}"
+
     def decide(self, so) -> tuple[str, int, int] | None:
         """``scheduler_output.w0`` for a step just scheduled: (kind, sequence
         number, the program's request slots), or None."""
-        check = self.capacity
-        if self.off is not None or not self.armed or check is None:
+        if self.off is not None or not self.armed:
             self._note("none:off" if self.off is not None else "none:unarmed")
             return None
         sched = so.num_scheduled_tokens
-        program = program_for(len(sched), self.min_live)
+        program = program_for(len(sched), self.programs)
         if program is None:
             self._note("none:live")
             return None
@@ -206,48 +268,57 @@ class Core:
         if so.scheduled_encoder_inputs or any(
             t != ROWS or len(spec.get(r, ())) != DRAFTS for r, t in sched.items()
         ):
-            self._note("none:window")
+            self._note(self._label("none:window", program))
             return None
         cached = so.scheduled_cached_reqs
         ctx = dict(zip(cached.req_ids, cached.num_computed_tokens))
         ctx.update((r.req_id, r.num_computed_tokens) for r in so.scheduled_new_reqs)
         live = [ctx.get(r, 0) for r in sched]
         if min(live) <= 0:
-            self._note("none:no_state")
+            self._note(self._label("none:no_state", program))
             return None
-        if check(live):
-            self._note("none:capacity")
+        if self.capacity[program](live):
+            self._note(self._label("none:capacity", program))
             return None
         kind = "shadow" if self.schedule.shadow(self.eligible) else "serve"
         self.eligible += 1
         self.seq += 1
-        self._note(kind)
+        self._note(self._label(kind, program))
         return kind, self.seq, program
 
     def read_state(self, rep: W0Report | None) -> None:
-        """Arms on the first report reading armed (with the capacity constants),
-        and turns W0 off on a report reading disarmed after that."""
+        """Arms on the first report reading armed (with every program's
+        capacity constants), and turns W0 off on a report reading disarmed
+        after that."""
         if rep is None or self.off is not None:
             return
-        if rep.capacity is not None and self.capacity is None:
+        want = {p.slots for p in self.programs}
+        if rep.capacity is not None and not self.capacity:
             t = time.perf_counter()
+            if set(rep.capacity) != want:
+                self.turn_off(
+                    f"capacity constants for programs {sorted(rep.capacity)}, the "
+                    f"core routes to {sorted(want)}"
+                )
+                return
             try:
-                self.capacity = capacity_check(rep.capacity)
+                self.capacity = {
+                    n: capacity_check(desc) for n, desc in rep.capacity.items()
+                }
             except Exception as e:  # noqa: BLE001 - W0 stays unarmed, stock serves
                 self.turn_off(f"no capacity check: {type(e).__name__}: {e}")
                 return
             logger.info(
                 "q38 W0 CORE capacity: %s (%.1f ms to load)",
-                rep.capacity[0],
+                {n: desc[0] for n, desc in sorted(rep.capacity.items())},
                 1e3 * (time.perf_counter() - t),
             )
-        if rep.armed and not self.armed and self.capacity is not None:
+        if rep.armed and not self.armed and want <= set(self.capacity):
             self.armed = True
             logger.info(
-                "q38 W0 CORE ARMED: schedule %s; live %d to %d requests",
+                "q38 W0 CORE ARMED: schedule %s; %s",
                 dataclasses.asdict(self.schedule),
-                self.min_live,
-                MAX_LIVE,
+                ranges_line(self.programs),
             )
         elif not rep.armed and self.armed:
             self.turn_off(f"rank 0 reports W0 disarmed at step {rep.seq}")
@@ -269,7 +340,9 @@ class Core:
         elif rep.faults:
             faults = rep.faults
         else:
-            if not rep.ran:
+            if not rep.ran and rep.declined:
+                self._note(self._label(f"declined:{rep.declined}", flag[2]))
+            elif not rep.ran:
                 self.turn_off(
                     f"{kind} step {seq} did not run on the ranks; stock served it"
                 )
@@ -386,7 +459,7 @@ def patch_w0_core() -> None:
     if getattr(Scheduler.update_from_output, _PATCH_FLAG, False):
         return
     try:
-        min_live = min_live_of()
+        programs = programs_of()
     except ValueError as e:
         logger.warning("q38 W0 core NOT INSTALLED: %s; every step is stock's", e)
         return
@@ -396,12 +469,11 @@ def patch_w0_core() -> None:
             "q38 W0 core NOT INSTALLED: %s; every step is stock's in serve mode", why
         )
         return
-    CORE = Core(schedule, min_live)
+    CORE = Core(schedule, programs=programs)
     Scheduler.schedule = make_schedule(Scheduler.schedule)
     Scheduler.update_from_output = make_update_from_output(Scheduler.update_from_output)
     logger.info(
-        "q38 W0 core installed: serve-mode decisions in schedule() (live %d to %d "
-        "requests), faults read in update_from_output()",
-        min_live,
-        MAX_LIVE,
+        "q38 W0 core installed: serve-mode decisions in schedule() (%s), faults "
+        "read in update_from_output()",
+        ranges_line(programs),
     )

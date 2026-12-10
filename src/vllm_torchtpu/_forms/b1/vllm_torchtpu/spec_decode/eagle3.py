@@ -37,6 +37,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.runner import greedy_top_tokens, host_phases
 from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (default off)
+from vllm_torchtpu.runner import w0_ring as _w0_ring
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -1727,6 +1728,9 @@ class Eagle3Proposer:
                 rejected_np_per_chunk[ci],
                 last_token_indices,
             )
+            if _w0_ring.RING is not None and getattr(self.runner, "_w0_e_step", False):
+                # q38 W0's stall record: the sink rows draft step 0 read.
+                _w0_ring.RING.after_draft(self, chunk.num_reqs, last_token_indices)
             host_phases.mark("dp_forward0")
             if self._draft_rows:
                 # Back from the fixed draft_rows length to the p carry rows.
@@ -3044,8 +3048,10 @@ class Eagle3Proposer:
         runner = self.runner
         # q38 ix M-host (runner/w0_standin.py): an E step's loop runs at the
         # full request count's bucket, as a step of 57 to 63 requests does.
-        if self._dp_lockstep_sharded() or getattr(runner, "_w0_e_step", False):
+        if self._dp_lockstep_sharded():
             num_reqs = runner.max_num_reqs
+        elif getattr(runner, "_w0_e_step", False):
+            num_reqs = runner._w0_e_bucket[1]
         return _get_padded_token_len(runner.num_tokens_paddings, num_reqs)
 
     def _precompile_combine_hidden_states(self) -> None:

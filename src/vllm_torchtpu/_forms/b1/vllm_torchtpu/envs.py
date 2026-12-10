@@ -519,6 +519,9 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_MARKER_DIR: str = "/tmp/vllm_tpu_w0_markers"
     VLLM_TPU_W0_PLANT_FAULT: str = ""
     VLLM_TPU_W0_MIN_LIVE: int = 33
+    VLLM_TPU_W0_PROGRAM_32: str = ""
+    VLLM_TPU_W0_MIN_LIVE_32: int = 8
+    VLLM_TPU_W0_OPERAND_GUARD: int = 0
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -871,7 +874,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (qwen4_exp): hand the pooled GDN op the whole in_proj_qkvz output and let
     # the PER_SEQ kernel DMA the q|k|v columns from it, instead of copying the
     # [tokens, qkv] slice out at the op boundary (as_strided.qkv_ref).
-    "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool("VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"),
+    "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool(
+        "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"
+    ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.
@@ -987,14 +992,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # verify programs are unchanged; bitwise by construction, see kernels/qwen4_exp/qsa_glueb.py). G1 IQ-DENSE: the
     # index-q rope's elementwise half (products, barriered two-sum, tie fix, integer RNE) on lane-dense [T, heads * 32]
     # views with cos / sin tiled per head; the norm is unchanged.
-    "VLLM_TPU_QSA_PREFILL_IQ_DENSE": env_bool("VLLM_TPU_QSA_PREFILL_IQ_DENSE", default=False),
+    "VLLM_TPU_QSA_PREFILL_IQ_DENSE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_IQ_DENSE", default=False
+    ),
     # G2 RING-PRODUCER: one Pallas kernel writes the indexer ring update's three gathers (current / previous group
     # members, the group's old position) exactly, in their shapes; G2b: the compressed-key value gather becomes
     # static shifts and a select.
-    "VLLM_TPU_QSA_PREFILL_RING_PRODUCER": env_bool("VLLM_TPU_QSA_PREFILL_RING_PRODUCER", default=False),
+    "VLLM_TPU_QSA_PREFILL_RING_PRODUCER": env_bool(
+        "VLLM_TPU_QSA_PREFILL_RING_PRODUCER", default=False
+    ),
     # G3 EPI-FOLD: the union walk's lengths > 0 output mask moves inside its walked / served branches (it fuses into
     # the gate RNE) and the zero-prefix route's in-place mask, then redundant, is dropped.
-    "VLLM_TPU_QSA_PREFILL_EPI_FOLD": env_bool("VLLM_TPU_QSA_PREFILL_EPI_FOLD", default=False),
+    "VLLM_TPU_QSA_PREFILL_EPI_FOLD": env_bool(
+        "VLLM_TPU_QSA_PREFILL_EPI_FOLD", default=False
+    ),
     # Compressed keys per KV block of the shared-stream pass above (a multiple
     # of 128). Only read when VLLM_TPU_QSA_DECODE_QUERY_BLOCK > 0.
     "VLLM_TPU_QSA_DECODE_KV_BLOCK": env_nonnegative_int(
@@ -1095,9 +1106,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of this many kernel pages that holds keys of its sequence (0: whole
     # blocks). The rest are masked; vLLM's null-block tail entries otherwise
     # make every rank read pool page 0.
-    "VLLM_TPU_QSA_INDEXER_TAIL_SKIP": env_int(
-        "VLLM_TPU_QSA_INDEXER_TAIL_SKIP", 0
-    ),
+    "VLLM_TPU_QSA_INDEXER_TAIL_SKIP": env_int("VLLM_TPU_QSA_INDEXER_TAIL_SKIP", 0),
     # Qwen4-exp QSA decode/verify attention: run the decode rows (and the
     # decode prefix of mixed steps) on the fused sparse GQA decode kernel
     # (kernels/sparse_gqa_decode) instead of batched RPA. Inputs outside the
@@ -1111,7 +1120,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Mixed QSA steps without a decode prefix (prefix 0: every step of a disaggregated prefill engine but a tiny
     # leading request): the prefill kernel reads the step's rows in place, with no row gathers in and no gather /
     # merge out; steps with a prefix route as before (with PREFIX_SLICE's slices if set). Same values (bitwise).
-    "VLLM_TPU_QSA_ZERO_PREFIX_FAST": env_bool("VLLM_TPU_QSA_ZERO_PREFIX_FAST", default=False),
+    "VLLM_TPU_QSA_ZERO_PREFIX_FAST": env_bool(
+        "VLLM_TPU_QSA_ZERO_PREFIX_FAST", default=False
+    ),
     # QSA indexer cache updates: build each token's compression-group members from static
     # shifts and the ring / tag rows from a one-hot product instead of per-token row gathers
     # (same values; ~3 ms of gathers per 8K prefill chunk).
@@ -1258,7 +1269,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # q38 PSTEP-QSAGLUE QPREP-FUSED (default off; NOT bitwise: the gemma_norm sum order): the prefill walk query (gemma_norm +
     # main_rope) and the gate in one Pallas pass over qgate (qsa_qprep_fused.py), on steps of >= 1024 rows only; smaller
     # steps (decode, verify) keep the XLA form byte for byte.
-    "VLLM_TPU_QSA_PREFILL_QPREP_FUSED": env_bool("VLLM_TPU_QSA_PREFILL_QPREP_FUSED", default=False),
+    "VLLM_TPU_QSA_PREFILL_QPREP_FUSED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_QPREP_FUSED", default=False
+    ),
     # q38 PSTEP-QCHAIN (default off; scheduling / layout only or integer-exact, BITWISE expected, claimed only on a device
     # bitwise row): the QSA prefill serial chain repack (kernels/qwen4_exp/qsa_qchain.py). VLLM_TPU_QSA_QCHAIN_EDITS picks the
     # edits (digits 1-4, default all); it is read only with the master key on.
@@ -1306,77 +1319,120 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ALPHA: also fall back when a group's union exceeds this fraction of its
     # visible groups (0 = off). QK16: QK as one BF16 MXU pass (exact operands,
     # power-of-two score scales only; bitwise on TPU in q38-attn-exact-i1k2).
-    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str("VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""),
-    "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS": env_bool("VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS"),
-    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float("VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0),
+    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_QK16": env_bool("VLLM_TPU_QSA_PREFILL_UNION_QK16"),
     # RUN_TABLES (with LISTED; parked, default off): the walk issued from SparseCore run tables.
-    "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES": env_bool("VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES"),
+    "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES"
+    ),
     # LAZY_SHARE (with SHARE_BITS): walk on group-aligned rows; only a fallback builds the served layout.
-    "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE": env_bool("VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE"),
+    "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE"
+    ),
     # SC_BITSET: the union plan's per-row bitset built on the SparseCore (the same bits), off the TensorCore.
-    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET": env_bool("VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET"),
+    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET"
+    ),
     # IN_PLACE (with GATHERED=sparsecore): gather/walk chunks read the plan's bits, queries and lengths in place
     # (static chunk offsets) instead of from sliced copies, and the walk stages no unused bitset block. Bitwise.
-    "VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE": env_bool("VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE"),
+    "VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE"
+    ),
     # SC_BITS_PLAN (with SC_BITSET; ignored without it): the SparseCore bitset kernel writes the plan layout
     # [G * words, 128] itself (each 16-row slab into its 16 lanes of its group's rows), so the TensorCore regroup
     # (reshape, copy and pad) is gone. The group's lanes are the same bits; lanes >= group are left unwritten (no reader
     # uses them).
-    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITS_PLAN": env_bool("VLLM_TPU_QSA_PREFILL_UNION_SC_BITS_PLAN"),
+    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITS_PLAN": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SC_BITS_PLAN"
+    ),
     # GATHERED_LEAN (with IN_PLACE; ignored without it): the in-place gathered walk takes no union words and no page
     # rows, which it never reads (no per-chunk union-word slices / padding / staging, no per-word pool bases). Bitwise.
-    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN": env_bool("VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN"),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN"
+    ),
     # q38 QA-1 (PREFILL-10 / QA1BUILD; all default off; bitwise on finite pools; gathered walk only):
     # MASK_VIEW: the walk tile applies its [rows, keys] visibility on a [q heads per KV head, rows, keys] view of the
     # scores instead of materializing the per-head broadcast (the same select, so the same scores).
-    "VLLM_TPU_QSA_PREFILL_UNION_MASK_VIEW": env_bool("VLLM_TPU_QSA_PREFILL_UNION_MASK_VIEW"),
+    "VLLM_TPU_QSA_PREFILL_UNION_MASK_VIEW": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_MASK_VIEW"
+    ),
     # VGUARD_LEAN: the walk tile's value guard keeps only its `written` term (no isfinite test). Every row the
     # gathered walk reads is a written pool row (union ranks, or the padding row = word 0 of the group's page
     # row), so on a finite pool the isfinite term is always true and the select is the same.
-    "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN": env_bool("VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN"),
+    "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN"
+    ),
     # ALIGN_GATHER (PA-0): union_walk_prefill builds its group-aligned row layout by an inverse row gather (each
     # aligned slot computes its source row) instead of a fill + scatter. Pure data movement: bit-identical.
-    "VLLM_TPU_QSA_PREFILL_UNION_ALIGN_GATHER": env_bool("VLLM_TPU_QSA_PREFILL_UNION_ALIGN_GATHER"),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALIGN_GATHER": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_ALIGN_GATHER"
+    ),
     # q38 UNION-BUILD (default off; gathered walk only): WALK_PIPE: the gathered walk's tile loop software-pipelined (stage A
     # = mask / decode / guard / masked QK of tile t + 1 beside stage B = softmax / PV / state of tile t, in one block, the
     # staged scores and values in VMEM). The served per-tile ops on the same operands, the state in tile order: bitwise
     # the served walk (a TPU measurement). 2 = the two stages interleaved per KV head in program order. Kernel name gains
     # _pipe / _pipe2; one engagement line per trace. 0 / unset = off.
-    "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE": env_int("VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE", 0),
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE": env_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE", 0
+    ),
     # q38 UNION-BUILD (default off; gathered walk only): DOT16: both walk dots take BF16 operands (queries once per block, keys and
     # values decoded to BF16, probabilities cast at the PV dot). Mosaic's f32 dot there is one BF16 pass with round-to-nearest
     # operands (M, T83m precision probe), so the dots' results are the served ones; bitwise checked on TPU. Kernel name _d16.
     "VLLM_TPU_QSA_PREFILL_UNION_DOT16": env_bool("VLLM_TPU_QSA_PREFILL_UNION_DOT16"),
     # q38 UNION-BUILD (default off; gathered walk only): VGUARD_NONE: no value guard (QA-1's VGUARD_LEAN keeps `written`, which is
     # true on every rank whose probability can be non-zero). Bitwise on finite read rows (QA-1's precondition). Kernel name _vn.
-    "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE": env_bool("VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE"),
+    "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE"
+    ),
     # q38 PSTEP-QSA WALK-FOS (default off; NOT bitwise, accuracy-gated): the gathered union walk's softmax in packed BF16
     # (MM P17 R-B port), FOS 1 (lag-1 offset) / 2 (static offset 0 with the exact re-walk guard) on it (MM L-A port) and
     # the lean FP8 tile (MM L-B port). FOS and LEAN_TILE need BF16_SOFTMAX.
-    "VLLM_TPU_QSA_PREFILL_UNION_BF16_SOFTMAX": env_bool("VLLM_TPU_QSA_PREFILL_UNION_BF16_SOFTMAX", default=False),
+    "VLLM_TPU_QSA_PREFILL_UNION_BF16_SOFTMAX": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_BF16_SOFTMAX", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_FOS": env_int("VLLM_TPU_QSA_PREFILL_UNION_FOS", 0),
-    "VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE": env_bool("VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE", default=False),
+    "VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE", default=False
+    ),
     # q38 PSTEP-WALKRING R4XB (default 0 = off; gathered walk only, the fos=2 guard's exact re-run included): WALK_RING = R
     # in {3, 4}: the gathered walk's tiles stream through an R-slot VMEM ring (one DMA semaphore per slot) that continues
     # across grid blocks (the next block's first tiles are issued during this block's last ones; each block's prologue
     # issues before the query prep). Same tiles, order and per-tile compute: bitwise the double-buffered walk. Read inside
     # the compiled forward: a compile key. Kernel name gains _ring<R>; one engagement line per trace.
     "VLLM_TPU_QSA_PREFILL_UNION_WALK_RING": lambda: int(
-        env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_WALK_RING", "0", ["0", "3", "4"])()),
+        env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_WALK_RING", "0", ["0", "3", "4"])()
+    ),
     # GATHERED ("", "reference", "sparsecore"; with LISTED): the walk-free kernel on chunked gathered tiles.
-    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str("VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""),
-    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS": env_int("VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS", 4),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS": env_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS", 4
+    ),
     # GATHER_GROWTH (>= 1; 1 = even chunks): chunk k of the gathered walk holds about growth**k as many query groups
     # as chunk 0, so the first gather (the one the TensorCore waits on) is small. Same outputs (bitwise).
-    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH": env_float("VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH", 1.0),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH", 1.0
+    ),
     # COMPACT_REQS (N > 0; with GATHERED): the SparseCore takes at most 16 GiB per tensor, so the gather reads a
     # per-step compact pool of the first N requests' pages (whole-page copies); a step with more requests takes the
     # listed walk on the full pool (bitwise the gathered walk). 0 (default): the gather reads the pool itself.
-    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS": env_nonnegative_int("VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS", 0),
+    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS", 0
+    ),
     # COMPACT_COPY: how the compact pool is copied ("vmem": whole pages staged through VMEM by DMA; "pipe": a Pallas
     # pipeline copying 32-bit words; "dma": HBM-to-HBM DMAs, slow on TPU per i2b j-950efc5d). All byte-exact.
-    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY": env_str("VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY", "vmem"),
+    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY", "vmem"
+    ),
     # Main KV of the target QSA layers split over TP rank pairs that share a
     # KV head (2; 0/1 = off): each rank stores and attends half the tokens,
     # the pair's partial attention is LSE-combined.
@@ -1597,7 +1653,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # writes and later reads only its own stream. A no-op on every engine that has a
     # kv_transfer_config (same admission or refusal as without it) and without the flag; every
     # other refusal stays. STEP bench cars only, never a served car. Default off. Hashed.
-    "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT": env_bool("VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT"),
+    "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT": env_bool(
+        "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT"
+    ),
     # Register the DeepSeek-V4 tokenizer that honors continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; the DSv4
     # eval config turns it on, since a prefilled assistant turn needs it.
@@ -1917,7 +1975,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # host). Transfers lease arena slots and wait (bounded by tpu_sync) when it
     # is full. 0 (the default) keeps the full mirror. Deliberately not
     # TPU_RAIDEN_POOL_STAGING_LEASES, whose default of 8 would turn this on.
-    "QWEN4_EXP_PD_STAGING_LEASES": env_nonnegative_int("QWEN4_EXP_PD_STAGING_LEASES", 0),
+    "QWEN4_EXP_PD_STAGING_LEASES": env_nonnegative_int(
+        "QWEN4_EXP_PD_STAGING_LEASES", 0
+    ),
     # BOTH legs of a TP1 pipeline producer -> staged TP>1 Qwen4Exp decode
     # (q38 F2): the producer's last stage runs the MTP draft over its prefill
     # chunks (prefill-only MTP, num_speculative_tokens=1) and ships the draft
@@ -1933,7 +1993,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # <fraction> of tokens (down to a compressed pair), through the path that
     # zero-fills the rows the producer never computed (above the decode's
     # local hit, below the producer's). In [0, 1); 0 is off. Host-only.
-    "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP": env_float("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", 0.0),
+    "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP": env_float(
+        "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", 0.0
+    ),
     # With QWEN4_EXP_PD_DRAFT_KV on a staged decode that splits compressed
     # keys over its main-KV DCP ranks (VLLM_TPU_QSA_COMPRESSED_DCP=1): admit
     # it (q38 BLSTACK-R). The landing planners split every compressed owner,
@@ -2079,9 +2141,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_KV_CACHE_GROUP_SIZE_RULE": env_with_choices(
         "TPU_KV_CACHE_GROUP_SIZE_RULE", "gcd", ["gcd", "min"]
     ),
-    "QWEN4_EXP_PREFILL_SP_MIN_TOKENS": env_int(
-        "QWEN4_EXP_PREFILL_SP_MIN_TOKENS", 1024
-    ),
+    "QWEN4_EXP_PREFILL_SP_MIN_TOKENS": env_int("QWEN4_EXP_PREFILL_SP_MIN_TOKENS", 1024),
     # With QWEN4_EXP_PREFILL_SP=1: the adaptive fused EP MoE takes each
     # rank's own rows on sequence-parallel steps (no replica split/restore)
     # and the shared expert's TP sum is reduce-scattered, not all-reduced.
@@ -2935,7 +2995,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_TPU_ARRIVAL_TOUCH: a pin held longer than this (seconds) is released.
     "VLLM_TPU_ARRIVAL_TOUCH_TTL_S": env_float("VLLM_TPU_ARRIVAL_TOUCH_TTL_S", 120.0),
     # VLLM_TPU_ARRIVAL_TOUCH: also refresh the request's host-tier entries.
-    "VLLM_TPU_ARRIVAL_TOUCH_TIER": env_bool("VLLM_TPU_ARRIVAL_TOUCH_TIER", default=True),
+    "VLLM_TPU_ARRIVAL_TOUCH_TIER": env_bool(
+        "VLLM_TPU_ARRIVAL_TOUCH_TIER", default=True
+    ),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
@@ -2995,9 +3057,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Engine core: generation-2 threshold set with the freeze; 0 keeps
     # CPython's. Host-only.
-    "VLLM_TPU_GC_GEN2_THRESHOLD": env_nonnegative_int(
-        "VLLM_TPU_GC_GEN2_THRESHOLD", 0
-    ),
+    "VLLM_TPU_GC_GEN2_THRESHOLD": env_nonnegative_int("VLLM_TPU_GC_GEN2_THRESHOLD", 0),
     # Engine core: seconds between generation-2 collections run at a
     # message-queue wait; 0 leaves generation 2 to CPython. Host-only.
     "VLLM_TPU_GC_GEN2_PERIOD_S": env_float("VLLM_TPU_GC_GEN2_PERIOD_S", 0.0),
@@ -3238,7 +3298,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HOSTADMIT_PYSPY_RANKS": env_str("VLLM_TPU_HOSTADMIT_PYSPY_RANKS", "0"),
     # Events each process's probe buffer holds from the first Stage-3 load
     # until the last window ends (29 bytes an event).
-    "VLLM_TPU_HOSTADMIT_EVENTS": env_nonnegative_int("VLLM_TPU_HOSTADMIT_EVENTS", 4_000_000),
+    "VLLM_TPU_HOSTADMIT_EVENTS": env_nonnegative_int(
+        "VLLM_TPU_HOSTADMIT_EVENTS", 4_000_000
+    ),
     # Log each rank's cumulative step counts per padded token bucket every N
     # steps (0 = off); runner/step_buckets.py.
     "VLLM_TPU_LOG_STEP_BUCKETS": env_nonnegative_int("VLLM_TPU_LOG_STEP_BUCKETS", 0),
@@ -3264,7 +3326,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Compare the fused verify and draft seed with the separate programs for
     # the first N chunks; the first _FAULT checks perturb the compared copy
     # (a positive control that must be caught).
-    "VLLM_TPU_VERIFY_FUSED_CHECK": env_nonnegative_int("VLLM_TPU_VERIFY_FUSED_CHECK", 0),
+    "VLLM_TPU_VERIFY_FUSED_CHECK": env_nonnegative_int(
+        "VLLM_TPU_VERIFY_FUSED_CHECK", 0
+    ),
     "VLLM_TPU_VERIFY_FUSED_CHECK_FAULT": env_nonnegative_int(
         "VLLM_TPU_VERIFY_FUSED_CHECK_FAULT", 0
     ),
@@ -3277,7 +3341,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_TPU_VERIFY_SHARD_TOPK: for the first N candidate chunks also
     # gather the full logits and compare, per row, the ids top-k/top-p keep and
     # the argmax id with the candidates' (logged per mismatch and in total).
-    "VLLM_TPU_VERIFY_SHARD_CHECK": env_nonnegative_int("VLLM_TPU_VERIFY_SHARD_CHECK", 0),
+    "VLLM_TPU_VERIFY_SHARD_CHECK": env_nonnegative_int(
+        "VLLM_TPU_VERIFY_SHARD_CHECK", 0
+    ),
     # Async draft seed + input shift/scatter + gather pad as one program
     # (eagle3._async_seed_inputs_impl).
     "VLLM_TPU_DRAFT_SEED_FUSED": env_bool("VLLM_TPU_DRAFT_SEED_FUSED"),
@@ -3417,6 +3483,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the 256-row bucket at any live count); unset: 33, more than half the
     # bucket.
     "VLLM_TPU_W0_MIN_LIVE": env_int("VLLM_TPU_W0_MIN_LIVE", 33),
+    # q38 W0: a second program file, a 32-slot key (128 rows) served beside
+    # VLLM_TPU_W0_PROGRAM's 64-slot one: a step of VLLM_TPU_W0_MIN_LIVE_32 to
+    # 32 live requests runs the 32-slot program in the 128-row bucket, a step
+    # of 33 to 64 the 64-slot program (runner/w0_step.py DualW0,
+    # core/w0_core.py programs_of). Unset or empty: one program.
+    "VLLM_TPU_W0_PROGRAM_32": lambda: os.getenv("VLLM_TPU_W0_PROGRAM_32", "").strip(),
+    # q38 W0: the fewest live requests of a 32-slot program step, 1 to 32;
+    # unset: 8.
+    "VLLM_TPU_W0_MIN_LIVE_32": env_int("VLLM_TPU_W0_MIN_LIVE_32", 8),
+    # q38 W0: before a 32-slot served step of at most this many live requests,
+    # every rank reads back the forward-context tensors the device fill reads,
+    # checks their block-table entries against its host rows and agrees a
+    # digest of them with the other ranks; a mismatch leaves the step to stock
+    # on every rank (counted; W0 stays on). 0: off.
+    "VLLM_TPU_W0_OPERAND_GUARD": env_int("VLLM_TPU_W0_OPERAND_GUARD", 0),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).
@@ -3453,9 +3534,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device copy back at the next step, counting entries that differ; logs
     # each of the first 20 bad uploads and a summary after N checks (0: off).
     # Host-only.
-    "VLLM_TPU_TOKEN_STORE_CHECK": env_nonnegative_int(
-        "VLLM_TPU_TOKEN_STORE_CHECK", 0
-    ),
+    "VLLM_TPU_TOKEN_STORE_CHECK": env_nonnegative_int("VLLM_TPU_TOKEN_STORE_CHECK", 0),
     # Host-path pieces (q38f-int: default off, toggled per arm).
     # Record stage-timing device events only when a KV connector consumes them.
     "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK": env_bool(

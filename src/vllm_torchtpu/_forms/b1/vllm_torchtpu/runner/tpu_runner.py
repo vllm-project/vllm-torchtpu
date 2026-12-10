@@ -1456,6 +1456,12 @@ class TPUModelRunner(GPUModelRunner):
         # q38 ix M-host (runner/w0_standin.py) and W0 (runner/w0_step.py): True
         # while the step is an E step, which runs in the full token bucket.
         self._w0_e_step = False
+        # The E step's (token bucket, request pad): the full bucket, or a W0
+        # 32-slot program's 128 rows and 32 requests (``W0.decide``).
+        self._w0_e_bucket: tuple[int, int] = (
+            int(self.max_num_tokens),
+            int(self.max_num_reqs),
+        )
         # Whether the megakernel slot holds an object with a per-step decide.
         self._w0_decides = False
         # W0 serve mode: rank 0 reports each sampled step to the engine core
@@ -3885,6 +3891,9 @@ class TPUModelRunner(GPUModelRunner):
         padded_num_reqs = _get_padded_num_reqs_with_upper_limit(
             num_reqs, self.max_num_reqs
         )
+        if self._w0_e_step:
+            # A W0 step's tables are laid at its program's request slots.
+            padded_num_reqs = max(padded_num_reqs, self._w0_e_bucket[1])
 
         layout_plan = sequence_layout_planner.prepare_real(
             runner=self,
