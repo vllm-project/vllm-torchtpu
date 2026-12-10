@@ -340,8 +340,10 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         if n < m:
             # A decode bucket below the smallest row bucket
             # (TPU_TOKEN_BUCKET_EXTRA=4,8) runs the kernel on `m` rows. The
-            # kernel skips rows >= n_valid and rows are independent, so the
-            # first n rows are bit for bit the m-row bucket's.
+            # kernel skips rows >= n_valid and computes each row
+            # independently, so the first n rows hold the same results as in
+            # the m-row bucket. The test checks them against the reference
+            # within a tolerance, not for exact equality.
             xp = jnp.pad(x, ((0, m - n), (0, 0)))
             sp = jnp.pad(scores, ((0, m - n), (0, 0)))
             if kernel.can_use_moe_tp_decode(
