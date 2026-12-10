@@ -1170,3 +1170,21 @@ def test_fused_draft_fold_pairs():
     proposer._mtp_kv_only_min_tokens = proposer._max_loop_bucket() + 1
     loop_sizes = proposer._loop_bucket_sizes()
     assert proposer._fused_draft_fold_pairs(loop_sizes) == {32: {1, 2, 4, 8}}
+
+
+def test_every_fused_draft_program_takes_the_shard_argmax():
+    """Under TPU_SAMPLER_VOCAB_PARALLEL the draft's logits are this rank's
+    shard: the fused draft, its rows form and every fold program take the
+    fused loop's shard argmax, so no program drafts a plain shard argmax."""
+    proposer = _make_proposer()
+    proposer._mtp_fused_loop = SimpleNamespace(vocab_parallel_argmax="SHARD")
+    proposer._mtp_fused_draft = SimpleNamespace(vocab_parallel_argmax=None)
+    proposer._mtp_fused_draft_rows = SimpleNamespace(vocab_parallel_argmax=None)
+    folds = [SimpleNamespace(vocab_parallel_argmax=None) for _ in range(2)]
+    proposer._mtp_fused_draft_fold = {
+        16: (folds[0], frozenset({4})),
+        32: (folds[1], frozenset({8})),
+    }
+    proposer._share_fused_argmax()
+    programs = [proposer._mtp_fused_draft, proposer._mtp_fused_draft_rows, *folds]
+    assert [p.vocab_parallel_argmax for p in programs] == ["SHARD"] * 4

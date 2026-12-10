@@ -522,12 +522,7 @@ class Eagle3Proposer:
                 self._mtp_fused_loop.vocab_parallel_argmax = with_device_vocab_start(
                     self._vocab_parallel_argmax, self.runner.device
                 )
-                for program in (self._mtp_fused_draft, self._mtp_fused_draft_rows):
-                    if program is not None:
-                        # pyrefly: ignore[bad-argument-type]
-                        program.vocab_parallel_argmax = (
-                            self._mtp_fused_loop.vocab_parallel_argmax
-                        )
+                self._share_fused_argmax()
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -1199,6 +1194,24 @@ class Eagle3Proposer:
             K - 1,
             {T: sorted(sizes) for T, (_, sizes) in sorted(fold.items())},
         )
+
+    def _share_fused_argmax(self) -> None:
+        """Gives every fused draft program the fused loop's shard argmax.
+
+        With TPU_SAMPLER_VOCAB_PARALLEL the draft's compute_logits returns
+        this rank's logit shard, so a program left with a plain argmax drafts
+        the best id of rank 0's shard on rank 0 and a different id on every
+        other rank. Runs before the programs' first call: they trace lazily.
+        """
+        assert self._mtp_fused_loop is not None
+        programs = [self._mtp_fused_draft, self._mtp_fused_draft_rows]
+        programs += [program for program, _ in self._mtp_fused_draft_fold.values()]
+        for program in programs:
+            if program is not None:
+                # pyrefly: ignore[bad-argument-type]
+                program.vocab_parallel_argmax = (
+                    self._mtp_fused_loop.vocab_parallel_argmax
+                )
 
     def _fused_draft_fold_pairs(self, loop_sizes: list[int]) -> dict[int, set[int]]:
         """The step-0 row counts T of decode-only two-pass steps, each with
