@@ -241,13 +241,15 @@ def select_victims(
     min_age: int,
     offload_groups: set[int],
     chunk_tokens: dict[int, int] | None = None,
+    skip=None,
 ) -> tuple[list[tuple[Any, int]], Counter]:
     """(offload key, device block id) for each victim worth storing, and counts of the rest.
 
     Kept: a primary hash in an offloaded KV cache group, freed at least ``min_age`` steps before ``step``. A
     block with no free stamp is treated as young (its free path bypassed the hook; never store blind). Extra
     hashes of a multi-hash block are counted, not stored (one source block per key). With ``chunk_tokens``
-    (group -> tokens a tier key covers), a partial block (``partial_block``) is counted, not stored.
+    (group -> tokens a tier key covers), a partial block (``partial_block``) is counted, not stored. ``skip``
+    (a predicate on the primary hash, VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS) drops superseded checkpoints.
     """
     from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
     from vllm.v1.kv_offload.base import make_offload_key
@@ -264,6 +266,9 @@ def select_victims(
             continue
         if chunk_tokens and partial_block(v.num_tokens, chunk_tokens.get(group)):
             counts["victim_partial"] += 1
+            continue
+        if skip is not None and skip(v.block_hash):
+            counts["victim_superseded"] += 1
             continue
         if v.freed_step is None:
             counts["victim_unstamped"] += 1

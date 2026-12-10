@@ -419,6 +419,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = True
     VLLM_TPU_MAMBA_DECODE_CHECKPOINT: bool = True
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
+    VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS: bool = False
     VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
     VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
@@ -3034,6 +3035,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (core/mamba_checkpoint_retention.py). Host-only.
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT": env_bool(
         "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", default=False
+    ),
+    # With VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT and QWEN4_EXP_HOST_TIER_POLICY=victim:
+    # a state checkpoint a request resumed from and then passed with a newer
+    # checkpoint of its own is not stored in the host tier when HBM evicts it
+    # (marked at the request's free, core/mamba_checkpoint_retention.py; skipped
+    # by both victim store paths, offload/victim.py select_victims and the
+    # victim-async top-up). A checkpoint a request published below its own
+    # newest (a shared-prefix junction) is never marked, and a checkpoint a later
+    # request resumes from without passing it is unmarked. The tier's checkpoint
+    # entries then go to chains' newest boundaries. Host-only.
+    "VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS": env_bool(
+        "VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS", default=False
     ),
     # Offload connector: one line per request at its first lookup with the HBM
     # and tier hits and what each level held of its blocks

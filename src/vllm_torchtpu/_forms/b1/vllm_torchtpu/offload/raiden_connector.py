@@ -617,6 +617,7 @@ class _VictimAsync:
         manager = sched._raiden_manager
         min_age, groups = sched._victim_min_age, sched._victim_groups
         chunk_tokens = sched.__dict__.get("_victim_chunk_tokens") or {}
+        superseded = sched._victim_skip_peek
         freed_at = self.tap.freed_at
         for pool in list(self.pools.values()):
             queue = pool.free_block_queue
@@ -646,6 +647,7 @@ class _VictimAsync:
                     or victim.partial_block(
                         getattr(block, "block_hash_num_tokens", None), chunk_tokens.get(group)
                     )
+                    or (superseded is not None and superseded(block_hash))
                 ):
                     # Not stored when an allocation evicts it either
                     # (victim.select_victims): left where it is.
@@ -851,6 +853,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if getattr(g, "hashes_per_chunk", 1) > 1
         }
         self._victim_tap = victim.VictimTap()
+        # VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS: the sync store path takes the
+        # mark (the hash leaves HBM with the block); the top-up only reads it.
+        self._victim_skip = self._victim_skip_peek = None
+        if tpu_envs.VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS:
+            from vllm_torchtpu.core import mamba_checkpoint_retention as retention
+
+            self._victim_skip = retention.take_superseded
+            self._victim_skip_peek = retention.is_superseded
         victim.patch_block_pool_victims()
         victim.activate(self._victim_tap)
         self._raiden_manager.set_victim_mode(True)
@@ -1037,6 +1047,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._victim_min_age,
             self._victim_groups,
             self.__dict__.get("_victim_chunk_tokens"),
+            skip=self.__dict__.get("_victim_skip"),
         )
         tel = self.telemetry
         for name, n in counts.items():

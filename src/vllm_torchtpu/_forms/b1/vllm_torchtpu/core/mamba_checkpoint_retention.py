@@ -49,10 +49,19 @@ the latest when the request finishes, ``Scheduler._connector_finished``), ahead
 of the KV it serves; a turn that ends in the previous turn's block publishes no
 checkpoint of its own, so that early one is the chain's only checkpoint.
 
+``VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS=1`` (with the pin) records, at a
+request's free, the checkpoints it resumed from and passed with a newer one of its
+own as superseded (``is_superseded``): the next turn of the conversation resumes
+from the newer one, so the victim host tier does not spend a checkpoint entry on
+them. A checkpoint the request published below its own newest is a shared-prefix
+junction: it is remembered and never marked. A resumed checkpoint the request did
+not pass is unmarked.
+
 ``VLLM_TPU_MAMBA_CHECKPOINT_RETENTION=0`` disables the whole patch;
 ``VLLM_TPU_MAMBA_DECODE_CHECKPOINT=0`` disables only the decode checkpoints.
 """
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from functools import wraps
 
@@ -65,6 +74,52 @@ logger = init_logger(__name__)
 _PATCH_FLAG = "_tpu_mamba_checkpoint_retention_patch"
 # VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT, read when the patch is installed.
 _pin_hit_checkpoint = False
+# VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS: state block hashes (with group id)
+# marked superseded, and junction checkpoint hashes, oldest first, each capped.
+_skip_superseded = False
+_superseded: "OrderedDict[object, None]" = OrderedDict()
+_junctions: "OrderedDict[object, None]" = OrderedDict()
+_MARK_CAP = 1 << 20
+
+
+def _remember(marks: OrderedDict, block_hash) -> None:
+    marks[block_hash] = None
+    marks.move_to_end(block_hash)
+    while len(marks) > _MARK_CAP:
+        marks.popitem(last=False)
+
+
+def is_superseded(block_hash) -> bool:
+    """Whether a state block with this hash (with group id) was passed by a newer
+    checkpoint of the request that resumed from it."""
+    return block_hash in _superseded
+
+
+def take_superseded(block_hash) -> bool:
+    """``is_superseded``, forgetting the mark: the caller stores nothing for the
+    evicted block, whose hash leaves HBM with it."""
+    return _superseded.pop(block_hash, False) is None
+
+
+def _mark_superseded(taken: list, own: dict) -> None:
+    """Marks a freed request's resumed checkpoints that its own newest passed."""
+    def boundary(b):
+        return b.block_hash_num_tokens or 0
+
+    mine = [b for b in taken if b.block_hash is not None and own.get(b.block_id, (None,))[0] is b]
+    newest = max((boundary(b) for b in mine), default=0)
+    for b in mine:
+        if boundary(b) < newest:
+            _remember(_junctions, b.block_hash)
+        else:
+            _superseded.pop(b.block_hash, None)
+    for b in taken:
+        if b.block_hash is None or any(b is m for m in mine):
+            continue
+        if boundary(b) < newest and b.block_hash not in _junctions:
+            _remember(_superseded, b.block_hash)
+        elif boundary(b) >= newest:
+            _superseded.pop(b.block_hash, None)
 
 
 def _own(manager) -> dict[str, dict[int, tuple[object, bool]]]:
@@ -140,7 +195,10 @@ def _eviction_order(coordinator, request_id: str) -> list:
     attention, state, pinned = [], [], []
     for manager in coordinator.single_type_managers:
         if isinstance(manager, MambaManager):
+            own = dict(_own(manager).get(request_id) or {})
             taken = _take_pinned(manager, request_id)
+            if _pin_hit_checkpoint and _skip_superseded:
+                _mark_superseded(taken, own)
             if _pin_hit_checkpoint:
                 # Resumed and published checkpoints together, older boundary
                 # first; a block that lost its hash sorts first.
@@ -174,8 +232,9 @@ def patch_mamba_checkpoint_retention() -> None:
 
     if getattr(MambaManager.cache_blocks, _PATCH_FLAG, False):
         return
-    global _pin_hit_checkpoint
+    global _pin_hit_checkpoint, _skip_superseded
     _pin_hit_checkpoint = envs.VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT
+    _skip_superseded = bool(envs.VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS)
 
     original_cache_blocks = MambaManager.cache_blocks
     original_remove_range = MambaManager._remove_blocks_in_range
@@ -335,5 +394,11 @@ def patch_mamba_checkpoint_retention() -> None:
         "Applied TPU patch: Mamba align checkpoints pinned until request free, "
         "freed after their KV (decode checkpoints: %s; resumed checkpoints: %s).",
         "on (no spec decode)" if decode_checkpoints else "off",
-        "pinned" if _pin_hit_checkpoint else "freed when passed",
+        (
+            "pinned, superseded ones kept out of the host tier"
+            if _pin_hit_checkpoint and _skip_superseded
+            else "pinned"
+        )
+        if _pin_hit_checkpoint
+        else "freed when passed",
     )
