@@ -48,6 +48,7 @@ def _use_cpu_default_device(request: pytest.FixtureRequest):
         return
     with jax.default_device(jax.devices("cpu")[0]):
         yield
+    reclaim_cpu_memory(clear_caches=True)
 
 
 def _cpu_mesh(R: int) -> Mesh:
@@ -81,13 +82,18 @@ def _tiny_geom() -> mk.ModelGeometry:
     )
 
 
+def _min_pages(lay: pool.PoolLayout, ex: mk.ExecSpec) -> int:
+    _, _, _, min_np = pool.allocate_test_layout(lay, ex)
+    return max(32, ((int(min_np) + 31) // 32) * 32)
+
+
 def _tiny_exec(R: int, B: int, T: int) -> mk.ExecSpec:
-    tiles = replace(TINY_TILES, bank=512 << 10)
+    tiles = replace(TINY_TILES, bank=512 << 10).with_modules({"gqa": {"kv_blk": 128}})
     return mk.ExecSpec(
         R=R,
         B=B,
         T=T,
-        ctx=256,
+        ctx=128,
         stack_e=True,
         interpret=True,
         tiles=tiles,
@@ -190,9 +196,10 @@ def test_f32_conv_pooled_step_matches_reference_and_keeps_conv_exact(T: int, B: 
     st_mk_paged["page_table"] = jax.device_put(
         jnp.tile(pt_base[:, : resolved_max_pages_per_seq(ex)], (ex.R, 1)), tp
     )
-    _, mk_st = mk.make_step(mesh, spec, ex, donate_states=False)[0](
-        pos, hid_mk, w_mk, st_mk_paged
-    )
+    mk_step, _ = mk.make_step(mesh, spec, ex, donate_states=False)
+    _, mk_st = mk_step(pos, hid_mk, w_mk, st_mk_paged)
+    del mk_step, st_mk_paged
+    reclaim_cpu_memory(clear_caches=True)
 
     errs = {}
     for name, dt in (("f32", jnp.float32), ("bf16", jnp.bfloat16)):
@@ -240,6 +247,8 @@ def test_f32_conv_pooled_step_matches_reference_and_keeps_conv_exact(T: int, B: 
             float(jnp.max(jnp.abs(got[..., :n_pres, :] - ref[..., :n_pres, :]))),
             float(jnp.mean(jnp.abs(got - ref))),
         )
+        del step, raw_pools, out_hid, raw_out, st_after
+        reclaim_cpu_memory(clear_caches=True)
     assert errs["f32"][0] == 0.0 and errs["bf16"][0] > 0.0, errs
     assert errs["f32"][1] < errs["bf16"][1], errs
 
@@ -278,13 +287,15 @@ def test_conv_fused_matches_split(T: int, wide_qkv: bool, conv_dtype: Any):
     # `wide_rows=0` ensures split activates `GCH=True` (`gdn_rec_chunked`), so
     # `gdn_head_major=True` actually runs head-major recurrence matching fused.
     tiles = replace(TINY_TILES, bank=512 << 10, wide_rows=0).with_modules(
-        {"gdn": {"conv_stage": False, "gdn_head_major": True}}
+        {"gqa": {"kv_blk": 128}, "gdn": {"conv_stage": False, "gdn_head_major": True}}
     )
-    ex_split = mk.ExecSpec(
+    spec_base = synth_hybrid_spec(g, R=2)
+    spec_dt, lay = _with_conv_dtype(spec_base, conv_dtype)
+    ex_probe = mk.ExecSpec(
         R=2,
         B=B,
         T=T,
-        ctx=256,
+        ctx=128,
         stack_e=False,
         interpret=True,
         tiles=tiles,
@@ -295,13 +306,13 @@ def test_conv_fused_matches_split(T: int, wide_qkv: bool, conv_dtype: Any):
             pool_gather=False,
         ),
     )
+    ex_split = mk.with_cache(ex_probe, num_pages=_min_pages(lay, ex_probe))
     ex_fused = mk.with_cache(ex_split, fused_pool_io=True, pool_gather=False)
     ex_fused_cs = replace(
         ex_fused,
         tiles=tiles.with_modules({"gdn": {"conv_stage": True, "gdn_head_major": True}}),
     )
 
-    spec_base = synth_hybrid_spec(g, R=2)
     pos, hid_l, w_l, st_l = mk.random_spec_inputs(
         jax.random.key(710 + 10 * T + B + 2000), spec_base, ex_split
     )
@@ -315,7 +326,6 @@ def test_conv_fused_matches_split(T: int, wide_qkv: bool, conv_dtype: Any):
         pos, hid_l, w_l, st_l, spec_base, ex_split, mesh=mesh
     )
 
-    spec_dt, lay = _with_conv_dtype(spec_base, conv_dtype)
     pt, ckpt, roff, min_np = pool.allocate_test_layout(lay, ex_split)
     assert mk.cache_exec(ex_split).num_pages >= min_np
     raw_init = [
@@ -641,14 +651,15 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
     # with 2D `ckpt` (`(NS, 1)`) and 1D `roff` (`(NS,)`) on 1-slot-per-pool layout.
     g_refill = replace(_tiny_geom(), L=2, att_every=2)
     spec_r, lay_r = _with_conv_dtype(synth_hybrid_spec(g_refill, R=2), BF16)
-    ex_r = mk.ExecSpec(
+    tiles_r = tiles.with_modules({"gqa": {"kv_blk": 128}})
+    ex_r_probe = mk.ExecSpec(
         R=2,
         B=10,
         T=1,
-        ctx=256,
+        ctx=128,
         stack_e=True,
         interpret=pltpu.InterpretParams(detect_races=True),
-        tiles=tiles,
+        tiles=tiles_r,
         cache=mk.CacheExec(
             paged_kv=True,
             num_pages=256,
@@ -658,6 +669,7 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
             roff_1d=True,
         ),
     )
+    ex_r = mk.with_cache(ex_r_probe, num_pages=_min_pages(lay_r, ex_r_probe))
     pos_r, hid_r, w_r, st_r = mk.random_spec_inputs(jax.random.key(802), spec_r, ex_r)
     st_r = dict(st_r, conv=st_r["conv"].astype(BF16).astype(F32))
     _, hid_r_mk, w_r_mk, _ = mk.pack_spec_inputs(
@@ -719,12 +731,14 @@ def test_f32_conv_gpr_matches_split_bitwise(wide_qkv: bool):
     tp = NamedSharding(mesh, P("tp"))
     g = _wide_conv_geom() if wide_qkv else _tiny_geom()
     T, B = 4, 8
-    tiles = replace(TINY_TILES, bank=512 << 10)
-    ex_split = mk.ExecSpec(
+    tiles = replace(TINY_TILES, bank=512 << 10).with_modules({"gqa": {"kv_blk": 128}})
+    spec_base = synth_hybrid_spec(g, R=2)
+    spec_f32, lay = _with_conv_dtype(spec_base, F32)
+    ex_probe = mk.ExecSpec(
         R=2,
         B=B,
         T=T,
-        ctx=256,
+        ctx=128,
         stack_e=True,
         interpret=True,
         tiles=tiles,
@@ -735,9 +749,9 @@ def test_f32_conv_gpr_matches_split_bitwise(wide_qkv: bool):
             pool_gather=False,
         ),
     )
+    ex_split = mk.with_cache(ex_probe, num_pages=_min_pages(lay, ex_probe))
     ex_gpr = mk.with_cache(ex_split, fused_pool_io=False, pool_gather=True)
 
-    spec_base = synth_hybrid_spec(g, R=2)
     pos, hid_l, w_l, st_l = mk.random_spec_inputs(
         jax.random.key(410 + int(wide_qkv)), spec_base, ex_split
     )
@@ -745,7 +759,6 @@ def test_f32_conv_gpr_matches_split_bitwise(wide_qkv: bool):
         pos, hid_l, w_l, st_l, spec_base, ex_split, mesh=mesh
     )
 
-    spec_f32, lay = _with_conv_dtype(spec_base, F32)
     pt, ckpt, roff, min_np = pool.allocate_test_layout(lay, ex_split)
     assert mk.cache_exec(ex_split).num_pages >= min_np
     raw_init = tuple(
@@ -759,6 +772,8 @@ def test_f32_conv_gpr_matches_split_bitwise(wide_qkv: bool):
     assert not info_split["use_gpr"]
     hid_split, raw_split = step_split(pos, hid_mk, w_mk, raw_init, pt, ckpt, roff)
     st_split = pool.pool_to_states(lay, ex_split, raw_split, pt, ckpt)
+    del step_split, info_split, raw_split
+    reclaim_cpu_memory(clear_caches=True)
 
     step_gpr, info_gpr = mk.PallasWriter().make_step(
         mesh, spec_f32, ex_gpr, donate=False, fused_pool_io=False
@@ -838,13 +853,15 @@ def test_f32_conv_ignores_poisoned_stale_rows_36_to_127(T: int):
     g = _wide_conv_geom()
     B = 2 * T
     tiles = replace(TINY_TILES, bank=512 << 10).with_modules(
-        {"gdn": {"conv_stage": False, "gdn_head_major": True}}
+        {"gqa": {"kv_blk": 128}, "gdn": {"conv_stage": False, "gdn_head_major": True}}
     )
-    ex_split = mk.ExecSpec(
+    spec_base = synth_hybrid_spec(g, R=2)
+    spec_f32, lay = _with_conv_dtype(spec_base, F32)
+    ex_probe = mk.ExecSpec(
         R=2,
         B=B,
         T=T,
-        ctx=256,
+        ctx=128,
         stack_e=False,
         interpret=True,
         tiles=tiles,
@@ -855,14 +872,13 @@ def test_f32_conv_ignores_poisoned_stale_rows_36_to_127(T: int):
             pool_gather=False,
         ),
     )
-    spec_base = synth_hybrid_spec(g, R=2)
+    ex_split = mk.with_cache(ex_probe, num_pages=_min_pages(lay, ex_probe))
     pos, hid_l, w_l, st_l = mk.random_spec_inputs(
         jax.random.key(910 + T), spec_base, ex_split
     )
     _, hid_mk, w_mk, _ = mk.pack_spec_inputs(
         pos, hid_l, w_l, st_l, spec_base, ex_split, mesh=mesh
     )
-    spec_f32, lay = _with_conv_dtype(spec_base, F32)
     assert lay.conv_rows(ex_split.R) == 36
     pt, ckpt, roff, _ = pool.allocate_test_layout(lay, ex_split)
     raw_clean = tuple(
@@ -944,14 +960,18 @@ def test_conv_non_interpret_traces_cleanly(
     tp = NamedSharding(mesh, P("tp"))
     g = _wide_conv_geom()
     B = 2 * T
-    ex = mk.ExecSpec(
+    spec_base = synth_hybrid_spec(g, R=2)
+    spec_dt, lay = _with_conv_dtype(spec_base, conv_dtype)
+    ex_probe = mk.ExecSpec(
         R=2,
         B=B,
         T=T,
-        ctx=256,
+        ctx=128,
         stack_e=True,
         interpret=False,
-        tiles=replace(TINY_TILES, bank=512 << 10),
+        tiles=replace(TINY_TILES, bank=512 << 10).with_modules(
+            {"gqa": {"kv_blk": 128}}
+        ),
         cache=mk.CacheExec(
             paged_kv=True,
             num_pages=192,
@@ -959,17 +979,16 @@ def test_conv_non_interpret_traces_cleanly(
             pool_gather=gpr,
         ),
     )
+    ex = mk.with_cache(ex_probe, num_pages=_min_pages(lay, ex_probe))
     ex_host = mk.with_cache(
         replace(ex, interpret=True), fused_pool_io=False, pool_gather=False
     )
-    spec_base = synth_hybrid_spec(g, R=2)
     pos, hid_l, w_l, st_l = mk.random_spec_inputs(
         jax.random.key(500 + T + int(fused)), spec_base, ex_host
     )
     _, hid_mk, w_mk, _ = mk.pack_spec_inputs(
         pos, hid_l, w_l, st_l, spec_base, ex_host, mesh=mesh
     )
-    spec_dt, lay = _with_conv_dtype(spec_base, conv_dtype)
     pt, ckpt, roff, _ = pool.allocate_test_layout(lay, ex_host)
     raw_init = tuple(
         jax.device_put(r, tp)
