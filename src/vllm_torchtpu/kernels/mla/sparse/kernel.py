@@ -266,7 +266,8 @@ def gather_physical_rows(
     """Flat cache rows (page * page_size + offset) of the top-k slots.
 
     Empty slots get `scatter_padding_slots`' rows. The whole page table sits
-    in VMEM (64 B per entry), which the runner's page-table budget bounds.
+    in VMEM (64 B per entry, 32 B when packed), which the runner's page-table
+    budget bounds.
     """
     sub = _GATHER_PAGE_SUBTILE
     num_tokens, topk = topk_indices.shape

@@ -60,7 +60,9 @@ def test_gather_physical_rows_matches_lookup(
             jnp.arange(num_seqs), jnp.asarray(lens), total_repeat_length=num_tokens
         )
     )
-    context = rng.integers(1, pages_per_seq * page_size + 1, num_seqs)[seq_ids]
+    context = rng.integers(1, pages_per_seq * page_size + 1, num_seqs)
+    context[0] = topk // 2  # a short request: half its slots empty
+    context = context[seq_ids]
     topk_idx = np.full((num_tokens, topk), -1, np.int32)
     for t, length in enumerate(context):
         if length > topk:
@@ -87,4 +89,5 @@ def test_gather_physical_rows_matches_lookup(
     want = _reference(
         topk_idx, page_indices, seq_ids, num_seqs, page_size, total_num_pages
     )
+    assert (topk_idx == -1).any()
     np.testing.assert_array_equal(np.asarray(got), want)
