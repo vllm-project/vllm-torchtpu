@@ -113,7 +113,7 @@ def test_folded_prologue_matches_unfolded_call(
     if "RESULT_FOLD" not in on_8_devices:
         error = on_8_devices["fold_error"]
         if "Out-of-bounds write" in error:
-            # TODO(DRZDONG): open: the Pallas CPU interpreter reports an
+            # TODO: open: the Pallas CPU interpreter reports an
             # out-of-bounds DMA write in the folded call at these shapes
             # (the unfolded call above passes). XFAIL until the kernel or the
             # interpreter is fixed.

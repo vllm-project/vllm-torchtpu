@@ -1204,7 +1204,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             # dynamic res video for nemotron temporarily uses this hack via
             # requires_sequential_video_encoding
             # because it doesn't yet support video batching.
-            # TODO(ywang96): Fix memory profiling to take EVS into account and
+            # TODO: Fix memory profiling to take EVS into account and
             # remove this hack.
             if (
                 (
