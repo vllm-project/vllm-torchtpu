@@ -317,11 +317,12 @@ def _get_quant_moe_shared_op(eps: float):
         return op
 
 
-def _shared_expert_linear(mlp):
-    """The shared expert's ``gate_up_proj`` when the runner runs it as the
-    per-channel FP8 XLA linear a norm can feed pre-quantized rows; else None."""
-    shared = getattr(mlp, "shared_experts", None)
-    linear = getattr(shared, "gate_up_proj", None)
+def _shared_expert_linear(runner):
+    """The ``gate_up_proj`` of the shared expert the runner runs, when it is
+    the per-channel FP8 XLA linear a norm can feed pre-quantized rows; else
+    None (no shared expert, or an op took it over)."""
+    shared = getattr(runner, "shared_experts", None)
+    linear = getattr(getattr(shared, "_layer", None), "gate_up_proj", None)
     if (
         linear is None
         or not _per_channel_fp8_linear(linear)
@@ -496,7 +497,7 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
             # The runner runs the shared expert on y too: the norm also emits
             # its fp8 rows. The gate stays on y: the kernel's own logits are
             # not bitwise the XLA gate's (its f32 sum order differs).
-            shared_linear = _shared_expert_linear(mlp)
+            shared_linear = _shared_expert_linear(runners[0])
             if shared_linear is not None:
                 get_prequantized_matmul_op()
                 ln_post._op_quant_moe = _get_quant_moe_shared_op(
