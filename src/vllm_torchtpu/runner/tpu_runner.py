@@ -1171,6 +1171,9 @@ class TPUModelRunner(GPUModelRunner):
         self._refresh_smem_request_caps()
 
         self.sample_from_logits_func = self.sample_from_logits
+        self._greedy_sample_dummies: dict[
+            tuple[torch.dtype, torch.device], tuple[torch.Tensor, ...]
+        ] = {}
 
         # TPU async-scheduling state (passed between execute_model and
         # sample_tokens, mirroring vLLM's async path).
@@ -5576,15 +5579,20 @@ class TPUModelRunner(GPUModelRunner):
 
     def _greedy_sample(self, logits: torch.Tensor) -> torch.Tensor:
         """argmax logits, only used when `all_greedy` is True."""
-        dummy = torch.empty((1, 1), dtype=logits.dtype, device=logits.device)
-        return self.sample_from_logits_func(
-            logits,
-            dummy,
-            dummy,
-            torch.empty((1, 1), dtype=torch.int32, device=logits.device),
-            torch.empty((1, 1), dtype=torch.float32, device=logits.device),
-            all_greedy=True,
-        )
+        # The greedy path never reads the sampling-parameter operands, so they
+        # are allocated once per logits dtype and device, not every step.
+        key = (logits.dtype, logits.device)
+        dummies = self._greedy_sample_dummies.get(key)
+        if dummies is None:
+            dummy = torch.empty((1, 1), dtype=logits.dtype, device=logits.device)
+            dummies = (
+                dummy,
+                dummy,
+                torch.empty((1, 1), dtype=torch.int32, device=logits.device),
+                torch.empty((1, 1), dtype=torch.float32, device=logits.device),
+            )
+            self._greedy_sample_dummies[key] = dummies
+        return self.sample_from_logits_func(logits, *dummies, all_greedy=True)
 
     def _min_tokens_batch_state(self) -> min_tokens_mask.MinTokensState:
         """This step's batch rows still below min_tokens (empty if none)."""

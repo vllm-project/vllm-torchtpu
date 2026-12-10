@@ -4271,7 +4271,8 @@ def test_every_runtime_sampler_variant_is_precompiled(
         SimpleNamespace(
             sample_from_logits_func=_recording_sampler(
                 lambda _u, variant: greedy.append(variant)
-            )
+            ),
+            _greedy_sample_dummies={},
         ),
         torch.zeros((2, 16), dtype=torch.bfloat16),
     )

@@ -278,6 +278,7 @@ def _runner(input_batch, requests=(), tracked=()):
     runner.requests = {r.req_id: r for r in requests}
     runner._pre_async_results = None
     runner._min_tokens = min_tokens.MinTokensTracker()
+    runner._greedy_sample_dummies = {}
     for r in requests:
         if r.req_id in tracked:
             runner._min_tokens.add(r.req_id, r.sampling_params)
