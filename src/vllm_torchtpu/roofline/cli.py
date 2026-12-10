@@ -31,6 +31,7 @@ from .chips import (
     override_chip_ici_bw,
 )
 from .constants import (
+    BITS_PER_BYTE,
     DEFAULT_HBM_RESERVE_GB,
     DEFAULT_PREFILL_CHUNK,
     EXAMPLE_CONCURRENCIES,
@@ -75,6 +76,7 @@ from .modules import (
     required_activation_mode,
 )
 from .occupancy import ExpertActivationModel, parse_activation_spec
+from .partition import balanced_pp_partition
 from .report import write_html
 from .serving import ServingRequest, plan
 from .solver import (
@@ -241,7 +243,9 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     )
     _add_dtype_override_args(parser)
     parser.add_argument(
+        "--ici-bw-gbytes-per-s",
         "--ici-bw-gbps",
+        dest="ici_bw_gbps",
         type=float,
         default=None,
         help="Override per-TensorCore ICI bandwidth in GB/s.",
@@ -395,10 +399,26 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
     )
     _add_dtype_override_args(parser)
     parser.add_argument(
+        "--ici-bw-gbytes-per-s",
         "--ici-bw-gbps",
+        dest="ici_bw_gbps",
         type=float,
         default=None,
         help="Override per-TensorCore ICI bandwidth in GB/s.",
+    )
+    parser.add_argument(
+        "--dcn-gbit-per-s",
+        "--dcn-gbps",
+        dest="dcn_gbps",
+        type=float,
+        default=None,
+        help="Override per-chip DCN bandwidth in Gbit/s.",
+    )
+    parser.add_argument(
+        "--kv-offload-gb",
+        type=float,
+        default=None,
+        help="Host DRAM KV cache offloading capacity per instance in GiB.",
     )
     parser.add_argument(
         "--hbm-reserve-gb",
@@ -641,6 +661,7 @@ def _resolve_scenario(
                 prefill_chunk=args.max_num_batched_tokens,
                 ttft_slo_ms=args.ttft_slo_ms,
                 tpot_slo_ms=args.tpot_slo_ms,
+                kv_offload_gb=vars(args).get("kv_offload_gb"),
             ),
         )
     if (
@@ -671,11 +692,12 @@ def _resolve_scenario(
         ),
         ttft_slo_ms=args.ttft_slo_ms,
         tpot_slo_ms=args.tpot_slo_ms,
+        kv_offload_gb=vars(args).get("kv_offload_gb") or 0.0,
     )
 
 
 def _format_pool_axes(pool: PoolMeshPlan) -> str:
-    """Format non-trivial parallelism axes and residual mode for a pool label."""
+    """Format non-trivial parallelism axes, uneven PP split, and residual mode."""
     axes = format_layout_label(
         LayoutAxes(
             tp=pool.tp,
@@ -686,6 +708,14 @@ def _format_pool_axes(pool: PoolMeshPlan) -> str:
             kv_split=pool.kv_split,
         )
     )
+    part = pool.pp_layer_partition
+    if (
+        part is not None
+        and len(part) > 1
+        and part != balanced_pp_partition(sum(part), len(part))
+    ):
+        split = "+".join(str(layer_count) for layer_count in part)
+        axes = f"{axes} pp[{split}]"
     if pool.residual == "sp":
         return f"{axes} SP"
     return axes
@@ -1083,7 +1113,16 @@ def _write_reference_summary(ref_report: ReferenceLayoutReport | None) -> None:
 def _apply_chip_overrides(chip: ChipSpec, args: argparse.Namespace) -> ChipSpec:
     """Apply explicit CLI bandwidth overrides to a ChipSpec."""
     if args.ici_bw_gbps is not None:
-        return override_chip_ici_bw(chip, args.ici_bw_gbps * UNIT_GIGA)
+        chip = override_chip_ici_bw(chip, args.ici_bw_gbps * UNIT_GIGA)
+    dcn_gbps = vars(args).get("dcn_gbps")
+    if dcn_gbps is not None:
+        _require_positive_finite("--dcn-gbit-per-s", dcn_gbps)
+        chip = replace(
+            chip,
+            dcn_bw=(dcn_gbps * UNIT_GIGA) / BITS_PER_BYTE,
+            dcn_host_gbit_per_s=dcn_gbps * float(max(1, chip.chips_per_host)),
+            dcn_bw_overridden=True,
+        )
     return chip
 
 

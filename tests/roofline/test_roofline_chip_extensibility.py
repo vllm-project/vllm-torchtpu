@@ -218,7 +218,7 @@ def test_emulated_int8_routes_to_bf16_peak() -> None:
 
 
 def test_build_spec_chip_inherits_base_bandwidths_without_overrides() -> None:
-    """Verify _build_spec_chip preserves base d2d_bw, ici_bw, and dcn_bw."""
+    """Verify _build_spec_chip preserves base d2d_bw, ici_bw, pcie_bw, and dcn_bw."""
     base_payload = _make_base_spec_payload(name="custom_base_bw")
     base_payload["d2d_bw"] = _CUSTOM_D2D_BW
     base_payload["ici_bw"] = _CUSTOM_ICI_BW
@@ -234,6 +234,7 @@ def test_build_spec_chip_inherits_base_bandwidths_without_overrides() -> None:
     assert derived.d2d_bw == pytest.approx(_CUSTOM_D2D_BW)
     assert derived.ici_bw == pytest.approx(_CUSTOM_ICI_BW)
     assert derived.dcn_bw == pytest.approx(_CUSTOM_DCN_BW)
+    assert derived.pcie_bw == pytest.approx(base_chip.pcie_bw)
 
     recomputed = _build_spec_chip(
         {**derived_raw, "ici_link_bw": _SYNTH_LINK_BW * _SYNTH_TWO_HOSTS},
@@ -693,3 +694,29 @@ def test_chips_override_and_matmul_kind_validation() -> None:
     ]
     with pytest.raises(ValueError, match="Duplicate topology name"):
         rf.load_chip_spec(dup_topo_payload)
+
+
+def test_dcn_bw_override_flag_set() -> None:
+    """Verify explicit dcn_bw via --chip-spec or ChipOverrides sets override flag."""
+    base_payload = _make_base_spec_payload(name="default_dcn_chip")
+    base_chip, _ = rf.load_chip_spec(base_payload)
+    assert base_chip.dcn_bw_overridden is False
+
+    override_payload = _make_base_spec_payload(name="override_dcn_chip")
+    override_payload["dcn_bw"] = _CUSTOM_DCN_BW
+    override_chip, _ = rf.load_chip_spec(override_payload)
+    assert override_chip.dcn_bw == pytest.approx(_CUSTOM_DCN_BW)
+    assert override_chip.dcn_bw_overridden is True
+
+    jax_default = chips_mod.from_jax(
+        "tpu7x_default_dcn", pltpu.ChipVersion.TPU_7X, rf.ChipOverrides()
+    )
+    assert jax_default.dcn_bw_overridden is False
+
+    jax_override = chips_mod.from_jax(
+        "tpu7x_override_dcn",
+        pltpu.ChipVersion.TPU_7X,
+        rf.ChipOverrides(dcn_bw=_CUSTOM_DCN_BW),
+    )
+    assert jax_override.dcn_bw == pytest.approx(_CUSTOM_DCN_BW)
+    assert jax_override.dcn_bw_overridden is True

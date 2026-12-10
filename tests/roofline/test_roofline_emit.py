@@ -95,10 +95,12 @@ _CEILING_KEYS: tuple[str, ...] = (
     "decode_parallelism",
     "decode_residual",
     "decode_moe_dispatch",
+    "decode_pp_layer_partition",
     "prefill_topology",
     "prefill_parallelism",
     "prefill_residual",
     "prefill_moe_dispatch",
+    "prefill_pp_layer_partition",
 )
 _USAGE_EXIT_CODE: int = 2
 _MIN_ENTRIES_FOR_OPPOSITE_ROLE: int = 2
@@ -3692,3 +3694,36 @@ def test_render_docs_tables_spaces_instance_prefix() -> None:
     rendered = render_docs_tables.render_doc_tables()
     assert "`1x 2x2x1 (" in rendered
     assert "`1x2x2x1 (" not in rendered
+
+
+def test_ceiling_row_and_pool_label_include_uneven_pp_layer_partition() -> None:
+    """Verify CeilingRow and CLI pool labels expose uneven pp_layer_partition."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = rf_pkg.build_example_scenario(
+        "chat-8k1k", overrides=rf_pkg.ScenarioOverrides(concurrencies=(16,))
+    )
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4),
+    )
+    pp2_pt = next(pt for pt in plan.candidates if pt.decode_pool.pp == _PP_TWO)
+    uneven_part = (32, 28)
+    even_part = (30, 30)
+    uneven_pt = replace(
+        pp2_pt,
+        decode_pool=replace(pp2_pt.decode_pool, pp_layer_partition=uneven_part),
+    )
+    even_pt = replace(
+        pp2_pt,
+        decode_pool=replace(pp2_pt.decode_pool, pp_layer_partition=even_part),
+    )
+    uneven_plan = replace(plan, candidates=(uneven_pt, even_pt))
+    rows = emit_ceiling_rows(uneven_plan)
+    assert rows[0]["decode_pp_layer_partition"] == uneven_part
+    assert rows[0]["prefill_pp_layer_partition"] is None
+    assert "32+28" in _format_pool_label(uneven_pt)
+    assert "30+30" not in _format_pool_label(even_pt)
