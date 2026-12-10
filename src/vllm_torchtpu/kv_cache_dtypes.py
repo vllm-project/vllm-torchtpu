@@ -18,16 +18,19 @@ architectures. Framework-free, so a model directory's import-free
 Off by default: nothing is registered, and such a dtype is unsupported. A
 model registering a format owns the caches it stores in that format; every
 other attention cache of the model (e.g. a draft's plain attention layers) is
-laid out in the registered storage dtype (`layers/adapter/attention.py`
-`TPU_STR_DTYPE_TO_TORCH_DTYPE`).
+laid out in the registered storage dtype. `dtype_utils.
+merge_model_kv_cache_dtypes()` adds each name to `TPU_STR_DTYPE_TO_TORCH_DTYPE`
+and to vLLM's `--kv-cache-dtype` choices; `TpuPlatform.check_and_update_config`
+rejects the name for every other architecture.
 """
 
 import sys
+from collections.abc import Iterable
 
 # name -> (torch storage dtype name, architectures)
 _REGISTERED: dict[str, tuple[str, frozenset[str]]] = {}
 
-_ATTENTION = "vllm_torchtpu.layers.adapter.attention"
+_DTYPE_UTILS = "vllm_torchtpu.dtype_utils"
 
 
 def register_model_kv_cache_dtype(
@@ -35,6 +38,11 @@ def register_model_kv_cache_dtype(
 ) -> None:
     """Accept ``--kv-cache-dtype name`` for ``architectures``; plain attention
     caches store ``torch.<storage_dtype>``."""
+    if not name or name != name.lower().strip():
+        raise ValueError(
+            f"KV cache dtype name {name!r} must be non-empty, lowercase and "
+            "without surrounding whitespace"
+        )
     if not architectures:
         raise ValueError(
             f"register_model_kv_cache_dtype({name!r}) names no architecture"
@@ -44,9 +52,17 @@ def register_model_kv_cache_dtype(
         raise ValueError(f"KV cache dtype {name!r} already stores {prev[0]}")
     archs = (prev[1] if prev else frozenset()) | frozenset(architectures)
     _REGISTERED[name] = (storage_dtype, archs)
-    attention = sys.modules.get(_ATTENTION)
-    if attention is not None:
-        attention.merge_model_kv_cache_dtypes()
+    dtype_utils = sys.modules.get(_DTYPE_UTILS)
+    if dtype_utils is None:
+        return
+    try:
+        dtype_utils.merge_model_kv_cache_dtypes()
+    except Exception:
+        if prev is None:
+            del _REGISTERED[name]
+        else:
+            _REGISTERED[name] = prev
+        raise
 
 
 def storage_dtypes() -> dict[str, str]:
@@ -54,7 +70,12 @@ def storage_dtypes() -> dict[str, str]:
     return {name: dtype for name, (dtype, _) in _REGISTERED.items()}
 
 
-def supported(name: str, architectures) -> bool:
+def is_registered(name: str) -> bool:
+    """Whether a model directory registered ``name`` for any architecture."""
+    return name in _REGISTERED
+
+
+def supported(name: str, architectures: Iterable[str] | None) -> bool:
     """Whether ``name`` is registered for one of ``architectures``."""
     entry = _REGISTERED.get(name)
     return entry is not None and any(a in entry[1] for a in architectures or ())
