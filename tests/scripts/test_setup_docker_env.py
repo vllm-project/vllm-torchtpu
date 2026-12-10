@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import re
 import stat
 import subprocess
 import sys
@@ -124,10 +123,16 @@ def _curl_urls(calls: list[dict[str, object]]) -> list[str]:
 
 
 # The vLLM ref pinned in pyproject.toml, which an LKG image of this commit has.
-_PINNED_VLLM = re.search(
-    r"vllm @ git\+https://github\.com/vllm-project/vllm\.git@([A-Za-z0-9.-]+)",
-    (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"),
-).group(1)
+_PINNED_VLLM = subprocess.run(
+    [
+        sys.executable,
+        str(_REPO_ROOT / ".buildkite" / "scripts" / "bootstrap.py"),
+        "vllm-pin",
+    ],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout.strip()
 
 
 class TestSetupDockerEnv(unittest.TestCase):
