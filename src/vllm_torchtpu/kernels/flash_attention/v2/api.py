@@ -26,12 +26,14 @@ from jax.experimental.pallas import tpu as pltpu
 from .config import (
     BF16_BYTES,
     DEFAULT_SM_SCALE,
+    EXPLICIT_VMEM_BYTES,
     HEAD_DIM,
     KV_ROWS,
     KV_STREAMS,
     MASK_EXTRA_TILES,
     MAX_HEAD_DIM,
     NATIVE_CHANNELS,
+    NATIVE_FOLDS2_VMEM_MARGIN_BYTES,
     NATIVE_HEAD_ALIGNMENT,
     NATIVE_TOKEN_ALIGNMENT,
     QKV_INPUTS,
@@ -275,6 +277,11 @@ def _flash_attention_native(
         q_staging_bytes=q_rows * q_stride * physical_dim * BF16_BYTES,
         kv_tile_bytes=KV_STREAMS * KV_ROWS * kv_stride * physical_dim * BF16_BYTES,
         output_staging_bytes=q_rows * group * physical_dim * BF16_BYTES,
+        vmem_budget_bytes=(
+            EXPLICIT_VMEM_BYTES - NATIVE_FOLDS2_VMEM_MARGIN_BYTES
+            if folds == 2
+            else EXPLICIT_VMEM_BYTES
+        ),
     )
     q_slots, kv_slots, out_slots = (
         io_plan.q.slot_count,
