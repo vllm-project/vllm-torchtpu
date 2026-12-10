@@ -1359,10 +1359,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS": env_int(
         "TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS", 32
     ),
-    # Run the MLA q_b projection inside the DCP indexer op, in the local
-    # SparseCore top-k's XLA scheduling group, so decode issues it while the TC
-    # would otherwise idle on the top-k's call-done. Same kernel, same inputs:
-    # bit-identical q. Needs the fp8 Pallas q_b site (TPU_FP8_LINEAR_PALLAS).
+    # Run the MLA q_b projection inside the indexer op, under a SparseCore
+    # top-k the TC would otherwise idle on: with DCP, the local top-k (decode
+    # buckets pinned); without, the last chunk's top-k on every bucket. Same
+    # kernel, same inputs: bit-identical q. Needs the fp8 Pallas q_b site
+    # (TPU_FP8_LINEAR_PALLAS).
     "TPU_INDEXER_QB_OVERLAP": env_bool("TPU_INDEXER_QB_OVERLAP", default=False),
     # Run both the MLA q_b projection (prequantized from TPU_FUSED_NORM_QKVA,
     # fp8_skinny, or xla_quantized_matmul) and the W_UK query absorption

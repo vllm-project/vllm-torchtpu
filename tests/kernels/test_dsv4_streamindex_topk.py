@@ -14,6 +14,7 @@
 """Tests for Deepseek V4 StreamIndex Top-K kernel."""
 
 import functools
+import re
 from typing import NamedTuple
 
 import jax
@@ -1746,6 +1747,119 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
     np.testing.assert_array_equal(
         np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
         err_msg="shared_meta changed scores")
+
+
+# =====================================================================
+# overlap_fn (TPU_INDEXER_QB_OVERLAP without DCP): the MLA q_b projection
+# under the last chunk's SparseCore top-k, exact.
+# =====================================================================
+
+
+# fmt: off
+_OVERLAP_CASES = [
+    # Chunked prefill: q_b takes `xla_quantized_matmul`, pinned to the last chunk.
+    pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 64, id="prefill_chunked"),
+    # Decode rows: q_b takes the fp8_skinny kernel, one chunk.
+    pytest.param((1, 1, 1, 1, 4, 4, 4), (5000, 777, 3000, 90, 9001, 260, 3021), None,
+                 id="decode16"),
+    # Every sequence under k: the early-exit branch runs q_b unpinned.
+    pytest.param((4, 4), (100, 1000), None, id="early_exit"),
+]
+# fmt: on
+
+
+def _overlap_case(T_list, S_list, chunk):
+    """Served-style kwargs (early exit on) and the q_b operands at GLM-5.2's
+    shape for one batch."""
+    from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
+
+    B = len(T_list)
+    inputs = _chunk_inputs(T_list, _fragmented_pages(B, 40), 256, 32, 128)
+    kwargs = _chunk_call_kwargs(inputs, T_list, S_list, 2048, 1, 4, 16, _SAL, chunk)
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array(kwargs["distribution"], jnp.int32)
+    kwargs.update(
+        skip_empty_decode=True,
+        skip_empty_decode_chunked=True,
+        decode_pack=True,
+        shared_meta=True,
+        enable_early_exit=True,
+    )
+    m = sum(T_list)
+    kx, kw, ks = jax.random.split(jax.random.key(m), 3)
+    x = (jax.random.normal(kx, (m, 2048), jnp.float32) * 0.5).astype(jnp.bfloat16)
+    w = (jax.random.normal(kw, (2048, 16384), jnp.float32) * 0.05).astype(
+        jnp.float8_e4m3fn
+    )
+    s = jax.random.uniform(ks, (16384,), jnp.float32, 0.5, 1.5)
+    assert fp8_skinny.supports(m, w, s) == (m <= 16)
+    return kwargs, (x, w, s)
+
+
+@pytest.mark.parametrize("T_list,S_list,chunk", _OVERLAP_CASES)
+def test_overlap_fn_is_exact(T_list, S_list, chunk):
+    """q from the op is bit for bit what the q_b layer computes on its own
+    (`_fp8_linear_pallas_jax`, q_b_proj's function), the top-k is unchanged,
+    and the positive control (one weight byte changed) is caught."""
+    from vllm_torchtpu.layers.adapter.linear_common import _fp8_linear_pallas_jax
+
+    kwargs, (x, w, s) = _overlap_case(T_list, S_list, chunk)
+    want_topk = np.asarray(streamindex_topk(**kwargs))
+    want_q = np.asarray(jax.jit(_fp8_linear_pallas_jax)(x, w, s))
+
+    ov = dict(overlap_fn=_fp8_linear_pallas_jax, overlap_args=(x, w, s))
+    got_topk, got_q = streamindex_topk(**kwargs, **ov)
+    np.testing.assert_array_equal(np.asarray(got_topk), want_topk)
+    np.testing.assert_array_equal(
+        np.asarray(got_q).view(np.uint16), want_q.view(np.uint16)
+    )
+
+    w_bad = w.at[0, 0].set(jnp.float8_e4m3fn(3.0))
+    _, bad_q = streamindex_topk(**kwargs, **{**ov, "overlap_args": (x, w_bad, s)})
+    assert (np.asarray(bad_q).view(np.uint16) != want_q.view(np.uint16)).any(), (
+        "a changed q_b weight byte left q bit-identical: the comparison is blind"
+    )
+
+
+def test_overlap_fn_is_scheduled_under_the_last_sparsecore_call():
+    """Chunked prefill: the q_b matmul lands between the last chunk's
+    SparseCore top-k start and its done, where the TensorCore otherwise idles."""
+    from vllm_torchtpu.layers.adapter.linear_common import _fp8_linear_pallas_jax
+
+    T_list, S_list, chunk = _OVERLAP_CASES[0].values
+    kwargs, qb = _overlap_case(T_list, S_list, chunk)
+    text = (
+        streamindex_topk.lower(
+            **kwargs, overlap_fn=_fp8_linear_pallas_jax, overlap_args=qb
+        )
+        .compile()
+        .as_text()
+    )
+    q_shape = f"bf16[{sum(T_list)},16384]"
+    # The scheduled computation that holds the chunks' SparseCore calls.
+    for comp in text.split("\n\n"):
+        names = [
+            re.match(r"\s*(?:ROOT )?%?([\w.-]+) = (\S+)", ln)
+            for ln in comp.splitlines()
+        ]
+        sc = [
+            (i, m.group(1))
+            for i, m in enumerate(names)
+            if m and m.group(1).startswith("sc_topk") and "call-" in m.group(1)
+        ]
+        if len(sc) >= 2:
+            break
+    else:
+        raise AssertionError("no computation with the chunks' SparseCore calls")
+    starts = [i for i, n in sc if "call-start" in n]
+    dones = [i for i, n in sc if "call-done" in n]
+    qb_ops = [
+        i
+        for i, m in enumerate(names)
+        if m and m.group(2).startswith(q_shape) and "fusion" in m.group(1)
+    ]
+    assert qb_ops, f"no {q_shape} fusion in the SparseCore computation"
+    assert starts[-1] < qb_ops[0] and qb_ops[-1] < dones[-1], (sc, qb_ops)
 
 
 def main(argv):

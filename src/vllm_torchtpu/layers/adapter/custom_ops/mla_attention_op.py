@@ -1489,6 +1489,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self.topk_op_dcp_qb = None
         self.topk_op_dcp_qb_absorb: dict[str, Any] = {}
         self.dcp_size = dcp_size
+        # TPU_INDEXER_QB_OVERLAP without DCP: the same op, also running the MLA
+        # q_b projection under the last SparseCore top-k (see `forward_oot`).
+        self.topk_op_qb = (
+            self._build_streamidx_op(qb_overlap=True)
+            if dcp_size == 1 and envs.TPU_INDEXER_QB_OVERLAP
+            else None
+        )
         if dcp_size > 1:
             if pcp_size > 1:
                 raise NotImplementedError(
@@ -1521,7 +1528,27 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                         )
                     )
 
-    def _build_streamidx_op(self):
+    def _qb_overlap_fn(self):
+        """The function this layer's q_b_proj runs. TPU_FP8_SKINNY_HBM_PIN_SITES:
+        the overlapped q_b pins its weight when that layer does."""
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            fp8_skinny_hbm_pin_selected,
+        )
+
+        layer_prefix = self.k_cache.prefix.split(".self_attn")[0]
+        if fp8_skinny_hbm_pin_selected(f"{layer_prefix}.self_attn.q_b_proj"):
+            return _fp8_linear_pallas_hbm_pinned_jax
+        return _fp8_linear_pallas_jax
+
+    def _build_streamidx_op(self, qb_overlap: bool = False):
+        """`qb_overlap` (TPU_INDEXER_QB_OVERLAP) builds the variant that also
+        takes the MLA q_b projection's input and fp8 weights `(x, w_q, w_s)`
+        and returns its output `q` as a third result, computed as the DCP
+        twin's (`_build_streamidx_dcp_op`) is: the q_b layer's own function,
+        so `q` is bit-identical, run under the last chunk's SparseCore top-k
+        (`streamindex_topk(overlap_fn=...)`). Unlike the twin, which pins
+        decode buckets only, every bucket is pinned: without DCP the last
+        top-k is the only window the TensorCore idles in."""
         topk = self.topk_tokens
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
@@ -1544,8 +1571,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
         verify_share_cfg = getattr(self, "_verify_share", None)
+        qb_overlap_fn = self._qb_overlap_fn() if qb_overlap else None
 
-        def _streamidx_topk_jax(
+        def _streamidx_topk_impl(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
             weights: jax.Array,  # [num_tokens, H]
             # uint8 [num_blocks, block_size_per_kv_packing, kv_packing, lkv_dim]
@@ -1556,7 +1584,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             page_indices: jax.Array,  # i32 [num_seqs * pages_per_seq]
             cu_q_lens: jax.Array,  # i32 [num_seqs + 1]
             distribution: jax.Array,  # i32 [3]
-        ) -> tuple[jax.Array, jax.Array]:
+            qb_args: tuple[jax.Array, ...],  # (x, w_q, w_s) with qb_overlap, or ()
+        ) -> tuple[jax.Array, ...]:
             writer, kv_layout = _resolve_indexer_kv_cache_mode(
                 cache_kv, k_packed, mode=kv_cache_mode
             )
@@ -1640,7 +1669,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 kv_pages_per_block, queries_per_block = _verify_share_block_sizes(
                     (kv_pages_per_block, queries_per_block), verify_share_cfg
                 )
-            topk_indices = streamindex_topk(
+            overlap = (
+                dict(overlap_fn=qb_overlap_fn, overlap_args=qb_args) if qb_args else {}
+            )
+            out = streamindex_topk(
                 q,
                 weights,
                 cache_kv,
@@ -1660,7 +1692,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                **overlap,
             )
+            topk_indices, q_out = out if qb_args else (out, None)
             if share_rows is not None:
                 assert verify_share_cfg is not None
                 topk_indices = verify_share.expand_rows(
@@ -1673,15 +1707,73 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     interleave_size=1,
                     num_new=verify_share_cfg[1],
                 )
+            if qb_args:
+                return cache_kv, topk_indices, q_out
             return cache_kv, topk_indices
 
-        def _fake(q_bytes, weights, cache_kv, *args, **kwargs):
-            return torch.empty_like(cache_kv), torch.empty(
-                (q_bytes.shape[0], topk), dtype=torch.int32, device=q_bytes.device
+        # Fixed arity: torch custom-op schemas take no varargs.
+        def _streamidx_topk_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _streamidx_topk_impl(  # pyrefly: ignore[bad-return]
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (),
             )
 
+        def _streamidx_topk_qb_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_x: jax.Array,  # q_b input, [num_tokens, q_lora_rank]
+            qb_w: jax.Array,  # fp8 [q_lora_rank, n] (flipped runtime layout)
+            qb_s: jax.Array,  # f32 [n] per-output-channel scale
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return _streamidx_topk_impl(  # pyrefly: ignore[bad-return]
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_x, qb_w, qb_s),
+            )
+
+        def _fake(q_bytes, weights, cache_kv, *args, **kwargs):
+            outs = (
+                torch.empty_like(cache_kv),
+                torch.empty(
+                    (q_bytes.shape[0], topk), dtype=torch.int32, device=q_bytes.device
+                ),
+            )
+            if qb_overlap:
+                qb_x, qb_w = args[5], args[6]
+                outs += (qb_x.new_empty((qb_x.shape[0], qb_w.shape[1])),)
+            return outs
+
         def build_op(op_name: str):
-            op = pallas.jax_op(op_name, _streamidx_topk_jax, donate_argnums=(2,))
+            fn = _streamidx_topk_qb_jax if qb_overlap else _streamidx_topk_jax
+            op = pallas.jax_op(op_name, fn, donate_argnums=(2,))
             op.register_fake(_fake)
             return op
 
@@ -1690,7 +1782,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # KV pages and q block); the cache geometry and token counts come
         # from the argument shapes.
         jax_op = get_shared_jax_op(
-            "streamidx_topk",
+            "streamidx_topk_qb" if qb_overlap else "streamidx_topk",
             (
                 topk,
                 chunk_tokens,
@@ -1706,16 +1798,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 verify_share_cfg,
                 envs.TPU_SC_TOPK_COOP_V2,
                 envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
+                qb_overlap_fn,
             ),
             build_op,
         )
 
         def op(*args):
-            new_cache, topk_indices = jax_op(*args)
+            new_cache, topk_indices, *rest = jax_op(*args)
             args[2].copy_(new_cache)
+            if qb_overlap:
+                return topk_indices, rest[0]
             return topk_indices
 
-        self._streamidx_op = op
         return op
 
     def _build_streamidx_dcp_op(
@@ -1783,17 +1877,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         use_lane = bool(small_ag or a2a_small_coll)
         lane_tensor = dcp_lane_operand() if use_lane else None
         k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
-        qb_overlap_fn = _fp8_linear_pallas_jax
-        if qb_overlap:
-            # TPU_FP8_SKINNY_HBM_PIN_SITES: the overlapped q_b runs what the q_b
-            # layer's own op would, so it pins its weight when that layer does.
-            from vllm_torchtpu.layers.adapter.quantization.fp8 import (
-                fp8_skinny_hbm_pin_selected,
-            )
-
-            layer_prefix = self.k_cache.prefix.split(".self_attn")[0]
-            if fp8_skinny_hbm_pin_selected(f"{layer_prefix}.self_attn.q_b_proj"):
-                qb_overlap_fn = _fp8_linear_pallas_hbm_pinned_jax
+        qb_overlap_fn = self._qb_overlap_fn() if qb_overlap else _fp8_linear_pallas_jax
 
         def _streamidx_topk_dcp_impl(
             q_bytes: jax.Array,  # replicated, uint8 view of fp8 q
@@ -2695,6 +2779,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         ql_nope_out = None
         qba_ops = getattr(self, "topk_op_dcp_qb_absorb", None)
         topk_op_dcp_qb = getattr(self, "topk_op_dcp_qb", None)
+        topk_op_qb = getattr(self, "topk_op_qb", None)
         if qb_absorb_overlap is not None and qba_ops:
             qb_mode, qba_args = qb_absorb_overlap
             qba_op = qba_ops.get(qb_mode)
@@ -2735,6 +2820,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         elif qb_overlap is not None and topk_op_dcp_qb is not None:
             # Same op plus the MLA q_b projection, run under the top-k.
             topk_indices, q_b_out = topk_op_dcp_qb(
+                q_values.view(torch.uint8),
+                weights,
+                kv_cache,
+                k_quant_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                *qb_overlap,
+            )
+        elif qb_overlap is not None and topk_op_qb is not None:
+            topk_indices, q_b_out = topk_op_qb(
                 q_values.view(torch.uint8),
                 weights,
                 kv_cache,
