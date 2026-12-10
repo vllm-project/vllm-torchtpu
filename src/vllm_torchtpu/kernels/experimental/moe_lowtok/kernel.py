@@ -43,7 +43,6 @@ from vllm_torchtpu.kernels import router_topk
 MOE_LOWTOK_MAX_TOKENS = 448
 HOT_SLOTS = 128
 _MAX_LOCAL_EXPERTS = 128
-_TABLE_LANES = 512
 # The copy-aware entry's prefix scan over the hot table covers a power of two
 # at or above the layer's copy count; any such width counts every active copy.
 # It covers at least this many lanes, the width the 4-copies-per-rank layout
@@ -553,14 +552,16 @@ def _stream_scratch(rows, hidden, inter, w13_parts):
     )
 
 
-def table_offsets(n_experts, nc=HOT_SLOTS):
-    """Flat packed table offsets `(o_gid, o_hot, o_hprim, o_hcopy, o_slot, length)`."""
+def table_offsets(n_experts, nc=HOT_SLOTS, *, num_global_experts):
+    """Flat packed table offsets `(o_gid, o_hot, o_hprim, o_hcopy, o_slot, length)`
+    for `n_experts` local slots, `nc` hot entries and a slot table with one
+    entry per global expert (`num_global_experts`)."""
     o_gid = 8
     o_hot = o_gid + n_experts
     o_hprim = o_hot + nc
     o_hcopy = o_hprim + nc
     o_slot = o_hcopy + nc
-    length = pl.cdiv(o_slot + _TABLE_LANES, _LANE) * _LANE
+    length = pl.cdiv(o_slot + num_global_experts, _LANE) * _LANE
     return o_gid, o_hot, o_hprim, o_hcopy, o_slot, length
 
 
@@ -568,67 +569,91 @@ def pack_tables(experts_start, gid, hot, hprim, hcopy, slot):
     """Pack the scalar tables for a copy-enabled layer into one flat int32 array.
 
     `experts_start` is the rank's first primary id, rank * owned; the kernel
-    recovers the rank from it (`tab_s[0] // owned`).
+    recovers the rank from it (`tab_s[0] // owned`). `slot` is `slot_table`'s
+    output, one entry per global expert, so its length is the global expert
+    count the packed layout is sized for.
     """
     gid = np.asarray(gid, np.int32).reshape(-1)
     hot, hprim, hcopy = (
         np.asarray(t, np.int32).reshape(-1) for t in (hot, hprim, hcopy)
     )
     slot = np.asarray(slot, np.int32).reshape(-1)
-    if slot.size != _TABLE_LANES:
-        raise ValueError(
-            f"the slot table is {_TABLE_LANES} lanes wide, got {slot.size}"
-        )
     if not (hprim.size == hot.size == hcopy.size):
         raise ValueError("hot, hprim and hcopy must be the same length")
-    o_gid, o_hot, o_hprim, o_hcopy, o_slot, length = table_offsets(gid.size, hot.size)
+    o_gid, o_hot, o_hprim, o_hcopy, o_slot, length = table_offsets(
+        gid.size, hot.size, num_global_experts=slot.size
+    )
     tab = np.full((length,), -1, np.int32)
     tab[0] = int(experts_start)
     tab[o_gid : o_gid + gid.size] = gid
     tab[o_hot : o_hot + hot.size] = hot
     tab[o_hprim : o_hprim + hot.size] = hprim
     tab[o_hcopy : o_hcopy + hot.size] = hcopy
-    tab[o_slot : o_slot + _TABLE_LANES] = slot
+    tab[o_slot : o_slot + slot.size] = slot
     return tab
 
 
-def slot_table(gid, n_experts):
-    """This rank's local slot for each of the 512 global experts (`-1` where
-    absent); `gid` lists the global expert in each local slot."""
+def slot_table(gid, n_experts, num_global_experts):
+    """This rank's local slot for each of the `num_global_experts` global
+    experts (`-1` where absent); `gid` lists the global expert in each local
+    slot."""
     ids = np.asarray(gid, np.int64).reshape(-1)
-    if ids.size and (ids.min() < 0 or ids.max() >= _TABLE_LANES):
+    if ids.size and (ids.min() < 0 or ids.max() >= num_global_experts):
         raise ValueError(
-            f"slot table: expert ids must be in 0..{_TABLE_LANES - 1} (the copy "
-            f"tables are {_TABLE_LANES} lanes wide), got {ids.min()}..{ids.max()}"
+            f"slot table: expert ids must be in 0..{num_global_experts - 1} (one "
+            f"entry per global expert), got {ids.min()}..{ids.max()}"
         )
     if len(set(ids.tolist())) != ids.size:
         raise ValueError("slot table: an expert is listed in two local slots")
     gid = jnp.asarray(gid, jnp.int32).reshape(-1)
     return (
-        jnp.full((_TABLE_LANES,), -1, jnp.int32)
+        jnp.full((num_global_experts,), -1, jnp.int32)
         .at[gid]
         .set(jnp.arange(n_experts, dtype=jnp.int32))
     )
 
 
-def hot_onehot(hot):
-    """One-hot gather matrix `[512, len(hot)]` bf16 for a hot expert table
-    (`-1` entries are padding and get an empty column)."""
+def hot_onehot(hot, num_global_experts):
+    """One-hot gather matrix `[num_global_experts, len(hot)]` bf16 for a hot
+    expert table (`-1` entries are padding and get an empty column)."""
     ids = np.asarray(hot, np.int64).reshape(-1)
-    if ((ids < -1) | (ids >= _TABLE_LANES)).any():
+    if ((ids < -1) | (ids >= num_global_experts)).any():
         raise ValueError(
             f"hot table: expert ids must be -1 (padding) or in "
-            f"0..{_TABLE_LANES - 1}, got {sorted(set(ids.tolist()))}"
+            f"0..{num_global_experts - 1}, got {sorted(set(ids.tolist()))}"
         )
     hot = jnp.asarray(hot, jnp.int32).reshape(-1)
-    lanes = jax.lax.broadcasted_iota(jnp.int32, (_TABLE_LANES, hot.shape[0]), 0)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (num_global_experts, hot.shape[0]), 0)
     return jnp.where(lanes == hot.reshape(1, -1), 1.0, 0.0).astype(jnp.bfloat16)
 
 
 def hot_tables(prim, copy, order=None, slots=HOT_SLOTS):
-    """Return `(hot, hprim, hcopy)` padded with `-1` to `slots` entries."""
+    """The copy-aware entry's hot table and its holders, `(hot, hprim, hcopy)`:
+    int32, each `[slots]`, padded with -1.
+
+    Args:
+      prim: int32 `[num_global_experts]` (concrete, not traced): entry `e` is
+        the rank that holds global expert `e` as a primary, `e // owned`.
+      copy: int32 `[num_global_experts]` (concrete): entry `e` is the rank
+        that holds the one copy of expert `e`, or -1 if `e` has no copy.
+      order: every copied expert (every `e` with `copy[e] >= 0`) once, in
+        the order the kernel assigns them a holder, hottest first; None
+        takes them in id order.
+      slots: the hot table's width.
+
+    `hot` lists the copied experts in that order, and `hprim` and `hcopy`
+    their primary and copy ranks. The kernel serves a copied expert only
+    through the hot table, so a copied expert missing from it (left out of
+    `order`, or past `slots`) raises ValueError: a row routed to it would
+    lose that expert's output.
+    """
     prim = jnp.asarray(prim, jnp.int32).reshape(-1)
     copy = jnp.asarray(copy, jnp.int32).reshape(-1)
+    copied = np.flatnonzero(np.asarray(copy) >= 0)
+    if copied.size > slots:
+        raise ValueError(
+            f"{copied.size} copied experts exceed the {slots}-entry hot table"
+        )
     if order is not None:
         o = [int(e) for e in order]
         if len(o) > slots:
@@ -642,6 +667,12 @@ def hot_tables(prim, copy, order=None, slots=HOT_SLOTS):
             # The kernel would serve such an expert on its primary and assign
             # it a holder as well, adding its contribution twice.
             raise ValueError(f"hot order lists experts with no copy: {uncopied}")
+        left_out = sorted(set(copied.tolist()) - set(o))
+        if left_out:
+            raise ValueError(
+                f"hot order leaves out copied experts {left_out}; the kernel "
+                "serves a copied expert only through the hot table"
+            )
         hot = np.full(slots, -1, np.int32)
         hot[: len(o)] = o
         hot = jnp.asarray(hot)
@@ -694,20 +725,42 @@ def moe_lowtok(
     from_logits=False,
     topk_weights_dtype=jnp.bfloat16,
 ):
-    """This shard's MoE output for a few tokens.
+    """This shard's MoE output for a few tokens, `[tokens, hidden]` in x's
+    dtype: the sum over this shard's experts; the combine across shards is
+    the caller's.
 
-    With `topk` None, `route` is the routing table over local experts (see
-    routing_table). With `topk` and `has_copies=False`, `route` is the router's
-    softmax scores (or raw router logits when `from_logits=True`) over all
-    experts, the top-k runs in the kernel, and this shard holds experts
-    [experts_start, experts_start + E). With `has_copies=True`, `tables`,
-    `prim`, `copy`, and `hot1h` provide the placement's holder tables and the
-    kernel assigns each hit copied expert to the less-loaded holder; the rank
-    then comes from the packed tables (`pack_tables`' `experts_start`) and the
-    `experts_start` argument is not read. At most MOE_LOWTOK_MAX_TOKENS rows.
-    With `topk`, `topk_weights_dtype` is the routing weights' dtype: bf16 (the
-    default) rounds them through bf16, f32 keeps them, as fused_moe_func keeps
-    its top-k weights in f32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32.
+    Args:
+      x: bf16 `[tokens, hidden]`, at most MOE_LOWTOK_MAX_TOKENS rows.
+      route: with `topk` None, the f32 routing table `[tokens, E']` over the
+        local weight slots (`routing_table`; E' >= E after padding to 128
+        lanes). With `topk`, the router's softmax scores (f32) or, with
+        `from_logits=True`, its raw logits (bf16 or f32), `[tokens, G]` over
+        the G global experts; the top-k runs in the kernel.
+      w13, s13: FP8 `[E, hidden, 2 * inter]` gate|up weights and their f32
+        per-channel scales `[E, 1, 1, 2 * inter]`, for the E local slots.
+      w2, s2: FP8 `[E, inter, hidden]` down weights and f32 scales
+        `[E, 1, 1, hidden]`.
+      experts_start: int32 scalar, this shard's first expert; without copies
+        the shard holds experts [experts_start, experts_start + E). Not read
+        with `has_copies=True`, where the rank comes from `tables`.
+      tables: with `has_copies=True`, the int32 flat tables `pack_tables`
+        builds for this rank (`table_offsets` gives their length).
+      prim: with `has_copies=True`, int32 `[G]`: entry `e` is the rank that
+        holds global expert `e` as a primary (`e // owned`).
+      copy: with `has_copies=True`, int32 `[G]`: entry `e` is the rank that
+        holds the copy of expert `e`, or -1 if `e` has no copy.
+      hot1h: with `has_copies=True`, bf16 `[G, nc]`, `hot_onehot` of the hot
+        table (`hot_tables`): column `j` is the one-hot of the `j`-th copied
+        expert.
+      topk: experts per token, or None for a routing table.
+      ranks, owned: with `has_copies=True`, the EP ranks and the primaries
+        each holds; ranks * owned must equal G.
+      has_copies: route with the copy placement's holder tables: each hit
+        copied expert runs on the less-loaded of its primary and copy ranks.
+      from_logits: `route` holds raw router logits (needs `topk`).
+      topk_weights_dtype: with `topk`, the routing weights' dtype: bf16 (the
+        default) rounds them through bf16, f32 keeps them, as fused_moe_func
+        keeps its top-k weights in f32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32.
     """
     tokens, hidden = x.shape
     if tokens > MOE_LOWTOK_MAX_TOKENS:
@@ -764,32 +817,48 @@ def moe_lowtok(
                 "has_copies=True requires tables, prim, copy, and hot1h tensors"
             )
         nc = int(hot1h.shape[-1])
-        if route_cols != _TABLE_LANES:
-            raise ValueError(
-                f"has_copies=True serves {_TABLE_LANES} global experts (the "
-                f"copy tables' width), got {route_cols}"
-            )
+        # The router's width is the global expert count the tables index.
+        n_global = route_cols
         if not 0 < ranks <= nc or not 0 < owned <= n_experts:
             raise ValueError(
                 f"has_copies=True needs 0 < ranks <= {nc} (the hot table's "
                 f"width) and 0 < owned <= {n_experts} (the weight slots), got "
                 f"ranks={ranks}, owned={owned}"
             )
-        if ranks * owned != _TABLE_LANES:
+        if ranks * owned != n_global:
             raise ValueError(
-                f"has_copies=True needs ranks x owned = {_TABLE_LANES} primaries, "
-                f"got {ranks} x {owned}"
+                f"has_copies=True needs ranks x owned = {n_global} primaries "
+                f"(the router's width), got {ranks} x {owned}"
             )
-        o_gid, o_hot, o_hprim, o_hcopy, o_slot, length = table_offsets(n_experts, nc)
+        o_gid, o_hot, o_hprim, o_hcopy, o_slot, length = table_offsets(
+            n_experts, nc, num_global_experts=n_global
+        )
         tab = jnp.asarray(tables, jnp.int32)
         if tab.shape != (length,):
             raise ValueError(
-                f"packed tables for {n_experts} slots and {nc} hot entries are "
-                f"[{length}], got {tab.shape}"
+                f"packed tables for {n_experts} slots, {nc} hot entries and "
+                f"{n_global} global experts are [{length}], got {tab.shape}"
             )
-        prim_v = jnp.asarray(prim, jnp.int32).reshape(1, lanes)
-        copy_v = jnp.asarray(copy, jnp.int32).reshape(1, lanes)
-        hot1h_v = jnp.asarray(hot1h, jnp.bfloat16).reshape(lanes, nc)
+        prim_v = jnp.asarray(prim, jnp.int32).reshape(1, -1)
+        copy_v = jnp.asarray(copy, jnp.int32).reshape(1, -1)
+        hot1h_v = jnp.asarray(hot1h, jnp.bfloat16)
+        if (
+            prim_v.shape[1] != n_global
+            or copy_v.shape[1] != n_global
+            or hot1h_v.shape != (n_global, nc)
+        ):
+            raise ValueError(
+                f"prim and copy are [{n_global}] and hot1h [{n_global}, {nc}] "
+                f"for {n_global} global experts, got [{prim_v.shape[1]}], "
+                f"[{copy_v.shape[1]}] and {list(hot1h_v.shape)}"
+            )
+        if lanes != n_global:
+            # The kernel reads the tables over the router's padded lanes; a
+            # padding lane is no expert's (rank -1, no copy, no hot column).
+            pad = lanes - n_global
+            prim_v = jnp.pad(prim_v, ((0, 0), (0, pad)), constant_values=-1)
+            copy_v = jnp.pad(copy_v, ((0, 0), (0, pad)), constant_values=-1)
+            hot1h_v = jnp.pad(hot1h_v, ((0, pad), (0, 0)))
         out = pl.pallas_call(
             functools.partial(
                 _kernel_copies,

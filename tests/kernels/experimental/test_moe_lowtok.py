@@ -782,20 +782,37 @@ def test_fused_moe_func_selects_kernel_and_matches_oracle(m):
     assert err < gmm_err + 0.005, (err, gmm_err)
 
 
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
-@pytest.mark.parametrize("tokens", [4, 16])
-@pytest.mark.parametrize("extra_slots", [4, 8])
-def test_scores_copies_entry_matches_reference_across_ranks(
-    tokens, extra_slots, from_logits
+def _fp8_weights(seed, experts, hidden, inter):
+    """FP8 expert weights and f32 per-channel scales like `_weights`, the
+    weights drawn with jax.random on the default device: the served shape
+    over all 512 experts is 6 GiB in FP8, too large for a float64 host copy."""
+    k13, k2 = jax.random.split(jax.random.key(seed))
+
+    def draw(key, shape):
+        w = jax.random.normal(key, shape, jnp.bfloat16) * 40
+        return jnp.clip(w, -448, 448).astype(FP8)
+
+    rng = np.random.default_rng(seed)
+    s13 = rng.random((experts, 1, 1, 2 * inter)) / (40 * np.sqrt(hidden))
+    s2 = rng.random((experts, 1, 1, hidden)) / (40 * np.sqrt(inter))
+    return (
+        draw(k13, (experts, hidden, 2 * inter)),
+        jnp.asarray(s13, jnp.float32),
+        draw(k2, (experts, inter, hidden)),
+        jnp.asarray(s2, jnp.float32),
+    )
+
+
+def _copies_case(
+    seed, tokens, ranks, owned, extra_slots, hidden, inter, topk, from_logits
 ):
-    """With hot-expert copy slots (e.g. 4 or 8 copies/rank = 32 or 64 total copies),
-    every hit expert is executed on exactly one of its holders (primary or copy)
-    and the sum across all 8 ranks matches the 512-expert reference. The router
-    input is the softmax scores, or the bf16 logits they come from."""
-    _needs("tpu")
-    rng = np.random.default_rng(tokens * 100 + extra_slots)
-    ranks, owned, hidden, inter, topk = 8, 64, 512, 256, 10
+    """The copy-aware entry on every rank of a placement where rank r holds
+    its `owned` primaries and copies of rank r + 1's first `extra_slots`,
+    summed over the ranks, and the reference over all ranks * owned experts.
+
+    The router input is the softmax scores, or the bf16 logits they come from.
+    Returns `(sum over ranks in bf16, reference)`."""
+    rng = np.random.default_rng(seed)
     n_global = ranks * owned
     slots = owned + extra_slots
     x = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.bfloat16)
@@ -808,7 +825,7 @@ def test_scores_copies_entry_matches_reference_across_ranks(
         exp = np.exp(logits)
         scores = jnp.asarray(exp / exp.sum(axis=1, keepdims=True), jnp.float32)
         router_input = scores
-    w13_all, s13_all, w2_all, s2_all = _weights(rng, n_global, hidden, inter)
+    w13_all, s13_all, w2_all, s2_all = _fp8_weights(seed, n_global, hidden, inter)
 
     prim = np.array([g // owned for g in range(n_global)], dtype=np.int32)
     copy = np.full(n_global, -1, dtype=np.int32)
@@ -822,7 +839,7 @@ def test_scores_copies_entry_matches_reference_across_ranks(
             order.append(g)
 
     hot, hprim, hcopy = (np.asarray(t) for t in kernel.hot_tables(prim, copy, order))
-    hot1h = kernel.hot_onehot(hot)
+    hot1h = kernel.hot_onehot(hot, n_global)
     prim_j = jnp.asarray(prim, jnp.int32)
     copy_j = jnp.asarray(copy, jnp.int32)
 
@@ -836,7 +853,7 @@ def test_scores_copies_entry_matches_reference_across_ranks(
                 hot,
                 hprim,
                 hcopy,
-                np.asarray(kernel.slot_table(gid, slots)),
+                np.asarray(kernel.slot_table(gid, slots, n_global)),
             ),
             jnp.int32,
         )
@@ -862,7 +879,42 @@ def test_scores_copies_entry_matches_reference_across_ranks(
 
     w, ids = _router(scores, topk)
     want = _reference(x, ids, w, w13_all, s13_all, w2_all, s2_all)
-    _assert_close(total_out.astype(jnp.bfloat16), want, 2.5e-2)
+    return total_out.astype(jnp.bfloat16), want
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
+@pytest.mark.parametrize("tokens", [4, 16])
+@pytest.mark.parametrize("extra_slots", [4, 8])
+def test_scores_copies_entry_matches_reference_across_ranks(
+    tokens, extra_slots, from_logits
+):
+    """With hot-expert copy slots (e.g. 4 or 8 copies/rank = 32 or 64 total copies),
+    every hit expert is executed on exactly one of its holders (primary or copy)
+    and the sum across all 8 ranks matches the 512-expert reference. The router
+    input is the softmax scores, or the bf16 logits they come from."""
+    _needs("tpu")
+    got, want = _copies_case(
+        tokens * 100 + extra_slots, tokens, 8, 64, extra_slots, 512, 256, 10, from_logits
+    )
+    _assert_close(got, want, 2.5e-2)
+
+
+@pytest.mark.parametrize(
+    "ranks, owned, from_logits",
+    [(8, 20, True), (8, 20, False), (8, 64, True)],
+    ids=["160_experts_logits", "160_experts_scores", "512_experts_logits"],
+)
+def test_interpreted_copies_entry_matches_reference_across_ranks(
+    interpret, ranks, owned, from_logits
+):
+    """The copy-aware entry at a global expert count other than 512 (160: the
+    router's lanes are padded to 256 and the tables with them) and at 512:
+    each hit expert runs on one holder and the ranks sum to the reference."""
+    got, want = _copies_case(
+        ranks * owned, 4, ranks, owned, 4, 128, 256, 4, from_logits
+    )
+    _assert_close(got, want, 2.5e-2)
 
 
 def test_hot_order_refuses_an_expert_without_a_copy():
@@ -878,24 +930,57 @@ def test_hot_order_refuses_an_expert_without_a_copy():
         kernel.hot_tables(prim, copy, [70, 5, 3])
 
 
-def test_copy_tables_refuse_ids_outside_their_512_lanes():
-    gid = np.arange(64, dtype=np.int32)
-    assert np.asarray(kernel.slot_table(gid, 64))[63] == 63
-    with pytest.raises(ValueError, match=r"0\.\.511"):
-        kernel.slot_table(np.append(gid[:63], 512), 64)
+def test_hot_tables_refuse_to_leave_out_a_copied_expert():
+    """The kernel serves a copied expert only through the hot table, so an
+    order that leaves one out, or more copied experts than hot slots, is
+    refused rather than dropping that expert's output."""
+    prim = np.repeat(np.arange(8, dtype=np.int32), 64)
+    copy = np.full(512, -1, np.int32)
+    copy[[3, 70, 200]] = [1, 2, 4]
+    with pytest.raises(ValueError, match=r"leaves out copied experts \[200\]"):
+        kernel.hot_tables(prim, copy, [70, 3])
+    hot, _, _ = kernel.hot_tables(prim, copy, [200, 70, 3])
+    assert np.asarray(hot)[:4].tolist() == [200, 70, 3, -1]
+    # Without an order: every copied expert, in id order, up to the width.
+    copy[:] = -1
+    copy[64:192] = 0
+    hot, hprim, hcopy = kernel.hot_tables(prim, copy)
+    assert np.asarray(hot).tolist() == list(range(64, 192))
+    copy[192] = 0
+    with pytest.raises(ValueError, match="129 copied experts exceed the 128-entry"):
+        kernel.hot_tables(prim, copy)
+
+
+@pytest.mark.parametrize("n_global", [512, 384, 160])
+def test_copy_tables_take_the_global_expert_count(n_global):
+    """The slot table and the hot one-hot have one entry per global expert,
+    and refuse ids past the last; the packed tables are sized by the slot
+    table's length."""
+    last = n_global - 1
+    gid = np.arange(64, dtype=np.int32) + n_global - 64
+    slot = np.asarray(kernel.slot_table(gid, 64, n_global))
+    assert slot.shape == (n_global,) and slot[last] == 63 and slot[0] == -1
+    with pytest.raises(ValueError, match=rf"0\.\.{last}"):
+        kernel.slot_table(np.append(gid[:63], n_global), 64, n_global)
     with pytest.raises(ValueError, match="two local slots"):
-        kernel.slot_table(np.append(gid[:63], 0), 64)
+        kernel.slot_table(np.append(gid[:63], gid[0]), 64, n_global)
     hot = np.full(kernel.HOT_SLOTS, -1, np.int32)
-    hot[:2] = [511, 0]
-    assert np.asarray(kernel.hot_onehot(hot)).sum() == 2
-    hot[2] = 512
-    with pytest.raises(ValueError, match=r"-1 \(padding\) or in 0\.\.511"):
-        kernel.hot_onehot(hot)
+    hot[:2] = [last, 0]
+    onehot = np.asarray(kernel.hot_onehot(hot, n_global))
+    assert onehot.shape == (n_global, kernel.HOT_SLOTS) and onehot.sum() == 2
+    assert onehot[last, 0] == 1 and onehot[0, 1] == 1
+    hot[2] = n_global
+    with pytest.raises(ValueError, match=rf"-1 \(padding\) or in 0\.\.{last}"):
+        kernel.hot_onehot(hot, n_global)
+    tab = kernel.pack_tables(0, gid, hot, hot, hot, slot)
+    offsets = kernel.table_offsets(64, kernel.HOT_SLOTS, num_global_experts=n_global)
+    assert tab.shape == (offsets[-1],)
+    np.testing.assert_array_equal(tab[offsets[4] : offsets[4] + n_global], slot)
 
 
 def _copies_args(tokens=4, experts=68, route_cols=512, nc=kernel.HOT_SLOTS):
     x, w13, w2, s13, s2 = _shapes(tokens, 512, 256, experts)
-    length = kernel.table_offsets(experts, nc)[-1]
+    length = kernel.table_offsets(experts, nc, num_global_experts=route_cols)[-1]
     return (
         x,
         jax.ShapeDtypeStruct((tokens, route_cols), jnp.float32),
@@ -915,15 +1000,20 @@ def _copies_args(tokens=4, experts=68, route_cols=512, nc=kernel.HOT_SLOTS):
     "route_cols, ranks, owned, match",
     [
         (512, 8, 64, None),
-        (256, 8, 64, "serves 512 global experts"),
+        (256, 4, 64, None),
+        (160, 8, 20, None),
+        (256, 8, 64, "ranks x owned = 256 primaries"),
         (512, kernel.HOT_SLOTS + 1, 64, "0 < ranks <= 128"),
         (512, 8, 0, "0 < owned <= 68"),
-        (512, 4, 64, "ranks x owned = 512"),
+        (512, 4, 64, "ranks x owned = 512 primaries"),
     ],
 )
 def test_the_copies_entry_refuses_layouts_its_tables_cannot_index(
     interpret, route_cols, ranks, owned, match
 ):
+    """The copy-aware entry serves the router's width of global experts,
+    whatever it is, and refuses a placement its tables cannot index."""
+
     def call(*args):
         return kernel.moe_lowtok(
             *args, topk=10, ranks=ranks, owned=owned, has_copies=True
@@ -935,6 +1025,22 @@ def test_the_copies_entry_refuses_layouts_its_tables_cannot_index(
     else:
         with pytest.raises(ValueError, match=match):
             jax.eval_shape(call, *args)
+
+
+def test_the_copies_entry_refuses_tables_of_another_width(interpret):
+    """prim, copy and the hot one-hot have one row per global expert, the
+    router's width."""
+
+    def call(*args):
+        return kernel.moe_lowtok(*args, topk=10, ranks=8, owned=64, has_copies=True)
+
+    args = list(_copies_args())
+    jax.eval_shape(call, *args)
+    for i, shape in ((8, (384,)), (9, (384,)), (10, (384, kernel.HOT_SLOTS))):
+        bad = list(args)
+        bad[i] = jax.ShapeDtypeStruct(shape, args[i].dtype)
+        with pytest.raises(ValueError, match="for 512 global experts"):
+            jax.eval_shape(call, *bad)
 
 
 def test_the_ids_entry_refuses_a_routing_table_narrower_than_its_slots(interpret):
