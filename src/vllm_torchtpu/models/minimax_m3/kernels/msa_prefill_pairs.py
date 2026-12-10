@@ -810,6 +810,9 @@ def msa_sparse_attention_lse_pairs(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
             disable_bounds_checks=True,
+            # The turn loop is bound by its scalar slots; spreading the critical
+            # nodes over the schedule ran the call 0.6-1.4% faster (same outputs).
+            flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},
         ),
         interpret=interpret,
         name="minimax_m3_msa_prefill_pairs",
