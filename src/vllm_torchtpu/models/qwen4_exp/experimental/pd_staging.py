@@ -203,6 +203,33 @@ def staging_fold_enabled() -> bool:
     return bool(envs.VLLM_TPU_PD_STAGING_FOLD)
 
 
+REPACK_GROUP_MAX = 64
+
+
+def repack_group() -> int:
+    """VLLM_TPU_PD_REPACK_GROUP: 64-row tiles started per grid step before wait."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    group = int(envs.VLLM_TPU_PD_REPACK_GROUP)
+    if not 1 <= group <= REPACK_GROUP_MAX:
+        raise ValueError(
+            f"VLLM_TPU_PD_REPACK_GROUP must be 1 to {REPACK_GROUP_MAX}, got {group}"
+        )
+    return group
+
+
+GROUP_BIND = "q38 PDGROUP bind rank=%d tp_rank=%d tp_size=%d pid=%d group=%d"
+_REPACKSTAT_EVERY = 1000
+_REPACKSTAT_EDGES = (1, 2, 3, 4, 8, 16, 32)
+
+
+def repack_group_bind_line(rank, group: int) -> str:
+    """Log per-rank VLLM_TPU_PD_REPACK_GROUP engagement at consumer build."""
+    line = GROUP_BIND % (*_gbulk_rank(rank), int(group))
+    logger.info(line)
+    return line
+
+
 GBULK_BIND = "q38 PDGBULK bind rank=%d tp_rank=%d tp_size=%d pid=%d bulk=%d"
 GBULK_MISMATCH = (
     "q38 PDGBULK MISMATCH rank=%d tp_rank=%d tp_size=%d pid=%d op=%s bind=%d "
@@ -1190,12 +1217,15 @@ def dma_row_gather(
     interpret: bool = False,
     out_dtype=None,
     bulk: bool = False,
+    group: int = 1,
 ):
     """``stage[flat]`` (``stage``: ``[rows, 4, 256]``), byte-exact.
 
     ``bulk`` (VLLM_TPU_PD_GATHER_BULK, ``_tile_row_gather``): a tile whose
     ``tile`` indices are consecutive rows is read with one DMA of ``tile`` rows;
-    any other tile keeps per-row DMAs.
+    any other tile keeps per-row DMAs. ``group`` > 1 (VLLM_TPU_PD_REPACK_GROUP,
+    requires ``bulk=True``) launches ``group`` tiles per grid step before
+    waiting (``_tile_row_gather_grouped``).
 
     ``out_dtype`` (same element width, e.g. uint8) returns the rows already
     reinterpreted: rows land by DMA in a VMEM scratch block of the carrier
@@ -1241,7 +1271,15 @@ def dma_row_gather(
         )
 
     same = jnp.dtype(out_dtype) == jnp.dtype(stage.dtype)
+    if group > 1 and not bulk:
+        raise ValueError(
+            "dma_row_gather groups tiles only with bulk=True (VLLM_TPU_PD_GATHER_BULK)"
+        )
     _count_gather(bulk)
+    if bulk and group > 1:
+        return _tile_row_gather_grouped(
+            stage, idx, n, tile, out_dtype, same, interpret, group
+        )
     if bulk:
         return _tile_row_gather(stage, idx, n, tile, out_dtype, same, interpret)
 
@@ -1355,6 +1393,88 @@ def _tile_row_gather(
         ),
         out_shape=jax.ShapeDtypeStruct((idx.shape[0], *stage.shape[1:]), out_dtype),
         name="qwen4_pd_staged_row_gather_bulk",
+        **({"interpret": pltpu.InterpretParams()} if interpret else {}),
+    )(idx, bulk, stage)
+    return out[:n]
+
+
+def _tile_row_gather_grouped(
+    stage, idx, n: int, tile: int, out_dtype, same: bool, interpret: bool, group: int
+):
+    """``_tile_row_gather`` with ``group`` tiles in flight per grid step."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if not _GATHER_MARK.get("group"):
+        _GATHER_MARK["group"] = True
+        logger.info(
+            "q38 PDGROUP bulk gather traced: %d tiles of %d rows in flight "
+            "per grid step (dtype %s, backend %s)",
+            group,
+            tile,
+            stage.dtype,
+            jax.default_backend(),
+        )
+    span = group * tile
+    extra = -idx.shape[0] % span
+    if extra:
+        idx = jnp.concatenate([idx, jnp.arange(extra, dtype=idx.dtype) % tile])
+    bulk = gather_bulk_tiles(idx, tile)
+
+    def kernel(idx_ref, bulk_ref, stage_ref, out_ref, semaphore, *scratch):
+        base = pl.program_id(0) * group
+        dst = out_ref if same else scratch[0]
+
+        def tile_copy(j):
+            return pltpu.make_async_copy(
+                stage_ref.at[pl.ds(idx_ref[(base + j) * tile], tile)],
+                dst.at[pl.ds(j * tile, tile)],
+                semaphore,
+            )
+
+        def row_copy(j, lane):
+            return pltpu.make_async_copy(
+                stage_ref.at[pl.ds(idx_ref[(base + j) * tile + lane], 1)],
+                dst.at[pl.ds(j * tile + lane, 1)],
+                semaphore,
+            )
+
+        # Issue every start before the first wait; waits mirror starts copy for copy.
+        for step in ("start", "wait"):
+            for j in range(group):
+
+                @pl.when(bulk_ref[base + j] != 0)
+                def _tile(j=j, step=step):
+                    getattr(tile_copy(j), step)()
+
+                @pl.when(bulk_ref[base + j] == 0)
+                def _rows(j=j, step=step):
+                    def body(lane, carry):
+                        getattr(row_copy(j, lane), step)()
+                        return carry
+
+                    jax.lax.fori_loop(0, tile, body, 0)
+
+        if not same:
+            out_ref[...] = pltpu.bitcast(scratch[0][...], out_dtype)
+
+    out = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(idx.shape[0] // span,),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+            out_specs=pl.BlockSpec(
+                (span, *stage.shape[1:]),
+                lambda program, *_: (program,) + (0,) * (stage.ndim - 1),
+            ),
+            scratch_shapes=[pltpu.SemaphoreType.DMA]
+            + ([] if same else [pltpu.VMEM((span, *stage.shape[1:]), stage.dtype)]),
+        ),
+        out_shape=jax.ShapeDtypeStruct((idx.shape[0], *stage.shape[1:]), out_dtype),
+        name="qwen4_pd_staged_row_gather_group",
         **({"interpret": pltpu.InterpretParams()} if interpret else {}),
     )(idx, bulk, stage)
     return out[:n]
@@ -1490,6 +1610,143 @@ def _write_u8_rows(
     )
 
 
+def _write_u8_rows_grouped(
+    pool,
+    rows,
+    page,
+    logical,
+    valid,
+    tile: int = REPACK_TILE,
+    group: int = 2,
+    interpret: bool = False,
+):
+    """``_write_u8_rows`` with ``group`` tiles in flight per grid step."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    span = group * tile
+    if len(rows) % span or pool.shape[1] % tile:
+        raise ValueError(
+            "_write_u8_rows_grouped takes whole groups of tiles into whole-tile pages"
+        )
+    if jnp.dtype(rows.dtype).itemsize != jnp.dtype(pool.dtype).itemsize or tuple(
+        rows.shape[1:]
+    ) != tuple(pool.shape[2:]):
+        raise ValueError(
+            "_write_u8_rows_grouped needs same-width rows of the pool's row shape"
+        )
+    if not _GATHER_MARK.get("fold_group"):
+        _GATHER_MARK["fold_group"] = True
+        logger.info(
+            "q38 PDGROUP fold writer traced: %d tiles of %d rows in flight "
+            "per grid step (rows %s -> pool %s, backend %s)",
+            group,
+            tile,
+            rows.dtype,
+            pool.dtype,
+            jax.default_backend(),
+        )
+    _count_write(True)
+    offsets = logical % pool.shape[1]
+    pages_by_tile = page.reshape(-1, tile)
+    offsets_by_tile = offsets.reshape(-1, tile)
+    valid_by_tile = valid.reshape(-1, tile)
+    run = offsets_by_tile[:, :1] + jnp.arange(tile, dtype=offsets.dtype)
+    bulk = (
+        jnp.all(valid_by_tile, axis=1)
+        & jnp.all(pages_by_tile == pages_by_tile[:, :1], axis=1)
+        & jnp.all(offsets_by_tile == run, axis=1)
+    )
+    pool_dtype = pool.dtype
+    same = jnp.dtype(rows.dtype) == jnp.dtype(pool_dtype)
+
+    def kernel(
+        pages_ref,
+        offsets_ref,
+        valid_ref,
+        bulk_ref,
+        source_ref,
+        _old_ref,
+        target_ref,
+        semaphore,
+        *scratch_refs,
+    ):
+        base = pl.program_id(0) * group
+        if same:
+            scratch = source_ref
+        else:
+            scratch = scratch_refs[0]
+            scratch[...] = pltpu.bitcast(source_ref[...], pool_dtype)
+
+        def tile_copy(j):
+            first = (base + j) * tile
+            return pltpu.make_async_copy(
+                scratch.at[pl.ds(j * tile, tile)],
+                target_ref.at[pages_ref[first], pl.ds(offsets_ref[first], tile)],
+                semaphore,
+            )
+
+        def row_copy(j, lane):
+            row = (base + j) * tile + lane
+            return pltpu.make_async_copy(
+                scratch.at[pl.ds(j * tile + lane, 1)],
+                target_ref.at[pages_ref[row], pl.ds(offsets_ref[row], 1)],
+                semaphore,
+            )
+
+        # Issue every start before the first wait; waits mirror starts copy for copy.
+        for step in ("start", "wait"):
+            for j in range(group):
+
+                @pl.when(bulk_ref[base + j] != 0)
+                def _tile(j=j, step=step):
+                    getattr(tile_copy(j), step)()
+
+                @pl.when(bulk_ref[base + j] == 0)
+                def _rows(j=j, step=step):
+                    def body(lane, carry):
+                        @pl.when(valid_ref[(base + j) * tile + lane] != 0)
+                        def _row():
+                            getattr(row_copy(j, lane), step)()
+
+                        return carry
+
+                    jax.lax.fori_loop(0, tile, body, 0)
+
+    scratch_shapes = [pltpu.SemaphoreType.DMA]
+    if not same:
+        scratch_shapes.append(pltpu.VMEM((span, *rows.shape[1:]), pool_dtype))
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(len(rows) // span,),
+            in_specs=[
+                pl.BlockSpec(
+                    (span, *rows.shape[1:]),
+                    lambda program, *_: (program,) + (0,) * (rows.ndim - 1),
+                ),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=scratch_shapes,
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        input_output_aliases={5: 0},
+        name="qwen4_pd_landing_fold_scatter_group",
+        **({"interpret": pltpu.InterpretParams()} if interpret else {}),
+    )(
+        page.astype(jnp.int32),
+        offsets.astype(jnp.int32),
+        valid.astype(jnp.int32),
+        bulk.astype(jnp.int32),
+        rows,
+        pool,
+    )
+
+
 def make_repack(
     *,
     src_block: int,
@@ -1504,6 +1761,7 @@ def make_repack(
     gather=None,
     gather_bulk: bool = False,
     staging_fold: bool = False,
+    group: int = 1,
 ):
     """``fn(pool, staging, main_src, main_dst, copy_src, copy_dst, gdn_src, gdn_dst)``.
 
@@ -1546,6 +1804,11 @@ def make_repack(
     import numpy as np
 
     chan = np.asarray(channels, dtype=np.int32)
+    if group > 1 and not (gather_bulk and staging_fold):
+        raise ValueError(
+            "VLLM_TPU_PD_REPACK_GROUP > 1 needs VLLM_TPU_PD_GATHER_BULK=1 and "
+            "VLLM_TPU_PD_STAGING_FOLD=1"
+        )
 
     # Rows are addressed flat (page * B + row), whatever the carrier's
     # kernel-page shape (the pools hold one kernel page per manager page).
@@ -1556,7 +1819,15 @@ def make_repack(
         if jax.default_backend() == "tpu":
             import functools
 
-            if gather_bulk:
+            if gather_bulk and group > 1:
+
+                def gather(stage, flat):
+                    return dma_row_gather(
+                        stage, flat, out_dtype=jnp.uint8, bulk=True, group=group
+                    )
+
+                gather.__name__ = f"dma_row_gather_u8_bulk_g{group}"
+            elif gather_bulk:
                 gather = functools.partial(
                     dma_row_gather, out_dtype=jnp.uint8, bulk=True
                 )
@@ -1588,7 +1859,7 @@ def make_repack(
         """Write one uint8 segment ``[n, 4, 256]`` straight into ``pool``."""
         dst = dst.astype(jnp.int32)
         valid = jnp.ones(dst.shape, jnp.bool_)
-        tail = -len(dst) % REPACK_TILE
+        tail = -len(dst) % (REPACK_TILE * group)
         if tail:
             rows = jnp.pad(rows, ((0, tail), (0, 0), (0, 0)))
             dst = jnp.pad(dst, (0, tail))
@@ -1602,6 +1873,16 @@ def make_repack(
                 dst // kernel_rows,
                 dst,
                 valid,
+            )
+        if group > 1:
+            return _write_u8_rows_grouped(
+                pool,
+                rows,
+                dst // kernel_rows,
+                dst,
+                valid,
+                tile=REPACK_TILE,
+                group=group,
             )
         return _write_u8_rows(
             pool, rows, dst // kernel_rows, dst, valid, tile=REPACK_TILE
@@ -2617,9 +2898,10 @@ class StagedConsumer:
     _null_rows = None
     _fn_rest = None
     _op_rest = None
-    # VLLM_TPU_PD_GATHER_BULK / VLLM_TPU_PD_STAGING_FOLD, set by __init__.
+    # VLLM_TPU_PD_GATHER_BULK / VLLM_TPU_PD_STAGING_FOLD / VLLM_TPU_PD_REPACK_GROUP.
     _gather_bulk = False
     _staging_fold = False
+    _repack_group = 1
     # The decode layout's DCP-split owners (main_dcp_owners), set by
     # __init__; none for a consumer assembled without it.
     _dcp_owners: "frozenset[str]" = frozenset()
@@ -2903,6 +3185,8 @@ class StagedConsumer:
         gather_bulk_bind_line(rank, self._gather_bulk)
         self._staging_fold = staging_fold_enabled()
         staging_fold_bind_line(rank, self._staging_fold)
+        self._repack_group = repack_group()
+        repack_group_bind_line(rank, self._repack_group)
         # Async landing verify: the landing verify's read-back and comparison
         # leave the host chain (verify_async); one line per rank when key is set.
         self._verify_async = verify_async.enabled() and verify_split_keys_enabled()
@@ -2916,6 +3200,7 @@ class StagedConsumer:
         repack_kwargs = dict(
             gather_bulk=self._gather_bulk,
             staging_fold=self._staging_fold,
+            group=self._repack_group,
             src_block=self.src_block,
             dst_block=self.dst_block,
             kv_head=rank.kv_head,
@@ -3888,6 +4173,33 @@ class StagedConsumer:
             self._run_l2(plan.chunks)
             return
         self._run_chunks(plan.chunks)
+        self._count_programs(len(plan.chunks))
+
+    def _count_programs(self, programs: int) -> None:
+        """Log repack programs per landed load on TP rank 0 every _REPACKSTAT_EVERY."""
+        if int(getattr(getattr(self, "rank", None), "tp_rank", -1)) != 0:
+            return
+        buckets = len(_REPACKSTAT_EDGES) + 1
+        stat = self.__dict__.setdefault(
+            "_repackstat",
+            {"loads": 0, "programs": 0, "max": 0, "hist": [0] * buckets},
+        )
+        stat["loads"] += 1
+        stat["programs"] += programs
+        stat["max"] = max(stat["max"], programs)
+        stat["hist"][sum(1 for edge in _REPACKSTAT_EDGES if programs > edge)] += 1
+        if stat["loads"] % _REPACKSTAT_EVERY == 0:
+            labels = [str(e) for e in _REPACKSTAT_EDGES] + [f">{_REPACKSTAT_EDGES[-1]}"]
+            hist = ",".join(f"{k}:{v}" for k, v in zip(labels, stat["hist"]))
+            logger.info(
+                "q38 REPACKSTAT rank0 loads=%d programs=%d max_programs=%d group=%d "
+                "per_load_hist=%s",
+                stat["loads"],
+                stat["programs"],
+                stat["max"],
+                int(self.__dict__.get("_repack_group", 1)),
+                hist,
+            )
 
     # --- QWEN4_EXP_PD_REPACK_L2: one descriptor-driven program per landing ---
 
@@ -4574,6 +4886,11 @@ class StagedConsumer:
             # Distinct op name so graph-keyed compile caches never mix
             # concatenated and per-segment fold scatter programs.
             name = name + "_fold"
+        group = int(self.__dict__.get("_repack_group", 1))
+        if group > 1:
+            # Distinct op name so graph-keyed compile caches never mix tile
+            # group counts.
+            name = name + f"_g{group}"
 
         def checked_fn(
             pool,

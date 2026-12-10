@@ -529,6 +529,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool("VLLM_TPU_MTP_DRAFT_PADDING_MASK"),
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
     "VLLM_TPU_PD_GATHER_BULK": env_exact_one("VLLM_TPU_PD_GATHER_BULK"),
+    "VLLM_TPU_PD_REPACK_GROUP": env_int("VLLM_TPU_PD_REPACK_GROUP", 1),
     "VLLM_TPU_PD_STAGING_FOLD": env_exact_one("VLLM_TPU_PD_STAGING_FOLD"),
     "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY"),
     "VLLM_TPU_PLE_CHANNEL_SHARD": env_with_choices(
