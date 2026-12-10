@@ -42,7 +42,18 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
 from typing import Any
+
+_BENCHMARKING_DIR = str(Path(__file__).resolve().parents[2] / "benchmarking")
+if _BENCHMARKING_DIR not in sys.path:
+    sys.path.insert(0, _BENCHMARKING_DIR)
+
+from agentx_points import (  # noqa: E402
+    AGGREGATE_OUTPUT_TPUT_PATH,
+    AGGREGATE_P90_INTVTY_PATH,
+    dotted_get,
+)
 
 MMLU_PRO_SUBJECTS = 14
 
@@ -77,28 +88,19 @@ ACCELERATOR_USD_PER_HOUR = {"tpu7x": 1.2}
 # two to a v7x chip - and is empty unless that parallelism is declared in its
 # multinode form. So the column is output tokens over what the chips cost for the
 # hour they produced them: tok/s x 3600 / (chips x USD per chip-hour).
-TOTAL_TPUT = "request_metrics.throughput.output.tokens_per_second"
+TOTAL_TPUT = AGGREGATE_OUTPUT_TPUT_PATH
 AGENTX_COLUMNS = (
     ("out tok/s total", TOTAL_TPUT),
     ("requests ok", "num_requests_successful"),
     ("TTFT p50 s", "request_metrics.latency.ttft.p50"),
     ("TTFT p90 s", "request_metrics.latency.ttft.p90"),
     ("TPOT p50 s", "request_metrics.latency.tpot.p50"),
-    ("P90 intvty", "request_metrics.latency.intvty.p90"),
+    ("P90 intvty", AGGREGATE_P90_INTVTY_PATH),
     ("P90 E2E-norm intvty", "request_metrics.latency.e2e_norm_intvty.p90"),
     ("e2el p50 s", "request_metrics.latency.e2el.p50"),
     ("cache hit (theory)", "request_metrics.cache.theoretical_cache_hit_rate"),
     ("KV used", "server_metrics.kv_cache.gpu_usage_pct"),
 )
-
-
-def dotted_get(d: Any, path: str) -> float | None:
-    """Numeric value at a dotted path, or None when absent / not a number."""
-    for key in path.split("."):
-        if not isinstance(d, dict) or key not in d:
-            return None
-        d = d[key]
-    return d if isinstance(d, (int, float)) and not isinstance(d, bool) else None
 
 
 def newest_results_file(output_dir: str) -> str | None:

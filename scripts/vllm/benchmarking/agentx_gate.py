@@ -30,31 +30,10 @@ if _SCRIPT_DIR not in sys.path:
 
 import agentx_points  # noqa: E402
 import baseline_policy  # noqa: E402
-import roofline_gate  # noqa: E402
-from baseline_policy import COMPLETION_FLOOR_RATIO, FLOAT_EPSILON  # noqa: E402
+import bench_metrics  # noqa: E402
+from baseline_policy import FLOAT_EPSILON  # noqa: E402
 
 AGENTX_ARG_NAMES = frozenset({"agentx_gpu_reference", "min_gpu_ratio"})
-
-_LATENCY_UNIT_TO_MS: dict[str, float] = {
-    "ms": 1.0,
-    "msec": 1.0,
-    "millisecond": 1.0,
-    "milliseconds": 1.0,
-    "s": 1000.0,
-    "sec": 1000.0,
-    "second": 1000.0,
-    "seconds": 1000.0,
-    "us": 1e-3,
-    "usec": 1e-3,
-    "microsecond": 1e-3,
-    "microseconds": 1e-3,
-    "µs": 1e-3,
-    "μs": 1e-3,
-    "ns": 1e-6,
-    "nsec": 1e-6,
-    "nanosecond": 1e-6,
-    "nanoseconds": 1e-6,
-}
 
 
 def add_agentx_args(parser: argparse.ArgumentParser) -> None:
@@ -116,69 +95,43 @@ class AgentxGpuCheckResult:
         return bool(self.failed_rows) or self.out_of_range_failed
 
 
-def _dotted_number(data: Any, path: str) -> float | None:
-    cur = data
-    for part in path.split("."):
-        if not isinstance(cur, dict) or part not in cur:
-            return None
-        cur = cur[part]
-    return roofline_gate.finite_number(cur)
-
-
-def _aiperf_stat(
-    data: dict[str, Any], metric: str, stat: str
-) -> tuple[float | None, Any]:
+def _aiperf_avg(data: dict[str, Any], metric: str) -> float | None:
     block = data.get(metric)
     if isinstance(block, dict):
-        return roofline_gate.finite_number(block.get(stat)), block.get("unit")
-    if stat == "avg":
-        return roofline_gate.finite_number(block), None
-    return None, None
-
-
-def _latency_to_ms(value: float, unit: Any, path: Path, metric: str) -> float:
-    if not isinstance(unit, str) or not unit.strip():
-        raise ValueError(f"{path}: {metric} requires a latency unit")
-    scale = _LATENCY_UNIT_TO_MS.get(unit.strip().lower())
-    if scale is None:
-        raise ValueError(f"{path}: unrecognized latency unit {unit!r} for {metric}")
-    return value * scale
+        return baseline_policy.finite_number(block.get("avg"))
+    return baseline_policy.finite_number(block)
 
 
 def _parse_agentx_metrics(
     path: Path, data: dict[str, Any], *, allow_missing: bool = False
 ) -> tuple[float, float]:
-    output_tput = _dotted_number(
-        data, "request_metrics.throughput.output.tokens_per_second"
+    output_tput = agentx_points.dotted_get(
+        data, agentx_points.AGGREGATE_OUTPUT_TPUT_PATH
     )
     if output_tput is None:
-        output_tput, _ = _aiperf_stat(data, "output_token_throughput", "avg")
+        output_tput = _aiperf_avg(data, "output_token_throughput")
     if output_tput is None:
-        output_tput = roofline_gate.finite_number(data.get("output_throughput"))
+        output_tput = baseline_policy.finite_number(data.get("output_throughput"))
 
-    p90_intvty = _dotted_number(data, "request_metrics.latency.intvty.p90")
+    p90_intvty = agentx_points.dotted_get(data, agentx_points.AGGREGATE_P90_INTVTY_PATH)
     if p90_intvty is None:
-        p90_intvty = roofline_gate.finite_number(data.get("p90_interactivity"))
+        p90_intvty = baseline_policy.finite_number(data.get("p90_interactivity"))
     if p90_intvty is None:
-        tpot_ms = roofline_gate.finite_number(data.get("p90_tpot_ms"))
-        if tpot_ms is None:
-            for metric in ("inter_token_latency", "time_per_output_token"):
-                val, unit = _aiperf_stat(data, metric, "p90")
-                if val is not None:
-                    try:
-                        tpot_ms = _latency_to_ms(val, unit, path, metric)
-                    except ValueError:
-                        if allow_missing:
-                            tpot_ms = None
-                        else:
-                            raise
-                    break
-        if tpot_ms is not None and tpot_ms > 0:
-            p90_intvty = 1000.0 / tpot_ms
+        p90_intvty = bench_metrics.interactivity(data.get("p90_tpot_ms"))
+    if p90_intvty is None:
+        p90_intvty = baseline_policy.finite_number(
+            bench_metrics.agentx_derived_metrics(data).get("p90_intvty")
+        )
 
     if output_tput is None or output_tput < 0 or p90_intvty is None or p90_intvty <= 0:
         if allow_missing:
             return max(output_tput or 0.0, 0.0), max(p90_intvty or 0.0, 0.0)
+        if p90_intvty is None and isinstance(data.get("inter_token_latency"), dict):
+            unit = data["inter_token_latency"].get("unit")
+            if unit != "ms":
+                raise ValueError(
+                    f"{path}: inter_token_latency requires unit 'ms', got {unit!r}"
+                )
         raise ValueError(
             f"{path}: AgentX result requires non-negative output throughput "
             "and positive P90 interactivity"
@@ -186,26 +139,23 @@ def _parse_agentx_metrics(
     return output_tput, p90_intvty
 
 
-def _agentx_invalid_reason(*, has_timeout: bool, was_cancelled: bool) -> str | None:
-    """Unified precedence rule: HARD_TIMEOUT wins over was_cancelled=true."""
+def _agentx_invalid_reason(
+    *, has_timeout: bool, was_cancelled: bool, missing_results: bool = False
+) -> str | None:
+    """Unified precedence: HARD_TIMEOUT > was_cancelled=true > no result file."""
     if has_timeout:
         return "HARD_TIMEOUT"
     if was_cancelled:
         return "was_cancelled=true"
+    if missing_results:
+        return "no result file"
     return None
 
 
-def _format_completion_failure(completed: float, total: float) -> str | None:
-    """Return a completion-floor failure string, or None when at or above floor."""
-    if total <= 0:
-        return f"completed=0/0 (0.00%) target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
-    ratio = completed / total
-    if ratio + FLOAT_EPSILON < COMPLETION_FLOOR_RATIO:
-        return (
-            f"completed={completed:g}/{total:g} ({ratio * 100:.2f}%) "
-            f"target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
-        )
-    return None
+class _CompletionCheck(NamedTuple):
+    has_counts: bool
+    failure: str | None
+    zero_success: bool = False
 
 
 def _extract_aiperf_count(
@@ -223,116 +173,103 @@ def _extract_aiperf_count(
     if isinstance(raw, dict):
         if raw.get("avg") is None:
             return False, None
-        val = roofline_gate.finite_number(raw.get("avg"))
+        val = baseline_policy.finite_number(raw.get("avg"))
     else:
-        val = roofline_gate.finite_number(raw)
+        val = baseline_policy.finite_number(raw)
     if val is None or val < 0:
         return True, None
     return True, val
 
 
-def _check_aiperf_completion(data: dict[str, Any]) -> tuple[bool, str | None]:
-    """Check completion floor on an aiperf export; return `(has_counts, error)`."""
+def _check_aiperf_completion(data: dict[str, Any]) -> _CompletionCheck:
+    """Check completion floor on an aiperf export."""
     req_present, successes = _extract_aiperf_count(data, "request_count")
     err_present, errors = _extract_aiperf_count(data, "error_request_count")
     comp_present, completed_total = _extract_aiperf_count(
         data, "completed_request_count"
     )
     if not req_present and not err_present and not comp_present:
-        return False, "missing request_count"
+        return _CompletionCheck(False, "missing request_count")
     if req_present and successes is None:
-        return True, f"invalid request_count ({data.get('request_count')!r})"
+        return _CompletionCheck(
+            True, f"invalid request_count ({data.get('request_count')!r})"
+        )
     if err_present and errors is None:
-        return True, (
-            f"invalid error_request_count ({data.get('error_request_count')!r})"
+        return _CompletionCheck(
+            True,
+            f"invalid error_request_count ({data.get('error_request_count')!r})",
         )
     if comp_present and completed_total is None:
-        return True, (
-            f"invalid completed_request_count ({data.get('completed_request_count')!r})"
+        return _CompletionCheck(
+            True,
+            "invalid completed_request_count "
+            f"({data.get('completed_request_count')!r})",
         )
     ok = successes if successes is not None else 0.0
     err = errors if errors is not None else 0.0
     total = ok + err
     if completed_total is not None:
         total = max(completed_total, total)
-    return True, _format_completion_failure(ok, total)
+    return _CompletionCheck(
+        True,
+        baseline_policy.check_completion_floor(ok, total),
+        zero_success=ok == 0.0,
+    )
 
 
-def _check_aggregate_completion(data: dict[str, Any]) -> tuple[bool, str | None]:
-    """Check completion on an InferenceX aggregate; return `(has_counts, error)`."""
-    if "request_accounting" in data:
-        acct = data["request_accounting"]
-        if not isinstance(acct, dict):
-            return True, f"invalid request_accounting ({acct!r})"
-        raw_ok = (
-            data["num_requests_successful"]
-            if "num_requests_successful" in data
-            else acct.get("records_profiled")
+def _check_aggregate_completion(data: dict[str, Any]) -> _CompletionCheck:
+    """Check completion on an InferenceX aggregate using `request_accounting`."""
+    if "request_accounting" not in data:
+        return _CompletionCheck(False, "missing request_accounting")
+    acct = data["request_accounting"]
+    if not isinstance(acct, dict):
+        return _CompletionCheck(True, f"invalid request_accounting ({acct!r})")
+    raw_ok = (
+        data["num_requests_successful"]
+        if "num_requests_successful" in data
+        else acct.get("records_profiled")
+    )
+    ok = baseline_policy.finite_number(raw_ok)
+    if ok is None or ok < 0:
+        return _CompletionCheck(True, f"invalid num_requests_successful ({raw_ok!r})")
+    if "records_error_dropped" not in acct:
+        return _CompletionCheck(
+            True, "missing request_accounting.records_error_dropped"
         )
-        ok = roofline_gate.finite_number(raw_ok)
-        if ok is None or ok < 0:
-            return True, f"invalid num_requests_successful ({raw_ok!r})"
-        if "records_error_dropped" not in acct:
-            return True, "missing request_accounting.records_error_dropped"
-        raw_err = acct["records_error_dropped"]
-        errors = roofline_gate.finite_number(raw_err)
-        if errors is None or errors < 0:
-            return True, f"invalid records_error_dropped ({raw_err!r})"
-        return True, _format_completion_failure(ok, ok + errors)
-
-    if any(
-        key in data
-        for key in (
-            "num_requests_successful",
-            "num_requests_failed",
-            "num_requests_total",
-        )
-    ):
-        if "num_requests_successful" not in data:
-            return True, "missing num_requests_successful"
-        raw_ok = data["num_requests_successful"]
-        ok = roofline_gate.finite_number(raw_ok)
-        if ok is None or ok < 0:
-            return True, f"invalid num_requests_successful ({raw_ok!r})"
-        if "num_requests_failed" in data and data["num_requests_failed"] is not None:
-            raw_fail = data["num_requests_failed"]
-            failed = roofline_gate.finite_number(raw_fail)
-            if failed is None or failed < 0:
-                return True, f"invalid num_requests_failed ({raw_fail!r})"
-            return True, _format_completion_failure(ok, ok + failed)
-        if "num_requests_total" in data and data["num_requests_total"] is not None:
-            raw_total = data["num_requests_total"]
-            total = roofline_gate.finite_number(raw_total)
-            if total is None or total <= 0:
-                return True, f"invalid num_requests_total ({raw_total!r})"
-            return True, _format_completion_failure(ok, total)
-        if ok == 0:
-            return True, _format_completion_failure(0.0, 0.0)
-        return False, "missing request_accounting or num_requests_total"
-
-    return False, "missing num_requests_successful"
+    raw_err = acct["records_error_dropped"]
+    errors = baseline_policy.finite_number(raw_err)
+    if errors is None or errors < 0:
+        return _CompletionCheck(True, f"invalid records_error_dropped ({raw_err!r})")
+    return _CompletionCheck(
+        True,
+        baseline_policy.check_completion_floor(ok, ok + errors),
+        zero_success=ok == 0.0,
+    )
 
 
 def _resolve_point_completion(
     agg_data: dict[str, Any] | None,
     export_data: dict[str, Any] | None,
-) -> str | None:
-    """Return completion-floor failure detail for one clean AgentX point, or None."""
-    agg_has, agg_err = (
-        _check_aggregate_completion(agg_data) if agg_data is not None else (False, None)
+) -> tuple[str | None, bool]:
+    """Return `(completion_failure, zero_success)` for one clean AgentX point."""
+    agg = (
+        _check_aggregate_completion(agg_data)
+        if agg_data is not None
+        else _CompletionCheck(False, None)
     )
-    exp_has, exp_err = (
+    exp = (
         _check_aiperf_completion(export_data)
         if export_data is not None
-        else (False, None)
+        else _CompletionCheck(False, None)
     )
-    if agg_has and agg_err is not None:
-        return agg_err
-    if exp_has and exp_err is not None:
-        return exp_err
-    if agg_has or exp_has:
-        return None
-    return agg_err or exp_err or "missing request completion counts"
+    zero_success = agg.zero_success or exp.zero_success
+    if agg.has_counts and agg.failure is not None:
+        return agg.failure, zero_success
+    if exp.has_counts and exp.failure is not None:
+        return exp.failure, zero_success
+    if agg.has_counts or exp.has_counts:
+        return None, False
+    return agg.failure or exp.failure or "missing request completion counts", False
 
 
 def _load_json_allowing_timeout(
@@ -349,7 +286,9 @@ def _load_json_allowing_timeout(
 def load_agentx_results(results_dir: Path) -> list[AgentxPoint]:
     """Load AgentX points discovered by `agentx_points.discover_agentx_points`."""
     points: list[AgentxPoint] = []
-    for discovered in agentx_points.discover_agentx_points(results_dir):
+    for discovered in agentx_points.discover_agentx_points(
+        results_dir, include_conc_dirs=True
+    ):
         has_timeout = discovered.hard_timeout
         export_data = (
             _load_json_allowing_timeout(discovered.export_path, has_timeout=has_timeout)
@@ -367,9 +306,21 @@ def load_agentx_results(results_dir: Path) -> list[AgentxPoint]:
             (export_data is not None and export_data.get("was_cancelled") is True)
             or (agg_data is not None and agg_data.get("was_cancelled") is True)
         )
-        reason = _agentx_invalid_reason(
-            has_timeout=has_timeout, was_cancelled=was_cancelled
+        missing_results = (
+            discovered.aggregate_path is None and discovered.export_path is None
         )
+        reason = _agentx_invalid_reason(
+            has_timeout=has_timeout,
+            was_cancelled=was_cancelled,
+            missing_results=missing_results,
+        )
+
+        if reason is not None:
+            completion_failure, zero_success = None, False
+        else:
+            completion_failure, zero_success = _resolve_point_completion(
+                agg_data, export_data
+            )
 
         if discovered.aggregate_path is not None:
             metric_path = discovered.aggregate_path
@@ -382,14 +333,11 @@ def load_agentx_results(results_dir: Path) -> list[AgentxPoint]:
             output_tput, p90_intvty = 0.0, 0.0
         else:
             output_tput, p90_intvty = _parse_agentx_metrics(
-                metric_path, metric_data, allow_missing=reason is not None
+                metric_path,
+                metric_data,
+                allow_missing=(reason is not None or zero_success),
             )
 
-        completion_failure = (
-            None
-            if reason is not None
-            else _resolve_point_completion(agg_data, export_data)
-        )
         points.append(
             AgentxPoint(
                 discovered.key,
@@ -433,17 +381,26 @@ def load_gpu_reference(path: Path) -> list[GpuReferencePoint]:
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"{path}[{idx}] must be an object")
-        x = roofline_gate.positive_number(
+        x = baseline_policy.positive_number(
             item.get("p90_interactivity"), f"{path}[{idx}].p90_interactivity"
         )
-        y = roofline_gate.positive_number(
+        y = baseline_policy.positive_number(
             item.get("out_tok_s_per_gpu"), f"{path}[{idx}].out_tok_s_per_gpu"
         )
         if x in seen_x:
             raise ValueError(f"{path}: duplicate p90_interactivity {x}")
         seen_x.add(x)
         points.append(GpuReferencePoint(x, y))
-    return sorted(points, key=lambda p: p.p90_interactivity)
+    sorted_points = sorted(points, key=lambda p: p.p90_interactivity)
+    for lo, hi in zip(sorted_points, sorted_points[1:]):
+        if hi.out_tok_s_per_gpu > lo.out_tok_s_per_gpu:
+            raise ValueError(
+                f"{path}: out_tok_s_per_gpu must not increase as "
+                f"p90_interactivity rises ({lo.p90_interactivity:g} -> "
+                f"{lo.out_tok_s_per_gpu:g}, {hi.p90_interactivity:g} -> "
+                f"{hi.out_tok_s_per_gpu:g})"
+            )
+    return sorted_points
 
 
 def interpolate_gpu_reference(
@@ -534,29 +491,42 @@ def check_agentx_gpu(
             continue
         gpu_ref = interpolate_gpu_reference(reference, point.p90_interactivity)
         if gpu_ref is None:
-            if min_ratio is not None and point.completion_failure is not None:
-                rows.append(
-                    AgentxGpuRow(
-                        point.key,
-                        point.p90_interactivity,
-                        actual_per_chip,
-                        None,
-                        None,
-                        "FAIL (incomplete)",
-                        completion_failure=point.completion_failure,
+            if point.completion_failure is not None:
+                if min_ratio is not None:
+                    rows.append(
+                        AgentxGpuRow(
+                            point.key,
+                            point.p90_interactivity,
+                            actual_per_chip,
+                            None,
+                            None,
+                            "FAIL (incomplete)",
+                            completion_failure=point.completion_failure,
+                        )
                     )
-                )
-            else:
-                rows.append(
-                    AgentxGpuRow(
-                        point.key,
-                        point.p90_interactivity,
-                        actual_per_chip,
-                        None,
-                        None,
-                        "SKIP (above range)",
+                    continue
+                if point.p90_interactivity <= 0:
+                    rows.append(
+                        AgentxGpuRow(
+                            point.key,
+                            point.p90_interactivity,
+                            actual_per_chip,
+                            None,
+                            None,
+                            "ADVISORY (incomplete)",
+                        )
                     )
+                    continue
+            rows.append(
+                AgentxGpuRow(
+                    point.key,
+                    point.p90_interactivity,
+                    actual_per_chip,
+                    None,
+                    None,
+                    "SKIP (above range)",
                 )
+            )
             continue
         checked_count += 1
         ratio = actual_per_chip / gpu_ref

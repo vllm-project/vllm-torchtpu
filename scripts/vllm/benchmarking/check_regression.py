@@ -39,13 +39,12 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import agentx_gate  # noqa: E402
+import agentx_points  # noqa: E402
 import baseline_policy  # noqa: E402
 import roofline_gate  # noqa: E402
-from baseline_policy import (  # noqa: E402
-    COMPLETION_FLOOR_RATIO,
-    FLOAT_EPSILON,
-    RESULT_FILENAME_RE,
-)
+from baseline_policy import COMPLETION_FLOOR_RATIO, FLOAT_EPSILON  # noqa: E402
+
+RESULT_FILENAME_RE = agentx_points.SPEED_GRID_FILENAME_RE
 
 
 class Metric(NamedTuple):
@@ -573,11 +572,11 @@ def _run_perf_check(
         if args.roofline_targets is not None or args.agentx_gpu_reference is not None:
             chips = roofline_gate.resolve_physical_chips(args.chips)
         if args.min_roofline_ratio is not None:
-            roofline_gate.positive_number(
+            baseline_policy.positive_number(
                 args.min_roofline_ratio, "--min-roofline-ratio"
             )
         if args.min_gpu_ratio is not None:
-            roofline_gate.positive_number(args.min_gpu_ratio, "--min-gpu-ratio")
+            baseline_policy.positive_number(args.min_gpu_ratio, "--min-gpu-ratio")
         if args.roofline_targets is not None:
             roofline = roofline_gate.load_roofline_targets(args.roofline_targets)
             not_modeled, resolved_roofline = roofline_gate.resolve_roofline_config(

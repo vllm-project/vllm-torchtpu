@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import math
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -134,27 +133,11 @@ class ResolvedRoofline:
     modeled_num_chips: int | None = None
 
 
-def finite_number(value: Any) -> float | None:
-    """Return float(value) if value is a finite real number (not bool), else None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    val = float(value)
-    return val if math.isfinite(val) else None
-
-
 def positive_int(value: Any, name: str) -> int:
     """Validate that value is a strictly positive int (not bool)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
     return value
-
-
-def positive_number(value: Any, name: str) -> float:
-    """Validate that value is a strictly positive finite float (not bool)."""
-    num = finite_number(value)
-    if num is None or num <= 0:
-        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
-    return num
 
 
 def resolve_physical_chips(chips: int | None) -> int | None:
@@ -186,7 +169,9 @@ def _parse_roofline_config(name: str, raw: Any) -> RooflineConfigTarget:
         if status == "oom":
             target_tput = 0.0
         else:
-            tput = finite_number(cell.get("output_token_throughput_per_chip"))
+            tput = baseline_policy.finite_number(
+                cell.get("output_token_throughput_per_chip")
+            )
             if tput is None or tput <= 0:
                 raise ValueError(
                     f"{name}.cells.{cell_key}.output_token_throughput_per_chip "
@@ -303,24 +288,18 @@ def _check_cell_completion(result: dict[str, Any]) -> str | None:
     if "num_prompts" not in result:
         return "missing num_prompts"
     raw_prompts = result.get("num_prompts")
-    num_prompts = finite_number(raw_prompts)
+    num_prompts = baseline_policy.finite_number(raw_prompts)
     if num_prompts is None or num_prompts <= 0:
         return f"invalid num_prompts ({raw_prompts!r})"
     raw_completed = result.get("completed")
-    completed = finite_number(raw_completed)
+    completed = baseline_policy.finite_number(raw_completed)
     if completed is None or completed < 0:
         return (
             f"completed=invalid ({raw_completed!r}) for "
             f"num_prompts={num_prompts:g} "
             f"target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
         )
-    ratio = completed / num_prompts
-    if ratio + FLOAT_EPSILON < COMPLETION_FLOOR_RATIO:
-        return (
-            f"completed={completed:g}/{num_prompts:g} ({ratio * 100:.2f}%) "
-            f"target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
-        )
-    return None
+    return baseline_policy.check_completion_floor(completed, num_prompts)
 
 
 def check_roofline(
@@ -374,7 +353,7 @@ def check_roofline(
                 )
             )
             continue
-        measured = finite_number(results[key].get("output_throughput"))
+        measured = baseline_policy.finite_number(results[key].get("output_throughput"))
         if measured is None or measured < 0:
             reason = (
                 "missing or invalid output_throughput"
