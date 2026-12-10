@@ -27,6 +27,8 @@ that needs it:
 - `kernels/`: Qwen3.5-only kernels and model-owned copies of reference kernels
   (each copy records its source path and commit hash in its header).
 - `settings.py`: settings that apply only to Qwen3.5.
+- `config.py`: config hooks of the MoE architectures; they turn on this model's
+  default `--additional-config` settings (`register()` in `__init__.py`).
 - `hooks.py`: this model's implementation of the shared-core hooks.
 - `validation/`: serving configs, golden outputs, and accuracy and performance
   baselines for this model's production configs.
