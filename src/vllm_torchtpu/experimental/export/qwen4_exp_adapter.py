@@ -34,6 +34,7 @@ import contextlib
 import itertools
 import logging
 import os
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -172,6 +173,41 @@ def _valid_tokens(
     return torch.arange(bucket_size, device=qsl.device, dtype=torch.int32) < num_valid
 
 
+_MODULE_RANK_BUFFER_MODULES: tuple[str, ...] = (
+    "vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter",
+    (
+        "vllm_torchtpu.models.qwen4_exp.experimental.kernels"
+        ".adaptive_fused_moe.vllm_adapter"
+    ),
+    "vllm_torchtpu.layers.adapter.fused_moe_ep",
+    "vllm_torchtpu.layers.adapter.fused_moe_decode",
+    "vllm_torchtpu.layers.adapter.moe_tp_decode",
+)
+
+
+def _register_module_rank_buffers(model: nn.Module) -> None:
+    """Registers module-global MoE ``_RANK_BUFFER`` tensors as buffers on ``model``.
+
+    Fused EP MoE adapters hold each rank's ``[1, 1]`` (or ``[1, 2]``) ``int32``
+    mesh index in a module-level ``_RANK_BUFFER``. Registering those tensors on
+    the model exposes them to ``checkpoint.local_tensors``, ``abstract_params``,
+    and ``_bind_all_weights`` so lowering passes them as traced arguments instead
+    of capturing live device tensors.
+    """
+    existing_ids = {id(b) for _, b in model.named_buffers()}
+    for idx, mod_name in enumerate(_MODULE_RANK_BUFFER_MODULES):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        buf = getattr(mod, "_RANK_BUFFER", None)
+        if not isinstance(buf, torch.Tensor) or buf.is_meta:
+            continue
+        if id(buf) in existing_ids:
+            continue
+        model.register_buffer(f"_export_rank_buf_{idx}", buf, persistent=False)
+        existing_ids.add(id(buf))
+
+
 @contextlib.contextmanager
 def _bind_all_weights(module: nn.Module, weights: Mapping[str, Any]) -> Iterator[None]:
     """Rebinds parameters, buffers, and holder-object tensor refs to traced placeholders."""
@@ -227,6 +263,14 @@ def _bind_all_weights(module: nn.Module, weights: Mapping[str, Any]) -> Iterator
                         if isinstance(held, torch.Tensor) and id(held) in bound:
                             restore.append((v, attr, held))
                             setattr(v, attr, bound[id(held)])
+        for mod_name in _MODULE_RANK_BUFFER_MODULES:
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            held = getattr(mod, "_RANK_BUFFER", None)
+            if isinstance(held, torch.Tensor) and id(held) in bound:
+                restore.append((mod, "_RANK_BUFFER", held))
+                mod._RANK_BUFFER = bound[id(held)]
         yield
     finally:
         for holder, attr, held in reversed(restore):
@@ -362,6 +406,7 @@ class Qwen4ExpExportableLLM:
                         attn.main_kv_dcp = 1
         if enable_megakernel and len(layers) == 48:
             self._maybe_attach_megakernel()
+        _register_module_rank_buffers(self._model)
 
     @property
     def model(self) -> nn.Module:
