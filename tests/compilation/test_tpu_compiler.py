@@ -1335,6 +1335,35 @@ def _sp_gather_graph(size: int, tp: int = 8, hidden: int = 16):
     return fx.GraphModule(torch.nn.Module(), g)
 
 
+def _sp_two_int_graph(size: int, tp: int = 8, hidden: int = 16):
+    """`_sp_gather_graph` narrowed back to `s72` rows: a piece whose int
+    placeholders are both the token count `s72` and the row count `s72 // tp`.
+
+    The row count sizes the shard and the gather buffer, and the token count
+    sizes the output, so every size is static only if both ints are.
+    """
+    shape_env = ShapeEnv()
+    s_val = shape_env.create_symintnode(
+        shape_env.create_symbol(size, ConstantSource("s72")), hint=size
+    )
+    with FakeTensorMode(shape_env=shape_env):
+        x_val = torch.empty(s_val, hidden)
+
+    g = fx.Graph()
+    s = g.placeholder("s72")
+    s.meta["example_value"] = s_val
+    rows = g.placeholder("floordiv")
+    rows.meta["example_value"] = s_val // tp
+    x = g.placeholder("l_hidden_states_")
+    x.meta["example_value"] = x_val
+    shard = g.call_method("narrow", (x, 0, 0, rows))
+    total = g.call_function(operator.mul, (rows, tp))
+    buf = g.call_function(torch.empty, ([total, hidden],), {"dtype": torch.float32})
+    gathered = g.call_method("copy_", (buf, g.call_method("repeat", (shard, tp, 1))))
+    g.output(g.call_method("narrow", (gathered, 0, 0, s)))
+    return fx.GraphModule(torch.nn.Module(), g)
+
+
 def _compile_single_size(graph, args, size, entry_point, tmp_path):
     """Compile `graph` for one size, through `compile` or through `load`,
     which recompiles the same way when its artifact is missing."""
@@ -1403,6 +1432,49 @@ class TestSingleSizeCompile:
         torch.testing.assert_close(out, graph(size // tp, x))
         rows = next(node for node in graph.graph.nodes if node.name == "floordiv")
         assert len(rows.users) == 2
+
+    @pytest.mark.parametrize("entry_point", ["compile", "load"])
+    def test_int_input_is_inlined_at_the_compile_size_not_the_trace_size(
+        self, monkeypatch, tmp_path, entry_point
+    ):
+        """Dynamo traces once and vLLM compiles every bucket from that graph,
+        so the value inlined is vLLM's int for this size, not the hint the
+        placeholder was traced with."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", _static_tpu_backend)
+        size, tp = 512, 8
+        graph = _sp_gather_graph(2 * size, tp)
+        rows = next(node for node in graph.graph.nodes if node.name == "floordiv")
+        assert rows.meta["example_value"].node.hint == 2 * size // tp
+        args = create_concrete_args(graph, size)
+        assert args[0] == size // tp
+        fn = _compile_single_size(graph, args, size, entry_point, tmp_path)
+
+        x = torch.randn(size, 16)
+        out = fn(size // tp, x)
+        assert out.shape == (size, 16)
+        torch.testing.assert_close(out, graph(size // tp, x))
+
+    @pytest.mark.parametrize("entry_point", ["compile", "load"])
+    def test_every_int_input_reaches_the_backend_as_its_value(
+        self, monkeypatch, tmp_path, entry_point
+    ):
+        """A piece can take the token count and a count derived from it; each
+        int input is inlined as its own value."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", _static_tpu_backend)
+        size, tp = 512, 8
+        graph = _sp_two_int_graph(size, tp)
+        args = create_concrete_args(graph, size)
+        assert (args[0], args[1]) == (size, size // tp)
+        fn = _compile_single_size(graph, args, size, entry_point, tmp_path)
+
+        x = torch.randn(size, 16)
+        out = fn(size, size // tp, x)
+        assert out.shape == (size, 16)
+        torch.testing.assert_close(out, graph(size, size // tp, x))
 
     @pytest.mark.parametrize("entry_point", ["compile", "load"])
     def test_token_count_reaches_the_backend_as_a_constant(
