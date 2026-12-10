@@ -226,4 +226,5 @@ def test_olmo35_prefix_cache_hit_matches_miss(monkeypatch, tiny_olmo35: str):
 
     assert hit.num_cached_tokens > 0
     assert miss.num_cached_tokens == 0
+    assert len(hit.outputs[0].token_ids) == MAX_TOKENS
     assert list(hit.outputs[0].token_ids) == list(miss.outputs[0].token_ids)

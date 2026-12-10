@@ -342,23 +342,33 @@ def _tpu_config_vllm_config(**overrides):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize("unified", [False, True], ids=["compact", "unified_pool"])
 def test_tpu_config_keeps_prefix_caching_only_with_the_unified_pool(
-    monkeypatch, unified
+    monkeypatch, unified, enable_prefix_caching
 ):
     """vLLM enables prefix caching by default. The compact layout (the
     default) cannot cache the KDA state, so the hook turns prefix caching off
-    instead of failing; with the unified pool it stays on."""
+    instead of failing, with a warning; with the unified pool it keeps what
+    was asked for, and never turns caching on by itself."""
     monkeypatch.setattr(
         gdn_pool_layout,
         "unified_kv_layout_enabled_for_architecture",
         lambda a: unified,
     )
+    warnings = []
+    monkeypatch.setattr(
+        config_mod.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
     vllm_config = _tpu_config_vllm_config(
-        cache_config=SimpleNamespace(enable_prefix_caching=True)
+        cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching)
     )
     config_mod.TPUOlmo35Config.verify_and_update_config(vllm_config)
-    assert vllm_config.cache_config.enable_prefix_caching is unified
+    assert vllm_config.cache_config.enable_prefix_caching is (
+        enable_prefix_caching and unified
+    )
+    turned_off = enable_prefix_caching and not unified
+    assert any("turning prefix caching off" in w for w in warnings) is turned_off
 
 
 @pytest.mark.parametrize(
