@@ -103,9 +103,12 @@ def test_shard_merged_blocks_token_order():
     pair_group = fake.group(lambda rank: [rank // size * size + d for d in range(size)])
 
     def merge(vals, pos, block_topk):
-        # Identity on DCP rank 0's lists: [size, part, k] -> [part, block_topk].
+        # Every DCP rank's lists of this rank's rows: [size, part, k] ->
+        # [part, block_topk], with the values riding along their ids.
         assert vals.shape == pos.shape == (size, part, k)
-        return pos[0, :, :block_topk]
+        assert vals.dtype == torch.float32 and pos.dtype == torch.int32
+        assert torch.equal(vals, pos.to(torch.float32) + 0.5)
+        return (pos[0] + 2 * pos[1])[:, :block_topk]
 
     def fn(rank):
         vals, pos = _lists(rank, rows, k)
@@ -121,8 +124,13 @@ def test_shard_merged_blocks_token_order():
             block_topk,
         )
 
-    # Pair p's DCP rank 0 holds the lists of p's token shard; in token order:
-    want = torch.cat([_lists(p * size, rows, k)[1] for p in range(pairs)])
+    # Pair p's DCP ranks hold the lists of p's token shard; in token order:
+    want = torch.cat(
+        [
+            _lists(p * size, rows, k)[1] + 2 * _lists(p * size + 1, rows, k)[1]
+            for p in range(pairs)
+        ]
+    )
     want = want[:tokens, :block_topk]
     for blocks in fake.run(world, fn):
         assert torch.equal(blocks, want)

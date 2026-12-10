@@ -26,7 +26,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple_gate import (
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.ops import ple_op
 
-_STREAMS, _HIDDEN, _TOKENS = 4, 128, 5
+# Hidden spans one full reduction block (all four lanes) plus a partial
+# second; tokens span one full token tile plus a partial tail.
+_STREAMS, _HIDDEN, _TOKENS = 4, 640, 13
 
 
 def _operands(seed=0):
