@@ -1306,6 +1306,55 @@ class TestTPURaidenConnectorScheduler:
         unmarked = {k: v for k, v in params.items() if k != "do_remote_prefill"}
         assert _decode_request_state(unmarked).remote_prefill_cached_tokens is None
 
+    def test_rejected_request_notice_releases_producer_registration(self):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16, pcp_size=1)
+        consumer = _make_raiden_scheduler(block_size=16)
+        finished = SimpleNamespace(
+            request_id="rejected-source",
+            num_prompt_tokens=33,
+            num_computed_tokens=33,
+            kv_transfer_params=None,
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+        ):
+            _, params = producer.request_finished(finished, [100, 101, 102])
+        # What vLLM's notify_kv_transfer_request_rejected submits: a one-token
+        # stand-in carrying the client's params, aborted as soon as it is added.
+        notice = SimpleNamespace(
+            request_id="rejected",
+            num_prompt_tokens=1,
+            num_computed_tokens=0,
+            kv_transfer_params=dict(params),
+            status=RequestStatus.FINISHED_ABORTED,
+            abort_immediately=True,
+        )
+        connector = TPURaidenConnector.__new__(TPURaidenConnector)
+        connector.connector_scheduler = consumer
+        connector._stage3_transfer_groups = [SimpleNamespace(cache_group_index=0)]
+        connector._stage3_mamba_group_indices = []
+        connector._stage3_fa_group_index = 0
+
+        with patch(f"{_MOD}.logger") as log:
+            consumer.on_new_request(notice)
+            # vLLM hands over one empty block list per KV cache group.
+            assert connector.request_finished_all_groups(notice, ([],)) == (
+                False,
+                None,
+            )
+
+        release = consumer.reqs_to_load["rejected"]
+        assert release.release_only
+        assert release.source_req_id == params["req_id"]
+        assert release.uuid == params["uuid"]
+        log.warning.assert_not_called()
+
     def test_raiden_connector_keeps_remote_prefill_loads_out_of_async_queue(self):
         connector = TPURaidenConnector.__new__(TPURaidenConnector)
         req = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
