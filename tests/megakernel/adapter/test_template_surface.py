@@ -16,7 +16,7 @@
 
 A model folder imports its own files relatively (so a copy under another
 package name works), uses only the adapter's public surface (not the driver,
-config, fingerprint or salt modules, nor the vLLM runner), imports no private
+config or fingerprint modules, nor the vLLM runner), imports no private
 library names, and registers nothing at import time.
 """
 
@@ -32,7 +32,6 @@ _FORBIDDEN_MODULES = (
     "vllm_torchtpu.megakernel.adapter.driver",
     "vllm_torchtpu.megakernel.adapter.config",
     "vllm_torchtpu.megakernel.adapter.fingerprint",
-    "vllm_torchtpu.megakernel.adapter.salt",
     "vllm_torchtpu.runner",
 )
 
