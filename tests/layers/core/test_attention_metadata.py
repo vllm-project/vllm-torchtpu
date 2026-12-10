@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import random
 import tracemalloc
+import weakref
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -25,6 +27,7 @@ import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.layers.core.attention_metadata import (
+    _BLOCK_TABLE_UPLOAD_CACHE_MAX,
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
@@ -1079,6 +1082,101 @@ class TestBlockTableUploadReuse:
                 runner.input_batch.block_table[gid].get_cpu_tensor()[0, -1] = 900 + gid
             assert walk_round() == first_chunk + [0, 0] * (num_chunks - 1)
             assert walk_round() == [0] * len(walks)
+
+    def test_same_size_group_subsets_keep_their_own_upload(self, h2d_uploads):
+        """Targeted walks over two groups of the same width pack buffers of the
+        same size, so only their groups tell their layouts apart. Alternating,
+        each keeps its own upload instead of replacing the other's, and each
+        stages its own group's rows."""
+        groups = [(False, 9, 128), (True, 9, 128), (False, 9, 128)]
+        reused = self._runner(groups)
+        fresh = self._runner(groups)
+        trace = _DecodeTrace(groups, num_reqs=8, seed=29)
+        trace.write(reused)
+        trace.write(fresh)
+
+        def walk(gids):
+            ctx = trace.ctx(8)
+            uploads = self._walk(reused, ctx, 8, h2d_uploads, gids=gids)
+            fresh._block_table_uploads.clear()
+            want = trace.ctx(8)
+            self._walk(fresh, want, 8, h2d_uploads, gids=gids)
+            assert ctx.staged_block_tables.keys() == gids
+            for gid, table in want.staged_block_tables.items():
+                assert torch.equal(ctx.staged_block_tables[gid], table), gid
+            return uploads
+
+        assert [walk({0}), walk({2})] == [1, 1]
+        for _ in range(3):
+            assert [walk({0}), walk({2})] == [0, 0]
+        assert len(reused._block_table_uploads) == 2
+        # Same size, different rows: neither upload could serve the other.
+        first, second = (kept for kept, _ in reused._block_table_uploads.values())
+        assert first.shape == second.shape and (first != second).any()
+
+    def test_full_cache_evicts_the_least_recently_used_layout(self, h2d_uploads):
+        """More walk layouts than `_BLOCK_TABLE_UPLOAD_CACHE_MAX` (chunks of two
+        requests, each walked in full and for group 2 only) keep the cache at
+        the cap. A full cache evicts the layout that went unused the longest
+        and lets go of its staged table and its copy of the buffer, so that
+        layout uploads again when it comes back, while a layout reused since it
+        was cached stays. A layout whose rows changed replaces its own entry
+        and evicts nothing."""
+        cache_max = _BLOCK_TABLE_UPLOAD_CACHE_MAX
+        groups = [(False, 9, 128), (True, 9, 128), (False, 5, 128)]
+        reused = self._runner(groups)
+        fresh = self._runner(groups)
+        trace = _DecodeTrace(groups, num_reqs=2 * cache_max, seed=23)
+        trace.write(reused)
+        trace.write(fresh)
+        layouts = [
+            (start, gids)
+            for start in range(0, 2 * cache_max, 2)
+            for gids in (None, {2})
+        ]
+        cache = reused._block_table_uploads
+
+        def walk(i):
+            """Walk layout `i`, check what it stages against a fresh upload, and
+            return its upload count (0 or 1)."""
+            start, gids = layouts[i]
+            ctx = self._chunk_ctx(trace, start, 2, 8)
+            uploads = self._walk(reused, ctx, 8, h2d_uploads, gids=gids)
+            fresh._block_table_uploads.clear()
+            want = self._chunk_ctx(trace, start, 2, 8)
+            self._walk(fresh, want, 8, h2d_uploads, gids=gids)
+            assert ctx.staged_block_tables.keys() == want.staged_block_tables.keys()
+            for gid, table in want.staged_block_tables.items():
+                assert torch.equal(ctx.staged_block_tables[gid], table), (i, gid)
+            assert len(cache) <= cache_max
+            return uploads
+
+        assert [walk(i) for i in range(cache_max)] == [1] * cache_max
+
+        # Request 2 gets a new block in group 0, which only the full walk of its
+        # chunk (layout 2) packs. That layout uploads again into its own entry:
+        # the cache stays full, and the other layouts still reuse theirs.
+        for runner in (reused, fresh):
+            runner.input_batch.block_table[0].get_cpu_tensor()[2, -1] = 900
+        assert walk(2) == 1
+        assert len(cache) == cache_max
+        assert [walk(3), walk(0)] == [0, 0]
+
+        # Layout 1 has now gone unused the longest. A new layout evicts it, and
+        # nothing holds its staged table or its copy of the buffer any more.
+        kept, staged = next(iter(cache.values()))
+        refs = [weakref.ref(kept), weakref.ref(staged)]
+        del kept, staged
+        assert walk(cache_max) == 1
+        assert len(cache) == cache_max
+        gc.collect()
+        assert [ref() is None for ref in refs] == [True, True]
+
+        # Every layout still cached reuses its upload, layout 0 included (it was
+        # cached first, but reused since), and layout 1 uploads again.
+        assert [walk(i) for i in range(cache_max + 1) if i != 1] == [0] * cache_max
+        assert walk(1) == 1
+        assert len(cache) == cache_max
 
     def test_reused_walk_makes_no_byte_copy(self, h2d_uploads):
         """A walk whose packed buffer repeats compares it with the kept copy
