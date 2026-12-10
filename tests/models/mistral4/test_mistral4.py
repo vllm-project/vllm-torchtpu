@@ -18,7 +18,6 @@ TP8 + EP8 plan, on CPU."""
 
 import copy
 import json
-import math
 from pathlib import Path
 
 import pytest
@@ -106,17 +105,16 @@ def test_released_params_map_to_mistral_large_3(config):
 
 
 def test_released_yarn_parameters(config):
-    """YaRN over 8192 with factor 128 and no cos/sin scaling (`apply_scale:
-    false`); DeepseekV2 attention then scales the softmax by mscale**2."""
+    """YaRN over 8192 with factor 128 and no magnitude correction (`apply_scale:
+    false` -> `attention_factor` 1.0), so DeepseekV2 attention selects
+    `deepseek_llama_scaling` and keeps the softmax scale at qk_head_dim**-0.5
+    rather than multiplying it by YaRN's mscale**2."""
     rope = config.text_config.rope_parameters
     assert rope["rope_type"] == "yarn"
     assert rope["factor"] == 128.0 and rope["rope_theta"] == 10000.0
     assert rope["original_max_position_embeddings"] == 8192
     assert (rope["beta_fast"], rope["beta_slow"]) == (32.0, 1.0)
     assert rope["attention_factor"] == 1.0
-    assert rope["mscale_all_dim"] == 1
-    softmax_mscale = 0.1 * rope["mscale_all_dim"] * math.log(rope["factor"]) + 1.0
-    assert softmax_mscale**2 == pytest.approx(2.2058, abs=1e-4)
 
 
 def _native_text_names(layer: int, experts: int) -> list[str]:
