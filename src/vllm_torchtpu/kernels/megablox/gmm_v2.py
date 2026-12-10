@@ -390,15 +390,35 @@ def _tiles_widen_packed_scale(cfgs: "GmmConfigs") -> bool:
     A word holds columns n and n + size_n / 2, so a fused gate/up tile gets
     its gate and up columns from the same words. An unfused tile would need
     a lane concat of both halves, which costs more per grid step than the
-    one unpack pass. The roll / chunk / pipe bodies slice the f32 scale ref
-    by column.
+    one unpack pass, except on prefill fp8 x fp8 tiles that span every
+    column (_widens_whole_row_scale). The roll / chunk / pipe bodies slice
+    the f32 scale ref by column.
     """
     # Only the NVFP4 requant writes bf16 pairs; no other scale is int32.
     assert cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn, cfgs.rhs_cfgs
+    if _widens_whole_row_scale(cfgs):
+        return True
     return cfgs.fuse_act is not None and _k1_body_mode(cfgs) in (
         None,
         "single",
         "hoist",
+    )
+
+
+def _widens_whole_row_scale(cfgs: "GmmConfigs") -> bool:
+    """Whether an unfused tile widens its bf16-pair scale block itself.
+
+    A prefill fp8 x fp8 tile that spans every column holds both halves of
+    each word, so each grid step widens them into two lane-aligned column
+    ranges instead of a separate unpack pass that writes and re-reads f32
+    scales of twice the size.
+    """
+    buckets = cfgs.tiles.bucket_sizes
+    return (
+        cfgs.fuse_act is None
+        and cfgs.tiles.tile_n == cfgs.dims.size_n
+        and bool(buckets)
+        and all(cfgs.uses_fp8_w8a8(b) for b in buckets)
     )
 
 
@@ -582,8 +602,11 @@ def generate_block_specs(
             index_map.rhs_bias_index_map,
         )
     if cfgs.rhs_cfgs.has_scale:
+        scale_cols = cfgs.tiles.tile_n
+        if cfgs.rhs_cfgs.packed_scale and cfgs.fuse_act is None:
+            scale_cols //= 2  # bf16-pair words, one per column pair
         rhs_scale_block_spec = pl.BlockSpec(
-            (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
+            (None, cfgs.num_quant_blocks_per_tile_k, 1, scale_cols),
             index_map.rhs_scale_index_map,
             pipeline_mode=_scale_buffering(cfgs.tiles.tile_m),
         )
@@ -645,7 +668,10 @@ def inner_kernel(
     """
 
     if scale_buf_ref is not None and cfgs.rhs_cfgs.packed_scale:
-        scale_buf_ref[...] = tiled_rhs_ref.get_scale()
+        scale = tiled_rhs_ref.get_scale()
+        if scale_pairs.is_packed(scale):  # an unfused whole-row tile
+            scale = scale_pairs.unpack(scale)
+        scale_buf_ref[...] = scale
         tiled_rhs_ref = WidenedScaleRef(tiled_rhs_ref, scale_buf_ref)
 
     gm_id = pl.program_id(1)
@@ -1629,7 +1655,11 @@ def run_gmm_pipeline(
         # buffer holds the widened scales and/or the fp8 x fp8 requant ratios
         # (without it, requantize_fp8_colscale broadcasts the ratio value).
         assert rhs_weight_window is None
-        assert cfgs.fuse_act is not None or not cfgs.rhs_cfgs.packed_scale
+        assert (
+            cfgs.fuse_act is not None
+            or not cfgs.rhs_cfgs.packed_scale
+            or _widens_whole_row_scale(cfgs)
+        )
         rhs_tile_n = cfgs.tiles.tile_n * (2 if cfgs.fuse_act is not None else 1)
 
         def with_scale_buf(scale_buf_ref):

@@ -258,6 +258,21 @@ def test_key_on_overrides_k1_chunk_modes(tpu7x, mode):
     assert G._k1_body_mode(_call(2048, True)) == off
 
 
+@pytest.mark.parametrize(
+    "w8a8,size_m,widens",
+    [(True, 8192, True), (True, 2048, False), (False, 8192, False)],
+)
+def test_down_widens_packed_scale_on_prefill_tiles(tpu7x, w8a8, size_m, widens):
+    # The unfused (down) call widens its own bf16-pair scales only on prefill
+    # fp8 x fp8 tiles spanning every column; elsewhere gmm_v2 unpacks first.
+    if w8a8:
+        tpu7x.setenv(ENV, "1")
+    cfgs = _call(size_m, gate_up=False)
+    rhs = dataclasses.replace(cfgs.rhs_cfgs, packed_scale=True)
+    packed = dataclasses.replace(cfgs, rhs_cfgs=rhs)
+    assert G._tiles_widen_packed_scale(packed) is widens
+
+
 # --- lowering (tpu7x, no device) -----------------------------------------
 
 
@@ -307,3 +322,32 @@ def test_lowering_tpu7x(monkeypatch, fuse_act):
     f8 = r"vector<[0-9x]+xf8E4M3FN>"
     fp8_mm = re.compile(rf"tpu\.matmul.*\({f8}, {f8}")
     assert fp8_mm.search(pre_on) and not fp8_mm.search(pre_off)
+
+
+@pytest.mark.parametrize("size_m,unpack_pass", [(4096, False), (512, True)])
+def test_lowering_packed_down_scales(monkeypatch, size_m, unpack_pass):
+    # Prefill: the down call reads the bf16-pair words itself, with no
+    # separate unpack kernel; decode-sized calls keep the unpack pass.
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    for name in (G._PREFILL_TILES_ENV, G._DECODE_W13_ENV, G._K1_BODY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(ENV, "1")
+    G._tile_env.cache_clear()
+    G._k1_body_env.cache_clear()
+    k, n, e = 1024, 1024, 4
+    args = (
+        jax.ShapeDtypeStruct((size_m, k), jnp.bfloat16),
+        jax.ShapeDtypeStruct((e, k, n), F4),
+        jax.ShapeDtypeStruct((e,), jnp.int32),
+        jax.ShapeDtypeStruct((e, k // 128, 1, n // 2), jnp.int32),
+    )
+
+    def f(lhs, w, gs, s):
+        return G.gmm_v2(lhs, w, gs, rhs_scale=s, rhs_quant_dtype=F4)
+
+    jax.clear_caches()
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    with use_abstract_mesh(mesh):
+        txt = jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+    assert ("unpack_bf16_scale_pairs" in txt) is unpack_pass
