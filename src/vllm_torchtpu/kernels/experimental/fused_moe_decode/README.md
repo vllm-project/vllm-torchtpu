@@ -125,9 +125,18 @@ arms only with TP attention (DP 1).
   active mask, shared-gate dot and broadcast) is a chain of small ops ahead of
   the kernel. `fold=True` takes the router's top-k weights and ids and the
   gate weight `[1, H]` as they are and builds the same values in the kernel,
-  the gate with the same MXU dot; the output is bitwise the unfolded call's.
+  the gate with an MXU dot; the output is the unfolded call's, bitwise when
+  ungated (the gated call's gate can differ from XLA's dot in its last bit).
   `rank` then holds `(mesh index, first expert)`, read with
   `expert_start="rank"`. The serving adapter always folds.
+- **Router in the kernel.** `fused_moe_decode_from_logits` takes the router
+  logits instead of the top-k routes and runs the softmax, the top-k (ties to
+  the lowest id) and the renormalization in the kernel too. With BF16 logits
+  the top-k runs on them with one cross-lane max per route (each logit and
+  its expert id packed into one f32 key), so the experts picked are the XLA
+  router's; a route weight can differ in its last bit. A row of
+  NaN logits (a padded row) routes nowhere. The adapter uses it for layers
+  that route with a plain softmax and the rowmax top-k (Qwen3.5).
 - **Weight ring.** Each active expert's `w1/w2` slices stream from HBM through
   a ring of VMEM slots. Ring depth is between 3 and 6, picked by VMEM size. The
   ring is primed while the shared expert computes. Expert `j+1`'s first matmul
