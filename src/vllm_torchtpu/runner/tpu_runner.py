@@ -7901,16 +7901,14 @@ class TPUModelRunner(GPUModelRunner):
         pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
-            # changes; dtypes mirror get_spec_decode_metadata so the graph is
-            # byte-identical.
+            # changes; dtypes mirror a served verify step's so the graph is
+            # byte-identical: the logits in the dtype the samplers see
+            # (_dummy_logits), the rest as get_spec_decode_metadata has them.
             token_inputs: tuple[torch.Tensor, ...] = ()
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     token_inputs = (
-                        torch.zeros(
-                            (num_tokens, self.vocab_size),
-                            dtype=self._hidden_states_dtype,
-                        ).to(self.device),
+                        self._dummy_logits(num_tokens),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
@@ -7963,9 +7961,11 @@ class TPUModelRunner(GPUModelRunner):
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
+                # In the logits' dtype, as _build_padded_sampling_params
+                # stages a step's temperatures.
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
+                    dtype=dummy_logits.dtype,
                 ).to(self.device)
                 warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
                     self.device

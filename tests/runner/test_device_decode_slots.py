@@ -431,6 +431,20 @@ class Float32LogitsModel:
         return (hidden_states @ self.lm_head).float()
 
 
+class DtypeRecordingVerifier:
+    """A rejection sampler that records the dtype of the target logits it
+    verifies on and of its temperatures (None on the greedy path)."""
+
+    synthetic_mode = False
+
+    def __init__(self):
+        self.seen = set()
+
+    def __call__(self, *, draft_token_ids, target_logits, temperatures=None, **_):
+        self.seen.add((target_logits.dtype, getattr(temperatures, "dtype", None)))
+        return draft_token_ids
+
+
 @pytest.mark.parametrize("temperature", [0.7, 1.3, 0.8])
 def test_slot_temperature_follows_the_logits_dtype_the_warmup_records(
     monkeypatch, temperature
@@ -468,11 +482,12 @@ def test_slot_temperature_follows_the_logits_dtype_the_warmup_records(
 def test_sampling_warmups_compile_for_the_logits_dtype_the_warmup_records(
     monkeypatch,
 ):
-    """The sampler programs warm after compute_selected_logits, on
-    `_dummy_logits`. With float32 logits from bfloat16 hidden states their
-    dummy logits and temperatures are float32, the dtypes of a served step's
-    logits and of the temperatures `_build_padded_sampling_params` stages,
-    so the first step finds the programs the warmup compiled."""
+    """The sampler programs, the rejection sampler's included, warm after
+    compute_selected_logits, on `_dummy_logits`. With float32 logits from
+    bfloat16 hidden states their dummy logits and temperatures are float32,
+    the dtypes of a served step's logits and of the temperatures
+    `_build_padded_sampling_params` stages, so the first step finds the
+    programs the warmup compiled."""
     runner = make_runner(monkeypatch, hidden_dtype=torch.bfloat16, logits_dtype=None)
     # Before the warmup records a dtype: the hidden states' dtype.
     assert runner._dummy_logits(8).dtype == torch.bfloat16
@@ -505,6 +520,25 @@ def test_sampling_warmups_compile_for_the_logits_dtype_the_warmup_records(
     runner._precompile_gather_logprobs()
     assert warmed == {served}
     assert gathered == {logits.dtype}
+
+    # A spec-decode verify step gathers its bonus and target rows from the
+    # step's logits, then verifies on the target rows; a sampled step also
+    # passes the temperatures `_build_padded_sampling_params` stages.
+    monkeypatch.setattr(TPUModelRunner, "_is_async_drafter", True)
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
+    runner._greedy_head_owner = None
+    gathered.clear()
+
+    def bonus_and_target(dummy_logits, bonus_logits_indices, target_logits_indices):
+        gathered.add(dummy_logits.dtype)
+        return bonus_logits_indices.long(), dummy_logits[target_logits_indices]
+
+    runner.spec_bonus_and_target_logits = bonus_and_target
+    runner.spec_gather_bonus_and_target_logits = bonus_and_target
+    runner.rejection_sampler = verifier = DtypeRecordingVerifier()
+    runner._precompile_rejection_sampler()
+    assert gathered == {logits.dtype}
+    assert verifier.seen == {(logits.dtype, None), served}
 
 
 def test_a_new_slot_needs_the_recorded_logits_dtype(monkeypatch):
