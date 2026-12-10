@@ -52,7 +52,7 @@ from vllm_torchtpu.models.minimax_m3.ops.msa import (
 )
 from vllm_torchtpu.models.minimax_m3 import norm_hoist
 from vllm_torchtpu.models.minimax_m3.ops.qk_norm_rope import get_qk_norm_rope_op
-from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
+from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod, NormedRows
 
 logger = init_logger(__name__)
 
@@ -581,6 +581,9 @@ class MiniMaxM3SparseAttention(nn.Module):
     ) -> torch.Tensor:
         """qkv_proj of ``hidden_states``; ``cols`` (e4m3 rows only,
         `_kv_first`) computes only those output columns."""
+        if isinstance(hidden_states, NormedRows):
+            method = self.qkv_proj.quant_method
+            return method.apply_normed_rows(self.qkv_proj, hidden_states)
         if isinstance(hidden_states, tuple):
             qm = self.qkv_proj.quant_method
             if not isinstance(qm, MiniMaxM3Mxfp8LinearMethod):
