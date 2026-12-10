@@ -639,6 +639,34 @@ def test_bind_attaches_the_drafter_to_a_serving_program(
     assert _attached(drv.program.events) == []
 
 
+mk_stock_plugin = toy_plugin.mk_stock_plugin
+
+
+def test_stock_plugin_serves_the_stock_models_output(
+    mk_stock_plugin: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stock plugin (the TPU serving test's) binds, and its steps return
+    what the runner's model returns for the step's inputs."""
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+    calls: list[dict[str, Any]] = []
+    h = torch.ones(3, 2)
+
+    def model(**kw: Any) -> Any:
+        calls.append(kw)
+        return h
+
+    runner = testing.fake_runner(megakernel={"plugin": mk_stock_plugin}, model=model)
+    drv = _created(runner)
+    drv.bind_and_warmup(runner)
+    assert runner._megakernel is drv
+    ids = torch.zeros((3,), dtype=torch.int32)
+    pos = torch.arange(3, dtype=torch.int32)
+    assert drv.try_forward(runner, StepContext(ids, pos)) == (True, h)
+    assert calls == [dict(input_ids=ids, positions=pos, inputs_embeds=None)]
+    assert drv.program.forwards == 1
+
+
 def test_hbm_reserve_bytes_is_what_the_program_reports(
     toy: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
