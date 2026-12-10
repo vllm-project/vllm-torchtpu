@@ -913,6 +913,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS": env_bool(
         "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS"
     ),
+    "VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED", False
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN": env_bool(
         "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN"
     ),

@@ -887,6 +887,7 @@ def _walk_kernel(
     ring_refs=None,
     subgroups: int = 0,
     cw_refs=None,
+    token_packed: bool = False,
 ):
     # walk_ring (q38 PSTEP-WALKRING R4XB, gathered walk only; default 0 = off): the
     # R-slot cross-block tile ring (see
@@ -1487,6 +1488,13 @@ def _walk_kernel(
                 ).wait()
 
     def split_kv(kv_ref, keep=None):
+        if token_packed:
+            packed = kv_ref.bitcast(jnp.uint32).reshape(-1, head_dim)
+            vectors = [
+                pltpu.bitcast(utils.strided_load(packed, a, kv_tile, 4), kv_ref.dtype)
+                for a in range(4)
+            ]
+            return [(vectors[0], vectors[1]), (vectors[2], vectors[3])]
         cache_words = kv_ref.bitcast(jnp.uint32).reshape(-1, head_dim)
         pairs = []
         head_axes = kv_ref.shape[1]
@@ -1529,7 +1537,9 @@ def _walk_kernel(
             vis_ref[...] = visible.astype(jnp.bfloat16).reshape(
                 nsub, subgroups, kv_tile
             )
-        key_values = list(split_kv(kv_ref, keep=written)[:kv_heads])
+        key_values = list(
+            split_kv(kv_ref, keep=None if token_packed else written)[:kv_heads]
+        )
         ninf16 = jnp.asarray(-jnp.inf, jnp.bfloat16)
         code = table_ref[block * gathered_cap_tiles + tile]
         touched = code & 15
@@ -1624,7 +1634,9 @@ def _walk_kernel(
         # lse guard cannot see it. lean_tile therefore zeroes the packed words of
         # unwritten ranks (K and V; the keys there
         # are never visible), the same products as the served select on any pool.
-        lean_keep = written if (bf16_softmax and lean_tile) else None
+        lean_keep = (
+            written if (bf16_softmax and lean_tile and not token_packed) else None
+        )
         for key, value in split_kv(kv_ref, keep=lean_keep)[:kv_heads]:
             if bf16_softmax:
                 # WALK-FOS: lean_tile feeds the FP8 words to the MXU without the decode
@@ -2653,6 +2665,7 @@ def union_walk_kernel(
     walk_ring=0,
     subgroups=0,
     subgroup_touch=None,
+    token_packed=False,
 ):
     """The walking kernel alone, on a precomputed ``union_bits_plan`` (ungated bf16
     output).
@@ -2859,6 +2872,10 @@ def union_walk_kernel(
             "with bf16_softmax, fos=2, lean_tile and line_matmul (no walk_pipe / "
             "row_strips / remat_max), S a multiple of 16 splitting the group into 2 "
             "or 4, and touch codes [ngroups, cap_tiles]"
+        )
+    if token_packed and (gathered is None or walk_pipe):
+        raise ValueError(
+            "token_packed (PREFQSA2) needs the gathered walk without walk_pipe"
         )
     in_place = bool(group_offset) or bits is None
     tokens, query_heads, head_dim = query.shape
@@ -3129,6 +3146,7 @@ def union_walk_kernel(
                 **({"flat_out": True} if flat_out else {}),
                 **({"walk_ring": int(walk_ring)} if walk_ring else {}),
                 **({"subgroups": int(subgroups)} if subgroups else {}),
+                **({"token_packed": True} if token_packed else {}),
             ),
             len(alias_args),
         ),
@@ -3345,7 +3363,8 @@ def union_walk_kernel(
         + ("_rm" if remat_max else "")
         + ("_lse" if emit_lse else "")
         + (f"_ring{int(walk_ring)}" if walk_ring else "")
-        + (f"_cw{int(subgroups)}" if subgroups else ""),
+        + (f"_cw{int(subgroups)}" if subgroups else "")
+        + ("_tp" if token_packed else ""),
     )(
         tiles,
         usize.astype(jnp.int32),
@@ -3876,6 +3895,7 @@ def union_walk_prefill(
     remat_max=False,
     walk_ring=0,
     subgroups=0,
+    token_packed=False,
 ):
     """D2 union-walk attention for a packed prefill step; ``(gated bf16 output,
     cache)``.
@@ -4150,6 +4170,19 @@ def union_walk_prefill(
             "sub-groups of a multiple of 16 rows and needs the gathered listed "
             "in-place lean walk with bf16_softmax, fos=2 and lean_tile"
         )
+    if token_packed and (not compact_reqs or not gathered or walk_pipe):
+        raise ValueError(
+            "token_packed (PREFQSA2) needs compact_reqs and the gathered walk "
+            "without walk_pipe"
+        )
+    if token_packed:
+        _engagement_log(
+            "q38 PREFQSA2 token-packed compact pool traced for %d-row steps "
+            "(group %d, KV tile %d)",
+            int(tokens),
+            int(group),
+            int(kv_tile),
+        )
     if subgroups:
         _engagement_log(
             "q38 PREFQSA2 class walk: %d sub-groups of %d rows traced for %d-row "
@@ -4317,7 +4350,22 @@ def union_walk_prefill(
             compact_pre = (
                 *compact_pre,
                 compact_copy(
-                    cache, compact_pre[0], compact_pre[1], method=compact_copy_method
+                    cache,
+                    compact_pre[0],
+                    compact_pre[1],
+                    method=compact_copy_method,
+                    valid=(
+                        compact_valid(
+                            aligned_lengths,
+                            starts if max_tokens is None else offsets,
+                            compact_pre[0],
+                            reqs=int(compact_reqs),
+                            width=aligned_table.shape[1],
+                            tokens_per_entry=page_size,
+                        )
+                        if token_packed
+                        else None
+                    ),
                 ),
             )
             qsa_qchain.log_engaged(
@@ -4597,7 +4645,22 @@ def union_walk_prefill(
                 _COMPACT_RAN.append(int(tokens))  # trace-time record (tests)
                 if compact_pre is None:
                     pool_c = compact_copy(
-                        cache, pairs, count, method=compact_copy_method
+                        cache,
+                        pairs,
+                        count,
+                        method=compact_copy_method,
+                        valid=(
+                            compact_valid(
+                                aligned_lengths,
+                                starts if max_tokens is None else offsets,
+                                pairs,
+                                reqs=int(compact_reqs),
+                                width=aligned_table.shape[1],
+                                tokens_per_entry=page_size,
+                            )
+                            if token_packed
+                            else None
+                        ),
                     )
                 else:
                     pool_c = compact_pre[4]
@@ -4631,6 +4694,7 @@ def union_walk_prefill(
                     **qa1,
                     **flat_kw,
                     **sg,
+                    **({"token_packed": True} if token_packed else {}),
                 )
 
             def listed_branch():
@@ -5010,7 +5074,150 @@ def _compact_copy_pipe_kernel(pairs_ref, count_ref, page_ref, out_ref):
     ]  # 32-bit words: no FP8 value semantics
 
 
-def compact_copy(pool, pairs, count, *, inflight=8, method="vmem"):
+_PACK_ROWS = 128
+_PACK_ORDER = (0, 1, 2, 3)
+
+
+def _compact_copy_packed_kernel(
+    pairs_ref,
+    count_ref,
+    valid_ref,
+    pool_hbm,
+    out_hbm,
+    inbuf,
+    outbuf,
+    load_sem,
+    store_sem,
+    *,
+    page_size,
+    dim,
+):
+    """Whole pages staged through VMEM: load page i + 1 and store page i - 1
+    while page i is token-packed."""
+    count = count_ref[0]
+    lanes = 128
+    folds = dim // lanes
+
+    def load(i, slot):
+        return pltpu.make_async_copy(
+            pool_hbm.at[pairs_ref[i, 0]], inbuf.at[slot], load_sem.at[slot]
+        )
+
+    def store(i, slot):
+        return pltpu.make_async_copy(
+            outbuf.at[slot], out_hbm.at[pairs_ref[i, 1]], store_sem.at[slot]
+        )
+
+    def transform(i, slot):
+        src = inbuf.at[slot].bitcast(jnp.uint32).reshape(page_size, dim)
+        dst = outbuf.at[slot].bitcast(jnp.uint32).reshape(page_size * folds, lanes)
+        valid = valid_ref[i]
+        groups = _PACK_ROWS // 4
+
+        def chunk(c, carry):
+            base = c * _PACK_ROWS
+            g = lax.broadcasted_iota(jnp.int32, (groups, dim), 0)
+            x = [
+                jnp.where(
+                    base + 4 * g + j < valid,
+                    utils.strided_load(src, base + j, _PACK_ROWS, 4),
+                    0,
+                )
+                for j in range(4)
+            ]
+            for a in range(4):
+                y = None
+                for j in range(4):
+                    byte = lax.shift_right_logical(
+                        x[_PACK_ORDER[j]], jnp.uint32(8 * a)
+                    ) & jnp.uint32(255)
+                    byte = lax.shift_left(byte, jnp.uint32(8 * j))
+                    y = byte if y is None else y | byte
+                for f in range(folds):
+                    dst[pl.ds((base + a) * folds + f, groups, 4 * folds)] = y[
+                        :, f * lanes : (f + 1) * lanes
+                    ]
+            return carry
+
+        lax.fori_loop(0, page_size // _PACK_ROWS, chunk, None)
+
+    @pl.when(count > 0)
+    def _():
+        load(0, 0).start()
+
+    def step(i, carry):
+        slot = i % 2
+
+        @pl.when(i + 1 < count)
+        def _():
+            load(i + 1, 1 - slot).start()
+
+        load(i, slot).wait()
+
+        @pl.when(i >= 2)
+        def _():
+            store(i - 2, slot).wait()
+
+        transform(i, slot)
+        store(i, slot).start()
+        return carry
+
+    lax.fori_loop(0, count, step, None)
+
+    @pl.when(count >= 2)
+    def _():
+        store(count - 2, count % 2).wait()
+
+    @pl.when(count >= 1)
+    def _():
+        store(count - 1, (count - 1) % 2).wait()
+
+
+def compact_copy_packed_xla(pool, pairs, count, valid):
+    """The token-packed compact pool by XLA ops: ``_compact_copy_packed_kernel``'s
+    bytes (reference used off TPU where interpret mode cannot store through a
+    32-bit bitcast view of an FP8 buffer)."""
+    _, page_size, head_axis, packing, dim = pool.shape
+    slots = pairs.shape[0]
+    tok = jnp.arange(page_size, dtype=jnp.int32)[None, :, None, None, None]
+    live = (jnp.arange(slots) < count)[:, None, None, None, None] & (
+        tok < valid.astype(jnp.int32)[:, None, None, None, None]
+    )
+    raw = jnp.where(
+        live, lax.bitcast_convert_type(pool[pairs[:, 0]], jnp.uint8), jnp.uint8(0)
+    )
+    raw = raw.reshape(slots, page_size // 4, 4, packing, dim)[:, :, list(_PACK_ORDER)]
+    packed = raw.transpose(0, 1, 3, 2, 4).reshape(
+        slots, page_size, head_axis, packing, dim
+    )
+    return (
+        jnp.zeros((slots, page_size, head_axis, packing, dim), pool.dtype)
+        .at[pairs[:, 1]]
+        .set(lax.bitcast_convert_type(packed, pool.dtype), unique_indices=True)
+    )
+
+
+def compact_valid(aligned_lengths, bounds, pairs, *, reqs, width, tokens_per_entry):
+    """int32[pairs]: per compact copy, the tokens of its page below its
+    request's longest row (0..tokens_per_entry)."""
+    rows = aligned_lengths.shape[0]
+    row_req = jnp.searchsorted(bounds[1:], jnp.arange(rows), side="right").astype(
+        jnp.int32
+    )
+    capped = jnp.where(row_req < reqs, row_req, reqs)
+    longest = jax.ops.segment_max(
+        aligned_lengths.astype(jnp.int32), capped, num_segments=reqs + 1
+    )[:reqs]
+    dst = pairs[:, 1].astype(jnp.int32)
+    req = jnp.minimum(dst // width, reqs - 1)
+    return jnp.clip(
+        jnp.maximum(longest[req], 0) - (dst % width) * tokens_per_entry,
+        0,
+        tokens_per_entry,
+    ).astype(jnp.int32)
+
+
+def compact_copy(pool, pairs, count, *, inflight=8, method="vmem", valid=None):
     """The compact pool: ``pool[pairs[i, 0]]`` copied to page ``pairs[i, 1]`` for
     the first ``count`` pairs; other
     pages are left unwritten (the list never points at them). Every method moves
@@ -5036,6 +5243,42 @@ def compact_copy(pool, pairs, count, *, inflight=8, method="vmem"):
     )
     page_bytes = page_size * head_axis * packing * dim * jnp.dtype(pool.dtype).itemsize
     operands = (pairs.astype(jnp.int32), count.reshape(1).astype(jnp.int32), pool)
+    if valid is not None:
+        if (
+            head_axis != 1
+            or packing != 4
+            or jnp.dtype(pool.dtype).itemsize != 1
+            or page_size % _PACK_ROWS
+            or dim % 128
+        ):
+            raise ValueError(
+                "the token-packed copy needs an FP8 pool of [pages, rows, 1, 4, D] "
+                "with whole 128-row steps"
+            )
+        if jax.default_backend() != "tpu":
+            return compact_copy_packed_xla(pool, pairs, count, valid)
+        return pl.pallas_call(
+            functools.partial(
+                _compact_copy_packed_kernel, page_size=page_size, dim=dim
+            ),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=3,
+                grid=(1,),
+                in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                scratch_shapes=[
+                    pltpu.VMEM((2, page_size, head_axis, packing, dim), pool.dtype),
+                    pltpu.VMEM((2, page_size, head_axis, packing, dim), pool.dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ],
+            ),
+            out_shape=out_shape,
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=int(4 * page_bytes + (16 << 20))
+            ),
+            name="qsa_union_compact_pool_packed",
+        )(operands[0], operands[1], valid.astype(jnp.int32), pool)
     if method == "dma":
         return pl.pallas_call(
             functools.partial(_compact_copy_kernel, inflight=int(inflight)),
@@ -5197,6 +5440,7 @@ def _gathered_chunks(
     subgroup_touch=None,
     relist=None,
     served_vlengths=None,
+    token_packed=False,
 ):
     """``union_walk_prefill(gathered=...)``: per chunk of whole query groups, gather
     the chunk's union tiles from
@@ -5237,6 +5481,8 @@ def _gathered_chunks(
     # (``served`` keeps it)
     if walk_ring:
         qa1["walk_ring"] = int(walk_ring)
+    if token_packed:
+        qa1["token_packed"] = True
     from . import (
         qsa_qchain,  # q38 PSTEP-QCHAIN (lazy: no line shift above)
     )

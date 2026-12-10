@@ -1163,6 +1163,11 @@ def _prefill_attention(
                 if envs.VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK
                 else {}
             ),
+            **(
+                {"token_packed": True}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED
+                else {}
+            ),
         )
     if gate.ndim == 2:
         # qsa_qchain E4: a step off the union walk takes the 3-D gate and returns
