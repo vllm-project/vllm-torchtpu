@@ -57,6 +57,9 @@ CTX_MARKS = (32_768, 100_000)
 # page. The end-state compare detects binding faults; composition rests on
 # Compare's bit-for-bit walk of the snap that serves.
 PLANT_KINDS = ("operand", "table", "address", "stale")
+# A program from the token ids: the operand plant is a wrong PLE lookup id
+# (its n-gram rows), and a fifth leaves layer 0's page of a request out.
+TOKEN_PLANT_KINDS = (*PLANT_KINDS, "missing")
 
 
 # Schedules ------------------------------------------------------------------------
@@ -66,8 +69,8 @@ PLANT_KINDS = ("operand", "table", "address", "stale")
 class Schedule:
     """Shadow steps among eligible steps (0-based count ``k``): the first
     ``first``, then every ``every``-th (k = every, 2 * every, ...); from the
-    ``plant``-th shadow step (1-based; 0 = none) four shadow steps carry one
-    planted binding fault each (``PLANT_KINDS``); read-back on every
+    ``plant``-th shadow step (1-based; 0 = none) the shadow steps carry one
+    planted binding fault each (``kinds``); read-back on every
     ``readback``-th served step (1-based)."""
 
     first: int = SHADOW_FIRST
@@ -81,17 +84,19 @@ class Schedule:
     # 1: a refusal at or after arm raises (validation legs fail loudly); 0:
     # it disarms W0 and stock serves (Flash Ruling 193 L902).
     strict: int = 0
+    # The planted kinds in order (the bind sets the token form's).
+    kinds: tuple[str, ...] = PLANT_KINDS
 
     def shadow(self, k: int) -> bool:
         return k < self.first or (self.every > 0 and k % self.every == 0)
 
     def planted(self, shadow_index: int) -> str | None:
         """The binding fault planted on shadow step ``shadow_index``: the
-        ``plant``-th and the three after it carry one kind each."""
+        ``plant``-th and the ones after it carry one kind each (``kinds``)."""
         i = shadow_index - self.plant
-        if self.plant <= 0 or not 0 <= i < len(PLANT_KINDS):
+        if self.plant <= 0 or not 0 <= i < len(self.kinds):
             return None
-        return PLANT_KINDS[i]
+        return self.kinds[i]
 
     def readback_due(self, served: int) -> bool:
         return self.readback > 0 and served > 0 and served % self.readback == 0

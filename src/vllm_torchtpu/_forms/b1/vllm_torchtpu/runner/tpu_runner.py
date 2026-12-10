@@ -1467,6 +1467,9 @@ class TPUModelRunner(GPUModelRunner):
         # W0 serve mode: rank 0 reports each sampled step to the engine core
         # on its reply (``W0.take_report``, core/w0_core.py).
         self._w0_reports = False
+        # W0 with a cut key's drafts part: a served step's drafts come from it
+        # (``W0.propose_drafts``).
+        self._w0_drafts = False
 
         # Hand-off between stages (TPU_PP_HANDOFF); built in capture_model,
         # where every stage reaches the same point.
@@ -6427,14 +6430,27 @@ class TPUModelRunner(GPUModelRunner):
         ):
             if is_spec_step:
                 with self._stage_timing.stage("draft_propose"):
-                    eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
-                        sampled_token_ids=None,
-                        discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
-                        num_rejected_tokens_np=None,
-                        scheduler_output=scheduler_output,
-                        return_device=is_async,
-                        next_tokens_per_chunk=next_tokens_per_chunk,
-                    )
+                    # q38 W0: a served step's drafts from the cut key's drafts
+                    # part (None on every other step).
+                    if self._w0_drafts:
+                        eagle3_drafts = self._megakernel.propose_drafts(
+                            self,
+                            scheduler_output,
+                            next_tokens_per_chunk,
+                            discard_sampled_tokens_req_indices,
+                            is_async,
+                        )
+                    if eagle3_drafts is None:
+                        manager = self.spec_decode_manager
+                        discard = discard_sampled_tokens_req_indices
+                        eagle3_drafts = manager.propose_draft_token_ids(
+                            sampled_token_ids=None,
+                            discard_sampled_tokens_req_indices=discard,
+                            num_rejected_tokens_np=None,
+                            scheduler_output=scheduler_output,
+                            return_device=is_async,
+                            next_tokens_per_chunk=next_tokens_per_chunk,
+                        )
             else:
                 # Seed = the just-sampled tokens, kept on-device (no D2H):
                 # propose takes the sync seed path but reads the seed from
@@ -6893,6 +6909,7 @@ class TPUModelRunner(GPUModelRunner):
         # try_forward and have no per-step hook.
         self._w0_decides = bool(getattr(self._megakernel, "decides_steps", False))
         self._w0_reports = bool(getattr(self._megakernel, "reports", False))
+        self._w0_drafts = callable(getattr(self._megakernel, "propose_drafts", None))
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:

@@ -525,6 +525,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_OPERAND_GUARD: int = 0
     VLLM_TPU_W0_LPT_SHARDS: int = 0
     VLLM_TPU_W0_CORE_LOG_EVERY: int = 4096
+    VLLM_TPU_W0_DRAFTS_PAGE_GUARD: bool = False
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3531,6 +3532,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # q38 W0: the engine core logs its decision counters (``q38 W0 CORE steps``)
     # every this many decisions (core/w0_core.py).
     "VLLM_TPU_W0_CORE_LOG_EVERY": env_int("VLLM_TPU_W0_CORE_LOG_EVERY", 4096),
+    # q38 W0: before each drafts-part call, check its write pages on the host
+    # (entries past the MTP table, ids past the pool, ids a target layer's
+    # table holds) and leave a failing call to the stock drafter
+    # (runner/w0_step.py ``W0._drafts_page_check``). Off: the device audit
+    # alone (w0_drafts AUDIT).
+    "VLLM_TPU_W0_DRAFTS_PAGE_GUARD": env_bool(
+        "VLLM_TPU_W0_DRAFTS_PAGE_GUARD", default=False
+    ),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).
