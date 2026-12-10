@@ -812,6 +812,7 @@ def _validation_tpu_info(monkeypatch, mxu_column_size: int = 256) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
         lambda: SimpleNamespace(
+            generation=7,
             mxu_column_size=mxu_column_size,
             num_lanes=128,
             vmem_capacity_bytes=64 * 1024 * 1024,
@@ -1004,6 +1005,12 @@ def test_calculate_tiling_scales_bucket_base_with_group_density(monkeypatch):
         dtype=jnp.float8_e4m3fn,
         has_scale=True,
     )
+    rhs_bf16 = InputConfigs(
+        quant_dtype=None,
+        quant_block_size=3584,
+        dtype=jnp.bfloat16,
+        has_scale=False,
+    )
     vmem_limit = 64 * 1024 * 1024
 
     def _tiles_for(
@@ -1049,6 +1056,20 @@ def test_calculate_tiling_scales_bucket_base_with_group_density(monkeypatch):
     t_w8a8 = _tiles_for(512, size_group=64, lhs_cfgs=lhs_fp8, rhs_cfgs=rhs_fp8)
     assert (t_w8a8.bucket_base, t_w8a8.tile_m) == (128, 512)
 
+    # Unquantized bf16 RHS keeps its 128-row bucket_base even for sparse batches.
+    t_bf16 = _tiles_for(1024, rhs_cfgs=rhs_bf16)
+    assert (t_bf16.bucket_base, t_bf16.tile_m) == (128, 512)
+
     # Single-group calls (size_group == 1) keep the full unscaled bucket_base.
     t_dense = _tiles_for(64, size_group=1)
     assert (t_dense.bucket_base, t_dense.tile_m) == (64, 64)
+
+    # Unvalidated generations (e.g. v6e) keep the existing bucket_base ladder.
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1),
+    )
+    t_v6e = _tiles_for(1024)
+    assert (t_v6e.bucket_base, t_v6e.tile_m) == (64, 256)
+    t_v6e_bf16 = _tiles_for(1024, rhs_cfgs=rhs_bf16)
+    assert (t_v6e_bf16.bucket_base, t_v6e_bf16.tile_m) == (128, 512)
