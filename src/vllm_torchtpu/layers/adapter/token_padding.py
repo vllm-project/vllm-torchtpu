@@ -14,7 +14,7 @@
 
 import contextlib
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -36,6 +36,9 @@ class TokenPaddingState:
     # step and TP rank r owns rows [r * n, (r + 1) * n) of it.
     sequence_parallel_rank: torch.Tensor | None = None
     sequence_parallel_size: int = 1
+    # Padded row range last written (None: unwritten), so unchanged calls
+    # skip redundant host-to-device copies.
+    _written: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def create(
@@ -63,11 +66,48 @@ class TokenPaddingState:
         )
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
-        """Write this rank's token padding mask."""
-        host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
-        host[local_valid_tokens:local_padded_tokens] = True
-        # Synchronous copy since the host tensor is temporary.
-        self.local_padding_mask.copy_(host)
+        """Write this rank's token padding mask.
+
+        Args:
+            local_valid_tokens: Leading valid row count for the upcoming step.
+            local_padded_tokens: Total padded row count for the upcoming step.
+
+        Raises:
+            ValueError: If either count is negative, ``local_valid_tokens``
+                exceeds ``local_padded_tokens``, or ``local_padded_tokens``
+                exceeds the allocated mask capacity.
+        """
+        max_tokens = self.local_padding_mask.shape[0]
+        if local_valid_tokens < 0 or local_padded_tokens < 0:
+            msg = (
+                "TokenPaddingState.update requires non-negative counts, got "
+                f"local_valid_tokens={local_valid_tokens}, "
+                f"local_padded_tokens={local_padded_tokens}"
+            )
+            raise ValueError(msg)
+        if local_padded_tokens > max_tokens:
+            msg = (
+                f"local_padded_tokens ({local_padded_tokens}) exceeds padding "
+                f"mask capacity ({max_tokens})"
+            )
+            raise ValueError(msg)
+        if local_valid_tokens > local_padded_tokens:
+            msg = (
+                f"local_valid_tokens ({local_valid_tokens}) exceeds "
+                f"local_padded_tokens ({local_padded_tokens})"
+            )
+            raise ValueError(msg)
+        padded_rows = (
+            (0, 0)
+            if local_valid_tokens == local_padded_tokens
+            else (local_valid_tokens, local_padded_tokens)
+        )
+        if self._written != padded_rows:
+            host = torch.zeros(max_tokens, dtype=torch.bool)
+            host[local_valid_tokens:local_padded_tokens] = True
+            # Synchronous copy since the host tensor is temporary.
+            self.local_padding_mask.copy_(host)
+            self._written = padded_rows
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]
@@ -255,6 +295,37 @@ def zero_routing_weights_for_padding(
     topk_weights = torch.where(
         is_padding[:, None], torch.zeros_like(topk_weights), topk_weights
     )
+    return topk_ids, topk_weights
+
+
+def drop_padded_routes(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    is_local_tensor: bool = False,
+    is_sequence_parallel: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Leave padded tokens unrouted by setting expert ID -1 and weight 0.
+
+    Args:
+        topk_ids: Selected expert IDs for each token.
+        topk_weights: Routing weights for each token.
+        is_local_tensor: Whether inputs are local to this rank.
+        is_sequence_parallel: Whether local rows are a TP sequence-parallel shard.
+
+    Returns:
+        Tuple ``(topk_ids, topk_weights)`` with padded rows masked to ``(-1, 0)``.
+    """
+    is_padding = get_padding_mask_for_tokens(
+        topk_ids.shape[0],
+        is_local_tensor=is_local_tensor,
+        is_sequence_parallel=is_sequence_parallel,
+    )
+    if is_padding is None:
+        return topk_ids, topk_weights
+    rows = is_padding[:, None]
+    topk_ids = torch.where(rows, torch.full_like(topk_ids, -1), topk_ids)
+    topk_weights = torch.where(rows, torch.zeros_like(topk_weights), topk_weights)
     return topk_ids, topk_weights
 
 
