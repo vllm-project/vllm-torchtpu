@@ -259,7 +259,10 @@ def _load_model_steps(monkeypatch, method, pp_is_last):
     runner.vllm_config = SimpleNamespace(
         device_config=None, quant_config=None, additional_config={}
     )
-    runner.model_config = SimpleNamespace(quantization=None)
+    # load_model looks the model adapter up by architecture (there is none
+    # for None) and hands it to the KV cache manager.
+    runner.model_config = SimpleNamespace(quantization=None, architecture=None)
+    runner.kv_cache_manager = SimpleNamespace()
     runner.load_config = None
     runner.mesh = None
     runner.lora_config = None
