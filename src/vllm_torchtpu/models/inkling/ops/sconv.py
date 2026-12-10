@@ -101,6 +101,21 @@ def ragged_short_conv(
     valid_slot = (state_indices >= 0) & (state_indices < num_slots)
     active = valid_slot & (seq < num_valid_seqs)
     use_state = active & (seq_lens > query_lens)
+    keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
+    if conv_kernel.step_supports(num_tokens, channels):
+        # Decode-sized steps: one kernel, state read and written in place.
+        return conv_kernel.short_conv_step(
+            x,
+            pool,
+            taps.astype(jnp.float32),
+            qsl[:-1],
+            qsl[1:],
+            jnp.where(use_state, state_indices, -1),
+            jnp.where(keep, state_indices, -1),
+            total_tokens[None],
+            chan_offset=chan_offset,
+            interpret=interpret,
+        )
     channel_slice = slice(chan_offset, chan_offset + channels)
     stream = pool[:, :, channel_slice]
     # Row selections are one-hot matmuls (exact): see ragged.py.
@@ -132,7 +147,6 @@ def ragged_short_conv(
         window, jnp.clip(query_lens[:, None] + row, 0, history - 1)[..., None], 1
     )
     new_window = jnp.where((local >= 0)[..., None], from_x, from_window)
-    keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
     owner = one_hot(jnp.where(keep, state_indices, -1), num_slots, pool.dtype)
     updated = jnp.einsum(
         "rj,rkc->jkc", owner, new_window.astype(pool.dtype), precision=_EXACT
