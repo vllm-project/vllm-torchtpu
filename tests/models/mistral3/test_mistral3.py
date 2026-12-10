@@ -386,6 +386,26 @@ def _sp_rank_view(layer, rank: int, last: bool) -> SimpleNamespace:
     )
 
 
+def _bf16_stand_ins(monkeypatch) -> None:
+    """The FP8 quantize + matmul ops are TPU-only: the gathered bf16 rows and
+    the bf16 linear stand in for them."""
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "quantize_all_gather_linear",
+        lambda linear, x, n: linear(dense_sequence_parallel.all_gather_tokens(x, n))[0],
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "quantize_all_gather",
+        lambda x, n: (dense_sequence_parallel.all_gather_tokens(x, n), None),
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "apply_prequantized_fp8_linear",
+        lambda linear, x, scale: linear(x)[0],
+    )
+
+
 def _seeded_layer(model):
     layer = model.model.layers[0].float()
     layer.self_attn.attn = _MixTokens()
@@ -419,12 +439,7 @@ def test_sequence_parallel_forward_matches_upstream(
         dense_sequence_parallel, "tensor_model_parallel_all_gather", group.all_gather
     )
     monkeypatch.setattr(patch_module, "ordered_after", lambda x, dep: x)
-    # The FP8 quantize + matmul ops are TPU-only; the bf16 linear stands in.
-    monkeypatch.setattr(
-        dense_sequence_parallel,
-        "quantize_all_gather_linear",
-        lambda linear, x, n: linear(dense_sequence_parallel.all_gather_tokens(x, n))[0],
-    )
+    _bf16_stand_ins(monkeypatch)
     _shard_row_parallel(layer, world)
     # A rank's shard: its rows of each chunk, in chunk order.
     piece = tokens // (num_chunks * world)
@@ -498,11 +513,7 @@ def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
         "tensor_model_parallel_all_gather",
         lambda x, dim: torch.cat([x] * world),
     )
-    monkeypatch.setattr(
-        dense_sequence_parallel,
-        "quantize_all_gather_linear",
-        lambda linear, x, n: linear(dense_sequence_parallel.all_gather_tokens(x, n))[0],
-    )
+    _bf16_stand_ins(monkeypatch)
     monkeypatch.setattr(
         patch_module, "_sequence_parallel_chunks", lambda layer, n: num_chunks
     )

@@ -123,6 +123,18 @@ def all_gather_prequantized_fp8_linear(
     )
 
 
+def quantize_all_gather(
+    x_shard: torch.Tensor, num_tokens: int | torch.SymInt
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes `x_shard` to FP8 and all-gathers the rows and their scales
+    across TP, for `apply_prequantized_fp8_linear`."""
+    x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(x_shard)
+    return (
+        all_gather_tokens(x_q_shard, num_tokens),
+        all_gather_tokens(x_scale_shard, num_tokens),
+    )
+
+
 def quantize_all_gather_linear(
     linear: LinearBase, x_shard: torch.Tensor, num_tokens: int | torch.SymInt
 ) -> torch.Tensor:

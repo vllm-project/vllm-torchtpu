@@ -321,17 +321,21 @@ def _sequence_parallel_forward(
     assert attn.o_proj.quant_method is not None
     assert mlp.down_proj.quant_method is not None
     outputs: list[torch.Tensor] = []
-    attn_prev: torch.Tensor | None = None
+    mlp_rows_prev: torch.Tensor | None = None
     for i, a in enumerate(_row_chunks(attn_out, num_chunks)):
         partial = attn.o_proj.quant_method.apply(attn.o_proj, a, None)
-        if attn_prev is not None:
-            # Chunk i's reduce-scatter after chunk i-1's: XLA would otherwise
-            # combine them into one that waits for every chunk's matmuls.
-            partial = ordered_after(partial, attn_prev)
-        h = attn_prev = tensor_model_parallel_reduce_scatter(partial, 0)
+        if mlp_rows_prev is not None:
+            # Chunk i's reduce-scatter after chunk i-1's MLP all-gather (so
+            # after chunk i-1's reduce-scatter, which XLA would otherwise
+            # combine it with): it then runs beside chunk i-1's MLP matmuls.
+            partial = ordered_after(partial, mlp_rows_prev)
+        h = tensor_model_parallel_reduce_scatter(partial, 0)
         h, residuals[i] = layer.post_attention_layernorm(h, residuals[i])
-        gate_up = dense_sequence_parallel.quantize_all_gather_linear(
-            mlp.gate_up_proj, h, chunk_tokens
+        mlp_rows_prev, mlp_scales = dense_sequence_parallel.quantize_all_gather(
+            h, chunk_tokens
+        )
+        gate_up = dense_sequence_parallel.apply_prequantized_fp8_linear(
+            mlp.gate_up_proj, mlp_rows_prev, mlp_scales
         )
         partial = mlp.down_proj.quant_method.apply(
             mlp.down_proj, mlp.act_fn(gate_up), None
