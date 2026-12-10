@@ -318,6 +318,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
+    # The small all-reduce ops (`pallas::small_all_reduce*`), whose shard_map
+    # wrappers this module builds with `jax_op`.
+    "vllm_torchtpu/distributed/small_all_reduce.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",

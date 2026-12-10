@@ -35,6 +35,14 @@ attention kernel is per token, so the layer here does one of two things:
   all-reduce has chunk i+1's matmuls, or the next sublayer of chunk i-1, to
   run beside it. Each row's arithmetic is unchanged.
 
+With TPU_SMALL_ALL_REDUCE_NORM_LINEAR, a decode bucket (at most
+`fp8_stream.MAX_ROWS` tokens) runs each all-reduce together with the residual
+add, RMSNorm and linear after it as one call
+(`small_all_reduce.all_reduce_norm_linear`), whose weight copies start under
+the all-reduce: `o_proj`'s with the post-attention norm and the fused MLP, and
+the MLP's with the next layer's input norm and `qkv_proj`. Every layer but
+the last therefore returns its MLP output before the all-reduce.
+
 `_attention_output` is adapted from upstream vLLM
 `vllm/model_executor/models/mistral.py` (`MistralAttention.forward` at
 `v0.34.0`), stopping before `o_proj`.
@@ -47,10 +55,12 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
+    get_tp_group,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
@@ -63,6 +73,7 @@ from vllm.model_executor.models.mistral import (
 
 from vllm_torchtpu import env_override, envs
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.distributed import small_all_reduce
 from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
@@ -152,10 +163,9 @@ def _attention_output(
     return attn.attn(q, k, v)
 
 
-def _streams_whole_mlp(mlp: MistralMLP) -> bool:
-    """Whether both MLP linears are weight-streaming FP8 sites
-    (TPU_FP8_STREAM_MATMUL_SITES) with K-major per-channel bf16-activation
-    weights, no W8A16 opt-in and no bias, so the MLP can run as one fused call."""
+def _mlp_stream_sites(mlp: MistralMLP) -> bool:
+    """What `_streams_whole_mlp` can check while the layer is built (all but
+    the loaded weights' scale layout)."""
     linears = (mlp.gate_up_proj, mlp.down_proj)
     return (
         isinstance(mlp.act_fn, SiluAndMul)
@@ -168,9 +178,17 @@ def _streams_whole_mlp(mlp: MistralMLP) -> bool:
             and linear.params_dtype == torch.bfloat16
             and linear.bias is None
             and not getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
-            and linear.weight_scale.dim() == 1
             for linear in linears
         )
+    )
+
+
+def _streams_whole_mlp(mlp: MistralMLP) -> bool:
+    """Whether both MLP linears are weight-streaming FP8 sites
+    (TPU_FP8_STREAM_MATMUL_SITES) with K-major per-channel bf16-activation
+    weights, no W8A16 opt-in and no bias, so the MLP can run as one fused call."""
+    return _mlp_stream_sites(mlp) and all(
+        linear.weight_scale.dim() == 1 for linear in (mlp.gate_up_proj, mlp.down_proj)
     )
 
 
@@ -186,6 +204,137 @@ def _mlp_forward(mlp: MistralMLP, x: torch.Tensor) -> torch.Tensor:
     if down.reduce_results and down.tp_size > 1:
         out = tensor_model_parallel_all_reduce(out)
     return out
+
+
+def _fp8_bf16_linear(linear: Any) -> bool:
+    """A bias-free FP8 linear with bf16 activations, no W8A16 opt-in and the
+    canonical K-major layout (its scale layout is known only once loaded)."""
+    method = linear.quant_method
+    return (
+        isinstance(method, VllmFp8LinearMethodTPU)
+        and method.w8a16_max_rows == 0
+        and linear.params_dtype == torch.bfloat16
+        and linear.bias is None
+        and not getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
+    )
+
+
+def _supports_norm_linear(layer: MistralDecoderLayer) -> bool:
+    """What `_uses_norm_linear` can check while the layer is built: the flag,
+    TP > 1 without pipeline stages, LoRA or a drafter reading hidden states
+    between layers (each would see an MLP output before its all-reduce),
+    weighted RMSNorms around bias-free row-parallel `o_proj` / `down_proj`,
+    an FP8 `qkv_proj` and a weight-streaming MLP."""
+    if not (
+        envs.TPU_SMALL_ALL_REDUCE_NORM_LINEAR and envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES
+    ):
+        return False
+    vllm_config = get_current_vllm_config()
+    speculative_config = vllm_config.speculative_config
+    attn, mlp = layer.self_attn, layer.mlp
+    norms = (layer.input_layernorm, layer.post_attention_layernorm)
+    return (
+        attn.o_proj.tp_size > 1
+        and layer.ada_rms_norm_t_cond is None
+        and vllm_config.parallel_config.pipeline_parallel_size == 1
+        and vllm_config.lora_config is None
+        and (speculative_config is None or speculative_config.method == "ngram")
+        and all(
+            isinstance(norm, RMSNorm)
+            and norm.has_weight
+            and norm.variance_size_override is None
+            for norm in norms
+        )
+        and all(
+            proj.bias is None and proj.reduce_results and proj.input_is_parallel
+            for proj in (attn.o_proj, mlp.down_proj)
+        )
+        and _fp8_bf16_linear(attn.qkv_proj)
+        and _mlp_stream_sites(mlp)
+    )
+
+
+def _uses_norm_linear(layer: MistralDecoderLayer, num_tokens: int) -> bool:
+    """Whether this bucket runs `_norm_linear_forward`: a decode bucket of a
+    model whose layers all passed `_supports_norm_linear`, with per-channel
+    FP8 weights and the all-reduce ops built for these shapes. Each layer
+    reduces the previous one's MLP output, so every layer must decide alike:
+    what is checked here (weight dtype and scale rank from the model's one
+    quantization config, the shapes, the armed ops) is the same for every
+    layer of a model."""
+    if not (
+        cast("Any", layer)._tpu_sp.norm_linear
+        and num_tokens <= fp8_stream.MAX_ROWS
+        and shape_variants.can_branch_on_token_count()
+    ):
+        return False
+    attn, mlp = layer.self_attn, layer.mlp
+    qkv = attn.qkv_proj
+    if not (
+        qkv.weight.dtype == torch.float8_e4m3fn
+        and qkv.weight_scale.dim() == 1
+        and _streams_whole_mlp(mlp)
+    ):
+        return False
+    ranks = tuple(int(r) for r in get_tp_group().ranks)
+    hidden = layer.input_layernorm.weight.shape[0]
+    gate_up, down = mlp.gate_up_proj, mlp.down_proj
+    return small_all_reduce.norm_linear_supported(
+        ranks,
+        layer.input_layernorm.variance_epsilon,
+        hidden,
+        attn.qkv_proj.weight.shape[1],
+    ) and small_all_reduce.norm_linear_supported(
+        ranks,
+        layer.post_attention_layernorm.variance_epsilon,
+        hidden,
+        gate_up.weight.shape[1],
+        down.weight.shape[1],
+    )
+
+
+def _norm_linear_forward(
+    layer: MistralDecoderLayer,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The upstream layer with each all-reduce, the residual add, RMSNorm and
+    linear after it in one call. `hidden_states` is the previous layer's MLP
+    output before its all-reduce, except the first layer's embedding; every
+    layer but the last returns its own that way."""
+    attn, mlp = layer.self_attn, layer.mlp
+    norm = layer.input_layernorm
+    if residual is None:
+        residual = hidden_states
+        qkv = attn.qkv_proj(norm(hidden_states))[0]
+    else:
+        qkv, residual = small_all_reduce.all_reduce_norm_linear(
+            hidden_states,
+            residual,
+            norm.weight,
+            norm.variance_epsilon,
+            attn.qkv_proj.weight,
+            attn.qkv_proj.weight_scale,
+        )
+    attn_out = _attention_output(attn, positions, qkv)
+    assert attn.o_proj.quant_method is not None
+    partial = attn.o_proj.quant_method.apply(attn.o_proj, attn_out, None)
+    norm = layer.post_attention_layernorm
+    gate_up, down = mlp.gate_up_proj, mlp.down_proj
+    out, residual = small_all_reduce.all_reduce_norm_linear(
+        partial,
+        residual,
+        norm.weight,
+        norm.variance_epsilon,
+        gate_up.weight,
+        gate_up.weight_scale,
+        down.weight,
+        down.weight_scale,
+    )
+    if cast("Any", layer)._tpu_sp_last:
+        out = tensor_model_parallel_all_reduce(out)
+    return out, residual
 
 
 def _chunked_forward(
@@ -278,10 +427,13 @@ def _supports_sequence_parallel(layer: MistralDecoderLayer) -> bool:
 
 class _ModelSequenceParallel:
     """Whether one model's layers run sequence parallel: all of them or none,
-    since the first layer slices the embedding and only the last gathers."""
+    since the first layer slices the embedding and only the last gathers; and
+    likewise whether they may run `_norm_linear_forward`, since each layer
+    reduces the previous one's MLP output."""
 
     def __init__(self) -> None:
         self.enabled = True
+        self.norm_linear = True
 
 
 # The model whose layers are being built, and the index of its last layer
@@ -314,6 +466,11 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
         register_ordered_after_op()
     else:
         _building.enabled = False
+    if _building.norm_linear and _supports_norm_linear(self):
+        for norm in (self.input_layernorm, self.post_attention_layernorm):
+            small_all_reduce.request_norm_linear(norm.variance_epsilon)
+    else:
+        _building.norm_linear = False
     layer._tpu_sp = _building
     num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
     layer._tpu_sp_last = self.layer_idx == num_layers - 1
@@ -447,7 +604,11 @@ def _forward(
             hidden_states = dense_sequence_parallel.replicated_tokens(
                 hidden_states, num_tokens, layer._tpu_sp_tp_rank
             )
+        if _uses_norm_linear(self, num_tokens):
+            return _norm_linear_forward(self, positions, hidden_states, residual)
         return _chunked_forward(self, positions, hidden_states, residual, 1)
+    if _uses_norm_linear(self, positions.shape[0]):
+        return _norm_linear_forward(self, positions, hidden_states, residual)
     num_chunks = _NUM_CHUNKS if _use_chunked_overlap(self, hidden_states) else 1
     return _chunked_forward(self, positions, hidden_states, residual, num_chunks)
 

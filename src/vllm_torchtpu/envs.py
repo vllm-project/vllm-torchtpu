@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     TPU_SMALL_ALL_REDUCE_MAX_BYTES: int = 0
+    TPU_SMALL_ALL_REDUCE_NORM_LINEAR: bool = False
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
@@ -911,6 +912,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # small_all_reduce.py) instead of an XLA all-reduce; 0 (default) is off.
     # See docs/reference/env_vars.md.
     "TPU_SMALL_ALL_REDUCE_MAX_BYTES": env_int("TPU_SMALL_ALL_REDUCE_MAX_BYTES", 0),
+    # With the small all-reduce armed, a decoder layer that supports it runs
+    # each decode all-reduce with the residual add, RMSNorm and FP8
+    # weight-streaming linear after it as one Pallas call
+    # (kernels/collectives/all_reduce_fp8_stream.py). See
+    # docs/reference/env_vars.md.
+    "TPU_SMALL_ALL_REDUCE_NORM_LINEAR": env_bool("TPU_SMALL_ALL_REDUCE_NORM_LINEAR"),
     # Run the whole expert-parallel MoE layer -- top-k, dispatch, both expert
     # matmuls, combine, and the cross-rank transport -- as one SPMD Pallas
     # program, instead of bracketing the per-rank compute with vLLM's
