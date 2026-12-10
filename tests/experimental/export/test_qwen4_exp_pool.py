@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 
@@ -515,3 +517,25 @@ def test_build_attn_metadata_uses_total_kv_lens_and_ple_ckpts() -> None:
     seq_lens, context_lens = qwen4_exp_adapter._step_seq_and_context_lens(kv_lens, qsl)
     assert seq_lens.tolist() == [128, 104, 0, 0]
     assert context_lens.tolist() == [0, 100, 0, 0]
+
+
+def test_apply_default_mk_env_sets_export_alignment_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_torchtpu.experimental.export import qwen4_exp_adapter
+
+    expected = {
+        "TPU_SAMPLER_TOPK_CANDIDATES": "64",
+        "RAGGED_GATHER_REDUCE_VERSION": "v3",
+        "ONEHOT_MOE_PERMUTE_THRESHOLD": "2048",
+    }
+    for key in expected:
+        monkeypatch.delenv(key, raising=False)
+    # Preserve explicit caller override for any already-set key.
+    monkeypatch.setenv("TPU_SAMPLER_TOPK_CANDIDATES", "128")
+
+    qwen4_exp_adapter.apply_default_mk_env()
+
+    assert os.environ["TPU_SAMPLER_TOPK_CANDIDATES"] == "128"
+    assert os.environ["RAGGED_GATHER_REDUCE_VERSION"] == "v3"
+    assert os.environ["ONEHOT_MOE_PERMUTE_THRESHOLD"] == "2048"
