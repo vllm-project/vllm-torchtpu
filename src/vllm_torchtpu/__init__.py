@@ -1715,11 +1715,23 @@ def _patch_vllm_compile_prefix_isolation() -> None:
                 index = instances_per_class.get(cls_name, 0)
                 instances_per_class[cls_name] = index + 1
                 compile_prefix = f"{cls_name}_{index}"
-                logger.info(
-                    "compile_prefix isolation: no self.prefix; caching under %s "
-                    "(class name and instance index).",
-                    compile_prefix,
-                )
+                if index == 0:
+                    logger.info(
+                        "compile_prefix isolation: no self.prefix; caching "
+                        "under %s (class name and instance index).",
+                        compile_prefix,
+                    )
+                else:
+                    logger.warning(
+                        "compile_prefix isolation: %s has no self.prefix and is "
+                        "not the first instance of its class, so it caches "
+                        "under %s. A restart that builds this class's instances "
+                        "in another order makes an instance replay another "
+                        "one's artifact, with no error when their inputs match. "
+                        "Set self.prefix on the module for a stable cache name.",
+                        type(self).__qualname__,
+                        compile_prefix,
+                    )
         original_init(self, compile_prefix=compile_prefix, is_encoder=is_encoder)
 
     patched_init._tpu_compile_prefix_isolation_patch = True
