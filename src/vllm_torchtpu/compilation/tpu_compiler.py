@@ -526,11 +526,10 @@ def _inline_int_placeholders(graph: fx.GraphModule, example_inputs: list[Any]) -
     and graph_signature are unchanged; only their uses see the constant.
     """
     inlined = False
-    for node, value in zip(shape_variants.placeholder_nodes(graph), example_inputs):
+    for node, value in zip(graph.graph.find_nodes(op="placeholder"), example_inputs):
         if type(value) is int and node.users:
             # torch.fx annotates replace_with as a Node, but any argument
             # value is substituted into the users' args; here it is the int.
-            # pyrefly: ignore[bad-argument-type]
             node.replace_all_uses_with(value)
             inlined = True
     if inlined:
