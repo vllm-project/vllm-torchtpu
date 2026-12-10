@@ -236,6 +236,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE: bool = False
     VLLM_TPU_QSA_PREFILL_UNION_WALK_RING: int = 0
     VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK: int = 0
+    VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED: bool = False
     VLLM_TPU_QSA_PREFILL_UNION_GATHERED: str = ""
     VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS: int = 4
     VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH: float = 1.0
@@ -1374,6 +1375,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per trace.
     "VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK": lambda: int(
         env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK", "0", ["0", "16", "32"])()),
+    # q38 PREFQSA2 token-packed tiles (default off; COMPACT_REQS and the gathered walk): the per-step compact pool is
+    # written token-packed (each 32-bit word holds one vector of 4 consecutive tokens, the MXU's FP8 operand layout) with
+    # zeros past each request's longest row, so a walk tile reads K / V as stride-4 row loads bitcast to FP8 instead of
+    # unpacking words and zeroing unwritten slots. The same products on a finite pool. Read inside the compiled forward: a
+    # compile key. Kernel names gain _tp; one engagement line per trace.
+    "VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED": env_bool("VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED", False),
     # GATHERED ("", "reference", "sparsecore"; with LISTED): the walk-free kernel on chunked gathered tiles.
     "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str("VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""),
     "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS": env_int("VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS", 4),

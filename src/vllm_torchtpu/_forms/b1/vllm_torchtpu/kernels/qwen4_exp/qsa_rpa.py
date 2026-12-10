@@ -1011,6 +1011,7 @@ def _prefill_attention(
                if envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_RING else {}),
             **({"subgroups": int(envs.VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK)}
                if envs.VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK else {}),
+            **({"token_packed": True} if envs.VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED else {}),
         )
     if gate.ndim == 2:
         # q38 PSTEP-QCHAIN E4: a step off the union walk takes the 3-D gate and returns the [rows / 8, 8, heads * D]
