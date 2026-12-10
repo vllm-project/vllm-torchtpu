@@ -212,7 +212,10 @@ class GatedResidual(common_hc.GatedResidual):
         self._prefill_fold_mix_op = None
         self._prefill_full_up_t = False
         self._prefill_inject = False
-        self._prefill_fused_mix_enabled = bool(envs.TPU_QWEN4_HC_PREFILL_FUSED_MIX)
+        self._prefill_compare = bool(envs.TPU_QWEN4_HC_PREFILL_COMPARE)
+        self._prefill_fused_mix_enabled = bool(
+            envs.TPU_QWEN4_HC_PREFILL_FUSED_MIX or self._prefill_compare
+        )
         base_tile = prefill_full_tile if isinstance(prefill_full_tile, int) else 0
         self._prefill_tile_step = (
             base_tile
@@ -553,40 +556,51 @@ class GatedResidual(common_hc.GatedResidual):
             and self.use_combine
             and hasattr(self, "block_inject_weight")
         ):
-            norm_impl = (envs.TPU_QWEN4_HC_PREFILL_NORM or "vpu").lower()
-            down_asm = {"down_asm": True} if envs.TPU_QWEN4_HC_PREFILL_DOWN_ASM else {}
-            self._prefill_inj_mix_op = build_prefill_inj_mix_op(
+            base_args = (
                 self.hc_count,
                 self.hidden_size,
                 eps,
                 self.prefill_full_tile,
                 partial,
-                norm_impl,
-                up_transposed=up_transposed,
-                **down_asm,
             )
-            self._prefill_combine_mix_op = build_prefill_combine_mix_op(
-                self.hc_count,
-                self.hidden_size,
-                eps,
-                self.prefill_full_tile,
-                partial,
-                norm_impl,
-                up_transposed=up_transposed,
-                **down_asm,
-            )
-            if envs.TPU_QWEN4_HC_PREFILL_FOLD:
-                self._prefill_fold_mix_op = build_prefill_combine_mix_op(
-                    self.hc_count,
-                    self.hidden_size,
-                    eps,
-                    self.prefill_full_tile,
-                    partial,
+            if self._prefill_compare:
+                # hc_prefill_cmp.py's kernel; one combine op serves both
+                # attn -> mlp and TPU_QWEN4_HC_PREFILL_FOLD (no norm_impl,
+                # down_asm, or reread).
+                up_kw = {"up_transposed": True} if up_transposed else {}
+                self._prefill_inj_mix_op = build_prefill_inj_mix_op(
+                    *base_args, **up_kw, cmp=True
+                )
+                self._prefill_combine_mix_op = build_prefill_combine_mix_op(
+                    *base_args, **up_kw, cmp=True
+                )
+                if envs.TPU_QWEN4_HC_PREFILL_FOLD:
+                    self._prefill_fold_mix_op = self._prefill_combine_mix_op
+            else:
+                norm_impl = (envs.TPU_QWEN4_HC_PREFILL_NORM or "vpu").lower()
+                down_asm = (
+                    {"down_asm": True} if envs.TPU_QWEN4_HC_PREFILL_DOWN_ASM else {}
+                )
+                self._prefill_inj_mix_op = build_prefill_inj_mix_op(
+                    *base_args,
                     norm_impl,
                     up_transposed=up_transposed,
-                    reread=True,
                     **down_asm,
                 )
+                self._prefill_combine_mix_op = build_prefill_combine_mix_op(
+                    *base_args,
+                    norm_impl,
+                    up_transposed=up_transposed,
+                    **down_asm,
+                )
+                if envs.TPU_QWEN4_HC_PREFILL_FOLD:
+                    self._prefill_fold_mix_op = build_prefill_combine_mix_op(
+                        *base_args,
+                        norm_impl,
+                        up_transposed=up_transposed,
+                        reread=True,
+                        **down_asm,
+                    )
 
     def disable_decode_fused(self):
         """Keep the unfused mix at every token count.

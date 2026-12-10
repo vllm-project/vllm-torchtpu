@@ -395,6 +395,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS": env_nonnegative_int(
         "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS", 0
     ),
+    "TPU_QWEN4_HC_PREFILL_COMPARE": env_bool("TPU_QWEN4_HC_PREFILL_COMPARE"),
     "TPU_QWEN4_HC_PREFILL_DOWN_ASM": env_bool("TPU_QWEN4_HC_PREFILL_DOWN_ASM"),
     "TPU_QWEN4_HC_PREFILL_FOLD": env_bool("TPU_QWEN4_HC_PREFILL_FOLD"),
     "TPU_QWEN4_HC_PREFILL_FUSED_MIX": env_bool("TPU_QWEN4_HC_PREFILL_FUSED_MIX"),

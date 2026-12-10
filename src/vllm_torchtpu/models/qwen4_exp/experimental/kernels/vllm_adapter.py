@@ -43,6 +43,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
     rank_fields as _hck_rank_fields,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_norm import _normalize
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_cmp import (
+    hc_prefill_mix_cmp,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_fused import (
     hc_prefill_mix,
 )
@@ -605,10 +608,13 @@ def build_prefill_inj_mix_op(
     norm_impl: str = "vpu",
     up_transposed: bool = False,
     down_asm: bool = False,
+    cmp: bool = False,
 ):
     """TPU_QWEN4_HC_PREFILL_FUSED_MIX: prefill HC mix returning ``(mixed,
     injection)``; ``norm`` stays on chip. Callers gate it to whole tiles.
-    ``down_asm``: TPU_QWEN4_HC_PREFILL_DOWN_ASM."""
+    ``down_asm``: TPU_QWEN4_HC_PREFILL_DOWN_ASM. ``cmp``
+    (TPU_QWEN4_HC_PREFILL_COMPARE): hc_prefill_cmp's kernel, which takes
+    neither ``norm_impl`` nor ``down_asm``."""
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
     _up = _up_operand(up_transposed)
 
@@ -619,6 +625,19 @@ def build_prefill_inj_mix_op(
         up: jax.Array,
         inject_weight: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
+        if cmp:
+            return hc_prefill_mix_cmp(
+                x,
+                weight,
+                down,
+                _up(up),
+                inject_weight,
+                branches=branches,
+                hidden=hidden,
+                eps=eps,
+                token_tile=token_tile,
+                partial=partial,
+            )
         return hc_prefill_mix(
             x,
             weight,
@@ -634,11 +653,16 @@ def build_prefill_inj_mix_op(
             down_asm=down_asm,
         )
 
+    if cmp:
+        suffix = "_cmp"
+    else:
+        suffix = (
+            f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}"
+            f"{'_da' if down_asm else ''}"
+        )
     op = pallas.jax_op(
         f"qwen4_exp::hc_prefill_inj_c{branches}_h{hidden}_m{token_tile}_e{eps_tag}"
-        f"_ut{int(up_transposed)}{'_p' if partial else ''}"
-        f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}"
-        f"{'_da' if down_asm else ''}_v1",
+        f"_ut{int(up_transposed)}{'_p' if partial else ''}{suffix}_v1",
         core,
     )
 
@@ -663,14 +687,21 @@ def build_prefill_combine_mix_op(
     up_transposed: bool = False,
     reread: bool = False,
     down_asm: bool = False,
+    cmp: bool = False,
 ):
     """The previous HC's combine fused ahead of this HC's prefill mix.
 
     Returns ``(mixed, injection, combined)``; ``combined`` is the hyper input
     this HC mixed (the next combine's residual). ``reread``: the norm reads
     the combined rows back from VMEM (TPU_QWEN4_HC_PREFILL_FOLD); ``down_asm``:
-    TPU_QWEN4_HC_PREFILL_DOWN_ASM.
+    TPU_QWEN4_HC_PREFILL_DOWN_ASM. ``cmp`` as in ``build_prefill_inj_mix_op``;
+    it also ignores ``reread`` (its norm reads the combined rows back from
+    VMEM on every path), so callers build one cmp op for both uses.
     """
+    if cmp and (reread or down_asm or norm_impl != "vpu"):
+        raise ValueError(
+            "the cmp prefill combine mix takes no reread, down_asm or norm_impl"
+        )
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
     _up = _up_operand(up_transposed)
 
@@ -683,6 +714,21 @@ def build_prefill_combine_mix_op(
         up: jax.Array,
         inject_weight: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        if cmp:
+            return hc_prefill_mix_cmp(
+                residual,
+                weight,
+                down,
+                _up(up),
+                inject_weight,
+                branches=branches,
+                hidden=hidden,
+                eps=eps,
+                token_tile=token_tile,
+                block=block,
+                prev_injection=prev_injection,
+                partial=partial,
+            )
         return hc_prefill_mix(
             residual,
             weight,
@@ -701,11 +747,16 @@ def build_prefill_combine_mix_op(
             down_asm=down_asm,
         )
 
+    if cmp:
+        suffix = "_cmp"
+    else:
+        suffix = (
+            f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}"
+            f"{'_rr' if reread else ''}{'_da' if down_asm else ''}"
+        )
     op = pallas.jax_op(
         f"qwen4_exp::hc_prefill_combine_c{branches}_h{hidden}_m{token_tile}"
-        f"_e{eps_tag}_ut{int(up_transposed)}{'_p' if partial else ''}"
-        f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}"
-        f"{'_rr' if reread else ''}{'_da' if down_asm else ''}_v1",
+        f"_e{eps_tag}_ut{int(up_transposed)}{'_p' if partial else ''}{suffix}_v1",
         core,
     )
 
