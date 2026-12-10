@@ -71,6 +71,10 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode as _kernel_body,
 )
+from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    fused_moe_decode_from_logits as _routed_kernel_body,
+)
+from vllm_torchtpu.kernels.router_topk import router_topk
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -81,6 +85,8 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
+# True when the layer's op takes the router logits and routes in the kernel.
+FUSED_MOE_DECODE_ROUTES_ATTR = "_fused_moe_decode_routes_in_kernel"
 # Intentionally duplicates FUSED_MOE_DECODE_OP_ATTR (always True whenever the
 # op attribute is set) to stay compatible with external weight-sync readers
 # (e.g. verl-hardware-plugin) that check it to verify shared-expert weights
@@ -236,7 +242,8 @@ def _layer(
         nb,
     )
     # fold: the route-weight table, active mask and shared-gate broadcast are
-    # built inside the kernel from the router's outputs (bitwise the same),
+    # built inside the kernel from the router's outputs (the gate up to its
+    # last bit),
     # and the expert range starts at rank[0, 1].
     return _kernel_body(
         rank[0],
@@ -259,6 +266,88 @@ def _layer(
     )
 
 
+def _route_from_logits(logits, topk, renormalize, dtype):
+    """The router of moe_routing.select_experts in JAX, for the in-op GMM
+    fallback above the cap: softmax, the rowmax top-k, renormalized; a row of
+    NaN logits (a padded row) gets weight 0."""
+    scores = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+    tw, ti = router_topk(scores, topk)
+    if renormalize:
+        tw = tw / jnp.maximum(tw.sum(-1, keepdims=True), 1e-20)
+    tw = jnp.where(jnp.isnan(logits[:, :1]), 0.0, tw)
+    return tw.astype(dtype), ti.astype(jnp.int32)
+
+
+def _layer_from_logits(
+    rank,
+    x,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    shared_w1,
+    shared_w1_scale,
+    shared_w2,
+    shared_w2_scale,
+    shared_gate_weight,
+    logits,
+    *,
+    n_ranks,
+    topk,
+    renormalize,
+    expert_parallel,
+    max_tokens,
+    routed_scale=1.0,
+):
+    """`_layer` with the router in the kernel: it takes the router logits (NaN
+    rows for padded tokens) in place of the top-k routes."""
+    if x.shape[0] > max_tokens:
+        tw, ti = _route_from_logits(logits, topk, renormalize, x.dtype)
+        return _layer(
+            rank,
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            shared_w1,
+            shared_w1_scale,
+            shared_w2,
+            shared_w2_scale,
+            shared_gate_weight,
+            tw,
+            ti,
+            n_ranks=n_ranks,
+            topk=topk,
+            expert_parallel=expert_parallel,
+            max_tokens=max_tokens,
+            routed_scale=routed_scale,
+        )
+    logger.info(
+        "Fused MoE decode kernel traced for %d tokens, routing in the kernel",
+        x.shape[0],
+    )
+    return _routed_kernel_body(
+        rank[0],
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        shared_w1,
+        shared_w1_scale.reshape(1, -1),
+        shared_w2,
+        shared_w2_scale.reshape(1, -1),
+        shared_gate_weight,
+        logits,
+        topk=topk,
+        renormalize=renormalize,
+        n_ranks=n_ranks,
+        expert_start="rank" if expert_parallel else None,
+        routed_scale=routed_scale,
+    )
+
+
 def _build_op(
     mesh,
     n_ranks: int,
@@ -267,7 +356,10 @@ def _build_op(
     max_tokens: int,
     shared_gated: bool = True,
     routed_scale: float = 1.0,
+    renormalize: bool | None = None,
 ):
+    """renormalize: None for an op that takes the top-k routes; a bool for one
+    that takes the router logits and routes in the kernel (gated layers)."""
     key = (
         id(mesh),
         n_ranks,
@@ -276,6 +368,7 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        renormalize,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -334,7 +427,57 @@ def _build_op(
         )
 
     op_fn: Any = fn
-    if not shared_gated:
+    if renormalize is not None:
+        assert shared_gated, "in-kernel routing serves gated shared experts"
+        routed_local = functools.partial(
+            _layer_from_logits,
+            n_ranks=n_ranks,
+            topk=topk,
+            renormalize=renormalize,
+            expert_parallel=expert_parallel,
+            max_tokens=max_tokens,
+            routed_scale=routed_scale,
+        )
+        in_specs = (spec,) * 9 + (PartitionSpec(), spec, spec)
+
+        def _logits_fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            logits: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            body = jax.shard_map(
+                lambda *a: routed_local(a[-1], *a[:-1]),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )
+            return body(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                logits,
+                rank,
+            )
+
+        op_fn = _logits_fn
+    elif not shared_gated:
         # Omit the unused gate operand so ungated decode/prefill traces lift the
         # same graph placeholders (and avoid allocating a dummy zero buffer).
         in_specs = (spec,) * 12
@@ -591,6 +734,17 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     return shared, expert_parallel, routed_scale
 
 
+def _kernel_routing(layer) -> bool | None:
+    """`layer.renormalize` when the kernel can route the layer itself (it
+    routes as select_experts does with a plain softmax and the rowmax top-k),
+    else None: the router stays in XLA."""
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    if not moe_routing.selects_by_softmax_rowmax(layer):
+        return None
+    return bool(layer.renormalize)
+
+
 def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
     """Refuse a token cap the kernel cannot be built for, at arming rather than
     as a Mosaic VMEM error when the first bucket above it compiles."""
@@ -627,8 +781,12 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
         )
 
 
-def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
+def arm_fused_moe_decode(
+    model: torch.nn.Module, what: str = "model", route_in_kernel: bool = True
+) -> int:
     """Arm every eligible MoE layer of `model`; returns how many were armed.
+    route_in_kernel=False keeps every layer's router in XLA (routed-experts
+    capture binds its capturer to the router only after arming).
 
     Collective over the EP group when EP is on: every rank must call it."""
     if not envs.FUSED_MOE_DECODE_KERNEL:
@@ -662,19 +820,26 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     for runner in runners if mesh is not None else ():
         admitted = _admit(runner, n_ranks)
         if admitted is not None:
-            plan.append((runner, *admitted))
+            shared = admitted[0]
+            gated = shared[4] is not None
+            routing = (
+                _kernel_routing(runner.routed_experts)
+                if gated and route_in_kernel
+                else None
+            )
+            plan.append((runner, *admitted, routing))
     signature = (
         n_ranks,
         tuple(
-            (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale)
-            for r, shared, ep, scale in plan
+            (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale, rt)
+            for r, shared, ep, scale, rt in plan
         ),
     )
     _check_same_arming_on_every_rank(signature, what)
     if plan:
         check_upstream_forward_signature()
     armed = 0
-    for runner, shared, expert_parallel, routed_scale in plan:
+    for runner, shared, expert_parallel, routed_scale, renormalize in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
         _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
@@ -706,8 +871,10 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 max_tokens,
                 shared_gated,
                 routed_scale,
+                renormalize,
             ),
         )
+        setattr(qm, FUSED_MOE_DECODE_ROUTES_ATTR, renormalize is not None)
         setattr(qm, _QM_STATIC_DISPATCH_ATTR, True)
         # Keep runner._shared_experts and runner.routed_scaling_factor intact
         # so VllmMoERunner.forward dispatches m <= max_tokens to the kernel and
@@ -719,9 +886,9 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, "
-        "shared gate %s, routed_scale %s, up to %d tokens; "
-        "stock MoERunner above in warmup/eager, in-op GMM for modules "
-        "compiled outside warmup)",
+        "shared gate %s, routed_scale %s, up to %d tokens, routing in the "
+        "kernel on %d; stock MoERunner above in warmup/eager, in-op GMM for "
+        "modules compiled outside warmup)",
         armed,
         len(runners),
         what,
@@ -731,6 +898,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         sorted({s[2] for s in signature[1]}),
         sorted({s[3] for s in signature[1]}),
         max_tokens,
+        sum(s[4] is not None for s in signature[1]),
     )
     return armed
 
@@ -797,7 +965,9 @@ def fused_moe_decode_runner_forward(
     2. ``runner.gate(hidden_states)`` (when present)
     3. Shared-expert FX anchor (``shared_w1..shared_gate`` before routing)
     4. ``runner.router.prepare_monolithic_logits(router_logits)``
-    5. ``moe_routing.route(...)`` & ``zero_routing_weights_for_padding(...)``
+    5. ``moe_routing.route(...)`` & ``zero_routing_weights_for_padding(...)``;
+       a layer armed to route in the kernel instead passes the logits, padded
+       rows NaN (``mask_router_logits_for_padding``), and skips the XLA router
     6. EP routed-weight + ``_experts_start`` anchor (before ``_RANK_BUFFER``)
     7. ``runner._maybe_add_zero_expert_output(out)``
     """
@@ -827,17 +997,31 @@ def fused_moe_decode_runner_forward(
 
     router_logits = runner.router.prepare_monolithic_logits(router_logits)
     qm = runner._quant_method
-    topk_weights, topk_ids = moe_routing.route(
-        layer,
-        hidden_states,
-        router_logits,
-        topk_weights_float32=getattr(qm, "_tpu_topk_weights_float32", False),
-    )
-    if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
-            topk_ids, topk_weights, is_local_tensor=False
+    routes_in_kernel = getattr(qm, FUSED_MOE_DECODE_ROUTES_ATTR, False)
+    if routes_in_kernel:
+        # The kernel routes: it takes the logits, a padded row's as NaN.
+        if layer.capture_fn is not None:
+            raise RuntimeError(
+                "fused MoE decode kernel: top-k capture was enabled after the "
+                "layer was armed to route in the kernel"
+            )
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+            router_logits = token_padding.mask_router_logits_for_padding(router_logits)
+        routes = [router_logits]
+    else:
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            hidden_states,
+            router_logits,
+            topk_weights_float32=getattr(qm, "_tpu_topk_weights_float32", False),
         )
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+            topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
+                topk_ids, topk_weights, is_local_tensor=False
+            )
+        routes = [topk_weights, topk_ids]
 
+    # The routed weights are read after routing, as MoERunner reads them.
     routed_args = (
         layer.w13_weight,
         layer.w2_weight,
@@ -846,7 +1030,7 @@ def fused_moe_decode_runner_forward(
     )
     experts_start = getattr(layer, "_experts_start", None)
     if experts_start is not None:
-        topk_ids = _anchor_tensors_for_trace(topk_ids, *routed_args, experts_start)
+        routes[-1] = _anchor_tensors_for_trace(routes[-1], *routed_args, experts_start)
     base_args = (
         hidden_states,
         *routed_args,
@@ -855,13 +1039,11 @@ def fused_moe_decode_runner_forward(
         shared_w2,
         shared_w2_scale,
     )
-    out = _invoke_op(
-        getattr(qm, FUSED_MOE_DECODE_OP_ATTR),
-        base_args,
-        shared_gate_weight,
-        topk_weights,
-        topk_ids,
-    )
+    op = getattr(qm, FUSED_MOE_DECODE_OP_ATTR)
+    if routes_in_kernel:
+        out = op(*base_args, shared_gate_weight, *routes, _RANK_BUFFER)
+    else:
+        out = _invoke_op(op, base_args, shared_gate_weight, *routes)
     return runner._maybe_add_zero_expert_output(out)
 
 
@@ -869,12 +1051,15 @@ def arm_runner_models(model_runner: Any) -> int:
     """Arm the target model and, when it is a separate module, the drafter's
     model (the MTP layer). Called once after the drafter has loaded, when every
     module has its final weight layout."""
-    armed = arm_fused_moe_decode(model_runner.model, "target model")
+    # --enable-return-routed-experts binds top-k capture to moe_routing.route
+    # after loading, so its layers must keep the XLA router.
+    route_in_kernel = not model_runner.vllm_config.aux_output_config.enabled
+    armed = arm_fused_moe_decode(model_runner.model, "target model", route_in_kernel)
     # `drafter` only: the runner's `_async_drafter` is the same object behind an
     # isinstance assert, which raises (not AttributeError, so getattr's default
     # does not catch it) without a DFlash/Eagle3 drafter: no spec decoding, or
     # n-gram. Every model-backed TPU proposer keeps its module in draft_model.
     draft = getattr(getattr(model_runner, "drafter", None), "draft_model", None)
     if isinstance(draft, torch.nn.Module) and draft is not model_runner.model:
-        armed += arm_fused_moe_decode(draft, "draft model")
+        armed += arm_fused_moe_decode(draft, "draft model", route_in_kernel)
     return armed
