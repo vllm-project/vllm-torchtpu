@@ -286,6 +286,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_MARKOV_KERNEL: bool = False
     TPU_DSPARK_MARKOV_KERNEL_LANES: bool = False
     TPU_SPEC_SUBTRACT_REJECTED_ONEHOT: bool = False
+    TPU_SAMPLER_ONEHOT_ROW_PARAMS: bool = False
     TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS: bool = False
     TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
     TPU_SAMPLER_KEYED_RNG: bool = False
@@ -2385,6 +2386,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of a clamped gather (24 us at c32 T160). Same integers.
     "TPU_SPEC_SUBTRACT_REJECTED_ONEHOT": env_bool(
         "TPU_SPEC_SUBTRACT_REJECTED_ONEHOT", default=False
+    ),
+    # Non-greedy spec verify (the keyed verify and the segment rejection
+    # sampler): expand per-request values (temperature, top-k, top-p, first
+    # rejected slot) and the synthetic per-slot acceptance rates to the
+    # verify rows with a one-hot select-sum over the small table instead of
+    # an indexed gather, which XLA lowers to a select chain over the table's
+    # entries read one scalar at a time (~10 us per lookup of a 16-entry
+    # table at 96 rows). Same values, up to the sign of a zero entry.
+    "TPU_SAMPLER_ONEHOT_ROW_PARAMS": env_bool(
+        "TPU_SAMPLER_ONEHOT_ROW_PARAMS", default=False
     ),
     # Draft KV write (cp_draft_attention.write_kv): each token's page from a
     # flat in-bounds gather of the block table instead of the clamped 2-D

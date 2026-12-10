@@ -35,6 +35,27 @@ PLACEHOLDER_TOKEN_ID = -1
 TEMPERATURE_EPS = 1e-9
 
 
+def _rows_of(table: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """``table[indices]`` for a small per-request or per-slot ``table``
+    (``[n, ...]``). TPU_SAMPLER_ONEHOT_ROW_PARAMS: a select-sum over a
+    ``[len(indices), n]`` one-hot, which stays a vector op; XLA lowers the
+    indexed gather to a select chain that reads the table one scalar at a
+    time. Same values, up to the sign of a zero entry: one entry per row is
+    selected and the rest add 0; an index past the table (a padding row's
+    segment id when no request is padding) is clamped, as XLA's gather
+    clamps it."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_SAMPLER_ONEHOT_ROW_PARAMS:
+        return table[indices]
+    n = table.shape[0]
+    rows = indices.to(torch.int64).clamp(0, n - 1)
+    hit = rows.unsqueeze(-1) == torch.arange(n, device=indices.device)
+    hit = hit.view(hit.shape + (1,) * (table.dim() - 1))
+    zero = table.new_zeros(())
+    return torch.where(hit, table.unsqueeze(0), zero).sum(dim=1, dtype=table.dtype)
+
+
 class RejectionSampler:
     """Torch-based rejection sampler for speculative decoding on TPU."""
 
@@ -732,7 +753,9 @@ def _random_rejection_sample_with_segment_impl(
             raise ValueError(
                 "synthetic rejection sampling requires synthetic_conditional_rates"
             )
-        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
+        conditional_rates = _rows_of(
+            synthetic_conditional_rates, group_indices.to(torch.int64)
+        )
         accepted = accept_u < conditional_rates
         if split_rows is not None:
             target_logits_argmax, _, target_token_probs = split_rows
@@ -833,9 +856,9 @@ def _random_rejection_sample_with_segment_impl(
     if total_tokens > 0:
         # Clamp padding segment sentinels for a safe gather.
         safe_segment_ids = segment_ids.clamp(min=0, max=batch_size - 1)
-        first_rejection_idx_broadcast = first_rejection_idx_per_segment[
-            safe_segment_ids
-        ]
+        first_rejection_idx_broadcast = _rows_of(
+            first_rejection_idx_per_segment, safe_segment_ids
+        )
         before_rejection = valid_slot_mask & (
             group_indices < first_rejection_idx_broadcast
         )
@@ -1937,9 +1960,9 @@ def _random_rejection_sample_keyed_impl(
         segment_ids,
         group_indices,
         max_draft_tokens,
-        req_temperatures[segment_ids],
-        req_top_k[segment_ids],
-        req_top_p[segment_ids],
+        _rows_of(req_temperatures, segment_ids),
+        _rows_of(req_top_k, segment_ids),
+        _rows_of(req_top_p, segment_ids),
         accept_u,
         recover_keys,
         synthetic_conditional_rates,

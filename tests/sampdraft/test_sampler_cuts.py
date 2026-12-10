@@ -443,3 +443,141 @@ def test_keyed_real_verify_keeps_placeholders(buckets):
         )
 
     assert_same_placeholders({"keyed": fn}, make_args, buckets)
+
+
+# --- TPU_SAMPLER_ONEHOT_ROW_PARAMS -------------------------------------------
+
+
+def _onehot_verify_inputs(num_reqs, padded_reqs, k=7, seed=0, vocab=VOCAB):
+    """A keyed verify at padded_reqs request slots, num_reqs real; padding
+    rows carry the runner's sentinel segment id (num_reqs)."""
+    g = torch.Generator().manual_seed(seed)
+    rows = -(-num_reqs * k // 8) * 8 + 8
+    target_logits = torch.randn(rows, vocab, generator=g) * 2
+    bonus_logits = torch.randn(padded_reqs, vocab, generator=g) * 2
+    draft = torch.randint(0, vocab, (rows,), generator=g)
+    num_draft = torch.zeros(padded_reqs, dtype=torch.int32)
+    num_draft[:num_reqs] = k
+    segment_ids = torch.full((rows,), num_reqs, dtype=torch.int64)
+    segment_ids[: num_reqs * k] = torch.arange(num_reqs).repeat_interleave(k)
+    group_indices = torch.zeros(rows, dtype=torch.int32)
+    group_indices[: num_reqs * k] = torch.arange(k).repeat(num_reqs).to(torch.int32)
+    temps = (torch.rand(padded_reqs, 1, generator=g) + 0.5).bfloat16()
+    temps[0] = 0.0
+    top_k = torch.zeros(padded_reqs, 1, dtype=torch.int32)
+    top_p = torch.rand(padded_reqs, 1, generator=g) * 0.5 + 0.5
+    rates = torch.rand(k, generator=g)
+    return (
+        draft,
+        target_logits,
+        bonus_logits,
+        num_draft,
+        segment_ids,
+        group_indices,
+        k,
+        temps,
+        top_k,
+        top_p,
+        rates,
+    )
+
+
+@pytest.mark.parametrize("num_reqs,padded_reqs", [(13, 16), (16, 16), (3, 8)])
+@pytest.mark.parametrize("synthetic", [True, False])
+def test_onehot_row_params_bitwise(monkeypatch, num_reqs, padded_reqs, synthetic):
+    """The keyed verify with the one-hot row lookups equals the indexed
+    gathers bit for bit, the sentinel segment id past the table included."""
+    from vllm_torchtpu import envs
+
+    (draft, tl, bl, nd, seg, grp, k, temps, top_k, top_p, rates) = (
+        _onehot_verify_inputs(num_reqs, padded_reqs, seed=num_reqs)
+    )
+    counter = torch.tensor(11, dtype=torch.int32)
+
+    def run():
+        return rs._random_rejection_sample_keyed_impl(
+            draft,
+            tl,
+            bl,
+            nd,
+            seg,
+            grp,
+            k,
+            temps,
+            top_k,
+            top_p,
+            counter,
+            rates if synthetic else None,
+            synthetic,
+            0,
+            True,
+            False,
+        )[0]
+
+    monkeypatch.setattr(envs, "TPU_SAMPLER_ONEHOT_ROW_PARAMS", True, raising=False)
+    got = run()
+    # The indexed gathers; with no padding request the sentinel is past the
+    # table, which XLA's gather clamps (CPU indexing raises).
+    monkeypatch.setattr(rs, "_rows_of", lambda t, i: t[i.clamp(0, t.shape[0] - 1)])
+    assert torch.equal(got, run())
+
+
+def test_onehot_row_params_fault_control(monkeypatch):
+    """A lookup off by one entry is caught by the same comparison."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_SAMPLER_ONEHOT_ROW_PARAMS", True, raising=False)
+    table = torch.rand(16, 1).bfloat16()
+    idx = torch.randint(0, 16, (96,), generator=torch.Generator().manual_seed(3))
+    assert torch.equal(rs._rows_of(table, idx), table[idx])
+    assert not torch.equal(rs._rows_of(torch.roll(table, 1, 0), idx), table[idx])
+
+
+@pytest.mark.parametrize("buckets", [(96, 160, 192), (8, 24, 40)])
+def test_onehot_row_params_keeps_placeholders(monkeypatch, buckets):
+    from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
+
+    num_reqs, vocab = 4, 256
+
+    def make_args(t):
+        g = torch.Generator().manual_seed(t)
+        return (
+            torch.randint(0, vocab, (t,), generator=g),
+            torch.randn(t, vocab, generator=g),
+            torch.randn(num_reqs, vocab, generator=g),
+            torch.full((num_reqs,), 1, dtype=torch.int32),
+            torch.randint(0, num_reqs, (t,), generator=g),
+            torch.zeros(t, dtype=torch.int32),
+            torch.rand(num_reqs, 1, generator=g) + 0.5,
+            torch.zeros(num_reqs, 1, dtype=torch.int32),
+            torch.full((num_reqs, 1), 0.9),
+            torch.tensor(3, dtype=torch.int32),
+        )
+
+    def fn(draft, tl, bl, nd, seg, grp, temps, top_k, top_p, counter):
+        return rs._random_rejection_sample_keyed_impl(
+            draft,
+            tl,
+            bl,
+            nd,
+            seg,
+            grp,
+            7,
+            temps,
+            top_k,
+            top_p,
+            counter,
+            None,
+            False,
+            0,
+            True,
+            False,
+        )
+
+    assert_flag_keeps_placeholders(
+        fn,
+        make_args,
+        flag="TPU_SAMPLER_ONEHOT_ROW_PARAMS",
+        monkeypatch=monkeypatch,
+        num_tokens=buckets,
+    )
