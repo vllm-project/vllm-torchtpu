@@ -18,9 +18,13 @@ _MODEL = "vllm_torchtpu.models.mimo_v2.model:MiMoV2ForCausalLM"
 
 def register() -> None:
     from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.models.mimo_v2.config import TPUMiMoV2Config
 
     # vLLM renames MiMoV2ForCausalLM to MiMoV2OmniForCausalLM when the config
     # has a vision_config (MimoV2ModelArchConfigConvertor); serve the omni
     # checkpoints' text backbone under both names.
     for architecture in ("MiMoV2ForCausalLM", "MiMoV2OmniForCausalLM"):
         ModelRegistry.register_model(architecture, _MODEL)
+        MODELS_CONFIG_MAP[architecture] = TPUMiMoV2Config

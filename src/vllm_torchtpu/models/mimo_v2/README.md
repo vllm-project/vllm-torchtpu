@@ -19,6 +19,10 @@ vllm serve XiaomiMiMo/MiMo-V2.6-Flash-RL \
 
 - `--trust-remote-code` is required: transformers has no `mimo_v2` config
   class, so the checkpoint's `configuration_mimo_v2.py` provides it.
+- Rotary cos/sin are computed in-graph from positions by default
+  (`tpu_rope_in_graph`, [config.py](config.py)): the checkpoint's 1M-position
+  tables would otherwise be relaid out on every step. `--additional-config
+  '{"tpu_rope_in_graph": false}'` keeps the tables.
 - Use the default attention backend (Pallas RPA v3). The batched-RPA backend
   (`--attention-backend CUSTOM`) has no attention sinks, which the SWA layers
   need.

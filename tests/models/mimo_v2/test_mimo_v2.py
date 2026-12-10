@@ -60,6 +60,22 @@ def test_register_resolves_the_tpu_model():
         assert entry.load_model_cls() is model_mod.MiMoV2ForCausalLM
 
 
+def test_register_defaults_in_graph_rope_and_keeps_a_user_setting():
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu import rope_in_graph_flag
+
+    mimo_v2.register()
+    for architecture in ("MiMoV2ForCausalLM", "MiMoV2OmniForCausalLM"):
+        hook = MODELS_CONFIG_MAP[architecture]
+        default = SimpleNamespace(additional_config={})
+        hook.verify_and_update_config(default)
+        assert rope_in_graph_flag.in_graph_enabled(default)
+        user_off = SimpleNamespace(additional_config={rope_in_graph_flag.KEY: False})
+        hook.verify_and_update_config(user_off)
+        assert not rope_in_graph_flag.in_graph_enabled(user_off)
+
+
 def test_attention_geometry_per_layer_type():
     swa = model_mod.attention_geometry(FLASH, is_swa=True)
     full = model_mod.attention_geometry(FLASH, is_swa=False)

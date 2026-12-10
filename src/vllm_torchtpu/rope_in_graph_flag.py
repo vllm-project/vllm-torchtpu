@@ -25,7 +25,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Compute rotary cos/sin in-graph from positions instead of indexing a
-# precomputed [max_position, rotary_dim] HBM table. Off by default.
+# precomputed [max_position, rotary_dim] HBM table. Off by default, except
+# where a model's config hook sets it (MiMo-V2).
 # TODO(#2747): flip the default to true once serving and nightly coverage are
 # validated; remove this key together with TPU_ROPE_CACHE_TRUNCATE and
 # TPU_ROPE_CACHE_ROW_MAJOR once the DeepSeek-V4 Pallas kernels no longer read
