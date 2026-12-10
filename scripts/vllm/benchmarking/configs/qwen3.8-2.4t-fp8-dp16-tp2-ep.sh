@@ -16,6 +16,9 @@
 # shellcheck disable=SC2034  # Variables are sourced by run_benchmarks.sh
 # Serving recipe for Qwen3.8-2.4T-A95B-FP8 with TP=2 x DP=16 and EP=32.
 #
+# Usage (starts vllm serve and runs the 8k/1k benchmark client):
+#   ./scripts/vllm/benchmarking/run_benchmarks.sh --config qwen3.8-2.4t-fp8-dp16-tp2-ep
+#
 # How to activate an opt-in optimization:
 #   1. Add its env var (export KEY="VALUE") or CLI flag (in EXTRA_SERVE_ARGS)
 #      below with a one-line comment above it on what it enables and when it

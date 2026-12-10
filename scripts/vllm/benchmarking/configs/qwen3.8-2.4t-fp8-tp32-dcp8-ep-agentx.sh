@@ -18,6 +18,9 @@
 # EP=32 (256k context, prefix caching, routing MoE with remote scatter,
 # sequence parallelism, and MTP draft length 3).
 #
+# Usage (starts vllm serve via run_benchmarks.sh and runs AgentX via agentx_client.sh):
+#   ./scripts/vllm/benchmark/inferencex/agentx_sweep.sh --chips 16 --config qwen3.8-2.4t-fp8-tp32-dcp8-ep-agentx
+#
 # How to activate an opt-in optimization:
 #   1. Add its env var (export KEY="VALUE") or CLI flag (in EXTRA_SERVE_ARGS)
 #      below with a one-line comment above it on what it enables and when it
