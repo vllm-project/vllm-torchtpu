@@ -95,6 +95,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
+    pad_gate_up,
     prebuild_fused_moe_kernel,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
@@ -402,12 +403,9 @@ def _quantize_and_format_single_moe_weight(
 
     if name == "w13":
         half = w.shape[1] // 2
-        aligned_half = (half + 127) // 128 * 128
-        if aligned_half != half:
-            pad_w = w.new_zeros(w.shape[0], aligned_half - half, w.shape[2])
-            w = torch.cat(
-                [w[:, :half, :], pad_w, w[:, half:, :], pad_w], dim=1
-            ).contiguous()
+        pad_half = (-half) % 128
+        if pad_half:
+            w = pad_gate_up(w, half, pad_half, dim=1)
     elif name == "w2":
         inter = w.shape[2]
         aligned_inter = (inter + 127) // 128 * 128

@@ -22,6 +22,7 @@ from vllm_torchtpu.layers.adapter import fused_moe
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     get_fused_moe_activation,
+    pad_gate_up,
     resolve_silu_bf16,
 )
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
@@ -164,3 +165,18 @@ def test_get_fused_moe_activation_compiles():
 
     res = compiled_fn(torch.ones(1).to("tpu"), _Activation.SILU)
     assert res.cpu() == 2.0
+
+
+@pytest.mark.parametrize("dim", [-1, 1])
+def test_pad_gate_up_pads_each_half(dim):
+    """Gate and up each get `pad` zeros after them, along `dim`."""
+    intermediate, pad = 3, 2
+    gate = torch.ones(2, intermediate, 4)
+    up = torch.full((2, intermediate, 4), 2.0)
+    zeros = torch.zeros(2, pad, 4)
+    w13 = torch.cat([gate, up], dim=1).movedim(1, dim)
+
+    padded = pad_gate_up(w13, intermediate, pad, dim=dim)
+
+    expected = torch.cat([gate, zeros, up, zeros], dim=1).movedim(1, dim)
+    assert torch.equal(padded, expected)

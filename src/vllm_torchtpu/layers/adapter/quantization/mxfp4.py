@@ -71,6 +71,7 @@ from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
+    pad_gate_up,
     prebuild_fused_moe_kernel,
     quantize_native_fp4_kmajor,
     resolve_activation_name,
@@ -214,22 +215,6 @@ def _dequantize_mxfp4_packed_on_device(
     return dequantize_tensor(unpacked, scale, axis, out_dtype)
 
 
-def _pad_gate_up(w13: torch.Tensor, intermediate: int, pad: int) -> torch.Tensor:
-    """Zero-pads the gate and up halves of the last dim separately.
-
-    The GMM kernel's fused activation splits the last dim in half on lane
-    boundaries, so each half must be lane-aligned.
-    """
-    gate, up = w13[..., :intermediate], w13[..., intermediate:]
-    return torch.cat(
-        [
-            torch.nn.functional.pad(gate, (0, pad)),
-            torch.nn.functional.pad(up, (0, pad)),
-        ],
-        dim=-1,
-    )
-
-
 class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
     """
     TPU-specific implementation of MXFP4 MoE quantization.
@@ -304,7 +289,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         # kernel's sub-view of the up half lands on a tile boundary.
         pad_intermediate = (-intermediate) % 128
         if pad_intermediate:
-            w13_weight = _pad_gate_up(w13_weight, intermediate, pad_intermediate)
+            w13_weight = pad_gate_up(w13_weight, intermediate, pad_intermediate)
             w2_weight = torch.nn.functional.pad(w2_weight, (0, 0, 0, pad_intermediate))
 
         layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
@@ -322,7 +307,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
                 w13_bias = torch.cat([w1_bias, w3_bias], dim=1)
 
             if pad_intermediate:
-                w13_bias = _pad_gate_up(w13_bias, intermediate, pad_intermediate)
+                w13_bias = pad_gate_up(w13_bias, intermediate, pad_intermediate)
             layer.w13_bias = torch.nn.Parameter(
                 w13_bias.unsqueeze(1).to(torch.float32),
                 requires_grad=False,
@@ -603,7 +588,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
 
         w13_bias_padded = w2_bias_padded = None
         if w13_bias is not None:
-            w13_bias_padded = _pad_gate_up(
+            w13_bias_padded = pad_gate_up(
                 w13_bias, orig_intermediate_size, pad_intermediate
             ).unsqueeze(1)
         if w2_bias is not None:
