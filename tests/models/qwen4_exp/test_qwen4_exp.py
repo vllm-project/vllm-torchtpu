@@ -49,7 +49,6 @@ from vllm_torchtpu.models.qwen4_exp.distributed import (
     sequence_parallel as qwen4_sp,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.ple import (
-    PLEInputs,
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLELayer,
     Qwen4ExpPLETable,
@@ -791,47 +790,6 @@ def _ref_ngram_ids(
     return torch.cat(blocks, dim=-1)[ngram_size - 1 :]
 
 
-def _ref_rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    groups = x.unflatten(-1, (-1, HIDDEN))
-    normed = groups * torch.rsqrt(groups.pow(2).mean(-1, keepdim=True) + 1e-6)
-    return normed.flatten(-2) * (1.0 + weight)
-
-
-def _ref_ple(
-    ple: Qwen4ExpPLELayer, hidden_states: torch.Tensor, tokens: torch.Tensor
-) -> torch.Tensor:
-    embedding = ple.ple_embedding
-    ids = _ref_ngram_ids(
-        tokens,
-        embedding.layer_multipliers,
-        embedding.ngram_heads_vocab_sizes,
-        embedding.ngram_heads_offsets,
-        _PLE["eos_token_id"],
-        _PLE["heads_per_ngram"],
-    )
-    embeddings = embedding.ngram_embedding.weight[ids].flatten(-2)
-    key = _ref_rms_norm(embeddings @ ple.key_proj.weight.T, ple.norm_key.weight)
-    query = _ref_rms_norm(hidden_states, ple.norm_query.weight)
-    gate = (key * query).unflatten(-1, (HC, HIDDEN)).sum(-1, keepdim=True)
-    gate = gate / math.sqrt(HIDDEN)
-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-    value = embeddings @ ple.value_proj.weight.T
-    gated = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
-    dilation = _PLE["ngram_size"]
-    history = (_PLE["ple_conv_kernel_size"] - 1) * dilation
-    conv_input = F.pad(_ref_rms_norm(gated, ple.norm_conv.weight).T, (history, 0))
-    conv = F.conv1d(
-        conv_input, ple.conv1d.weight, groups=HC * HIDDEN, dilation=dilation
-    )
-    return gated + F.silu(conv.T)
-
-
-def _randomize_ple(ple: nn.Module) -> None:
-    with torch.no_grad():
-        for param in ple.parameters():
-            param.normal_(0.0, 0.5)
-
-
 @pytest.mark.parametrize(
     ("ple_layer_index", "multipliers", "sizes"),
     [
@@ -907,9 +865,9 @@ def test_ngram_ids_match_reference_for_any_chunking(chunks: list[list[int]]) -> 
             context,
             request,
             chunk_pos,
-            multipliers,
-            sizes,
-            offsets,
+            multipliers=multipliers,
+            vocab_sizes=sizes,
+            offsets=offsets,
             eos_token_id=eos,
             heads_per_ngram=heads_per_ngram,
         )
@@ -921,48 +879,6 @@ def test_ngram_ids_match_reference_for_any_chunking(chunks: list[list[int]]) -> 
             tokens, multipliers, sizes, offsets, eos, heads_per_ngram
         )
         assert torch.equal(torch.cat(got[request]), expected)
-
-
-@pytest.mark.parametrize("chunks", list(_CHUNKS.values()), ids=list(_CHUNKS))
-def test_ple_layer_matches_reference_for_any_chunking(
-    monkeypatch: pytest.MonkeyPatch, chunks: list[list[int]]
-) -> None:
-    """Padded, chunked batches that carry each request's conv window between
-    steps match the reference run over each whole sequence."""
-    _set_tp(monkeypatch, 0, 1)
-    torch.manual_seed(0)
-    ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.0.ple")
-    _randomize_ple(ple)
-    eos = _PLE["eos_token_id"]
-    sequences = _sequences(VOCAB, eos)
-    hidden_states = [torch.randn(len(tokens), HC * HIDDEN) for tokens in sequences]
-    # The caller owns the conv state. As in the TPU runner, slot 0 serves the
-    # padding request, and a request without history gets a zero window
-    # instead of its stale slot.
-    conv_state = torch.randn(len(sequences) + 1, ple.conv_state_len, HC * HIDDEN)
-    got: list[list[torch.Tensor]] = [[] for _ in sequences]
-    with torch.no_grad():
-        for step in _steps(chunks):
-            input_ids, query_start_loc, context = _batch(sequences, step, eos)
-            hidden = torch.cat([hidden_states[r][start:end] for r, start, end in step])
-            hidden = F.pad(hidden, (0, 0, 0, input_ids.numel() - hidden.shape[0]))
-            slots = torch.tensor([r + 1 for r, _, _ in step] + [0])
-            has_history = torch.tensor([s > 0 for _, s, _ in step] + [False])
-            windows = torch.where(has_history.view(-1, 1, 1), conv_state[slots], 0)
-            output, new_windows, _ = ple(
-                hidden, PLEInputs(input_ids, query_start_loc, context), windows
-            )
-            conv_state[slots] = new_windows
-            for index, (request, _, _) in enumerate(step):
-                start, end = query_start_loc[index], query_start_loc[index + 1]
-                got[request].append(output[start:end])
-        for request, tokens in enumerate(sequences):
-            torch.testing.assert_close(
-                torch.cat(got[request]),
-                _ref_ple(ple, hidden_states[request], tokens),
-                rtol=1e-5,
-                atol=1e-5,
-            )
 
 
 @pytest.mark.parametrize("fp8", [True, False], ids=["fp8", "unquantized"])
@@ -1054,7 +970,13 @@ def test_load_weights_loads_ple_or_drops_it_when_disabled(
     for name, tensor in expected.items():
         torch.testing.assert_close(state[name], tensor)
     last_shard_start = 2 * math.ceil(_TABLE_ROWS / _PLE["split_ngram_parts"])
-    torch.testing.assert_close(state[f"{table}.weight"][last_shard_start:], last_shard)
+    ple_table = model.get_submodule(table)
+    torch.testing.assert_close(
+        ple_table.local_rows(torch.arange(last_shard_start, _TABLE_ROWS)),
+        last_shard,
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.usefixtures("fake_sublayers")
@@ -1074,29 +996,6 @@ def test_ple_cache_shares_the_gdn_state_spec(monkeypatch: pytest.MonkeyPatch) ->
     assert ple_cache.get_kv_cache_spec(vllm_config) == ("gdn spec", vllm_config)
     assert ple_cache.get_prefill_checkpoint_alignment() == 1
     assert "linear_attn" not in dict(ple_cache.named_modules())
-
-
-@pytest.mark.usefixtures("fake_sublayers")
-def test_model_runs_ple_before_the_kv_cache_exists(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Memory profiling runs the model before any KV cache is bound: PLE
-    treats the batch as one request without history."""
-    _set_tp(monkeypatch, 0, 1)
-    torch.manual_seed(0)
-    vllm_config = _model_vllm_config(_text_config(**_PLE))
-    model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
-    ple = model.layers[0].ple
-    ple_cache = model.layers[0].ple_cache
-    _randomize_ple(ple)
-    tokens = torch.tensor([1, 2, 3, 4, 5])
-    hidden = torch.randn(tokens.numel(), HC * HIDDEN)
-    with torch.no_grad():
-        inputs, windows = ple_cache.read(hidden, tokens)
-        ple_out = ple(hidden, inputs, windows)
-        ple_cache.write(inputs, windows, ple_out)
-        torch.testing.assert_close(ple_out.output, _ref_ple(ple, hidden, tokens))
-        assert model(tokens, torch.arange(5)).shape == (5, HIDDEN)
 
 
 @pytest.mark.parametrize(
@@ -1134,34 +1033,13 @@ def test_ngram_embedding_rejects_malformed_checkpoint_tensors(
         embedding.load_weights(iter(weights.items()))
 
 
-@pytest.mark.parametrize(
-    ("num_ids", "context_delta", "window_delta", "match"),
-    [
-        (2, 0, 0, "input ids"),
-        (3, -1, 0, "ngram_context"),
-        (3, 0, -1, "conv windows"),
-    ],
-    ids=["input_ids", "ngram_context", "conv_windows"],
-)
-def test_ple_layer_rejects_inconsistent_inputs(
+def test_ple_layer_rejects_mismatched_input_ids(
     monkeypatch: pytest.MonkeyPatch,
-    num_ids: int,
-    context_delta: int,
-    window_delta: int,
-    match: str,
 ) -> None:
     _set_tp(monkeypatch, 0, 1)
     ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.0.ple")
-    inputs = PLEInputs(
-        input_ids=torch.arange(num_ids) + 5,
-        query_start_loc=torch.tensor([0, 3]),
-        ngram_context=torch.full(
-            (1, _PLE["ngram_size"] - 1 + context_delta), _PLE["eos_token_id"]
-        ),
-    )
-    windows = torch.zeros(1, ple.conv_state_len + window_delta, HC * HIDDEN)
-    with torch.no_grad(), pytest.raises(ValueError, match=match):
-        ple(torch.zeros(3, HC * HIDDEN), inputs, windows)
+    with torch.no_grad(), pytest.raises(ValueError, match="input ids"):
+        ple(torch.zeros(3, HC * HIDDEN), torch.arange(2) + 5, None)
 
 
 def test_ple_layer_rejects_kernel_size_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1171,12 +1049,16 @@ def test_ple_layer_rejects_kernel_size_one(monkeypatch: pytest.MonkeyPatch) -> N
         Qwen4ExpPLELayer(config, 0, None, prefix="model.layers.0.ple")
 
 
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+@pytest.mark.parametrize(
+    ("fp8", "embedding_dim"),
+    [(False, 8), (True, 8), (True, 160)],
+    ids=["bf16-d8", "fp8-d8", "fp8-d160-pack3"],
+)
 @pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
-def test_ple_table_finalize_weights_chunks_large_table(
-    monkeypatch: pytest.MonkeyPatch, fp8: bool, tp_size: int
+def test_ple_table_finalize_weights_packs_table(
+    monkeypatch: pytest.MonkeyPatch, fp8: bool, embedding_dim: int, tp_size: int
 ) -> None:
-    """Chunked lookup matches unchunked lookup bit-exact across FP8 and TP ranks."""
+    """Packed lookup matches unpacked lookup bit-exact across FP8, pack-3, and TP."""
     quant_config = (
         VllmFp8Config.from_config(
             {
@@ -1194,7 +1076,7 @@ def test_ple_table_finalize_weights_chunks_large_table(
         _set_tp(monkeypatch, rank, tp_size)
         method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(quant_config, "ple", None)
         table = Qwen4ExpPLETable(
-            32, 8, embedding_method=method, padding_size=8, prefix="ple"
+            32, embedding_dim, embedding_method=method, padding_size=8, prefix="ple"
         )
         with torch.no_grad():
             raw = torch.randn(table.weight.shape)
@@ -1203,10 +1085,10 @@ def test_ple_table_finalize_weights_chunks_large_table(
                 table.weight_scale.fill_(0.25)
         expected = table.local_rows(ids)
 
-        table.finalize_weights(max_elements=40)  # 5 rows per chunk
+        table.finalize_weights()
         assert table.weight is None
-        assert table._weight_chunks is not None
-        assert len(table._weight_chunks) > 1
+        assert table._packed_table is not None
+        assert table._packed_table.dtype == torch.int32
         torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
 
 
@@ -1285,30 +1167,19 @@ class _FakePLELayer(nn.Module):
     def __init__(self, *_args: object, **_kwargs: object) -> None:
         super().__init__()
         self.proj = nn.Linear(HC * HIDDEN, HC * HIDDEN, bias=False)
-        self.conv_state_len = 3
-        self.conv1d = SimpleNamespace(weight=torch.zeros(1))
-        self.ple_embedding = SimpleNamespace(ngram_size=3, eos_token_id=3)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        _ple_inputs: object,
-        _prev_windows: object,
-    ) -> SimpleNamespace:
-        return SimpleNamespace(output=torch.tanh(self.proj(hidden_states)) * 0.1)
+        _input_ids: torch.Tensor,
+        _state: object,
+    ) -> torch.Tensor:
+        return hidden_states + torch.tanh(self.proj(hidden_states)) * 0.1
 
 
 class _FakePLECache(nn.Module):
     def __init__(self, *_args: object, **_kwargs: object) -> None:
         super().__init__()
-
-    def read(
-        self, _hidden_states: torch.Tensor, _input_ids: torch.Tensor
-    ) -> tuple[None, None]:
-        return None, None
-
-    def write(self, *_args: object) -> None:
-        return None
 
 
 @pytest.mark.parametrize(

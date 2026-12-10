@@ -253,7 +253,7 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         }
 
     # 2. Strict top-down and sibling independence within qwen4_exp.
-    assert local("layers/ple.py") <= {"ops.ple", "adapter.ple_state"}
+    assert local("layers/ple.py") <= {"ops.ple", "adapter.ple"}
     assert local("layers/attention/layout.py") == set()
     assert local("layers/attention/qsa.py") <= {
         "layers.attention.layout",

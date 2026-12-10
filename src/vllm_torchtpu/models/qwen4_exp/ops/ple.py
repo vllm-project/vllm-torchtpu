@@ -16,24 +16,18 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
-_MASK64 = (1 << 64) - 1
-MAX_INT64 = (1 << 63) - 1
-_SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
-_SPLITMIX_M1 = 0xBF58476D1CE4E5B9
-_SPLITMIX_M2 = 0x94D049BB133111EB
-_PLE_LAYER_PRIME = 10007
-_SMALLEST_PRIME = 2
-
 
 def _splitmix64(value: int) -> int:
-    value = (value + _SPLITMIX_GAMMA) & _MASK64
-    value = ((value ^ (value >> 30)) * _SPLITMIX_M1) & _MASK64
-    value = ((value ^ (value >> 27)) * _SPLITMIX_M2) & _MASK64
-    return (value ^ (value >> 31)) & _MASK64
+    mask64 = (1 << 64) - 1
+    value = (value + 0x9E3779B97F4A7C15) & mask64
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask64
+    return (value ^ (value >> 31)) & mask64
 
 
 def layer_multipliers(
@@ -43,21 +37,24 @@ def layer_multipliers(
 
     Same values as upstream's ``Qwen4ExpNGramEmbedding._make_layer_multipliers``.
     """
-    half_bound = max(1, MAX_INT64 // max(vocab_size, 1) // 2)
-    base_seed = seed + _PLE_LAYER_PRIME * ple_layer_index
-    multipliers = []
-    for index in range(ngram_size):
-        value = (base_seed + _SPLITMIX_GAMMA * (index + 1)) & _MASK64
-        multipliers.append(2 * (_splitmix64(value) % half_bound) + 1)
-    return multipliers
+    half_bound = max(1, torch.iinfo(torch.int64).max // max(vocab_size, 1) // 2)
+    base_seed = seed + 10007 * ple_layer_index
+    mask64 = (1 << 64) - 1
+    return [
+        2
+        * (
+            _splitmix64((base_seed + 0x9E3779B97F4A7C15 * (i + 1)) & mask64)
+            % half_bound
+        )
+        + 1
+        for i in range(ngram_size)
+    ]
 
 
 def _is_prime(value: int) -> bool:
-    if value < _SMALLEST_PRIME:
+    if value <= 1:
         return False
-    if value % _SMALLEST_PRIME == 0:
-        return value == _SMALLEST_PRIME
-    return all(value % divisor for divisor in range(3, math.isqrt(value) + 1, 2))
+    return all(value % d for d in range(2, math.isqrt(value) + 1))
 
 
 def head_vocab_sizes(
@@ -108,10 +105,10 @@ def ngram_ids(
     ngram_context: torch.Tensor,
     request: torch.Tensor,
     chunk_pos: torch.Tensor,
+    *,
     multipliers: torch.Tensor,
     vocab_sizes: torch.Tensor,
     offsets: torch.Tensor,
-    *,
     eos_token_id: int,
     heads_per_ngram: int,
 ) -> torch.Tensor:
@@ -151,71 +148,91 @@ def ngram_ids(
     return torch.cat(blocks, dim=-1)
 
 
-def ragged_tail(
-    rows: torch.Tensor,
-    history: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    ends: torch.Tensor,
-) -> torch.Tensor:
-    """Returns each request's trailing history rows updated with its chunk.
+class PackedTableSpec(NamedTuple):
+    """Layout metadata for a lane-packed i32 PLE embedding table."""
 
-    Takes the last ``history.shape[1]`` rows of each request's history followed
-    by the first ``ends[r]`` rows of its chunk. ``rows`` is [num_tokens, ...]
-    and ``history`` is [num_reqs, length, ...], oldest first. With ``ends`` as
-    the query lengths this is the history the next chunk starts from.
+    num_rows: int
+    rows_per_pack: int
+    words_per_row: int
+    dtype: torch.dtype
+
+
+def pack_table(
+    weight: torch.Tensor, *, num_lanes: int
+) -> tuple[torch.Tensor, PackedTableSpec] | None:
+    """Packs [N, D] rows into i32[ceil(N / K), num_lanes] (e.g. 3 FP8 rows + 32 B pad).
+
+    Mirrors tokamax's ``ple_layer.pack_table``: packing into 32-bit lane-wide
+    rows keeps XLA row-major with zero per-step HBM relayout and fits 40M FP8
+    rows in a single 32-bit-indexed gather (1.7B elements < 2^31).
     """
-    num_tokens = rows.shape[0]
-    num_reqs, length = history.shape[:2]
-    starts = query_start_loc[:-1].to(torch.int32)
-    steps = torch.arange(length, dtype=torch.int32, device=rows.device)
-    source = ends.to(torch.int32).unsqueeze(1) - length + steps
-    from_step = rows[(starts.unsqueeze(1) + source).clamp(0, num_tokens - 1)]
-    from_history = history[
-        torch.arange(num_reqs, dtype=torch.int32, device=rows.device).unsqueeze(1),
-        (length + source).clamp(0, length - 1),
-    ]
-    valid = (source >= 0).view(*source.shape, *([1] * (rows.dim() - 1)))
-    return torch.where(valid, from_step.to(history.dtype), from_history)
-
-
-def dilated_short_conv(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    dilation: int,
-    windows: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    request: torch.Tensor,
-    chunk_pos: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Runs depthwise causal conv over a ragged batch with carried windows.
-
-    ``weight`` is [channels, kernel]. ``windows[r]`` holds request ``r``'s last
-    (kernel - 1) * dilation inputs, oldest first, and must be zero when the
-    request has no history. Taps that reach back past the chunk start read the
-    window instead of ``x``. Returns the conv output before its activation and
-    each request's new window. Follows the taps and window shift of upstream's
-    ``ple_conv`` prefill kernel and write-back, without touching storage.
-    """
-    num_tokens, channels = x.shape
-    kernel = weight.shape[-1]
-    history = (kernel - 1) * dilation
-    num_reqs = query_start_loc.numel() - 1
-    if windows.shape != (num_reqs, history, channels):
+    pack_bytes = num_lanes * 4
+    num_rows, embedding_dim = weight.shape
+    row_bytes = embedding_dim * weight.element_size()
+    if row_bytes % 4 != 0 or row_bytes > pack_bytes:
+        return None
+    rows_per_pack = pack_bytes // row_bytes
+    pad_rows = (-num_rows) % rows_per_pack
+    padded = weight
+    if pad_rows:
+        padded = weight.new_zeros((num_rows + pad_rows, embedding_dim))
+        padded[:num_rows].copy_(weight)
+    raw = padded.contiguous().view(torch.uint8).reshape(-1, rows_per_pack * row_bytes)
+    pad_bytes = pack_bytes - rows_per_pack * row_bytes
+    if pad_bytes:
+        raw = F.pad(raw, (0, pad_bytes))
+    packed = raw.contiguous().view(torch.int32).reshape(-1, num_lanes)
+    max_gather = torch.iinfo(torch.int32).max
+    if packed.numel() > max_gather:
         raise ValueError(
-            f"PLE conv windows have shape {tuple(windows.shape)}; expected "
-            f"(num_reqs, (kernel - 1) * dilation, channels) = "
-            f"({num_reqs}, {history}, {channels})."
+            f"Packed PLE table has {packed.numel()} elements, exceeding "
+            f"32-bit TPU gather limit {max_gather}."
         )
-    query_start_loc = query_start_loc.to(torch.int32)
+    spec = PackedTableSpec(
+        num_rows=num_rows,
+        rows_per_pack=rows_per_pack,
+        words_per_row=row_bytes // 4,
+        dtype=weight.dtype,
+    )
+    return packed.clone(), spec
 
-    out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
-    for tap in range(kernel):
-        back = history - tap * dilation
-        source = chunk_pos - back
-        from_step = F.pad(x, (0, 0, back, 0))[:num_tokens]
-        from_window = windows[request, (history + source).clamp(0, history - 1)]
-        rows = torch.where((source >= 0).unsqueeze(-1), from_step, from_window)
-        out = out + rows.float() * weight[:, tap].float()
 
-    query_lens = query_start_loc[1:] - query_start_loc[:-1]
-    return out.to(x.dtype), ragged_tail(x, windows, query_start_loc, query_lens)
+def lookup_packed(
+    packed_table: torch.Tensor,
+    ids: torch.Tensor,
+    spec: PackedTableSpec,
+    *,
+    row_start: int | torch.Tensor | None = None,
+    row_end: int | torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Gathers rows in ``spec.dtype`` and returns ``(rows, owned_mask)``.
+
+    Mirrors tokamax's ``ple_layer.lookup``: wraps non-owned rows instead of
+    clamping to row 0 (avoiding hot-row serialization) and keeps ``[T, H, ...]``
+    unflattened through the unpack.
+    """
+    local = ids.to(torch.int32)
+    owned: torch.Tensor | None = None
+    if row_start is not None and row_end is not None:
+        owned = (local >= row_start) & (local < row_end)
+        local = local - row_start
+    local = torch.remainder(local, spec.num_rows)
+    packed = F.embedding(
+        torch.div(local, spec.rows_per_pack, rounding_mode="floor"),
+        packed_table,
+    )
+    slot = torch.remainder(local, spec.rows_per_pack)
+    k, words = spec.rows_per_pack, spec.words_per_row
+    max_where_slots = 4
+    if k <= max_where_slots:
+        row = packed[..., (k - 1) * words : k * words]
+        slot_exp = slot.unsqueeze(-1)
+        for i in range(k - 2, -1, -1):
+            row = torch.where(
+                slot_exp == i, packed[..., i * words : (i + 1) * words], row
+            )
+    else:
+        slots = packed[..., : k * words].unflatten(-1, (k, words))
+        idx = slot.unsqueeze(-1).unsqueeze(-1).expand(*slot.shape, 1, words)
+        row = slots.gather(-2, idx).squeeze(-2)
+    return row.contiguous().view(spec.dtype), owned
