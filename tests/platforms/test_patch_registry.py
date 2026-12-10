@@ -294,6 +294,51 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
 
 
+def test_install_copy_slot_hook_ordered_after_expert_map_host_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``install_copy_slot_hook`` ordering, retry on False, and refresh."""
+    reg = _load_registry()
+    active_stages = vars(reg)["_ACTIVE"]
+    by_target = {patch.target: idx for idx, patch in enumerate(reg.PATCHES)}
+    host_lookup_target = "vllm_torchtpu:_patch_expert_map_host_lookup"
+    copy_hook_target = (
+        "vllm_torchtpu.layers.adapter.expert_placement:install_copy_slot_hook"
+    )
+    refresh_target = (
+        "vllm_torchtpu.layers.adapter.expert_placement:refresh_copy_slot_hook"
+    )
+    assert host_lookup_target in by_target
+    assert copy_hook_target in by_target
+    assert by_target[copy_hook_target] > by_target[host_lookup_target]
+    copy_patch = reg.PATCHES[by_target[copy_hook_target]]
+    assert copy_patch.stages == active_stages
+    assert copy_patch.refresh == refresh_target
+
+    # When env vars are unset at platform_activation, install_copy_slot_hook
+    # returns False so patch_registry retries it at worker_init (where it
+    # returns None on success) and runs refresh_copy_slot_hook afterwards.
+    reg.PATCHES = (copy_patch,)
+    calls: list[str] = []
+    ready = {"enabled": False}
+
+    def _fake_invoke(target: str, **_kwargs: object) -> object:
+        """Simulate deferred env activation and refresh invocation."""
+        calls.append(target)
+        if target == copy_hook_target:
+            return None if ready["enabled"] else False
+        return None
+
+    monkeypatch.setattr(reg, "_invoke", _fake_invoke)
+    reg.apply("platform_activation")
+    assert copy_hook_target not in vars(reg)["_applied"]
+    ready["enabled"] = True
+    reg.apply("worker_init")
+    assert copy_hook_target in vars(reg)["_applied"]
+    reg.apply("platform_activation")
+    assert calls == [copy_hook_target, copy_hook_target, refresh_target]
+
+
 def test_plugin_import_sets_environment_before_jax():
     import os
     import subprocess

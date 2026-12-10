@@ -969,10 +969,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_SORTED_GATHER": env_bool("MOE_FUSED_EP_SORTED_GATHER"),
     # A static expert placement for expert parallelism: a JSON table naming,
     # per MoE layer, which global experts each EP rank holds and in what slot
-    # order -- a permutation, experts / ranks to a rank
-    # (layers/adapter/expert_placement.py). Applied at weight load, to the
-    # experts and the router alike, so every MoE kernel serves it unchanged. A
-    # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
+    # order (layers/adapter/expert_placement.py). Permutation-only tables
+    # (copies_per_rank == 0, the default) keep experts / ranks slots per rank
+    # and apply at weight load to experts and routers so every MoE kernel
+    # serves them unchanged. Tables with copies_per_rank > 0 append trailing
+    # replica copy slots for NVFP4 Ragged A2A layers only (TPU_MOE_RAGGED_A2A=1)
+    # and split compile cache keys via copy_compile_digest(). A local path or
+    # a gs:// URI. Empty: the checkpoint's contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its

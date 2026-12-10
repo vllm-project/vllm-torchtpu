@@ -20,11 +20,16 @@ import socket
 from importlib import metadata as importlib_metadata
 
 import requests
+from jax._src import xla_bridge
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.tpu_vfio import count_vfio_tpu_chips, resolve_tpu_type
+from vllm_torchtpu.tpu_vfio import (
+    count_vfio_tpu_chips,
+    detect_vfio_tpu_type,
+    resolve_tpu_type,
+)
 
 logger = init_logger(__name__)
 
@@ -98,6 +103,54 @@ def get_chip_version(accelerator_type: str | None = None) -> pltpu.ChipVersion:
             accelerator_type,
         )
         return pltpu.ChipVersion.TPU_7X
+
+
+def get_mxu_column_size(default: int = 128) -> int:
+    """Return the active TPU chip's matrix column width without claiming chips.
+
+    Queries ``pltpu.get_tpu_info()`` only when JAX already has an initialized
+    TPU backend, so a live TPU overrides a stale or unrecognized
+    ``TPU_ACCELERATOR_TYPE`` without initializing PJRT or failing under
+    ``JAX_PLATFORMS=cpu``. Otherwise resolves ``TPU_ACCELERATOR_TYPE`` (warning
+    and returning ``default`` when set to an unrecognized string) or local VFIO
+    sysfs via ``detect_vfio_tpu_type()`` when unset, returning ``default`` on
+    CPU-only hosts.
+
+    Args:
+        default: Floor column width returned on CPU-only hosts or when
+            the accelerator type is unset or unrecognized.
+
+    Returns:
+        Active chip MXU column size, at least ``default``.
+    """
+    if (
+        xla_bridge.backends_are_initialized()
+        and xla_bridge.get_backend().platform == "tpu"
+    ):
+        return max(default, int(pltpu.get_tpu_info().mxu_column_size))
+    env_accel = (envs.TPU_ACCELERATOR_TYPE or "").strip()
+    accel = env_accel or detect_vfio_tpu_type()
+    if accel:
+        try:
+            chip = parse_chip_version(accel)
+        except ValueError:
+            if env_accel:
+                logger.warning_once(
+                    "Unrecognized TPU_ACCELERATOR_TYPE=%r; using %d MXU column "
+                    "size floor.",
+                    env_accel,
+                    default,
+                )
+            else:
+                logger.warning_once(
+                    "Unrecognized TPU accelerator type %r; using %d MXU column "
+                    "size floor.",
+                    accel,
+                    default,
+                )
+            return default
+        return max(default, int(pltpu.get_tpu_info_for_chip(chip, 1).mxu_column_size))
+    return default
 
 
 def get_libtpu_version() -> str | None:

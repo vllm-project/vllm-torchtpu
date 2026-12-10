@@ -19,11 +19,13 @@ import json
 import os
 import re
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from tests.compilation.test_graph_fingerprint import (
@@ -31,7 +33,11 @@ from tests.compilation.test_graph_fingerprint import (
     install_group_stand_ins,
 )
 from vllm_torchtpu.compilation import tpu_compiler as tpu_compiler_module
-from vllm_torchtpu.compilation.tpu_compiler import _iter_runtime_cache_key_files
+from vllm_torchtpu.compilation.tpu_compiler import (
+    _TPU_COMPILE_ENV_IGNORED,
+    _iter_runtime_cache_key_files,
+    compute_tpu_compilation_hash,
+)
 from vllm_torchtpu.env_override import _TPU_VMEM_BYTES_PER_TENSOR_CORE
 from vllm_torchtpu.layers.adapter import expert_placement
 
@@ -453,6 +459,282 @@ class TestTpuCompilerCache:
         ):
             assert placed("") == placed("/tmp/placement.json")
 
+    @staticmethod
+    def _build_same_geometry_balance_tables() -> tuple[
+        dict[str, object], dict[str, object], dict[str, object]
+    ]:
+        """Build three identical-geometry copy tables covering balance sharing/split.
+
+        All three tables use ``experts=80``, ``shards=4``, ``copies_per_rank=6``,
+        and ``placed_layers=[3]``. ``balanced_a`` and ``balanced_b`` have distinct
+        primary permutations and distinct replicated expert sets while both stay
+        within ``<= 16`` active instances per rank (``balanced=True``).
+        ``unbalanced`` replicates 18 experts off rank 0 (24 active instances on
+        rank 0 > 16), forcing ``balanced=False``.
+
+        Returns:
+            Tuple ``(balanced_a, balanced_b, unbalanced)``.
+        """
+        per_rank = 20
+        base_primaries = [
+            list(range(rank * per_rank, (rank + 1) * per_rank)) for rank in range(4)
+        ]
+        alt_primaries = [list(reversed(prim)) for prim in base_primaries]
+        balanced_copies_a = [
+            [20, 21, 40, 41, 60, 61],
+            [0, 1, 40, 41, 60, 61],
+            [0, 1, 20, 21, 60, 61],
+            [0, 1, 20, 21, 40, 41],
+        ]
+        balanced_copies_b = [
+            [22, 23, 42, 43, 62, 63],
+            [2, 3, 42, 43, 62, 63],
+            [2, 3, 22, 23, 62, 63],
+            [2, 3, 22, 23, 42, 43],
+        ]
+        unbalanced_copies = [
+            [20, 21, 22, 23, 24, 25],
+            [0, 1, 2, 3, 4, 5],
+            [6, 7, 8, 9, 10, 11],
+            [12, 13, 14, 15, 16, 17],
+        ]
+
+        def _table(
+            primaries: list[list[int]], copies: list[list[int]]
+        ) -> dict[str, object]:
+            """Assemble one 80-expert, 4-shard, 6-copy placement payload."""
+            return {
+                "experts": 80,
+                "shards": 4,
+                "copies_per_rank": 6,
+                "layers": {
+                    "3": [
+                        [*prim, *extra]
+                        for prim, extra in zip(primaries, copies, strict=True)
+                    ]
+                },
+            }
+
+        return (
+            _table(base_primaries, balanced_copies_a),
+            _table(alt_primaries, balanced_copies_b),
+            _table(base_primaries, unbalanced_copies),
+        )
+
+    def _assert_copy_placement_compile_hash(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        primary_ranks: list[list[int]],
+        copy_ranks: list[list[int]],
+    ) -> None:
+        """Verify compile hash gating, error propagation, and balance sensitivity."""
+        num_experts = 16
+        num_shards = 4
+        layer_idx = 3
+        distinct_hash_count = 5
+
+        assert "TPU_EXPERT_PLACEMENT" in _TPU_COMPILE_ENV_IGNORED
+        source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
+        hashed_relpaths = {
+            path.relative_to(source_root).as_posix()
+            for path in _iter_runtime_cache_key_files(source_root)
+        }
+        assert "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py" in hashed_relpaths
+
+        def hash_for(path_value: str | None) -> str:
+            """Compute TPU compile hash with ``TPU_EXPERT_PLACEMENT`` set."""
+            if path_value is None:
+                monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+            else:
+                monkeypatch.setenv("TPU_EXPERT_PLACEMENT", path_value)
+            expert_placement.clear_cache()
+            return compute_tpu_compilation_hash(self._config())
+
+        def write_table(name: str, payload: dict[str, object]) -> str:
+            """Serialize ``payload`` to ``tmp_path / name`` and return its path."""
+            path = tmp_path / name
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            return str(path)
+
+        one_copy_ranks = [
+            [*prim, extra[0]]
+            for prim, extra in zip(primary_ranks, copy_ranks, strict=True)
+        ]
+        perm_omitted = write_table(
+            "perm_omitted.json",
+            {
+                "experts": num_experts,
+                "shards": num_shards,
+                "layers": {str(layer_idx): primary_ranks},
+            },
+        )
+        perm_zero = write_table(
+            "perm_zero.json",
+            {
+                "experts": num_experts,
+                "shards": num_shards,
+                "copies_per_rank": 0,
+                "layers": {str(layer_idx): primary_ranks},
+            },
+        )
+        one_copy_l3 = write_table(
+            "one_copy_l3.json",
+            {
+                "experts": num_experts,
+                "shards": num_shards,
+                "copies_per_rank": 1,
+                "layers": {str(layer_idx): one_copy_ranks},
+            },
+        )
+        one_copy_l3_dup = write_table(
+            "one_copy_l3_same_content.json",
+            {
+                "experts": num_experts,
+                "shards": num_shards,
+                "copies_per_rank": 1,
+                "layers": {str(layer_idx): one_copy_ranks},
+            },
+        )
+        one_copy_l34 = write_table(
+            "one_copy_l34.json",
+            {
+                "experts": num_experts,
+                "shards": num_shards,
+                "copies_per_rank": 1,
+                "layers": {"3": one_copy_ranks, "4": one_copy_ranks},
+            },
+        )
+        smaller_per_rank = write_table(
+            "one_copy_8e_4s.json",
+            {
+                "experts": 8,
+                "shards": 4,
+                "copies_per_rank": 1,
+                "layers": {"3": [[0, 1, 2], [2, 3, 0], [4, 5, 0], [6, 7, 2]]},
+            },
+        )
+        bad_json = tmp_path / "invalid.json"
+        bad_json.write_text("{not valid json", encoding="utf-8")
+
+        # When TPU_MOE_RAGGED_A2A=0, TPU_EXPERT_PLACEMENT is never opened.
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0")
+        h_unplaced = hash_for(None)
+        assert hash_for(str(tmp_path / "does_not_exist.json")) == h_unplaced
+        assert hash_for(perm_omitted) == h_unplaced
+        assert hash_for(perm_zero) == h_unplaced
+
+        # When TPU_MOE_RAGGED_A2A=1, missing or corrupt placement files fail closed.
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+        with pytest.raises(FileNotFoundError):
+            hash_for(str(tmp_path / "does_not_exist.json"))
+        with pytest.raises(ValueError, match="expert placement"):
+            hash_for(str(bad_json))
+
+        h_a2a_unplaced = hash_for(None)
+        h_a2a_perm = hash_for(perm_omitted)
+        assert h_a2a_perm != h_a2a_unplaced
+        assert hash_for(perm_zero) == h_a2a_perm
+
+        h_c1_l3 = hash_for(one_copy_l3)
+        assert hash_for(one_copy_l3_dup) == h_c1_l3
+        h_c2_l3 = hash_for(str(tmp_path / "multi_copy.json"))
+        h_c1_l34 = hash_for(one_copy_l34)
+        h_c1_small = hash_for(smaller_per_rank)
+        assert (
+            len({h_a2a_perm, h_c1_l3, h_c2_l3, h_c1_l34, h_c1_small})
+            == distinct_hash_count
+        )
+
+        # Two same-geometry tables where one falls back to balanced=False MUST split.
+        self._assert_same_geometry_balance_hash(tmp_path, hash_for)
+
+    def _assert_same_geometry_balance_hash(
+        self,
+        tmp_path: Path,
+        hash_for: Callable[[str | None], str],
+    ) -> None:
+        """Verify same-geometry balanced tables share hash while unbalanced splits."""
+        bal_a, bal_b, unbal = self._build_same_geometry_balance_tables()
+        assert bal_a["layers"] != bal_b["layers"]
+        bal_a_path = tmp_path / "same_geom_balanced_a.json"
+        bal_b_path = tmp_path / "same_geom_balanced_b.json"
+        unbal_path = tmp_path / "same_geom_unbalanced.json"
+        bal_a_path.write_text(json.dumps(bal_a), encoding="utf-8")
+        bal_b_path.write_text(json.dumps(bal_b), encoding="utf-8")
+        unbal_path.write_text(json.dumps(unbal), encoding="utf-8")
+        assert expert_placement.parse(bal_a).replica_plan_for_layer(3).shape == (
+            40,
+            128,
+        )
+        assert expert_placement.parse(bal_b).replica_plan_for_layer(3).shape == (
+            40,
+            128,
+        )
+        with pytest.raises(ValueError, match="rank"):
+            expert_placement.parse(unbal).replica_plan_for_layer(3)
+        hash_bal_a = hash_for(str(bal_a_path))
+        hash_bal_b = hash_for(str(bal_b_path))
+        hash_unbal = hash_for(str(unbal_path))
+        assert hash_bal_a == hash_bal_b
+        assert hash_bal_a != hash_unbal
+
+    def test_placement_to_replica_plan_table_and_compile_hash(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify Placement -> replica_plan_for_layer and compile hash contract.
+
+        Args:
+            tmp_path: Temporary directory for JSON placement files.
+            monkeypatch: Pytest monkeypatch fixture for environment isolation.
+        """
+        primary_ranks = [
+            [15, 0, 10, 5],
+            [1, 14, 6, 11],
+            [12, 2, 7, 13],
+            [3, 8, 9, 4],
+        ]
+        copy_ranks = [
+            [1, 12],
+            [15, 3],
+            [15, 1],
+            [15, 12],
+        ]
+        multi_path = tmp_path / "multi_copy.json"
+        multi_path.write_text(
+            json.dumps(
+                {
+                    "experts": 16,
+                    "shards": 4,
+                    "copies_per_rank": 2,
+                    "layers": {
+                        "3": [
+                            [*prim, *extra]
+                            for prim, extra in zip(
+                                primary_ranks, copy_ranks, strict=True
+                            )
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        try:
+            monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(multi_path))
+            expert_placement.clear_cache()
+            placement = expert_placement.current()
+            assert placement is not None
+            plan = placement.replica_plan_for_layer(3)
+            assert plan.shape == (40, 128)
+            assert plan.dtype == np.int32
+            self._assert_copy_placement_compile_hash(
+                tmp_path, monkeypatch, primary_ranks, copy_ranks
+            )
+        finally:
+            expert_placement.clear_cache()
+
     def test_tpu_hash_splits_expert_placement_only_when_ragged_a2a_enabled(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -490,38 +772,43 @@ class TestTpuCompilerCache:
             expert_placement.clear_cache()
             return tpu_compiler_module.compute_tpu_compilation_hash(cfg)
 
-        # Default off: nonexistent placement path is never opened and keeps base hash.
-        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0")
-        monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
-        off_unplaced = hash_for("")
-        assert hash_for(str(tmp_path / "missing.json")) == off_unplaced
-        assert hash_for(str(layer3_a)) == off_unplaced
+        try:
+            # Default off: nonexistent placement path is never opened.
+            monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0")
+            monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+            off_unplaced = hash_for("")
+            assert hash_for(str(tmp_path / "missing.json")) == off_unplaced
+            assert hash_for(str(layer3_a)) == off_unplaced
 
-        # Enabled: distinct placed-layer subsets split, same-layer permutations share,
-        # and an empty layers map matches unplaced (no spurious "" key split).
-        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
-        on_unplaced = hash_for("")
-        on_empty = hash_for(str(empty_layers))
-        placed_layers_fn = vars(tpu_compiler_module)["_ragged_a2a_placed_layers"]
-        assert placed_layers_fn() is None
-        assert on_empty == on_unplaced
-        on_layer3_a = hash_for(str(layer3_a))
-        on_layer3_b = hash_for(str(layer3_b))
-        on_layer4_a = hash_for(str(layer4_a))
-        assert on_unplaced != on_layer3_a
-        assert on_layer3_a == on_layer3_b
-        assert on_layer3_a != on_layer4_a
+            # Enabled: distinct placed-layer subsets split, same-layer perms share,
+            # and an empty layers map matches unplaced (no spurious "" key split).
+            monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+            on_unplaced = hash_for("")
+            on_empty = hash_for(str(empty_layers))
+            placement_factors_fn = vars(tpu_compiler_module)[
+                "_ragged_a2a_placement_factors"
+            ]
+            assert placement_factors_fn() == (None, None)
+            assert on_empty == on_unplaced
+            on_layer3_a = hash_for(str(layer3_a))
+            on_layer3_b = hash_for(str(layer3_b))
+            on_layer4_a = hash_for(str(layer4_a))
+            assert on_unplaced != on_layer3_a
+            assert on_layer3_a == on_layer3_b
+            assert on_layer3_a != on_layer4_a
 
-        # Explicit TPU_MOE_SKIP_PADDED_TOKENS=0 splits from unset under Ragged A2A.
-        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "0")
-        on_skip_disabled = hash_for("")
-        assert on_skip_disabled != on_unplaced
-        monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+            # Explicit TPU_MOE_SKIP_PADDED_TOKENS=0 splits from unset under Ragged A2A.
+            monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "0")
+            on_skip_disabled = hash_for("")
+            assert on_skip_disabled != on_unplaced
+            monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
 
-        assert (
-            "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py"
-            in tpu_compiler_module.__dict__["_RUNTIME_CACHE_KEY_PATHS"]
-        )
+            assert (
+                "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py"
+                in tpu_compiler_module.__dict__["_RUNTIME_CACHE_KEY_PATHS"]
+            )
+        finally:
+            expert_placement.clear_cache()
 
     def test_runtime_hash_covers_custom_op_boundaries(self):
         from vllm_torchtpu.compilation import tpu_compiler

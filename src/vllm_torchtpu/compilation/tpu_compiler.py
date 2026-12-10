@@ -264,8 +264,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
-    # load (layers/adapter/expert_placement.py); every program is the unplaced
-    # model's, so a placed server reuses its compile cache.
+    # load (layers/adapter/expert_placement.py); with copies_per_rank == 0 every
+    # program matches the unplaced model so the compile cache is reused. Tables
+    # with copy slots (copies_per_rank > 0) are hashed explicitly via
+    # _ragged_a2a_placement_factors.
     "TPU_EXPERT_PLACEMENT",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
@@ -545,26 +547,33 @@ def _model_env_factors(vllm_config: VllmConfig) -> dict[str, Any]:
     }
 
 
-def _ragged_a2a_placed_layers() -> str | None:
-    """Return canonical placed layer indices for Ragged A2A compile-cache keying.
+def _ragged_a2a_placement_factors() -> tuple[str | None, str | None]:
+    """Return placed layers and copy-slot digest for Ragged A2A cache keying.
 
-    Only called when ``TPU_MOE_RAGGED_A2A`` is enabled so default-off runs
-    perform no placement file or GCS I/O.
+    Only called when ``TPU_MOE_RAGGED_A2A`` is enabled so default serving never
+    reads ``TPU_EXPERT_PLACEMENT`` or imports ``expert_placement``/JAX during
+    compilation hashing.
 
     Returns:
-        Comma-joined sorted placed layer indices when ``TPU_EXPERT_PLACEMENT``
-        is configured, else ``None``.
+        Tuple ``(placed_layers, copy_digest)`` where ``placed_layers`` is the
+        comma-joined sorted placed layer indices (or ``None`` when unplaced)
+        and ``copy_digest`` is the canonical SHA-256 copy-slot digest when
+        ``copies_per_rank > 0`` (else ``None``).
     """
     if not envs.TPU_EXPERT_PLACEMENT:
-        return None
+        return None, None
     # Deferred: importing layers.adapter loads the full layers package.
     expert_placement = importlib.import_module(
         "vllm_torchtpu.layers.adapter.expert_placement"
     )
     placement = expert_placement.current()
     if placement is None or not placement.layers:
-        return None
-    return ",".join(str(layer_idx) for layer_idx in sorted(placement.layers))
+        return None, None
+    placed_layers = ",".join(str(layer_idx) for layer_idx in sorted(placement.layers))
+    copy_digest = (
+        placement.copy_compile_digest() if placement.copies_per_rank > 0 else None
+    )
+    return placed_layers, copy_digest
 
 
 def compute_tpu_compilation_hash(
@@ -639,13 +648,16 @@ def compute_tpu_compilation_hash(
         }
     if envs.TPU_MOE_RAGGED_A2A:
         # Ragged A2A sizes each layer's static exchange capacity from whether
-        # that layer appears in the active placement table and freezes its
-        # scoped padded-route dropping policy; keep cache sharing intact
+        # that layer appears in the active placement table, freezes its scoped
+        # padded-route dropping policy, and adds copy-slot buffers when
+        # copies_per_rank > 0; keep unplaced and placed cache sharing intact
         # whenever TPU_MOE_RAGGED_A2A is off.
         factors["ragged_a2a_skip_padded_tokens"] = envs.ragged_a2a_skip_padded_tokens()
-        placed_layers = _ragged_a2a_placed_layers()
+        placed_layers, copy_factors = _ragged_a2a_placement_factors()
         if placed_layers is not None:
             factors["ragged_a2a_placed_layers"] = placed_layers
+        if copy_factors is not None:
+            factors["expert_placement_copies"] = copy_factors
 
     repo_root = _source_root()
     hash_obj = hashlib.sha256(
