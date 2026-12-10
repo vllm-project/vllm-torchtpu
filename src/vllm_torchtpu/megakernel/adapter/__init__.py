@@ -21,6 +21,16 @@ from .errors import MegakernelPluginError, MegakernelUnsupported
 from .hooks import StepContext, is_suppressed, suppressed
 
 _DRIVER_EXPORTS = frozenset({"ProgramDriver"})
+_STEP_META_EXPORTS = frozenset({"TorchStepMetaOps"})
+
+_BRIDGE_EXPORTS = frozenset(
+    {
+        "PooledStepExport",
+        "build_pooled_step_op",
+        "execute_pooled_step_inplace",
+        "export_pooled_step",
+    }
+)
 _JAX_BRIDGE_EXPORTS = frozenset({"build_jax_step_op", "sharded_jax_callable"})
 
 
@@ -55,6 +65,10 @@ def __getattr__(name: str) -> Any:
         from . import driver
 
         return getattr(driver, name)
+    if name in _STEP_META_EXPORTS:
+        from . import step_meta_ops
+
+        return getattr(step_meta_ops, name)
     if name == "find_backbone":
         from .backbone import find_backbone
 
@@ -63,15 +77,24 @@ def __getattr__(name: str) -> Any:
         from . import jax_bridge
 
         return getattr(jax_bridge, name)
+    if name in _BRIDGE_EXPORTS:
+        from . import exported_bridge
+
+        return getattr(exported_bridge, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
     "MegakernelPluginError",
     "MegakernelUnsupported",
+    "PooledStepExport",
     "ProgramDriver",
     "StepContext",
+    "TorchStepMetaOps",
     "build_jax_step_op",
+    "build_pooled_step_op",
+    "execute_pooled_step_inplace",
+    "export_pooled_step",
     "find_backbone",
     "guard_weight_update",
     "is_suppressed",
