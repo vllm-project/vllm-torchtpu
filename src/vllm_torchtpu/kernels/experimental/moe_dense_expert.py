@@ -68,7 +68,7 @@ def can_use_dense_expert(
     e, i, out = w2.shape
     if min(m, h, i, e) <= 0:
         return False
-    if m % 8 or h % 512 or i % 128:
+    if m % 16 or h % 512 or i % 128:
         return False
     if out != h or w1.shape != (e, h, 2 * i):
         return False
@@ -260,20 +260,12 @@ def dense_expert_moe(
     IDs outside this rank must be -1. Scales use [E,1,1,N]. Callers must
     first check can_use_dense_expert. Shared experts and collectives stay
     outside this kernel, exactly as for fused_moe_func's standard path.
-    Rows that are a multiple of 8 but not of 16 are padded to 16 inside (the
-    padding routes nowhere) and sliced off the output.
     `num_primary_experts` serves only the first that many local slots: a
     layer whose weights hold copy slots after its primaries (expert
     placement) passes its primary count, and ids in the copy slots add
     nothing. None serves every slot.
     """
-    m_orig, h = hidden.shape
-    pad_m = (-m_orig) % 16
-    if pad_m:
-        hidden = jnp.pad(hidden, ((0, pad_m), (0, 0)))
-        topk_weights = jnp.pad(topk_weights, ((0, pad_m), (0, 0)))
-        local_ids = jnp.pad(local_ids, ((0, pad_m), (0, 0)), constant_values=-1)
-    m = m_orig + pad_m
+    m, h = hidden.shape
     experts, i, _ = w2.shape
     if num_primary_experts is not None:
         experts = min(experts, num_primary_experts)
@@ -291,7 +283,7 @@ def dense_expert_moe(
         coeff = coeff + selected.astype(jnp.float32) * weights[:, route : route + 1]
     active = jnp.any(coeff != 0, axis=0).astype(jnp.int32)
     coeff = jnp.pad(coeff, ((0, 0), (0, (-experts) % 128)))
-    out = pl.pallas_call(
+    return pl.pallas_call(
         functools.partial(
             _kernel, m=m, h=h, i=i, experts=experts, num_buffers=num_buffers
         ),
@@ -322,4 +314,3 @@ def dense_expert_moe(
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_capacity_bytes),
         name=(f"dense_expert_moe-e_{experts}-m_{m}-h_{h}-i_{i}-buffers_{num_buffers}"),
     )(active, hidden, coeff, w1, w2, s1, s2)
-    return out[:m_orig]
