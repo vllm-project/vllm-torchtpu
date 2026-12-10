@@ -158,7 +158,7 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         if out is None:
             # TPU_SMALL_ALL_REDUCE_MAX_BYTES; None when not armed for this
             # group or not eligible.
-            out = maybe_small_all_reduce(self.ranks, input_)
+            out = maybe_small_all_reduce(self.ranks, input_, super().all_reduce)
         return super().all_reduce(input_) if out is None else out
 
     def destroy(self) -> None:

@@ -369,6 +369,44 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     return mesh
 
 
+def build_group_mesh(group: Any, axis_name: str) -> tuple[Any, int]:
+    """A one-axis JAX mesh over `group`, which spans the whole world, in
+    ascending device id (as `build_ep_mesh` orders it without PCP or DCP), and
+    this rank's index in it. For a Pallas collective over a group when EP is
+    off; its callers must refuse PCP and DCP, whose meshes are rank-ordered.
+
+    Records the placement for `ep_device_placement_key`, so it must first be
+    called at weight load, like `ep_device_ids`.
+    """
+    import numpy as np
+    import torch.distributed as dist
+    from jax.sharding import Mesh
+    from torch.tpu.pallas import get_pallas_mesh
+
+    layout = get_cp_group_layout(group)
+    if layout.world_size != int(dist.get_world_size()):
+        raise NotImplementedError(
+            f"build_group_mesh needs a group spanning the world, got ranks "
+            f"{layout.ranks} in a world of {dist.get_world_size()}"
+        )
+    _record_device_placement(layout.ranks, layout.device_ids)
+    device_ids = tuple(sorted(layout.device_ids))
+    index = device_ids.index(layout.device_ids[layout.rank_in_group])
+    cache_key = (axis_name, device_ids)
+    mesh = _MESH_CACHE.get(cache_key)
+    if mesh is None:
+        ranked = get_pallas_mesh(axis_names=(axis_name,))
+        by_id = {int(d.id): d for d in ranked.devices.flat}
+        if sorted(by_id) != list(device_ids):
+            raise RuntimeError(
+                "get_pallas_mesh device ids do not match the group's: "
+                f"pallas={sorted(by_id)}, group={device_ids}"
+            )
+        mesh = Mesh(np.asarray([by_id[d] for d in device_ids]), axis_names=(axis_name,))
+        _MESH_CACHE[cache_key] = mesh
+    return mesh, index
+
+
 def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     """A cached 1-device mesh over the local TPU at world_size 1, or None.
 

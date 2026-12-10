@@ -24,16 +24,20 @@ picks per bucket. Every rank must arm alike (a rank that does not would leave
 its peers in the kernel's barrier), so the ranks agree on a refusal reason and
 run a self-test on exact sums before the op is used.
 
-The op runs on the EP mesh (`build_ep_mesh`), so it needs the TP group to be
-the EP group and the whole world, as kernels/experimental/moe_tp_decode does.
+The op runs on the EP mesh (`build_ep_mesh`) when expert parallelism is on, so
+the TP group must then be the EP group, as kernels/experimental/moe_tp_decode
+needs; with EP off it runs on a mesh over the TP group (`build_group_mesh`).
+Either way the TP group must span the whole world.
 """
 
 import faulthandler
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import torch
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -59,16 +63,20 @@ def _unsupported_world_reason() -> str | None:
     import torch.distributed as dist
     from vllm.distributed import parallel_state
 
+    from vllm_torchtpu.distributed.dcp import get_dcp_world_size
     from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+    from vllm_torchtpu.distributed.pcp import get_pcp_world_size
 
     tp = parallel_state.get_tp_group()
     if tp.world_size == 1:
         return "the TP group has one device"
     ep = get_ep_group()
-    if ep is None:
-        return "expert parallelism is off (the op runs on the EP mesh)"
     tp_ranks = tuple(int(r) for r in tp.ranks)
-    if tp_ranks != tuple(int(r) for r in ep.ranks):
+    if ep is None and (get_pcp_world_size() > 1 or get_dcp_world_size() > 1):
+        # The TP-group mesh is in device-id order; a rank-ordered CP mesh in
+        # the same program would conflict with it (ep_mesh._ep_mesh_order).
+        return "expert parallelism is off and context parallelism is on"
+    if ep is not None and tp_ranks != tuple(int(r) for r in ep.ranks):
         return f"the TP ranks {tp_ranks} are not the EP ranks {tuple(ep.ranks)}"
     if len(tp_ranks) != int(dist.get_world_size()):
         return "the TP group does not span the whole torch.distributed world"
@@ -192,7 +200,9 @@ def prebuild_small_all_reduce(
     from vllm_torchtpu.distributed.ep_mesh import (
         EP_AXIS_NAME,
         build_ep_mesh,
+        build_group_mesh,
         ep_mesh_index,
+        get_ep_group,
     )
 
     reason = _agreed_reason(_unsupported_world_reason())
@@ -208,10 +218,13 @@ def prebuild_small_all_reduce(
 
     from vllm.distributed import parallel_state
 
-    mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
-    mesh_index = ep_mesh_index()
-    assert mesh is not None and mesh_index is not None
     tp = parallel_state.get_tp_group()
+    if get_ep_group() is None:
+        mesh, mesh_index = build_group_mesh(tp, EP_AXIS_NAME)
+    else:
+        mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
+        mesh_index = ep_mesh_index()
+    assert mesh is not None and mesh_index is not None
     armed = _Armed(
         op=_build_op(mesh, EP_AXIS_NAME, max_bytes),
         ranks=tuple(int(r) for r in tp.ranks),
@@ -269,14 +282,31 @@ def _eligible(armed: _Armed, x: torch.Tensor) -> bool:
     return h % (armed.n * 128) == 0
 
 
-def maybe_small_all_reduce(ranks: Any, x: torch.Tensor) -> torch.Tensor | None:
+def maybe_small_all_reduce(
+    ranks: Any,
+    x: torch.Tensor,
+    group_all_reduce: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor | None:
     """The all-reduce of x over `ranks` on the armed op, or None when it is
     not armed for that group or x is not a 2-D bf16 tensor with a hidden size
-    the kernel splits (the op itself takes psum above max_bytes)."""
+    the kernel splits (the op itself takes psum above max_bytes).
+
+    Where a trace sees one bucket, a call above the cap returns
+    `group_all_reduce` of x instead (keeping XLA's SparseCore offload and
+    scheduling of it), with x passed through a select on the op's rank buffer:
+    the traces of the two paths must lift the same graph inputs for
+    shape_variants to hand buckets between them, and XLA folds the select away.
+    """
     armed = _ARMED
     if armed is None or tuple(int(r) for r in ranks) != armed.ranks:
         return None
     if not _eligible(armed, x):
         return None
+    if (
+        shape_variants.can_branch_on_token_count()
+        and x.shape[0] * x.shape[1] * x.element_size()
+        > envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES
+    ):
+        return group_all_reduce(torch.where(armed.rank >= 0, x, x))
     _log_dispatch(int(x.shape[-1]))
     return armed.op(x.contiguous(), armed.rank)
