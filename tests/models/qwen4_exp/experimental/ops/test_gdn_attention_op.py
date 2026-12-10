@@ -17,14 +17,14 @@ sequence-parallel half metadata, the k-major conv weight
 (VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR) and the step kernel metadata limits check
 (VLLM_TPU_GDN_STEP_KERNEL_METADATA)."""
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-pytest.importorskip("torch_tpu")
-
-from vllm_torchtpu.models.qwen4_exp.experimental.ops import (  # noqa: E402
+from vllm_torchtpu.models.qwen4_exp.experimental import gdn
+from vllm_torchtpu.models.qwen4_exp.experimental.ops import (
     gdn_attention_op as op,
 )
 
@@ -139,3 +139,33 @@ def test_step_kernel_metadata_needs_scheduler_limits(monkeypatch, max_tokens, ma
     )
     with pytest.raises(ValueError, match="sizes the step metadata"):
         _Layer._build_pooled_gdn_op(layer, kernel_metadata="step")
+
+
+@pytest.mark.parametrize(
+    "layer_cls", [op.VllmGatedDeltaNetAttention, gdn.Qwen4ExpGatedDeltaNetAttention]
+)
+def test_prepare_input_is_static_with_the_shared_signature(layer_cls):
+    # The shared op calls it off the class (no layer bound), as `run` does.
+    assert isinstance(
+        inspect.getattr_static(layer_cls, "_prepare_pooled_gdn_input"), staticmethod
+    )
+    assert inspect.signature(layer_cls._prepare_pooled_gdn_input) == inspect.signature(
+        op.VllmGatedDeltaNetAttention._prepare_pooled_gdn_input
+    )
+
+
+def test_base_prepare_input_keeps_the_projection():
+    qkv = object()
+    prepare = op.VllmGatedDeltaNetAttention._prepare_pooled_gdn_input
+    assert prepare(qkv, torch.zeros(3), None, 2) is qkv
+
+
+def test_qwen_prepare_input_sizes_verify_windows(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        gdn, "prepare_gdn_input", lambda *args: calls.append(args) or "prepared"
+    )
+    prepare = gdn.Qwen4ExpGatedDeltaNetAttention._prepare_pooled_gdn_input
+    qkv, mesh = object(), object()
+    assert prepare(qkv, torch.zeros(5), mesh, 3) == "prepared"
+    assert calls == [(qkv, 5 * (3 + 1), mesh)]
