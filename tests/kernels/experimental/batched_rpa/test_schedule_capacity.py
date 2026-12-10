@@ -426,17 +426,25 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
 
 
 @pytest.mark.parametrize(
-    ("num_seqs", "decode_query_size"), [(8, 1), (1024, 1), (1024, 4)]
+    ("num_seqs", "decode_query_size", "causal"),
+    [
+        pytest.param(8, 1, True, id="8-1"),
+        pytest.param(1024, 1, True, id="1024-1"),
+        pytest.param(1024, 4, True, id="1024-4"),
+        pytest.param(8, 1, False, id="8-1-non-causal"),
+        pytest.param(1024, 1, False, id="1024-1-non-causal"),
+    ],
 )
 def test_schedule_capacity_is_the_hbm_schedule_where_a_step_can_overflow(
-    monkeypatch, num_seqs, decode_query_size
+    monkeypatch, num_seqs, decode_query_size, causal
 ):
     """The runner bounds a step by schedule_capacity's pairs. For 1,024
     sequences of 1M-token block tables, a shape past the cap, they are
     exactly the pairs the traced call's HBM schedule holds, with its tiles,
-    also with 4-token verify windows in the DECODE kernel. For 8 sequences,
-    whose worst case fits, they cover that worst case, so no step that fits
-    is refused."""
+    also with 4-token verify windows in the DECODE kernel, and for a
+    non-causal call, whose MIXED schedule doubles the serving multiplier
+    and is still at the cap. For 8 sequences, whose worst case fits, they
+    cover that worst case, so no step that fits is refused."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     traced = []
@@ -458,7 +466,11 @@ def test_schedule_capacity_is_the_hbm_schedule_where_a_step_can_overflow(
     def call(*args):
         # A scale of its own, so that jit traces this call afresh.
         return wrapper.ragged_paged_attention(
-            *args, sm_scale=1 / 8, k_scale=1.0, decode_query_size=decode_query_size
+            *args,
+            sm_scale=1 / 8,
+            k_scale=1.0,
+            decode_query_size=decode_query_size,
+            use_causal_mask=causal,
         )
 
     jax.make_jaxpr(call)(
