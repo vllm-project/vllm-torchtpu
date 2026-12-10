@@ -365,8 +365,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_NONEP_GMM_BUCKET": env_with_choices(
         "TPU_MOE_NONEP_GMM_BUCKET", "0", ["0", "32", "64"]
     ),
+    "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE": env_with_choices(
+        "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", "0", ["0", "1", "2", "3"]
+    ),
     "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT": env_with_choices(
         "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "1", ["1", "2"]
+    ),
+    "TPU_MOE_NONEP_GMM_WINDOW_ROWS": env_with_choices(
+        "TPU_MOE_NONEP_GMM_WINDOW_ROWS", "0", ["0", "128", "256"]
     ),
     "TPU_MOE_NONEP_PERMUTE": env_with_choices(
         "TPU_MOE_NONEP_PERMUTE",

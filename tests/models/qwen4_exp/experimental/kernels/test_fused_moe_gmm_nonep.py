@@ -1183,6 +1183,190 @@ def test_pack_halves_round_trips_every_non_nan_bf16_value():
     )
 
 
+@pytest.mark.parametrize(
+    "value,expected", [(None, 0), ("0", 0), ("1", 1), ("2", 2), ("3", 3)]
+)
+def test_chunk_epilogue_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
+    """mlp_wrapper passes TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE to gmm_mlp_v2 as
+    chunk_epilogue (omitted when 0), and an explicit argument wins."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    assert "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE" in envs.environment_variables
+    if value is None:
+        monkeypatch.delenv("TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", raising=False)
+    else:
+        monkeypatch.setenv("TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", value)
+    seen = []
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "gmm_mlp_v2",
+        lambda *a, **kw: seen.append(
+            ("chunk_epilogue" in kw, kw.get("chunk_epilogue", 0))
+        ),
+    )
+    got = envs.TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE
+    assert got == (value or "0")
+    fused_moe_gmm.mlp_wrapper(None, None, None, None, None, None, fuse_act="silu")
+    fused_moe_gmm.mlp_wrapper(
+        None, None, None, None, None, None, fuse_act="silu", chunk_epilogue=0
+    )
+    assert seen == [(expected != 0, expected), (False, 0)]
+
+
+@pytest.mark.parametrize(
+    "value,expected", [(None, 0), ("0", 0), ("128", 128), ("256", 256)]
+)
+def test_window_rows_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
+    """mlp_wrapper passes TPU_MOE_NONEP_GMM_WINDOW_ROWS to gmm_mlp_v2 as
+    window_rows (omitted when 0), and an explicit argument wins."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    assert "TPU_MOE_NONEP_GMM_WINDOW_ROWS" in envs.environment_variables
+    if value is None:
+        monkeypatch.delenv("TPU_MOE_NONEP_GMM_WINDOW_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("TPU_MOE_NONEP_GMM_WINDOW_ROWS", value)
+    seen = []
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "gmm_mlp_v2",
+        lambda *a, **kw: seen.append(("window_rows" in kw, kw.get("window_rows", 0))),
+    )
+    got = envs.TPU_MOE_NONEP_GMM_WINDOW_ROWS
+    assert got == (value or "0")
+    fused_moe_gmm.mlp_wrapper(None, None, None, None, None, None, fuse_act="silu")
+    fused_moe_gmm.mlp_wrapper(
+        None, None, None, None, None, None, fuse_act="silu", window_rows=0
+    )
+    assert seen == [(expected != 0, expected), (False, 0)]
+
+
+def test_chunk_epilogue_applies_to_the_served_fused_stages_only(monkeypatch):
+    """GmmConfigs.chunk_epilogue is set on both served stages (gmm1 fused SiLU
+    on packed fp8 rows, gmm2 packed output) with two experts a visit, and left
+    off where the chunked body does not apply (one expert a visit, a bias, a
+    global scale, an unquantized lhs)."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    m = 65536
+    gs = jax.ShapeDtypeStruct((EXPERTS,), jnp.int32)
+    lhs1 = jax.ShapeDtypeStruct((m, HIDDEN), jnp.bfloat16)
+    lhs2 = jax.ShapeDtypeStruct((m, INTER), jnp.bfloat16)
+    w1 = jax.ShapeDtypeStruct((EXPERTS, HIDDEN, 2 * INTER), jnp.float8_e4m3fn)
+    w2 = jax.ShapeDtypeStruct((EXPERTS, INTER, HIDDEN), jnp.float8_e4m3fn)
+    s1 = jax.ShapeDtypeStruct((EXPERTS, 1, 1, 2 * INTER), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((EXPERTS, 1, 1, HIDDEN), jnp.float32)
+    off = jnp.array([0], jnp.int32)
+    tiling = fused_moe_gmm.tiling_with_bucket(64)
+    common = dict(
+        tile_info=tiling,
+        vmem_limit_bytes=60 << 20,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=False,
+        chunk_epilogue=True,
+    )
+
+    def cfgs(lhs, w, s, **kw):
+        return gmm_v2.make_gmm_configs(
+            lhs, w, s, kw.pop("bias", None), gs, off, **{**common, **kw}
+        )
+
+    c1 = cfgs(
+        lhs1,
+        w1,
+        s1,
+        out_dtype=jnp.bfloat16,
+        fuse_act="silu",
+        experts_per_visit=2,
+        lhs_packed_fp8=True,
+    )
+    c2 = cfgs(lhs2, w2, s2, out_dtype=jnp.bfloat16, experts_per_visit=2, pack_out=True)
+    assert c1.chunk_epilogue and c2.chunk_epilogue
+    assert "-ce-" in gmm_v2.get_scope_name(c1) and "-ce-" in gmm_v2.get_scope_name(c2)
+    assert not cfgs(
+        lhs2, w2, s2, out_dtype=jnp.bfloat16, experts_per_visit=1
+    ).chunk_epilogue
+    assert not cfgs(
+        lhs2,
+        w2,
+        s2,
+        out_dtype=jnp.bfloat16,
+        experts_per_visit=2,
+        bias=jax.ShapeDtypeStruct((EXPERTS, 1, HIDDEN), jnp.float32),
+    ).chunk_epilogue
+    assert not cfgs(
+        lhs2,
+        w2,
+        s2,
+        out_dtype=jnp.bfloat16,
+        experts_per_visit=2,
+        rhs_global_scale=jax.ShapeDtypeStruct((EXPERTS,), jnp.float32),
+    ).chunk_epilogue
+    assert not cfgs(
+        lhs2,
+        w2,
+        s2,
+        out_dtype=jnp.bfloat16,
+        experts_per_visit=2,
+        maybe_quantize_lhs=False,
+    ).chunk_epilogue
+    off_cfg = cfgs(
+        lhs2, w2, s2, out_dtype=jnp.bfloat16, experts_per_visit=2, chunk_epilogue=False
+    )
+    assert not off_cfg.chunk_epilogue and "-ce-" not in gmm_v2.get_scope_name(off_cfg)
+
+
+def test_pack_pair_is_pack_halves_of_the_two_halves():
+    bits = (
+        np.random.default_rng(3)
+        .integers(0, 1 << 16, (32, 512), dtype=np.uint32)
+        .astype(np.uint16)
+    )
+    v = jnp.asarray(bits.view(jnp.bfloat16))
+    np.testing.assert_array_equal(
+        np.asarray(gmm_v2.pack_pair(v[:, :256], v[:, 256:])),
+        np.asarray(gmm_v2.pack_halves(v)),
+    )
+
+
+def test_gmm_mlp_v2_chunk_epilogue_and_window_rows_kernel_names(monkeypatch):
+    """Kernel name suffixes -ce, +vf/+vfz, and -w{window_rows} appear only when on."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    names = []
+    monkeypatch.setattr(
+        gmm_v2.pl,
+        "pallas_call",
+        lambda *a, **kw: names.append(kw["name"])
+        or (lambda *args: jnp.zeros(kw["out_shape"].shape, kw["out_shape"].dtype)),
+    )
+    m = 512
+    gs = jnp.zeros((EXPERTS,), jnp.int32)
+    lhs = jnp.zeros((m, HIDDEN), jnp.bfloat16)
+    w1 = jnp.zeros((EXPERTS, HIDDEN, 2 * INTER), jnp.float8_e4m3fn)
+    w2 = jnp.zeros((EXPERTS, INTER, HIDDEN), jnp.float8_e4m3fn)
+    s1 = jnp.zeros((EXPERTS, 1, 1, 2 * INTER), jnp.float32)
+    s2 = jnp.zeros((EXPERTS, 1, 1, HIDDEN), jnp.float32)
+    common = dict(fuse_act="silu", experts_per_visit=2, pack_out=True, bucket=32)
+    fused_moe_gmm.mlp_wrapper(lhs, w1, s1, w2, s2, gs, **common)
+    fused_moe_gmm.mlp_wrapper(lhs, w1, s1, w2, s2, gs, chunk_epilogue=1, **common)
+    fused_moe_gmm.mlp_wrapper(
+        lhs, w1, s1, w2, s2, gs, chunk_epilogue=2, window_rows=256, **common
+    )
+    fused_moe_gmm.mlp_wrapper(
+        lhs, w1, s1, w2, s2, gs, chunk_epilogue=3, window_rows=128, **common
+    )
+    assert "-ce-" not in names[0] and "+vf" not in names[0] and "-w" not in names[0]
+    assert "-ce-" in names[1] and "+vf" not in names[1] and "-w" not in names[1]
+    assert "-ce-" in names[2] and names[2].endswith("+vf-w256")
+    assert "-ce-" in names[3] and names[3].endswith("+vfz-w128")
+
+
 # ------------------------------------------------------ SparseCore combine
 
 

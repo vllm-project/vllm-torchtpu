@@ -41,6 +41,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 
+from ... import envs
 from .gmm_v2 import (
     LHS_QUANT_BLOCK,
     Dimensions,
@@ -323,12 +324,36 @@ def mlp_wrapper(
     lhs_packed_dtype: jnp.dtype | None = None,
     out_buffer: jax.Array | None = None,
     out_row_offset: jax.Array | int | None = None,
+    chunk_epilogue: int | str | None = None,
+    window_rows: int | str | None = None,
 ) -> jax.Array:
     """Both non-EP GMMs as one fused expert-MLP kernel (``gmm_v2.gmm_mlp_v2``,
     ``nonep_fused_mlp``): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
     fuse_act), w2) with the same tiling. Raises ValueError where the two GMMs'
-    tilings cannot share one pipeline (the caller falls back)."""
+    tilings cannot share one pipeline (the caller falls back).
+
+    ``chunk_epilogue``: ``gmm_mlp_v2`` mode (0 to 3); None reads
+    ``TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE``. ``window_rows``: ``gmm_mlp_v2`` row
+    window; None reads ``TPU_MOE_NONEP_GMM_WINDOW_ROWS``.
+    """
+    if chunk_epilogue is None:
+        chunk_epilogue = envs.TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE
+    if window_rows is None:
+        window_rows = envs.TPU_MOE_NONEP_GMM_WINDOW_ROWS
+    chunk_epilogue_int = int(chunk_epilogue)
+    window_rows_int = int(window_rows)
+    if chunk_epilogue_int:
+        logger.info_once(
+            "Fused expert MLP chunk epilogue mode %s.",
+            chunk_epilogue_int,
+            scope="process",
+        )
     tile_info = tiling_with_bucket(bucket) if bucket else None
+    extra: dict[str, int] = {}
+    if chunk_epilogue_int:
+        extra["chunk_epilogue"] = chunk_epilogue_int
+    if window_rows_int:
+        extra["window_rows"] = window_rows_int
     return gmm_mlp_v2(
         x,
         w1,
@@ -345,6 +370,7 @@ def mlp_wrapper(
         lhs_packed_dtype=lhs_packed_dtype,
         out_buffer=out_buffer,
         out_row_offset=out_row_offset if out_buffer is not None else None,
+        **extra,
     )
 
 
