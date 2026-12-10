@@ -3479,16 +3479,20 @@ def union_inflation(
     threshold * selected pages per token``, a bool scalar. Tiles sampled as
     `wide_selection`. A tile kernel pays per page of a tile's union, a
     page-major one per selected (token, page) pair, so the ratio and not the
-    union alone says which costs less."""
+    union alone says which costs less. A tile's pages are counted sorted:
+    2.2 us against 4.6 us comparing each key with the earlier ones, 64
+    16-token tiles of top-16 on TPU v7x."""
     num_tokens, num_heads, topk = selected.shape
     pad = -num_tokens % block_q
     keys = jnp.pad(selected, ((0, pad), (0, 0), (0, 0)), constant_values=-1)
     keys = keys.transpose(1, 0, 2).reshape(num_heads, -1, block_q * topk)
     keys = keys[:, :: max(1, keys.shape[1] // max_tiles)]
-    width = keys.shape[-1]
-    earlier = jnp.arange(width)[None, :] < jnp.arange(width)[:, None]
-    seen = jnp.any((keys[..., :, None] == keys[..., None, :]) & earlier, axis=-1)
-    distinct = jnp.sum((keys >= 0) & ~seen, dtype=jnp.float32)
+    keys = jax.lax.sort(keys, dimension=2, is_stable=False)
+    first = jnp.concatenate(
+        [jnp.ones(keys.shape[:-1] + (1,), bool), keys[..., 1:] != keys[..., :-1]],
+        axis=-1,
+    )
+    distinct = jnp.sum((keys >= 0) & first, dtype=jnp.float32)
     entries = jnp.sum(keys >= 0, dtype=jnp.float32)
     return distinct * block_q > threshold * entries
 
