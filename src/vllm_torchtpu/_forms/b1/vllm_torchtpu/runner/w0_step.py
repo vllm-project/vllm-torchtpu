@@ -3046,11 +3046,6 @@ class W0:
             why.append("VLLM_TPU_PLE_CHANNEL_SHARD is off")
         if self.schedule.pieces:
             why.append("pieces=1 runs a stock front apart; the token form has none")
-        if self.label or (self.slots is not None and self.slots != _MAX_REQS):
-            why.append(
-                "the token form is built for the one 64-slot program, not "
-                f"{self.label or f'{self.slots} slots'}"
-            )
         if program.spec.gdn_ring is not None:
             why.append("the token form with the spare-rows GDN ring is not checked")
         if why:
@@ -6149,39 +6144,45 @@ class W0:
 
 
 class DualW0:
-    """Two programs in one process (``VLLM_TPU_W0_PROGRAM_32`` set): the
-    32-slot key serves steps of ``VLLM_TPU_W0_MIN_LIVE_32`` to 32 live
-    requests in the 128-row bucket, the 64-slot key steps of 33 to 64 in the
-    256-row bucket. Each is a W0 of its own (model tags, operands, shadow
-    programs, watch, counters); the 32-slot one is bound second and takes
-    the 64-slot one's packed weights and bind operands where their digests
-    are equal. A serving step goes to the program whose request slots the
-    core's flag names (core/w0_core.py), any other step by its live count.
-    Both load or neither does; after warm-up a program that is not armed
-    keeps the other out too (``entry_off``), so rank 0's report reads armed
-    only while both are and the core's turn-off ends both. A program with the
-    spare-rows GDN ring keeps its counters on every step and folds its
-    requests' rings before a chunk the other program takes, as before stock
-    (the other program reads plain states)."""
+    """Several programs in one process (``VLLM_TPU_W0_PROGRAM_<slots>`` set for
+    8, 16 or 32 slots beside the 64-slot ``VLLM_TPU_W0_PROGRAM``): each serves
+    the live counts of its band (core/w0_core.py ``programs_of``: a live count
+    goes to the smallest program that holds it) in its own token bucket (slots
+    x 4 rows). Each is a W0 of its own (model tags, operands, shadow programs,
+    watch, counters); the 64-slot one is bound first and every other one takes
+    its packed weights and bind operands where their digests are equal. A
+    serving step goes to the program whose request slots the core's flag names,
+    any other step by its live count. All load or none does; after warm-up a
+    program that is not armed keeps the others out too (``entry_off``), so
+    rank 0's report reads armed only while every one is and the core's turn-off
+    ends all. A program with the spare-rows GDN ring keeps its counters on
+    every step and folds its requests' rings before a chunk another program
+    takes, as before stock (the others read plain states)."""
 
     takes_model_kwargs = True
     decides_steps = True
 
     def __init__(self, runner: Any) -> None:
-        from vllm_torchtpu.core.w0_core import SMALL_SLOTS, min_live_32_of
+        from vllm_torchtpu.core.w0_core import band_of, small_programs
 
-        self.big = W0(
-            runner, slots=_MAX_REQS, min_live=lambda: SMALL_SLOTS + 1, label="64-slot"
-        )
-        self.small = W0(
-            runner,
-            slots=SMALL_SLOTS,
-            program_file=envs.VLLM_TPU_W0_PROGRAM_32,
-            tag=f"{TAG}_s{SMALL_SLOTS}",
-            min_live=min_live_32_of,
-            label=f"{SMALL_SLOTS}-slot",
-        )
-        self.programs = (self.small, self.big)
+        def band(slots):
+            return lambda: band_of(slots)
+
+        small = [
+            W0(
+                runner,
+                slots=s,
+                program_file=f,
+                tag=f"{TAG}_s{s}",
+                min_live=band(s),
+                label=f"{s}-slot",
+            )
+            for s, f in sorted(small_programs().items())
+        ]
+        self.big = W0(runner, slots=_MAX_REQS, min_live=band(_MAX_REQS), label="64-slot")
+        # The smallest program (its floor starts the bands).
+        self.small = small[0]
+        self.programs = (*small, self.big)
         self.cur: W0 | None = None
         self.capacity_sent = False
         self.warm = False
@@ -6191,15 +6192,19 @@ class DualW0:
         return self.big.reports
 
     def bind_and_warmup(self, runner: Any) -> None:
-        """The 64-slot program's bind, then the 32-slot one's sharing its
+        """The 64-slot program's bind, then each other one's sharing its
         equal weights and bind operands; a program that did not load leaves
-        the other not loaded too (the same on every rank: each bind's
+        every other one not loaded too (the same on every rank: each bind's
         failure is agreed over the ranks)."""
         free_start = hbm_free(runner.device)
         self.big.bind_and_warmup(runner)
-        if self.big.not_loaded is None:
-            self.small.share = self.big.ops
-            self.small.bind_and_warmup(runner)
+        for w in self.programs:
+            if w is self.big or self.big.not_loaded is not None:
+                continue
+            if any(x.not_loaded is not None for x in self.programs if x is not w):
+                break
+            w.share = self.big.ops
+            w.bind_and_warmup(runner)
         failed = [w for w in self.programs if w.not_loaded is not None]
         if failed:
             o = failed[0]
@@ -6210,7 +6215,7 @@ class DualW0:
                 w._load_failed(
                     "other_program",
                     f"the {o.label} program did not load ({o.not_loaded[0]}: "
-                    f"{o.not_loaded[1]}); both programs load or neither does",
+                    f"{o.not_loaded[1]}); all programs load or none does",
                     "it was not bound"
                     if "ops" not in w.__dict__
                     else "HBM not reported"
@@ -6220,34 +6225,41 @@ class DualW0:
                 )
             return
         free_end = hbm_free(runner.device)
-        shared = self.small.ops.shared
-        nbytes = sum(
-            t.numel() * t.element_size()
-            for n, t in {**self.small.ops.weights, **self.small.ops.bound}.items()
-            if n in shared
-        )
+        parts = []
+        for w in self.programs:
+            if w is self.big:
+                continue
+            shared = w.ops.shared
+            nbytes = sum(
+                t.numel() * t.element_size()
+                for n, t in {**w.ops.weights, **w.ops.bound}.items()
+                if n in shared
+            )
+            parts.append(
+                f"{w.label} {w0_operands_line(w)}, taking {len(shared)} of its "
+                f"{len(w.ops.weights) + len(w.ops.bound)} weights and bind operands "
+                f"from the 64-slot one ({nbytes / 2**30:.2f} GiB not laid twice)"
+            )
         logger.info(
-            "q38 W0 DUAL bind (rank %d): 64-slot %s, 32-slot %s; the 32-slot "
-            "program takes %d of its %d weights and bind operands from the 64-slot "
-            "one (%.2f GiB not laid twice); HBM free %s before the binds, %s after",
+            "q38 W0 DUAL bind (rank %d): 64-slot %s; %s; HBM free %s before the "
+            "binds, %s after",
             _rank(self.big.tp),
             w0_operands_line(self.big),
-            w0_operands_line(self.small),
-            len(shared),
-            len(self.small.ops.weights) + len(self.small.ops.bound),
-            nbytes / 2**30,
+            "; ".join(parts),
             "not reported" if free_start is None else f"{free_start / 2**30:.2f} GiB",
             "not reported" if free_end is None else f"{free_end / 2**30:.2f} GiB",
         )
 
     def _pick(self, runner: Any, scheduler_output: Any) -> W0:
+        """The program whose slots the core's flag names, else the smallest
+        program that holds the step's live count."""
         flag = (
             getattr(scheduler_output, "w0", None) if self.big.mode == "serve" else None
         )
         if flag is not None:
-            return self.small if flag[2] == self.small.slots else self.big
+            return next((w for w in self.programs if w.slots == flag[2]), self.big)
         live = int(runner.input_batch.num_reqs)
-        return self.small if live <= self.small._slots(runner) else self.big
+        return next((w for w in self.programs if live <= w._slots(runner)), self.big)
 
     def decide(self, runner: Any, scheduler_output: Any, num_chunks: int) -> None:
         w = self._pick(runner, scheduler_output)
@@ -6273,7 +6285,7 @@ class DualW0:
         for x in self.programs:
             if x.entry_off is None and x.armed_state():
                 x.entry_off = (
-                    f"the {o.label} program is not armed ({why}); both programs "
+                    f"the {o.label} program is not armed ({why}); all programs "
                     "stand down"
                 )
                 x.watch.disarm_for(x.entry_off)
@@ -6305,8 +6317,8 @@ class DualW0:
 
     def take_report(self, runner) -> ReportState | None:
         """Rank 0's report from the program that ran the step, armed only
-        while both programs are; the first carries both capacity
-        descriptions."""
+        while every program is; the first carries every program's capacity
+        description."""
         w = self.cur or self.big
         rep = w.take_report(runner)
         for x in self.programs:
@@ -6324,9 +6336,9 @@ class DualW0:
         return rep
 
     def warmup(self, runner: Any) -> None:
-        """Both programs on, E batches at every count either program takes
+        """Every program on, E batches at every count any program takes
         (each step to its program by live count), then each program's
-        warm-up end; a program that ends unarmed keeps the other out."""
+        warm-up end; a program that ends unarmed keeps the others out."""
         if any(w.not_loaded is not None for w in self.programs):
             return
         for w in self.programs:
@@ -6396,6 +6408,8 @@ def maybe_create(runner: Any) -> W0 | DualW0 | None:
         return None
     if mode == "off":
         return None
-    if envs.VLLM_TPU_W0_PROGRAM_32:
+    from vllm_torchtpu.core.w0_core import small_programs
+
+    if small_programs():
         return DualW0(runner)
     return W0(runner)

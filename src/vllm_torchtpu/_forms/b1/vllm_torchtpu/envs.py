@@ -525,6 +525,10 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_MIN_LIVE: int = 33
     VLLM_TPU_W0_PROGRAM_32: str = ""
     VLLM_TPU_W0_MIN_LIVE_32: int = 8
+    VLLM_TPU_W0_PROGRAM_16: str = ""
+    VLLM_TPU_W0_MIN_LIVE_16: int = 8
+    VLLM_TPU_W0_PROGRAM_8: str = ""
+    VLLM_TPU_W0_MIN_LIVE_8: int = 4
     VLLM_TPU_W0_OPERAND_GUARD: int = 0
     VLLM_TPU_W0_LPT_SHARDS: int = 0
     VLLM_TPU_W0_CORE_LOG_EVERY: int = 4096
@@ -3540,6 +3544,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # q38 W0: the fewest live requests of a 32-slot program step, 1 to 32;
     # unset: 8.
     "VLLM_TPU_W0_MIN_LIVE_32": env_int("VLLM_TPU_W0_MIN_LIVE_32", 8),
+    # q38 W0: 16-slot and 8-slot programs beside the others (core/w0_core.py
+    # programs_of): a live count goes to the smallest program that holds it;
+    # the smallest program's band starts at its MIN_LIVE (16-slot: 8 unset,
+    # 8-slot: 4 unset), each larger one past the next smaller one's slots.
+    "VLLM_TPU_W0_PROGRAM_16": lambda: os.getenv("VLLM_TPU_W0_PROGRAM_16", "").strip(),
+    "VLLM_TPU_W0_MIN_LIVE_16": env_int("VLLM_TPU_W0_MIN_LIVE_16", 8),
+    "VLLM_TPU_W0_PROGRAM_8": lambda: os.getenv("VLLM_TPU_W0_PROGRAM_8", "").strip(),
+    "VLLM_TPU_W0_MIN_LIVE_8": env_int("VLLM_TPU_W0_MIN_LIVE_8", 4),
     # q38 W0: before a 32-slot served step of at most this many live requests,
     # every rank reads back the forward-context tensors the device fill reads,
     # checks their block-table entries against its host rows and agrees a

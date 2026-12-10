@@ -503,6 +503,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # program enters only its own step model, under its own model tags.
     "VLLM_TPU_W0_PROGRAM_32",
     "VLLM_TPU_W0_MIN_LIVE_32",
+    "VLLM_TPU_W0_PROGRAM_16",
+    "VLLM_TPU_W0_MIN_LIVE_16",
+    "VLLM_TPU_W0_PROGRAM_8",
+    "VLLM_TPU_W0_MIN_LIVE_8",
     # q38 W0: a host-side check before some served steps; no program reads it.
     "VLLM_TPU_W0_OPERAND_GUARD",
     # q38 W0: the batch order of an eligible step (host swaps of whole

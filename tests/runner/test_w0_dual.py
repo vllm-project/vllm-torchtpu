@@ -344,3 +344,154 @@ def test_second_snapshot_runs_the_loaded_package_and_names_the_differences(
         got = wp.import_snapshot(b, "bbbb")
     assert got is serve and b not in sys.path
     assert "files that differ: ['bottomup/compose/qsa_fill.py']" in caplog.text
+
+
+# More than two programs ------------------------------------------------------------
+
+MULTI = (
+    w0_core.ProgramRange(4, 8, 8),
+    w0_core.ProgramRange(9, 16, 16),
+    w0_core.ProgramRange(17, 32, 32),
+    w0_core.ProgramRange(33, 64, 64),
+)
+
+
+def test_programs_of_bands_from_the_smallest_floor(monkeypatch):
+    """8 / 16 / 32-slot programs beside the 64-slot one: the smallest from
+    its floor (8-slot: 4 unset), each larger one past the next smaller one's
+    slots, whatever its own floor says. Any subset bands the same way (16
+    alone from its floor 8 unset). Control: a floor outside 1 to the slots
+    refuses by name."""
+    for s in (8, 16, 32):
+        monkeypatch.delenv(f"VLLM_TPU_W0_PROGRAM_{s}", raising=False)
+        monkeypatch.delenv(f"VLLM_TPU_W0_MIN_LIVE_{s}", raising=False)
+    for s in (8, 16, 32):
+        monkeypatch.setenv(f"VLLM_TPU_W0_PROGRAM_{s}", f"/root/w0-{s}.json")
+    assert w0_core.programs_of() == MULTI
+    assert w0_core.small_programs() == {s: f"/root/w0-{s}.json" for s in (8, 16, 32)}
+    monkeypatch.setenv("VLLM_TPU_W0_MIN_LIVE_32", "20")
+    monkeypatch.setenv("VLLM_TPU_W0_MIN_LIVE_8", "2")
+    assert w0_core.programs_of()[:3] == (
+        w0_core.ProgramRange(2, 8, 8),
+        w0_core.ProgramRange(9, 16, 16),
+        w0_core.ProgramRange(17, 32, 32),
+    )
+    assert w0_core.band_of(16) == 9 and w0_core.band_of(64) == 33
+    monkeypatch.delenv("VLLM_TPU_W0_PROGRAM_8")
+    monkeypatch.delenv("VLLM_TPU_W0_PROGRAM_32")
+    assert w0_core.programs_of() == (
+        w0_core.ProgramRange(8, 16, 16),
+        w0_core.ProgramRange(17, 64, 64),
+    )
+    for bad in ("0", "17"):
+        monkeypatch.setenv("VLLM_TPU_W0_MIN_LIVE_16", bad)
+        with pytest.raises(ValueError, match="VLLM_TPU_W0_MIN_LIVE_16"):
+            w0_core.programs_of()
+
+
+def test_core_routes_each_live_count_to_the_smallest_program():
+    """With 8 / 16 / 32 / 64-slot programs each live count is flagged for the
+    smallest program that holds it and counted by program. Control: a live
+    count under the smallest floor is stock's."""
+    c = w0_core.Core(Schedule(first=0, every=0, readback=0), programs=MULTI)
+    c.armed = True
+    c.capacity = {s: (lambda ctx: "") for s in (8, 16, 32, 64)}
+    got = [c.decide(_so([100] * n)) for n in (4, 8, 9, 16, 17, 32, 33, 64)]
+    assert [g[2] for g in got] == [8, 8, 16, 16, 32, 32, 64, 64]
+    assert c.decide(_so([100] * 3)) is None
+    assert c.decisions == {
+        "serve:8": 2,
+        "serve:16": 2,
+        "serve:32": 2,
+        "serve:64": 2,
+        "none:live": 1,
+    }
+
+
+def _multi(slots=(8, 16, 32, 64)):
+    ws = []
+    for s in slots:
+        w = _w0(0, world=1)
+        w.tp, w.summary_order = None, (0,)
+        w.slots, w.rows = s, s * 4
+        w.tag = w0_step.TAG if s == 64 else f"model_w0_s{s}"
+        w.label = f"{s}-slot"
+        w.min_live = next(p.min_live for p in MULTI if p.slots == s)
+        w.capacity_desc = ("compare", f"r{s}", {"t3": {"slots": s}})
+        w._step = lambda *a, **k: ("m", "s", "x", "sel", torch.zeros(1, 16))
+        ws.append(w)
+    d = object.__new__(w0_step.DualW0)
+    d.big, d.small, d.programs = ws[-1], ws[0], tuple(ws)
+    d.cur, d.capacity_sent, d.warm = None, False, False
+    return d
+
+
+def test_ranks_run_each_band_in_its_programs_bucket():
+    """Flagged steps at live 6 / 12 / 24 / 40 run the 8 / 16 / 32 / 64-slot
+    programs in the 32 / 64 / 128 / 256-row buckets with their request pads;
+    the first report carries all four capacity descriptions. Control: a
+    3-live step reaches no program."""
+    d = _multi()
+    by = {w.slots: w for w in d.programs}
+    first = True
+    for live, slots in ((6, 8), (12, 16), (24, 32), (40, 64)):
+        hit, runner, rep = _step(d, live, ("serve", live, slots))
+        assert hit and runner._w0_e_bucket == (slots * 4, slots), (live, slots)
+        assert by[slots].counts["serving"] == {"served": 1}
+        assert rep.seq == live and rep.ran and rep.armed
+        if first:
+            assert rep.capacity == {s: by[s].capacity_desc for s in by}
+            first = False
+        else:
+            assert rep.capacity is None
+    hit, runner, rep = _step(d, 3, None)
+    assert not hit and not runner._w0_e_step
+    assert sum(w.served for w in d.programs) == 4
+
+
+def test_ranks_pick_the_smallest_program_by_live_count_without_a_flag():
+    """Without the core's flag (shadow mode) a step goes to the smallest
+    program holding its live count."""
+    d = _multi()
+    for live, slots in ((5, 8), (8, 8), (9, 16), (16, 16), (30, 32), (50, 64)):
+        so = _so([100] * live)
+        runner = _runner(so)
+        runner.max_num_reqs = 64
+        assert d._pick(runner, so).slots == slots, live
+
+
+def test_ring_program_folds_before_any_other_programs_step():
+    """The 64-slot ring program folds its rings before a step any of the 8 /
+    16 / 32-slot programs is picked for, and keeps its counters on those
+    steps. Control: its own served step folds nothing outside its path."""
+    d = _multi()
+    calls = []
+    big = d.big
+    big.fold_op, big.ring = object(), object()
+    big._fold_before_stock = lambda runner, other=False: calls.append(("fold", other))
+    big._ring_keep = lambda runner: calls.append("keep")
+    for live, slots in ((6, 8), (12, 16), (24, 32)):
+        calls.clear()
+        hit, _, _ = _step(d, live, ("serve", live, slots))
+        assert hit and calls == ["keep", ("fold", True)], (live, calls)
+    calls.clear()
+    big.ring = None
+    hit, _, _ = _step(d, 40, ("serve", 40, 64))
+    assert hit and calls == []
+
+
+def test_one_program_not_armed_keeps_every_other_out():
+    """After warm-up a disarmed 16-slot program keeps the 8 / 32 / 64-slot
+    programs out of their steps, each counted stock:disarmed. Control: the
+    rest armed serve before it."""
+    d = _multi()
+    d.warm = True
+    hit, _, _ = _step(d, 6, ("serve", 1, 8))
+    assert hit
+    by = {w.slots: w for w in d.programs}
+    by[16].watch.disarm_for("planted refusal on the 16-slot program")
+    for live, slots in ((6, 8), (24, 32), (40, 64)):
+        hit, _, rep = _step(d, live, ("serve", 2, slots))
+        assert not hit and not rep.armed
+        assert "16-slot program is not armed" in by[slots].entry_off
+        assert by[slots].counts["serving"].get("stock:disarmed", 0) >= 1

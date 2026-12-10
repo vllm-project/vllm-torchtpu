@@ -8,9 +8,10 @@ engine-core side, inert unless ``VLLM_TPU_W0`` names serve:
   ``scheduler_output.w0`` with None or ``("serve" | "shadow", seq)`` from the
   scheduler output's own fields: a live count inside one program's range
   (``programs_of``: ``VLLM_TPU_W0_MIN_LIVE`` (33 unset) to 64 requests for
-  the one 64-slot program; with ``VLLM_TPU_W0_PROGRAM_32`` set,
-  ``VLLM_TPU_W0_MIN_LIVE_32`` (8 unset) to 32 for the 32-slot program and 33
-  to 64 for the 64-slot one), each request 4 rows with 3 drafts,
+  the one 64-slot program; with smaller programs set
+  (``VLLM_TPU_W0_PROGRAM_<slots>`` for 8, 16, 32), each live count goes to the
+  smallest program that holds it, the smallest from its
+  ``VLLM_TPU_W0_MIN_LIVE_<slots>``), each request 4 rows with 3 drafts,
   every context (the output's ``num_computed_tokens``, taken before
   ``_update_after_schedule`` counted the step) above 0 and within that
   program's capacity (Compare's permutation-invariant ``qsa_fill.capacity``
@@ -62,8 +63,9 @@ logger = init_logger(__name__)
 # The live requests a step may hold: from ``VLLM_TPU_W0_MIN_LIVE`` (33 unset:
 # more than half the 256-row bucket) to the program's 64 slots.
 MAX_LIVE = 64
-# The second program's request slots (``VLLM_TPU_W0_PROGRAM_32``).
-SMALL_SLOTS = 32
+# The request slots of the programs served beside the 64-slot one, each named
+# by ``VLLM_TPU_W0_PROGRAM_<slots>`` with its floor ``VLLM_TPU_W0_MIN_LIVE_<slots>``.
+SMALL_PROGRAM_SLOTS = (8, 16, 32)
 ROWS = 4
 DRAFTS = 3
 _PATCH_FLAG = "_tpu_w0_core_patch"
@@ -142,25 +144,45 @@ def min_live_of() -> int:
     return n
 
 
-def min_live_32_of() -> int:
-    """``VLLM_TPU_W0_MIN_LIVE_32``: the fewest live requests of a 32-slot
-    program step (1 to 32)."""
-    n = int(envs.VLLM_TPU_W0_MIN_LIVE_32)
-    if not 1 <= n <= SMALL_SLOTS:
-        raise ValueError(f"VLLM_TPU_W0_MIN_LIVE_32 {n}: expected 1 to {SMALL_SLOTS}")
+def small_programs() -> dict[int, str]:
+    """{request slots: program file} of the programs set beside the 64-slot
+    one (``VLLM_TPU_W0_PROGRAM_<slots>``)."""
+    got = {s: getattr(envs, f"VLLM_TPU_W0_PROGRAM_{s}") for s in SMALL_PROGRAM_SLOTS}
+    return {s: f for s, f in got.items() if f}
+
+
+def min_live_small_of(slots: int) -> int:
+    """``VLLM_TPU_W0_MIN_LIVE_<slots>``: the fewest live requests of a step of
+    the ``slots``-slot program (1 to ``slots``) where it is the smallest
+    program; above it a program starts past the next smaller one's slots."""
+    name = f"VLLM_TPU_W0_MIN_LIVE_{slots}"
+    n = int(getattr(envs, name))
+    if not 1 <= n <= slots:
+        raise ValueError(f"{name} {n}: expected 1 to {slots}")
     return n
 
 
 def programs_of() -> tuple[ProgramRange, ...]:
-    """The programs and their live ranges: the 64-slot program from
-    ``VLLM_TPU_W0_MIN_LIVE``; with ``VLLM_TPU_W0_PROGRAM_32`` set, the 32-slot
-    program from ``VLLM_TPU_W0_MIN_LIVE_32`` to 32 and the 64-slot one from 33."""
-    if not envs.VLLM_TPU_W0_PROGRAM_32:
+    """The programs and their live ranges, smallest first: the 64-slot program
+    alone from ``VLLM_TPU_W0_MIN_LIVE``; with smaller programs set, the
+    smallest from its own floor to its slots and each larger one from the next
+    smaller one's slots + 1 to its own (the 64-slot one from there to 64), so
+    a live count goes to the smallest program that holds it."""
+    small = small_programs()
+    if not small:
         return (ProgramRange(min_live_of(), MAX_LIVE, MAX_LIVE),)
-    return (
-        ProgramRange(min_live_32_of(), SMALL_SLOTS, SMALL_SLOTS),
-        ProgramRange(SMALL_SLOTS + 1, MAX_LIVE, MAX_LIVE),
-    )
+    out = []
+    for s in sorted(small):
+        lo = out[-1].slots + 1 if out else min_live_small_of(s)
+        out.append(ProgramRange(lo, s, s))
+    out.append(ProgramRange(out[-1].slots + 1, MAX_LIVE, MAX_LIVE))
+    return tuple(out)
+
+
+def band_of(slots: int) -> int:
+    """The fewest live requests of the ``slots``-slot program's band
+    (``programs_of``)."""
+    return next(p.min_live for p in programs_of() if p.slots == slots)
 
 
 def program_for(live: int, programs: Sequence[ProgramRange]) -> int | None:

@@ -411,10 +411,11 @@ def _token_backbone():
     return SimpleNamespace(layers=layers, host_ple_index=None)
 
 
-def test_token_form_refused_beside_two_programs_or_the_ring():
-    """The token form arms for the one 64-slot program; as a DualW0 program,
-    at 32 slots or with the spare-rows ring it refuses by name. Control: the
-    one 64-slot program without the ring arms."""
+def test_token_form_arms_at_any_slot_count_but_not_with_the_ring():
+    """The token form arms for the 64-slot program alone and as a multi-program
+    member at 32, 16 or 8 slots (its PLE tables and save set are sized by the
+    binding's request slots). Control: with the spare-rows ring it refuses by
+    name."""
     from vllm_torchtpu.runner.w0_check import Schedule
 
     def w0(label="", slots=None):
@@ -428,15 +429,13 @@ def test_token_form_refused_beside_two_programs_or_the_ring():
     )
     rows = w0()._token_form(_token_backbone(), prog)
     assert rows > 0
-    with pytest.raises(RuntimeError, match="one 64-slot program, not 32-slot"):
-        w0("32-slot", 32)._token_form(_token_backbone(), prog)
-    with pytest.raises(RuntimeError, match="one 64-slot program, not 64-slot"):
-        w0("64-slot", 64)._token_form(_token_backbone(), prog)
+    for slots in (32, 16, 8):
+        assert w0(f"{slots}-slot", slots)._token_form(_token_backbone(), prog) == rows
     ring = SimpleNamespace(
         fin_entry=2, entry_role="rowfinite", spec=SimpleNamespace(gdn_ring=object())
     )
     with pytest.raises(RuntimeError, match="spare-rows GDN ring is not checked"):
-        w0()._token_form(_token_backbone(), ring)
+        w0("16-slot", 16)._token_form(_token_backbone(), ring)
 
 
 def test_drafts_part_refused_with_the_ring_or_two_programs(tmp_path, monkeypatch):
