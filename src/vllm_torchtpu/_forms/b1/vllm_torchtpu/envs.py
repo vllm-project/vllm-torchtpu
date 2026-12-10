@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     TPU_QWEN4_HC_PREFILL_NORM: str = "vpu"
     TPU_QWEN4_HC_PREFILL_FOLD: bool = False
     TPU_QWEN4_HC_PREFILL_DOWN_ASM: bool = False
+    TPU_QWEN4_HC_PREFILL_COMPARE: bool = False
     VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT: bool = False
     QWEN4_EXP_PREFILL_SP: bool = False
     QWEN4_EXP_PD_STAGING_BYTES: int = 8 << 30
@@ -1873,6 +1874,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # first tile, instead of concatenating [down; inject; zeros] in XLA on
     # every call. The buffer the MXU reads holds the same values. Default off.
     "TPU_QWEN4_HC_PREFILL_DOWN_ASM": env_bool("TPU_QWEN4_HC_PREFILL_DOWN_ASM"),
+    # qwen4_exp prefill fused HC mixes (TPU_QWEN4_HC_PREFILL_FUSED_MIX sizes):
+    # run them as hc_prefill_cmp.py (row tile r's combine, norm and down dot
+    # beside row tile r - 1's up dots and mean in one body; weights copied
+    # into VMEM from their checkpoint layouts; the mean's sigmoid as
+    # (1 + tanh(u / 2)) / 2; the norm rounded once). The mlp -> next attn fold
+    # stays TPU_QWEN4_HC_PREFILL_FOLD's; TPU_QWEN4_HC_PREFILL_NORM,
+    # TPU_QWEN4_HC_PREFILL_DOWN_ASM and the fold's reread do not apply. The
+    # kernel takes the up weight transposed, a bitcast of the default
+    # (lowrank-major) layout: a pod that sets it leaves
+    # TPU_QWEN4_HC_UP_ROW_MAJOR unset, or every call copies the weight.
+    # Not bitwise against the served mix (one norm rounding, tanh sigmoid).
+    # Default off: unset leaves every program unchanged.
+    "TPU_QWEN4_HC_PREFILL_COMPARE": env_bool("TPU_QWEN4_HC_PREFILL_COMPARE"),
     # Pooled GDN: skip zero-filling the [T, n_v, d_v] output before the
     # decode (BATCHED) and prefill (PER_SEQ) kernels write it. Rows no request
     # owns (bucket padding) are then left unwritten; the decoder layer masks
