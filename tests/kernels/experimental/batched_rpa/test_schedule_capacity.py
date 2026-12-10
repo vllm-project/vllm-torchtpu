@@ -686,3 +686,91 @@ def test_a_tuned_plan_holds_for_calls_of_no_more_tokens(monkeypatch):
     for tokens in (512, 1024):
         for row in rows[tokens]:
             assert count(row, *planned(0)) >= count(row, *tiles[tokens])
+
+
+@pytest.mark.parametrize(
+    "native_fp8",
+    [
+        pytest.param(configs.NativeFp8(qk=configs.Fp8Operand.SPLIT), id="split-qk"),
+        pytest.param(configs.NativeFp8(pv=configs.Fp8Operand.SPLIT), id="split-pv"),
+    ],
+)
+def test_schedule_capacity_plans_the_calls_native_fp8_modes(monkeypatch, native_fp8):
+    """A SPLIT native fp8 operand doubles the DECODE matmuls' LHS, so the
+    DECODE kernel takes a smaller KV tile, and the runner sizes its check
+    with schedule_capacity given the same modes. At 16 q / 1 KV head of 256
+    with an fp8 HND cache, 4-token verify windows and 1,024 sequences of
+    1M-token block tables on TPU7x, where the HBM schedule of either mode
+    is at the cap, schedule_capacity given the call's native_fp8 returns
+    the traced call's tiles and exactly its HBM schedule's pairs, with
+    either operand SPLIT. Without it, the DECODE KV tile is the larger one
+    native fp8 off takes (3,072 against 2,816)."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    traced = []
+    generate = schedule.generate_rpa_metadata
+
+    def spy(*args, cfgs, **kwargs):
+        traced.append(cfgs)
+        return generate(*args, cfgs=cfgs, **kwargs)
+
+    monkeypatch.setattr(schedule, "generate_rpa_metadata", spy)
+    num_seqs, pages_per_seq, page, tokens = 1024, 8192, 128, 1024
+    layout = configs.KVLayout.SEQ_ALONG_LANE
+    kv_shape = wrapper.get_kv_cache_shape(
+        num_seqs * pages_per_seq, page, 1, 256, jnp.float8_e4m3fn, kv_layout=layout
+    )
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    def call(*args):
+        # A scale of its own, so that jit traces this call afresh.
+        return wrapper.ragged_paged_attention(
+            *args,
+            sm_scale=1 / 6,
+            k_scale=1.0,
+            v_scale=1.0,
+            kv_layout=layout,
+            decode_query_size=4,
+            native_fp8=native_fp8,
+        )
+
+    jax.make_jaxpr(call)(
+        spec((tokens, 16, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec(kv_shape, jnp.float8_e4m3fn),
+        spec((num_seqs,), jnp.int32),
+        spec((num_seqs * pages_per_seq,), jnp.int32),
+        spec((num_seqs + 1,), jnp.int32),
+        spec((3,), jnp.int32),
+    )
+    assert [cfgs.mode for cfgs in traced] == [
+        configs.RpaCase.DECODE,
+        configs.RpaCase.MIXED,
+    ]
+    shape = dict(
+        num_q_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        num_seqs=num_seqs,
+        pages_per_seq=pages_per_seq,
+        page_size=page,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        kv_layout=layout,
+        decode_query_size=4,
+    )
+    for cfgs in traced:
+        pairs, bq, bkv = wrapper.schedule_capacity(
+            mode=cfgs.mode, native_fp8=native_fp8, **shape
+        )
+        assert (bq, bkv) == (cfgs.bq_sz, cfgs.bkv_sz)
+        assert cfgs.max_schedule_size_multiplier == configs.MAX_SCHEDULE_CHUNKS
+        assert (
+            pairs == configs.MAX_SCHEDULE_CHUNKS * cfgs.max_steps_ub * cfgs.batch_size
+        )
+    decode = traced[0]
+    off = wrapper.schedule_capacity(mode=configs.RpaCase.DECODE, **shape)
+    assert (off[2], decode.bkv_sz) == (3072, 2816)
