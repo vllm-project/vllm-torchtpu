@@ -508,8 +508,23 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+    # Host thread scheduling only.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
+    # Logging only.
+    "VLLM_TPU_LOG_POST_WARMUP_COMPILES",
     # Post-load / post-warmup host memory release telemetry and cache file drop.
     "VLLM_TPU_WARMUP_HOST_RELEASE",
+    "VLLM_TPU_WARMUP_DROP_FILES",
+    # Host-side call path into the same compiled graphs.
+    "VLLM_TPU_SPLIT_DIRECT_CALL",
+    # q38 SVGAP-3 LAND-PACE (which step names a held landed load; scheduler only)
+    # and VERIFY-ASYNC (when the landing verify's read-back is waited for and
+    # compared; the same read program): host only, every program is the same.
+    "VLLM_TPU_LAND_PACE",
+    "VLLM_TPU_VERIFY_ASYNC",
+    # Picks between two nearly equal KV budgets; the KV block count it yields
+    # is hashed on its own.
+    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop
