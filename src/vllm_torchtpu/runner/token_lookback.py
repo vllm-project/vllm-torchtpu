@@ -72,10 +72,9 @@ def fill_lookback_token_ids(
         replay_arr = np.asarray(replay_starts[:num_reqs], dtype=limits.dtype)[:, None]
         limits = np.maximum(limits, replay_arr)
     valid_mask = (lookback_positions >= 0) & (lookback_positions < limits)
-    if not valid_mask.any():
-        staging_np.fill(LOOKBACK_PAD_TOKEN_ID)
-        return False
     staging_np.fill(LOOKBACK_PAD_TOKEN_ID)
+    if not valid_mask.any():
+        return False
     batch_rows = np.arange(start_index, end_idx)[:, None]
     gathered_token_ids = input_batch.token_ids_cpu[
         batch_rows, np.clip(lookback_positions, 0, None)

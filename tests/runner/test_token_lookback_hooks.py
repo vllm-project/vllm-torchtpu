@@ -80,7 +80,6 @@ def _make_batch(
     token_rows: list[list[int]],
     num_computed: list[int],
     num_prompt: list[int],
-    num_tokens_no_spec: list[int] | None = None,
     req_ids: list[str] | None = None,
 ) -> SimpleNamespace:
     width = max(len(row) for row in token_rows)
@@ -93,7 +92,6 @@ def _make_batch(
         token_ids_cpu=tokens,
         num_computed_tokens_cpu=np.array(num_computed, dtype=np.int32),
         num_prompt_tokens=np.array(num_prompt, dtype=np.int32),
-        num_tokens_no_spec=np.array(num_tokens_no_spec or num_prompt, dtype=np.int32),
     )
 
 
@@ -327,7 +325,7 @@ def test_should_lift_lookback_limit_to_replay_start_across_replay_steps() -> Non
     assert staging.tolist() == [
         [16, 15, 14],  # limit=max(5, 7)=7 -> pos [6, 5, 4] all visible
         [-1, 26, 25],  # pos 7 written by replay (-1); pos 6, 5 (< 7) stay visible
-        [-1, -1, -1],  # starts=10 -> pos [9, 8, 7] all >= replay_start=7
+        [-1, -1, -1],  # starts=10 -> pos [9, 8, 7] all >= max(prompt, replay_start)=7
         [-1, -1, 44],  # plain decode -> only pos 4 (< prompt=5) visible
         [-1, -1, -1],  # inactive padded row
     ]
@@ -432,6 +430,41 @@ def test_should_return_dummy_without_upload_or_shift_on_steady_decode(
     )
     assert out_with_spec is buf.dummy
     assert buf.current is buf.dummy
+
+
+def test_should_not_short_circuit_when_only_extra_spec_cols_are_valid() -> None:
+    """Under async spec decode, valid tokens residing solely in the extra K
+    staging columns must NOT trigger the all-pad dummy fast path, because a
+    rejection shift brings them into the final depth-wide window."""
+    buf = TokenLookbackBuffer(
+        max_num_reqs=4,
+        depth=3,
+        device=torch.device("cpu"),
+        extra_spec_cols=3,
+    )
+    # opt_start=14, prompt=10 -> first depth=3 cols [13, 12, 11] are all -1,
+    # while extra K=3 cols [10, 9, 8] contain valid prompt tokens [209, 208].
+    batch = _make_batch(
+        token_rows=[list(range(200, 216))],
+        num_computed=[14],
+        num_prompt=[10],
+    )
+    out = buf.prepare(
+        batch,
+        num_reqs=1,
+        num_rejected=torch.tensor([3], dtype=torch.int32),
+        rejected_seq_idx=torch.tensor([0], dtype=torch.int32),
+    )
+    assert out is not buf.dummy
+    assert buf.current is out
+    assert out.shape == (4, 3)
+    assert out.dtype == torch.int32
+    assert out.tolist() == [
+        [-1, 209, 208],
+        [-1, -1, -1],
+        [-1, -1, -1],
+        [-1, -1, -1],
+    ]
 
 
 def test_should_shift_lookback_for_async_spec_rejections_through_prepare_inputs() -> (
