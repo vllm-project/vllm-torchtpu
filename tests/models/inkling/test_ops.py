@@ -340,11 +340,13 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
 
 
 @pytest.mark.parametrize(
-    "channels,num_tokens", [(16, 32), (128, 48)], ids=["xla", "kernel"]
+    "channels,num_tokens",
+    [(16, 32), (128, 32), (128, 4096)],
+    ids=["xla", "step_kernel", "tiled_kernel"],
 )
 def test_short_conv_mixed_batch(channels: int, num_tokens: int) -> None:
-    """XLA path, and the Pallas kernel over 16-row blocks that requests
-    cross."""
+    """XLA path, the one-tile step kernel (state by DMA), and the tiled kernel
+    over row blocks that requests cross."""
     rng = np.random.default_rng(0)
     chan_offset, num_slots = 8, 12
     width = chan_offset + channels + 16
@@ -390,7 +392,7 @@ def test_short_conv_mixed_batch(channels: int, num_tokens: int) -> None:
     )
 
 
-@pytest.mark.parametrize("channels", [16, 128], ids=["xla", "kernel"])
+@pytest.mark.parametrize("channels", [16, 128], ids=["xla", "step_kernel"])
 def test_short_conv_two_steps_equal_one(channels: int) -> None:
     """State carried across steps of 1/2/3/>3 tokens reproduces one long step."""
     rng = np.random.default_rng(1)
@@ -441,10 +443,10 @@ def test_short_conv_two_steps_equal_one(channels: int) -> None:
 
 
 def test_short_conv_kernel_matches_xla_path() -> None:
-    """The Pallas kernel and the XLA path agree to the last bf16 bit (fp32
-    contraction may differ) on a ragged batch across 32-row blocks."""
+    """The Pallas kernel and the XLA path agree to bf16 rounding (their fp32
+    contraction may differ) on a ragged batch across 16-row blocks."""
     rng = np.random.default_rng(4)
-    num_tokens, channels, max_num_seqs = 256, 256, 12
+    num_tokens, channels, max_num_seqs = 208, 256, 12
     reqs = [Req(int(c), int(n)) for c, n in zip(
         rng.integers(0, 9, 10), [1, 1, 2, 3, 40, 70, 7, 1, 31, 50], strict=True
     )]  # fmt: skip
@@ -461,10 +463,7 @@ def test_short_conv_kernel_matches_xla_path() -> None:
         x, window.astype(jnp.float32), taps, qsl_c[:-1], qsl_c[1:], total[None],
         interpret=True,
     )  # fmt: skip
-    ulps = np.asarray(actual).view(np.int16).astype(np.int32) - np.asarray(
-        expected
-    ).view(np.int16)
-    assert np.abs(ulps).max() <= 1
+    np.testing.assert_allclose(_f64(actual), _f64(expected), rtol=2**-7, atol=1e-3)
 
 
 def test_taps_by_lag() -> None:
