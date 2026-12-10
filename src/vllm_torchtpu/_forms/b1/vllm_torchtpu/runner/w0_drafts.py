@@ -83,7 +83,9 @@ OUTPUTS = {"dr.drafts": "drafts", "ex.meta": "meta"}
 # outside the pool, seed ids outside the vocabulary, last rows outside the
 # step's rows, rejected counts past K) or after it (draft ids outside the
 # vocabulary); the call's meta row 0 missing its marker value, or raising a
-# fill-over bit (either one replaces every draft of the call by 0).
+# fill-over bit (either one replaces every draft of the call by 0); the QSA
+# spans the part clamped to its span table (its span-clamp lane; a count, the
+# drafts kept).
 AUDIT = (
     "calls",
     "pages",
@@ -93,7 +95,11 @@ AUDIT = (
     "drafts",
     "marker",
     "fill_over",
+    "span_clamp",
 )
+# The counts that mean an entry was replaced (every AUDIT name but the calls
+# and the span clamps).
+REPLACED = AUDIT[1:8]
 ROLES = (
     "carried",
     "seed",
@@ -663,22 +669,30 @@ def clean_outputs(
     vocab: int,
     marker: tuple[int, int] | None,
     fill_over: tuple[int, dict] | None,
+    span_clamp: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The part's drafts [slots, K] with every id outside the vocabulary
     replaced by 0, and every draft of the call when its meta row 0 misses the
     marker value or raises a fill-over bit; then the counts (``AUDIT``'s
-    drafts among the ``live`` slots, marker and fill_over 1 for such a call)
-    as int32 [3]. ``marker`` is (lane, value), ``fill_over`` (lane, bits):
-    ``w0_program.marker_of`` / ``fill_over_of`` of the sidecar's meta_caps.
-    Traced in the drafts call."""
+    drafts among the ``live`` slots, marker and fill_over 1 for such a call,
+    span_clamp the span-clamp lane's count) as int32 [4]. ``marker`` is
+    (lane, value), ``fill_over`` (lane, bits), ``span_clamp`` a lane:
+    ``w0_program.marker_of`` / ``fill_over_of`` / ``span_clamp_of`` of the
+    sidecar's meta_caps. Traced in the drafts call."""
     slot = torch.arange(drafts.shape[0], device=drafts.device) < live
     bad = (drafts < 0) | (drafts >= vocab)
     row0 = meta.reshape(-1, meta.shape[-1])[0]
     no = torch.zeros((), dtype=torch.bool, device=drafts.device)
     missed = row0[marker[0]] != marker[1] if marker is not None else no
     over = row0[fill_over[0]] != 0 if fill_over is not None else no
+    clamped = row0[span_clamp] if span_clamp is not None else no
     counts = torch.stack(
-        [(bad & slot[:, None]).sum(), missed.to(torch.int64), over.to(torch.int64)]
+        [
+            (bad & slot[:, None]).sum(),
+            missed.to(torch.int64),
+            over.to(torch.int64),
+            clamped.to(torch.int64),
+        ]
     ).to(torch.int32)
     drafts = torch.where(bad | missed | over, torch.zeros_like(drafts), drafts)
     return drafts, counts

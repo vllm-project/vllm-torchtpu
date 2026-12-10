@@ -1790,6 +1790,7 @@ class W0:
     drafts_vocab: int = 0
     drafts_marker: tuple | None = None
     drafts_fill_over: tuple | None = None
+    drafts_span_clamp: int | None = None
 
     @property
     def reports(self) -> bool:
@@ -2379,6 +2380,7 @@ class W0:
             fill_over_of,
             marker_of,
             program_root,
+            span_clamp_of,
         )
 
         conf = ProgramFile.read(envs.VLLM_TPU_W0_PROGRAM, program_root())
@@ -2418,6 +2420,7 @@ class W0:
         self.drafts_vocab = int(runner.model_config.get_vocab_size())
         self.drafts_marker = marker_of(prog.meta_caps)
         self.drafts_fill_over = fill_over_of(prog.meta_caps)
+        self.drafts_span_clamp = span_clamp_of(prog.meta_caps)
         self.drafts_step = _compile(self._drafts_body(), "q38_w0_drafts")
         logger.info(
             "q38 W0 drafts part %s (%s, snapshot %s at %s): paired with %s; process "
@@ -2454,7 +2457,11 @@ class W0:
             "window": window,
             "k": self.k,
         }
-        lanes = {"marker": self.drafts_marker, "fill_over": self.drafts_fill_over}
+        lanes = {
+            "marker": self.drafts_marker,
+            "fill_over": self.drafts_fill_over,
+            "span_clamp": self.drafts_span_clamp,
+        }
 
         def body(streams, sink, tokens, last, rejected, ctx, valid, table, seq_lens):
             t = w0_tables.live_tables(ctx, valid, window, requests)
@@ -5343,8 +5350,10 @@ class W0:
         )
         logger.info("q38 W0 INPUTS (%s): %s", when, self.watch.inputs_line())
         if self.drafts is not None:
+            from vllm_torchtpu.runner import w0_drafts
+
             audit = self.drafts_audit_counts()
-            flagged = any(v for n, v in audit.items() if n != "calls")
+            flagged = any(audit.get(n) for n in w0_drafts.REPLACED)
             (logger.warning if flagged else logger.info)(
                 "q38 W0 DRAFTS (%s): part %s drafted %d served steps; the stock "
                 "drafter drafted every other step; audit %s%s",

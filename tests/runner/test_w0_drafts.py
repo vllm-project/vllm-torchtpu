@@ -15,6 +15,7 @@ from torch import nn
 
 from vllm_torchtpu.runner import w0_drafts as wd
 from vllm_torchtpu.runner import w0_interface as wi
+from vllm_torchtpu.runner import w0_program
 from vllm_torchtpu.runner import w0_step
 
 R, ROWS, W = 4, 16, 6
@@ -291,7 +292,7 @@ def test_drafts_body_lays_the_step_inputs_and_seeds(tmp_path):
         seq_lens,
     )
     assert drafts.shape == (R, 3)
-    assert audit.tolist() == [1, 0, 0, 0, 0, 0, 0, 0]
+    assert audit.tolist() == [1, 0, 0, 0, 0, 0, 0, 0, 0]
     (args,) = calls
     a = dict(zip([o.name for o in p.operands], args))
     assert a["out.streams"] == "S" and a["qsa.sink"] == "K"
@@ -324,7 +325,7 @@ def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
     w.drafts_step = lambda *a: (
         seen.setdefault("step", a) and torch.arange(12).reshape(R, 3),
         torch.zeros(8, 128),
-        torch.tensor([1, 0, 0, 0, 0, 2, 0, 0], dtype=torch.int32),
+        torch.tensor([1, 0, 0, 0, 0, 2, 0, 0, 1], dtype=torch.int32),
     )
     # A step it did not serve: the stock drafter drafts.
     w.served_step = None
@@ -337,7 +338,7 @@ def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
     assert w.served_step is None and w.drafts_calls == 1
     w.served_step = ("S", "K", "C", "V", "B", "Q")
     w.propose_drafts(runner, "SO", ["N"], [2], True)
-    assert w.drafts_audit_counts() == dict(zip(wd.AUDIT, [2, 0, 0, 0, 0, 4, 0, 0]))
+    assert w.drafts_audit_counts() == dict(zip(wd.AUDIT, [2, 0, 0, 0, 0, 4, 0, 0, 2]))
 
 
 def test_inputs_out_of_range_reach_no_call_and_are_counted():
@@ -371,15 +372,48 @@ def test_drafts_out_of_range_or_unmarked_never_reach_the_verify():
         drafts, meta, live, vocab=1000, marker=marker, fill_over=fill_over
     )
     assert d.tolist() == [[1, 0, 3], [0, 5, 6], [0, 8, 9]]
-    assert counts.tolist() == [2, 0, 0]
+    assert counts.tolist() == [2, 0, 0, 0]
     # A call that misses its marker, or raises a fill-over bit, drafts nothing.
-    for lane, value, want in ((5, 7, [2, 1, 0]), (6, 2, [2, 0, 1])):
+    for lane, value, want in ((5, 7, [2, 1, 0, 0]), (6, 2, [2, 0, 1, 0])):
         m = meta.clone()
         m[0, lane] = value
         d, counts = wd.clean_outputs(
             drafts, m, live, vocab=1000, marker=marker, fill_over=fill_over
         )
         assert d.abs().sum() == 0 and counts.tolist() == want
+
+
+def test_span_clamps_are_counted_and_the_drafts_kept():
+    live = torch.tensor(2, dtype=torch.int32)
+    drafts = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+    meta = torch.zeros(8, 128, dtype=torch.int32)
+    meta[0, 5], meta[0, 7] = 1447833687, 3
+    caps = [
+        {"form": "marker_lane", "lane": 5, "value": 1447833687},
+        {"form": "fill_over_lane", "lane": 6, "bits": {"requests": 1}},
+        {"form": "span_clamp_lane", "lane": 7, "v": 1},
+    ]
+    assert w0_program.span_clamp_of(caps) == 7
+    assert w0_program.cap_refusal_of(caps) is None
+    d, counts = wd.clean_outputs(
+        drafts,
+        meta,
+        live,
+        vocab=1000,
+        marker=w0_program.marker_of(caps),
+        fill_over=w0_program.fill_over_of(caps),
+        span_clamp=w0_program.span_clamp_of(caps),
+    )
+    assert d.tolist() == drafts.tolist() and counts.tolist() == [0, 0, 0, 3]
+    assert wd.REPLACED == (
+        "pages",
+        "tokens",
+        "last",
+        "rejected",
+        "drafts",
+        "marker",
+        "fill_over",
+    )
 
 
 def test_drafts_body_audits_a_planted_bad_page_and_draft(tmp_path):
@@ -412,7 +446,7 @@ def test_drafts_body_audits_a_planted_bad_page_and_draft(tmp_path):
     a = dict(zip([o.name for o in p.operands], args))
     assert a["dqsa_fill_pairs"].tolist()[0][1] == [4, 0, 6, 0, 0]
     assert drafts[1].tolist() == [9, 9, 0]
-    assert audit.tolist() == [1, 1, 0, 0, 0, 1, 0, 0]
+    assert audit.tolist() == [1, 1, 0, 0, 0, 1, 0, 0, 0]
 
 
 def test_served_step_drafts_refuse_without_one_chunk(tmp_path, monkeypatch):

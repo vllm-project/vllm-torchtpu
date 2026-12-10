@@ -1360,14 +1360,18 @@ META_CAPS_KEY = "meta_caps"
 # The fill-over lane, {"form": "fill_over_lane", "lane": n, "bits": {limit:
 # bit}}: row 0 lane n holds the device fill's overflow word every step, 0
 # when the step's contexts fit its tables (a store with a device fill).
+# The span-clamp lane, {"form": "span_clamp_lane", "lane": n}: row 0 lane n
+# counts the QSA spans the call clamped to its span table (a count, not a
+# refusal).
 META_FORMS = (
     "pre_clamp",
     "dropped_lane",
     "timeout_lane",
     "marker_lane",
     "fill_over_lane",
+    "span_clamp_lane",
 )
-LANE_FORMS = ("timeout_lane", "marker_lane", "fill_over_lane")
+LANE_FORMS = ("timeout_lane", "marker_lane", "fill_over_lane", "span_clamp_lane")
 # The sidecar's statement of the value ex.fin's write carries that the
 # engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
 # "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
@@ -1615,6 +1619,20 @@ def marker_of(spec) -> tuple[int, int] | None:
             f"the sidecar's {META_CAPS_KEY} names {len(got)} marker lanes"
         )
     return got[0] if got else None
+
+
+def span_clamp_of(spec) -> int | None:
+    """The ex.meta lane counting the call's clamped QSA spans ({"form":
+    "span_clamp_lane", "lane": n} among the sidecar's ``META_CAPS_KEY``
+    forms), None without one."""
+    lanes = [
+        int(f["lane"]) for f in _meta_forms(spec) if f["form"] == "span_clamp_lane"
+    ]
+    if len(lanes) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(lanes)} span-clamp lanes"
+        )
+    return lanes[0] if lanes else None
 
 
 def fill_over_of(spec) -> tuple[int, dict[str, int]] | None:
