@@ -114,6 +114,9 @@ from vllm_torchtpu.runner.w0_check import Schedule
 logger = init_logger(__name__)
 
 ENV = "VLLM_TPU_W0"
+# Drafts calls between two logged page checks (the first call is logged on
+# every rank, later ones on rank 0).
+DRAFTS_PAGE_LOG_EVERY = 4096
 TAG = "model_w0"
 STOCK_TAG = "model_w0_stock"
 FRONT_TAG = "model_w0_front"
@@ -1791,6 +1794,14 @@ class W0:
     drafts_marker: tuple | None = None
     drafts_fill_over: tuple | None = None
     drafts_span_clamp: int | None = None
+    # The target layers' block tables of the served step (w0_tables
+    # OwnerTables.tensors), taken by propose_drafts with served_step; the
+    # page size of the part's writes; the calls kept from the part by the
+    # page check, by reason.
+    owners: Any = None
+    served_targets: dict | None = None
+    drafts_page: int = 0
+    drafts_guarded: dict | None = None
 
     @property
     def reports(self) -> bool:
@@ -2421,6 +2432,8 @@ class W0:
         self.drafts_marker = marker_of(prog.meta_caps)
         self.drafts_fill_over = fill_over_of(prog.meta_caps)
         self.drafts_span_clamp = span_clamp_of(prog.meta_caps)
+        self.drafts_page = prog.page_tokens or int(runner.cache_config.block_size)
+        self.drafts_guarded = {}
         self.drafts_step = _compile(self._drafts_body(), "q38_w0_drafts")
         logger.info(
             "q38 W0 drafts part %s (%s, snapshot %s at %s): paired with %s; process "
@@ -2529,6 +2542,9 @@ class W0:
             md.block_tables,
             md.seq_lens,
         )
+        self.served_targets = (
+            self.owners.tensors(per_layer) if self.owners is not None else {}
+        )
 
     def propose_drafts(
         self, runner, scheduler_output, next_tokens_per_chunk, discard, return_device
@@ -2553,6 +2569,38 @@ class W0:
             )
             self.write_marker("drafts_error", e)
             raise e
+        targets, self.served_targets = self.served_targets, None
+        check = self._drafts_page_check(got, targets)
+        if check.refusal is not None:
+            guarded = self.drafts_guarded
+            for kind, n in (
+                ("table", check.beyond),
+                ("pool", check.over),
+                ("target", check.shared),
+            ):
+                if n:
+                    guarded[kind] = guarded.get(kind, 0) + 1
+            calls = guarded["steps"] = guarded.get("steps", 0) + 1
+            if calls <= 5 or calls % 512 == 0:
+                logger.warning(
+                    "q38 W0 DRAFTS GUARD (rank %d): the stock drafter drafts this "
+                    "step, the part's writes are out of bounds (%s): %s; steps "
+                    "guarded %d",
+                    _rank(self.tp),
+                    check.refusal,
+                    check.line(),
+                    calls,
+                )
+            return None
+        if self.drafts_calls % DRAFTS_PAGE_LOG_EVERY == 0 and (
+            self.drafts_calls == 0 or _rank(self.tp) == 0
+        ):
+            logger.info(
+                "q38 W0 DRAFTS PAGES (rank %d, call %d): %s",
+                _rank(self.tp),
+                self.drafts_calls,
+                check.line(),
+            )
         try:
             tokens, _, last, rejected = drafter._prepare_draft_inputs(
                 chunks[0],
@@ -2601,6 +2649,36 @@ class W0:
         self.drafts_calls += 1
         self.drafts_meta = meta
         return drafts[: int(runner.input_batch.num_reqs)]
+
+    def _drafts_page_check(self, got: tuple, targets: dict | None):
+        """The pages the drafts call of the served step ``got``
+        (``served_step``) writes, read on the host (``w0_drafts.page_check``)
+        against the pool and the target layers' main-KV and compressed-key
+        tables ``targets`` (``served_targets``) of the same step, with the
+        live count and contexts the part receives."""
+        from vllm_torchtpu.runner import w0_drafts
+
+        _, _, ctx, valid, table, seq_lens = got
+        window, requests = self.k + 1, self.program.spec.binding.requests
+        t = w0_tables.live_tables(ctx.cpu(), valid.cpu(), window, requests)
+        live = int(t["live"])
+        rows = table.reshape(seq_lens.shape[0], -1).cpu().numpy()
+        kv = set(self.owners.pairs) | set(self.owners.groups) if self.owners else set()
+        ids = [
+            flat.reshape(sl.shape[0], -1)[:live].cpu().numpy().reshape(-1)
+            for name, (flat, sl) in (targets or {}).items()
+            if name in kv
+        ]
+        target_ids = np.unique(np.concatenate(ids)) if ids else np.zeros(0, np.int64)
+        return w0_drafts.page_check(
+            t["ctx"].cpu().numpy(),
+            rows,
+            live,
+            pool_pages=self.drafts_pool_pages,
+            page=self.drafts_page,
+            span=window + 2,
+            target_ids=target_ids[target_ids != 0],
+        )
 
     def drafts_audit_counts(self) -> dict[str, int]:
         """The drafts calls' summed audit counts by ``w0_drafts.AUDIT`` name
@@ -5357,11 +5435,12 @@ class W0:
             flagged = any(audit.get(n) for n in w0_drafts.REPLACED)
             (logger.warning if flagged else logger.info)(
                 "q38 W0 DRAFTS (%s): part %s drafted %d served steps; the stock "
-                "drafter drafted every other step; audit %s%s",
+                "drafter drafted every other step; audit %s; page guard %s%s",
                 when,
                 self.drafts.key,
                 self.drafts_calls,
                 audit,
+                dict(self.drafts_guarded or {}),
                 " (entries out of range replaced by 0)" if flagged else "",
             )
 

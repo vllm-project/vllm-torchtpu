@@ -263,6 +263,18 @@ class DraftsProgram:
             if str(c["dtype"]) == "uint32"
         }
         self.meta_caps = side.get("meta_caps")
+        # Tokens a KV page holds in the part's writes (its write set's
+        # page_tokens; the engine's block size when the set states none).
+        pages = {
+            int(w["page_tokens"])
+            for w in side.get("write_set") or []
+            if "page_tokens" in w
+        }
+        if len(pages) > 1:
+            raise W0DraftsError(
+                f"the part's write set names page sizes {sorted(pages)}"
+            )
+        self.page_tokens = pages.pop() if pages else None
 
     @classmethod
     def load(
@@ -706,6 +718,92 @@ def clean_outputs(
     ).to(torch.int32)
     drafts = torch.where(bad | missed | over, torch.zeros_like(drafts), drafts)
     return drafts, counts
+
+
+@dataclasses.dataclass(frozen=True)
+class PageCheck:
+    """The KV pages one drafts call writes, read on the host before the call:
+    the block-table entries of every live slot's write positions [ctx,
+    ctx + span) (entry t // page), against the pool's page count and the
+    target layers' block tables of the same step."""
+
+    pool_pages: int
+    live: int
+    max_ctx: int
+    max_id: int
+    max_slot: int
+    entries: int
+    beyond: int
+    over: int
+    zero: int
+    shared: int
+
+    @property
+    def refusal(self) -> str | None:
+        """Why the call must not run, or None: an entry past the table, an id
+        past the pool, or an id a target layer's table holds this step (the
+        part's writes would land in another group's pages)."""
+        why = [
+            f"{n} {v}"
+            for n, v in (
+                ("entries past the table", self.beyond),
+                ("ids past the pool", self.over),
+                ("ids a target table holds", self.shared),
+            )
+            if v
+        ]
+        return "; ".join(why) or None
+
+    def line(self) -> str:
+        return (
+            f"pool pages {self.pool_pages}; live {self.live}, max ctx {self.max_ctx}; "
+            f"largest id {self.max_id} (slot {self.max_slot}) over {self.entries} "
+            f"entries; past the table {self.beyond}, past the pool {self.over}, "
+            f"null {self.zero}, held by a target table {self.shared}"
+        )
+
+
+def page_check(
+    ctx: np.ndarray,
+    rows: np.ndarray,
+    live: int,
+    *,
+    pool_pages: int,
+    page: int,
+    span: int,
+    target_ids: np.ndarray,
+) -> PageCheck:
+    """The page check of one call (``PageCheck``): ``ctx`` each slot's
+    context, ``rows`` the MTP group's block-table rows [slots, entries],
+    ``span`` the positions past ctx the part writes (its passes write [ctx,
+    ctx + q) and up to two rows past them, so q + 2), ``target_ids`` every
+    block id the target layers' tables hold for the step's live slots."""
+    ctx = np.asarray(ctx, np.int64)[:live]
+    rows = np.asarray(rows, np.int64)[:live]
+    width = int(rows.shape[1]) if rows.ndim == 2 else 0
+    ids, slots, beyond = [], [], 0
+    for s in range(live):
+        lo, hi = int(ctx[s]) // page, (int(ctx[s]) + span - 1) // page
+        beyond += max(0, hi - max(lo, width) + 1)
+        for e in range(lo, min(hi, width - 1) + 1):
+            ids.append(int(rows[s, e]))
+            slots.append(s)
+    ids_a = np.asarray(ids, np.int64)
+    nonzero = ids_a[ids_a != 0]
+    shared = int(np.isin(nonzero, np.asarray(target_ids, np.int64)).sum())
+    k = int(np.argmax(ids_a)) if ids else 0
+    return PageCheck(
+        pool_pages=int(pool_pages),
+        live=int(live),
+        max_ctx=int(ctx.max()) if live else 0,
+        max_id=int(ids_a[k]) if ids else 0,
+        max_slot=slots[k] if ids else -1,
+        entries=len(ids),
+        beyond=int(beyond),
+        over=int((ids_a >= pool_pages).sum() + (ids_a < 0).sum()),
+        zero=int((ids_a == 0).sum()),
+        shared=shared,
+    )
 
 
 def call_args(

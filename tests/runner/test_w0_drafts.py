@@ -308,6 +308,17 @@ def test_drafts_body_lays_the_step_inputs_and_seeds(tmp_path):
     assert a["pool"] == "pool" and a["win:draft"] == "win:draft"
 
 
+def _served_step(live, table=None, ctx=(10, 20, 30, 40)):
+    """A served step's drafts inputs (``served_step``): ``live`` slots of R
+    with window 4, the MTP group's flat block table (R rows of 3 entries)."""
+    valid = torch.zeros(ROWS, dtype=torch.int32)
+    valid[: live * 4] = 1
+    if table is None:
+        table = torch.arange(1, 3 * R + 1, dtype=torch.int32)
+    ctx = torch.tensor(ctx, dtype=torch.int32)
+    return ("S", "K", ctx, valid, table, torch.zeros(R, dtype=torch.int32))
+
+
 def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
     calls = []
     w, _ = _w0_with_drafts(tmp_path, calls)
@@ -327,16 +338,19 @@ def test_served_step_drafts_from_the_part_and_every_other_from_stock(tmp_path):
         torch.zeros(8, 128),
         torch.tensor([1, 0, 0, 0, 0, 2, 0, 0, 1], dtype=torch.int32),
     )
+    w.drafts_page, w.drafts_guarded = 512, {}
+    step = _served_step(live=3)
     # A step it did not serve: the stock drafter drafts.
     w.served_step = None
     assert w.propose_drafts(runner, None, ["N"], [], True) is None
-    w.served_step = ("S", "K", "C", "V", "B", "Q")
+    w.served_step = step
     got = w.propose_drafts(runner, "SO", ["N"], [2], True)
     assert got.tolist() == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
     assert seen["args"] == ("C", [2], "N")
-    assert seen["step"] == ("S", "K", "T", "L", "J", "C", "V", "B", "Q")
+    assert seen["step"][:5] == ("S", "K", "T", "L", "J")
+    assert seen["step"][5:] == step[2:]
     assert w.served_step is None and w.drafts_calls == 1
-    w.served_step = ("S", "K", "C", "V", "B", "Q")
+    w.served_step = step
     w.propose_drafts(runner, "SO", ["N"], [2], True)
     assert w.drafts_audit_counts() == dict(zip(wd.AUDIT, [2, 0, 0, 0, 0, 4, 0, 0, 2]))
 
@@ -588,3 +602,69 @@ def test_warmup_steps_draft_from_the_part_too(tmp_path, monkeypatch):
         w.served_step = None
         w._stash_served(outs, kw, SimpleNamespace(phase=phase))
         assert w.served_step == ("S", "K", "C", "V", "B", "Q")
+
+
+def test_page_check_names_ids_past_the_pool_or_table_and_target_pages():
+    # Three live slots, 512-token pages, writes over [ctx, ctx + 6), a
+    # 3-entry table, a pool of 100 pages.
+    rows = np.array([[5, 6, 7], [8, 9, 10], [11, 12, 13], [0, 0, 0]])
+    ctx = np.array([10, 1020, 500, 0])
+    clean = wd.page_check(
+        ctx, rows, 3, pool_pages=100, page=512, span=6, target_ids=np.array([1, 2])
+    )
+    # slot 0: entry 0; slot 1: entries 1-2 (1020..1025); slot 2: entry 0.
+    assert (clean.entries, clean.max_id, clean.max_slot) == (4, 11, 2)
+    assert clean.refusal is None and clean.max_ctx == 1020
+    # An entry past the table, an id past the pool, a target layer's page.
+    far = wd.page_check(
+        np.array([10, 1600, 500, 0]),
+        rows,
+        3,
+        pool_pages=100,
+        page=512,
+        span=6,
+        target_ids=np.array([1, 2]),
+    )
+    assert far.beyond == 1 and "past the table" in far.refusal
+    bad = rows.copy()
+    bad[0, 0] = 100
+    over = wd.page_check(
+        ctx, bad, 3, pool_pages=100, page=512, span=6, target_ids=np.array([1, 2])
+    )
+    assert over.over == 1 and "past the pool" in over.refusal
+    shared = wd.page_check(
+        ctx, rows, 3, pool_pages=100, page=512, span=6, target_ids=np.array([9, 40])
+    )
+    assert shared.shared == 1 and "target table" in shared.refusal
+    # Null entries are counted, not refused.
+    nulls = wd.page_check(
+        ctx,
+        np.zeros_like(rows),
+        3,
+        pool_pages=100,
+        page=512,
+        span=6,
+        target_ids=np.array([0, 1]),
+    )
+    assert nulls.zero == 4 and nulls.refusal is None
+
+
+def test_a_call_writing_past_the_pool_falls_back_to_the_stock_drafter(tmp_path):
+    """A planted block id past the pool keeps the part's call from running:
+    propose_drafts returns None (the stock drafter drafts) and counts it."""
+    calls = []
+    w, _ = _w0_with_drafts(tmp_path, calls)
+    w.tp = None
+    w.drafts_page, w.drafts_guarded = 512, {}
+    ran = []
+    w.drafts_step = lambda *a: ran.append(a)
+    drafter = SimpleNamespace(draft_chunks=["C"], _prepare_draft_inputs=None)
+    runner = SimpleNamespace(
+        _async_drafter=drafter, input_batch=SimpleNamespace(num_reqs=3)
+    )
+    table = torch.arange(1, 3 * R + 1, dtype=torch.int32)
+    table[3] = w.drafts_pool_pages
+    w.served_step = _served_step(live=3, table=table)
+    assert w.propose_drafts(runner, "SO", ["N"], [], True) is None
+    assert ran == [] and w.drafts_guarded == {"pool": 1, "steps": 1}
+    assert w.drafts_calls == 0 and w.served_step is None
