@@ -1,16 +1,18 @@
 # Qwen3.5 MoE (`qwen3_5`)
 
-TPU model directory for the Qwen3.5 mixture-of-experts checkpoints
+TPU model directory for the Qwen3.5 and Qwen3.8 mixture-of-experts checkpoints
 (`Qwen3_5MoeForConditionalGeneration` / `Qwen3_5MoeForCausalLM`):
 
 - [`Qwen/Qwen3.5-397B-A17B-FP8`](https://huggingface.co/Qwen/Qwen3.5-397B-A17B-FP8)
 - [`Qwen/Qwen3.5-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8)
+- [`Qwen/Qwen3.8-2.4T-A95B-FP8`](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B-FP8)
 
 - **Support tier**: `Experimental`
 - **Owners**: `@mshrihari3`, `@benliangw`, `@caojx-google`,
   `@kyuyeunk`, `@xuefgu`, `@lxhfirenking`, `@Caslyn`
-- **Tracking issue**:
-  [#3210](https://github.com/vllm-project/vllm-torchtpu/issues/3210)
+- **Tracking issues**:
+  [#3210](https://github.com/vllm-project/vllm-torchtpu/issues/3210) (Qwen3.5),
+  [#4363](https://github.com/vllm-project/vllm-torchtpu/issues/4363) (Qwen3.8-2.4T)
 
 The native model code stays in `models/vllm/` for now (`qwen3_5_patch.py`,
 `qwen3_5_mtp.py`, and `qwen3_next_patch.py`, which Qwen3.5 shares with
@@ -48,6 +50,8 @@ runner-side code that runs before the first compile, such as the runner's
 | C1: interleaved | Qwen3.5-397B-A17B-FP8, 1 host (4 TPU v7x chips, 8 devices), TP1 / DP8 + EP | `scripts/vllm/benchmarking/configs/qwen3.5-397b-fp8-tp1-dp8-ep.sh` (nightly perf and eval) |
 | C2: long context | Not defined yet | None |
 | C3: disaggregated | Qwen3.5-397B-A17B-FP8, 1 prefill + 1 decode | `.buildkite/kubernetes/manifests/workloads/qwen3.5-397b-1p1d.yaml` (nightly perf) |
+| C4: Qwen3.8 AgentX | Qwen3.8-2.4T-A95B-FP8, 16 chips (32 devices), TP32 / DCP8 / DP1 + EP32, 256k prefix-cached, routing MoE + remote scatter + SP + MTP k=3 | `scripts/vllm/benchmarking/configs/qwen3.8-2.4t-fp8-tp32-dcp8-ep-agentx.sh` (AgentX perf and eval) |
+| C5: Qwen3.8 8k/1k | Qwen3.8-2.4T-A95B-FP8, 16 chips (32 devices), DP16 x TP2 + EP32, 8k/1k throughput | `scripts/vllm/benchmarking/configs/qwen3.8-2.4t-fp8-dp16-tp2-ep.sh` (8k/1k perf and eval) |
 
 Optimizations are folded into these configs once their end-to-end results are
 validated, rather than kept as separate benchmark profiles.
@@ -55,8 +59,9 @@ validated, rather than kept as separate benchmark profiles.
 ## Coordination
 
 Check and claim work items on
-[#3210](https://github.com/vllm-project/vllm-torchtpu/issues/3210) before
-starting bring-up or optimization work. Changes that need hooks in shared core
+[#3210](https://github.com/vllm-project/vllm-torchtpu/issues/3210) (Qwen3.5) or
+[#4363](https://github.com/vllm-project/vllm-torchtpu/issues/4363) (Qwen3.8-2.4T)
+before starting bring-up or optimization work. Changes that need hooks in shared core
 directories (`runner/`, `platforms/`, `layers/`, `core/`, `distributed/`,
 `offload/`) land first as standalone shared PRs; this directory holds only
 Qwen3.5-specific code.
