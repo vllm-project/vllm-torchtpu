@@ -286,13 +286,19 @@ def test_run_draft_forward_stays_greedy_for_greedy_batches():
 @pytest.mark.parametrize(
     "max_num_reqs,q_rows,verify_rows",
     [
-        # One chunk. Largest draft bucket: 8 requests * 3-token blocks pad to
-        # 32 tokens, so 32 // 3 = 10 rows. Longest verify chunk:
-        # 8 * (K + 1) = 32 logits.
+        # One chunk. A chunk's rows are the largest draft bucket's, not its
+        # requests': 8 requests * 3-token blocks = 24 tokens pad to the
+        # 32-token bucket, which holds 32 // 3 = 10 blocks. Longest verify
+        # chunk: 8 * (K + 1) = 32 logits.
         (8, 10, 32),
-        # Two 8-request chunks of 10 rows each, plus the copy that
-        # concatenates them. Longest verify chunk: 16 * (K + 1) = 64 logits.
+        # cdiv(12, 8) = 2 chunks of 10 rows, plus the copy that concatenates
+        # them. Verify: 12 * (K + 1) = 48 logits pad to 64.
+        (12, 2 * 10 * 2, 64),
+        # Two 8-request chunks. Verify: 16 * (K + 1) = 64 logits.
         (16, 2 * 10 * 2, 64),
+        # Three chunks. Verify: 24 * (K + 1) = 96 logits, clamped to the
+        # largest bucket, 64.
+        (24, 3 * 10 * 2, 64),
     ],
 )
 def test_probabilistic_hbm_reserve_counts_q_noise_and_gathered_q(
