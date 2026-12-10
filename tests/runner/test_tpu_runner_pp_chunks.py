@@ -481,6 +481,9 @@ def _capacity_runner():
     runner._draft_attention_calls = TPUModelRunner._draft_attention_calls.__get__(
         runner
     )
+    runner._attention_schedule_plans = TPUModelRunner._attention_schedule_plans.__get__(
+        runner
+    )
     return runner
 
 
@@ -869,8 +872,8 @@ def test_the_check_takes_the_layers_tuned_tiles_and_decode_lanes(monkeypatch):
 def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
     """Two batched layers of one shape, one with the tuned tiles and 4
     decode lanes, are each sized with their own options and the step's
-    token count, and the capacity takes the fewest pairs and the smallest
-    tiles of the two."""
+    token count; the capacity takes the fewest pairs and the smallest
+    tiles of the two, and each layer's own plan is kept."""
     impls = {}
     for i, (tuned, lanes) in enumerate([(False, None), (True, 4)]):
         impl = MagicMock(spec=PallasAttentionBackendImpl)
@@ -902,6 +905,56 @@ def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
         ("MIXED", True, 4, 4096),
     ]
     assert capacity == {"decode": (1000, 256, 256), "mixed": (1000, 256, 256)}
+    plans = [(1000, 256, 512), (2000, 512, 256)]
+    assert runner._attention_schedule_plans() == {"decode": plans, "mixed": plans}
+
+
+def test_a_step_is_counted_against_each_layers_own_plan(monkeypatch):
+    """A layer with the tuned tiles plans MIXED tiles of 512 x 768 and a
+    layer of the same shape without them 768 x 768. The smallest tiles of
+    the two (512 x 768) count 3 pairs for a row of 1,000 tokens behind 1,
+    where the 768 x 768 layer schedules 4 (2 KV blocks for each of its 2
+    query blocks). Each layer's schedule holds 7 pairs: two such rows fit
+    the smallest tiles' count (6) but not the untuned layer's (8), so the
+    runner counts the step against each layer's own plan and refuses it;
+    one row runs."""
+    impls = {}
+    for i, tuned in enumerate([True, False]):
+        impl = MagicMock(spec=PallasAttentionBackendImpl)
+        impl.runs_batched_rpa_schedule.return_value = True
+        impl.decode_query_size = 1
+        impl.num_heads, impl.num_kv_heads, impl.head_size = 6, 1, 256
+        impl.use_causal_mask = True
+        impl.tuned_tiles, impl.decode_lanes = tuned, None
+        impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: impls,
+    )
+
+    def schedule_capacity(*, mode, tuned_tiles=False, **kwargs):
+        if mode.name == "DECODE":
+            return (100, 1, 768)
+        return (7, 512 if tuned_tiles else 768, 768)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    assert runner._attention_schedule_capacity()["mixed"] == (7, 512, 768)
+    assert runner._attention_schedule_plans()["mixed"] == [
+        (7, 512, 768),
+        (7, 768, 768),
+    ]
+    q_lens = np.array([1000, 1000], dtype=np.int32)
+    runner.seq_lens_np = np.array([1001, 1001], dtype=np.int32)
+    assert schedule_pairs(q_lens, runner.seq_lens_np, 512, 768) == 6
+    with pytest.raises(
+        RuntimeError, match=r"mixed attention needs 8 .* holds 7 \(tiles 768x768\)"
+    ):
+        TPUModelRunner._check_attention_schedule(runner, 2, q_lens, 0)
+    TPUModelRunner._check_attention_schedule(runner, 1, q_lens[:1], 0)
 
 
 def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
@@ -910,7 +963,8 @@ def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
     for. A DFlash draft forward pads past max_num_tokens: here blocks of 16
     for up to 1,024 requests, 16,384 tokens against 4,096. The runner plans
     every layer with the draft's largest bucket, and with max_num_tokens
-    without a drafter."""
+    where every draft bucket is smaller (up to 64 requests, 1,024 tokens)
+    and without a drafter."""
     impl = MagicMock(spec=PallasAttentionBackendImpl)
     impl.runs_batched_rpa_schedule.return_value = True
     impl.decode_query_size = 16
@@ -932,6 +986,12 @@ def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
     runner.drafter = _dflash_drafter("decode", block=16, max_rows=1024)
     TPUModelRunner._attention_schedule_capacity(runner)
     assert sorted(sized) == [("DECODE", 16384), ("MIXED", 16384)]
+    sized.clear()
+    runner._attention_capacity = {}
+    runner.drafter = _dflash_drafter("decode", block=16, max_rows=64)
+    assert max(runner.drafter.draft_forward_buckets()) == 1024
+    TPUModelRunner._attention_schedule_capacity(runner)
+    assert sorted(sized) == [("DECODE", 4096), ("MIXED", 4096)]
     sized.clear()
     runner._attention_capacity = {}
     runner.drafter = None
