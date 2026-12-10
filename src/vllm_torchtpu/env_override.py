@@ -77,21 +77,19 @@ _RAIDEN_PREMAPPED_BUFFER_DEFAULT_BYTES = 256 << 20
 def _apply_raiden_premapped_buffer_default() -> None:
     """Size libtpu's premapped (DMA-mapped) host buffer pool for Raiden P/D.
 
-    Recent ``tpu-sync-torch`` builds on ``libtpu >= 0.0.47`` directly allocate
-    and DMA-map Raiden's host staging arenas via ``PJRT_Client_DmaMap()``, so
-    the legacy 16 GiB/worker (128 GiB/host) sizing for full Raiden host mirrors
-    is no longer needed.
+    Raiden's host staging arenas are DMA-mapped directly via
+    ``PJRT_Client_DmaMap()``, so this pool only needs to cover regular
+    per-step CPU<->TPU small-tensor transfers (input tokens, slot mappings,
+    block tables, sampled tokens). Leaving ``TPU_PREMAPPED_BUFFER_SIZE``
+    unset on ``torch_tpu==0.2.0`` lets ``torch_tpu``
+    (``csrc/common/discovery.cc``) pin it to ``"0"`` at import time, which
+    routes those small copies through libtpu's slower unmapped path and
+    regresses decode latency and burst KV-transfer tails.
 
-    However, leaving ``TPU_PREMAPPED_BUFFER_SIZE`` unset on ``torch_tpu``
-    <= 0.3.0 causes ``torch_tpu`` to pin it to ``"0"`` at import time,
-    disabling libtpu's ``PremappedMemoryManager`` for regular per-step
-    CPU<->TPU small-tensor transfers (input tokens, slot mappings, block
-    tables, sampled tokens) and regressing decode latency and burst
-    KV-transfer tails. Setting a compact 256 MiB/worker default preserves fast
-    premapped small-tensor DMA while reclaiming ~126 GiB/host (~98.4%) vs. the
-    legacy 16 GiB/worker default on 8-worker hosts (~15 GiB/host on 4-worker
-    v6e hosts). Must run before ``torch_tpu`` is imported; overridable by
-    presetting ``TPU_PREMAPPED_BUFFER_SIZE`` (including ``"0"``).
+    Scoped to ``TPU_USE_RAIDEN_KV_CACHE_MANAGER`` so non-Raiden engines
+    keep ``torch_tpu``'s default without extra pinned host memory. Must run
+    before ``torch_tpu`` is imported; presetting ``TPU_PREMAPPED_BUFFER_SIZE``
+    (including ``"0"``) overrides this default.
     """
     if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
         os.environ.setdefault(
