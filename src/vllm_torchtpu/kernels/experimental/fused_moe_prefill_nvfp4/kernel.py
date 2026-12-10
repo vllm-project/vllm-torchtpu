@@ -607,6 +607,9 @@ def build_expert_kernel_nvfp4(
     n_act = _LOOKAHEAD + 1
     window = tile_rows + _LANES
     scale_window = tile_rows // _LANES + 1
+    # Each rung is its own unrolled copy of the body. On tpu7x the one-core
+    # whole-expert build at tile 256 compiles to ~63k bundles with 4 rungs;
+    # 5 rungs (~78k) or 8 ran 3-5x slower (instruction footprint).
     n_rungs = _TILE_RUNGS if rung_rows is None else tile_rows // rung_rows
     rungs = [tile_rows * (r + 1) // n_rungs for r in range(n_rungs)]
     lane_blocks = h // _LANES
