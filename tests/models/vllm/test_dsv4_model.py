@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from jax.sharding import PartitionSpec as P
 from transformers import DeepseekV4Config
 from vllm.config import (
     CacheConfig,
@@ -232,7 +233,10 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
 
 
 def test_attention_keeps_real_cos_sin_table_when_in_graph_enabled(monkeypatch, request):
-    """DSv4 Pallas ops read the table as an operand even with `tpu_rope_in_graph`."""
+    """Keeps the real table until DSv4 RoPE has an in-graph spec.
+
+    The Pallas ops read per-token cos_sin rows via `index_select`.
+    """
     from vllm.model_executor.layers import rotary_embedding as rope_lib
     from vllm.platforms import current_platform
 
@@ -438,9 +442,14 @@ def test_mla_attention_rope_and_o_proj_op_builders_and_fakes(monkeypatch):
     kv_op = attn.kv_rope_op
     o_op = attn.o_proj_op
 
-    assert len(q_op.kwargs["input_partition_specs"]) == 2
-    assert len(kv_op.kwargs["input_partition_specs"]) == 2
-    assert len(o_op.kwargs["input_partition_specs"]) == 4
+    assert q_op.kwargs["input_partition_specs"] == (P(None, "model", None), P())
+    assert kv_op.kwargs["input_partition_specs"] == (P(), P())
+    assert o_op.kwargs["input_partition_specs"] == (
+        P(None, "model", None),
+        P(),
+        P(),
+        P(),
+    )
 
     q = torch.empty(4, 8, 128, dtype=torch.bfloat16)
     kv = torch.empty(4, 128, dtype=torch.bfloat16)
