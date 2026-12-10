@@ -238,6 +238,9 @@ class ChunkedOpts:
     # 2D bf16 rows only: conv taps gathered by one one-hot MXU product
     # (wrapper._mxu_conv_inner_kernel).
     mxu_conv: bool = False
+    # Forward and backward gate exps on the [chunk, heads] rows, transposed
+    # after (same values).
+    dense_gate_exp: bool = False
     # Attribution stand-ins, never served: "chunked" (no chunk algebra, the
     # state passes through), "conv" (no conv taps), "tinv" (T in place of
     # T^-1). Wrong numerics by design.
@@ -254,6 +257,7 @@ class ChunkedOpts:
             bf16_dots=envs.VLLM_TPU_GDN_PREFILL_DOT_PRECISION == "bf16",
             head_group=envs.VLLM_TPU_GDN_PREFILL_HEAD_GROUP,
             mxu_conv=envs.VLLM_TPU_GDN_PREFILL_MXU_CONV,
+            dense_gate_exp=envs.VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP,
             stub=envs.VLLM_TPU_GDN_BENCH_STUB,
         )
         return None if opts == cls() else opts

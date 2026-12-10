@@ -198,6 +198,8 @@ def chunked_gdn_per_seq(
     # [1, chunk, num_v_heads]
     g_cum_sum_log = jnp.concat(g_cum_sum_list, axis=1)
 
+    # [1, chunk, lanes]
+    g_dense = g_cum_sum_log
     # [num_v_heads, chunk, 1]
     g_cum_sum_log = fused_transpose_broadcast(g_cum_sum_log, src_dim=2, dst_dim=0)
     g_cum_sum_log = g_cum_sum_log[: cfg.num_v_heads]
@@ -209,10 +211,21 @@ def chunked_gdn_per_seq(
     # [num_v_heads, chunk, chunk]
     g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t
     gating_map = jnp.exp(g_cum_sum_diff_log)
-    # [num_v_heads, chunk, 1]
-    gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
-    # [num_v_heads, chunk, 1]
-    gating_forward = jnp.exp(g_cum_sum_log)
+    if cfg.chunked_opts is not None and cfg.chunked_opts.dense_gate_exp:
+        # The exps on the [chunk, lanes] rows, then the per-head transposes:
+        # the same values as on the columns, where one lane is in use.
+        g_last = g_dense[:, cfg.chunk_size - 1 :]
+        gating_backward = fused_transpose_broadcast(
+            jnp.exp(-(g_dense - g_last)), src_dim=2, dst_dim=0
+        )[: cfg.num_v_heads]
+        gating_forward = fused_transpose_broadcast(
+            jnp.exp(g_dense), src_dim=2, dst_dim=0
+        )[: cfg.num_v_heads]
+    else:
+        # [num_v_heads, chunk, 1]
+        gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
+        # [num_v_heads, chunk, 1]
+        gating_forward = jnp.exp(g_cum_sum_log)
     # [num_v_heads, 1, 1]
     gating_last = gating_forward[:, -1:]
 

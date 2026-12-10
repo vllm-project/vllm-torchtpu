@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_PREFILL_DOT_PRECISION: str = ""
     VLLM_TPU_GDN_PREFILL_HEAD_GROUP: int = 0
     VLLM_TPU_GDN_PREFILL_MXU_CONV: bool = False
+    VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP: bool = False
     VLLM_TPU_GDN_BENCH_STUB: str = ""
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     VLLM_TPU_QSA_DECODE_QUERY_BLOCK: int = 0
@@ -908,6 +909,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows), so heads are lane ranges of token-dense rows; no unpack branches,
     # compact staging or strided head loads.
     "VLLM_TPU_GDN_PREFILL_MXU_CONV": env_bool("VLLM_TPU_GDN_PREFILL_MXU_CONV"),
+    # The chunk's forward and backward gate exps on the [chunk, heads] rows
+    # before the per-head transposes, not on the per-head columns (one lane
+    # in use); same values.
+    "VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP": env_bool(
+        "VLLM_TPU_GDN_PREFILL_DENSE_GATE_EXP"
+    ),
     # Attribution stand-ins of the PER_SEQ chunked tile for the GDN prefill
     # microbench (config.ChunkedOpts.stub); never served.
     "VLLM_TPU_GDN_BENCH_STUB": env_with_choices(
