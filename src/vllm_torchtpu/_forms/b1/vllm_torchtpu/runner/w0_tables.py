@@ -586,19 +586,22 @@ def ring_flags(
     ``rpt`` request slots the ``open_slots`` live requests with the largest
     counter ``c`` are flagged whatever their counter, ties by slot, and every
     other at ``c_fold`` or more; on a shadow step every live request; 0 past
-    the ``n`` live requests."""
-    if not 0 <= n <= cap or len(c) < n:
+    the ``n`` live requests. Vectorized: it runs on the host every W0 step."""
+    if not 0 <= n <= cap or len(c) < n or cap % rpt:
         raise ValueError(f"W0 ring: {n} live requests, {len(c)} counters, {cap} slots")
     fold = np.zeros(cap, np.int32)
     if shadow:
         fold[:n] = 1
         return fold
-    for t0 in range(0, n, rpt):
-        tile = range(t0, min(t0 + rpt, n))
-        top = sorted(tile, key=lambda i: (-int(c[i]), i))[:open_slots]
-        for i in tile:
-            if i in top or int(c[i]) >= c_fold:
-                fold[i] = 1
+    nt = -(-n // rpt)
+    # Pad slots hold -1: they sort after every live request and never fold.
+    t = np.full(nt * rpt, -1, np.int64)
+    t[:n] = np.asarray(c[:n], np.int64)
+    t = t.reshape(nt, rpt)
+    top = np.argsort(-t, axis=1, kind="stable")[:, :open_slots]
+    f = t >= c_fold
+    np.put_along_axis(f, top, True, axis=1)
+    fold[: nt * rpt] = (f & (t >= 0)).reshape(-1)
     return fold
 
 
@@ -608,9 +611,14 @@ def ring_tfold(fold: np.ndarray, n: int, rpt: int, cap: int) -> np.ndarray:
     sentinel ``rpt``. The kernel's tile guard reads entry 2 and each slot its
     own entry, so a sentinel before a place skips that fold (erratum 1 E2)."""
     tfold = np.full(cap, rpt, np.int32)
-    for t0 in range(0, n, rpt):
-        places = [i - t0 for i in range(t0, min(t0 + rpt, n)) if fold[i]]
-        tfold[t0 : t0 + len(places)] = places
+    nt = -(-n // rpt)
+    f = np.zeros(nt * rpt, bool)
+    f[:n] = np.asarray(fold[:n]) != 0
+    f = f.reshape(nt, rpt)
+    order = np.argsort(~f, axis=1, kind="stable")
+    k = f.sum(axis=1)
+    places = np.where(np.arange(rpt)[None, :] < k[:, None], order, rpt)
+    tfold[: nt * rpt] = places.reshape(-1)
     return tfold
 
 
@@ -633,17 +641,41 @@ def ring_operand(
 ) -> np.ndarray:
     """A ring step's host operand, int32 [GDN_RING_ROWS, cap], for the ``n``
     live requests with counters ``c`` in the step's row order and ``rule``
-    (w0_interface.GdnRing). Raises where the places are not compact."""
-    fold = ring_flags(
-        c, n, rule.rpt, cap, open_slots=rule.open, c_fold=rule.c_fold, shadow=shadow
-    )
-    tfold = ring_tfold(fold, n, rule.rpt, cap)
-    bad = tfold_faults(fold, tfold, n, rule.rpt)
-    if bad:
-        raise ValueError("W0 ring: fold places not compact: " + "; ".join(bad))
+    (w0_interface.GdnRing): ``ring_flags`` and ``ring_tfold`` in one pass over
+    each tile (it runs on the host every W0 step; a pass of plain integers
+    costs a third of the array form at 64 requests)."""
+    rpt, open_slots, c_fold = rule.rpt, rule.open, rule.c_fold
+    if shadow or open_slots != 2:
+        fold = ring_flags(
+            c, n, rpt, cap, open_slots=open_slots, c_fold=c_fold, shadow=shadow
+        )
+        out = np.zeros((GDN_RING_ROWS, cap), np.int32)
+        out[RING_FOLD], out[RING_TFOLD] = fold, ring_tfold(fold, n, rpt, cap)
+        out[RING_C, :n] = np.asarray(c[:n], np.int32)
+        return out
+    if not 0 <= n <= cap or len(c) < n or cap % rpt:
+        raise ValueError(f"W0 ring: {n} live requests, {len(c)} counters, {cap} slots")
+    c = [int(v) for v in c[:n]]
+    fold = [0] * cap
+    tfold = [rpt] * cap
+    for t0 in range(0, n, rpt):
+        tile = c[t0 : t0 + rpt]
+        # The two largest counters of the tile, the lower slot first on a tie.
+        a = b = -1
+        for i, v in enumerate(tile):
+            if a < 0 or v > tile[a]:
+                a, b = i, a
+            elif b < 0 or v > tile[b]:
+                b = i
+        k = 0
+        for i, v in enumerate(tile):
+            if i in (a, b) or v >= c_fold:
+                fold[t0 + i] = 1
+                tfold[t0 + k] = i
+                k += 1
     out = np.zeros((GDN_RING_ROWS, cap), np.int32)
     out[RING_FOLD], out[RING_TFOLD] = fold, tfold
-    out[RING_C, :n] = np.asarray(c[:n], np.int32)
+    out[RING_C, :n] = c
     return out
 
 
@@ -669,8 +701,9 @@ class RingCounter:
 
     def commit(self, req_ids: Sequence[str], fold: np.ndarray) -> None:
         """A served ring step: 0 for a request that folded, else one more."""
-        for i, r in enumerate(req_ids):
-            self.c[r] = 0 if fold[i] else self.c.get(r, 0) + 1
+        c = self.c
+        for r, f in zip(req_ids, np.asarray(fold).tolist()):
+            c[r] = 0 if f else c.get(r, 0) + 1
 
     def pending(self, req_ids: Sequence[str]) -> list[int]:
         """The rows of ``req_ids`` whose counter is above 0 (rings to fold
