@@ -1297,9 +1297,11 @@ class TPUModelRunner(GPUModelRunner):
         # The DECODE query tile of those layers (their speculative verify
         # window), set with the flag above.
         self._attention_decode_query_size = 1
-        # The (q heads, KV heads, head size, tuned tiles, decode lanes) of
-        # those layers, set with the flag above.
-        self._attention_layer_shapes: list[tuple[int, int, int, bool, int | None]] = []
+        # The (q heads, KV heads, head size, tuned tiles, decode lanes,
+        # native fp8 decode modes) of those layers, set with the flag above.
+        self._attention_layer_shapes: list[
+            tuple[int, int, int, bool, int | None, rpa_configs.NativeFp8]
+        ] = []
         # Whether all of those layers are causal, set with the flag above. A
         # non-causal one pairs every query block with every KV block.
         self._attention_causal = True
@@ -7482,9 +7484,10 @@ class TPUModelRunner(GPUModelRunner):
         model's layers differ in shape (Gemma 4 gives its full-attention
         layers `global_head_dim`), its model-wide head size and KV heads are
         the largest over all its layers, which need not be those layers'.
-        Each layer is also sized with its own tuned tiles and decode lanes,
-        which its kernel runs with (the batched entry's tuned_tiles and
-        decode_batch_size), and with the most tokens a call of those layers
+        Each layer is also sized with its own tuned tiles, decode lanes and
+        native fp8 decode modes (off for a draft layer), which its kernel
+        runs with (the batched entry's tuned_tiles, decode_batch_size and
+        native_fp8), and with the most tokens a call of those layers
         holds (_attention_call_tokens), to which the tuned tiles clamp the
         MIXED query tile.
         Layers of more than one shape are each sized, and the capacity takes
@@ -7525,6 +7528,9 @@ class TPUModelRunner(GPUModelRunner):
                         impl.head_size,
                         impl.tuned_tiles,
                         impl.decode_lanes,
+                        native_fp8_scope.effective(
+                            impl.attention_modes, impl.is_attention_draft
+                        ).native_fp8,
                     )
                     for impl in batched
                 },
@@ -7566,6 +7572,7 @@ class TPUModelRunner(GPUModelRunner):
                         head_dim=head_dim,
                         tuned_tiles=tuned_tiles,
                         **batched_rpa_decode.kernel_kwargs(lanes),
+                        native_fp8=native_fp8,
                         **shared,
                     ),
                     "mixed": rpa_batched.schedule_capacity(
@@ -7575,6 +7582,7 @@ class TPUModelRunner(GPUModelRunner):
                         head_dim=head_dim,
                         tuned_tiles=tuned_tiles,
                         **batched_rpa_decode.kernel_kwargs(lanes),
+                        native_fp8=native_fp8,
                         **shared,
                     ),
                 }
@@ -7584,6 +7592,7 @@ class TPUModelRunner(GPUModelRunner):
                     head_dim,
                     tuned_tiles,
                     lanes,
+                    native_fp8,
                 ) in self._attention_layer_shapes
             ]
             capacity = {
@@ -7613,9 +7622,9 @@ class TPUModelRunner(GPUModelRunner):
                 "Batched attention schedule capacity per step: decode %s, "
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
                 "pages of %d tokens, layers of (q heads, kv heads, head dim, "
-                "tuned tiles, decode lanes) %s, decode query size %d, all "
-                "causal %s; a step needs at most decode %d, mixed %d pairs, "
-                "so the per-step count %s",
+                "tuned tiles, decode lanes, native fp8) %s, decode query size "
+                "%d, all causal %s; a step needs at most decode %d, mixed %d "
+                "pairs, so the per-step count %s",
                 capacity["decode"],
                 capacity["mixed"],
                 num_seqs,

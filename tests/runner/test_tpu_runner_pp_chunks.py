@@ -28,6 +28,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.core.pp_chunks import schedule_pairs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
+from vllm_torchtpu.layers.adapter import native_fp8_scope
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
     PallasBatchedRPAAttentionBackendImpl,
@@ -589,13 +590,16 @@ def _batched_layer(
     causal=None,
     tuned_tiles=False,
     decode_lanes=None,
+    attention_modes=None,
+    draft=False,
 ):
     """Attention layers on the batched kernel, one per entry of
     ``sliding_windows`` (None for full attention), with ``shape`` = (q heads,
     KV heads, head size), whose verify window is ``decode_query_size``, and
     TPU7x's chip info for the kernel's own schedule_capacity. ``causal``
     gives each layer's use_causal_mask (all causal by default), and every
-    layer takes ``tuned_tiles`` and ``decode_lanes``."""
+    layer takes ``tuned_tiles``, ``decode_lanes``, ``attention_modes`` (the
+    class default when None) and, with ``draft``, the draft mark."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     if causal is None:
@@ -610,6 +614,9 @@ def _batched_layer(
         impl.sliding_window = window
         impl.use_causal_mask = is_causal
         impl.tuned_tiles, impl.decode_lanes = tuned_tiles, decode_lanes
+        if attention_modes is not None:
+            impl.attention_modes = attention_modes
+        impl.is_attention_draft = draft
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -934,6 +941,88 @@ def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
     runner.drafter = None
     TPUModelRunner._attention_schedule_capacity(runner)
     assert sorted(sized) == [("DECODE", 4096), ("MIXED", 4096)]
+
+
+def test_the_check_takes_the_layers_native_fp8_modes(monkeypatch):
+    """A target layer whose kernel runs a SPLIT native fp8 QK matmul takes a
+    smaller DECODE KV tile: at 16 q / 1 KV head of 256 with an fp8 HND cache
+    and 4-token verify windows on TPU7x, 2,816 against the 3,072 of native
+    fp8 off. The runner sizes its check with the layer's modes, as its
+    kernel runs them, and refuses a step of verify rows at the end of
+    524,288-token tables that this tile cannot hold but the count with
+    native fp8 off would pass; one row fewer runs. A draft layer runs every
+    mode off, so the same modes on it leave the capacity as with them
+    off."""
+    modes = native_fp8_scope.AttentionModes(
+        native_fp8=rpa_batched.configs.NativeFp8(
+            qk=rpa_batched.configs.Fp8Operand.SPLIT
+        )
+    )
+    _batched_layer(
+        monkeypatch, decode_query_size=4, shape=(16, 1, 256), attention_modes=modes
+    )
+    runner = _capacity_runner()
+    runner.num_reqs_max_model_len = 1024
+    runner.max_num_tokens = 8192
+    runner.max_model_len = 4096 * 128
+    runner.input_batch = SimpleNamespace(
+        block_table=[SimpleNamespace(max_num_blocks_per_req=4096)]
+    )
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    capacity = runner._attention_schedule_capacity()
+    shape = dict(
+        num_q_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        num_seqs=1024,
+        pages_per_seq=4096,
+        page_size=128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        kv_layout=rpa_batched.configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+        total_q_tokens=8192,
+    )
+    for mode in ("decode", "mixed"):
+        assert capacity[mode] == rpa_batched.schedule_capacity(
+            mode=rpa_batched.configs.RpaCase[mode.upper()],
+            native_fp8=modes.native_fp8,
+            **shape,
+        )
+    pairs, bq, bkv = capacity["decode"]
+    off_pairs, _, off_bkv = rpa_batched.schedule_capacity(
+        mode=rpa_batched.configs.RpaCase.DECODE, **shape
+    )
+    assert (bkv, off_bkv) == (2816, 3072)
+    kv = runner.max_model_len
+    rows = pairs // -(-kv // bkv) + 1
+    q_lens = np.full(rows, 4, dtype=np.int32)
+    seq_lens = np.full(rows, kv, dtype=np.int32)
+    assert rows <= 1024 and q_lens.sum() <= runner.max_num_tokens
+    assert schedule_pairs(q_lens, seq_lens, bq, off_bkv) <= off_pairs
+    runner.seq_lens_np = seq_lens
+    need = rows * -(-kv // bkv)
+    with pytest.raises(RuntimeError, match=f"needs {need} .* holds {pairs} "):
+        TPUModelRunner._check_attention_schedule(runner, rows, q_lens, rows)
+    runner.seq_lens_np = seq_lens[1:]
+    TPUModelRunner._check_attention_schedule(runner, rows - 1, q_lens[1:], rows - 1)
+
+    _batched_layer(
+        monkeypatch,
+        decode_query_size=4,
+        shape=(16, 1, 256),
+        attention_modes=modes,
+        draft=True,
+    )
+    runner._attention_runs_batched_kernel = None
+    runner._attention_capacity = {}
+    assert runner._attention_schedule_capacity()["decode"] == (
+        off_pairs,
+        bq,
+        off_bkv,
+    )
 
 
 def _shaped_layers(monkeypatch, layers):
