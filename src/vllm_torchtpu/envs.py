@@ -401,6 +401,7 @@ if TYPE_CHECKING:
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
     TPU_LM_HEAD_TARGET_FP8: int = 0
+    TPU_LM_HEAD_TARGET_FP8_A2A: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -2940,6 +2941,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`layers.adapter.lm_head_e4m3`). Not exact: the target's logits carry the
     # e4m3 rounding of the weight.
     "TPU_LM_HEAD_TARGET_FP8": env_nonnegative_int("TPU_LM_HEAD_TARGET_FP8", 0),
+    # With TPU_LM_HEAD_TARGET_FP8=1 and TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: the
+    # split verify head's LM head and its all-to-all of the row blocks run as
+    # one kernel (`kernels.fp8_lm_head.fp8_lm_head_all_to_all`), each vocab
+    # tile's row blocks sent while the next tiles' weight streams in, instead
+    # of the head and then an all-to-all of its whole output. Same logits.
+    "TPU_LM_HEAD_TARGET_FP8_A2A": env_bool("TPU_LM_HEAD_TARGET_FP8_A2A", default=False),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).

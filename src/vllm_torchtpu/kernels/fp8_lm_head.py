@@ -70,3 +70,146 @@ def fp8_lm_head(
         name="fp8_lm_head",
         interpret=interpret,
     )(x, weight, scale)
+
+
+# Barrier slot of `fp8_lm_head_all_to_all`, as the TP all-reduce's.
+A2A_COLLECTIVE_ID = 0
+
+
+def fp8_lm_head_all_to_all(
+    x: jax.Array,
+    weight: jax.Array,
+    scale: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    n: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside a ``shard_map`` over `axis` (`n` ranks): `fp8_lm_head` of ``x
+    [n * k, hidden]`` (rows ``[d * k, (d + 1) * k)`` meant for rank ``d``)
+    on this rank's vocab shard, each row block sent to its rank as the
+    vocab tiles come off the MXU. Returns ``[n, k, v_pad]``: ``[s]`` is rank
+    ``s``'s logits of this rank's row block, columns past the shard's vocab
+    (``v_pad`` rounds it up to whole tiles) undefined. ``rank`` is this
+    rank's mesh index (``int32[1]``).
+
+    The same values as `fp8_lm_head` then an all-to-all of ``[n, k, vocab]``
+    (each logit is the same dot of one row and one weight row); the copies
+    of tile ``j`` overlap the weight stream of the tiles after it."""
+    rows, hidden = x.shape
+    vocab = weight.shape[0]
+    k = rows // n
+    if k * n != rows or k % 16:
+        raise ValueError(f"{rows} rows: need {n} blocks of a multiple of 16")
+    bv = min(BLOCK_V, pl.cdiv(vocab, 128) * 128)
+    tiles = pl.cdiv(vocab, bv)
+
+    def kernel(
+        rank_ref, x_ref, w_ref, s_ref, out_ref, buf, send_sem, recv_sem, own_sem
+    ):
+        j = pl.program_id(0)
+        me = rank_ref[0]
+        slot = j % 2
+
+        def copies(t, s):
+            cols = pl.ds(pl.multiple_of(t * bv, bv), bv)
+            local = pltpu.make_async_copy(
+                buf.at[s, me], out_ref.at[me, :, cols], own_sem.at[s]
+            )
+            remote = [
+                pltpu.make_async_remote_copy(
+                    buf.at[s, d],
+                    out_ref.at[me, :, cols],
+                    send_sem.at[s],
+                    recv_sem,
+                    device_id={axis: d},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                for d in range(n)
+            ]
+            return local, remote
+
+        def start(t, s):
+            local, remote = copies(t, s)
+            local.start()
+            for d, c in enumerate(remote):
+                pl.when(d != me)(c.start)
+
+        def wait_sends(t, s):
+            local, remote = copies(t, s)
+            local.wait()
+            for d, c in enumerate(remote):
+                pl.when(d != me)(c.wait_send)
+
+        @pl.when(j == 0)
+        def _():
+            # Every rank has entered the call: its output buffer is live.
+            barrier = pltpu.get_barrier_semaphore()
+            for d in range(n):
+                pl.semaphore_signal(
+                    barrier,
+                    inc=1,
+                    device_id={axis: d},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(barrier, n)
+
+        # A buffer slot is reused two tiles on: its copies are done by then.
+        @pl.when(j >= 2)
+        def _():
+            wait_sends(j - 2, slot)
+
+        acc = jax.lax.dot_general(
+            x_ref[...],
+            w_ref[...],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        buf[slot] = (acc * s_ref[...]).astype(buf.dtype).reshape(n, k, bv)
+        start(j, slot)
+
+        @pl.when(j == tiles - 1)
+        def _():
+            if tiles > 1:
+                wait_sends(j - 1, 1 - slot)
+            wait_sends(j, slot)
+            # (n - 1) peers' copies of every tile, all the same size.
+            tile = out_ref.at[me, :, pl.ds(0, bv)]
+
+            def recv(i, carry):
+                pltpu.make_async_copy(tile, tile, recv_sem).wait()
+                return carry
+
+            jax.lax.fori_loop(0, (n - 1) * tiles, recv, 0)
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(tiles,),
+            in_specs=[
+                pl.BlockSpec((rows, hidden), lambda j, *_: (0, 0)),
+                pl.BlockSpec((bv, hidden), lambda j, *_: (j, 0)),
+                pl.BlockSpec((1, bv), lambda j, *_: (0, j)),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[
+                pltpu.VMEM((2, n, k, bv), x.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct((n, k, tiles * bv), x.dtype),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            collective_id=A2A_COLLECTIVE_ID,
+            vmem_limit_bytes=2 * (rows * hidden * 2 + bv * hidden + bv * 4)
+            + 2 * rows * bv * 2
+            + rows * bv * 4
+            + (8 << 20),
+        ),
+        name="fp8_lm_head_all_to_all",
+        interpret=interpret,
+    )(rank, x, weight, scale)

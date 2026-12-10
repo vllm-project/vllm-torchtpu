@@ -6989,6 +6989,11 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
+        if envs.TPU_LM_HEAD_TARGET_FP8_A2A:
+            # After the Pallas all-reduce: the fused head runs over its mesh.
+            from vllm_torchtpu.layers.adapter.quantization import fp8_lm_head
+
+            fp8_lm_head.arm_all_to_all(self.model, self.device)
         if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0:
             # After the Pallas all-reduce: Kernel A runs over its mesh and rank.
             from vllm_torchtpu.models.minimax_m3 import mega_moe
@@ -10820,6 +10825,18 @@ class TPUModelRunner(GPUModelRunner):
         from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 
         vocab = self.model.logits_processor.org_vocab_size
+        head = getattr(self.model, "lm_head", None)
+        if split_bonus and getattr(head, "fp8_a2a_op", None) is not None:
+            fused = self._verify_logits_fused_a2a(
+                head,
+                hidden_states,
+                logits_indices,
+                bonus_logits_indices,
+                target_logits_indices,
+                vocab,
+            )
+            if fused is not None:
+                return fused
         selected = torch.index_select(hidden_states, 0, logits_indices)
         shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
         bonus_shard = torch.index_select(shard, 0, bonus_logits_indices)
@@ -10851,6 +10868,46 @@ class TPUModelRunner(GPUModelRunner):
             per_rank = num_rows // tp
             return block[per_rank:], block[:per_rank]
         return bonus, block
+
+    def _verify_logits_fused_a2a(
+        self,
+        head: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        vocab: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`compute_verify_logits_split` with split bonus rows, on
+        TPU_LM_HEAD_TARGET_FP8_A2A's fused head + all-to-all: the LM head
+        runs on each rank's block rows (its target block, then its bonus
+        block, padded to whole sublane tiles), in block order, and each vocab
+        tile's blocks leave as it is computed. The same logits. None for a
+        chunk over the kernel's row cap (`fp8_lm_head.A2A_MAX_ROWS`), a static
+        shape test."""
+        from vllm.distributed import get_tp_group
+
+        from vllm_torchtpu.layers.adapter.quantization import fp8_lm_head
+
+        tp = get_tp_group().world_size
+        per_target = target_logits_indices.shape[0] // tp
+        per_bonus = bonus_logits_indices.shape[0] // tp
+        k = per_target + per_bonus
+        padded = -(-k // fp8_lm_head.A2A_BLOCK_ROWS) * fp8_lm_head.A2A_BLOCK_ROWS
+        if tp * padded > fp8_lm_head.A2A_MAX_ROWS:
+            return None
+        blocks = [
+            target_logits_indices.view(tp, per_target),
+            bonus_logits_indices.view(tp, per_bonus),
+        ]
+        if padded > k:
+            # Padding rows repeat a real row; their logits are dropped.
+            blocks.append(blocks[0][:, :1].expand(tp, padded - k))
+        rows = torch.index_select(logits_indices, 0, torch.cat(blocks, dim=1).view(-1))
+        x = torch.index_select(hidden_states, 0, rows)
+        recv = fp8_lm_head.head_all_to_all(head, x, k)  # [tp, k, vocab / tp]
+        block = recv.permute(1, 0, 2).reshape(k, -1)[:, :vocab]
+        return block[per_target:], block[:per_target]
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def synthetic_verify_head(

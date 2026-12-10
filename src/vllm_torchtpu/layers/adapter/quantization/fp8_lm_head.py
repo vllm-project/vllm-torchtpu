@@ -80,3 +80,128 @@ class Fp8LMHeadMethod(UnquantizedEmbeddingMethod):
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError("The e4m3 LM head is not an embedding table.")
+
+
+# Rows per destination block of the fused head + all-to-all are padded to
+# this (the bf16 sublane tile, so each block is whole tiles).
+A2A_BLOCK_ROWS = 16
+# The fused kernel holds every row in VMEM (~38 KB a row at hidden 6144 next
+# to ~22 MB of weight tiles): verify chunks of more padded rows keep the head
+# and the all-to-all apart.
+A2A_MAX_ROWS = 512
+
+
+def _make_all_to_all_op(mesh):
+    import jax
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    specs = (P(axis),) * 4
+    sharded = jax.shard_map(
+        lambda x, w, s, rank: kernel.fp8_lm_head_all_to_all(
+            x, w, s, rank.reshape(1), axis=axis, n=n
+        ),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=P(axis),
+        check_vma=False,
+    )
+
+    def fn(x: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array) -> jax.Array:
+        args = (x, w, s, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, p)) for a, p in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::fp8_lm_head_all_to_all",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+
+    def fake(x, w, s, rank):
+        bv = min(kernel.BLOCK_V, -(-w.shape[0] // 128) * 128)
+        return x.new_empty((n, x.shape[0] // n, -(-w.shape[0] // bv) * bv))
+
+    op.register_fake(fake)
+    return op
+
+
+def head_all_to_all(head: torch.nn.Module, x: torch.Tensor, k: int) -> torch.Tensor:
+    """The armed fused op (`arm_all_to_all`) on ``x [tp * kp, hidden]``,
+    rows ``[d * kp, d * kp + k)`` of block ``d`` real and the rest padding:
+    ``[tp, k, vocab_shard]``, block ``s`` rank ``s``'s logits of this rank's
+    rows, as `compute_logits_shard` and an all-to-all of the row blocks give
+    them."""
+    out = head.fp8_a2a_op(x, head.weight, head.weight_scale, head.fp8_a2a_rank)
+    return out[:, :k, : head.weight.shape[0]]
+
+
+def _a2a_selftest(model, head, tp, device) -> bool:
+    """The fused op against `compute_logits_shard` on the real rows and the
+    all-to-all, bitwise."""
+    from torch.distributed import _functional_collectives as funcol
+
+    n = tp.world_size
+    hidden = head.weight.shape[1]
+    vocab = head.weight.shape[0]
+    gen = torch.Generator().manual_seed(1234 + tp.rank_in_group)
+    ok = True
+    # Blocks of 14 / 12 rows (one 16-row tile) and 28 (two), as the b96 / b64
+    # / b192 verify chunks send.
+    for k in (14, 12, 28):
+        kp = -(-k // A2A_BLOCK_ROWS) * A2A_BLOCK_ROWS
+        x = (torch.randn(n, kp, hidden, generator=gen) * 2).to(torch.bfloat16)
+        x = x.to(device)
+        got = head_all_to_all(head, x.reshape(n * kp, hidden), k)
+        shard = model.compute_logits_shard(x[:, :k].reshape(n * k, hidden))
+        if shard.shape[-1] != vocab:
+            return False
+        ref = funcol.all_to_all_single(
+            shard.reshape(n, k, vocab).contiguous(), None, None, tp.device_group
+        )
+        if isinstance(ref, funcol.AsyncCollectiveTensor):
+            ref = funcol.wait_tensor(ref)
+        ok = ok and bool(
+            torch.equal(got.cpu().view(torch.int16), ref.cpu().view(torch.int16))
+        )
+    return ok
+
+
+def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> None:
+    """TPU_LM_HEAD_TARGET_FP8_A2A: give the target's e4m3 head the fused LM
+    head + all-to-all op over the Pallas all-reduce's mesh. Collective over
+    the TP group; raises when it cannot arm or its self-test fails."""
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    head = getattr(model, "lm_head", None)
+    tp = get_tp_group()
+    armed = pallas_all_reduce.armed_for(tp.ranks)
+    if head is None or not isinstance(
+        getattr(head, "quant_method", None), Fp8LMHeadMethod
+    ):
+        raise RuntimeError("TPU_LM_HEAD_TARGET_FP8_A2A needs TPU_LM_HEAD_TARGET_FP8=1")
+    if armed is None or armed.mesh is None or not armed.rank_ordered:
+        # The blocks go to mesh indices; the verify reads them by TP rank.
+        raise RuntimeError(
+            "TPU_LM_HEAD_TARGET_FP8_A2A needs the Pallas all-reduce armed in rank order"
+        )
+    head.fp8_a2a_op = _make_all_to_all_op(armed.mesh)
+    head.register_buffer("fp8_a2a_rank", armed.rank, persistent=False)
+    ok = [None] * tp.world_size
+    torch.distributed.all_gather_object(
+        ok, _a2a_selftest(model, head, tp, device), group=tp.cpu_group
+    )
+    if not all(ok):
+        raise RuntimeError(f"fp8_lm_head_all_to_all: self-test failed {ok}")
+    logger.info(
+        "TPU_LM_HEAD_TARGET_FP8_A2A: split verify head's LM head and all-to-all "
+        "fused (fp8_lm_head_all_to_all); self-test passed."
+    )
