@@ -386,6 +386,10 @@ def _merge_partials_fixed_offset(
     rs_dtype = out.dtype if rs_out_precision else jnp.float32
     shifted = lse.astype(jnp.float32) - FIXED_OFFSET
     weight = jnp.exp(jnp.minimum(shifted, _FIXED_OFFSET_EXP_MAX))  # [H, T]
+    if rank is not None and _merge_rs_pallas(out, rs_dtype, axis):
+        return _merge_fixed_offset_pallas(
+            out, weight, axis, rank, rs_dtype=rs_dtype, interpret=interpret
+        )
     sums = _pack_weight_sums(weight, rs_dtype)  # [H, rows, D]
     if "merge" in msa.decode_glue_k25() and _weight_partials_fits(out):
         packed = weight_partials(
@@ -411,6 +415,81 @@ def _merge_partials_fixed_offset(
     merged = merged[:, :num_tokens].astype(jnp.float32)
     merged = jnp.where(total > 0, merged / jnp.where(total > 0, total, 1.0), 0.0)
     return msa_fp4.unrotate_output(merged.astype(out.dtype)).transpose(1, 0, 2)
+
+
+def _merge_rs_pallas(out: jax.Array, rs_dtype, axis: str) -> bool:
+    """TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS: the fixed-offset merge
+    of partials `out [H, T, D]` takes `_merge_fixed_offset_pallas`."""
+    from vllm_torchtpu import envs
+
+    num_heads, num_tokens, head_dim = out.shape
+    dcp = jax.lax.axis_size(axis)
+    weight_bytes = num_heads * -(-num_tokens // _LANES) * _LANES * 4
+    return (
+        num_tokens <= envs.TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS
+        and num_heads % (8 * dcp) == 0
+        and _small_collective_fits(out.size // dcp, rs_dtype, dcp)
+        # The f32 weights (lanes padded) share the call's VMEM.
+        and out.size * jnp.dtype(rs_dtype).itemsize + weight_bytes
+        <= _PALLAS_SMALL_COLLECTIVE_MAX_BYTES
+    )
+
+
+def _merge_fixed_offset_pallas(
+    out: jax.Array,
+    weight: jax.Array,
+    axis: str,
+    rank: jax.Array,
+    *,
+    rs_dtype,
+    interpret: bool = False,
+) -> jax.Array:
+    """`_merge_partials_fixed_offset` by one Pallas reduce-scatter
+    (`tp_all_reduce.reduce_scatter_small_many`) of the weighted numerators
+    ``[H, T, D]`` and the f32 weights ``[H, T]`` (lanes padded), summed in
+    f32 in rank order: the weights travel as one f32 lane tile per 128
+    tokens, not the 16 packed bf16 rows per head of `_pack_weight_sums`
+    (a third of the bytes at 32 rows), and their sums are exact f32."""
+    num_heads, num_tokens, head_dim = out.shape
+    if "merge" in msa.decode_glue_k25() and _weight_partials_fits(out):
+        weighted = weight_partials(out, weight, out_dtype=rs_dtype, interpret=interpret)
+    else:
+        w = weight[..., None]
+        # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
+        weighted = jnp.where(w > 0, out.astype(jnp.float32) * w, 0.0)
+        weighted = weighted.astype(rs_dtype)
+    padded = -(-num_tokens // _LANES) * _LANES
+    weights = jnp.pad(weight, ((0, 0), (0, padded - num_tokens)))
+    merged, total = tp_all_reduce.reduce_scatter_small_many(
+        (weighted, weights), rank, jax.lax.axis_size(axis), axis=axis
+    )
+    local = merged.shape[0]
+    if (
+        "unrot" in msa.decode_glue_k25()
+        and num_tokens <= _FINISH_MAX_TOKENS
+        and out.dtype == jnp.bfloat16
+    ):
+        rows = finish_fixed_offset(
+            merged,
+            num_tokens,
+            out_dtype=out.dtype,
+            totals=_totals_tiles(total, local),
+            interpret=interpret,
+        )
+        return rows.reshape(num_tokens, local, head_dim)
+    total = total[:, :num_tokens, None]
+    merged = merged.astype(jnp.float32)
+    merged = jnp.where(total > 0, merged / jnp.where(total > 0, total, 1.0), 0.0)
+    return msa_fp4.unrotate_output(merged.astype(out.dtype)).transpose(1, 0, 2)
+
+
+def _totals_tiles(total: jax.Array, local: int) -> jax.Array:
+    """Summed weights ``[Hl, k * 128]`` f32 as ``[Hl, k', 128]``, ``k'`` padded
+    to whole 8-row tiles (zeros), so the finish kernel transposes whole f32
+    tiles as with the packed rows."""
+    k = total.shape[1] // _LANES
+    rows = total.reshape(local, k, _LANES)
+    return jnp.pad(rows, ((0, 0), (0, -k % 8), (0, 0)))
 
 
 def _pack_weight_sums(weight: jax.Array, dtype) -> jax.Array:
@@ -439,18 +518,25 @@ def _unpack_weight_sums(rows: jax.Array, num_tokens: int) -> jax.Array:
 _FINISH_MAX_TOKENS = 512
 
 
-def _finish_fixed_offset_kernel(m_ref, h_ref, o_ref, *, num_tokens):
+def _finish_fixed_offset_kernel(m_ref, h_ref, *refs, num_tokens):
     """``m_ref [Hl, T + R, D]``: each head's merged numerators, then its
     `_pack_weight_sums` rows; ``o_ref [T, Hl * D]``: the divided,
-    unrotated rows, head ``i`` in lanes ``[D i, D (i + 1))``."""
+    unrotated rows, head ``i`` in lanes ``[D i, D (i + 1))``. With a
+    ``t_ref [Hl, k, _LANES]`` f32 (``R`` = 0), the summed weights, token
+    ``r * _LANES + l`` at ``[r, l]``."""
+    t_ref, o_ref = refs if len(refs) == 2 else (None, refs[0])
     n = h_ref.shape[0]
     h = h_ref[...]
     half = _FIXED_OFFSET_ROWS // 2
     for i in range(m_ref.shape[0]):
-        sums = m_ref[i, num_tokens:].astype(jnp.float32)
-        # [_LANES, half]: token r * _LANES + l's total at [l, r] (exact XLU
+        if t_ref is None:
+            sums = m_ref[i, num_tokens:].astype(jnp.float32)
+            rows = sums[:half] + sums[half:]
+        else:
+            rows = t_ref[i]
+        # [_LANES, k]: token r * _LANES + l's total at [l, r] (exact XLU
         # transpose), so each block of _LANES tokens reads one column.
-        total = (sums[:half] + sums[half:]).T
+        total = rows.T
         for r, t0 in enumerate(range(0, num_tokens, _LANES)):
             t1 = min(t0 + _LANES, num_tokens)
             w = jnp.broadcast_to(total[: t1 - t0, r : r + 1], (t1 - t0, n))
@@ -462,7 +548,12 @@ def _finish_fixed_offset_kernel(m_ref, h_ref, o_ref, *, num_tokens):
 
 @functools.partial(jax.jit, static_argnames=("num_tokens", "out_dtype", "interpret"))
 def finish_fixed_offset(
-    merged: jax.Array, num_tokens: int, *, out_dtype, interpret: bool = False
+    merged: jax.Array,
+    num_tokens: int,
+    *,
+    out_dtype,
+    totals: jax.Array | None = None,
+    interpret: bool = False,
 ) -> jax.Array:
     """The tail of `_merge_partials_fixed_offset` (TPU_MINIMAX_M3_DECODE_GLUE_K25
     "unrot") in one Pallas pass: the reduce-scattered ``merged [Hl, T + R,
@@ -476,18 +567,23 @@ def finish_fixed_offset(
     is the cheapest."""
     heads, rows, head_dim = merged.shape
     h = jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16)
+    in_specs = [
+        pl.BlockSpec((heads, rows, head_dim), lambda i: (0, 0, 0)),
+        pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
+    ]
+    args = [merged, h]
+    if totals is not None:  # `_merge_fixed_offset_pallas`'s f32 sums
+        in_specs.append(pl.BlockSpec(totals.shape, lambda i: (0, 0, 0)))
+        args.append(totals)
     return pl.pallas_call(
         functools.partial(_finish_fixed_offset_kernel, num_tokens=num_tokens),
         grid=(1,),
-        in_specs=[
-            pl.BlockSpec((heads, rows, head_dim), lambda i: (0, 0, 0)),
-            pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
-        ],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((num_tokens, heads * head_dim), lambda i: (0, 0)),
         out_shape=jax.ShapeDtypeStruct((num_tokens, heads * head_dim), out_dtype),
         interpret=interpret,
         name="minimax_m3_msa_dcp_finish_fixed_offset",
-    )(merged, h)
+    )(*args)
 
 
 # K25 (TPU_MINIMAX_M3_DECODE_GLUE_K25 "merge"): `weight_partials` on decode

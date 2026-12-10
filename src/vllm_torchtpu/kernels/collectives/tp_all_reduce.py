@@ -210,14 +210,30 @@ def reduce_scatter_small(
     libtpu offloads to the SparseCore at a ~20 us floor. Every rank's block
     has the same bits whatever the rank. Call under shard_map; `axis` as
     `all_gather_small`. Needs x.size / n whole [tile, 128] views."""
-    block = x.size // n
-    m, w = small_view(block, x.dtype.itemsize)
-    if m * w != block or x.shape[0] % n:
-        raise ValueError(f"reduce_scatter_small: {x.shape} {x.dtype} over {n} ranks")
-    out = _reduce_scatter_call(n, m, w, x.dtype, axis)(
-        rank.reshape(1).astype(jnp.int32), x.reshape(n, m, w)
+    return reduce_scatter_small_many((x,), rank, n, axis)[0]
+
+
+def reduce_scatter_small_many(
+    xs: tuple[jax.Array, ...], rank: jax.Array, n: int, axis: str | None = None
+) -> tuple[jax.Array, ...]:
+    """`reduce_scatter_small` of every x in `xs` (dtypes may differ) in one
+    call: one barrier for all of them."""
+    views = []
+    for x in xs:
+        block = x.size // n
+        m, w = small_view(block, x.dtype.itemsize)
+        if m * w != block or x.shape[0] % n:
+            raise ValueError(
+                f"reduce_scatter_small: {x.shape} {x.dtype} over {n} ranks"
+            )
+        views.append((m, w, jnp.dtype(x.dtype)))
+    outs = _reduce_scatter_call(n, tuple(views), axis)(
+        rank.reshape(1).astype(jnp.int32),
+        *(x.reshape(n, m, w) for x, (m, w, _) in zip(xs, views)),
     )
-    return out.reshape(x.shape[0] // n, *x.shape[1:])
+    return tuple(
+        out.reshape(x.shape[0] // n, *x.shape[1:]) for out, x in zip(outs, xs)
+    )
 
 
 # Rows summed per loop step of `reduce_scatter_small` (n f32 slices in vregs).
@@ -225,66 +241,76 @@ _RS_SUM_ROWS = 32
 
 
 @functools.cache
-def _reduce_scatter_call(n: int, m: int, w: int, dtype, axis: str | None = None):
+def _reduce_scatter_call(n: int, views: tuple, axis: str | None = None):
     def peer(d):
         return (d,) if axis is None else {axis: d}
 
-    rows = math.gcd(m, _RS_SUM_ROWS)
+    k = len(views)
 
-    def kernel(rank_ref, x_ref, out_ref, recv, send_sem, recv_sem):
+    def kernel(rank_ref, *refs):
+        x_refs, out_refs = refs[:k], refs[k : 2 * k]
+        recvs, sems = refs[2 * k : 3 * k], refs[3 * k :]
         me = rank_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(n):
             pl.semaphore_signal(barrier, inc=1, device_id=peer(d), device_id_type=_MESH)
         pl.semaphore_wait(barrier, n)
         sends = []
-        for step in range(1, n):
-            t = lax.rem(me + step, n)
-            copy = pltpu.make_async_remote_copy(
-                x_ref.at[t],
-                recv.at[me],
-                send_sem.at[step],
-                recv_sem.at[me],
-                device_id=peer(t),
-                device_id_type=_MESH,
-            )
-            copy.start()
-            sends.append(copy)
-        recv[me] = x_ref[me]
-        for step in range(1, n):
-            t = lax.rem(me + n - step, n)
-            pltpu.make_async_copy(recv.at[t], recv.at[t], recv_sem.at[t]).wait_recv()
+        for j in range(k):
+            for step in range(1, n):
+                t = lax.rem(me + step, n)
+                copy = pltpu.make_async_remote_copy(
+                    x_refs[j].at[t],
+                    recvs[j].at[me],
+                    sems[2 * j].at[step],
+                    sems[2 * j + 1].at[me],
+                    device_id=peer(t),
+                    device_id_type=_MESH,
+                )
+                copy.start()
+                sends.append(copy)
+        for j in range(k):
+            recv, x_ref, out_ref = recvs[j], x_refs[j], out_refs[j]
+            recv[me] = x_ref[me]
+            for step in range(1, n):
+                t = lax.rem(me + n - step, n)
+                pltpu.make_async_copy(
+                    recv.at[t], recv.at[t], sems[2 * j + 1].at[t]
+                ).wait_recv()
+            rows = math.gcd(views[j][0], _RS_SUM_ROWS)
 
-        def body(i, carry):
-            r = pl.ds(pl.multiple_of(i * rows, rows), rows)
-            acc = recv[0, r].astype(F32)
-            for s in range(1, n):
-                acc = acc + recv[s, r].astype(F32)
-            out_ref[r] = acc.astype(out_ref.dtype)
-            return carry
+            def body(i, carry, recv=recv, out_ref=out_ref, rows=rows):
+                r = pl.ds(pl.multiple_of(i * rows, rows), rows)
+                acc = recv[0, r].astype(F32)
+                for s in range(1, n):
+                    acc = acc + recv[s, r].astype(F32)
+                out_ref[r] = acc.astype(out_ref.dtype)
+                return carry
 
-        lax.fori_loop(0, m // rows, body, 0)
+            lax.fori_loop(0, views[j][0] // rows, body, 0)
         for copy in sends:
             copy.wait_send()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    view = m * w * jnp.dtype(dtype).itemsize
+    view_bytes_ = sum(m * w * dtype.itemsize for m, w, dtype in views)
+    name = "_".join(f"m_{m}-w_{w}" for m, w, _ in views)
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((m, w), dtype),
+        out_shape=tuple(jax.ShapeDtypeStruct((m, w), dtype) for m, w, dtype in views),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[vmem],
-            out_specs=vmem,
+            in_specs=[vmem] * k,
+            out_specs=tuple([vmem] * k),
             scratch_shapes=[
-                pltpu.VMEM((n, m, w), dtype),
-                *[pltpu.SemaphoreType.DMA((n,)) for _ in range(2)],
+                *[pltpu.VMEM((n, m, w), dtype) for m, w, dtype in views],
+                *[pltpu.SemaphoreType.DMA((n,)) for _ in range(2 * k)],
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, vmem_limit_bytes=(2 * n + 1) * view + (1 << 20)
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=(2 * n + 1) * view_bytes_ + (1 << 20),
         ),
-        name=f"tp_reduce_scatter_small-m_{m}-w_{w}-n_{n}",
+        name=f"tp_reduce_scatter_small-{name}-n_{n}",
     )
 
 

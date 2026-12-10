@@ -13,8 +13,10 @@
 # limitations under the License.
 """The Pallas small collectives on 16-bit tensors and the small
 reduce-scatter (interpret mode over 8 CPU devices), and the MiniMax M3 DCP
-merge / query gather that use them (TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS,
-TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS)."""
+merge / query and K/V gathers that use them
+(TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS,
+TPU_MINIMAX_M3_DCP_Q_GATHER_PALLAS_MAX_TOKENS,
+TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS)."""
 
 import functools
 
@@ -114,7 +116,29 @@ def test_reduce_scatter_small_refuses_padding():
         )
 
 
-def test_fixed_offset_merge_pallas_rs_matches_xla(interpret, monkeypatch):
+def test_reduce_scatter_small_many(interpret):
+    """Several tensors of different dtypes in one call: each as alone."""
+    a = jax.random.normal(jax.random.key(4), (N * N * 2, 8, 128), jnp.bfloat16)
+    b = jax.random.normal(jax.random.key(5), (N * N * 8, 128), jnp.float32)
+
+    def body(x, y):
+        rank = jax.lax.axis_index("dcp")
+        got = kernel.reduce_scatter_small_many((x, y), rank, N, axis="dcp")
+        want = (
+            kernel.reduce_scatter_small(x, rank, N, axis="dcp"),
+            kernel.reduce_scatter_small(y, rank, N, axis="dcp"),
+        )
+        return jnp.stack(
+            [jnp.all(g == w) for g, w in zip(got, want)]
+        ).reshape(1, 2)
+
+    assert _run(body, a, b).all()
+
+
+@pytest.mark.parametrize(
+    "glue,t", [("", 16), ("merge+unrot", 16), ("merge+unrot", 64)]
+)
+def test_fixed_offset_merge_pallas_rs_matches_xla(interpret, monkeypatch, glue, t):
     """TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS: the fixed-offset merge
     through the Pallas reduce-scatter equals XLA's within bf16 rounding of
     the sums (XLA sums bf16 in its own order, the kernel in f32)."""
@@ -122,7 +146,8 @@ def test_fixed_offset_merge_pallas_rs_matches_xla(interpret, monkeypatch):
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as heads
 
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE", "1")
-    h, t, d = N, 16, 128
+    monkeypatch.setenv("TPU_MINIMAX_M3_DECODE_GLUE_K25", glue)
+    h, d = 8 * N, 128
     out = jax.random.normal(jax.random.key(2), (N * h, t, d), jnp.float32)
     out = out.astype(jnp.bfloat16)
     lse = jax.random.normal(jax.random.key(3), (N * h, t), jnp.float32) * 2.0
@@ -136,7 +161,7 @@ def test_fixed_offset_merge_pallas_rs_matches_xla(interpret, monkeypatch):
             assert heads.fixed_offset_merge_applies(o)
             rank = jax.lax.axis_index("dcp")
             return heads.merge_partials(
-                o, lse_, "dcp", rs_out_precision=True, rank=rank
+                o, lse_, "dcp", rs_out_precision=True, rank=rank, interpret=True
             )
 
         return _run(body, out, lse).astype(np.float32)
@@ -145,3 +170,22 @@ def test_fixed_offset_merge_pallas_rs_matches_xla(interpret, monkeypatch):
     assert np.isfinite(pallas).all()
     atol = 2**-6 * np.abs(base).max()
     np.testing.assert_allclose(pallas, base, rtol=2**-6, atol=atol)
+
+
+@pytest.mark.parametrize("shape", [(1, 3, 3, 128), (1, 16, 384)])
+def test_all_gather_small_bf16_pairs_as_words(interpret, shape):
+    """`ops.msa._gather_kv_rows`: a replica-split bf16 part ``[1, ...]``
+    gathered as 32-bit words (bf16 pairs of the last dim) and viewed back
+    equals XLA's all-gather of the part along dim 0."""
+    xs = jax.random.normal(jax.random.key(6), (N * shape[0], *shape[1:]), jnp.bfloat16)
+
+    def body(x):
+        rank = jax.lax.axis_index("dcp")
+        words = jax.lax.bitcast_convert_type(
+            x.reshape(*x.shape[:-1], x.shape[-1] // 2, 2), jnp.uint32
+        )
+        got = kernel.all_gather_small(words, rank, N, axis="dcp")
+        got = jax.lax.bitcast_convert_type(got, jnp.bfloat16).reshape(N, *x.shape[1:])
+        return jnp.all(got == jax.lax.all_gather(x, "dcp", axis=0, tiled=True))[None]
+
+    assert _run(body, xs).all()

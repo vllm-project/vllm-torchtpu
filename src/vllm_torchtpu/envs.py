@@ -2755,7 +2755,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows reduce-scatter the weighted partials with the Pallas direct-copy
     # reduce-scatter (`tp_all_reduce.reduce_scatter_small`: f32 sum in rank
     # order) instead of XLA's (offloaded to the SparseCore, ~20 us per layer
-    # whatever the size). Not bitwise: XLA sums in bf16. 0 (default) off.
+    # whatever the size); the fixed-offset merge sends its weights as f32
+    # lanes beside the numerators (`reduce_scatter_small_many`), summed
+    # exactly in f32. Not bitwise: XLA sums in bf16. 0 (default) off.
     "TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_MERGE_RS_PALLAS_MAX_TOKENS", 0
     ),

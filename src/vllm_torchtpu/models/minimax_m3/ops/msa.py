@@ -594,7 +594,7 @@ def _gather_kv_rows(mine: torch.Tensor, group: Any, num_tokens: int) -> torch.Te
     TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS tokens when it serves the
     DCP group (bf16 pairs of the last dim as 32-bit words), else XLA's."""
     if (
-        num_tokens <= envs.TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS
+        0 < num_tokens <= envs.TPU_MINIMAX_M3_DCP_KV_GATHER_PALLAS_MAX_TOKENS
         and mine.element_size() == 2
         and mine.shape[-1] % 2 == 0
     ):
