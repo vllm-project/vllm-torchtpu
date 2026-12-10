@@ -1,0 +1,47 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# vllm-torchtpu-nightly: the nightly aggregator and image qualification loop.
+# The pipeline's settings upload this file on main.
+#
+#   1. Build candidate ci, dev and prod images of the commit (no omni), smoke-
+#      check prod and push them under an immutable candidate tag
+#      (scripts/build_candidate_images.sh).
+#   2. Trigger vllm-torchtpu-functional and vllm-torchtpu-performance in
+#      parallel at this commit with CI_IMAGE set to the candidate dev digest,
+#      so neither rebuilds it.
+#   3. Annotate this build with links to every failed job of either child
+#      (scripts/annotate_nightly_failures.py).
+#   4. Once both pass, copy the tested digests to latest, nightly-YYYYMMDD and
+#      lkg in GAR (scripts/promote_nightly_images.sh).
+#   5. Only if it promoted: Docker Hub nightly through vllm-torchtpu-release,
+#      the experimental image, and the canaries at this commit.
+#
+# Steps 2-4 are in pipeline_nightly_qualify.yml, which step 1 uploads once it
+# knows the candidate digest; step 5 is pipeline_nightly_publish.yml, which
+# step 4 uploads. Official releases stay on vllm-torchtpu-release.
+
+steps:
+  - label: ":docker: Build candidate images (ci, dev, prod)"
+    key: build_candidates
+    agents:
+      queue: cpu_64_core
+    timeout_in_minutes: 180
+    # A retry after it passed would build new images and overwrite the
+    # nightly-candidate-* digests that the children were not triggered with.
+    retry:
+      manual:
+        permit_on_passed: false
+    commands:
+      - bash .buildkite/scripts/build_candidate_images.sh

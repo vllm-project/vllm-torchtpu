@@ -90,11 +90,32 @@ only (`nightly-YYYYMMDD` and `latest`).
   `ci-release@cloud-ullm-inference-ci-cd.iam.gserviceaccount.com` on
   `gs://tpu-commons-ci` so `publish_nightly_experimental_gar` can fetch the
   experimental `rvllm` binary.
+- Buildkite: a `pipeline.trigger_build.pipeline` rule so `vllm-torchtpu-nightly`,
+  in another cluster, can trigger this pipeline for `nightly_dockerhub`.
+  Pipelines in different clusters can't trigger each other without one, and
+  the rule replaces the user permission checks, so limit it to `main` on both
+  sides:
+
+  ```json
+  {
+    "rule": "pipeline.trigger_build.pipeline",
+    "value": {
+      "source_pipeline": "vllm-torchtpu-nightly",
+      "target_pipeline": "vllm-torchtpu-release",
+      "conditions": [
+        "source.build.branch == 'main'",
+        "target.trigger.branch == 'main'"
+      ]
+    }
+  }
+  ```
+
+  Check it with one hand-started nightly before the cut-over.
 
 ## Cut-over from vllm-torchtpu-nightly-image
 
-Until this is done both pipelines run, and the old one can still publish a
-release and holds a Docker Hub token in the CI cluster. Both nightly steps
+Until this is done both pipelines run, and the old one still holds a Docker
+Hub token in the CI cluster (it no longer publishes releases). Both nightly steps
 push the same tags (`nightly-YYYYMMDD` and `latest` in GAR, `nightly` on
 Docker Hub), so while both are scheduled on `main` the tags point at
 whichever finished last. To compare them, give the new pipeline's schedule
@@ -104,6 +125,13 @@ scratch targets (`NIGHTLY_REGISTRY`, `DOCKERHUB_REPO`) or schedule only one.
 2. Once its nightlies match the old pipeline's, disable the old pipeline's
    `main` schedule. Its `glm-agentx` schedule can stay: that branch has its
    own copy of the nightly script, which pushes to GAR only.
-3. Remove the `approve_release` block and the release arm from
-   `pipeline_nightly_image.yml` and `scripts/publish_nightly_images.sh`.
-4. Delete the Docker Hub token from the CI cluster.
+3. Delete the Docker Hub token from the CI cluster. `vllm-torchtpu-nightly`
+   doesn't need it there: it promotes to GAR and triggers this pipeline's
+   `nightly_dockerhub` step (`promote_nightly_dockerhub.sh`) on the release
+   queue for Docker Hub.
+
+When `vllm-torchtpu-nightly` goes live it becomes the only writer of `latest`,
+`nightly-YYYYMMDD` and Docker Hub `nightly`, so disable the `main` nightly
+schedule here (and the old pipeline's, and the 02:00 PT `NIGHTLY=1` schedule
+of `vllm-torchtpu-ci`) at the same time. A build that vllm-torchtpu-nightly
+triggers (`NIGHTLY_DOCKERHUB_IMAGE` set) runs only `nightly_dockerhub`.

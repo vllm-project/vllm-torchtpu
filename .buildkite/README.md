@@ -9,11 +9,12 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
 | `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
-| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `functional` (auto-selected by slug) | CPU checks, test wheels, unit, integration, verify, and light perf |
-| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `performance` (auto-selected by slug) | Light and heavy perf/eval |
+| `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` digest, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
+| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, verify, and light perf |
+| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `CI_IMAGE`) | Light and heavy perf/eval |
 | `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
-| `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC | `default` + `torch-tpu` leg (auto-selected by slug); schedule adds `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
-| `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
+| `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `torch-tpu` leg (auto-selected by slug); the schedule and the nightly's trigger add `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
+| `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `tpu-sync` leg (auto-selected by slug); the nightly's trigger adds `NIGHTLY=1` | Daily and on-demand `tpu-sync-torch` wheel canary |
 | `vllm-torchtpu-release` | Scheduled `main` (nightly images) and manual `releases/vX.Y.Z` branches (TPU Release cluster) | `release/pipeline.yml` | Publishes nightly `ci`/`dev`/`prod` images on `main` and cuts official releases on `releases/vX.Y.Z` |
 | `vllm-torchtpu-dev` | Manual / experimental | `bootstrap_dev.sh` | Developer sandbox |
 
@@ -46,7 +47,8 @@ supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase, and
 `.buildkite/release/ci_gate.py` continues to gate releases on
 `buildkite/vllm-torchtpu-ci` nightly statuses. `vllm-torchtpu-nightly-image`
 (`pipeline_nightly_image.yml`) runs alongside `vllm-torchtpu-release` until the
-nightly-image cut-over in `.buildkite/release/README.md` completes.
+nightly-image cut-over in `.buildkite/release/README.md` completes and the
+pipeline is renamed to `vllm-torchtpu-nightly` (`pipeline_nightly.yml`).
 
 ## Lanes, labels, and scheduling
 
@@ -222,7 +224,43 @@ A release publishes the
 `prod` image as `vX.Y.Z`, and `latest` if the approver chooses (see
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
-the new pipeline's schedule takes over.
+it is renamed to `vllm-torchtpu-nightly` (below).
+
+`vllm-torchtpu-nightly` (`pipeline_nightly.yml`) publishes only images that
+passed. `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod`
+images of the commit once (no `-omni`, `main` only), checks that `prod` imports
+`vllm_torchtpu`, pushes them to GAR as `candidate-<date>-<commit>-<build>`
+(with the commit and vLLM ref as OCI labels), and uploads
+`pipeline_nightly_qualify.yml` with the `dev` digest. That triggers
+`vllm-torchtpu-functional` and `vllm-torchtpu-performance` at the same commit
+with `CI_IMAGE=<dev digest>`, so neither rebuilds it. Only the scheduled build
+sets `KUBE_OWNS_NIGHTLY=1` on the functional build, so a build started by hand
+never commits the support matrices. `scripts/annotate_nightly_failures.py`
+annotates the nightly build with a link to every failed job of either child
+(it needs a read_builds API token in the `NIGHTLY_READ_BUILDS_TOKEN` secret).
+
+When both pass, `scripts/promote_nightly_images.sh` copies the tested digests,
+one promotion at a time, to `latest`, `nightly-YYYYMMDD` and, last, `lkg` in
+GAR (`vllm-torchtpu-dev:lkg` last of all). It skips a commit older than the
+current `lkg` (read from that image's commit label). Only when it promoted does
+it upload `pipeline_nightly_publish.yml`, which:
+- triggers `vllm-torchtpu-release` to copy the `dev` digest to Docker Hub as
+  `nightly` and `nightly-YYYYMMDD-<commit>-<vllm>`
+  (`release/promote_nightly_dockerhub.sh`), since only the release queue can
+  read the Docker Hub token (`PUBLISH_DOCKERHUB=0` skips it, `DOCKERHUB_REPO`
+  points it at a scratch repository);
+- builds the experimental `rvllm` image from the promoted `dev` digest;
+- triggers the torch-tpu and tpu-sync canaries at the promoted commit with
+  `BASE_IMAGE_OVERRIDE` set to that digest, so their pipeline files and base
+  image agree;
+- refreshes the failure summary.
+
+Once `vllm-torchtpu-nightly` is live it should be the only nightly: turn off,
+at the same time, the `main` nightly schedules of `vllm-torchtpu-release` and
+`vllm-torchtpu-nightly-image` (both push untested images over the qualified
+ones) and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
+the nightly suites and, with `KUBE_OWNS_NIGHTLY=1`, pushes the support
+matrices).
 
 Each nightly and release image carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no

@@ -15,14 +15,18 @@
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from command_stubs import docker_calls as _docker_calls  # noqa: E402
+from command_stubs import meta_sets as _meta_sets  # noqa: E402
+from command_stubs import read_calls  # noqa: E402
+from command_stubs import write_stub as _write_stub  # noqa: E402
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO_ROOT / ".buildkite" / "scripts" / "setup_docker_env.sh"
@@ -30,19 +34,6 @@ _IMAGE_REPO = (
     "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/"
     "vllm-torchtpu-ci/vllm-torchtpu"
 )
-
-_STUB_TEMPLATE = """#!{python}
-import json
-import os
-import pathlib
-import sys
-
-log_path = pathlib.Path(os.environ["TEST_CALL_LOG"])
-args = sys.argv[1:]
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"cmd": {cmd!r}, "args": args}}) + "\\n")
-{body}
-"""
 
 _AGENT_BODY = """
 if args[:3] == ["meta-data", "get", "VLLM_COMMIT_HASH"]:
@@ -75,35 +66,6 @@ elif url.endswith("/tpu-sync-torch/"):
 else:
     sys.exit(22)
 """
-
-
-def _write_stub(bin_dir: pathlib.Path, cmd: str, body: str) -> None:
-    path = bin_dir / cmd
-    path.write_text(
-        _STUB_TEMPLATE.format(python=sys.executable, cmd=cmd, body=body.lstrip()),
-        encoding="utf-8",
-    )
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
-
-
-def _docker_calls(calls: list[dict[str, object]], subcmd: str) -> list[list[str]]:
-    return [
-        c["args"]
-        for c in calls
-        if c["cmd"] == "docker"
-        and isinstance(c["args"], list)
-        and c["args"][:1] == [subcmd]
-    ]
-
-
-def _meta_sets(calls: list[dict[str, object]]) -> list[tuple[str, str]]:
-    return [
-        (c["args"][2], c["args"][3])
-        for c in calls
-        if c["cmd"] == "buildkite-agent"
-        and isinstance(c["args"], list)
-        and c["args"][:2] == ["meta-data", "set"]
-    ]
 
 
 def _curl_urls(calls: list[dict[str, object]]) -> list[str]:
@@ -152,15 +114,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            calls = (
-                [
-                    json.loads(line)
-                    for line in log_path.read_text(encoding="utf-8").splitlines()
-                ]
-                if log_path.exists()
-                else []
-            )
-            return proc, calls
+            return proc, read_calls(log_path)
 
     def test_non_canary_reuses_registry_image_without_building(self) -> None:
         for target, expected_key, expected_tag in (
