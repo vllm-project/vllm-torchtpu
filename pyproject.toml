@@ -54,8 +54,9 @@ dependencies = [
     # qwen4_exp/ accepts only indexed_attention. It also builds Qwen4-MoE sub
     # configs with SubConfigSpec, added in v5.20, hence the floor. vLLM 0.34.0
     # takes transformers>=5.16.1,<5.23.0 and vllm-omni 0.32.0rc1 takes
-    # >=5.16.1,<5.20.0 (the omni extra already does not install). No upper bound in base dependencies, so upstream vLLM
-    # HEAD canary builds (vllm-torchtpu-canary-vllm) can resolve. Monitored for
+    # >=5.16.1,<5.20.0 (the omni extra already does not install). No upper
+    # bound in base dependencies, so upstream vLLM HEAD canary builds
+    # (vllm-torchtpu-canary-vllm) can resolve. Monitored for
     # potential structured-output spec-decode divergence (#1093) on
     # transformers>=5.17.
     "transformers>=5.20.0",
