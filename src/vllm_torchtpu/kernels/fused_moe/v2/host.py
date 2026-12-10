@@ -26,6 +26,9 @@ from jax import lax
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.fp8_wire import FP8, FP8_E4M3_MAX
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 FP8_MAX = FP8_E4M3_MAX
 # Storage only: there is no four-bit MXU, so each block is widened to e4m3.
@@ -1914,3 +1917,142 @@ def fit_weight_slots(
     # caller to refuse by name.
     assert slots is not None
     return slots
+
+
+# --------------------------------------------------------------------------- #
+# The tile height of a step
+# --------------------------------------------------------------------------- #
+
+# The tile height a step's rows are slabbed into (and the unit its ragged
+# stride rounds to), unless the step is prefill-sized and takes PREFILL_TILE_M.
+TILE_M = 128
+# Prefill-sized steps slab their rows in taller tiles. A tile pays fixed costs
+# (the token-row wait, the commits and pushes, the epilogue, its scales) and
+# loads each weight block into the matrix unit once; at prefill an expert
+# holds hundreds of rows (the busiest shard's hot experts ~800 at 16k tokens),
+# so a taller tile pays those half as often, on the shard every other waits
+# for. What decides it is how full the experts are: a step takes the taller
+# tile from PREFILL_TILE_MIN_ROWS_PER_EXPERT routed rows per expert on
+# average (tokens * topk / experts, the tokens counted after the replica
+# split). Measured on TPU8i with Qwen3.8 (topk 10 of 512 experts): at 320
+# rows per expert (its 16384-token step) the taller tile takes the step from
+# 249.5 to 242.6 ms; at 160 (its 8192-token step) it makes it slower, 151.8
+# to 164.7 ms, with the MoE kernel itself +29%. So the cutoff is the measured
+# win; between the two is unmeasured. The rule is per step, not per phase: a
+# decode step whose experts are as full takes the taller tile too. A
+# full-batch decode step holds a few dozen rows per expert and is bound by
+# streaming the weights, so it stays at TILE_M. A step stays at TILE_M too
+# off the chips and weight formats below, or where its taller build would
+# lose weight slots or not fit VMEM (taller_tile_applies).
+PREFILL_TILE_M = 256
+PREFILL_TILE_MIN_ROWS_PER_EXPERT = 320
+# Where the taller tile is validated: its speed is measured on TPU8i (Qwen3.8's
+# FP8 expert), and the kernel's 256-row tests use FP8 weights. Other chips and
+# formats keep TILE_M until it is measured there; enabling one is an entry here.
+# TODO(#4225): measure the taller tile on v7x and on FP4 weights, and enable
+# them here where it pays.
+PREFILL_TILE_CHIPS = frozenset({pltpu.ChipVersion.TPU_8I})
+PREFILL_TILE_FORMATS = frozenset({WeightFormat.FP8})
+
+
+def tpu_info_or_none():
+    """This chip's record, or None outside a device process (a CPU host).
+
+    On a TPU the record should always be there; without it every step keeps
+    TILE_M, so that is logged.
+    """
+    try:
+        return pltpu.get_tpu_info()
+    except Exception as e:  # noqa: BLE001 - CPU host, or an unknown device kind
+        if jax.default_backend() == "tpu":
+            logger.warning_once(
+                "Fused EP MoE v2: no device record for this TPU (%s), so every "
+                "step keeps %d-row tiles.",
+                str(e),
+                TILE_M,
+            )
+        return None
+
+
+def taller_tile_applies(
+    g_local,
+    hidden,
+    inter,
+    weight_format,
+    rhs_qb=None,
+    *,
+    has_w1_bias=False,
+    has_w2_bias=False,
+    info=None,
+):
+    """Whether a prefill-sized step of this expert takes the PREFILL_TILE_M
+    build.
+
+    Only on a chip and weight format it is validated on, and only where the
+    taller build fits VMEM at the TILE_M build's weight schedule: its
+    per-tile buffers grow with its height, and where they push the build past
+    VMEM, or force fewer weight slots (a shallower prefetch, or none), the
+    taller tile costs the weight streaming more than it saves in per-tile
+    overhead. On TPU8i (192 MiB) Qwen3.8's FP8 expert fits at both heights
+    with the same three slots. Both builds are sized as the kernel builds
+    them, expert-bias tables included. A format outside the table is refused
+    before it is parsed, so any string gets an answer.
+    """
+    if weight_format not in PREFILL_TILE_FORMATS:
+        return False
+    info = info if info is not None else tpu_info_or_none()
+    if info is None or info.chip_version not in PREFILL_TILE_CHIPS:
+        return False
+    kw = dict(
+        weight_format=WeightFormat(weight_format),
+        has_w1_bias=has_w1_bias,
+        has_w2_bias=has_w2_bias,
+        info=info,
+    )
+    if rhs_qb is not None:
+        kw["rhs_qb"] = rhs_qb
+    short = fit_weight_slots(g_local, TILE_M, hidden, inter, **kw)
+    tall = fit_weight_slots(g_local, PREFILL_TILE_M, hidden, inter, **kw)
+    return tall.fits and (tall.distance, tall.nbuf) == (short.distance, short.nbuf)
+
+
+def step_tile_rows(n_tokens, topk, e_total, taller_applies):
+    """The tile height for a step of `n_tokens` tokens (counted as the layer
+    counts them, after the token replica split) routed `topk` ways over
+    `e_total` experts.
+
+    A step whose routes fill the experts to PREFILL_TILE_MIN_ROWS_PER_EXPERT
+    rows each on average takes PREFILL_TILE_M where `taller_applies()` says
+    so (see taller_tile_applies); it is asked only for such steps.
+    """
+    pairs = n_tokens * topk
+    if pairs < PREFILL_TILE_MIN_ROWS_PER_EXPERT * e_total or not taller_applies():
+        return TILE_M
+    return PREFILL_TILE_M
+
+
+def prefill_tile_rows(
+    g_local,
+    hidden,
+    inter,
+    weight_format,
+    rhs_qb=None,
+    *,
+    has_w1_bias=False,
+    has_w2_bias=False,
+    info=None,
+):
+    """The tile a prefill-sized step of this expert takes: TILE_M or
+    PREFILL_TILE_M, by taller_tile_applies. What a caller sizes per-tile
+    resources for (the token-gather windows in SMEM)."""
+    applies = taller_tile_applies(
+        g_local,
+        hidden,
+        inter,
+        weight_format,
+        rhs_qb,
+        has_w1_bias=has_w1_bias,
+        has_w2_bias=has_w2_bias,
+        info=info,
+    )
+    return PREFILL_TILE_M if applies else TILE_M
