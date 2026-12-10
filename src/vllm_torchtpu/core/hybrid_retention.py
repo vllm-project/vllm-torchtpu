@@ -1590,6 +1590,7 @@ class HybridStateRetention:
             cur_pinned, cur_hit = self._pinned.get(rid, ([], 0))
             cur_pinned = list(cur_pinned)
             cur_ids = {id(b) for b in cur_pinned}
+            n_prev = len(cur_pinned)
             to_touch: list[Any] = []
             still_unreleased: list[Any] = []
 
@@ -1604,8 +1605,14 @@ class HybridStateRetention:
                 else:
                     still_unreleased.append(b)
 
-            if to_touch and not self._make_room(len(to_touch)):
-                # No room under the cap (claimed blocks stay counted).
+            # A block claimed from an LRU above is in neither the LRU nor
+            # _pinned until _pinned is updated below, so the room made for the
+            # new pins covers the claimed blocks too.
+            n_claimed = len(cur_pinned) - n_prev
+            if to_touch and not self._make_room(len(to_touch) + n_claimed):
+                # No room under the cap: nothing new is pinned. The claimed
+                # blocks stay pinned; the LRU counted them before the claim, so
+                # the total does not grow.
                 to_touch = []
                 if not cur_pinned:
                     self._count_miss(rid)

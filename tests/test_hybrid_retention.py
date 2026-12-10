@@ -1834,3 +1834,171 @@ def test_lookup_junction_is_pinned_before_the_fork_checkpoint(cap):
     hits = [e.hit for e in ret._fork_lru.values()]
     assert hits == ([320] if cap == 1 else [384, 320])
     assert ret.num_pinned_blocks() <= cap
+
+
+def _free_copies(mgr) -> None:
+    """Frees the copy-on-write endpoints vLLM's KV cache manager hands over at
+    the end of a step, which the scheduler frees once the copies have run."""
+    _, retained = mgr.take_kv_cache_block_copies()
+    if retained:
+        mgr.block_pool.free_blocks(retained)
+
+
+def _start_turn_freeing_copies(mgr, ret, rid: str, tokens, budget: int = 128):
+    """Looks up and prefills one turn as the scheduler does: the lookup sets
+    the hit and the junction, and each chunk ends where vLLM's align-mode split
+    ends it (block-aligned unless it is the last, and stopped at the next block
+    boundary when it starts inside a block, at the last cacheable boundary, at
+    the prompt's tail checkpoint and at a block-floored junction), then where
+    the retention's adjust_prefill_split ends it. Unlike _prefill, it starts
+    at a prefix hit and frees the copy-on-write endpoints after every step, so
+    a partial tail is released the way vLLM releases it. Returns the request."""
+    req = _fine_request(rid, tokens)
+    prompt = req.num_prompt_tokens
+    bs = _FINE_BS
+    tail_stop = get_mamba_prefill_checkpoint_position(prompt, _FINE_HB, False, 0)
+    last_cache = get_mamba_prefill_checkpoint_position(prompt, bs, False, 0)
+    mgr.new_step_starts()
+    computed, hit, junction = mgr.get_computed_blocks(req)
+    req.shared_prefix_boundary = junction
+    start = hit
+    while start < prompt:
+        if start > hit:
+            mgr.new_step_starts()
+        ret.prepare_prefill_split(req, start, prompt - start)
+        end = min(start + budget, prompt)
+        if end < prompt:
+            end = end // bs * bs
+        junction = req.shared_prefix_boundary
+        stops = [
+            (start // bs + 1) * bs if start % bs else 0,
+            last_cache,
+            tail_stop if last_cache < tail_stop < prompt else 0,
+            start + (junction - start) // bs * bs if start < junction < end else 0,
+        ]
+        end = min((s for s in stops if start < s < end), default=end)
+        end = start + ret.adjust_prefill_split(req, start, end - start)
+        if start == hit:
+            allocated = mgr.allocate_slots(
+                req,
+                end - start,
+                num_new_computed_tokens=hit,
+                new_computed_blocks=computed,
+            )
+        else:
+            allocated = mgr.allocate_slots(req, end - start)
+        assert allocated is not None
+        req.num_computed_tokens = end
+        start = end
+        _free_copies(mgr)
+    return req
+
+
+def _decode_freeing_copies(mgr, ret, req, decode_tokens: int, free: bool = True):
+    """Decodes with pin_running at the start of every step, freeing the
+    copy-on-write endpoints after each, then frees the request. Returns
+    num_pinned_blocks() after each step's pin_running."""
+    pinned = []
+    for i in range(decode_tokens):
+        mgr.new_step_starts()
+        ret.pin_running([req])
+        pinned.append(ret.num_pinned_blocks())
+        req.append_output_token_ids(5000 + i)
+        assert mgr.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+        _free_copies(mgr)
+    if free:
+        _decode_and_free(mgr, ret, req, 0)
+    return pinned
+
+
+def _other_conversation(mgr, ret, c: int) -> None:
+    first = 100_000 * (c + 1)
+    req = _start_turn_freeing_copies(mgr, ret, f"o{c}", range(first, first + 100))
+    _decode_freeing_copies(mgr, ret, req, 2)
+
+
+def test_a_state_claimed_from_a_conversation_entry_counts_toward_the_cap():
+    """Other conversations fill a 6-block cap. A conversation's third turn
+    (150, 214 and 238 tokens, each the previous prompt without the 4
+    rewritten tokens plus new ones) has the same full-boundary state as its
+    second turn, which only that turn's conversation entry holds, and a new
+    partial tail. pin_running claims the held state from the entry and pins
+    the new tail. The claimed state must be counted when room is made for the
+    tail, so that the total stays within the cap."""
+    cap = 6
+    mgr = _fine_manager(drop=False)
+    ret = _retention(mgr, max_pinned_blocks=cap)
+    for c in range(cap):
+        _other_conversation(mgr, ret, c)
+    assert ret.num_pinned_blocks() == cap
+    tokens = list(range(9_000_000, 9_000_150))
+    for rid, new in (("a0", 0), ("a1", 68), ("a2", 28)):
+        if new:
+            tokens = tokens[:-SAFE_TAIL_OFFSET] + list(
+                range(9_500_000 + new, 9_500_000 + 2 * new)
+            )
+        if rid == "a2":
+            # One more conversation (2 blocks) fills the cap again.
+            assert ret.num_pinned_blocks() == cap - 2
+            _other_conversation(mgr, ret, cap)
+            assert ret.num_pinned_blocks() == cap
+        req = _start_turn_freeing_copies(mgr, ret, rid, tokens)
+        if rid != "a2":
+            _decode_freeing_copies(mgr, ret, req, 2)
+    assert len(tokens) == 238
+    # Only the second turn's conversation entry holds the third turn's
+    # full-boundary state.
+    tail = _tail(238, drop=False, bs=_FINE_BS, hb=_FINE_HB)
+    held = {id(b) for e in ret._conv_lru.values() for b in e.blocks}
+    states, _ = ret._probe(req, tail.full)
+    assert states and all(id(b) in held and b.ref_cnt == 1 for b in states)
+    pinned = _decode_freeing_copies(mgr, ret, req, 4, free=False)
+    # The third turn pins that claimed state and its new partial tail.
+    assert len(ret._pinned["a2"][0]) == 2 and states[0] in ret._pinned["a2"][0]
+    assert max(pinned) <= cap, pinned
+    _decode_and_free(mgr, ret, req, 0)
+
+
+def test_two_running_requests_keep_their_own_lookup_junctions():
+    """Two siblings of two different shared prefixes prefill before either is
+    freed: each keeps its own recorded junction, pins its state and leaves it
+    as a fork anchor."""
+    mgr = _fine_manager(drop=False)
+    ret = _retention(mgr)
+    prefixes = (_SHARED, list(range(20_000, 20_374)))
+    running = []
+    for sibling in (0, 1):
+        for p, prefix in enumerate(prefixes):
+            tail = list(
+                range(
+                    400_000 + 1000 * (2 * sibling + p),
+                    400_082 + 1000 * (2 * sibling + p),
+                )
+            )
+            req = _fine_request(f"p{p}s{sibling}", prefix + tail)
+            mgr.new_step_starts()
+            _, hit, junction = mgr.get_computed_blocks(req)
+            assert hit == 0 and junction == (320 if sibling else 0)
+            req.shared_prefix_boundary = junction
+            _prefill(mgr, ret, req)
+            if sibling == 0:
+                _decode_and_free(mgr, ret, req, 1)
+            else:
+                running.append(req)
+    assert ret._lookup_junction == {"p0s1": 320, "p1s1": 320}
+    for i, req in enumerate(running):
+        req.append_output_token_ids(5000 + i)
+    mgr.new_step_starts()
+    for req in running:
+        assert mgr.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+    ret.pin_running(running)
+    assert {rid: hit for rid, (_, hit) in ret._junction_pinned.items()} == {
+        "p0s1": 320,
+        "p1s1": 320,
+    }
+    for req in running:
+        _decode_and_free(mgr, ret, req, 0)
+    assert [e.hit for e in ret._fork_lru.values()].count(320) == 2
+    assert not ret._lookup_junction and not ret._junction_pinned
