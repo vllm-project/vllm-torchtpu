@@ -70,7 +70,6 @@ if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuRoutedExperts
 
 logger = init_logger(__name__)
-_TABLE_LANES = 512
 _OPS: dict[Any, torch.library.CustomOpDef] = {}
 
 
@@ -141,7 +140,6 @@ def _layer_has_placement_copies(layer: RoutedExperts) -> bool:
     return (
         int(layer.w13_weight.shape[0]) == int(expert_placement.slots())
         and int(layer.global_num_experts) == int(expert_placement.global_count())
-        and int(layer.global_num_experts) == _TABLE_LANES
         and int(layer.moe_config.ep_size) == int(expert_placement.shards())
     )
 
@@ -160,6 +158,7 @@ def _install_copy_tables(layer: RoutedExperts) -> None:
     assert layer_idx is not None
     rank = int(layer.moe_config.ep_rank)
     owned = int(expert_placement.owned())
+    n_global = int(layer.global_num_experts)
     gid, prim, copy = expert_placement.holder_tables(layer_idx, rank)
     order = expert_placement.hot_order(layer_idx)
     hot, hprim, hcopy = (np.asarray(t) for t in hot_tables(prim, copy, order))
@@ -180,7 +179,7 @@ def _install_copy_tables(layer: RoutedExperts) -> None:
         layer,
         "_lowtok_hot1h",
         torch.tensor(
-            np.asarray(hot_onehot(hot)).astype(np.float32),
+            np.asarray(hot_onehot(hot, n_global)).astype(np.float32),
             dtype=torch.bfloat16,
             device=dev,
         ),
@@ -195,7 +194,7 @@ def _install_copy_tables(layer: RoutedExperts) -> None:
                 hot,
                 hprim,
                 hcopy,
-                np.asarray(slot_table(gid, len(gid))),
+                np.asarray(slot_table(gid, len(gid), n_global)),
             ),
             dtype=torch.int32,
             device=dev,
@@ -230,7 +229,8 @@ def _unsupported_reason(layer: RoutedExperts, activation: str) -> str | None:
             f"w13_scale={tuple(s13.shape)}, hidden={layer.hidden_size} "
             f"{in_dtype} is outside its envelope (silu, bf16 activations, "
             "FP8 weights with per-channel scales, no bias, at most 128 local "
-            "experts, gate|up width a multiple of 512)"
+            "experts, hidden width a multiple of 128, gate|up width a multiple "
+            "of 512, a chip with an FP8 x FP8 matmul)"
         )
     return None
 
@@ -297,8 +297,14 @@ def _moe_scores_fn(
 ) -> jax.Array:
     """The scores op's body. Above the row cap the grouped fallback bounds the
     layer's local slots at ``owned`` for the copy-aware op, else at
-    ``num_primary_experts`` (``expert_placement.primary_experts``)."""
+    ``num_primary_experts`` (``expert_placement.primary_experts``). The
+    kernel's routing weights are float32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32
+    and in x's dtype otherwise, the dtype fused_moe_func gives its top-k
+    weights."""
     if x.shape[0] <= _ARMED_MAX_TOKENS:
+        topk_weights_dtype = (
+            jnp.float32 if envs.TPU_MOE_TOPK_WEIGHTS_FLOAT32 else x.dtype
+        )
         if has_copies:
             return moe_lowtok(
                 x,
@@ -317,6 +323,7 @@ def _moe_scores_fn(
                 owned=owned,
                 has_copies=True,
                 from_logits=True,
+                topk_weights_dtype=topk_weights_dtype,
             )
         return moe_lowtok(
             x,
@@ -328,6 +335,7 @@ def _moe_scores_fn(
             experts_start,
             topk=topk,
             from_logits=True,
+            topk_weights_dtype=topk_weights_dtype,
         )
     logits_f32 = scores.astype(jnp.float32)
     if envs.TPU_MOE_ROUTER_TOPK == "rowmax":
