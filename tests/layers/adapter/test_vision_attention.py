@@ -195,7 +195,8 @@ def test_vision_attention_v2_supports_gqa_and_batched_no_cu_seqlens(monkeypatch)
     assert torch.allclose(calls["q"].float(), torch.full((8, 16, 64), 2.0))
 
 
-def test_vision_attention_auto_falls_back_for_low_head_count(monkeypatch):
+@pytest.mark.parametrize("num_heads", [2, 4])
+def test_vision_attention_auto_falls_back_for_low_head_count(monkeypatch, num_heads):
     used = []
 
     def fake_v1_op(q, k, v, q_seg, kv_seg):
@@ -209,14 +210,38 @@ def test_vision_attention_auto_falls_back_for_low_head_count(monkeypatch):
     monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fail_v2_op)
 
     attn = make_attention(
-        num_heads=2, head_size=64, scale=64**-0.5, is_tpu_v7x=True, backend="auto"
+        num_heads=num_heads,
+        head_size=64,
+        scale=64**-0.5,
+        is_tpu_v7x=True,
+        backend="auto",
     )
-    q = torch.ones((1, 5, 2, 64), dtype=torch.bfloat16)
+    q = torch.ones((1, 5, num_heads, 64), dtype=torch.bfloat16)
 
     out = attn.forward_oot(q, q, q)
 
     assert out.shape == q.shape
     assert used == ["v1"]
+
+
+def test_vision_attention_auto_routes_8_heads_to_v2(monkeypatch):
+    used = []
+
+    def fake_v2_op(q, k, v, cu):
+        used.append("v2")
+        return q
+
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fake_v2_op)
+
+    attn = make_attention(
+        num_heads=8, head_size=64, scale=64**-0.5, is_tpu_v7x=True, backend="auto"
+    )
+    q = torch.ones((1, 5, 8, 64), dtype=torch.bfloat16)
+
+    out = attn.forward_oot(q, q, q)
+
+    assert out.shape == q.shape
+    assert used == ["v2"]
 
 
 def test_vision_attention_backend_v1_overrides_v7x_v2(monkeypatch):
