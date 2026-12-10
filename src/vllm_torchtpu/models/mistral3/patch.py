@@ -71,9 +71,13 @@ _NUM_CHUNKS = 2
 _SC_ALL_REDUCE_MIN_BYTES_FLAG = (
     "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes"
 )
-# Measured on tpu7x at TP8, hidden 12288 (Mistral-Medium-3.5): a 4096-row
-# chunk's bf16 reduce-scatter (512 rows a rank) is offloaded to the SparseCore.
-_SP_CHUNK_MIN_TOKENS_PER_RANK = 512
+# Measured on tpu7x at TP8, hidden 12288 (Mistral-Medium-3.5, 8192-token
+# bucket, workload microbenchmark): 2, 4 and 8 chunks cut the mixed step time
+# 15%, 24% and 20%. Each chunk's bf16 reduce-scatter is offloaded to the
+# SparseCore down to 1024 rows; below 2048 rows the per-chunk FP8 matmuls lose
+# more than the extra overlap gains.
+_SP_NUM_CHUNKS = 4
+_SP_CHUNK_MIN_TOKENS_PER_RANK = 256
 
 
 def _sc_all_reduce_offload_min_bytes() -> int | None:
@@ -261,17 +265,17 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
 
 
 def _sequence_parallel_chunks(layer: MistralDecoderLayer, num_tokens: int) -> int:
-    """`_NUM_CHUNKS` row chunks on buckets of at least
+    """`_SP_NUM_CHUNKS` row chunks on buckets of at least
     `_SP_CHUNK_MIN_TOKENS_PER_RANK` tokens per rank a chunk, so one chunk's
     reduce-scatter, offloaded to the SparseCore, runs beside another chunk's
     matmuls; else 1."""
     tp_size = layer.self_attn.o_proj.tp_size
     if (
-        num_tokens % (_NUM_CHUNKS * tp_size)
-        or num_tokens // (_NUM_CHUNKS * tp_size) < _SP_CHUNK_MIN_TOKENS_PER_RANK
+        num_tokens % (_SP_NUM_CHUNKS * tp_size)
+        or num_tokens // (_SP_NUM_CHUNKS * tp_size) < _SP_CHUNK_MIN_TOKENS_PER_RANK
     ):
         return 1
-    return _NUM_CHUNKS
+    return _SP_NUM_CHUNKS
 
 
 def _sequence_parallel_forward(

@@ -48,10 +48,12 @@ parallel: each residual all-reduce becomes a reduce-scatter over the token
 axis, the residual adds, norms and FP8 activation quantization run on this
 rank's rows, and the FP8 rows are all-gathered into `qkv_proj` and
 `gate_up_proj` (the helpers in `layers/adapter/dense_sequence_parallel.py`,
-which Gemma 4 uses too). On the 8192-token bucket it does this in two row
-chunks, each chunk's reduce-scatter ordered after the previous one's
-(`ordered_after`), so one chunk's reduce-scatter on the SparseCore runs beside
-the other chunk's matmuls. Otherwise it runs its per-token ops (norms,
+which Gemma 4 uses too). On buckets of at least 256 tokens per rank a chunk
+(the 8192-token bucket at TP8) it does this in four row chunks: with
+optimization barriers (`ordered_after`), a chunk's attention reduce-scatter
+is issued after the previous chunk's MLP all-gather and its MLP
+reduce-scatter after the previous chunk's, so each runs on the SparseCore
+beside another chunk's matmuls. Otherwise it runs its per-token ops (norms,
 projections, MLP, and the residual all-reduces) on row chunks, with attention
 on all rows: two chunks where each chunk's all-reduce is still offloaded to
 the SparseCore (the 8192-token bucket at TP8 on tpu7x), so one chunk's

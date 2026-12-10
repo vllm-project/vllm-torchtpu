@@ -417,7 +417,7 @@ def _seeded_layer(model):
 
 @pytest.mark.parametrize("first_layer", [True, False])
 @pytest.mark.parametrize("last_layer", [True, False])
-@pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.parametrize("num_chunks", [1, 2, 4])
 def test_sequence_parallel_forward_matches_upstream(
     tiny_text_model, monkeypatch, first_layer, last_layer, num_chunks
 ):
@@ -483,7 +483,7 @@ def test_sequence_parallel_forward_matches_upstream(
         torch.testing.assert_close(got, w, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.parametrize("num_chunks", [1, 2, 4])
 def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
     tiny_text_model, monkeypatch, num_chunks
 ):
@@ -624,7 +624,7 @@ def test_model_runs_sequence_parallel_on_every_layer_or_none(
 
 @pytest.mark.parametrize(
     "tokens, tp_size, chunks",
-    [(8192, 8, 2), (4096, 8, 1), (8192, 16, 1), (8200, 8, 1), (16384, 16, 2)],
+    [(8192, 8, 4), (4096, 8, 1), (8192, 16, 1), (8200, 8, 1), (16384, 16, 4)],
 )
 def test_sequence_parallel_chunks(tokens, tp_size, chunks):
     layer = SimpleNamespace(
