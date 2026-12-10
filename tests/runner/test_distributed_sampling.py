@@ -987,6 +987,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _dp_step_other_decode=False,
         _thinking_budget=None,
         _routed_experts=None,
+        _has_rpa_decode_only_graph=False,
         _pp_is_first=True,
         _pp_is_last=True,
         _pp_pending_scheduler_output=None,

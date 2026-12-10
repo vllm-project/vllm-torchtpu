@@ -337,7 +337,9 @@ def _compile_deferred(
                     _tpu_serves=None if routed is None else routed[trace_idx][0],
                     vllm_backend=SimpleNamespace(
                         compiler_manager=SimpleNamespace(
-                            compile=compile, disable_cache=disable_cache
+                            compile=compile,
+                            disable_cache=disable_cache,
+                            cache_file_path=None,
                         ),
                         inductor_config={},
                         is_encoder=False,
@@ -707,6 +709,7 @@ def test_peer_replay_claims_real_compilers_two_ranks_and_deferred_subgraphs(
                     compile=cm_compile,
                     disable_cache=False,
                     compiler=adaptor,
+                    cache_file_path=None,
                 ),
                 inductor_config={},
                 is_encoder=False,
