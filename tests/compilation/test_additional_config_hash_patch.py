@@ -26,6 +26,10 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
+from vllm_torchtpu.additional_config_flags import (
+    FORK_COALESCE_MS_KEY,
+    FORK_PREFILL_KEY,
+)
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
@@ -216,9 +220,21 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         SAMPLING_KEY,
         STORE_KEY,
         cpu_pinning.KEY,
+        FORK_PREFILL_KEY,
+        FORK_COALESCE_MS_KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
+    )
+
+
+def test_fork_prefill_settings_reuse_compile_cache(patched_compile_factors):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert (
+        patched_compile_factors(
+            _StubVllmConfig({FORK_PREFILL_KEY: True, FORK_COALESCE_MS_KEY: 5.0})
+        )
+        == baseline
     )
 
 
