@@ -897,7 +897,8 @@ def ragged_paged_attention(
             without prepare_outputs, slicing or reshaping.
         native_fp8: Which DECODE matmuls run natively in the fp8 KV dtype, and
             how each operand is scaled (`configs.NativeFp8`). Needs an fp8 KV
-            cache. Defaults to every operand off.
+            cache and a chip with fp8 matmuls in its dtype (v6e has e5m2
+            only). Defaults to every operand off.
         native_fp8_prefill: The same for the PREFILL and MIXED kernels (ROW
             or STATIC operands). Defaults to every operand off.
         decode_exp2: Run the DECODE softmax in base 2; see
@@ -1015,12 +1016,22 @@ def ragged_paged_attention(
         mask_invalid_v=mask_invalid_v,
     )
     tpu_info = configs.get_tpu_info()
+    # A native operand enters its matmul in the KV dtype against KV in that
+    # dtype, so the chip needs that fp8 matmul, not only fp8 compute: v6e
+    # reports fp8 throughput but supports e5m2 x e5m2 and not e4m3 x e4m3.
+    kv_dtype = jnp.dtype(serve_cfgs.dtype_kv)
     for name in ("native_fp8", "native_fp8_prefill"):
         modes = getattr(serve_cfgs, name)
         if modes.any() and not tpu_info.fp8_ops_per_second:
             raise ValueError(
                 f"{name}={modes} runs matmuls in fp8 on the MXU, which this chip "
                 f"({tpu_info.chip_version}) does not have; leave {name} off."
+            )
+        if modes.any() and not tpu_info.is_matmul_supported(kv_dtype, kv_dtype):
+            raise ValueError(
+                f"{name}={modes} runs {kv_dtype} x {kv_dtype} matmuls in fp8 on "
+                f"the MXU, which this chip ({tpu_info.chip_version}) does not "
+                f"support; leave {name} off."
             )
 
     if prepared_inputs is None:
