@@ -652,3 +652,44 @@ def test_solver_assumptions_match_defaults_and_chip_spec() -> None:
     custom_rows = {row["name"]: row for row in rf.get_solver_assumptions(custom_chip)}
     assert custom_rows["ici_hop_latency_us"]["value"] == pytest.approx(2.5)
     assert custom_rows["collective_latency_us"]["value"] == 0.0
+
+
+def test_chips_override_and_matmul_kind_validation() -> None:
+    """Verify null vector_flops, supports_* validation, int4/a4, topo rebuild, dupes."""
+    null_vec_payload = _make_base_spec_payload(name="null_vec_chip")
+    null_vec_payload["vector_flops"] = None
+    null_vec_chip, _ = rf.load_chip_spec(null_vec_payload)
+    assert null_vec_chip.vector_flops_overridden is False
+
+    bad_int8_payload = _make_base_spec_payload(name="bad_int8_chip")
+    bad_int8_payload["int8_flops"] = 0.0
+    bad_int8_payload["supports_int8_matmul"] = True
+    with pytest.raises(ValueError, match="supports_int8_matmul"):
+        rf.load_chip_spec(bad_int8_payload)
+
+    tpu7x = CHIPS["tpu7x"]
+    no_fp8 = replace(tpu7x, supports_fp8_matmul=False)
+    kind_no_fp8, peak_no_fp8, _ = no_fp8.matmul_peak_kind(rf_constants.FP8_BYTES, "a8")
+    assert kind_no_fp8 == "bf16"
+    assert peak_no_fp8 == tpu7x.bf16_flops
+
+    native_int4 = replace(tpu7x, int4_flops=_SYNTH_INT4_FLOPS)
+    kind_i4_a4, peak_i4_a4, unpack_i4 = native_int4.matmul_peak_kind(
+        _PACKED_INT4_WEIGHT_BYTES, "a4", weight_dtype="int4"
+    )
+    assert kind_i4_a4 == "int4"
+    assert peak_i4_a4 == _SYNTH_INT4_FLOPS
+    assert unpack_i4 is False
+
+    one_core_chip = replace(tpu7x, cores_per_chip=1)
+    rebuilt_topos = rf.topologies_for_chip(one_core_chip)
+    assert rebuilt_topos
+    assert all(topo.cores_per_chip == 1 for topo in rebuilt_topos.values())
+
+    dup_topo_payload = _make_base_spec_payload(name="dup_topo_chip")
+    dup_topo_payload["topologies"] = [
+        {"name": "2x2x1", "chip_axes": [2, 2, 1]},
+        {"name": "2x2x1", "chip_axes": [2, 2, 1]},
+    ]
+    with pytest.raises(ValueError, match="Duplicate topology name"):
+        rf.load_chip_spec(dup_topo_payload)

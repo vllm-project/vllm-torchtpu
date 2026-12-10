@@ -1985,3 +1985,79 @@ def test_routed_moe_min_unpack_vector_flops_matches_module_layout() -> None:
     )
     assert vec_s_zero_chip == pytest.approx(vec_s_zero_native, rel=1e-12)
     assert vec_s_full_chip > vec_s_full_native
+
+
+def test_pp_p2p_contention_preserves_floor_le_serial() -> None:
+    """Verify concurrent pp_p2p keeps coll_bound_s <= chain_s and floor <= serial."""
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    parallel = Parallel(tp=1, dp=4, ep=1, pp=2, moe="tp_slice")
+    shape = StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=4096)
+    floor = step_floor(
+        bundle.geometry,
+        chip,
+        parallel,
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    assert floor.coll_bound_s <= floor.chain_s
+    assert floor.hard_floor_s <= floor.serial_estimate_s
+
+    payload_bytes = float(128 * 1024 * 1024)
+    p2p_coll = make(
+        "pp_p2p",
+        "p2p",
+        payload_bytes,
+        2,
+        CollectiveConfig("one_shot", chip.cores_per_chip),
+    )
+    mod = ModuleCost(
+        name="p2p_only",
+        hbm_bytes=0.0,
+        fp8_flops=0.0,
+        bf16_flops=0.0,
+        collectives=(p2p_coll,),
+        unique_collectives=((p2p_coll, 1),),
+    )
+    isolated = combine_modules((mod,), chip, topology=topo, parallel=parallel)
+    assert isolated.coll_bound_s <= isolated.chain_s
+    assert isolated.hard_floor_s <= isolated.serial_estimate_s
+    conc_two = 2
+    t_single = torus_collective_s(
+        "p2p", payload_bytes, (1, 2, 1, 1), chip, topo, concurrent_groups_per_chip=1
+    )
+    t_double = torus_collective_s(
+        "p2p",
+        payload_bytes,
+        (1, 2, 1, 1),
+        chip,
+        topo,
+        concurrent_groups_per_chip=conc_two,
+    )
+    assert t_double > t_single
+
+
+def test_collective_placement_caps_intra_chip_at_ranks_per_chip() -> None:
+    """Verify ranks_per_chip < cores_per_chip forbids intra-chip D2D cut placement."""
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    shape = StepShape(batch=4, rows_per_seq=1, context=1024)
+    floor_rpc1 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=2, ranks_per_chip=1),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    floor_rpc2 = step_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=2, ranks_per_chip=2),
+        shape,
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    min_ici_over_d2d_ratio = 2.0
+    assert floor_rpc1.link_load.d2d_bytes == 0.0
+    assert floor_rpc1.coll_bound_s > floor_rpc2.coll_bound_s * min_ici_over_d2d_ratio

@@ -80,7 +80,7 @@ def _render_scenario_table(golden: Mapping[str, object]) -> list[str]:
         if isinstance(record, dict) and isinstance(record.get("decode_pool"), dict):
             pool = record["decode_pool"]
             layout_str = (
-                f"{pool['instances']}x{pool['topology']} ({format_parallelism(pool)})"
+                f"{pool['instances']}x {pool['topology']} ({format_parallelism(pool)})"
             )
             tpot_floor = f"{float(record['bound_tpot_ms']):.2f}"
             est_tput = f"{float(record['output_throughput_per_chip']):,.1f}"

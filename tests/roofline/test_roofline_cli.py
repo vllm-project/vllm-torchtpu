@@ -1453,6 +1453,8 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
             "is_pareto": cand["is_pareto"],
             "decode_topology": cand["decode_pool"]["topology"],
             "decode_parallelism": format_parallelism(cand["decode_pool"]),
+            "decode_residual": cand["decode_pool"]["residual"],
+            "decode_moe_dispatch": cand["decode_pool"]["moe_dispatch"],
             "prefill_topology": (
                 cand["prefill_pool"]["topology"]
                 if cand["prefill_pool"] is not None
@@ -1460,6 +1462,16 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
             ),
             "prefill_parallelism": (
                 format_parallelism(cand["prefill_pool"])
+                if cand["prefill_pool"] is not None
+                else None
+            ),
+            "prefill_residual": (
+                cand["prefill_pool"]["residual"]
+                if cand["prefill_pool"] is not None
+                else None
+            ),
+            "prefill_moe_dispatch": (
+                cand["prefill_pool"]["moe_dispatch"]
                 if cand["prefill_pool"] is not None
                 else None
             ),

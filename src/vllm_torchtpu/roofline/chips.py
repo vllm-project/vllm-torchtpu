@@ -234,11 +234,11 @@ def _cached_matmul_peak_kind(
 ) -> tuple[str, float, bool]:
     """Select matrix-unit precision bucket, peak rate, and unpack flag.
 
-    Both ``a4`` and ``a8`` activations can execute on FP4/FP8 matrix paths
+    Both ``a4`` and ``a8`` activations can execute on FP4/FP8/INT4 matrix paths
     (FP4 values embed cleanly into FP8 operands when native FP4 throughput is
-    absent). Integer matrix peaks (``int4`` and ``int8``) remain gated on
-    ``act == "a8"``: emulated ``int8`` falls back directly to BF16, while
-    emulated ``int4`` uses the sub-byte fallback path.
+    absent). INT8 matrix peaks remain gated on ``act == "a8"``: emulated
+    ``int8`` falls back directly to BF16, while emulated ``int4`` uses the
+    sub-byte fallback path.
     """
     dtype_norm = weight_dtype.strip().lower()
     is_fp4 = (
@@ -247,7 +247,7 @@ def _cached_matmul_peak_kind(
         or (not dtype_norm and weight_bytes < 1.0)
     )
     if "int4" in dtype_norm:
-        if int4_flops > 0.0 and act == "a8":
+        if int4_flops > 0.0 and act in ("a4", "a8"):
             return ("int4", int4_flops, False)
     elif is_fp4:
         if fp4_flops > 0.0 and act in ("a4", "a8"):
@@ -310,9 +310,10 @@ class ChipSpec:
         weight_dtype: str = "",
     ) -> tuple[str, float, bool]:
         """Select matrix-unit precision bucket, peak rate, and unpack requirement."""
+        eff_fp8_flops = 0.0 if self.supports_fp8_matmul is False else self.fp8_flops
         return _cached_matmul_peak_kind(
             self.bf16_flops,
-            self.fp8_flops,
+            eff_fp8_flops,
             self.int8_flops,
             self.fp4_flops,
             self.int4_flops,
@@ -1004,7 +1005,24 @@ def topologies_for_chip(
     """Return the topology map for a chip name or ChipSpec."""
     chip_name = chip.name if isinstance(chip, ChipSpec) else chip
     if chip_name in CHIP_TOPOLOGIES:
-        return dict(CHIP_TOPOLOGIES[chip_name])
+        base_topos = CHIP_TOPOLOGIES[chip_name]
+        if isinstance(chip, ChipSpec):
+            return {
+                topo_name: (
+                    topology
+                    if (
+                        topology.cores_per_chip == chip.cores_per_chip
+                        and topology.min_torus_dim == chip.min_torus_dim
+                    )
+                    else replace(
+                        topology,
+                        cores_per_chip=chip.cores_per_chip,
+                        min_torus_dim=chip.min_torus_dim,
+                    )
+                )
+                for topo_name, topology in base_topos.items()
+            }
+        return dict(base_topos)
     if fallback is not None:
         return dict(fallback)
     if isinstance(chip, ChipSpec):
@@ -1248,10 +1266,14 @@ def _parse_spec_topologies(
     if not isinstance(topos_raw, (list, tuple)) or not topos_raw:
         msg = "Chip spec 'topologies' must be a non-empty list when provided"
         raise ValueError(msg)
-    parsed = [
-        _parse_one_topology(entry, cores_per_chip, min_torus_dim) for entry in topos_raw
-    ]
-    return {topology.name: topology for topology in parsed}
+    out: dict[str, SliceTopology] = {}
+    for entry in topos_raw:
+        topology = _parse_one_topology(entry, cores_per_chip, min_torus_dim)
+        if topology.name in out:
+            msg = f"Duplicate topology name {topology.name!r} in chip spec 'topologies'"
+            raise ValueError(msg)
+        out[topology.name] = topology
+    return out
 
 
 def _resolve_base_chip(raw: Mapping[str, object]) -> tuple[str | None, ChipSpec | None]:
@@ -1324,6 +1346,12 @@ def _parse_spec_matmul_peak(
         supported = base_support
     else:
         supported = parsed_flops > 0.0
+    if supported and parsed_flops <= 0.0:
+        msg = (
+            f"Chip spec sets {support_key}=True but {flops_key}={parsed_flops!r} "
+            "is not > 0"
+        )
+        raise ValueError(msg)
     return (parsed_flops if supported else 0.0), supported
 
 
@@ -1567,8 +1595,8 @@ def _build_spec_chip(
         has_sparse_core=has_sparse_core,
         provenance=provenance,
         vector_flops_overridden=(
-            "vector_flops" in raw
-            or "vector_to_bf16_ratio" in raw
+            raw.get("vector_flops") is not None
+            or raw.get("vector_to_bf16_ratio") is not None
             or (base_chip.vector_flops_overridden if base_chip is not None else False)
         ),
         supports_fp8_matmul=supports_fp8_matmul,

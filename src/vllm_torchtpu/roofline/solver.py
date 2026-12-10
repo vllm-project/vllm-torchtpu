@@ -689,7 +689,7 @@ class _PpChunkSearchState:
     """Cached chunk evaluations, cap-independent ladder, and solved optima."""
 
     table: dict[int, tuple[StepFloor, float, float]] = field(default_factory=dict)
-    optima: dict[int, tuple[int, int]] = field(default_factory=dict)
+    optima: dict[int, tuple[int, int, int]] = field(default_factory=dict)
     ladder: tuple[int, ...] = ()
     seed_t_n: int = 1
     t_lo: int = 1
@@ -700,6 +700,7 @@ class _PpChunkSearchState:
     found_hbm: bool = False
     certified_t_n: int | None = None
     certified_h_n: int | None = None
+    certified_w_n: int | None = None
 
 
 _ATTN_CORE_PARTITION_AXES = 4
@@ -2910,12 +2911,13 @@ def _pp_chunk_interval_lower_bound(
     parallel: Parallel,
     hit_rate: float,
     interval: tuple[int, int],
-) -> tuple[float, float]:
-    """Return provable ``(ttft_s, hard_ttft_s)`` lower bounds on ``[lo, hi]``.
+) -> tuple[float, float, float]:
+    """Return provable ``(ttft_s, hard_ttft_s, work_s)`` lower bounds on ``[lo, hi]``.
 
     For every ``n`` in ``[lo, hi]``, uncached chunk tokens are at least
     ``chunk_tokens(hi)``, cached prior tokens are at least ``avg_prior(lo)``,
-    and the pipeline step multiplier is at least ``lo + pp - 1``.
+    the pipeline TTFT multiplier is at least ``lo + pp - 1``, and the total
+    chunk-work multiplier is at least ``lo``.
 
     Args:
         eval_context: Solve context holding prompt length and step cache.
@@ -2925,8 +2927,8 @@ def _pp_chunk_interval_lower_bound(
         interval: Inclusive ``(lo, hi)`` chunk-count interval.
 
     Returns:
-        Lower bounds ``(lb_ttft_s, lb_hard_ttft_s)`` valid for all ``n`` in
-        ``[lo, hi]``.
+        Lower bounds ``(lb_ttft_s, lb_hard_ttft_s, lb_work_s)`` valid for all
+        ``n`` in ``[lo, hi]``.
     """
     lo, hi = interval
     isl = eval_context.scenario.isl
@@ -2954,7 +2956,11 @@ def _pp_chunk_interval_lower_bound(
         ),
     )
     scale = float(lo + parallel.pp - 1)
-    return (scale * floor.serial_estimate_s, scale * floor.hard_floor_s)
+    return (
+        scale * floor.serial_estimate_s,
+        scale * floor.hard_floor_s,
+        float(lo) * floor.serial_estimate_s,
+    )
 
 
 def _chunk_metric(entry: tuple[StepFloor, float, float], *, use_hard: bool) -> float:
@@ -2977,7 +2983,7 @@ def _pp_chunk_ladder_intervals(
 
 
 def _pp_chunk_can_prune(
-    eval_lb: Callable[[int, int], tuple[float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
     state: _PpChunkSearchState,
     interval_pp: tuple[int, int, int],
     best_val: float,
@@ -2993,14 +2999,14 @@ def _pp_chunk_can_prune(
         )
         if float(lo + pp - 1) * hi_step < best_val - _PP_CHUNK_BNB_PRUNE_EPS:
             return False
-    lb_t, lb_h = eval_lb(lo, hi)
+    lb_t, lb_h, _ = eval_lb(lo, hi)
     lb_val = lb_h if use_hard else lb_t
     return lb_val >= best_val - _PP_CHUNK_BNB_PRUNE_EPS
 
 
 def _pp_chunk_exact_search_metric(
     eval_n: Callable[[int], tuple[StepFloor, float, float]],
-    eval_lb: Callable[[int, int], tuple[float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
     state: _PpChunkSearchState,
     params: tuple[int, int, int, int],
     *,
@@ -3145,7 +3151,7 @@ def _init_pp_chunk_ladder(
 
 def _certify_pp_chunk_unconstrained_hard(
     eval_n: Callable[[int], tuple[StepFloor, float, float]],
-    eval_lb: Callable[[int, int], tuple[float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
     state: _PpChunkSearchState,
     pp: int,
     eff_isl: int,
@@ -3197,7 +3203,7 @@ def _certify_pp_chunk_unconstrained_hard(
 
 def _solve_pp_chunk_ttft_n(
     eval_n: Callable[[int], tuple[StepFloor, float, float]],
-    eval_lb: Callable[[int, int], tuple[float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
     state: _PpChunkSearchState,
     bounds_pp: tuple[int, int, int],
 ) -> int:
@@ -3232,7 +3238,7 @@ def _solve_pp_chunk_ttft_n(
 
 def _solve_pp_chunk_hard_n(
     eval_n: Callable[[int], tuple[StepFloor, float, float]],
-    eval_lb: Callable[[int, int], tuple[float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
     state: _PpChunkSearchState,
     bounds_pp: tuple[int, int, int],
 ) -> int:
@@ -3262,14 +3268,91 @@ def _solve_pp_chunk_hard_n(
     )
 
 
+def _pp_chunk_work_can_prune(
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
+    state: _PpChunkSearchState,
+    interval: tuple[int, int],
+    best_val: float,
+) -> bool:
+    """Return whether work lower bounds prove ``[lo, hi]`` cannot beat ``best_val``."""
+    lo, hi = interval
+    cached_hi = state.table.get(hi)
+    if cached_hi is not None and (
+        float(lo) * cached_hi[0].serial_estimate_s < best_val - _PP_CHUNK_BNB_PRUNE_EPS
+    ):
+        return False
+    _, _, lb_w = eval_lb(lo, hi)
+    return lb_w >= best_val - _PP_CHUNK_BNB_PRUNE_EPS
+
+
+def _pp_chunk_exact_search_work(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
+    state: _PpChunkSearchState,
+    params: tuple[int, int, int],
+) -> int:
+    """Find the exact count minimizing ``n * step_n`` over ``[start, end]``."""
+    start, end, best_n = params
+    if start > end:
+        return best_n
+    best_val = float(best_n) * eval_n(best_n)[0].serial_estimate_s
+    stack = list(reversed(_pp_chunk_ladder_intervals(start, end, state.ladder)))
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= _PP_CHUNK_EXACT_LEAF_SPAN:
+            for count in range(lo, hi + 1):
+                val = float(count) * eval_n(count)[0].serial_estimate_s
+                if (val, count) < (best_val, best_n):
+                    best_n, best_val = count, val
+            continue
+        if _pp_chunk_work_can_prune(eval_lb, state, (lo, hi), best_val):
+            continue
+        raw_mid = (
+            math.isqrt(lo * hi)
+            if hi > _PP_CHUNK_GEOM_SPLIT_FACTOR * lo
+            else (lo + hi) // 2
+        )
+        mid = max(lo + 1, raw_mid)
+        stack.append((mid + 1, hi))
+        stack.append((lo, mid))
+    return best_n
+
+
+def _solve_pp_chunk_work_n(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float, float]],
+    state: _PpChunkSearchState,
+    bounds: tuple[int, int],
+) -> int:
+    """Return exact work-minimizing chunk count over ``[min_chunks, eff_isl]``."""
+    min_chunks, eff_isl = bounds
+    if state.certified_w_n is None:
+        seed_w = min(
+            state.ladder,
+            key=lambda count: (
+                float(count) * eval_n(count)[0].serial_estimate_s,
+                count,
+            ),
+        )
+        state.certified_w_n = _pp_chunk_exact_search_work(
+            eval_n, eval_lb, state, (1, eff_isl, seed_w)
+        )
+    if min_chunks <= state.certified_w_n:
+        return state.certified_w_n
+    eval_n(min_chunks)
+    return _pp_chunk_exact_search_work(
+        eval_n, eval_lb, state, (min_chunks + 1, eff_isl, min_chunks)
+    )
+
+
 def _solve_pp_chunk_optima(
     eval_context: _SolveContext,
     topology: SliceTopology,
     parallel: Parallel,
     hit_rate: float,
     bounds: tuple[int, int],
-) -> tuple[int, StepFloor, float, float]:
-    """Solve cap-monotone PP > 1 TTFT and hard optima over ``[min_chunks, eff_isl]``.
+) -> tuple[int, StepFloor, float, float, float]:
+    """Solve PP > 1 TTFT, hard, and work optima over ``[min_chunks, eff_isl]``.
 
     Args:
         eval_context: Solve context holding chunk evaluation and search caches.
@@ -3279,7 +3362,7 @@ def _solve_pp_chunk_optima(
         bounds: ``(min_chunks, eff_isl)`` search range bounds.
 
     Returns:
-        ``(best_chunks, best_floor, best_ttft_s, best_hard_ttft_s)``.
+        ``(best_chunks, best_floor, best_ttft_s, best_hard_ttft_s, best_work_s)``.
     """
     raw_min_chunks, eff_isl = bounds
     min_chunks = min(raw_min_chunks, eff_isl)
@@ -3303,7 +3386,7 @@ def _solve_pp_chunk_optima(
         state.table[n_chunks] = result
         return result
 
-    def _eval_lb(lo: int, hi: int) -> tuple[float, float]:
+    def _eval_lb(lo: int, hi: int) -> tuple[float, float, float]:
         """Evaluate sound interval lower bounds on ``[lo, hi]``."""
         return _pp_chunk_interval_lower_bound(
             eval_context, topology, parallel, hit_rate, (lo, hi)
@@ -3317,12 +3400,14 @@ def _solve_pp_chunk_optima(
         cached_opt = (
             _solve_pp_chunk_ttft_n(_eval_n, _eval_lb, state, bounds_pp),
             _solve_pp_chunk_hard_n(_eval_n, _eval_lb, state, bounds_pp),
+            _solve_pp_chunk_work_n(_eval_n, _eval_lb, state, (min_chunks, eff_isl)),
         )
         state.optima[min_chunks] = cached_opt
-    best_t_n, best_h_n = cached_opt
+    best_t_n, best_h_n, best_w_n = cached_opt
     best_floor, best_ttft_s, _ = _eval_n(best_t_n)
     best_hard_ttft_s = _eval_n(best_h_n)[2]
-    return (best_t_n, best_floor, best_ttft_s, best_hard_ttft_s)
+    best_work_s = float(best_w_n) * _eval_n(best_w_n)[0].serial_estimate_s
+    return (best_t_n, best_floor, best_ttft_s, best_hard_ttft_s, best_work_s)
 
 
 def _prefill_chunk_timing(
@@ -3340,8 +3425,9 @@ def _prefill_chunk_timing(
     every ``n`` steps per DP replica. With PP 1 there is no fill to hide, so
     the prompt runs as the fewest chunks the cap allows. With PP > 1 a
     cap-independent ladder plus HBM-crossing refinement and exact right-tail
-    branch-and-bound minimizes TTFT and the hard floor over ``[min_chunks, eff_isl]``,
-    so tightening ``chunk_cap`` never lowers TTFT or the hard floor.
+    branch-and-bound minimizes TTFT, hard floor, and chunk work ``n * step_n``
+    over ``[min_chunks, eff_isl]``, so tightening ``chunk_cap`` never lowers
+    TTFT or raises rate and increasing latency never raises rate.
 
     Args:
         eval_context: Solve context with the scenario prompt.
@@ -3364,18 +3450,23 @@ def _prefill_chunk_timing(
         best_floor = _eval_chunk_step_floor_for_count(
             eval_context, topology, parallel, (hit_rate, min_chunks)
         )
-        best_chunks = min_chunks
         best_ttft_s = float(min_chunks) * best_floor.serial_estimate_s
         best_hard_ttft_s = float(min_chunks) * best_floor.hard_floor_s
+        best_work_s = best_ttft_s
     else:
-        best_chunks, best_floor, best_ttft_s, best_hard_ttft_s = _solve_pp_chunk_optima(
+        (
+            _,
+            best_floor,
+            best_ttft_s,
+            best_hard_ttft_s,
+            best_work_s,
+        ) = _solve_pp_chunk_optima(
             eval_context, topology, parallel, hit_rate, (min_chunks, eff_isl)
         )
     return _PrefillTiming(
         ttft_s=best_ttft_s,
         hard_ttft_s=best_hard_ttft_s,
-        rate_per_s=float(max(1, parallel.dp))
-        / max(1e-9, float(best_chunks) * best_floor.serial_estimate_s),
+        rate_per_s=float(max(1, parallel.dp)) / max(1e-9, best_work_s),
         binding=best_floor.binding,
     )
 
@@ -4436,6 +4527,13 @@ def _eval_single_decode_pool_record(
         with_hard=True,
     )
     rate_d = decode_agg.rate_d_cap
+    think_s = eval_context.scenario.think_time_s
+    if think_s is not None:
+        client_rate = float(concurrency) / max(
+            _RATE_FLOOR_EPS,
+            dec_steps * decode_agg.decode_serial_s + think_s,
+        )
+        rate_d = min(rate_d, client_rate)
     decode_binding = decode_agg.binding
     tpot_ms = (
         decode_agg.decode_serial_s
@@ -5635,7 +5733,12 @@ def _count_disagg_enumerated(
             or topology.name == eval_context.prefill_topology
         ):
             pool_total += (
-                len(_candidate_prefill_parallels(eval_context.geometry, topology))
+                sum(
+                    len(_candidate_residual_parallels(eval_context.geometry, par))
+                    for par in _candidate_prefill_parallels(
+                        eval_context.geometry, topology
+                    )
+                )
                 * conc_count
             )
         if (
@@ -5643,7 +5746,12 @@ def _count_disagg_enumerated(
             or topology.name == eval_context.decode_topology
         ):
             pool_total += (
-                len(_candidate_decode_parallels(eval_context.geometry, topology))
+                sum(
+                    len(_candidate_residual_parallels(eval_context.geometry, par))
+                    for par in _candidate_decode_parallels(
+                        eval_context.geometry, topology
+                    )
+                )
                 * conc_count
             )
     return pool_total

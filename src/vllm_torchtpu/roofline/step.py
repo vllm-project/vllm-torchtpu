@@ -136,11 +136,12 @@ class StepFloor:
 def _unit_coll_times(
     collective: Collective,
     topology: SliceTopology | None,
-    ranks_per_chip: int,
+    ranks_and_conc: tuple[int, int],
     c_axes: tuple[int, int, int, int] | None,
     chip: ChipSpec,
 ) -> tuple[float, float, int]:
     """Compute assumed hop latency, analytic torus duration, and ICI hop count."""
+    ranks_per_chip, concurrent_groups_per_chip = ranks_and_conc
     has_finite_ici = chip.ici_bw > 0.0 and math.isfinite(chip.ici_bw)
     unit_hop_lat_s = (
         chip.ici_hop_latency_s
@@ -155,7 +156,12 @@ def _unit_coll_times(
     hop_s = c_hops * unit_hop_lat_s
     submesh = submesh_for_group(collective.group, topology, ranks_per_chip, c_axes)
     anal_s = torus_collective_s(
-        collective.kind, collective.payload, submesh, chip, topology
+        collective.kind,
+        collective.payload,
+        submesh,
+        chip,
+        topology,
+        concurrent_groups_per_chip=concurrent_groups_per_chip,
     )
     return (hop_s, anal_s, c_hops)
 
@@ -348,6 +354,7 @@ def _unit_coll_bound_load(
         )
 
     num_groups = max(1, pool_cores // max(1, collective.group))
+    max_intra = min(topology.cores_per_chip, max(1, ranks_per_chip))
     axes_prod = (
         c_axes[0] * c_axes[1] * c_axes[2] * c_axes[3] if c_axes is not None else 0
     )
@@ -355,10 +362,11 @@ def _unit_coll_bound_load(
         c_axes
         if (
             c_axes is not None
+            and c_axes[0] <= max_intra
             and collective.group <= axes_prod
             and axes_prod % collective.group == 0
         )
-        else (topology.cores_per_chip, *topology.chip_axes)
+        else (max_intra, *topology.chip_axes)
     )
     best_s = math.inf
     best_submesh = submesh_for_group(collective.group, topology, ranks_per_chip, c_axes)
@@ -409,13 +417,19 @@ def _partition_mask_options(
         c_axes = _estimate_axes_for_collective(
             first_coll, topology, parallel, ranks_per_chip
         )
+        max_intra = min(topology.cores_per_chip, max(1, ranks_per_chip))
         axes_prod = (
             c_axes[0] * c_axes[1] * c_axes[2] * c_axes[3] if c_axes is not None else 0
         )
         bounds = (
             c_axes
-            if (c_axes is not None and group <= axes_prod and axes_prod % group == 0)
-            else (topology.cores_per_chip, *topology.chip_axes)
+            if (
+                c_axes is not None
+                and c_axes[0] <= max_intra
+                and group <= axes_prod
+                and axes_prod % group == 0
+            )
+            else (max_intra, *topology.chip_axes)
         )
         candidates = _valid_submesh_factorizations(group, bounds)
         if not candidates:
@@ -862,8 +876,21 @@ def combine_modules(
         c_axes = _estimate_axes_for_collective(
             collective, topology, eff_parallel, ranks_per_chip
         )
+        conc = 1
+        if (
+            collective.name == "pp_p2p"
+            and eff_parallel is not None
+            and eff_parallel.pp > 1
+        ):
+            pp_submesh = c_axes or submesh_for_group(
+                collective.group, topology, ranks_per_chip, c_axes
+            )
+            off_chip = pp_submesh[1] * pp_submesh[2] * pp_submesh[3] > 1
+            conc = _pp_concurrent_groups_per_chip(
+                eff_parallel, pp_submesh[0], ranks_per_chip, off_chip=off_chip
+            )
         hop_s, anal_s, c_hops = _unit_coll_times(
-            collective, topology, ranks_per_chip, c_axes, chip
+            collective, topology, (ranks_per_chip, conc), c_axes, chip
         )
         hop_lat_s += call_count * hop_s
         analytic_chain_s += call_count * anal_s
