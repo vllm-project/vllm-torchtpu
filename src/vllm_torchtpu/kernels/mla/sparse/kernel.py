@@ -6218,6 +6218,7 @@ def sparse_attention_chunk(
                 )
             if (
                 sparsecore_gather_ring_buffers
+                and sparsecore_gather_pipelined
                 and not is_dcp_mode
                 and not sparsecore_gather_early_dma
                 and not (small_chunk and small_chunk_live_gather)
