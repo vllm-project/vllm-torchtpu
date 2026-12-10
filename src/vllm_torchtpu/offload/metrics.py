@@ -38,33 +38,46 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.v1.kv_offload.base import OffloadKey, get_offload_group_idx
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.raiden.telemetry_utils import (
     RaidenDynamicPromMetrics,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.telemetry.recall_wait import (
+    RECALL_BLOCKED_HISTOGRAM_NAME,
+    RECALL_LOAD_HISTOGRAM_NAME,
+    RECALL_WAIT_BUCKETS_SECONDS,
+)
 
 logger = init_logger(__name__)
 
 _RAIDEN_SAMPLES_KEY = "raiden_samples"
+_RECALL_LOAD_SAMPLES_KEY = "recall_load_samples"
+_RECALL_BLOCKED_SAMPLES_KEY = "recall_blocked_samples"
 
 
 @dataclass
 class RaidenOffloadingConnectorStats(OffloadingConnectorStats):
-    """OffloadingConnectorStats extended with buffered C++ Raiden metric samples.
+    """OffloadingConnectorStats extended with Raiden C++ and recall-wait samples.
 
     Carries upstream `OffloadingConnectorStats` sections (`types`, `data`, `info`)
     unchanged alongside `"raiden_samples": dict[str, list[float]]` drained from
     the scheduler (`KVCacheStore`) process, and from worker (`KVCacheManager`)
-    processes when this connector owns the worker-side drain.
+    processes when this connector owns the worker-side drain, plus per-load
+    `"recall_load_samples"` (`[tier, outcome, load_seconds]`) and per-cycle
+    `"recall_blocked_samples"` (`[tier, outcome, blocked_seconds]`) when
+    `VLLM_TPU_AGENTIC_TELEMETRY=1`.
     Fresh instances enter `reset()` via upstream `__post_init__`, while
-    `record_raiden_samples`, `is_empty`, and `aggregate` also accept pre-built
-    upstream `data` dicts that omit `"raiden_samples"`.
+    `record_*`, `is_empty`, and `aggregate` also accept pre-built upstream
+    `data` dicts that omit those keys.
     """
 
     def reset(self) -> None:
         super().reset()
         self.data[_RAIDEN_SAMPLES_KEY] = {}
+        self.data[_RECALL_LOAD_SAMPLES_KEY] = []
+        self.data[_RECALL_BLOCKED_SAMPLES_KEY] = []
 
     def record_raiden_samples(
         self, samples: Mapping[str, Sequence[float | int]]
@@ -79,22 +92,47 @@ class RaidenOffloadingConnectorStats(OffloadingConnectorStats):
                 float(v) for v in values
             )
 
+    def _record_recall_samples(
+        self, key: str, samples: Sequence[Sequence[Any]]
+    ) -> None:
+        if not samples:
+            return
+        recall_data: list[list[Any]] = self.data.setdefault(key, [])
+        for entry in samples:
+            if len(entry) == 3:
+                recall_data.append([str(entry[0]), str(entry[1]), float(entry[2])])
+
+    def record_recall_load_samples(self, samples: Sequence[Sequence[Any]]) -> None:
+        self._record_recall_samples(_RECALL_LOAD_SAMPLES_KEY, samples)
+
+    def record_recall_blocked_samples(self, samples: Sequence[Sequence[Any]]) -> None:
+        self._record_recall_samples(_RECALL_BLOCKED_SAMPLES_KEY, samples)
+
     @classmethod
     def from_base_stats(
         cls,
         base: OffloadingConnectorStats | None,
         raiden_samples: Mapping[str, Sequence[float | int]] | None = None,
+        recall_load_samples: Sequence[Sequence[Any]] | None = None,
+        recall_blocked_samples: Sequence[Sequence[Any]] | None = None,
     ) -> RaidenOffloadingConnectorStats | None:
         stats = cls()
         if base is not None and not base.is_empty():
             stats.aggregate(base)
         if raiden_samples:
             stats.record_raiden_samples(raiden_samples)
+        if recall_load_samples:
+            stats.record_recall_load_samples(recall_load_samples)
+        if recall_blocked_samples:
+            stats.record_recall_blocked_samples(recall_blocked_samples)
         return None if stats.is_empty() else stats
 
     def is_empty(self) -> bool:
-        return super().is_empty() and not any(
-            self.data.get(_RAIDEN_SAMPLES_KEY, {}).values()
+        return (
+            super().is_empty()
+            and not any(self.data.get(_RAIDEN_SAMPLES_KEY, {}).values())
+            and not self.data.get(_RECALL_LOAD_SAMPLES_KEY)
+            and not self.data.get(_RECALL_BLOCKED_SAMPLES_KEY)
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
@@ -104,11 +142,17 @@ class RaidenOffloadingConnectorStats(OffloadingConnectorStats):
         other_samples = other.data.get(_RAIDEN_SAMPLES_KEY)
         if isinstance(other_samples, Mapping):
             self.record_raiden_samples(other_samples)
+        for key in (_RECALL_LOAD_SAMPLES_KEY, _RECALL_BLOCKED_SAMPLES_KEY):
+            other_recall = other.data.get(key)
+            if isinstance(other_recall, Sequence) and not isinstance(
+                other_recall, (str, bytes)
+            ):
+                self._record_recall_samples(key, other_recall)
         return self
 
 
 class TPURaidenOffloadingPromMetrics(OffloadPromMetrics):
-    """OffloadPromMetrics extended with dynamic `tpu_raiden_*` collectors."""
+    """OffloadPromMetrics extended with `tpu_raiden_*` and opt-in recall histograms."""
 
     def __init__(
         self,
@@ -124,16 +168,73 @@ class TPURaidenOffloadingPromMetrics(OffloadPromMetrics):
             per_engine_labelvalues=self.per_engine_labelvalues,
             backends=dist_utils.get_raiden_telemetry_backends(vllm_config),
         )
+        self._histogram_recall_load_seconds: Any = None
+        self._histogram_recall_blocked_seconds: Any = None
+        if tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY:
+            recall_labels = list(labelnames) + ["tier", "outcome"]
+            self._histogram_recall_load_seconds = self._histogram_cls(
+                name=RECALL_LOAD_HISTOGRAM_NAME,
+                documentation=(
+                    "Step-polled wall-clock duration of a KV cache offload "
+                    "recall load from submit_load_job() to poll_finished_jobs(), "
+                    "in seconds (one sample per completed recall load)."
+                ),
+                buckets=list(RECALL_WAIT_BUCKETS_SECONDS),
+                labelnames=recall_labels,
+            )
+            self._histogram_recall_blocked_seconds = self._histogram_cls(
+                name=RECALL_BLOCKED_HISTOGRAM_NAME,
+                documentation=(
+                    "Wall-clock duration a request spent blocked on an async "
+                    "KV cache offload recall from admission (including "
+                    "deferred-load wait and worker echo) until next scheduled, "
+                    "in seconds (one sample per recall cycle)."
+                ),
+                buckets=list(RECALL_WAIT_BUCKETS_SECONDS),
+                labelnames=recall_labels,
+            )
 
     @property
     def dynamic_metrics(self) -> dict[str, tuple[str, Any, list[str]]]:
         return self._raiden_metrics.dynamic_metrics
+
+    def _observe_recall_histogram(
+        self,
+        histogram: Any,
+        samples: Any,
+        base_labels: list[object],
+    ) -> None:
+        if (
+            histogram is None
+            or not isinstance(samples, Sequence)
+            or isinstance(samples, (str, bytes))
+        ):
+            return
+        for entry in samples:
+            if len(entry) != 3:
+                continue
+            tier, outcome, duration_s = entry
+            histogram.labels(*(list(base_labels) + [str(tier), str(outcome)])).observe(
+                float(duration_s)
+            )
 
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0) -> None:
         super().observe(transfer_stats_data, engine_idx=engine_idx)
         raiden_samples = transfer_stats_data.get(_RAIDEN_SAMPLES_KEY)
         if isinstance(raiden_samples, Mapping) and raiden_samples:
             self._raiden_metrics.observe(raiden_samples, engine_idx=engine_idx)
+        base_labels = self.per_engine_labelvalues.get(engine_idx)
+        if base_labels is not None:
+            self._observe_recall_histogram(
+                self._histogram_recall_load_seconds,
+                transfer_stats_data.get(_RECALL_LOAD_SAMPLES_KEY),
+                base_labels,
+            )
+            self._observe_recall_histogram(
+                self._histogram_recall_blocked_seconds,
+                transfer_stats_data.get(_RECALL_BLOCKED_SAMPLES_KEY),
+                base_labels,
+            )
 
 
 # Tier of each sub-block of one `OffloadKey`, as `(source, count)` runs of
