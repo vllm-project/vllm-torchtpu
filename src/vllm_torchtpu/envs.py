@@ -275,6 +275,7 @@ if TYPE_CHECKING:
     TPU_MLA_TC_KV_WRITER: bool = False
     TPU_MLA_DECODE_PROLOGUE: bool = False
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
+    TPU_PREFILL_UV_QUANT_OPROJ: bool = False
     TPU_MLA_ABSORB_FULL_Q: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS: int = 32
@@ -1299,6 +1300,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # separate q rope; same bits). With TPU_PREFILL_FUSED_QB_ABSORB, layers
     # whose q_b runs standalone take q_b into that kernel too.
     "TPU_MLA_ABSORB_Q_FROM_HEAD": env_bool("TPU_MLA_ABSORB_Q_FROM_HEAD", default=False),
+    # Prefill buckets of an MLA layer whose o_proj is a per-channel FP8 linear
+    # with no all-reduce (TP 1): W_UV and o_proj's activation quant run in one
+    # Pallas kernel on the attention output as it lies (`fused_project_uv_quant`,
+    # no head-major copy, no bf16 [T, H * V] in HBM) and o_proj in another
+    # (`prequantized_matmul_pallas`). Same bits as the bmm + o_proj it replaces.
+    "TPU_PREFILL_UV_QUANT_OPROJ": env_bool("TPU_PREFILL_UV_QUANT_OPROJ", default=False),
     # With TPU_MLA_DECODE_PROLOGUE, backbone buckets the Pallas absorb_q takes
     # (T >= absorb_q.MIN_TOKENS): the MLA wrapper also keeps q as the q_b
     # output [T, H * 256] (k_pe ropes with itself as the dead query, the dead

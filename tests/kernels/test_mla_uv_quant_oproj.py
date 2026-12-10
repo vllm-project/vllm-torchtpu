@@ -1,0 +1,204 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_PREFILL_UV_QUANT_OPROJ's kernels vs the bmm + o_proj they replace:
+`fused_project_uv_quant` (W_UV and o_proj's activation quant) and
+`prequantized_matmul_pallas` (o_proj)."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.mla.project_uv import (
+    UV_QUANT_TOKEN_BLOCK,
+    can_use_fused_project_uv_quant,
+    fused_project_uv_quant,
+)
+from vllm_torchtpu.kernels.quantized_matmul.fp8_prequant import (
+    _blocks,
+    can_use_prequantized_matmul_pallas,
+    prequantized_matmul_pallas,
+)
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    quantize_tensor,
+    xla_quantized_matmul,
+)
+
+F8 = jnp.float8_e4m3fn
+
+
+def _inputs(tokens, heads=64, latent=512, v=256, n=6144, seed=0):
+    """The attention output with per-row magnitudes spread over e^-3..e^3 and
+    one all-zero row (scale 0 -> 1), W_UV, and o_proj's fp8 weight and scale."""
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(seed), 5)
+    rows = jnp.exp(jax.random.uniform(k2, (tokens, 1, 1), minval=-3, maxval=3))
+    attn = (jax.random.normal(k1, (tokens, heads, latent)) * rows).at[5].set(0)
+    w_uv = jax.random.normal(k3, (heads, latent, v)) * 0.04
+    w_o = jnp.clip(jax.random.normal(k4, (heads * v, n)) * 64, -440, 440).astype(F8)
+    w_s = jax.random.uniform(k5, (n,), minval=1e-4, maxval=1e-3)
+    return attn.astype(jnp.bfloat16), w_uv.astype(jnp.bfloat16), w_o, w_s
+
+
+def _bmm_rows(attn, w_uv):
+    """The call site's projection: head-major bmm, back to token-major rows."""
+    out = jnp.matmul(jnp.swapaxes(attn, 0, 1), w_uv)
+    return jnp.swapaxes(out, 0, 1).reshape(attn.shape[0], -1)
+
+
+def _bits(x: jax.Array) -> np.ndarray:
+    return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint8))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
+def test_uv_quant_oproj_matches_bmm_and_o_proj_bit_for_bit(tokens):
+    """Both kernels together equal `xla_quantized_matmul(bmm rows)`, the
+    o_proj the bucket ran before, bit for bit, at every prefill bucket."""
+    attn, w_uv, w_o, w_s = _inputs(tokens)
+
+    @jax.jit
+    def both(attn, w_uv, w_o, w_s):
+        want = xla_quantized_matmul(_bmm_rows(attn, w_uv), w_o, w_s)
+        x_q, x_scale = fused_project_uv_quant(attn, w_uv, w_o.dtype)
+        got = prequantized_matmul_pallas(x_q, x_scale, w_o, w_s, attn.dtype)
+        # Keep XLA from fusing either side into the other's consumer.
+        return jax.lax.optimization_barrier((got, want))
+
+    got, want = both(attn, w_uv, w_o, w_s)
+    np.testing.assert_array_equal(
+        np.asarray(got, np.float32), np.asarray(want, np.float32)
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [128, 512, 4096])
+def test_uv_quant_matches_quantize_tensor_of_bmm(tokens):
+    """x_q and x_scale equal `quantize_tensor` of the bmm rows, bit for bit."""
+    attn, w_uv, w_o, _ = _inputs(tokens)
+    x_q, x_scale = jax.jit(fused_project_uv_quant, static_argnums=2)(
+        attn, w_uv, w_o.dtype
+    )
+    want_q, want_scale = jax.jit(lambda a, w: quantize_tensor(_bmm_rows(a, w), F8))(
+        attn, w_uv
+    )
+    np.testing.assert_array_equal(_bits(x_q), _bits(want_q))
+    np.testing.assert_array_equal(np.asarray(x_scale), np.asarray(want_scale))
+
+
+@pytest.mark.tpu_test
+def test_bit_for_bit_check_catches_a_one_ulp_scale():
+    """Positive control: the comparison above fails on a scale off by one ulp in
+    a single row."""
+    attn, w_uv, w_o, w_s = _inputs(512)
+    x_q, x_scale = fused_project_uv_quant(attn, w_uv, w_o.dtype)
+    bumped = x_scale.at[7].set(jnp.nextafter(x_scale[7], jnp.inf))
+    got = prequantized_matmul_pallas(x_q, bumped, w_o, w_s, attn.dtype)
+    want = xla_quantized_matmul(_bmm_rows(attn, w_uv), w_o, w_s)
+    assert not np.array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
+def _on_host(monkeypatch):
+    """Run the kernels in interpret mode on the host, sized for tpu7x."""
+    pallas_call = pl.pallas_call
+
+    def interpreted(*args, **kwargs):
+        kwargs["interpret"] = pltpu.InterpretParams()
+        return pallas_call(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "pallas_call", interpreted)
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+
+
+def test_uv_quant_on_host(monkeypatch):
+    """Interpret mode, f32 (the host's dot takes no bf16 x bf16 = f32): the rows
+    are the per-head matmul and the quant is `quantize_tensor`'s, including the
+    zero row's scale of 1."""
+    _on_host(monkeypatch)
+    attn, w_uv, w_o, _ = _inputs(2 * UV_QUANT_TOKEN_BLOCK, heads=16, latent=128, v=128)
+    attn, w_uv = attn.astype(jnp.float32), w_uv.astype(jnp.float32)
+    x_q, x_scale = fused_project_uv_quant(attn, w_uv, F8)
+    rows = jnp.einsum(
+        "thl,hlv->thv", attn, w_uv, precision=jax.lax.Precision.HIGHEST
+    ).reshape(attn.shape[0], -1)
+    want_q, want_scale = quantize_tensor(rows, F8)
+    assert x_q.shape == want_q.shape and x_q.dtype == F8
+    assert float(x_scale[5, 0]) == 1.0
+    np.testing.assert_allclose(np.asarray(x_scale), np.asarray(want_scale), rtol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(x_q, np.float32), np.asarray(want_q, np.float32), rtol=0.07, atol=0
+    )
+
+
+def test_prequantized_matmul_on_host(monkeypatch):
+    """Interpret mode: ``(x_q @ w_q) * x_scale * w_scale`` over several row and
+    column blocks."""
+    _on_host(monkeypatch)
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(1), 4)
+    m, k, n = 1024, 256, 1536
+    x_q = jnp.clip(jax.random.normal(k1, (m, k)) * 32, -440, 440).astype(F8)
+    w_q = jnp.clip(jax.random.normal(k2, (k, n)) * 32, -440, 440).astype(F8)
+    x_s = jax.random.uniform(k3, (m, 1), minval=1e-3, maxval=1e-2)
+    w_s = jax.random.uniform(k4, (n,), minval=1e-3, maxval=1e-2)
+    got = prequantized_matmul_pallas(x_q, x_s, w_q, w_s, jnp.float32)
+    want = (
+        np.asarray(x_q, np.float64) @ np.asarray(w_q, np.float64)
+    ) * np.asarray(x_s) * np.asarray(w_s)[None]
+    np.testing.assert_allclose(np.asarray(got), want, rtol=1e-5, atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("shape", "ok"),
+    [
+        ((4096, 64, 512, 256), True),
+        ((512, 64, 512, 256), True),
+        ((64, 64, 512, 256), False),  # under one token block
+        ((300, 64, 512, 256), False),  # not whole blocks
+        ((4096, 60, 512, 256), False),  # not whole 8-head groups
+        ((4096, 64, 576, 256), False),  # latent not lane-aligned
+    ],
+)
+def test_uv_quant_gate(shape, ok):
+    assert can_use_fused_project_uv_quant(*shape) is ok
+
+
+def test_uv_quant_refuses_what_vmem_cannot_hold(monkeypatch):
+    """128 heads x 512 x 256 (W_UV alone 32 MiB) does not fit beside the
+    blocks: a clear error, not a Mosaic one."""
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    attn = jax.ShapeDtypeStruct((512, 128, 512), jnp.bfloat16)
+    w_uv = jax.ShapeDtypeStruct((128, 512, 256), jnp.bfloat16)
+    with pytest.raises(ValueError, match="VMEM"):
+        jax.eval_shape(lambda a, w: fused_project_uv_quant(a, w, F8), attn, w_uv)
+
+
+def test_prequantized_matmul_blocks():
+    """o_proj at 64 x 256 heads into 6144 takes the measured 512 x 768 blocks;
+    a bucket of 128 rows takes 128-row blocks; a weight no block fits refuses."""
+    vmem = 56 * 1024 * 1024
+    assert _blocks(4096, 16384, 6144, 1, vmem) == (512, 768)
+    assert _blocks(128, 16384, 6144, 1, vmem) == (128, 768)
+    assert can_use_prequantized_matmul_pallas(4096, 16384, 6144)
+    assert not can_use_prequantized_matmul_pallas(4100, 16384, 6144)
+    with pytest.raises(ValueError, match="fits"):
+        _blocks(4096, 1 << 20, 6144, 1, vmem)

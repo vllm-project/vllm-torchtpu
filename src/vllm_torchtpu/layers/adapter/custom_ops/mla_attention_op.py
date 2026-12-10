@@ -82,7 +82,15 @@ from vllm_torchtpu.kernels.mla.absorb_q import (
 )
 from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
+from vllm_torchtpu.kernels.mla.project_uv import (
+    can_use_fused_project_uv_quant,
+    fused_project_uv_quant,
+)
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
+from vllm_torchtpu.kernels.quantized_matmul.fp8_prequant import (
+    can_use_prequantized_matmul_pallas,
+    prequantized_matmul_pallas,
+)
 from vllm_torchtpu.layers.adapter import dcp_token_split, small_all_reduce_op
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
@@ -335,6 +343,57 @@ def _fake_absorb_q_rope(
 # q_pe rope in one read of the q_b output.
 _ABSORB_Q_ROPE_OP = pallas.jax_op("pallas::mla_absorb_q_rope", absorb_q_rope)
 _ABSORB_Q_ROPE_OP.register_fake(_fake_absorb_q_rope)
+
+
+def _uv_quant_oproj_jax(
+    latent: jax.Array, w_uv: jax.Array, w_o: jax.Array, s_o: jax.Array
+) -> jax.Array:
+    """`o_proj(bmm(latent, W_UV))` for TPU_PREFILL_UV_QUANT_OPROJ: latent
+    `[T, H, kv_lora_rank]`, W_UV `[H, kv_lora_rank, v_head_dim]` (bf16), o_proj's
+    per-channel fp8 weight `[H * v_head_dim, N]` and scale `[N]`."""
+    x_q, x_scale = fused_project_uv_quant(latent, w_uv, w_o.dtype)
+    return prequantized_matmul_pallas(x_q, x_scale, w_o, s_o, latent.dtype)
+
+
+def _fake_uv_quant_oproj(
+    latent: torch.Tensor, w_uv: torch.Tensor, w_o: torch.Tensor, s_o: torch.Tensor
+) -> torch.Tensor:
+    del w_uv, s_o
+    return latent.new_empty((latent.shape[0], w_o.shape[1]))
+
+
+# TPU_PREFILL_UV_QUANT_OPROJ's smallest bucket.
+UV_QUANT_MIN_TOKENS = 512
+_UV_QUANT_OPROJ_OP = pallas.jax_op("pallas::mla_uv_quant_oproj", _uv_quant_oproj_jax)
+_UV_QUANT_OPROJ_OP.register_fake(_fake_uv_quant_oproj)
+
+
+def _uv_quant_oproj_fits(tokens: int, attn_layer, o_proj) -> bool:
+    """Whether a bucket of `tokens` takes TPU_PREFILL_UV_QUANT_OPROJ: a backbone
+    prefill bucket (from UV_QUANT_MIN_TOKENS), a bf16 W_UV without a scale, an
+    o_proj that is `xla_quantized_matmul` with no all-reduce after it (TP 1),
+    and shapes both kernels serve. Static at trace time, so the attention op is
+    told before it runs to return the latent."""
+    w_uv = getattr(attn_layer, "W_UV", None)
+    if (
+        vllm_compilation_backends.model_tag != "backbone"
+        or tokens <= envs.bucket_gate_edge(UV_QUANT_MIN_TOKENS)
+        or w_uv is None
+        or w_uv.dim() != 3
+        or w_uv.dtype != torch.bfloat16
+        or getattr(attn_layer, "W_UV_scale", None) is not None
+        or getattr(o_proj, "tp_size", 1) != 1
+        or not is_xla_fp8_projection(o_proj)
+    ):
+        return False
+    heads, latent_dim, v_head_dim = w_uv.shape
+    k, n = o_proj.weight.shape
+    return (
+        k == heads * v_head_dim
+        and can_use_fused_project_uv_quant(tokens, heads, latent_dim, v_head_dim)
+        and can_use_prequantized_matmul_pallas(tokens, k, n)
+    )
+
 
 _DECODE_QB_PAIRS_OPS: dict[tuple[Any, ...], Any] = {}
 
@@ -4675,6 +4734,22 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 q.shape[0], self.mla_attn, self.o_proj
             )
         )
+        # TPU_PREFILL_UV_QUANT_OPROJ: W_UV, the o_proj input quant and o_proj
+        # on the latent the attention op returns (prefill buckets, TP 1).
+        uv_quant_oproj = (
+            envs.TPU_PREFILL_UV_QUANT_OPROJ
+            and not uv_in_oproj
+            and q_dcp_replicated is None
+            and token_split is None
+            and prefill_group is None
+            and not lane_token_split
+            and output_gate is None
+            and getattr(self, "g_proj", None) is None
+            and getattr(self.mla_attn, "W_O_dcp_qrep", None) is None
+            and not self._uv_before_merge(q.shape[0], q_dcp_replicated, topk_indices)
+            and q.device.type == "tpu"
+            and _uv_quant_oproj_fits(q.shape[0], self.mla_attn, self.o_proj)
+        )
         attn_out = self.mla_attn(
             (q_nope, q_pe),
             kv_c_normed,
@@ -4684,7 +4759,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q_dcp_replicated=q_dcp_replicated,
             ql_nope_absorbed=ql_nope_absorbed,
             token_split=lane_token_split,
-            skip_uv=uv_in_oproj,
+            skip_uv=uv_in_oproj or uv_quant_oproj,
         )
         if getattr(self, "token_split", False) and isinstance(attn_out, torch.Tensor):
             # Each branch also lifts the other's q projection, through the
@@ -4701,6 +4776,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         ):
             return small_all_reduce_op.uv_row_parallel(
                 attn_out, self.mla_attn, self.o_proj
+            )
+        if (
+            uv_quant_oproj
+            and isinstance(attn_out, torch.Tensor)
+            and attn_out.shape[-1] == self.num_heads * self.kv_lora_rank
+        ):
+            return _UV_QUANT_OPROJ_OP(
+                attn_out.view(-1, self.num_heads, self.kv_lora_rank),
+                self.mla_attn.W_UV,
+                self.o_proj.weight,
+                self.o_proj.weight_scale,
             )
 
         if output_gate is not None:
