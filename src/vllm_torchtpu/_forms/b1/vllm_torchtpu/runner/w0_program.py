@@ -413,6 +413,70 @@ def torch_dtype(name: str) -> torch.dtype:
     return TORCH_DTYPES[name]
 
 
+def output_slots(binding: Any, want: Sequence[str], out_avals=None) -> tuple:
+    """The call's outputs (``want``, in call order) at each rank's shape: the
+    rows and the sink at the binding's, the serving counters at the stored
+    module's (``out_avals``, the sidecar's global shapes, dim 0 over the TP
+    ranks; a step under 128 rows a rank returns ex.fin at 128 rows a rank).
+    The step model is traced at these shapes (the program op's fake), so a
+    counter at another shape than the module's is read as a reshaped view of
+    its words. A row output unlike the module's is refused, naming it; the
+    sink may hold fewer rows than the binding's (its readers take the step's
+    first rows)."""
+    roles = {**ROW_OUTPUTS, **COUNTER_OUTPUTS}
+    unknown = [n for n in want if n not in roles]
+    if not set(ROW_OUTPUTS) <= set(want) or unknown:
+        raise W0ProgramError(
+            f"the call returns {list(want)}: needs {sorted(ROW_OUTPUTS)}, binds "
+            f"also {sorted(COUNTER_OUTPUTS)}, not {unknown}"
+        )
+    b = binding
+    shapes = {
+        "out.streams": ((b.rows, b.hc * b.hidden), torch.bfloat16),
+        "out.mixed": ((b.rows, b.hidden), torch.bfloat16),
+        "qsa.sink": ((b.sink_rows, b.sink_width), torch.int32),
+        # ex.fin: row r lane 0 is 1 where the experts' finite select took a
+        # non-finite value out of live row r, and the lane FIN_LIVE_KEY
+        # names carries the live rows; ex.meta: row 0 lanes 0-2 the most
+        # entries, the most sorted rows a layer took, the over-cap OR.
+        "ex.fin": ((b.rows, 128), torch.int32),
+        "ex.meta": ((8, 128), torch.int32),
+        # ex.ent: a program from the token ids, the entry flags apart from
+        # ex.fin (counter_caps fin_entry names its lane).
+        "ex.ent": ((b.rows, 128), torch.int32),
+    }
+    if out_avals is not None:
+        if len(out_avals) != len(want):
+            raise W0ProgramError(
+                f"the stored module returns {len(out_avals)} outputs, the call "
+                f"form names {len(want)} ({list(want)})"
+            )
+        for n, (shape, dtype) in zip(want, out_avals):
+            shape = tuple(int(d) for d in shape)
+            if not shape or shape[0] % b.tp:
+                raise W0ProgramError(
+                    f"the stored module's {n} {list(shape)} does not split over "
+                    f"{b.tp} ranks on dim 0"
+                )
+            got = (shape[0] // b.tp, *shape[1:])
+            want_shape = tuple(shapes[n][0])
+            if n in COUNTER_OUTPUTS:
+                shapes[n] = (got, shapes[n][1])
+            elif n == "qsa.sink" and got[1:] == want_shape[1:] and got[0] <= want_shape[0]:
+                pass
+            elif got != want_shape:
+                raise W0ProgramError(
+                    f"the stored module returns {n} at {list(got)} a rank, the "
+                    f"binding lays {list(shapes[n][0])}"
+                )
+            if torch_dtype(str(dtype)) != shapes[n][1]:
+                raise W0ProgramError(
+                    f"the stored module returns {n} as {dtype}, the engine reads "
+                    f"{shapes[n][1]}"
+                )
+    return tuple(wi.OutputSlot(n, shapes[n][0], shapes[n][1], roles[n]) for n in want)
+
+
 def to_torch(a: Any, device: Any) -> torch.Tensor:
     """A host array (numpy or jax; bf16 and e4m3 as ml_dtypes) as a fresh
     device tensor: uploaded, then made by a device op, so its buffer's
@@ -627,30 +691,10 @@ class StepServeProgram:
         operands = [
             self._slot(binding, arg, role, names) for arg, role, names in self.form
         ]
-        roles = {**ROW_OUTPUTS, **COUNTER_OUTPUTS}
-        unknown = [n for n in want if n not in roles]
-        if not set(ROW_OUTPUTS) <= set(want) or unknown:
-            raise W0ProgramError(
-                f"the call returns {want}: needs {sorted(ROW_OUTPUTS)}, binds also "
-                f"{sorted(COUNTER_OUTPUTS)}, not {unknown}"
-            )
-        b = binding
-        shapes = {
-            "out.streams": ((b.rows, b.hc * b.hidden), torch.bfloat16),
-            "out.mixed": ((b.rows, b.hidden), torch.bfloat16),
-            "qsa.sink": ((b.sink_rows, b.sink_width), torch.int32),
-            # ex.fin: row r lane 0 is 1 where the experts' finite select took a
-            # non-finite value out of live row r, and the lane FIN_LIVE_KEY
-            # names carries the live rows; ex.meta: row 0 lanes 0-2 the most
-            # entries, the most sorted rows a layer took, the over-cap OR.
-            "ex.fin": ((b.rows, 128), torch.int32),
-            "ex.meta": ((8, 128), torch.int32),
-            # ex.ent: a program from the token ids, the entry flags apart from
-            # ex.fin (counter_caps fin_entry names its lane).
-            "ex.ent": ((b.rows, 128), torch.int32),
-        }
-        outputs = tuple(
-            wi.OutputSlot(n, shapes[n][0], shapes[n][1], roles[n]) for n in want
+        outputs = output_slots(
+            binding,
+            want,
+            None if self.side is None else self.side.get("out_avals"),
         )
         g = fill.get("gdn")
         gdn_fill = None
@@ -673,7 +717,7 @@ class StepServeProgram:
             # ex.ent's form (cmp-flashtok, agreed 12-09): every lane of row r
             # 1 where row r's layer-1 entry streams are non-finite; lane 0 read.
             self.fin_entry, entry_out = 0, "ex.ent"
-        self.entry_role = roles.get(entry_out, "rowfinite")
+        self.entry_role = {**ROW_OUTPUTS, **COUNTER_OUTPUTS}.get(entry_out, "rowfinite")
         if self.fin_entry is not None and entry_out not in want:
             raise W0ProgramError(
                 f"the sidecar's fin_entry names {entry_out}, which the call does not "

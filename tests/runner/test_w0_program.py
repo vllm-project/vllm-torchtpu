@@ -688,6 +688,8 @@ def test_stored_ex_fin_needs_its_liveness_form(tmp_path, monkeypatch):
     with open(side) as fh:
         d = json.load(fh)
     d["outputs"] = [*d["outputs"], "ex.fin", "ex.meta"]
+    rows = d["out_avals"][0][0][0]
+    d["out_avals"] = [*d["out_avals"], [[rows, 128], "int32"], [[64, 128], "int32"]]
     with open(side, "w") as fh:
         json.dump(d, fh)
     with pytest.raises(wp.W0ProgramError, match="states no fin_live form"):
