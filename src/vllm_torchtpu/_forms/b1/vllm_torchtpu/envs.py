@@ -492,6 +492,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PP_LAST_ASYNC_OUTPUT: bool = False
     VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER: bool = False
     VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION: bool = False
+    VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S: float = 60.0
     VLLM_TPU_LOG_POST_WARMUP_COMPILES: bool = False
     VLLM_TPU_WARMUP_HOST_RELEASE: bool = False
     VLLM_TPU_WARMUP_DROP_FILES: str = ""
@@ -714,6 +715,19 @@ def env_float(env_name: str, default: float) -> Callable[[], float]:
             ) from exc
 
     return _get_float_env
+
+
+def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
+    """Float knob that must not be negative (rejected, as env_nonnegative_int does)."""
+    parse_float = env_float(env_name, default)
+
+    def _get_nonnegative_float_env() -> float:
+        value = parse_float()
+        if value < 0:
+            raise ValueError(f"Invalid value '{value}' for {env_name}: must be >= 0.")
+        return value
+
+    return _get_nonnegative_float_env
 
 
 def env_str(env_name: str, default: str) -> Callable[[], str]:
@@ -3514,6 +3528,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (distributed/kv_transfer/stage3_send_park.py). Host only; default off.
     "VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION": env_bool(
         "VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION", default=False
+    ),
+    # Stage-3 consumer workers under QWEN4_EXP_PD_LOCAL_ADMISSION
+    # (distributed/kv_transfer/tpu_connector.py): how long a rank keeps a native
+    # receive terminal whose source request ID it has not bound yet (its own
+    # submit pass for that load has not run), replaying it once the binding
+    # exists; past that the terminal is dropped. 0 drops such a terminal at
+    # once. Host-only.
+    "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S": env_nonnegative_float(
+        "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S", 60.0
     ),
     # Async spec decode: derive the draft seed (token, position, rejected
     # count) from the rejection-sampler output in one compiled program per
