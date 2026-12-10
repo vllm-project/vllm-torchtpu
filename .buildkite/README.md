@@ -57,9 +57,20 @@ include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
-builds, the CPU checks and the test wheels) passes. Retrying a
-failed stage-0 step in Buildkite releases the `wait` once the retry passes and
-runs the uploader step. The `oncall-fix` label raises job and Kueue workload
+builds, the CPU checks and the test wheels) passes.
+
+A PR build (a push, `/ci run` or `/ci precheck`) stops early: as soon as one
+step fails, Buildkite cancels its other steps, running or still waiting
+(`cancel_on_build_failing`), and each unit-test shard stops at its first
+failing test (`pytest -x`). So it shows the first failure, not all of them. A
+PR build that runs the nightly suite (`run-full-ci`) or names `tpu-all` or
+`tpu-v6e`, and every other kind of build, runs every test. Retrying a failed
+stage-0 step in Buildkite releases the `wait` once the retry passes and runs
+the uploader step. On a PR build that is not enough: the failure also
+cancelled the other steps, and the `wait` does not run past a cancelled step.
+Rebuild it instead (push again, or **Rebuild** in Buildkite).
+
+The `oncall-fix` label raises job and Kueue workload
 priority without changing the suite. A `NIGHTLY=1` build on `main` runs at the
 pre-merge job priority and in the fleet's `nightly` Kueue class, so its steps
 queue level with pull requests, in order of age. The torch-tpu and tpu-sync
@@ -69,8 +80,15 @@ priority.
 `pipeline_build_wheels.yml` builds the `vllm-torchtpu-core` and `vllm-torchtpu`
 wheels (and the `vllm-torchtpu` sdist) from the build's commit with the
 release's scripts, on the `cpu_64_core` agents that build the CI image, and
-checks that they resolve together from PyPI (`release/check_wheels.sh`). vLLM
-is built at the ref the CI image is built from: the `pyproject.toml` pin,
+checks that the two wheels resolve together (`release/check_wheels.sh`). Its
+last step (`release/smoke_test_wheels.sh`) then installs them into a new venv
+in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
+completes; the pod runs the CI image, so the step waits for the image build.
+Both steps take the wheels from the build's artifacts. The smoke test is the
+one TPU step of stage 0, kept in this lane so the wheel steps stay one chain.
+It runs only on a build that runs TPU lanes, so `pr+cpu-only` builds still use
+no TPU.
+vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane
 runs beside the image build in every suite but `perf`. No step of another lane
@@ -191,15 +209,27 @@ has how to cut a release. Its nightly step runs
 `scripts/publish_nightly_images.sh` on `main`, pushing the `ci`, `dev` and
 `prod` images to GAR as `nightly-YYYYMMDD` and `latest`, and the `dev` image to
 Docker Hub ([`vllm/vllm-torchtpu`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags))
-as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A `soft_fail` follow-up
-step (`scripts/publish_nightly_experimental_gar.sh`) layers the experimental
-`rvllm` binary onto the nightly `dev` image and pushes
+as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A `soft_fail`
+follow-up step (`scripts/publish_nightly_experimental_gar.sh`) layers the
+experimental `rvllm` binary onto the nightly `dev` image and pushes
 `vllm-torchtpu-dev-experimental` to GAR only (`nightly-YYYYMMDD` and `latest`).
 A release publishes the
 `prod` image as `vX.Y.Z`, and `latest` if the approver chooses (see
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
 the new pipeline's schedule takes over.
+
+Each nightly and release image carries the commit it was built from in the
+`org.opencontainers.image.revision` label, which maps a tag that names no
+commit, such as a GAR `nightly-YYYYMMDD`, to one. An image built before the
+label was added has none: that covers tags pushed earlier, and releases from
+branches cut earlier, since a release branch runs the tooling it was cut with.
+Read the label without pulling the image (an image without it prints nothing):
+
+```bash
+docker buildx imagetools inspect <image>:<tag> \
+  --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
+```
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or

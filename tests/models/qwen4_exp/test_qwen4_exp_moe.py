@@ -1,0 +1,642 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU unit tests and TPU kernel-vs-reference tests for Qwen4Exp MoE."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+import jax
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+    ZeroExpertRouter,
+)
+from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
+from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
+
+from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
+from vllm_torchtpu.models.qwen4_exp.layers import moe as moe_layer
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+class _StubUnquantMethod(UnquantizedFusedMoEMethod):
+    def __init__(self) -> None:
+        pass
+
+
+class _StubFp8Method(Fp8MoEMethod):
+    def __init__(self) -> None:
+        pass
+
+
+class _StubUnsupportedMethod:
+    pass
+
+
+class _FakeGate(nn.Module):
+    def __init__(self, logits: torch.Tensor) -> None:
+        super().__init__()
+        self._logits = logits
+
+    def forward(self, _x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return self._logits, None
+
+
+class _FakeSharedExpert(nn.Module):
+    def __init__(self, output: torch.Tensor, **kwargs: object) -> None:
+        super().__init__()
+        self._output = output
+        self.kwargs = kwargs
+
+    def forward(self, _x: torch.Tensor) -> torch.Tensor:
+        return self._output
+
+
+def _torch_softmax_topk(
+    router_logits: torch.Tensor,
+    *,
+    k: int,
+    renormalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Plain-torch `softmax_topk`, so stubbed blocks route without the jax_op."""
+    scores = router_logits.float().softmax(dim=-1)
+    weights, ids = torch.topk(scores, k=k, dim=-1)
+    if renormalize:
+        weights = weights / torch.clamp(weights.sum(dim=-1, keepdim=True), min=1e-20)
+    return weights, ids.to(torch.int32)
+
+
+def _make_stub_block(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hidden_size: int = 16,
+    hidden_dim: int | None = None,
+    num_experts: int = 8,
+    topk: int = 2,
+    tp_size: int = 1,
+    ep_size: int = 1,
+    ep_rank: int = 0,
+    dp_size: int = 1,
+    pcp_size: int = 1,
+    use_ep: bool = False,
+    has_bias: bool = False,
+    quant_method: object | None = None,
+    sequence_parallel: bool = False,
+    is_sequence_parallel: bool = False,
+    replicate_shared_expert: bool = False,
+    shared_expert: nn.Module | None = None,
+    has_shared_expert: bool = True,
+    do_naive_dispatch_combine: bool = False,
+    skip_final_all_reduce: bool = False,
+    scoring_func: str = "softmax",
+    e_score_correction_bias: torch.Tensor | None = None,
+    routed_scaling_factor: float = 1.0,
+    custom_routing_function: object | None = None,
+    expert_placement_strategy: str = "linear",
+    router: object | None = None,
+    routed_input_transform: object | None = None,
+    routed_output_transform: object | None = None,
+    renormalize: bool = True,
+    capture_fn: Callable[[torch.Tensor], None] | None = None,
+    expert_map: torch.Tensor | None = None,
+    mesh_size: int | None = None,
+    moe_fn: Callable[..., torch.Tensor] | None = None,
+    moe_output_complete: bool = True,
+    gate_logits: torch.Tensor | None = None,
+) -> tuple[moe_layer.Qwen4ExpSparseMoeBlock, list[dict[str, object]]]:
+    """Constructs Qwen4ExpSparseMoeBlock with stubbed parent init and bridge."""
+    resolved_quant = _StubUnquantMethod() if quant_method is None else quant_method
+    resolved_shared = (
+        None
+        if not has_shared_expert
+        else (
+            shared_expert
+            if shared_expert is not None
+            else _FakeSharedExpert(torch.ones(3, hidden_size))
+        )
+    )
+    resolved_logits = (
+        gate_logits if gate_logits is not None else torch.randn(3, num_experts)
+    )
+
+    def _fake_parent_init(
+        self: moe_layer.Qwen4ExpSparseMoeBlock,
+        _vllm_config: object,
+        prefix: str = "",
+    ) -> None:
+        del prefix
+        nn.Module.__init__(self)
+        self.tp_size = tp_size
+        self.ep_size = ep_size
+        self.is_sequence_parallel = is_sequence_parallel
+        self.replicate_shared_expert = replicate_shared_expert
+        self.shared_expert_gate = nn.Linear(hidden_size, 1, bias=False)
+        self.shared_expert = resolved_shared
+        self.gate = _FakeGate(resolved_logits)
+        moe_cfg = SimpleNamespace(
+            hidden_dim=hidden_size if hidden_dim is None else hidden_dim,
+            dp_size=dp_size,
+            pcp_size=pcp_size,
+            tp_size=tp_size,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            use_ep=use_ep,
+            has_bias=has_bias,
+            skip_final_all_reduce=skip_final_all_reduce,
+            experts_per_token=topk,
+        )
+        local_experts = num_experts // ep_size if use_ep else num_experts
+        routed = SimpleNamespace(
+            quant_method=resolved_quant,
+            global_num_experts=num_experts,
+            expert_map=expert_map,
+            scoring_func=scoring_func,
+            e_score_correction_bias=e_score_correction_bias,
+            routed_scaling_factor=routed_scaling_factor,
+            custom_routing_function=custom_routing_function,
+            expert_placement_strategy=expert_placement_strategy,
+            renormalize=renormalize,
+            capture_fn=capture_fn,
+            moe_config=moe_cfg,
+            w13_weight=torch.zeros(local_experts, hidden_size, 32),
+            w2_weight=torch.zeros(local_experts, 16, hidden_size),
+            w13_weight_scale_inv=torch.ones(local_experts, 1, 1, 32),
+            w2_weight_scale_inv=torch.ones(local_experts, 1, 1, hidden_size),
+        )
+        self.experts = SimpleNamespace(
+            routed_experts=routed,
+            moe_config=moe_cfg,
+            router=router if router is not None else object(),
+            routed_input_transform=routed_input_transform,
+            routed_output_transform=routed_output_transform,
+            do_naive_dispatch_combine=do_naive_dispatch_combine,
+            _shared_experts=resolved_shared,
+        )
+
+    monkeypatch.setattr(Qwen3NextSparseMoeBlock, "__init__", _fake_parent_init)
+    monkeypatch.setattr(
+        moe_layer,
+        "Qwen3NextMLP",
+        lambda **kwargs: _FakeSharedExpert(torch.ones(3, hidden_size), **kwargs),
+    )
+
+    build_calls: list[dict[str, object]] = []
+    expected_mesh_size = (
+        mesh_size if mesh_size is not None else (ep_size if use_ep else tp_size)
+    )
+
+    def _fake_build_mesh(axis_name: str) -> SimpleNamespace:
+        return SimpleNamespace(axis_names=(axis_name,), size=expected_mesh_size)
+
+    def _fake_build_moe(**kwargs: object) -> tuple[Callable[..., torch.Tensor], bool]:
+        build_calls.append(kwargs)
+        fn = (
+            moe_fn
+            if moe_fn is not None
+            else (lambda *, hidden_states, **_kw: torch.zeros_like(hidden_states))
+        )
+        return fn, moe_output_complete
+
+    monkeypatch.setattr(moe_layer, "build_mesh", _fake_build_mesh)
+    monkeypatch.setattr(moe_layer, "build_moe", _fake_build_moe)
+    monkeypatch.setattr(moe_layer, "softmax_topk", _torch_softmax_topk)
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                hidden_size=hidden_size,
+                shared_expert_intermediate_size=16,
+                hidden_act="silu",
+            )
+        ),
+        quant_config=None,
+    )
+    block = moe_layer.Qwen4ExpSparseMoeBlock(
+        vllm_config,
+        prefix="model.layers.0.mlp",
+        sequence_parallel=sequence_parallel,
+    )
+    return block, build_calls
+
+
+# ---------------------------------------------------------------------------
+# CPU unit tests
+# ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_scale_shapes_validation() -> None:
+    assert moe_adapter._scale_shapes(None, has_tp=False) == (None, None)
+    assert moe_adapter._scale_shapes(3, has_tp=False) == ((1, 1, 1), (1, 1, 1))
+    assert moe_adapter._scale_shapes(4, has_tp=False) == (
+        (1, 1, 1, 1),
+        (1, 1, 1, 1),
+    )
+    assert moe_adapter._scale_shapes(4, has_tp=True) == (
+        (1, 1, 1, 1),
+        (1, 2, 1, 1),
+    )
+    with pytest.raises(ValueError, match="Unsupported scale_ndim=2"):
+        moe_adapter._scale_shapes(2, has_tp=False)
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"quant_method": _StubUnsupportedMethod()}, "_StubUnsupportedMethod"),
+        ({"dp_size": 2}, "data parallelism"),
+        ({"pcp_size": 2}, "prefill context parallel"),
+        ({"has_bias": True}, "expert bias"),
+        ({"is_sequence_parallel": True}, "upstream's sequence parallel"),
+        ({"replicate_shared_expert": True}, "misaligned shared expert"),
+        ({"has_shared_expert": False}, "no shared expert"),
+        ({"do_naive_dispatch_combine": True}, "dispatch of tokens"),
+        ({"hidden_dim": 32}, "need padding"),
+        ({"scoring_func": "sigmoid"}, "softmax"),
+        ({"e_score_correction_bias": torch.zeros(8)}, "score correction bias"),
+        ({"routed_scaling_factor": 2.0}, "routed scaling factor"),
+        ({"custom_routing_function": object()}, "custom routing function"),
+        (
+            {"use_ep": True, "ep_size": 2, "expert_placement_strategy": "round_robin"},
+            "linear",
+        ),
+        ({"use_ep": True, "ep_size": 3, "num_experts": 8}, "do not divide evenly"),
+        ({"use_ep": True, "ep_size": 2, "mesh_size": 4}, "ranks in a job of 4"),
+        ({"router": object.__new__(ZeroExpertRouter)}, "zero-expert router"),
+    ],
+    ids=[
+        "quant_method",
+        "dp",
+        "pcp",
+        "bias",
+        "upstream_sp",
+        "misaligned_shared",
+        "no_shared",
+        "naive_dispatch",
+        "hidden_pad",
+        "scoring_func",
+        "score_bias",
+        "scaling_factor",
+        "custom_routing",
+        "non_linear_ep",
+        "non_divisible_experts",
+        "mesh_mismatch",
+        "zero_expert_router",
+    ],
+)
+def test_moe_block_rejects_unsupported_configs_in_init(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    match: str,
+) -> None:
+    with pytest.raises(NotImplementedError, match=match):
+        _make_stub_block(monkeypatch, **overrides)
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_moe_block_rejects_routing_simulation_in_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        moe_layer.vllm_envs, "VLLM_MOE_ROUTING_SIMULATION_STRATEGY", "uniform_random"
+    )
+    with pytest.raises(NotImplementedError, match="routing simulation"):
+        _make_stub_block(monkeypatch)
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_moe_block_rejects_already_sequence_parallel_in_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    block, _ = _make_stub_block(monkeypatch)
+    with pytest.raises(NotImplementedError, match="already_sequence_parallel"):
+        block(torch.zeros(3, 16), already_sequence_parallel=True)
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    (
+        "kwargs",
+        "expected_axis",
+        "expected_ep",
+        "expected_tp",
+        "expected_scale_ndim",
+        "expected_ep_rank",
+    ),
+    [
+        (
+            {"tp_size": 1, "ep_size": 1, "use_ep": False},
+            "ep",
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            {
+                "tp_size": 1,
+                "ep_size": 1,
+                "use_ep": False,
+                "expert_map": None,
+                "quant_method": _StubFp8Method(),
+            },
+            "ep",
+            None,
+            None,
+            4,
+            None,
+        ),
+        (
+            {
+                "tp_size": 4,
+                "ep_size": 1,
+                "use_ep": False,
+                "quant_method": _StubFp8Method(),
+            },
+            "tp",
+            None,
+            "tp",
+            4,
+            None,
+        ),
+        (
+            {
+                "tp_size": 1,
+                "ep_size": 4,
+                "ep_rank": 2,
+                "use_ep": True,
+                # Permuted expert_map (as written by TPU_EXPERT_PLACEMENT): slot 0
+                # holds checkpoint expert 7, while runtime ep_shard_idx is ep_rank=2.
+                "expert_map": torch.tensor([-1, 1, -1, -1, -1, -1, -1, 0]),
+                "quant_method": _StubFp8Method(),
+            },
+            "ep",
+            "ep",
+            None,
+            4,
+            2,
+        ),
+    ],
+    ids=["single_chip_bf16", "ep1_none_map_fp8", "pure_tp_fp8", "ep4_placed_fp8"],
+)
+def test_moe_block_resolves_parallelism_and_quant_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, object],
+    expected_axis: str,
+    expected_ep: str | None,
+    expected_tp: str | None,
+    expected_scale_ndim: int | None,
+    expected_ep_rank: int | None,
+) -> None:
+    block, build_calls = _make_stub_block(monkeypatch, **kwargs)
+    assert len(build_calls) == 1
+    call = build_calls[0]
+    assert call["mesh"].axis_names == (expected_axis,)
+    assert call["ep_axis"] == expected_ep
+    assert call["tp_axis"] == expected_tp
+    assert call["scale_ndim"] == expected_scale_ndim
+    if expected_ep_rank is None:
+        assert block.ep_shard_idx is None
+    else:
+        assert block.ep_shard_idx is not None
+        assert block.ep_shard_idx.dtype == torch.int32
+        assert block.ep_shard_idx.tolist() == [expected_ep_rank]
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize("renormalize", [True, False], ids=["renorm", "raw"])
+@pytest.mark.parametrize("fp8", [False, True], ids=["unquant", "fp8"])
+def test_moe_block_router_capture_and_scale_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    renormalize: bool,
+    fp8: bool,
+) -> None:
+    torch.manual_seed(0)
+    logits = torch.randn(3, 8)
+    captured_ids: list[torch.Tensor] = []
+    seen_moe_kwargs: list[dict[str, object]] = []
+
+    def _record_moe(**kwargs: object) -> torch.Tensor:
+        seen_moe_kwargs.append(kwargs)
+        hidden = kwargs["hidden_states"]
+        assert isinstance(hidden, torch.Tensor)
+        return torch.zeros_like(hidden)
+
+    block, _ = _make_stub_block(
+        monkeypatch,
+        quant_method=_StubFp8Method() if fp8 else _StubUnquantMethod(),
+        renormalize=renormalize,
+        capture_fn=captured_ids.append,
+        gate_logits=logits,
+        moe_fn=_record_moe,
+    )
+    x = torch.randn(3, 16, dtype=torch.bfloat16)
+    block(x)
+
+    assert len(seen_moe_kwargs) == 1
+    kw = seen_moe_kwargs[0]
+    expected_w, expected_ids = _torch_softmax_topk(logits, k=2, renormalize=renormalize)
+    assert kw["topk_weights"].dtype == torch.bfloat16
+    torch.testing.assert_close(
+        kw["topk_weights"], expected_w.to(torch.bfloat16), rtol=0, atol=0
+    )
+    torch.testing.assert_close(kw["topk_ids"], expected_ids, rtol=0, atol=0)
+    assert len(captured_ids) == 1
+    torch.testing.assert_close(captured_ids[0], expected_ids, rtol=0, atol=0)
+    if fp8:
+        assert kw["w1_scale"] is block.experts.routed_experts.w13_weight_scale_inv
+        assert kw["w2_scale"] is block.experts.routed_experts.w2_weight_scale_inv
+    else:
+        assert kw["w1_scale"] is None
+        assert kw["w2_scale"] is None
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    ("tp_size", "sequence_parallel", "moe_complete", "expected_ar_inputs"),
+    [
+        (4, False, False, 1),
+        (4, False, True, 1),
+        (4, True, True, 0),
+        (1, False, True, 0),
+    ],
+    ids=["partial_moe", "complete_moe_tp", "sp_replicated_shared", "tp1"],
+)
+def test_moe_block_output_reduction_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    sequence_parallel: bool,
+    moe_complete: bool,
+    expected_ar_inputs: int,
+) -> None:
+    ar_calls: list[torch.Tensor] = []
+
+    def _fake_all_reduce(t: torch.Tensor) -> torch.Tensor:
+        ar_calls.append(t.clone())
+        return t * 10.0
+
+    monkeypatch.setattr(moe_layer, "tensor_model_parallel_all_reduce", _fake_all_reduce)
+    routed_val = torch.full((3, 16), 2.0)
+    shared_val = torch.full((3, 16), 3.0)
+    block, _ = _make_stub_block(
+        monkeypatch,
+        tp_size=tp_size,
+        sequence_parallel=sequence_parallel,
+        moe_output_complete=moe_complete,
+        shared_expert=_FakeSharedExpert(shared_val),
+        moe_fn=lambda *, hidden_states, **_kw: routed_val.to(hidden_states.dtype),
+    )
+    out = block(torch.zeros(3, 16))
+    assert len(ar_calls) == expected_ar_inputs
+    if sequence_parallel:
+        assert block.shared_expert.kwargs["disable_tp"] is True
+        assert block.experts._shared_experts is None
+        torch.testing.assert_close(out, routed_val + torch.ones(3, 16), rtol=0, atol=0)
+    elif not moe_complete:
+        torch.testing.assert_close(ar_calls[0], routed_val + shared_val, rtol=0, atol=0)
+        torch.testing.assert_close(out, (routed_val + shared_val) * 10.0)
+    elif tp_size > 1:
+        torch.testing.assert_close(ar_calls[0], shared_val, rtol=0, atol=0)
+        torch.testing.assert_close(out, routed_val + shared_val * 10.0)
+    else:
+        torch.testing.assert_close(out, routed_val + shared_val, rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# TPU kernel-vs-reference tests
+# ---------------------------------------------------------------------------
+def _dequant_4d(w: torch.Tensor, scale: torch.Tensor | None) -> torch.Tensor:
+    """Dequantizes [E, K, N] with optional 4D [E, num_blocks, 1, N] scale."""
+    wf = w.float()
+    if scale is None:
+        return wf
+    e, k, n = wf.shape
+    num_blocks = scale.shape[1]
+    block_size = k // num_blocks
+    return (wf.view(e, num_blocks, block_size, n) * scale.float()).view(e, k, n)
+
+
+def _reference_moe(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+) -> torch.Tensor:
+    """Float32 SiLU-gated MoE reference matching tokamax routing_moe."""
+    xf = x.float()
+    wf = topk_weights.float()
+    w1f = _dequant_4d(w1, w1_scale)
+    w2f = _dequant_4d(w2, w2_scale)
+    half = w1f.shape[-1] // 2
+    out = torch.zeros_like(xf)
+    for t in range(xf.shape[0]):
+        for k_idx in range(topk_ids.shape[1]):
+            expert = int(topk_ids[t, k_idx].item())
+            gate_up = xf[t] @ w1f[expert]
+            activated = F.silu(gate_up[:half]) * gate_up[half:]
+            out[t] += wf[t, k_idx] * (activated @ w2f[expert])
+    return out
+
+
+def _quantize_4d_fp8(
+    weight: torch.Tensor, block_size: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes [E, K, N] float32 weights into FP8 with 4D [E, B, 1, N] scales."""
+    e, k, n = weight.shape
+    bs = k if block_size is None else block_size
+    num_blocks = k // bs
+    blocked = weight.view(e, num_blocks, bs, n)
+    amax = blocked.abs().amax(dim=2, keepdim=True).clamp(min=1e-12)
+    scale = amax / torch.finfo(torch.float8_e4m3fn).max
+    q = (blocked / scale).to(torch.float8_e4m3fn).view(e, k, n)
+    return q, scale.to(torch.float32)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "mode",
+    ["bf16", "fp8_per_channel", "fp8_blockwise"],
+)
+def test_build_moe_tpu_matches_reference(mode: str) -> None:
+    """Validates build_moe on TPU against a float32 PyTorch reference."""
+    torch.default_generator.manual_seed(0)
+    num_tokens, hidden, intermediate = 17, 256, 256
+    num_experts, topk = 8, 2
+
+    x_cpu = torch.randn(num_tokens, hidden, dtype=torch.bfloat16) * 0.5
+    logits = torch.randn(num_tokens, num_experts)
+    scores = logits.softmax(dim=-1)
+    topk_w_cpu, topk_ids_cpu = torch.topk(scores, k=topk, dim=-1)
+    topk_w_cpu = (topk_w_cpu / topk_w_cpu.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    topk_ids_cpu = topk_ids_cpu.to(torch.int32)
+
+    w1_fp32 = torch.randn(num_experts, hidden, 2 * intermediate) * 0.1
+    w2_fp32 = torch.randn(num_experts, intermediate, hidden) * 0.1
+
+    if mode == "bf16":
+        w1_cpu = w1_fp32.to(torch.bfloat16)
+        w2_cpu = w2_fp32.to(torch.bfloat16)
+        w1_scale_cpu = None
+        w2_scale_cpu = None
+        scale_ndim = None
+        rtol, atol, max_rel_l2 = 2e-2, 2e-2, 1e-2
+    else:
+        block_size = None if mode == "fp8_per_channel" else 128
+        w1_cpu, w1_scale_cpu = _quantize_4d_fp8(w1_fp32, block_size)
+        w2_cpu, w2_scale_cpu = _quantize_4d_fp8(w2_fp32, block_size)
+        scale_ndim = 4
+        # W8A8 dynamically quantizes activations in FP8, so allow a wider
+        # per-element bound while gating overall relative L2 error tightly.
+        rtol, atol, max_rel_l2 = 1e-1, 1e-1, 5e-2
+
+    expected = _reference_moe(
+        x_cpu, topk_w_cpu, topk_ids_cpu, w1_cpu, w2_cpu, w1_scale_cpu, w2_scale_cpu
+    )
+
+    device = torch.device("tpu")
+    mesh = jax.sharding.Mesh(np.array([jax.devices()[0]]), ("ep",))
+    moe_fn, reduce_output = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis=None,
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=False,
+        scale_ndim=scale_ndim,
+        moe_plan=None,
+    )
+    assert reduce_output is True
+
+    out = moe_fn(
+        hidden_states=x_cpu.to(device),
+        topk_weights=topk_w_cpu.to(device),
+        topk_ids=topk_ids_cpu.to(device),
+        w1=w1_cpu.to(device),
+        w2=w2_cpu.to(device),
+        w1_scale=None if w1_scale_cpu is None else w1_scale_cpu.to(device),
+        w2_scale=None if w2_scale_cpu is None else w2_scale_cpu.to(device),
+    )
+    actual = out.cpu().float()
+    rel_l2 = (actual - expected).norm() / expected.norm()
+    assert rel_l2 < max_rel_l2
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)

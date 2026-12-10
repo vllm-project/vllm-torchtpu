@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import torch
@@ -27,8 +27,12 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
+    static_verify_q_len,
+)
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -68,6 +72,24 @@ def _draft_has_moe_layers(draft_model: torch.nn.Module) -> bool:
     if is_mixture_of_experts(draft_model):
         return True
     return any(isinstance(m, MoERunner) for m in draft_model.modules())
+
+
+class TpuContextKVFromAuxList:
+    """Drafter capability: build the context KV from the aux hidden-state list.
+
+    A drafter that inherits this receives the target's auxiliary hidden
+    states as a list in ``tpu_precompute_and_store_context_kv``, before they
+    are concatenated, so it can slice first and concatenate only what it
+    needs. Drafters without it get the concatenated tensor.
+    """
+
+    def tpu_precompute_and_store_context_kv(
+        self,
+        hidden_states: list[torch.Tensor],
+        positions: torch.Tensor,
+        draft_md_tuple: tuple[AttentionMetadata, ...],
+    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
+        raise NotImplementedError
 
 
 class DFlashProposer:
@@ -163,10 +185,85 @@ class DFlashProposer:
                 * self.block_size
             )
             rd = torch.tensor(
-                [0, 0, padded_num_reqs], dtype=torch.int32, device=self.runner.device
+                self._draft_request_distribution(padded_num_reqs),
+                dtype=torch.int32,
+                device=self.runner.device,
             )
             self._static_attn_tensors_cache[padded_num_reqs] = (qsl, rd)
         return self._static_attn_tensors_cache[padded_num_reqs]
+
+    def _draft_prefill_stage_size(self) -> int:
+        """chunk_prefill_size to request for the draft's RPA v3 kernels.
+
+        The same kernels run the context-KV update on the target's verify
+        metadata, whose PREFILL segment holds the 1 + K token static verify
+        windows when the target has them (DeepSeek-V4). RPA v3 skips that
+        segment without a stage of exactly that length, and the verify windows
+        would never reach the draft KV cache, so their length wins. Otherwise
+        every draft request holds exactly one block of queries, so the stage
+        is one block long and the draft forward can use it too.
+        """
+        verify_len = static_verify_q_len(self.vllm_config)
+        return self.block_size if verify_len is None else verify_len
+
+    def _draft_request_distribution(self, num_reqs: int) -> list[int]:
+        """[decode_end, prefill_end, mixed_end] for a draft forward.
+
+        Every request holds exactly block_size queries, so it can use a
+        fixed-length stage instead of MIXED, which pads short requests to a
+        prefill-sized query tile. Batched RPA's DECODE stage and RPA v3's
+        PREFILL stage are both that fixed-length stage.
+        """
+        stage_name = self._draft_fixed_length_stage()
+        if stage_name == "decode":
+            stage, dist = "DECODE (batched RPA)", [num_reqs, num_reqs, num_reqs]
+        elif stage_name == "prefill":
+            stage, dist = "PREFILL (RPA v3)", [0, num_reqs, num_reqs]
+        else:
+            stage, dist = "MIXED", [0, 0, num_reqs]
+        logger.info_once(
+            "DFlash draft forward runs its %d-query requests in the %s "
+            "attention stage.",
+            self.block_size,
+            stage,
+        )
+        return dist
+
+    def _draft_fixed_length_stage(self) -> Literal["decode", "prefill"] | None:
+        """The fixed-length stage ("decode" or "prefill") that every draft
+        layer's kernel has for one-block requests, or None to use MIXED.
+
+        A request routed to a stage the kernel lacks is skipped silently, so
+        every layer must agree. The kernels report what they were built with
+        (`PallasAttentionBackendImpl.fixed_length_stage`). A replicated draft is
+        rebound by the runner to the local RPA v3 kernel after this proposer
+        initializes its kernels, so this is checked at first use. Dense-layout
+        DSpark's block (K) is narrower than batched RPA's K + 1 DECODE tile, so
+        it gets no DECODE stage; speculators-format DSpark keeps the K + 1 block.
+        """
+        stages = {
+            impl.fixed_length_stage(self.block_size)
+            for impl in self._draft_attn_impls()
+        }
+        return stages.pop() if len(stages) == 1 else None
+
+    def _draft_attn_layers(self) -> list[tuple[int, Any, PallasAttentionBackendImpl]]:
+        """(layer index, attention layer, Pallas impl) for each draft layer
+        whose attention runs a Pallas RPA impl. Empty before the draft model
+        is loaded, so the draft forward's stage routing falls back to MIXED."""
+        if self.draft_model is None:
+            return []
+        layers = []
+        for i, layer in enumerate(self.draft_model.model.layers):
+            sub_attn = getattr(layer, "self_attn", None)
+            attn_obj = getattr(sub_attn, "attn", None) if sub_attn is not None else None
+            impl = getattr(attn_obj, "impl", None)
+            if isinstance(impl, PallasAttentionBackendImpl):
+                layers.append((i, attn_obj, impl))
+        return layers
+
+    def _draft_attn_impls(self) -> list[PallasAttentionBackendImpl]:
+        return [impl for _, _, impl in self._draft_attn_layers()]
 
     bucketed_drafts = True
 
@@ -257,21 +354,15 @@ class DFlashProposer:
         else:
             raise RuntimeError("Draft model does not support get_draft_attn_causal")
 
+        prefill_stage_size = self._draft_prefill_stage_size()
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
         ):
-            for i, layer in enumerate(self.draft_model.model.layers):
-                sub_attn = getattr(layer, "self_attn", None)
-                attn_obj = (
-                    getattr(sub_attn, "attn", None) if sub_attn is not None else None
-                )
-                if attn_obj is None:
-                    continue
-                attn_impl = attn_obj.impl
-                if isinstance(attn_impl, PallasAttentionBackendImpl):
-                    attn_impl.layer_idx = i
-                    attn_impl.use_causal_mask = layer_causal_list[i]
-                    attn_impl.initialize_kernel(attn_obj)
+            for i, attn_obj, attn_impl in self._draft_attn_layers():
+                attn_impl.layer_idx = i
+                attn_impl.use_causal_mask = layer_causal_list[i]
+                attn_impl.chunk_prefill_size = prefill_stage_size
+                attn_impl.initialize_kernel(attn_obj)
 
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
@@ -994,7 +1085,7 @@ class DFlashProposer:
         for _ in range(num_chunks):
             self._dp_dummy_forward()
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _tpu_precompute_and_update_kv_cache(
         self,
         hidden_states: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
@@ -1011,6 +1102,23 @@ class DFlashProposer:
         """
         assert self.draft_model is not None
         self_model = self.draft_model.model
+        if isinstance(self.draft_model, TpuContextKVFromAuxList):
+            # The drafter takes the aux hidden-state list and concatenates it
+            # itself (or slices first, then concatenates); a single tensor is
+            # a one-element list.
+            aux = (
+                list(hidden_states)
+                if isinstance(hidden_states, (list, tuple))
+                else [hidden_states]
+            )
+            return self.draft_model.tpu_precompute_and_store_context_kv(
+                aux, positions, draft_md_tuple
+            )
+        # Only opt into TPU-specific hooks; upstream methods with a similar
+        # name may call GPU custom ops. Other drafts use the TPU path below.
+        tpu_precompute = getattr(
+            self.draft_model, "tpu_precompute_and_store_context_kv", None
+        )
         if isinstance(hidden_states, (list, tuple)):
             target_hidden = (
                 hidden_states[0]
@@ -1020,11 +1128,6 @@ class DFlashProposer:
         else:
             target_hidden = hidden_states
 
-        # Only opt into TPU-specific hooks; upstream methods with a similar
-        # name may call GPU custom ops. Other drafts use the TPU path below.
-        tpu_precompute = getattr(
-            self.draft_model, "tpu_precompute_and_store_context_kv", None
-        )
         if callable(tpu_precompute):
             return tpu_precompute(target_hidden, positions, draft_md_tuple)
         if getattr(type(self.draft_model), "owns_context_kv", False):
@@ -1106,7 +1209,7 @@ class DFlashProposer:
 
         return hidden_states
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _dflash_forward_and_sample(
         self,
         input_ids: torch.Tensor,
@@ -1216,7 +1319,7 @@ class DFlashProposer:
         )
         return input_ids, positions, seq_lens
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _tpu_build_dflash_inputs_next_tokens(
         self,
         next_tokens_device: torch.Tensor,
@@ -1299,7 +1402,7 @@ class DFlashProposer:
             base_tokens, base_pos, block_size, padded_len, mask_token_id
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _tpu_build_dflash_inputs_seed(
         self,
         device_seed: torch.Tensor,
