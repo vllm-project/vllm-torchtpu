@@ -148,7 +148,7 @@ def test_fused_interpret_matches_reference_bitwise(tpu7x, rows, h):
     assert _rel(got, exact) < 1.2e-2
 
 
-@pytest.mark.parametrize("rows,h", [(8192, 256), (8192, 6144)])
+@pytest.mark.parametrize("rows,h", [(8192, 512), (8192, 6144)])
 def test_fused_interpret_four_parts_bitwise(tpu7x, rows, h):
     """parts=4 (chunk 1024: four 256-row parts) gives the reference's bits,
     the same as the default two."""
@@ -159,6 +159,21 @@ def test_fused_interpret_four_parts_bitwise(tpu7x, rows, h):
     got4 = _run(lambda x, r: qrs.reduce_scatter(x, r[0], tab, interpret=ip, parts=4), x)
     np.testing.assert_array_equal(got4, ref)
     assert _rel(got4, exact) < 1.2e-2
+
+
+def test_scales_are_bf16_and_pack_losslessly():
+    """Wire scales are bf16 values (two per u32 word, unpacked exactly) and
+    the int8 payload stays in [-127, 127] after their rounding."""
+    rng = np.random.default_rng(1)
+    a = jnp.asarray(rng.standard_normal((256, 512)) * np.exp(rng.standard_normal((256, 1))),
+                    jnp.float32)
+    q, s = qrs.quantize(a)
+    np.testing.assert_array_equal(np.asarray(s), np.asarray(s.astype(jnp.bfloat16).astype(jnp.float32)))
+    np.testing.assert_array_equal(np.asarray(qrs._unpack(qrs._pack(s))), np.asarray(s))
+    assert int(jnp.max(jnp.abs(q.astype(jnp.int32)))) <= 127
+    rel = lambda x: float(jnp.linalg.norm(x - a) / jnp.linalg.norm(a))
+    rel_b, rel_f = rel(qar.dequantize(q, s)), rel(qar.dequantize(*qar.quantize(a)))
+    assert rel_b < 1.05 * rel_f, (rel_b, rel_f)
 
 
 def test_parts_geometry():
@@ -173,7 +188,7 @@ def test_chunk_geometry():
     assert qrs.chunk_rows(1024) == 256 and qrs.chunk_rows(2048) == 256
     assert qrs.col_block(3072) == 768 and qrs.col_block(256) == 256
     with pytest.raises(ValueError):
-        qrs.col_block(200)
+        qrs.col_block(384)
 
 
 @pytest.mark.parametrize(

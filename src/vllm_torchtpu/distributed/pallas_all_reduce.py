@@ -374,7 +374,7 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
 
 def qrs_applies(rows: int, hidden: int, min_rows: int) -> bool:
     """Whether a [rows, hidden] row reduce-scatter runs qar_reduce_scatter."""
-    return 0 < min_rows <= rows and rows % 8 == 0 and hidden % 256 == 0
+    return 0 < min_rows <= rows and rows % 8 == 0 and hidden % 512 == 0
 
 
 def _rs_body(axis: str, min_rows: int, tab: np.ndarray):

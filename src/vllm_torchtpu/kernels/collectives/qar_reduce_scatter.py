@@ -26,8 +26,9 @@ its time is its bytes; this one sends half of them:
    chips form a ring (x, y, x, y links). Every chunk's columns split into a
    clockwise and a counter-clockwise half, so both of a chip's links carry
    traffic. Each of 3 ring steps sends int8 with one absmax scale per
-   (32 rows, lane); the receiver dequantizes, adds its own f32 pair partial
-   and requantizes. After the third step each rank adds its own partial to
+   (32 rows, lane), rounded to bf16 and sent two to a 32-bit word (1/16 of
+   the int8 bytes, against 1/8 for f32); the receiver dequantizes, adds its
+   own f32 pair partial and requantizes. After the third step each rank adds its own partial to
    what it received (in f32) and writes its bf16 rows: no all-gather.
 
 One fused Pallas call. The rows of each chunk split into two halves that run
@@ -39,7 +40,8 @@ steps read it, one (step, part) group in flight at a time: the ring's first
 send waits for one group, not the whole leg. The first unit (step 0, part 0)
 and the last part's steps 2 and 3 run per column tile, which shortens the
 ring's fill and its tail.
-Error: ~0.5% rel L2 per call against an f64 sum (bf16: ~0.2%).
+Error: ~0.5% rel L2 per call against an f64 sum (bf16: ~0.2%); the bf16
+scales add ~1% of that (0.759% -> 0.765% on the tests' heavy-tailed rows).
 """
 
 import functools
@@ -54,7 +56,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 
-BF16, F32, I8 = jnp.bfloat16, jnp.float32, jnp.int8
+BF16, F32, I8, U32 = jnp.bfloat16, jnp.float32, jnp.int8, jnp.uint32
 COLLECTIVE_ID = qar.COLLECTIVE_ID
 QROWS = qar.QROWS
 TILE = 256  # rows per pipeline tile (8 f32 scale rows)
@@ -88,11 +90,47 @@ def chunk_rows(rows: int) -> int:
 
 
 def col_block(w: int) -> int:
-    """Pipeline tile width (lanes) for a direction's column half of w."""
-    for wb in (768, 512, 384, 256, 128):
+    """Pipeline tile width (lanes) for a direction's column half of w: a
+    multiple of 256, so a tile's scales pack into whole 128-lane words."""
+    for wb in (768, 512, 256):
         if w % wb == 0:
             return wb
-    raise ValueError(f"column half {w} is not a multiple of 128")
+    raise ValueError(f"column half {w} is not a multiple of 256")
+
+
+_HI = np.uint32(0xFFFF0000)
+
+
+def quantize(a: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """f32 [T, W] -> int8 [T, W], scales [T / 32, W]: absmax / 127 rounded to
+    the nearest bf16 (kept in f32), so the receiver's dequantize is exact."""
+    t, w = a.shape
+    b = a.reshape(t // QROWS, QROWS, w)
+    s = jnp.max(jnp.abs(b), axis=1) / 127.0
+    s = jnp.where(s == 0, 1.0, s)
+    u = lax.bitcast_convert_type(s, U32)
+    u = (u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) & _HI
+    s = lax.bitcast_convert_type(u, F32)
+    q = jnp.clip(jnp.round(b / s[:, None, :]), -127.0, 127.0)
+    return q.reshape(t, w).astype(I8), s
+
+
+def _pack(s: jax.Array) -> jax.Array:
+    """bf16-valued f32 [r, w] -> u32 [r, w / 2]: lane k holds lane k's bf16
+    bits high and lane k + w / 2's low."""
+    hw = s.shape[1] // 2
+    u = lax.bitcast_convert_type(s, U32)
+    return (u[:, :hw] & _HI) | (u[:, hw:] >> np.uint32(16))
+
+
+def _unpack(p: jax.Array) -> jax.Array:
+    return jnp.concatenate([lax.bitcast_convert_type(p & _HI, F32),
+                            lax.bitcast_convert_type(p << np.uint32(16), F32)], axis=1)
+
+
+def _quant_tile(a):
+    q, s = quantize(a)
+    return q, _pack(s)
 
 
 def _step_body(with_prev: bool, final: bool):
@@ -104,16 +142,16 @@ def _step_body(with_prev: bool, final: bool):
         if with_prev:
             pq_cw, ps_cw, pq_cc, ps_cc = rest[:4]
             rest = rest[4:]
-            a_cw = a_cw + qar._deq_tile(pq_cw[...], ps_cw[...])
-            a_cc = a_cc + qar._deq_tile(pq_cc[...], ps_cc[...])
+            a_cw = a_cw + qar._deq_tile(pq_cw[...], _unpack(ps_cw[...]))
+            a_cc = a_cc + qar._deq_tile(pq_cc[...], _unpack(ps_cc[...]))
         if final:
             o_cw, o_cc = rest
             o_cw[...] = a_cw.astype(o_cw.dtype)
             o_cc[...] = a_cc.astype(o_cc.dtype)
         else:
             q_cw, s_cw, q_cc, s_cc = rest
-            q_cw[...], s_cw[...] = qar._quant_tile(a_cw)
-            q_cc[...], s_cc[...] = qar._quant_tile(a_cc)
+            q_cw[...], s_cw[...] = _quant_tile(a_cw)
+            q_cc[...], s_cc[...] = _quant_tile(a_cc)
 
     return body
 
@@ -121,8 +159,8 @@ def _step_body(with_prev: bool, final: bool):
 @functools.cache
 def _fused_call(cr: int, h: int, nh: int, interpret=None):
     """x [8 cr, h] bf16 -> this rank's reduced chunk [cr, h] (first output)."""
-    if h % (2 * 128):
-        raise ValueError(f"hidden {h} must split into 2 lane-aligned halves")
+    if h % (2 * 256):
+        raise ValueError(f"hidden {h} must split into 2 halves of 256-lane tiles")
     if cr % (nh * TILE):
         raise ValueError(f"chunk rows {cr} must be a multiple of {nh} x {TILE}")
     w = h // 2
@@ -132,6 +170,7 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
     nt = th // TILE  # row tiles per half
     ct = cr // TILE  # row tiles per chunk
     sr = TILE // QROWS
+    sw = wb // 2  # packed scale lanes per column tile
     nbuf = 3 * 2 * nh  # (step, direction, half)
     # Units (ring step, part) in program order; each runs as column pieces
     # (first tile, tiles): one per column tile for the units that bound the
@@ -195,7 +234,7 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
             return pl.BlockSpec((TILE, wb), lambda r, c: (j * nt + r, c0 + c))
 
         def sspec(j, c0):
-            return pl.BlockSpec((sr, wb), lambda r, c: (j * nt + r, c0 + c))
+            return pl.BlockSpec((sr, sw), lambda r, c: (j * nt + r, c0 + c))
 
         ring, waited = {}, set()
         # 2. ring reduce-scatter, interleaved over the halves.
@@ -240,7 +279,7 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
                         j = slot(i, d, hf)
                         m = ring_idx[((i, hf), (c0, nb), d)]
                         qs = (pl.ds(j * th, th), pl.ds(c0 * wb, nb * wb))
-                        ssl = (pl.ds(j * (th // QROWS), th // QROWS), pl.ds(c0 * wb, nb * wb))
+                        ssl = (pl.ds(j * (th // QROWS), th // QROWS), pl.ds(c0 * sw, nb * sw))
                         pair = (remote(sq.at[qs], rq.at[qs], rs_send.at[2 * m],
                                        rs_recv.at[2 * m], peer[d]),
                                 remote(ss.at[ssl], rs.at[ssl], rs_send.at[2 * m + 1],
@@ -257,9 +296,9 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
         jax.ShapeDtypeStruct((cr, h), BF16),                     # out
         jax.ShapeDtypeStruct((4 * cr, h), BF16),                 # recv (d2d)
         jax.ShapeDtypeStruct((nbuf * th, w), I8),                # sq
-        jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # ss
+        jax.ShapeDtypeStruct((nbuf * th // QROWS, w // 2), U32),  # ss (packed)
         jax.ShapeDtypeStruct((nbuf * th, w), I8),                # rq
-        jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # rs
+        jax.ShapeDtypeStruct((nbuf * th // QROWS, w // 2), U32),  # rs (packed)
     )
     kw = {} if interpret is None else dict(interpret=interpret)
     return pl.pallas_call(
@@ -350,6 +389,6 @@ def reduce_scatter_ref(x: jax.Array, me: jax.Array, tab: np.ndarray, exchange) -
             a_cc = a_cc + qar.dequantize(prev[2], prev[3])
         if i == 3:
             return jnp.concatenate([a_cw, a_cc], axis=1).astype(BF16)[:cr]
-        q_cw, s_cw = qar.quantize(a_cw)
-        q_cc, s_cc = qar.quantize(a_cc)
+        q_cw, s_cw = quantize(a_cw)
+        q_cc, s_cc = quantize(a_cc)
         prev = exchange([q_cw, s_cw, q_cc, s_cc], [CW_NEXT, CW_NEXT, CW_PREV, CW_PREV])
