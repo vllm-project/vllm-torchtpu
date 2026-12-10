@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from itertools import pairwise
 from typing import TYPE_CHECKING
@@ -42,6 +43,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
 from vllm_torchtpu.roofline import (
     FloorOptions,
     KvFitInput,
+    Parallel,
     ScenarioOverrides,
     SeqKvLayout,
     SolveOptions,
@@ -53,7 +55,11 @@ from vllm_torchtpu.roofline import (
     kv_bytes_per_core_parts,
     step_floor,
 )
-from vllm_torchtpu.roofline.constants import UNIT_GIGA, UNIT_MILLIS_PER_SECOND
+from vllm_torchtpu.roofline.constants import (
+    CAUSAL_MIDPOINT_HALF,
+    UNIT_GIGA,
+    UNIT_MILLIS_PER_SECOND,
+)
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
 from vllm_torchtpu.roofline.memory import (
     compute_w_attn,
@@ -62,13 +68,17 @@ from vllm_torchtpu.roofline.memory import (
 )
 from vllm_torchtpu.roofline.solver import (
     EXAMPLE_SCENARIOS,
+    _build_bound_decode_input,
     _candidate_decode_parallels,
     _candidate_prefill_parallels,
     _decode_steps_per_req,
+    _eval_pp_bound_decode_cycle,
     _eval_pp_step_serial,
+    _eval_unpadded_decode_buckets,
     _find_prefill_options,
     _SolveContext,
     is_valid_gdn_degree,
+    pp_microbatch_plan,
 )
 
 
@@ -1265,6 +1275,109 @@ def test_cli_ici_bw_override_scales_ici_bw_and_pool_tables(
     assert "pareto" in table_out
 
 
+def _assert_search_funnel(serving_plan: rf.ServingPlan) -> None:
+    """Assert SearchStats monotonicity and frontier/SLO candidate counts match."""
+    assert serving_plan.search is not None
+    assert serving_plan.search.core_grid >= serving_plan.search.enumerated
+    assert serving_plan.search.enumerated >= serving_plan.search.hbm_fit
+    assert serving_plan.search.hbm_fit >= serving_plan.search.slo_met
+    assert serving_plan.search.slo_met >= serving_plan.search.frontier
+    assert serving_plan.search.frontier == len(serving_plan.frontier)
+    assert serving_plan.search.slo_met == sum(
+        1 for point in serving_plan.candidates if point.slo_met
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FunnelCase:
+    """Test configuration for SearchStats funnel and decode floor checks."""
+
+    mode: str
+    max_chips: int
+    include_pairs: bool
+    topo_names: tuple[str, ...] | None = None
+    think_time_s: float | None = None
+    tpot_slo_ms: float | None = None
+    concurrencies: tuple[int, ...] = (1, 8)
+    check_floor: bool = False
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _FunnelCase(mode="mixed", max_chips=4, include_pairs=False, check_floor=True),
+        _FunnelCase(
+            mode="mixed",
+            max_chips=4,
+            include_pairs=False,
+            think_time_s=0.0,
+            tpot_slo_ms=0.001,
+        ),
+        _FunnelCase(
+            mode="disagg",
+            max_chips=256,
+            include_pairs=True,
+            topo_names=("2x2x1",),
+            concurrencies=(8,),
+        ),
+    ],
+    ids=["mixed_4chips", "mixed_tight_slo", "disagg_256chips_pairs"],
+)
+def test_hbm_breakdown_search_funnel_and_decode_floor_on_basis(
+    case: _FunnelCase,
+) -> None:
+    """Verify HBM breakdown sums, SearchStats monotonicity, and decode_floor."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    funnel_isl = 4096
+    funnel_osl = 256
+    scenario = rf.TrafficScenario(
+        name=f"funnel-{case.mode}",
+        isl=funnel_isl,
+        osl=funnel_osl,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=case.think_time_s,
+        tpot_slo_ms=case.tpot_slo_ms,
+        concurrencies=case.concurrencies,
+        kv_working_set_turns=1.0,
+    )
+    topologies = (
+        tuple(rf.TOPOLOGIES[name] for name in case.topo_names)
+        if case.topo_names is not None
+        else None
+    )
+    serving_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode=case.mode,
+            max_chips=case.max_chips,
+            include_pairs=case.include_pairs,
+            topologies=topologies,
+        ),
+    )
+    _assert_search_funnel(serving_plan)
+    if case.tpot_slo_ms is not None:
+        assert serving_plan.search is not None
+        assert serving_plan.search.slo_met == 0
+        assert serving_plan.search.frontier == 0
+        assert len(serving_plan.frontier) == 0
+        assert any("INFEASIBLE_SLO" in warn for warn in serving_plan.warnings)
+    if case.check_floor:
+        assert serving_plan.search is not None
+        assert serving_plan.search.frontier > 0
+        assert serving_plan.recommended is not None
+        record = serving_plan.recommended
+        assert record.decode_floor is not None
+        assert record.decode_floor.hard_floor_ms > 0.0
+        pool = record.decode_pool
+        hbm_sum = pool.hbm_weights_gb + pool.hbm_kv_gb + pool.hbm_state_gb
+        assert hbm_sum == pytest.approx(pool.hbm_used_gb, rel=1e-6)
+
+
 def test_decode_pool_record_counts_decode_steps_after_first_token() -> None:
     """Verify standalone decode pool records use max(0, osl - 1) decode steps."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
@@ -2010,25 +2123,14 @@ def test_frontier_built_before_top_k_slice() -> None:
             max_chips=8,
             topologies=topos,
             sort_by="throughput",
-            top_k=None,
-        ),
-    )
-    topk_plan = rf.solve_serving_plan(
-        bundle.geometry,
-        bundle.dtypes,
-        chip,
-        scenario,
-        SolveOptions(
-            mode="mixed",
-            max_chips=8,
-            topologies=topos,
-            sort_by="throughput",
-            top_k=1,
         ),
     )
     assert len(full_plan.frontier) >= _EXPECTED_TWO_INSTANCES
-    assert len(topk_plan.candidates) == 1
-    assert topk_plan.frontier == full_plan.frontier
+    full_payload = rf.build_solve_payload(full_plan, chip=chip, top_k=None)
+    topk_payload = rf.build_solve_payload(full_plan, chip=chip, top_k=1)
+    assert len(topk_payload["candidates"]) == 1
+    assert len(topk_payload["frontier"]) == len(full_plan.frontier)
+    assert len(topk_payload["frontier"]) == len(full_payload["frontier"])
 
 
 def test_disagg_ratio_search_clamps_b_one_by_hbm_cap() -> None:
@@ -2080,7 +2182,7 @@ def test_slo_unmet_warning_fires_alongside_context_warning_and_pool_only() -> No
         think_time_s=0.0,
         concurrencies=(_DISAGG_RATIO_CONC,),
         kv_working_set_turns=1.0,
-        ttft_slo_ms=500_000.0,
+        ttft_slo_ms=2_000_000.0,
         tpot_slo_ms=_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS,
     )
     mixed_plan = rf.solve_serving_plan(
@@ -2090,11 +2192,28 @@ def test_slo_unmet_warning_fires_alongside_context_warning_and_pool_only() -> No
         mixed_scenario,
         SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
     )
-    assert mixed_plan.recommended is None
+    assert mixed_plan.recommended is not None
+    assert mixed_plan.recommended.slo_met is False
+    assert mixed_plan.recommended.slo_verdict == rf.SLO_VERDICT_UNDECIDED
+    assert rf.UNDECIDED_SLO_WARNING in mixed_plan.warnings
     assert any(
         "CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS" in w for w in mixed_plan.warnings
     )
     assert any("SLO_UNMET" in w for w in mixed_plan.warnings)
+
+    ruled_out_tpot_ms = 0.001
+    ruled_out_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        dc_replace(mixed_scenario, tpot_slo_ms=ruled_out_tpot_ms),
+        SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    assert ruled_out_plan.recommended is None
+    assert any(
+        "CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS" in w for w in ruled_out_plan.warnings
+    )
+    assert any("SLO_UNMET" in w for w in ruled_out_plan.warnings)
 
     pool_only_scenario = rf.TrafficScenario(
         name="pool-only-slo-unmet",
@@ -2587,10 +2706,10 @@ def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
         assert rec.kv_cache_capacity_tokens is not None
         assert rec.effective_prefix_hit_rate is not None
         pair_pt = pairs_1x.get(_pool_identity(rec.pool))
-        if pair_pt is not None:
-            assert rec.effective_prefix_hit_rate == pytest.approx(
-                pair_pt.effective_prefix_hit_rate, abs=1e-6
-            )
+        assert pair_pt is not None
+        assert rec.effective_prefix_hit_rate == pytest.approx(
+            pair_pt.effective_prefix_hit_rate, abs=1e-6
+        )
     sample = clamped_records[0]
     assert sample.effective_prefix_hit_rate is not None
     sample_par = pool_to_parallel(sample.pool, topo)
@@ -2609,11 +2728,9 @@ def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
     )
     unclamped_floor_ms = whole_unclamped.hard_floor_s * UNIT_MILLIS_PER_SECOND
     assert sample.ttft_floor_ms is not None
-    assert sample.ttft_floor_ms == pytest.approx(
-        whole_clamped.hard_floor_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
-    )
+    assert sample.ttft_floor_ms == pytest.approx(unclamped_floor_ms, rel=1e-6)
     assert sample.ttft_floor_ms <= sample.ttft_ms + 1e-9
-    assert sample.ttft_floor_ms > unclamped_floor_ms
+    assert sample.ttft_ms > whole_unclamped.serial_estimate_s * UNIT_MILLIS_PER_SECOND
 
 
 def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
@@ -2622,6 +2739,7 @@ def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
     chip = rf.CHIPS["tpu7x"]
     topo = rf.TOPOLOGIES["2x2x1"]
     max_instances = 10
+    budget_instances = 6
     scenario = rf.build_example_scenario(
         "chat-8k1k", overrides=ScenarioOverrides(concurrencies=(64,))
     )
@@ -2646,7 +2764,7 @@ def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
         SolveOptions(
             mode="disagg",
             include_pairs=True,
-            max_chips=topo.num_chips * (max_instances // 2),
+            max_chips=topo.num_chips * budget_instances,
             max_instances=max_instances,
             topologies=(topo,),
         ),
@@ -2982,6 +3100,116 @@ def test_mixed_request_rate_monotonic_across_dp_boundaries() -> None:
     _assert_short_think_monotonic_dp(bundle, chip, topo)
 
 
+_PP_CHUNK_SEARCH_STAGE_MULT: int = 2
+_PP_CHUNK_SEARCH_MIN_MULT: int = 4
+
+
+def _disagg_pp_chunk_ttft_ms(
+    bundle: LockedBundle,
+    pool_parallel: Parallel,
+    topology: rf.SliceTopology,
+    scenario: rf.TrafficScenario,
+    eff_hit: float,
+) -> float:
+    """Compute #2507 disagg chunk-searched PP prefill TTFT (ms) from step_floor."""
+    eff_isl = max(1, math.ceil((1.0 - eff_hit) * scenario.isl))
+    pp = max(1, pool_parallel.pp)
+    max_chunks = min(
+        eff_isl,
+        max(1 + pp * _PP_CHUNK_SEARCH_STAGE_MULT, pp * _PP_CHUNK_SEARCH_MIN_MULT),
+    )
+    opts = FloorOptions(
+        dtypes=bundle.dtypes,
+        collective_latency_s=SolveOptions().collective_latency_s,
+        topology=topology,
+    )
+    best_s = math.inf
+    for n_chunks in range(1, max_chunks + 1):
+        chunk_tok = eff_isl / float(n_chunks)
+        avg_prior = float(scenario.isl - eff_isl) + CAUSAL_MIDPOINT_HALF * (
+            float(eff_isl) - chunk_tok
+        )
+        mix_span = avg_prior + chunk_tok
+        floor = step_floor(
+            bundle.geometry,
+            rf.CHIPS["tpu7x"],
+            pool_parallel,
+            StepShape(
+                batch=0,
+                rows_per_seq=0,
+                context=0,
+                state_writes=0,
+                prefill_tokens=round(mix_span),
+                prefix_hit_rate=avg_prior / mix_span if mix_span > 0.0 else 0.0,
+            ),
+            opts,
+        )
+        best_s = min(best_s, float(n_chunks + pp - 1) * floor.serial_estimate_s)
+    return best_s * UNIT_MILLIS_PER_SECOND
+
+
+def test_disagg_clamped_pp_prefill_floor_matches_bound_ttft() -> None:
+    """Verify clamped PP>1 prefill pool ttft_floor_ms omits pipeline bubble factor."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topology = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.build_example_scenario(
+        "agentic-64k",
+        overrides=ScenarioOverrides(concurrencies=(256,)),
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(
+            mode="disagg",
+            include_pairs=False,
+            max_chips=4,
+            topologies=(topology,),
+        ),
+    )
+    clamped_pp_records = [
+        record
+        for record in plan.prefill_pools
+        if record.pool.pp > 1
+        and bundle.geometry.num_layers % record.pool.pp == 0
+        and record.effective_prefix_hit_rate is not None
+        and record.effective_prefix_hit_rate < scenario.prefix_hit_rate
+    ]
+    assert clamped_pp_records
+    for record in clamped_pp_records:
+        assert record.effective_prefix_hit_rate is not None
+        assert record.ttft_floor_ms is not None
+        pool_parallel = pool_to_parallel(record.pool, topology)
+        step_result = step_floor(
+            bundle.geometry,
+            chip,
+            pool_parallel,
+            StepShape(
+                batch=0,
+                rows_per_seq=0,
+                context=0,
+                state_writes=0,
+                prefill_tokens=scenario.isl,
+                prefix_hit_rate=scenario.prefix_hit_rate,
+            ),
+            FloorOptions(dtypes=bundle.dtypes, topology=topology),
+        )
+        assert record.ttft_floor_ms == pytest.approx(
+            step_result.hard_floor_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
+        )
+        expected_ttft_ms = _disagg_pp_chunk_ttft_ms(
+            bundle,
+            pool_parallel,
+            topology,
+            scenario,
+            record.effective_prefix_hit_rate,
+        )
+        assert record.ttft_floor_ms < expected_ttft_ms
+        assert record.ttft_ms == pytest.approx(expected_ttft_ms, rel=1e-6)
+
+
 def test_solve_output_throughput_and_qps_headline(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -3144,6 +3372,7 @@ def test_mixed_think_time_clamped_hit_rate_avoids_queue_ttft_spike() -> None:
         if candidate.decode_pool.tp == target_tp
         and candidate.decode_pool.ep == target_ep
         and candidate.decode_pool.kv_split == target_kv_split
+        and candidate.decode_pool.residual == "replicated"
     ]
     assert target_candidates
     max_non_spiked_ttft_ms = 5000.0
@@ -3272,10 +3501,17 @@ def test_mixed_c1_excludes_own_chunks_from_decode_and_tpot() -> None:
     dec_steps = _decode_steps_per_req(chunked_scenario.osl, chunked_scenario.accept_len)
     min_expected_chunked_qps = 1.35
     max_pure_decode_tpot_ms = 2.0
+    sp_candidates = [
+        candidate
+        for candidate in tp8_candidates
+        if candidate.decode_pool.residual == "sp"
+    ]
+    assert sp_candidates
     for candidate in tp8_candidates:
         assert candidate.p_mixed == 0.0
         assert candidate.est_tpot_ms < max_pure_decode_tpot_ms
-        assert candidate.request_rate_qps > min_expected_chunked_qps
+        if candidate.decode_pool.residual == "sp":
+            assert candidate.request_rate_qps > min_expected_chunked_qps
         cycle_s = (
             candidate.est_ttft_ms / UNIT_MILLIS_PER_SECOND
             + dec_steps * candidate.est_tpot_ms / UNIT_MILLIS_PER_SECOND
@@ -3544,3 +3780,676 @@ def test_prefill_only_osl_one_ignores_tpot_slo() -> None:
     assert disagg_plan.candidates
     assert any(pt.slo_met for pt in disagg_plan.candidates)
     assert not any("tpot_slo_ms" in w for w in disagg_plan.warnings)
+
+
+def test_traffic_scenario_rejects_duplicate_concurrencies() -> None:
+    """Verify TrafficScenario rejects duplicate concurrency entries."""
+    with pytest.raises(ValueError, match="duplicate"):
+        rf.TrafficScenario(
+            name="dup-conc",
+            isl=1024,
+            osl=128,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(8, 16, 8),
+            kv_working_set_turns=1.0,
+        )
+
+
+def test_pool_physical_batch_cap_matches_standalone_bound_apis() -> None:
+    """PoolMeshPlan exposes full physical_batch_cap while keeping clamped residency."""
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+
+    qwen_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    open_loop_c1 = rf.TrafficScenario(
+        name="open-loop-c1",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=None,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+    )
+    mixed_c1 = rf.solve_serving_plan(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        chip,
+        open_loop_c1,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    open_loop_tp = 8
+    closed_loop_conc = 64
+    mixed_pt = next(
+        pt
+        for pt in mixed_c1.candidates
+        if pt.decode_pool.tp == open_loop_tp and pt.decode_pool.dp == 1
+    )
+    assert mixed_pt.decode_pool.resident_batch_cap == 1
+    mixed_phys_cap = mixed_pt.decode_pool.physical_batch_cap
+    assert mixed_phys_cap is not None
+    assert mixed_phys_cap > mixed_pt.decode_pool.resident_batch_cap
+    mixed_par = pool_to_parallel(mixed_pt.decode_pool)
+    assert rf.bound_tpot_ms(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        chip,
+        open_loop_c1,
+        decode_par=mixed_par,
+        decode_topo=topo,
+        replica_batch_cap=mixed_phys_cap,
+        concurrency=1,
+    ) == pytest.approx(mixed_pt.bound_tpot_ms, rel=1e-9)
+    assert rf.request_rate_bound(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        chip,
+        open_loop_c1,
+        decode_par=mixed_par,
+        decode_topo=topo,
+        replica_batch_cap=mixed_phys_cap,
+        concurrency=1,
+    ) == pytest.approx(mixed_pt.floor_request_rate_qps, rel=1e-9)
+
+    glm_bundle = load_locked_bundle("glm_5_2_fp8.json")
+    closed_c64 = rf.TrafficScenario(
+        name="closed-loop-c64",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(64,),
+        kv_working_set_turns=1.0,
+        ttft_slo_ms=5000.0,
+        tpot_slo_ms=50.0,
+    )
+    disagg_c64 = rf.solve_serving_plan(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        chip,
+        closed_c64,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    disagg_pt = next(
+        pt
+        for pt in disagg_c64.candidates
+        if pt.prefill_pool is not None
+        and pt.prefill_pool.pp > 1
+        and pt.decode_pool.pp > 1
+        and pt.decode_pool.resident_batch_cap is not None
+        and pt.decode_pool.resident_batch_cap <= closed_loop_conc
+    )
+    assert disagg_pt.prefill_pool is not None
+    dec_pool = disagg_pt.decode_pool
+    dec_phys_cap = dec_pool.physical_batch_cap
+    assert dec_phys_cap is not None
+    assert dec_phys_cap >= (dec_pool.resident_batch_cap or 0)
+    expected_res = min(
+        dec_phys_cap,
+        math.ceil(64 / max(1, dec_pool.instances * dec_pool.dp)),
+    )
+    assert dec_pool.resident_batch_cap == expected_res
+    assert rf.bound_tpot_ms(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        chip,
+        closed_c64,
+        prefill_par=pool_to_parallel(disagg_pt.prefill_pool),
+        prefill_topo=topo,
+        decode_par=pool_to_parallel(dec_pool),
+        decode_topo=topo,
+        prefill_instances=disagg_pt.prefill_pool.instances,
+        decode_instances=dec_pool.instances,
+        replica_batch_cap=dec_phys_cap,
+        concurrency=64,
+    ) == pytest.approx(disagg_pt.bound_tpot_ms, rel=1e-9)
+    assert rf.request_rate_bound(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        chip,
+        closed_c64,
+        prefill_par=pool_to_parallel(disagg_pt.prefill_pool),
+        prefill_topo=topo,
+        decode_par=pool_to_parallel(dec_pool),
+        decode_topo=topo,
+        prefill_instances=disagg_pt.prefill_pool.instances,
+        decode_instances=dec_pool.instances,
+        replica_batch_cap=dec_phys_cap,
+        concurrency=64,
+    ) == pytest.approx(disagg_pt.floor_request_rate_qps, rel=1e-9)
+    dec_rec = next(
+        rec
+        for rec in disagg_c64.decode_pools
+        if rec.pool.physical_batch_cap is not None
+        and rec.pool.resident_batch_cap is not None
+        and rec.pool.resident_batch_cap < rec.pool.physical_batch_cap
+    )
+    rec_phys_cap = dec_rec.pool.physical_batch_cap
+    assert rec_phys_cap is not None
+    assert rec_phys_cap >= (dec_rec.pool.resident_batch_cap or 0)
+
+
+_PP_STAGE_TWO: int = 2
+_PP_STAGE_FOUR: int = 4
+_MICROBATCH_CASES: tuple[int, ...] = (1, 2, 3, 4, 5, 7, 8)
+_BOUND_PARITY_REL_TOL: float = 1e-9
+_TEST_CHIPS_EIGHT: int = 8
+_TEST_CONC_EIGHT: int = 8
+_TEST_CONC_SIXTEEN: int = 16
+_TEST_ISL_FOUR_K: int = 4096
+_TEST_OSL_TWO_FIVE_SIX: int = 256
+_ILLEGAL_TP_ODD: int = 3
+_ILLEGAL_KV_SPLIT: int = 4
+_ILLEGAL_EP: int = 3
+
+
+def _assert_invalid_layout_rejected(
+    bundle: LockedBundle,
+    chip: rf.ChipSpec,
+    topo: rf.SliceTopology,
+    scenario: rf.TrafficScenario,
+    bad_spec: tuple[Parallel, Parallel, str],
+) -> None:
+    """Assert every public physical bound API rejects an illegal parallel layout."""
+    bad, legal_pp1, match_pat = bad_spec
+    for ttft_fn in (rf.bound_ttft_ms, rf.envelope_ttft_ms):
+        with pytest.raises(ValueError, match=match_pat):
+            ttft_fn(
+                bundle.geometry,
+                bundle.dtypes,
+                chip,
+                scenario,
+                prefill_par=bad,
+                prefill_topo=topo,
+            )
+    for dec_fn in (
+        rf.bound_tpot_ms,
+        rf.envelope_tpot_ms,
+        rf.pool_capacity_bound,
+        rf.request_rate_bound,
+        rf.floor_request_rate_qps,
+        rf.floor_output_throughput_per_chip,
+        rf.floor_output_throughput_per_slice,
+        rf.floor_throughput_per_chip,
+    ):
+        with pytest.raises(ValueError, match=match_pat):
+            dec_fn(
+                bundle.geometry,
+                bundle.dtypes,
+                chip,
+                scenario,
+                decode_par=bad,
+                decode_topo=topo,
+                replica_batch_cap=_TEST_CONC_EIGHT,
+                concurrency=_TEST_CONC_EIGHT,
+            )
+    with pytest.raises(ValueError, match=match_pat):
+        rf.request_rate_bound(
+            bundle.geometry,
+            bundle.dtypes,
+            chip,
+            scenario,
+            prefill_par=bad,
+            prefill_topo=topo,
+            decode_par=legal_pp1,
+            decode_topo=topo,
+            replica_batch_cap=_TEST_CONC_EIGHT,
+            concurrency=_TEST_CONC_EIGHT,
+        )
+
+
+def test_bound_apis_reject_illegal_layouts() -> None:
+    """Public physical bound APIs reject sp+PP>1 and invalid parallel axes."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = make_scenario(
+        "illegal-bounds",
+        isl=_TEST_ISL_FOUR_K,
+        osl=_TEST_OSL_TWO_FIVE_SIX,
+        concurrencies=(_TEST_CONC_EIGHT,),
+    )
+    legal = Parallel(
+        tp=4,
+        dp=1,
+        ep=2,
+        pp=_PP_STAGE_TWO,
+        pcp=1,
+        kv_split=2,
+        moe="ep",
+        ranks_per_chip=topo.cores_per_chip,
+    )
+    legal_pp1 = dc_replace(legal, pp=1)
+    illegal_variants = (
+        (dc_replace(legal, residual="sp"), r"residual='sp'"),
+        (dc_replace(legal, tp=1, ep=1, pp=1, kv_split=1, residual="sp"), r"sp"),
+        (dc_replace(legal, pp=1, ep=1, moe="tp_slice", residual="sp"), r"sp"),
+        (dc_replace(legal, tp=_ILLEGAL_TP_ODD, ep=1, pp=1, kv_split=1), r"TP3"),
+        (dc_replace(legal, tp=4, pp=1, kv_split=_ILLEGAL_KV_SPLIT), r"DCP4"),
+        (dc_replace(legal, pp=bundle.geometry.num_layers + 1), r"layers"),
+        (dc_replace(legal, pp=1, ep=_ILLEGAL_EP), r"EP3"),
+    )
+    for bad, match_pat in illegal_variants:
+        _assert_invalid_layout_rejected(
+            bundle, chip, topo, scenario, (bad, legal_pp1, match_pat)
+        )
+
+
+def test_pp_bound_decode_cycle_uses_pp_microbatch_plan() -> None:
+    """Verify PP bound decode and unpadded buckets use pp_microbatch_plan splits."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = make_scenario(
+        "pp-mb-plan",
+        isl=_TEST_ISL_FOUR_K,
+        osl=_TEST_OSL_TWO_FIVE_SIX,
+        concurrencies=(_TEST_CONC_SIXTEEN,),
+    )
+    for pp in (_PP_STAGE_TWO, _PP_STAGE_FOUR):
+        dec_par = Parallel(
+            tp=max(1, topo.num_cores // pp),
+            dp=1,
+            ep=max(1, topo.num_cores // pp),
+            pp=pp,
+            moe="ep",
+            ranks_per_chip=topo.cores_per_chip,
+        )
+        bound_in, _ = _build_bound_decode_input(
+            bundle.geometry,
+            bundle.dtypes,
+            chip,
+            scenario,
+            {"decode_par": dec_par, "decode_topo": topo},
+        )
+        bound_pp1 = dc_replace(bound_in, decode_par=dc_replace(dec_par, pp=1))
+        for batch in _MICROBATCH_CASES:
+            floor_mb = pp_microbatch_plan(batch, pp)[0][0]
+            sf_mb = _eval_pp_bound_decode_cycle(bound_pp1, floor_mb)
+            sf_full = (
+                sf_mb
+                if floor_mb == batch
+                else _eval_pp_bound_decode_cycle(bound_pp1, batch)
+            )
+            cycle = _eval_pp_bound_decode_cycle(bound_in, batch)
+            expected_hard = max(sf_mb.hard_floor_s, sf_full.hard_floor_s / float(pp))
+            assert cycle.hard_floor_s == pytest.approx(
+                expected_hard, rel=_BOUND_PARITY_REL_TOL
+            )
+            b_hbm, b_mm, b_vec, _ = _eval_unpadded_decode_buckets(bound_in, batch)
+            f_hbm, f_mm, f_vec, _ = _eval_unpadded_decode_buckets(bound_pp1, floor_mb)
+            full_hbm, full_mm, full_vec, _ = _eval_unpadded_decode_buckets(
+                bound_pp1, batch
+            )
+            assert b_hbm == pytest.approx(
+                max(f_hbm, full_hbm / float(pp)), rel=_BOUND_PARITY_REL_TOL
+            )
+            assert b_mm == pytest.approx(
+                max(f_mm, full_mm / float(pp)), rel=_BOUND_PARITY_REL_TOL
+            )
+            assert b_vec == pytest.approx(
+                max(f_vec, full_vec / float(pp)), rel=_BOUND_PARITY_REL_TOL
+            )
+
+
+def _assert_candidate_bound_parity(
+    bundle: LockedBundle,
+    chip: rf.ChipSpec,
+    scenario: rf.TrafficScenario,
+    plan: rf.ServingPlan,
+    pt: rf.ParetoPoint,
+) -> None:
+    """Assert candidate latency/throughput bounds match public APIs identically."""
+    dec_topo = rf.TOPOLOGIES[pt.decode_pool.topology]
+    dec_par = pool_to_parallel(pt.decode_pool, dec_topo)
+    is_disagg = pt.prefill_pool is not None
+    pref_topo = (
+        rf.TOPOLOGIES[pt.prefill_pool.topology]
+        if pt.prefill_pool is not None
+        else dec_topo
+    )
+    pref_par = (
+        pool_to_parallel(pt.prefill_pool, pref_topo)
+        if pt.prefill_pool is not None
+        else dec_par
+    )
+    pref_inst = pt.prefill_pool.instances if pt.prefill_pool is not None else 1
+    dec_inst = pt.decode_pool.instances
+    rep_cap = pt.decode_pool.physical_batch_cap or 1
+
+    assert rf.bound_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        prefill_par=pref_par,
+        prefill_topo=pref_topo,
+        spec_k=plan.spec_k,
+        activation_model=plan.activation_model,
+    ) == pytest.approx(pt.bound_ttft_ms, rel=_BOUND_PARITY_REL_TOL)
+    assert rf.envelope_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        prefill_par=pref_par,
+        prefill_topo=pref_topo,
+        spec_k=plan.spec_k,
+        activation_model=plan.activation_model,
+    ) == pytest.approx(pt.envelope_ttft_ms, rel=_BOUND_PARITY_REL_TOL)
+    opt_pref_par = pref_par if is_disagg else None
+    opt_pref_topo = pref_topo if is_disagg else None
+    assert rf.bound_tpot_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        decode_par=dec_par,
+        decode_topo=dec_topo,
+        prefill_par=opt_pref_par,
+        prefill_topo=opt_pref_topo,
+        prefill_instances=pref_inst,
+        decode_instances=dec_inst,
+        replica_batch_cap=rep_cap,
+        concurrency=pt.concurrency,
+        total_chips=pt.total_chips,
+        spec_k=plan.spec_k,
+        activation_model=plan.activation_model,
+    ) == pytest.approx(pt.bound_tpot_ms, rel=_BOUND_PARITY_REL_TOL)
+    assert rf.envelope_tpot_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        decode_par=dec_par,
+        decode_topo=dec_topo,
+        prefill_par=opt_pref_par,
+        prefill_topo=opt_pref_topo,
+        prefill_instances=pref_inst,
+        decode_instances=dec_inst,
+        replica_batch_cap=rep_cap,
+        concurrency=pt.concurrency,
+        total_chips=pt.total_chips,
+        spec_k=plan.spec_k,
+        activation_model=plan.activation_model,
+    ) == pytest.approx(pt.envelope_tpot_ms, rel=_BOUND_PARITY_REL_TOL)
+    assert rf.floor_request_rate_qps(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        decode_par=dec_par,
+        decode_topo=dec_topo,
+        prefill_par=opt_pref_par,
+        prefill_topo=opt_pref_topo,
+        prefill_instances=pref_inst,
+        decode_instances=dec_inst,
+        replica_batch_cap=rep_cap,
+        concurrency=pt.concurrency,
+        total_chips=pt.total_chips,
+        spec_k=plan.spec_k,
+        activation_model=plan.activation_model,
+    ) == pytest.approx(pt.floor_request_rate_qps, rel=_BOUND_PARITY_REL_TOL)
+    assert rf.floor_output_throughput_per_chip(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        decode_par=dec_par,
+        decode_topo=dec_topo,
+        prefill_par=opt_pref_par,
+        prefill_topo=opt_pref_topo,
+        prefill_instances=pref_inst,
+        decode_instances=dec_inst,
+        replica_batch_cap=rep_cap,
+        concurrency=pt.concurrency,
+        total_chips=pt.total_chips,
+        spec_k=plan.spec_k,
+        activation_model=plan.activation_model,
+    ) == pytest.approx(pt.floor_output_throughput_per_chip, rel=_BOUND_PARITY_REL_TOL)
+
+
+@pytest.mark.parametrize(
+    "fixture_name",
+    ["qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"],
+)
+def test_bound_apis_match_candidate_bounds_exactly(fixture_name: str) -> None:
+    """Candidate bounds/floors match standalone APIs without residual cross-merging."""
+    bundle = load_locked_bundle(fixture_name)
+    chip = rf.CHIPS["tpu7x"]
+    scenario = make_scenario(
+        "parity-check",
+        isl=_TEST_ISL_FOUR_K,
+        osl=_TEST_OSL_TWO_FIVE_SIX,
+        concurrencies=(_TEST_CONC_EIGHT,),
+    )
+    for mode, include_pairs in (("mixed", False), ("disagg", True)):
+        plan = rf.solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            chip,
+            scenario,
+            SolveOptions(
+                mode=mode,
+                include_pairs=include_pairs,
+                max_chips=_TEST_CHIPS_EIGHT,
+            ),
+        )
+        assert plan.candidates
+        stride = max(1, len(plan.candidates) // _TEST_CONC_SIXTEEN)
+        for pt in plan.candidates[::stride]:
+            _assert_candidate_bound_parity(bundle, chip, scenario, plan, pt)
+
+
+def test_residual_pruning_preserves_looser_bounds_and_calibration_invariance() -> None:
+    """Check residual pruning never drops looser bounds or shifts under latency."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent",
+        overrides=rf.ScenarioOverrides(
+            concurrencies=(16,), ttft_slo_ms=2000.0, tpot_slo_ms=10.0
+        ),
+    )
+    plan_zero = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(mode="mixed", max_chips=4, collective_latency_s=0.0),
+    )
+    plan_lat = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(mode="mixed", max_chips=4, collective_latency_s=500e-6),
+    )
+
+    def _base_key(pt: rf.ParetoPoint) -> tuple[object, ...]:
+        """Group variants by base non-residual layout axes."""
+        d = pt.decode_pool
+        return (d.topology, d.tp, d.dp, d.ep, d.pp, d.pcp, d.kv_split, d.moe_dispatch)
+
+    def _best_floor(
+        plan: rf.ServingPlan,
+    ) -> dict[tuple[object, ...], tuple[float, float, float]]:
+        """Return loosest (decode_hard_ms, bound_ttft_ms, floor_tput) per base key."""
+        out: dict[tuple[object, ...], tuple[float, float, float]] = {}
+        for pt in plan.candidates:
+            key = _base_key(pt)
+            bt = getattr(pt, "bound_tpot_ms", None)
+            if bt is None:
+                bt = (
+                    pt.decode_floor.hard_floor_ms
+                    if pt.decode_floor is not None
+                    else math.inf
+                )
+            bf = getattr(pt, "bound_ttft_ms", None)
+            bf_val = bf if bf is not None else math.inf
+            fl = float(getattr(pt, "floor_output_throughput_per_chip", 0.0) or 0.0)
+            cur = out.get(key)
+            out[key] = (
+                (bt, bf_val, fl)
+                if cur is None
+                else (min(cur[0], bt), min(cur[1], bf_val), max(cur[2], fl))
+            )
+        return out
+
+    m0, m500 = _best_floor(plan_zero), _best_floor(plan_lat)
+    shared = set(m0) & set(m500)
+    assert shared
+    for key in shared:
+        for a, b in zip(m0[key], m500[key], strict=True):
+            if math.isfinite(a) and math.isfinite(b):
+                assert a == pytest.approx(b, rel=1e-6, abs=1e-9)
+
+
+def test_prefill_pool_floor_uses_unclamped_hit_rate() -> None:
+    """Check prefill pool ttft_floor_ms stays invariant to kv_working_set_turns."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    sc_base = make_scenario(
+        "d4-turns-1",
+        isl=32768,
+        osl=1024,
+        prefix_hit_rate=0.90,
+        ttft_slo_ms=50.0,
+        concurrencies=(128,),
+        kv_working_set_turns=1.0,
+    )
+    sc_heavy = dc_replace(sc_base, kv_working_set_turns=50.0)
+    opts = rf.SolveOptions(
+        mode="disagg", max_chips=4, include_pairs=False, hbm_utilization=0.70
+    )
+    plan_a = rf.solve_serving_plan(bundle.geometry, bundle.dtypes, chip, sc_base, opts)
+    plan_b = rf.solve_serving_plan(bundle.geometry, bundle.dtypes, chip, sc_heavy, opts)
+
+    def _pool_id(rec: rf.PoolFloorRecord) -> tuple[object, ...]:
+        """Build structural identity for a prefill pool record."""
+        p = rec.pool
+        return (p.topology, p.tp, p.dp, p.ep, p.pp, p.pcp, p.residual)
+
+    floors_a = {_pool_id(r): r.ttft_floor_ms for r in plan_a.prefill_pools}
+    floors_b = {_pool_id(r): r.ttft_floor_ms for r in plan_b.prefill_pools}
+    shared = set(floors_a) & set(floors_b)
+    assert shared
+    for key in shared:
+        assert floors_a[key] is not None
+        assert floors_b[key] is not None
+        assert floors_a[key] == pytest.approx(floors_b[key], rel=1e-6, abs=1e-9)
+
+
+def test_decode_pool_single_state_and_sort_invariance() -> None:
+    """Check decode_pools is invariant to sort_by and never mixes residual floors."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent", overrides=rf.ScenarioOverrides(concurrencies=(16,))
+    )
+    plan_tput = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(
+            mode="disagg", max_chips=4, include_pairs=False, sort_by="throughput"
+        ),
+    )
+    plan_inter = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(
+            mode="disagg", max_chips=4, include_pairs=False, sort_by="interactivity"
+        ),
+    )
+
+    def _sig(rec: rf.PoolFloorRecord) -> tuple[object, ...]:
+        """Build rounded decode pool record signature."""
+        p = rec.pool
+        return (
+            p.topology,
+            p.tp,
+            p.dp,
+            p.ep,
+            p.pp,
+            p.kv_split,
+            p.residual,
+            round(rec.tpot_floor_ms or 0.0, 6),
+            round(rec.output_throughput_per_chip, 4),
+        )
+
+    assert {_sig(r) for r in plan_tput.decode_pools} == {
+        _sig(r) for r in plan_inter.decode_pools
+    }
+
+
+def test_slo_unmet_text_names_active_slos_and_no_slo_header() -> None:
+    """Check SLO_UNMET names only active SLOs on single-SLO runs."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    sc_tpot_only = rf.build_example_scenario(
+        "coding-agent",
+        overrides=rf.ScenarioOverrides(
+            concurrencies=(16,), tpot_slo_ms=1.0, ttft_slo_ms=None
+        ),
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        sc_tpot_only,
+        rf.SolveOptions(mode="mixed", max_chips=4),
+    )
+    slo_warnings = [w for w in plan.warnings if w.startswith("SLO_UNMET:")]
+    assert slo_warnings
+    assert all("both TTFT and TPOT" not in w for w in slo_warnings)
+    assert any("TPOT" in w for w in slo_warnings)
+
+
+def test_residual_dominates_prunes_replicated_when_sp_strictly_wins_bounds() -> None:
+    """Check _residual_dominates lets sp prune tied replicated with worse bounds."""
+    from vllm_torchtpu.roofline.solver import _residual_dominates
+
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent", overrides=rf.ScenarioOverrides(concurrencies=(16,))
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(mode="mixed", max_chips=4),
+    )
+    base = plan.candidates[0]
+    rep = dc_replace(
+        base,
+        decode_pool=dc_replace(base.decode_pool, residual="replicated"),
+        decode_floor=dc_replace(base.decode_floor, hard_floor_ms=1.0)
+        if base.decode_floor is not None
+        else None,
+    )
+    sp = dc_replace(
+        base,
+        decode_pool=dc_replace(base.decode_pool, residual="sp"),
+        decode_floor=dc_replace(base.decode_floor, hard_floor_ms=0.8)
+        if base.decode_floor is not None
+        else None,
+    )
+    if hasattr(base, "bound_tpot_ms"):
+        rep = dc_replace(rep, bound_tpot_ms=1.0)
+        sp = dc_replace(sp, bound_tpot_ms=0.8)
+    assert _residual_dominates(sp, rep)
+    assert not _residual_dominates(rep, sp)

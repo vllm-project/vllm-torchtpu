@@ -353,6 +353,48 @@ def test_load_measurements_bundled_uses_requested_chip() -> None:
         specs.load_measurements("bundled", chip_name="v6e")
 
 
+def test_load_measurements_rejects_mismatched_source_chip(tmp_path: Path) -> None:
+    """Verify measurements with a different source.chip fail with config error."""
+    v6e_file = tmp_path / "v6e_measurements.json"
+    v6e_file.write_text(
+        json.dumps(
+            {
+                "schema": constants.MEASUREMENTS_SCHEMA,
+                "source": {"kind": "perfetto", "file": "v6e.json", "chip": "v6e"},
+                "launch_gap_us": {"p50": 2.0, "p90": 3.0, "n": 10},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(errors.MegakernelConfigError, match="v6e"):
+        specs.load_measurements(v6e_file, chip_name="tpu7x")
+    v6e_loaded = specs.load_measurements(v6e_file, chip_name="v6e")
+    with pytest.raises(errors.MegakernelConfigError, match="v6e"):
+        specs.load_measurements(v6e_loaded, chip_name="tpu7x")
+
+
+def test_load_measurements_accepts_matching_chip_aliases_and_records_source_chip() -> (
+    None
+):
+    """Verify alias-equivalent source.chip loads and populates source_chip."""
+    alias_loaded = specs.load_measurements(
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "perfetto", "file": "alias.json", "chip": "7x"},
+        },
+        chip_name="tpu7x",
+    )
+    assert alias_loaded.source_chip == "7x"
+    omitted_loaded = specs.load_measurements(
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "xplane", "file": "legacy.pb"},
+        },
+        chip_name="v6e",
+    )
+    assert omitted_loaded.source_chip == ""
+
+
 def test_hf_config_geometry_validation_fails_closed() -> None:
     """Verify invalid geometry, int parsing, linear counts, and dtypes fail closed."""
     bad_kv_cfg = load_qwen35_snapshot_config()
@@ -1451,3 +1493,192 @@ def test_core_limits_matches_live_core_and_drops_supported_chips() -> None:
     assert limits.default_verify_bucket_top == max(
         core_rt_constants.DEFAULT_VERIFY_BUCKETS
     )
+
+
+def test_load_measurements_schema_allowlist_and_optional_field_guards(
+    tmp_path: Path,
+) -> None:
+    """Verify measurements parser enforces allowlists, optional types, and chips."""
+    bad_schema_payloads: list[dict[str, object]] = [
+        {"schema": constants.MEASUREMENTS_SCHEMA, "extra_top_key": 1},
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "xplane", "batches": 16},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "xplane", "batch": 0},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "xplane", "tp": 3},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "launch_gap_us": {"p50": 1.0, "extra_gap": 2.0},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "host_head_us": {"p50": 1.0, "unit": "us"},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "step_time_us": {"p50": 100.0, "p90": 50.0},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "step_time_us": {"p50": 100.0, "n": -1},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "step_time_us": {"p50": 100.0, "unknown_key": 1},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "step_coverage": {"fused_eligible_fraction": 0.5, "n": True},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "step_coverage": {"fused_eligible_fraction": 0.5, "extra": 1},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "ring_plan": {"dense_slots": 2, "extra_slot": 1},
+        },
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "collectives": [
+                {"op": "all-reduce", "group_size": 8, "latency_us": 2.0, "bogus": 1}
+            ],
+        },
+    ]
+    for bad_payload in bad_schema_payloads:
+        with pytest.raises(errors.MegakernelConfigError):
+            specs.load_measurements(bad_payload)
+
+    big_int_file = tmp_path / "huge_int.json"
+    big_int_file.write_text(
+        f'{{"schema": "{constants.MEASUREMENTS_SCHEMA}", '
+        f'"step_time_us": {"9" * 5000}}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(errors.MegakernelConfigError, match="Invalid JSON"):
+        specs.load_measurements(big_int_file)
+
+    binary_file = tmp_path / "binary.bin"
+    binary_file.write_bytes(b"\xff\xfe\x00\x80")
+    with pytest.raises(errors.MegakernelConfigError, match="Invalid JSON"):
+        specs.load_measurements(binary_file)
+
+    binary_model_payload = {
+        "schema": constants.MEASUREMENTS_SCHEMA,
+        "source": {"kind": "xplane", "model": str(binary_file)},
+    }
+    with pytest.raises(errors.MegakernelConfigError, match=r"source\.model"):
+        specs.load_measurements(binary_model_payload, model_name="qwen3.5-397b")
+
+    assert specs.public_calibration_path("tpu7x_megacore") is not None
+    with pytest.raises(errors.MegakernelConfigError, match="tpu7x_megacore"):
+        specs.load_measurements(
+            {
+                "schema": constants.MEASUREMENTS_SCHEMA,
+                "source": {"kind": "xplane", "chip": "tpu7x_megacore"},
+            },
+            chip_name="tpu7x",
+        )
+
+
+def test_measurements_for_workload_three_tier_scoping_and_evaluate_scopes() -> None:
+    """Verify 3-tier field scoping and `evaluate_scopes` measurement validation."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    ar_bytes = round(
+        16 * profile.hidden_size * constants.DTYPE_BYTES[profile.act_dtype]
+    )
+    decode_b16_tp8 = specs.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8, pp=1)
+    cal_data = specs.load_measurements(
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {
+                "kind": "xplane",
+                "file": "trace.xplane.pb",
+                "chip": "tpu7x",
+                "model": "qwen3.5-397b",
+                "phase": "decode",
+                "batch": 16,
+                "tp": 8,
+            },
+            "launch_gap_us": {"p50": 1.2, "p90": 1.5, "n": 10},
+            "collectives": [
+                {
+                    "op": "all-reduce",
+                    "group_size": 8,
+                    "bytes": ar_bytes,
+                    "latency_us": 6.0,
+                    "n": 4,
+                }
+            ],
+            "dcn_bw_gbps": 90.0,
+            "ring_plan": {"dense_slots": 3, "expert_slots": 3},
+            "host_head_us": {"p50": 420.0, "p90": 450.0, "n": 4},
+            "step_time_us": {"p50": 5000.0, "p90": 5100.0, "n": 4},
+            "per_op_step_us": 5000.0,
+            "step_coverage": {
+                "fused_eligible_fraction": 0.85,
+                "basis": "trace",
+                "n": 4,
+            },
+        },
+        chip_name="tpu7x",
+        model_name="qwen3.5-397b",
+        phase_name="decode",
+    )
+
+    exact = specs.measurements_for_workload(cal_data, decode_b16_tp8)
+    assert exact is not None
+    assert exact.step_time_us == pytest.approx(5000.0)
+    assert exact.host_head_p50_us == pytest.approx(420.0)
+    assert exact.launch_gap_p50_us == pytest.approx(1.2)
+    assert exact.workload_scope_flags == ()
+
+    decode_b4 = dataclasses.replace(decode_b16_tp8, batch=4)
+    batch_scoped = specs.measurements_for_workload(cal_data, decode_b4)
+    assert batch_scoped is not None
+    assert batch_scoped.launch_gap_p50_us == pytest.approx(1.2)
+    assert len(batch_scoped.collective_calls) == 1
+    assert batch_scoped.dcn_bw_gbps == pytest.approx(90.0)
+    assert batch_scoped.ring_plan == specs.RingPlan(dense_slots=3, expert_slots=3)
+    assert batch_scoped.host_head_p50_us is None
+    assert batch_scoped.step_time_us is None
+    assert batch_scoped.per_op_step_us is None
+    assert batch_scoped.step_coverage is None
+    assert len(batch_scoped.workload_scope_flags) == 1
+    assert "mismatch=batch" in batch_scoped.workload_scope_flags[0]
+
+    prefill_wl = specs.WorkloadSpec(phase="prefill", batch=1, isl=1024, tp=8, ep=8)
+    phase_cleared = specs.measurements_for_phase(cal_data, "prefill")
+    assert phase_cleared is not None
+    assert phase_cleared.host_head_p50_us is None
+    assert phase_cleared.host_head_p90_us is None
+    assert phase_cleared.host_head_n == 0
+
+    prefill_scoped = specs.measurements_for_workload(cal_data, prefill_wl)
+    assert prefill_scoped is not None
+    assert prefill_scoped.launch_gap_p50_us == pytest.approx(1.2)
+    assert prefill_scoped.host_head_p50_us is None
+    assert prefill_scoped.step_time_us is None
+
+    no_dims = dataclasses.replace(cal_data, source_batch=None, source_tp=None)
+    missing_dims_scoped = specs.measurements_for_workload(no_dims, decode_b16_tp8)
+    assert missing_dims_scoped is not None
+    assert missing_dims_scoped.launch_gap_p50_us == pytest.approx(1.2)
+    assert missing_dims_scoped.host_head_p50_us is None
+    assert missing_dims_scoped.step_time_us is None
+    assert missing_dims_scoped.workload_scope_flags
+    assert "missing_source_batch" in missing_dims_scoped.workload_scope_flags[0]
+
+    with pytest.raises(errors.MegakernelConfigError, match=r"source\.chip"):
+        advisor.evaluate_scopes("qwen3.5-397b", decode_b16_tp8, "v6e", cal_data)
+    with pytest.raises(errors.MegakernelConfigError, match=r"source\.model"):
+        advisor.evaluate_scopes("kimi-k3", decode_b16_tp8, "tpu7x", cal_data)
+    with pytest.raises(errors.MegakernelConfigError, match=r"source\.phase"):
+        advisor.evaluate_scopes("qwen3.5-397b", prefill_wl, "tpu7x", cal_data)
