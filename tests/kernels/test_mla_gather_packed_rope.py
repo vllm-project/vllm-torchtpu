@@ -397,7 +397,8 @@ def test_swapped_quads_change_the_uncapped_output(interpret_on_cpu):
 def test_uncapped_call_packed_gather_bit_identical_end_to_end():
     """`sparse_ragged_paged_attention` on the non-DCP SparseCore path (two
     chunks, packed rope cache), its gather run by the CPU stand-in on CPU:
-    `packed_gather` returns the same output bit for bit."""
+    `packed_gather` and the plain body levers return the same output bit for
+    bit."""
     rng = np.random.default_rng(1210)
     heads, page_size, pages, topk, tokens, chunk = 32, 64, 32, 512, 256, 128
     cache_tokens = pages * page_size
@@ -429,7 +430,7 @@ def test_uncapped_call_packed_gather_bit_identical_end_to_end():
     distribution = jnp.asarray([0, seqs, seqs], jnp.int32)
     assert seq_pages * page_size >= ctx + 128
 
-    def run(packed):
+    def run(packed, levers=()):
         sparse_mla.sparse_ragged_paged_attention.clear_cache()
         with cpu_interpret.cpu_interpret_context():
             out = sparse_mla.sparse_ragged_paged_attention(
@@ -447,9 +448,12 @@ def test_uncapped_call_packed_gather_bit_identical_end_to_end():
                 q_pe=q_pe,
                 packed_rope=True,
                 packed_gather=packed,
+                plain_body_levers=levers,
             )
             return np.asarray(jax.block_until_ready(out).astype(jnp.float32))
 
-    out0, out1 = run(False), run(True)
+    out0 = run(False)
     assert np.isfinite(out0).all()
-    np.testing.assert_array_equal(out1, out0)
+    np.testing.assert_array_equal(run(True), out0)
+    np.testing.assert_array_equal(run(True, sparse_mla.PLAIN_BODY_LEVERS), out0)
+    np.testing.assert_array_equal(run(False, sparse_mla.PLAIN_BODY_LEVERS), out0)

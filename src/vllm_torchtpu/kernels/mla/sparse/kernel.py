@@ -1716,6 +1716,11 @@ DECODE_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "quad", "fxskip", "lrows", 
 # "q128" is not among them: at 32 q heads it slowed the capped-overflow
 # fix-up path by ~5 % for a null gain on the body (t4-mla-mixed probe 05).
 MIXED_KERNEL_V2_LEVERS = ("fxskip", "pair")
+# The bitwise body levers the uncapped non-DCP body takes (`plain_body_levers`):
+# no capped fix-up ("fxskip"), no in-kernel q rope ("q128"), and no "pair",
+# which measured no gain on top of these at the 4096-token prefill bucket.
+PLAIN_BODY_LEVERS = ("tr", "zu", "pv512", "noinf")
+PLAIN_BODY_DEFAULT = PLAIN_BODY_LEVERS
 # Buckets up to this many tokens keep the plain live body: at 64 tokens the
 # levers measured within noise to +2.5 % (partly filled bucket).
 MIXED_BODY_MAX_SKIP_TOKENS = 64
@@ -2069,7 +2074,8 @@ def _attention_kernel(
     # result is the same. Steps wider than every width run the full body.
     assert not live_widths or group_tab_ref is not None
     assert not row_widths or group_tab_ref is None
-    # Body levers (`body_levers`, live-group mode only; `MIXED_BODY_LEVERS`):
+    # Body levers (`body_levers`, live-group mode, the row-widths body and the
+    # uncapped non-DCP body; `MIXED_BODY_LEVERS`):
     #   "tr"     unpack the NOPE words with four stride-4 row loads and a 4x4
     #            byte transpose on 32-bit words, then a native bitcast to fp8,
     #            instead of the u8 reshape relayout (same bytes, same layout).
@@ -2095,7 +2101,12 @@ def _attention_kernel(
     #            sublanes, PV with a transposed-LHS contraction; the lse
     #            arrives lane-dense (not bit-exact: reduction order).
     # Every stage-A lever except "xqk" is bitwise-identical.
-    assert not body_levers or group_tab_ref is not None or row_widths
+    assert (
+        not body_levers
+        or group_tab_ref is not None
+        or row_widths
+        or (sparsecore_layout and capped_windows is None and not is_dcp_mode)
+    )
     assert set(body_levers) <= set(MIXED_BODY_LEVERS) | {
         "nofill",
         "quad",
@@ -4195,6 +4206,7 @@ def prepare_outputs(
         "mixed_fused_prep",
         "decode_row_widths",
         "decode_body_levers",
+        "plain_body_levers",
         "send_world",
         "send_exchange",
         "out_pieces",
@@ -4264,6 +4276,7 @@ def sparse_ragged_paged_attention(
     send_world: int = 0,
     out_pieces: int = 0,
     decode_body_levers: tuple[str, ...] = (),
+    plain_body_levers: tuple[str, ...] = (),
     out_pieces_fault: str | None = None,
     out_pieces_gather_first: bool = False,
     send_exchange: tuple | None = None,
@@ -4280,6 +4293,10 @@ def sparse_ragged_paged_attention(
     turboquant_fuse_qk: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
+
+    `plain_body_levers` (TPU_SPARSE_MLA_PLAIN_BODY_LEVERS; uncapped non-DCP
+    SparseCore split-q calls larger than `small_chunk_tokens`): the bitwise
+    body levers (`PLAIN_BODY_LEVERS`, see `_attention_kernel`) on the plain body.
 
     `decode_row_widths` (TPU_MLA_DECODE_ROW_WIDTHS; capped path, chunks that
     do not take the live-group prep): ascending multiples of 128 below
@@ -4710,6 +4727,18 @@ def sparse_ragged_paged_attention(
         )
     if "zu" in mixed_body_small_levers and "pv512" not in mixed_body_small_levers:
         raise ValueError("mixed_body_small_levers: 'zu' needs 'pv512'")
+    # Split q only: "pv512" narrows the PV to the NOPE columns only there.
+    plain_body = (
+        sparsecore_layout and topk_cap is None and not is_dcp_mode and q_pe is not None
+    )
+    if not set(plain_body_levers) <= set(PLAIN_BODY_LEVERS):
+        raise ValueError(
+            f"plain_body_levers {plain_body_levers} not in {PLAIN_BODY_LEVERS}"
+        )
+    if "zu" in plain_body_levers and "pv512" not in plain_body_levers:
+        # As for the decode levers: only a NOPE-only PV keeps unzeroed ROPE
+        # rows out of the output.
+        raise ValueError("plain_body_levers: 'zu' needs 'pv512'")
     if not set(decode_body_levers) <= set(DECODE_BODY_LEVERS):
         raise ValueError(
             f"decode_body_levers {decode_body_levers} not in {DECODE_BODY_LEVERS}"
@@ -5084,6 +5113,8 @@ def sparse_ragged_paged_attention(
             row_levers=(
                 decode_body_levers
                 if group_tab is None and fused_prep and decode_row_widths
+                else plain_body_levers
+                if plain_body and q.shape[0] > small_chunk_tokens
                 else ()
             ),
             q_rope_table=q_rope_table,
@@ -5823,6 +5854,15 @@ def sparse_attention_chunk(
         )
         if live_views is None and row_levers and row_widths and capped_windows:
             # Decode body levers on the row-widths body.
+            kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
+        elif (
+            live_views is None
+            and row_levers
+            and capped_windows is None
+            and sparsecore_layout
+            and not is_dcp_mode
+        ):
+            # Plain body levers on the uncapped non-DCP body.
             kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
         if live_views is not None:
             group_body = functools.partial(

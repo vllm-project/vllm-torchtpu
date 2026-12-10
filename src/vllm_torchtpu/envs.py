@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_WEIGHTED_HM: bool = True
     TPU_DCP_MERGE_WEIGHTED_HM_MIN_TOKENS: int = 2048
     TPU_MLA_DECODE_BODY_LEVERS: str = "1"
+    TPU_SPARSE_MLA_PLAIN_BODY_LEVERS: str = "1"
     TPU_DCP_MLA_MIXED_KERNEL_V2: bool = True
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -1224,6 +1225,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step), or a comma list of lever names (kernels/mla/sparse/kernel.py
     # DECODE_BODY_LEVERS). Empty = off.
     "TPU_MLA_DECODE_BODY_LEVERS": lambda: os.getenv("TPU_MLA_DECODE_BODY_LEVERS", "1"),
+    # Non-DCP SparseCore-layout sparse MLA, prefill-sized chunks: the bitwise
+    # attention-body levers on the plain body -- "1" = `PLAIN_BODY_DEFAULT`
+    # (byte-transpose NOPE unpack, per-row zeroing on the packed words,
+    # NOPE-only PV, no forced MXU/VPU dependency), or a comma list of
+    # `PLAIN_BODY_LEVERS` names. Empty / "0" = the plain body.
+    "TPU_SPARSE_MLA_PLAIN_BODY_LEVERS": lambda: os.getenv(
+        "TPU_SPARSE_MLA_PLAIN_BODY_LEVERS", "1"
+    ),
     # With TPU_DCP_MLA_MIXED_LIVE: attention-body rewrites of the live grid
     # steps -- "1" = the bitwise-identical default set (byte-transpose NOPE
     # unpack, per-row zeroing on the packed words, NOPE-only PV, no forced
