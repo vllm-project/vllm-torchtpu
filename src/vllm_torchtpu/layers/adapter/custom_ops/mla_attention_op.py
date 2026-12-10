@@ -3265,8 +3265,9 @@ def mla_q_rope_table(rotary_emb, positions: torch.Tensor, query: torch.Tensor):
     (TPU_MLA_DECODE_PROLOGUE): row 0 C = [cos, cos, cos, cos], row 1
     S = [-sin, sin, -sin, sin], from the same cos/sin rows `rope_half_split`
     reads (so the gather is shared with the k_pe rope). Lanes 64:128 line up
-    with q_pe in lanes 128:256 of the raw 192 + 64 q head; the kernel forms
-    x*C + rot(x)*S there. Negation and the f32 widening are exact."""
+    with q_pe in lanes 128:256 of the raw 192 + 64 q head; `rope_q_rows` reads
+    all four 32-lane quarters (it builds x*C + rot(x)*S in lanes 0:64), so
+    every 64 lanes must repeat. Negation and the f32 widening are exact."""
     if isinstance(rotary_emb, DeepseekScalingRotaryEmbedding):
         cache = rotary_emb.cos_sin_cache
     else:

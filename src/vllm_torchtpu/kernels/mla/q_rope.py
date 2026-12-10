@@ -28,7 +28,8 @@ def rope_q_rows(
 
     `x` is `[rows, 128]`: lanes 128:256 of raw q heads (q_nope[128:192] at
     lanes 0:64, q_pe at 64:128). `c`, `s` are f32, broadcastable to `x`, with
-    C[64:128] = [cos, cos] and S[64:128] = [-sin, sin] of each row's position.
+    C = [cos, cos, cos, cos] and S = [-sin, sin, -sin, sin] of each row's
+    position (`mla_q_rope_table`'s rows: every 64 lanes the same).
     Returns `[rows, 128]` in x's dtype: the roped q_pe in lanes 0:64, zeros in
     64:128 -- exactly `pad(concat(o1, o2))` with o1 = x1*cos - x2*sin,
     o2 = x2*cos + x1*sin. XLA on TPU evaluates that bf16 expression op by op --
@@ -38,19 +39,23 @@ def rope_q_rows(
     """
     xf = x.astype(jnp.float32)
     lane = lax.broadcasted_iota(jnp.int32, xf.shape, 1)
-    # rot(x)[64:96] = x2 = x[96:128] (roll by 96 == by -32);
-    # rot(x)[96:128] = x1 = x[64:96] (roll by 32).
-    lo, hi = (32, 96) if fault == "rope_swap" else (96, 32)
-    rot = jnp.where(lane < 96, pltpu.roll(xf, lo, 1), pltpu.roll(xf, hi, 1))
+    # Built in the output lanes 0:64 directly: C and S repeat every 64 lanes,
+    # so x1 = x[64:96] and x2 = x[96:128] are rolled into place with their
+    # rotation (64 for x, 32 / 96 for rot(x)). Every roll reads x, none a
+    # product: the lane rotations of a block of rows issue back to back on
+    # the XLU instead of each waiting for the previous block's arithmetic.
+    lo, hi = (96, 32) if fault == "rope_swap" else (32, 96)
+    # rot(x)[0:32] = x2 (roll by 32); rot(x)[32:64] = x1 (roll by 96).
+    rot = jnp.where(lane < 32, pltpu.roll(xf, lo, 1), pltpu.roll(xf, hi, 1))
+    xs = pltpu.roll(xf, 64, 1)
     if fault == "skip_q_rope":
-        r = xf
+        r = xs
     elif fault == "rope_f32":
         # Positive control: one rounding of the f32 sum (excess precision).
-        r = xf * c + rot * s
+        r = xs * c + rot * s
     else:
         # Each product rounded to x's dtype, then the add (rounded below).
-        a = (xf * c).astype(x.dtype).astype(jnp.float32)
+        a = (xs * c).astype(x.dtype).astype(jnp.float32)
         b = (rot * s).astype(x.dtype).astype(jnp.float32)
         r = a + b
-    r = pltpu.roll(r, 64, 1)
     return jnp.where(lane < 64, r, 0.0).astype(x.dtype)

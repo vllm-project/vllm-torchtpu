@@ -477,7 +477,8 @@ def fused_qb_absorb(
     transposes, for direct consumption by flat-Q `sparse_ragged_paged_attention`.
 
     `rope_cs` (flat outputs only): per-token f32 `(C, S)` `[T, 128]` rows (the
-    attention kernel's q rope table rows); each head's tail is then written
+    attention kernel's q rope table rows, `mla_q_rope_table`'s: the same every
+    64 lanes, as `rope_q_rows` needs); each head's tail is then written
     roped as `[q_pe | 0]` (`rope_q_rows`, the attention kernel's own rope, so
     the same bits) for split q without the in-kernel rope.
     """
