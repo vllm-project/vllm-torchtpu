@@ -66,13 +66,17 @@ class _Sampler:
         return draft_token_ids
 
 
-def _drafter(probabilistic: bool | None):
+def _drafter(probabilistic: bool | None, vocab_size: int = 4):
     """No drafter (None), or a DSpark drafter that drafts greedily or samples
     its drafts; only a sampling one's verify also takes q (draft_probs)."""
     if probabilistic is None:
         return None
     drafter = object.__new__(DSparkProposer)
     drafter.probabilistic = probabilistic
+    # Stands in for the q gather the warmup compiles.
+    drafter.warmup_draft_probs = lambda n: torch.zeros(
+        (n, vocab_size), dtype=torch.float32
+    )
     return drafter
 
 
@@ -245,6 +249,8 @@ def test_rotated_sweep_holds_no_collective(
         if synthetic
         else None
     )
+    # The top-k candidate path needs whole CANDIDATE_BLOCKs of vocab.
+    vocab_size = 2 * CANDIDATE_BLOCK if optional_paths else 16
     runner = SimpleNamespace(
         _is_async_drafter=True,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
@@ -252,10 +258,9 @@ def test_rotated_sweep_holds_no_collective(
         num_tokens_paddings=[8, 16],
         num_reqs_paddings=[2, 4],
         max_num_reqs=4,
-        # The top-k candidate path needs whole CANDIDATE_BLOCKs of vocab.
-        vocab_size=2 * CANDIDATE_BLOCK if optional_paths else 16,
+        vocab_size=vocab_size,
         _greedy_head_owner=object() if optional_paths else None,
-        drafter=_drafter(probabilistic),
+        drafter=_drafter(probabilistic, vocab_size),
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),

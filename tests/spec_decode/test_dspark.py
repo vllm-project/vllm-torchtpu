@@ -19,7 +19,10 @@ import numpy as np
 import pytest
 import torch
 
+from tests.distributed.tpu_test_utils import run_in_isolated_process
+from vllm_torchtpu.layers.adapter.custom_ops import draft_probs_update_op
 from vllm_torchtpu.spec_decode import dflash as dflash_module
+from vllm_torchtpu.spec_decode import dspark as dspark_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.utils import sample_draft_tokens
@@ -141,7 +144,7 @@ def test_probabilistic_drafting_under_any_rejection_method(rejection_sample_meth
     assert p.probabilistic is True
     # Supported now: no "does not support" warning either way.
     log.warning.assert_not_called()
-    assert p._draft_probs is None
+    assert p._draft_probs_buf is None  # allocated at the first draft forward
 
 
 def test_greedy_drafting_is_the_default():
@@ -179,7 +182,29 @@ def test_load_model_creates_sampling_generator_with_nothing_in_flight(method):
     assert calls == (["sync", "generator"] if method == "probabilistic" else [])
 
 
-def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False):
+@pytest.fixture(autouse=True)
+def _host_draft_probs_write(monkeypatch):
+    # The q buffer write is a donating TPU op; on the host, copy the rows.
+    def write(buffer, rows, start):
+        buffer[int(start[0]) : int(start[0]) + rows.shape[0]] = rows
+
+    monkeypatch.setattr(dspark_module, "write_draft_probs_rows", write)
+
+
+def test_draft_probs_update_writes_the_rows_at_start():
+    buffer = np.arange(6 * 2 * 3, dtype=np.float32).reshape(6, 2, 3)
+    rows = -np.ones((2, 2, 3), dtype=np.float32)
+    out = np.asarray(
+        draft_probs_update_op._compute_draft_probs_update(
+            buffer, rows, np.array([3], dtype=np.int32)
+        )
+    )
+    expected = buffer.copy()
+    expected[3:5] = rows
+    np.testing.assert_array_equal(out, expected)
+
+
+def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False, max_num_reqs=12):
     p = _make_proposer(
         {"dspark_noise_token_id": 7, **_LAYER_IDS},
         num_speculative_tokens=K,
@@ -194,6 +219,13 @@ def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False):
         temperature_cpu_tensor=torch.full((num_reqs,), 0.5),
         all_greedy=all_greedy,
     )
+    # q buffer slots: cdiv(max_num_reqs, 8) chunks; 8 requests * 3-token
+    # blocks = 24 draft tokens pad to the 32-token bucket, so 32 // 3 = 10
+    # rows a slot (K = 3, dense block).
+    p.runner.num_tokens_paddings = [16, 32, 64]
+    p.runner.max_num_reqs = max_num_reqs
+    p.runner.num_reqs_max_model_len = 8
+    p.runner.num_reqs_most_model_len = None
     # What stage_h2d_upload touches on the runner.
     p.runner._registered_h2d_sources = set()
     p.runner._unfenced_h2d_sources = []
@@ -246,19 +278,28 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
     # the noise is [K, rows, V] so every Markov step reads a contiguous slice.
     assert calls[0] == (4, [0.5, 0.5, 0.0, 0.0], (K, 4, V))
     assert calls[1] == (2, [0.5, 0.0], (K, 2, V))
-    assert p._draft_probs_rows == {"r0": 0, "r1": 1, "r2": 4}
+    # Each chunk's q starts its own 10-row slot of the buffer.
+    probs = [
+        torch.arange(rows * K * V, dtype=torch.float32).view(rows, K, V)
+        for rows in rows_per_chunk
+    ]
+    buffer = p._draft_probs_buf
+    assert buffer.shape == (2 * 10, K, V)
+    assert torch.equal(buffer[0:4], probs[0])
+    assert torch.equal(buffer[10:12], probs[1])
+    assert p._draft_probs_rows == {"r0": 0, "r1": 1, "r2": 10}
 
-    # Verify-time gather: request-major, the first n slots of each request,
+    # Verify-time gather: request-major, the first n steps of each request,
     # in the verify chunk's order; zero-draft requests take no slots.
     q = p.gather_draft_probs(["r2", "r0", "r1"], np.array([2, 0, 3]), 8)
-    flat = torch.cat([t.reshape(-1, V) for t in p._draft_probs])
-    # r2 -> flat row 4, slots 0-1; r0 -> no slots; r1 -> flat row 1, slots 0-2.
-    expected = flat[[4 * K + 0, 4 * K + 1, 1 * K + 0, 1 * K + 1, 1 * K + 2]]
-    assert torch.equal(q[:5], expected)
+    # r2 -> buffer row 10, steps 0-1; r0 -> none; r1 -> row 1, steps 0-2.
+    rows, steps = [10, 10, 1, 1, 1], [0, 1, 0, 1, 2]
+    assert torch.equal(q[:5], buffer[rows, steps])
     assert q.shape == (8, V)
-    # So does the q index upload.
-    index_host = p.runner._unfenced_h2d_sources[-1][0]
-    assert index_host.tolist()[:5] == [4 * K, 4 * K + 1, K, K + 1, K + 2]
+    # So do the index uploads, padded with row 0, step 0.
+    rows_host, steps_host = (h for h, _ in p.runner._unfenced_h2d_sources[-2:])
+    assert rows_host.tolist() == rows + [0, 0, 0]
+    assert steps_host.tolist() == steps + [0, 0, 0]
     # A request this proposer did not draft disables q for the chunk.
     assert p.gather_draft_probs(["r9"], np.array([1]), 4) is None
     assert p.gather_draft_probs(["r0"], np.array([0]), 4) is None
@@ -281,7 +322,7 @@ def test_lockstep_greedy_batch_runs_the_sampling_ranks_draft_program():
     out = p._finish_draft_forward(out, chunk)
     assert out is greedy_tokens
     assert p._dflash_forward_and_sample.call_args.kwargs == {"return_logits": True}
-    assert p._draft_probs is None
+    assert p._draft_probs_rows == {}
 
 
 def test_run_draft_forward_stays_greedy_for_greedy_batches():
@@ -298,43 +339,68 @@ def test_run_draft_forward_stays_greedy_for_greedy_batches():
     assert out is greedy_tokens
     assert aux is None
     assert p._dflash_forward_and_sample.call_args.kwargs == {}  # greedy variant
-    assert p._draft_probs is None
+    assert p._draft_probs_rows == {}
     assert p.gather_draft_probs(["r0"], np.array([1]), 4) is None
 
 
 @pytest.mark.parametrize("probabilistic", [True, False])
 @pytest.mark.parametrize(
-    "max_num_reqs,q_rows,verify_rows",
+    "max_num_reqs,slots,verify_rows",
     [
-        # One chunk. A chunk's rows are the largest draft bucket's, not its
-        # requests': 8 requests * 3-token blocks = 24 tokens pad to the
-        # 32-token bucket, which holds 32 // 3 = 10 blocks. Longest verify
-        # chunk: 8 * (K + 1) = 32 logits.
-        (8, 10, 32),
-        # cdiv(12, 8) = 2 chunks of 10 rows, plus the copy that concatenates
-        # them. Verify: 12 * (K + 1) = 48 logits pad to 64.
-        (12, 2 * 10 * 2, 64),
+        # One slot. A slot's rows are the largest draft bucket's, not its
+        # requests': 10 (see _probabilistic_proposer). Longest verify chunk:
+        # 8 * (K + 1) = 32 logits.
+        (8, 1, 32),
+        # cdiv(12, 8) = 2 slots. Verify: 12 * (K + 1) = 48 logits pad to 64.
+        (12, 2, 64),
         # Two 8-request chunks. Verify: 16 * (K + 1) = 64 logits.
-        (16, 2 * 10 * 2, 64),
+        (16, 2, 64),
         # Three chunks. Verify: 24 * (K + 1) = 96 logits, clamped to the
         # largest bucket, 64.
-        (24, 3 * 10 * 2, 64),
+        (24, 3, 64),
     ],
 )
-def test_probabilistic_hbm_reserve_counts_q_noise_and_gathered_q(
-    probabilistic, max_num_reqs, q_rows, verify_rows
+def test_probabilistic_hbm_reserve_counts_buffer_q_noise_and_gathered_q(
+    probabilistic, max_num_reqs, slots, verify_rows
 ):
     K, V = 3, 5
-    p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
+    p = _probabilistic_proposer(num_reqs=1, K=K, V=V, max_num_reqs=max_num_reqs)
     p.probabilistic = probabilistic
-    runner = p.runner
-    runner.num_tokens_paddings = [16, 32, 64]
-    runner.max_num_reqs = max_num_reqs
-    runner.num_reqs_max_model_len = 8
-    runner.num_reqs_most_model_len = None
-    # q for every chunk, one chunk's noise (10 rows), one verify chunk's q.
-    expected = 4 * V * (K * q_rows + K * 10 + verify_rows) if probabilistic else 0
+    # The buffer, one chunk's q and noise (10 rows each), one verify chunk's q.
+    rows = 10
+    expected = (
+        4 * V * (K * (slots * rows + 2 * rows) + verify_rows) if probabilistic else 0
+    )
     assert p.probabilistic_hbm_reserve_bytes() == expected
+    if probabilistic:
+        p._draft_probs_buffer()
+        assert p._draft_probs_buf.shape == (slots * rows, K, V)
+
+
+def test_chunks_past_the_buffer_slots_keep_no_q():
+    # One slot (max_num_reqs 8): a second chunk's requests verify one-hot.
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=3, K=K, V=V, max_num_reqs=8)
+    with mock.patch.object(dspark_module, "logger") as log:
+        p._record_draft_probs(
+            SimpleNamespace(start_index=0, num_reqs=2), torch.ones((4, K, V))
+        )
+        p._record_draft_probs(
+            SimpleNamespace(start_index=2, num_reqs=1), torch.ones((2, K, V))
+        )
+    log.warning_once.assert_called_once()
+    assert p._draft_probs_rows == {"r0": 0, "r1": 1}
+    assert p.gather_draft_probs(["r2"], np.array([1]), 4) is None
+    assert p.gather_draft_probs(["r1"], np.array([1]), 4) is not None
+
+
+def test_warmup_draft_probs_gathers_at_the_verify_length():
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
+    q = p.warmup_draft_probs(16)
+    assert q.shape == (16, V) and q.dtype == torch.float32
+    rows_host, steps_host = (h for h, _ in p.runner._unfenced_h2d_sources[-2:])
+    assert rows_host.tolist() == steps_host.tolist() == [0] * 16
 
 
 @pytest.mark.parametrize(
@@ -374,25 +440,103 @@ def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
         rows = logits.shape[0] // block_size
         return torch.zeros((rows, K), dtype=torch.int64), torch.zeros((rows, K, V))
 
+    writes = []
+    monkeypatch.setattr(
+        dspark_module,
+        "write_draft_probs_rows",
+        lambda buffer, rows, start: writes.append((rows.shape[0], start.tolist())),
+    )
     p._dflash_forward_and_sample = forward
     p._markov_sample_probs = sample
     p._dummy_draft_forward(
         num_tokens=2 * p.block_size, use_max_model_len=True, sync=sync
     )
     assert calls == graphs
-    assert p._draft_probs is None  # a warmup forward records no q
+    # Precompile also writes the bucket's q to the buffer, which compiles
+    # that write; it records no q for any request.
+    assert writes == ([(2, [0])] if sync else [])
+    assert p._draft_probs_rows == {}
+
+
+# The test below runs on the chip in a spawned child, as the LoRA slot write's
+# do (test_lora_slot_update_op.py).
+
+
+def _q_buffer_compiles_per_shape_on_tpu():
+    K, V, tpu = 3, 5, "tpu"
+    host = torch.zeros((2 * 10, K, V))
+    buffer = host.to(tpu)
+
+    def write(rows, start):
+        q = torch.randn((rows, K, V))
+        host[start : start + rows] = q
+        with torch.no_grad():
+            draft_probs_update_op.write_draft_probs_rows(
+                buffer, q.to(tpu), torch.tensor([start], dtype=torch.int32).to(tpu)
+            )
+
+    def gather(rows, steps):
+        return buffer[torch.tensor(rows).to(tpu), torch.tensor(steps).to(tpu)]
+
+    write(4, 0)
+    gather([0] * 8, [0] * 8).cpu()
+    torch.accelerator.synchronize()
+    compiles = torch.tpu._get_cache_stats().num_compilations
+    # A second chunk's slot, and another verify chunk of the same length.
+    write(4, 10)
+    rows, steps = [10, 10, 1, 1, 1, 0, 0, 0], [0, 1, 0, 1, 2, 0, 0, 0]
+    q = gather(rows, steps)
+    torch.accelerator.synchronize()
+    assert torch.tpu._get_cache_stats().num_compilations == compiles
+    assert torch.equal(buffer.cpu(), host)
+    assert torch.equal(q.cpu(), host[rows, steps])
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_q_buffer_write_and_gather_compile_once_per_shape_on_tpu():
+    """The buffer write compiles once per chunk size and the gather once per
+    verify length, whatever the slot or the rows gathered, and both read and
+    write the caller's buffer."""
+    run_in_isolated_process(_q_buffer_compiles_per_shape_on_tpu)
+
+
+def _q_buffer_write_holds_no_second_copy_on_tpu():
+    tpu = "tpu"
+    # 128 MiB, so a second copy stands out from allocator noise.
+    buffer = torch.zeros((16, 8, 1 << 18)).to(tpu)
+    rows = torch.ones((2, 8, 1 << 18)).to(tpu)
+    starts = [torch.tensor([s], dtype=torch.int32).to(tpu) for s in (0, 8)]
+    draft_probs_update_op.write_draft_probs_rows(buffer, rows, starts[0])
+    torch.accelerator.synchronize()
+    before = torch.accelerator.memory_allocated(tpu)
+    torch.accelerator.reset_peak_memory_stats(tpu)
+    draft_probs_update_op.write_draft_probs_rows(buffer, rows, starts[1])
+    torch.accelerator.synchronize()
+    extra = torch.accelerator.max_memory_allocated(tpu) - before
+    # A temporary the size of the rows (16 MiB) is allowed; a second buffer
+    # (128 MiB) is not.
+    assert extra < buffer.nbytes // 2, extra
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_q_buffer_write_holds_no_second_copy_on_tpu():
+    """The buffer is donated, so a write updates it in place instead of
+    allocating a new one next to it."""
+    run_in_isolated_process(_q_buffer_write_holds_no_second_copy_on_tpu)
 
 
 def test_propose_resets_q():
     p = _probabilistic_proposer(num_reqs=1, all_greedy=False)
-    p._draft_probs = [torch.zeros(1)]
     p._draft_probs_rows = {"stale": 0}
+    p._num_draft_probs_chunks = 2
     with mock.patch(
         "vllm_torchtpu.spec_decode.dflash.DFlashProposer.propose", return_value=[]
     ) as base:
         p.propose(None, [], None, None)
     base.assert_called_once()
-    assert p._draft_probs is None and p._draft_probs_rows == {}
+    assert p._draft_probs_rows == {} and p._num_draft_probs_chunks == 0
 
 
 @pytest.mark.parametrize(

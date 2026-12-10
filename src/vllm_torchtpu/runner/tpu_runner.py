@@ -8543,9 +8543,9 @@ class TPUModelRunner(GPUModelRunner):
                 ):
                     # Probabilistic drafting hands the sampler q as well: a
                     # distinct graph per (topk_candidates, apply_topk_topp).
-                    warm_draft_probs = torch.zeros(
-                        (num_tokens, self.vocab_size), dtype=torch.float32
-                    ).to(self.device)
+                    # The drafter gathers it as a verify chunk does, which
+                    # compiles that eager gather at this length too.
+                    warm_draft_probs = self.drafter.warmup_draft_probs(num_tokens)
                     for topk_candidates, apply_topk_topp in random_sampler_variants(
                         self._topk_candidate_blocks()
                     ):

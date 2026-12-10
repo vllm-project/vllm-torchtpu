@@ -54,6 +54,9 @@ from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.adapter.custom_ops.draft_probs_update_op import (
+    write_draft_probs_rows,
+)
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -103,14 +106,20 @@ class DSparkProposer(DFlashProposer):
         # forced off for probabilistic drafting (see load_model).
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
-        # Per-step draft distributions (probabilistic drafting): one
-        # [rows, K, vocab] float32 tensor per draft chunk from the latest
-        # propose(), plus each drafted request's flat row into their
-        # concatenation. The next step's verify gathers q for the drafts it
-        # checks; a request without an entry (e.g. drafted before a greedy
-        # step) verifies as one-hot, which stays exact.
-        self._draft_probs: list[torch.Tensor] | None = None
+        # Per-step draft distributions (probabilistic drafting). Each draft
+        # chunk of the latest propose() writes its q [rows, K, vocab] float32
+        # into its own slot of one buffer (see `_draft_probs_slots`), and
+        # each drafted request maps to its buffer row. The next step's verify
+        # gathers q for the drafts it checks; a request without a row (e.g.
+        # drafted before a greedy step) verifies as one-hot, which stays
+        # exact. The buffer's fixed shape keeps the write at one program per
+        # draft bucket and the gather at one per verify length, which
+        # precompile warms.
+        self._draft_probs_buf: torch.Tensor | None = None
+        # Device [1] int32 first row of each slot, for the write.
+        self._draft_probs_slot_starts: list[torch.Tensor] = []
         self._draft_probs_rows: dict[str, int] = {}
+        self._num_draft_probs_chunks = 0
         # (temperatures [rows, 1], uniform [K, rows, vocab]) for the next
         # draft forward, built by `_prepare_draft_sampling`.
         self._pending_sampling_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -242,8 +251,8 @@ class DSparkProposer(DFlashProposer):
     def propose(self, *args, **kwargs):
         # The previous step's q was consumed by the verify that ran before
         # this propose; drop it before drafting the new one.
-        self._draft_probs = None
         self._draft_probs_rows = {}
+        self._num_draft_probs_chunks = 0
         return super().propose(*args, **kwargs)
 
     def _needs_sampling_inputs(
@@ -332,20 +341,22 @@ class DSparkProposer(DFlashProposer):
         )
         if chunk is not None:
             self._record_draft_probs(chunk, draft_probs)
+        else:
+            # A precompile forward: compile this bucket's buffer write.
+            self._write_draft_probs(0, draft_probs)
         return draft_tokens_chunk
 
     def probabilistic_hbm_reserve_bytes(self) -> int:
         """HBM probabilistic drafting allocates that profile_run, which never
         drafts, does not see; 0 for greedy drafting.
 
-        Counted at the largest draft bucket, for as many draft chunks as a
-        step can hold (a max-model-len chunk holds the fewest requests): each
-        chunk's q `[rows, K, vocab]`, kept from propose to the next verify,
-        and with more than one chunk the copy `gather_draft_probs`
-        concatenates. Then one chunk's noise `[K, rows, vocab]`, and the q a
-        verify chunk gathers, `[padded_logits_length, vocab]` at the longest
-        verify bucket (as `TPUModelRunner._precompile_rejection_sampler`
-        sweeps). All float32.
+        The q buffer `[slots * rows, K, vocab]` (see `_draft_probs_slots`),
+        kept from precompile on. Then, at the largest
+        draft bucket, one chunk's q `[rows, K, vocab]` before it is written
+        to the buffer and its noise `[K, rows, vocab]`, and the q a verify
+        chunk gathers, `[padded_logits_length, vocab]` at the longest verify
+        bucket (as `TPUModelRunner._precompile_rejection_sampler` sweeps).
+        All float32.
         """
         if not self.probabilistic:
             return 0
@@ -355,15 +366,54 @@ class DSparkProposer(DFlashProposer):
 
         runner = self.runner
         K = self.speculative_config.num_speculative_tokens
-        rows = max(self.draft_forward_buckets()) // self.block_size
-        max_chunks = cdiv(runner.max_num_reqs, runner.num_reqs_max_model_len)
-        q_rows = max_chunks * rows * (2 if max_chunks > 1 else 1)
+        slots, rows = self._draft_probs_slots()
         paddings = runner.num_tokens_paddings
         verify_rows = _get_padded_token_len(
             paddings, min(runner.max_num_reqs * (K + 1), paddings[-1])
         )
         vocab_size = self.vllm_config.model_config.get_vocab_size()
-        return torch.float32.itemsize * vocab_size * (K * (q_rows + rows) + verify_rows)
+        return (
+            torch.float32.itemsize
+            * vocab_size
+            * (K * (slots * rows + 2 * rows) + verify_rows)
+        )
+
+    def _draft_probs_slots(self) -> tuple[int, int]:
+        """(slots, rows per slot) of the q buffer: a slot for each draft
+        chunk a step can hold (a max-model-len chunk holds the fewest
+        requests), each with the rows of the largest draft bucket."""
+        runner = self.runner
+        return (
+            cdiv(runner.max_num_reqs, runner.num_reqs_max_model_len),
+            max(self.draft_forward_buckets()) // self.block_size,
+        )
+
+    def _draft_probs_buffer(self) -> torch.Tensor:
+        """The q buffer, allocated at its first use (in precompile, after the
+        KV cache), zeroed so the rows a verify reads as padding hold finite
+        values."""
+        if self._draft_probs_buf is None:
+            slots, rows = self._draft_probs_slots()
+            K = self.speculative_config.num_speculative_tokens
+            vocab_size = self.vllm_config.model_config.get_vocab_size()
+            device = self.runner.device
+            self._draft_probs_buf = torch.zeros(
+                (slots * rows, K, vocab_size), dtype=torch.float32, device=device
+            )
+            self._draft_probs_slot_starts = [
+                torch.tensor([slot * rows], dtype=torch.int32).to(device)
+                for slot in range(slots)
+            ]
+        return self._draft_probs_buf
+
+    def _write_draft_probs(self, slot: int, draft_probs: torch.Tensor) -> None:
+        """Writes one chunk's q `[rows, K, vocab]` to the first rows of
+        `slot`."""
+        write_draft_probs_rows(
+            self._draft_probs_buffer(),
+            draft_probs,
+            self._draft_probs_slot_starts[slot],
+        )
 
     def _draft_sampling_inputs(
         self, rows: int, chunk: DraftChunkInputs | None
@@ -397,14 +447,22 @@ class DSparkProposer(DFlashProposer):
     def _record_draft_probs(
         self, chunk: DraftChunkInputs, draft_probs: torch.Tensor
     ) -> None:
-        if self._draft_probs is None:
-            self._draft_probs = []
+        slot = self._num_draft_probs_chunks
+        self._num_draft_probs_chunks += 1
+        slots, rows = self._draft_probs_slots()
+        if slot >= slots:
+            # More chunks than slots (prefill context parallelism can split
+            # a step into more): these requests keep no q and verify one-hot.
+            logger.warning_once(
+                "DSpark probabilistic drafting holds q for %d draft chunks; "
+                "a step drafted more, whose drafts verify as one-hot.",
+                slots,
+            )
+            return
+        self._write_draft_probs(slot, draft_probs)
         req_ids = self.runner.input_batch.req_ids
-        # This chunk's first row in the concatenation of the recorded chunks.
-        base = sum(probs.shape[0] for probs in self._draft_probs)
         for r in range(chunk.num_reqs):
-            self._draft_probs_rows[req_ids[chunk.start_index + r]] = base + r
-        self._draft_probs.append(draft_probs)
+            self._draft_probs_rows[req_ids[chunk.start_index + r]] = slot * rows + r
 
     def gather_draft_probs(
         self,
@@ -419,10 +477,11 @@ class DSparkProposer(DFlashProposer):
         a request this proposer did not draft), in which case the sampler
         verifies them as one-hot.
         """
-        if self._draft_probs is None:
+        if not self._draft_probs_rows:
             return None
         K = self.speculative_config.num_speculative_tokens
-        index = np.zeros(padded_logits_length, dtype=np.int64)
+        rows = np.zeros(padded_logits_length, dtype=np.int64)
+        steps = np.zeros(padded_logits_length, dtype=np.int64)
         pos = 0
         for req_id, n in zip(req_ids, draft_lengths_cpu):
             n = int(n)
@@ -431,16 +490,29 @@ class DSparkProposer(DFlashProposer):
             row = self._draft_probs_rows.get(req_id)
             if row is None or n > K or pos + n > padded_logits_length:
                 return None
-            index[pos : pos + n] = row * K + np.arange(n)
+            rows[pos : pos + n] = row
+            steps[pos : pos + n] = np.arange(n)
             pos += n
         if pos == 0:
             return None
-        if len(self._draft_probs) == 1:
-            source = self._draft_probs[0]
-        else:
-            source = torch.cat(self._draft_probs, dim=0)
-        source = source.reshape(-1, source.shape[-1])
-        return source[stage_h2d_upload(self.runner, torch.from_numpy(index))]
+        return self._gather_draft_probs(rows, steps)
+
+    def warmup_draft_probs(self, padded_logits_length: int) -> torch.Tensor:
+        """q as a verify chunk gathers it at `padded_logits_length` (buffer
+        row 0, step 0, repeated). The runner's rejection-sampler warmup
+        verifies with it, which also compiles the gather at that length."""
+        index = np.zeros(padded_logits_length, dtype=np.int64)
+        return self._gather_draft_probs(index, index)
+
+    def _gather_draft_probs(self, rows: np.ndarray, steps: np.ndarray) -> torch.Tensor:
+        """`buffer[rows[i], steps[i]]`, `[len(rows), vocab]`. The buffer's
+        shape is fixed, so the eager gather compiles once per length."""
+        buffer = self._draft_probs_buffer()
+        runner = self.runner
+        return buffer[
+            stage_h2d_upload(runner, torch.from_numpy(rows)),
+            stage_h2d_upload(runner, torch.from_numpy(steps)),
+        ]
 
     @tpu_compile
     def _markov_sample_probs(
