@@ -23,6 +23,7 @@ from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
+from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.logger import init_logger
 
@@ -71,6 +72,7 @@ def _quantized_matmul_jax(
     w_q: jax.Array,
     w_s: jax.Array,
     w8a16_max_rows: int = 0,
+    stream_max_rows: int = 0,
 ) -> jax.Array:
     """FP8 dense matmul on the canonical (k, n) weight layout.
 
@@ -125,6 +127,8 @@ def _quantized_matmul_jax(
             rows,
             w8a16_max_rows,
         )
+    elif rows <= stream_max_rows and fp8_stream.supports(x, w_q, w_s):
+        return fp8_stream.fp8_stream_matmul(x, w_q, w_s)
     return xla_quantized_matmul(x, w_q, w_s, quantize_activation=not use_w8a16)
 
 
@@ -148,8 +152,9 @@ def _get_quantized_matmul_op() -> Callable:
             w_q: torch.Tensor,
             w_s: torch.Tensor,
             w8a16_max_rows: int = 0,
+            stream_max_rows: int = 0,
         ):
-            del w_s, w8a16_max_rows
+            del w_s, w8a16_max_rows, stream_max_rows
             return torch.empty(
                 x.shape[0], w_q.shape[-1], dtype=x.dtype, device=x.device
             )
@@ -164,6 +169,7 @@ def quantized_matmul(
     w_q: torch.Tensor,
     w_s: torch.Tensor,
     w8a16_max_rows: int = 0,
+    stream_max_rows: int = 0,
 ) -> torch.Tensor:
     """Torch entry point for the runtime FP8 dense-linear matmul.
 
@@ -171,7 +177,8 @@ def quantized_matmul(
     reshapes the output back. `w_q` is the canonical (k, n) layout
     `[n_in, n_out]`. The underlying JAX function picks `gmm_v2` when `w_s` is
     rank-4 `[1, n_in_blocks, 1, n_out]`, and the per-channel dot_general path
-    when `w_s` is 1-D `[n_out]`.
+    when `w_s` is 1-D `[n_out]`; a per-channel call of at most `stream_max_rows`
+    rows runs `fp8_stream_matmul` when it supports the shapes.
     """
     if x.shape[-1] != w_q.shape[0]:
         raise ValueError(
@@ -181,7 +188,7 @@ def quantized_matmul(
 
     orig_out_shape = (*x.shape[:-1], w_q.shape[-1])
     x_2d = x.reshape(-1, x.shape[-1])
-    out_2d = _get_quantized_matmul_op()(x_2d, w_q, w_s, w8a16_max_rows)
+    out_2d = _get_quantized_matmul_op()(x_2d, w_q, w_s, w8a16_max_rows, stream_max_rows)
     return out_2d.reshape(orig_out_shape)
 
 

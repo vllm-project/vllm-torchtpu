@@ -87,6 +87,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
+from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
@@ -788,7 +789,9 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
                 )
 
                 return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
-            return VllmFp8LinearMethodTPU(self, self.get_linear_config(layer))
+            return VllmFp8LinearMethodTPU(
+                self, self.get_linear_config(layer), prefix=prefix
+            )
 
         if isinstance(layer, Attention):
             return None
@@ -1434,6 +1437,15 @@ def _wrap_block_scale_weight_loader(weight_loader: Callable) -> Callable:
     return _wrapped
 
 
+def _fp8_stream_site_selected(prefix: str) -> bool:
+    """Whether TPU_FP8_STREAM_MATMUL_SITES names this layer: a listed suffix
+    equals the prefix or ends it on a "." boundary."""
+    sites = (site.strip() for site in envs.TPU_FP8_STREAM_MATMUL_SITES.split(","))
+    return any(
+        site and (prefix == site or prefix.endswith("." + site)) for site in sites
+    )
+
+
 @register_weight_loader_v2_supported_method
 class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     """
@@ -1486,6 +1498,16 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             if linear_config is not None
             else envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
         )
+        self.stream_max_rows = (
+            fp8_stream.MAX_ROWS if _fp8_stream_site_selected(prefix) else 0
+        )
+        if self.stream_max_rows:
+            logger.info_once(
+                "FP8 linears matching TPU_FP8_STREAM_MATMUL_SITES=%s run calls of "
+                "at most %d rows on fp8_stream_matmul.",
+                envs.TPU_FP8_STREAM_MATMUL_SITES,
+                self.stream_max_rows,
+            )
 
         if quant_config.is_checkpoint_fp8_serialized:
             self._linear_quant_config = _get_linear_quant_config(self.linear_config)
@@ -1772,10 +1794,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     ) -> torch.Tensor:
         layer = cast("TpuLinear", layer)
         weight = layer.weight
+        stream_max_rows = self.stream_max_rows
         if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
             # Stored [n_out, n_in] for a raw consumer; `quantized_matmul`
             # takes the canonical (k, n), so flip the view for the contraction.
             weight = weight.transpose(0, 1)
+            # The streaming kernel reads row tiles of a K-major weight.
+            stream_max_rows = 0
         if isinstance(layer, VocabParallelEmbedding):
             # Prevent the quantization of activations to FP8 (W8A16).
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
@@ -1788,6 +1813,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 weight,
                 layer.weight_scale,
                 w8a16_max_rows=self.w8a16_max_rows,
+                stream_max_rows=stream_max_rows,
             )
         if bias is not None:
             out = out + bias

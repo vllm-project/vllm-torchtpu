@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     REQUANTIZE_BLOCK_SIZE: int | None = None
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
+    TPU_FP8_STREAM_MATMUL_SITES: str = ""
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -623,6 +624,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FP8_LINEAR_W8A16_MAX_ROWS": env_nonnegative_int(
         "TPU_FP8_LINEAR_W8A16_MAX_ROWS", 0
     ),
+    # Comma-separated layer-prefix suffixes, matched on a "." boundary (for
+    # example "mlp.gate_up_proj,mlp.down_proj"). Calls of a matched per-channel
+    # FP8 dense linear with at most fp8_stream.MAX_ROWS rows (decode buckets)
+    # run the weight-streaming Pallas kernel (kernels/quantized_matmul/
+    # fp8_stream.py) instead of XLA's matmul fusion. Use it for linears whose
+    # weight XLA leaves in HBM; one it prefetches into VMEM is faster on XLA.
+    # Empty (default) keeps XLA for every linear.
+    "TPU_FP8_STREAM_MATMUL_SITES": env_str("TPU_FP8_STREAM_MATMUL_SITES", ""),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
