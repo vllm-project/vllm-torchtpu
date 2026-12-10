@@ -160,9 +160,11 @@ _STEP_MAX_TOKENS = 256
 _STEP_TILE_ELEMS = 512 * 1024
 
 
-def step_supports(num_tokens: int, channels: int) -> bool:
+def step_supports(num_tokens: int, channels: int, kernel_size: int) -> bool:
     """Whether ``short_conv_step`` takes these shapes (one row tile)."""
-    return channels % 128 == 0 and num_tokens <= _STEP_MAX_TOKENS
+    return (
+        channels % 128 == 0 and num_tokens <= _STEP_MAX_TOKENS and kernel_size <= _HALO
+    )
 
 
 def _step_kernel(
@@ -230,7 +232,7 @@ def _step_kernel(
         for offset in range(history):
             t = start + offset
 
-            @pl.when(t < end)
+            @pl.when((t < end) & (t < rows))
             def _(offset: int = offset, t: jax.Array = t) -> None:
                 x_t = ext_ref[pl.ds(_HALO + t, 1)]
                 out = x_t + taps[0:1] * x_t
@@ -306,7 +308,7 @@ def short_conv_step(
     kernel_size = taps.shape[0]
     history = kernel_size - 1
     num_seqs = starts.shape[0]
-    if not step_supports(num_tokens, channels) or pool.shape[1] != history:
+    if not step_supports(num_tokens, channels, kernel_size) or pool.shape[1] != history:
         raise ValueError(
             f"short_conv_step does not take x {x.shape}, pool {pool.shape}."
         )

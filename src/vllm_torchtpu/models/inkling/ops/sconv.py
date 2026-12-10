@@ -102,7 +102,7 @@ def ragged_short_conv(
     active = valid_slot & (seq < num_valid_seqs)
     use_state = active & (seq_lens > query_lens)
     keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
-    if conv_kernel.step_supports(num_tokens, channels):
+    if conv_kernel.step_supports(num_tokens, channels, kernel_size):
         # Decode-sized steps: one kernel, state read and written in place.
         return conv_kernel.short_conv_step(
             x,

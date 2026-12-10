@@ -17,13 +17,14 @@ plan snapshots. Each names the implementation it selects as a
 
 VARIANTS = {
     "attention": {
-        # The vectorized XLA attention (rel bias over the paged KV cache).
-        "xla_reference": {
+        # Vectorized XLA attention with the rel_bias Pallas kernel.
+        "xla": {
             "op": "vllm_torchtpu.models.inkling.ops.attention:inkling_attention",
         },
     },
     "short_conv": {
-        "xla_reference": {
+        # The kernels/short_conv.py kernels (XLA for shapes they do not tile).
+        "pallas": {
             "op": "vllm_torchtpu.models.inkling.ops.sconv:inkling_short_conv",
         },
     },
