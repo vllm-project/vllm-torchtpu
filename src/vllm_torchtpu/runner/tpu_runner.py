@@ -716,7 +716,9 @@ class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
-    # Default for a runner built without __init__.
+    # The dtype of compute_selected_logits' output, the logits the samplers
+    # see: a model may compute float32 logits from bfloat16 hidden states.
+    # Recorded at warmup (_precompile_compute_selected_logits); None before.
     _logits_dtype: torch.dtype | None = None
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
@@ -1011,10 +1013,6 @@ class TPUModelRunner(GPUModelRunner):
         else:
             self.kv_cache_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
         self._hidden_states_dtype = cast(torch.dtype, self.dtype)
-        # The dtype of compute_selected_logits' output, the logits the
-        # samplers see: a model may compute float32 logits from bfloat16
-        # hidden states. Recorded at warmup (_precompile_compute_selected_logits).
-        self._logits_dtype: torch.dtype | None = None
 
         # Compile bucket + padding (TPU AOT compile rounds inputs up).
         self.sliding_window = self.model_config.get_sliding_window()
