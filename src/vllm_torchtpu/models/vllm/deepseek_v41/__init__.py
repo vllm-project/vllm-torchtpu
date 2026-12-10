@@ -24,6 +24,11 @@ from .cache import (
     RawCachePool,
     write_cache,
 )
+from .compressor import (
+    CompressorStateCache,
+    DeepseekCompressor,
+    save_compress_norm,
+)
 from .engram import (
     Engram,
     NgramHashState,
@@ -31,6 +36,12 @@ from .engram import (
     TpuDPSharedEngramStorage,
     dequant_fp8_rows,
 )
+from .indexer import (
+    DeepseekV41Indexer,
+    IndexerCache,
+    TpuSparseAttnIndexer,
+)
+from .metadata import AttentionBackend
 
 __all__ = [
     "ROPE_COMPANION_DIVISOR",
@@ -38,13 +49,20 @@ __all__ = [
     "ROW_BYTES",
     "ROW_WORDS",
     "WORD_BYTES",
+    "AttentionBackend",
+    "CompressorStateCache",
+    "DeepseekCompressor",
+    "DeepseekV41Indexer",
     "DsV41CacheMixin",
     "Engram",
+    "IndexerCache",
     "NgramHashState",
     "PagedCacheRows",
     "ParallelEngramEmbedding",
     "RawCachePool",
     "TpuDPSharedEngramStorage",
+    "TpuSparseAttnIndexer",
     "dequant_fp8_rows",
+    "save_compress_norm",
     "write_cache",
 ]
