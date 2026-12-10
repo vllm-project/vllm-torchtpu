@@ -174,7 +174,9 @@ def _tpu7x_topology():
 
 @pytest.mark.parametrize("rows", [64, 96])
 @pytest.mark.parametrize(
-    "w_shape", [(6144, 1536), (1024, 6144), (6144, 768), (384, 6144)]
+    # (6144, 1920): qkv_proj under TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ (384-col steps).
+    "w_shape",
+    [(6144, 1536), (6144, 1920), (1024, 6144), (6144, 768), (384, 6144)],
 )
 def test_split_matmul_compiles_for_tpu7x(rows, w_shape):
     """Mosaic lowers the kernel deviceless for tpu7x at the TP8 decode shapes."""
