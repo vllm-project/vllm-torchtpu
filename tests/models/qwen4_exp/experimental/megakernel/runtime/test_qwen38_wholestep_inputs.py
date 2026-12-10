@@ -50,6 +50,14 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_whole
 )
 
 
+def _addressing_pool():
+    """A served-layout pool (512-token blocks) with few blocks: the inputs read only
+    `pool.shape[1:]` and the dtype, and the block ids in the tables are only
+    multiplied, never gathered (`read_ring_and_tags` is stubbed). 4096 blocks would be
+    2 GiB, plus a reshaped copy, in the CPU test process."""
+    return jnp.zeros((64, 512, 1, 4, 256), jnp.float8_e4m3fn)
+
+
 def _stock_pages(comp, pool, slot):
     """Stock expand_pages over a request's compressed columns."""
     physical = carrier_pages_per_block(pool)
@@ -121,7 +129,7 @@ def test_long_request_tables_match_stock_selection_addressing(monkeypatch):
             jnp.zeros((len(ids), m), jnp.int32),
         ),
     )
-    pool = jnp.zeros((4096, 512, 1, 4, 256), jnp.float8_e4m3fn)
+    pool = _addressing_pool()
     nreq, T, max_groups, slot = 2, 4, 32768, 1
     ctx = np.array([100_000, 3_000], np.int32)
     blocks = -(-ctx // 512)
@@ -286,7 +294,7 @@ def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypat
         ),
     )
     set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=batched)
-    pool = jnp.zeros((4096, 512, 1, 4, 256), jnp.float8_e4m3fn)
+    pool = _addressing_pool()
     nreq, T, max_groups = 2, 4, 32768
     ctx = np.array([100_000, 3_000], np.int32)
     rng = np.random.default_rng(3)
