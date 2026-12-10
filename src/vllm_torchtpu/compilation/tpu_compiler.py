@@ -426,6 +426,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
     # Logging only.
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES",
+    # Post-load / post-warmup host memory release telemetry and cache file drop.
+    "VLLM_TPU_WARMUP_HOST_RELEASE",
+    "VLLM_TPU_WARMUP_DROP_FILES",
     # Host-side call path into the same compiled graphs.
     "VLLM_TPU_SPLIT_DIRECT_CALL",
     # q38 SVGAP-3 LAND-PACE (which step names a held landed load; scheduler only)

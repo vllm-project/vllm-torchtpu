@@ -1005,8 +1005,12 @@ class TPUWorker(WorkerBase):
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
-        _release_free_host_heap()
-        # Switch to the serving thread count right after weight loading so
+        if envs.VLLM_TPU_WARMUP_HOST_RELEASE:
+            from vllm_torchtpu.worker import host_release
+
+            host_release.after_load(self.rank, release=_release_free_host_heap)
+        else:
+            _release_free_host_heap()
         # profile_run(), initialize_kv_cache(), and capture_model() all trace
         # under the runtime GLOBAL_STATE guard.
         set_torch_threads_for_runtime()
@@ -1016,20 +1020,36 @@ class TPUWorker(WorkerBase):
         self.model_runner.capture_model()
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
-        # torch records every compile artifact for save_cache_artifacts(), which
-        # vLLM never calls; drop the record so its memory can be freed.
-        CacheArtifactManager.clear()
-        # Before freeze_gc_heap(), whose collection then frees the graphs.
-        _drop_traced_module_refs()
-        # The warmed worker holds a large static heap (model, compiled
-        # executables, KV bookkeeping); freezing it keeps a gen-2 collection
-        # from scanning those objects mid-step.
-        freeze_gc_heap()
         from vllm_torchtpu.runner import gc_worker
 
-        gc_worker.start(self)
-        maybe_attach_gc_debug_callback()
-        _release_free_host_heap()
+        if envs.VLLM_TPU_WARMUP_HOST_RELEASE:
+            from vllm_torchtpu.worker import host_release
+
+            host_release.after_warmup(
+                self.rank,
+                self.local_rank,
+                clear_artifacts=CacheArtifactManager.clear,
+                drop_refs=_drop_traced_module_refs,
+                freeze=freeze_gc_heap,
+                release=_release_free_host_heap,
+                barrier=get_world_group().barrier,
+            )
+            gc_worker.start(self)
+            maybe_attach_gc_debug_callback()
+        else:
+            # torch records every compile artifact for save_cache_artifacts(),
+            # which vLLM never calls; drop the record so its memory can be
+            # freed.
+            CacheArtifactManager.clear()
+            # Before freeze_gc_heap(), whose collection then frees the graphs.
+            _drop_traced_module_refs()
+            # The warmed worker holds a large static heap (model, compiled
+            # executables, KV bookkeeping); freezing it keeps a gen-2 collection
+            # from scanning those objects mid-step.
+            freeze_gc_heap()
+            gc_worker.start(self)
+            maybe_attach_gc_debug_callback()
+            _release_free_host_heap()
         from vllm_torchtpu.runner.compile_watch import (
             install_post_warmup_compile_log,
         )

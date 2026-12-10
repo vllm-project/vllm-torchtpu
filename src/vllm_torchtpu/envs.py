@@ -341,6 +341,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PAM_INCR: bool = False
     VLLM_TPU_GC_WORKER: int = 0
     VLLM_TPU_GC_WORKER_LOG: bool = False
+    VLLM_TPU_WARMUP_HOST_RELEASE: bool = False
+    VLLM_TPU_WARMUP_DROP_FILES: str = ""
     VLLM_TPU_HD_REQVEC: bool = False
     VLLM_TPU_HD_STAGE_CPU: bool = False
     VLLM_TPU_L6_SEED_SPEC: bool = False
@@ -2251,6 +2253,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
     # Worker lockstep generation-2 GC period in steps (0 disables policy).
     "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),
+    # Emit per-rank HOSTRELEASE memory diagnostics around load and warm-up,
+    # collect garbage before releasing post-load host heap, and enable
+    # VLLM_TPU_WARMUP_DROP_FILES cleanup (worker/host_release.py). Host-only.
+    "VLLM_TPU_WARMUP_HOST_RELEASE": env_bool(
+        "VLLM_TPU_WARMUP_HOST_RELEASE", default=False
+    ),
+    # Colon-separated cache directories whose regular non-*.lock files local
+    # rank 0 removes after a world barrier at the end of warm-up when
+    # VLLM_TPU_WARMUP_HOST_RELEASE=1 (worker/host_release.py). Host-only.
+    "VLLM_TPU_WARMUP_DROP_FILES": env_str("VLLM_TPU_WARMUP_DROP_FILES", ""),
     # Install worker GC counters and periodic stats logging without changing GC
     # policy.
     "VLLM_TPU_GC_WORKER_LOG": env_bool("VLLM_TPU_GC_WORKER_LOG", default=False),
