@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
+
+from vllm_torchtpu import envs
 
 _padding_state: "TokenPaddingState | None" = None
 
@@ -24,6 +26,10 @@ class TokenPaddingState:
     """Track token padding."""
 
     local_padding_mask: torch.Tensor
+    # VLLM_TPU_HOST_LEAN: the (valid, padded) rows the mask holds (None when
+    # unknown) and one device mask per (valid, padded) written so far.
+    held: tuple[int, int] | None = None
+    masks: dict = field(default_factory=dict)
 
     @classmethod
     def create(cls, max_local_tokens: int, device) -> "TokenPaddingState":
@@ -38,10 +44,31 @@ class TokenPaddingState:
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask."""
+        if envs.VLLM_TPU_HOST_LEAN:
+            self.write_lean(local_valid_tokens, local_padded_tokens)
+            return
+        self.held = None
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         # Synchronous copy since the host tensor is temporary.
         self.local_padding_mask.copy_(host)
+
+    def write_lean(self, valid: int, padded: int) -> None:
+        """The mask for rows [valid, padded) as padding: nothing when the mask
+        already holds it, else a device copy from this key's device mask
+        (uploaded on its first use). The copy is ordered on the device after
+        every program already enqueued, as the blocking upload's write is."""
+        key = (valid, padded)
+        if self.held == key:
+            return
+        mask = self.masks.get(key)
+        if mask is None:
+            host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+            host[valid:padded] = True
+            mask = host.to(self.local_padding_mask.device)
+            self.masks[key] = mask
+        self.local_padding_mask.copy_(mask)
+        self.held = key
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]

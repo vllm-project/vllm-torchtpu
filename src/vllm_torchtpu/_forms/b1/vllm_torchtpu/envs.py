@@ -479,6 +479,7 @@ if TYPE_CHECKING:
     VLLM_TPU_HOST_COPY_CHECK: bool = False
     VLLM_TPU_HOST_PHASES: int = 0
     VLLM_TPU_ENVS_FREEZE: bool = False
+    VLLM_TPU_HOST_LEAN: bool = False
     VLLM_TPU_HOST_SWITCH_US: int = 0
     VLLM_TPU_HOST_AB_PERIOD_MS: int = 0
     VLLM_TPU_HOSTADMIT_PROBE: str = ""
@@ -3267,6 +3268,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # os.environ read and parse (freeze_envs). os.environ changes after that
     # point are not seen. 0 (default) = every read goes to os.environ.
     "VLLM_TPU_ENVS_FREEZE": env_bool("VLLM_TPU_ENVS_FREEZE", default=False),
+    # Decode host work a step with the same values (runner host cuts): the MoE
+    # padding mask is written only when it changes, the target's from a cached
+    # device copy instead of a blocking upload (layers/adapter/token_padding.py);
+    # the vocabulary-shard verify's eligibility reads the batch's numpy
+    # sampling arrays (runner/vocab_shard_verify.step_eligible). 0 (default) =
+    # off.
+    "VLLM_TPU_HOST_LEAN": env_bool("VLLM_TPU_HOST_LEAN", default=False),
     # q38 SV-KNOB GIL-SW (core/host_knobs.py): the interpreter's thread switch
     # interval in microseconds for the engine core and the workers (0 = off;
     # 1..100000), and its in-process A/B windows in ms (0 = off; must divide
