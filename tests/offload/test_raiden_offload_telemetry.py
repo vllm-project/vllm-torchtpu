@@ -629,3 +629,224 @@ class TestRaidenStatsIpcRoundTrip:
         assert isinstance(rebuilt, RaidenOffloadingConnectorStats)
         assert rebuilt.reduce() == {"vllm:kv_offload_load_bytes": 4096}
         assert rebuilt.data["raiden_samples"] == {recall_key: [3.0, 5.0]}
+
+
+class TestRecallWaitPromMetrics:
+    """Flag-gated recall load/blocked histograms over Raiden stats IPC."""
+
+    def test_recall_histograms_not_registered_when_flag_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VLLM_TPU_AGENTIC_TELEMETRY", "0")
+        registry = CollectorRegistry()
+        with (
+            patch("vllm_torchtpu.distributed.utils.configure_raiden_telemetry"),
+            patch(
+                "vllm_torchtpu.distributed.utils.get_raiden_telemetry_module",
+                return_value=None,
+            ),
+        ):
+            prom = TPURaidenOffloadingConnector.build_prom_metrics(
+                _make_offload_vllm_config(),  # type: ignore[arg-type]
+                _make_metric_types(registry),  # type: ignore[arg-type]
+                ["model_name", "engine"],
+                {0: ["qwen3", "0"]},
+            )
+        assert isinstance(prom, TPURaidenOffloadingPromMetrics)
+        assert prom._histogram_recall_load_seconds is None
+        assert prom._histogram_recall_blocked_seconds is None
+
+    @pytest.mark.parametrize("wrap_in_multi", [False, True])
+    def test_recall_samples_round_trip_msgpack_and_observe_histograms(
+        self, wrap_in_multi: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm_torchtpu.telemetry.recall_wait import (
+            RECALL_BLOCKED_HISTOGRAM_NAME,
+            RECALL_LOAD_HISTOGRAM_NAME,
+        )
+
+        monkeypatch.setenv("VLLM_TPU_AGENTIC_TELEMETRY", "1")
+        monkeypatch.setattr(
+            KVConnectorFactory, "_registry", dict(KVConnectorFactory._registry)
+        )
+        if "TPURaidenOffloadingConnector" not in KVConnectorFactory._registry:
+            KVConnectorFactory.register_connector(
+                "TPURaidenOffloadingConnector",
+                "vllm_torchtpu.offload.raiden_connector",
+                "TPURaidenOffloadingConnector",
+            )
+
+        stats = RaidenOffloadingConnectorStats.from_base_stats(
+            None,
+            recall_load_samples=[["host", "ok", 0.0125], ["host", "ok", 0.0375]],
+            recall_blocked_samples=[["host", "ok", 0.025], ["host", "ok", 0.075]],
+        )
+        assert stats is not None
+        assert not stats.is_empty()
+
+        payload: dict[str, Any]
+        if wrap_in_multi:
+            payload = MultiKVConnectorStats(
+                data={"TPURaidenOffloadingConnector": stats}
+            ).to_dict()
+        else:
+            payload = stats.to_dict()
+
+        outputs = EngineCoreOutputs(
+            scheduler_stats=SchedulerStats(kv_connector_stats=payload)
+        )
+        decoded = MsgpackDecoder(EngineCoreOutputs).decode(
+            MsgpackEncoder().encode(outputs)
+        )
+        assert decoded.scheduler_stats is not None
+        wire = decoded.scheduler_stats.kv_connector_stats
+        assert wire is not None
+
+        if wrap_in_multi:
+            rebuilt_multi = MultiConnector.build_kv_connector_stats(wire)
+            assert isinstance(rebuilt_multi, MultiKVConnectorStats)
+            rebuilt = rebuilt_multi["TPURaidenOffloadingConnector"]
+        else:
+            rebuilt = TPURaidenOffloadingConnector.build_kv_connector_stats(wire)
+        assert isinstance(rebuilt, RaidenOffloadingConnectorStats)
+
+        registry = CollectorRegistry()
+        with (
+            patch("vllm_torchtpu.distributed.utils.configure_raiden_telemetry"),
+            patch(
+                "vllm_torchtpu.distributed.utils.get_raiden_telemetry_module",
+                return_value=None,
+            ),
+        ):
+            prom = TPURaidenOffloadingConnector.build_prom_metrics(
+                _make_offload_vllm_config(),  # type: ignore[arg-type]
+                _make_metric_types(registry),  # type: ignore[arg-type]
+                ["model_name", "engine"],
+                {0: ["qwen3", "0"]},
+            )
+        assert isinstance(prom, TPURaidenOffloadingPromMetrics)
+        prom.observe(rebuilt.to_dict(), engine_idx=0)
+        labels = {
+            "model_name": "qwen3",
+            "engine": "0",
+            "tier": "host",
+            "outcome": "ok",
+        }
+        assert (
+            registry.get_sample_value(f"{RECALL_LOAD_HISTOGRAM_NAME}_count", labels)
+            == 2.0
+        )
+        assert registry.get_sample_value(
+            f"{RECALL_LOAD_HISTOGRAM_NAME}_sum", labels
+        ) == pytest.approx(0.05)
+        assert (
+            registry.get_sample_value(f"{RECALL_BLOCKED_HISTOGRAM_NAME}_count", labels)
+            == 2.0
+        )
+        assert registry.get_sample_value(
+            f"{RECALL_BLOCKED_HISTOGRAM_NAME}_sum", labels
+        ) == pytest.approx(0.10)
+
+    def test_aggregate_merges_recall_load_and_blocked_samples(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """worker_stats.aggregate(sched_stats) preserves both recall sample lists."""
+        from vllm_torchtpu.telemetry.recall_wait import (
+            RECALL_BLOCKED_HISTOGRAM_NAME,
+            RECALL_LOAD_HISTOGRAM_NAME,
+        )
+
+        monkeypatch.setenv("VLLM_TPU_AGENTIC_TELEMETRY", "1")
+
+        worker_stats = RaidenOffloadingConnectorStats.from_base_stats(
+            None,
+            raiden_samples={"tpu_raiden_d2h_bytes": [1024.0]},
+        )
+        sched_stats_a = RaidenOffloadingConnectorStats.from_base_stats(
+            None,
+            recall_load_samples=[["host", "ok", 0.015]],
+            recall_blocked_samples=[["host", "ok", 0.030]],
+        )
+        sched_stats_b = RaidenOffloadingConnectorStats.from_base_stats(
+            None,
+            recall_load_samples=[["host", "ok", 0.025], ["disk", "failed", 0.120]],
+            recall_blocked_samples=[["host", "ok", 0.050], ["disk", "failed", 0.160]],
+        )
+        assert (
+            worker_stats is not None
+            and sched_stats_a is not None
+            and sched_stats_b is not None
+        )
+
+        combined = worker_stats.aggregate(sched_stats_a).aggregate(sched_stats_b)
+        wire = combined.to_dict()
+        assert wire["recall_load_samples"] == [
+            ["host", "ok", 0.015],
+            ["host", "ok", 0.025],
+            ["disk", "failed", 0.120],
+        ]
+        assert wire["recall_blocked_samples"] == [
+            ["host", "ok", 0.030],
+            ["host", "ok", 0.050],
+            ["disk", "failed", 0.160],
+        ]
+
+        rebuilt = TPURaidenOffloadingConnector.build_kv_connector_stats(wire)
+        assert isinstance(rebuilt, RaidenOffloadingConnectorStats)
+
+        registry = CollectorRegistry()
+        with (
+            patch("vllm_torchtpu.distributed.utils.configure_raiden_telemetry"),
+            patch(
+                "vllm_torchtpu.distributed.utils.get_raiden_telemetry_module",
+                return_value=None,
+            ),
+        ):
+            prom = TPURaidenOffloadingConnector.build_prom_metrics(
+                _make_offload_vllm_config(),  # type: ignore[arg-type]
+                _make_metric_types(registry),  # type: ignore[arg-type]
+                ["model_name", "engine"],
+                {0: ["qwen3", "0"]},
+            )
+        assert isinstance(prom, TPURaidenOffloadingPromMetrics)
+        prom.observe(rebuilt.to_dict(), engine_idx=0)
+
+        host_labels = {
+            "model_name": "qwen3",
+            "engine": "0",
+            "tier": "host",
+            "outcome": "ok",
+        }
+        disk_labels = {
+            "model_name": "qwen3",
+            "engine": "0",
+            "tier": "disk",
+            "outcome": "failed",
+        }
+        assert (
+            registry.get_sample_value(
+                f"{RECALL_LOAD_HISTOGRAM_NAME}_count", host_labels
+            )
+            == 2.0
+        )
+        assert registry.get_sample_value(
+            f"{RECALL_LOAD_HISTOGRAM_NAME}_sum", host_labels
+        ) == pytest.approx(0.04)
+        assert (
+            registry.get_sample_value(
+                f"{RECALL_BLOCKED_HISTOGRAM_NAME}_count", host_labels
+            )
+            == 2.0
+        )
+        assert registry.get_sample_value(
+            f"{RECALL_BLOCKED_HISTOGRAM_NAME}_sum", host_labels
+        ) == pytest.approx(0.08)
+        assert (
+            registry.get_sample_value(
+                f"{RECALL_LOAD_HISTOGRAM_NAME}_count", disk_labels
+            )
+            == 1.0
+        )
+        assert registry.get_sample_value(
+            f"{RECALL_BLOCKED_HISTOGRAM_NAME}_sum", disk_labels
+        ) == pytest.approx(0.16)
