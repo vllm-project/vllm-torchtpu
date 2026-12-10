@@ -140,6 +140,10 @@ PATCHES = (
     # Finished requests freed in the engine core's waits (inert unless
     # VLLM_TPU_DEFER_FIN): outermost Scheduler free / update / schedule wrappers.
     Patch("vllm_torchtpu.core.defer_fin:patch_defer_fin", ("engine_core",)),
+    # Engine core loop phase log (inert unless VLLM_TPU_ENGINE_PHASES): wraps
+    # step_with_batch_queue, Scheduler schedule / update_from_output and the
+    # executor's step calls.
+    Patch("vllm_torchtpu.core.engine_phases:patch_engine_phases", ("engine_core",)),
     # Non-output ranks' step replies read one call late (inert unless
     # VLLM_TPU_FANIN_LATE): replaces MultiprocExecutor.collective_rpc.
     Patch("vllm_torchtpu.core.fanin_late:patch_fanin_late", ("engine_core",)),

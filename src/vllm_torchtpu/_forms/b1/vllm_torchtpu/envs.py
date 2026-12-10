@@ -461,6 +461,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_HOST_OVERLAP_CHECK: int = 0
     VLLM_TPU_PLE_HOST_PREFETCH: bool = False
     VLLM_TPU_PLE_HOST_PREFETCH_CHECK: int = 0
+    VLLM_TPU_ENGINE_PHASES: int = 0
     VLLM_TPU_FUSED_ASYNC_DRAFT_SEED: bool = True
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
     VLLM_TPU_PAM_INCR: bool = False
@@ -3178,6 +3179,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PLE_HOST_PREFETCH_CHECK": env_nonnegative_int(
         "VLLM_TPU_PLE_HOST_PREFETCH_CHECK", 0
     ),
+    # Engine core: log the main thread's loop phases (scheduling, dispatch,
+    # the wait for a step's output, output handling) every N loop calls
+    # (core/engine_phases.py). 0: off. Host-only, log only.
+    "VLLM_TPU_ENGINE_PHASES": env_nonnegative_int("VLLM_TPU_ENGINE_PHASES", 0),
     # Log one WARNING per torch.compile compile after warmup (runner/compile_watch.py).
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(
         "VLLM_TPU_LOG_POST_WARMUP_COMPILES", default=False

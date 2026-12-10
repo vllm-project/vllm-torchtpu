@@ -522,6 +522,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # (runner/ple_prefetch.py): the PLE layer reads the same rows.
     "VLLM_TPU_PLE_HOST_PREFETCH",
     "VLLM_TPU_PLE_HOST_PREFETCH_CHECK",
+    # Engine core loop phase log (core/engine_phases.py).
+    "VLLM_TPU_ENGINE_PHASES",
     "VLLM_TPU_KVL_INWAIT",
     # Repack planning in a planner process and the late rank's poll defer
     # (q38 r3 LANDOFF, runner/kvl_offthread.py): host only, every program and
