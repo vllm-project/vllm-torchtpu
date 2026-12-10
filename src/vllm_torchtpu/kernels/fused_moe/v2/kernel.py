@@ -2964,11 +2964,11 @@ def build_act_scale_slab(**kwargs):
 # run of a shard -- g_local * ep = e_total of them -- one at a time, each in at
 # least one 128-lane chunk, so its cost follows e_total. The sort + lookup it
 # replaces sorts all T * topk pairs on every shard, so theirs follows T * topk.
-# Measured on TPU8i 4x4x1 at Qwen3.8's shape (top-10 of 512, 32 shards)
-# against the sort + lookup: -102 us per layer at 320 pairs per expert (16384
-# tokens), -14 us at 160 (8192), +33 us at 80 (4096) and below. Only that
-# shape has been measured; the lookup and the copy's sender sort work on a
-# shard's own pairs, so ep moves the break-even a little too.
+# Measured on TPU8i at Qwen3.8's shape (top-10 of 512, 32 shards) against the
+# sort + lookup: the run copy is faster at 320 pairs per expert (16384
+# tokens), narrowly faster at 160 (8192), and slower at 80 (4096) and below.
+# Only that shape has been measured; the lookup and the copy's sender sort
+# work on a shard's own pairs, so ep moves the break-even a little too.
 SLAB_RUN_COPY_MIN_PAIRS_PER_EXPERT = 160
 
 

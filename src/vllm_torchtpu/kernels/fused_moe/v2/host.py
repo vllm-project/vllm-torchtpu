@@ -1047,11 +1047,11 @@ def local_slab_rows(routing, me, *, shard_stride):
 # scatter-set (about 3x the add's wall), the scale-slab lookup kernel and the
 # token-gather sort (+0.36 ms a layer between them at 16k tokens, measured on
 # v7x, EP8). TPU8i's SparseCore is 1 x 4 and XLA offloads neither scatter form,
-# so both run on the TensorCore one element at a time (0.95 ms each at 16k);
-# there the token-gather table is a sort, the scale slab a lookup through it,
-# and any scatter left (past the sort's or the lookup's limits) a set, which
-# skips the add's read-back. A chip without a SparseCore keeps the adds too:
-# the TensorCore builds have not been measured there.
+# so both run on the TensorCore one element at a time; there the token-gather
+# table is a sort, the scale slab a lookup through it, and any scatter left
+# (past the sort's or the lookup's limits) a set, which skips the add's
+# read-back. A chip without a SparseCore keeps the adds too: the TensorCore
+# builds have not been measured there.
 TENSORCORE_TABLES_MAX_SC_SUBCORES = 4
 
 
@@ -1935,15 +1935,15 @@ TILE_M = 128
 # tile from PREFILL_TILE_MIN_ROWS_PER_EXPERT routed rows per expert on
 # average (tokens * topk / experts, the tokens counted after the replica
 # split). Measured on TPU8i with Qwen3.8 (topk 10 of 512 experts): at 320
-# rows per expert (its 16384-token step) the taller tile takes the step from
-# 249.5 to 242.6 ms; at 160 (its 8192-token step) it makes it slower, 151.8
-# to 164.7 ms, with the MoE kernel itself +29%. So the cutoff is the measured
-# win; between the two is unmeasured. The rule is per step, not per phase: a
-# decode step whose experts are as full takes the taller tile too. A
-# full-batch decode step holds a few dozen rows per expert and is bound by
-# streaming the weights, so it stays at TILE_M. A step stays at TILE_M too
-# off the chips and weight formats below, or where its taller build would
-# lose weight slots or not fit VMEM (taller_tile_applies).
+# rows per expert (its 16384-token step) the taller tile makes the step
+# faster; at 160 (its 8192-token step) it makes it slower, the MoE kernel
+# most of all. So the cutoff is the measured win; between the two is
+# unmeasured. The rule is per step, not per phase: a decode step whose
+# experts are as full takes the taller tile too. A full-batch decode step
+# holds a few dozen rows per expert and is bound by streaming the weights,
+# so it stays at TILE_M. A step stays at TILE_M too off the chips and weight
+# formats below, or where its taller build would lose weight slots or not
+# fit VMEM (taller_tile_applies).
 PREFILL_TILE_M = 256
 PREFILL_TILE_MIN_ROWS_PER_EXPERT = 320
 # Where the taller tile is validated: its speed is measured on TPU8i (Qwen3.8's
