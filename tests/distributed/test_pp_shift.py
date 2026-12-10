@@ -63,7 +63,7 @@ def test_columns_get_distinct_program_names(monkeypatch):
 
 
 def test_stages_of_a_column_get_distinct_program_names(monkeypatch):
-    # In an internal run, restarts warm from the first attempt's per-host cache died
+    # j-883084e3: restarts warm from the first attempt's per-host cache died
     # in the hand-off warmup; this name was one cache key on both hosts.
     first = _built_names(monkeypatch, (6, 14), local=6)
     last = _built_names(monkeypatch, (6, 14), local=14)

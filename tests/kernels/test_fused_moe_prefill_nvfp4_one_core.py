@@ -28,7 +28,7 @@ What it covers (logic, on the same quantization):
   - the served buckets, and the warm-up's routing (every token on the same top-k
     experts) at T 2048 / 4096 through the served op body;
   - error against float64 truth next to the shipped W4A8 (TP-slice) kernel's and the
-    GMM W4A16 path's (report lines ``ONECORE_NUMERICS``).
+    GMM W4A16 path's (report lines ``I6NUM``).
 Plus admission / validation, and TPU Mosaic lowering at abstract GLM-5.2 TP1 shapes
 (kernel tag, no collectives).
 """
@@ -770,7 +770,7 @@ def test_one_core_admission_and_vmem_plan(monkeypatch: pytest.MonkeyPatch):
             )
             is None
         )
-    # The VMEM plan matches the design's model (Ic 512, tile 256).
+    # The VMEM plan matches the design's model (I6-DESIGN section 4, Ic 512, tile 256).
     info = _tpu7x()
     for act_mode, mib in (("w4a8", 43.39), ("w4a16", 47.50)):
         plan = nvfp4_kernel._vmem_plan(
@@ -1142,7 +1142,7 @@ def _check_against_references(
     )
     if 2 * u <= sq_bar:
         stats["sq_note"] = "max-abs bar cannot see a 2 U localized fault in this binade"
-    print("ONECORE_NUMERICS " + json.dumps(stats), flush=True)
+    print("I6NUM " + json.dumps(stats), flush=True)
     assert slab_excess <= 1.0, stats
     assert stats["rel_tp"] <= 5e-3 and stats["cos_tp"] >= 0.99999, stats
     assert stats["rel_same"] <= 2e-3, stats

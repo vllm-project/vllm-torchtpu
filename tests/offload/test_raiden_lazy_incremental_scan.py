@@ -341,7 +341,7 @@ def test_period_follows_the_runway():
 def test_period_survives_a_long_allocation_lull(first, window):
     # After a lull the average decays toward 0 without reaching it, so
     # window / average overflows to inf; inf // 4 is nan in Python, and the
-    # old int() raised ValueError (seen in a serving run on 2026-12-07).
+    # old int() raised ValueError (combined arm j-3da53fc2, 2026-12-07).
     inc = rc._IncrementalScan()
     inc.note_allocations(first)
     overflowed = 0  # calls in the old crash state: average > 0, window / average == inf

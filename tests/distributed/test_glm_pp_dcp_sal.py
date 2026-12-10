@@ -88,7 +88,7 @@ STAGE_LAYERS = {0: range(0, 9), 7: range(69, 79)}
 TOKEN_COUNTS = [1, 255, 256, 257, 2047, 2048, 2049, 9192, 3 * 2048 + 300]
 
 # The layout fingerprint both legs of mode 2 compute for the caches below,
-# with the test stand-in versions. The producer tree must emit
+# with the test stand-in versions. The producer tree (h1-mode2-sal) must emit
 # the same payload for the same caches; its test is to assert this literal
 # too, so drift in either tree's GLM fingerprint code shows up. Computed once
 # with plain Python: sha256 over
