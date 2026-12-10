@@ -47,6 +47,7 @@ import torch
 import torch.nn.functional as F
 from jax.experimental.pallas import tpu as pltpu
 from torch.tpu import pallas
+from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
@@ -190,9 +191,9 @@ class TpuMMEncoderAttention(MMEncoderAttention):
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_size,
-            q_dtype=query.dtype,
-            k_dtype=key.dtype,
-            v_dtype=value.dtype,
+            q_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP.get(query.dtype),
+            k_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP.get(key.dtype),
+            v_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP.get(value.dtype),
         ):
             reason = (
                 "input violates flash_attention/v2 envelope "
