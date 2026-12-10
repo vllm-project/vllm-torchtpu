@@ -325,6 +325,7 @@ def _build_mock_cpu_runner(
     runner._unified_kv_layout = False
     runner.kv_cache_raw_tensors = []
     runner.get_kv_cache_spec = TPUModelRunner.get_kv_cache_spec.__get__(runner)
+    runner._stage_timing = MagicMock()
     runner.initialize_kv_cache = TPUModelRunner.initialize_kv_cache.__get__(runner)
     return runner
 
