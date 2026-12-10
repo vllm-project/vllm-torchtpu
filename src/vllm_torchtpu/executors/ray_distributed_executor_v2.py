@@ -107,6 +107,38 @@ class _SliceHostLayout:
     host_order: list[str]
     chips_per_host: dict[str, int]
     sb_host_by_ip: dict[str, str]
+    # True when host_order follows the ICI topology (ray.io/tpu-worker-id
+    # or LWS_WORKER_INDEX), False when it fell back to IP order.
+    topology_ordered: bool = False
+
+
+def _order_bundles_by_topology(
+    bundle_to_node_id: list[tuple[int, str, str]],
+    host_order: list[str],
+) -> list[tuple[int, str, str]]:
+    """Reorder (bundle_idx, node_id, node_ip) so worker ranks follow the slice.
+
+    vLLM's get_bundles_sorted_by_node puts the driver's node first and the
+    rest by Ray node ID, which is random per `ray start`. Worker rank decides
+    the device order of every TP collective, so on a multi-host slice without
+    wraparound a random host order can route the TP ring over one ICI link
+    twice as often as the others (on a 4-host chain, 2 of the 6 orders of the
+    non-driver hosts do), doubling bandwidth-bound collective time. Following
+    the topology order keeps the ring on neighbouring hosts. The order is
+    rotated so the driver's host keeps the first ranks, as before; a rotation
+    of a ring stays a ring.
+    """
+    if len(host_order) <= 1 or not bundle_to_node_id:
+        return bundle_to_node_id
+    driver_ip = bundle_to_node_id[0][2]
+    if driver_ip not in host_order or any(
+        ip not in host_order for _, _, ip in bundle_to_node_id
+    ):
+        return bundle_to_node_id
+    start = host_order.index(driver_ip)
+    rotated = host_order[start:] + host_order[:start]
+    position = {ip: i for i, ip in enumerate(rotated)}
+    return sorted(bundle_to_node_id, key=lambda b: (position[b[2]], b[0]))
 
 
 def _validate_driver_ray_tpu_device_count(device_str: str) -> None:
@@ -360,6 +392,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
             host_order=host_order,
             chips_per_host={ip: count for _, ip, count, _ in hosts},
             sb_host_by_ip=sb_host_by_ip,
+            topology_ordered=ordered_by != "IP",
         )
         cache[device_str] = layout
         return layout
@@ -445,6 +478,13 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 )
         if bundle_to_node_id is None:
             bundle_to_node_id = get_bundles_sorted_by_node(placement_group)
+            slice_layout = self._resolve_slice_host_layout(
+                current_platform.ray_device_key
+            )
+            if slice_layout.topology_ordered:
+                bundle_to_node_id = _order_bundles_by_topology(
+                    bundle_to_node_id, slice_layout.host_order
+                )
 
         bundle_assignments = self._get_bundle_assignments(
             placement_group, bundle_to_node_id
