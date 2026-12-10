@@ -71,6 +71,20 @@ class _FakeSharedExpert(nn.Module):
         return self._output
 
 
+def _torch_softmax_topk(
+    router_logits: torch.Tensor,
+    *,
+    k: int,
+    renormalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Plain-torch `softmax_topk`, so stubbed blocks route without the jax_op."""
+    scores = router_logits.float().softmax(dim=-1)
+    weights, ids = torch.topk(scores, k=k, dim=-1)
+    if renormalize:
+        weights = weights / torch.clamp(weights.sum(dim=-1, keepdim=True), min=1e-20)
+    return weights, ids.to(torch.int32)
+
+
 def _make_stub_block(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -204,6 +218,7 @@ def _make_stub_block(
 
     monkeypatch.setattr(moe_layer, "build_mesh", _fake_build_mesh)
     monkeypatch.setattr(moe_layer, "build_moe", _fake_build_moe)
+    monkeypatch.setattr(moe_layer, "softmax_topk", _torch_softmax_topk)
 
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -438,10 +453,7 @@ def test_moe_block_router_capture_and_scale_forwarding(
 
     assert len(seen_moe_kwargs) == 1
     kw = seen_moe_kwargs[0]
-    expected_scores = logits.float().softmax(dim=-1)
-    expected_w, expected_ids = torch.topk(expected_scores, k=2, dim=-1)
-    if renormalize:
-        expected_w = expected_w / expected_w.sum(dim=-1, keepdim=True)
+    expected_w, expected_ids = _torch_softmax_topk(logits, k=2, renormalize=renormalize)
     assert kw["topk_weights"].dtype == torch.bfloat16
     torch.testing.assert_close(
         kw["topk_weights"], expected_w.to(torch.bfloat16), rtol=0, atol=0
