@@ -268,13 +268,21 @@ def test_interpreted_scores_entry_matches_router_then_reference(interpret, n_glo
     _assert_close(got, _reference(x, local, w, *weights), 2.5e-2)
 
 
-def _logits_case(dtype, tokens=5, n_global=100):
+# The served shape: 64 local experts of 512, hidden 4096, intermediate 1024,
+# top-10, the shard starting at expert 128.
+SERVED = dict(experts=64, hidden=4096, inter=1024, topk=10, start=128, n_global=512)
+
+
+def _logits_case(dtype, tokens=5, n_global=100, served=False):
     """Router logits for the logits entry: a row count that is not a multiple
     of 8 and fewer experts than one 128-lane tile, so the wrapper pads rows and
     lanes; a padded engine row (all -inf) routes nowhere, and a row with two
     finite logits, both below zero, keeps its top-k on those two (a padded lane
-    that could win would take the other slots and their weight)."""
+    that could win would take the other slots and their weight). With
+    `served`, the served shape (SERVED) over 512 router lanes."""
     experts, hidden, inter, topk, start = 8, 512, 256, 4, 16
+    if served:
+        experts, hidden, inter, topk, start, n_global = SERVED.values()
     rng = np.random.default_rng(31 + n_global)
     x = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.bfloat16)
     logits = rng.standard_normal((tokens, n_global)) * 2
@@ -319,11 +327,17 @@ def test_interpreted_logits_entry_matches_router_then_reference(interpret, dtype
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens", [5, 448])
+@pytest.mark.parametrize(
+    "tokens, served",
+    [(5, False), (448, False), (448, True)],
+    ids=["5", "448", "448_served_shape"],
+)
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
-def test_logits_entry_matches_router_then_reference(dtype, tokens):
+def test_logits_entry_matches_router_then_reference(dtype, tokens, served):
     _needs("tpu")
-    x, logits, weights, topk, start, experts = _logits_case(dtype, tokens)
+    x, logits, weights, topk, start, experts = _logits_case(
+        dtype, tokens, served=served
+    )
     got = _logits_got(x, logits, weights, topk, start)
     assert np.all(got[2] == 0)
     _assert_close(got, _logits_want(x, logits, weights, topk, start, experts))
@@ -907,18 +921,32 @@ def _copies_case(
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
-@pytest.mark.parametrize("tokens", [4, 16])
-@pytest.mark.parametrize("extra_slots", [4, 8])
+@pytest.mark.parametrize(
+    "extra_slots, tokens, served",
+    [(4, 4, False), (8, 4, False), (4, 16, False), (8, 16, False), (4, 448, True)],
+    ids=["4-4", "8-4", "4-16", "8-16", "4-448_served_shape"],
+)
 def test_scores_copies_entry_matches_reference_across_ranks(
-    tokens, extra_slots, from_logits
+    tokens, extra_slots, served, from_logits
 ):
     """With hot-expert copy slots (e.g. 4 or 8 copies/rank = 32 or 64 total copies),
     every hit expert is executed on exactly one of its holders (primary or copy)
     and the sum across all 8 ranks matches the 512-expert reference. The router
-    input is the softmax scores, or the bf16 logits they come from."""
+    input is the softmax scores, or the bf16 logits they come from. The served
+    case runs the served shape (SERVED: 64 primaries and 4 copies per rank,
+    hidden 4096, intermediate 1024) at 448 rows."""
     _needs("tpu")
+    hidden, inter = (SERVED["hidden"], SERVED["inter"]) if served else (512, 256)
     got, want = _copies_case(
-        tokens * 100 + extra_slots, tokens, 8, 64, extra_slots, 512, 256, 10, from_logits
+        tokens * 100 + extra_slots,
+        tokens,
+        8,
+        64,
+        extra_slots,
+        hidden,
+        inter,
+        10,
+        from_logits,
     )
     _assert_close(got, want, 2.5e-2)
 
