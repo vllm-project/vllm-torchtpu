@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import replace as dc_replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -1973,3 +1973,186 @@ def test_mtp_kv_allocated_when_spec_active() -> None:
     )
     expected_ratio = q35_base_tp8 / (q35_base_tp8 + q35_mtp_tp8)
     assert ratio == pytest.approx(expected_ratio, rel=1e-2)
+
+
+def test_sparse_cached_prefill_strict_kv_bounded_by_topk() -> None:
+    """Verify sparse cached prefill strict KV HBM uses min(cached_prefix, topk)."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    geom = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, moe="ep")
+    ctx_tokens = 131072
+    sh_decode = StepShape(batch=1, rows_per_seq=1, context=ctx_tokens)
+    sh_zero = StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0)
+
+    mod_dec = modules_by_name(geom, parallel, sh_decode, dtypes, chip=chip)["dsa"]
+    mod_zero = modules_by_name(geom, parallel, sh_zero, dtypes, chip=chip)["dsa"]
+    dec_kv_strict = mod_dec.strict_hbm_bytes - mod_zero.strict_hbm_bytes
+
+    n_idx = geom.indexer_types.count("full")
+    b_latent_min = float(geom.kv_lora_rank + geom.qk_rope_head_dim) * dtypes.kv
+    b_idx_min = float(geom.index_head_dim) * dtypes.kv
+    max_prefill_to_decode_ratio = 1.01
+    topk = geom.index_topk
+    cases = (
+        (topk // 2, 1),
+        (topk // 2, 64),
+        (topk, 1),
+        (topk + 1, 1),
+        (2 * topk, 128),
+        (ctx_tokens, 1),
+        (ctx_tokens, 128),
+    )
+
+    for case_ctx, chunk in cases:
+        sh_cached_pre = StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            prefill_tokens=case_ctx,
+            prefix_hit_rate=1.0 - float(chunk) / float(case_ctx),
+        )
+        mod_pre = modules_by_name(geom, parallel, sh_cached_pre, dtypes, chip=chip)[
+            "dsa"
+        ]
+        pre_kv_strict = mod_pre.strict_hbm_bytes - mod_zero.strict_hbm_bytes
+        cached_prefix = case_ctx - chunk
+        # First query of the chunk sees at most min(cached_prefix, index_topk) prior
+        # latent tokens (before adding its own chunk tokens).
+        expected_latent = (
+            float(geom.num_layers)
+            * float(min(cached_prefix, topk) + chunk)
+            * b_latent_min
+        )
+        expected_idx = (
+            float(n_idx) * float(cached_prefix + chunk) * b_idx_min
+            if case_ctx > topk
+            else 0.0
+        )
+        assert pre_kv_strict == pytest.approx(expected_latent + expected_idx, rel=1e-12)
+        if case_ctx == ctx_tokens and chunk == 1:
+            assert pre_kv_strict <= dec_kv_strict * max_prefill_to_decode_ratio
+
+
+def test_dcp_cached_prefill_merge_emits_q_ag() -> None:
+    """Verify DCP cached-prefill output merge emits dcp_q_ag alongside lse and out."""
+    chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, kv_split=4, kv_merge="ag_rs", moe="ep")
+    ctx_tokens = 131072
+    uncached_tokens = 128
+    shape = StepShape(
+        batch=0,
+        rows_per_seq=0,
+        context=0,
+        prefill_tokens=ctx_tokens,
+        prefix_hit_rate=1.0 - float(uncached_tokens) / float(ctx_tokens),
+    )
+    for fname in ("qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"):
+        bundle = load_locked_bundle(fname)
+        counts: dict[str, int] = {}
+        for mod in pass_costs(
+            bundle.geometry, parallel, shape, bundle.dtypes, chip=chip
+        ):
+            for coll, cnt in mod.unique_collectives or ():
+                counts[coll.name] = counts.get(coll.name, 0) + cnt
+        assert counts.get("dcp_out_rs", 0) > 0
+        assert counts.get("dcp_q_ag", 0) == counts["dcp_out_rs"]
+        assert counts.get("dcp_lse_ag", 0) == counts["dcp_out_rs"]
+
+
+def test_dsa_indexshare_prefix_collectives_split_indexer_layers() -> None:
+    """Verify GLM-5.2 IndexShare prices indexer prefix collectives on 21 layers only."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, pcp=2, moe="ep")
+    shape = StepShape(
+        batch=0,
+        rows_per_seq=0,
+        context=0,
+        prefill_tokens=4096,
+        prefix_hit_rate=0.5,
+    )
+    dsa = modules_by_name(bundle.geometry, parallel, shape, bundle.dtypes, chip=chip)[
+        "dsa"
+    ]
+    pcp_payload = sum(
+        coll.payload * cnt
+        for coll, cnt in (dsa.unique_collectives or ())
+        if coll.name == "pcp_kv_ag"
+    )
+    pcp_calls = sum(
+        cnt for coll, cnt in (dsa.unique_collectives or ()) if coll.name == "pcp_kv_ag"
+    )
+    n_dsa = bundle.geometry.num_layers
+    n_idx = bundle.geometry.indexer_types.count("full")
+    b_latent = (
+        float(bundle.geometry.kv_lora_rank + bundle.geometry.qk_rope_head_dim)
+        * bundle.dtypes.kv
+    )
+    b_idx = float(bundle.geometry.index_head_dim) * bundle.dtypes.kv
+    expected_payload = float(4096) * (n_dsa * b_latent + n_idx * b_idx)
+    assert pcp_calls == n_dsa
+    assert pcp_payload == pytest.approx(expected_payload, rel=1e-9)
+
+
+def test_pass_costs_default_mxu_tile_preserves_strict_le_nominal() -> None:
+    """Verify pass_costs default mxu_m_tile=1 keeps strict FLOPs <= nominal FLOPs."""
+    b, chip = load_locked_bundle("qwen3_5_397b_fp8.json"), CHIPS["tpu7x"]
+    g, par = b.geometry, Parallel(tp=8, ep=8, moe="ep")
+    sh = StepShape(batch=1, rows_per_seq=1, context=8192)
+    mods = pass_costs(g, par, sh, b.dtypes, chip=chip)
+    bf16_dt = dc_replace(b.dtypes, w_expert=BF16_BYTES, w_expert_dtype="bf16")
+    bf16_mods = pass_costs(g, par, sh, bf16_dt, chip=chip)
+    for dt, ms in ((b.dtypes, mods), (bf16_dt, bf16_mods)):
+        assert ms == pass_costs(
+            g, par, sh, dt, chip=chip, mxu_lhs_rows_bf16=1, mxu_lhs_rows_fp8=1
+        )
+    lhs = chip.mxu_lhs_rows_bf16
+    chip_mods = pass_costs(g, par, sh, bf16_dt, chip=chip, mxu_lhs_rows_bf16=lhs)
+    fp8_moe = next(m for m in mods if m.name == "moe")
+    bf16_moe = next(m for m in bf16_mods if m.name == "moe")
+    bf16_chip_moe = next(m for m in chip_mods if m.name == "moe")
+    assert fp8_moe.strict_fp8_flops <= fp8_moe.fp8_flops
+    assert bf16_moe.strict_bf16_flops < bf16_chip_moe.strict_bf16_flops
+    assert bf16_moe.strict_bf16_flops <= bf16_moe.bf16_flops
+    floor = combine_modules(mods, chip, parallel=par)
+    assert floor.matmul_bound_s <= floor.matmul_s
+
+
+def test_indexer_score_flops_dcp_and_continuous_strict_heads() -> None:
+    """Verify DSA indexer score FLOPs scale by 1/kv_split and continuous h/tp."""
+    b, chip = load_locked_bundle("glm_5_2_fp8.json"), CHIPS["tpu7x"]
+    dt = dc_replace(b.dtypes, kv=BF16_BYTES, kv_dtype="bf16")
+    sh_dec = StepShape(batch=4, rows_per_seq=1, context=32768)
+    sh_zero = StepShape(batch=4, rows_per_seq=1, context=1)
+
+    def _dsa_delta(geom: ModelGeometry, par: Parallel) -> tuple[float, float]:
+        """Return context-delta nominal and strict DSA FP8 FLOPs."""
+        hi = modules_by_name(geom, par, sh_dec, dt, chip=chip)["dsa"]
+        lo = modules_by_name(geom, par, sh_zero, dt, chip=chip)["dsa"]
+        return hi.fp8_flops - lo.fp8_flops, hi.strict_fp8_flops - lo.strict_fp8_flops
+
+    e1, s1 = _dsa_delta(b.geometry, Parallel(tp=8, ep=8, moe="ep"))
+    e8, s8 = _dsa_delta(b.geometry, Parallel(tp=8, ep=8, kv_split=8, moe="ep"))
+    dcp, small_geom = 8.0, dc_replace(b.geometry, index_n_heads=4)
+    t1, _ = _dsa_delta(small_geom, Parallel(tp=1, ep=1, moe="tp_slice"))
+    _, st8 = _dsa_delta(small_geom, Parallel(tp=8, ep=1, moe="tp_slice"))
+    for got, ref in ((e8, e1), (s8, s1), (st8, t1)):
+        assert got == pytest.approx(ref / dcp, rel=1e-6)
+
+
+def test_parallel_rejects_invalid_enum_strings() -> None:
+    """Verify Parallel.__post_init__ fails closed on invalid string enum values."""
+    bad_moe: Any = "ep_all2all"
+    with pytest.raises(ValueError, match="moe"):
+        Parallel(tp=8, ep=8, moe=bad_moe)
+    bad_residual: Any = "seq_parallel"
+    with pytest.raises(ValueError, match="residual"):
+        Parallel(tp=8, residual=bad_residual)
+    bad_dispatch: Any = "push_only"
+    with pytest.raises(ValueError, match="moe_dispatch"):
+        Parallel(tp=8, moe_dispatch=bad_dispatch)
+    bad_merge: Any = "allgather"
+    with pytest.raises(ValueError, match="kv_merge"):
+        Parallel(tp=8, kv_merge=bad_merge)

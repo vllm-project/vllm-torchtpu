@@ -449,8 +449,12 @@ class CeilingRow(TypedDict):
     is_pareto: bool
     decode_topology: str
     decode_parallelism: str
+    decode_residual: str
+    decode_moe_dispatch: str
     prefill_topology: str | None
     prefill_parallelism: str | None
+    prefill_residual: str | None
+    prefill_moe_dispatch: str | None
 
 
 type PoolStructKey = tuple[str, int, int, int, int, int, int, int, str]
@@ -553,11 +557,15 @@ _DC_FIELDS_CACHE: dict[type, tuple[str, ...] | None] = {}
 
 
 def _dc_field_names(cls: type) -> tuple[str, ...] | None:
-    """Return cached dataclass field names for ``cls`` or None for non-dataclasses."""
+    """Return cached public dataclass field names for ``cls`` or None."""
     names = _DC_FIELDS_CACHE.get(cls)
     if names is None and cls not in _DC_FIELDS_CACHE:
         raw = getattr(cls, "__dataclass_fields__", None)
-        names = tuple(raw) if raw is not None else None
+        names = (
+            tuple(name for name in raw if not name.startswith("_"))
+            if raw is not None
+            else None
+        )
         _DC_FIELDS_CACHE[cls] = names
     return names
 

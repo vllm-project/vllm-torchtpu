@@ -48,7 +48,11 @@ from vllm_torchtpu.roofline.constants import (
     NVFP4_BYTES,
     UNIT_GIGA,
 )
-from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
+from vllm_torchtpu.roofline.geometry import (
+    UnsupportedArchitectureError,
+    _from_hf_config_dry_run,
+    resolve_model_identity,
+)
 from vllm_torchtpu.roofline.hf_loader import _is_mtp_ignored_entry
 from vllm_torchtpu.roofline.memory import (
     compute_w_attn,
@@ -634,3 +638,44 @@ def test_mtp_ignore_scope_isolates_experts_only_entries() -> None:
     w4a8_dtypes = dc_replace(parsed_dtypes, act="a8")
     w4a8_mtp = resolve_mtp_dtypes(w4a8_dtypes)
     assert w4a8_mtp.act == "a8"
+
+
+def test_mtp_attn_ignore_does_not_flip_main_dense_dtype() -> None:
+    """Verify MTP self_attn ignore entries never dequantize main trunk w_dense."""
+    base_cfg = load_locked_config("qwen3_5_397b_fp8.json")
+    base_dt = dtypes_from_hf_config(base_cfg)
+
+    mtp_cfg = copy.deepcopy(base_cfg)
+    qcfg = mtp_cfg["quantization_config"]
+    assert isinstance(qcfg, dict)
+    ign_list = list(qcfg["modules_to_not_convert"])
+    ign_list.extend(
+        [
+            "mtp.layers.0.self_attn.q_proj",
+            "mtp.0.self_attn",
+            "model.layers.60.self_attn.q_proj",
+        ]
+    )
+    qcfg["modules_to_not_convert"] = ign_list
+    mtp_dt = dtypes_from_hf_config(mtp_cfg)
+    assert mtp_dt.w_dense == pytest.approx(base_dt.w_dense)
+    assert mtp_dt.w_dense < BF16_BYTES
+
+    trunk_cfg = copy.deepcopy(base_cfg)
+    trunk_qcfg = trunk_cfg["quantization_config"]
+    assert isinstance(trunk_qcfg, dict)
+    trunk_ign = list(trunk_qcfg["modules_to_not_convert"])
+    trunk_ign.append("model.layers.0.self_attn.q_proj")
+    trunk_qcfg["modules_to_not_convert"] = trunk_ign
+    trunk_dt = dtypes_from_hf_config(trunk_cfg)
+    assert trunk_dt.w_dense == pytest.approx(BF16_BYTES)
+
+
+def test_top_level_unlisted_model_type_fails_closed() -> None:
+    """Verify unlisted top-level model_type fails closed even with valid text_config."""
+    cfg = copy.deepcopy(load_locked_config("qwen3_5_397b_fp8.json"))
+    cfg["model_type"] = "foo_bar"
+    with pytest.raises(UnsupportedArchitectureError, match="foo_bar"):
+        from_hf_config(cfg)
+    with pytest.raises(UnsupportedArchitectureError, match="foo_bar"):
+        resolve_model_identity(cfg)

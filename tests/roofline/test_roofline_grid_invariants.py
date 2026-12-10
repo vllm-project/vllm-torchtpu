@@ -1455,9 +1455,16 @@ def test_disagg_prefill_never_slows_with_fewer_uncached_tokens(
             assert fewer.ttft_floor_ms <= fewer.ttft_ms * (1.0 + _RELATIVE_TOLERANCE)
             if fewer.ttft_ms > more.ttft_ms * (1.0 + _RELATIVE_TOLERANCE):
                 failing.append((index, key, "ttft"))
-            if fewer.request_rate_per_instance < more.request_rate_per_instance * (
-                1.0 - _RELATIVE_TOLERANCE
-            ):
+            rate_dropped = fewer.request_rate_per_instance < (
+                more.request_rate_per_instance * (1.0 - _RELATIVE_TOLERANCE)
+            )
+            if key[pp_field] > 1:
+                ttft_improved = fewer.ttft_ms < (
+                    more.ttft_ms * (1.0 - _RELATIVE_TOLERANCE)
+                )
+                if rate_dropped and not ttft_improved:
+                    failing.append((index, key, "pareto_dominated"))
+            elif rate_dropped:
                 failing.append((index, key, "rate"))
     assert not failing, failing
 
