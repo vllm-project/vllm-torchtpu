@@ -41,10 +41,10 @@ from typing import Any
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
 # models/vllm/gemma4_patch.py.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
-# Opt-in remote token-owner scatter in tokamax routing MoE (requires pure EP and
-# --enable-hc-sp), off by default: read with
+# Opt-in remote token-owner scatter in tokamax routing MoE
+# (`TPU_USE_ROUTING_MOE=1` with per-device tokens), off by default: read with
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
-# models/qwen4_exp/layers/moe.py.
+# layers/adapter/routing_moe.py.
 # TODO: Which choice is faster depends on the TPU generation. Once each
 # generation has numbers, pick the default per generation and keep this key as
 # an override.
