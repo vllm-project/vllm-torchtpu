@@ -110,6 +110,40 @@ def _vmem_working_set_bytes(
 # cannot read the chip's capacity because it runs inside torch.compile traces.
 SUPPORTS_VMEM_BYTES = 64 * 1024 * 1024
 
+# VMEM that a call asks for on top of ``_vmem_working_set_bytes``. It covers
+# what the estimate does not count: the weight block, Mosaic's internal
+# scratch, and the error of the estimate itself. With 6 MiB, the largest
+# shape that ``supports()`` admits at 256 rows (hidden 7168, 62 MiB) stays
+# below the largest limit that the TPU v7x compiler accepts, which is 64 KiB
+# less than 64 MiB. A margin of 8 MiB asked for exactly 64 MiB there.
+_VMEM_MARGIN_BYTES = 6 * 1024 * 1024
+
+
+def _vmem_limit_bytes(
+    block_rows: int, hidden: int, itemsize: int, has_residual: bool
+) -> int:
+    """Returns the VMEM limit of one ``fused_add_rms_norm`` call.
+
+    The limit is the estimated working set plus ``_VMEM_MARGIN_BYTES``. The
+    wrapper passes it to Mosaic as ``vmem_limit_bytes``, and both the wrapper
+    and ``supports()`` reject a block whose limit is larger than the VMEM
+    they assume. So one formula decides both the request and the admission.
+
+    Example: bf16 with a residual and 256 rows. The limit is 54 MiB at hidden
+    6144, 62 MiB at hidden 7168 and 70 MiB at hidden 8192.
+
+    Args:
+        block_rows: Rows per grid step.
+        hidden: Size of the normalized (last) dimension.
+        itemsize: Bytes per element of ``x``.
+        has_residual: Whether the call has a residual input and output.
+
+    Returns:
+        The limit in bytes.
+    """
+    need = _vmem_working_set_bytes(block_rows, hidden, itemsize, has_residual)
+    return need + _VMEM_MARGIN_BYTES
+
 
 def _vmem_capacity_bytes() -> int | None:
     """Returns the VMEM capacity of one TensorCore, or None on a host without a TPU."""
@@ -141,33 +175,75 @@ def _check_shape(rows: int, hidden: int, block_rows: int) -> None:
         raise ValueError(f"{block_rows=} must be a multiple of 8 or equal {rows=}")
 
 
-def supports(num_rows: int, hidden: int, block_rows: int = DEFAULT_BLOCK_ROWS) -> bool:
+def supports(
+    num_rows: int,
+    hidden: int,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    itemsize: int = 2,
+) -> bool:
     """Returns whether ``fused_add_rms_norm`` accepts a ``[num_rows, hidden]`` input.
 
-    The VMEM check assumes bf16 inputs with a residual, the larger working set,
-    and compares it with ``SUPPORTS_VMEM_BYTES``, not with the chip's own
-    capacity. Callers run this function inside ``torch.compile`` traces, where
-    ``pltpu.get_tpu_info()`` cannot be traced.
+    The VMEM check assumes a call with a residual, the larger working set, and
+    compares ``_vmem_limit_bytes`` with ``SUPPORTS_VMEM_BYTES``, not with the
+    chip's own capacity. Callers run this function inside ``torch.compile``
+    traces, where ``pltpu.get_tpu_info()`` cannot be traced.
 
     Args:
         num_rows: Number of rows of ``x``.
         hidden: Size of the normalized (last) dimension.
         block_rows: Rows per grid step.
+        itemsize: Bytes per element of ``x``, 2 for bf16.
 
     Returns:
         True when ``num_rows`` is a positive multiple of ``block_rows``,
         ``hidden`` is a multiple of 128 (the TPU lane width), ``block_rows``
-        is a multiple of 8 or equals ``num_rows``, and the estimated VMEM
-        working set fits in ``SUPPORTS_VMEM_BYTES``. For example,
-        ``supports(4096, 6144)`` is True (48 MiB), ``supports(4100, 6144)``
-        is False, and ``supports(4096, 16384)`` is False (128 MiB).
+        is a multiple of 8 or equals ``num_rows``, and the VMEM limit fits in
+        ``SUPPORTS_VMEM_BYTES``. For example, with bf16:
+        ``supports(4096, 6144)`` is True (54 MiB), ``supports(4096, 7168)``
+        is True (62 MiB), ``supports(4096, 8192)`` is False (70 MiB),
+        ``supports(4096, 8192, block_rows=128)`` is True (38 MiB), and
+        ``supports(4100, 6144)`` is False.
     """
     if num_rows < block_rows or num_rows % block_rows or hidden % 128:
         return False
     if block_rows % 8 and block_rows != num_rows:
         return False
-    need = _vmem_working_set_bytes(block_rows, hidden, 2, has_residual=True)
-    return need <= SUPPORTS_VMEM_BYTES
+    limit = _vmem_limit_bytes(block_rows, hidden, itemsize, has_residual=True)
+    return limit <= SUPPORTS_VMEM_BYTES
+
+
+def _check_operands(
+    x: jax.Array, residual: jax.Array | None, weight: jax.Array
+) -> None:
+    """Raises ValueError when ``residual`` or ``weight`` does not match ``x``.
+
+    The kernel writes its outputs in the dtype of ``x``, and the VMEM estimate
+    uses the itemsize of ``x``. A residual of another dtype would come back
+    cast to the dtype of ``x`` without an error, so the wrapper rejects it.
+
+    Args:
+        x: ``[rows, hidden]`` input.
+        residual: Residual stream, or None.
+        weight: Scale.
+
+    Raises:
+        ValueError: If ``x`` is not 2-D, if ``residual`` is not None and its
+            shape or dtype differs from ``x``, or if ``weight`` is not
+            ``[hidden]`` in the dtype of ``x``.
+    """
+    if x.ndim != 2:
+        raise ValueError(f"x must be [rows, hidden], got shape {x.shape}")
+    if residual is not None and (
+        residual.shape != x.shape or residual.dtype != x.dtype
+    ):
+        raise ValueError(
+            f"residual {residual.dtype}{list(residual.shape)} must match "
+            f"x {x.dtype}{list(x.shape)}"
+        )
+    if weight.shape != (x.shape[1],) or weight.dtype != x.dtype:
+        raise ValueError(
+            f"weight {weight.dtype}{list(weight.shape)} must be {x.dtype}[{x.shape[1]}]"
+        )
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret"))
@@ -200,21 +276,25 @@ def fused_add_rms_norm(
         only ``y``.
 
     Raises:
-        ValueError: If ``rows`` is not a multiple of ``block_rows``, if
-            ``hidden`` is not a multiple of 128, if ``block_rows`` is not a
-            multiple of 8 and not equal to ``rows``, or, when ``interpret``
-            is False on a TPU host, if the estimated VMEM working set of one
-            grid step is larger than the VMEM of one TensorCore.
+        ValueError: If ``residual`` or ``weight`` does not match the shape
+            and dtype of ``x``, if ``rows`` is not a multiple of
+            ``block_rows``, if ``hidden`` is not a multiple of 128, if
+            ``block_rows`` is not a multiple of 8 and not equal to ``rows``,
+            or, when ``interpret`` is False on a TPU host, if the VMEM limit
+            of one grid step (``_vmem_limit_bytes``) is larger than the VMEM
+            of one TensorCore.
     """
+    _check_operands(x, residual, weight)
     rows, hidden = x.shape
     _check_shape(rows, hidden, block_rows)
     has_residual = residual is not None
     capacity = None if interpret else _vmem_capacity_bytes()
-    need = _vmem_working_set_bytes(block_rows, hidden, x.dtype.itemsize, has_residual)
-    if capacity is not None and need > capacity:
+    vmem_limit = _vmem_limit_bytes(block_rows, hidden, x.dtype.itemsize, has_residual)
+    if capacity is not None and vmem_limit > capacity:
         raise ValueError(
-            f"{block_rows=} and {hidden=} need about {need} bytes of VMEM, more "
-            f"than the {capacity} bytes of one TensorCore; use a smaller block_rows"
+            f"{block_rows=} and {hidden=} need about {vmem_limit} bytes of VMEM, "
+            f"more than the {capacity} bytes of one TensorCore; use a smaller "
+            "block_rows"
         )
     row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
@@ -229,9 +309,6 @@ def fused_add_rms_norm(
         out_specs.append(row_spec)
     in_specs.append(w_spec)
     args.append(weight.reshape(1, hidden))
-    # 2 (or 4) row tiles double-buffered plus about 4 f32 tile temporaries.
-    tile = block_rows * hidden * 4
-    vmem_limit = min(100 * 1024 * 1024, max(32 * 1024 * 1024, 12 * tile))
     outs = pl.pallas_call(
         functools.partial(_kernel, eps=eps, has_residual=has_residual),
         grid=(rows // block_rows,),

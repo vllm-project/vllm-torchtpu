@@ -105,9 +105,14 @@ def test_supports():
     # block_rows must be a multiple of 8 or equal num_rows.
     assert not K.supports(24, 6144, block_rows=12)
     assert K.supports(12, 6144, block_rows=12)
-    # Estimated working set: 56 MiB at hidden 7168, 128 MiB at hidden 16384.
+    # VMEM limit (estimate + 6 MiB margin) against the 64 MiB budget: 62 MiB at
+    # hidden 7168, 70 MiB at hidden 8192, 38 MiB at hidden 8192 with 128 rows.
     assert K.supports(4096, 7168)
+    assert not K.supports(4096, 8192)
+    assert K.supports(4096, 8192, block_rows=128)
     assert not K.supports(4096, 16384)
+    # f32 inputs double the row blocks: 78 MiB at hidden 6144.
+    assert not K.supports(4096, 6144, itemsize=4)
 
 
 def test_supports_does_not_read_the_chip(monkeypatch):
@@ -141,11 +146,31 @@ def test_rejects_block_rows_not_multiple_of_8():
 
 def test_rejects_block_larger_than_vmem(monkeypatch):
     # The check runs before the kernel lowers, so it runs without a TPU. The
-    # estimated working set at [256, 1024] bf16 with a residual is 8 MiB.
-    monkeypatch.setattr(K, "_vmem_capacity_bytes", lambda: 1024 * 1024)
+    # VMEM limit at [256, 1024] bf16 with a residual is 14 MiB (8 MiB estimate
+    # plus the 6 MiB margin).
+    monkeypatch.setattr(K, "_vmem_capacity_bytes", lambda: 12 * 1024 * 1024)
     x, r, w = _inputs(256, 1024)
     with pytest.raises(ValueError, match="bytes of VMEM"):
         _run(x, r, w, False, block_rows=256)
+
+
+@pytest.mark.parametrize(
+    "arg,value,match",
+    [
+        ("r", "shape", "residual bfloat16\\[64, 512\\] must match"),
+        ("r", "dtype", "residual float32\\[128, 512\\] must match"),
+        ("w", "shape", "weight bfloat16\\[256\\] must be bfloat16\\[512\\]"),
+        ("w", "dtype", "weight float32\\[512\\] must be bfloat16\\[512\\]"),
+    ],
+)
+def test_rejects_operand_mismatch(arg, value, match):
+    x, r, w = _inputs(128, 512)
+    if arg == "r":
+        r = r[:64] if value == "shape" else r.astype(jnp.float32)
+    else:
+        w = w[:256] if value == "shape" else w.astype(jnp.float32)
+    with pytest.raises(ValueError, match=match):
+        _run(x, r, w, True, block_rows=64)
 
 
 def _require_tpu():
@@ -168,6 +193,10 @@ def _require_tpu():
         (4096, 4096, 256),
         (512, 7168, 256),
         (4096, 7168, 256),
+        (256, 5120, 256),
+        # At 256 rows per block, hidden 8192 needs more than the 64 MiB of a
+        # TPU v7x TensorCore (see test_tpu_hidden_8192); 128 rows fit.
+        (256, 8192, 128),
         # A block smaller than the default, at a decode-sized row count.
         (16, 4096, 16),
     ],
@@ -190,5 +219,25 @@ def test_tpu_large_magnitude_residual():
     _require_tpu()
     x, r, w = _inputs(1024, 6144, seed=7, res_scale=1500.0)
     got = _run(x, r, w, False)
+    ref = _oracle(x, r, w)
+    assert _check(got[0], ref[0], got[1], ref[1])
+
+
+@pytest.mark.tpu_test
+def test_tpu_hidden_8192():
+    """Hidden 8192 at 256 rows per block: runs when its VMEM limit fits the chip.
+
+    The VMEM limit is 70 MiB. A TPU v7x TensorCore has 64 MiB, so there the
+    wrapper must raise before the kernel lowers. On a chip with more VMEM the
+    kernel must run and match the oracle.
+    """
+    _require_tpu()
+    x, r, w = _inputs(256, 8192, seed=8192)
+    limit = K._vmem_limit_bytes(256, 8192, 2, has_residual=True)
+    if limit > K._vmem_capacity_bytes():
+        with pytest.raises(ValueError, match="bytes of VMEM"):
+            _run(x, r, w, False, block_rows=256)
+        return
+    got = jax.block_until_ready(_run(x, r, w, False, block_rows=256))
     ref = _oracle(x, r, w)
     assert _check(got[0], ref[0], got[1], ref[1])
