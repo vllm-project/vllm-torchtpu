@@ -167,6 +167,22 @@ def _visible_top_k(
     )
 
 
+def _sparsecore_publication(blocks: int, cand_k: int, unordered: bool) -> bool:
+    """Whether `_publish_candidate_blocks` ranks blocks with SparseCore top-k."""
+    return unordered and blocks >= 2048 and blocks % 16 == 0 and cand_k % 16 == 0
+
+
+def publication_keys_supported(blocks: int, count: int, unordered: bool) -> bool:
+    """Whether S32 publication keys of `blocks` blocks reach SparseCore top-k,
+    the only ranker of their raw FP32 bits."""
+    from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import supports_topk_width
+
+    cand_k = min(count, blocks)
+    return _sparsecore_publication(blocks, cand_k, unordered) and supports_topk_width(
+        cand_k
+    )
+
+
 def _publish_candidate_blocks(
     scores,
     lengths,
@@ -186,7 +202,7 @@ def _publish_candidate_blocks(
         )
     blocks = block_scores.shape[1]
     cand_k = min(count, blocks)
-    if unordered and blocks >= 2048 and blocks % 16 == 0 and cand_k % 16 == 0:
+    if _sparsecore_publication(blocks, cand_k, unordered):
         block_lengths = (lengths + block_size - 1) // block_size
         published = _sparsecore_top_k(
             block_scores,

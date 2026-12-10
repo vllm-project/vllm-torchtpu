@@ -7,6 +7,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.deepseek_v41.index_selection import publication
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import dense_logits
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
     PackedFP8Layout,
@@ -205,9 +207,13 @@ def test_unfilled_tiles_keep_every_visible_score():
         assert np.isneginf(filled[row, length:]).all()
 
 
-def test_resident_tiles_match_streamed_scores():
+@pytest.mark.parametrize("live_fill", [False, True])
+def test_resident_tiles_match_streamed_scores(live_fill, monkeypatch):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
+    # Resident tiles load whole tiles, or only the pages each group reaches.
+    monkeypatch.setattr(dense_logits, "_LIVE_FILL", live_fill)
+    jax.clear_caches()
     rng = np.random.default_rng(5)
     page_size, max_model_len = 256, 262144  # Four 64K tiles, all resident.
     # Requests span several query groups and grow, shrink and change tiles.
@@ -372,3 +378,67 @@ def test_null_page_tails_match_masked_tails(
                     null[1][row, :blocks].view(np.int32),
                     masked[1][row, :blocks].view(np.int32),
                 )
+
+
+@pytest.mark.parametrize("outputs", ["keys", "both"])
+def test_publication_keys_match_visible_block_scores(outputs):
+    """Scorer-written keys are the masked block maxima's FP32 bits."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    rng = np.random.default_rng(13)
+    page_size, max_model_len, block = 256, 1048576, 8
+    counts = np.array([6, 6, 4])
+    # A row ending inside a block, rows across tiles, empty rows.
+    bases = np.array([1000, 2 * 65536 + 3, 0])
+    lengths = np.concatenate([b + 5 * np.arange(c) for b, c in zip(bases, counts)])
+    per_request = max_model_len // page_size
+    layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
+    table = rng.permutation(layout.pages).reshape(len(counts), per_request)
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, _ = _pack(keys, layout)
+    tokens = len(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(-0.1, 0.1, (tokens, 32)), jnp.float32)
+    assert dense_logits.publication_keys_fit(max_model_len, page_size, block)
+
+    def run(block_outputs):
+        return fp8_paged_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            weights,
+            jnp.asarray(lengths, jnp.int32),
+            jnp.asarray(table, jnp.int32),
+            query_start_loc=jnp.asarray(
+                np.concatenate(([0], np.cumsum(counts))), jnp.int32
+            ),
+            max_model_len=max_model_len,
+            q_scale=jnp.ones_like(weights),
+            query_size=6,
+            cache_layout=layout,
+            fill_unscored=False,
+            block_maxima=block,
+            block_outputs=block_outputs,
+        )
+
+    scores, maxima = (np.asarray(x) for x in run("maxima"))
+    fused = [np.asarray(x) for x in run(outputs)]
+    expected = publication.visible_block_scores(
+        jnp.asarray(maxima), jnp.asarray(lengths, jnp.int32), block_size=block
+    )
+    expected = np.asarray(jax.lax.bitcast_convert_type(expected, jnp.int32))
+    # Tiles past a row's length stay unwritten in every output.
+    tile_blocks = (
+        dense_logits.paged_mqa_key_tile(
+            max_model_len, page_size, dense_logits.PACKED_FP8_MQA_CONFIG.key_tile
+        )
+        // block
+    )
+    for row, length in enumerate(lengths):
+        reached = -(-length // (tile_blocks * block)) * tile_blocks
+        columns = reached * block
+        np.testing.assert_array_equal(fused[0][row, :columns], scores[row, :columns])
+        if outputs == "both":
+            np.testing.assert_array_equal(
+                fused[1][row, :reached], maxima[row, :reached]
+            )
+        np.testing.assert_array_equal(fused[-1][row, :reached], expected[row, :reached])

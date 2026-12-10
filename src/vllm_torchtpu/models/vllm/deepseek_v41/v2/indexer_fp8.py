@@ -638,8 +638,12 @@ def _select_fp8_indexer_jax(
         maxima_block=select_block,
     )
     # Keys replace the maxima for publication; block top-k still reads maxima.
-    publication_keys = serial_fused and publication_keys_fit(
-        capacity, layout.page_size, block_size
+    publication_keys = (
+        serial_fused
+        and publication_keys_fit(capacity, layout.page_size, block_size)
+        and indexer_select.publication_keys_supported(
+            capacity // block_size, candidates.shape[1], unordered
+        )
     )
     serial_outputs = "both" if serial_folded else "keys"
     serial_outputs = serial_outputs if publication_keys else "maxima"

@@ -25,6 +25,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
     PACKED_FP8_PREFILL_QUERY_TILE,
 )
+from vllm_torchtpu.models.vllm.deepseek_v41.v2 import indexer_select
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_fp8 import (
     _select_from_prepared_candidates,
     select_fp8_indexer_jax,
@@ -313,3 +314,20 @@ def test_candidate_decode_scores_windows_and_selects_top_candidates(live):
         kth = np.sort(reference[row, tokens])[-TOPK]
         tolerance = 2e-2 * np.abs(reference[row, tokens]).max()
         assert reference[row, ids].min() >= kth - tolerance
+
+
+@pytest.mark.parametrize(
+    "blocks,count,unordered,expected",
+    [
+        (256, 2048, True, False),  # Too few blocks for SparseCore top-k.
+        (1024, 2048, True, False),
+        (8200, 2048, True, False),  # Blocks not a multiple of 16.
+        (8192, 2048, False, False),  # Ordered selections take lax.top_k.
+    ],
+)
+def test_publication_keys_need_sparsecore_shapes(blocks, count, unordered, expected):
+    """S32 keys are raw FP32 bits only SparseCore top-k ranks: other shapes
+    publish from FP32 block scores instead."""
+    assert (
+        indexer_select.publication_keys_supported(blocks, count, unordered) is expected
+    )

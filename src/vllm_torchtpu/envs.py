@@ -25,8 +25,8 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
-    TPU_DEEPSEEK_V41_INDEXER_FUSED_PUBLICATION: bool = False
-    TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES: bool = False
+    TPU_DEEPSEEK_V41_INDEXER_FUSED_PUBLICATION: bool = True
+    TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES: bool = True
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
@@ -602,12 +602,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SparseCore publication keys, and the serial path selects by folded block
     # top-k over them, so no pass reads the score rows back from HBM. Same picks.
     "TPU_DEEPSEEK_V41_INDEXER_FUSED_PUBLICATION": env_bool(
-        "TPU_DEEPSEEK_V41_INDEXER_FUSED_PUBLICATION", default=False
+        "TPU_DEEPSEEK_V41_INDEXER_FUSED_PUBLICATION", default=True
     ),
     # FP8 indexer scorer with resident keys: load only the key pages the query
     # group reaches, not whole tiles of null-page copies. Same scores.
     "TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES": env_bool(
-        "TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES", default=False
+        "TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES", default=True
     ),
     # CED decode: reuse the per-request SWA window-starts device tensor while
     # the replay starts are unchanged, instead of building and uploading it in
