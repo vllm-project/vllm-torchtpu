@@ -73,10 +73,16 @@ def _drafter(probabilistic: bool | None, vocab_size: int = 4):
         return None
     drafter = object.__new__(DSparkProposer)
     drafter.probabilistic = probabilistic
-    # Stands in for the q gather the warmup compiles.
-    drafter.warmup_draft_probs = lambda n: torch.zeros(
-        (n, vocab_size), dtype=torch.float32
-    )
+    # Stands in for the q gather the warmup compiles, and records each
+    # verify length it is warmed at.
+    warmed = []
+
+    def warmup_draft_probs(n):
+        warmed.append(n)
+        return torch.zeros((n, vocab_size), dtype=torch.float32)
+
+    drafter.warmup_draft_probs = warmup_draft_probs
+    drafter.warmed_q_lengths = warmed
     return drafter
 
 
@@ -188,6 +194,11 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
         for _ in variants
     ]
     assert runner.rejection_sampler.draft_probs == expected_q
+    # Only a probabilistic drafter's q gather is warmed, at each shape.
+    if runner.drafter is not None:
+        assert runner.drafter.warmed_q_lengths == (
+            [n for n, _ in PAIRS] if probabilistic else []
+        )
 
 
 def _recording(fn, graphs, also=None):

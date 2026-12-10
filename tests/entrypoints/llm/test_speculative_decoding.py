@@ -754,7 +754,7 @@ def _num_gathered_q(worker) -> int:
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize(
     "min_acceptance_rate",
-    # Measured 94.2-95.1% (mean 94.6%) over 5 runs at engine seeds 0-4 on v7x
+    # Measured 93.4-95.7% (mean 94.7%) over 5 runs at engine seeds 0-4 on v7x
     # with the sharded drafter this test uses (94.3-95.3% with a replicated
     # one). The floor is 0.9 x mean, the margin upstream's GPU DSpark test
     # uses.

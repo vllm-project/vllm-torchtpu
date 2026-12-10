@@ -236,9 +236,10 @@ class HbmReserves(NamedTuple):
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
-      draft_probs:     what probabilistic DSpark drafting holds per step: the
-                       draft distributions q, their noise, and the q a verify
-                       chunk gathers.
+      draft_probs:     what probabilistic DSpark drafting holds: the buffer
+                       of draft distributions q, kept from precompile on,
+                       and while a step runs, one chunk's q and noise and
+                       the q a verify chunk gathers.
     """
 
     kv_connector: int

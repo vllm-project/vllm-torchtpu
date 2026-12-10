@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -236,6 +237,17 @@ def test_sample_draft_tokens_keeps_the_sampled_distribution():
     uniform = torch.tensor([[0.3, 1.0 - 1e-7, 0.3, 0.3]])
     token_ids, probs = utils.sample_draft_tokens(logits, temperatures, uniform)
     assert token_ids.tolist() == [1]
+    torch.testing.assert_close(probs, torch.softmax(logits / 2.0, dim=-1))
+
+
+def test_sample_draft_tokens_samples_the_temperature_scaled_logits():
+    # Gumbel noise g = -log(-log u) of 3 on token 0 and 0 on token 1. The
+    # logits / T = [0, 2] sample token 0 (3 > 2); unscaled logits [0, 4]
+    # would sample token 1 (4 > 3).
+    logits = torch.tensor([[0.0, 4.0]])
+    uniform = torch.tensor([[math.exp(-math.exp(-3.0)), math.exp(-1.0)]])
+    token_ids, probs = utils.sample_draft_tokens(logits, torch.tensor([[2.0]]), uniform)
+    assert token_ids.tolist() == [0]
     torch.testing.assert_close(probs, torch.softmax(logits / 2.0, dim=-1))
 
 
