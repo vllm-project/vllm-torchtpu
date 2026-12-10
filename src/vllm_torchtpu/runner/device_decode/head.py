@@ -48,6 +48,9 @@ SAMPLER_KINDS = ("greedy", "random", "top_k_top_p")
 # The head's logprob widths: none; the sampled token's logprob alone, for a
 # batch whose requests ask for `logprobs=0`; that plus the top max_logprobs.
 LOGPROB_KINDS = ("none", "sampled", "top")
+# (all_greedy, topk_candidates, apply_topk_topp) of the all-greedy sampler
+# graph, the one the stock sampler's _greedy_sample runs.
+GREEDY_GRAPH = (True, 0, True)
 
 
 @dataclass(frozen=True)
@@ -73,7 +76,7 @@ class SamplerVariant:
             input_batch.max_num_logprobs, runner.model_config.max_logprobs
         )
         if input_batch.all_greedy:
-            return SamplerVariant(True, 0, True, num_logprobs)
+            return SamplerVariant(*GREEDY_GRAPH, num_logprobs)
         return SamplerVariant(
             False,
             runner._sampler_topk_candidates(0, num_reqs, None),
@@ -116,7 +119,7 @@ class SamplerVariant:
             (False, *variant)
             for variant in random_sampler_variants(runner._topk_candidate_blocks())
         ]
-        graphs.append((True, 0, True))
+        graphs.append(GREEDY_GRAPH)
         widths = sorted({NO_LOGPROBS, 0, max(runner.model_config.max_logprobs, 0)})
         variants = [SamplerVariant(*graph, k) for graph in graphs for k in widths]
         return [
