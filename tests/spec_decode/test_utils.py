@@ -221,8 +221,9 @@ def test_disable_ep_weight_filter_for_replicated_draft_copies_parallel_config():
 def test_sample_draft_tokens_greedy_rows_take_argmax():
     logits = torch.tensor([[0.0, 2.0, 1.0], [3.0, 0.0, 0.0]])
     temperatures = torch.zeros(2)
-    # Noise that would pick a different token if it were honored.
-    uniform = torch.tensor([[0.5, 1e-6, 0.5], [1e-6, 0.5, 0.5]])
+    # Noise that would pick a different token in each row if it were
+    # honored: a u close to 1 makes that entry win.
+    uniform = torch.tensor([[0.5, 1e-6, 0.5], [1e-6, 1.0 - 1e-7, 0.5]])
     token_ids, probs = utils.sample_draft_tokens(logits, temperatures, uniform)
     assert token_ids.tolist() == [1, 0]
     assert probs.shape == (2, 3) and probs.dtype == torch.float32

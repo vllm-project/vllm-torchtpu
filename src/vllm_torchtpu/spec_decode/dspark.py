@@ -121,6 +121,8 @@ class DSparkProposer(DFlashProposer):
         self._draft_probs_next_row = 0
         # See `_max_draft_rows`.
         self._max_draft_rows_seen: int | None = None
+        # Whether the greedy fallback past those rows has been logged.
+        self._greedy_fallback_logged = False
         # (temperatures [rows, 1], uniform [K, rows, vocab]) for the next
         # draft forward, built by `_prepare_draft_sampling`.
         self._pending_sampling_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -266,16 +268,19 @@ class DSparkProposer(DFlashProposer):
         if rows > self._max_draft_rows():
             # Past the rows the HBM reserve counted (see `_max_draft_rows`):
             # draft greedily, which keeps no q or noise; the drafts verify
-            # one-hot, which stays exact.
-            logger.warning_once(
-                "DSpark probabilistic drafting reserved HBM for %d-row draft "
-                "chunks, and the request caps later raised the largest draft "
-                "bucket to %d rows; buckets past %d rows draft greedily "
-                "(still exact, with lower acceptance).",
-                self._max_draft_rows(),
-                max(self.draft_forward_buckets()) // self.block_size,
-                self._max_draft_rows(),
-            )
+            # one-hot, which stays exact. Log it once; the flag also skips
+            # rebuilding the bucket list on every later call.
+            if not self._greedy_fallback_logged:
+                self._greedy_fallback_logged = True
+                logger.warning(
+                    "DSpark probabilistic drafting reserved HBM for %d-row "
+                    "draft chunks, and the request caps later raised the "
+                    "largest draft bucket to %d rows; buckets past %d rows "
+                    "draft greedily (still exact, with lower acceptance).",
+                    self._max_draft_rows(),
+                    max(self.draft_forward_buckets()) // self.block_size,
+                    self._max_draft_rows(),
+                )
             return False
         if warmup:
             return True

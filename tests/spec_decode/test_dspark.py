@@ -430,7 +430,7 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
     monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
     warn = mock.MagicMock()
-    monkeypatch.setattr(dspark_module.logger, "warning_once", warn)
+    monkeypatch.setattr(dspark_module.logger, "warning", warn)
     calls = []
 
     def forward(input_ids, positions, block_size, *, return_logits=False):
@@ -474,8 +474,9 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
         assert calls == precompile + ["greedy"]
         assert writes == []
         assert p._draft_probs_rows == {}
-        # The fallback says so, with the reserved and the largest row counts.
-        warn.assert_called_with(mock.ANY, 10, 24, 10)
+        # The fallback says so once, with the reserved and the largest row
+        # counts, though precompile and the live step both fell back.
+        warn.assert_called_once_with(mock.ANY, 10, 24, 10)
 
 
 def test_warmup_draft_probs_gathers_at_the_verify_length():
