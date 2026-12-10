@@ -7469,8 +7469,9 @@ class TPUModelRunner(GPUModelRunner):
         the largest over all its layers, which need not be those layers'.
         Each layer is also sized with its own tuned tiles and decode lanes,
         which its kernel runs with (the batched entry's tuned_tiles and
-        decode_batch_size), and with the most tokens a step holds, to which
-        the tuned tiles clamp the MIXED query tile.
+        decode_batch_size), and with the most tokens a call of those layers
+        holds (_attention_call_tokens), to which the tuned tiles clamp the
+        MIXED query tile.
         Layers of more than one shape are each sized, and the capacity takes
         the fewest pairs and the smallest query and KV tiles: it counts at
         least as many pairs as any of them schedules, so it refuses every
@@ -7499,7 +7500,8 @@ class TPUModelRunner(GPUModelRunner):
             self._attention_decode_query_size = max(
                 (impl.decode_query_size for impl in batched), default=1
             )
-            # Ordered by their text: the lanes are None for the default.
+            # Sorted by repr: the default decode lanes are None, which
+            # does not compare with an int.
             self._attention_layer_shapes = sorted(
                 {
                     (
@@ -7538,7 +7540,7 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 kv_layout=layout,
                 decode_query_size=self._attention_decode_query_size,
-                total_q_tokens=self.max_num_tokens,
+                total_q_tokens=self._attention_call_tokens(),
             )
             per_shape = [
                 {
@@ -7597,8 +7599,8 @@ class TPUModelRunner(GPUModelRunner):
                 "mixed %s (pairs, query tile, KV tile) for %d seqs x %d "
                 "pages of %d tokens, layers of (q heads, kv heads, head dim, "
                 "tuned tiles, decode lanes) %s, decode query size %d, all "
-                "causal %s; a step needs at "
-                "most decode %d, mixed %d pairs, so the per-step count %s",
+                "causal %s; a step needs at most decode %d, mixed %d pairs, "
+                "so the per-step count %s",
                 capacity["decode"],
                 capacity["mixed"],
                 num_seqs,
@@ -7617,6 +7619,18 @@ class TPUModelRunner(GPUModelRunner):
         if binding_only and fits:
             return None
         return capacity
+
+    def _attention_call_tokens(self) -> int:
+        """The most query tokens one batched attention call holds, which
+        schedule_capacity's total_q_tokens must bound: max_num_tokens for a
+        step, or more for a DFlash or DSpark draft forward, whose token
+        buckets double past the largest step bucket until a full chunk of
+        blocks fits (DFlashProposer._draft_token_paddings)."""
+        tokens = [self.max_num_tokens]
+        drafter = getattr(self, "drafter", None)
+        if isinstance(drafter, DFlashProposer):
+            tokens.extend(drafter.draft_forward_buckets())
+        return max(tokens)
 
     def _attention_kernel_shapes(self, use_max_model_len: bool) -> tuple[int, int, int]:
         """(sequences, pages per sequence, page size) the batched attention
