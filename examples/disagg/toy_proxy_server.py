@@ -588,6 +588,9 @@ async def _first_chunk_or_disconnect(
             chunk_task.cancel()
         await asyncio.gather(chunk_task, gone_task, return_exceptions=True)
     if chunk_task.cancelled():
+        # A failed receive is an error, not a client that left.
+        if not gone_task.cancelled() and (error := gone_task.exception()):
+            raise error
         return None
     return chunk_task.result()
 

@@ -279,3 +279,80 @@ def test_first_chunk_wait_returns_chunk_while_client_stays() -> None:
     )
 
     assert first == b"a"
+
+
+def test_proxy_releases_decode_when_client_disconnects_first() -> None:
+    async def run() -> tuple[int, bool]:
+        decode_started = asyncio.Event()
+        decode_closed = asyncio.Event()
+
+        async def silent_body():
+            try:
+                decode_started.set()
+                await asyncio.Event().wait()
+                yield b"unreachable"
+            finally:
+                decode_closed.set()
+
+        def decode(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=silent_body())
+
+        _proxy_client(_prefill_ok, decode)
+        body = json.dumps({"model": "m", "prompt": "hello"}).encode()
+        sent_body = False
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await decode_started.wait()
+            return {"type": "http.disconnect"}
+
+        statuses = []
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/completions",
+            "raw_path": b"/v1/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("client", 1),
+            "server": ("proxy", 80),
+        }
+        await asyncio.wait_for(_toy_proxy_server.app(scope, receive, send), 5)
+        return statuses[0], decode_closed.is_set()
+
+    status, decode_closed = asyncio.run(run())
+
+    assert status == 499
+    assert decode_closed
+    assert _toy_proxy_server.app.state.decode_router.inflight == [0]
+
+
+def test_first_chunk_wait_raises_when_receive_fails() -> None:
+    async def never_yields():
+        await asyncio.Event().wait()
+        yield b"unreachable"
+
+    async def receive_fails():
+        raise RuntimeError("receive failed")
+
+    with pytest.raises(RuntimeError, match="receive failed"):
+        asyncio.run(
+            asyncio.wait_for(
+                _toy_proxy_server._first_chunk_or_disconnect(
+                    _request(receive_fails), never_yields()
+                ),
+                timeout=5,
+            )
+        )
