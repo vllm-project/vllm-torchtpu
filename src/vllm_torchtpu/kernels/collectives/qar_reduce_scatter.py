@@ -34,6 +34,11 @@ One fused Pallas call. The rows of each chunk split into two halves that run
 the same steps interleaved, so one half's remote DMA is in flight while the
 other half's dequantize / add / quantize (an emit_pipeline over 256-row tiles)
 runs. Every ring step has its own receive buffer, so no credits are needed.
+The d2d leg is copied per (chunk slot, column half), in the order the ring
+steps read it, one (step, part) group in flight at a time: the ring's first
+send waits for one group, not the whole leg. The first unit (step 0, part 0)
+and the last part's steps 2 and 3 run per column tile, which shortens the
+ring's fill and its tail.
 Error: ~0.5% rel L2 per call against an f64 sum (bf16: ~0.2%).
 """
 
@@ -65,8 +70,6 @@ _REL = (-1, 1, 2, 0)
 # clockwise uses chunk pos - 1 - i, counter-clockwise pos + 1 + i.
 _CW_SLOT = (0, 2, 1, 3)
 _CC_SLOT = (1, 2, 0, 3)
-# d2d slots first used at each step.
-_D2D_WAIT = ((0, 1), (2,), (), (3,))
 
 
 def layout_table(devices: Sequence) -> np.ndarray:
@@ -130,6 +133,21 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
     ct = cr // TILE  # row tiles per chunk
     sr = TILE // QROWS
     nbuf = 3 * 2 * nh  # (step, direction, half)
+    # Units (ring step, part) in program order; each runs as column pieces
+    # (first tile, tiles): one per column tile for the units that bound the
+    # ring's fill and tail, else one piece of all tiles.
+    units = [(i, hf) for i in range(4) for hf in range(nh)]
+    split = {(0, 0), (2, nh - 1), (3, nh - 1)}
+
+    def pieces(u):
+        return [(c, 1) for c in range(nc)] if u in split else [(0, nc)]
+
+    # One d2d copy per (unit, piece, direction) and one ring copy pair per
+    # (unit, piece, direction) of steps 0-2, each with its own semaphores.
+    d2d_keys = [(u, p, d) for u in units for p in pieces(u) for d in range(2)]
+    ring_keys = [(u, p, d) for u in units if u[0] < 3 for p in pieces(u) for d in range(2)]
+    d2d_idx = {k: n for n, k in enumerate(d2d_keys)}
+    ring_idx = {k: n for n, k in enumerate(ring_keys)}
 
     def slot(i, d, hf):
         return (i * 2 + d) * nh + hf
@@ -153,76 +171,84 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
             return pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
                                                 device_id_type=_MESH)
 
-        # 1. d2d: the sibling's chunks, full rows, in the order it needs them.
-        def d2d(s, hf):
+        # 1. d2d: the sibling's partial of the slot and column half a ring
+        # step reads (direction d: clockwise half 0, counter-clockwise half 1).
+        def d2d(key):
+            (i, hf), (c0, nb), d = key
+            s = (_CW_SLOT, _CC_SLOT)[d][i]
             src = owner(pos + _REL[s], 1 - core) * cr + hf * th
-            return remote(x_ref.at[pl.ds(pl.multiple_of(src, TILE), th)],
-                          recv.at[pl.ds(s * cr + hf * th, th)],
-                          d2d_send.at[s * nh + hf], d2d_recv.at[s * nh + hf], sib)
+            cols = pl.ds(d * w + c0 * wb, nb * wb)
+            n = d2d_idx[key]
+            return remote(x_ref.at[pl.ds(pl.multiple_of(src, TILE), th), cols],
+                          recv.at[pl.ds(s * cr + hf * th, th), cols],
+                          d2d_send.at[n], d2d_recv.at[n], sib)
 
-        d2ds = {(s, hf): d2d(s, hf) for s in range(4) for hf in range(nh)}
-        for s in (0, 1):
-            for hf in range(nh):
-                d2ds[(s, hf)].start()
-        sends = list(d2ds.values())
+        d2ds = [d2d(k) for k in d2d_keys]
+        sends = list(d2ds)
+        for c in d2ds[:2]:
+            c.start()
 
         def tile(rb, cb):
             return pl.BlockSpec((TILE, wb), lambda r, c: (rb + r, cb + c))
 
-        def qspec(j):
-            return pl.BlockSpec((TILE, wb), lambda r, c: (j * nt + r, c))
+        def qspec(j, c0):
+            return pl.BlockSpec((TILE, wb), lambda r, c: (j * nt + r, c0 + c))
 
-        def sspec(j):
-            return pl.BlockSpec((sr, wb), lambda r, c: (j * nt + r, c))
+        def sspec(j, c0):
+            return pl.BlockSpec((sr, wb), lambda r, c: (j * nt + r, c0 + c))
 
-        rs_copies = {}
+        ring, waited = {}, set()
         # 2. ring reduce-scatter, interleaved over the halves.
-        for i in range(4):
-            for hf in range(nh):
-                for s in _D2D_WAIT[i]:
-                    d2ds[(s, hf)].wait_recv()
-                if i > 0:
-                    for d in range(2):
-                        for c in rs_copies[(i - 1, d, hf)]:
-                            c.wait_recv()
+        for i, hf in units:
+            for c0, nb in pieces((i, hf)):
+                n = d2d_idx[((i, hf), (c0, nb), 0)]
+                for c in d2ds[n:n + 2]:
+                    c.wait_recv()
+                for c in d2ds[n + 2:n + 4]:  # the next group behind this one
+                    c.start()
+                if i > 0:  # the previous step's copies of these columns
+                    for pc0, pnb in pieces((i - 1, hf)):
+                        k = ((i - 1, hf), (pc0, pnb))
+                        if pc0 < c0 + nb and c0 < pc0 + pnb and k not in waited:
+                            waited.add(k)
+                            for d in range(2):
+                                for c in ring[k + (d,)]:
+                                    c.wait_recv()
                 xb_cw = owner(pos - 1 - i, core) * ct + hf * nt
                 xb_cc = owner(pos + 1 + i, core) * ct + hf * nt
-                in_specs = [tile(xb_cw, 0), tile(_CW_SLOT[i] * ct + hf * nt, 0),
-                            tile(xb_cc, nc), tile(_CC_SLOT[i] * ct + hf * nt, nc)]
+                in_specs = [tile(xb_cw, c0), tile(_CW_SLOT[i] * ct + hf * nt, c0),
+                            tile(xb_cc, nc + c0), tile(_CC_SLOT[i] * ct + hf * nt, nc + c0)]
                 args = [x_ref, recv, x_ref, recv]
                 if i > 0:
                     for d in range(2):
                         j = slot(i - 1, d, hf)
-                        in_specs += [qspec(j), sspec(j)]
+                        in_specs += [qspec(j, c0), sspec(j, c0)]
                         args += [rq, rs]
                 if i < 3:
                     out_specs, outs = [], []
                     for d in range(2):
                         j = slot(i, d, hf)
-                        out_specs += [qspec(j), sspec(j)]
+                        out_specs += [qspec(j, c0), sspec(j, c0)]
                         outs += [sq, ss]
                 else:
-                    out_specs = [tile(hf * nt, 0), tile(hf * nt, nc)]
+                    out_specs = [tile(hf * nt, c0), tile(hf * nt, nc + c0)]
                     outs = [out, out]
-                pltpu.emit_pipeline(_step_body(i > 0, i == 3), grid=(nt, nc),
+                pltpu.emit_pipeline(_step_body(i > 0, i == 3), grid=(nt, nb),
                                     in_specs=in_specs, out_specs=out_specs)(*args, *outs)
                 if i < 3:
                     for d in range(2):
                         j = slot(i, d, hf)
-                        qs = pl.ds(j * th, th)
-                        ssl = pl.ds(j * (th // QROWS), th // QROWS)
-                        pair = (remote(sq.at[qs], rq.at[qs], rs_send.at[2 * j],
-                                       rs_recv.at[2 * j], peer[d]),
-                                remote(ss.at[ssl], rs.at[ssl], rs_send.at[2 * j + 1],
-                                       rs_recv.at[2 * j + 1], peer[d]))
+                        m = ring_idx[((i, hf), (c0, nb), d)]
+                        qs = (pl.ds(j * th, th), pl.ds(c0 * wb, nb * wb))
+                        ssl = (pl.ds(j * (th // QROWS), th // QROWS), pl.ds(c0 * wb, nb * wb))
+                        pair = (remote(sq.at[qs], rq.at[qs], rs_send.at[2 * m],
+                                       rs_recv.at[2 * m], peer[d]),
+                                remote(ss.at[ssl], rs.at[ssl], rs_send.at[2 * m + 1],
+                                       rs_recv.at[2 * m + 1], peer[d]))
                         for c in pair:
                             c.start()
-                        rs_copies[(i, d, hf)] = pair
+                        ring[((i, hf), (c0, nb), d)] = pair
                         sends += list(pair)
-                if i == 0 and hf == 0:  # the rest of the d2d leg behind step 0
-                    for s in (2, 3):
-                        for h2 in range(nh):
-                            d2ds[(s, h2)].start()
         for c in sends:
             c.wait_send()
 
@@ -244,8 +270,10 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
             in_specs=[hbm],
             out_specs=[hbm] * len(outs),
             scratch_shapes=[
-                pltpu.SemaphoreType.DMA((4 * nh,)), pltpu.SemaphoreType.DMA((4 * nh,)),
-                pltpu.SemaphoreType.DMA((2 * nbuf,)), pltpu.SemaphoreType.DMA((2 * nbuf,)),
+                pltpu.SemaphoreType.DMA((len(d2d_keys),)),
+                pltpu.SemaphoreType.DMA((len(d2d_keys),)),
+                pltpu.SemaphoreType.DMA((2 * len(ring_keys),)),
+                pltpu.SemaphoreType.DMA((2 * len(ring_keys),)),
             ],
         ),
         # No has_side_effects: under the serving shard_map (torch_tpu jax_op)
@@ -267,8 +295,8 @@ def _pad_chunks(x: jax.Array, cr: int, crp: int) -> jax.Array:
 def halves(crp: int, want: int = 2) -> int:
     """Row parts the fused call interleaves for a padded chunk of crp rows:
     `want` (1, 2 or 4) if the chunk splits into that many whole tiles, else
-    the most of 2, 1 that do. More parts shorten the d2d fill before ring
-    step 0 and the last step's tail; the per-row math is the same."""
+    the most of 2, 1 that do. More parts overlap more of each part's compute
+    with the other parts' transfers; the per-row math is the same."""
     if want not in (1, 2, 4):
         raise ValueError(f"halves {want} must be 1, 2 or 4")
     for nh in (want, 2, 1):
