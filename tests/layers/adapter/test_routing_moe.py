@@ -223,6 +223,56 @@ def test_identity_ep_order_needs_no_relabelling():
     assert seen[0][2] is None
 
 
+def test_prebuild_forwards_weight_quant_and_acc_dtypes():
+    seen_kw = []
+    layer = _layer()
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    vllm_config = SimpleNamespace(additional_config={})
+    with (
+        patch.object(
+            bridge, "get_current_vllm_config_or_none", return_value=vllm_config
+        ),
+        patch.object(bridge, "build_ep_mesh", return_value=mesh),
+        patch.object(bridge, "ep_mesh_index", return_value=0),
+        patch.object(bridge, "ep_rank_order", return_value=(0, 1)),
+        patch.object(
+            bridge,
+            "_build_op",
+            side_effect=lambda *args, **kw: seen_kw.append(kw) or "op",
+        ),
+    ):
+        assert (
+            bridge.prebuild_routing_moe(
+                layer,
+                activation="silu",
+                weight_quant_dtype="int4",
+                acc_dtype="float32",
+            )
+            == "op"
+        )
+    assert seen_kw == [
+        {
+            "weight_quant_dtype": jnp.dtype(jnp.int4),
+            "acc_dtype": jnp.dtype(jnp.float32),
+        }
+    ]
+
+
+def test_bitcast_and_dtype_validation():
+    raw = jnp.array([0, 3, -5, -8, 7], dtype=jnp.int4)
+    carrier = jax.lax.bitcast_convert_type(raw, jnp.float4_e2m1fn)
+    recovered = bridge._bitcast_weight(carrier, jnp.dtype(jnp.int4))
+    assert recovered.dtype == jnp.dtype(jnp.int4)
+    np.testing.assert_array_equal(np.asarray(recovered), np.asarray(raw))
+
+    with pytest.raises(ValueError, match="same bitwidth"):
+        bridge._bitcast_weight(
+            jnp.zeros((2, 4), dtype=jnp.float8_e4m3fn), jnp.dtype(jnp.int4)
+        )
+    with pytest.raises(ValueError, match="acc_dtype"):
+        bridge._resolve_acc_dtype("int32")
+
+
 def test_relabel_table():
     """Mesh index m holds EP rank order[m]'s experts, and the kernel reads
     expert e as mesh index e // local_experts."""

@@ -33,6 +33,7 @@ from vllm.model_executor.models.qwen3_next import (
 from vllm_torchtpu.models.qwen4_exp.adapter.moe import build_moe
 from vllm_torchtpu.models.qwen4_exp.adapter.router import softmax_topk
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
+from vllm_torchtpu.routing_moe_contract import RoutingMoEQuantMethod
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,6 +48,8 @@ def _resolve_scale_ndim(quant_method: object) -> int | None:
         return None
     if isinstance(quant_method, Fp8MoEMethod):
         return 4
+    if isinstance(quant_method, RoutingMoEQuantMethod):
+        return quant_method.routing_moe_scale_ndim
     raise NotImplementedError(
         f"qwen4_exp.moe: unsupported quantization method {type(quant_method).__name__}"
     )
@@ -128,6 +131,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         # Want to avoid build pattern but because the kernel relies on mesh and
         # mesh is built during model loading time, the kernel cannot be
         # registered at module level like other local only kernels.
+        quant_method = experts.quant_method
+        weight_quant_dtype: str | None = None
+        acc_dtype: str | None = None
+        if isinstance(quant_method, RoutingMoEQuantMethod):
+            quant_method.enable_routing_moe_weight_carrier()
+            weight_quant_dtype = quant_method.routing_moe_weight_quant_dtype
+            acc_dtype = quant_method.routing_moe_acc_dtype
         self._moe, self._moe_output_complete = build_moe(
             mesh=mesh,
             ep_axis=ep_axis,
@@ -136,6 +146,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             sequence_parallel=sequence_parallel,
             scale_ndim=self._scale_ndim,
             moe_plan=None,
+            weight_quant_dtype=weight_quant_dtype,
+            acc_dtype=acc_dtype,
         )
 
     def _unsupported(self, hidden_size: int) -> str:
