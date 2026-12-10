@@ -176,14 +176,10 @@ class Fp8Operand(enum.StrEnum):
 
     - OFF: the matmul runs on dequantized K / V, as without native fp8.
     - ROW: one dynamic scale per row of the operand.
-    - SPLIT: ROW, with the rounding residual quantized as a second fp8 half
-      stacked under the first along the matmul rows: about bf16 accuracy for
-      twice the LHS rows.
     """
 
     OFF = enum.auto()
     ROW = enum.auto()
-    SPLIT = enum.auto()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -191,11 +187,19 @@ class NativeFp8:
     """Which DECODE matmuls run natively in the fp8 KV dtype.
 
     `qk` quantizes q per (token, head) row; `pv` quantizes the softmax weights
-    per row. Every operand OFF (the default) is the dequantizing kernel.
+    per row. Every operand OFF (the default) is the dequantizing kernel. Each
+    operand is converted to an `Fp8Operand`, so a string names its member
+    ("off", "row") and anything else raises.
     """
 
     qk: Fp8Operand = Fp8Operand.OFF
     pv: Fp8Operand = Fp8Operand.OFF
+
+    def __post_init__(self):
+        # The kernel and any() compare operands by identity: a str equal to a
+        # member must become that member.
+        object.__setattr__(self, "qk", Fp8Operand(self.qk))
+        object.__setattr__(self, "pv", Fp8Operand(self.pv))
 
     def any(self) -> bool:
         return self.qk is not Fp8Operand.OFF or self.pv is not Fp8Operand.OFF
@@ -243,14 +247,6 @@ class ServingConfigs:
     native_fp8: NativeFp8 = NATIVE_FP8_OFF
 
     def __post_init__(self):
-        if Fp8Operand.SPLIT in (self.native_fp8.qk, self.native_fp8.pv) and (
-            jnp.dtype(self.dtype_kv) == jnp.dtype(jnp.float8_e5m2)
-        ):
-            raise ValueError(
-                f"native_fp8={self.native_fp8} with an fp8_e5m2 KV cache: e5m2 "
-                "keeps 2 mantissa bits, so a SPLIT operand's residual half can "
-                "overflow to inf; use ROW, or an fp8_e4m3 KV cache."
-            )
         if self.mask_invalid_v is None:
             object.__setattr__(
                 self,
@@ -270,6 +266,20 @@ class ServingConfigs:
             raise ValueError(
                 "native_fp8.qk with a static q scale: the q-scale path already "
                 "casts q to the KV dtype; pass one or the other."
+            )
+        # No TPU test runs a native matmul on the HEAD_ALONG_SUBLANE layout's
+        # dots or with per-token KV scales.
+        if self.native_fp8.any() and self.kv_layout != KVLayout.SEQ_ALONG_LANE:
+            raise NotImplementedError(
+                f"native_fp8={self.native_fp8} with a {self.kv_layout.name} KV "
+                "cache: native fp8 is tested on TPU with a SEQ_ALONG_LANE cache "
+                "only; use that layout or leave native_fp8 off."
+            )
+        if self.native_fp8.any() and self.per_token_scale:
+            raise NotImplementedError(
+                f"native_fp8={self.native_fp8} with per-token KV scales: native "
+                "fp8 is tested on TPU with static scales only; leave native_fp8 "
+                "off."
             )
 
     @property

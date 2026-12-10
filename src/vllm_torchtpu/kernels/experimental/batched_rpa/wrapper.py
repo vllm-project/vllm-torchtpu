@@ -320,7 +320,6 @@ def calculate_block_sizes(
         bq_sz: int,
         bkv_sz: int,
         tuned_decode: bool = False,
-        split_lhs: bool = False,
     ) -> int:
         """Given tile size, calculate VMEM usage of the kernel."""
 
@@ -389,11 +388,6 @@ def calculate_block_sizes(
         compute_bytes = (
             loaded_bq_bytes + loaded_bkv_bytes + qk_bytes + loaded_scale_bytes
         )
-        if split_lhs:
-            # A SPLIT native fp8 operand stacks its residual under the q rows
-            # (or the softmax weights), doubling the matmul's LHS and the
-            # score tile before the halves are merged.
-            compute_bytes += loaded_bq_bytes + qk_bytes
 
         # Step 3: Sum up all memory usage.
         if tuned_decode:
@@ -495,11 +489,6 @@ def calculate_block_sizes(
         # 32 pages, with an fp8 KV cache). Without them, decode VMEM is counted
         # and capped like prefill.
         tuned_decode = tuned_tiles and fixed_bq_sz is not None
-        # SPLIT native fp8 operands run in the DECODE kernel only.
-        split_lhs = fixed_bq_sz is not None and configs.Fp8Operand.SPLIT in (
-            serve_cfgs.native_fp8.qk,
-            serve_cfgs.native_fp8.pv,
-        )
         capped_vmem_limit_bytes = vmem_limit_bytes * (0.85 if tuned_decode else 0.8)
 
         # To maximize MXU, we want bkv_sz to be at least MXU size, and always a
@@ -520,7 +509,7 @@ def calculate_block_sizes(
         # fits within VMEM limit.
         while (
             batch_size > 1
-            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz, tuned_decode, split_lhs)
+            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz, tuned_decode)
             > capped_vmem_limit_bytes
         ):
             batch_size -= 1
@@ -534,7 +523,7 @@ def calculate_block_sizes(
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
-            calculate_vmem_usage(batch_size, bq_sz, bkv_sz, tuned_decode, split_lhs)
+            calculate_vmem_usage(batch_size, bq_sz, bkv_sz, tuned_decode)
             < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
             and bkv_sz <= 4096  # TEMP PATCH
@@ -760,8 +749,16 @@ def ragged_paged_attention(
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
         native_fp8: Which DECODE matmuls run natively in the fp8 KV dtype, and
-            how each operand is scaled (`configs.NativeFp8`). Needs an fp8 KV
-            cache. Defaults to every operand off.
+            how each operand is scaled (`configs.NativeFp8`). Needs an fp8
+            SEQ_ALONG_LANE KV cache with static scales, and a chip with the
+            fp8 matmul of the KV dtype (v6e has e5m2 x e5m2 only). Defaults
+            to every operand off. On TPU7x, at 4 q / 1 KV head of 256 with an
+            e4m3 cache and 4-token verify windows, against an f32 reference
+            (relative L2 error) and in the time of one decode call at
+            64 requests of 33,000 to 39,111 tokens:
+            every operand off (the dequantizing kernel) 0.018, 0.598 ms;
+            ROW PV 0.019, 0.599 ms; ROW QK 0.072, 0.598 ms;
+            ROW QK and PV 0.073, 0.604 ms.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -866,6 +863,18 @@ def ragged_paged_attention(
             f"native_fp8={serve_cfgs.native_fp8} runs matmuls in fp8 on the MXU, "
             f"which this chip ({tpu_info.chip_version}) does not have; leave "
             "native_fp8 off."
+        )
+    # A native operand enters its matmul in the KV dtype against KV in that
+    # dtype, so the chip needs that fp8 matmul, not only fp8 compute: v6e
+    # reports fp8 throughput but supports e5m2 x e5m2 and not e4m3 x e4m3.
+    kv_dtype = jnp.dtype(serve_cfgs.dtype_kv)
+    if serve_cfgs.native_fp8.any() and not tpu_info.is_matmul_supported(
+        kv_dtype, kv_dtype
+    ):
+        raise ValueError(
+            f"native_fp8={serve_cfgs.native_fp8} runs {kv_dtype} x {kv_dtype} "
+            f"matmuls in fp8 on the MXU, which this chip "
+            f"({tpu_info.chip_version}) does not support; leave native_fp8 off."
         )
 
     if prepared_inputs is None:
@@ -1154,7 +1163,6 @@ def schedule_capacity(
     decode_query_size: int = 1,
     tile_options: configs.TileOptions = configs.DEFAULT_TILE_OPTIONS,
     total_q_tokens: int = 0,
-    native_fp8: configs.NativeFp8 = configs.NATIVE_FP8_OFF,
 ) -> tuple[int, int, int]:
     """(pairs, bq, bkv): how many (query block, KV block) pairs one ``mode``
     call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
@@ -1165,13 +1173,9 @@ def schedule_capacity(
     non-causal call plans the same tiles and, wherever a step can overflow,
     holds the same pairs; it only schedules more of them for a step.
 
-    ``tile_options`` and ``native_fp8`` are ragged_paged_attention's
-    arguments of those names, and a caller passes the values the layer's
-    kernel runs with: each changes the tiles or the decode lanes, and so
-    the pairs. A SPLIT native fp8 operand doubles the DECODE matmuls' LHS,
-    so the DECODE KV tile can be smaller. A call with per-token KV scales,
-    which change the tiles too, is not covered; the attention layers do not
-    pass them to this kernel.
+    ``tile_options`` is ragged_paged_attention's argument of that name, and
+    a caller passes the object the layer's kernel runs with: its decode
+    lanes and tuned tiles change the tiles and the lanes, and so the pairs.
 
     Only the tuned tiles read ``total_q_tokens``: they clamp the MIXED bq
     to it, aligned to the MXU width. Pass at least the most query tokens
@@ -1215,7 +1219,6 @@ def schedule_capacity(
         dtype_out=jnp.dtype(dtype_q),
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
-        native_fp8=native_fp8,
     )
     decode, mixed = calculate_block_sizes(
         model_cfgs,

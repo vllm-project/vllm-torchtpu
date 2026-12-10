@@ -14,11 +14,13 @@
 """Decode (RPAd) with fp8 KV: default bf16 matmuls vs native fp8 matmuls.
 
 Qwen3.5 TP8 per-device geometry (4 q heads, 1 KV head, head_dim 256), HND
-(SEQ_ALONG_LANE) fp8 e4m3 KV, 4 query tokens per request, KV lengths that end
+(SEQ_ALONG_LANE) fp8 e4m3 KV, 4 query tokens per request (MTP verify windows)
+or 1 (plain decode, a q block of 4 rows for 8 sublanes), KV lengths that end
 mid-block and mid-page. Every byte past a request's KV length, and every page
 no request owns, is an fp8 NaN, so the outputs also show that those bytes stay
 out of the native matmuls (V is masked past each request's KV length on load).
-test_decode_fp8_kv also runs the row-scaled modes on an e5m2 KV cache.
+test_decode_fp8_kv also runs the row-scaled modes on an e5m2 KV cache, each at
+both query lengths.
 """
 
 import jax
@@ -51,7 +53,7 @@ def _rand_fp8(key, shape, dtype=_FP8):
     return jax.lax.bitcast_convert_type(byte.astype(jnp.uint8), dtype)
 
 
-def _inputs(kv_lens_list, seed=0, dtype=_FP8):
+def _inputs(kv_lens_list, seed=0, dtype=_FP8, qlen=_QLEN):
     k1, k2, k3, k4 = jax.random.split(jax.random.key(seed), 4)
     reqs = len(kv_lens_list)
     max_num_seqs = max(8, _cdiv(reqs, 8) * 8)
@@ -71,14 +73,14 @@ def _inputs(kv_lens_list, seed=0, dtype=_FP8):
         if kv_len % _PAGE:
             p = int(page_indices[i * pps + (kv_len - 1) // _PAGE])
             cache = cache.at[p, :, :, :, kv_len % _PAGE :].set(nan)
-    t = reqs * _QLEN
+    t = reqs * qlen
     q = (jax.random.normal(k2, (t, _NQ, _HD)) * 2.0).astype(jnp.bfloat16)
     k = _rand_fp8(k3, (t, _NKV, _HD), dtype)
     v = _rand_fp8(k4, (t, _NKV, _HD), dtype)
     kv_lens = np.zeros((max_num_seqs,), np.int32)
     kv_lens[:reqs] = kv_lens_list
-    cu = np.full((max_num_seqs + 1,), reqs * _QLEN, np.int32)
-    cu[: reqs + 1] = np.arange(reqs + 1) * _QLEN
+    cu = np.full((max_num_seqs + 1,), reqs * qlen, np.int32)
+    cu[: reqs + 1] = np.arange(reqs + 1) * qlen
     return dict(
         q=q,
         k=k,
@@ -92,7 +94,7 @@ def _inputs(kv_lens_list, seed=0, dtype=_FP8):
     )
 
 
-def _reference(inp, kv_lens_list, k_scale=1.0, v_scale=1.0):
+def _reference(inp, kv_lens_list, k_scale=1.0, v_scale=1.0, qlen=_QLEN):
     pps = inp["pps"]
     outs = []
     for i, kv_len in enumerate(kv_lens_list):
@@ -100,8 +102,8 @@ def _reference(inp, kv_lens_list, k_scale=1.0, v_scale=1.0):
         g = inp["kv_cache"][pages].astype(jnp.float32)
         kk = g[:, 0].transpose(0, 3, 1, 2).reshape(pps * _PAGE, _HD)
         vv = g[:, 1].transpose(0, 3, 1, 2).reshape(pps * _PAGE, _HD)
-        sl = slice(i * _QLEN, (i + 1) * _QLEN)
-        pos = kv_len - _QLEN + jnp.arange(_QLEN)
+        sl = slice(i * qlen, (i + 1) * qlen)
+        pos = kv_len - qlen + jnp.arange(qlen)
         kk = kk.at[pos].set(inp["k"][sl, 0].astype(jnp.float32))[:kv_len] * k_scale
         vv = vv.at[pos].set(inp["v"][sl, 0].astype(jnp.float32))[:kv_len] * v_scale
         s = jnp.einsum("qhd,kd->hqk", inp["q"][sl].astype(jnp.float32), kk)
@@ -111,19 +113,17 @@ def _reference(inp, kv_lens_list, k_scale=1.0, v_scale=1.0):
     return np.asarray(jnp.concatenate(outs, axis=0))
 
 
-_ROW, _SPLIT = configs.Fp8Operand.ROW, configs.Fp8Operand.SPLIT
+_ROW = configs.Fp8Operand.ROW
 # tpu7x quick bench (ctx 33k): rel L2 ~0.02 with every operand off and with a
-# row-scaled PV, ~2x that with both operands split, ~0.08 with both
-# row-scaled (q at 3 mantissa bits).
+# row-scaled PV, ~0.08 with both row-scaled (q at 3 mantissa bits).
 _MODES = {
     "off": (configs.NativeFp8(), 0.03),
     "pv": (configs.NativeFp8(pv=_ROW), 0.03),
-    "qk_split_pv_split": (configs.NativeFp8(qk=_SPLIT, pv=_SPLIT), 0.06),
     "qk_pv": (configs.NativeFp8(qk=_ROW, pv=_ROW), 0.12),
 }
 # test_decode_fp8_kv's (KV dtype, mode, bound). e5m2 keeps 2 mantissa bits to
 # e4m3's 3, so each operand a native mode casts to it is rounded with twice the
-# step; its bounds are the e4m3 ones doubled. SPLIT is refused on e5m2.
+# step; its bounds are the e4m3 ones doubled.
 _KV_CASES = [
     pytest.param(_FP8, mode, tol, id=f"e4m3-{mode}")
     for mode, (_, tol) in _MODES.items()
@@ -133,7 +133,7 @@ _KV_CASES = [
 ]
 
 
-@pytest.mark.parametrize("mode", ["pv", "qk_split_pv_split", "qk_pv"])
+@pytest.mark.parametrize("mode", ["pv", "qk_pv"])
 def test_decode_fp8_kv_with_kv_scales(mode):
     """k_scale and v_scale other than 1 reach the native QK scores and the
     native PV output: the output matches an f32 reference that multiplies
@@ -173,12 +173,13 @@ def test_decode_fp8_kv_with_kv_scales(mode):
     "kv_lens_list",
     [[300], [5000, 9000 + 37, 131], [33000 + 61] + [4096 * 3] * 4],
 )
-def test_decode_fp8_kv(kv_dtype, mode, tol, kv_lens_list):
+@pytest.mark.parametrize("decode_query_size", [_QLEN, 1])
+def test_decode_fp8_kv(kv_dtype, mode, tol, kv_lens_list, decode_query_size):
     native_fp8 = _MODES[mode][0]
     if not jtu.is_device_tpu_at_least(version=7):
         pytest.skip("Expect TPU v7+ (native fp8 MXU)")
-    inp = _inputs(kv_lens_list, dtype=kv_dtype)
-    ref = _reference(inp, kv_lens_list)
+    inp = _inputs(kv_lens_list, dtype=kv_dtype, qlen=decode_query_size)
+    ref = _reference(inp, kv_lens_list, qlen=decode_query_size)
     out, _ = wrapper.ragged_paged_attention(
         inp["q"],
         inp["k"],
@@ -192,14 +193,14 @@ def test_decode_fp8_kv(kv_dtype, mode, tol, kv_lens_list):
         k_scale=1.0,
         v_scale=1.0,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
-        decode_query_size=_QLEN,
+        decode_query_size=decode_query_size,
         native_fp8=native_fp8,
         # The tiles and call structure of the Qwen3.5 decode shapes these modes
         # are tuned for.
         tile_options=configs.TileOptions(tuned_tiles=True),
         skip_empty_mixed=True,
     )
-    out = np.asarray(out[: len(kv_lens_list) * _QLEN].astype(jnp.float32))
+    out = np.asarray(out[: len(kv_lens_list) * decode_query_size].astype(jnp.float32))
     assert not np.isnan(out).any()
     rel = np.linalg.norm(out - ref) / np.linalg.norm(ref)
     assert rel < tol, rel
