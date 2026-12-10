@@ -788,10 +788,6 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
-    # `forward_model` hands steps to the megakernel (`try_forward`). A subclass
-    # that overrides it without doing so sets False: the megakernel then
-    # declines at startup instead of building, binding and never serving.
-    megakernel_forward: bool = True
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
@@ -10209,6 +10205,15 @@ class TPUModelRunner(GPUModelRunner):
             # Padding-mask support is currently limited to the ALL layout.
             num_valid_tokens = num_tokens_padded
         padding_state.update(num_valid_tokens, num_tokens_padded)
+
+    @property
+    def megakernel_forward(self) -> bool:
+        """Whether `forward_model` hands steps to the megakernel (`try_forward`).
+
+        False when a subclass overrides `forward_model`: the megakernel then
+        declines at startup instead of building, binding and never serving.
+        """
+        return type(self).forward_model is TPUModelRunner.forward_model
 
     def forward_model(
         self,

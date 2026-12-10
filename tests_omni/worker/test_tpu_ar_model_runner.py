@@ -265,14 +265,17 @@ def test_forward_model_supports_plain_vllm_models(
     assert aux is expected_aux
 
 
-def test_omni_ar_runner_declines_the_megakernel_at_startup() -> None:
+def test_omni_ar_runner_declines_the_megakernel_at_startup(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
     """`TPUModelRunner.forward_model` hands steps to the megakernel; the Omni AR
     runner overrides it without, so the startup guard declines it before
-    anything is built (and `sync_weights` stays allowed)."""
+    anything is built (and weight updates stay allowed)."""
     from vllm_torchtpu.megakernel.adapter import guards, testing
 
-    assert TPUModelRunner.megakernel_forward is True
-    assert TPUARModelRunner.megakernel_forward is False
-    runner = testing.fake_runner(megakernel_forward=TPUARModelRunner.megakernel_forward)
+    assert tpu_ar_model_runner.megakernel_forward is False
+    runner = testing.fake_runner(
+        megakernel_forward=tpu_ar_model_runner.megakernel_forward
+    )
     res = guards.check_runner_features(runner, frozenset())
     assert res is not None and res.code == "runner_forward_unsupported"

@@ -1143,6 +1143,34 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     assert result.encoder == 0.0
 
 
+@pytest.mark.parametrize("with_megakernel", [False, True])
+def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
+    with_megakernel,
+):
+    """The megakernel's post-warmup hook runs once, after capture_model (the
+    stock precompile and the draft warmups)."""
+    events = []
+    runner = SimpleNamespace(capture_model=lambda: events.append("capture"))
+    runner._megakernel = (
+        SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
+        if with_megakernel
+        else None
+    )
+    worker = SimpleNamespace(
+        model_runner=runner,
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        # CPU pinning is off (the default).
+        vllm_config=SimpleNamespace(additional_config={}),
+    )
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
+
+
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     """A graph traced inside _precompile_timed is reused by an idle DP step.
 
