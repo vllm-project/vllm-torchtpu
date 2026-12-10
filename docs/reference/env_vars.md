@@ -192,9 +192,12 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_TRACE_MODE` | `"TRACE_COMPUTE"` | SparseCore trace mode (`"TRACE_COMPUTE"`, `"TRACE_COMPUTE_AND_DMA"`, etc.). |
 | `TPU_NUM_SPARSE_CORES_TO_TRACE` | `1` | Number of SparseCores to trace when SparseCore tracing is active. |
 | `TPU_KERNEL_ITER_MODE` | `False` | Enables fast Pallas kernel hot-reloading without restarting the vLLM server (`TPU_KERNEL_RELOAD_MODULES`). |
-| `VLLM_TPU_AGENTIC_TELEMETRY` | `False` | Enables opt-in host-side TPU bucket padding Prometheus metrics (`vllm:tpu_padding_*`). |
-| `VLLM_TPU_REPLICA_ID` | `""` | Optional logical replica identifier attached to TPU padding metrics (defaults to hostname when unset). |
+| `VLLM_TPU_AGENTIC_TELEMETRY` | `False` | Enables opt-in host-side agentic serving telemetry (TPU bucket padding Prometheus metrics and OTel span attribution). See [Agentic Serving Telemetry](../user_guide/agentic_telemetry.md). |
+| `VLLM_TPU_REPLICA_ID` | `""` | Optional logical replica identifier attached to agentic telemetry metrics and spans (defaults to hostname when unset). |
 | `VLLM_TPU_AGENTIC_SERVER_TOKEN` | `""` | Internal per-server token inherited by child worker processes to scope `/dev/shm` telemetry IPC files (auto-generated when unset). |
+| `VLLM_TPU_AGENTIC_SPAN_LOG` | `""` | Optional local JSONL file path where enriched agentic telemetry span attributes are appended (session IDs are keyed hashes, never raw customer IDs). |
+| `VLLM_TPU_AGENTIC_BLOCK_SIZE` | `0` | Optional explicit KV block size override for agentic hash-based prefill attribution (`0` uses executor-published TPU block size via token-scoped `/dev/shm` IPC). |
+| `VLLM_TPU_AGENTIC_MAX_QUEUED_TOKENS` | `0` | Optional cap on prompt tokens queued for the async agentic telemetry worker (`0` auto-sizes from `max_model_len`, floored at 16M tokens). |
 
 ---
 

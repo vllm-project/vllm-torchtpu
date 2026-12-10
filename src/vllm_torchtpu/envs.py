@@ -216,6 +216,9 @@ if TYPE_CHECKING:
     VLLM_TPU_AGENTIC_TELEMETRY: bool = False
     VLLM_TPU_REPLICA_ID: str = ""
     VLLM_TPU_AGENTIC_SERVER_TOKEN: str = ""
+    VLLM_TPU_AGENTIC_SPAN_LOG: str = ""
+    VLLM_TPU_AGENTIC_BLOCK_SIZE: int = 0
+    VLLM_TPU_AGENTIC_MAX_QUEUED_TOKENS: int = 0
 
 
 def env_with_choices(
@@ -1376,13 +1379,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
-    # Enable opt-in host-side agentic serving telemetry (TPU padding metrics).
+    # Enable opt-in host-side agentic serving telemetry (spans and padding metrics).
     "VLLM_TPU_AGENTIC_TELEMETRY": env_bool("VLLM_TPU_AGENTIC_TELEMETRY", default=False),
-    # Optional logical replica ID attached to agentic TPU padding metrics.
+    # Optional logical replica ID attached to agentic telemetry metrics and spans.
     "VLLM_TPU_REPLICA_ID": env_str("VLLM_TPU_REPLICA_ID", default=""),
     # Per-server IPC token inherited by worker processes to isolate /dev/shm files.
     "VLLM_TPU_AGENTIC_SERVER_TOKEN": env_str(
         "VLLM_TPU_AGENTIC_SERVER_TOKEN", default=""
+    ),
+    # Optional JSONL path for dumping enriched agentic telemetry spans locally.
+    "VLLM_TPU_AGENTIC_SPAN_LOG": env_str("VLLM_TPU_AGENTIC_SPAN_LOG", default=""),
+    # Optional explicit KV block size override for agentic hash attribution.
+    "VLLM_TPU_AGENTIC_BLOCK_SIZE": env_nonnegative_int(
+        "VLLM_TPU_AGENTIC_BLOCK_SIZE", default=0
+    ),
+    # Optional token budget cap for the async agentic telemetry worker queue
+    # (0 auto-sizes from max_model_len, bounded between 16M and 128M tokens).
+    "VLLM_TPU_AGENTIC_MAX_QUEUED_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_AGENTIC_MAX_QUEUED_TOKENS", default=0
     ),
 }
 
