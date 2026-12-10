@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE: bool = True
+    TPU_GEMMA4_VISION_FLASH_ATTENTION: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -546,6 +547,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # writing Q and K directly in attention's layout. 0 runs HF's unfused ops.
     "TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE": env_bool(
         "TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE", default=True
+    ),
+    # With TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE, run Gemma-4 vision attention
+    # with the Pallas flash attention kernel and segment IDs instead of HF's
+    # attention interface. 0 keeps HF's attention.
+    "TPU_GEMMA4_VISION_FLASH_ATTENTION": env_bool(
+        "TPU_GEMMA4_VISION_FLASH_ATTENTION", default=True
     ),
     # NoPE and RoPE KV cache layouts allocated for sparse MLA.
     "TPU_SPARSE_MLA_NOPE_LAYOUT": env_with_choices(

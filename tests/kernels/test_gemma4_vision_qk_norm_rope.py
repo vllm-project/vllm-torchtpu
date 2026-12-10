@@ -82,3 +82,23 @@ def test_rejects_untiled_cos_sin():
     x, cos, sin, scale = _inputs(1, 16)
     with pytest.raises(ValueError, match="tile_cos_sin"):
         lib.qk_norm_rope(x, cos, sin, scale, num_heads=NUM_HEADS, head_dim=HEAD_DIM)
+
+
+@pytest.mark.parametrize(("batch", "seq"), [(2, 200), SERVING_SHAPE])
+def test_pad_seq_to_appends_zero_rows(batch, seq):
+    x, cos, sin, scale = _inputs(batch, seq)
+    kwargs = dict(num_heads=NUM_HEADS, head_dim=HEAD_DIM)
+    got = lib.qk_norm_rope(
+        x,
+        lib.tile_cos_sin(cos, NUM_HEADS),
+        lib.tile_cos_sin(sin, NUM_HEADS),
+        scale,
+        pad_seq_to=128,
+        **kwargs,
+    )
+    seq_pad = (seq + 127) // 128 * 128
+    assert got.shape == (batch, NUM_HEADS, seq_pad, HEAD_DIM)
+    got = np.asarray(got, np.float32)
+    want = np.asarray(lib.reference(x, cos, sin, scale, **kwargs), np.float32)
+    np.testing.assert_allclose(got[:, :, :seq], want, rtol=2**-7, atol=2**-7)
+    assert not np.any(got[:, :, seq:])

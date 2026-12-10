@@ -144,3 +144,90 @@ def test_op_build_failure_keeps_hf_path(restore_attention_class, monkeypatch):
     config._attn_implementation = "eager"
     layer = cls(config, layer_idx=0)
     assert getattr(layer, patch._OPS_ATTR, None) is None
+
+
+def _reference_ops(layer, position_ids, pad_to: int):
+    """Torch stand-ins for the Pallas ops, built from HF's own modules."""
+
+    def norm_rope(norm):
+        def op(x, cos_tiled, sin_tiled, weight):
+            batch, seq, _ = x.shape
+            head_dim = layer.head_dim
+            y = norm(x.view(batch, seq, -1, head_dim))
+            y = modeling_gemma4.apply_multidimensional_rope(
+                y, cos_tiled[..., :head_dim], sin_tiled[..., :head_dim], position_ids
+            ).transpose(1, 2)
+            return torch.nn.functional.pad(y, (0, 0, 0, (-seq) % pad_to))
+
+        return op
+
+    def flash(q, k, v, segment_ids):
+        same = segment_ids[:, None, :, None] == segment_ids[:, None, None, :]
+        scores = (q @ k.transpose(-1, -2)).masked_fill(~same, float("-inf"))
+        return torch.softmax(scores, dim=-1) @ v
+
+    return (norm_rope(layer.q_norm), norm_rope(layer.k_norm)), flash
+
+
+def _install_with_reference_ops(cls, monkeypatch, position_ids, pad_to=128):
+    monkeypatch.setenv("TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE", "1")
+    monkeypatch.setenv("TPU_GEMMA4_VISION_FLASH_ATTENTION", "1")
+
+    def attach(attn):
+        ops, flash = _reference_ops(attn, position_ids, pad_to)
+        object.__setattr__(attn, patch._OPS_ATTR, ops)
+        object.__setattr__(attn, patch._FLASH_ATTR, flash)
+
+    monkeypatch.setattr(patch, "_attach_ops", attach)
+    patch.maybe_patch_gemma4_vision_attention(_model_config(patch._ARCHITECTURE))
+
+
+def test_flash_path_matches_hf(restore_attention_class, monkeypatch):
+    cls = restore_attention_class
+    reference_layer = _tiny_attention(cls)
+    hidden_states, position_embeddings, position_ids = _forward_inputs(
+        reference_layer.head_dim, reference_layer.config.hidden_size
+    )
+    _install_with_reference_ops(cls, monkeypatch, position_ids)
+    layer = _tiny_attention(cls)
+    with torch.no_grad():
+        want, _ = patch._orig_forward(
+            reference_layer,
+            hidden_states,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+        )
+        got, weights = layer(
+            hidden_states,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+        )
+    assert weights is None
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_flash_path_masks_padding_patches(restore_attention_class, monkeypatch):
+    """Patches with position -1 are padding: real patches must ignore them."""
+    cls = restore_attention_class
+    reference_layer = _tiny_attention(cls)
+    hidden_states, (cos, sin), position_ids = _forward_inputs(
+        reference_layer.head_dim, reference_layer.config.hidden_size
+    )
+    real = 4
+    padded_ids = position_ids.clone()
+    padded_ids[:, real:] = -1
+    _install_with_reference_ops(cls, monkeypatch, padded_ids)
+    layer = _tiny_attention(cls)
+    with torch.no_grad():
+        want, _ = patch._orig_forward(
+            reference_layer,
+            hidden_states[:, :real],
+            position_embeddings=(cos[:, :real], sin[:, :real]),
+            position_ids=position_ids[:, :real],
+        )
+        got, _ = layer(
+            hidden_states,
+            position_embeddings=(cos, sin),
+            position_ids=padded_ids,
+        )
+    torch.testing.assert_close(got[:, :real], want, rtol=1e-5, atol=1e-5)

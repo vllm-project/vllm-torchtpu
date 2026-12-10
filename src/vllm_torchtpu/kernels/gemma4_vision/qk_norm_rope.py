@@ -123,6 +123,8 @@ def _kernel(
     head_dim: int,
     half: int,
     eps: float,
+    seq: int,
+    block: int,
 ):
     # x/cos/sin blocks: [1, block, width]; out block: [1, num_heads, block, head_dim].
     x = x_ref[0].astype(jnp.float32)
@@ -142,6 +144,13 @@ def _kernel(
     cos = cos_ref[0].astype(jnp.float32)
     sin = sin_ref[0].astype(jnp.float32)
     out = y * cos + rotated * sin
+    if seq % block:
+        # Rows past `seq` (a partial last block, or `pad_seq_to` padding) read
+        # undefined input; write zeros so the padded output is finite.
+        row = pl.program_id(1) * block + jax.lax.broadcasted_iota(
+            jnp.int32, out.shape, 0
+        )
+        out = jnp.where(row < seq, out, 0.0)
 
     # Each head's lanes go to that head's [block, head_dim] slab of the output.
     for h in range(num_heads):
@@ -160,7 +169,7 @@ def tile_cos_sin(cos_or_sin: jax.Array, num_heads: int) -> jax.Array:
 
 @functools.partial(
     jax.jit,
-    static_argnames=("num_heads", "head_dim", "ndim", "eps", "block_seq"),
+    static_argnames=("num_heads", "head_dim", "ndim", "eps", "block_seq", "pad_seq_to"),
 )
 def qk_norm_rope(
     x: jax.Array,  # [batch, seq, num_heads * head_dim]
@@ -173,6 +182,7 @@ def qk_norm_rope(
     ndim: int = 2,
     eps: float = 1e-6,
     block_seq: int = DEFAULT_BLOCK_SEQ,
+    pad_seq_to: int = 0,
 ) -> jax.Array:
     """Per-head RMSNorm, HF multidimensional RoPE and the head transpose.
 
@@ -188,11 +198,14 @@ def qk_norm_rope(
       ndim: number of RoPE spatial dimensions (2 for the vision tower).
       eps: RMSNorm epsilon.
       block_seq: sequence rows per grid step.
+      pad_seq_to: if positive, round the output's sequence axis up to a
+        multiple of this, with zero rows past ``seq``. Attention kernels that
+        need a padded sequence then take Q and K without a separate pad op.
 
     Returns:
-      ``[batch, num_heads, seq, head_dim]`` in ``x.dtype``: what
+      ``[batch, num_heads, out_seq, head_dim]`` in ``x.dtype``: what
       ``out.view(batch, seq, num_heads, head_dim).transpose(1, 2)`` of the
-      unfused result would be.
+      unfused result would be, zero-padded to ``out_seq`` rows.
     """
     if x.ndim != 3:
         raise ValueError(f"x must be [batch, seq, width], got {x.shape}")
@@ -207,9 +220,14 @@ def qk_norm_rope(
     head_sum, head_spread, first_half, half = _constants(num_heads, head_dim, ndim)
     scale_row = jnp.tile(scale.astype(jnp.float32), num_heads)[None, :]
 
+    out_seq = _round_up(seq, pad_seq_to) if pad_seq_to > 0 else seq
     # Multiple of 16 so bf16 blocks tile cleanly; a partial last block is masked.
-    block = min(block_seq, _round_up(seq, 16))
-    grid = (batch, pl.cdiv(seq, block))
+    block = min(block_seq, _round_up(out_seq, 16))
+    if pl.cdiv(out_seq, block) != pl.cdiv(seq, block):
+        raise ValueError(
+            f"pad_seq_to={pad_seq_to} adds a whole block of {block} rows to seq={seq}"
+        )
+    grid = (batch, pl.cdiv(out_seq, block))
 
     def rows(b, i):
         return (b, i, 0)
@@ -232,9 +250,15 @@ def qk_norm_rope(
     ]
     return pl.pallas_call(
         functools.partial(
-            _kernel, num_heads=num_heads, head_dim=head_dim, half=half, eps=eps
+            _kernel,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            half=half,
+            eps=eps,
+            seq=seq,
+            block=block,
         ),
-        out_shape=jax.ShapeDtypeStruct((batch, num_heads, seq, head_dim), x.dtype),
+        out_shape=jax.ShapeDtypeStruct((batch, num_heads, out_seq, head_dim), x.dtype),
         grid=grid,
         in_specs=in_specs,
         out_specs=pl.BlockSpec((1, num_heads, block, head_dim), heads),
