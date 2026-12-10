@@ -47,37 +47,38 @@ def balance(
     """The batch-row swaps (i, j), applied in order, that balance the
     shards' loads (module docstring). ``weights``: each live request's weight
     in batch order (its context)."""
-    w = np.asarray([int(x) for x in weights], np.int64)
+    w = np.array([int(x) for x in weights], np.int64)
     n = int(w.size)
     counts = shard_counts(n, slots, parts)
-    starts = np.cumsum([0, *counts])
-    members = [list(range(int(starts[p]), int(starts[p + 1]))) for p in range(parts)]
-    occupied = [p for p in range(parts) if counts[p]]
-    if len(occupied) < 2:
+    size = slots // parts
+    spans = [(p * size, p * size + c) for p, c in enumerate(counts) if c]
+    if len(spans) < 2:
         return []
+    loads = [int(w[s:e].sum()) for s, e in spans]
+    order = range(len(spans))
+    big = np.iinfo(np.int64).max
     swaps: list[tuple[int, int]] = []
-    rounds = n * parts if max_rounds is None else max_rounds
-    for _ in range(rounds):
-        loads = {p: int(w[members[p]].sum()) for p in occupied}
-        hi = max(occupied, key=lambda p: (loads[p], -p))
-        lo = min(occupied, key=lambda p: (loads[p], p))
+    for _ in range(n * parts if max_rounds is None else max_rounds):
+        hi = max(order, key=lambda k: (loads[k], -k))
+        lo = min(order, key=lambda k: (loads[k], k))
         gap = loads[hi] - loads[lo]
         if gap <= 0:
             break
-        a = np.asarray(members[hi])
-        b = np.asarray(members[lo])
+        (s1, e1), (s2, e2) = spans[hi], spans[lo]
         # Moving delta = w[a] - w[b] from hi to lo leaves the pair's loads at
         # gap - 2 delta apart; a swap helps when 0 < delta < gap.
-        delta = w[a][:, None] - w[b][None, :]
-        after = np.abs(gap - 2 * delta)
-        after = np.where((delta > 0) & (delta < gap), after, np.iinfo(np.int64).max)
-        k = int(np.argmin(after))
-        if after.flat[k] == np.iinfo(np.int64).max:
+        delta = np.subtract.outer(w[s1:e1], w[s2:e2])
+        score = np.abs(gap - 2 * delta)
+        score[(delta <= 0) | (delta >= gap)] = big
+        k = int(score.argmin())
+        if score.flat[k] == big:
             break
-        ia, ib = divmod(k, len(b))
-        i, j = int(a[ia]), int(b[ib])
+        ia, ib = divmod(k, e2 - s2)
+        i, j, d = s1 + ia, s2 + ib, int(delta.flat[k])
         w[i], w[j] = w[j], w[i]
-        swaps.append((min(i, j), max(i, j)))
+        loads[hi] -= d
+        loads[lo] += d
+        swaps.append((i, j))
     return swaps
 
 
