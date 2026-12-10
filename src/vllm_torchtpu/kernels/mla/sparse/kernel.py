@@ -24,6 +24,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla import kv_cache_utils
+from vllm_torchtpu.kernels.mla.ragged_addressing import token_seq_ids
 from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
@@ -300,9 +301,7 @@ def prepare_capped_window_indices(
         page_table = jnp.pad(page_table, ((0, 0), (0, padded_pps - pages_per_seq)))
 
     # Associate each token with its sequence ID to look up its page table row.
-    seq_ids_segment = kv_cache_utils.token_seq_ids(
-        cu_q_lens, num_tokens, num_seqs=num_seqs
-    )
+    seq_ids_segment = token_seq_ids(cu_q_lens, num_tokens, num_seqs=num_seqs)
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
 
     def token_block(w, c, tb, lw):
@@ -1450,9 +1449,7 @@ def prepare_gather_indices(
                 f"page_indices size ({num_page_indices}) must be divisible by "
                 f"the sequence count ({max_num_seqs})"
             )
-        seq_ids_segment = kv_cache_utils.token_seq_ids(
-            cu_q_lens, num_tokens, num_seqs=num_seqs
-        )
+        seq_ids_segment = token_seq_ids(cu_q_lens, num_tokens, num_seqs=num_seqs)
         seq_page_ids = topk_indices // page_size
         token_offset = topk_indices % page_size
         page_ids = gather_page_ids(

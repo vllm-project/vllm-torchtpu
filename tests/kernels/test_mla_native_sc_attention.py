@@ -623,14 +623,14 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         rng = np.random.default_rng(123)
         page_size, total_pages, pages_per_seq = 256, 2085, 256
         num_tokens, chunk, topk, cap = 16, 16, 512, 512
-        max_num_seqs, live_seqs = 4, 2
+        max_num_seqs, live_seqs = 5, 2
         page_table = jnp.asarray(
             rng.integers(0, total_pages, size=max_num_seqs * pages_per_seq), jnp.int32
         )
-        # Slots 0..1 cover [0, 4) and [4, 10); slots 2..3 hold stale overlapping
-        # intervals [10, 2) and [2, 8) that corrupt tokens 2..7 if not masked.
-        stale_cu = jnp.array([0, 4, 10, 2, 8], jnp.int32)
-        clean_cu = jnp.array([0, 4, 10, 10, 10], jnp.int32)
+        # Slots 0..1 cover [0, 4) and [4, 10); slot 2 (seq_idx == live_seqs) holds
+        # non-empty [10, 12) on padding tokens and slot 4 overlaps [2, 8).
+        stale_cu = jnp.array([0, 4, 10, 12, 2, 8], jnp.int32)
+        clean_cu = jnp.array([0, 4, 10, 10, 10, 10], jnp.int32)
         logical = rng.integers(0, pages_per_seq * page_size, size=(num_tokens, topk))
         topk_idx = jnp.asarray(logical, jnp.int32)
         got = sparse_mla.prepare_capped_window_indices(

@@ -568,14 +568,18 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
             KV_PACKING,
         )
         base = self._inputs(dcp_size, interleave_size)
-        # Pad from 2 active sequences to 4 slots. Slots 2..3 hold stale
-        # intervals overlapping active tokens when not masked by num_seqs.
+        # Pad from 2 active sequences to 5 slots. Slot 2 (seq_idx == num_seqs)
+        # holds a non-empty increasing interval [q_end, q_end + 2) covering
+        # padded tokens, and slot 4 holds a stale overlapping interval [0, q0).
         q0 = int(base["query_start_loc"][1])
         q_end = int(base["query_start_loc"][2])
-        seq_lens = jnp.concatenate([base["seq_lens"], jnp.asarray([17, 13], jnp.int32)])
-        stale_bt = np.zeros((2, self.PAGES_PER_SEQ), np.int32)
+        seq_lens = jnp.concatenate(
+            [base["seq_lens"], jnp.asarray([17, 13, 19], jnp.int32)]
+        )
+        stale_bt = np.zeros((3, self.PAGES_PER_SEQ), np.int32)
         stale_bt[0] = [10, 11, 12, 13]
         stale_bt[1] = [14, 15, 6, 8]
+        stale_bt[2] = [16, 17, 18, 19]
         block_tables = jnp.asarray(
             np.concatenate([base["block_tables_2d"], stale_bt], axis=0).reshape(-1)
         )
@@ -583,13 +587,13 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
             base,
             seq_lens=seq_lens,
             block_tables=block_tables,
-            query_start_loc=jnp.asarray([0, q0, q_end, 0, q0], jnp.int32),
+            query_start_loc=jnp.asarray([0, q0, q_end, q_end + 2, 0, q0], jnp.int32),
         )
         ref_inputs = dict(
             base,
             seq_lens=seq_lens,
             block_tables=block_tables,
-            query_start_loc=jnp.asarray([0, q0, q_end, q_end, q_end], jnp.int32),
+            query_start_loc=jnp.asarray([0, q0, q_end, q_end, q_end, q_end], jnp.int32),
         )
         got = self._run_group(
             stale_inputs,
@@ -1000,19 +1004,21 @@ class RaggedAddressingMembershipMaskTest(parameterized.TestCase):
         self.assertTrue(np.all((got_seq_ids >= 0) & (got_seq_ids < num_seqs)))
 
     def test_token_seq_ids_ignores_stale_trailing_cu_q_lens(self):
-        # Active sequences [0, 5) and [5, 10); slots 2..3 hold stale [10, 6), [6, 8)
-        # from a previous step where only cu_q_lens[:num_seqs + 1] was refreshed.
-        cu_q_lens = jnp.asarray([0, 5, 10, 6, 8], jnp.int32)
+        # Active sequences [0, 5) and [5, 10); slot 2 (seq_idx == num_seqs) holds
+        # a non-empty increasing stale interval [10, 12) (catching a <= off-by-one),
+        # and slot 4 holds an overlapping stale interval [6, 8).
+        cu_q_lens = jnp.asarray([0, 5, 10, 12, 6, 8], jnp.int32)
         got = np.asarray(token_seq_ids(cu_q_lens, 16, num_seqs=jnp.int32(2)))
         expected = np.asarray([0] * 5 + [1] * 5 + [0] * 6, dtype=np.int32)
         np.testing.assert_array_equal(got, expected)
 
     def test_get_page_and_slot_ignores_stale_trailing_query_start_loc(self):
-        # Same stale layout as above: only query_start_loc[:num_seqs + 1] is live.
+        # Same 5-slot stale layout as above: slot 2 covers [10, 12) on padding
+        # tokens and slot 4 overlaps active tokens [6, 8).
         num_tokens, num_seqs = 16, 2
-        query_start_loc = jnp.asarray([0, 5, 10, 6, 8], jnp.int32)
-        seq_lens = jnp.asarray([5, 9, 7, 3], jnp.int32)
-        block_tables = jnp.arange(4 * PAGES_PER_SEQ, dtype=jnp.int32)
+        query_start_loc = jnp.asarray([0, 5, 10, 12, 6, 8], jnp.int32)
+        seq_lens = jnp.asarray([5, 9, 7, 3, 4], jnp.int32)
+        block_tables = jnp.arange(5 * PAGES_PER_SEQ, dtype=jnp.int32)
         page, slot = get_page_and_slot(
             num_tokens,
             seq_lens,
@@ -1026,7 +1032,7 @@ class RaggedAddressingMembershipMaskTest(parameterized.TestCase):
             num_tokens,
             seq_lens,
             block_tables,
-            jnp.asarray([0, 5, 10, 10, 10], jnp.int32),
+            jnp.asarray([0, 5, 10, 10, 10, 10], jnp.int32),
             PAGE_SIZE,
         )
         np.testing.assert_array_equal(np.asarray(page), np.asarray(page_ref))
