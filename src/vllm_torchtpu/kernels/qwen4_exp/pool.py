@@ -12,7 +12,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import pool_adapters, typed_ldst
 from vllm_torchtpu.kernels.qwen4_exp.cache_regions import region_rows
-from vllm_torchtpu.kernels.qwen4_exp.ple import short_conv
+from vllm_torchtpu.kernels.qwen4_exp.ple import request_rows, short_conv
 from vllm_torchtpu.megakernel_runtime.qwen38_glue_cuts import glue_cut
 
 
@@ -333,7 +333,8 @@ def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
     lengths = starts[1:] - starts[:-1]
     t = jnp.arange(token_count, dtype=jnp.int32)
     req = jnp.minimum(jnp.sum(t[:, None] >= starts[None, 1:], axis=1), count - 1)
-    rel = t - starts[req]
+    first = request_rows(starts[:-1], req)
+    rel = t - first
     positions = (
         rel[:, None] + 1 - state_len + jnp.arange(state_len, dtype=jnp.int32)[None]
     )
@@ -343,15 +344,15 @@ def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
     past = history.reshape(count * state_len, -1)[
         req[:, None] * state_len + jnp.clip(positions + state_len, 0, state_len - 1)
     ]
-    past = jnp.where(initial[req][:, None, None], past, 0)
-    current = x[jnp.clip(starts[req][:, None] + positions, 0, max(token_count - 1, 0))]
+    past = jnp.where(request_rows(initial, req)[:, None, None], past, 0)
+    current = x[jnp.clip(first[:, None] + positions, 0, max(token_count - 1, 0))]
     values = jnp.where((positions >= 0)[..., None], current, past.astype(x.dtype))
-    win = windowed[req]
+    win = request_rows(windowed, req)
     write = (
         (t < starts[-1])
-        & active[req]
-        & jnp.where(win, rel < window, rel == lengths[req] - 1)
+        & request_rows(active, req)
+        & jnp.where(win, rel < window, rel == request_rows(lengths, req) - 1)
     )
     column = jnp.where(win, jnp.clip(rel, 0, window - 1), 0)
-    targets = jnp.where(write, ckpt_ids[req, column], 0)
+    targets = jnp.where(write, request_rows(ckpt_ids, req, column), 0)
     return values.reshape(token_count, -1), targets
