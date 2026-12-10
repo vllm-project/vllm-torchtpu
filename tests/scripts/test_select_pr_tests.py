@@ -572,10 +572,13 @@ class SelectPrTestsTest(unittest.TestCase):
             pattern = steps[key].get("test-file-pattern", "")
             self.assertFalse(pattern.startswith("tests/"), key)
 
-    def test_selectable_integration_steps_run_nothing_under_tests(self) -> None:
+    def test_selectable_steps_besides_unit_tests_run_nothing_under_tests(
+        self,
+    ) -> None:
         # classify sends a changed file under tests/ only to the unit-test
-        # steps, so no selectable integration step may run one: not in its
-        # commands, the manifests they submit, or the scripts they call.
+        # steps, so no other selectable step (integration, or a tests-lane
+        # step such as Omni) may run one: not in its commands or test plugin
+        # settings, the manifests they submit, or the scripts they call.
         # Scripts are followed by full path (scripts/vllm/integration/...,
         # examples/...) and by name, as helpers in the same directory are
         # called (${script_dir}/<name>, $HERE/<name>). A test file is caught
@@ -594,8 +597,12 @@ class SelectPrTestsTest(unittest.TestCase):
             for lane in ("tests", "integration", "verify")
             for s in _pipeline_steps(lane)
         }
-        for key in config.integration_steps:
-            sources = {"command": code(_commands(steps[key]))}
+        other_tests = set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS
+        for key in [*config.integration_steps, *sorted(other_tests)]:
+            sources = {
+                "command": code(_commands(steps[key])),
+                "test plugin": json.dumps(_tests_plugin(steps[key])),
+            }
             for name in _MANIFEST_RE.findall(sources["command"]):
                 found = list((_REPO_ROOT / ".buildkite").rglob(name))
                 self.assertTrue(found, f"manifest {name} not found")
