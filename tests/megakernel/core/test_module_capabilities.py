@@ -13,7 +13,7 @@
 # limitations under the License.
 """Unit and integration tests for module capability introspection, `StateDecl`
 output roles and comparison modes, `ModelDef`-free verification input builders,
-and `verify_module`.
+`verify_module`, and `verify_model` custom-module / oracle paths.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from jax.sharding import Mesh
 
 from tests.megakernel.core.megakernel_synth import synth_hybrid_spec
 from vllm_torchtpu.megakernel import core as mk
-from vllm_torchtpu.megakernel.core.ops import BF16, F32
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, rmsnorm, round_bf16
 
 
 @pytest.fixture(autouse=True)
@@ -254,6 +254,83 @@ class _CustomOnlyReferenceModule(_CustomStatefulModule):
             layer_idx=layer_idx,
             pos=kw.get("pos"),
             include_extra_roles=bool(self.options.get("include_extra_roles", True)),
+        )
+
+
+class _CustomNoRefModelDef(mk.ModelDef):
+    """`ModelDef` whose `to_model_spec` uses `_CustomStatefulModule` (no
+    `hf_params`, no `reference`).
+    """
+
+    name = "custom_no_ref_test"
+    supported_tp_sizes = (2,)
+
+    @classmethod
+    def shrink(
+        cls,
+        hf_config_or_geom: Any = None,
+        *,
+        periods: int = 2,
+        R: int = 2,
+        ex: mk.ExecSpec | None = None,
+    ) -> mk.ModelGeometry:
+        del hf_config_or_geom, periods, ex
+        g = _tiny_geom(L=2, R=R)
+        object.__setattr__(g, "_model_def", cls)
+        return g
+
+    @classmethod
+    def to_model_spec(
+        cls,
+        hf_config_or_geom: Any = None,
+        *,
+        gdn_module: mk.Module | None = None,
+        moe_tp: bool | None = None,
+        e_slots: int | None = None,
+        R: int | None = 2,
+    ) -> mk.ModelSpec:
+        del gdn_module, moe_tp, e_slots
+        g = (
+            hf_config_or_geom
+            if isinstance(hf_config_or_geom, mk.ModelGeometry)
+            else cls.shrink(R=R or 2)
+        )
+        mod = _CustomStatefulModule(include_extra_roles=False)
+        return mk.ModelSpec(
+            name=cls.name,
+            config=g,
+            layer_type=mk.LayerType(name="custom_layer", slots=(mod,)),
+        )
+
+
+class _CustomWithRefNoHFModelDef(_CustomNoRefModelDef):
+    """`ModelDef` whose `to_model_spec` uses `_CustomOnlyReferenceModule`
+    (`has_reference=True`, `has_hf_params=False`).
+    """
+
+    name = "custom_ref_no_hf_test"
+
+    @classmethod
+    def to_model_spec(
+        cls,
+        hf_config_or_geom: Any = None,
+        *,
+        gdn_module: mk.Module | None = None,
+        moe_tp: bool | None = None,
+        e_slots: int | None = None,
+        R: int | None = 2,
+    ) -> mk.ModelSpec:
+        del gdn_module, moe_tp, e_slots
+        g = (
+            hf_config_or_geom
+            if isinstance(hf_config_or_geom, mk.ModelGeometry)
+            else cls.shrink(R=R or 2)
+        )
+        mod = _CustomOnlyReferenceModule(include_extra_roles=False)
+        return mk.ModelSpec(
+            name=cls.name,
+            config=g,
+            layer_type=mk.LayerType(name="custom_ref_layer", slots=(mod,)),
         )
 
 
@@ -526,3 +603,103 @@ def test_verify_module_detects_corrupted_output_for_each_role(
     by_name = {c.name: c for c in res.checks}
     assert by_name["kernel_vs_oracle"].status == "failed"
     assert corrupt_key in by_name["kernel_vs_oracle"].reason
+
+
+# ---------------------------------------------------------------------------
+# 5. `verify_model` with custom modules (`has_hf_params == False`, `oracle`)
+# ---------------------------------------------------------------------------
+
+
+def test_verify_model_custom_module_skips_loader_and_hf_and_uses_oracle():
+    # 1. Without `oracle`, `loader_parity` and `reference_vs_hf` are `"skipped"`,
+    #    and `kernel_vs_reference` fails closed because `_CustomStatefulModule`
+    #    does not implement `Module.reference`.
+    res_no_oracle = mk.verify_model(
+        _CustomNoRefModelDef,
+        hf=True,
+        approx_profiles=False,
+        R=2,
+        B_per_T=2,
+        T_values=(1,),
+        seed=11,
+    )
+    assert res_no_oracle.passed is False
+    by_name = {c.name: c for c in res_no_oracle.checks}
+    assert by_name["derived_artifacts"].status == "passed"
+    assert by_name["loader_parity"].status == "skipped"
+    assert by_name["kernel_vs_reference"].status == "failed"
+    assert by_name["reference_vs_hf"].status == "skipped"
+
+    # 2. With `oracle=...`, `kernel_vs_oracle` runs against `inputs.w_logical`
+    #    (while `weights == {}`) and passes.
+    def full_step_oracle(weights, inputs):
+        assert weights == {}
+        assert inputs.w_logical, "expected non-empty w_logical in OracleInputs"
+        g_arg = inputs.g
+        ex_arg = inputs.ex
+        w_l = inputs.w_logical
+        B = ex_arg.B
+        res = inputs.hidden[:B].astype(F32)
+        cur_state = dict(inputs.states)
+        for l_idx in range(g_arg.L):
+            norm_w = w_l["in_norm"][l_idx]
+            x_norm = rmsnorm(
+                res,
+                norm_w,
+                eps=float(g_arg.eps),
+                zero_centered=bool(g_arg.zero_centered_norm),
+            ).astype(BF16)
+            delta, cur_state = _custom_module_oracle(
+                w_l,
+                x_norm,
+                cur_state,
+                g=g_arg,
+                ex=ex_arg,
+                layer_idx=l_idx,
+                pos=inputs.pos,
+                include_extra_roles=False,
+            )
+            res = round_bf16(res + delta)
+        out_hid = rmsnorm(
+            res,
+            w_l["final_norm"],
+            eps=float(g_arg.eps),
+            zero_centered=bool(g_arg.zero_centered_norm),
+        ).astype(BF16)
+        return out_hid, cur_state
+
+    res_with_oracle = mk.verify_model(
+        _CustomNoRefModelDef,
+        hf=True,
+        oracle=full_step_oracle,
+        approx_profiles=False,
+        R=2,
+        B_per_T=2,
+        T_values=(1, 2),
+        seed=11,
+    )
+    assert res_with_oracle.passed is True, res_with_oracle
+    by_name_ok = {c.name: c for c in res_with_oracle.checks}
+    assert by_name_ok["derived_artifacts"].status == "passed"
+    assert by_name_ok["loader_parity"].status == "skipped"
+    assert by_name_ok["kernel_vs_reference"].status == "skipped"
+    assert by_name_ok["kernel_vs_oracle"].status == "passed"
+    assert by_name_ok["reference_vs_hf"].status == "skipped"
+
+
+def test_verify_model_custom_module_with_reference_and_no_hf_params():
+    res = mk.verify_model(
+        _CustomWithRefNoHFModelDef,
+        hf=True,
+        approx_profiles=False,
+        R=2,
+        B_per_T=2,
+        T_values=(1, 2),
+        seed=13,
+    )
+    assert res.passed is True, res
+    by_name = {c.name: c for c in res.checks}
+    assert by_name["derived_artifacts"].status == "passed"
+    assert by_name["loader_parity"].status == "skipped"
+    assert by_name["kernel_vs_reference"].status == "passed"
+    assert by_name["reference_vs_hf"].status == "skipped"
