@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla
 
@@ -105,3 +106,46 @@ def test_prepare_gather_indices_pads_use_hash(use_page_table):
     assert pads.min() >= 0 and pads.max() < total_num_pages * page_size
     ok, chi2 = _chi2_ok((pads // page_size).ravel(), total_num_pages)
     assert ok, f"pad page chi2={chi2:.1f}"
+
+
+@pytest.mark.parametrize(
+    "lens, pages_per_seq, max_context",
+    [
+        # Subtiles that straddle requests, and a ragged token tail.
+        ((100, 3, 120, 33, 0), 300, 300 * 256),
+        # Long contexts: every page-table chunk of the row is reachable.
+        ((40, 24), 4096, 4096 * 256),
+        ((7, 30, 3), 64, 64 * 256),
+    ],
+)
+def test_gather_page_ids_matches_page_table_lookup(lens, pages_per_seq, max_context):
+    rng = np.random.default_rng(0)
+    num_seqs, topk = len(lens), 256
+    num_tokens = sum(lens) + 5  # padding tokens past the last request
+    page_indices = rng.integers(0, 22843, num_seqs * pages_per_seq).astype(np.int32)
+    seq_ids = np.asarray(
+        jnp.repeat(
+            jnp.arange(num_seqs), jnp.asarray(lens), total_repeat_length=num_tokens
+        )
+    )
+    context = rng.integers(1, max_context + 1, num_seqs)
+    topk_idx = rng.integers(-1, context[seq_ids][:, None], (num_tokens, topk))
+    seq_page_ids = (topk_idx // 256).astype(np.int32)
+
+    def run():
+        return sparse_mla.gather_page_ids(
+            jnp.asarray(page_indices),
+            jnp.asarray(seq_page_ids),
+            jnp.asarray(seq_ids),
+            num_seqs,
+            block_tokens=64,
+        )
+
+    if jax.devices()[0].platform == "tpu":
+        got = run()
+    else:
+        with pltpu.force_tpu_interpret_mode():
+            got = run()
+    table = page_indices.reshape(num_seqs, pages_per_seq)
+    want = table[seq_ids[:, None], np.clip(seq_page_ids, 0, pages_per_seq - 1)]
+    np.testing.assert_array_equal(np.asarray(got), want)
