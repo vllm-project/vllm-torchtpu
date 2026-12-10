@@ -45,6 +45,7 @@ matmuls (MXU accumulation order), sigmoid, the 4-way weight sum and the bf16 act
 and the routed-expert body given the same normed rows and weights.
 """
 
+import dataclasses
 import functools
 import math
 
@@ -694,6 +695,20 @@ def _scalars(kern, has_rank, has_tab, *refs, **kw):
 _N_OPS = 12  # operands per layer after the scalar prefetch
 
 
+@dataclasses.dataclass(frozen=True)
+class StageParts:
+    """A kernel body with its call geometry, for running it inside another kernel. kern takes
+    (rank_ref, tab_ref, *operands, *outputs, *scratch); in_specs / out_specs give each operand's / output's memory
+    space (VMEM: the parent stages it in VMEM; HBM: the parent passes an HBM ref)."""
+    kern: object
+    outs: tuple
+    in_specs: tuple
+    out_specs: tuple
+    scratch: tuple
+    vmem_used: int
+    collective_id: int
+
+
 def _kernel_x2(rank_ref, tab_ref, *refs, x2w=False, **kw):
     """x2 (timing probe, M1): two consecutive MoE tails in one call, with no attention between them. Layer 2's
     o_proj partial and residual operands get + bf16(layer-1 output * 1e-30) first (the microbench chain's glue),
@@ -733,7 +748,9 @@ def _kernel_qkvn(rank_ref, tab_ref, *refs, **kw):
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
-           wdma_at="entry", nq=0, qkvn_eps=1e-6):
+           wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False):
+    """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
+    megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped."""
     fs = f2 // 2
     assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
     qkvn = nq > 0
@@ -805,6 +822,14 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         used += (_nbytes((mp, h), BF16) + _nbytes((h, nq), jnp.float8_e4m3fn) + _nbytes((mp, nq), F32)
                  + _nbytes((h // n, _chunk(nq, QKV_CN)), BF16) + _nbytes((1, h), F32) + _nbytes((1, nq), F32))
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    in_specs = (([hbm] * 12 if "inany" in parse_probe(probe)[0] else
+                 [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2)
+                + ([vmem] * 7 + [hbm if x2w else vmem] * 3 + [hbm] * 2) * (layers - 1)
+                + ([vmem, hbm, vmem] if qkvn else []))
+    out_specs = tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs))
+    if parts:
+        return StageParts(kern=kern, outs=tuple(outs), in_specs=tuple(in_specs), out_specs=out_specs,
+                          scratch=tuple(scratch), vmem_used=used, collective_id=COLLECTIVE_ID)
     kern = functools.partial(_scalars, kern, rank_axis is None, bool(hier))
     return pl.pallas_call(
         kern, **extra,
@@ -813,11 +838,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
             # The layout table is a second scalar-prefetch operand only with hier: without it the call has the
             # flat kernel's operand list (an extra SMEM operand per call measured ~+1.4 us/layer, L1 twin c4).
             num_scalar_prefetch=int(bool(hier)) + int(rank_axis is None),
-            in_specs=([hbm] * 12 if "inany" in parse_probe(probe)[0] else
-                      [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2)
-            + ([vmem] * 7 + [hbm if x2w else vmem] * 3 + [hbm] * 2) * (layers - 1)
-            + ([vmem, hbm, vmem] if qkvn else []),
-            out_specs=tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs)),
+            in_specs=in_specs,
+            out_specs=out_specs,
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(

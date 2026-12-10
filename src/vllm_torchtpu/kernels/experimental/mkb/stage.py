@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run a served kernel body inside a parent kernel.
+
+A served decode kernel is a gridless pallas_call: a body plus, per operand / output, a memory space (VMEM blocks
+or HBM refs) and a scratch list. stage.run allocates that scratch with pl.run_scoped (so the parent's VMEM peak is
+the largest stage, not the sum), copies the operands the body wants in VMEM from wherever the parent holds them,
+calls the unmodified body, and copies its VMEM outputs to the parent's destinations. The body computes on the same
+tiles in the same order as the served call, so a stage is bitwise to the served kernel by construction.
+
+Operand / output entries: a ref the body can use as is (already in the memory space it expects), or ToVmem(ref)
+= the body expects VMEM, the parent holds it elsewhere (HBM, a stacked-weight slice ref.at[l], ...)."""
+
+import dataclasses
+
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+
+@dataclasses.dataclass(frozen=True)
+class ToVmem:
+    ref: object
+
+
+def _vmem_like(ref):
+    return pltpu.VMEM(tuple(ref.shape), ref.dtype)
+
+
+def run(kern, operands, outputs, scratch, *, lead=()):
+    """kern(*lead, *operands, *outputs, *scratch). lead: leading refs passed as is (scalar refs, rank, ...)."""
+    ins = [i for i, o in enumerate(operands) if isinstance(o, ToVmem)]
+    outs = [i for i, o in enumerate(outputs) if isinstance(o, ToVmem)]
+    shapes = ([_vmem_like(operands[i].ref) for i in ins] + [_vmem_like(outputs[i].ref) for i in outs]
+              + [pltpu.SemaphoreType.DMA((max(len(ins) + len(outs), 1),))] + list(scratch))
+
+    def body(*bufs):
+        in_v, out_v = bufs[:len(ins)], bufs[len(ins):len(ins) + len(outs)]
+        sem, scr = bufs[len(ins) + len(outs)], bufs[len(ins) + len(outs) + 1:]
+        cps = [pltpu.make_async_copy(operands[i].ref, v, sem.at[j]) for j, (i, v) in enumerate(zip(ins, in_v))]
+        for c in cps:
+            c.start()
+        for c in cps:
+            c.wait()
+        ops, dst = list(operands), list(outputs)
+        for i, v in zip(ins, in_v):
+            ops[i] = v
+        for i, v in zip(outs, out_v):
+            dst[i] = v
+        kern(*lead, *ops, *dst, *scr)
+        cps = [pltpu.make_async_copy(v, outputs[i].ref, sem.at[len(ins) + j]) for j, (i, v) in enumerate(zip(outs, out_v))]
+        for c in cps:
+            c.start()
+        for c in cps:
+            c.wait()
+
+    pl.run_scoped(body, *shapes)
