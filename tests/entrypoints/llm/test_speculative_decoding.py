@@ -730,11 +730,34 @@ def test_dspark_correctness_greedy(
     )
 
 
+def _count_gathered_q(worker) -> bool:
+    """From now on, count the verify chunks this worker's drafter hands a q
+    (gather_draft_probs returns one, which the rejection sampler takes as
+    draft_probs). Returns whether the drafter samples its drafts."""
+    drafter = worker.model_runner.drafter
+    gather = drafter.gather_draft_probs
+    drafter.num_gathered_q = 0
+
+    def counted(*args):
+        q = gather(*args)
+        drafter.num_gathered_q += q is not None
+        return q
+
+    drafter.gather_draft_probs = counted
+    return drafter.probabilistic
+
+
+def _num_gathered_q(worker) -> int:
+    return worker.model_runner.drafter.num_gathered_q
+
+
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize(
     "min_acceptance_rate",
-    # Measured 94.3-95.3% (mean 94.8%) over 5 runs at engine seeds 0-4. The
-    # floor is 0.9 x mean, the margin upstream's GPU DSpark test uses.
+    # Measured 94.3-95.3% (mean 94.8%) over 5 runs at engine seeds 0-4, with
+    # a replicated drafter (draft_tensor_parallel_size=1); the sharded
+    # drafter this test now uses is not re-measured. The floor is 0.9 x mean,
+    # the margin upstream's GPU DSpark test uses.
     [0.85],
 )
 def test_dspark_probabilistic_mixed_batch(
@@ -750,7 +773,9 @@ def test_dspark_probabilistic_mixed_batch(
     must match a no-spec reference, and a mismatch means the probabilistic
     path corrupted a row. The sampled rows' acceptance rate is then the
     drafter's hit rate on fixed text, stable enough to catch a NaN q (every
-    draft rejected) or broken draft sampling.
+    draft rejected) or broken draft sampling. One-hot p also makes the
+    output the same with or without q, so the workers count the verify
+    chunks that got one.
     """
     monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
     model_name = "Qwen/Qwen3-4B"
@@ -782,11 +807,17 @@ def test_dspark_probabilistic_mixed_batch(
         "draft_tensor_parallel_size": _get_tensor_parallel_size(),
         "draft_sample_method": "probabilistic",
     }
-    with monkeypatch.context():
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
         with _engine(model_name, None, kwargs) as ref_engine:
             ref_outputs = ref_engine.generate_outputs(prompts, params)
         with _engine(model_name, speculative_config, kwargs) as spec_engine:
+            assert all(spec_engine.collective_rpc(_count_gathered_q)), (
+                "the drafter fell back to greedy drafting"
+            )
             spec_outputs = spec_engine.generate_outputs(prompts, params)
+            gathered = spec_engine.collective_rpc(_num_gathered_q)
             # The sampled rows' acceptance on their own: the greedy rows'
             # would mask a collapse in the counters of the mixed run.
             drafted_before, accepted_before, _ = spec_engine.spec_counters()
@@ -795,6 +826,9 @@ def test_dspark_probabilistic_mixed_batch(
             )
             drafted, accepted, _ = spec_engine.spec_counters()
 
+    assert all(n > 0 for n in gathered), (
+        f"a worker never handed the rejection sampler a q: {gathered}"
+    )
     _assert_acceptance_rate(
         drafted - drafted_before,
         accepted - accepted_before,
