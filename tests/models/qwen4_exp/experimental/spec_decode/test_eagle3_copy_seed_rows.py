@@ -23,9 +23,6 @@ from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_proposer,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     _async_draft_seed_impl,
     _async_seed_inputs_impl,
@@ -104,9 +101,8 @@ def test_seed_extras_rows_follows_draft_rows_and_layout(
     proposer = make_proposer(draft_tp=1, method="eagle3")
     proposer._draft_rows = draft_rows
     proposer.runner.num_reqs_max_model_len = 6
-    descriptor = DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR if default_layout else object()
     chunk = SimpleNamespace(
         attn_ctx=SimpleNamespace(use_max_model_len=True),
-        sequence_layout_plan=SimpleNamespace(descriptor=descriptor),
+        pcp_draft_layout=None if default_layout else object(),
     )
     assert proposer._seed_extras_rows(chunk) == expected

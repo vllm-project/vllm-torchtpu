@@ -46,9 +46,6 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -641,8 +638,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         if (
             self._draft_rows
             and plan.value("VLLM_TPU_DRAFT_SEED_EXTRAS")
-            and chunk.sequence_layout_plan.descriptor
-            == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            and chunk.pcp_draft_layout is None
         ):
             return self._draft_rows_len(chunk)
         return 0
@@ -1106,10 +1102,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         qsl = np.asarray(chunk.query_start_loc_np)[: chunk.num_reqs + 1]
         if chunk.num_reqs < 1 or not np.all(np.diff(qsl) == 4):
             return False
-        return (
-            getattr(chunk.sequence_layout_plan, "descriptor", None)
-            == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-        )
+        return chunk.pcp_draft_layout is None
 
     def _run_mk_draft_step0(
         self,
@@ -2202,10 +2195,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 saved_topk_per_chunk.append(
                     self._mtp_compact_and_save(last_token_indices.clamp_min(0))
                 )
-            has_non_default_layout = (
-                chunk.sequence_layout_plan.descriptor
-                != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            )
+            has_non_default_layout = chunk.pcp_draft_layout is not None
             fused_token0 = None
             if (
                 self._draft_rows
@@ -2238,12 +2228,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                         hidden, positions, last_hidden, last_token_indices
                     )
                 )
-            if (
-                chunk.sequence_layout_plan.descriptor
-                != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            ):
+            if chunk.pcp_draft_layout is not None:
                 last_hidden_carry = (
-                    chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
+                    chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
                         last_hidden_carry, last_token_indices.ge(0)
                     )
                 )
@@ -2550,13 +2537,14 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                         num_rejected_out,
                         self._seed_extras.get(id(chunk)),
                     )
-                draft_input_ids, gather_indices = (
-                    chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                        draft_input_ids,
-                        gather_indices,
-                        num_valid_gathers=num_reqs,
+                if chunk.pcp_draft_layout is not None:
+                    draft_input_ids, gather_indices = (
+                        chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                            draft_input_ids,
+                            gather_indices,
+                            num_valid_gathers=num_reqs,
+                        )
                     )
-                )
                 return (
                     draft_input_ids,
                     chunk.position_ids,
@@ -2693,13 +2681,14 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 padded_lti_np[:num_reqs] = last_token_indices_np
                 gather_indices = torch.from_numpy(padded_lti_np).to(runner.device)
 
-        draft_input_ids, gather_indices = (
-            chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                draft_input_ids,
-                gather_indices,
-                num_valid_gathers=num_reqs,
+        if chunk.pcp_draft_layout is not None:
+            draft_input_ids, gather_indices = (
+                chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                    draft_input_ids,
+                    gather_indices,
+                    num_valid_gathers=num_reqs,
+                )
             )
-        )
 
         return (draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out)
 
