@@ -336,6 +336,13 @@ def _stream(
         xs = jnp.where(is_w2, h_slot, j % 2)
         ai = is_w2.astype(jnp.int32)
         bf16 = bf16_from is not None and mb >= bf16_from
+        # Fold, fp8 feed: the tile starts at the entry's first row, so an
+        # entry takes the bucket of its own rows, not of its 16-row slab span.
+        # Rows are read and written through an aligned window one slab longer,
+        # rotated by the entry's offset in its first slab.
+        shifted = fold is not None and not bf16
+        off = m_off - a
+        win = mb + _SUB
 
         @pl.when(cc == 0)
         def _():
@@ -344,9 +351,13 @@ def _stream(
         if fold is None:
             x = x_ref[xs, cc, 0:mb, :]
         else:  # gate_up reads the entry's rows in place in the routed buffer
-            x = jnp.where(
-                is_w2, x_ref[h_slot, cc, 0:mb, :], fold.buf_ref[cc, pl.ds(a, mb), :]
-            )
+            if shifted:
+                rows_in = fold.buf_ref[cc, pl.ds(a, win), :].astype(jnp.float32)
+                rows_in = pltpu.roll(rows_in, (win - off) % win, 0)[:mb]
+                rows_in = rows_in.astype(fold.buf_ref.dtype)
+            else:
+                rows_in = fold.buf_ref[cc, pl.ds(a, mb), :]
+            x = jnp.where(is_w2, x_ref[h_slot, cc, 0:mb, :], rows_in)
         w_slot = w_ref.at[slot]
         s_slot = s_ref.at[slot]
         w_all = w_slot[...] if w_load == "full" else None
@@ -398,12 +409,17 @@ def _stream(
         def _():
             # The entry's out rows replace its lhs rows in the routed buffer;
             # the slab's other rows (other entries') are kept.
-            i = lax.broadcasted_iota(jnp.int32, (mb, act_cols), 0)
-            mine = jnp.logical_and(i >= m_off - a, i < m_off - a + rows)
+            span = win if shifted else mb
+            i = lax.broadcasted_iota(jnp.int32, (span, act_cols), 0)
+            mine = jnp.logical_and(i >= off, i < off + rows)
             for c0 in range(0, n, act_cols):
                 xi, lo = divmod(c0, chunk)
-                idx = (xi, pl.ds(a, mb), pl.ds(lo, act_cols))
-                y = a_ref[1, 0:mb, c0 : c0 + act_cols].astype(fold.buf_ref.dtype)
+                idx = (xi, pl.ds(a, span), pl.ds(lo, act_cols))
+                y = a_ref[1, 0:mb, c0 : c0 + act_cols]
+                if shifted:
+                    y = jnp.concatenate([y, jnp.zeros((_SUB, act_cols), y.dtype)])
+                    y = pltpu.roll(y, off, 0)
+                y = y.astype(fold.buf_ref.dtype)
                 fold.buf_ref[idx] = jnp.where(mine, y, fold.buf_ref[idx])
 
         @pl.when(c == ce - 1 if fold is None else False)
@@ -461,6 +477,15 @@ def _stream(
         _, m_off, rows, a = ent(j)
         need = m_off - a + rows
         bidx = sum((need > b).astype(jnp.int32) for b in buckets[:-1])
+        if fold is not None:
+            # fp8-fed tiles start at the entry's first row (see compute); the
+            # bf16-fed bucket keeps the slab-start tiling (its feed and split).
+            rbidx = sum((rows > b).astype(jnp.int32) for b in buckets[:-1])
+            fp8_max = max(
+                (b for b in buckets if bf16_from is None or b < bf16_from), default=0
+            )
+            fp8 = need <= fp8_max
+            bidx = jnp.where(fp8, rbidx, bidx)
         if len(buckets) == 1:
             branches[0](t)
         else:

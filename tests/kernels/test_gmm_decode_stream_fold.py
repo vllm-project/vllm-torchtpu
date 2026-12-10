@@ -97,6 +97,7 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (192, 4, 0.12, 3, 512, None, 150),  # T % 128 != 0: a 64-token last block
         (288, 4, 0.1, 3, 256, 3, None),  # 32-token last block, a hot expert
         (480, 4, 0.06, 2, 256, None, 470),  # 96-token last block
+        (448, 4, 0.08, 3, 512, 1, None),  # 64-token last block, a hot expert
     ],
 )
 @pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
