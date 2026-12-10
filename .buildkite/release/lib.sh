@@ -186,3 +186,10 @@ dockerhub_login() {
 digest_of() {
     echo "${1##*@}"
 }
+
+# The manifest digest the registry serves for <ref>. {{json .Manifest}}, not
+# {{.Manifest.Digest}}, which older buildx prints as a table.
+registry_digest() {
+    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])'
+}

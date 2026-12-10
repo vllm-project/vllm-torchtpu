@@ -46,7 +46,8 @@ commit the image was built from (its `org.opencontainers.image.revision`
 label), so the pipeline files and the image's code agree; otherwise it fails
 before building anything. A tag is pinned to its digest first, and the build is
 annotated with the pinned image. It refuses a build with no wheel leg, or one
-that also sets `CI_IMAGE`. The `-omni` image stays per-commit.
+that also sets `CI_IMAGE`. The `-prod` and `-omni` images (a `NIGHTLY=1` canary
+builds `-prod`) stay per-commit.
 
 **Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->

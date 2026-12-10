@@ -18,6 +18,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/cleanup_docker.sh"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/../release/lib.sh" # registry_digest
 
 TARGET="${1:-dev}"
 case "${TARGET}" in
@@ -47,7 +49,7 @@ BASE_IMAGE_TAG="${IMAGE_REPO}:${BASE_TAG}"
 
 # CI_IMAGE replaces the dev image outright, so it would silently drop the
 # wheel layering that BASE_IMAGE_OVERRIDE (below) asks for.
-if [[ -n "${CI_IMAGE:-}" && -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
+if [[ -n "${CI_IMAGE:-}" && -n "${BASE_IMAGE_OVERRIDE:-}" ]]; then
   echo "[FATAL] Set CI_IMAGE or BASE_IMAGE_OVERRIDE, not both." >&2
   exit 1
 fi
@@ -86,7 +88,7 @@ fi
 # BASE_IMAGE_OVERRIDE (below) is the base a canary leg layers its wheel over;
 # without a leg there is nothing to layer, so it would silently test this
 # commit's own image instead.
-if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${CANARY_LEG}" && -z "${IMAGE_SUFFIX}" ]]; then
+if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${CANARY_LEG}" ]]; then
   echo "[FATAL] BASE_IMAGE_OVERRIDE is set, but this is not a torch-tpu or tpu-sync canary build." >&2
   exit 1
 fi
@@ -166,13 +168,14 @@ esac
 # The steps come from this build's pipeline files and run the image's code, so
 # the build has to be of the commit the image was built from: the image's
 # org.opencontainers.image.revision label (release/lib.sh image_revision_label)
-# must equal BUILDKITE_COMMIT, or the build fails before anything is built. A tag is pinned to its digest
-# first, so every step of the build tests the same base. The -omni image stays
+# must equal BUILDKITE_COMMIT, or the build fails before anything is built. A
+# tag is pinned to its digest first, so every step of the build tests the same
+# base. The -prod and -omni images (a NIGHTLY=1 canary builds -prod) stay
 # per-commit.
 if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   # Resolve the digest even for a digest reference, so a missing image fails
   # here rather than in the delta build.
-  BASE_DIGEST="$(docker buildx imagetools inspect "${BASE_IMAGE_OVERRIDE}" --format '{{.Manifest.Digest}}')" || {
+  BASE_DIGEST="$(registry_digest "${BASE_IMAGE_OVERRIDE}")" || {
     echo "[FATAL] Could not resolve BASE_IMAGE_OVERRIDE=${BASE_IMAGE_OVERRIDE} (missing, or the registry is unreachable)." >&2
     exit 1
   }
@@ -198,7 +201,7 @@ if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   BASE_TAG="base-${BASE_DIGEST:7:12}"
   echo "--- Base image given: ${BASE_IMAGE_TAG} (from ${BASE_IMAGE_OVERRIDE})"
   buildkite-agent annotate --style info --context "canary-base-image" \
-    "Canary base image: \`${BASE_IMAGE_TAG}\` (from \`${BASE_IMAGE_OVERRIDE}\`)"
+    "Canary base image: \`${BASE_IMAGE_TAG}\` (from \`${BASE_IMAGE_OVERRIDE}\`)" || true
 else
   echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
   if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
