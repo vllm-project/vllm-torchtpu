@@ -1135,7 +1135,7 @@ def calculate_tiling(
             f" {final_estimate=} (limit: {vmem_limit_bytes})."
         )
 
-    # TODO: max number of bucket was choosen empiirically.
+    # TODO: max number of bucket was chosen empirically.
     # Revisit the value to be based on number of instruction memory size.
     # Partial-M buckets are only correct with a single K step (see
     # run_matmul_step), so a split K keeps one bucket.

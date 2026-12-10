@@ -2290,7 +2290,7 @@ class KVCacheManager:
 
         # Mark KV cache buffers as donation candidates outside torch.compile
         # regions to avoid Dynamo tracing through pybind calls.
-        # TODO: Comment out for now as TorchTPU does not support this right now
+        # TODO: re-enable once TorchTPU supports set_buffer_donor_.
         # for kv_cache in kv_caches.values():
         #     pallas.set_buffer_donor_(kv_cache, True)
 
