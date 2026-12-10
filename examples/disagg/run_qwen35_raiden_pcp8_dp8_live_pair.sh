@@ -1934,8 +1934,10 @@ if ((DECODE_TP > 1)) && [[ "${KV_LAYOUT}" != HND ]]; then
   die "--decode-tp ${DECODE_TP} (head-sharded decode) requires --kv-layout HND"
 fi
 if [[ "${KV_LAYOUT}" == HND ]]; then
-  ((INTERLEAVE % 128 == 0)) \
-    || die "--interleave must be a multiple of 128 under HND, got ${INTERLEAVE}"
+  # The interleave is also both roles' kernel page under HND (see --kv-layout),
+  # and the non-PCP decode kernel runs only these two pages.
+  ((INTERLEAVE == 128 || INTERLEAVE == 256)) \
+    || die "--interleave must be 128 or 256 under HND, the pages the decode kernel runs, got ${INTERLEAVE}"
   [[ -n "${BLOCK_SIZE}" ]] \
     || die "--kv-layout HND requires an explicit --block-size (both roles must derive the same kernel page)"
   ((BLOCK_SIZE % INTERLEAVE == 0)) \

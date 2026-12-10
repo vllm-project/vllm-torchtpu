@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -339,6 +340,46 @@ def test_the_live_pair_scripts_hnd_legs_page_alike(monkeypatch, interleave):
     for leg in (prefill, decode):
         page = _kernel_page(monkeypatch, LIVE_PAIR_BLOCK, section=section, **leg)
         assert page == interleave
+
+
+@pytest.mark.parametrize("interleave", [64, 128, 256, 384, 512])
+def test_the_live_pair_script_refuses_a_page_its_decode_leg_cannot_run(interleave):
+    """Under --kv-layout HND the script gives both roles --interleave as their
+    page, and its decode leg runs without prefill context parallelism, so the
+    script takes only that kernel's pages and refuses any other interleave
+    before it starts a role. The block (4608 tokens) is a multiple of every
+    interleave here, so only the page check can refuse; an invalid run ID then
+    stops an accepted interleave at the next check, before any launch."""
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    decode_pages = attention._batched_rpa_kernel_pages(KVCacheLayout.LBHNC, 1)
+    assert decode_pages == [128, 256]
+    result = subprocess.run(
+        [
+            "bash",
+            str(LIVE_PAIR_SCRIPT),
+            "--kv-layout",
+            "HND",
+            "--block-size",
+            "4608",
+            "--interleave",
+            str(interleave),
+            "--run-id",
+            "not a run id",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    if interleave in decode_pages:
+        assert "run ID may contain only" in result.stderr
+    else:
+        assert (
+            "--interleave must be 128 or 256 under HND, the pages the decode "
+            f"kernel runs, got {interleave}" in result.stderr
+        )
 
 
 def _section(engine):

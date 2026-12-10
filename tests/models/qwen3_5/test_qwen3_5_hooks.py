@@ -19,6 +19,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from vllm import envs as vllm_envs
 from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
     Qwen3_5ForConditionalGenerationConfig,
@@ -223,6 +224,26 @@ def test_a_text_config_without_a_shape_field_fails_at_engine_start(field):
     cfg = _vllm_config()
     delattr(cfg.model_config.hf_text_config, field)
     _run_hook(cfg)
+
+
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
+def test_kv_transfer_legs_get_the_kernel_page_through_the_hook(monkeypatch, kv_role):
+    """Through the hook class vLLM calls, a KV producer or consumer of the
+    calibrated shape without prefill context parallelism gets the 128-token
+    kernel page under VLLM_KV_CACHE_LAYOUT=HND (seq-along-lane), and no section
+    without a layout set (vLLM then resolves a head-along-sublane one)."""
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+        cfg = _run_hook(_vllm_config(kv_role=kv_role))
+        assert cfg.additional_config["tpu_kv_transfer"] == {"kernel_page_tokens": 128}
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT")
+        cfg = _run_hook(_vllm_config(kv_role=kv_role))
+        assert "tpu_kv_transfer" not in cfg.additional_config
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()
 
 
 def _snapshot(obj):
