@@ -78,6 +78,7 @@ from vllm.v1.attention.backend import AttentionType
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
 )
+from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
 from vllm_torchtpu.models.inkling.config import cache_kv_heads, local_kv_heads
 from vllm_torchtpu.models.inkling.conv_state import (
     ConvStream,
@@ -148,8 +149,9 @@ def inkling_route(
     """
     num_routed = bias.shape[0]
     routed, shared = logits[:, :num_routed], logits[:, num_routed:]
-    ids = torch.topk(torch.sigmoid(routed) + bias, top_k, dim=-1).indices
-    picked = torch.cat([routed.gather(1, ids), shared], dim=-1)
+    # Sort-free top-k (the Pallas router kernel on TPU).
+    _, ids = rowmax_select(torch.sigmoid(routed) + bias, top_k)
+    picked = torch.cat([routed.gather(1, ids.long()), shared], dim=-1)
     weights = (torch.softmax(F.logsigmoid(picked), dim=-1) * scale).to(out_dtype)
     return weights[:, :top_k], ids.to(torch.int32), weights[:, top_k:]
 
