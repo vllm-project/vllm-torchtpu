@@ -32,6 +32,7 @@ from tests.megakernel.conftest import reclaim_cpu_memory
 def _use_cpu_default_device():
     with jax.default_device(jax.devices("cpu")[0]):
         yield
+    reclaim_cpu_memory(clear_caches=True)
 
 
 class _SynthBaseModel(mk.ModelDef):
@@ -220,7 +221,7 @@ def test_gdn_sigmoid_kernel_matches_reference_all_paths() -> None:
     reclaim_cpu_memory(clear_caches=True)
 
     # Unchunked GCH=False (B=4, split PallasWriter) and fused pool I/O path
-    R, ctx = 2, 256
+    R, ctx = 2, 128
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
     tp = NamedSharding(mesh, P("tp"))
     g = _SigmoidGDNModel.derive_geometry()
@@ -229,7 +230,7 @@ def test_gdn_sigmoid_kernel_matches_reference_all_paths() -> None:
         bank=512 << 10, nbd=10, nbe=6, ebank=256 << 10, vmem_mib=32
     ).with_modules(
         {
-            "gqa": {"kv_blk": 256},
+            "gqa": {"kv_blk": 128},
             "gdn": {"conv_stage": False, "gdn_head_major": True},
         }
     )
@@ -241,7 +242,7 @@ def test_gdn_sigmoid_kernel_matches_reference_all_paths() -> None:
         ctx=ctx,
         tiles=tiles,
         interpret=True,
-        cache=mk.CacheExec(paged_kv=True, num_pages=128, pool_gather=False),
+        cache=mk.CacheExec(paged_kv=True, num_pages=64, pool_gather=False),
     )
     pos, hid_l, w_l, st_l = mk.random_logical_inputs(
         jax.random.key(11), g, ex, model_def=_SigmoidGDNModel
@@ -261,9 +262,6 @@ def test_gdn_sigmoid_kernel_matches_reference_all_paths() -> None:
     step_s, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
-    step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
-        mesh, spec, ex, donate=True
-    )
     out_s, _ = step_s(
         pos,
         hid_mk,
@@ -272,6 +270,12 @@ def test_gdn_sigmoid_kernel_matches_reference_all_paths() -> None:
         pt,
         ckpt,
         roff,
+    )
+    del step_s
+    reclaim_cpu_memory(clear_caches=True)
+
+    step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
+        mesh, spec, ex, donate=True
     )
     out_f, _ = step_f(
         pos,
@@ -282,6 +286,8 @@ def test_gdn_sigmoid_kernel_matches_reference_all_paths() -> None:
         ckpt,
         roff,
     )
+    del step_f, base_pools
+    reclaim_cpu_memory(clear_caches=True)
     np.testing.assert_allclose(
         np.asarray(out_f[:4], dtype=np.float32),
         np.asarray(out_s[:4], dtype=np.float32),
@@ -363,6 +369,7 @@ def test_moe_col_chunk_h2560() -> None:
         R=2,
         B_per_T=2,
         T_values=(1,),
+        ctx=128,
         hf=False,
         approx_profiles=False,
     )
@@ -549,6 +556,7 @@ def test_per_weight_dtype_policy() -> None:
             R=2,
             B_per_T=2,
             T_values=t_vals,
+            ctx=128,
             seed=2,
             hf=False,
             approx_profiles=False,
@@ -586,7 +594,7 @@ def test_merged_tile_operand_layout() -> None:
     assert u_es.shape == (3, 4, 1, 64)
 
     # End-to-end step parity: merged_tiles=True vs merged_tiles=False (default)
-    R, ctx = 2, 256
+    R, ctx = 2, 128
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
     tp = NamedSharding(mesh, P("tp"))
     g = _SynthBaseModel.derive_geometry()
@@ -598,9 +606,9 @@ def test_merged_tile_operand_layout() -> None:
         ctx=ctx,
         tiles=mk.Tiles(
             bank=512 << 10, nbd=10, nbe=6, ebank=256 << 10, vmem_mib=32
-        ).with_modules({"gqa": {"kv_blk": 256}}),
+        ).with_modules({"gqa": {"kv_blk": 128}}),
         interpret=True,
-        cache=mk.CacheExec(paged_kv=True, num_pages=128, pool_gather=False),
+        cache=mk.CacheExec(paged_kv=True, num_pages=64, pool_gather=False),
     )
     pl = mk.planner.plan(spec, ex)
     pos, hid_l, w_l, st_l = mk.random_logical_inputs(
@@ -678,6 +686,8 @@ def test_merged_tile_operand_layout() -> None:
         for k in pl.w_names
     }
 
+    del lw_def_ranks, lw_mrg_ranks, lw_default, lw_merged, src, w_merged_host
+
     # DirectHBM make_step bit-exact between tiled, pack_logical_weights, and
     # load_weights(merged_tiles=True) operands
     step_d, _ = mk.make_step(mesh, spec, ex, donate_states=False)
@@ -686,6 +696,8 @@ def test_merged_tile_operand_layout() -> None:
     out_d_lw_merged, _ = step_d(pos, hid_mk, w_lw_merged, st_mk)
     np.testing.assert_array_equal(np.asarray(out_d_merged), np.asarray(out_d_tiled))
     np.testing.assert_array_equal(np.asarray(out_d_lw_merged), np.asarray(out_d_tiled))
+    del step_d, st_mk, w_lw_merged, out_d_tiled, out_d_merged, out_d_lw_merged
+    reclaim_cpu_memory(clear_caches=True)
 
     # PallasWriter make_pooled_step and make_flat_pooled_step bit-exact
     play = _SynthBaseModel.pool_layout(g, R=R)
@@ -718,6 +730,8 @@ def test_merged_tile_operand_layout() -> None:
         roff,
     )
     np.testing.assert_array_equal(np.asarray(out_p_merged), np.asarray(out_p_tiled))
+    del step_p, out_p_tiled, out_p_merged
+    reclaim_cpu_memory(clear_caches=True)
 
     flat_step, _, _, _ = mk.make_flat_pooled_step(
         mesh, spec, ex, donate_pools=False, fused_pool_io=False
@@ -978,8 +992,15 @@ def test_b7_deferred_minors(monkeypatch: pytest.MonkeyPatch) -> None:
         return orig_unpack(self, raw_states, g, ex)
 
     monkeypatch.setattr(mk.GQAModule, "unpack_kernel_states", spy_unpack)
+    reclaim_cpu_memory(clear_caches=True)
     rep = mk.verify_model(
-        _SynthBaseModel, R=2, B_per_T=2, T_values=(1,), hf=False, approx_profiles=False
+        _SynthBaseModel,
+        R=2,
+        B_per_T=2,
+        T_values=(1,),
+        ctx=128,
+        hf=False,
+        approx_profiles=False,
     )
     rep.assert_passed()
     assert "gqa" in called_unpack
@@ -1013,7 +1034,13 @@ def test_b7_deferred_minors(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda mesh, spec, ex: (lambda pos_p, hid_p, w_p, raw_in, *a: (hid_p, raw_in)),
     )
     rep_missing = mk.verify_model(
-        _SynthBaseModel, R=2, B_per_T=2, T_values=(1,), hf=False, approx_profiles=False
+        _SynthBaseModel,
+        R=2,
+        B_per_T=2,
+        T_values=(1,),
+        ctx=128,
+        hf=False,
+        approx_profiles=False,
     )
     assert not rep_missing.passed
     assert any(

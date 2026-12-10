@@ -47,7 +47,7 @@ class _SynthHybridModel(mk.ModelDef):
         "model_type": "synth_hybrid",
         "n_vocab": 256,
         "n_layers": 4,
-        "d_model": 256,
+        "d_model": 128,
         "n_heads": 4,
         "n_kv_heads": 2,
         "d_head": 256,
@@ -257,15 +257,22 @@ def _use_cpu_and_register_synth_model(monkeypatch: pytest.MonkeyPatch):
     )(_SynthFullModel)
     with jax.default_device(jax.devices("cpu")[0]):
         yield
+    reclaim_cpu_memory(clear_caches=True)
+
+
+def _min_pages(play: Any, ex: mk.ExecSpec, *, extra: int = 0) -> int:
+    _, _, _, min_np = mk.pool.allocate_test_layout(play, ex)
+    return max(32, ((int(min_np) + extra + 31) // 32) * 32)
 
 
 def _compact_synth_full_geom(R: int = 2) -> mk.ModelGeometry:
     """Compact valid geometry derived from `_SynthFullModel.shrink` for CPU tests."""
     return dataclasses.replace(
         _SynthFullModel.shrink(periods=1, R=R),
-        H=256,
+        H=128,
         I=256,
         IS=256,
+        TOPK=2,
         NH=4,
         NKV=2,
         KH=2,
@@ -278,7 +285,7 @@ def test_verify_model_all_registered():
     """`mk.verify_model("synth_full", hf=False)` passes all checks across default T."""
     _SynthFullModel.shrink(periods=1, R=2).check(mk.ExecSpec(R=2, B=2, T=1, ctx=256))
     rep = mk.verify_model(
-        "synth_full", hf=False, geometry=_compact_synth_full_geom(R=2)
+        "synth_full", hf=False, ctx=128, geometry=_compact_synth_full_geom(R=2)
     )
     rep.assert_passed(allow_skipped=False)
     by_name = {c.name: c for c in rep.checks}
@@ -321,6 +328,7 @@ def test_verify_model_hf(monkeypatch: pytest.MonkeyPatch):
         hf=True,
         approx_profiles=False,
         T_values=(1,),
+        ctx=128,
         geometry=g_compact,
     )
     assert rep_skip.passed
@@ -349,6 +357,7 @@ def test_verify_model_hf(monkeypatch: pytest.MonkeyPatch):
         hf=True,
         approx_profiles=False,
         T_values=(1,),
+        ctx=128,
         geometry=g_compact,
     )
     rep_pass.assert_passed(allow_skipped=False)
@@ -386,6 +395,7 @@ def test_verify_model_synthetic_second_model_def():
         oracle=_synth_oracle,
         approx_profiles=False,
         T_values=(1, 2),
+        ctx=128,
     )
     rep.assert_passed(allow_skipped=False)
     by_name = {c.name: c for c in rep.checks}
@@ -441,6 +451,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
         hf=False,
         approx_profiles=False,
         T_values=(1,),
+        ctx=128,
         tolerances=mk.ToleranceSpec(hidden_atol=0.0, hidden_rtol=0.0),
     )
     assert not rep_zero.passed
@@ -463,7 +474,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
     with monkeypatch.context() as m:
         m.setattr(mk.weights, "load_weights", _corrupt_load_weights)
         rep_lp = mk.verify_model(
-            _SynthHybridModel, hf=False, approx_profiles=False, T_values=(1,)
+            _SynthHybridModel, hf=False, approx_profiles=False, T_values=(1,), ctx=128
         )
         assert not rep_lp.passed
         by_lp = {c.name: c for c in rep_lp.checks}
@@ -491,7 +502,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
     with monkeypatch.context() as m:
         m.setattr(mk.kernel, "make_step", _corrupt_rec_make_step)
         rep_rec = mk.verify_model(
-            _SynthHybridModel, hf=False, approx_profiles=False, T_values=(1,)
+            _SynthHybridModel, hf=False, approx_profiles=False, T_values=(1,), ctx=128
         )
         assert not rep_rec.passed
         by_rec = {c.name: c for c in rep_rec.checks}
@@ -517,7 +528,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
     with monkeypatch.context() as m:
         m.setattr(mk.cache, "make_pooled_step", _corrupt_pooled_step)
         rep_pw = mk.verify_model(
-            _SynthHybridModel, hf=False, approx_profiles=False, T_values=(1,)
+            _SynthHybridModel, hf=False, approx_profiles=False, T_values=(1,), ctx=128
         )
         assert not rep_pw.passed
         by_pw = {c.name: c for c in rep_pw.checks}
@@ -528,7 +539,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
 
     # 5. Missing hf_oracle (hf=True on model without hf_oracle) & corrupted oracle
     rep_no_ora = mk.verify_model(
-        _SynthHybridModel, hf=True, approx_profiles=False, T_values=(1,)
+        _SynthHybridModel, hf=True, approx_profiles=False, T_values=(1,), ctx=128
     )
     assert not rep_no_ora.passed
     no_ora_c = {c.name: c for c in rep_no_ora.checks}["reference_vs_hf"]
@@ -554,6 +565,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
         oracle=_bad_oracle_state,
         approx_profiles=False,
         T_values=(1,),
+        ctx=128,
     )
     assert not rep_bad_ora.passed
     bad_ora_c = {c.name: c for c in rep_bad_ora.checks}["reference_vs_hf"]
@@ -579,6 +591,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
         oracle=_non_mapping_oracle,
         approx_profiles=False,
         T_values=(1,),
+        ctx=128,
     )
     assert not rep_non_map.passed
     non_map_c = {c.name: c for c in rep_non_map.checks}["reference_vs_hf"]
@@ -606,6 +619,7 @@ def test_verify_model_negative_detections(monkeypatch: pytest.MonkeyPatch):
         oracle=_bad_step_shape_oracle,
         approx_profiles=False,
         T_values=(1,),
+        ctx=128,
     )
     assert not rep_bad_shape.passed
     bad_shape_c = {c.name: c for c in rep_bad_shape.checks}["reference_vs_hf"]
@@ -713,14 +727,15 @@ def test_auto_model_resolution_and_fail_closed(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.parametrize("T,fused", [(1, False), (1, True), (2, False), (2, True)])
 def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
     """Run `L=4` (2+ layers) with `pltpu.InterpretParams(detect_races=True)`."""
-    R, B, ctx = 2, 2 * T, 256
+    R, B, ctx = 2, 2 * T, 128
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
     tp = NamedSharding(mesh, P("tp"))
     g = dataclasses.replace(
         _SynthFullModel.shrink(periods=1, R=R),
-        H=256,
-        I=256,
+        H=128,
+        I=128,
         IS=256,
+        TOPK=2,
         NH=4,
         NKV=2,
         KH=2,
@@ -730,7 +745,8 @@ def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
     assert g.L == 4
     prof = mk.get_profile("synth-candidate30" if fused else "synth-baseline")
     race_ip = pltpu.InterpretParams(detect_races=True)
-    base = mk.ExecSpec(
+    play = _SynthFullModel.pool_layout(g, R=R)
+    base_probe = mk.ExecSpec(
         R=R,
         B=B,
         T=T,
@@ -738,6 +754,7 @@ def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
         interpret=race_ip,
         cache=mk.CacheExec(paged_kv=True, num_pages=256, pool_gather=False),
     )
+    base = mk.with_cache(base_probe, num_pages=_min_pages(play, base_probe))
     ex = prof.exec_for(base, B=B, T=T, g=g)
     t = dataclasses.replace(
         ex.resolve_tiles(g),
@@ -746,7 +763,7 @@ def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
         nbe=6,
         ebank=256 << 10,
     ).with_modules(
-        {"gqa": {"kv_blk": 256, "kv_sub": 0}, "gdn": {"conv_stage": not fused}}
+        {"gqa": {"kv_blk": 128, "kv_sub": 0}, "gdn": {"conv_stage": not fused}}
     )
     ex = mk.with_cache(
         dataclasses.replace(ex, tiles=t, interpret=race_ip), pool_gather=False
@@ -757,7 +774,6 @@ def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
     pos_mk, hid_mk, w_mk, st_mk = mk.pack_inputs(
         pos, hid_l, w_l, st_l, g, ex, mesh=mesh, build_default_pool=True
     )
-    play = _SynthFullModel.pool_layout(g, R=R)
     pt, ckpt, roff, _ = mk.pool.allocate_test_layout(play, ex)
     pools = tuple(
         jax.device_put(np.asarray(r).copy(), tp)
@@ -774,6 +790,8 @@ def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
         mk_out, _ = jax.block_until_ready(mk_step(pos_mk, hid_mk, w_mk, st_mk))
         assert np.all(np.isfinite(np.asarray(mk_out, dtype=np.float32)))
         assert ipc.races is not None and not ipc.races.races_found
+        del mk_step, mk_info, mk_out, st_mk
+        reclaim_cpu_memory(clear_caches=True)
 
     step, info = mk.PallasWriter(fused_pool_io=fused).make_step(
         mesh, spec, ex, donate=fused
@@ -790,13 +808,13 @@ def test_fused_t1_in_place_read_equals_write_slot():
     """Fused `T=1` with `read_slot == write_slot` (`ckpt_indices = [[[s, s]]]`,
     `roff = 0`) matches split `PallasWriter(fused_pool_io=False)` bitwise.
     """
-    R, B, T, ctx = 2, 4, 1, 256
+    R, B, T, ctx = 2, 4, 1, 128
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
     tp = NamedSharding(mesh, P("tp"))
     g = dataclasses.replace(
         _SynthFullModel.shrink(periods=1, R=R),
-        H=256,
-        I=256,
+        H=128,
+        I=128,
         IS=256,
         E=128,
         TOPK=2,
@@ -808,6 +826,7 @@ def test_fused_t1_in_place_read_equals_write_slot():
         e_slots=0,
     )
     spec = _SynthFullModel.to_model_spec(g, R=R)
+    play = _SynthFullModel.pool_layout(g, R=R)
     t = mk.Tiles(
         bank=512 << 10,
         nbd=10,
@@ -816,11 +835,11 @@ def test_fused_t1_in_place_read_equals_write_slot():
         vmem_mib=32,
     ).with_modules(
         {
-            "gqa": {"kv_blk": 256, "nkv": 3, "kv_sub": 0, "amask": 1},
+            "gqa": {"kv_blk": 128, "nkv": 3, "kv_sub": 0, "amask": 1},
             "gdn": {"conv_stage": False, "gdn_head_major": True},
         }
     )
-    ex = mk.ExecSpec(
+    ex_probe = mk.ExecSpec(
         R=R,
         B=B,
         T=T,
@@ -830,40 +849,48 @@ def test_fused_t1_in_place_read_equals_write_slot():
         tiles=t,
         cache=mk.CacheExec(paged_kv=True, num_pages=256, pool_gather=False),
     )
+    ex = mk.with_cache(ex_probe, num_pages=_min_pages(play, ex_probe))
 
     pos, hid_l, w_l, st_l = mk.random_logical_inputs(jax.random.key(77), g, ex)
     st_l = dict(st_l, conv=st_l["conv"].astype(jnp.bfloat16).astype(jnp.float32))
     _, hid_mk, w_mk, _ = mk.pack_inputs(
         pos, hid_l, w_l, st_l, g, ex, mesh=mesh, build_default_pool=True
     )
-    play = _SynthFullModel.pool_layout(g, R=R)
     pt, ckpt_base, roff_base, _ = mk.pool.allocate_test_layout(play, ex)
     # Set read slot == write slot for every sequence (roff = 0)
     ckpt_same = jnp.repeat(ckpt_base[..., :1], 2, axis=-1)
     roff_same = jnp.zeros_like(roff_base)
+    base_pools = [
+        np.asarray(r).copy()
+        for r in mk.pool.states_to_pool(play, ex, st_l, pt, ckpt_base, roff_same)
+    ]
 
     def _fresh_pools():
-        return tuple(
-            jax.device_put(np.asarray(r).copy(), tp)
-            for r in mk.pool.states_to_pool(play, ex, st_l, pt, ckpt_base, roff_same)
-        )
+        return tuple(jax.device_put(r.copy(), tp) for r in base_pools)
 
     step_s, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
+    split_res = []
+    for ck in (ckpt_same, ckpt_base):
+        out_s, raw_s = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ck, roff_same)
+        split_res.append(
+            (
+                np.asarray(out_s).view(np.uint8).copy(),
+                [np.asarray(r_s).view(np.uint8).copy() for r_s in raw_s],
+            )
+        )
+    del step_s, out_s, raw_s
+    reclaim_cpu_memory(clear_caches=True)
+
     step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
         mesh, spec, ex, donate=True
     )
-    for ck in (ckpt_same, ckpt_base):
-        out_s, raw_s = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ck, roff_same)
+    for ck, (out_s_u8, raw_s_u8) in zip((ckpt_same, ckpt_base), split_res):
         out_f, raw_f = step_f(pos, hid_mk, w_mk, _fresh_pools(), pt, ck, roff_same)
-        np.testing.assert_array_equal(
-            np.asarray(out_f).view(np.uint8), np.asarray(out_s).view(np.uint8)
-        )
-        for r_f, r_s in zip(raw_f, raw_s):
-            np.testing.assert_array_equal(
-                np.asarray(r_f).view(np.uint8), np.asarray(r_s).view(np.uint8)
-            )
+        np.testing.assert_array_equal(np.asarray(out_f).view(np.uint8), out_s_u8)
+        for r_f, r_s in zip(raw_f, raw_s_u8):
+            np.testing.assert_array_equal(np.asarray(r_f).view(np.uint8), r_s)
 
 
 def test_aliased_pool_metadata_negative_checks():
@@ -1053,13 +1080,13 @@ def test_negative_pos_routes_to_null_page_and_preserves_live_pages(
     shared null page 0 and leaves all live KV pages (`pt[0, :]`, including
     `pt[0, -1]`) untouched in both split and fused modes.
     """
-    R, B, ctx = 2, 2 * T, 256
+    R, B, ctx = 2, 2 * T, 128
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
     tp = NamedSharding(mesh, P("tp"))
     g = dataclasses.replace(
         _SynthFullModel.shrink(periods=1, R=R),
-        H=256,
-        I=256,
+        H=128,
+        I=128,
         IS=256,
         E=128,
         TOPK=2,
@@ -1071,15 +1098,16 @@ def test_negative_pos_routes_to_null_page_and_preserves_live_pages(
         e_slots=0,
     )
     spec = _SynthFullModel.to_model_spec(g, R=R)
+    play = _SynthFullModel.pool_layout(g, R=R)
     t = mk.Tiles(
         bank=512 << 10, nbd=10, nbe=6, ebank=256 << 10, vmem_mib=32
     ).with_modules(
         {
-            "gqa": {"kv_blk": 256, "nkv": 3, "kv_sub": 0, "amask": 1},
+            "gqa": {"kv_blk": 128, "nkv": 3, "kv_sub": 0, "amask": 1},
             "gdn": {"conv_stage": False, "gdn_head_major": True},
         }
     )
-    ex = mk.ExecSpec(
+    ex_probe = mk.ExecSpec(
         R=R,
         B=B,
         T=T,
@@ -1089,6 +1117,7 @@ def test_negative_pos_routes_to_null_page_and_preserves_live_pages(
         tiles=t,
         cache=mk.CacheExec(paged_kv=True, num_pages=256, pool_gather=False),
     )
+    ex = mk.with_cache(ex_probe, num_pages=_min_pages(play, ex_probe))
     pos, hid_l, w_l, st_l = mk.random_logical_inputs(jax.random.key(T), g, ex)
     st_l = dict(st_l, conv=st_l["conv"].astype(jnp.bfloat16).astype(jnp.float32))
     # Set sequence 0 (`rows 0..T-1`) to `invalid_pos` (`-1` or `>= pt_cols * page_size`)
@@ -1096,7 +1125,6 @@ def test_negative_pos_routes_to_null_page_and_preserves_live_pages(
     _, hid_mk, w_mk, _ = mk.pack_inputs(
         pos, hid_l, w_l, st_l, g, ex, mesh=mesh, build_default_pool=True
     )
-    play = _SynthFullModel.pool_layout(g, R=R)
     pt, ckpt, roff, _ = mk.pool.allocate_test_layout(play, ex)
     seq0_live_pages = [int(p) for p in np.asarray(pt[0]) if int(p) > 0]
     assert seq0_live_pages
@@ -1110,19 +1138,22 @@ def test_negative_pos_routes_to_null_page_and_preserves_live_pages(
     step_s, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
+    pools_s = tuple(jax.device_put(r.copy(), tp) for r in base_pools)
+    out_s, raw_s = step_s(pos, hid_mk, w_mk, pools_s, pt, ckpt, roff)
+    out_s_u8 = np.asarray(out_s).view(np.uint8).copy()
+    raw_s_np = [np.asarray(r_s).copy() for r_s in raw_s]
+    del step_s, pools_s, out_s, raw_s
+    reclaim_cpu_memory(clear_caches=True)
+
     step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
         mesh, spec, ex, donate=True
     )
-    pools_s = tuple(jax.device_put(r.copy(), tp) for r in base_pools)
     pools_f = tuple(jax.device_put(r.copy(), tp) for r in base_pools)
-    out_s, raw_s = step_s(pos, hid_mk, w_mk, pools_s, pt, ckpt, roff)
     out_f, raw_f = step_f(pos, hid_mk, w_mk, pools_f, pt, ckpt, roff)
-    np.testing.assert_array_equal(
-        np.asarray(out_f).view(np.uint8), np.asarray(out_s).view(np.uint8)
-    )
-    for p_idx, (r_before, r_s, r_f) in enumerate(zip(base_pools, raw_s, raw_f)):
+    np.testing.assert_array_equal(np.asarray(out_f).view(np.uint8), out_s_u8)
+    for p_idx, (r_before, r_s, r_f) in enumerate(zip(base_pools, raw_s_np, raw_f)):
         u_before = r_before.reshape(R, -1, *r_before.shape[1:])
-        u_s = np.asarray(r_s).reshape(R, -1, *r_s.shape[1:])
+        u_s = r_s.reshape(R, -1, *r_s.shape[1:])
         u_f = np.asarray(r_f).reshape(R, -1, *r_f.shape[1:])
         for pg in seq0_live_pages:
             np.testing.assert_array_equal(
@@ -1149,8 +1180,8 @@ def test_fused_serialized_rmw_aliased_kv_write_page(case: str):
     tp = NamedSharding(mesh, P("tp"))
     g = dataclasses.replace(
         _SynthFullModel.shrink(periods=1, R=R),
-        H=256,
-        I=256,
+        H=128,
+        I=128,
         IS=256,
         E=128,
         TOPK=2,
@@ -1162,6 +1193,7 @@ def test_fused_serialized_rmw_aliased_kv_write_page(case: str):
         e_slots=0,
     )
     spec = _SynthFullModel.to_model_spec(g, R=R)
+    play = _SynthFullModel.pool_layout(g, R=R)
     race_ip = pltpu.InterpretParams(detect_races=True)
     t = mk.Tiles(
         bank=512 << 10, nbd=10, nbe=6, ebank=256 << 10, vmem_mib=32
@@ -1171,7 +1203,7 @@ def test_fused_serialized_rmw_aliased_kv_write_page(case: str):
             "gdn": {"conv_stage": False, "gdn_head_major": True},
         }
     )
-    ex = mk.ExecSpec(
+    ex_probe = mk.ExecSpec(
         R=R,
         B=B,
         T=T,
@@ -1181,9 +1213,9 @@ def test_fused_serialized_rmw_aliased_kv_write_page(case: str):
         tiles=t,
         cache=mk.CacheExec(paged_kv=True, num_pages=256, pool_gather=False),
     )
+    ex = mk.with_cache(ex_probe, num_pages=_min_pages(play, ex_probe, extra=8))
     pos, hid_l, w_l, st_l = mk.random_logical_inputs(jax.random.key(T), g, ex)
     st_l = dict(st_l, conv=st_l["conv"].astype(jnp.bfloat16).astype(jnp.float32))
-    play = _SynthFullModel.pool_layout(g, R=R)
     pt, ckpt, roff, _ = mk.pool.allocate_test_layout(play, ex)
     # Sequence 0 spans page boundary (127 -> page 0, 128 -> page 1)
     pos = jnp.array([127, 128, 10, 11], dtype=jnp.int32)
@@ -1203,21 +1235,26 @@ def test_fused_serialized_rmw_aliased_kv_write_page(case: str):
     step_s, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
-    step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
-        mesh, spec, ex, donate=True
-    )
     pools_s = tuple(jax.device_put(r.copy(), tp) for r in base_pools)
-    pools_f = tuple(jax.device_put(r.copy(), tp) for r in base_pools)
     out_s, raw_s = jax.block_until_ready(
         step_s(pos, hid_mk, w_mk, pools_s, pt, ckpt, roff)
     )
+    out_s_u8 = np.asarray(out_s).view(np.uint8).copy()
+    raw_s_np = [np.asarray(r_s).copy() for r_s in raw_s]
+    st_s = mk.pool.pool_to_states(play, ex, raw_s, pt, ckpt)
+    st_s_np = {k: np.asarray(v).copy() for k, v in st_s.items()}
+    del step_s, pools_s, out_s, raw_s, st_s
+    reclaim_cpu_memory(clear_caches=True)
+
+    step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
+        mesh, spec, ex, donate=True
+    )
+    pools_f = tuple(jax.device_put(r.copy(), tp) for r in base_pools)
     out_f, raw_f = jax.block_until_ready(
         step_f(pos, hid_mk, w_mk, pools_f, pt, ckpt, roff)
     )
     assert ipc.races is not None and not ipc.races.races_found
-    np.testing.assert_array_equal(
-        np.asarray(out_f).view(np.uint8), np.asarray(out_s).view(np.uint8)
-    )
+    np.testing.assert_array_equal(np.asarray(out_f).view(np.uint8), out_s_u8)
     kv_pages = sorted({int(p) for p in np.asarray(pt).flat if int(p) > 0})
     ckpt_pages = {
         int(sl) * play.pages_per_slot + off
@@ -1232,10 +1269,10 @@ def test_fused_serialized_rmw_aliased_kv_write_page(case: str):
         if pg not in kv_pages and pg not in ckpt_pages
     ]
     assert kv_pages and unreferenced_pages
-    for r_before, r_f, r_s in zip(base_pools, raw_f, raw_s):
+    for r_before, r_f, r_s in zip(base_pools, raw_f, raw_s_np):
         u_before = r_before.reshape(R, -1, *r_before.shape[1:])
         uf = np.asarray(r_f).reshape(R, -1, *r_f.shape[1:])
-        us = np.asarray(r_s).reshape(R, -1, *r_s.shape[1:])
+        us = r_s.reshape(R, -1, *r_s.shape[1:])
         np.testing.assert_array_equal(
             uf[:, kv_pages].view(np.uint8),
             us[:, kv_pages].view(np.uint8),
@@ -1249,14 +1286,13 @@ def test_fused_serialized_rmw_aliased_kv_write_page(case: str):
             u_before[:, unreferenced_pages].view(np.uint8),
         )
     st_f = mk.pool.pool_to_states(play, ex, raw_f, pt, ckpt)
-    st_s = mk.pool.pool_to_states(play, ex, raw_s, pt, ckpt)
     for k in ("kc", "vc", "conv"):
         np.testing.assert_array_equal(
-            np.asarray(st_f[k]).view(np.uint8), np.asarray(st_s[k]).view(np.uint8)
+            np.asarray(st_f[k]).view(np.uint8), st_s_np[k].view(np.uint8)
         )
     np.testing.assert_allclose(
         np.asarray(st_f["rec"], dtype=np.float32),
-        np.asarray(st_s["rec"], dtype=np.float32),
+        st_s_np["rec"].astype(np.float32),
         atol=1e-4,
         rtol=2**-7,
     )

@@ -108,6 +108,22 @@ def _current_rss_bytes() -> int:
     return 0
 
 
+def _tune_cpu_malloc() -> None:
+    """Cap glibc malloc arena bloat and dynamic mmap-threshold growth on Linux.
+
+    XLA:CPU compiles Pallas-interpret kernels on worker threads; without this,
+    glibc spawns per-thread arenas and raises ``M_MMAP_THRESHOLD`` up to 32 MiB,
+    trapping >1 GiB of freed compilation buffers across serial CPU tests.
+    """
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(OSError, AttributeError):
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-3, 256 * 1024)  # M_MMAP_THRESHOLD = 256 KiB
+        libc.mallopt(-1, 256 * 1024)  # M_TRIM_THRESHOLD = 256 KiB
+        libc.mallopt(-8, 4)  # M_ARENA_MAX = 4
+
+
 def reclaim_cpu_memory(*, clear_caches: bool = False) -> None:
     """Reclaim CPU test memory without importing or initializing JAX."""
     if not _xla_cpu_initialized():
@@ -448,6 +464,7 @@ def register_megakernel_cpu_plugin(config: pytest.Config) -> None:
     if config.pluginmanager.has_plugin(_PLUGIN_NAME):
         return
     if os.environ.get(_ENV_ACTIVE) == "1":
+        _tune_cpu_malloc()
         config.pluginmanager.register(
             _ChildStreamPlugin(
                 os.environ[_ENV_NODEIDS], int(os.environ[_ENV_STREAM_FD])
@@ -456,6 +473,7 @@ def register_megakernel_cpu_plugin(config: pytest.Config) -> None:
         )
         return
     if _targets_only_megakernel(config) and not _xla_cpu_initialized():
+        _tune_cpu_malloc()
         os.environ["XLA_FLAGS"] = _with_mk_xla_flags(os.environ.get("XLA_FLAGS", ""))
     config.pluginmanager.register(_ParentIsolationPlugin(), _PLUGIN_NAME)
 
