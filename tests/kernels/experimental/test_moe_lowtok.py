@@ -206,6 +206,29 @@ def test_scores_entry_zero_score_rows_select_nothing():
     _assert_close(np.delete(got, 2, 0), np.delete(want, 2, 0))
 
 
+def test_routing_table_sums_local_weights_without_a_top_k_one_hot():
+    """The routed-ids table is dense_expert_moe's: each local id's weight in
+    its column, remote ids (-1) and ids past the slots adding nothing (not
+    even a NaN weight on a remote id), built with the top-k axis unrolled
+    rather than reduced from a [tokens, topk, experts] one-hot."""
+    ids = jnp.asarray([[0, 5, -1, 2], [7, -1, -1, 9], [3, 1, 4, 6]], jnp.int32)
+    w = jnp.asarray(
+        [[0.5, 0.25, np.nan, 0.125], [0.75, 0.0, 1.0, 0.5], [0.1, 0.2, 0.3, 0.4]],
+        jnp.float32,
+    )
+    got = np.asarray(kernel.routing_table(ids, w, 8))
+    want = np.zeros((3, 8), np.float32)
+    for t, row in enumerate(np.asarray(ids)):
+        for k, e in enumerate(row):
+            if 0 <= e < 8:
+                want[t, e] += np.asarray(w)[t, k]
+    np.testing.assert_array_equal(got, want)
+    jaxpr = jax.make_jaxpr(kernel.routing_table, static_argnums=2)(ids, w, 8)
+    shapes = [v.aval.shape for eqn in jaxpr.eqns for v in eqn.outvars]
+    assert all(len(shape) <= 2 for shape in shapes), shapes
+    assert "dot_general" not in str(jaxpr)
+
+
 @pytest.mark.parametrize("tokens", [5, 33])
 def test_interpreted_ids_entry_matches_reference(interpret, tokens):
     ops = _ids_operands(tokens, tokens, 8, 512, 256, 4)

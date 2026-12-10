@@ -91,6 +91,25 @@ def can_use_dense_expert(
     return tpu_info.fp8_ops_per_second > 0 and min(h, i) >= tpu_info.mxu_column_size
 
 
+def routing_coefficients(local_ids, topk_weights, num_experts):
+    """[tokens, num_experts] f32 routing weights from local top-k ids.
+
+    Entry (t, e) is the sum of row t's weights whose id is e; an id outside
+    [0, num_experts), -1 included, matches no column (its weight still
+    enters 0 * weight). Dense route coefficients are only [tokens, local
+    experts], not expert output tensors, and repeated ids accumulate. The
+    static top-k axis is unrolled to avoid the [M, K, E] reduction, whose
+    layout copies can be offloaded to SparseCore and delay the all-gather.
+    """
+    expert_ids = jnp.arange(num_experts, dtype=jnp.int32)[None, :]
+    weights = topk_weights.astype(jnp.float32)
+    coeff = jnp.zeros((local_ids.shape[0], num_experts), jnp.float32)
+    for route in range(local_ids.shape[1]):
+        selected = local_ids[:, route : route + 1] == expert_ids
+        coeff = coeff + selected.astype(jnp.float32) * weights[:, route : route + 1]
+    return coeff
+
+
 def _quantize(x, q_ref, scale_ref):
     """Quantize activations to FP8 in up-to-512-wide blocks with BF16 scales."""
     # Keep K blocks first so each scale read is a contiguous [tokens, 128]
@@ -271,16 +290,8 @@ def dense_expert_moe(
         experts = min(experts, num_primary_experts)
     vmem_capacity_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
     num_buffers = _select_expert_buffers(m, h, i, experts, vmem_capacity_bytes)
-    # Dense route coefficients are only [tokens, local experts], not expert
-    # output tensors. Accumulation handles repeated IDs without reloading an
-    # expert. Unroll the static top-k dimension to avoid the [M,K,E] reduction
-    # whose layout copies can be offloaded to SparseCore and delay all-gather.
-    expert_ids = jnp.arange(experts, dtype=jnp.int32)[None, :]
-    weights = topk_weights.astype(jnp.float32)
-    coeff = jnp.zeros((m, experts), jnp.float32)
-    for route in range(local_ids.shape[1]):
-        selected = local_ids[:, route : route + 1] == expert_ids
-        coeff = coeff + selected.astype(jnp.float32) * weights[:, route : route + 1]
+    # Accumulation handles repeated IDs without reloading an expert.
+    coeff = routing_coefficients(local_ids, topk_weights, experts)
     active = jnp.any(coeff != 0, axis=0).astype(jnp.int32)
     coeff = jnp.pad(coeff, ((0, 0), (0, (-experts) % 128)))
     return pl.pallas_call(

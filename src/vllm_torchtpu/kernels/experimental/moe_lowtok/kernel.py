@@ -37,6 +37,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import router_topk
+from vllm_torchtpu.kernels.experimental.moe_dense_expert import routing_coefficients
 
 # The most rows per call the kernel is built for; moe_lowtok and the routed-ids
 # cap (fused_moe_gmm.set_lowtok_max_tokens) refuse more.
@@ -685,13 +686,12 @@ def hot_tables(prim, copy, order=None, slots=HOT_SLOTS):
 
 
 def routing_table(topk_ids_local, topk_weights, n_experts):
-    """[tokens, n_experts] routing weights from local top-k ids (-1: remote)."""
-    valid = topk_ids_local >= 0
-    onehot = jax.nn.one_hot(
-        jnp.where(valid, topk_ids_local, 0), n_experts, dtype=jnp.float32
-    )
-    weights = jnp.where(valid, topk_weights, 0).astype(jnp.float32)
-    return jnp.einsum("tke,tk->te", onehot, weights)
+    """[tokens, n_experts] f32 routing weights from local top-k ids (-1:
+    remote), built as dense_expert_moe builds its table, with the top-k axis
+    unrolled (routing_coefficients). A remote id's weight is zeroed first, so
+    even a non-finite weight there adds nothing."""
+    weights = jnp.where(topk_ids_local >= 0, topk_weights, 0)
+    return routing_coefficients(topk_ids_local, weights, n_experts)
 
 
 @functools.partial(
