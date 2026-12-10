@@ -107,6 +107,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
     candidate,
     inbuild_seed,
+    ple_prefetch,
     subst,
     verify,
 )
@@ -645,6 +646,10 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_STEADY_DECODE_METADATA: the previous chunk's reusable
         # batch-shape products (runner/steady_decode_metadata.py).
         self._steady_decode_cache = steady_md.SteadyDecodeMetadataCache()
+        # VLLM_TPU_PLE_HOST_PREFETCH: the first stage's host PLE prefetch,
+        # looked up at the first step (layers register at model load); False
+        # until then.
+        self._ple_prefetch: ple_prefetch.PLEHostPrefetch | None | bool = False
         if envs.VLLM_TPU_SAMPLING_COPIES_WHOLE:
             if _install_sampling_copies_whole():
                 logger.info(
@@ -3824,6 +3829,14 @@ class Qwen38Runner(TPUModelRunner):
                     chunk_embeds = []
                 chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
 
+            ple_prefetched = self._maybe_prefetch_ple(
+                input_ids,
+                cur_input_indices,
+                spec_decode_metadata,
+                chunk_mm_inputs,
+                start_index,
+                num_reqs,
+            )
             if not seed_late:
                 self._record_input_staging_fence()
             if self._pp_is_first:
@@ -3942,6 +3955,8 @@ class Qwen38Runner(TPUModelRunner):
                     intermediate_tensors=intermediate_tensors,
                     model_kwargs=model_kwargs,
                 )
+            if ple_prefetched:
+                self._ple_prefetch_taken()
             if pending_extract is not None:
                 assert spec_decode_metadata is not None
                 spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
@@ -4270,6 +4285,59 @@ class Qwen38Runner(TPUModelRunner):
             token_in_tpu_cur_input_indices,
             token_in_tpu_pre_next_tokens_indices,
         )
+
+    def _maybe_prefetch_ple(
+        self,
+        input_ids: torch.Tensor | None,
+        cur_input_indices,
+        spec_decode_metadata,
+        chunk_mm_inputs,
+        start_index: int,
+        num_reqs: int,
+    ) -> bool:
+        """Gathers and uploads this forward's host PLE rows from host token
+        ids (VLLM_TPU_PLE_HOST_PREFETCH); returns whether it did. Called
+        before the input staging fence is recorded, so the next chunk's wait
+        on that fence covers the rows' upload too."""
+        if self._ple_prefetch is False:
+            self._ple_prefetch = (
+                ple_prefetch.PLEHostPrefetch.find(self.vllm_config)
+                if self._pp_is_first
+                else None
+            )
+        prefetch = self._ple_prefetch
+        if not isinstance(prefetch, ple_prefetch.PLEHostPrefetch):
+            return False
+        layout_plan = self._last_sequence_layout_plan
+        if (
+            input_ids is None
+            or len(cur_input_indices) > 0
+            or spec_decode_metadata is not None
+            or chunk_mm_inputs is not None
+            or layout_plan is None
+            or layout_plan.kind is not SequenceLayoutKind.ALL
+        ):
+            prefetch.skipped += 1
+            return False
+        prefetch.prepare(
+            self, start_index, num_reqs, int(input_ids.shape[0]), self.device
+        )
+        return True
+
+    def _ple_prefetch_taken(self) -> None:
+        """Drops an offered PLE prefetch the forward did not take, so no later
+        forward can read it."""
+        from vllm_torchtpu.models.qwen4_exp.experimental import ple_offload
+
+        prefetch = self._ple_prefetch
+        assert isinstance(prefetch, ple_prefetch.PLEHostPrefetch)
+        if ple_offload.drop_prefetch(prefetch.prefix):
+            prefetch.skipped += 1
+            logger.warning_once(
+                "VLLM_TPU_PLE_HOST_PREFETCH: a forward did not take its "
+                "prefetched PLE rows (%s)",
+                prefetch.prefix,
+            )
 
     def _substitution_in_step_inputs(self) -> bool:
         """VLLM_TPU_SUBST_IN_STEP_INPUTS: the steady-decode substitution runs

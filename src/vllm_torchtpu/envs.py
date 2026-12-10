@@ -394,6 +394,8 @@ if TYPE_CHECKING:
     TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
     VLLM_TPU_QWEN4_PP_NO_RESIDUAL: bool = False
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
+    VLLM_TPU_PLE_HOST_PREFETCH: bool = False
+    VLLM_TPU_PLE_HOST_PREFETCH_CHECK: int = 0
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
     VLLM_TPU_KVL_OFFTHREAD: bool = False
@@ -2477,6 +2479,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
+    # Host PLE on the first pipeline stage: a step whose inputs are host tokens
+    # hashes its n-gram ids on the host, gathers and uploads the rows before
+    # the forward is dispatched, and the PLE layer takes them without the ids
+    # copy (models/qwen4_exp/experimental/runner/ple_prefetch.py). Host-only.
+    "VLLM_TPU_PLE_HOST_PREFETCH": env_bool("VLLM_TPU_PLE_HOST_PREFETCH", default=False),
+    # Compare the first N prefetched id tensors with the device's ids; a
+    # mismatch turns the prefetch off.
+    "VLLM_TPU_PLE_HOST_PREFETCH_CHECK": env_nonnegative_int(
+        "VLLM_TPU_PLE_HOST_PREFETCH_CHECK", 0
+    ),
     # Let only one thread synchronize a sampled-token copy at a time (the
     # async-output thread and the deferred previous-results wait share one).
     "VLLM_TPU_SERIALIZE_COPY_WAIT": env_bool(

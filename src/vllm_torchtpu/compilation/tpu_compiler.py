@@ -308,6 +308,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
     # Array build of a crossing step's GDN seed-copy plan: host only, the same
     # uploads and programs (models/qwen4_exp/experimental/runner/inbuild_seed.py).
+    # Host PLE rows gathered before dispatch and their id check
+    # (ple_prefetch.py): the PLE layer reads the same rows.
+    "VLLM_TPU_PLE_HOST_PREFETCH",
+    "VLLM_TPU_PLE_HOST_PREFETCH_CHECK",
     "VLLM_TPU_INBUILD",
     "VLLM_TPU_INBUILD_CHECK",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
