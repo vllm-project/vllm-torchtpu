@@ -70,6 +70,7 @@ _ROUTED_EXPERTS_CLASSES = frozenset({"RoutedExperts"})
 _NORM_CLASSES = frozenset(
     {
         "RMSNorm",
+        "TpuRMSNorm",
         "GemmaRMSNorm",
         "RMSNormGated",
         "LayerNorm",

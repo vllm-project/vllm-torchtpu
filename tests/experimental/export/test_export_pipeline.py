@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import GateLinear
+from vllm.model_executor.layers.layernorm import RMSNorm
 
 from vllm_torchtpu.experimental.export import (
     api,
@@ -44,6 +45,8 @@ from vllm_torchtpu.experimental.export import (
     weight_mapper,
 )
 from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER, TpuGateLinear
+from vllm_torchtpu.layers.adapter.layernorm import RMS_NORM_WEIGHT_BUFFER
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 
 @pytest.fixture(autouse=True)
@@ -1410,6 +1413,24 @@ def test_a_gate_weight_split_is_laid_out_as_a_replicated_weight(
     assert layouts[name] == exporter._TensorLayout(
         shape=[3, 32, 256], sharding=[None, None, None], lowered_shape=(3, 32, 256)
     )
+
+
+def test_a_load_time_fp32_norm_weight_is_a_weight_not_a_constant() -> None:
+    """TpuRMSNorm's FP32 weight, small enough for a constant, is laid out as a
+    weight rather than gathered into the program."""
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+        norm = RMSNorm(64, dtype=torch.bfloat16)
+    TpuPlatform.import_ir_kernels()
+    with TpuPlatform.get_default_ir_op_priority(vllm_config=None).set_priority():
+        norm.process_weights_after_loading()
+    model = nn.Module()
+    model.norm = norm
+    model.register_buffer("rank", torch.zeros(1, dtype=torch.int32))
+    adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
+    adapter._model = model
+
+    assert f"norm.{RMS_NORM_WEIGHT_BUFFER}" in dict(model.named_buffers())
+    assert adapter.constant_names() == {"rank"}
 
 
 def _adapter_without_model(cfg: api.TextOnlyLLMExportConfig) -> Any:
