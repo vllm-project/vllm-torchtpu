@@ -79,17 +79,17 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
     from .dma.vmem import fit_default_tiles, fitted_plan
     from .errors import EligibilityResult, MegakernelConfigError, MegakernelLayoutError
     from .exec_spec import DebugOptions, ExecSpec, Tiles, default_tiles
+    from .geometry import (
+        FromHF,
+        LMHead,
+        ModelGeometry,
+    )
     from .kernel import (
         KernelContext,
         build,
         fold,
         make_step,
         unfold,
-    )
-    from .geometry import (
-        FromHF,
-        LMHead,
-        ModelGeometry,
     )
     from .model_def import (
         ModelDef,
