@@ -278,8 +278,8 @@ def _fp8_linear_pallas_jax(
     Pallas kernel, every other shape to `xla_quantized_matmul` on `(w_q, w_s)`.
 
     `(w_kernel, s_kernel)`, when given, is the kernel's zero-padded `[n_in, n_pad]`
-    copy of a weight whose width is not a lane multiple; the kernel output is cut
-    back to it.
+    copy of a weight whose width is not a lane multiple. The kernel output is cut
+    back to `w_q`'s width.
     """
     n_out = w_q.shape[1]
     kw, ks = (w_q, w_s) if w_kernel is None else (w_kernel, s_kernel)
@@ -303,8 +303,14 @@ def get_fp8_linear_pallas_op(padded_copy: bool) -> Callable:
         name = "pallas::fp8_linear_pallas" + ("_padded" if padded_copy else "")
         op = pallas.jax_op(name, _fp8_linear_pallas_jax)
 
-        def _fake(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, *rest):
-            del w_s, rest
+        def _fake(
+            x: torch.Tensor,
+            w_q: torch.Tensor,
+            w_s: torch.Tensor,
+            w_kernel: torch.Tensor | None = None,
+            s_kernel: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            del w_s, w_kernel, s_kernel
             return torch.empty(x.shape[0], w_q.shape[1], dtype=x.dtype, device=x.device)
 
         op.register_fake(_fake)

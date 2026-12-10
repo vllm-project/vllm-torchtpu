@@ -508,6 +508,9 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
+        # Read in each worker's post-load hook: a worker without it would run
+        # every listed linear on XLA.
+        "TPU_FP8_LINEAR_PALLAS_SITES",
     ]
 
     # The "Platform" base class has import_kernels() that tries to import
