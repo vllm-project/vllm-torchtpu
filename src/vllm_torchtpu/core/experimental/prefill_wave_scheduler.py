@@ -34,8 +34,9 @@ Wave KV sizing rule:
     reserves up to ``max_model_len`` tokens per request.
 
 Latency trade-off:
-  - Trades higher TTFT (and higher p99 ITL under steady arrival) for lower
-    decode ITL and zero KV preemption under bursty load.
+  - Designed for KV-constrained bursty or batch workloads: trades higher TTFT
+    (and potentially higher p99 ITL under steady arrival) to reduce decode ITL
+    interference from chunked prefills and avoid KV preemption.
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.prefill_wave_scheduler.PrefillWaveScheduler``.
@@ -47,6 +48,7 @@ from itertools import chain
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.request_queue import RequestQueue
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core.tpu_scheduler import blocks_to_allocate, prefix_hit
@@ -112,30 +114,24 @@ class PrefillWaveScheduler(AsyncScheduler):
             self._pause_state = prev_pause_state
 
     @staticmethod
-    def _restrict_queue(queue: object, approved_ids: set[str]) -> list[Request]:
+    def _restrict_queue(queue: RequestQueue, approved_ids: set[str]) -> list[Request]:
         """Keep only ``approved_ids`` in ``queue`` and return removed tail."""
-        items = list(queue)  # type: ignore[call-overload]
+        items = list(queue)
         kept = [r for r in items if r.request_id in approved_ids]
         removed = [r for r in items if r.request_id not in approved_ids]
         if not removed:
             return []
-        queue.clear()  # type: ignore[attr-defined]
-        if hasattr(queue, "add_request"):
-            for r in kept:
-                queue.add_request(r)
-        else:
-            queue.extend(kept)  # type: ignore[attr-defined]
+        queue.clear()
+        for r in kept:
+            queue.add_request(r)
         return removed
 
     @staticmethod
-    def _restore_queue(queue: object, removed: list[Request]) -> None:
+    def _restore_queue(queue: RequestQueue, removed: list[Request]) -> None:
         if not removed:
             return
-        if hasattr(queue, "add_request"):
-            for r in removed:
-                queue.add_request(r)
-        else:
-            queue.extend(removed)  # type: ignore[attr-defined]
+        for r in removed:
+            queue.add_request(r)
 
     def _schedule_with_approved_requests(
         self, approved_ids: set[str]
@@ -361,10 +357,14 @@ class PrefillWaveScheduler(AsyncScheduler):
         has_non_straggler = any(
             r.request_id not in self._straggler_req_ids for r in self.running
         )
-        if has_non_straggler and (
-            self._next_wave_candidate() is not None
-            or len(self.running)
-            >= min(self.max_num_active_reqs, self.max_num_running_reqs)
+        if (
+            self._pause_state == PauseState.UNPAUSED
+            and has_non_straggler
+            and (
+                self._next_wave_candidate() is not None
+                or len(self.running)
+                >= min(self.max_num_active_reqs, self.max_num_running_reqs)
+            )
         ):
             self._lock_decode_wave()
         return self._schedule_paused_new()
