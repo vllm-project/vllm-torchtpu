@@ -1647,6 +1647,16 @@ def _get_msa_dcp_fp4_op(
             # every trace takes the same inputs in the same order. A (1,)
             # int op; the value of dcp_rank is unchanged.
             dcp_rank = dcp_rank + dcp_lane * 0
+        if _projected_group_rows(k, dcp, kv_head_replicas):
+            # TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: nothing to gather, but the
+            # rows and then dcp_rank are read first, where the gathers read
+            # them: the decode and head-parallel traces then take the compiled
+            # region's inputs in one order (shape_variants;
+            # tests/utils/placeholder_signature.py). Slices of the concat
+            # are its operands, so XLA keeps no copy.
+            rows = torch.cat((k, v, index_q), dim=-1)
+            k, v, index_q = rows.split(k.shape[-1], dim=-1)
+            dcp_rank = dcp_rank.clone()
         if not reuse:
             index_reuse = None
         shared = index_reuse is not None and not full
