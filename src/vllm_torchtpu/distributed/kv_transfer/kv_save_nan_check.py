@@ -21,12 +21,12 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
-from torch.tpu import Event
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutPlan
+from vllm_torchtpu.utils import record_tpu_event
 
 
 @dataclass
@@ -82,8 +82,7 @@ class KVSaveNanCheck:
     ) -> None:
         flags, hidden_shape = _token_nan_flags(hidden_states)
         flags_cpu = flags.to("cpu", non_blocking=True)
-        ready_event = Event()
-        ready_event.record()
+        ready_event = record_tpu_event()
 
         token_indices = plan._packed_to_request_major_token_indices
         if token_indices is None:
