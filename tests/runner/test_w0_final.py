@@ -463,3 +463,110 @@ def test_drafts_part_refused_with_the_ring_or_two_programs(tmp_path, monkeypatch
     with pytest.raises(Exception) as e:
         w0()._bind_drafts(None, plain, None, None)
     assert "is not built" not in str(e.value)
+
+
+# The serving counters at the stored module's rows -----------------------------------
+
+# W8F 58d4f37b3c06a4095b9f8afd's sidecar outputs and out_avals (8 TP ranks, 32
+# rows a rank): ex.fin is 128 rows a rank, the step's rows are 32.
+W8F_OUTPUTS = ["out.streams", "out.mixed", "qsa.sink", "ex.fin", "ex.meta"]
+W8F_AVALS = [
+    [[256, 10240], "bfloat16"],
+    [[256, 2560], "bfloat16"],
+    [[256, 2051], "int32"],
+    [[1024, 128], "int32"],
+    [[64, 128], "int32"],
+]
+
+
+def _w8f_binding(rows=32):
+    return SimpleNamespace(
+        rows=rows, hc=4, hidden=2560, sink_rows=rows + 1, sink_width=2051, tp=8
+    )
+
+
+def test_counter_outputs_take_the_stored_modules_rows():
+    """The program op's outputs at each rank's shape: the rows and the sink at
+    the binding's, ex.fin and ex.meta at the stored module's out_avals over the
+    ranks (W8F: ex.fin 128 rows a rank against 32 step rows), the sink at the
+    binding's 33 rows over the module's 32. Controls: no stored module keeps
+    the binding's shapes; a row output or dtype unlike the module's, a sink
+    of more rows than the binding's, and a dim 0 that does not split over the
+    ranks refuse by name."""
+    slots = {
+        o.name: (tuple(o.shape), o.dtype)
+        for o in wp.output_slots(_w8f_binding(), W8F_OUTPUTS, W8F_AVALS)
+    }
+    assert slots["ex.fin"] == ((128, 128), torch.int32)
+    assert slots["ex.meta"] == ((8, 128), torch.int32)
+    assert slots["out.streams"] == ((32, 10240), torch.bfloat16)
+    assert slots["qsa.sink"] == ((33, 2051), torch.int32)
+    plain = {o.name: tuple(o.shape) for o in wp.output_slots(_w8f_binding(), W8F_OUTPUTS)}
+    assert plain["ex.fin"] == (32, 128)
+    with pytest.raises(wp.W0ProgramError, match=r"out.streams at \[64, 10240\]"):
+        wp.output_slots(_w8f_binding(), W8F_OUTPUTS, [[[512, 10240], "bfloat16"], *W8F_AVALS[1:]])
+    with pytest.raises(wp.W0ProgramError, match=r"qsa.sink at \[34, 2051\]"):
+        wp.output_slots(_w8f_binding(), W8F_OUTPUTS, [*W8F_AVALS[:2], [[272, 2051], "int32"], *W8F_AVALS[3:]])
+    with pytest.raises(wp.W0ProgramError, match="ex.fin as float32"):
+        wp.output_slots(_w8f_binding(), W8F_OUTPUTS, [*W8F_AVALS[:3], [[1024, 128], "float32"], W8F_AVALS[4]])
+    with pytest.raises(wp.W0ProgramError, match="does not split over 8 ranks"):
+        wp.output_slots(_w8f_binding(), W8F_OUTPUTS, [*W8F_AVALS[:3], [[1020, 128], "int32"], W8F_AVALS[4]])
+    with pytest.raises(wp.W0ProgramError, match="returns 4 outputs"):
+        wp.output_slots(_w8f_binding(), W8F_OUTPUTS, W8F_AVALS[:4])
+
+
+def _fin_op(name, shape, fin):
+    """A program op returning ``fin`` (the module's ex.fin of a rank), traced
+    at ``shape`` (the declared output slot), as build_program_op registers its
+    fake."""
+
+    @torch.library.custom_op(f"w0final_test::{name}", mutates_args=())
+    def op(x: torch.Tensor) -> torch.Tensor:
+        return fin.clone()
+
+    @op.register_fake
+    def _(x):
+        return x.new_empty(shape, dtype=torch.int32)
+
+    return op
+
+
+def _served_summary(op, live, rows=32):
+    """The served step's summary row as the compiled step model computes it:
+    the op's ex.fin read by ``serve_summary`` in one torch.compile graph."""
+    x = torch.ones(rows, 4)
+    plant = torch.zeros(4, dtype=torch.int32)
+    live_rows = torch.tensor([live * 4], dtype=torch.int32)
+
+    def step(x, live_rows, plant):
+        return w0_step.serve_summary(
+            None, op(x), x, live_rows, plant, w0_check.FinLive(1, "live_mask"), window=4
+        )
+
+    torch._dynamo.reset()
+    return torch.compile(step, backend="eager", fullgraph=True, dynamic=False)(
+        x, live_rows, plant
+    )
+
+
+def test_live_four_in_the_eight_slot_band_reads_ex_fin_at_the_modules_rows():
+    """W8F at live 4 (16 live rows of 32): the module's ex.fin, 128 rows a rank
+    with lane 1 set on rows 0-15, read through the program op at the slot
+    ``output_slots`` declares, gives no fin fault and no flagged row; so does
+    live 8. Control: the op declared at the step's 32 rows (the shape the
+    four-program leg j-199e53fe ran) traces fin.reshape(32, -1), reads rows 0,
+    4, 8, ... and faults 'fin' with no flagged live row, as all 8 ranks of its
+    first 8-slot served step did."""
+    (fin_slot,) = (
+        o for o in wp.output_slots(_w8f_binding(), W8F_OUTPUTS, W8F_AVALS) if o.name == "ex.fin"
+    )
+    for live in (4, 8):
+        fin = torch.zeros(128, 128, dtype=torch.int32)
+        fin[: live * 4, 1] = 1
+        got = _served_summary(_fin_op(f"slot{live}", tuple(fin_slot.shape), fin), live)
+        assert int(got[w0_step.S_FIN]) == 0
+        assert int(got[w0_step.S_ROWFINITE]) == 0
+        assert int(got[w0_step.S_NONFINITE]) == 0
+        old = _served_summary(_fin_op(f"rows{live}", (32, 128), fin), live)
+        assert int(old[w0_step.S_FIN]) == 1
+        assert int(old[w0_step.S_ROWFINITE]) == 0
