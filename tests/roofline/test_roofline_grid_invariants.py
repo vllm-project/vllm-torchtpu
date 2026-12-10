@@ -77,10 +77,10 @@ from vllm_torchtpu.roofline.solver import (
     _eval_decode_floor,
     _eval_mixed_step_floors,
     _eval_pp_decode_cycle,
-    _eval_pp_decode_cycle_with_hard,
     _eval_pp_step_serial,
     _eval_pure_chunk_step_floor,
     _find_prefill_options,
+    _PpDecodeQuery,
     _prefill_chunk_timing,
     _resolve_effective_prefill,
     _solve_mixed_cycle_timings,
@@ -404,7 +404,9 @@ def test_pp_step_serial_matches_decode_cycle_on_the_same_step(
     topology = TOPOLOGIES[topology_name]
     failing = []
     for batch in _BATCHES:
-        decode_s, _ = _eval_pp_decode_cycle(context, topology, parallel, batch, 0)
+        decode_s, _, _ = _eval_pp_decode_cycle(
+            context, _PpDecodeQuery(topology, parallel, batch, 0)
+        )
         step_s, _ = _eval_pp_step_serial(
             context,
             topology,
@@ -429,7 +431,9 @@ def test_pp_draft_share_is_not_negative(
     topology = TOPOLOGIES[topology_name]
     failing = []
     for batch in _BATCHES:
-        cycle_s, _ = _eval_pp_decode_cycle(context, topology, parallel, batch, 0)
+        cycle_s, _, _ = _eval_pp_decode_cycle(
+            context, _PpDecodeQuery(topology, parallel, batch, 0)
+        )
         verify_s, _ = _eval_pp_step_serial(
             context, topology, parallel, _verify_shape(context, batch, 0), batch
         )
@@ -457,9 +461,8 @@ def test_pp_step_time_and_rows_per_second_never_drop_as_batch_grows(
         "mixed chunk step": [],
     }
     for batch in _BATCHES:
-        series["decode cycle"].append(
-            _eval_pp_decode_cycle(context, topology, parallel, batch, 0)[0]
-        )
+        pp_query = _PpDecodeQuery(topology, parallel, batch, 0)
+        series["decode cycle"].append(_eval_pp_decode_cycle(context, pp_query)[0])
         series["verify step"].append(
             _eval_pp_step_serial(
                 context, topology, parallel, _verify_shape(context, batch, 0), batch
@@ -501,8 +504,8 @@ def test_pp_hard_cycle_never_exceeds_serial_cycle(
     topology = TOPOLOGIES[topology_name]
     failing = []
     for batch in _BATCHES:
-        serial_s, hard_s, _ = _eval_pp_decode_cycle_with_hard(
-            context, topology, parallel, batch, 0
+        serial_s, hard_s, _ = _eval_pp_decode_cycle(
+            context, _PpDecodeQuery(topology, parallel, batch, 0), need_hard_floor=True
         )
         if hard_s > serial_s * (1.0 + _RELATIVE_TOLERANCE):
             failing.append((batch, hard_s, serial_s))
@@ -524,7 +527,9 @@ def test_pp_returned_binding_belongs_to_returned_time(
     for batch in _BATCHES[: pp - 1]:
         stage_floor = _eval_decode_floor(context, topology, parallel, 1, 0)
         traversal_floor = _eval_decode_floor(context, topology, full_parallel, 1, 0)
-        _, binding = _eval_pp_decode_cycle(context, topology, parallel, batch, 0)
+        _, _, binding = _eval_pp_decode_cycle(
+            context, _PpDecodeQuery(topology, parallel, batch, 0)
+        )
         expected = (
             traversal_floor.binding
             if traversal_floor.serial_estimate_s > batch * stage_floor.serial_estimate_s
@@ -550,8 +555,8 @@ def test_pp_returned_binding_belongs_to_returned_time(
     for batch, hit_rate in itertools.product(_BATCHES[1:], _MIXED_HIT_RATES):
         mixed = _eval_mixed_step_floors(context, topology, parallel, batch, hit_rate)
         shared_tokens = round(hit_rate * context.scenario.isl)
-        previous_s, previous_binding = _eval_pp_decode_cycle(
-            context, topology, parallel, batch - 1, shared_tokens
+        previous_s, _, previous_binding = _eval_pp_decode_cycle(
+            context, _PpDecodeQuery(topology, parallel, batch - 1, shared_tokens)
         )
         chunk_floor = _eval_pure_chunk_step_floor(context, topology, parallel, hit_rate)
         if _is_close(mixed.mix_serial_s, previous_s + chunk_floor.serial_estimate_s):
@@ -2064,7 +2069,7 @@ def test_mixed_point_reports_operating_batch() -> None:
 
 
 def test_auto_pairs_top_k_does_not_emit_false_budget_warning() -> None:
-    """Check auto mode with pairs and top_k checks untruncated disagg candidates."""
+    """Check auto mode with pairs checks untruncated disagg candidates."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     scenario = make_scenario("grid-auto-topk", isl=2048, osl=256, concurrencies=(4,))
     plan_fits = solve_serving_plan(
@@ -2077,11 +2082,9 @@ def test_auto_pairs_top_k_does_not_emit_false_budget_warning() -> None:
             max_chips=8,
             topologies=(TOPOLOGIES["2x2x1"],),
             include_pairs=True,
-            top_k=1,
         ),
     )
-    assert len(plan_fits.candidates) == 1
-    assert plan_fits.candidates[0].mode == "mixed"
+    assert any(pt.mode == "disagg" for pt in plan_fits.candidates)
     assert not any(
         w.startswith("NO_DISAGG_PAIR_FITS_BUDGET") for w in plan_fits.warnings
     )
@@ -2095,7 +2098,6 @@ def test_auto_pairs_top_k_does_not_emit_false_budget_warning() -> None:
             max_chips=4,
             topologies=(TOPOLOGIES["2x2x1"],),
             include_pairs=True,
-            top_k=1,
         ),
     )
     assert any(w.startswith("NO_DISAGG_PAIR_FITS_BUDGET") for w in plan_empty.warnings)

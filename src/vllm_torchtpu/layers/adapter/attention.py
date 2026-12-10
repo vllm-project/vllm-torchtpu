@@ -1674,16 +1674,21 @@ class PallasAttentionBackendImpl(AttentionImpl):
         streaming kernel, the two DCP passes, the bundled block-major kernel,
         the head-dim-64 kernel and a local draft kernel schedule otherwise.
 
-        A layer with a sliding window is not checked either. The runner
-        counts every q block over the whole block table, but the window
-        bounds the KV blocks the kernel schedules for each q block, and the
-        kernel sizes the schedule for that bound (`worst_case_schedule_chunks`,
-        warning when traced if it is past the cap), so the count would refuse
-        steps the kernel runs.
+        A layer with a sliding window is not checked either, causal or not.
+        The runner's count takes no window, but the window bounds the KV
+        blocks the kernel schedules for each q block. A causal window bounds
+        both ends, and the kernel sizes the schedule for that bound
+        (`worst_case_schedule_chunks`), so the count would refuse steps the
+        kernel runs. A non-causal window bounds only the first, and the
+        kernel sizes the schedule for the whole block table: no step can
+        overflow it below the cap, and past the cap the count would again
+        refuse steps the window keeps inside it. Either way the kernel warns
+        when it traces a shape whose worst case is past the cap.
 
-        A non-causal layer (use_causal_mask False, as a DFlash or DSpark
-        draft layer sets) is checked: its query blocks each attend to every
-        KV block of the sequence, and the runner counts its steps that way."""
+        A non-causal layer without a window (use_causal_mask False, as a
+        DFlash or DSpark draft layer sets) is checked: its query blocks each
+        attend to every KV block of the sequence, and the runner counts its
+        steps that way."""
         other_kernel = (
             self._pcp_streaming
             or self.dcp_world_size > 1

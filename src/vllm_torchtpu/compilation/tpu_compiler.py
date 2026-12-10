@@ -48,9 +48,12 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, model_features, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
-from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+from vllm_torchtpu.compilation.graph_fingerprint import (
+    _graph_fingerprint,
+    graph_is_rank_dependent,
+)
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
@@ -617,6 +620,11 @@ def compute_tpu_compilation_hash(
             else None,
         },
     }
+    # Shared features a model directory turned on (model_features) can change
+    # a graph without changing the config; with none on the key is unchanged.
+    features = model_features.non_default()
+    if features:
+        factors["model_features"] = features
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
@@ -1528,12 +1536,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         # a bucket another rank compiled, through the store. With both off,
         # nothing replays another rank's artifact and none records a
         # fingerprint: `load` replays a rank's own artifact without one, and a
-        # peer with replay on refuses it.
+        # peer with replay on refuses it. A rank-dependent graph always
+        # records its rank-salted fingerprint (so its store key differs per
+        # rank too): `load` checks it (see there).
+        caching = compiled_fn is None and save_path is not None
+        peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
+        rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)
-            if compiled_fn is None
-            and save_path is not None
-            and (envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled)
+            if peer_replay or rank_dependent or (caching and self._store_enabled)
             else None
         )
         store_path = (
@@ -1549,10 +1560,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 stored = self._replay(store_path, graph, was_wrapped, fingerprint)
                 if stored is not None:
                     peer = (stored, store_path)
+            # A rank-dependent graph never matches a peer's artifact (each
+            # peer's fingerprint carries that peer's rank salt): skip the
+            # lookup, which would only log a mismatch per peer.
             if (
                 peer is None
+                and peer_replay
+                and not rank_dependent
                 and fingerprint is not None
-                and envs.TPU_PRECOMPILE_PEER_REPLAY
             ):
                 peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
             if peer is not None:
@@ -1603,7 +1618,8 @@ class TpuCompilerAdaptor(CompilerInterface):
 
             # Under peer replay, other ranks of the host may be waiting for this
             # artifact: say so when it will not come, so they compile it now.
-            if fingerprint is not None and envs.TPU_PRECOMPILE_PEER_REPLAY:
+            # No peer waits for a rank-dependent graph's artifact.
+            if peer_replay and not rank_dependent and fingerprint is not None:
                 assert key is not None
                 if handle is None:
                     self._mark_failed(key, fingerprint)
@@ -1656,12 +1672,28 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph = copy.deepcopy(orig_graph)
         graph, was_wrapped = _ensure_tuple_output(graph)
 
-        compiled_fn = self._replay(path, graph, was_wrapped)
+        # A rank-dependent graph's artifact must carry this rank's salted
+        # fingerprint. Caches written before the salt existed may hold a
+        # peer's artifact hard-linked into this rank's dir (an earlier peer
+        # replay), which would compute the peer's shard: such an artifact, or
+        # one with no fingerprint, is recompiled once and overwritten below.
+        # A graph with no fingerprint at all (`_graph_fingerprint` is None:
+        # e.g. a rooted collective) is never peer-replayed or stored, so the
+        # artifact in this rank's dir is its own: replay it as any other.
+        rank_fingerprint = None
+        rank_dependent = graph_is_rank_dependent(graph)
+        if rank_dependent:
+            rank_fingerprint = _graph_fingerprint(graph)
+        compiled_fn = self._replay(path, graph, was_wrapped, rank_fingerprint)
         if compiled_fn is None:
             fingerprint = (
-                _graph_fingerprint(graph)
-                if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
-                else None
+                rank_fingerprint
+                if rank_dependent
+                else (
+                    _graph_fingerprint(graph)
+                    if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
+                    else None
+                )
             )
             # Self-heal: overwrite the artifact vLLM will hand us again next
             # run. Without this a single stale entry recompiles forever.
@@ -1741,3 +1773,29 @@ def tpu_compilation_cache_subdir(
     ]
     digest = hashlib.sha256(str(factors).encode()).hexdigest()[:10]
     return os.path.join(base_dir, kind, digest)
+
+
+def agree_all_ranks(ok: bool) -> bool:
+    """True only if every rank that compiles the same graphs passes `ok` (a
+    MIN all-reduce on a CPU group). Lets the ranks fail a rank-dependent
+    compile together.
+
+    That is the world group, or under pipeline parallelism this stage's TP
+    group: the stages compile different graphs (the drafter lives on the last
+    stage only), but every rank of a TP group compiles the same ones."""
+    import torch.distributed as dist
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        get_tp_group,
+        get_world_group,
+    )
+
+    if (
+        not (dist.is_available() and dist.is_initialized())
+        or dist.get_world_size() == 1
+    ):
+        return ok
+    group = get_tp_group() if get_pp_group().world_size > 1 else get_world_group()
+    if group.world_size == 1:
+        return ok
+    return bool(utils.min_over_group(int(ok), group.cpu_group))
