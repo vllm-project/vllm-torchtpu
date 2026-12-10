@@ -330,15 +330,11 @@ def warm(model, config, buckets=BUCKETS) -> int:
 
     Returns the number of extra traces the ladder needed.
     """
-    retraces = 0
-    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
-        for num_tokens in buckets:
-            if tracked.needs_retrace(num_tokens):
-                # The runner names the refused bucket (_precompile_backbone).
-                shape_variants.retrace(model, config, num_tokens)
-                retraces += 1
-            run(model, config, num_tokens)
-    return retraces
+    with set_current_vllm_config(config):
+        session = shape_variants.warmup_pass(
+            model, config, buckets, partial(run, model, config)
+        )
+    return session.traces
 
 
 def _one_graph_when_shape_free(cache_root):
@@ -512,14 +508,35 @@ def test_nothing_survives_warmup(tmp_path):
 def _refused_bucket_never_retraced_raises(cache_root):
     config, _ = prepare(cache_root)
     model = build(WaveModel, config)
-    warm(model, config, buckets=[BUCKETS[0]])  # ladder stops before 4096
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="uncompiled"):
+        warm(model, config, buckets=[BUCKETS[0]])  # ladder stops before 4096
     with pytest.raises(shape_variants.ShapeSpecializationError, match="never compiled"):
         run(model, config, BUCKETS[-1])  # the poisoned runnable is invoked
 
 
 def test_a_refused_bucket_nobody_retraced_raises(tmp_path):
-    """The closure left behind has to raise, not return something plausible."""
+    """The _UncompiledRunnable left behind has to raise, not return something
+    plausible."""
     in_child(partial(_refused_bucket_never_retraced_raises, str(tmp_path)))
+
+
+def _warmup_pass_returns_closed_session(cache_root):
+    config, _ = prepare(cache_root)
+    model = build(WaveModel, config)
+    with set_current_vllm_config(config):
+        session = shape_variants.warmup_pass(
+            model, config, BUCKETS, partial(run, model, config)
+        )
+    assert isinstance(session, shape_variants.BucketExecutables)
+    assert session.traces == 1
+    assert session.refused == set()
+    assert len(session._runnables) == len(BUCKETS)
+    assert shape_variants._session is None
+
+
+def test_warmup_pass_returns_closed_session(tmp_path):
+    """warmup_pass returns the populated BucketExecutables after closing the session."""
+    in_child(partial(_warmup_pass_returns_closed_session, str(tmp_path)))
 
 
 def test_warmup_scope_survives_a_failure():
@@ -704,9 +721,6 @@ def test_precompile_backbone_trace_first_env_guards(
         _backbone_dummy_runs=dummy_runs.append,
     )
     runner._backbone_token_paddings = TPUModelRunner._backbone_token_paddings.__get__(
-        runner
-    )
-    runner._precompile_backbone_pass = TPUModelRunner._precompile_backbone_pass.__get__(
         runner
     )
     if expected_error is not None:
