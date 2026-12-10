@@ -329,6 +329,70 @@ def test_schedule_overflow_is_dropped_not_written_out_of_bounds(monkeypatch, int
     )
 
 
+def test_padding_rows_after_the_live_rows_cannot_displace_their_steps(monkeypatch):
+    """A DFlash draft forward pads its rows to a draft bucket, and the
+    padding rows (one block of queries over one block of KV each) follow the
+    live rows. Here 2 live rows of one 16-token q block over 128 KV blocks of
+    16 tokens fill the HBM schedule of 128 steps on 2 lanes exactly, and 3
+    padding rows of 1 pair each follow them: the schedule keeps every live
+    step, in order, and drops only the padding rows' steps (in Pallas TPU
+    interpret mode, on TPU7x's chip info). So counting the live rows bounds
+    what the step needs."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    monkeypatch.setattr(
+        configs.RpaConfigs, "max_schedule_size_multiplier", property(lambda s: 1)
+    )
+    page, live, padding, kv_blocks = 16, 2, 3, 128
+    num_seqs = live + padding
+    serve = configs.ServingConfigs(
+        num_seqs=num_seqs,
+        page_size=page,
+        total_q_tokens=num_seqs * page,
+        num_page_indices=num_seqs * kv_blocks,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.bfloat16),
+        dtype_out=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        # Chunks of the fewest steps (one lane group).
+        smem_fraction_limit_for_schedule_generation=1e-3,
+    )
+    cfgs = configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=page, bq_c_sz=page, bkv_sz=page, batch_size=2),
+        model=configs.ModelConfigs(
+            num_q_heads=2,
+            num_kv_heads=1,
+            head_dim=128,
+            mask_value=-1e30,
+            sm_scale=1.0,
+            soft_cap=None,
+            sliding_window=None,
+        ),
+        serve=serve,
+        mode=configs.RpaCase.MIXED,
+        vmem_limit_bytes=64 << 20,
+    )
+    capacity, batch = cfgs.max_steps_ub, cfgs.batch_size
+    assert capacity == 128 and live * kv_blocks == capacity * batch
+    ctx = (kv_blocks - 1) * page
+    i32 = lambda x: jnp.asarray(x, jnp.int32)  # noqa: E731
+    out = schedule.generate_rpa_metadata(
+        i32([i * page for i in range(num_seqs + 1)]),  # cu_q_lens: a block each
+        i32([ctx] * live + [0] * padding),  # q_offsets
+        i32([ctx] * live + [0] * padding),  # kv_cache_lens
+        i32([page] * num_seqs),  # kv_new_lens
+        i32([0, 0, num_seqs]),  # distribution: every row MIXED
+        jnp.arange(num_seqs * kv_blocks, dtype=jnp.int32),  # page_indices
+        cfgs,
+        interpret=pltpu.InterpretParams(),
+    )
+    assert int(jax.device_get(out.actual_steps)[0]) == capacity
+    s_idx = np.asarray(jax.device_get(out.s_idx.data)).reshape(-1)
+    k_idx = np.asarray(jax.device_get(out.k_idx.data)).reshape(-1)
+    np.testing.assert_array_equal(s_idx, np.repeat(np.arange(live), kv_blocks))
+    np.testing.assert_array_equal(k_idx, np.tile(np.arange(kv_blocks), live))
+
+
 class _UncheckedScalars:
     """Per-sequence scalars read the way rpa_kernel reads SMEM, without
     bounds checks: a negative index has no entry, so it raises here instead
@@ -521,8 +585,9 @@ def test_schedule_capacity_plans_the_calls_tuned_tiles_and_lanes(
     monkeypatch, tuned_tiles, decode_batch_size, tokens
 ):
     """A layer whose kernel runs with tuned_tiles or another
-    decode_batch_size gets other tiles and lanes than the defaults, so the
-    runner sizes its check with schedule_capacity given the same options.
+    decode_batch_size gets other tiles and lanes than the defaults, so a
+    caller that sizes a check with schedule_capacity must give it the same
+    options.
     At 1,024 sequences of 1M-token block tables, where the HBM schedule of
     either mode is at the cap, schedule_capacity given the call's options
     and token count returns the traced call's tiles and exactly its HBM
@@ -600,10 +665,10 @@ def test_schedule_capacity_plans_the_calls_tuned_tiles_and_lanes(
 
 def test_a_tuned_plan_holds_for_calls_of_no_more_tokens(monkeypatch):
     """With the tuned tiles, schedule_capacity clamps the MIXED query tile
-    to total_q_tokens, so its count holds for calls of no more tokens. The
-    review's shape on TPU7x: 6 q / 1 KV head of 256, an fp8 cache in pages
-    of 128. Traced calls of 512 and 1,024 tokens take query tiles of 512
-    and 768 (KV tile 768). A plan at 1,024 tokens counts every row of
+    to total_q_tokens, so its count holds for calls of no more tokens. On
+    TPU7x, with 6 q / 1 KV head of 256, bf16 queries and an fp8 cache in
+    pages of 128, traced calls of 512 and 1,024 tokens take query tiles of
+    512 and 768 (KV tile 768). A plan at 1,024 tokens counts every row of
     either call as that call schedules it. A plan at 512 tokens counts 3
     pairs for 1,000 tokens behind 1, which the 1,024-token call schedules
     in 4, so it does not hold for that call. A plan at 0 tokens has one MXU
@@ -697,7 +762,7 @@ def test_a_tuned_plan_holds_for_calls_of_no_more_tokens(monkeypatch):
 )
 def test_schedule_capacity_plans_the_calls_native_fp8_modes(monkeypatch, native_fp8):
     """A SPLIT native fp8 operand doubles the DECODE matmuls' LHS, so the
-    DECODE kernel takes a smaller KV tile, and the runner sizes its check
+    DECODE kernel takes a smaller KV tile, and a caller sizes its check
     with schedule_capacity given the same modes. At 16 q / 1 KV head of 256
     with an fp8 HND cache, 4-token verify windows and 1,024 sequences of
     1M-token block tables on TPU7x, where the HBM schedule of either mode
