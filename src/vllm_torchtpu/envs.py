@@ -1314,7 +1314,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MLA_DECODE_PROLOGUE": env_bool("TPU_MLA_DECODE_PROLOGUE", default=False),
     # With TPU_MLA_DECODE_PROLOGUE: the q absorption reads q_nope's lanes
     # straight from the raw q head the attention kernel already takes, instead
-    # of an XLA copy of the q_nope slice (prefill sizes; same bits).
+    # of an XLA copy of the q_nope slice (prefill sizes; same bits). Sparse
+    # layers without query replication (DCP 1, NeoX-permuted q_b), backbone
+    # buckets from absorb_q.MIN_TOKENS: `absorb_q_rope` absorbs q_nope and
+    # ropes q_pe in one read of the q_b output (no [T, H, 256] view of q, no
+    # separate q rope; same bits).
     "TPU_MLA_ABSORB_Q_FROM_HEAD": env_bool("TPU_MLA_ABSORB_Q_FROM_HEAD", default=False),
     # With TPU_MLA_DECODE_PROLOGUE, backbone buckets the Pallas absorb_q takes
     # (T >= absorb_q.MIN_TOKENS): the MLA wrapper also keeps q as the q_b

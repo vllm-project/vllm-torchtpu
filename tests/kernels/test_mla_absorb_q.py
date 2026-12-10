@@ -180,21 +180,27 @@ def test_rope_positive_control_single_rounding_differs():
     precision) instead of each product moves q_pe bits."""
     from vllm_torchtpu.kernels.mla import absorb_q as module
 
-    def rope_tail_f32(x, c, s, rope):
-        lanes, half = x.shape[-1], rope // 2
-        xf = x.astype(jnp.float32)
-        lane = jax.lax.broadcasted_iota(jnp.int32, xf.shape, xf.ndim - 1)
+    def rope_pair_f32(a, b, c, s):
+        lanes = a.shape[-1]
+        rope, half = lanes // 2, lanes // 4
+        lane = jax.lax.broadcasted_iota(jnp.int32, a.shape, 1)
+        lo = lane < rope
+        x = jnp.where(lo, pltpu.roll(a.astype(jnp.float32), rope, 1), b)
+        x = x.astype(jnp.float32)
         rot = jnp.where(
-            lane < lanes - half,
-            pltpu.roll(xf, lanes - half, xf.ndim - 1),
-            pltpu.roll(xf, half, xf.ndim - 1),
+            lane % rope < half,
+            pltpu.roll(x, lanes - half, 1),
+            pltpu.roll(x, half, 1),
         )
-        r = pltpu.roll(xf * c + rot * s, rope, xf.ndim - 1)
-        return jnp.where(lane < rope, r, 0.0).astype(x.dtype)
+        r = x * c + rot * s
+        return (
+            jnp.where(lo, r, 0.0).astype(a.dtype),
+            jnp.where(lo, pltpu.roll(r, rope, 1), 0.0).astype(a.dtype),
+        )
 
     tokens, heads = 4096, 64
     q, w, cos, sin, tab = _rope_case(tokens, heads, jnp.bfloat16)
-    with mock.patch.object(module, "_rope_tail", rope_tail_f32):
+    with mock.patch.object(module, "_rope_pair", rope_pair_f32):
         _, q_pe = absorb_q_rope(q, w, tab)
     want = _bits16(jax.jit(_xla_rope, static_argnums=1)(q, heads, cos, sin))
     assert (_bits16(q_pe) != want).any()
@@ -235,11 +241,14 @@ def test_rope_kernel_on_host(monkeypatch, heads, block):
     )
 
 
-def test_rope_rejects_a_table_of_the_wrong_shape():
-    q = jnp.zeros((256, 4 * 256), jnp.float32)
-    w = jnp.zeros((4, 192, 512), jnp.float32)
+@pytest.mark.parametrize(
+    ("heads", "table_lanes"), [(4, 128), (3, 256)], ids=["table", "odd_heads"]
+)
+def test_rope_rejects_unsupported_shapes(heads, table_lanes):
+    q = jnp.zeros((256, heads * 256), jnp.float32)
+    w = jnp.zeros((heads, 192, 512), jnp.float32)
     with pytest.raises(ValueError):
-        absorb_q_rope(q, w, jnp.zeros((256, 128), jnp.float32))
+        absorb_q_rope(q, w, jnp.zeros((256, table_lanes), jnp.float32))
 
 
 def _full_q_case(tokens, heads, dtype, rank=512):

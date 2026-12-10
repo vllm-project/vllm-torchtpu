@@ -277,7 +277,6 @@ _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
 )
 
 
-
 def _fake_absorb_q_rope(
     q2d: torch.Tensor, w_uk_t: torch.Tensor, rope_tab: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -4285,6 +4284,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 and not self.dcp_q_replicate
                 and self.is_sparse
                 and getattr(self, "_rope_neox_permuted", False)
+                and rope_half_split_leading_supported(self.rotary_emb)
                 and llama_4_scaling is None
                 and self.qk_rope_head_dim * 2 == HEAD_TAIL_LANES
                 and self.qk_head_dim % HEAD_TAIL_LANES == 0
