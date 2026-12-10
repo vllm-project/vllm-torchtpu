@@ -2504,12 +2504,13 @@ class W0:
         return body
 
     def _stash_served(self, outs, kw, d: Pending) -> None:
-        """A serving step's inputs of its drafts (``served_step``): part 0's
+        """A served step's inputs of its drafts (``served_step``): part 0's
         streams and sink rows, the step's contexts and padding mask, and the
         MTP layer's block-table rows from the step's forward context. Warm-up
-        steps keep the stock drafter: their rows read a pool no request wrote
-        (non-finite entry streams), which the drafts part is not given."""
-        if self.drafts is None or d.phase != "serving":
+        steps draft from the part too, so its call compiles and first runs
+        before serving traffic (a part with the experts head fix runs
+        warm-up's non-finite rows to its end)."""
+        if self.drafts is None:
             return
         from vllm.forward_context import get_forward_context
 

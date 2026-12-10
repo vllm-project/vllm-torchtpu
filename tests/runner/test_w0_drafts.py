@@ -567,11 +567,24 @@ def test_bind_lays_every_argument_bf16_weights_included(tmp_path):
         wd.bind(p, **kw)
 
 
-def test_warmup_steps_keep_the_stock_drafter(tmp_path):
-    """A warm-up served step stashes nothing for the drafts part (its rows
-    read a pool no request wrote); a serving one does."""
+def test_warmup_steps_draft_from_the_part_too(tmp_path, monkeypatch):
+    """A warm-up served step stashes the drafts part's inputs as a serving one
+    does, so the part's call compiles before serving traffic; the MTP group
+    is found by its cache name."""
+    import vllm.forward_context as fc
+
     calls = []
     w, _ = _w0_with_drafts(tmp_path, calls)
-    w.served_step = None
-    w._stash_served(None, None, SimpleNamespace(phase="warmup"))
-    assert w.served_step is None
+    w.drafts_main, w.drafts_prefix = "mtp.main", "mtp.layers.48.self_attn"
+    md = SimpleNamespace(block_tables="B", seq_lens="Q")
+    monkeypatch.setattr(
+        fc,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"mtp.main": md}),
+    )
+    outs = ("X", "S", "M", "K")
+    kw = {"context_lens": "C", "valid_tokens": "V"}
+    for phase in ("warmup", "serving"):
+        w.served_step = None
+        w._stash_served(outs, kw, SimpleNamespace(phase=phase))
+        assert w.served_step == ("S", "K", "C", "V", "B", "Q")
