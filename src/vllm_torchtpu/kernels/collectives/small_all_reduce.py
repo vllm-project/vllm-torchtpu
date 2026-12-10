@@ -88,22 +88,21 @@ def _cols(ref, t, w):
     return ref.at[:, pl.ds(pl.multiple_of(t * w, w), w)]
 
 
-def _kernel(
-    rank_ref,
-    x_ref,
-    out_ref,
-    recv,
-    red,
-    rs_send,
-    rs_recv,
-    ag_send,
-    ag_recv,
-    loc,
-    *,
-    n,
-    w,
-):
-    me = rank_ref[0]
+def scratch_shapes(n: int, m: int, w: int) -> list:
+    """The kernel's scratch, in the order `start` and `finish` take it: the
+    receive slots, the reduced chunk and the semaphores."""
+    return [
+        pltpu.VMEM((n, m, w), BF16),
+        pltpu.VMEM((m, w), BF16),
+        *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+
+
+def start(me, x_ref, scratch, *, n, w):
+    """Barrier, then the scatter of x_ref's column chunks (the protocol's
+    first round). Returns what `finish` takes."""
+    recv, _, rs_send, rs_recv, _, _, loc = scratch
     barrier = pltpu.get_barrier_semaphore()
     for d in range(n):
         pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
@@ -124,7 +123,15 @@ def _kernel(
         )
         copy.start()
         scatter.append(copy)
+    return own, scatter
 
+
+def finish(me, out_ref, scratch, started, *, n, w):
+    """Reduce this rank's chunk and gather every chunk into out_ref (HBM or
+    VMEM) on every rank; returns once out_ref holds the sum. Returns the
+    sends, which must be waited before the kernel exits."""
+    recv, red, _, rs_recv, ag_send, ag_recv, loc = scratch
+    own, scatter = started
     acc = None
     for s in range(n):
 
@@ -161,7 +168,13 @@ def _kernel(
         t = lax.rem(me + (n - step), n)
         dst = _cols(out_ref, t, w)
         pltpu.make_async_copy(dst, dst, ag_recv.at[t]).wait_recv()
-    for copy in (*scatter, *gather):
+    return (*scatter, *gather)
+
+
+def _kernel(rank_ref, x_ref, out_ref, *scratch, n, w):
+    me = rank_ref[0]
+    sends = finish(me, out_ref, scratch, start(me, x_ref, scratch, n=n, w=w), n=n, w=w)
+    for copy in sends:
         copy.wait_send()
 
 
@@ -185,12 +198,7 @@ def small_all_reduce_call(n: int, m: int, h: int):
             num_scalar_prefetch=1,
             in_specs=[hbm],
             out_specs=hbm,
-            scratch_shapes=[
-                pltpu.VMEM((n, m, w), BF16),
-                pltpu.VMEM((m, w), BF16),
-                *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
-                pltpu.SemaphoreType.DMA((2,)),
-            ],
+            scratch_shapes=scratch_shapes(n, m, w),
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit_bytes(n, m, h),
