@@ -132,3 +132,73 @@ def test_rpa_v3_window_writes_every_new_token(default_blocks):
         atol=2e-2,
         rtol=2e-2,
     )
+
+
+def _edge_kv_lens(num_seqs, page, window):
+    """KV lengths at and around page and window edges."""
+    edges = (1, 2, page - 1, page, page + 1, window - 1, window, window + 1)
+    edges += (window + page - 1, window + page, window + page + 1, 2 * window + 3)
+    return tuple(edges[i % len(edges)] for i in range(num_seqs))
+
+
+@pytest.mark.parametrize(
+    ("q_lens", "kv_lens", "distribution", "kwargs"),
+    [
+        # Decode, a fixed-length PREFILL stage, then mixed, in one call.
+        (
+            (1, 1, 64, 64, 37),
+            (500, 130, 64, 700, 37),
+            (2, 4, 5),
+            {"chunk_prefill_size": 64},
+        ),
+        # A ragged decode batch: the sliding-window decode stage prefetches a
+        # ring of sequences with default blocks, and not with small ones.
+        ((1,) * 20, _edge_kv_lens(20, _PAGE, 128), (20, 20, 20), {}),
+        (
+            (1,) * 20,
+            _edge_kv_lens(20, _PAGE, 128),
+            (20, 20, 20),
+            {"d_block_sizes": (1, 32, 1, 16)},
+        ),
+    ],
+    ids=["prefill_stage", "ragged_decode", "ragged_decode_small_blocks"],
+)
+@pytest.mark.parametrize("sliding_window", [None, 128])
+def test_rpa_v3_stages_in_one_call_match_reference(
+    q_lens, kv_lens, distribution, kwargs, sliding_window
+):
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+    rng = np.random.default_rng(len(q_lens))
+    num_q_heads, num_kv_heads, head_dim = 8, 2, 128
+    tokens = sum(q_lens)
+    pages_per_seq = -(-max(kv_lens) // _PAGE)
+    num_pages = len(q_lens) * pages_per_seq
+    shape = get_kv_cache_shape(num_pages, _PAGE, num_kv_heads, head_dim, jnp.bfloat16)
+
+    def normal(*shape):
+        return jnp.asarray(rng.standard_normal(shape), jnp.bfloat16)
+
+    args = (
+        normal(tokens, num_q_heads, head_dim),
+        normal(tokens, num_kv_heads, head_dim),
+        normal(tokens, num_kv_heads, head_dim),
+        normal(*shape),
+        jnp.asarray(kv_lens, jnp.int32),
+        jnp.asarray(rng.permutation(num_pages).astype(np.int32)),
+        jnp.asarray(np.cumsum((0, *q_lens)), jnp.int32),
+        jnp.asarray(distribution, jnp.int32),
+        jnp.asarray(rng.standard_normal(num_q_heads) * 2, jnp.float32),
+    )
+    ref_kwargs = dict(sm_scale=head_dim**-0.5, sliding_window=sliding_window)
+    got, got_cache = jax.jit(
+        lambda *a: ragged_paged_attention(*a, **ref_kwargs, **kwargs)
+    )(*args)
+    want, want_cache = ref_ragged_paged_attention(*args, **ref_kwargs)
+    np.testing.assert_array_equal(np.asarray(got_cache), np.asarray(want_cache))
+    np.testing.assert_allclose(
+        np.asarray(got[:tokens], np.float32),
+        np.asarray(want[:tokens], np.float32),
+        atol=2e-2,
+        rtol=2e-2,
+    )

@@ -259,6 +259,8 @@ def get_vmem_estimate_bytes(
     q_dtype,
     kv_dtype,
 ):
+    """VMEM scratch of one stage. Stages scope their scratch, so a call needs
+    the most any of its stages needs."""
     q_packing = get_dtype_packing(q_dtype)
     kv_packing = get_dtype_packing(kv_dtype)
     num_q_heads_per_kv_head = align_to(actual_num_q_heads_per_kv_head, q_packing)
@@ -302,17 +304,40 @@ def get_kv_cache_shape(
     )
 
 
-def _ragged_paged_attention_kernel(*args, **kwargs):
-    distribution_ref = args[3]
-    start_seq_idx, end_seq_idx = kwargs["case"].get_range(distribution_ref)
+# Refs all stages share: 7 scalar prefetches, 4 inputs and 2 outputs.
+_NUM_SHARED_REFS = 13
 
-    @pl.loop(start_seq_idx, end_seq_idx)
-    def _(seq_idx):
-        return _ragged_paged_attention_kernel_loop(
-            seq_idx,
-            *args,
-            **kwargs,
-        )
+
+def _ragged_paged_attention_kernel(*shared, stages, stage_scratch_shapes, **kwargs):
+    """Runs the stages (decode, prefill, mixed) one after another in one call.
+
+    Each stage walks its own range of sequences with its own block sizes and
+    scratch, and waits for all of its DMAs before it ends, so a stage with no
+    sequences costs nothing and the next stage starts as a call of its own.
+    A stage's scratch is scoped to the stage, so the call needs only as much
+    VMEM as its largest stage.
+    """
+    assert len(shared) == _NUM_SHARED_REFS
+    distribution_ref, sem_ids_ref, bo_ids_ref, bkv_update_ids_ref = shared[3:7]
+    for stage, scratch_shapes in zip(stages, stage_scratch_shapes, strict=True):
+        start_seq_idx, end_seq_idx = stage["case"].get_range(distribution_ref)
+        # A stage starts its buffers at index 0 with no DMA in flight. Stages
+        # index the per-buffer ids by their own buffer count, so ids an earlier
+        # stage left behind would read as DMAs of this stage's buffers.
+        for j in range(sem_ids_ref.shape[0]):
+            sem_ids_ref[j] = 0
+        for ids_ref in (bo_ids_ref, bkv_update_ids_ref):
+            for j in range(ids_ref.shape[0]):
+                ids_ref[j] = -1
+
+        def run_stage(*scratch, stage=stage, start=start_seq_idx, end=end_seq_idx):
+            @pl.loop(start, end)
+            def _(seq_idx):
+                _ragged_paged_attention_kernel_loop(
+                    seq_idx, *shared, *scratch, **kwargs, **stage
+                )
+
+        pl.run_scoped(run_stage, *scratch_shapes)
 
 
 def _ragged_paged_attention_kernel_loop(
@@ -336,8 +361,7 @@ def _ragged_paged_attention_kernel_loop(
     kv_hbm_ref,  # [max_num_tokens, num_kv_heads_x2 // kv_packing, kv_packing, head_dim]
     # [total_num_pages, page_size, num_kv_heads_x2 // kv_packing, kv_packing, head_dim]
     kv_cache_hbm_ref,
-    # None, or the running max each bq starts from (see prepare_attention_sink):
-    # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128]
+    # None, or the f32 sink logit of each q head (SMEM): [actual_num_q_heads]
     attention_sink_ref,
     # Output
     # [actual_num_kv_heads, max_num_tokens, num_q_heads_per_kv_head // q_packing,
@@ -930,6 +954,24 @@ def _ragged_paged_attention_kernel_loop(
             [src for _ in range(target_minor // src.shape[-1])], axis=-1
         )[..., : shape[-1]]
 
+    def init_m_to_sinks():
+        """Starts every row's running max at its q head's sink. Rows are
+        (token, q head) pairs, token-major, with the q heads padded to
+        `num_q_heads_per_kv_head`; padded heads are dropped by
+        `prepare_outputs`, so their value is irrelevant."""
+        assert attention_sink_ref is not None
+        heads_per_kv = attention_sink_ref.shape[0] // actual_num_kv_heads
+        row_head = lax.rem(
+            lax.broadcasted_iota(jnp.int32, m_ref.shape[1:], 0),
+            num_q_heads_per_kv_head,
+        )
+        for kv_head_idx in range(actual_num_kv_heads):
+            m = jnp.zeros(m_ref.shape[1:], jnp.float32)
+            for h in range(heads_per_kv):
+                sink = attention_sink_ref[kv_head_idx * heads_per_kv + h]
+                m = jnp.where(row_head == h, sink, m)
+            m_ref[kv_head_idx] = m.astype(m_ref.dtype)
+
     def mask_and(mask, new_mask):
         if mask is None:
             return new_mask
@@ -984,7 +1026,7 @@ def _ragged_paged_attention_kernel_loop(
                 m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
             else:
                 l_ref[...] = jnp.full_like(l_ref, 1.0)
-                m_ref[...] = attention_sink_ref[...]
+                init_m_to_sinks()
             acc_ref[...] = jnp.full_like(acc_ref, 0.0)
 
             bq_sem_idx = sem_ids_ref[0]
@@ -1276,31 +1318,6 @@ def prepare_inputs(
     # TODO(kyuyeunk, chengjiyao): Add kv quantization here.
     kv = merge_kv(k, v)
     return q, kv
-
-
-def prepare_attention_sink(
-    attention_sink: jax.Array,  # f32[actual_num_q_heads]
-    actual_num_kv_heads: int,
-    num_q_heads_per_kv_head: int,
-    bq_sz: int,
-    dtype: Any,
-) -> jax.Array:
-    """Tile per-head sinks into the kernel's per-row running-max layout.
-
-    Rows of `m_ref` are (token, q head) pairs, token-major, with the q heads
-    padded to `num_q_heads_per_kv_head`; padded heads are dropped by
-    `prepare_outputs`, so their sink value is irrelevant.
-    """
-    sink = attention_sink.reshape(actual_num_kv_heads, -1)
-    sink = jnp.pad(sink, ((0, 0), (0, num_q_heads_per_kv_head - sink.shape[1])))
-    return (
-        jnp.broadcast_to(
-            sink[:, None, :, None],
-            (actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head, 128),
-        )
-        .reshape(actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128)
-        .astype(dtype)
-    )
 
 
 def prepare_outputs(
@@ -1888,40 +1905,7 @@ def ragged_paged_attention(
     #     bkv_sem_0_sz, bkv_sem_1_sz)
     init_bkv_update_ids = jnp.full((6,), -1, jnp.int32)
 
-    def run_rpa_kernel(
-        q,
-        kv_cache,
-        *,
-        bq_sz,
-        bkv_sz,
-        bq_csz,
-        bkv_csz,
-        static_q_len=None,
-        case: RpaCase = RpaCase.MIXED,
-    ):
-        sink_init = (
-            None
-            if attention_sink is None
-            else prepare_attention_sink(
-                attention_sink,
-                actual_num_kv_heads,
-                num_q_heads_per_kv_head,
-                bq_sz,
-                out_dtype,
-            )
-        )
-        in_specs = [
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            None if sink_init is None else pl.BlockSpec(memory_space=pltpu.VMEM),
-        ]
-
-        out_specs = [
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.HBM),
-        ]
-
+    def stage_scratch_shapes(bq_sz, bkv_sz):
         bkv_stride = num_kv_heads_x2_per_kv_packing
         if has_bank_conflicts(bkv_stride):
             bkv_stride += 1
@@ -1949,7 +1933,7 @@ def ragged_paged_attention(
             out_dtype,
         )
 
-        scratch_shapes = [
+        return [
             bkv_double_buf,  # (bkv_x2_ref) Double buffering for kv block.
             bq_double_buf,  # (bq_x2_ref) Double buffering for q block.
             bo_double_buf,  # (bo_x2_ref) Double buffering for output block.
@@ -1959,6 +1943,26 @@ def ragged_paged_attention(
             l_scratch,
             m_scratch,
             acc_scratch,
+        ]
+
+    def run_rpa_kernel(q, kv_cache, stages):
+        """One kernel call that runs `stages` in order (see
+        `_ragged_paged_attention_kernel`)."""
+        # The kernel builds each bq's sink rows from the raw logits, so no XLA
+        # op prepares them on every call.
+        sink_init = (
+            None if attention_sink is None else attention_sink.astype(jnp.float32)
+        )
+        in_specs = [
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            None if sink_init is None else pl.BlockSpec(memory_space=pltpu.SMEM),
+        ]
+
+        out_specs = [
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
         ]
 
         scalar_prefetches = (
@@ -1973,13 +1977,24 @@ def ragged_paged_attention(
         )
 
         scope_name = (
-            f"RPA{case.symbol}-p_{page_size}-bq_{bq_sz}_{bq_csz}-bkv_{bkv_sz}_{bkv_csz}"
+            "RPA"
+            + "".join(stage["case"].symbol for stage in stages)
+            + f"-p_{page_size}"
+            + "".join(
+                f"-bq_{stage['bq_sz']}_{stage['bq_csz']}"
+                f"-bkv_{stage['bkv_sz']}_{stage['bkv_csz']}"
+                for stage in stages
+            )
         )
         if sliding_window is not None:
             scope_name += f"-sw_{sliding_window}"
         kernel = pl.pallas_call(
             functools.partial(
                 _ragged_paged_attention_kernel,
+                stages=stages,
+                stage_scratch_shapes=[
+                    stage_scratch_shapes(s["bq_sz"], s["bkv_sz"]) for s in stages
+                ],
                 use_causal_mask=use_causal_mask,
                 skip_kv_mask=skip_kv_mask,
                 skip_kv_update=skip_kv_update,
@@ -1990,12 +2005,6 @@ def ragged_paged_attention(
                 q_scale=q_scale,
                 k_scale=k_scale,
                 v_scale=v_scale,
-                static_q_len=static_q_len,
-                bq_sz=bq_sz,
-                bkv_sz=bkv_sz,
-                bq_csz=bq_csz,
-                bkv_csz=bkv_csz,
-                case=case,
                 debug_mode=debug_mode,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2003,7 +2012,6 @@ def ragged_paged_attention(
                 in_specs=in_specs,
                 out_specs=out_specs,
                 grid=(1,),
-                scratch_shapes=scratch_shapes,
             ),
             compiler_params=pltpu.CompilerParams(
                 # TODO(jevinjiang): since each sequence depends on the previous
@@ -2070,31 +2078,31 @@ def ragged_paged_attention(
             "bkv_csz": block_sizes[3],
         }
 
-    # Decode-only
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
-        static_q_len=1,
-        case=RpaCase.DECODE,
-    )
-    if chunk_prefill_size is not None:
-        # Prefill-only
-        q, kv_cache = run_rpa_kernel(
-            q,
-            kv_cache,
-            **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
-            static_q_len=chunk_prefill_size,
-            case=RpaCase.PREFILL,
+    # Decode-only, prefill-only (with chunk_prefill_size) and mixed sequences, in
+    # one kernel call: a stage with no sequences then costs no call of its own.
+    stages = [
+        dict(
+            **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
+            static_q_len=1,
+            case=RpaCase.DECODE,
         )
-    # Mixed
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
+    ]
+    if chunk_prefill_size is not None:
+        stages.append(
+            dict(
+                **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
+                static_q_len=chunk_prefill_size,
+                case=RpaCase.PREFILL,
+            )
+        )
+    stages.append(
+        dict(
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+        )
     )
+    q, kv_cache = run_rpa_kernel(q, kv_cache, stages)
 
     return (
         prepare_outputs(
