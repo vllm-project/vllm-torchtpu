@@ -434,7 +434,8 @@ def generate_mask(
     """Generates the per-batch-lane QK masks.
 
     Causal attention combines the causal, sliding-window and attention-scope
-    masks. Non-causal attention bounds keys by the tile's valid KV count only.
+    masks. Non-causal attention bounds keys by the tile's valid KV count and,
+    with a sliding window, covers keys with `|q - k| < sliding_window`.
     """
     b, k_heads, tq, s = shape
     # The FULL-scope DECODE kernel masks its scores on the causal test alone.
@@ -444,7 +445,9 @@ def generate_mask(
     # keys past its KV length, but rows are independent and those rows are
     # never stored; V rows past the KV length cannot hold NaN either way
     # (`mask_invalid_v` zeroes them on load; without it the kernel zeroes its
-    # KV buffers once per call).
+    # KV buffers once per call). A non-causal call never takes this path:
+    # without a window it returns before the loop below, and a window turns
+    # causal_only off.
     causal_only = (
         cfgs.mode == configs.RpaCase.DECODE
         and cfgs.serve.attention_scope == configs.AttentionScope.FULL
@@ -452,12 +455,11 @@ def generate_mask(
     )
 
     kv_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 2)
-    if not cfgs.model.causal:
-        # Every query sees its sequence's whole KV range. The causal mask stops
-        # keys at each query's position, which also keeps them off the stale
-        # tail of a partial last tile; this bound does that instead. Sliding
-        # window and attention scopes are rejected for non-causal in
-        # `RpaConfigs.validate_inputs`.
+    sliding_window = cfgs.model.sliding_window
+    if not cfgs.model.causal and sliding_window is None:
+        # The causal mask stops keys at each query's position, which also keeps
+        # them off the stale tail of a partial last tile; this bound does that
+        # instead. Attention scopes are rejected in `RpaConfigs.validate_inputs`.
         return [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
 
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
@@ -480,12 +482,18 @@ def generate_mask(
         if causal_only:
             masks.append(q_kv_diff >= offset)
             continue
-        n_valid = (
-            stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
-        )
-        mask_b = jnp.logical_and(q_kv_diff >= offset, kv_iota < n_valid)
-        if (sliding_window := cfgs.model.sliding_window) is not None:
+        if cfgs.model.causal:
+            n_valid = (
+                stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
+            )
+            mask_b = jnp.logical_and(q_kv_diff >= offset, kv_iota < n_valid)
+        else:
+            mask_b = kv_iota < _tile_kv_len(stitch_meta, b_idx)
+
+        if sliding_window is not None:
             mask_b = jnp.logical_and(mask_b, q_kv_diff < sliding_window + offset)
+            if not cfgs.model.causal:
+                mask_b = jnp.logical_and(mask_b, q_kv_diff > -sliding_window + offset)
 
         if step_meta.local_k_start is not None:
             mask_b = jnp.logical_and(mask_b, kv_iota >= step_meta.local_k_start[b_idx])
