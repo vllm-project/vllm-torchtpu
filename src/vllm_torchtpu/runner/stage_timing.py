@@ -42,17 +42,30 @@ class RunnerStageTiming:
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
+        # Off when nothing reads the samples: each timed stage records two
+        # events on the serving thread, every step.
+        self.enabled = True
+
+    def host_stage(self, stage: str) -> contextlib.AbstractContextManager[None]:
+        if not self.enabled:
+            return contextlib.nullcontext()
+        return self._host_stage(stage)
+
+    def stage(self, stage: str) -> contextlib.AbstractContextManager[None]:
+        if not self.enabled:
+            return contextlib.nullcontext()
+        return self._stage(stage)
 
     @contextlib.contextmanager
-    def host_stage(self, stage: str) -> Iterator[None]:
+    def _host_stage(self, stage: str) -> Iterator[None]:
         cpu_start = time.perf_counter()
         yield
         self._cpu_samples.append((self._rank, stage, time.perf_counter() - cpu_start))
 
     @contextlib.contextmanager
-    def stage(self, stage: str) -> Iterator[None]:
+    def _stage(self, stage: str) -> Iterator[None]:
         if len(self._pending) >= self.MAX_IN_FLIGHT_DEVICE_TIMINGS:
-            with self.host_stage(stage):
+            with self._host_stage(stage):
                 yield
             return
 

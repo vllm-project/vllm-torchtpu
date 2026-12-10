@@ -2110,6 +2110,9 @@ class TPUModelRunner(GPUModelRunner):
             return self.kv_cache_manager.get_kv_cache_spec()
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+        # The worker sets up KV transfer first; without a connector,
+        # get_finished_kv_transfers drops the stage timings unread.
+        self._stage_timing.enabled = has_kv_transfer_group()
         self._init_prefill_checkpoint_units(kv_cache_config)
         with set_current_vllm_config(self.vllm_config):
             self.kv_cache_manager.initialize_kv_cache(kv_cache_config)
