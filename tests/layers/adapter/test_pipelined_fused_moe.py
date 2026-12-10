@@ -520,12 +520,20 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
     assert torch.equal(out, hidden_states)
 
     control = _MockCollectiveGroup(world_size=4, rank=0)
-    _run_with_fp8_all_gather(
-        hidden_states,
-        group=control,
-        chunk_size=chunk_size,
-        w1=torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn),
-    )
+    with patch(
+        "vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger"
+    ) as control_logger:
+        _run_with_fp8_all_gather(
+            hidden_states,
+            group=control,
+            chunk_size=chunk_size,
+            w1=torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn),
+        )
+    assert not [
+        c
+        for c in control_logger.info_once.call_args_list
+        if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
+    ]
     assert torch.int8 in [c[2] for c in control.call_log if c[0] == "all_gather"]
 
 

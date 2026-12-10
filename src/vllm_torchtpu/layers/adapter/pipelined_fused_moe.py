@@ -300,10 +300,10 @@ def pipelined_fused_moe_gmm(
     # would only round the activations for nothing. Native fp4 weights run
     # W4A16: gmm_wrapper keeps their activations in bf16, because FP8
     # activations lose accuracy there, so their gather stays bf16 too.
-    fp4_weights = w1.dtype == torch.float4_e2m1fn_x2
     fp8_ag_requested = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
-    quantize_ag = fp8_ag_requested and not fp4_weights
-    if fp8_ag_requested and fp4_weights:
+    skip_fp8_ag_for_fp4 = fp8_ag_requested and w1.dtype == torch.float4_e2m1fn_x2
+    quantize_ag = fp8_ag_requested and not skip_fp8_ag_for_fp4
+    if skip_fp8_ag_for_fp4:
         _log_fp4_keeps_bf16_gather(collective_kind, parallel_size)
 
     if num_chunks == 1 or parallel_size == 1:
