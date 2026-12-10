@@ -235,8 +235,11 @@ def _layer(
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
     )
+    # fold: the route-weight table, active mask and shared-gate broadcast are
+    # built inside the kernel from the router's outputs (bitwise the same),
+    # and the expert range starts at rank[0, 1].
     return _kernel_body(
-        rank[0, :1],
+        rank[0],
         x,
         w1,
         w2,
@@ -246,12 +249,13 @@ def _layer(
         shared_w1_scale.reshape(1, -1),
         shared_w2,
         shared_w2_scale.reshape(1, -1),
-        shared_gate_weight.reshape(-1, 1) if shared_gated else None,
+        shared_gate_weight if shared_gated else None,
         tw,
         ti,
         n_ranks=n_ranks,
-        expert_start=start,
+        expert_start="rank" if expert_parallel else None,
         routed_scale=routed_scale,
+        fold=True,
     )
 
 

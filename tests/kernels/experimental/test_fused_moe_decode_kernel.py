@@ -175,7 +175,10 @@ def _fused(
     glm=False,
     i_block=None,
     n_ranks=N,
+    fold=False,
 ):
+    if fold:  # [mesh index, first expert], as the adapter's rank buffer holds
+        rank = jnp.concatenate([rank, rank * E], axis=1)
     return fused_moe_decode(
         rank.reshape(-1),
         x,
@@ -191,9 +194,10 @@ def _fused(
         tw,
         ti,
         n_ranks=n_ranks,
-        expert_start=rank.reshape(()) * E if ep else None,
+        expert_start=("rank" if fold else rank.reshape(()) * E) if ep else None,
         routed_scale=GLM_SCALE if glm else 1.0,
         i_block=i_block,
+        fold=fold,
     )
 
 
@@ -313,6 +317,23 @@ def test_matches_decomposed_layer(setup_n, m, padded, ep, path):
     # In EP mode the local id of expert ids[0, 0] is only that on its owner rank.
     broken = run(functools.partial(_reference, skip_expert=int(ids[0, 0]) % E, ep=ep))
     assert _max_rel(got[0], broken[0]) > 0.08
+
+
+@pytest.mark.parametrize("m", [8, 32])
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("glm", [False, True])
+@pytest.mark.parametrize("i_block", [None, 128])
+def test_fold_is_bitwise_the_unfolded_call(setup_n, m, ep, glm, i_block):
+    """fold=True builds the route-weight table, active mask and shared gate in
+    the kernel; every output bit must match the XLA-built inputs' call."""
+    n_ranks, setup = setup_n
+    if n_ranks == 1 and ep:
+        pytest.skip("EP requires multiple ranks")
+    run, _ = _inputs(setup, m, ep, padded=True, seed=300 + m, n_ranks=n_ranks)
+    path = functools.partial(_fused, ep=ep, glm=glm, i_block=i_block, n_ranks=n_ranks)
+    unfolded = run(path)
+    folded = run(functools.partial(path, fold=True))
+    assert np.array_equal(folded, unfolded)
 
 
 @pytest.mark.multichip
