@@ -149,6 +149,14 @@ _GOLDEN_SAMPLE_CASES: tuple[tuple[str, str, str, int, str, str], ...] = (
         "mixed",
         "coding-agent",
     ),
+    (
+        "minimax_m3_1_flash",
+        "minimax_m3_1_flash.json",
+        "2x2x2",
+        8,
+        "disagg",
+        "chat-8k1k",
+    ),
 )
 _TEST_RESERVE_GB: float = 24.0
 _DEFAULT_MAX_CHIPS: int = 8

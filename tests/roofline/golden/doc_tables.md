@@ -9,6 +9,7 @@ Generated from `tests/roofline/fixtures/manifest.json` and `tests/roofline/golde
 | `deepseek_v4_1_flash.json` | `deepseek-ai/DeepSeek-V4.1-Flash` | 40 | 5120 | 64/1 | 384/6 | 129280 |
 | `glm_5_2_fp8.json` | `zai-org/GLM-5.2-FP8` | 78 | 6144 | 64/64 | 256/8 | 154880 |
 | `glm_5_2_nvfp4.json` | `nvidia/GLM-5.2-NVFP4` | 78 | 6144 | 64/64 | 256/8 | 154880 |
+| `minimax_m3_1_flash.json` | `MiniMaxAI/MiniMax-M3.1-Flash` | 60 | 6144 | 64/4 | 128/4 | 200064 |
 | `qwen3_5_397b_fp8.json` | `Qwen/Qwen3.5-397B-A17B-FP8` | 60 | 4096 | 32/2 | 512/10 | 248320 |
 | `qwen3_5_397b_nvfp4.json` | `nvidia/Qwen3.5-397B-A17B-NVFP4` | 60 | 4096 | 32/2 | 512/10 | 248320 |
 
@@ -27,6 +28,9 @@ TPU serving cache policy: `--kv-dtype fp8` for all checkpoints and `--state-dtyp
 | `glm_5_2_nvfp4` | 4 (`2x2x1`) | 169 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 563.0 | 2,434.7 |
 | `glm_5_2_nvfp4` | 8 (`2x2x2`) | 762 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 563.0 | 2,434.7 |
 | `glm_5_2_nvfp4` | 16 (`2x2x4`) | 2285 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 563.0 | 2,434.7 |
+| `minimax_m3_1_flash` | 4 (`2x2x1`) | 245 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 2.80 | 880.5 | 5,539.1 |
+| `minimax_m3_1_flash` | 8 (`2x2x2`) | 968 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 2.80 | 880.5 | 5,539.1 |
+| `minimax_m3_1_flash` | 16 (`2x2x4`) | 2721 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 2.80 | 880.5 | 5,539.1 |
 | `qwen3_5_397b_fp8` | 4 (`2x2x1`) | 148 | `1x 2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |
 | `qwen3_5_397b_fp8` | 8 (`2x2x2`) | 621 | `1x 2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |
 | `qwen3_5_397b_fp8` | 16 (`2x2x4`) | 1832 | `1x 2x2x1 (TP2 x DP4 x EP8)` | 1.93 | 1,145.1 | 8,038.1 |

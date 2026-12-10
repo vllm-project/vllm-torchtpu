@@ -120,6 +120,11 @@ _EQUAL_FORMAT_FLAGS: dict[str, dict[str, str]] = {
         "expert_weight_dtype": "mxfp4",
         "aux_dtype": "bf16",
     },
+    "minimax_m3_1_flash.json": {
+        "weight_dtype": "mxfp8",
+        "expert_weight_dtype": "nvfp4",
+        "aux_dtype": "bf16",
+    },
     _W8A16_CONFIG_NAME: {
         "weight_dtype": "fp8",
         "expert_weight_dtype": "fp8",
