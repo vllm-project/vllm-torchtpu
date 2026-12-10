@@ -282,6 +282,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_engine_core_gc",
         "patch_kv_load_pacing",
         "patch_demote_stale_checkpoints",
+        "patch_prompt_token_array",
         "patch_newreq_blkarr",
         "patch_preproc_in_wait",
         "patch_defer_fin",

@@ -335,6 +335,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DEFER_FIN: bool = False
     VLLM_TPU_FANIN_LATE: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
+    VLLM_TPU_PROMPT_TOKEN_ARRAY: bool = False
     VLLM_TPU_NEWREQ_BLKARR: bool = False
     VLLM_TPU_NEWREQ_REFRESH_SKIP: bool = False
     VLLM_TPU_LOG_STEP_BUCKETS: int = 0
@@ -2238,6 +2239,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Max defer budget (ms) to gate EngineCore.preprocess_add_request block
     # hashing into the engine core's token waits (0 disables).
     "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
+    # Engine core: a new request's prompt reaches the workers as an int32
+    # array instead of a list (core/prompt_token_array.py). Host-only.
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY": env_bool(
+        "VLLM_TPU_PROMPT_TOKEN_ARRAY", default=False
+    ),
     # Ship NewRequestData.block_ids across pickle as a single int32 buffer.
     "VLLM_TPU_NEWREQ_BLKARR": env_bool("VLLM_TPU_NEWREQ_BLKARR", default=False),
     # Skip the unread sampling-metadata rebuild in the TPU runner's

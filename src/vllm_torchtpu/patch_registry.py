@@ -181,6 +181,10 @@ PATCHES = (
         _ENGINE,
     ),
     Patch(
+        "vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array",
+        ("engine_core",),
+    ),
+    Patch(
         "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
         ("engine_core",),
     ),
