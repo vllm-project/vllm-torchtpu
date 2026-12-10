@@ -23,16 +23,14 @@ hold NaN.
 
 import re
 
-import jax
-import jax.experimental.pallas.tpu as pltpu
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
+    rpa_kernels_of_a_16_token_bucket,
+)
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs
 
-_Q_HEADS, _KV_HEADS, _HEAD_DIM = 12, 2, 128
-_SEQS, _PAGES_PER_SEQ, _PAGE = 8, 16, 128
 _HEAD = configs.KVLayout.HEAD_ALONG_SUBLANE
 _SEQ = configs.KVLayout.SEQ_ALONG_LANE
 
@@ -46,68 +44,13 @@ _ZERO_STORE = re.compile(
 )
 
 
-@pytest.fixture(autouse=True)
-def tpu7x(monkeypatch):
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
-
-
 def _rpa_kernels(kv_layout, **kwargs):
     """{kernel name: kernel jaxpr text} of the RPA kernels (not the schedule
     kernels) the wrapper traces for a 16-token bucket with one new sequence."""
-    rng = np.random.default_rng(0)
-    tokens = 16
-    q = jnp.asarray(rng.standard_normal((tokens, _Q_HEADS, _HEAD_DIM)), jnp.bfloat16)
-    k = jnp.asarray(rng.standard_normal((tokens, _KV_HEADS, _HEAD_DIM)), jnp.bfloat16)
-    v = jnp.asarray(rng.standard_normal((tokens, _KV_HEADS, _HEAD_DIM)), jnp.bfloat16)
-    kv_cache = jnp.zeros(
-        wrapper.get_kv_cache_shape(
-            _SEQS * _PAGES_PER_SEQ + 4,
-            _PAGE,
-            _KV_HEADS,
-            _HEAD_DIM,
-            jnp.bfloat16,
-            kv_layout=kv_layout,
-        ),
-        jnp.bfloat16,
-    )
-    kv_lens = np.zeros(_SEQS, np.int32)
-    kv_lens[0] = 10 + tokens
-    cu_q_lens = np.zeros(_SEQS + 1, np.int32)
-    cu_q_lens[1:] = tokens
-    page_indices = np.zeros(_SEQS * _PAGES_PER_SEQ, np.int32)
-
-    def call(*args):
-        return wrapper.ragged_paged_attention(
-            *args, sm_scale=_HEAD_DIM**-0.5, kv_layout=kv_layout, **kwargs
-        )
-
-    jaxpr = jax.make_jaxpr(call)(
-        q,
-        k,
-        v,
-        kv_cache,
-        jnp.asarray(kv_lens),
-        jnp.asarray(page_indices),
-        jnp.asarray(cu_q_lens),
-        jnp.asarray(np.array([0, 1, 1], np.int32)),
-    ).jaxpr
-    kernels = {}
-
-    def walk(j):
-        for eqn in j.eqns:
-            if eqn.primitive.name == "pallas_call":
-                name = eqn.params["name"]
-                if name.startswith("RPA"):
-                    kernels[name] = str(eqn.params["jaxpr"])
-                continue
-            for value in eqn.params.values():
-                for sub in value if isinstance(value, (list, tuple)) else [value]:
-                    sub = getattr(sub, "jaxpr", sub)
-                    if hasattr(sub, "eqns"):
-                        walk(sub)
-
-    walk(jaxpr)
+    kernels = {
+        eqn.params["name"]: str(eqn.params["jaxpr"])
+        for eqn in rpa_kernels_of_a_16_token_bucket(kv_layout, **kwargs)
+    }
     assert len(kernels) == 2, kernels.keys()  # DECODE and MIXED
     return kernels
 

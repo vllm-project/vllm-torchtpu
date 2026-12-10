@@ -20,7 +20,7 @@ every attention layer changes how XLA compiles the whole step. With
 ``skip_empty_mixed`` a call of at most ``decode_query_size`` tokens runs
 DECODE alone, and any other call puts the MIXED schedule and kernel inside a
 ``lax.cond`` whose other branch passes the output and the KV cache through.
-``tuned_tiles`` only picks tiles; it leaves the call structure alone.
+The tuned tiles only pick tiles; they leave the call structure alone.
 """
 
 import jax
@@ -84,7 +84,9 @@ def _kernel_calls(jaxpr):
     return outside, conds
 
 
-def _trace(tokens, *, decode_query_size=1, **kwargs):
+def _trace(
+    tokens, *, decode_query_size=1, kv_layout=_LAYOUT, dtype_kv=jnp.bfloat16, **kwargs
+):
     """The wrapper's jaxpr for one new sequence of `tokens` tokens (a 10-token
     cache) in a `tokens`-token bucket."""
     rng = np.random.default_rng(0)
@@ -97,10 +99,10 @@ def _trace(tokens, *, decode_query_size=1, **kwargs):
             _PAGE,
             _KV_HEADS,
             _HEAD_DIM,
-            jnp.bfloat16,
-            kv_layout=_LAYOUT,
+            dtype_kv,
+            kv_layout=kv_layout,
         ),
-        jnp.bfloat16,
+        dtype_kv,
     )
     kv_lens = np.zeros(_SEQS, np.int32)
     kv_lens[0] = 10 + tokens
@@ -113,7 +115,7 @@ def _trace(tokens, *, decode_query_size=1, **kwargs):
         return wrapper.ragged_paged_attention(
             *args,
             sm_scale=_HEAD_DIM**-0.5,
-            kv_layout=_LAYOUT,
+            kv_layout=kv_layout,
             decode_query_size=decode_query_size,
             **kwargs,
         )
@@ -141,11 +143,20 @@ _CALLS = [(16, 1), (4, 4)]
 def test_by_default_decode_and_mixed_always_run(
     tokens, decode_query_size, return_lse, tuned_tiles
 ):
+    # The tuned tiles take only an fp8 SEQ_ALONG_LANE cache.
+    tuned = (
+        dict(
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            dtype_kv=jnp.float8_e4m3fn,
+            k_scale=1.0,
+            v_scale=1.0,
+            tile_options=configs.TileOptions(tuned_tiles=True),
+        )
+        if tuned_tiles
+        else {}
+    )
     jaxpr = _trace(
-        tokens,
-        decode_query_size=decode_query_size,
-        return_lse=return_lse,
-        tuned_tiles=tuned_tiles,
+        tokens, decode_query_size=decode_query_size, return_lse=return_lse, **tuned
     )
     # Schedule + DECODE, schedule + MIXED; nothing conditional.
     assert _kernel_calls(jaxpr) == (4, [])
