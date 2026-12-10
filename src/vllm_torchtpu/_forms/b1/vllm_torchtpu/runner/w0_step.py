@@ -2366,8 +2366,8 @@ class W0:
                 "q38 W0 RING armed: m %d, %d requests a tile, %d open fold slots, a "
                 "request folds at counter %d at the latest, ring rows %s; words "
                 "(d << 2) | r in the %d program GDN layers' read-offset entries, "
-                "plain r in layer(s) %s; F %s (inputs %s, outputs %s) runs before "
-                "every chunk W0 does not take whose requests hold a ring",
+                "plain r in layer(s) %s; F %s (paired by %s; inputs %s, outputs %s) "
+                "runs before every chunk W0 does not take whose requests hold a ring",
                 self.ring.m,
                 self.ring.rpt,
                 self.ring.open,
@@ -2376,6 +2376,7 @@ class W0:
                 len(self.gdn_prefixes),
                 self.stock_gdn_prefixes,
                 self.fold.key,
+                self.fold.pairing,
                 list(self.fold.inputs),
                 [(o.name, o.shape) for o in self.fold.outputs],
             )

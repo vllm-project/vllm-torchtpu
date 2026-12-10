@@ -640,7 +640,13 @@ class StepServeProgram:
                     "spare-rows ring's stored module"
                 )
             self.fold_export = FoldExport.read(
-                conf.fold, self.side, len(self.ranks), self.static_pack
+                conf.fold,
+                self.side,
+                len(self.ranks),
+                self.static_pack,
+                ring_record=os.path.splitext(conf.module)[0] + ".ringform.json"
+                if conf.module
+                else None,
             )
         self.spec = wi.ProgramSpec(
             binding=binding,
@@ -1823,7 +1829,9 @@ class FoldExport:
     static pack and the GDN step tables (``FOLD_INPUTS``), each table as the
     ring step's call form takes it; it returns at least one small output."""
 
-    def __init__(self, key, module, side, inputs, outputs, static=None) -> None:
+    def __init__(
+        self, key, module, side, inputs, outputs, static=None, pairing="fold_of"
+    ) -> None:
         self.key = key
         self.module = module
         self.side = side
@@ -1831,6 +1839,9 @@ class FoldExport:
         self.outputs = outputs
         # (its static pack's argument, words a rank) where it takes one.
         self.static = static
+        # How F was paired with the ring key: "fold_of" (made for it) or
+        # "ring_form <digest>" (``ring_form_digest``).
+        self.pairing = pairing
 
     def static_pack(self, rank: int) -> np.ndarray:
         """TP rank ``rank``'s static pack as F's store wrote it
@@ -1850,11 +1861,19 @@ class FoldExport:
         return np.asarray(pack, np.int32)
 
     @classmethod
-    def read(cls, sidecar: str, side: dict, ranks: int, static_pack: str) -> FoldExport:
+    def read(
+        cls,
+        sidecar: str,
+        side: dict,
+        ranks: int,
+        static_pack: str,
+        ring_record: str | None = None,
+    ) -> FoldExport:
         """F's sidecar checked against the ring step's ``side``: made for this
-        key, taking only the pool and ``FOLD_INPUTS`` (and the static pack) at
-        the step's call-form shapes in the step's rank order, with its module
-        beside it and at least one output."""
+        key or for the same ring form (``ring_form_digest``), taking only the
+        pool and ``FOLD_INPUTS`` (and the static pack) at the step's call-form
+        shapes in the step's rank order, with its module beside it and at
+        least one output."""
         module = os.path.splitext(sidecar)[0] + ".mlirbc"
         for f in (sidecar, module):
             if not os.path.exists(f):
@@ -1866,8 +1885,17 @@ class FoldExport:
             c["arg"] for c in side["inputs"]["call_form"] if c.get("role") == "pool"
         }
         bad = []
+        pairing = "fold_of"
         if fside.get("fold_of") != side["key"]:
-            bad.append(f"made for {fside.get('fold_of')!r}, not {side['key']!r}")
+            mine = ring_form_digest(fside.get("ring_form"))
+            theirs, where = ring_key_digest(side, ring_record)
+            if mine is not None and mine == theirs:
+                pairing = f"ring_form {mine[1]} v{mine[0]} ({where})"
+            else:
+                bad.append(
+                    f"made for {fside.get('fold_of')!r}, not {side['key']!r}, and its "
+                    f"ring form {mine} is not the ring key's {theirs} ({where})"
+                )
         got = [c["arg"] for c in fside["inputs"]["call_form"]]
         static = None
         for c in fside["inputs"]["call_form"]:
@@ -1924,7 +1952,7 @@ class FoldExport:
                 + "; ".join(bad)
             )
         key = str(fside.get("key") or os.path.basename(os.path.splitext(sidecar)[0]))
-        return cls(key, module, fside, tuple(got), tuple(slots), static)
+        return cls(key, module, fside, tuple(got), tuple(slots), static, pairing)
 
     def jax_fn(self, axis: str, ranks: int):
         call = stored_call(self.module, self.side, axis, ranks)
@@ -1933,6 +1961,33 @@ class FoldExport:
             return tuple(call(*args))
 
         return fn
+
+
+def ring_form_digest(form) -> tuple[int, str] | None:
+    """(version, digest) of a ``ring_form`` record ({"digest", "version",
+    "form"}: the GDN page geometry, dims, slots and ring core, the GDN pool
+    tensor and the shared GDN tables, digested by Compare's
+    ``stored_part.ring_form``), None without one."""
+    if not form or not form.get("digest"):
+        return None
+    return int(form.get("version", 1)), str(form["digest"])
+
+
+def ring_key_digest(side: dict, record: str | None) -> tuple[tuple | None, str]:
+    """The ring key's ring-form (version, digest) and where it was read: its
+    sidecar's ``ring_form``, else the record ``record`` computed from its plan
+    step (``<key>.ringform.json`` beside the module, naming the key as
+    ``ring_key``)."""
+    got = ring_form_digest(side.get("ring_form"))
+    if got is not None:
+        return got, "the ring key's sidecar"
+    if record and os.path.exists(record):
+        with open(record) as fh:
+            rec = json.load(fh)
+        if rec.get("ring_key") != side.get("key"):
+            return None, f"{record} names ring key {rec.get('ring_key')!r}"
+        return ring_form_digest(rec), record
+    return None, "no ring form for the ring key"
 
 
 def fill_differences(

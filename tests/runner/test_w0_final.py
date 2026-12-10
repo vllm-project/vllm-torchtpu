@@ -8,6 +8,7 @@ and a ``DualW0`` whose 64-slot program holds the spare-rows GDN ring folding
 its rings before a step the 32-slot program is picked for. Each check carries
 a control that must read the other way."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -333,3 +334,41 @@ def test_ring_counts_line_names_the_other_programs_folds():
     line = c.line(0)
     assert "F runs 5 (40 requests folded; on steps the other program was picked " in line
     assert "for 3 runs, 30 requests)" in line
+
+
+# F paired by its ring form ---------------------------------------------------------
+
+
+def test_fold_paired_by_equal_ring_form_digest(tmp_path):
+    """F made for another ring key is taken where its ring-form digest equals
+    the ring key's (from the ring key's sidecar, or from the record laid
+    beside its module), and says so. Controls: a different digest, a record
+    naming another ring key, and no digest on either side refuse by name."""
+    from tests.runner.test_w0_gdnring import _fold_files
+
+    rf = {"digest": "de5103cfd427f6e0a78a67a7", "version": 1, "form": {}}
+    path, side = _fold_files(tmp_path, fold_of="8212b5a7", ring_form=rf)
+    side["key"] = "4983f216"
+    side["ring_form"] = rf
+    f = wp.FoldExport.read(path, side, 8, "static")
+    assert f.pairing.startswith("ring_form de5103cfd427f6e0a78a67a7 v1")
+    del side["ring_form"]
+    rec = tmp_path / "4983f216.ringform.json"
+    rec.write_text(json.dumps({**rf, "ring_key": "4983f216"}))
+    f = wp.FoldExport.read(path, side, 8, "static", ring_record=str(rec))
+    assert str(rec) in f.pairing
+    (tmp_path / "same").mkdir()
+    same, side2 = _fold_files(tmp_path / "same", fold_of="4983f216")
+    side2["key"] = "4983f216"
+    assert wp.FoldExport.read(same, side2, 8, "static").pairing == "fold_of"
+    rec.write_text(json.dumps({**rf, "ring_key": "8212b5a7"}))
+    with pytest.raises(wp.W0ProgramError, match="names ring key '8212b5a7'"):
+        wp.FoldExport.read(path, side, 8, "static", ring_record=str(rec))
+    side["ring_form"] = {**rf, "digest": "0" * 24}
+    with pytest.raises(wp.W0ProgramError, match="is not the ring key's"):
+        wp.FoldExport.read(path, side, 8, "static")
+    (tmp_path / "bare").mkdir()
+    bare, side3 = _fold_files(tmp_path / "bare", fold_of="8212b5a7")
+    side3["key"] = "4983f216"
+    with pytest.raises(wp.W0ProgramError, match="made for '8212b5a7'"):
+        wp.FoldExport.read(bare, side3, 8, "static")
