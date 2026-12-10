@@ -645,21 +645,45 @@ def _ragged_paged_attention_kernel_loop(
             # Make sure the current bkv buffer is safe to overwrite.
             wait_update_kv_cache(bkv_sem_idx)
 
-            # Fetch effective kv from kv cache. To pipeline multiple DMA calls, we
-            # utilize static for loop instead of dynamic for loop.
-            for i in range(bkv_p):
-                # Ensure only effective kvs are copied.
-                sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
-                # If the page index is out of bound, we set page_idx to the last page.
-                # And there will be no copy since sz will be 0.
-                page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
+            # Fetch effective kv from kv cache: the whole pages at a static size,
+            # from a loop over the pages in use (unrolled by `page_unroll` so the
+            # copies pipeline), then the partial last page.
+            num_full_pages = bkv_sz_frm_cache // page_size
+            page_unroll = 4
+
+            def copy_page(i):
+                page_idx = page_indices_ref[page_indices_offset + i]
                 _async_copy(
-                    cache_hbm_ref.at[pl.ds(page_indices_ref[page_idx] * page_size, sz)],
-                    vmem_ref.at[pl.ds(i * page_size, sz)],
+                    cache_hbm_ref.at[pl.ds(page_idx * page_size, page_size)],
+                    vmem_ref.at[pl.ds(i * page_size, page_size)],
                     sem,
                     wait=False,
                 )
-                debug_print("[RPA debug] loop_body i={}, sz={}", i, sz)
+
+            def copy_pages(start, num):
+                for i in range(num):
+                    copy_page(start + i)
+
+            num_unrolled = num_full_pages // page_unroll * page_unroll
+            pl.loop(0, num_unrolled, step=page_unroll)(
+                functools.partial(copy_pages, num=page_unroll)
+            )
+            pl.loop(num_unrolled, num_full_pages)(functools.partial(copy_pages, num=1))
+            # Zero-sized when the cached kv fills whole pages; the page index is
+            # then clamped in bounds.
+            tail_sz = bkv_sz_frm_cache - num_full_pages * page_size
+            tail_idx = jnp.minimum(
+                page_indices_offset + num_full_pages, num_page_indices - 1
+            )
+            _async_copy(
+                cache_hbm_ref.at[
+                    pl.ds(page_indices_ref[tail_idx] * page_size, tail_sz)
+                ],
+                vmem_ref.at[pl.ds(num_full_pages * page_size, tail_sz)],
+                sem,
+                wait=False,
+            )
+            debug_print("[RPA debug] num_full_pages={}", num_full_pages)
 
             new_kv_len_start = q_end - kv_left_frm_new
             debug_print("[RPA debug] new_kv_len_start={}", new_kv_len_start)
