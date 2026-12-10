@@ -159,7 +159,7 @@ def test_decode_fp8_kv_with_kv_scales(mode):
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
         decode_query_size=_QLEN,
         native_fp8=native_fp8,
-        tuned_tiles=True,
+        tile_options=configs.TileOptions(tuned_tiles=True),
         skip_empty_mixed=True,
     )
     out = np.asarray(out[: len(kv_lens_list) * _QLEN].astype(jnp.float32))
@@ -196,7 +196,7 @@ def test_decode_fp8_kv(kv_dtype, mode, tol, kv_lens_list):
         native_fp8=native_fp8,
         # The tiles and call structure of the Qwen3.5 decode shapes these modes
         # are tuned for.
-        tuned_tiles=True,
+        tile_options=configs.TileOptions(tuned_tiles=True),
         skip_empty_mixed=True,
     )
     out = np.asarray(out[: len(kv_lens_list) * _QLEN].astype(jnp.float32))

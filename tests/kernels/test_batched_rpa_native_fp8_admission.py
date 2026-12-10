@@ -190,7 +190,7 @@ def _decode_matmul_lhs(monkeypatch, dtype_kv, native_fp8):
             kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
             decode_query_size=4,
             native_fp8=native_fp8,
-            tuned_tiles=True,
+            tile_options=configs.TileOptions(tuned_tiles=True),
             skip_empty_mixed=True,
         ),
         *(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in shapes),
