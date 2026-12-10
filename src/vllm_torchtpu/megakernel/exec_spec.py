@@ -88,6 +88,9 @@ class Tiles:
     acc_fit: bool = False
     # Skip scratch a build never touches (GDN `pg_raw*` staging under the chunk gather).
     lean_scratch: bool = False
+    # A bucket with fewer valid rows than payload rows sends only its valid rows in the
+    # HC all-reduce (`[MR, h / f]` folded payload; blocks/hc/comm.py `hc_fold`).
+    hc_fold: bool = False
     # Per-block tunables (registered `Tunables` instances keyed by block name).
     blocks: Mapping[str, Any] = TunablesMap()
 
@@ -155,6 +158,7 @@ TILE_NUMERICS: dict[str, NumericsClass] = {
     "io_chunk": "exact",  # row chunking of row-independent ops
     "acc_fit": "exact",  # `acc` buffer width (same values)
     "lean_scratch": "exact",  # unused scratch not allocated
+    "hc_fold": "exact",  # HC all-reduce payload layout (same per-lane sums)
 }
 
 

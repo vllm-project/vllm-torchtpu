@@ -48,7 +48,10 @@ _BUF_NAMES = (
 
 def hc_fold(ex: ExecSpec, h: int) -> int:
     """Column chunks the `[B, h]` payload folds into when `B < MR` (`MR = B x fold`
-    rows of `h / fold` lanes): only the valid rows travel; 1 = unfolded `[MR, h]`."""
+    rows of `h / fold` lanes): only the valid rows travel; 1 = unfolded `[MR, h]`.
+    Off unless `Tiles.hc_fold`."""
+    if not ex.resolved_tiles.hc_fold:
+        return 1
     B, MR = ex.B, ex.MR
     if B >= MR or MR % B or h % (MR // B) or (h // (MR // B)) % 128:
         return 1

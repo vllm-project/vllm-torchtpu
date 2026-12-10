@@ -226,7 +226,6 @@ def test_hc_moe_fault_is_caught():
     assert float(np.max(np.abs(res[0] - ref))) > 2e-2
 
 
-
 @pytest.mark.parametrize("R,hier", [(2, 0), (8, 1), (8, 2)])
 def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
     """B = 4 valid rows under MR = 8 payload rows (`hc_fold`): the ring sends the valid
@@ -245,8 +244,10 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
     assert len(devs) >= R, f"Expected >= {R} CPU devices, found {len(devs)}"
     h = 512  # h / 2 / 2 = 128 lanes: the pair halves of hier = 2 stay lane-aligned
     ex = ExecSpec(R=R, B=4, T=1, ctx=128, interpret=True,
-                  tiles=dataclasses.replace(_TILES, hier=hier))
+                  tiles=dataclasses.replace(_TILES, hier=hier, hc_fold=True))
     assert hc_comm.hc_fold(ex, h) == 2
+    off = dataclasses.replace(ex, tiles=dataclasses.replace(ex.tiles, hc_fold=False))
+    assert hc_comm.hc_fold(off, h) == 1  # default: unfolded
 
     def run(ex_p):
         """All-reduce of 4 valid rows with the ring (and buffers) planned for `ex_p`."""
@@ -291,4 +292,6 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
 
     ex8 = dataclasses.replace(ex, B=8)  # same MR, all rows valid: the unfolded payload
     assert hc_comm.hc_fold(ex8, h) == 1
+    unfolded = run(off)
     np.testing.assert_array_equal(run(ex), run(ex8))
+    np.testing.assert_array_equal(run(ex), unfolded)

@@ -74,13 +74,16 @@ def test_qsa_ring_tag_dma_preserves_exact_bytes_and_inactive_owners(fp8, batch):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("fp8", [False, True])
-@pytest.mark.parametrize("count,group", [(45, 32), (13, 4), (6, 1)])
+@pytest.mark.parametrize("count,group", [(45, 32), (13, 4), (6, 1), (13, 0)])
 def test_write_region_groups_write_exact_rows(monkeypatch, fp8, count, group):
-    """Grouped row DMAs, a partial last group included: each positive id's
-    region reads back its row and every other pool byte is unchanged."""
+    """Grouped row DMAs (VLLM_TPU_GLUE_CUTS=wrdma), a partial last group included,
+    and the default one-row path (group 0): each positive id's region reads back its
+    row and every other pool byte is unchanged."""
+    from vllm_torchtpu import envs
     from vllm_torchtpu.kernels.qwen4_exp import pool as pool_module
 
-    monkeypatch.setattr(pool_module, "WRITE_GROUP_ROWS", group)
+    monkeypatch.setattr(envs, "VLLM_TPU_GLUE_CUTS", "wrdma" if group else "", raising=False)
+    monkeypatch.setattr(pool_module, "WRITE_GROUP_ROWS", max(group, 1))
     rng = np.random.default_rng(count)
     carrier, packing = (jnp.float8_e4m3fn, 4) if fp8 else (jnp.bfloat16, 2)
     shape = (count + 4, 16, 1, packing, 256)

@@ -46,6 +46,7 @@ from vllm_torchtpu.megakernel.wholestep.qsa_full_b import SEL_IDS
 from vllm_torchtpu.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW, UNION_STATS
 from vllm_torchtpu.megakernel.wholestep.spec import wholestep_spec
 
+from .qwen38_glue_cuts import glue_cut
 from .qwen38_io_lean import io_lean, log_io_lean_once, ring_columns
 from .qwen38_scatter import scatter_gdn_ckpts_fast
 from .qwen38_segment_call import GDN_META, T_VERIFY, gdn_blocks, ring_depths, segment_tiles
@@ -476,6 +477,10 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     # VLLM_TPU_MK_AR_HIER_SMALL: hier=1 up to 8 rows (exact; envs.py).
     if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
         t = dataclasses.replace(t, hier=1)
+    # VLLM_TPU_GLUE_CUTS=hcfold4: a short bucket's HC all-reduce sends only its valid rows
+    # (exact; tests/megakernel/test_hc_block.py).
+    if glue_cut("hcfold4"):
+        t = dataclasses.replace(t, hc_fold=True)
     # VLLM_TPU_MK_HIER=N (bench sweeps): override the all-reduce hierarchy.
     hier = os.environ.get("VLLM_TPU_MK_HIER", "")
     if hier:

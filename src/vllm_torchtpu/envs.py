@@ -199,6 +199,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_REQ_ASYNC: int = 0
     VLLM_TPU_MK_QSA_SELECT_NVIS: int = 0
     VLLM_TPU_MK_AR_HIER_SMALL: bool = False
+    VLLM_TPU_GLUE_CUTS: str = ""
     VLLM_TPU_MK_QSA_XMERGE: bool = False
     VLLM_TPU_MK_QSA_SKIP_ROW_IDS: bool = False
     VLLM_TPU_MK_QSA_ROWSEL_UNROLL: bool = False
@@ -1476,6 +1477,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (tests/megakernel/test_stream_comm.py). exos c16 env ctx 20K: b4 -29, b8 -43 us per
     # call, same output hash; b16 +44, b32 +241 (kept on hier=2).
     "VLLM_TPU_MK_AR_HIER_SMALL": env_bool("VLLM_TPU_MK_AR_HIER_SMALL"),
+    # Small exact XLA cuts around the whole-step megakernel call, PLE and step inputs
+    # (megakernel_runtime/qwen38_glue_cuts.py): comma list of cut names, or "all".
+    # Default off; every cut computes the same values as the code it replaces.
+    "VLLM_TPU_GLUE_CUTS": env_str("VLLM_TPU_GLUE_CUTS", ""),
     # Whole-step megakernel QSA (sharded selection + union attention, not compressed-key
     # DCP): the selection exchange and the union exchange of each QSA layer go out as one
     # all-gather (`QSAFullIndexedBlock.xmerge`). Exact: same int32 payloads, one transfer.

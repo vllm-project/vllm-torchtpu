@@ -13,6 +13,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels import pool_adapters, typed_ldst
 from vllm_torchtpu.kernels.qwen4_exp.cache_regions import region_rows
 from vllm_torchtpu.kernels.qwen4_exp.ple import short_conv
+from vllm_torchtpu.megakernel_runtime.qwen38_glue_cuts import glue_cut
 
 
 def read_region(pool, ids, *, elements, dtype, tok0=0):
@@ -36,9 +37,11 @@ WRITE_GROUP_BYTES = 4 << 20
 def write_region(pool, values, ids, *, tok0=0):
     """Write unique positive manager IDs; idle/null IDs leave all bytes intact.
 
-    Each grid step stages a group of rows, starts all of their DMAs and then
-    waits for them, so the row copies overlap.
+    VLLM_TPU_GLUE_CUTS=wrdma: each grid step stages a group of rows, starts all of
+    their DMAs and then waits for them, so the row copies overlap.
     """
+    if not glue_cut("wrdma"):
+        return _write_region_rowwise(pool, values, ids, tok0=tok0)
     count, elements = values.shape
     ntok, rows = region_rows(pool, elements, values.dtype)
     assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
@@ -84,6 +87,48 @@ def write_region(pool, values, ids, *, tok0=0):
             grid=(pl.cdiv(count, group),),
             in_specs=[
                 pl.BlockSpec((group, rows, lanes), lambda i, indices: (i, 0, 0)),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        input_output_aliases={2: 0},
+    )(ids, values, pool)
+
+
+def _write_region_rowwise(pool, values, ids, *, tok0=0):
+    """`write_region` with one row per grid step (the default)."""
+    count, elements = values.shape
+    ntok, rows = region_rows(pool, elements, values.dtype)
+    assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
+    lanes = pool.shape[-1]
+    values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements))).reshape(
+        count, rows, lanes
+    )
+    payload = tuple(pool.shape[2:])
+
+    def kernel(indices, source, old, target):
+        @pl.when(indices[pl.program_id(0)] > 0)
+        def store():
+            def copy(encoded, semaphore):
+                typed_ldst.store_typed(encoded, source[0])
+                pltpu.async_copy(
+                    encoded,
+                    target.at[indices[pl.program_id(0)], pl.ds(tok0, ntok)],
+                    semaphore,
+                ).wait()
+
+            pl.run_scoped(
+                copy, pltpu.VMEM((ntok,) + payload, pool.dtype), pltpu.SemaphoreType.DMA
+            )
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(count,),
+            in_specs=[
+                pl.BlockSpec((1, rows, lanes), lambda i, indices: (i, 0, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
